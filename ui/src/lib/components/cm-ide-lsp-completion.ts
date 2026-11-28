@@ -59,6 +59,7 @@ export const LSP_CODE_LANGUAGES = new Set([
   'shell',
   'css',
   'html',
+  'jenkinsfile',
 ]);
 
 const NON_CODE_EXTENSIONS = new Set([
@@ -159,6 +160,7 @@ export function normalizeIdeLspLanguage(langOrExt?: string | null): string | nul
   if (raw === 'sh' || raw === 'bash' || raw === 'zsh' || raw === 'bats' || raw === 'shell' || raw === 'shellscript') return 'shell';
   if (raw === 'css' || raw === 'scss' || raw === 'less') return 'css';
   if (raw === 'html' || raw === 'htm') return 'html';
+  if (raw === 'jenkinsfile') return 'jenkinsfile';
   return pluginLspLanguages.has(raw) ? raw : null;
 }
 

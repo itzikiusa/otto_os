@@ -103,7 +103,7 @@ const LOADERS: Record<string, () => Promise<Build>> = {
   powershell: () => infra().then((m) => m.powershellLang),
   batch: () => infra().then((m) => m.batchLang),
   vtt: () => infra().then((m) => m.vttLang),
-  groovy: () => import('@codemirror/lang-java').then((m) => () => m.java()),
+  groovy: () => import('./cm-lang-groovy.ts').then((m) => m.groovyLang),
   svelte: () => import('@codemirror/lang-html').then((m) => () => m.html()),
   vue: () => import('@codemirror/lang-html').then((m) => () => m.html()),
   // langExtOf maps every Makefile name (Makefile.local, *.mk…) to this key.

@@ -33,6 +33,7 @@ const EXT_TO_LSP_LANG: Record<string, string> = {
   svelte: 'svelte', vue: 'vue', cs: 'csharp', csx: 'csharp', fs: 'fsharp', fsx: 'fsharp', fsi: 'fsharp',
   sh: 'shellscript', bash: 'shellscript', zsh: 'shellscript', bats: 'shellscript',
   yaml: 'yaml', yml: 'yaml', graphql: 'graphql', gql: 'graphql', proto: 'protobuf',
+  groovy: 'jenkinsfile', jenkinsfile: 'jenkinsfile',
 };
 
 /**
@@ -71,6 +72,7 @@ export function lspLanguageIdFor(filePath: string, ideMode: boolean, language?: 
   const clean = filePath.split('?')[0];
   const base = clean.slice(clean.lastIndexOf('/') + 1);
   if (base.toLowerCase().endsWith('.component.html')) return 'angular';
+  if (base.toLowerCase() === 'jenkinsfile') return 'jenkinsfile';
   const dot = base.lastIndexOf('.');
   const ext = dot < 0 ? '' : base.slice(dot + 1).toLowerCase();
   if (ext === 'csv' || ext === 'tsv') return null;

@@ -72,7 +72,7 @@
     const id = ide.activeProjectId;
     const allowed = !!id && !ide.collabIsGuest && ide.target.kind === 'local';
     const controller = new AbortController();
-    projectSecurity.problems = [];
+    projectSecurity.clear();
     if (allowed && id) {
       void import('./security/projectSecurityData')
         .then(async ({ latestSecurityDiagnostics }) => {

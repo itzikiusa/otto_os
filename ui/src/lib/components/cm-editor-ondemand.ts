@@ -121,6 +121,8 @@ export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void
     const lspLang = lspLangFor(absFile, opts.ideMode, opts.language);
     if (!lspLang || !resolvedRoot) return;
     const serverLang = normalizeIdeLspServerLang(lspLang);
+    // The Jenkinsfile server runs for local projects only (lsp_host/servers.rs).
+    if (serverLang === 'jenkinsfile' && opts.connId) return;
     if (!shouldAttachIdeLsp(opts.filePath, lspLang, opts.rootPath)) {
       // A plugin server (Kotlin, …) is known only from the daemon's capability list.
       if (opts.connId || !auth.isRoot) return;

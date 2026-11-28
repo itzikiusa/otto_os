@@ -53,6 +53,8 @@
     if (k === 'variable') return 'var';
     if (k === 'section') return 'group';
     if (k === 'document') return 'doc';
+    // Jenkinsfile outline kinds (otto_jenkins::dsl::outline) read whole.
+    if (k === 'pipeline' || k === 'parallel' || k === 'branch') return k;
     return kind.slice(0, 5);
   }
 

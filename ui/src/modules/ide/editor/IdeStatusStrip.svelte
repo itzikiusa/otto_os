@@ -10,6 +10,7 @@
   // disconnected (StatusBar.svelte).
   import { IDE_LSP_LINK_EVENT, recentLspLinks, retryLspNow, type IdeLspLinkDetail } from '../../../lib/components/cm-ide-lsp-reconnect';
   import Icon from '../../../lib/components/Icon.svelte';
+  import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { plural } from '../../../lib/plural';
   import { router } from '../../../lib/router.svelte';
   import { agentRunsWorking } from '../../../lib/stores/agentRunsWorking.svelte';
@@ -17,6 +18,7 @@
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { ideGit } from '../git/ideGitController.svelte';
   import { ide } from '../ideStore.svelte';
+  import { isJenkinsProjectFile } from '../jenkins/ideJenkinsModel';
   import { openGoToLine } from '../search/ideQuickOpen.svelte';
   import {
     applyIdeLspLink, ideEolLabel, ideLanguageLabel, ideLanguageSettingsSection, ideLspItem, ideLspLangFor,
@@ -55,6 +57,29 @@
     const rec = lang ? ideLspRecordFor(lspRecords, lang, tab.path) : null;
     return lang ? ideLspItem(lang, rec, ideLspTrustedAt(ide.projectEnv?.env_vars, lang, rec, ide.target.root)) : null;
   });
+
+  // "Jenkins: <controller> ▾" for a Jenkinsfile or shared-library Groovy file (ide/jenkins,
+  // loaded with the first such file; it also validates Jenkinsfiles on save from then on).
+  let jenkins = $state<typeof import('../jenkins/ideJenkins.svelte') | null>(null);
+  $effect(() => {
+    if (!jenkins && tab && isJenkinsProjectFile(tab.path)) void import('../jenkins/ideJenkins.svelte').then((m) => { jenkins = m; });
+  });
+  const jenkinsChip = $derived(jenkins && tab && isJenkinsProjectFile(tab.path) ? jenkins.ideJenkins.chip(tab.path) : null);
+  $effect(() => { if (jenkins && jenkinsChip) void jenkins.ideJenkins.load(); });
+
+  function openJenkins(e: MouseEvent): void {
+    if (!jenkins || !tab) return;
+    const j = jenkins.ideJenkins;
+    const path = tab.path;
+    const list = j.controllers ?? [];
+    ctxMenu.showAt(e.currentTarget as HTMLElement, [
+      ...list.map((c) => ({ label: c.name, hint: c.environment, checked: j.controller?.id === c.id, action: () => void j.choose(c.id, path) })),
+      ...(list.length ? [] : [{ label: 'No controller connected', disabled: true }]),
+      { separator: true },
+      { label: 'Validate now', icon: 'check', disabled: !j.controller || !jenkins.isJenkinsfilePath(path), action: () => j.validateNow(path) },
+      { label: 'Open Jenkins', icon: 'pipeline', action: () => router.go('jenkins') },
+    ], { align: 'end' });
+  }
 
   function openBranches(e: MouseEvent): void {
     const anchor = e.currentTarget as HTMLElement;
@@ -118,6 +143,11 @@
         <span class="st-item static" data-testid="ide-status-language">{ideLanguageLabel(tab.path, tab.language)}</span>
       {/if}
       {#if eol}<span class="st-item static" title="Line endings as read from disk; kept on save" data-testid="ide-status-eol">{eol}</span>{/if}
+      {#if jenkinsChip}
+        <button type="button" class="st-item" title={jenkinsChip.title} aria-haspopup="menu" onclick={openJenkins} data-testid="ide-status-jenkins" data-tone={jenkinsChip.tone}>
+          <span class="st-dot {jenkinsChip.tone}" aria-hidden="true"></span><span class="st-text">{jenkinsChip.label}</span><span aria-hidden="true">▾</span>
+        </button>
+      {/if}
       {#if lsp}
         <button type="button" class="st-item" title={lsp.title} onclick={onLsp} data-testid="ide-status-lsp" data-tone={lsp.tone}>
           <span class="st-dot {lsp.tone}" aria-hidden="true"></span><span class="st-text">{lsp.label}</span>
