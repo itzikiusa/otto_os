@@ -189,6 +189,8 @@ describe('Round 4 — Per-repository Go build tags & Run/Coverage/Debug All Test
     assert.equal(goCov.adhoc.cwd, '/ws/koala-justslots-go');
     assert.equal(goCov.adhoc.runner, 'go_test');
     assert.equal(goCov.adhoc.target_path, './...');
+    // `args` must stay empty, or the daemon drops `./...` and tests the root package only.
+    assert.deepEqual(goCov.adhoc.args, []);
     assert.equal(goCov.adhoc.coverage, true);
     assert.deepEqual(goCov.adhoc.build_flags, ['-tags=component']);
 
