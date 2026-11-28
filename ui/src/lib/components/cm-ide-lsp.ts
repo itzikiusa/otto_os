@@ -61,6 +61,7 @@ import {
   type IdeLspJumpTarget,
 } from './cm-ide-lsp-dive.ts';
 import { appLive } from '../live.ts';
+import { answerLspApplyEdit } from './cm-ide-lsp-actions.ts';
 import { createLspInlayExtension } from './cm-ide-lsp-inlay.ts';
 import { cancelLspReconnects, IDE_LSP_DIAGNOSTICS_EVENT, isLspReconnecting, lspCooldownKey, lspHandshakeFailureReason, noteLspDaemonShutdown, noteLspSessionReady, noteLspSocketClosed, noteLspStatus } from './cm-ide-lsp-reconnect.ts';
 
@@ -419,6 +420,8 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
     capabilities: (defaults) => ({
       ...defaults,
       window: { ...defaults?.window, workDoneProgress: true },
+      // A command-only code action's edit comes back as `workspace/applyEdit` (a new file as `create`).
+      workspace: { ...defaults?.workspace, applyEdit: true, workspaceEdit: { documentChanges: true, resourceOperations: ['create'] } },
       textDocument: {
         ...defaults?.textDocument,
         synchronization: {
@@ -436,6 +439,8 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
         codeLens: { dynamicRegistration: false },
         callHierarchy: { dynamicRegistration: false },
         typeHierarchy: { dynamicRegistration: false },
+        // Static, so jdtls announces code actions (and `resolveProvider`) in its initialize answer.
+        codeAction: { ...defaults?.textDocument?.codeAction, dynamicRegistration: false, dataSupport: true, isPreferredSupport: true },
         semanticTokens: {
           dynamicRegistration: false,
           requests: { full: true, range: false },
@@ -456,6 +461,8 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
       },
     }),
   });
+
+  client.onRequest('workspace/applyEdit', answerLspApplyEdit);
 
   const entry: PooledClientEntry = {
     key,
