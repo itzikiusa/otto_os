@@ -256,6 +256,8 @@ export function quickFixActionsOnly<T extends { lsp?: unknown }>(actions: T[]): 
 export interface IdeDiagnostic {
   path: string; line: number; col?: number; column?: number; end_line?: number; end_col?: number; end_column?: number;
   severity: 'error' | 'warning' | 'info' | 'hint'; message: string; source?: string | null; code?: string | null;
+  /** The rule's "why" page (an LSP diagnostic's `codeDescription.href`). */
+  href?: string | null;
   quick_fixes?: (IdeQuickFix | IdeCodeAction)[];
 }
 

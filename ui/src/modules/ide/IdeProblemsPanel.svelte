@@ -1,5 +1,6 @@
 <script lang="ts">
   import { projectSecurity } from './security/projectSecurity.svelte';
+  import { openExternal } from '../../lib/external';
   // Workspace & current-file Diagnostics panel: grouped by file, filterable by
   // Error / Warning / Info and search text, click-to-jump to line:col, and
   // Quick Fix… (⌥⏎) anchored menu powered by LSP / code-actions.
@@ -199,6 +200,8 @@
           icon: 'copy',
           action: () => void copyWithToast(d.message, 'diagnostic'),
         },
+        // The rule's guide (JX001 → jenkins.io …), as the editor tooltip links it.
+        ...(d.href ? [{ label: `Why ${d.code ?? 'this rule'}? Open the guide`, icon: 'external' as const, action: () => void openExternal(d.href) }] : []),
         { separator: true },
         {
           label: 'Ask Agent to fix…',

@@ -550,6 +550,7 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
         message: rw.message,
         source: rw.isBuildTagDiag && d.source === 'go list' ? 'gopls (build tags)' : (d.source ?? null),
         code: rw.isBuildTagDiag ? 'otto_go_build_tag' : (d.code != null ? String(d.code) : null),
+        href: (d as { codeDescription?: { href?: string } }).codeDescription?.href ?? null,
       };
     });
     // No mounted editor listens (a background tab, a split-only view, a file that isn't
