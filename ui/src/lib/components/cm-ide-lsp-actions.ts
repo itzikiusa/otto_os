@@ -1,12 +1,12 @@
-// The language server's code actions for ⌥⏎ and Refactor ▸: every kind, not only
-// `quickfix`. Each action yields concrete edits (its own, through `codeAction/resolve`,
+// The language server's refactors and source actions for ⌥⏎ and Refactor ▸ (its quick
+// fixes keep coming from queryPooledLspCodeActions). Each action yields concrete edits (its own, through `codeAction/resolve`,
 // or jdtls's client-side `java.apply.workspaceEdit`) or, for a command-only action,
 // runs `workspace/executeCommand`; the edit that command makes comes back as a
 // server-sent `workspace/applyEdit`, answered through the sink the IDE registers.
 
 import type { EditorView } from '@codemirror/view';
 import { posToLsp, workspaceEditToTextEdits, type LspFileTextEdit, type LspRange } from './cm-ide-lsp-completion.ts';
-import { queryPooledLspCodeActions } from './cm-ide-lsp-requests.ts';
+import { pathToFileUri } from '../fileUri.ts';
 
 export type LspActionGroup = 'fix' | 'refactor' | 'source';
 
@@ -54,12 +54,18 @@ export async function answerLspApplyEdit(params: unknown): Promise<{ applied: bo
   return applied ? { applied } : { applied, failureReason: 'Not applied' };
 }
 
+/** `queryPooledLspActions` for the editor showing `path` (its first view). */
+export async function queryPooledLspActionsAt(path: string, line: number, column = 1, commands = false): Promise<PooledLspAction[] | null> {
+  const view = (await import('./cm-ide-lsp.ts')).pooledLspViewFor(path.includes('://') ? path : pathToFileUri(path));
+  return view ? queryPooledLspActions(view, line, column, commands) : null;
+}
+
 /**
- * Every code action the server attached to `view` offers at 1-based `line`: its quick
- * fixes for the line's diagnostics, and its refactors and source actions for the
- * selection (or the caret at `column`). Command-only actions only when `commands`
- * (a root caller: the daemon refuses `workspace/executeCommand` to anyone else).
- * `null` when no ready server with code actions owns the file.
+ * The refactors and source actions the server attached to `view` offers for the
+ * selection when it touches 1-based `line`, else for the caret at `column`.
+ * Command-only actions only when `commands` (a root caller: the daemon refuses
+ * `workspace/executeCommand` to anyone else). `null` when no ready server with
+ * code actions owns the file.
  */
 export async function queryPooledLspActions(view: EditorView, line: number, column = 1, commands = false): Promise<PooledLspAction[] | null> {
   const plugin = (await import('@marimo-team/codemirror-languageserver')).getLanguageServerPlugin(view);
@@ -75,15 +81,12 @@ export async function queryPooledLspActions(view: EditorView, line: number, colu
   const caps = (plugin.client as unknown as { capabilities?: { codeActionProvider?: boolean | { resolveProvider?: boolean } } }).capabilities;
   const canResolve = typeof caps?.codeActionProvider === 'object' && Boolean(caps.codeActionProvider.resolveProvider);
   try {
-    const [fixes, raw] = await Promise.all([
-      queryPooledLspCodeActions(view, line),
-      // Straight to the server: the pooled client narrows an `only`-less request to quick fixes (for the lint tooltip).
-      rpc.request('textDocument/codeAction', { textDocument: { uri: plugin.documentUri }, range, context: { diagnostics: [] } }) as Promise<RawAction[] | null>,
-    ]);
-    const out: PooledLspAction[] = (fixes ?? []).map((f) => ({ title: f.title, kind: 'quickfix', group: 'fix', isPreferred: f.isPreferred, edits: () => Promise.resolve(f.edits) }));
+    // Straight to the server: the pooled client narrows an `only`-less request to quick fixes (for the lint tooltip).
+    const raw = (await rpc.request('textDocument/codeAction', { textDocument: { uri: plugin.documentUri }, range, context: { diagnostics: [] } })) as RawAction[] | null;
+    const out: PooledLspAction[] = [];
     for (const item of raw ?? []) {
       const kind = typeof item.kind === 'string' ? item.kind : '';
-      if (item.disabled || BROWSE_ONLY_KINDS.has(kind) || out.some((a) => a.title === item.title)) continue;
+      if (item.disabled || BROWSE_ONLY_KINDS.has(kind) || lspActionGroup(kind) === 'fix') continue;
       const base = { title: item.title, kind, group: lspActionGroup(kind), isPreferred: Boolean(item.isPreferred) };
       const cmd: RawCommand | null = typeof item.command === 'string' ? (item as RawCommand) : (item.command ?? null);
       if (item.edit) {
