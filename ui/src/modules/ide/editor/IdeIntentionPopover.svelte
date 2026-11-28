@@ -285,7 +285,8 @@
       out.push({
         id: `srv-${sa.id}`,
         label: sa.title,
-        hint: sa.id.startsWith('lsp-') ? (sa.is_preferred ? 'Preferred' : 'Language server') : 'Quick Fix',
+        // A server fix's title already says where it comes from ("ESLint: …"): the title takes the room.
+        hint: sa.id.startsWith('lsp-') ? (sa.is_preferred ? 'Preferred' : undefined) : 'Quick Fix',
         kind: 'fix',
         disabled: readOnly,
         previewMinus: p.before,
@@ -417,6 +418,7 @@
         disabled={row.disabled}
         onmouseenter={() => (selectedIdx = idx)}
         onclick={() => row.run()}
+        title={row.label}
         data-testid="ide-intention-option"
       >
         <Icon name={row.kind === 'fix' ? 'bulb' : row.kind === 'dep' ? 'refresh' : row.kind === 'agent' ? 'sparkle' : row.kind === 'source' ? 'format' : 'edit'} size={13} />
