@@ -38,6 +38,10 @@ use crate::types::{
     IdeDebugOutputEntry, IdeStartDebugReq, IdeTargetKind, IdeTargetSpec, PluginDapAdapterSpec,
 };
 
+/// A [`DapAdapterTransport::TcpListen`] argument holding it gets the loopback
+/// port Otto picked (`--port {otto_dap_port}`); Otto then connects to that port.
+pub const PICK_PORT: &str = "{otto_dap_port}";
+
 /// Transport mechanism used by [`super::session::DapManager`] to connect to an adapter.
 #[derive(Clone)]
 pub enum DapAdapterTransport {
@@ -57,7 +61,9 @@ pub enum DapAdapterTransport {
         env: BTreeMap<String, String>,
         companion: std::sync::Arc<super::BridgeGuard>,
     },
-    /// Adapter spawns a headless loopback TCP server and prints its port on stdout/stderr.
+    /// Adapter spawns a headless loopback TCP server and prints its port on
+    /// stdout/stderr, or listens on the free port Otto puts in place of an
+    /// argument's [`PICK_PORT`] (CodeLLDB prints none).
     TcpListen {
         command: String,
         args: Vec<String>,

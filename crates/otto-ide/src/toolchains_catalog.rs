@@ -491,11 +491,69 @@ pub fn rust_analyzer_gz_url(platform: TargetPlatform) -> String {
     )
 }
 
+/// CodeLLDB Otto installs. Releases before 1.12.2 crash in their bundled
+/// liblldb on binaries from Xcode 27 (see [`CODELLDB_MIN_WORKING`]).
+pub const CODELLDB_VERSION: &str = "1.12.3";
+
+/// The oldest CodeLLDB that debugs a program built by Xcode 27: 1.11.4 dies
+/// with SIGBUS in `ObjectFileMachO::ParseSymtab`, 1.11.8 – 1.12.1 with SIGILL
+/// at the first stop.
+pub const CODELLDB_MIN_WORKING: (u32, u32, u32) = (1, 12, 2);
+
 pub fn codelldb_vsix_url(platform: TargetPlatform) -> String {
     format!(
-        "https://github.com/vadimcn/codelldb/releases/download/v1.11.4/codelldb-{}.vsix",
+        "https://github.com/vadimcn/codelldb/releases/download/v{CODELLDB_VERSION}/codelldb-{}.vsix",
         platform.codelldb_slug()
     )
+}
+
+/// SHA-256 of [`codelldb_vsix_url`], from the release's own asset digests
+/// (`gh api repos/vadimcn/codelldb/releases/tags/v1.12.3` → `assets[].digest`).
+pub const fn codelldb_vsix_sha256(platform: TargetPlatform) -> &'static str {
+    match (platform.os, platform.arch) {
+        (TargetOs::Macos, TargetArch::Aarch64) => {
+            "2f114a990e1b368dd1dbd33c80c0e719767af2d228391ec0df0571c957f9ac91"
+        }
+        (TargetOs::Macos, TargetArch::X86_64) => {
+            "e25cc716b94c62c07fec268ff2785d2b797245b160502baef8b9c970a0c4d8e8"
+        }
+        (TargetOs::Linux, TargetArch::Aarch64) => {
+            "0887f67d440554617894266f80706b700907c36b95e6e49d23b95a0e05318101"
+        }
+        (TargetOs::Linux, TargetArch::X86_64) => {
+            "1cd7f386598022b51a5b93b9ffa23e812b23f519cfe1833384ec4bef4bfd1be1"
+        }
+    }
+}
+
+#[cfg(test)]
+mod codelldb_pin_tests {
+    use super::*;
+
+    /// Every platform installs the 1.12.3 asset of its own os / arch, checked
+    /// against that asset's own digest.
+    #[test]
+    fn codelldb_installs_1_12_3_with_each_assets_digest() {
+        let mut digests = std::collections::BTreeSet::new();
+        for (os, arch, name) in [
+            (TargetOs::Macos, TargetArch::Aarch64, "darwin-arm64"),
+            (TargetOs::Macos, TargetArch::X86_64, "darwin-x64"),
+            (TargetOs::Linux, TargetArch::Aarch64, "linux-arm64"),
+            (TargetOs::Linux, TargetArch::X86_64, "linux-x64"),
+        ] {
+            let platform = TargetPlatform { os, arch };
+            assert_eq!(
+                codelldb_vsix_url(platform),
+                format!(
+                    "https://github.com/vadimcn/codelldb/releases/download/v1.12.3/codelldb-{name}.vsix"
+                )
+            );
+            let sha = codelldb_vsix_sha256(platform);
+            assert!(sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit()));
+            digests.insert(sha);
+        }
+        assert_eq!(digests.len(), 4);
+    }
 }
 
 pub fn zig_tarball_url(version: &str, platform: TargetPlatform) -> String {

@@ -10,7 +10,7 @@ use tokio::process::Command;
 const REMOTE_INSTALL_TIMEOUT: Duration = Duration::from_secs(900);
 
 use crate::toolchains_catalog::{
-    clangd_download_url, codelldb_vsix_url, csharp_ls_version_for_dotnet_sdk,
+    clangd_download_url, codelldb_vsix_sha256, codelldb_vsix_url, csharp_ls_version_for_dotnet_sdk,
     dotnet_sdk_major_slot, jq_binary_url, kotlin_language_server_zip_url,
     netcoredbg_download_asset, rust_analyzer_gz_url, shfmt_binary_url, CatalogSdkEntry,
     EcosystemKind, TargetPlatform, CSHARP_LS_TOOL, DEBUGPY_PKG, DLV_PKG, FSAUTOCOMPLETE_TOOL,
@@ -312,7 +312,7 @@ pub(super) fn build_remote_install_script_with_zls(
                 "STAGE=\"$TC/.downloads/codelldb-stage-$$\"\n\
                  VSIX=\"$STAGE/codelldb.vsix\"\n\
                  rm -rf \"$STAGE\" && mkdir -p \"$STAGE/extract\" \"$TC/rust\"\n\
-                 download_and_verify '{}' \"$VSIX\"\n\
+                 download_and_verify '{}' \"$VSIX\" '{}'\n\
                  unzip -q -o \"$VSIX\" -d \"$STAGE/extract\" && rm -f \"$VSIX\"\n\
                  chmod +x \"$STAGE/extract/extension/adapter/codelldb\"\n\
                  LOCK=\"$TC/.downloads/codelldb.lock\"\n\
@@ -329,7 +329,8 @@ pub(super) fn build_remote_install_script_with_zls(
                  trap - EXIT\n\
                  rm -rf \"$STAGE\"\n\
                  echo \"INSTALLED_PATH:$TC/rust/dap/extension/adapter/codelldb\"\n",
-                codelldb_vsix_url(platform)
+                codelldb_vsix_url(platform),
+                codelldb_vsix_sha256(platform)
             )),
             EcosystemKind::Dotnet => {
                 let asset = netcoredbg_download_asset(platform)?;

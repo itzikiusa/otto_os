@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::toolchains_catalog::{
-    clangd_download_url, codelldb_vsix_url, csharp_ls_version_for_dotnet_sdk,
+    clangd_download_url, codelldb_vsix_sha256, codelldb_vsix_url, csharp_ls_version_for_dotnet_sdk,
     dotnet_sdk_major_slot, jq_binary_url, kotlin_lsp_download, netcoredbg_download_asset,
     rust_analyzer_gz_url, uv_tarball_url, EcosystemKind, TargetOs, TargetPlatform,
     BASH_LSP_NPM_PACKAGES, CSHARP_LS_TOOL, DEBUGPY_PKG, DLV_PKG, FSAUTOCOMPLETE_TOOL,
@@ -564,8 +564,15 @@ pub(super) async fn install_local_dap(
                 .map_err(|e| e.to_string())?;
             let vsix = stage_dir.join("codelldb.vsix");
             let staged_res = async {
-                download_https_to_file(mgr, job_id, &codelldb_vsix_url(platform), &vsix, None, 85)
-                    .await?;
+                download_https_to_file(
+                    mgr,
+                    job_id,
+                    &codelldb_vsix_url(platform),
+                    &vsix,
+                    Some(codelldb_vsix_sha256(platform)),
+                    85,
+                )
+                .await?;
                 run_local_cmd(
                     mgr,
                     job_id,
