@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
@@ -137,6 +137,71 @@ test.describe('Desktop IDE — Java HotSwap (Apply code changes)', () => {
         await expect(panel).toContainText(/Terminated/i, { timeout: 60_000 });
         expect(await output()).toContain('GREETING HOWDY 3');
         await shot(page, `hotswap-done-${scheme}.png`);
+      } finally {
+        if (sid) await c.ctx.post(`${c.base}/api/v1/ide/debug/sessions/${sid}/command`, { data: { action: 'stop' } }).catch(() => {});
+        await c.ctx.dispose();
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  // A rebuild that takes long (a slow Maven): the controls say so and wait, and Stop
+  // ends the rebuild with the session.
+  for (const scheme of ['dark', 'light'] as const) {
+    test(`while Apply code changes rebuilds, only Stop works and it ends the build (${scheme})`, async ({ page }) => {
+      test.skip(!has('java') || !has('javac') || !has('mvn'), 'needs java, javac and mvn');
+      test.setTimeout(240_000);
+      const root = realpathSync(mkdtempSync(join(tmpdir(), 'otto-e2e-hotswap-stop-')));
+      mkdirSync(join(root, 'src/main/java/com/acme/hs'), { recursive: true });
+      writeFileSync(join(root, 'pom.xml'), POM);
+      writeFileSync(join(root, 'src/main/java/com/acme/hs/App.java'), APP);
+      // Maven through the project's wrapper, which hangs once the file slow exists.
+      writeFileSync(join(root, 'mvnw'), '#!/bin/sh\nd=$(dirname "$0")\nif [ -f "$d/slow" ]; then echo $$ > "$d/slow.pid"; sleep 300; fi\nexec mvn "$@"\n');
+      chmodSync(join(root, 'mvnw'), 0o755);
+      const c = await apiCtx();
+      let sid = '';
+      try {
+        const ws = await daemonCall<{ id: string }>(c.ctx, c.base, c.token, 'POST', '/workspaces', { name: 'IDE HotSwap Stop E2E', root_path: root });
+        const target = { kind: 'local' as const, workspace_id: ws.id, root, connection_id: null };
+        const env_vars = ['MAVEN_REPO_LOCAL', 'MAVEN_OPTS']
+          .filter((k) => process.env[k])
+          .map((k) => ({ key: k, value: process.env[k]!, secret: false }));
+        await daemonCall(c.ctx, c.base, c.token, 'PUT', '/ide/environments', { target, env_vars });
+        const seed: PolyglotWorkspaceSeed = { base: c.base, token: c.token, workspaceId: ws.id, workspaceRoot: root, target };
+        await bootPolyglotIde(page, seed, scheme);
+        await openPolyglotFile(page, 'src', 'main', 'java', 'com', 'acme', 'hs', 'App.java');
+        await expect(page.locator('.cm-editor:visible .cm-content').first()).toContainText('String line = greet(i);');
+        await clickBreakpoint(page, 10);
+        const started = page.waitForResponse(
+          (res) => res.request().method() === 'POST' && /\/api\/v1\/ide\/debug\/sessions(\?|$)/.test(res.url()),
+          { timeout: 30_000 },
+        );
+        const runBtn = page.locator('.cm-editor:visible .cm-gutters .cm-ide-gutter-run-btn[data-gutter-kind="main"]').last();
+        await expect(runBtn).toBeVisible({ timeout: 60_000 });
+        await runBtn.click();
+        await page.locator('.ctx-menu').getByRole('menuitem', { name: /^Debug/ }).first().click();
+        const resp = await started;
+        expect(resp.ok(), await resp.text()).toBe(true);
+        sid = ((await resp.json()) as { session: { id: string } }).session.id;
+        await expect(page.locator('.cm-ide-paused-line').first()).toContainText('String line = greet(i);', { timeout: 180_000 });
+
+        writeFileSync(join(root, 'slow'), '');
+        await page.getByTestId('ide-debug-more').click();
+        await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Apply code changes' }).click();
+        const status = page.getByTestId('ide-debug-status');
+        await expect(status).toContainText('Applying code changes');
+        await expect(page.getByTestId('ide-debug-resume')).toBeDisabled();
+        await expect(page.getByTestId('ide-debug-step-over')).toBeDisabled();
+        await expect(page.getByTestId('ide-debug-step-into')).toBeDisabled();
+        await expect(page.getByTestId('ide-debug-stop')).toBeEnabled();
+        await expect.poll(() => existsSync(join(root, 'slow.pid')), { timeout: 60_000 }).toBe(true);
+        const buildPid = Number(readFileSync(join(root, 'slow.pid'), 'utf8').trim());
+        await page.getByTestId('ide-debug-bar').screenshot({ path: join(process.env.OTTO_E2E_SHOTS ?? tmpdir(), `hotswap-rebuilding-${scheme}.png`) });
+
+        await page.getByTestId('ide-debug-stop').click();
+        await expect(status).toContainText('Terminated', { timeout: 15_000 });
+        const alive = (): boolean => { try { process.kill(buildPid, 0); return true; } catch { return false; } };
+        await expect.poll(alive, { timeout: 10_000, message: 'the rebuild outlived Stop' }).toBe(false);
       } finally {
         if (sid) await c.ctx.post(`${c.base}/api/v1/ide/debug/sessions/${sid}/command`, { data: { action: 'stop' } }).catch(() => {});
         await c.ctx.dispose();

@@ -19,6 +19,7 @@ class ApiError extends Error {
 function loadDebugAndEnv(api: Record<string, unknown>, extra: {
   streamIdeSse?: (...args: unknown[]) => Promise<void>;
   pollWhileVisible?: (fn: (signal: AbortSignal) => void | Promise<void>) => { stop: () => void };
+  hotSwapRun?: { busy: boolean };
 } = {}) {
   const toastLog: string[] = [];
   let sseCalls = 0;
@@ -52,6 +53,7 @@ function loadDebugAndEnv(api: Record<string, unknown>, extra: {
     },
     '../../../lib/toastError': { toastError: (t: string) => toastLog.push(`err:${t}`) },
     '../../../lib/storage': { lsGet: () => null, lsSet: () => {}, lsRemove: () => {} },
+    '../debug/ideHotSwapState.svelte': { hotSwapRun: extra.hotSwapRun ?? { busy: false } },
     '../../../lib/confirm.svelte': { confirmer: { ask: async () => true, choose: async () => ({ value: null }) } },
     '../../../lib/ideProjectsModel': {
       loadNamedIdeProjectsLocal: () => [],
@@ -601,4 +603,19 @@ test('Fix 6: runFormatActiveFile with explicit path formats the split pane tab r
   await lsp.runFormatActiveFile(host, bufPerf, { path: '/repo/b.go' });
   assert.deepEqual(formattedPaths, ['/repo/b.go']);
   assert.deepEqual(appliedEdits, [{ path: '/repo/b.go', text: 'package b\n// formatted' }]);
+});
+
+// Apply code changes: the Java bridge serves nothing else while it rebuilds, so a step sent
+// meanwhile would time out and then run on its own after the swap.
+test('while Apply code changes rebuilds, only Stop and Restart reach the daemon', async () => {
+  const sent: string[] = [];
+  const api = { post: async (_p: string, body: { action: string }) => { sent.push(body.action); return { session: null }; } };
+  const hotSwapRun = { busy: true };
+  const { ctl } = loadDebugAndEnv(api, { hotSwapRun });
+  const host = { ...makeDebugHost(), activeDebug: { id: 's1', active_thread_id: 1, active_frame_id: 1 }, collabIsGuest: false };
+  for (const action of ['continue', 'pause', 'step_over', 'run_to_cursor', 'stop']) await ctl.sendDebugAction(host, action, {}, () => {});
+  assert.deepEqual(sent, ['stop']);
+  hotSwapRun.busy = false;
+  await ctl.sendDebugAction(host, 'step_over', {}, () => {});
+  assert.deepEqual(sent, ['stop', 'step_over']);
 });

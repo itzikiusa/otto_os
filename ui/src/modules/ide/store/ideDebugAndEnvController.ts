@@ -10,6 +10,7 @@ import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
 import { getIdeMobileRunTarget } from '../devices/ideDeviceRunTarget';
 import { ideCollabNotices } from './ideCollabNotices.svelte';
+import { hotSwapRun } from '../debug/ideHotSwapState.svelte';
 import { debugActionVerb, debugStartErrorFrom, ideDebugLaunch, markDebugLaunchedHere } from './ideDebugLaunch.svelte';
 import {
   CURRENT_FILE_CONFIG_ID, loadLaunchMemory, planLaunch, resolveLaunchSelection, saveLaunchMemory, type LaunchPlan,
@@ -745,7 +746,8 @@ export async function sendDebugAction(
   extra: { thread_id?: number; frame_id?: number; path?: string; line?: number },
   onSnapshot: (snap: IdeDebugSessionSnapshot) => void,
 ): Promise<void> {
-  if (!host.activeDebug) return;
+  // While Apply code changes rebuilds, the bridge would run a step only after the build.
+  if (!host.activeDebug || (hotSwapRun.busy && action !== 'stop' && action !== 'restart')) return;
   try {
     if (host.collabIsGuest && host.collabRoom && host.collabPeerId && host.collabPeerSecret) {
       const resp = await collabGuestPost<{ session: IdeDebugSessionSnapshot }>(

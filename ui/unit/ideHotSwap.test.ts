@@ -6,8 +6,11 @@ import { loadSource } from './sourceHarness.ts';
 
 function load(post: (path: string, body: unknown) => Promise<unknown>) {
   const shown: string[] = [];
+  const hotSwapRun = { busy: false };
   const m = loadSource(new URL('../src/modules/ide/debug/ideHotSwap.ts', import.meta.url), {
-    '../../../lib/api/client': { api: { post } },
+    // A rebuild holds the request for minutes: the long lane.
+    '../../../lib/api/client': { api: { long: { post } } },
+    './ideHotSwapState.svelte': { hotSwapRun },
     '../../../lib/toast.svelte': {
       toasts: {
         info: (t: string) => (shown.push(`info:${t}`), 1),
@@ -17,7 +20,7 @@ function load(post: (path: string, body: unknown) => Promise<unknown>) {
     },
     '../../../lib/toastError': { toastError: (t: string, e: Error) => (shown.push(`error:${t}:${e.message}`), 3) },
   });
-  return { canHotSwap: m.canHotSwap, applyCodeChanges: m.applyCodeChanges, shown };
+  return { canHotSwap: m.canHotSwap, applyCodeChanges: m.applyCodeChanges, shown, hotSwapRun };
 }
 
 const session = (over: Record<string, unknown> = {}) => ({ id: 's 1', state: 'paused', supports_hot_swap: true, ...over });
@@ -56,4 +59,23 @@ test('a refused change is shown as the reason, not applied', async () => {
   await applyCodeChanges({ activeDebug: session(), saveAll: async () => {}, applyDebugSnapshot: () => (applied = true) });
   assert.equal(applied, false);
   assert.ok(shown.some((s) => s.startsWith('error:Couldn’t apply code changes:') && s.includes('adds a method')), shown.join('|'));
+});
+
+test('marks the rebuild as running until it answers, and one Apply at a time', async () => {
+  let release!: () => void;
+  let posts = 0;
+  const { applyCodeChanges, hotSwapRun } = load(async () => {
+    posts += 1;
+    await new Promise<void>((r) => (release = r));
+    return { session: session(), notice: 'no code changes to apply' };
+  });
+  const host = { activeDebug: session(), saveAll: async () => {}, applyDebugSnapshot: () => {} };
+  const first = applyCodeChanges(host);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(hotSwapRun.busy, true);
+  await applyCodeChanges(host);
+  assert.equal(posts, 1);
+  release();
+  await first;
+  assert.equal(hotSwapRun.busy, false);
 });

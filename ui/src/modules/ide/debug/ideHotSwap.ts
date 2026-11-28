@@ -5,6 +5,7 @@ import { api } from '../../../lib/api/client';
 import type { IdeDebugCommandResp, IdeDebugSessionSnapshot } from '../../../lib/api/types';
 import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
+import { hotSwapRun } from './ideHotSwapState.svelte';
 
 export interface HotSwapHost {
   activeDebug: IdeDebugSessionSnapshot | null;
@@ -19,11 +20,12 @@ export function canHotSwap(s: IdeDebugSessionSnapshot | null | undefined): boole
 
 export async function applyCodeChanges(host: HotSwapHost): Promise<void> {
   const s = host.activeDebug;
-  if (!s || !canHotSwap(s)) return;
+  if (!s || !canHotSwap(s) || hotSwapRun.busy) return;
   const busy = toasts.info('Applying code changes…', 'Building the project');
+  hotSwapRun.busy = true;
   try {
     await host.saveAll();
-    const resp = await api.post<IdeDebugCommandResp>(
+    const resp = await api.long.post<IdeDebugCommandResp>(
       `/ide/debug/sessions/${encodeURIComponent(s.id)}/command`,
       { action: 'hot_swap' },
     );
@@ -33,6 +35,7 @@ export async function applyCodeChanges(host: HotSwapHost): Promise<void> {
   } catch (e) {
     toastError('Couldn’t apply code changes', e);
   } finally {
+    hotSwapRun.busy = false;
     toasts.dismiss(busy);
   }
 }
