@@ -11,6 +11,7 @@
   // repository, where its proposed Jenkinsfile is a diff to Apply — then
   // "Try on controller (Replay)…". The agent gets text, never a Jenkins
   // credential, and its own session credential cannot build or replay.
+  import { untrack } from 'svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -68,12 +69,15 @@
       error = loadErrorText(e);
     }
   }
+  // A new build (or workspace) reloads; a controller switch does not: the console
+  // closes this pane then, and a reload would ask the next controller first.
   $effect(() => {
     void job;
     void number;
+    void ws.currentId;
     sessionId = null;
     phase = 'ready';
-    void load();
+    untrack(() => void load());
   });
 
   function status(st: RuntimeEmbedStatus): void {
