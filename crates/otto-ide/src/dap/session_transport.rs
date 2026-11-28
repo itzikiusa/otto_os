@@ -388,6 +388,7 @@ pub(super) async fn handshake_and_run(
         .unwrap_or(false);
     let cap = |k: &str| caps.and_then(|c| c.get(k)).and_then(Value::as_bool) == Some(true);
     let supports_set_variable = cap("supportsSetVariable");
+    let supports_hot_swap = cap("supportsOttoHotSwap");
     let (supports_read_memory, supports_disassemble) = (
         cap("supportsReadMemoryRequest"),
         cap("supportsDisassembleRequest"),
@@ -413,6 +414,7 @@ pub(super) async fn handshake_and_run(
     *entry.conn.write().unwrap_or_else(|e| e.into_inner()) = Some(active_conn.clone());
     entry.mutate_and_broadcast(|snap| {
         snap.supports_set_variable = supports_set_variable;
+        snap.supports_hot_swap = supports_hot_swap;
         snap.supports_read_memory = supports_read_memory;
         snap.supports_disassemble = supports_disassemble;
     });

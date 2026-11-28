@@ -798,6 +798,7 @@ pub(super) async fn resolve_java_adapter(
     }
 
     let mut java_args = req.launch.args.clone();
+    let mut hot_swap = None;
     let (classpath, main_class) = if req.launch.attach_port.is_some() {
         (cwd.to_string(), String::new())
     } else if req.target.kind == IdeTargetKind::Local {
@@ -847,6 +848,15 @@ pub(super) async fn resolve_java_adapter(
             .join("java")
             .join(format!("{cwd_hash:016x}"));
         let env_clone = env.clone();
+        let rebuild = super::java_bridge::hotswap::JavaRebuild {
+            target_path: target_path.clone(),
+            explicit_main: explicit_main.clone(),
+            include_tests,
+            project_roots: proj_roots.clone(),
+            env: env.clone(),
+            javac_bin: javac_bin.clone(),
+            out_base: out_base.clone(),
+        };
         // A Stop that cancels this debug start drops the guard, which kills javac.
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _cancel_on_drop = crate::proc_group::CancelOnDrop(std::sync::Arc::clone(&cancel));
@@ -874,6 +884,7 @@ pub(super) async fn resolve_java_adapter(
         if !launcher_args.is_empty() {
             java_args = launcher_args;
         }
+        hot_swap = Some(Box::new(rebuild));
 
         for sr in &plan.source_roots {
             let s = sr.to_string_lossy().into_owned();
@@ -995,6 +1006,7 @@ pub(super) async fn resolve_java_adapter(
             source_roots,
             source_map,
             companion: None,
+            hot_swap,
         }),
         initialize_args: json!({
             "adapterID": "java",

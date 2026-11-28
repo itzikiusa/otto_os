@@ -238,8 +238,8 @@ impl Fixture {
         self.debug_across(item, &stops).await;
     }
 
-    /// [`Self::debug`] with each stop in its own file: `(rel, line, local names)`.
-    async fn debug_across(&self, item: &Value, stops: &[(&str, u32, &[&str])]) {
+    /// Start the gutter item's Debug with `bps` (`{path, line}`), as the UI does; the session id.
+    async fn start_debug(&self, item: &Value, bps: Vec<Value>) -> String {
         let spec = &item["run_spec"];
         let program = spec["debug_program"]
             .as_str()
@@ -248,10 +248,6 @@ impl Fixture {
         let test_name = spec["debug_test_name"]
             .as_str()
             .or(spec["test_filter"].as_str());
-        let bps: Vec<Value> = stops
-            .iter()
-            .map(|(rel, l, _)| json!({ "path": self.path(rel), "line": l }))
-            .collect();
         // Compile the Rust fixture with debug symbols even when the CI runner strips its own binaries.
         let mut launch =
             json!({ "program": program, "args": [], "cwd": spec["cwd"], "test_name": test_name });
@@ -279,7 +275,16 @@ impl Fixture {
             "start debug failed: {}",
             brief(&body["session"])
         );
-        let sid = body["session"]["id"].as_str().unwrap().to_string();
+        body["session"]["id"].as_str().unwrap().to_string()
+    }
+
+    /// [`Self::debug`] with each stop in its own file: `(rel, line, local names)`.
+    async fn debug_across(&self, item: &Value, stops: &[(&str, u32, &[&str])]) {
+        let bps: Vec<Value> = stops
+            .iter()
+            .map(|(rel, l, _)| json!({ "path": self.path(rel), "line": l }))
+            .collect();
+        let sid = self.start_debug(item, bps).await;
         let mut budget = FIRST_PAUSE;
         let mut left = Value::Null;
         for (rel, line, names) in stops {
@@ -1079,6 +1084,28 @@ test('adds numbers', () => {
   console.log('VITEST_DONE');
 });
 "#;
+/// Types above the test: Vitest's transform drops them, so TypeScript and generated lines
+/// differ (TS 16 is generated 11) and only the source map binds the breakpoints.
+const VITEST_TYPED_TEST: &str = r#"import { expect, test } from 'vitest';
+
+interface Pair {
+  left: number;
+  right: number;
+}
+
+type Op = (p: Pair) => number;
+
+const add: Op = (p: Pair): number => {
+  return p.left + p.right;
+};
+
+test('adds numbers', () => {
+  const pair: Pair = { left: 20, right: 22 };
+  const sum: number = add(pair);
+  expect(sum).toBe(42);
+  console.log('VITEST_DONE', sum);
+});
+"#;
 const JEST_TEST: &str = r#"function add(a, b) {
   return a + b;
 }
@@ -1136,6 +1163,20 @@ async fn matrix_ts_vitest_debug_test() {
     let item = f.gutter("src/calc.test.ts", "test", "adds numbers").await;
     f.debug(&item, "src/calc.test.ts", &[(9, &["left"]), (10, &["sum"])])
         .await;
+}
+
+#[tokio::test]
+async fn matrix_ts_vitest_debug_test_with_types_above() {
+    let Some(f) = node_test_fixture("vitest", "src/calc.test.ts", VITEST_TYPED_TEST).await else {
+        return;
+    };
+    let item = f.gutter("src/calc.test.ts", "test", "adds numbers").await;
+    f.debug(
+        &item,
+        "src/calc.test.ts",
+        &[(16, &["pair"]), (17, &["sum", "pair"])],
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1391,7 +1432,10 @@ async fn gradle_fixture(files: &[(&str, &str)]) -> Option<Fixture> {
         missing_runner("a fully cached Gradle distribution and JDK 17");
         return None;
     };
-    let f = Fixture::new(files, &[("JAVA_HOME", &jdk)]).await;
+    let mut env = vec![("JAVA_HOME", jdk.clone())];
+    env.extend(passthrough_build_env());
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let f = Fixture::new(files, &env).await;
     let ok = std::process::Command::new(gradle.join("bin/gradle"))
         .args(["wrapper", "--offline", "-q"])
         .current_dir(&f.root)
@@ -1522,4 +1566,157 @@ async fn matrix_kotlin_run_test_and_main() {
     f.run(&test, "KT_TEST_DONE").await;
     let main = f.gutter(KT_APP_REL, "main", "main").await;
     f.run(&main, "KT_MAIN_DONE 42").await;
+}
+
+// ---------------------------------------------------------------- Java HotSwap (Maven + Gradle)
+
+const HS_APP_REL: &str = "src/main/java/com/acme/hs/App.java";
+const HS_APP: &str = r#"package com.acme.hs;
+
+public class App {
+    static String greet(int n) {
+        return "HELLO " + n;
+    }
+
+    public static void main(String[] args) {
+        for (int i = 1; i <= 3; i++) {
+            String line = greet(i);
+            System.out.println("GREETING " + line);
+        }
+    }
+}
+"#;
+const HS_POM: &str = r#"<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.acme</groupId><artifactId>hs</artifactId><version>1.0.0</version>
+  <properties><maven.compiler.release>17</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties>
+  <build><pluginManagement><plugins>
+    <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin>
+    <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-resources-plugin</artifactId><version>3.3.1</version></plugin>
+    <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-dependency-plugin</artifactId><version>3.8.1</version></plugin>
+  </plugins></pluginManagement></build>
+</project>
+"#;
+
+/// Build-tool settings a throwaway live run sets (a private Maven repo, Gradle home):
+/// handed to the project environment the IDE builds with.
+fn passthrough_build_env() -> Vec<(&'static str, String)> {
+    ["MAVEN_REPO_LOCAL", "MAVEN_OPTS", "GRADLE_USER_HOME"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k, v)))
+        .collect()
+}
+
+/// Debug `App.main` paused in its loop; change `greet`'s body, apply, and see the next
+/// iterations print the new text (the breakpoint still stops on the redefined class); then
+/// add a method, which HotSwap refuses by name while the program keeps running.
+async fn hot_swap_flow(f: &Fixture) {
+    let item = f.gutter(HS_APP_REL, "main", "main").await;
+    let sid = f
+        .start_debug(
+            &item,
+            vec![json!({ "path": f.path(HS_APP_REL), "line": 10 })],
+        )
+        .await;
+    let mut stops = 0u64;
+    let mut pause = |budget| {
+        let (app, sid) = (&f.app, sid.clone());
+        let after = stops;
+        stops += 1;
+        async move {
+            wait_for(app, &sid, budget, |s| {
+                s["state"] == "paused" && s["stop_seq"].as_u64().unwrap_or(0) > after
+            })
+            .await
+        }
+    };
+    let snap = pause(FIRST_PAUSE).await;
+    assert_eq!(snap["paused_line"], 10, "{}", brief(&snap));
+    assert_eq!(snap["supports_hot_swap"], true, "{}", brief(&snap));
+    let command = |action: &'static str| {
+        let (app, sid) = (&f.app, sid.clone());
+        async move {
+            send_json(
+                app,
+                Method::POST,
+                &format!("/ide/debug/sessions/{sid}/command"),
+                Some(json!({ "action": action })),
+            )
+            .await
+        }
+    };
+    assert_eq!(command("continue").await.0, StatusCode::OK);
+    let snap = pause(Duration::from_secs(30)).await;
+    assert_eq!(snap["paused_line"], 10, "{}", brief(&snap));
+
+    // Paused at i = 2: change a method body and apply it.
+    let src = f.path(HS_APP_REL);
+    std::fs::write(&src, HS_APP.replace("\"HELLO \"", "\"HOWDY \"")).unwrap();
+    let (st, body) = command("hot_swap").await;
+    assert_eq!(st, StatusCode::OK, "hot_swap failed: {body}");
+    let notice = body["notice"].as_str().unwrap_or("");
+    println!("hot_swap notice: {notice}");
+    assert!(
+        notice.contains("reloaded 1 class(es): com.acme.hs.App"),
+        "{notice}"
+    );
+    assert_eq!(command("continue").await.0, StatusCode::OK);
+    // i = 3 stops on the same breakpoint, set again on the redefined class.
+    let snap = pause(Duration::from_secs(30)).await;
+    assert_eq!(snap["paused_line"], 10, "{}", brief(&snap));
+
+    // A new method is not a body change: refused, with the reason, and the JVM keeps going.
+    let added = HS_APP.replace("\"HELLO \"", "\"HOWDY \"").replace(
+        "    static String greet",
+        "    static int extra() {\n        return 1;\n    }\n\n    static String greet",
+    );
+    std::fs::write(&src, added).unwrap();
+    let (st, body) = command("hot_swap").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    println!("hot_swap refused: {body}");
+    assert!(body.to_string().contains("it adds a method"), "{body}");
+    assert!(body.to_string().contains("method bodies only"), "{body}");
+
+    assert_eq!(command("continue").await.0, StatusCode::OK);
+    let end = wait_for(&f.app, &sid, Duration::from_secs(60), |s| {
+        s["state"] == "terminated" || s["state"] == "error"
+    })
+    .await;
+    assert_eq!(end["state"], "terminated", "{}", brief(&end));
+    let out: String = end["output"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|e| e["text"].as_str()).collect())
+        .unwrap_or_default();
+    println!("program output:\n{out}");
+    for want in ["GREETING HELLO 1", "GREETING HOWDY 2", "GREETING HOWDY 3"] {
+        assert!(out.contains(want), "output lacks {want}:\n{out}");
+    }
+}
+
+#[tokio::test]
+async fn matrix_java_maven_hot_swap_while_paused() {
+    if !java_ready() {
+        return;
+    }
+    let env = passthrough_build_env();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let f = Fixture::new(&[("pom.xml", HS_POM), (HS_APP_REL, HS_APP)], &env).await;
+    hot_swap_flow(&f).await;
+}
+
+#[tokio::test]
+async fn matrix_java_gradle_hot_swap_while_paused() {
+    if !ensure_bins_or_skip(&["java", "javac"]) {
+        return;
+    }
+    let Some(f) = gradle_fixture(&[
+        ("settings.gradle", "rootProject.name = 'hs'\n"),
+        ("build.gradle", "plugins { id 'java'; id 'application' }\napplication { mainClass = 'com.acme.hs.App' }\n"),
+        (HS_APP_REL, HS_APP),
+    ])
+    .await
+    else {
+        return;
+    };
+    hot_swap_flow(&f).await;
 }

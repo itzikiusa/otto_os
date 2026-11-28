@@ -277,6 +277,7 @@ async fn full_room_lifecycle_roles_cursors_buffers_and_shared_debug() {
         error_ecosystem: None,
         target_root: None,
         supports_set_variable: false,
+        supports_hot_swap: false,
         supports_read_memory: false,
         supports_disassemble: false,
         steps: vec![],
@@ -324,6 +325,7 @@ async fn full_room_lifecycle_roles_cursors_buffers_and_shared_debug() {
         error_ecosystem: None,
         target_root: None,
         supports_set_variable: false,
+        supports_hot_swap: false,
         supports_read_memory: false,
         supports_disassemble: false,
         steps: vec![],
@@ -371,6 +373,24 @@ async fn full_room_lifecycle_roles_cursors_buffers_and_shared_debug() {
             },
         )
         .is_ok());
+    // HotSwap builds what a guest saved and loads it into the host's process: host only,
+    // even while the session is live and the guest an `Editor`.
+    assert!(hub
+        .authorize_debug_action(
+            &created.room.id,
+            &IdeCollabDebugActionReq {
+                peer_id: joined.peer_id.clone(),
+                peer_secret: joined.peer_secret.clone(),
+                debug_id: "dbg_99".into(),
+                action: IdeDebugAction::HotSwap,
+                thread_id: None,
+                frame_id: None,
+                path: None,
+                line: None,
+                breakpoints: None,
+            },
+        )
+        .is_err_and(|e| matches!(e, Error::Forbidden(ref m) if m.contains("apply code changes"))));
 
     let state = hub
         .get_state(&created.room.id, &created.invite_token)

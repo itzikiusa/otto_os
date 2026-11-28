@@ -394,6 +394,17 @@ impl JdwpClient {
     }
 
     pub async fn cmd(&self, cmd_set: u8, cmd: u8, payload: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+        self.cmd_with_timeout(cmd_set, cmd, payload, Duration::from_secs(5))
+            .await
+    }
+
+    async fn cmd_with_timeout(
+        &self,
+        cmd_set: u8,
+        cmd: u8,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> io::Result<(u16, Vec<u8>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         if let Ok(mut m) = self.pending.lock() {
@@ -417,7 +428,7 @@ impl JdwpClient {
             }
             let _ = w.flush().await;
         }
-        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(_)) => Err(io::Error::new(ErrorKind::BrokenPipe, "JDWP socket closed")),
             Err(_) => {
@@ -597,6 +608,43 @@ impl JdwpClient {
         (ec == 0)
             .then(|| JdwpCursor::new(&data).string().ok())
             .flatten()
+    }
+
+    /// `VirtualMachine.ClassesBySignature`: the loaded classes named `signature` (`Lcom/acme/Foo;`).
+    pub async fn classes_by_signature(&self, signature: &str) -> io::Result<Vec<(u8, u64)>> {
+        let mut b = JdwpBuf::new();
+        b.put_str(signature);
+        let (ec, data) = self.cmd(1, 2, &b.into_vec()).await?;
+        if ec != 0 {
+            return Ok(Vec::new());
+        }
+        let mut cur = JdwpCursor::new(&data);
+        let cnt = cur.i32()? as usize;
+        let mut out = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            let tag = cur.u8()?;
+            let id = cur.id(self.sizes.ref_type_id)?;
+            let _status = cur.i32()?;
+            out.push((tag, id));
+        }
+        Ok(out)
+    }
+
+    /// `VirtualMachine.RedefineClasses`: all of `classes` (`(class id, class file)`) or none;
+    /// the JDWP error code (0 = redefined). The JVM drops the breakpoints of those classes.
+    pub async fn redefine_classes(&self, classes: &[(u64, Vec<u8>)]) -> io::Result<u16> {
+        let mut b = JdwpBuf::new();
+        b.put_i32(classes.len() as i32);
+        for (id, bytes) in classes {
+            b.put_id(*id, self.sizes.ref_type_id);
+            b.put_i32(bytes.len() as i32);
+            b.buf.extend_from_slice(bytes);
+        }
+        // A large class set takes the JVM a while to verify.
+        let (ec, _) = self
+            .cmd_with_timeout(1, 18, &b.into_vec(), Duration::from_secs(60))
+            .await?;
+        Ok(ec)
     }
 
     pub async fn clear_event(&self, event_kind: u8, request_id: i32) {

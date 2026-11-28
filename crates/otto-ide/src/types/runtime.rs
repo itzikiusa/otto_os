@@ -260,6 +260,9 @@ pub struct IdeDebugSessionSnapshot {
     pub target_root: Option<String>,
     #[serde(default)]
     pub supports_set_variable: bool,
+    /// The adapter can apply code changes to the running program (`hot_swap`).
+    #[serde(default)]
+    pub supports_hot_swap: bool,
     /// The adapter answers DAP `readMemory` (the Memory view).
     #[serde(default)]
     pub supports_read_memory: bool,
@@ -333,6 +336,15 @@ pub struct IdeDebugSessionResp {
     pub session: IdeDebugSessionSnapshot,
 }
 
+/// `POST /ide/debug/sessions/{id}/command`: the session, and for `hot_swap` a line for the
+/// person saying what was reloaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeDebugCommandResp {
+    pub session: IdeDebugSessionSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdeDebugSessionsResp {
     pub sessions: Vec<IdeDebugSessionSnapshot>,
@@ -359,6 +371,9 @@ pub enum IdeDebugAction {
     Stop,
     /// Debug All: end the current step and start the next one.
     SkipStep,
+    /// Java (the built-in JDWP bridge): build again and reload the changed method bodies
+    /// into the running JVM (HotSwap). The answer's `notice` says what was reloaded.
+    HotSwap,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

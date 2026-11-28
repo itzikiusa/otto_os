@@ -765,6 +765,7 @@ impl DapManager {
                 select_frame_and_refresh(&entry, &conn, req.thread_id, req.frame_id).await?;
                 return Ok(entry.read_snapshot());
             }
+            IdeDebugAction::HotSwap => return self.hot_swap(id).await.map(|(snap, _)| snap),
             _ => {}
         }
 
@@ -814,9 +815,36 @@ impl DapManager {
             IdeDebugAction::SelectFrame
             | IdeDebugAction::Restart
             | IdeDebugAction::Stop
-            | IdeDebugAction::SkipStep => {}
+            | IdeDebugAction::SkipStep
+            | IdeDebugAction::HotSwap => {}
         }
         Ok(entry.read_snapshot())
+    }
+
+    /// "Apply code changes": the adapter builds the program again and reloads what changed
+    /// (the built-in Java bridge's `ottoHotSwap`). Returns the session and what happened; a
+    /// change the JVM cannot take is an error that names it.
+    pub async fn hot_swap(&self, id: &str) -> Result<(IdeDebugSessionSnapshot, String)> {
+        let entry = self.get_entry(id)?;
+        if !entry.read_snapshot().supports_hot_swap {
+            return Err(Error::Invalid(
+                "this debug session cannot apply code changes: only a Java program Otto built and launched can"
+                    .into(),
+            ));
+        }
+        let conn = entry.active_conn()?;
+        let resp = conn
+            .wire
+            .request_within("ottoHotSwap", None, crate::proc_group::BUILD_STEP_TIMEOUT)
+            .await?;
+        let notice = resp
+            .body
+            .as_ref()
+            .and_then(|b| b.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("code changes applied")
+            .to_string();
+        Ok((entry.read_snapshot(), notice))
     }
 
     pub fn active_local_pids(&self) -> Vec<u32> {

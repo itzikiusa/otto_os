@@ -311,7 +311,8 @@ impl CollabHub {
 
     /// Authorize a co-debugger guest action (`IdeCollabDebugActionReq`), verifying `Editor` role
     /// and that `req.debug_id` matches the room's active debug session. `Restart` is never a
-    /// guest's: it relaunches the host's program, as the host, with whatever a guest just saved.
+    /// guest's: it relaunches the host's program, as the host, with whatever a guest just saved;
+    /// nor is `HotSwap`, which builds it and loads the result into the host's process.
     pub fn authorize_debug_action(
         &self,
         room_id: &str,
@@ -334,6 +335,11 @@ impl CollabHub {
         if req.action == crate::types::IdeDebugAction::Restart {
             return Err(Error::Forbidden(
                 "only the host can restart the debug session".into(),
+            ));
+        }
+        if req.action == crate::types::IdeDebugAction::HotSwap {
+            return Err(Error::Forbidden(
+                "only the host can apply code changes to the debug session".into(),
             ));
         }
         if rec.peer.role != IdeCollabRole::Editor {
