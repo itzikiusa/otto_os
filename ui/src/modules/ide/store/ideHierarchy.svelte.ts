@@ -29,14 +29,17 @@ export interface IdeHierarchyHost {
 /** Asks the language server of one editor to prepare the hierarchy. */
 export type HierarchyQuery = () => Promise<LspHierarchySession | 'unsupported' | null>;
 
-/** The hierarchy at a 1-based caret of the editor that holds `el` (null: no editor). */
-export function hierarchyQueryAt(el: Element | null, kind: HierarchyKind, line: number, column: number): HierarchyQuery {
+/** The hierarchy at a 1-based place (default: the caret) of the editor that holds `el` (null: no editor). */
+export function hierarchyQueryAt(el: Element | null, kind: HierarchyKind, line?: number, column?: number): HierarchyQuery {
   return async () => {
     const editor = el?.closest('.cm-editor');
     if (!editor) return null;
     const [{ EditorView }, { queryPooledLspHierarchy }] = await Promise.all([import('@codemirror/view'), import('../../../lib/components/cm-ide-lsp-hierarchy')]);
     const view = EditorView.findFromDOM(editor as HTMLElement);
-    return view ? queryPooledLspHierarchy(view, kind, line, column) : null;
+    if (!view) return null;
+    const head = view.state.selection.main.head;
+    const ln = view.state.doc.lineAt(head);
+    return queryPooledLspHierarchy(view, kind, line ?? ln.number, column ?? head - ln.from + 1);
   };
 }
 

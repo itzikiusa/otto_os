@@ -131,7 +131,7 @@ export function attachIdeEditorWindowEvents(host: IdeEditorWindowEventsHost): ()
     const kind = det?.kind;
     if (kind !== 'call' && kind !== 'type') return;
     const el = e.target instanceof Element ? e.target : document.querySelector('.ide-editor-area .cm-editor.cm-focused') ?? document.querySelector('.ide-editor-area .cm-editor');
-    void import('../store/ideHierarchy.svelte').then((m) => m.ideHierarchy.open(ide, kind, m.hierarchyQueryAt(el, kind, det.line ?? ide.cursorInfo.line, det.column ?? ide.cursorInfo.col)));
+    void import('../store/ideHierarchy.svelte').then((m) => m.ideHierarchy.open(ide, kind, m.hierarchyQueryAt(el, kind, det.line, det.column)));
   };
 
   window.addEventListener('otto:ide-show-locations', onShowLocations);
