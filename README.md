@@ -33,6 +33,25 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
   it is open shows that project's shell if it has one, or "No open terminal"
   with **New terminal** — so no new session appears in Agents for every
   project you click. Shells that were already made stay where they are.
+- **Restart to update.** The desktop app now checks for a new release every
+  30 minutes (it was every 6 hours). With *Install updates automatically* on
+  (Settings ▸ Updates, off by default) the update downloads in the
+  background; once it is ready an **Update** button sits by your account in
+  the sidebar footer and **Otto ▸ Restart to Update to** *version* appears in
+  the menu. Both ask once when sessions are running, then restart into the new
+  version. Check for Updates… shows a background download's progress instead
+  of starting a second one.
+- **A calmer More.** A module you open from the sidebar's **More** stays
+  there, selected — nothing jumps into its group under the pointer. A deep
+  link or ⌘K "Go to" opens More to show it.
+- **Workspaces read as folders in Sessions.** In Agents' session list each
+  workspace is a folder: a twisty that turns, its name in bold with a quiet
+  count, and its sessions one level in under a guide line. → and ← open and
+  fold it.
+- **Jenkins is now CI.** The page is called **CI**, with Jenkins as its first
+  provider: connections are listed by name with their provider, and the
+  access feature is *CI* (a role saved with *Jenkins* access keeps it). Old
+  `#/jenkins` links and saved pane widths carry over.
 
 #### 0.7.1-rc.1
 
@@ -118,8 +137,8 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
   that is installed: completion, diagnostics and rename across files. It still
   starts only in a trusted project, with a 1 GiB heap. SSH hosts still install
   `kotlin-language-server`.
-- **CI (Jenkins).** A new **CI** page (Infrastructure); its provider today is
-  Jenkins. Someone with CI Admin in Otto adds a controller (URL, user, API token kept in the Keychain,
+- **Jenkins.** A new **Jenkins** page (Infrastructure). Someone with Jenkins
+  Admin in Otto adds a controller (URL, user, API token kept in the Keychain,
   environment dev / staging / prod), and **Save & test** says what that
   Jenkins user may do. The page opens on the most recent failed or running
   build: the job tree with folders, multibranch projects and branches, the
@@ -128,7 +147,7 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
   build opens on the branch that failed), Tests, Artefacts and Changes.
   **Build** (with its parameters), **Abort** and **Rebuild** say what they
   send and ask first; on a prod controller you type the job name. They show
-  only when your Otto role has CI Edit and the Jenkins user may build the
+  only when your Otto role has Jenkins Edit and the Jenkins user may build the
   job, and an agent can never use them.
 - **Jenkinsfiles in the IDE.** Jenkinsfiles and Groovy files are coloured and
   outlined in Structure (Declarative and Scripted). Otto's own Jenkinsfile
@@ -164,7 +183,7 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
   (`kubectl apply`, `helm upgrade`, `terraform apply`, `docker push`,
   `build job:`, `withCredentials`, …), as far as Otto can tell from the
   script; on prod you type the job name. The new build then opens with its
-  live log. On the CI page, **Replay #n…** edits and replays a build's
+  live log. On the Jenkins page, **Replay #n…** edits and replays a build's
   own script.
 - **Diagnose with an agent.** A failed build's **Diagnose with an agent…**
   starts an agent thread (you pick the agent, model and access; Supervised by
