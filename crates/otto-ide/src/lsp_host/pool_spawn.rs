@@ -756,7 +756,9 @@ pub(crate) fn build_process_spawner(
             };
             effective_env.retain(|k, _| {
                 !is_daemon_internal_secret_key(k)
-                    && !crate::environments::is_dangerous_loader_env_key(k)
+                    && (!crate::environments::is_dangerous_loader_env_key(k)
+                        // rustup finds its toolchains there (rust-analyzer runs cargo).
+                        || (owner_is_root && matches!(k.as_str(), "RUSTUP_HOME" | "CARGO_HOME")))
             });
             if owner_is_root {
                 for go_key in ["GOPRIVATE", "GONOSUMDB", "GOPATH", "GOMODCACHE"] {
@@ -1705,5 +1707,62 @@ mod resource_metric_tests {
             std::fs::canonicalize(&managed_tsdk).unwrap(),
             "RED-2: remote probe must prefer managed ~/.otto typescript/lib"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod rustup_env_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::AsyncReadExt;
+
+    /// rustup finds its toolchains through RUSTUP_HOME / CARGO_HOME: a root owner's
+    /// language server keeps the values from the login shell, or rust-analyzer's cargo
+    /// proxy finds no toolchain and the workspace fails to load.
+    #[tokio::test]
+    async fn a_root_owners_server_keeps_rustup_home_and_cargo_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = tmp.path().join("print-env");
+        std::fs::write(&server, "#!/bin/sh\nenv\n").unwrap();
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shell = BTreeMap::from([
+            ("RUSTUP_HOME".to_string(), "/opt/rust/rustup".to_string()),
+            ("CARGO_HOME".to_string(), "/opt/rust/cargo".to_string()),
+        ]);
+        let envs = EnvironmentManager::with_shell_env(
+            tmp.path().join("data"),
+            crate::environments::ShellEnvResolver::with_seeded_vars(shell),
+        );
+        let owners = Arc::new(DashMap::from_iter([
+            ("root".to_string(), true),
+            ("member".to_string(), false),
+        ]));
+        let spawner = build_process_spawner(tmp.path().join("data"), Some(envs), owners);
+        let launch = SpawnLaunch {
+            cmd: server.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        for (owner, expect) in [("root", true), ("member", false)] {
+            let key = PoolKey {
+                owner: owner.into(),
+                lang: "rust".into(),
+                root: tmp.path().to_string_lossy().into_owned(),
+                ssh: None,
+                go_build_tags: vec![],
+            };
+            let mut io = spawner(&key, &launch).unwrap();
+            let mut out = String::new();
+            io.reader.read_to_string(&mut out).await.unwrap();
+            assert_eq!(
+                out.contains("RUSTUP_HOME=/opt/rust/rustup\n"),
+                expect,
+                "{owner}: {out}"
+            );
+            assert_eq!(
+                out.contains("CARGO_HOME=/opt/rust/cargo\n"),
+                expect,
+                "{owner}: {out}"
+            );
+        }
     }
 }

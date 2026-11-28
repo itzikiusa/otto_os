@@ -303,6 +303,8 @@ fn build_cached_local_env(
             "GOROOT",
             "GOPATH",
             "RUSTUP_TOOLCHAIN",
+            "RUSTUP_HOME",
+            "CARGO_HOME",
             "VIRTUAL_ENV",
             "HOME",
             "TMPDIR",
