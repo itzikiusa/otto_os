@@ -473,7 +473,7 @@ impl EnvironmentManager {
             return;
         }
         if let Err(err) = adopt_canonical_local_keys(pool).await {
-            tracing::warn!(error = %err, "failed to move 0.7.0 project rows to canonical keys");
+            tracing::warn!(error = %err, "failed to copy 0.7.0 project rows to canonical keys");
         }
         match load_all_stored_project_envs(pool).await {
             Ok(all) => {
