@@ -445,6 +445,15 @@ Auth: `Sec-WebSocket-Protocol: otto-bearer, <token>` (echoed as `otto-bearer`;
 `?token=` → 401). Scoped share tokens, MCP-only tokens and agent-session
 credentials are refused with 403 (`RootRoute::Lsp`).
 
+- **ESLint (`lang=eslint`, local only):** a companion of the JS / TS server. `file` is
+  required; the server is keyed to the nearest `package.json` at or above it (inside `root`)
+  that lists `eslint`, and loads that project's own `node_modules/eslint` (`404`
+  `eslint_not_configured` / `eslint_not_installed` otherwise). It starts only for a trusted
+  project (`403` `eslint_requires_trust`). The bridge answers its `workspace/configuration`
+  with the ESLint settings; diagnostics are pulled (`textDocument/diagnostic`), and its fixes
+  are commands whose `workspace/applyEdit` reaches a socket of that server. Own cap
+  `MAX_ESLINT_SERVERS = 2`, outside the language-server caps.
+
 - **Local target (`connection_id` omitted or empty):** Requires a root
   account: any other caller gets `403` `lsp_requires_root` before the upgrade
   (the UI then attaches no language server, silently). `root` must be an existing directory

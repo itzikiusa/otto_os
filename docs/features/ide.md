@@ -88,8 +88,9 @@ zero-rebuild **runtime IDE plugins**.
     `kotlin-language-server` (imports the Gradle / Maven build), the
     standalone `vue-language-server` (loads the plugins the project's
     `tsconfig.json` names) and the .NET servers `csharp-ls` / `fsautocomplete`
-    (load the MSBuild project, whose design-time build runs its targets) start
-    only for a project you trust. When one is refused, a one-line notice
+    (load the MSBuild project, whose design-time build runs its targets) and
+    ESLint (runs the project's `eslint.config.js`) start only for a project you
+    trust. When one is refused, a one-line notice
     above the editor says so with **Trust project…** (it confirms what may
     run, on this Mac or the SSH host, then starts the server); the status
     strip's "<server> needs trust" item does the same. **Edit run
@@ -680,6 +681,17 @@ Combines live LSP multiplexing with zero-roundtrip editor intelligence:
   `workspace/didChangeWatchedFiles`, so gopls and pyright see closed files
   change. A dependency opened by `⌘B` (Go module cache, GOROOT, `site-packages`)
   is served by the workspace's server, not a new one per module.
+- **ESLint:** a JavaScript / TypeScript file in a package whose `package.json`
+  lists `eslint` also gets `vscode-eslint-language-server` (shipped by the
+  `vscode-langservers-extracted` install that serves CSS / HTML / JSON), one
+  server per package, loading the project's own `node_modules/eslint` (never a
+  downloaded one; nothing runs without `npm install`). Its problems show in the
+  gutter and **Problems** (source `eslint`) as you type, each config file
+  (`eslint.config.js`) applies to its own package, and its fixes (fix, disable
+  for this line / file, fix all) are in `⌥⏎`. **Settings › Editor › General &
+  Font → Fix ESLint problems on save** (off by default) applies ESLint's fix-all
+  before the active file is saved. Local projects only, and only once the
+  project is trusted (an ESLint config is JavaScript).
 - **Structured IDE intelligence (`/api/v1/ide/lsp/*`):** Provides document
   outline symbols (TS class fields, abstract methods, enum members and typed
   arrow functions included), workspace symbol search, go-to-definition, find
@@ -830,7 +842,8 @@ composer capability parity, the shared `ModelPicker`, and the thread switcher:
   rebuild), collab
   rooms (`32` rooms, `2h` idle TTL, `32` buffers / `16 MiB` per room, zero buffer
   clones on cursor moves), and pooled module-scoped LSP servers
-  (`MAX_SERVERS_PER_OWNER = 3`, `MAX_GLOBAL_SERVERS = 3`, `1.2 GiB` combined LSP
+  (`MAX_SERVERS_PER_OWNER = 3`, `MAX_GLOBAL_SERVERS = 3`, ESLint apart at
+  `MAX_ESLINT_SERVERS = 2` so it never evicts tsserver, `1.2 GiB` combined LSP
   RSS budget, observable via `GET /ide/lsp/status`) are all strictly bounded
   with zero stale FS/tree caches.
 - **LSP eviction rules:** the RSS budget only ever stops servers no editor
