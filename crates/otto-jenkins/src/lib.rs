@@ -20,6 +20,8 @@ pub mod lsp;
 pub mod nodes;
 pub mod pipeline;
 pub mod reads;
+pub mod registry;
+pub mod rules;
 pub mod steps;
 
 use std::sync::Arc;

@@ -66,6 +66,9 @@ pub fn route_capability(p: &str, get: bool) -> Option<Capability> {
             Capability::Edit
         });
     }
+    if p == "/jenkins/image-digest" {
+        return Some(Capability::View);
+    }
     if p == "/jenkins/controllers" || p == "/jenkins/controllers/{id}" {
         return Some(if get {
             Capability::View
@@ -92,6 +95,7 @@ pub fn api_router<S: JenkinsCtx>() -> Router<S> {
         .route("/jenkins/controllers/{id}/test", post(test_controller::<S>))
         .merge(crate::console::router::<S>())
         .merge(crate::reads::router::<S>())
+        .merge(crate::registry::router::<S>())
 }
 
 /// Audit a controller write; a failed audit insert is logged, never fatal.

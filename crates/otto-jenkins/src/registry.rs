@@ -1,0 +1,334 @@
+//! "Pin to current digest" for JX005 (design `jenkins-devops.md` §4 "Layer 2"):
+//! a read-only registry lookup under otto-netguard `Strict` — public registries
+//! only, anonymous pull tokens only. The language server stays offline; the
+//! editor asks this route when the person picks the fix.
+//!
+//! `HEAD https://<registry>/v2/<repository>/manifests/<tag>` with the index and
+//! manifest media types; a `401` with a `Bearer` challenge is answered with an
+//! anonymous token from its realm (Docker Hub, GHCR, Quay, …), then retried.
+//! The digest is the registry's `Docker-Content-Digest` (for a multi-arch
+//! image, its index).
+
+use std::time::Duration;
+
+use axum::extract::Query;
+use axum::routing::get;
+use axum::{Json, Router};
+use otto_core::Error;
+use reqwest::header::{ACCEPT, AUTHORIZATION, WWW_AUTHENTICATE};
+use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
+
+use crate::http::ApiResult;
+use crate::JenkinsCtx;
+
+const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageRef {
+    /// `registry-1.docker.io` for Docker Hub.
+    pub registry: String,
+    /// `library/node` for `node`.
+    pub repository: String,
+    pub tag: String,
+    /// The reference without its tag, as written (`node`, `ghcr.io/o/app`).
+    pub name: String,
+}
+
+/// Read `[registry/]repository[:tag]`; a reference with a digest is already pinned.
+pub fn parse_ref(image: &str) -> Result<ImageRef, Error> {
+    let image = image.trim();
+    if image.is_empty() || image.contains('@') || image.chars().any(char::is_whitespace) {
+        return Err(Error::Invalid(format!(
+            "{image:?} is not an image reference without a digest."
+        )));
+    }
+    let slash = image.rfind('/').map_or(0, |i| i + 1);
+    let (name, tag) = match image[slash..].find(':') {
+        Some(i) => (&image[..slash + i], &image[slash + i + 1..]),
+        None => (image, "latest"),
+    };
+    let (first, rest) = name.split_once('/').unwrap_or(("", name));
+    let explicit =
+        !first.is_empty() && (first.contains('.') || first.contains(':') || first == "localhost");
+    let (registry, repository) = match (explicit, first) {
+        (true, "docker.io" | "index.docker.io") => {
+            ("registry-1.docker.io".to_string(), rest.to_string())
+        }
+        (true, host) => (host.to_string(), rest.to_string()),
+        (false, _) => ("registry-1.docker.io".to_string(), name.to_string()),
+    };
+    let repository = if registry == "registry-1.docker.io" && !repository.contains('/') {
+        format!("library/{repository}")
+    } else {
+        repository
+    };
+    Ok(ImageRef {
+        registry,
+        repository,
+        tag: tag.to_string(),
+        name: name.to_string(),
+    })
+}
+
+/// The `realm`, `service` and `scope` of a `Bearer` challenge.
+pub fn bearer_challenge(header: &str) -> Option<Vec<(String, String)>> {
+    let rest = header.trim().strip_prefix("Bearer ")?;
+    let mut out = Vec::new();
+    let mut s = rest;
+    while let Some((k, v)) = s.split_once("=\"") {
+        let (value, tail) = v.split_once('"')?;
+        out.push((
+            k.trim().trim_start_matches(',').trim().to_string(),
+            value.to_string(),
+        ));
+        s = tail;
+    }
+    out.iter().any(|(k, _)| k == "realm").then_some(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PinnedImage {
+    pub image: String,
+    /// `sha256:…`
+    pub digest: String,
+    /// `<name>@<digest>` — what the fix writes.
+    pub pinned: String,
+}
+
+/// The digest `image`'s registry reports for its tag now.
+pub async fn digest(image: &str) -> Result<PinnedImage, Error> {
+    let r = parse_ref(image)?;
+    let url = format!(
+        "https://{}/v2/{}/manifests/{}",
+        r.registry, r.repository, r.tag
+    );
+    let refused = |e: String| Error::Invalid(format!("Otto does not look up {}: {e}", r.registry));
+    otto_netguard::check_url(&url).await.map_err(refused)?;
+    let client = otto_netguard::guarded_client_builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| Error::Internal(format!("registry client: {e}")))?;
+    let unreachable =
+        |e: reqwest::Error| Error::Upstream(format!("{} did not answer: {e}", r.registry));
+    let mut resp = client
+        .head(&url)
+        .header(ACCEPT, MANIFEST_TYPES)
+        .send()
+        .await
+        .map_err(unreachable)?;
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        let challenge = resp
+            .headers()
+            .get(WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(bearer_challenge)
+            .ok_or_else(|| {
+                Error::Upstream(format!(
+                    "{} wants a login; Otto only reads public images.",
+                    r.registry
+                ))
+            })?;
+        let realm = challenge
+            .iter()
+            .find(|(k, _)| k == "realm")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        otto_netguard::check_url(&realm).await.map_err(refused)?;
+        let query: Vec<(String, String)> = challenge
+            .into_iter()
+            .filter(|(k, _)| k != "realm")
+            .collect();
+        let token: serde_json::Value = client
+            .get(&realm)
+            .query(&query)
+            .send()
+            .await
+            .map_err(unreachable)?
+            .error_for_status()
+            .map_err(|e| {
+                Error::Upstream(format!(
+                    "{} refused an anonymous pull token: {e}",
+                    r.registry
+                ))
+            })?
+            .json()
+            .await
+            .map_err(unreachable)?;
+        let token = token["token"]
+            .as_str()
+            .or(token["access_token"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        resp = client
+            .head(&url)
+            .header(ACCEPT, MANIFEST_TYPES)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .map_err(unreachable)?;
+    }
+    match resp.status() {
+        s if s.is_success() => {}
+        StatusCode::NOT_FOUND => {
+            return Err(Error::NotFound(format!(
+                "{image}: {} has no such image or tag.",
+                r.registry
+            )))
+        }
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            return Err(Error::Upstream(format!(
+                "{image} is private on {}; Otto only reads public images.",
+                r.registry
+            )))
+        }
+        s => {
+            return Err(Error::Upstream(format!(
+                "{} answered HTTP {s} for {image}.",
+                r.registry
+            )))
+        }
+    }
+    let digest = resp
+        .headers()
+        .get("docker-content-digest")
+        .and_then(|v| v.to_str().ok())
+        .filter(|d| d.starts_with("sha256:"))
+        .ok_or_else(|| {
+            Error::Upstream(format!(
+                "{} did not report a digest for {image}.",
+                r.registry
+            ))
+        })?
+        .to_string();
+    Ok(PinnedImage {
+        image: image.trim().to_string(),
+        pinned: format!("{}@{digest}", r.name),
+        digest,
+    })
+}
+
+#[derive(Deserialize)]
+struct DigestQuery {
+    image: String,
+}
+
+pub fn router<S: JenkinsCtx>() -> Router<S> {
+    Router::new().route("/jenkins/image-digest", get(image_digest))
+}
+
+async fn image_digest(Query(q): Query<DigestQuery>) -> ApiResult<Json<PinnedImage>> {
+    Ok(Json(digest(&q.image).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn references_name_their_registry_repository_and_tag() {
+        let r = |s: &str| {
+            let r = parse_ref(s).unwrap();
+            (r.registry, r.repository, r.tag, r.name)
+        };
+        let hub = "registry-1.docker.io".to_string();
+        assert_eq!(
+            r("node"),
+            (
+                hub.clone(),
+                "library/node".into(),
+                "latest".into(),
+                "node".into()
+            )
+        );
+        assert_eq!(
+            r("node:latest"),
+            (
+                hub.clone(),
+                "library/node".into(),
+                "latest".into(),
+                "node".into()
+            )
+        );
+        assert_eq!(
+            r("bitnami/kubectl:1.31"),
+            (
+                hub.clone(),
+                "bitnami/kubectl".into(),
+                "1.31".into(),
+                "bitnami/kubectl".into()
+            )
+        );
+        assert_eq!(
+            r("docker.io/alpine"),
+            (
+                hub,
+                "library/alpine".into(),
+                "latest".into(),
+                "docker.io/alpine".into()
+            )
+        );
+        assert_eq!(
+            r("registry.local:5000/team/app"),
+            (
+                "registry.local:5000".into(),
+                "team/app".into(),
+                "latest".into(),
+                "registry.local:5000/team/app".into()
+            )
+        );
+        assert_eq!(
+            r("ghcr.io/o/app:v2"),
+            (
+                "ghcr.io".into(),
+                "o/app".into(),
+                "v2".into(),
+                "ghcr.io/o/app".into()
+            )
+        );
+        assert!(parse_ref("node@sha256:abc").is_err());
+        assert!(parse_ref("").is_err());
+    }
+
+    #[test]
+    fn a_bearer_challenge_names_realm_service_and_scope() {
+        let c = bearer_challenge(r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/node:pull""#).unwrap();
+        assert_eq!(
+            c,
+            [
+                (
+                    "realm".to_string(),
+                    "https://auth.docker.io/token".to_string()
+                ),
+                ("service".to_string(), "registry.docker.io".to_string()),
+                (
+                    "scope".to_string(),
+                    "repository:library/node:pull".to_string()
+                ),
+            ]
+        );
+        assert!(bearer_challenge("Basic realm=\"x\"").is_none());
+    }
+
+    #[tokio::test]
+    async fn private_and_local_registries_are_refused_before_any_request() {
+        let e = digest("127.0.0.1:5000/app").await.unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("Otto does not look up 127.0.0.1:5000"),
+            "{e}"
+        );
+    }
+
+    /// Network: `cargo test -p otto-jenkins --lib registry -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn docker_hub_reports_the_digest_of_a_tag() {
+        let p = digest("alpine:3.20").await.unwrap();
+        assert!(
+            p.digest.starts_with("sha256:") && p.digest.len() == 71,
+            "{p:?}"
+        );
+        assert_eq!(p.pinned, format!("alpine@{}", p.digest));
+    }
+}

@@ -9,7 +9,8 @@
 //!
 //! Today: full-text sync, `textDocument/documentSymbol` (the [`dsl::outline`])
 //! and `publishDiagnostics` for definite syntax errors ([`dsl::SyntaxError`],
-//! source `Jenkinsfile`). The controller's linter runs from the editor on save
+//! source `Jenkinsfile`), the advice rules' findings and their quick fixes
+//! ([`crate::rules`], `textDocument/codeAction`). The controller's linter runs from the editor on save
 //! (`POST /jenkins/controllers/{id}/lint`), not here.
 
 use std::collections::HashMap;
@@ -49,6 +50,7 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> i32 {
                 "capabilities": {
                     "textDocumentSync": { "openClose": true, "change": 1, "save": { "includeText": false } },
                     "documentSymbolProvider": true,
+                    "codeActionProvider": { "codeActionKinds": ["quickfix"] },
                 },
                 "serverInfo": { "name": "otto-jenkinsfile", "version": env!("CARGO_PKG_VERSION") },
             }),
@@ -100,6 +102,14 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> i32 {
                 );
                 continue;
             }
+            "textDocument/codeAction" => match docs.get(&uri) {
+                Some(p) => Value::Array(crate::rules::lsp::code_actions(
+                    p,
+                    &uri,
+                    params.get("range"),
+                )),
+                None => json!([]),
+            },
             "textDocument/documentSymbol" => match docs.get(&uri) {
                 Some(p) => Value::Array(dsl::outline(p).iter().map(|n| symbol(p, n)).collect()),
                 None => json!([]),
@@ -136,11 +146,12 @@ fn open(
     version: Option<&Value>,
 ) {
     let parsed = dsl::parse(text);
-    let diagnostics: Vec<Value> = parsed
+    let mut diagnostics: Vec<Value> = parsed
         .errors
         .iter()
         .map(|e| json!({ "range": range(&parsed, e.span), "severity": 1, "source": SOURCE, "message": e.message }))
         .collect();
+    diagnostics.extend(crate::rules::lsp::diagnostics(&parsed));
     let mut params = json!({ "uri": uri, "diagnostics": diagnostics });
     if let Some(v) = version.filter(|v| v.is_number()) {
         params["version"] = v.clone();
@@ -179,7 +190,7 @@ fn apply_changes(mut text: String, changes: &[Value]) -> String {
     text
 }
 
-fn range(p: &Parsed, span: Span) -> Value {
+pub(crate) fn range(p: &Parsed, span: Span) -> Value {
     let (sl, sc) = p.lsp_position(span.start);
     let (el, ec) = p.lsp_position(span.end);
     json!({ "start": { "line": sl, "character": sc }, "end": { "line": el, "character": ec } })
@@ -311,8 +322,14 @@ mod tests {
         );
         assert_eq!(diags[0]["source"], SOURCE);
         assert_eq!(msgs[1]["params"]["version"], 1);
-        // The fix clears them.
-        assert_eq!(msgs[2]["params"]["diagnostics"], json!([]));
+        // The fix clears them; the rules speak once the file parses (no timeout, no buildDiscarder).
+        let codes: Vec<&Value> = msgs[2]["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| &d["code"])
+            .collect();
+        assert_eq!(codes, [&json!("JX003"), &json!("JX009")]);
         assert_eq!(msgs[3]["params"]["version"], 3);
         let symbols = &msgs[4]["result"];
         assert_eq!(msgs[4]["id"], 2);

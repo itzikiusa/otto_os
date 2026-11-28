@@ -1,0 +1,74 @@
+//! The rules over LSP: `publishDiagnostics` entries and `textDocument/codeAction`
+//! quick fixes for `ottod lsp jenkinsfile` ([`crate::lsp`]).
+
+use serde_json::{json, Value};
+
+use super::{check, doc_url, suppress_edit, Edit, Finding, Fix, Severity};
+use crate::dsl::Parsed;
+use crate::lsp::{range, SOURCE};
+
+/// The command of the JX005 fix: the editor asks the daemon for the digest
+/// (`GET /jenkins/image-digest`) and replaces `range` with the pinned image.
+pub const PIN_IMAGE_COMMAND: &str = "otto.jenkins.pinImageDigest";
+
+/// The rule findings of `p` as LSP diagnostics (code = rule ID, "why" link).
+pub fn diagnostics(p: &Parsed) -> Vec<Value> {
+    check(p).iter().map(|f| diagnostic(p, f)).collect()
+}
+
+fn diagnostic(p: &Parsed, f: &Finding) -> Value {
+    json!({
+        "range": range(p, f.span),
+        "severity": match f.severity { Severity::Warning => 2, Severity::Info => 3 },
+        "source": SOURCE,
+        "code": f.rule,
+        "codeDescription": { "href": doc_url(f.rule) },
+        "message": f.message,
+    })
+}
+
+/// Quick fixes (and "Suppress …") for the findings on the lines of `range`.
+pub fn code_actions(p: &Parsed, uri: &str, range_param: Option<&Value>) -> Vec<Value> {
+    let line = |key: &str| {
+        range_param
+            .and_then(|r| r.pointer(&format!("/{key}/line")))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32
+    };
+    let (first, last) = (line("start"), line("end"));
+    let edit = |edits: &[Edit]| {
+        let edits: Vec<Value> = edits
+            .iter()
+            .map(|e| json!({ "range": range(p, e.span), "newText": e.text }))
+            .collect();
+        json!({ "changes": { uri: edits } })
+    };
+    let mut out: Vec<Value> = Vec::new();
+    for f in check(p) {
+        let (start, end) = (p.lsp_position(f.span.start).0, p.lsp_position(f.span.end).0);
+        if end < first || start > last {
+            continue;
+        }
+        let diags = json!([diagnostic(p, &f)]);
+        let action = match &f.fix {
+            Some(Fix::Edits { title, edits }) => Some(json!({
+                "title": title, "kind": "quickfix", "isPreferred": true, "diagnostics": diags, "edit": edit(edits),
+            })),
+            Some(Fix::PinImage { title, image, span }) => Some(json!({
+                "title": title, "kind": "quickfix", "isPreferred": true, "diagnostics": diags,
+                "command": { "title": title, "command": PIN_IMAGE_COMMAND, "arguments": [{ "uri": uri, "range": range(p, *span), "image": image }] },
+            })),
+            None => None,
+        };
+        let suppress = json!({
+            "title": format!("Suppress {} here (write the reason after the colon)", f.rule),
+            "kind": "quickfix", "diagnostics": diags, "edit": edit(&[suppress_edit(p, &f)]),
+        });
+        for a in action.into_iter().chain([suppress]) {
+            if !out.iter().any(|o| o["title"] == a["title"]) {
+                out.push(a);
+            }
+        }
+    }
+    out
+}
