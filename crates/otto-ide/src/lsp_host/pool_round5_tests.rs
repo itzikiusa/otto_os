@@ -493,6 +493,10 @@ async fn go_build_tags_overwrite_init_options_rewrite_excluded_diagnostic_and_ev
             srv_init["params"]["initializationOptions"]["semanticTokens"],
             json!(true)
         );
+        assert_eq!(
+            srv_init["params"]["initializationOptions"]["hints"]["parameterNames"],
+            json!(true)
+        );
     }
 
     // Non-root workspace/executeCommand is rejected by the mux before reaching gopls.
