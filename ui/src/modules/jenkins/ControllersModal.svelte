@@ -67,7 +67,10 @@
   async function test(c: JenkinsController): Promise<void> {
     tests = { ...tests, [c.id]: 'running' };
     try {
-      tests = { ...tests, [c.id]: await jenkinsApi.testController(c.id) };
+      // Await first: `{ ...tests, [id]: await … }` would spread a snapshot
+      // taken before the await and drop the other rows' concurrent results.
+      const r = await jenkinsApi.testController(c.id);
+      tests = { ...tests, [c.id]: r };
     } catch (e) {
       tests = {
         ...tests,
@@ -157,7 +160,7 @@
               <div class="meta mono" dir="ltr">{c.username} · {c.url}</div>
               {#if t && t !== 'running' && !t.ok}
                 <div data-testid="jenkins-test-result">
-                  <LoadState variant="compact" what="the connection test" errorTitle="Connection test failed" error={t.message} onretry={() => void test(c)} />
+                  <LoadState variant="compact" what="the connection test" errorTitle="Connection test failed" error={t.message} empty onretry={() => void test(c)} />
                 </div>
               {:else if t && t !== 'running'}
                 <div class="result" data-testid="jenkins-test-result" use:announceShown={{ text: t.message }}>
@@ -216,7 +219,7 @@
       </div>
       <label class="check">
         <input type="checkbox" bind:checked={allowPrivate} />
-        <span>Allow a private or local address{#if looksPrivate && !allowPrivate}<span class="hint"> — this URL needs it</span>{/if}</span>
+        <span>Allow a private or local address{#if looksPrivate && !allowPrivate}<span class="hint">{' '}— this URL needs it</span>{/if}</span>
       </label>
       {#if error}<div class="err" use:announceShown={{ text: error, assertive: true }}>{error}</div>{/if}
     {/if}
