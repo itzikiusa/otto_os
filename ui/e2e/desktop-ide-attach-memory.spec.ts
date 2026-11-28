@@ -33,10 +33,20 @@ async function shot(page: Page, name: string): Promise<void> {
 }
 
 const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const hasLldbDap = (): boolean => {
+  try {
+    execFileSync('xcrun', ['--find', 'lldb-dap'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 test.describe('Desktop IDE — attach to a running process, memory and disassembly', () => {
   test.describe.configure({ mode: 'serial' });
   test.use({ viewport: { width: 1280, height: 800 } });
+  // Xcode's clang++ and lldb-dap, which CI's Linux runners do not have.
+  test.skip(!hasLldbDap(), 'needs Xcode (xcrun --find lldb-dap)');
 
   test.beforeAll(async () => {
     test.setTimeout(60_000);
