@@ -3,7 +3,8 @@
 // environment editor's PUT /ide/environments, re-read first, every other entry kept), and the
 // controller's Declarative linter on save — debounced, one request in flight per file, the
 // newest text wins. Its errors join Problems and the gutter beside the security findings
-// (projectSecurity), source "Jenkins". Loaded with the status strip's Jenkins item. It also has
+// (projectSecurity), source "Jenkins". Loaded by the editor area when a Jenkinsfile or library
+// file is open, in every layout (a phone has no status strip). It also has
 // the daemon cache the controller's step catalogue and points the Jenkinsfile server at it
 // (cm-ide-lsp-jenkins.ts); with no controller the server completes from the bundled baseline.
 
@@ -11,6 +12,9 @@ import { api, ApiError } from '../../../lib/api/client';
 import { jenkinsApi } from '../../../lib/api/jenkins';
 import type { JenkinsCatalogMeta, JenkinsController, JenkinsLintResp } from '../../../lib/api/types';
 import { setJenkinsLspController } from '../../../lib/components/cm-ide-lsp-jenkins';
+import { ctxMenu } from '../../../lib/contextmenu.svelte';
+import { router } from '../../../lib/router.svelte';
+import { auth } from '../../../lib/stores/auth.svelte';
 import { toasts } from '../../../lib/toast.svelte';
 import { ide } from '../ideStore.svelte';
 import { projectSecurity } from '../security/projectSecurity.svelte';
@@ -58,7 +62,22 @@ class IdeJenkins {
   chip(path: string): JenkinsChip {
     const c = this.controller;
     const catalog = c ? catalogLine(this.catalog, c.name, Date.now()) : undefined;
-    return jenkinsChip({ path, controllers: this.controllers, listError: this.listError, controller: c, lint: this.lint[path], catalog });
+    return jenkinsChip({ path, controllers: this.controllers, listError: this.listError, controller: c, lint: this.lint[path], catalog, root: auth.isRoot });
+  }
+
+  /** The Jenkins menu (the status strip's chip, the phone's editor ⋯): the project's controller,
+   *  Validate now, Refresh step catalogue, Open Jenkins. */
+  async openMenu(anchor: HTMLElement, path: string): Promise<void> {
+    await this.load();
+    const list = this.controllers ?? [];
+    ctxMenu.showAt(anchor, [
+      ...list.map((c) => ({ label: c.name, hint: c.environment, checked: this.controller?.id === c.id, action: () => void this.choose(c.id, path) })),
+      ...(list.length ? [] : [{ label: 'No controller connected', disabled: true }]),
+      { separator: true },
+      { label: 'Validate now', icon: 'check', disabled: !this.controller || !isJenkinsfilePath(path), action: () => this.validateNow(path) },
+      { label: 'Refresh step catalogue', icon: 'refresh', disabled: !this.controller || this.catalogBusy, action: () => void this.syncCatalog(true) },
+      { label: 'Open Jenkins', icon: 'pipeline', action: () => router.go('jenkins') },
+    ], { align: 'end' });
   }
 
   /** Have the daemon cache the project's controller's catalogue (it asks the controller at most

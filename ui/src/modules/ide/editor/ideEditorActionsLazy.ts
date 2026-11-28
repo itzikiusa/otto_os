@@ -35,7 +35,7 @@ import { isMakefilePath } from '../../../lib/components/makefilePath';
 import { findMakefileDefinition, makefileOutline, makefileWordAt } from '../../../lib/components/makefileModel';
 import type { IdeFileReadResp } from '../../../lib/api/types';
 import { auth } from '../../../lib/stores/auth.svelte';
-import { isJenkinsfilePath } from '../jenkins/ideJenkinsModel';
+import { isJenkinsfilePath, isJenkinsProjectFile } from '../jenkins/ideJenkinsModel';
 
 export function openIdeTabContextMenu(
   anchor: HTMLElement | MouseEvent,
@@ -115,6 +115,15 @@ export function openIdeOverflowTabsMenu(anchor: HTMLElement | null): void {
   const pvIcon = { source: 'editorLines', split: 'editorSplit', preview: 'image' } as const;
   if (pvModes.length) {
     items.push({ separator: true }, ...pvModes.map((m) => ({ label: pvLabel[m], icon: pvIcon[m], checked: pvCur === m, action: () => idePreviewMode.set(ide.activePath, m) })));
+  }
+  // Stacked layout: no status strip, so its Jenkins menu (the project's controller) lives here.
+  const jenkinsPath = ide.activePath;
+  if (ideLayout.stack && anchor && jenkinsPath && isJenkinsProjectFile(jenkinsPath)) {
+    items.push({ separator: true }, {
+      label: 'Jenkins controller…',
+      icon: 'pipeline',
+      action: () => void import('../jenkins/ideJenkins.svelte').then((m) => m.ideJenkins.openMenu(anchor, jenkinsPath)),
+    });
   }
   items.push(
     { separator: true },

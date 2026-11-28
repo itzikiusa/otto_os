@@ -26,6 +26,7 @@
   import IdeEditorArea from './IdeEditorArea.svelte';
   import { ideBreakpointsNav } from './debug/ideBreakpointsNav.svelte';
   import { ide, ideBasename } from './ideStore.svelte';
+  import { isJenkinsProjectFile } from './jenkins/ideJenkinsModel';
   import { findingPath, projectSecurity } from './security/projectSecurity.svelte';
   import type { SecurityFinding } from '../../lib/api/types';
   import type { IdeDiagnostic } from './store/ideTypes';
@@ -68,6 +69,18 @@
 
   let quickPrefs = $state(readQuickSchemePrefs());
   let securityOpen = $state(false);
+  // Jenkins (ide/jenkins) for a Jenkinsfile or shared-library file: lint on save and the
+  // controller's step catalogue for the Jenkinsfile server, in every layout (a phone has no
+  // status strip). A changed controller choice syncs again.
+  let jenkinsMod = $state<typeof import('./jenkins/ideJenkins.svelte') | null>(null);
+  $effect(() => {
+    const path = ide.activeTab?.path;
+    if (!path || !isJenkinsProjectFile(path)) return;
+    if (!jenkinsMod) { void import('./jenkins/ideJenkins.svelte').then((m) => { jenkinsMod = m; }); return; }
+    void jenkinsMod.ideJenkins.controller?.id;
+    void jenkinsMod.ideJenkins.syncCatalog();
+  });
+
   $effect(() => {
     const id = ide.activeProjectId;
     const allowed = !!id && !ide.collabIsGuest && ide.target.kind === 'local';

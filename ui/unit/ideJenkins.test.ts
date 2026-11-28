@@ -83,4 +83,7 @@ test('the status item says which controller validates and what it found', () => 
   assert.equal(jenkinsChip({ ...base, controllers: [c, ctl('b', 'x')], controller: null }).label, 'Jenkins: choose controller');
   assert.equal(jenkinsChip({ ...base, controllers: [], controller: null, listError: 'forbidden' }).label, 'Jenkins: no access');
   assert.equal(jenkinsChip({ ...base, path: '/r/vars/x.groovy', lint: { kind: 'errors', count: 3 } }).label, 'Jenkins: sandbox', 'a library file is not linted');
+  // Only root gets the Jenkinsfile server: a teammate is told why there are no rules or completion.
+  assert.match(jenkinsChip({ ...base, root: false }).title, /runs for root Otto users only/);
+  assert.doesNotMatch(jenkinsChip({ ...base, root: true }).title, /root/);
 });

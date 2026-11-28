@@ -10,7 +10,6 @@
   // disconnected (StatusBar.svelte).
   import { IDE_LSP_LINK_EVENT, recentLspLinks, retryLspNow, type IdeLspLinkDetail } from '../../../lib/components/cm-ide-lsp-reconnect';
   import Icon from '../../../lib/components/Icon.svelte';
-  import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { plural } from '../../../lib/plural';
   import { router } from '../../../lib/router.svelte';
   import { agentRunsWorking } from '../../../lib/stores/agentRunsWorking.svelte';
@@ -58,28 +57,16 @@
     return lang ? ideLspItem(lang, rec, ideLspTrustedAt(ide.projectEnv?.env_vars, lang, rec, ide.target.root)) : null;
   });
 
-  // "Jenkins: <controller> ▾" for a Jenkinsfile or shared-library Groovy file (ide/jenkins,
-  // loaded with the first such file; it also validates Jenkinsfiles on save from then on).
+  // "Jenkins: <controller> ▾" for a Jenkinsfile or shared-library Groovy file (ide/jenkins; the
+  // editor area loads it, lints on save and syncs the step catalogue in every layout).
   let jenkins = $state<typeof import('../jenkins/ideJenkins.svelte') | null>(null);
   $effect(() => {
     if (!jenkins && tab && isJenkinsProjectFile(tab.path)) void import('../jenkins/ideJenkins.svelte').then((m) => { jenkins = m; });
   });
   const jenkinsChip = $derived(jenkins && tab && isJenkinsProjectFile(tab.path) ? jenkins.ideJenkins.chip(tab.path) : null);
-  $effect(() => { if (jenkins && jenkinsChip) void jenkins.ideJenkins.syncCatalog(); });
 
   function openJenkins(e: MouseEvent): void {
-    if (!jenkins || !tab) return;
-    const j = jenkins.ideJenkins;
-    const path = tab.path;
-    const list = j.controllers ?? [];
-    ctxMenu.showAt(e.currentTarget as HTMLElement, [
-      ...list.map((c) => ({ label: c.name, hint: c.environment, checked: j.controller?.id === c.id, action: () => void j.choose(c.id, path) })),
-      ...(list.length ? [] : [{ label: 'No controller connected', disabled: true }]),
-      { separator: true },
-      { label: 'Validate now', icon: 'check', disabled: !j.controller || !jenkins.isJenkinsfilePath(path), action: () => j.validateNow(path) },
-      { label: 'Refresh step catalogue', icon: 'refresh', disabled: !j.controller || j.catalogBusy, action: () => void j.syncCatalog(true) },
-      { label: 'Open Jenkins', icon: 'pipeline', action: () => router.go('jenkins') },
-    ], { align: 'end' });
+    if (jenkins && tab) void jenkins.ideJenkins.openMenu(e.currentTarget as HTMLElement, tab.path);
   }
 
   function openBranches(e: MouseEvent): void {

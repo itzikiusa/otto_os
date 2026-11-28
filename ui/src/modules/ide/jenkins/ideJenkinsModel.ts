@@ -93,9 +93,14 @@ export function jenkinsChip(o: {
   lint: JenkinsLintState | undefined;
   /** `catalogLine`, added to the tooltip. */
   catalog?: string;
+  /** The person is a root Otto user (only root gets the Jenkinsfile language server). */
+  root?: boolean;
 }): JenkinsChip {
   const chip = lintChip(o);
-  return o.catalog && o.controller ? { ...chip, title: `${chip.title}\n${o.catalog}` } : chip;
+  const lines = [chip.title];
+  if (o.catalog && o.controller) lines.push(o.catalog);
+  if (o.root === false) lines.push('Otto’s Jenkinsfile server (rules, completion, outline) runs for root Otto users only; you get the controller’s linter on save.');
+  return { ...chip, title: lines.join('\n') };
 }
 
 function lintChip(o: Parameters<typeof jenkinsChip>[0]): JenkinsChip {
