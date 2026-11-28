@@ -346,6 +346,12 @@ export function buildIdeKeymapSpecs(
     return false;
   };
 
+  // The language server's call hierarchy at the caret, in the Usages dock (ideEditorWindowEvents.ts).
+  const callHierarchy = (v: EditorView): boolean => {
+    v.dom.dispatchEvent(new CustomEvent('otto:ide-hierarchy', { bubbles: true, detail: { kind: 'call' } }));
+    return true;
+  };
+
   const runQuickFix = (v: EditorView): boolean => {
     const cb = getCallbacks().onQuickFix;
     if (!cb) return applyFirstFix(v);
@@ -470,6 +476,8 @@ export function buildIdeKeymapSpecs(
           },
           { key: 'Mod-d', run: duplicateLineOrSelection },
           { key: 'Mod-Backspace', run: deleteLine },
+          // Before CodeMirror's macOS ⌃⌥H (delete word backward).
+          { key: 'Ctrl-Alt-h', run: callHierarchy },
         ]
       : [
           // The Standard preset's editor rows of shell/ideShortcuts.ts (ideActionsShortcuts.test.ts holds them in step).
@@ -477,6 +485,7 @@ export function buildIdeKeymapSpecs(
           { key: 'Shift-Mod-d', run: duplicateLineOrSelection },
           { key: 'Shift-Mod-k', run: deleteLine },
           { key: 'Mod-.', run: runQuickFix },
+          { key: 'Alt-Shift-h', run: callHierarchy },
         ]),
   ];
 }
