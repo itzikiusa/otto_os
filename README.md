@@ -7,11 +7,184 @@ multi-agent code review, Jira/Confluence product workflows, SSH/database
 connections, an HTTP API client, real token-usage tracking, and Slack/Telegram
 bridges so an agent can work a ticket from a chat thread.
 
-**Version 0.7.0** · macOS (Apple Silicon; Intel from source) · actively developed, so
+**Version 0.7.1** · macOS (Apple Silicon; Intel from source) · actively developed, so
 expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 🎬 **[Watch the product tour](https://github.com/itzikiusa/otto_os/releases/download/walkthroughs/otto-tour-20261128.mp4)**
 (3 minutes, Otto 0.7.0; also in the app under **Help → Walkthroughs**).
+
+### What's new in 0.7.1
+
+- **Refactorings and quick fixes from the language server.** ⌥⏎ lists the
+  server's own actions under *Fixes*, *Refactor* and *Source*, and right-click
+  ▸ **Refactor ▸** lists the refactorings it offers for the selection.
+  Highlighting one loads its preview (a − / + diff). An edit to the open file
+  is one ⌘Z step; an edit that touches several files, a closed file or a new
+  file first shows every file it changes, and each file gets a Local History
+  entry "Before <action>". ⌥⌘V / ⌥⌘C / ⌥⌘M / ⌥⌘N run the server's Extract
+  variable / constant / method and Inline. Checked on gopls, rust-analyzer,
+  jdtls and tsserver. Otto's own text-based Extract, Inline and Generate are
+  gone for every language: where no server offers a refactoring, nothing is
+  guessed. Actions that run a server command (tsserver's refactorings, for
+  example) are for the Otto owner on a local project.
+- **Inlay hints, usage lenses and hierarchies.** Inlay hints (parameter names,
+  inferred and chained-call types) come from the language server, and its
+  lenses ("2 references", "1 implementation"; rust-analyzer, tsserver, jdtls)
+  replace the in-file counts; clicking one lists the places in Usages. **Call
+  Hierarchy** (⌃⌥H with the JetBrains keymap, ⌥⇧H with Standard) and **Type
+  Hierarchy** open in the Usages dock as a tree (Callers | Callees, Subtypes |
+  Supertypes) that loads each level when you open it. Go and Python keep the
+  in-file count: gopls and pyright have no usage lenses.
+- **ESLint.** In a project whose `package.json` lists `eslint` (installed),
+  ESLint's problems show in the gutter and Problems as you type, apart from
+  TypeScript's, and ⌥⏎ offers its fixes with a preview. *Settings ▸ Editor ▸
+  Fix ESLint problems on save* is off by default. Otto runs the project's own
+  ESLint and downloads nothing, so it starts only after you trust the project.
+- **Attach to process, Memory and Disassembly.** **Attach to process…** (the
+  run target menu or ⌘K) attaches the debugger to a Go or native process by
+  PID, to a debug port (Go `dlv --headless`, Python `debugpy`, JVM JDWP, Node
+  `--inspect`), or opens a core file; **Stop** detaches and leaves the program
+  running. It is for the Otto owner on a local project. While paused, the
+  debugger's ⋯ opens a **Memory** view (a hex dump at an address, an
+  expression or a variable) and a **Disassembly** view around the current
+  instruction, on the adapters that support them (lldb-dap and CodeLLDB).
+  Python attach by PID and .NET attach are not offered.
+- **Java HotSwap.** While you debug a Java program Otto started (Maven, Gradle
+  or javac), the debugger's ⋯ ▸ **Apply code changes** saves your edits,
+  rebuilds, reloads the changed classes and sets their breakpoints again. Only
+  method bodies can change: adding a method or a field, or changing a
+  signature, is refused with the reason, and the program keeps its old code. A
+  frame already running keeps the old code until it returns. While it rebuilds
+  only **Stop** works, and Stop ends the build too. Not for attach sessions,
+  Kotest runs or SSH targets.
+- **Source maps for TypeScript breakpoints.** A breakpoint in a TypeScript
+  Vitest test or Node script stops on that TypeScript line with its TypeScript
+  locals, also below types the compiler removes. A breakpoint shows as bound
+  only once Node bound it ("Not bound yet" until its script loads).
+- **Rerun Failed, test history and coverage.** After a run with failed tests,
+  **Rerun Failed** runs only those (Go, Cargo, pytest, Vitest, Jest, Maven).
+  The clock button in the Run bar lists the last 10 runs of a configuration
+  (until the daemon restarts). **Run with Coverage** draws covered / partly
+  covered / not covered bars in the editor gutter and opens a **Coverage**
+  tree with a percentage per folder and file, read from the tool's report (Go
+  coverprofile, lcov, JaCoCo, Cobertura; checked with Go, pytest, Vitest,
+  Maven and cargo-llvm-cov). An edit hides the file's bars until the next
+  coverage run. Maven writes no report when a test fails, and Gradle needs its
+  JaCoCo XML report turned on. Without a report file (and on SSH targets) you
+  get the percentage the tool prints, as before.
+- **Python console.** ⌘K ▸ *Open Python console* opens a REPL in the bottom
+  dock on the project's Jupyter kernel or the built-in one, with Variables,
+  Interrupt, Restart and history. In a `.py` file, **Execute Selection in
+  Python Console** (⌥⇧E) sends the selection, or the line.
+- **Vim keymap.** *Settings ▸ Keymap ▸ Vim* edits like Vim (Normal, Insert and
+  Visual modes, motions, counts, `/`, `:` commands; `:w` saves as ⌘S does) and
+  keeps the JetBrains binding for every other key, so ⌘1, ⌘B and ⌘S work in
+  Normal mode. Its code loads only when you choose it.
+- **Clippy and Expand macro for Rust.** *Settings ▸ Languages & Frameworks ▸
+  Rust ▸ Check with Clippy on save* makes a running rust-analyzer check with
+  `cargo clippy`, no restart needed. Editor ⋯ ▸ **Expand macro recursively**
+  shows the expansion of the macro at the caret in a read-only Macro Expansion
+  tab.
+- **Run a .sql file.** In a `.sql` file, editor ⋯ ▸ **Run SQL statement** (the
+  selection, or the statement at the caret) or **Run SQL file** runs it on a
+  saved MySQL, PostgreSQL or ClickHouse connection (asked once per file) and
+  shows the result in the Database Explorer's grid, in a SQL tab. The
+  Explorer's guards apply unchanged: a read-only connection refuses writes and
+  a production write asks for the typed confirmation. Checked live on MySQL.
+- **Kotlin on the official kotlin-lsp.** *Toolchains ▸ Kotlin ▸ Install LSP*
+  downloads JetBrains' Kotlin language server (271.2085.0, SHA-256 checked)
+  and the IDE prefers it, falling back to `kotlin-language-server` when only
+  that is installed: completion, diagnostics and rename across files. It still
+  starts only in a trusted project, with a 1 GiB heap. SSH hosts still install
+  `kotlin-language-server`.
+- **Jenkins.** A new **Jenkins** page (Infrastructure). Someone with Jenkins
+  Admin in Otto adds a controller (URL, user, API token kept in the Keychain,
+  environment dev / staging / prod), and **Save & test** says what that
+  Jenkins user may do. The page opens on the most recent failed or running
+  build: the job tree with folders, multibranch projects and branches, the
+  queue and agents, and for a build its stage graph (parallel branches in
+  their stage's column), the live log (the whole log or one stage; a failed
+  build opens on the branch that failed), Tests, Artefacts and Changes.
+  **Build** (with its parameters), **Abort** and **Rebuild** say what they
+  send and ask first; on a prod controller you type the job name. They show
+  only when your Otto role has Jenkins Edit and the Jenkins user may build the
+  job, and an agent can never use them.
+- **Jenkinsfiles in the IDE.** Jenkinsfiles and Groovy files are coloured and
+  outlined in Structure (Declarative and Scripted). Otto's own Jenkinsfile
+  language server marks syntax errors as you type; completes steps and their
+  parameters, directives, `env.` and `params.` from the controller's own step
+  catalogue (from a bundled baseline when no controller can be asked); shows a
+  step's signature and help on hover; and goes to definition into a shared
+  library's `vars/` and `src/`. Saving a Declarative Jenkinsfile runs the
+  controller's linter, and its errors land in Problems on the line Jenkins
+  names. **Jenkins: <controller> ▾** in the status strip picks the controller
+  per project. The server runs no project code, so it needs no trust; SSH
+  projects get the colouring and the controller check only.
+- **Pipeline advice with quick fixes.** Six rules from Jenkins' own guides, as
+  you type: a credential (JX001) or a parameter (JX002) that Groovy
+  interpolates into a shell script, no `timeout` (JX003), an image with no tag
+  or `latest` (JX005), consecutive `sh` steps (JX008) and no `buildDiscarder`
+  (JX009). Each links its guide, and ⌥⏎ offers the fix with a preview:
+  single-quote the script, add the option, pin the image to its registry
+  digest, merge the steps. `// otto-ignore JX003: <reason>` suppresses one;
+  without a reason nothing is suppressed.
+- **Try on controller (Replay).** A Jenkinsfile's editor ⋯ ▸ **Try on
+  controller (Replay)…** runs the buffer, saved or not, with Jenkins' Replay
+  of the last build of the job that builds this repository (the current
+  branch's job for a multibranch project; Otto asks when it cannot tell). The
+  controller's linter checks it first. The confirmation shows the controller,
+  the job and build, the Jenkins user it runs as, the diff against the script
+  that build ran, and every line that may deploy or use credentials
+  (`kubectl apply`, `helm upgrade`, `terraform apply`, `docker push`,
+  `withCredentials`, …), as far as Otto can tell from the script; on prod you
+  type the job name. The new build then opens with its live log. On the
+  Jenkins page, **Replay #n…** edits and replays a build's own script.
+- **Diagnose with an agent.** A failed build's **Diagnose with an agent…**
+  starts an agent thread (you pick the agent, model and access; Supervised by
+  default) with the failing stage's last 400 log lines, the stages, the failed
+  tests, the parameters and the Jenkinsfile at that commit, redacted by the
+  daemon. **Show what the agent receives** shows exactly that. The agent gets
+  no Jenkins credential and drafts a corrected Jenkinsfile you apply in the
+  IDE and try with Replay.
+- **For agents (MCP).** `otto.jenkins_list_controllers`,
+  `otto.jenkins_list_jobs`, `otto.jenkins_get_build`, `otto.jenkins_lint` and
+  `otto.jenkins_steps` are on by default and read only;
+  `otto.jenkins_build_log` (bounded and redacted) is off until you enable it
+  under MCP ▸ Otto server. The bundled `jenkins-pipeline` skill shows agents
+  how to read a failed build and check a Jenkinsfile. No agent tool builds,
+  aborts or replays.
+- **Limits.** Every controller is shared: everyone with Jenkins access in this
+  Otto uses it with its token (View reads, Edit builds), so give each
+  controller a Jenkins user whose permissions suit all of them; there is no
+  per-controller grant yet. Otto reaches a controller directly, not through an
+  SSH tunnel, so a controller on a private network needs https. Attach to
+  process, Apply code changes, ESLint and the Python console are for local
+  projects; SSH targets work as in 0.7.0.
+- **Fixes.**
+  - Debugging C, C++, Rust and Zig with CodeLLDB works. Otto installs CodeLLDB
+    1.12.3 (1.11.4 crashed on programs built by the current Xcode, and Otto
+    could not start newer ones); an older CodeLLDB that is already installed
+    is skipped for lldb-dap, with one console line that says why.
+  - *Toolchains ▸ Zig* installs Zig 0.16.0; in 0.7.0 its download failed (the
+    archive's name changed).
+  - **Trust project…** works for projects under /tmp, /var or another
+    symlinked folder. Settings saved under the symlinked path are copied, not
+    moved, so 0.7.0 still finds them.
+  - Otto no longer runs a signed-out `agy` or `grok` in the background, which
+    opened a Google sign-in page again and again. They are asked for models
+    only once you have signed in; until agy's first turn the model picker
+    shows its built-in list.
+  - A Java debug session keeps the last lines its program printed.
+  - **Run All Tests** in a Go repository tests every package, not only the
+    root one.
+  - *Security ▸ Settings ▸ HTTP audit & DAST* takes the URL there (run
+    configuration, URL, Save, and Edit later) instead of asking you to set
+    `OTTO_SECURITY_URL`, and shows the confirmation controls only for the URL
+    they confirmed.
+  - rust-analyzer finds toolchains under a non-default `RUSTUP_HOME` /
+    `CARGO_HOME` (it failed with "Failed to load workspaces").
+  - A file on `PATH` that is not executable no longer hides a working language
+    server or debugger further down `PATH`.
 
 ### What's new in 0.7.0
 
@@ -54,7 +227,7 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
   `vcpkg`/`conan`/CMake/`.uproject` inspection, and LLDB debugging (STL &
   Unreal formatters, exception breakpoints, PID/process-name attach and core
   dumps). Kotlin & Spring Boot get Kotlin highlighting,
-  JetBrains' `kotlin-lsp` (`kotlin-language-server` when only that is installed), mixed Java/Kotlin modules, JUnit 5 gutter runs
+  `kotlin-language-server`, mixed Java/Kotlin modules, JUnit 5 gutter runs
   and Kotest gutter Run / Debug of one spec, container or test (Kotest 6.1+, Gradle or Maven, local or SSH), Gradle `libs.versions.toml` inspection, JVM JDWP debugging,
   `application.properties`/`application.yml` completion, hover, and navigation
   (plus `.properties` deprecation quick fixes), a loopback-only Actuator
@@ -69,7 +242,7 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
   `vue-language-server` (standalone mode) / `ngserver`, Vitest/Jest/Playwright/Karma runners, and
   Node + Browser CDP debugging, plus Playwright and Angular Karma test
   debugging through js-debug (local projects; plain Karma and SSH targets are
-  Run-only). `zls`, `kotlin-lsp` / `kotlin-language-server`, `vue-language-server` and
+  Run-only). `zls`, `kotlin-language-server`, `vue-language-server` and
   the .NET servers (`csharp-ls`, `fsautocomplete`) run code from the project
   (its build, the plugins its `tsconfig.json` names, or its MSBuild targets),
   so they do not start until you trust the project: **Trust project…** in the
