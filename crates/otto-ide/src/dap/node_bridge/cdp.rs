@@ -257,15 +257,22 @@ async fn discover_attach_ws_path_for(
             .await
             .map_err(|e| Error::Upstream(format!("query /json/list: {e}")))?;
         let mut raw = Vec::new();
-        stream
-            .take(MAX_DISCOVER_BYTES + 1)
-            .read_to_end(&mut raw)
-            .await
-            .map_err(|e| Error::Upstream(format!("read /json/list: {e}")))?;
-        if raw.len() as u64 > MAX_DISCOVER_BYTES {
-            return Err(Error::Upstream(
-                "Node inspector /json/list response exceeded 1 MiB cap".into(),
-            ));
+        let mut chunk = [0u8; 8192];
+        // Node 26 keeps the connection open after its answer: stop at Content-Length.
+        while !http_response_complete(&raw) {
+            let n = stream
+                .read(&mut chunk)
+                .await
+                .map_err(|e| Error::Upstream(format!("read /json/list: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if raw.len() as u64 > MAX_DISCOVER_BYTES {
+                return Err(Error::Upstream(
+                    "Node inspector /json/list response exceeded 1 MiB cap".into(),
+                ));
+            }
         }
         Ok(raw)
     })
@@ -583,5 +590,48 @@ mod tests {
             "unexpected err: {err}"
         );
         drop(server);
+    }
+}
+
+/// The headers are in and the body has its `Content-Length`.
+fn http_response_complete(raw: &[u8]) -> bool {
+    let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..end]);
+    head.lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+        .is_some_and(|len| raw.len() >= end + 4 + len)
+}
+
+#[cfg(test)]
+mod discover_tests {
+    use super::*;
+
+    /// Node 26's inspector answers `/json/list` and leaves the socket open.
+    #[tokio::test]
+    async fn json_list_is_read_by_content_length_when_the_inspector_keeps_the_socket_open() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let body = format!(
+                "[{{\"type\":\"node\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:{port}/abc\"}}]"
+            );
+            let resp = format!(
+                "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let path = discover_attach_ws_path_with_timeout(port, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(path, "/abc");
     }
 }

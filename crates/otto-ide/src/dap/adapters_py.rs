@@ -29,6 +29,25 @@ pub(super) async fn resolve_python_adapter(
     cwd: &str,
     env: BTreeMap<String, String>,
 ) -> Result<ResolvedDapAdapter> {
+    // `python -m debugpy --listen <port>` runs debugpy's own adapter on that
+    // port: the session talks DAP to it directly.
+    if let Some(port) = req.launch.attach_port {
+        return Ok(ResolvedDapAdapter {
+            adapter_name: "debugpy".into(),
+            language: "python".into(),
+            transport: DapAdapterTransport::DirectTcpAttach {
+                host: "127.0.0.1".into(),
+                port,
+            },
+            initialize_args: json!({
+                "adapterID": "python", "linesStartAt1": true, "columnsStartAt1": true, "pathFormat": "path"
+            }),
+            launch_command: "attach".into(),
+            launch_args: json!({ "justMyCode": false }),
+            normalized_cwd: cwd.to_string(),
+            initial_output: Vec::new(),
+        });
+    }
     let raw_program = normalize_target_path(&req.target, &req.launch.program);
     let (program, launch_user_args) = if req.target.kind == IdeTargetKind::Local
         && raw_program.to_ascii_lowercase().ends_with(".ipynb")
@@ -179,52 +198,42 @@ pub(super) async fn resolve_python_adapter(
         }
     }
 
-    let (launch_command, launch_args) = if let Some(port) = req.launch.attach_port {
-        (
-            "attach".to_string(),
-            json!({ "connect": { "host": "127.0.0.1", "port": port }, "justMyCode": false }),
-        )
-    } else if let Some(test_name) = req.launch.test_name.as_deref().filter(|s| !s.is_empty()) {
-        let mut args = if test_name.contains("::") {
-            vec![test_name.to_string(), "-v".to_string()]
+    let (launch_command, launch_args) =
+        if let Some(test_name) = req.launch.test_name.as_deref().filter(|s| !s.is_empty()) {
+            let mut args = if test_name.contains("::") {
+                vec![test_name.to_string(), "-v".to_string()]
+            } else {
+                vec![
+                    program.clone(),
+                    "-k".to_string(),
+                    test_name.to_string(),
+                    "-v".to_string(),
+                ]
+            };
+            args.extend(req.launch.args.clone());
+            let mut launch = json!({
+                "module": "pytest", "program": program, "testName": test_name, "args": args,
+                "cwd": cwd, "console": "internalConsole", "justMyCode": false, "python": [py_bin],
+            });
+            // debugpy rejects `module` with `program`; only the bdb bridge needs the file.
+            if let Some(o) = launch.as_object_mut().filter(|_| debugpy_host_py.is_some()) {
+                o.remove("program");
+            }
+            ("launch".to_string(), launch)
         } else {
-            vec![
-                program.clone(),
-                "-k".to_string(),
-                test_name.to_string(),
-                "-v".to_string(),
-            ]
+            (
+                "launch".to_string(),
+                json!({
+                    "program": program, "args": launch_user_args, "cwd": cwd,
+                    "console": "internalConsole", "justMyCode": false, "python": [py_bin],
+                }),
+            )
         };
-        args.extend(req.launch.args.clone());
-        let mut launch = json!({
-            "module": "pytest", "program": program, "testName": test_name, "args": args,
-            "cwd": cwd, "console": "internalConsole", "justMyCode": false, "python": [py_bin],
-        });
-        // debugpy rejects `module` with `program`; only the bdb bridge needs the file.
-        if let Some(o) = launch.as_object_mut().filter(|_| debugpy_host_py.is_some()) {
-            o.remove("program");
-        }
-        ("launch".to_string(), launch)
-    } else {
-        (
-            "launch".to_string(),
-            json!({
-                "program": program, "args": launch_user_args, "cwd": cwd,
-                "console": "internalConsole", "justMyCode": false, "python": [py_bin],
-            }),
-        )
-    };
 
     let (adapter_name, command, args) = if let Some(host_py) = debugpy_host_py {
         (
             "debugpy".to_string(),
             host_py,
-            vec!["-m".into(), "debugpy.adapter".into()],
-        )
-    } else if req.launch.attach_port.is_some() {
-        (
-            "debugpy".to_string(),
-            py_bin,
             vec!["-m".into(), "debugpy.adapter".into()],
         )
     } else {
@@ -293,4 +302,43 @@ async fn probe_debugpy_cached(
         debugpy_probe_cache().insert(key, true);
     }
     ok
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::*;
+    use crate::types::IdeDebugLaunchSpec;
+
+    /// `python -m debugpy --listen 5678` is an adapter: no local one in between.
+    #[tokio::test]
+    async fn a_debugpy_port_is_attached_to_directly() {
+        let ws = tempfile::tempdir().unwrap();
+        let cwd = ws.path().to_string_lossy().into_owned();
+        let req = IdeStartDebugReq {
+            target: IdeTargetSpec::local(cwd.clone()),
+            language: "python".into(),
+            launch: IdeDebugLaunchSpec {
+                attach_port: Some(5678),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r = resolve_python_adapter(
+            ws.path(),
+            &req,
+            &DapStartContext::new(),
+            &cwd,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            r.transport,
+            DapAdapterTransport::DirectTcpAttach { ref host, port: 5678 } if host == "127.0.0.1"
+        ));
+        assert_eq!(
+            (r.launch_command.as_str(), r.launch_args),
+            ("attach", json!({ "justMyCode": false }))
+        );
+    }
 }

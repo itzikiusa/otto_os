@@ -674,12 +674,17 @@ async fn fetch_stack_frames(
                 .map(|p| display_target_path(target, p));
             let line = f.get("line").and_then(Value::as_u64).unwrap_or(1) as u32;
             let column = f.get("column").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let instruction_pointer_reference = f
+                .get("instructionPointerReference")
+                .and_then(Value::as_str)
+                .map(String::from);
             Some(IdeStackFrame {
                 id,
                 name,
                 path,
                 line,
                 column,
+                instruction_pointer_reference,
             })
         })
         .collect();

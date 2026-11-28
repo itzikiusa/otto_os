@@ -165,6 +165,9 @@ pub struct IdeStackFrame {
     pub path: Option<String>,
     pub line: u32,
     pub column: u32,
+    /// DAP `instructionPointerReference`: where the Disassembly view starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction_pointer_reference: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +179,9 @@ pub struct IdeVariable {
     pub variables_reference: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexed_variables: Option<usize>,
+    /// DAP `memoryReference`: the variable's address, for the Memory view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_reference: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +260,12 @@ pub struct IdeDebugSessionSnapshot {
     pub target_root: Option<String>,
     #[serde(default)]
     pub supports_set_variable: bool,
+    /// The adapter answers DAP `readMemory` (the Memory view).
+    #[serde(default)]
+    pub supports_read_memory: bool,
+    /// The adapter answers DAP `disassemble` (the Disassembly view).
+    #[serde(default)]
+    pub supports_disassemble: bool,
     /// Debug All runs: one step per test project / framework or test suite, run
     /// one at a time in this order. Empty for an ordinary session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -388,6 +400,71 @@ pub struct IdeDebugEvaluateResp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub var_type: Option<String>,
     pub variables_reference: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_reference: Option<String>,
+}
+
+/// `POST /ide/debug/sessions/{id}/memory`: DAP `readMemory`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeDebugReadMemoryReq {
+    pub memory_reference: String,
+    #[serde(default)]
+    pub offset: i64,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeDebugReadMemoryResp {
+    /// The address of the first byte read.
+    pub address: String,
+    /// Base64 bytes (may be shorter than asked: see `unreadable_bytes`).
+    pub data: String,
+    /// Bytes after `data` that could not be read.
+    pub unreadable_bytes: u64,
+}
+
+/// `POST /ide/debug/sessions/{id}/disassemble`: DAP `disassemble`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeDebugDisassembleReq {
+    pub memory_reference: String,
+    /// Instructions before (negative) or after the reference to start at.
+    #[serde(default)]
+    pub instruction_offset: i64,
+    pub instruction_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeDisassembledInstruction {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction_bytes: Option<String>,
+    pub instruction: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeDebugDisassembleResp {
+    pub instructions: Vec<IdeDisassembledInstruction>,
+}
+
+/// `GET /ide/debug/processes`: one of the caller's own local processes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeProcessInfo {
+    pub pid: u32,
+    /// The executable's file name.
+    pub name: String,
+    /// The full command line.
+    pub command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeProcessListResp {
+    pub processes: Vec<IdeProcessInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

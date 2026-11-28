@@ -330,6 +330,8 @@ impl SessionEntry {
             error_ecosystem: None,
             target_root: Some(req.target.root.clone()).filter(|r| !r.is_empty()),
             supports_set_variable: false,
+            supports_read_memory: false,
+            supports_disassemble: false,
             steps: Vec::new(),
             current_step: None,
             targets: Vec::new(),

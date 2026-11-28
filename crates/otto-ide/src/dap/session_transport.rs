@@ -372,6 +372,11 @@ pub(super) async fn handshake_and_run(
 
     spawn_event_driver(Arc::clone(sessions), entry.clone(), wire.clone(), ev_rx);
 
+    // Without it an adapter may leave `memoryReference` off variables (the Memory view).
+    let mut initialize_args = initialize_args;
+    if let Some(o) = initialize_args.as_object_mut() {
+        o.insert("supportsMemoryReferences".into(), Value::Bool(true));
+    }
     let init_resp = wire.request("initialize", Some(initialize_args)).await?;
     let caps = init_resp.body.as_ref();
     let supports_config_done = caps
@@ -381,10 +386,12 @@ pub(super) async fn handshake_and_run(
         .and_then(|c| c.get("supportsTerminateRequest"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let supports_set_variable = caps
-        .and_then(|c| c.get("supportsSetVariable"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let cap = |k: &str| caps.and_then(|c| c.get(k)).and_then(Value::as_bool) == Some(true);
+    let supports_set_variable = cap("supportsSetVariable");
+    let (supports_read_memory, supports_disassemble) = (
+        cap("supportsReadMemoryRequest"),
+        cap("supportsDisassembleRequest"),
+    );
     let exception_filters: Vec<String> = caps
         .and_then(|c| c.get("exceptionBreakpointFilters"))
         .and_then(Value::as_array)
@@ -406,6 +413,8 @@ pub(super) async fn handshake_and_run(
     *entry.conn.write().unwrap_or_else(|e| e.into_inner()) = Some(active_conn.clone());
     entry.mutate_and_broadcast(|snap| {
         snap.supports_set_variable = supports_set_variable;
+        snap.supports_read_memory = supports_read_memory;
+        snap.supports_disassemble = supports_disassemble;
     });
 
     let mut launch_rx = wire

@@ -162,6 +162,7 @@ fn paused_on_thread_one(entry: &SessionEntry) {
                 path: Some("/tmp/proj/main.py".into()),
                 line: 11,
                 column: 1,
+                instruction_pointer_reference: None,
             },
             IdeStackFrame {
                 id: 11,
@@ -169,6 +170,7 @@ fn paused_on_thread_one(entry: &SessionEntry) {
                 path: Some("/tmp/proj/caller.py".into()),
                 line: 18,
                 column: 1,
+                instruction_pointer_reference: None,
             },
         ];
     });

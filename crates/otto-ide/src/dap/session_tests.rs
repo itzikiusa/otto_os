@@ -425,6 +425,7 @@ fn inline_values_matches_nearby_lines_and_skips_comments() {
                 var_type: Some("i32".into()),
                 variables_reference: 0,
                 indexed_variables: None,
+                memory_reference: None,
             },
             IdeVariable {
                 name: "total".into(),
@@ -432,6 +433,7 @@ fn inline_values_matches_nearby_lines_and_skips_comments() {
                 var_type: Some("i32".into()),
                 variables_reference: 0,
                 indexed_variables: None,
+                memory_reference: None,
             },
         ],
     }];
@@ -456,6 +458,7 @@ fn inline_values_stay_inside_the_paused_function() {
         var_type: None,
         variables_reference: 0,
         indexed_variables: None,
+        memory_reference: None,
     };
     let scopes = vec![IdeScope {
         name: "Locals".into(),
