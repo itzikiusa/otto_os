@@ -53,6 +53,9 @@
   // svelte-ignore state_referenced_locally
   let ctrlId = $state(recallSelection('jenkins.controller') ?? controllers[0].id);
   const ctrl = $derived(controllers.find((c) => c.id === ctrlId) ?? controllers[0]);
+  /** The controller's id alone: a reload of the list (a save in the
+   *  Controllers dialog) gives `ctrl` a new object, which must not start over. */
+  const ctrlKey = $derived(ctrl.id);
   const prod = $derived(isProdEnv(ctrl.environment));
   const canEdit = $derived(auth.can('jenkins', 'edit'));
 
@@ -94,7 +97,7 @@
 
   // A controller switch starts over.
   $effect(() => {
-    const id = ctrl.id;
+    const id = ctrlKey;
     untrack(() => {
       rememberSelection('jenkins.controller', id);
       tree = [];
@@ -276,7 +279,7 @@
   }
   // The strip refreshes every 15 s while the page is visible.
   $effect(() => {
-    void ctrl.id;
+    void ctrlKey;
     const p = pollWhileVisible(() => loadStatus(), { ms: 15_000, immediate: false });
     return () => p.stop();
   });
@@ -403,7 +406,7 @@
   // A build another module started (the IDE's Replay): open its job and follow it.
   $effect(() => {
     const p = jenkinsOpen.pending;
-    const cur = ctrl.id;
+    const cur = ctrlKey;
     if (!p) return;
     untrack(() => {
       if (p.controller !== cur) {

@@ -47,7 +47,8 @@
     { id: 'changes' as const, label: 'Changes', count: d.changes.length || undefined },
   ]);
   const graphView = $derived(view.stages.source === 'graph_view');
-  /** "Matrix › OS=linux › Build": the selected stage with its parents. */
+  /** "OS=linux › Build": the selected stage and its parent (a matrix cell's
+   *  stages share names); the whole path is the button's title. */
   const stagePath = $derived.by(() => {
     const path = (list: JenkinsStage[], id: string): string[] | null => {
       for (const s of list) {
@@ -59,6 +60,7 @@
     };
     return stage ? (path(view.stages.stages, stage.id) ?? [stage.name]).join(' › ') : '';
   });
+  const stageShort = $derived(stagePath.split(' › ').slice(-2).join(' › '));
   const shownParams = $derived(d.parameters.map((p) => `${p.name}=${p.secret ? '••• (set)' : String(p.value ?? '')}`));
 
   function pickStage(s: JenkinsStage): void {
@@ -122,7 +124,8 @@
               title={stage ? stagePath : 'Pick a stage in the graph'}
               onclick={() => { const first = view.stages.stages[0]; if (first) onstage(first); }}
               data-testid="jk-log-stage"
-            >{stage ? `This stage: ${stagePath}` : 'This stage'}</button>
+              class="stage-btn"
+            >{stage ? `This stage: ${stageShort}` : 'This stage'}</button>
           </div>
         </div>
       {:else if view.stages.source === 'stage_view'}
@@ -239,6 +242,18 @@
     align-items: center;
     gap: 8px;
     padding: 6px 16px;
+  }
+  .log-bar .segmented {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .log-bar .segmented button {
+    white-space: nowrap;
+  }
+  .stage-btn {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .scroll {
     flex: 1;

@@ -18,10 +18,15 @@ import { openPage } from './helpers';
 test.describe.configure({ timeout: 90_000 });
 const SHOTS = process.env.OTTO_E2E_SHOTS ?? '';
 
+/** Light and dark pictures, at the current size, when OTTO_E2E_SHOTS is set. */
 async function shot(page: Page, name: string): Promise<void> {
   if (!SHOTS) return;
   mkdirSync(SHOTS, { recursive: true });
-  await page.screenshot({ path: join(SHOTS, name + '.png'), animations: 'disabled' });
+  for (const scheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme: scheme });
+    await page.screenshot({ path: join(SHOTS, name + '-' + scheme + '.png'), animations: 'disabled' });
+  }
+  await page.emulateMedia({ colorScheme: 'light' });
 }
 
 const NOW = Date.now();
@@ -157,7 +162,8 @@ test('a matrix build: duplicate test cases and commits render, the nested failin
   // Two levels down: Matrix › OS=linux › Build has its own box, and the log landed on it.
   await expect(page.locator('[data-testid="jk-stage"][data-stage="Build"]')).toHaveCount(2);
   await expect(page.locator('[data-testid="jk-stage"][data-stage="Build"][aria-pressed="true"]')).toHaveAttribute('data-status', 'failed');
-  await expect(page.getByTestId('jk-log-stage')).toHaveText('This stage: Matrix › OS=linux › Build');
+  await expect(page.getByTestId('jk-log-stage')).toHaveText('This stage: OS=linux › Build');
+  await expect(page.getByTestId('jk-log-stage')).toHaveAttribute('title', 'Matrix › OS=linux › Build');
   await expect(page.getByTestId('jk-log')).toContainText('stage 4 on ci-dev');
   await shot(page, 'mock-matrix-stage');
   await page.getByRole('tab', { name: /Tests/ }).click();
@@ -196,6 +202,9 @@ test('Stage View only: plain stage boxes, no per-stage switch, and why', async (
   await expect(page.getByTestId('jk-log-stage')).toHaveCount(0);
   await expect(page.getByTestId('jk-log-whole-only')).toContainText('Pipeline Graph View');
   await shot(page, 'mock-stage-view-only');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByTestId('jk-log-whole-only')).toBeVisible();
+  await shot(page, 'mock-phone-stage-view-only');
 });
 
 test('a failed refresh of a running build keeps its view, says reconnecting, and recovers', async ({ page }) => {
@@ -210,6 +219,9 @@ test('a failed refresh of a running build keeps its view, says reconnecting, and
   await expect(build).toBeVisible();
   await expect(page.getByTestId('jk-stages')).toBeVisible();
   await shot(page, 'mock-reconnecting');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByTestId('jk-reconnecting')).toBeVisible();
+  await shot(page, 'mock-phone-reconnecting');
   // Still polling (backing off): the next answer clears it.
   w.failBuild = false;
   await expect(page.getByTestId('jk-reconnecting')).toBeHidden({ timeout: 20_000 });
@@ -245,6 +257,10 @@ test('saving in the Controllers dialog keeps the open build', async ({ page }) =
   await dlg.getByRole('button', { name: 'Edit ci-dev' }).click();
   await page.getByTestId('jenkins-save').click();
   await expect.poll(() => w.posts.some((x) => x.path === '/jenkins/controllers/c1')).toBe(true);
+  // The dialog re-read the list; the console did not start over (one tree read).
+  await expect.poll(() => w.calls.filter((c) => c === 'GET /jenkins/controllers').length).toBeGreaterThan(1);
+  await page.waitForLoadState('networkidle');
+  expect(w.calls.filter((c) => c === 'GET /jenkins/controllers/c1/jobs')).toHaveLength(1);
   await page.keyboard.press('Escape');
   await expect(page.getByTestId('jk-job-team/legacy')).toHaveClass(/selected/);
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '2');
@@ -287,6 +303,7 @@ test('a parameter kind Otto cannot fill is shown, not sent; Cancel on the confir
   await page.getByTestId('jk-build-btn').click();
   const form = page.getByTestId('jk-params');
   await expect(form.locator('[data-param-unknown="BUNDLE"]')).toContainText('Jenkins uses its default');
+  await shot(page, 'mock-params-unknown-kind');
   await form.locator('[data-param="GREETING"]').fill('hello there');
   await page.getByTestId('jk-params-build').click();
   await page.getByRole('dialog', { name: 'Build?' }).getByRole('button', { name: 'Cancel' }).click();
