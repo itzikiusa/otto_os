@@ -17,7 +17,7 @@ person.
 |---|---|
 | `otto_jenkins_list_controllers` | The controllers and their `id` (every other tool's `controller_id`). Prod controllers say `environment: prod`. |
 | `otto_jenkins_list_jobs` | Find a job: `q` filters names, `folder` narrows, `depth` 1–4. A row's `full_name` is the `job` other tools take; `color` `red` means its last build failed, `*_anime` that one runs now; `last_build.number` is the newest build. |
-| `otto_jenkins_get_build` | One build: `result`, causes, parameters (password values are never shown), revision, changes, artifacts, `stages` and the failed tests. |
+| `otto_jenkins_get_build` | One build (`number` from `last_build`): `result`, causes, parameters (password values are never shown), revision, changes, artifacts, `stages` and the failed tests. |
 | `otto_jenkins_build_log` | A bounded piece of the console, secrets redacted: the last `tail` lines (200 by default, at most 2000); `node` = one stage's log; `offset` = read forward from a previous `next_offset`. It is off until the person enables it under MCP → Otto server; if it is missing, ask them. |
 | `otto_jenkins_lint` | Validate a Declarative Jenkinsfile on the controller: `path` (relative to your folder) or `text`. |
 | `otto_jenkins_steps` | Which steps and globals this controller really has, with their parameters (`q`: `withCredentials`, `docker`, `junit`…). |
@@ -75,10 +75,11 @@ most:
 
 ## Never
 
-- Never quote a secret back. Logs and build parameters arrive redacted
-  (`[redacted]`, Jenkins' own `****`); do not try to recover the value, and
-  do not paste tokens, passwords or keys from the workspace into a
-  Jenkinsfile or into `text` for the linter.
+- Never quote a secret back. Logs arrive redacted (`[redacted]`, Jenkins'
+  own `****`) and password parameters are never shown; do not try to recover
+  a value. Other parameter values are shown as given: never repeat one that
+  looks like a token or key. Do not paste tokens, passwords or keys from the
+  workspace into a Jenkinsfile or into `text` for the linter.
 - Never claim a build ran, passed or was triggered: you cannot start, abort,
   rebuild or replay one. Tell the user what to run and where.
 - Never change controller settings, plugins or script approvals, and never
