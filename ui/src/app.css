@@ -561,11 +561,12 @@ button.chip:focus-visible {
 /* The ONE list-pane search field (design.md §7.15), the quiet field: a 30 px
    filled box with no border, the search glyph, a bare input and at most one
    clear (plus an options) control; the focus ring and halo arrive with use.
-   Put it in ListPane's `searchRow` (or a tree's own search row). A bare
-   .input in the search row gets the same look. While the pane holds focus an
-   empty field shows the ⌘F hint (ListPane: ⌘F focuses it). */
+   Put it in ListPane's `searchRow` (or a tree's own search row). Whatever
+   a page put in its search row — a bare .input, an .input-group, its own
+   wrapper around a search input — gets the same look. While the pane holds
+   focus an empty .side-search shows the ⌘F hint (ListPane: ⌘F focuses it). */
 .side-search,
-.side-pane-search > .input {
+.side-pane-search > :is(.input-group, .input, :has(> input[type='search'])) {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -578,6 +579,7 @@ button.chip:focus-visible {
   background: var(--field-fill);
   color: var(--text-dim);
   box-shadow: none;
+  font-size: var(--fs-m);
   transition:
     background var(--dur-fast) var(--ease-out),
     box-shadow var(--dur-fast) var(--ease-out);
@@ -585,9 +587,9 @@ button.chip:focus-visible {
 .side-pane-search > .input {
   padding-inline: 10px;
   color: var(--text);
-  font-size: var(--fs-m);
 }
 .side-search:focus-within,
+.side-pane-search > :is(.input-group, :has(> input[type='search'])):focus-within,
 .side-pane-search > .input:focus {
   color: var(--text);
   background: var(--surface);
@@ -596,7 +598,8 @@ button.chip:focus-visible {
     0 0 0 1px var(--accent-text),
     0 0 0 4px var(--accent-soft);
 }
-.side-search input {
+.side-search input,
+.side-pane-search > :is(.input-group, :has(> input[type='search'])) input {
   flex: 1;
   min-width: 0;
   block-size: 100%;
@@ -629,7 +632,7 @@ button.chip:focus-visible {
 }
 @media (prefers-reduced-motion: reduce) {
   .side-search,
-  .side-pane-search > .input {
+  .side-pane-search > :is(.input-group, .input, :has(> input[type='search'])) {
     transition: none;
   }
 }
@@ -786,10 +789,22 @@ button.chip:focus-visible {
   min-block-size: 48px;
   padding-block: 6px;
 }
-/* Keyboard focus: an inset ring, no fill (a scrolling list never clips it);
-   on a selected row it sits on the pill. */
+/* Keyboard focus: an inset ring round the whole row (its ⋯ too), no fill —
+   a scrolling list never clips it; on a selected row it sits on the pill.
+   A row that is its own .side-row-main keeps the outline. */
 .side-row-main:focus-visible {
   outline-offset: -2px;
+}
+.side-row > .side-row-main:focus-visible {
+  outline: none;
+}
+.side-row:has(> .side-row-main:focus-visible) {
+  box-shadow: inset 0 0 0 2px var(--accent-text);
+}
+.side-row.selected:has(> .side-row-main:focus-visible) {
+  box-shadow:
+    inset 0 0 0 2px var(--accent-text),
+    var(--sel-edge);
 }
 .side-row-main > svg {
   flex: none;
@@ -890,10 +905,16 @@ button.chip:focus-visible {
   inline-size: 24px;
   block-size: 24px;
 }
-.side-row:is(:hover, :focus-within) .side-row-acts {
+/* Rows that draw their own markup put the ⋯ straight in the row. */
+.side-row > .side-row-more {
+  display: none;
+  flex: none;
+  margin-inline-end: 4px;
+}
+.side-row:is(:hover, :focus-within) > :is(.side-row-acts, .side-row-more) {
   display: inline-flex;
 }
-.side-row:is(:hover, :focus-within):has(> .side-row-acts) .side-row-trailing {
+.side-row:is(:hover, :focus-within):has(> .side-row-acts, > .side-row-more) .side-row-trailing {
   display: none;
 }
 /* Touch: finger-sized rows and a larger type; actions live in the long-press menu. */
@@ -916,15 +937,15 @@ button.chip:focus-visible {
     block-size: 36px;
   }
   .side-search,
-  .side-pane-search > .input {
+  .side-pane-search > :is(.input-group, .input, :has(> input[type='search'])) {
     block-size: 36px;
     border-radius: var(--radius-l);
     padding-inline-end: 0;
   }
-  .side-row:is(:hover, :focus-within) .side-row-acts {
+  .side-row:is(:hover, :focus-within) > :is(.side-row-acts, .side-row-more) {
     display: none;
   }
-  .side-row:is(:hover, :focus-within):has(> .side-row-acts) .side-row-trailing {
+  .side-row:is(:hover, :focus-within):has(> .side-row-acts, > .side-row-more) .side-row-trailing {
     display: inline-flex;
   }
 }
