@@ -7,10 +7,19 @@ import { bootWriteIde, CONFIG_FILES, getWriteSeed, writeShot } from './ide-write
 
 // A .properties file on a phone: coloured like on the desktop, the text starts next to the
 // line numbers (no empty breakpoint column eating a narrow screen), no page-wide scroll.
+// Measured twice: before the lazy IDE editor chunk (cm-ide-extensions) arrives — held here —
+// and after it, so the text never starts further right and then jumps left. A chunk fetched
+// before `load` goes through (goto waits for it); one fetched later is the slow phone case.
 
+test.use({ serviceWorkers: 'block' }); // Keep the held chunk interceptable.
 test('phone: a .properties file is coloured and starts next to the line numbers', async ({ page }, info) => {
   test.skip(info.project.name !== 'iphone-portrait', 'iPhone portrait');
   test.setTimeout(150_000);
+  let release!: () => void;
+  const held = new Promise<void>((ok) => (release = ok));
+  let loaded = false;
+  page.once('load', () => (loaded = true));
+  await page.route(/\/cm-ide-extensions\.ts/, async (r) => { if (loaded) await held; await r.continue(); });
   const s = await getWriteSeed();
   writeFileSync(join(s.root, 'application.properties'), CONFIG_FILES['application.properties']);
   await bootWriteIde(page);
@@ -27,13 +36,17 @@ test('phone: a .properties file is coloured and starts next to the line numbers'
   });
   for (const c of classes) expect(c).not.toBe('');
   expect(new Set(classes).size, JSON.stringify(classes)).toBe(3);
-  const band = await page.locator('.ide-editor-area .cm-editor').first().evaluate((ed) => {
+  const editor = page.locator('.ide-editor-area .cm-editor').first();
+  const band = () => editor.evaluate((ed) => {
     const nums = ed.querySelector('.cm-lineNumbers')!.getBoundingClientRect().right;
     const r = document.createRange();
     r.selectNodeContents(ed.querySelector('.cm-line')!);
     return Math.round(r.getBoundingClientRect().left - nums);
   });
-  expect(band).toBeLessThanOrEqual(30);
+  expect(await band(), 'before the IDE chunk').toBeLessThanOrEqual(30);
+  release();
+  await expect(editor.locator('.cm-ide-bp-gutter')).toBeAttached();
+  expect(await band(), 'after the IDE chunk').toBeLessThanOrEqual(30);
   await expectNoHorizontalOverflow(page);
   await writeShot(page, 'phone-properties');
 });

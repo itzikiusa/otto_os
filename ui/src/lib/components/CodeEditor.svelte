@@ -177,7 +177,7 @@
 
   const coldGutters = createIdeColdGutterPlaceholders();
   const buildIdeBpExtIfLoaded = (forPath?: string, g = langGutters(forPath ?? (livePath || path), language)): Extension => [minimal ? [] : [
-    !isIdeActive() ? [] : ideMod ? ideMod.createIdeGutterExtensions(buildIdeOpts(forPath)) : coldGutters.bp, ideMode && !g.fold ? [] : foldMarkerGutter()], ideMode && !g.lint ? [] : lintGutter()];
+    !isIdeActive() ? [] : ideMod ? ideMod.createIdeGutterExtensions(buildIdeOpts(forPath)) : g.breakpoints || g.runOnly ? coldGutters.bp : [], ideMode && !g.fold ? [] : foldMarkerGutter()], ideMode && !g.lint ? [] : lintGutter()];
 
   function buildIdeExtIfLoaded(forPath?: string): Extension {
     if (!isIdeActive()) { ideMounted = false; return []; }
