@@ -22,6 +22,22 @@ use serde::{Deserialize, Serialize};
 use crate::http::ApiResult;
 use crate::JenkinsCtx;
 
+/// Largest anonymous-token answer read from a registry's token service (its
+/// address comes from the registry's challenge, so from whoever named it).
+const MAX_TOKEN_BODY: usize = 64 * 1024;
+
+/// The body of `resp`, refused past `cap` bytes.
+async fn capped_body(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > cap {
+            return Err(format!("answered more than {} KiB", cap / 1024));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,7 +155,7 @@ pub async fn digest(image: &str) -> Result<PinnedImage, Error> {
             .into_iter()
             .filter(|(k, _)| k != "realm")
             .collect();
-        let token: serde_json::Value = client
+        let answer = client
             .get(&realm)
             .query(&query)
             .send()
@@ -151,10 +167,16 @@ pub async fn digest(image: &str) -> Result<PinnedImage, Error> {
                     "{} refused an anonymous pull token: {e}",
                     r.registry
                 ))
-            })?
-            .json()
+            })?;
+        let body = capped_body(answer, MAX_TOKEN_BODY)
             .await
-            .map_err(unreachable)?;
+            .map_err(|e| Error::Upstream(format!("{}'s token service {e}", r.registry)))?;
+        let token: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
+            Error::Upstream(format!(
+                "{} sent a pull token that is not JSON: {e}",
+                r.registry
+            ))
+        })?;
         let token = token["token"]
             .as_str()
             .or(token["access_token"].as_str())
@@ -224,6 +246,41 @@ async fn image_digest(Query(q): Query<DigestQuery>) -> ApiResult<Json<PinnedImag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A token service that answers 100 KiB is refused at 64 KiB; a normal
+    /// answer reads whole.
+    #[tokio::test]
+    async fn a_token_answer_is_read_up_to_its_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let big = String::from_utf8_lossy(&buf[..n]).starts_with("GET /big ");
+                let body = if big {
+                    "x".repeat(100 * 1024)
+                } else {
+                    r#"{"token":"t"}"#.to_string()
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all((head + &body).as_bytes()).await;
+            }
+        });
+        let get = |p: &str| reqwest::get(format!("http://127.0.0.1:{port}/{p}"));
+        let e = capped_body(get("big").await.unwrap(), MAX_TOKEN_BODY)
+            .await
+            .unwrap_err();
+        assert!(e.contains("more than 64 KiB"), "{e}");
+        let ok = capped_body(get("small").await.unwrap(), MAX_TOKEN_BODY)
+            .await
+            .unwrap();
+        assert_eq!(ok, br#"{"token":"t"}"#);
+    }
 
     #[test]
     fn references_name_their_registry_repository_and_tag() {
