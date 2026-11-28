@@ -23,13 +23,21 @@ export interface HierarchyNode {
 }
 
 export interface IdeHierarchyHost {
-  activePath: string | null;
-  cursorInfo: { line: number; col: number };
-  resolvePath(path: string): string;
-  editorHandleForPath(path: string): {
-    lspHierarchy?: (kind: HierarchyKind, line: number, column: number) => Promise<LspHierarchySession | 'unsupported' | null>;
-  } | null;
   openBottomTab(tab: 'usages'): void;
+}
+
+/** Asks the language server of one editor to prepare the hierarchy. */
+export type HierarchyQuery = () => Promise<LspHierarchySession | 'unsupported' | null>;
+
+/** The hierarchy at a 1-based caret of the editor that holds `el` (null: no editor). */
+export function hierarchyQueryAt(el: Element | null, kind: HierarchyKind, line: number, column: number): HierarchyQuery {
+  return async () => {
+    const editor = el?.closest('.cm-editor');
+    if (!editor) return null;
+    const [{ EditorView }, { queryPooledLspHierarchy }] = await Promise.all([import('@codemirror/view'), import('../../../lib/components/cm-ide-lsp-hierarchy')]);
+    const view = EditorView.findFromDOM(editor as HTMLElement);
+    return view ? queryPooledLspHierarchy(view, kind, line, column) : null;
+  };
 }
 
 const KIND_NAME: Record<HierarchyKind, string> = { call: 'call hierarchy', type: 'type hierarchy' };
@@ -66,7 +74,7 @@ class IdeHierarchyState {
   /** A failed request (inline, with Retry). */
   error = $state<string | null>(null);
   private session: LspHierarchySession | null = null;
-  private last: { host: IdeHierarchyHost; kind: HierarchyKind; path: string; line: number; column: number } | null = null;
+  private last: { host: IdeHierarchyHost; kind: HierarchyKind; query: HierarchyQuery } | null = null;
   private readonly gate = latestOnly();
 
   /** Back to the plain Usages list (Find usages ran). */
@@ -81,12 +89,11 @@ class IdeHierarchyState {
   }
 
   retry(): void {
-    if (this.last) void this.open(this.last.host, this.last.kind, this.last.path, this.last.line, this.last.column);
+    if (this.last) void this.open(this.last.host, this.last.kind, this.last.query);
   }
 
-  async open(host: IdeHierarchyHost, kind: HierarchyKind, path = host.activePath, line = host.cursorInfo.line, column = host.cursorInfo.col): Promise<void> {
-    if (!path) return;
-    this.last = { host, kind, path, line, column };
+  async open(host: IdeHierarchyHost, kind: HierarchyKind, query: HierarchyQuery): Promise<void> {
+    this.last = { host, kind, query };
     const ticket = this.gate.begin();
     this.kind = kind;
     this.direction = defaultDirection(kind);
@@ -97,8 +104,7 @@ class IdeHierarchyState {
     this.loading = true;
     host.openBottomTab('usages');
     try {
-      const handle = host.editorHandleForPath(host.resolvePath(path));
-      const res = handle?.lspHierarchy ? await handle.lspHierarchy(kind, line, column) : null;
+      const res = await query();
       if (!ticket.current) return;
       if (res === null) this.notice = `No language server is running for this file, so there is no ${KIND_NAME[kind]}.`;
       else if (res === 'unsupported') this.notice = `The language server for this file doesn’t offer a ${KIND_NAME[kind]}.`;

@@ -13,6 +13,8 @@
   import { plural } from '../../../lib/plural';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { ide, ideBasename, type IdeReferenceLocation } from '../ideStore.svelte';
+  import { ideHierarchy } from '../store/ideHierarchy.svelte';
+  import IdeHierarchyTree from './IdeHierarchyTree.svelte';
 
   interface UsageGroup {
     path: string;
@@ -57,6 +59,9 @@
   }
 </script>
 
+{#if ideHierarchy.kind}
+  <IdeHierarchyTree />
+{:else}
 <div class="usg-root" data-testid="ide-usages-panel">
   {#if ide.usages.length > 0 || ide.usagesSymbol}
     <header class="usg-bar">
@@ -143,6 +148,7 @@
     </LoadState>
   </div>
 </div>
+{/if}
 
 <style>
   .usg-root { display: flex; flex-direction: column; block-size: 100%; min-block-size: 0; min-inline-size: 0; background: var(--surface); }
