@@ -91,11 +91,7 @@
   }
 
   function splitPreview(edits: IdeConcreteTextEdit[]): { before: string[]; after: string[] } {
-    const p = previewConcreteEdits(docText, edits);
-    return {
-      before: p.beforeSnippet ? p.beforeSnippet.split('\n') : [],
-      after: p.afterSnippet ? p.afterSnippet.split('\n') : [],
-    };
+    return previewConcreteEdits(docText, edits);
   }
 
   function clientFixPreview(qf: ClientDiagQuickFix): { before: string[]; after: string[] } {

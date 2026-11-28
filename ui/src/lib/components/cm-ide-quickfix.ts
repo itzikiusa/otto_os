@@ -79,7 +79,8 @@ export function applyConcreteEditsToView(view: EditorView, edits: IdeConcreteTex
 }
 
 /** Pure preview helper applying `IdeConcreteTextEdit[]` to a string so tests & `⌥⏎` preview can render `- / +` diffs. */
-export function previewConcreteEdits(docText: string, edits: IdeConcreteTextEdit[]): { nextText: string; beforeSnippet: string; afterSnippet: string } {
+/** `edits` applied to `docText` (the live buffer), and the lines they change: old, then new. */
+export function previewConcreteEdits(docText: string, edits: IdeConcreteTextEdit[]): { nextText: string; before: string[]; after: string[] } {
   const lines = docText.split('\n');
   const lineStarts: number[] = [];
   let acc = 0;
@@ -93,14 +94,13 @@ export function previewConcreteEdits(docText: string, edits: IdeConcreteTextEdit
     .sort((a, b) => b.from - a.from);
   let next = docText;
   for (const s of spans) next = next.slice(0, s.from) + s.text + next.slice(Math.max(s.from, s.to));
-  const minLine = Math.max(1, Math.min(...edits.map((e) => e.start_line)) - 1);
-  const maxLine = Math.min(lines.length, Math.max(...edits.map((e) => e.end_line)) + 1);
+  // Leave out the lines both texts share at the start and at the end.
   const nextLines = next.split('\n');
-  return {
-    nextText: next,
-    beforeSnippet: lines.slice(minLine - 1, maxLine).join('\n'),
-    afterSnippet: nextLines.slice(minLine - 1, Math.min(nextLines.length, maxLine + 2)).join('\n'),
-  };
+  let head = 0;
+  while (head < lines.length && head < nextLines.length && lines[head] === nextLines[head]) head++;
+  let tail = 0;
+  while (tail < lines.length - head && tail < nextLines.length - head && lines[lines.length - 1 - tail] === nextLines[nextLines.length - 1 - tail]) tail++;
+  return { nextText: next, before: lines.slice(head, lines.length - tail), after: nextLines.slice(head, nextLines.length - tail) };
 }
 
 function makeDeleteLineEdit(lines: string[], line1: number, filePath: string): IdeConcreteTextEdit {
