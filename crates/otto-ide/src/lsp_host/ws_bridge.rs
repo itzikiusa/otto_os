@@ -1048,6 +1048,69 @@ mod root_tests {
         assert!(!zig_lsp_execution_trusted(&envs, &root_s, Some("ssh-1")));
     }
 
+    /// The UI opens a macOS `/var/…` or `/tmp/…` root (it strips `/private`) and Trust
+    /// project… saves the environment under that root's key, while the language server
+    /// checks trust and reads `zig_home` at the canonical `/private/var/…` root.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn trust_saved_under_a_symlinked_root_is_found_at_the_canonical_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("private/var/zig-repo");
+        std::fs::create_dir_all(real.join("sub-pkg")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("private/var"), tmp.path().join("var")).unwrap();
+        let opened = tmp
+            .path()
+            .join("var/zig-repo")
+            .to_string_lossy()
+            .into_owned();
+        let canon = std::fs::canonicalize(&real)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let saved = crate::types::IdeTargetSpec::local(opened.clone()).project_key();
+        assert_eq!(
+            saved,
+            crate::types::IdeTargetSpec::local(canon.clone()).project_key()
+        );
+        let envs = crate::environments::EnvironmentManager::new(tmp.path().to_path_buf());
+        envs.seed_snapshot(
+            &saved,
+            crate::types::IdeProjectEnvironment {
+                zig_home: Some("/opt/zig-0.16.0".into()),
+                env_vars: vec![crate::types::IdeEnvVarEntry {
+                    key: TRUST_ZIG_LSP_ENV.into(),
+                    value: Some("1".into()),
+                    secret: false,
+                    has_secret: false,
+                }],
+                ..Default::default()
+            },
+        );
+        let module = format!("{canon}/sub-pkg");
+        assert!(zig_lsp_execution_trusted_for_project(
+            &envs, &canon, &canon, None
+        ));
+        assert!(zig_lsp_execution_trusted_for_project(
+            &envs, &module, &canon, None
+        ));
+        for root in [&opened, &canon] {
+            assert_eq!(
+                envs.cached_project_env(root)
+                    .and_then(|e| e.zig_home)
+                    .as_deref(),
+                Some("/opt/zig-0.16.0"),
+                "{root}"
+            );
+        }
+        assert_eq!(
+            envs.cached_project_env_for_module(&module, Some(&canon))
+                .and_then(|e| e.zig_home)
+                .as_deref(),
+            Some("/opt/zig-0.16.0")
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn prepare_lsp_ws_session_enforces_kotlin_and_dotnet_trust_locally_over_ssh_and_blocks_ancestor_inheritance(

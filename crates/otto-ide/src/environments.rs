@@ -43,7 +43,7 @@ use otto_core::Result;
 use otto_state::DbPool;
 
 use crate::toolchains::system_search_dirs;
-use crate::types::{IdeEnvVarEntry, IdeProjectEnvironment, IdeShellEnvResp};
+use crate::types::{canonical_local_root, IdeEnvVarEntry, IdeProjectEnvironment, IdeShellEnvResp};
 
 pub(crate) use self::crud::local_env_mutation_requires_root;
 pub use self::db_store::parse_dotenv;
@@ -120,6 +120,11 @@ fn record_snapshot_into(
         env_vars: non_secret_vars,
         ..env.clone()
     };
+    // A row saved before keys were canonical (or a caller's own key) may name a symlinked root.
+    let project_key: &str = &match project_key.strip_prefix("local:") {
+        Some(root) => format!("local:{}", canonical_local_root(root)),
+        None => project_key.to_string(),
+    };
     let mut guard = snapshots.write().unwrap_or_else(|e| e.into_inner());
     guard.retain(|s| s.owner_key.as_deref() != Some(project_key));
     upsert_snapshot_entry(&mut guard, project_key.to_string(), None, base_env.clone());
@@ -174,7 +179,8 @@ fn lookup_snapshot_in(
     project_key_or_root: &str,
 ) -> Option<IdeProjectEnvironment> {
     let trimmed = project_key_or_root.trim().trim_end_matches('/');
-    let local_key = format!("local:{trimmed}");
+    // A bare root finds the key `IdeTargetSpec::project_key` saved it under.
+    let local_key = format!("local:{}", canonical_local_root(trimmed));
     let guard = snapshots.read().unwrap_or_else(|e| e.into_inner());
     if let Some(exact) = guard.iter().rev().find(|s| {
         let sk = s.key.trim_end_matches('/');
@@ -507,7 +513,7 @@ impl EnvironmentManager {
         if trimmed.is_empty() {
             return None;
         }
-        let local_key = format!("local:{trimmed}");
+        let local_key = format!("local:{}", canonical_local_root(trimmed));
         let guard = self.snapshots.read().unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
@@ -579,7 +585,7 @@ impl EnvironmentManager {
             if anc_trim.is_empty() {
                 break;
             }
-            let local_key = format!("local:{anc_trim}");
+            let local_key = format!("local:{}", canonical_local_root(anc_trim));
             if let Some(found) = guard.iter().rev().find(|s| {
                 let sk = s.key.trim_end_matches('/');
                 sk == anc_trim || sk == local_key
@@ -605,7 +611,7 @@ impl EnvironmentManager {
             return Vec::new();
         }
         let cands = vec![trimmed.to_string()];
-        let local_key = format!("local:{trimmed}");
+        let local_key = format!("local:{}", canonical_local_root(trimmed));
         let guard = self.snapshots.read().unwrap_or_else(|e| e.into_inner());
         if let Some(exact) = guard.iter().rev().find(|s| {
             let sk = s.key.trim_end_matches('/');
