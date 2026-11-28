@@ -121,6 +121,10 @@
     maximize: 'M6 2.5H2.5V6M10 2.5h3.5V6M6 13.5H2.5V10M10 13.5h3.5V10',
     minimize: 'M2.5 6H6V2.5M13.5 6H10V2.5M2.5 10H6v3.5M13.5 10H10v3.5',
     info: 'M8 2.5a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11ZM8 7.5v4M8 5.5v.5',
+    // Help: a question mark in the same 5.5 circle as info.
+    help: 'M8 2.5a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11ZM6.4 6.6a1.6 1.6 0 1 1 2.4 1.4c-.5.3-.8.7-.8 1.2v.3M8 11v.5',
+    // Sliders (customize): two rails, each with a short knob.
+    sliders: 'M2.5 5h11M2.5 11h11M10 3.5v3M6 9.5v3',
     // triangle + "!" — warnings, cautions, failed-but-recoverable states
     warning: 'M8 2.3 14.2 13.2H1.8L8 2.3ZM8 6.6v3M8 11.3v.1',
     link: 'M6.5 9.5a3.5 3.5 0 0 0 4.95 0l1.5-1.5a3.5 3.5 0 0 0-4.95-4.95l-.88.88M9.5 6.5a3.5 3.5 0 0 0-4.95 0l-1.5 1.5a3.5 3.5 0 0 0 4.95 4.95l.88-.88',

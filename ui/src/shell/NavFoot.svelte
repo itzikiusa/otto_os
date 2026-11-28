@@ -54,10 +54,10 @@
         title="Help"
         aria-label="Help"
       >
-        <Icon name="info" size={16} />
+        <Icon name="help" size={16} />
       </button>
       <button class="foot-btn" onclick={() => ui.toggleSidebarEdit()} title="Customize sidebar" aria-label="Customize sidebar" data-testid="sidebar-edit-toggle">
-        <Icon name="edit" size={16} />
+        <Icon name="sliders" size={16} />
       </button>
       <button
         class="foot-btn"

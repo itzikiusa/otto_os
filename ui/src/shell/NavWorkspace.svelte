@@ -1,7 +1,7 @@
 <script lang="ts">
   // The workspace switcher at the top of the Navigator (it replaced the
   // Workspaces section at the bottom): the current workspace as a tile, its
-  // name and a second line (live activity, else its folder). Click = the
+  // name and its folder. Click = the
   // switcher menu — switch (recents first, filterable once the list is
   // long), manage the current one, add, removed ones; right-click / long
   // press = the current workspace's own menu. A dot says ANOTHER workspace
@@ -15,16 +15,16 @@
   import { ws } from '../lib/stores/workspace.svelte';
   import { RemovedWorkspacesChunk } from './lazyDialogs';
   import { workspaceMenuItems } from './workspaceActions';
-  import { LS_WS_RECENT, activityText, parseRecent, switcherItems, workspaceActivity } from './workspaceSwitch';
+  import { LS_WS_RECENT, parseRecent, switcherItems, workspaceActivity } from './workspaceSwitch';
 
   const WS_FILTER_MIN = 5;
   let removedOpen = $state(false);
   const activity = $derived(workspaceActivity([...ws.foregroundActive, ...ws.otherWsSessions], ws.statusMap, ws.needsYou));
   const cur = $derived(ws.workspaces.find((w) => w.id === ws.currentId) ?? null);
   const elsewhere = $derived([...activity].some(([id, a]) => id !== ws.currentId && a.needs > 0));
-  const sub = $derived(
-    activityText(cur ? activity.get(cur.id) : undefined) ?? (cur ? cur.root_path.replace(/^\/(Users|home)\/[^/]+/, '~') : 'Pick a workspace'),
-  );
+  /** The folder, home as ~. Activity lives only in the Now block (one source,
+   *  one number); the line truncates from the START so the last folders show. */
+  const folder = $derived(cur ? cur.root_path.replace(/^\/(Users|home)\/[^/]+/, '~') : 'Pick a workspace');
   const ADDS = new Set(['Add workspace…', 'Removed workspaces…']);
   const curItems = (): MenuItem[] => (cur ? workspaceMenuItems(cur, () => (removedOpen = true)) : []);
 
@@ -47,7 +47,7 @@
   class="ws-switch active-ws"
   data-testid="nav-ws-switcher"
   aria-haspopup="menu"
-  aria-label={`${cur?.name ?? 'No workspace'}, ${sub}${elsewhere ? ', another workspace needs you' : ''} — switch workspace`}
+  aria-label={`${cur?.name ?? 'No workspace'}, ${folder}${elsewhere ? ', another workspace needs you' : ''} — switch workspace`}
   title={cur ? `${cur.root_path} — switch, add or manage workspaces` : 'Switch, add or manage workspaces'}
   onclick={open}
   oncontextmenu={(e) => (cur ? ctxMenu.show(e, curItems()) : open(e))}
@@ -55,7 +55,7 @@
   <span class="ws-tile" aria-hidden="true">{(cur?.name ?? '?').slice(0, 1).toUpperCase()}</span>
   <span class="ws-text">
     <span class="ws-name">{cur?.name ?? 'No workspace'}</span>
-    <span class="ws-sub">{sub}</span>
+    <span class="ws-sub" dir="rtl"><bdi dir="ltr">{folder}</bdi></span>
   </span>
   {#if elsewhere}<span class="ws-dot" aria-hidden="true"></span>{/if}
   <span class="ws-chev" aria-hidden="true"><Icon name="chevronUp" size={12} /><Icon name="chevronDown" size={12} /></span>
@@ -119,9 +119,12 @@
     font-size: var(--fs-m);
     font-weight: 600;
   }
+  /* dir="rtl" puts the overflow (and its ellipsis) at the START; the <bdi>
+     keeps the path itself reading left to right. */
   .ws-sub {
     font-size: var(--fs-xs);
     color: var(--text-dim);
+    text-align: end;
   }
   .ws-dot {
     flex-shrink: 0;
