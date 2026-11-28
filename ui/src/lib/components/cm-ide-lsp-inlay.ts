@@ -104,6 +104,7 @@ class ServerInlayWidget extends WidgetType {
   toDOM(): HTMLElement {
     const el = document.createElement('span');
     el.className = this.after ? 'cm-ide-inlay-hint cm-ide-inlay-after' : 'cm-ide-inlay-hint';
+    el.dataset.source = 'lsp';
     el.textContent = this.label;
     if (this.tip) el.title = this.tip;
     return el;

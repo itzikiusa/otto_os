@@ -368,6 +368,9 @@ export function buildLspInitializationOptions(languageId: string): Record<string
     return {
       cargo: { buildScripts: { enable: false } },
       checkOnSave: true,
+      // Usage lenses ("N references", "N implementations") replace Otto's in-file count;
+      // Run / Debug stay in the gutter.
+      lens: { references: { adt: { enable: true }, method: { enable: true }, trait: { enable: true } }, run: { enable: false }, debug: { enable: false } },
       files: { excludeDirs: ['.git', 'node_modules', 'target'] },
     };
   }
