@@ -18,11 +18,12 @@
       : [{ id: 'incoming', label: 'Callers' }, { id: 'outgoing', label: 'Callees' }],
   );
   const rows = $derived(visibleNodes(ideHierarchy.roots));
+  const directionLabel = $derived(directions.find((d) => d.id === ideHierarchy.direction)?.label.toLowerCase() ?? 'entries');
   const title = $derived(ideHierarchy.kind === 'type' ? 'Type hierarchy' : 'Call hierarchy');
 
   function where(n: HierarchyNode): string {
     const at = `${ideBasename(n.entry.path)}:${n.entry.line}`;
-    if (n.depth === 0 && n.children?.length === 0) return `${at} · no ${directions.find((d) => d.id === ideHierarchy.direction)?.label.toLowerCase() ?? 'entries'}`;
+    if (n.depth === 0 && n.children?.length === 0) return `${at} · no ${directionLabel}`;
     return n.entry.sites > 1 ? `${at} · ${n.entry.sites} calls` : at;
   }
 
@@ -67,7 +68,7 @@
             testid="ide-hierarchy-row"
             onclick={() => void ide.openFile(n.entry.path, { line: n.entry.line, col: n.entry.column })}
           >
-            {#snippet trailing()}{n.loading ? 'Loading…' : where(n)}{/snippet}
+            {#snippet trailing()}{n.loading ? `Loading ${directionLabel}…` : where(n)}{/snippet}
           </SideRow>
           {#if n.open && n.error}
             <SideRow title="Couldn’t load — retry" icon="warning" depth={n.depth + 1} tip={n.error} onclick={() => void ideHierarchy.load(n)} />
