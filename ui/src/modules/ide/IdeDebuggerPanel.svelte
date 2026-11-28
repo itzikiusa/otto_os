@@ -470,7 +470,7 @@
   .dbg-loc { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
   .dbg-compact-btn { block-size: 22px; padding-block: 0; }
   .dbg-subtabs { block-size: 22px; flex-shrink: 0; }
-  .dbg-subtabs button { padding-block: 0; padding-inline: 8px; font-size: var(--fs-xs); white-space: nowrap; flex-shrink: 0; }
+  .dbg-subtabs button { block-size: auto; padding-block: 0; padding-inline: 8px; font-size: var(--fs-xs); white-space: nowrap; flex-shrink: 0; }
   .dbg-more { flex-shrink: 0; }
   .dbg-stop.is-live { color: var(--danger); }
   .dbg-pane-btn {

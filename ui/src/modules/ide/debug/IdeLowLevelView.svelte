@@ -162,7 +162,8 @@
   .ll { flex: 1; min-block-size: 0; min-inline-size: 0; display: flex; flex-direction: column; }
   .ll-bar { display: flex; align-items: center; gap: 6px; padding-block: 4px; padding-inline: 8px; border-block-end: 1px solid var(--border); flex-wrap: wrap; }
   .ll-tabs { block-size: 22px; }
-  .ll-tabs button { padding-block: 0; padding-inline: 8px; font-size: var(--fs-xs); }
+  /* The buttons fill the 22px track (the shared 22px button would hang out of it). */
+  .ll-tabs button { block-size: auto; padding-block: 0; padding-inline: 8px; font-size: var(--fs-xs); }
   .ll-title { font-size: var(--fs-xs); font-weight: 600; }
   .ll-form { display: flex; align-items: center; gap: 4px; min-inline-size: 0; }
   .ll-addr { inline-size: 220px; max-inline-size: 50vw; block-size: 24px; font-size: var(--fs-xs); }
