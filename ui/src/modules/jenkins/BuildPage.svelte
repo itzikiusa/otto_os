@@ -16,6 +16,7 @@
   import StageGraph from './StageGraph.svelte';
   import BuildLog from './BuildLog.svelte';
   import { buildStatus, durationText } from './jenkinsModel';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
 
   interface Props {
     controller: string;
@@ -68,6 +69,13 @@
     onstage(s);
   }
 
+  /** The build switcher: the header's menu button, not a native select (redesign.md "HeaderChrome"). */
+  function pickBuild(e: MouseEvent): void {
+    const list = builds.some((b) => b.number === d.number) ? builds : [d, ...builds];
+    const items = list.map((b) => ({ label: `#${b.number} · ${buildStatus(b).label}`, checked: b.number === d.number, action: () => (b.number !== d.number ? onpick(b.number) : undefined) }));
+    ctxMenu.show(e, items, { filter: list.length > 8, filterPlaceholder: 'Find a build' });
+  }
+
   async function download(a: { file_name: string; relative_path: string }): Promise<void> {
     try {
       downloadBlobUrl(await authedBlobUrl(jenkinsApi.artifactPath(controller, job, d.number, a.relative_path)), a.file_name);
@@ -80,11 +88,7 @@
 <div class="build" data-testid="jk-build" data-number={d.number} data-result={st.key}>
   <div class="head">
     <StatusBadge status={st} testid="jk-build-status" />
-    <select class="input num" aria-label="Build" value={d.number} onchange={(e) => onpick(Number(e.currentTarget.value))} data-testid="jk-build-pick">
-      {#each builds.some((b) => b.number === d.number) ? builds : [d, ...builds] as b (b.number)}
-        <option value={b.number}>#{b.number} · {buildStatus(b).label}</option>
-      {/each}
-    </select>
+    <button type="button" class="btn small ghost num" aria-haspopup="menu" aria-label="Build #{d.number}: pick another build" title="Pick a build" onclick={pickBuild} data-testid="jk-build-pick">#{d.number}<Icon name="chevronDown" size={12} /></button>
     <span class="meta" title="Duration">{durationText(elapsed)}{d.building && d.estimated_duration_ms > 0 ? ` of about ${durationText(d.estimated_duration_ms)}` : ''}</span>
     {#if d.causes.length}<span class="meta">{d.causes.join(' · ')}</span>{/if}
     {#if d.branch || d.revision}
@@ -205,8 +209,7 @@
     margin-inline-start: auto;
   }
   .num {
-    width: auto;
-    max-width: 180px;
+    font-weight: 600;
     font-variant-numeric: tabular-nums;
   }
   .meta {

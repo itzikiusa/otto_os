@@ -148,7 +148,7 @@ test('a seeded cluster renders as a card and opens into a workspace that survive
   await expect(page.getByTestId('k8s-kinds')).toBeVisible();
   await expect(page.getByTestId('k8s-kinds').getByRole('button', { name: /^Pods/ })).toBeVisible();
   await expect(page.getByTestId('k8s-ns-picker')).toBeVisible();
-  await expect(page.getByTestId('k8s-cluster-switcher')).toHaveValue(clusterId!);
+  await expect(page.getByTestId('k8s-cluster-switcher')).toHaveAttribute('data-value', clusterId!);
   // The resource load fails → a visible error state (not a blank/loading-forever table).
   await expect(page.getByTestId('k8s-table-error')).toBeVisible({ timeout: 45_000 });
   await expect(page.getByTestId('k8s-table-error')).toContainText(/Couldn’t load pods/i);

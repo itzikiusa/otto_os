@@ -180,7 +180,8 @@ test('a secret-looking parameter is redacted on the page, for agents and in the 
   }, ctl);
   await openPage(page, 'jenkins');
   await page.getByTestId('jk-job-team/app').click();
-  await page.getByTestId('jk-build-pick').selectOption(String(n));
+  await page.getByTestId('jk-build-pick').click();
+  await page.getByRole('menuitemcheckbox', { name: new RegExp(`^#${n} ·`) }).click();
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', String(n), { timeout: 30_000 });
   await expect(page.getByTestId('jk-build')).toContainText('GREETING=');
   await expect(page.getByTestId('jk-build')).not.toContainText(SECRET);

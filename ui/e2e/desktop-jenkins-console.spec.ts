@@ -220,7 +220,8 @@ test('rebuilds a build with the same parameters', async ({ page }) => {
   await page.addInitScript((id) => localStorage.setItem('otto.lastSelection.jenkins.controller', id), ids.builder);
   await openPage(page, 'jenkins');
   await page.getByTestId('jk-job-team/app').click();
-  await page.getByTestId('jk-build-pick').selectOption(String(succeeded));
+  await page.getByTestId('jk-build-pick').click();
+  await page.getByRole('menuitemcheckbox', { name: new RegExp(`^#${succeeded} ·`) }).click();
   const build = page.getByTestId('jk-build');
   await expect(build).toHaveAttribute('data-number', String(succeeded));
   await page.getByRole('button', { name: 'More actions' }).click();

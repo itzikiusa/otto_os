@@ -173,6 +173,10 @@
   function switchCluster(id: string): void {
     if (id && id !== cluster.id) router.go(`kubernetes/${encodeURIComponent(id)}`);
   }
+  /** The cluster switcher: the header's menu button (redesign.md "HeaderChrome"). */
+  function pickCluster(e: MouseEvent): void {
+    ctxMenu.show(e, k8s.clusters.map((c) => ({ label: c.name, checked: c.id === cluster.id, action: () => switchCluster(c.id) })), { filter: k8s.clusters.length > 8, filterPlaceholder: 'Find a cluster' });
+  }
 
   // --- data loading ---------------------------------------------------------------
   // Reload whenever (cluster, kind, namespace) changes; the load itself is
@@ -381,9 +385,9 @@
     <span class="dot" style="background:{cluster.color || 'var(--accent)'}"></span>
   {/snippet}
   {#snippet titleContent()}
-    <select class="input cluster-sel" aria-label="Cluster" value={cluster.id} onchange={(e) => switchCluster((e.currentTarget as HTMLSelectElement).value)} data-testid="k8s-cluster-switcher">
-      {#each k8s.clusters as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
-    </select>
+    <button type="button" class="btn small ghost cluster-sel" aria-haspopup="menu" aria-label="Cluster: {cluster.name}" title="Switch cluster" data-value={cluster.id} onclick={pickCluster} data-testid="k8s-cluster-switcher">
+      <span class="cluster-name" dir="auto">{cluster.name}</span><Icon name="chevronDown" size={12} />
+    </button>
   {/snippet}
   {#snippet badge()}
     <EnvBadge env={cluster.environment} />
@@ -594,9 +598,14 @@
     flex-shrink: 0;
   }
   .cluster-sel {
-    max-width: 220px;
-    font: inherit;
+    max-width: 240px;
     font-weight: 600;
+  }
+  .cluster-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .ver {
     font-size: var(--fs-xs);
