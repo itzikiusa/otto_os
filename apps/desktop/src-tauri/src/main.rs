@@ -117,6 +117,7 @@ fn main() {
                     }
                     "quit" => quit::quit_app(app, "menu quit"),
                     updater::MENU_ID => updater::on_menu(app),
+                    updater::RESTART_MENU_ID => updater::on_restart_menu(app),
                     "emoji-palette" => {
                         #[cfg(target_os = "macos")]
                         {
@@ -311,7 +312,7 @@ fn main() {
             shortcuts::init(app.handle());
 
             // Updates: finish an interrupted install, then (release builds
-            // only) check 60 s after launch and every 6 h.
+            // only) check 60 s after launch and every 30 min.
             updater::init(app.handle());
 
             // Ensure the daemon is up in the background; the SPA polls /health
@@ -446,6 +447,8 @@ fn build_menu(app: &tauri::App) -> tauri::Result<()> {
             &MenuItem::with_id(handle, "quit", "Quit Otto", true, Some("Cmd+Q"))?,
         ],
     )?;
+    // The updater adds "Restart to Update to <version>" here while one is staged.
+    updater::attach_menu(&app_menu);
 
     let file_menu = Submenu::with_items(
         handle,

@@ -1,5 +1,5 @@
 //! Updates for release builds: check the manifest (60 s after launch, every
-//! 6 h, and on Otto ▸ Check for Updates…), download + minisign-verify (the
+//! 30 min, and on Otto ▸ Check for Updates…), download + minisign-verify (the
 //! updater plugin's `restore_update` / `verify`, version bound), stage and
 //! codesign-check the bundle, then — only when the person clicks Restart —
 //! hand over to the detached finisher and quit. "Install updates
@@ -29,11 +29,15 @@ pub use finish::LastResult;
 
 pub const EVENT: &str = "otto://update";
 pub const MENU_ID: &str = "check-updates";
+/// Otto ▸ Restart to Update to <version>, present only while an update is staged.
+pub const RESTART_MENU_ID: &str = "restart-update";
 /// The only place a release copy updates itself in.
 const INSTALL_PATH: &str = "/Applications/Otto.app";
 const META_URL: &str = "http://127.0.0.1:7700/api/v1/meta";
 const FIRST_CHECK: Duration = Duration::from_secs(60);
-const EVERY: Duration = Duration::from_secs(6 * 3600);
+/// A check is one small manifest read; a busy updater (downloading, staged)
+/// skips the tick, and a failed check is retried at the next one.
+const EVERY: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -497,7 +501,51 @@ fn with<T>(f: impl FnOnce(&mut Inner) -> T) -> Option<T> {
 
 fn publish(app: &AppHandle) {
     if let Some(state) = with(|i| i.state.clone()) {
+        // On the main thread: a menu call from here would block on it.
+        let (h, label) = (app.clone(), restart_label(&state));
+        let _ = app.run_on_main_thread(move || sync_restart_menu(&h, label));
         let _ = app.emit(EVENT, state);
+    }
+}
+
+/// The Otto menu (set once by `build_menu`) and the restart item while shown.
+static APP_MENU: OnceLock<tauri::menu::Submenu<tauri::Wry>> = OnceLock::new();
+static RESTART_ITEM: Mutex<Option<(String, tauri::menu::MenuItem<tauri::Wry>)>> = Mutex::new(None);
+
+pub fn attach_menu(menu: &tauri::menu::Submenu<tauri::Wry>) {
+    let _ = APP_MENU.set(menu.clone());
+}
+
+/// "Restart to Update to <version>" while an update is staged, else none.
+fn restart_label(s: &UpdateState) -> Option<String> {
+    let v = s.version.as_deref().filter(|_| s.phase == Phase::Staged)?;
+    Some(format!("Restart to Update to {v}"))
+}
+
+/// Show / rename / remove the restart item right under Check for Updates….
+fn sync_restart_menu(app: &AppHandle, label: Option<String>) {
+    let Some(menu) = APP_MENU.get() else { return };
+    let mut item = RESTART_ITEM.lock().unwrap_or_else(|p| p.into_inner());
+    match (label, item.take()) {
+        (Some(l), Some((shown, it))) => {
+            if shown != l {
+                let _ = it.set_text(&l);
+            }
+            *item = Some((l, it));
+        }
+        (Some(l), None) => {
+            let made = tauri::menu::MenuItem::with_id(app, RESTART_MENU_ID, &l, true, None::<&str>);
+            if let Ok(it) = made {
+                // About (0), Check for Updates… (1), then this.
+                if menu.insert(&it, 2).is_ok() {
+                    *item = Some((l, it));
+                }
+            }
+        }
+        (None, Some((_, it))) => {
+            let _ = menu.remove(&it);
+        }
+        (None, None) => {}
     }
 }
 
@@ -786,16 +834,24 @@ fn restart(app: &AppHandle) -> Result<(), String> {
 /// Otto ▸ Check for Updates…: bring the main window forward (also when
 /// hidden or minimized), ask its SPA to open the update dialog, and check.
 pub fn on_menu(app: &AppHandle) {
-    let _ = crate::popout::open_in_otto(app.clone(), None);
-    if let Some(win) = crate::windows::primary_window(app) {
-        let _ = app.emit_to(
-            tauri::EventTarget::webview(win.label()),
-            "otto://menu",
-            MENU_ID,
-        );
-    }
+    tell_main(app, MENU_ID);
     let handle = app.clone();
     tauri::async_runtime::spawn(async move { check(&handle, true).await });
+}
+
+/// Otto ▸ Restart to Update to <version>: the main window's SPA counts what
+/// keeps running, confirms once, then calls `update_restart`.
+pub fn on_restart_menu(app: &AppHandle) {
+    tell_main(app, RESTART_MENU_ID);
+}
+
+/// Bring the main window forward (also when hidden or minimized) and hand
+/// its SPA the menu id.
+fn tell_main(app: &AppHandle, id: &str) {
+    let _ = crate::popout::open_in_otto(app.clone(), None);
+    if let Some(win) = crate::windows::primary_window(app) {
+        let _ = app.emit_to(tauri::EventTarget::webview(win.label()), "otto://menu", id);
+    }
 }
 
 fn snapshot() -> UpdateState {
@@ -1281,5 +1337,37 @@ mod tests {
         assert_eq!(begin_restart(&mut st).as_deref(), Some("1.0.1"));
         assert_eq!(st.phase, Phase::Restarting);
         assert_eq!(begin_restart(&mut st), None);
+    }
+
+    /// Otto ▸ Restart to Update to <version> exists only while an update is staged.
+    #[test]
+    fn the_restart_menu_item_is_there_only_while_staged() {
+        let at = |phase| {
+            restart_label(&UpdateState {
+                phase,
+                version: Some("0.7.2".into()),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            at(Phase::Staged).as_deref(),
+            Some("Restart to Update to 0.7.2")
+        );
+        for p in [
+            Phase::Idle,
+            Phase::Checking,
+            Phase::UpToDate,
+            Phase::Available,
+            Phase::Downloading,
+            Phase::Restarting,
+            Phase::Error,
+        ] {
+            assert_eq!(at(p), None, "{p:?}");
+        }
+        let unknown = UpdateState {
+            phase: Phase::Staged,
+            ..Default::default()
+        };
+        assert_eq!(restart_label(&unknown), None);
     }
 }
