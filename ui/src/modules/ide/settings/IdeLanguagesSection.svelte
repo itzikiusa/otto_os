@@ -251,11 +251,11 @@
   <div class="lg-sec" data-testid="ide-settings-lang-kotlin">
     <div class="lg-card">
       <div class="lg-head-row">
-        <span class="lg-title">Kotlin SDK (kotlinc / kotlin-language-server / JDWP)</span>
+        <span class="lg-title">Kotlin SDK (kotlinc / Kotlin LSP / JDWP)</span>
         {#if kotlinEco?.lsp_status || kotlinEco?.lsp}
           {@const lsp = kotlinEco.lsp_status ?? kotlinEco.lsp!}
           {@const ok = Boolean(lsp.available ?? lsp.installed)}
-          <Badge tone={ok ? 'ok' : 'neutral'} variant="outline" label={ok ? 'kotlin-language-server ✓' : 'kotlin-language-server missing'} />
+          <Badge tone={ok ? 'ok' : 'neutral'} variant="outline" label={ok ? `${lsp.name} ✓` : 'Kotlin LSP missing'} />
         {/if}
         {#if kotlinEco?.dap_status || kotlinEco?.dap}
           {@const dap = kotlinEco.dap_status ?? kotlinEco.dap!}
@@ -348,6 +348,10 @@
           <option value="">Default rustup toolchain (stable)</option>
           {#each rustEco?.installed ?? [] as sdk (sdk.path)}<option value={sdk.version}>{sdk.version} ({sdk.path})</option>{/each}
         </select>
+      </div>
+      <div class="lg-switch-row">
+        <Switch checked={ideSettings.draft.rustClippyCheck} label="Check with Clippy on save" onchange={(v) => (ideSettings.draft.rustClippyCheck = v)} />
+        <span class="lg-sub">rust-analyzer runs <code>cargo clippy</code> instead of <code>cargo check</code>; its lints show in Problems</span>
       </div>
     </div>
   </div>

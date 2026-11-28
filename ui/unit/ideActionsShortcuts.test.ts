@@ -20,7 +20,7 @@ import {
 import { loadSource } from './sourceHarness.ts';
 
 const ROWS = IDE_SHORTCUTS as readonly IdeShortcutRow[];
-const PRESETS: IdeKeymapPreset[] = ['jetbrains', 'standard'];
+const PRESETS: IdeKeymapPreset[] = ['jetbrains', 'standard', 'vim'];
 const src = (rel: string) => readFileSync(new URL(`../src/${rel}`, import.meta.url), 'utf8');
 
 class FakeEl {
@@ -40,7 +40,7 @@ function shell(preset: IdeKeymapPreset, session: boolean) {
   const calls: string[] = [];
   const record = (name: string) => (..._args: unknown[]) => { calls.push(name); return Promise.resolve(); };
   const data: Record<string, unknown> = {
-    activePath: '/repo/main.go', cursorInfo: { line: 3, col: 1 }, keymapPreset: preset,
+    activePath: '/repo/main.py', cursorInfo: { line: 3, col: 1 }, keymapPreset: preset,
     activeDebug: session ? { state: 'paused' } : null, searchEverywhereOpen: false,
     canNavigateBack: true, canNavigateForward: true, target: { root: '/repo' },
   };
@@ -53,6 +53,7 @@ function shell(preset: IdeKeymapPreset, session: boolean) {
       openGoToSymbol: record('openGoToSymbol'), openRecentFiles: record('openRecentFiles'),
     },
     '../store/ideAgentController.svelte': { ideAgent: { markSelectionFromEditor: record('markSelection'), openInlineEdit: record('openInlineEdit') } },
+    '../console/ideConsoleOpen': { isPythonFile: (p: string) => /\.py$/.test(p), openPythonConsole: record('openPythonConsole') },
     './ideShortcuts': shortcutsModule,
   }, { Element: FakeEl, window: { location: { reload: record('reload') }, dispatchEvent: record('dispatchEvent') }, CustomEvent: class {} });
   return { mod, calls, data };
@@ -106,7 +107,7 @@ test('every editor chord of every preset is bound in the CodeMirror keymap', () 
   };
   const fromChord = (c: IdeChord) => norm([c.mod && 'Mod', c.ctrl && 'Ctrl', c.alt && 'Alt', c.shift && 'Shift', c.key].filter(Boolean).join('-'));
   for (const preset of PRESETS) {
-    const bound = new Set(buildIdeKeymapSpecs(preset, () => ({})).map((s) => norm(String(s.key))));
+    const bound = new Set(buildIdeKeymapSpecs(preset === 'standard' ? 'standard' : 'jetbrains', () => ({})).map((s) => norm(String(s.key))));
     for (const row of ROWS.filter((r) => r.scope === 'editor')) {
       for (const chord of preset === 'standard' ? row.standard : row.jetbrains) {
         assert.ok(bound.has(fromChord(chord)), `${preset} ${ideChordLabel(chord)} (${row.id}) is not in the editor keymap`);
@@ -204,4 +205,37 @@ test('labels: macOS modifier order and every chord listed', () => {
   assert.equal(ideShortcutLabel('terminal', 'standard'), '⌃`');
   assert.equal(ideShortcutLabel('stepOver', 'jetbrains'), 'F8');
   assert.equal(ideShortcutLabels('stepOver', 'jetbrains'), 'F8 / ⌃⌥↓');
+});
+
+// rc.7 should #6: Vim edits like Vim and keeps the JetBrains chords (IdeaVim's way), so
+// ⌘1 / ⌘B / ⌥⌘B / ⌘J mean in Vim what they mean in JetBrains.
+test('Vim keeps every JetBrains chord, and only "vim" / "standard" leave the default', () => {
+  for (const row of ROWS) assert.deepEqual(shortcutsModule.ideShortcutChords(row.id as never, 'vim'), row.jetbrains, row.id);
+  assert.equal(shortcutsModule.ideKeymapPresetOf('vim'), 'vim');
+  assert.equal(shortcutsModule.ideKeymapPresetOf('standard'), 'standard');
+  assert.equal(shortcutsModule.ideKeymapPresetOf('emacs'), 'jetbrains');
+  const { mod, calls } = shell('vim', false);
+  for (const key of ['j', 'b']) {
+    assert.equal(mod.handleIdeChord(press({ key, mod: true }, new FakeEl('DIV')), false, () => calls.push('toggleExplorer'), () => {}), false, `⌘${key.toUpperCase()} goes on to the app / the editor`);
+  }
+  assert.equal(mod.handleIdeChord(press({ key: '1', mod: true }, new FakeEl('DIV')), false, () => calls.push('toggleExplorer'), () => {}), true);
+  assert.deepEqual(calls, ['toggleExplorer']);
+});
+
+// rc.7 should #5: ⌥⇧E (PyCharm's key) sends a .py file's selection to the Python console.
+test('⌥⇧E runs the selection in the Python console from a .py file only', () => {
+  const row = ROWS.find((r) => r.id === 'executeInConsole')!;
+  for (const preset of PRESETS) {
+    const py = shell(preset, false);
+    const e = press(row.jetbrains[0], new FakeEl('DIV', ['cm-content']));
+    py.mod.handleIdeWindowKeyDown(e, false, () => {});
+    assert.equal(e.defaultPrevented, true, preset);
+    assert.ok(py.calls.includes('openPythonConsole'), preset);
+    const go = shell(preset, false);
+    go.data.activePath = '/repo/main.go';
+    const e2 = press(row.jetbrains[0], new FakeEl('DIV', ['cm-content']));
+    go.mod.handleIdeWindowKeyDown(e2, false, () => {});
+    assert.equal(e2.defaultPrevented, false, `${preset}: a Go file keeps ⌥⇧E`);
+    assert.ok(!go.calls.includes('openPythonConsole'));
+  }
 });

@@ -168,7 +168,7 @@ test('Deterministic Quick Fixes generate concrete text edits and live diff previ
   assert.ok(importList);
   const javaPreview = previewConcreteEdits(javaDoc, importList.edits);
   assert.ok(javaPreview.nextText.includes('import java.util.List;'));
-  assert.ok(javaPreview.afterSnippet.includes('import java.util.List;'));
+  assert.ok(javaPreview.after.includes('import java.util.List;'));
 
   // 2. Go missing stdlib import (`fmt.Println`) + `if err != nil`
   const goDoc = 'package main\n\nfunc main() {\n\tfmt.Println("hi")\n\terr := run()\n}\n';
@@ -414,4 +414,14 @@ test('editOffset: an EOF insert on a file without a trailing newline appends ins
   assert.equal(editOffset(multi, 2, 2), 4);
   const edits = [{ start_line: 2, start_col: 1, end_line: 2, end_col: 1, new_text: '\nimport "fmt"\n' }];
   assert.equal(previewConcreteEdits('package main', edits).nextText, 'package main\nimport "fmt"\n');
+});
+
+test('the ⌥⏎ preview lists only the lines the edit changes in the live buffer', () => {
+  // ESLint's "Fix this prefer-const problem" on a buffer whose last two lines are unsaved.
+  const buffer = 'let total = 1;\nconsole.log(total);\nconst a = 2;\nconsole.log(a);\n';
+  const fix = previewConcreteEdits(buffer, [{ path: '/p/x.js', start_line: 1, start_col: 1, end_line: 1, end_col: 4, new_text: 'const' }]);
+  assert.deepEqual([fix.before, fix.after], [['let total = 1;'], ['const total = 1;']]);
+  // A "disable for this line" comment adds one line and removes none.
+  const disable = previewConcreteEdits(buffer, [{ path: '/p/x.js', start_line: 1, start_col: 1, end_line: 1, end_col: 1, new_text: '// eslint-disable-next-line prefer-const\n' }]);
+  assert.deepEqual([disable.before, disable.after], [[], ['// eslint-disable-next-line prefer-const']]);
 });

@@ -50,7 +50,7 @@
   const OWN = new Set(['agent_prompt', 'git_pr', 'git_checkout', 'script', 'post_review_comments', 'condition', 'check', 'review_run']);
 </script>
 
-<div class="si" data-testid="wf-inspector" data-node-id={node.id}>
+<div class="si" data-testid="wf-step-inspector" data-node-id={node.id}>
   <p class="si-kind"><Icon name={nodeIcon(node.kind)} size={12} />{kindWord}{#if file && AGENT_KINDS.includes(node.kind)}{' · writes '}{file}{/if}</p>
   <label class="si-name-l" for="{ids}-name">Name</label>
   <input dir="auto" id="{ids}-name" class="si-name" type="text" value={node.name} oninput={(e) => { const v = e.currentTarget.value; onedit((n) => (n.name = v)); }} />

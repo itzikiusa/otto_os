@@ -12,9 +12,10 @@ import {
   EditorSelection, EditorState, Prec,
   type ChangeSpec, type Extension, type SelectionRange,
 } from '@codemirror/state';
-import { EditorView, keymap, type KeyBinding } from '@codemirror/view';
+import { closeHoverTooltips, EditorView, keymap, type KeyBinding } from '@codemirror/view';
 import type { IdeDiagnostic, IdeGutterItem } from '../api/types.ts';
 import type { IdeEditorSelectionRange } from './cm-ide-git-and-agent.ts';
+import type { RefactorChord } from './cm-ide-lsp-actions.ts';
 import { applyConcreteEditsToView, computeDeterministicQuickFixes } from './cm-ide-quickfix.ts';
 import { applyClientQuickFix, getIdeQuickFixesAtLine } from './cm-ide-semantic.ts';
 
@@ -33,6 +34,7 @@ const EXT_TO_LSP_LANG: Record<string, string> = {
   svelte: 'svelte', vue: 'vue', cs: 'csharp', csx: 'csharp', fs: 'fsharp', fsx: 'fsharp', fsi: 'fsharp',
   sh: 'shellscript', bash: 'shellscript', zsh: 'shellscript', bats: 'shellscript',
   yaml: 'yaml', yml: 'yaml', graphql: 'graphql', gql: 'graphql', proto: 'protobuf',
+  groovy: 'jenkinsfile', jenkinsfile: 'jenkinsfile',
 };
 
 /**
@@ -71,6 +73,7 @@ export function lspLanguageIdFor(filePath: string, ideMode: boolean, language?: 
   const clean = filePath.split('?')[0];
   const base = clean.slice(clean.lastIndexOf('/') + 1);
   if (base.toLowerCase().endsWith('.component.html')) return 'angular';
+  if (base.toLowerCase() === 'jenkinsfile') return 'jenkinsfile';
   const dot = base.lastIndexOf('.');
   const ext = dot < 0 ? '' : base.slice(dot + 1).toLowerCase();
   if (ext === 'csv' || ext === 'tsv') return null;
@@ -94,7 +97,8 @@ export interface IdeEditorCallbacks {
   onJumpSymbol?: ((delta: -1 | 1) => void) | null;
   onNavigateBack?: (() => void) | null;
   onNavigateForward?: (() => void) | null;
-  onQuickFix?: ((ctx: { line: number; column: number; symbol?: string; clientX?: number; clientY?: number }) => void) | null;
+  /** `refactor`: a refactoring chord (⌥⌘V / ⌥⌘C / ⌥⌘M / ⌥⌘N) asks for that server action. */
+  onQuickFix?: ((ctx: { line: number; column: number; symbol?: string; clientX?: number; clientY?: number; refactor?: RefactorChord }) => void) | null;
   onRenameSymbol?: ((ctx: { line: number; column: number; symbol: string; newName?: string }) => void) | null;
   onFormat?: (() => void) | null;
   onToggleBlame?: (() => void) | null;
@@ -102,6 +106,10 @@ export interface IdeEditorCallbacks {
   onAgentAction?: ((mode: 'chat' | 'inline', sel: IdeEditorSelectionRange) => void) | null;
   onPasteFromHistory?: (() => void) | null;
   onGoToLine?: (() => void) | null;
+  /** The IDE's save of this file (Vim `:w`). */
+  onSave?: (() => void) | null;
+  /** A Python file: run the selection (or the line) in the Python console. */
+  onConsoleAction?: ((sel: IdeEditorSelectionRange) => void) | null;
 }
 
 export type IdeDiveHandler = (
@@ -298,6 +306,9 @@ export function buildIdeKeymapSpecs(
 
   const runDive = (v: EditorView, mode: 'definition' | 'implementation'): boolean => {
     const cbs = getCallbacks();
+    // The jump may show another file in this view: a hover card left on the old text would be
+    // measured against the new one (RangeError: Invalid position … in document of length …).
+    v.dispatch({ effects: closeHoverTooltips });
     if (mode === 'definition' && !cbs.onDefinitionJump) return false;
     if (mode === 'implementation' && !cbs.onImplementationJump && !cbs.onDefinitionJump) return false;
     if (diveAtPos) {
@@ -342,12 +353,18 @@ export function buildIdeKeymapSpecs(
     return false;
   };
 
-  const runQuickFix = (v: EditorView): boolean => {
+  // The language server's call hierarchy at the caret, in the Usages dock (ideEditorWindowEvents.ts).
+  const callHierarchy = (v: EditorView): boolean => {
+    v.dom.dispatchEvent(new CustomEvent('otto:ide-hierarchy', { bubbles: true, detail: { kind: 'call' } }));
+    return true;
+  };
+
+  const runQuickFix = (v: EditorView, refactor?: RefactorChord): boolean => {
     const cb = getCallbacks().onQuickFix;
-    if (!cb) return applyFirstFix(v);
+    if (!cb) return refactor ? false : applyFirstFix(v);
     const i = wordAtCursor(v.state);
     const c = v.coordsAtPos(v.state.selection.main.head);
-    cb({ line: i.line, column: i.column, symbol: i.word || undefined, clientX: c?.left, clientY: c?.bottom });
+    cb({ line: i.line, column: i.column, symbol: i.word || undefined, clientX: c?.left, clientY: c?.bottom, refactor });
     return true;
   };
 
@@ -417,6 +434,11 @@ export function buildIdeKeymapSpecs(
       },
     },
     { key: 'Alt-Enter', run: runQuickFix },
+    // JetBrains' Introduce Variable / Constant, Extract Method and Inline: the server's action of that kind.
+    { key: 'Alt-Mod-v', run: (v) => runQuickFix(v, 'variable') },
+    { key: 'Alt-Mod-c', run: (v) => runQuickFix(v, 'constant') },
+    { key: 'Alt-Mod-m', run: (v) => runQuickFix(v, 'function') },
+    { key: 'Alt-Mod-n', run: (v) => runQuickFix(v, 'inline') },
     { key: 'Alt-Shift-Enter', run: applyFirstFix },
     { key: 'Shift-F6', run: renameSymbol },
     { key: 'Mod-Alt-l', run: reformat },
@@ -466,6 +488,8 @@ export function buildIdeKeymapSpecs(
           },
           { key: 'Mod-d', run: duplicateLineOrSelection },
           { key: 'Mod-Backspace', run: deleteLine },
+          // Before CodeMirror's macOS ⌃⌥H (delete word backward).
+          { key: 'Ctrl-Alt-h', run: callHierarchy },
         ]
       : [
           // The Standard preset's editor rows of shell/ideShortcuts.ts (ideActionsShortcuts.test.ts holds them in step).
@@ -473,6 +497,7 @@ export function buildIdeKeymapSpecs(
           { key: 'Shift-Mod-d', run: duplicateLineOrSelection },
           { key: 'Shift-Mod-k', run: deleteLine },
           { key: 'Mod-.', run: runQuickFix },
+          { key: 'Alt-Shift-h', run: callHierarchy },
         ]),
   ];
 }

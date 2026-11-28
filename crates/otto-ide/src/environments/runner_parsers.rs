@@ -196,7 +196,7 @@ impl IncrementalTestTracker {
                 let r = round_pct(pct);
                 self.go_has_total = true;
                 self.coverage_pct = Some(r);
-                self.coverage_summary = Some(format!("{}% statements", format_pct(r)));
+                self.coverage_summary = Some(format!("{r:.1}% statements"));
                 return;
             }
         }
@@ -211,8 +211,7 @@ impl IncrementalTestTracker {
                             self.go_cov_count += 1;
                             let avg = round_pct(self.go_cov_sum / (self.go_cov_count as f64));
                             self.coverage_pct = Some(avg);
-                            self.coverage_summary =
-                                Some(format!("{}% statements", format_pct(avg)));
+                            self.coverage_summary = Some(format!("{avg:.1}% statements"));
                         }
                         return;
                     }
@@ -224,7 +223,7 @@ impl IncrementalTestTracker {
             if let Some(pct) = parse_last_percent_token(t) {
                 let r = round_pct(pct);
                 self.coverage_pct = Some(r);
-                self.coverage_summary = Some(format!("{}% total", format_pct(r)));
+                self.coverage_summary = Some(format!("{r:.1}% total"));
                 return;
             }
         }
@@ -237,7 +236,7 @@ impl IncrementalTestTracker {
                 if let Ok(pct) = cleaned.parse::<f64>() {
                     let r = round_pct(pct);
                     self.coverage_pct = Some(r);
-                    self.coverage_summary = Some(format!("{}% statements", format_pct(r)));
+                    self.coverage_summary = Some(format!("{r:.1}% statements"));
                 }
             }
         }
@@ -246,14 +245,6 @@ impl IncrementalTestTracker {
 
 fn round_pct(v: f64) -> f64 {
     (v.clamp(0.0, 100.0) * 10.0).round() / 10.0
-}
-
-fn format_pct(v: f64) -> String {
-    if (v - v.round()).abs() < 1e-6 {
-        format!("{:.1}", v)
-    } else {
-        format!("{v:.1}")
-    }
 }
 
 fn parse_last_percent_token(line: &str) -> Option<f64> {

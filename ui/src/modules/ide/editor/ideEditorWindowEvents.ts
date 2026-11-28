@@ -4,10 +4,15 @@
 
 import type { IdeDiagnostic } from '../../../lib/api/types';
 import type * as CmIdeMod from '../../../lib/components/cm-ide-extensions';
+import type { EditorView } from '@codemirror/view';
+import type { MenuItem } from '../../../lib/contextmenu.svelte';
 import { IDE_PREFS_EVENT } from '../../../lib/components/cm-ide-prefs';
+import { setLspApplyEditSink } from '../../../lib/components/cm-ide-lsp-actions';
+import { auth } from '../../../lib/stores/auth.svelte';
 import { ide, type IdeOpenTab } from '../ideStore.svelte';
 import { extractSafeDeleteSymbol, formatSafeDeleteMessage } from './ideEditorHelpers';
 import { putIdeLocalHistoryLabel } from './ideEditorStoreBridge.svelte';
+import { loadLspMod } from '../store/ideLazyModules';
 
 export interface IdeEditorWindowEventsHost {
   onPrefsChanged: () => void;
@@ -48,8 +53,8 @@ export function attachIdeEditorWindowEvents(host: IdeEditorWindowEventsHost): ()
     host.reconnectLspClients(rootPath);
   };
   const onLspDiags = (e: Event): void => {
-    const d = (e as CustomEvent<{ path: string; diagnostics: IdeDiagnostic[] }>).detail;
-    ide.setDiagnostics(d.path, d.diagnostics);
+    const d = (e as CustomEvent<{ path: string; diagnostics: IdeDiagnostic[]; source?: string }>).detail;
+    ide.setDiagnostics(d.path, d.diagnostics, d.source);
   };
   const onGitReloaded = (e: Event): void => {
     const reloadedPath = (e as CustomEvent<{ path?: string }>).detail?.path;
@@ -97,7 +102,40 @@ export function attachIdeEditorWindowEvents(host: IdeEditorWindowEventsHost): ()
     });
   };
 
+  // A server code lens ("3 references", "1 implementation") lists what it counts.
+  const onShowLocations = (e: Event): void => {
+    const det = (e as CustomEvent<{ symbol?: string; locations?: Array<{ path: string; line: number; column: number }> }>).detail;
+    if (det?.locations?.length) void loadLspMod().then((m) => m.runShowLocations(ide, det.locations ?? [], det.symbol));
+  };
+
+  // The editor menu's Refactor ▸ lists the language server's refactorings for the selection.
+  const onServerRefactors = (e: Event): void => {
+    const det = (e as CustomEvent<{ view: EditorView; line: number; column: number; done: (rows: MenuItem[]) => void; handled: boolean }>).detail;
+    det.handled = true;
+    const path = ide.activePath ?? '';
+    void import('../../../lib/components/cm-ide-lsp-actions')
+      .then((m) => m.queryPooledLspActions(det.view, det.line, det.column, auth.isRoot && ide.target.kind === 'local'))
+      .then((acts) => det.done((acts ?? []).filter((a) => a.group === 'refactor').map((a): MenuItem => ({
+        label: a.title,
+        disabled: det.view.state.readOnly,
+        action: () => void ide.applyCodeAction(path, { id: `lsp-menu-${a.title}`, title: a.title, kind: a.kind, lsp: a }),
+      }))))
+      .catch(() => det.done([]));
+  };
+
   window.addEventListener(IDE_PREFS_EVENT, onPrefs);
+  // Call / Type Hierarchy (editor menu, ⌃⌥H, the tree's "At cursor"): from the editor that
+  // sent it, else the focused (or first) editor, at its caret.
+  const onHierarchy = (e: Event): void => {
+    const det = (e as CustomEvent<{ kind?: 'call' | 'type'; line?: number; column?: number }>).detail;
+    const kind = det?.kind;
+    if (kind !== 'call' && kind !== 'type') return;
+    const el = e.target instanceof Element ? e.target : document.querySelector('.ide-editor-area .cm-editor.cm-focused') ?? document.querySelector('.ide-editor-area .cm-editor');
+    void import('../store/ideHierarchy.svelte').then((m) => m.ideHierarchy.open(ide, kind, m.hierarchyQueryAt(el, kind, det.line, det.column)));
+  };
+
+  window.addEventListener('otto:ide-show-locations', onShowLocations);
+  window.addEventListener('otto:ide-hierarchy', onHierarchy);
   window.addEventListener('otto:ide-paste-history', onPasteHist);
   window.addEventListener('otto:ide-put-history-label', onPutLabel);
   window.addEventListener('otto:ide-apply-quickfix-edits', onApplyFixes);
@@ -108,9 +146,14 @@ export function attachIdeEditorWindowEvents(host: IdeEditorWindowEventsHost): ()
   window.addEventListener('otto:ide-open-find-in-files', onFindInFiles);
   window.addEventListener('otto:ide-repo-test-action', onRepoTestAction);
   window.addEventListener('otto:ide-editor-file-refactor', onFileRefactor);
+  window.addEventListener('otto:ide-server-refactors', onServerRefactors);
+  // A command-only code action's edit, sent back by the server, takes the same apply path.
+  setLspApplyEditSink((title, edits) => ide.applyQuickFixEdits(edits, title));
 
   return () => {
     window.removeEventListener(IDE_PREFS_EVENT, onPrefs);
+    window.removeEventListener('otto:ide-show-locations', onShowLocations);
+    window.removeEventListener('otto:ide-hierarchy', onHierarchy);
     window.removeEventListener('otto:ide-paste-history', onPasteHist);
     window.removeEventListener('otto:ide-put-history-label', onPutLabel);
     window.removeEventListener('otto:ide-apply-quickfix-edits', onApplyFixes);
@@ -121,5 +164,7 @@ export function attachIdeEditorWindowEvents(host: IdeEditorWindowEventsHost): ()
     window.removeEventListener('otto:ide-open-find-in-files', onFindInFiles);
     window.removeEventListener('otto:ide-repo-test-action', onRepoTestAction);
     window.removeEventListener('otto:ide-editor-file-refactor', onFileRefactor);
+    window.removeEventListener('otto:ide-server-refactors', onServerRefactors);
+    setLspApplyEditSink(null);
   };
 }

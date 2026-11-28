@@ -14,8 +14,8 @@ use tokio::io::BufReader;
 use super::framing;
 use super::pool::{
     Attached, LspPool, PoolKey, RssProbe, ServerIo, SpawnLaunch, Spawner, DATA_CAPACITY,
-    IDLE_TIMEOUT, LSP_RSS_BUDGET_BYTES, MAX_GLOBAL_SERVERS, MAX_SERVERS_PER_OWNER,
-    WRITE_QUEUE_MAX_BYTES,
+    IDLE_TIMEOUT, LSP_RSS_BUDGET_BYTES, MAX_ESLINT_SERVERS, MAX_GLOBAL_SERVERS,
+    MAX_SERVERS_PER_OWNER, WRITE_QUEUE_MAX_BYTES,
 };
 use super::pool_spawn::{apply_language_memory_caps, build_remote_lsp_script, JDTLS_JVM_FLAGS};
 use crate::types::IdeSshSpec;
@@ -501,6 +501,59 @@ fn language_memory_caps_set_go_java_rust_and_node_flags() {
     assert!(java_args.contains(&"-data".to_string()));
 }
 
+/// Each project's kotlin-lsp gets its own instance directory (one server per directory);
+/// fwcd's kotlin-language-server takes no such flag.
+#[test]
+fn kotlin_lsp_gets_a_system_path_per_root() {
+    let empty = BTreeMap::new();
+    let args = |cmd: &str, root: &str| -> Vec<String> {
+        let mut c = tokio::process::Command::new(cmd);
+        apply_language_memory_caps(&mut c, "kotlin", root, cmd, &[], &empty);
+        c.as_std()
+            .get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect()
+    };
+    let (a, b) = (
+        args("/tc/kotlin/bin/kotlin-lsp", "/repo-a"),
+        args("/tc/kotlin/bin/kotlin-lsp", "/repo-b"),
+    );
+    assert_eq!(a.len(), 1);
+    assert!(a[0].starts_with("--system-path=") && a[0].contains("kotlin-lsp"));
+    assert_ne!(a, b);
+    assert!(args("kotlin-language-server", "/repo-a").is_empty());
+}
+
+#[test]
+fn kotlin_lsp_heap_is_capped_unless_the_caller_sets_one() {
+    let opts = |inherited: BTreeMap<String, String>| -> Option<String> {
+        let mut c = tokio::process::Command::new("/tc/kotlin/bin/kotlin-lsp");
+        apply_language_memory_caps(
+            &mut c,
+            "kotlin",
+            "/repo-a",
+            "/tc/kotlin/bin/kotlin-lsp",
+            &[],
+            &inherited,
+        );
+        c.as_std()
+            .get_envs()
+            .find(|(k, _)| *k == "IJ_JAVA_OPTIONS")
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    };
+    assert_eq!(opts(BTreeMap::new()).as_deref(), Some("-Xmx1024m"));
+    let caller = |v: &str| BTreeMap::from([("IJ_JAVA_OPTIONS".to_string(), v.to_string())]);
+    assert_eq!(
+        opts(caller("-Dfoo=1")).as_deref(),
+        Some("-Dfoo=1 -Xmx1024m")
+    );
+    assert_eq!(
+        opts(caller("-Xmx3g")),
+        None,
+        "the caller's own heap size stands"
+    );
+}
+
 #[test]
 fn jdtls_gets_the_newest_lombok_javaagent_from_the_local_m2() {
     let m2 = tempfile::tempdir().unwrap();
@@ -649,4 +702,44 @@ async fn a_changed_cpp_toolchain_stops_only_that_projects_local_clangd() {
         4,
         "reattach spawns a new server"
     );
+}
+
+#[tokio::test]
+async fn eslint_servers_have_their_own_cap_and_never_evict_the_language_servers() {
+    let (pool, fake) = fake_pool(IDLE_TIMEOUT);
+    let lint = |root: &str| PoolKey {
+        lang: "eslint".into(),
+        ..key(root)
+    };
+    // Three open TypeScript editors fill the language-server cap.
+    let ts: Vec<Attached> = ["/t1", "/t2", "/t3"]
+        .iter()
+        .map(|r| pool.attach(key(r), "tsls", &[]).unwrap())
+        .collect();
+    let e1 = pool.attach(lint("/e1"), "eslint-ls", &[]).unwrap();
+    let e2 = pool.attach(lint("/e2"), "eslint-ls", &[]).unwrap();
+    assert_eq!(pool.live_servers(), 3 + MAX_ESLINT_SERVERS);
+    // A third package's ESLint server takes an ESLint slot, never a tsserver's.
+    drop(e1);
+    let _e3 = pool.attach(lint("/e3"), "eslint-ls", &[]).unwrap();
+    let mut live: Vec<(String, String)> = pool
+        .status_snapshot(None, None, None)
+        .servers
+        .into_iter()
+        .map(|s| (s.language, s.root))
+        .collect();
+    live.sort();
+    assert_eq!(
+        live,
+        [
+            ("eslint", "/e2"),
+            ("eslint", "/e3"),
+            ("typescript", "/t1"),
+            ("typescript", "/t2"),
+            ("typescript", "/t3"),
+        ]
+        .map(|(l, r)| (l.to_string(), r.to_string()))
+    );
+    assert_eq!(fake.spawns.load(Ordering::SeqCst), 6);
+    drop((ts, e2));
 }

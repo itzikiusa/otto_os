@@ -229,6 +229,12 @@ test('I3-03: a finished or idle run is not parked; copy for stopped/finished', (
   assert.equal(mod.parkRun({ target: { kind: 'local', root: '/w/a' }, envState: { activeRun: null, runsHistory: [] } }, 'local::/w/a', 'a', { kind: 'local', root: '/w/a' }), null);
   assert.equal(mod.runEndedCopy({ title: 'srv', label: 'alpha' }, { status: 'stopped' }).title, 'srv stopped in alpha');
   assert.equal(mod.runEndedCopy({ title: 'srv', label: 'alpha' }, { status: 'passed' }).level, 'info');
+  // A run that exited 0 failed because its tests did (cargo llvm-cov --ignore-run-fail): no "(exit 0)".
+  assert.equal(mod.runEndedCopy({ title: 'tests', label: 'alpha' }, { status: 'failed', exit_code: 0 }).title, 'tests failed in alpha');
+  assert.equal(mod.runEndedCopy({ title: 'tests', label: 'alpha' }, { status: 'failed', exit_code: 2 }).title, 'tests failed (exit 2) in alpha');
+  assert.equal(mod.failedReason({ exit_code: 0, tests: [{ status: 'passed' }, { status: 'failed' }] }), ' — tests failed');
+  assert.equal(mod.failedReason({ exit_code: 101, tests: [] }), ' (exit 101)');
+  assert.equal(mod.failedReason({ exit_code: 0, tests: [] }), '');
   mod.resetParkedRunsForTests();
 });
 

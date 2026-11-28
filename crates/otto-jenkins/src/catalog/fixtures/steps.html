@@ -1,0 +1,161 @@
+<html><body><div class="steps-box"><h2>Steps</h2><dl class="steps basic root"><dt class="step-title show-minimize"><code>node</code>: Allocate node</dt><dd class="step-body minimize"><div class="help" style="display: block"><div>
+    Allocates an executor on a node (typically a build agent) and runs further code in the context of a workspace on that agent.
+</div>
+</div><dl class="help-list mandatory"><dt class="help-title"><code>label</code></dt><dd class="help-body"><div class="help" style="display: block"><!-- TODO figure out how to inline or otherwise share https://github.com/jenkinsci/jenkins/blob/master/core/src/main/resources/hudson/model/AbstractProject/help-label.html -->
+<div>
+    Computer name, label name, or any other label expression like <code>linux &amp;&amp; 64bit</code> to restrict where this step builds.
+    May be left blank, in which case any available executor is taken.
+
+  <h3>Supported operators</h3>
+  The following operators are supported, in descending order of precedence:
+  <dl>
+    <dt><tt>(expression)</tt></dt>
+    <dd>
+      parentheses — used to explicitly define the associativity of an expression
+    </dd>
+
+    <dt><tt>!expression</tt></dt>
+    <dd>
+      NOT — negation; the result of <tt>expression</tt> must <b>not</b> be true
+    </dd>
+
+    <dt><tt>a &amp;&amp; b</tt></dt>
+    <dd>
+      AND — <b>both</b> of the expressions <tt>a</tt> and <tt>b</tt> must be
+      true
+    </dd>
+
+    <dt><tt>a || b</tt></dt>
+    <dd>
+      OR — <b>either</b> of the expressions <tt>a</tt> or <tt>b</tt> may be
+      true
+    </dd>
+
+    <dt><tt>a -> b</tt></dt>
+    <dd>
+      "implies" operator — equivalent to <tt>!a || b</tt>.<br>
+      For example, <tt>windows -> x64</tt> could be thought of as "if a Windows
+      agent is used, then that agent <i>must</i> be 64-bit", while still
+      allowing this block to be executed on any agents that <i>do not</i> have
+      the <tt>windows</tt> label, regardless of whether they have also have an
+      <tt>x64</tt> label
+    </dd>
+
+    <dt><tt>a &lt;-> b</tt></dt>
+    <dd>
+      "if and only if" operator — equivalent to <tt>a &amp;&amp; b ||
+      !a &amp;&amp; !b</tt><br>
+      For example, <tt>windows &lt;-> dc2</tt> could be thought of as "if a
+      Windows agent is used, then that agent <i>must</i> be in datacenter 2, but
+      if a non-Windows agent is used, then it <i>must not</i> be in datacenter
+      2"
+    </dd>
+  </dl>
+
+  <h3>Notes</h3>
+  <ul>
+    <li>
+      All operators are left-associative, i.e. <tt>a -> b -> c</tt> is
+      equivalent to <tt>(a -> b) -> c</tt>.
+    </li>
+    <li>
+      Labels or agent names can be surrounded with quotation marks if they
+      contain characters that would conflict with the operator syntax.<br>
+      For example, <tt>"osx (10.11)" || "Windows Server"</tt>.
+    </li>
+    <li>
+      Expressions can be written without whitespace, but including it is
+      recommended for readability; Jenkins will ignore whitespace when
+      evaluating expressions.
+    </li>
+    <li>
+      Matching labels or agent names with wildcards or regular expressions is
+      not supported.
+    </li>
+    <li>
+      An empty expression will always evaluate to <i>true</i>, matching all
+      agents.
+    </li>
+  </ul>
+
+  <h3>Examples</h3>
+  <dl>
+    <dt><tt>master</tt></dt>
+    <dd>This block may be executed only on the Jenkins built-in node<dd>
+
+    <dt><tt>linux-machine-42</tt></dt>
+    <dd>
+      This block may be executed only on the agent with the name
+      <tt>linux-machine-42</tt> (or on any machine that happens to have a label
+      called <tt>linux-machine-42</tt>)
+    </dd>
+
+    <dt><tt>windows &amp;&amp; jdk9</tt></dt>
+    <dd>
+      This block may be executed only on any Windows agent that has
+      version 9 of the Java Development Kit installed (assuming that agents
+      with JDK 9 installed have been given a <tt>jdk9</tt> label)
+    </dd>
+
+    <dt><tt>postgres &amp;&amp; !vm &amp;&amp; (linux || freebsd)</tt></dt>
+    <dd>
+      This block may be executed only any on Linux or FreeBSD agent,
+      so long as they are <i>not</i> a virtual machine, and they have PostgreSQL
+      installed (assuming that each agent has the appropriate labels — in
+      particular, each agent running in a virtual machine must have the
+      <tt>vm</tt> label in order for this example to work as expected)
+    </dd>
+
+  </dl>
+</div>
+</div><div><strong>Type:</strong>String</div></dd></dl><dl class="help-list optional"></dl></dd><dt class="step-title show-minimize"><code>sh</code>: Shell Script</dt><dd class="step-body minimize"><dl class="help-list mandatory"><dt class="help-title"><code>script</code></dt><dd class="help-body"><div class="help" style="display: block"><div>
+    <p>
+    Runs a Bourne shell script, typically on a Unix node. Multiple lines are accepted.
+    </p>
+    <p>
+    An interpreter selector may be used, for example: <code>#!/usr/bin/perl</code>
+    </p>
+    <p>
+    Otherwise the system default shell will be run, using the <code>-xe</code> flags
+    (you can specify <code>set +e</code> and/or <code>set +x</code> to disable those).
+    </p>
+</div></div><div><strong>Type:</strong>String</div></dd></dl><dl class="help-list optional"><dt class="help-title"><code>encoding</code> (optional)</dt><dd class="help-body"><div class="help" style="display: block"><div>
+    Encoding of process output.
+    In the case of <code>returnStdout</code>, applies to the return value of this step;
+    otherwise, or always for standard error, controls how text is copied to the build log.
+    If unspecified, uses the system default encoding of the node on which the step is run.
+    If there is any expectation that process output might include non-ASCII characters,
+    it is best to specify the encoding explicitly.
+    For example, if you have specific knowledge that a given process is going to be producing UTF-8
+    yet will be running on a node with a different system encoding
+    (typically Windows, since every Linux distribution has defaulted to UTF-8 for a long time),
+    you can ensure correct output by specifying: <code>encoding: 'UTF-8'</code>
+</div>
+</div><div><strong>Type:</strong>String</div></dd><dt class="help-title"><code>label</code> (optional)</dt><dd class="help-body"><div class="help" style="display: block"><div>
+    Label to be displayed in the pipeline step view and blue ocean details for the step instead of the step type.
+    So the view is more meaningful and domain specific instead of technical.
+</div>
+</div><div><strong>Type:</strong>String</div></dd><dt class="help-title"><code>returnStatus</code> (optional)</dt><dd class="help-body"><div class="help" style="display: block"><div>
+    Normally, a script which exits with a nonzero status code will cause the step to fail with an exception.
+    If this option is checked, the return value of the step will instead be the status code.
+    You may then compare it to zero, for example.
+</div>
+</div><div><strong>Type:</strong>boolean</div></dd><dt class="help-title"><code>returnStdout</code> (optional)</dt><dd class="help-body"><div class="help" style="display: block"><div>
+    If checked, standard output from the task is returned as the step value as a <code>String</code>,
+    rather than being printed to the build log.
+    (Standard error, if any, will still be printed to the log.)
+    You will often want to call <code>.trim()</code> on the result to strip off a trailing newline.
+</div>
+</div><div><strong>Type:</strong>boolean</div></dd></dl></dd><dt class="step-title show-minimize"><code>timestamps</code>: Timestamps</dt><dd class="step-body minimize"><dl class="help-list mandatory"></dl><dl class="help-list optional"></dl></dd></dl></div><div class="steps-box advanced"><h2>Advanced/Deprecated Steps</h2><dl class="steps advanced root"><dt class="step-title show-minimize"><code>archive</code>: Archive artifacts</dt><dd class="step-body minimize"><div class="help" style="display: block"><div>
+Archives build output artifacts for later use.
+As of Jenkins 2.x, this step is deprecated in favor of the more configurable <code>archiveArtifacts</code>.
+</div>
+</div><dl class="help-list mandatory"><dt class="help-title"><code>includes</code></dt><dd class="help-body"><div class="help" style="display: block"><div>
+Include artifacts matching this <a href="https://ant.apache.org/manual/dirtasks.html#patterns" target="_blank">Ant style pattern</a>.
+Use a comma separated list to add more than one expression.
+</div>
+</div><div><strong>Type:</strong>String</div></dd></dl><dl class="help-list optional"><dt class="help-title"><code>excludes</code> (optional)</dt><dd class="help-body"><div class="help" style="display: block"><div>
+    Exclude artifacts matching this <a href="https://ant.apache.org/manual/dirtasks.html#patterns" target="_blank">Ant-style pattern</a>.<br/>
+    Use a comma-separated list to add more than one expression.
+</div>
+</div><div><strong>Type:</strong>String</div></dd></dl></dd></dl></div></body></html>

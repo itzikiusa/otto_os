@@ -13,7 +13,7 @@ const CODE_EXT = new Set([
   'go', 'rs', 'zig', 'zon', 'java', 'kt', 'kts', 'scala', 'groovy', 'ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs',
   'py', 'pyi', 'rb', 'php', 'c', 'h', 'cc', 'cpp', 'cxx', 'c++', 'hh', 'hpp', 'hxx', 'h++', 'inl', 'ipp', 'tpp', 'ixx', 'cppm', 'm', 'mm',
   'cmake', 'meson', 'cs', 'csx', 'fs', 'fsx', 'fsi', 'razor', 'swift', 'dart', 'lua', 'sh', 'bash',
-  'zsh', 'svelte', 'vue', 'css', 'scss', 'less', 'sql', 'proto',
+  'zsh', 'svelte', 'vue', 'css', 'scss', 'less', 'sql', 'proto', 'jenkinsfile',
 ]);
 /** Code without functions to step through. */
 const FUNCTIONLESS_EXT = new Set(['css', 'scss', 'less', 'sql', 'proto']);
@@ -66,7 +66,7 @@ const LANG_LABELS: Record<string, string> = {
   dockerfile: 'Dockerfile', makefile: 'Makefile', cmake: 'CMake', meson: 'Meson', svelte: 'Svelte', vue: 'Vue', c: 'C', cpp: 'C++', csharp: 'C#', fsharp: 'F#', ruby: 'Ruby', php: 'PHP',
   properties: 'Properties', conf: 'Config', ini: 'INI', dotenv: '.env', ignore: 'Ignore file', requirements: 'pip requirements',
   nginx: 'nginx', proto: 'Protocol Buffers', protobuf: 'Protocol Buffers', hcl: 'HCL', diff: 'Diff', powershell: 'PowerShell',
-  batch: 'Batch', vtt: 'WebVTT', groovy: 'Groovy', mod: 'Go module', sum: 'Go checksums', work: 'Go workspace',
+  batch: 'Batch', vtt: 'WebVTT', groovy: 'Groovy', jenkinsfile: 'Jenkinsfile', mod: 'Go module', sum: 'Go checksums', work: 'Go workspace',
 };
 const EXT_LANG: Record<string, string> = {
   rs: 'rust', zon: 'zig', cs: 'csharp', csx: 'csharp', razor: 'csharp', fs: 'fsharp', fsx: 'fsharp', fsi: 'fsharp', ts: 'typescript', tsx: 'typescript', js: 'javascript', jsx: 'javascript', mjs: 'javascript',
@@ -119,14 +119,16 @@ export function ideProblemCounts(problems: readonly { severity: string }[]): { e
 // ── Language server ─────────────────────────────────────────────────────────
 
 const SERVER_NAMES: Record<string, string> = {
-  go: 'gopls', rust: 'rust-analyzer', zig: 'zls', cpp: 'clangd', c: 'clangd', csharp: 'csharp-ls', fsharp: 'fsautocomplete', java: 'jdtls', kotlin: 'kotlin-language-server', typescript: 'tsserver', javascript: 'tsserver', svelte: 'svelteserver', vue: 'vue-language-server', angular: 'ngserver', python: 'pyright',
+  go: 'gopls', rust: 'rust-analyzer', zig: 'zls', cpp: 'clangd', c: 'clangd', csharp: 'csharp-ls', fsharp: 'fsautocomplete', java: 'jdtls', kotlin: 'kotlin-lsp', typescript: 'tsserver', javascript: 'tsserver', eslint: 'ESLint', svelte: 'svelteserver', vue: 'vue-language-server', angular: 'ngserver', python: 'pyright',
+  jenkinsfile: 'Jenkinsfile server',
 };
 
 /** The language-server id (`go`, `typescript`, …) for a file, or null when Otto runs none for it. */
 export function ideLspLangFor(path: string, language?: string | null): string | null {
   if (path.toLowerCase().endsWith('.component.html')) return 'angular';
   const raw = (language || EXT_LANG[extOf(path)] || extOf(path)).toLowerCase();
-  const id = raw === 'golang' ? 'go' : raw;
+  // A .groovy file is served by the Jenkinsfile server (a Gradle script, also "groovy", is not).
+  const id = raw === 'golang' ? 'go' : raw === 'groovy' && extOf(path) === 'groovy' ? 'jenkinsfile' : raw;
   return SERVER_NAMES[id] ? id : null;
 }
 

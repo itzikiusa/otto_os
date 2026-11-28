@@ -13,12 +13,13 @@ use super::sse_framing::{build_debug_sse_response, build_run_sse_response};
 use super::ApiResult;
 use crate::dap::DapStartContext;
 use crate::types::{
-    IdeCreatePythonVenvReq, IdeCreatePythonVenvResp, IdeDebugCommandReq, IdeDebugEvaluateReq,
-    IdeDebugEvaluateResp, IdeDebugPortQuery, IdeDebugPortResp, IdeDebugSessionResp,
+    IdeCreatePythonVenvReq, IdeCreatePythonVenvResp, IdeDebugCommandReq, IdeDebugDisassembleReq,
+    IdeDebugDisassembleResp, IdeDebugEvaluateReq, IdeDebugEvaluateResp, IdeDebugPortQuery,
+    IdeDebugPortResp, IdeDebugReadMemoryReq, IdeDebugReadMemoryResp, IdeDebugSessionResp,
     IdeDebugSessionsResp, IdeDebugSetVariableReq, IdeDebugSetVariableResp, IdeDebugState,
-    IdeDebugVariablesReq, IdeDebugVariablesResp, IdeOkResp, IdeRunConfigResp, IdeRunConfigsResp,
-    IdeRunResp, IdeSetBreakpointsReq, IdeStartDebugReq, IdeStartRunReq, IdeTargetKind,
-    IdeTargetQuery, IdeTargetSpec, IdeUpsertRunConfigReq,
+    IdeDebugVariablesReq, IdeDebugVariablesResp, IdeOkResp, IdeProcessListResp, IdeRunConfigResp,
+    IdeRunConfigsResp, IdeRunResp, IdeSetBreakpointsReq, IdeStartDebugReq, IdeStartRunReq,
+    IdeTargetKind, IdeTargetQuery, IdeTargetSpec, IdeUpsertRunConfigReq,
 };
 use crate::IdeCtx;
 
@@ -552,10 +553,26 @@ pub(super) async fn debug_command<S: IdeCtx>(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Json(req): Json<IdeDebugCommandReq>,
-) -> ApiResult<Json<IdeDebugSessionResp>> {
+) -> ApiResult<Json<crate::types::IdeDebugCommandResp>> {
     ctx.ide().authorize_debug_session(&user, &id)?;
+    if req.action == crate::types::IdeDebugAction::HotSwap {
+        let owner_target = ctx.ide().dap.session_owner_and_target(&id);
+        let (session, notice) = ctx.ide().dap.hot_swap(&id).await?;
+        ctx.ide().collab.publish_debug_snapshot(
+            owner_target.as_ref().map(|(_, t)| t),
+            owner_target.as_ref().map(|(o, _)| o.as_str()),
+            &session,
+        );
+        return Ok(Json(crate::types::IdeDebugCommandResp {
+            session,
+            notice: Some(notice),
+        }));
+    }
     let session = execute_debug_command_with_netbridge(&ctx, &user, &id, req).await?;
-    Ok(Json(IdeDebugSessionResp { session }))
+    Ok(Json(crate::types::IdeDebugCommandResp {
+        session,
+        notice: None,
+    }))
 }
 
 pub(super) async fn debug_variables<S: IdeCtx>(
@@ -623,4 +640,34 @@ pub(super) async fn debug_set_variable<S: IdeCtx>(
     ctx.ide().authorize_debug_session(&user, &id)?;
     let resp = ctx.ide().dap.set_variable(&id, req).await?;
     Ok(Json(resp))
+}
+
+pub(super) async fn debug_read_memory<S: IdeCtx>(
+    State(ctx): State<S>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<String>,
+    Json(req): Json<IdeDebugReadMemoryReq>,
+) -> ApiResult<Json<IdeDebugReadMemoryResp>> {
+    ctx.ide().authorize_debug_session(&user, &id)?;
+    Ok(Json(ctx.ide().dap.read_memory(&id, req).await?))
+}
+
+pub(super) async fn debug_disassemble<S: IdeCtx>(
+    State(ctx): State<S>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<String>,
+    Json(req): Json<IdeDebugDisassembleReq>,
+) -> ApiResult<Json<IdeDebugDisassembleResp>> {
+    ctx.ide().authorize_debug_session(&user, &id)?;
+    Ok(Json(ctx.ide().dap.disassemble(&id, req).await?))
+}
+
+/// `GET /ide/debug/processes`: attaching to a local process is root-only
+/// (`validate_non_root_debug_request`), and so is the list.
+pub(super) async fn debug_processes(
+    Extension(AuthUser(user)): Extension<AuthUser>,
+) -> ApiResult<Json<IdeProcessListResp>> {
+    super::require_root_user(&user)?;
+    let processes = crate::dap::processes::list_own_processes().await?;
+    Ok(Json(IdeProcessListResp { processes }))
 }

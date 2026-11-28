@@ -97,11 +97,11 @@
                     <span class="win-name">{w.name}</span>
                     <div
                       class="bar {barTone(left)}"
-                      role="meter"
-                      aria-valuemin={0}
-                      aria-valuemax={100}
+                      role={left === null ? 'img' : 'meter'}
+                      aria-valuemin={left === null ? undefined : 0}
+                      aria-valuemax={left === null ? undefined : 100}
                       aria-valuenow={left ?? undefined}
-                      aria-valuetext={text}
+                      aria-valuetext={left === null ? undefined : text}
                       aria-label={meterLabel(a, w, text)}
                     >
                       {#if left !== null}<div class="used" style="inline-size: {Math.max(0, Math.min(100, 100 - left))}%"></div>{/if}

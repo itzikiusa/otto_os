@@ -106,6 +106,8 @@
     cloud: 'M5 12.5h6.5a2.5 2.5 0 0 0 .3-5 3.5 3.5 0 0 0-6.7-.8A3 3 0 0 0 5 12.5Z',
     // ship's wheel (Kubernetes console)
     helm: 'M8 5a3 3 0 1 1 0 6 3 3 0 0 1 0-6Zm0-3v3m0 6v3M2 8h3m6 0h3M3.8 3.8l2.1 2.1m4.2 4.2 2.1 2.1m0-8.4-2.1 2.1m-4.2 4.2-2.1 2.1',
+    // three stages on a line (Jenkins console)
+    pipeline: 'M3 6.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Zm5 0a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Zm5 0a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3ZM4.5 8h2m3 0h2',
     // shipping container (Containers console)
     containers: 'M2 4.5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-7Zm3.3-1v9m2.7-9v9m2.7-9v9',
     clock: 'M8 2.5a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11ZM8 5v3.2l2.2 1.3',

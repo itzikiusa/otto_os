@@ -493,6 +493,10 @@ async fn go_build_tags_overwrite_init_options_rewrite_excluded_diagnostic_and_ev
             srv_init["params"]["initializationOptions"]["semanticTokens"],
             json!(true)
         );
+        assert_eq!(
+            srv_init["params"]["initializationOptions"]["hints"]["parameterNames"],
+            json!(true)
+        );
     }
 
     // Non-root workspace/executeCommand is rejected by the mux before reaching gopls.
@@ -789,6 +793,31 @@ async fn python_initialize_advertises_workspace_configuration_with_the_venv() {
         params["initializationOptions"]["pythonPath"],
         json!(format!("{root_str}/.venv/bin/python"))
     );
+}
+
+/// The Jenkinsfile server reads its step catalogue from the daemon's cache folder only:
+/// a client's `catalogs` path is replaced, for a non-root owner too.
+#[tokio::test]
+async fn jenkinsfile_initialize_points_at_the_daemons_catalogue_cache() {
+    let (pool, rec) = recording_pool();
+    pool.record_owner_privilege("user1", false);
+    let key = PoolKey {
+        owner: "user1".into(),
+        lang: "jenkinsfile".into(),
+        root: "/tmp/jf".into(),
+        ssh: None,
+        go_build_tags: Vec::new(),
+    };
+    let mut a = pool.attach(key, "ottod", &[]).unwrap();
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}, "initializationOptions": {"catalogs": "/etc"}}});
+    assert!(a.send(init.to_string()).await);
+    recv_msg(&mut a).await;
+    let params = rec.init_params.lock().unwrap()[0].clone();
+    assert_eq!(
+        params["initializationOptions"],
+        json!({ "catalogs": otto_jenkins::catalog::cache_root() })
+    );
+    assert_ne!(params["initializationOptions"]["catalogs"], json!("/etc"));
 }
 
 #[tokio::test]

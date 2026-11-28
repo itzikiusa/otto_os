@@ -26,6 +26,7 @@
   import IdeEditorArea from './IdeEditorArea.svelte';
   import { ideBreakpointsNav } from './debug/ideBreakpointsNav.svelte';
   import { ide, ideBasename } from './ideStore.svelte';
+  import { isJenkinsProjectFile } from './jenkins/ideJenkinsModel';
   import { findingPath, projectSecurity } from './security/projectSecurity.svelte';
   import type { SecurityFinding } from '../../lib/api/types';
   import type { IdeDiagnostic } from './store/ideTypes';
@@ -42,6 +43,7 @@
     readQuickSchemePrefs,
   } from './shell/ideShellCommands';
   import { ideAgent } from './store/ideAgentController.svelte';
+  import { attachDialog } from './debug/ideAttachState.svelte';
 
   const loadShellMenus = () => import('./shell/ideShellMenus');
 
@@ -63,14 +65,27 @@
   const IdePluginsModalLazy = lazyComponent(() => import('./IdePluginsModal.svelte'));
   const IdeComparisonModalLazy = lazyComponent(() => import('./history/IdeComparisonModal.svelte'));
   const IdePhoneTabRowLazy = lazyComponent(() => import('./editor/IdePhoneTabRow.svelte'));
+  const IdeAttachModalLazy = lazyComponent(() => import('./debug/IdeAttachModal.svelte'));
 
   let quickPrefs = $state(readQuickSchemePrefs());
   let securityOpen = $state(false);
+  // Jenkins (ide/jenkins) for a Jenkinsfile or shared-library file: lint on save and the
+  // controller's step catalogue for the Jenkinsfile server, in every layout (a phone has no
+  // status strip). A changed controller choice syncs again.
+  let jenkinsMod = $state<typeof import('./jenkins/ideJenkins.svelte') | null>(null);
+  $effect(() => {
+    const path = ide.activeTab?.path;
+    if (!path || !isJenkinsProjectFile(path)) return;
+    if (!jenkinsMod) { void import('./jenkins/ideJenkins.svelte').then((m) => { jenkinsMod = m; }); return; }
+    void jenkinsMod.ideJenkins.controller?.id;
+    void jenkinsMod.ideJenkins.syncCatalog();
+  });
+
   $effect(() => {
     const id = ide.activeProjectId;
     const allowed = !!id && !ide.collabIsGuest && ide.target.kind === 'local';
     const controller = new AbortController();
-    projectSecurity.problems = [];
+    projectSecurity.clear();
     if (allowed && id) {
       void import('./security/projectSecurityData')
         .then(async ({ latestSecurityDiagnostics }) => {
@@ -666,6 +681,9 @@
       quiet
       onerror={() => (ide.pluginsOpen = false)}
     />
+  {/if}
+  {#if attachDialog.open}
+    <LazyMount lazy={IdeAttachModalLazy} what="attach to process" quiet props={{ onclose: () => (attachDialog.open = false) }} onerror={() => (attachDialog.open = false)} />
   {/if}
   {#if compareTarget}
     <LazyMount lazy={IdeComparisonModalLazy} what="comparison tool" quiet props={{ ...compareTarget, onclose: () => (compareTarget = null) }} onerror={() => (compareTarget = null)} />

@@ -63,6 +63,10 @@ pub(super) async fn fetch_variables(
                 var_type,
                 variables_reference,
                 indexed_variables,
+                memory_reference: v
+                    .get("memoryReference")
+                    .and_then(Value::as_str)
+                    .map(String::from),
             })
         })
         .collect())
@@ -395,6 +399,10 @@ impl DapManager {
                 .get("variablesReference")
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
+            memory_reference: body
+                .get("memoryReference")
+                .and_then(Value::as_str)
+                .map(String::from),
         })
     }
 

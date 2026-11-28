@@ -19,7 +19,7 @@ const refused = (lang: string): IdeLspRecord => ({ lang, rootPath: '/p', phase: 
 
 test('a trust refusal becomes one plain notice per language, only while the project has no opt-in', () => {
   assert.equal(ideLspTrustNotice('zig', refused('zig'), false), 'Code completion for Zig is off: zls needs to run this project’s build.zig.');
-  assert.match(ideLspTrustNotice('kotlin', refused('kotlin'), false) ?? '', /^Code completion for Kotlin is off: kotlin-language-server needs to import this project’s Gradle or Maven build\.$/);
+  assert.match(ideLspTrustNotice('kotlin', refused('kotlin'), false) ?? '', /^Code completion for Kotlin is off: kotlin-lsp needs to import this project’s Gradle or Maven build\.$/);
   assert.match(ideLspTrustNotice('vue', refused('vue'), false) ?? '', /vue-language-server needs to load the plugins this project’s tsconfig\.json names/);
   assert.match(ideLspTrustNotice('csharp', refused('csharp'), false) ?? '', /^Code completion for C# is off: csharp-ls needs to load this project’s MSBuild project/);
   assert.match(ideLspTrustNotice('fsharp', refused('fsharp'), false) ?? '', /^Code completion for F# is off: fsautocomplete /);
@@ -32,7 +32,7 @@ test('a trust refusal becomes one plain notice per language, only while the proj
   assert.equal(ideLspTrustNotice('go', { ...refused('go'), reason: 'no_session' }, false), null);
   // The status item says the same short state and its click trusts; no env-variable recipe.
   const item = ideLspItem('kotlin', refused('kotlin'), false);
-  assert.deepEqual([item?.label, item?.action], ['kotlin-language-server needs trust', 'trust']);
+  assert.deepEqual([item?.label, item?.action], ['kotlin-lsp needs trust', 'trust']);
   assert.doesNotMatch(item?.title ?? '', /OTTO_IDE_TRUST/);
   assert.equal(ideLspItem('kotlin', refused('kotlin'), true)?.action, 'settings');
 });

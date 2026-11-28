@@ -58,7 +58,7 @@ export interface ScreenShot {
 
 export interface CustomShot {
   kind: 'custom';
-  id: 'intro' | 'desktop' | 'outro' | 'phone-pair' | 'phone-light' | 'wf-phone';
+  id: 'intro' | 'desktop' | 'outro' | 'phone-pair' | 'phone-light' | 'wf-phone' | 'phone-nav' | 'phone-db' | 'phone-menu';
   beats: number;
   label?: string;
 }

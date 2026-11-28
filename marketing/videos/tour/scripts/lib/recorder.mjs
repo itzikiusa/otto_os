@@ -85,3 +85,30 @@ export const CURSOR_SCRIPT = `
   if (document.readyState === 'loading') addEventListener('DOMContentLoaded', install); else install();
 })();
 `;
+
+// The capture's temp dirs (HOME, data dir) stay off camera: any element whose
+// own text shows one is hidden (paths in titles never render).
+export const HIDE_TEMP_PATHS = () => {
+  // The per-user macOS temp dir (/var/folders/…) is this machine's; the capture's own
+  // temp roots (otto-tour-…) are hidden too. The fictional /tmp/acme-* demo dirs may show.
+  const bad = /\/var\/folders\/|otto-tour-/;
+  const hide = (n) => {
+    const e = n.parentElement;
+    if (e && bad.test(n.textContent ?? '')) e.style.setProperty('visibility', 'hidden', 'important');
+  };
+  const scan = (root) => {
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) hide(n);
+  };
+  const start = () => {
+    scan(document.body);
+    new MutationObserver((ms) => {
+      for (const m of ms) {
+        if (m.type === 'characterData') hide(m.target);
+        for (const a of m.addedNodes) if (a.nodeType === 3) hide(a); else if (a.nodeType === 1) scan(a);
+      }
+    }).observe(document.body, { subtree: true, childList: true, characterData: true });
+  };
+  if (document.body) start();
+  else addEventListener('DOMContentLoaded', start);
+};

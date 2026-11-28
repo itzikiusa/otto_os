@@ -51,8 +51,8 @@
   import { keyContext } from '../keys';
   import { registerFindProvider } from '../findProviders';
   import { securityGutter, refreshSecurityGutter } from './cm-security-gutter';
-  const themeCompartment = new Compartment(), securityCompartment = new Compartment();
-  type JumpTarget = { path?: string; line: number; column: number; symbol?: string; originLine?: number; originColumn?: number };
+  import { coverageGutter, refreshCoverageGutter, type CoverageLines } from './cm-coverage-gutter';
+  const themeCompartment = new Compartment(), securityCompartment = new Compartment(), coverageCompartment = new Compartment();
   interface Props {
     path: string; content: string; root: string; language?: string; readOnly?: boolean;
     onchange?: (value: string) => void; completionSource?: CompletionSource | null;
@@ -67,17 +67,17 @@
     onToggleBreakpoint?: ((line: number) => void) | null; onEditBreakpoint?: ((line: number, event?: MouseEvent) => void) | null; onBreakpointsMoved?: ((path: string, moves: CmIdeMod.IdeBreakpointMove[]) => void) | null;
     gutterItems?: IdeGutterItem[]; onGutterAction?: ((item: IdeGutterItem, mode: 'run' | 'debug' | 'run_keep_tc') => void) | null;
     pausedLine?: number | null; executionLine?: number | null; inlineValues?: IdeInlineValue[]; selectedFrameLine?: number | null; onDebugHover?: ((expression: string) => Promise<string>) | null;
-    peerCursors?: (IdePeerCursor | IdeCollabPeer)[]; keymapPreset?: 'jetbrains' | 'standard'; fontLigatures?: boolean;
+    peerCursors?: (IdePeerCursor | IdeCollabPeer)[]; keymapPreset?: 'jetbrains' | 'standard' | 'vim'; fontLigatures?: boolean; onSave?: (() => void) | null; onConsoleAction?: ((sel: CmIdeMod.IdeEditorSelectionRange) => void) | null;
     jumpToLine?: { line: number; column?: number | null; seq?: number } | number | null;
     onCursorChange?: ((info: CursorChangeInfo) => void) | null;
-    onDefinitionJump?: ((target: JumpTarget) => void) | null; onImplementationJump?: ((target: JumpTarget) => void) | null;
+    onDefinitionJump?: CmIdeMod.IdeEditorCallbacks['onDefinitionJump']; onImplementationJump?: CmIdeMod.IdeEditorCallbacks['onImplementationJump'];
     onFindUsages?: ((ctx: { line: number; column: number; symbol?: string }) => void) | null;
     onFileStructure?: (() => void) | null; onJumpSymbol?: ((delta: -1 | 1) => void) | null;
     onNavigateBack?: (() => void) | null; onNavigateForward?: (() => void) | null;
-    onQuickFix?: ((ctx: { line: number; column: number; symbol?: string; clientX?: number; clientY?: number }) => void) | null;
+    onQuickFix?: CmIdeMod.IdeEditorCallbacks['onQuickFix'];
     onRenameSymbol?: ((ctx: { line: number; column: number; symbol: string; newName?: string }) => void) | null;
     onFormat?: (() => void) | null; onToggleBlame?: (() => void) | null;
-    securityFindings?: readonly Pick<IdeDiagnostic, 'line' | 'message'>[]; onDiagnostics?: ((diags: IdeDiagnostic[]) => void) | null;
+    securityFindings?: readonly Pick<IdeDiagnostic, 'line' | 'message'>[]; coverage?: CoverageLines | null; onDiagnostics?: ((diags: IdeDiagnostic[]) => void) | null;
     onAgentAction?: ((mode: 'chat' | 'inline', sel: CmIdeMod.IdeEditorSelectionRange) => void) | null;
     onGoToLine?: (() => void) | null; onPasteFromHistory?: (() => void) | null;
     onOpenLocalHistory?: (() => void) | null; onOpenDepAnalyzer?: (() => void) | null;
@@ -96,8 +96,8 @@
     onCursorChange = null, onDefinitionJump = null, onImplementationJump = null,
     onFindUsages = null, onFileStructure = null, onJumpSymbol = null, onNavigateBack = null, onNavigateForward = null,
     onQuickFix = null, onRenameSymbol = null, onFormat = null, onToggleBlame = null,
-    securityFindings = [], onDiagnostics = null, onAgentAction = null, onGoToLine = null, onPasteFromHistory = null,
-    onOpenLocalHistory = null, onOpenDepAnalyzer = null, onOpenManifestIntention = null, onManifestDepsUpdated = null,
+    securityFindings = [], coverage = null, onDiagnostics = null, onAgentAction = null, onGoToLine = null, onPasteFromHistory = null,
+    onOpenLocalHistory = null, onOpenDepAnalyzer = null, onOpenManifestIntention = null, onManifestDepsUpdated = null, onSave = null, onConsoleAction = null,
   }: Props = $props();
 
   let idePrefs = $state<CmIdeThemeType.IdeEditorPreferences | null>(coreThemeMod ? coreThemeMod.readIdeEditorPreferences() : null);
@@ -143,7 +143,7 @@
 
   let ideMod: typeof CmIdeMod | null = loadedIdeMod, ideModPromise: Promise<typeof CmIdeMod> | null = null;
   let ideMounted = false, appliedIdePath = '', appliedManifestDepsPath = '';
-  let appliedKeymapPreset: 'jetbrains' | 'standard' = 'jetbrains';
+  let appliedKeymapPreset: 'jetbrains' | 'standard' | 'vim' = 'jetbrains';
 
   const ensureIdeMod = (): Promise<typeof CmIdeMod> => ideMod ? Promise.resolve(ideMod) : (ideModPromise ??= import('./cm-ide-extensions').then((m) => ((ideMod = loadedIdeMod = m), m)));
 
@@ -160,7 +160,7 @@
     onToggleBreakpoint, onEditBreakpoint, onGutterAction, onDefinitionJump, onImplementationJump,
     onFindUsages, onFileStructure, onJumpSymbol, onNavigateBack, onNavigateForward,
     onQuickFix, onRenameSymbol, onFormat, onToggleBlame, onDiagnostics, onAgentAction,
-    onGoToLine, onPasteFromHistory, onBreakpointsMoved, onDebugHover,
+    onGoToLine, onPasteFromHistory, onBreakpointsMoved, onDebugHover, onSave, onConsoleAction,
   });
 
   const effectiveDiffBaseline = (): string | null =>
@@ -177,7 +177,7 @@
 
   const coldGutters = createIdeColdGutterPlaceholders();
   const buildIdeBpExtIfLoaded = (forPath?: string, g = langGutters(forPath ?? (livePath || path), language)): Extension => [minimal ? [] : [
-    !isIdeActive() ? [] : ideMod ? ideMod.createIdeGutterExtensions(buildIdeOpts(forPath)) : coldGutters.bp, ideMode && !g.fold ? [] : foldMarkerGutter()], ideMode && !g.lint ? [] : lintGutter()];
+    !isIdeActive() ? [] : ideMod ? ideMod.createIdeGutterExtensions(buildIdeOpts(forPath)) : g.breakpoints || g.runOnly ? coldGutters.bp : [], ideMode && !g.fold ? [] : foldMarkerGutter()], ideMode && !g.lint ? [] : lintGutter()];
 
   function buildIdeExtIfLoaded(forPath?: string): Extension {
     if (!isIdeActive()) { ideMounted = false; return []; }
@@ -435,8 +435,8 @@
   export function disposeLspClients(rootPath?: string): void { ideMod?.disposePooledLspClients({ rootPath, forceAll: true }); }
   export function lspRenameEdits(line: number, column: number, name: string) { return view && ideMod ? ideMod.queryPooledLspRename(view, line, column, name) : Promise.resolve(null); }
   export function lspReferences(line: number, column: number) { return view && ideMod ? ideMod.queryPooledLspReferences(view, line, column) : Promise.resolve(null); }
-  export function lspQuickFixes(line: number) { return view && ideMod ? ideMod.queryPooledLspCodeActions(view, line) : Promise.resolve(null); }
   export function lspSwitchSourceHeader() { return view && ideMod ? ideMod.queryPooledLspSwitchSourceHeader(view) : Promise.resolve(null); }
+  export function lspQuickFixes(line: number) { const v = view; return v && ideMod ? import('./cm-editor-ondemand').then((m) => m.withEslintQuickFixes(v, line, ideMod!.queryPooledLspCodeActions(v, line))) : Promise.resolve(null); }
   export function reconnectLspClients(rootPath?: string): void {
     ideMod?.disposePooledLspClients({ rootPath, forceAll: true });
     if (!view || !isIdeActive() || !ideMod) return;
@@ -461,7 +461,7 @@
     appliedLangReady = langExt != null || !cmLangPending(langExtOf(filePath, language));
 
     const baseExtensions: Extension[] = [
-      ...(minimal ? [] : [lineNumbers()]), ideBpCompartment.of(buildIdeBpExtIfLoaded(filePath)), securityCompartment.of(securityGutter(securityFindings)), // an IDE file keeps the gutters its language uses
+      ...(minimal ? [] : [lineNumbers()]), ideBpCompartment.of(buildIdeBpExtIfLoaded(filePath)), securityCompartment.of(securityGutter(securityFindings)), coverageCompartment.of(coverageGutter(coverage)), // an IDE file keeps the gutters its language uses
       indentOnInput(), indentCompartment.of(indentExt(filePath)), bracketMatching(),
       ideCompartment.of(buildIdeExtIfLoaded(filePath)),
       ideDepsCompartment.of(ideMode && isIdeManifestPath(filePath) ? coldGutters.deps : []),
@@ -637,7 +637,7 @@
       ];
       if (lsp) effects.push(...[setDiagnostics(kept.state, []).effects ?? []].flat()); // the kept marks belong to the detached LSP plugin
       if (ideMod && isIdeActive()) {
-        effects.push(ideBpCompartment.reconfigure(buildIdeBpExtIfLoaded(toPath)), ideCompartment.reconfigure(buildIdeExtIfLoaded(toPath)), securityCompartment.reconfigure(securityGutter(securityFindings)));
+        effects.push(ideBpCompartment.reconfigure(buildIdeBpExtIfLoaded(toPath)), ideCompartment.reconfigure(buildIdeExtIfLoaded(toPath)), securityCompartment.reconfigure(securityGutter(securityFindings)), coverageCompartment.reconfigure(coverageGutter(coverage)));
       }
       appliedDialect = kept.dialect; appliedLangReady = kept.langReady; appliedLanguage = kept.language;
       if (sqlDialect !== kept.dialect || !kept.langReady || language !== kept.language) {
@@ -729,7 +729,7 @@
   });
   $effect(() => { const v = blameByLine; syncIdeEffect('blame', v != null, (m) => m.setBlameLinesEffect.of(v)); });
   $effect(() => { const b = breakpoints, mu = breakpointsMuted; syncIdeEffect('bp', b.length > 0 || !!onToggleBreakpoint, (m) => m.setBreakpointsEffect.of({ breakpoints: b, muted: mu })); });
-  $effect(() => { const items = securityFindings; untrack(() => refreshSecurityGutter(view, securityCompartment, items)); });
+  $effect(() => { const items = securityFindings, lines = coverage; untrack(() => { refreshSecurityGutter(view, securityCompartment, items); refreshCoverageGutter(view, coverageCompartment, lines); }); });
   $effect(() => { const v = gutterItems; syncIdeEffect('gutter', v.length > 0, (m) => m.setGutterItemsEffect.of(v)); });
   $effect(() => {
     const p = effectivePausedLine, sf = selectedFrameLine, iv = inlineValues, curPath = path;

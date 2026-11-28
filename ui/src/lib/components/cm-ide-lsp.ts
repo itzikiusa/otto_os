@@ -61,6 +61,10 @@ import {
   type IdeLspJumpTarget,
 } from './cm-ide-lsp-dive.ts';
 import { appLive } from '../live.ts';
+import { answerLspApplyEdit } from './cm-ide-lsp-actions.ts';
+import { closeTransportSilently } from './cm-ide-lsp-transport.ts';
+import { createLspInlayExtension } from './cm-ide-lsp-inlay.ts';
+import { jenkinsLspSettings, onJenkinsLspSettings } from './cm-ide-lsp-jenkins.ts';
 import { cancelLspReconnects, IDE_LSP_DIAGNOSTICS_EVENT, isLspReconnecting, lspCooldownKey, lspHandshakeFailureReason, noteLspDaemonShutdown, noteLspSessionReady, noteLspSocketClosed, noteLspStatus } from './cm-ide-lsp-reconnect.ts';
 
 export {
@@ -183,30 +187,6 @@ function loadMarimo(): Promise<MarimoMod> {
   return (marimoPromise ??= import('@marimo-team/codemirror-languageserver').then((m) => ((marimoCache = m), m)));
 }
 
-function closeTransportSilently(transport: InstanceType<MarimoMod['WebSocketTransport']>): void {
-  const internal = transport as unknown as { closed?: boolean; socket?: WebSocket | null };
-  internal.closed = true;
-  const ws = internal.socket;
-  if (ws) {
-    ws.onopen = null;
-    ws.onclose = null;
-    ws.onerror = null;
-    ws.onmessage = null;
-    try {
-      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-        ws.close(1000, 'idle');
-      }
-    } catch {
-      /* ignore */
-    }
-  }
-  try {
-    transport.close();
-  } catch {
-    /* ignore */
-  }
-}
-
 function disposePooledEntry(entry: PooledClientEntry): void {
   if (entry.disposed) return;
   entry.disposed = true;
@@ -244,6 +224,15 @@ function scheduleIdleDispose(entry: PooledClientEntry, delayMs = IDLE_CLOSE_MS):
     entry.closeTimer = null;
     if (entry.refCount <= 0) disposePooledEntry(entry);
   }, delayMs);
+}
+
+/** The first editor a live pooled client syncs for `documentUri` (code actions read its selection). */
+export function pooledLspViewFor(documentUri: string): EditorView | null {
+  for (const entry of new Set(clientPool.values())) {
+    const view = entry.disposed ? undefined : entry.openViews.get(documentUri)?.[0];
+    if (view) return view;
+  }
+  return null;
 }
 
 /** True when a live pooled client already exists for `(lang, connId, resolvedRoot, filePath)`. */
@@ -356,6 +345,7 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
       try {
         await super.initialize();
         unavailableLangUntil.delete(langProbeKey);
+        if (this.ready && serverLang === 'jenkinsfile') void this.notify('workspace/didChangeConfiguration', { settings: jenkinsLspSettings() });
         if (this.ready) { noteLspSessionReady(resolvedRoot); noteLspStatus(resolvedRoot, 'ready', serverLang); }
       } catch {
         const self = this as unknown as { isClosed?: boolean };
@@ -418,6 +408,10 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
     capabilities: (defaults) => ({
       ...defaults,
       window: { ...defaults?.window, workDoneProgress: true },
+      // rust-analyzer makes its usage lenses only for a client that can show references.
+      experimental: { ...defaults?.experimental, commands: { commands: ['rust-analyzer.showReferences'] } },
+      // A command-only code action's edit comes back as `workspace/applyEdit` (a new file as `create`).
+      workspace: { ...defaults?.workspace, inlayHint: { refreshSupport: true }, codeLens: { refreshSupport: true }, applyEdit: true, workspaceEdit: { documentChanges: true, resourceOperations: ['create'] } },
       textDocument: {
         ...defaults?.textDocument,
         synchronization: {
@@ -431,6 +425,12 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
         definition: { dynamicRegistration: false, linkSupport: true },
         typeDefinition: { dynamicRegistration: false, linkSupport: true },
         implementation: { dynamicRegistration: false, linkSupport: true },
+        inlayHint: { dynamicRegistration: false },
+        codeLens: { dynamicRegistration: false },
+        callHierarchy: { dynamicRegistration: false },
+        typeHierarchy: { dynamicRegistration: false },
+        // Static, so jdtls announces code actions (and `resolveProvider`) in its initialize answer.
+        codeAction: { ...defaults?.textDocument?.codeAction, dynamicRegistration: false, dataSupport: true, isPreferredSupport: true },
         semanticTokens: {
           dynamicRegistration: false,
           requests: { full: true, range: false },
@@ -452,6 +452,8 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
     }),
   });
 
+  client.onRequest('workspace/applyEdit', answerLspApplyEdit);
+
   const entry: PooledClientEntry = {
     key,
     aliasKeys: new Set<string>(),
@@ -467,6 +469,13 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
     disposed: false,
   };
   entry.evictFn = () => disposePooledEntry(entry);
+  // The Jenkinsfile server reads the catalogue of the controller the IDE's Jenkins store names.
+  if (serverLang === 'jenkinsfile') {
+    const off = onJenkinsLspSettings(() => {
+      if (entry.disposed) off();
+      else if (client.ready) void client.notify('workspace/didChangeConfiguration', { settings: jenkinsLspSettings() });
+    });
+  }
   // A dropped socket (any close: plain, with a reason, or after an eviction notice) evicts
   // the entry; a working session with editors attached then reattaches with backoff, and
   // a failed reattach attempt continues that sequence instead of cooling the language off.
@@ -541,6 +550,7 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
         message: rw.message,
         source: rw.isBuildTagDiag && d.source === 'go list' ? 'gopls (build tags)' : (d.source ?? null),
         code: rw.isBuildTagDiag ? 'otto_go_build_tag' : (d.code != null ? String(d.code) : null),
+        href: (d as { codeDescription?: { href?: string } }).codeDescription?.href ?? null,
       };
     });
     // No mounted editor listens (a background tab, a split-only view, a file that isn't
@@ -702,7 +712,17 @@ export async function buildPooledLspExtensions(opts: AttachPooledLspOptions): Pr
     },
   });
 
-  return [lspTooltipTheme, lifecycleCleanup, ...exts, syncGate, completionExt, semanticExt];
+  const inlayExt = createLspInlayExtension({
+    documentUri,
+    serverLang,
+    client: pooled.client,
+    isLive: () => !pooled.disposed,
+    request: (method, params) => getPooledRpc(pooled.client)?.request(method, params) ?? Promise.reject(new Error('no LSP connection')),
+    // `notify` is protected in the typings; the pooled subclass above swallows its errors.
+    notify: (method, params) => (pooled.client as unknown as { notify: (m: string, p: unknown) => Promise<void> }).notify(method, params),
+  });
+
+  return [lspTooltipTheme, lifecycleCleanup, ...exts, syncGate, completionExt, semanticExt, inlayExt];
 }
 
 export interface PooledLspHoverResult {

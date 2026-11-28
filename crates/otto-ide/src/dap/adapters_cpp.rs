@@ -21,13 +21,14 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::adapters::{
-    locate_binary, normalize_target_path, DapAdapterTransport, ResolvedDapAdapter,
+    locate_binary, normalize_target_path, DapAdapterTransport, ResolvedDapAdapter, PICK_PORT,
 };
 use super::adapters_env::canonical_target_roots;
 use super::adapters_rust_sh::locate_lldb_python_bridge;
 use super::lldb_bridge::LLDB_PYTHON_DAP_BRIDGE;
 use super::{run_target_command, ssh_private_cache_dir, DapStartContext};
 use crate::environments::discovery_cpp::parse_cmake_executables;
+use crate::toolchains_catalog::{CODELLDB_MIN_WORKING, CODELLDB_VERSION};
 use crate::types::{
     IdeDebugOutputEntry, IdeRunnerKind, IdeStartDebugReq, IdeTargetKind, IdeTargetSpec,
 };
@@ -321,7 +322,10 @@ pub(super) async fn resolve_cpp_adapter(
     }
     codelldb_candidates.push("codelldb".into());
 
-    if let Some(codelldb_bin) = locate_binary(&req.target, ctx, &env, &codelldb_candidates).await {
+    if let Some(codelldb_bin) = locate_binary(&req.target, ctx, &env, &codelldb_candidates)
+        .await
+        .filter(|bin| codelldb_usable(&req.target, bin, &mut initial_output))
+    {
         let (launch_command, launch_args) = build_codelldb_request(
             &executable,
             &prog_args,
@@ -338,7 +342,7 @@ pub(super) async fn resolve_cpp_adapter(
             language: "cpp".into(),
             transport: DapAdapterTransport::TcpListen {
                 command: codelldb_bin,
-                args: vec!["--port".into(), "0".into()],
+                args: codelldb_args(),
                 cwd: cwd.to_string(),
                 env,
             },
@@ -565,6 +569,56 @@ pub(crate) fn plan_unreal_debug_launch(
     Ok((editor_bin.to_string_lossy().into_owned(), uproj_arg))
 }
 
+/// CodeLLDB on the port Otto picks, its console evaluating expressions like
+/// lldb-dap's (an LLDB command starts with a backtick): in its default
+/// `commands` mode the debug console and the agent's `evaluate` fail with
+/// "'x' is not a valid command".
+pub(crate) fn codelldb_args() -> Vec<String> {
+    [
+        "--port",
+        PICK_PORT,
+        "--settings",
+        r#"{"consoleMode":"evaluate"}"#,
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// False, with one debug-console line, for a local CodeLLDB older than
+/// [`CODELLDB_MIN_WORKING`]: it crashes on this Xcode's binaries, so the next
+/// LLDB adapter (lldb-dap) debugs instead.
+pub(crate) fn codelldb_usable(
+    target: &IdeTargetSpec,
+    bin: &str,
+    initial_output: &mut Vec<IdeDebugOutputEntry>,
+) -> bool {
+    // `<extension>/adapter/codelldb` → `<extension>/package.json`.
+    let manifest = Path::new(bin).parent().and_then(Path::parent);
+    let version = manifest
+        .filter(|_| target.kind == IdeTargetKind::Local)
+        .and_then(|dir| std::fs::read(dir.join("package.json")).ok())
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v["version"].as_str().map(String::from));
+    let Some(version) = version else {
+        return true;
+    };
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let mut next = || parts.next().unwrap_or(0);
+    if (next(), next(), next()) >= CODELLDB_MIN_WORKING {
+        return true;
+    }
+    initial_output.push(IdeDebugOutputEntry {
+        category: "console".into(),
+        text: format!(
+            "CodeLLDB {version} crashes on programs built by this Xcode, so Otto debugs with \
+             LLDB instead. To use CodeLLDB, choose Reinstall debugger in IDE → Toolchains (it \
+             installs {CODELLDB_VERSION}).\n"
+        ),
+        seq: 0,
+    });
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_codelldb_request(
     executable: &str,
@@ -578,8 +632,9 @@ pub(crate) fn build_codelldb_request(
     attach_port: Option<u16>,
 ) -> (String, serde_json::Value) {
     if let Some(core) = core_file {
-        // CodeLLDB 1.11.4 `handle_launch` requires `targetCreateCommands` (or `program`)
-        // on `launch` for custom target / core-dump creation (not `initCommands` alone).
+        // CodeLLDB `launch` creates the target from `targetCreateCommands` (not
+        // `initCommands` alone); an empty `processCreateCommands` keeps 1.12 from
+        // launching the program over the loaded core ("a process is already being debugged").
         let q_core = core.replace('\'', "'\\''");
         let target_cmd = if executable.is_empty() {
             format!("target create -c '{q_core}'")
@@ -592,6 +647,7 @@ pub(crate) fn build_codelldb_request(
             json!({
                 "cwd": cwd,
                 "targetCreateCommands": [target_cmd],
+                "processCreateCommands": [],
                 "initCommands": init_commands
             }),
         )
@@ -1733,5 +1789,81 @@ int main(int argc, char** argv) {
         }
         // Never climbs above the target root to an unrelated CMakeLists.txt.
         assert!(!run(root.join("lone/main.cpp")).await.status.success());
+    }
+}
+
+#[cfg(test)]
+mod codelldb_version_tests {
+    use super::codelldb_usable;
+    use crate::types::IdeTargetSpec;
+
+    /// An extension dir `<tmp>/extension` with `package.json` at `version`;
+    /// returns its `adapter/codelldb` path.
+    fn install(tmp: &std::path::Path, version: Option<&str>) -> String {
+        let ext = tmp.join("extension");
+        std::fs::create_dir_all(ext.join("adapter")).unwrap();
+        if let Some(v) = version {
+            let manifest = format!("{{\"name\": \"vscode-lldb\", \"version\": \"{v}\"}}");
+            std::fs::write(ext.join("package.json"), manifest).unwrap();
+        }
+        ext.join("adapter/codelldb").to_string_lossy().into_owned()
+    }
+
+    /// Expressions typed in the debug console evaluate, as on lldb-dap.
+    #[test]
+    fn codelldb_starts_on_the_picked_port_with_an_evaluating_console() {
+        assert_eq!(
+            super::codelldb_args(),
+            [
+                "--port",
+                crate::dap::adapters::PICK_PORT,
+                "--settings",
+                r#"{"consoleMode":"evaluate"}"#
+            ]
+        );
+    }
+
+    /// CodeLLDB before 1.12.2 crashes on Xcode 27 binaries: Otto says so once
+    /// and leaves it for lldb-dap; 1.12.2 on, or no manifest, it is used.
+    #[test]
+    fn a_codelldb_older_than_1_12_2_is_skipped_with_one_console_line() {
+        let local = IdeTargetSpec::local("/ws");
+        for (version, usable) in [
+            (Some("1.11.4"), false),
+            (Some("1.12.1"), false),
+            (Some("1.12.2"), true),
+            (Some("1.12.3"), true),
+            (Some("2.0.0"), true),
+            (None, true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let bin = install(tmp.path(), version);
+            let mut out = Vec::new();
+            assert_eq!(
+                codelldb_usable(&local, &bin, &mut out),
+                usable,
+                "{version:?}"
+            );
+            assert_eq!(out.len(), usize::from(!usable), "{version:?}");
+            if let Some(line) = out.first() {
+                assert_eq!(line.category, "console");
+                assert!(
+                    line.text
+                        .starts_with("CodeLLDB 1.11.4 crashes on programs built by this Xcode")
+                        || line.text.starts_with("CodeLLDB 1.12.1 crashes"),
+                    "{}",
+                    line.text
+                );
+                assert!(line.text.contains("(it installs 1.12.3)"), "{}", line.text);
+            }
+        }
+        // A remote target's files are not on this Mac: never judged here.
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = install(tmp.path(), Some("1.11.4"));
+        let ssh = IdeTargetSpec {
+            kind: crate::types::IdeTargetKind::Ssh,
+            ..IdeTargetSpec::local("/ws")
+        };
+        assert!(codelldb_usable(&ssh, &bin, &mut Vec::new()));
     }
 }

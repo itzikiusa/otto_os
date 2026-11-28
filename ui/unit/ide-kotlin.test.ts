@@ -39,7 +39,7 @@ test('Kotlin files map to kotlin language pack, semantic model, status strip, an
   assert.equal(ideLanguageLabel('src/main/kotlin/App.kt'), 'Kotlin');
   assert.equal(ideLanguageSettingsSection('src/main/kotlin/App.kt', 'kotlin'), 'lang.kotlin');
   assert.equal(ideLspLangFor('src/main/kotlin/App.kt', 'kotlin'), 'kotlin');
-  assert.equal(ideLspServerName('kotlin'), 'kotlin-language-server');
+  assert.equal(ideLspServerName('kotlin'), 'kotlin-lsp');
   assert.equal(inferTestDebugLanguage('src/test/kotlin/AppTest.kt'), 'kotlin');
 
   const bulk = buildDedupedBulkRepos([

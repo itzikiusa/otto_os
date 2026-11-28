@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use tokio::io::AsyncWrite;
 
 use super::cdp::InspectorWs;
-use super::{file_url_to_path_in_cwd, NodeBridgeState};
+use super::{finish_bp_batch, mapped, NodeBridgeState};
 use crate::dap::wire::DapWriter;
 
 pub(super) fn format_remote_object(
@@ -65,12 +65,28 @@ pub(super) async fn handle_node_cdp_msg<W: AsyncWrite + Unpin>(
                     .filter(|u| !u.is_empty()),
             ) {
                 st.script_urls.insert(sid.to_string(), url.to_string());
+                let map_url = params
+                    .and_then(|p| p.get("sourceMapURL"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !st.is_browser_attach && !map_url.is_empty() {
+                    mapped::on_script_with_map(st, ws, dap_w, sid, url, map_url).await?;
+                    mapped::sync_instrumentation(st, ws).await?;
+                }
             }
         }
         "Debugger.breakpointResolved" => {
+            // A by-URL breakpoint resolving in a source-mapped script binds a generated
+            // line: it is being replaced by the mapped one (`mapped::on_script_with_map`).
+            let in_mapped_script = params
+                .and_then(|p| p.get("location"))
+                .and_then(|l| l.get("scriptId"))
+                .and_then(Value::as_str)
+                .is_some_and(|sid| st.source_maps.contains_key(sid));
             if let Some(bid) = params
                 .and_then(|p| p.get("breakpointId"))
                 .and_then(Value::as_str)
+                .filter(|_| !in_mapped_script)
             {
                 if let Some((dap_bp_id, path, orig_line)) = st.bp_meta_by_id.get(bid).cloned() {
                     let bound_line = params
@@ -115,39 +131,29 @@ pub(super) async fn handle_node_cdp_msg<W: AsyncWrite + Unpin>(
                 .cloned()
                 .unwrap_or_default();
 
+            // The pause before a source-mapped script runs: its breakpoints are set by now.
+            if reason_raw == "instrumentation" {
+                let cid = st.alloc_cdp();
+                ws.send_json(&json!({ "id": cid, "method": "Debugger.resume" }))
+                    .await?;
+                return Ok(false);
+            }
             if !st.initial_brk_skipped && hit_bps == 0 {
                 st.initial_brk_skipped = true;
-                let top_cf = call_frames.first();
-                let resolved_url = top_cf
-                    .and_then(|cf| cf.get("url"))
-                    .and_then(Value::as_str)
-                    .filter(|u| !u.is_empty())
-                    .map(String::from)
-                    .or_else(|| {
-                        let sid = top_cf
-                            .and_then(|cf| cf.get("location"))
-                            .and_then(|l| l.get("scriptId"))
-                            .and_then(Value::as_str)?;
-                        st.script_urls.get(sid).cloned()
+                let (top_path, top_line, _) = call_frames
+                    .first()
+                    .map(|cf| mapped::frame_position(st, cf))
+                    .unwrap_or((None, 1, 1));
+                let has_bp_at_entry = top_path.is_some_and(|top_path| {
+                    let top_canon = std::fs::canonicalize(&top_path).ok();
+                    st.user_bps.iter().any(|(bp_file, bps)| {
+                        let same_file = bp_file == &top_path
+                            || top_canon.as_ref().is_some_and(|tc| {
+                                std::fs::canonicalize(bp_file).ok().as_ref() == Some(tc)
+                            });
+                        same_file && bps.iter().any(|b| u64::from(b.line) == top_line)
                     })
-                    .unwrap_or_default();
-                let top_line = top_cf
-                    .and_then(|cf| cf.get("location"))
-                    .and_then(|l| l.get("lineNumber"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as u32
-                    + 1;
-                let has_bp_at_entry = file_url_to_path_in_cwd(&resolved_url, &st.workspace_cwd)
-                    .is_some_and(|top_path| {
-                        let top_canon = std::fs::canonicalize(&top_path).ok();
-                        st.user_bp_lines.iter().any(|(bp_file, lines)| {
-                            let same_file = bp_file == &top_path
-                                || top_canon.as_ref().is_some_and(|tc| {
-                                    std::fs::canonicalize(bp_file).ok().as_ref() == Some(tc)
-                                });
-                            same_file && lines.contains(&top_line)
-                        })
-                    });
+                });
                 if !has_bp_at_entry {
                     let cid = st.alloc_cdp();
                     ws.send_json(&json!({ "id": cid, "method": "Debugger.resume" }))
@@ -207,72 +213,74 @@ async fn handle_node_cdp_reply<W: AsyncWrite + Unpin>(
     dap_w: &mut DapWriter<W>,
 ) -> io::Result<()> {
     match kind {
-        "setBp" => {
-            if let Some(bid) = result
-                .and_then(|r| r.get("breakpointId"))
-                .and_then(Value::as_str)
-            {
-                st.bp_ids_by_file
-                    .entry(meta)
-                    .or_default()
-                    .push(bid.to_string());
-            }
-        }
-        "setBpBrowser" => {
+        "setBpUrl" | "setBpMapped" => {
             let (idx, path) = meta
                 .split_once(':')
                 .and_then(|(i, p)| i.parse::<usize>().ok().map(|idx| (idx, p.to_string())))
                 .unwrap_or((0, meta));
+            let is_mapped = kind == "setBpMapped";
             let bid = result
                 .and_then(|r| r.get("breakpointId"))
                 .and_then(Value::as_str)
                 .map(String::from);
-            let locations = result
-                .and_then(|r| r.get("locations"))
-                .and_then(Value::as_array);
-            let first_loc = locations.and_then(|arr| arr.first());
-            let is_bound = first_loc.is_some();
+            let bound_line = if is_mapped {
+                mapped::bound_original_line(st, result.and_then(|r| r.get("actualLocation")))
+                    .filter(|_| bid.is_some())
+            } else {
+                result
+                    .and_then(|r| r.get("locations"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|l| l.get("lineNumber"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n as u32 + 1)
+            };
             if let Some(ref b) = bid {
-                st.bp_ids_by_file
-                    .entry(path.clone())
-                    .or_default()
-                    .push(b.clone());
-            }
-            let finished = if let Some(batch) = st.pending_browser_bp_batches.get_mut(&req_seq) {
-                let req_line = batch.requested_lines.get(idx).copied().unwrap_or(1);
-                let dap_bp_id = st.next_dap_bp_id;
-                st.next_dap_bp_id += 1;
-                let entry = if is_bound {
-                    let bound_line = first_loc
-                        .and_then(|l| l.get("lineNumber"))
-                        .and_then(Value::as_u64)
-                        .map(|n| n as u32 + 1)
-                        .unwrap_or(req_line);
-                    if let Some(ref b) = bid {
-                        st.bp_meta_by_id
-                            .insert(b.clone(), (dap_bp_id, path.clone(), bound_line));
-                    }
-                    json!({
-                        "id": dap_bp_id,
-                        "verified": true,
-                        "line": bound_line,
-                        "source": { "path": path }
-                    })
+                let ids = if is_mapped {
+                    &mut st.mapped_bp_ids
                 } else {
-                    if let Some(ref b) = bid {
-                        st.bp_meta_by_id
-                            .insert(b.clone(), (dap_bp_id, path.clone(), req_line));
-                    }
-                    json!({
-                        "id": dap_bp_id,
-                        "verified": false,
-                        "line": req_line,
-                        "source": { "path": path },
-                        "message": "Unbound: browser has not bound a script location for this source path (source maps are not resolved in the built-in browser CDP bridge)"
-                    })
+                    &mut st.bp_ids_by_file
                 };
-                if let Some(slot) = batch.results.get_mut(idx) {
-                    *slot = Some(entry);
+                ids.entry(path.clone()).or_default().push(b.clone());
+            }
+            let unbound_msg = if st.is_browser_attach {
+                "Unbound: browser has not bound a script location for this source path (source maps are not resolved in the built-in browser CDP bridge)"
+            } else if is_mapped {
+                "No code on this line in the loaded script"
+            } else {
+                "Not bound yet: no loaded script has this line (it binds when the script loads)"
+            };
+            let finished = if let Some(batch) = st.pending_bp_batches.get_mut(&req_seq) {
+                let req_line = batch.requested_lines.get(idx).copied().unwrap_or(1);
+                let slot = batch.results.get_mut(idx);
+                // A mapped breakpoint can bind in several scripts: one bound reply wins.
+                let already_bound = slot
+                    .as_ref()
+                    .and_then(|s| s.as_ref())
+                    .is_some_and(|v| v["verified"] == json!(true));
+                if let (Some(slot), false) = (slot, already_bound) {
+                    let dap_bp_id = st.next_dap_bp_id;
+                    st.next_dap_bp_id += 1;
+                    if let (Some(b), false) = (&bid, is_mapped) {
+                        let meta_line = bound_line.unwrap_or(req_line);
+                        st.bp_meta_by_id
+                            .insert(b.clone(), (dap_bp_id, path.clone(), meta_line));
+                    }
+                    *slot = Some(match bound_line {
+                        Some(line) => json!({
+                            "id": dap_bp_id,
+                            "verified": true,
+                            "line": line,
+                            "source": { "path": path }
+                        }),
+                        None => json!({
+                            "id": dap_bp_id,
+                            "verified": false,
+                            "line": req_line,
+                            "source": { "path": path },
+                            "message": unbound_msg
+                        }),
+                    });
                 }
                 batch.remaining = batch.remaining.saturating_sub(1);
                 batch.remaining == 0
@@ -280,31 +288,17 @@ async fn handle_node_cdp_reply<W: AsyncWrite + Unpin>(
                 false
             };
             if finished {
-                if let Some(batch) = st.pending_browser_bp_batches.remove(&req_seq) {
-                    let out: Vec<Value> = batch
-                        .results
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            v.unwrap_or_else(|| {
-                                let line = batch.requested_lines.get(i).copied().unwrap_or(1);
-                                json!({
-                                    "verified": false,
-                                    "line": line,
-                                    "source": { "path": batch.path }
-                                })
-                            })
-                        })
-                        .collect();
-                    dap_w
-                        .send_response(
-                            batch.req_seq,
-                            "setBreakpoints",
-                            Ok(Some(json!({ "breakpoints": out }))),
-                        )
-                        .await?;
+                if let Some(batch) = st.pending_bp_batches.remove(&req_seq) {
+                    finish_bp_batch(dap_w, batch).await?;
                 }
             }
+        }
+        "setBpLate" => mapped::on_late_bp_reply(st, dap_w, &meta, result).await?,
+        "instrBp" => {
+            st.instr_bp = result
+                .and_then(|r| r.get("breakpointId"))
+                .and_then(Value::as_str)
+                .map(String::from);
         }
         "variables" => {
             let mut vars = Vec::new();

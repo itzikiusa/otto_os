@@ -10,6 +10,7 @@ import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
 import { getIdeMobileRunTarget } from '../devices/ideDeviceRunTarget';
 import { ideCollabNotices } from './ideCollabNotices.svelte';
+import { hotSwapRun } from '../debug/ideHotSwapState.svelte';
 import { debugActionVerb, debugStartErrorFrom, ideDebugLaunch, markDebugLaunchedHere } from './ideDebugLaunch.svelte';
 import {
   CURRENT_FILE_CONFIG_ID, loadLaunchMemory, planLaunch, resolveLaunchSelection, saveLaunchMemory, type LaunchPlan,
@@ -416,13 +417,8 @@ function resolveModuleSdkOverride(host: DebugAndEnvHost, candidatePath?: string 
 
 export async function launchIdeRun(
   host: DebugAndEnvHost,
-  opts: {
-    configId?: string;
-    adhoc?: Partial<IdeRunConfig>;
-    keepTestcontainers?: boolean;
-    coverage?: boolean;
-    confirmProdTargets?: boolean;
-  },
+  // `rerunFailedOf`: run only the tests that run failed.
+  opts: { configId?: string; adhoc?: Partial<IdeRunConfig>; keepTestcontainers?: boolean; coverage?: boolean; confirmProdTargets?: boolean; rerunFailedOf?: string },
   prevPoller: Poller | null,
   prevSseCtl: AbortController | null = null,
 ): Promise<{ poller: Poller | null; sseCtl: AbortController | null }> {
@@ -482,6 +478,7 @@ export async function launchIdeRun(
       skip_tests: host.buildSkipTests,
       offline: host.buildOffline,
       coverage: wantCoverage || undefined,
+      rerun_failed_of: opts.rerunFailedOf,
       ...getIdeMobileRunTarget(),
       ...(opts.confirmProdTargets ? { confirm_prod_targets: true } : {}),
     });
@@ -631,7 +628,7 @@ export async function launchDebugSession(
     configId?: string;
     language?: string;
     confirmProdTargets?: boolean;
-    launch?: { program: string; args?: string[]; build_flags?: string[]; cwd?: string; test_name?: string; test_line?: number; test_path?: string[]; attach_port?: number; env?: Record<string, string>; env_file?: string | null; inherit_shell_env?: boolean; sdk_path?: string | null };
+    launch?: { program: string; args?: string[]; build_flags?: string[]; cwd?: string; test_name?: string; test_line?: number; test_path?: string[]; attach_port?: number; attach_pid?: number; core_file?: string; env?: Record<string, string>; env_file?: string | null; inherit_shell_env?: boolean; sdk_path?: string | null };
   },
   prevCtl: AbortController | null,
   onSnapshot: (snap: IdeDebugSessionSnapshot) => void,
@@ -749,7 +746,8 @@ export async function sendDebugAction(
   extra: { thread_id?: number; frame_id?: number; path?: string; line?: number },
   onSnapshot: (snap: IdeDebugSessionSnapshot) => void,
 ): Promise<void> {
-  if (!host.activeDebug) return;
+  // While Apply code changes rebuilds, the bridge would run a step only after the build.
+  if (!host.activeDebug || (hotSwapRun.busy && action !== 'stop' && action !== 'restart')) return;
   try {
     if (host.collabIsGuest && host.collabRoom && host.collabPeerId && host.collabPeerSecret) {
       const resp = await collabGuestPost<{ session: IdeDebugSessionSnapshot }>(

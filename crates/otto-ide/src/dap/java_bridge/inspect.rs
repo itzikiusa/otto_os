@@ -103,34 +103,16 @@ pub(super) async fn apply_java_breakpoints<W: AsyncWrite + Unpin>(
             req_ids.push((EVENT_CLASS_PREPARE, rid));
         }
 
-        let slash = fqcn.replace('.', "/");
-        let exact_sig = format!("L{slash};");
-        let inner_prefix = format!("L{slash}$");
-        if let Ok(classes) = client.all_classes().await {
-            for (tag, cid, sig, status) in classes {
-                if (status & 4) == 0 || (sig != exact_sig && !sig.starts_with(&inner_prefix)) {
-                    continue;
-                }
-                let methods = client.methods(cid).await.unwrap_or_default();
-                for sp in &specs {
-                    if let Some((mid, code_idx, _)) =
-                        find_line_in_methods(client, cid, &methods, sp.line).await
-                    {
-                        let loc = JdwpLocation {
-                            type_tag: tag,
-                            class_id: cid,
-                            method_id: mid,
-                            index: code_idx,
-                        };
-                        if let Some(rid) = set_location_breakpoint(client, &loc).await {
-                            req_ids.push((EVENT_BREAKPOINT, rid));
-                            st.req_to_bp.insert(rid, (path.clone(), sp.line));
-                            verified_lines.insert(sp.line);
-                        }
-                    }
-                }
-            }
-        }
+        bind_in_loaded_classes(
+            client,
+            st,
+            &path,
+            &fqcn,
+            &specs,
+            &mut req_ids,
+            &mut verified_lines,
+        )
+        .await;
     }
 
     let resp_bps: Vec<Value> = specs
@@ -155,6 +137,96 @@ pub(super) async fn apply_java_breakpoints<W: AsyncWrite + Unpin>(
             Ok(Some(json!({ "breakpoints": resp_bps }))),
         )
         .await?;
+    Ok(())
+}
+
+/// Set `specs` (one file's, of class `fqcn`) in every loaded class of that file: the class
+/// and its nested classes.
+async fn bind_in_loaded_classes(
+    client: &JdwpClient,
+    st: &mut JdwpBridgeState,
+    path: &str,
+    fqcn: &str,
+    specs: &[JavaBpSpec],
+    req_ids: &mut Vec<(u8, i32)>,
+    verified_lines: &mut HashSet<u32>,
+) {
+    let slash = fqcn.replace('.', "/");
+    let exact_sig = format!("L{slash};");
+    let inner_prefix = format!("L{slash}$");
+    let Ok(classes) = client.all_classes().await else {
+        return;
+    };
+    for (tag, cid, sig, status) in classes {
+        if (status & 4) == 0 || (sig != exact_sig && !sig.starts_with(&inner_prefix)) {
+            continue;
+        }
+        let methods = client.methods(cid).await.unwrap_or_default();
+        for sp in specs {
+            if let Some((mid, code_idx, _)) =
+                find_line_in_methods(client, cid, &methods, sp.line).await
+            {
+                let loc = JdwpLocation {
+                    type_tag: tag,
+                    class_id: cid,
+                    method_id: mid,
+                    index: code_idx,
+                };
+                if let Some(rid) = set_location_breakpoint(client, &loc).await {
+                    req_ids.push((EVENT_BREAKPOINT, rid));
+                    st.req_to_bp.insert(rid, (path.to_string(), sp.line));
+                    verified_lines.insert(sp.line);
+                }
+            }
+        }
+    }
+}
+
+/// After HotSwap: the JVM dropped the breakpoints of the redefined classes, so set
+/// `path`'s breakpoints again on the new code and report each one's state.
+pub(super) async fn rebind_file_breakpoints<W: AsyncWrite + Unpin>(
+    client: &JdwpClient,
+    st: &mut JdwpBridgeState,
+    path: &str,
+    dap_w: &mut DapWriter<W>,
+) -> io::Result<()> {
+    let specs = st.bps_by_file.get(path).cloned().unwrap_or_default();
+    let Some(fqcn) = specs.first().map(|s| s.fqcn.clone()) else {
+        return Ok(());
+    };
+    let mut req_ids = st.file_req_ids.remove(path).unwrap_or_default();
+    for (ek, rid) in req_ids.iter().filter(|(ek, _)| *ek == EVENT_BREAKPOINT) {
+        client.clear_event(*ek, *rid).await;
+        st.req_to_bp.remove(rid);
+    }
+    req_ids.retain(|(ek, _)| *ek != EVENT_BREAKPOINT);
+    let mut verified_lines = HashSet::new();
+    bind_in_loaded_classes(
+        client,
+        st,
+        path,
+        &fqcn,
+        &specs,
+        &mut req_ids,
+        &mut verified_lines,
+    )
+    .await;
+    st.file_req_ids.insert(path.to_string(), req_ids);
+    for sp in &specs {
+        dap_w
+            .send_event(
+                "breakpoint",
+                Some(json!({
+                    "reason": "changed",
+                    "breakpoint": {
+                        "verified": verified_lines.contains(&sp.line),
+                        "line": sp.line,
+                        "source": { "path": path }
+                    }
+                })),
+            )
+            .await?;
+    }
     Ok(())
 }
 

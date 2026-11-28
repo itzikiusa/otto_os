@@ -10,7 +10,7 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::super::servers;
+use super::super::{eslint, servers};
 use super::{Init, Mux};
 use crate::go_build_tags::is_gopls_build_tag_exclusion_msg;
 
@@ -48,7 +48,15 @@ pub(crate) fn default_gopls_settings(go_build_tags: &[String]) -> Value {
         ],
         "completeUnimported": true,
         // gopls answers `textDocument/semanticTokens/full` only with this on (off by default).
-        "semanticTokens": true
+        "semanticTokens": true,
+        // `textDocument/inlayHint` answers nothing until a hint is switched on (the editor's
+        // Inlay hints setting decides whether they are drawn).
+        "hints": {
+            "parameterNames": true,
+            "assignVariableTypes": true,
+            "rangeVariableTypes": true,
+            "functionTypeParameters": true
+        }
     })
 }
 
@@ -438,6 +446,12 @@ impl Mux {
                 "initializationOptions".into(),
                 default_gopls_settings(&self.go_build_tags),
             );
+        } else if norm_lang == servers::JENKINSFILE_LANG {
+            // The catalogue cache the daemon writes (otto_jenkins::catalog), never a client's path.
+            params.insert(
+                "initializationOptions".into(),
+                json!({ "catalogs": otto_jenkins::catalog::cache_root() }),
+            );
         } else if norm_lang == "python" && self.key.ssh.is_none() && self.owner_is_root {
             if let Some(py_path) = detect_local_python_path(&self.key.root) {
                 params.insert(
@@ -518,6 +532,9 @@ impl Mux {
                     && (section.is_empty() || section == "rust-analyzer")
                 {
                     non_root_rust_settings()
+                } else if norm_lang == "rust" && (section.is_empty() || section == "rust-analyzer")
+                {
+                    self.rust_settings.clone()
                 } else if !self.owner_is_root
                     && norm_lang == "zig"
                     && (section.is_empty() || section == "zls")
@@ -536,6 +553,12 @@ impl Mux {
                         settings.pointer(&ptr)
                     };
                     found.cloned().unwrap_or(Value::Null)
+                } else if norm_lang == eslint::ESLINT_LANG {
+                    let folder = &self.workspace_folders_json()[0];
+                    eslint::eslint_settings(
+                        &self.primary_root_uri(),
+                        folder["name"].as_str().unwrap_or(""),
+                    )
                 } else {
                     Value::Null
                 }
@@ -619,6 +642,12 @@ impl Mux {
                     let pool_id = self.alloc_id();
                     msg["id"] = json!(pool_id);
                     self.enrich_initialize_params(&mut msg);
+                    if servers::normalize_lsp_lang(&self.key.lang) == "rust" {
+                        self.rust_settings = msg
+                            .pointer("/params/initializationOptions")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                    }
                     self.init = Init::Pending {
                         pool_id,
                         waiters: vec![(client, id)],
@@ -641,7 +670,10 @@ impl Mux {
                 });
                 self.send_client(client, reply.to_string());
             }
-            (Some(_), Some(id)) => {
+            (Some(m), Some(id)) => {
+                if m == "workspace/executeCommand" {
+                    self.exec_client = Some(client);
+                }
                 let pool_id = self.alloc_id();
                 self.pending.insert(pool_id, (client, id));
                 msg["id"] = json!(pool_id);
@@ -676,6 +708,16 @@ impl Mux {
                         "method": "workspace/didChangeConfiguration",
                         "params": { "settings": settings }
                     }));
+                } else if norm_lang == "rust" && self.owner_is_root {
+                    // The editor's changed rust-analyzer settings (Clippy on save): kept for
+                    // the `workspace/configuration` the server asks next, and sent on only
+                    // when they differ (every open editor of the project sends them).
+                    let next = msg.pointer("/params/settings/rust-analyzer");
+                    if let Some(next) = next.filter(|v| v.is_object() && **v != self.rust_settings)
+                    {
+                        self.rust_settings = next.clone();
+                        self.to_server_raw(text);
+                    }
                 } else if self.owner_is_root {
                     self.to_server_raw(text);
                 }
@@ -792,7 +834,14 @@ impl Mux {
                 | "client/unregisterCapability" => {
                     self.to_server(&json!({"jsonrpc": "2.0", "id": id, "result": null}));
                 }
-                _ => match self.clients.keys().next().copied() {
+                // A command's edit (`workspace/applyEdit`) goes back to the window that ran the
+                // command; any other request to the first client.
+                _ => match (m == "workspace/applyEdit")
+                    .then_some(self.exec_client)
+                    .flatten()
+                    .filter(|c| self.clients.contains_key(c))
+                    .or_else(|| self.clients.keys().next().copied())
+                {
                     Some(target) => {
                         self.server_reqs.insert(id.to_string(), (target, id));
                         self.send_client(target, text.to_owned());
@@ -880,6 +929,54 @@ impl Mux {
 }
 
 #[cfg(test)]
+mod apply_edit_tests {
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn a_commands_edit_goes_to_the_window_that_ran_the_command() {
+        let (w_tx, mut w_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let key = crate::lsp_host::pool::PoolKey {
+            owner: "root".into(),
+            lang: "typescript".into(),
+            root: "/tmp/otto-mux-apply-edit".into(),
+            ssh: None,
+            go_build_tags: Vec::new(),
+        };
+        let mut mux = super::Mux::new(
+            key,
+            w_tx,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            true,
+            Vec::new(),
+            None,
+        );
+        // The same project open in two windows (desktop and phone): the second runs a refactor.
+        let (a_tx, mut a_rx) = mpsc::channel::<String>(8);
+        let (b_tx, mut b_rx) = mpsc::channel::<String>(8);
+        mux.attach(1, a_tx);
+        mux.attach(2, b_tx);
+        let exec = serde_json::json!({ "jsonrpc": "2.0", "id": 5, "method": "workspace/executeCommand", "params": { "command": "_typescript.applyRefactoring" } });
+        mux.on_client(2, &exec.to_string());
+        assert!(w_rx.try_recv().is_ok(), "the command reaches the server");
+        let edit = serde_json::json!({ "jsonrpc": "2.0", "id": 9, "method": "workspace/applyEdit", "params": { "edit": { "changes": {} } } });
+        mux.on_server(edit.to_string().as_bytes());
+        let got: serde_json::Value = serde_json::from_str(
+            &b_rx
+                .try_recv()
+                .expect("the window that ran it previews the edit"),
+        )
+        .unwrap();
+        assert_eq!(got["method"], "workspace/applyEdit");
+        assert!(a_rx.try_recv().is_err(), "the other window gets nothing");
+    }
+}
+
+#[cfg(test)]
 mod python_path_tests {
     #[test]
     fn a_committed_venv_python_is_never_handed_to_pyright() {
@@ -962,6 +1059,44 @@ mod python_path_tests {
                 "SEC-7: Mux::on_client must force isTrusted=false for owner_is_root={owner_is_root}: {forwarded}"
             );
         }
+    }
+
+    #[test]
+    fn eslint_asks_its_settings_and_gets_the_package_as_its_workspace_folder() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        let (w_tx, mut w_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let key = crate::lsp_host::pool::PoolKey {
+            owner: "u1".into(),
+            lang: "eslint".into(),
+            root: "/r/packages/a".into(),
+            ssh: None,
+            go_build_tags: Vec::new(),
+        };
+        let mut mux = super::Mux::new(
+            key,
+            w_tx,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            true,
+            Vec::new(),
+            None,
+        );
+        let req = serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "workspace/configuration",
+            "params": { "items": [{ "scopeUri": "file:///r/packages/a/src/x.js", "section": "" }] }
+        });
+        mux.on_server(req.to_string().as_bytes());
+        let reply: serde_json::Value = serde_json::from_slice(&w_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(reply["id"], 3);
+        let settings = &reply["result"][0];
+        assert_eq!(settings["validate"], "on");
+        assert_eq!(settings["workspaceFolder"]["uri"], "file:///r/packages/a");
+        assert_eq!(settings["workspaceFolder"]["name"], "a");
     }
 
     #[test]
@@ -1104,5 +1239,66 @@ mod python_path_tests {
                 .is_none(),
             "RED-2: SSH Vue mux must never inject daemon-local tsdk path: {forwarded_ssh_none}"
         );
+    }
+}
+
+#[cfg(test)]
+mod rust_settings_tests {
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    fn sent(w_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<serde_json::Value> {
+        std::iter::from_fn(|| w_rx.try_recv().ok())
+            .map(|b| serde_json::from_slice(&b).unwrap())
+            .collect()
+    }
+
+    /// rust-analyzer reads a changed setting by asking `workspace/configuration`: the
+    /// mux answers with the editor's latest settings, so Clippy on save applies live.
+    #[test]
+    fn a_rust_settings_change_reaches_rust_analyzer_through_workspace_configuration() {
+        let ws = tempfile::tempdir().unwrap();
+        let (w_tx, mut w_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (c_tx, _c_rx) = mpsc::channel::<String>(8);
+        let key = crate::lsp_host::pool::PoolKey {
+            owner: "root".into(),
+            lang: "rust".into(),
+            root: ws.path().to_str().unwrap().into(),
+            ssh: None,
+            go_build_tags: Vec::new(),
+        };
+        let mut mux = super::Mux::new(
+            key,
+            w_tx,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            true,
+            Vec::new(),
+            None,
+        );
+        mux.attach(1, c_tx);
+        let check = serde_json::json!({ "checkOnSave": true, "check": { "command": "check" } });
+        let clippy = serde_json::json!({ "checkOnSave": true, "check": { "command": "clippy" } });
+        let ask = r#"{"jsonrpc":"2.0","id":41,"method":"workspace/configuration","params":{"items":[{"section":"rust-analyzer"}]}}"#;
+        let change = serde_json::json!({ "jsonrpc": "2.0", "method": "workspace/didChangeConfiguration", "params": { "settings": { "rust-analyzer": clippy } } }).to_string();
+
+        mux.on_client(1, &serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "initializationOptions": check } }).to_string());
+        let _ = sent(&mut w_rx);
+        mux.on_server(ask.as_bytes());
+        assert_eq!(sent(&mut w_rx)[0]["result"], serde_json::json!([check]));
+
+        mux.on_client(1, &change);
+        let out = sent(&mut w_rx);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["method"], "workspace/didChangeConfiguration");
+        mux.on_server(ask.as_bytes());
+        assert_eq!(sent(&mut w_rx)[0]["result"], serde_json::json!([clippy]));
+
+        // A second editor of the project sends the same settings: rust-analyzer is not asked to reload.
+        mux.on_client(1, &change);
+        assert!(sent(&mut w_rx).is_empty());
     }
 }

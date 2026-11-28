@@ -18,6 +18,7 @@ import { LS_WS_RECENT, noteRecent, parseRecent } from './workspaceSwitch';
 import { ws } from '../lib/stores/workspace.svelte';
 import { installPaletteSources, type PaletteDeps } from './paletteSources.svelte';
 import { registerBrowserView } from '../lib/browserPort';
+import { registerSqlResults } from '../lib/sqlResultsPort';
 import {
   registerIdeRuntimeBridge,
   registerPtyConversationView,
@@ -32,6 +33,11 @@ registerRuntimeThreadView(() => import('../modules/threads/runtime/EmbeddedRunti
 registerPtyConversationView(() => import('../modules/agents/conversation/ConversationView.svelte'));
 registerRuntimeMentionMenu(() => import('../modules/threads/runtime/RuntimeMentionMenu.svelte'));
 registerIdeRuntimeBridge(async () => (await import('../modules/threads/runtime/ideRuntimeBridge.svelte')).ideRuntimeBridge);
+// Hosts that run SQL outside the DB Explorer (the IDE's .sql files): its grid and pre-run confirm.
+registerSqlResults(
+  () => import('../modules/database/ResultsGrid.svelte'),
+  async () => (await import('../modules/database/destructive-gate')).confirmRun,
+);
 
 export function installShell(deps: PaletteDeps): () => void {
   const stopPalette = installPaletteSources(deps);

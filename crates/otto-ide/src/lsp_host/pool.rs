@@ -6,8 +6,8 @@
 //!   to its module root (`go.mod`, `pom.xml`, `Cargo.toml`, `tsconfig.json`, `pyproject.toml`).
 //! - Lightweight formats (`markdown`, `csv`, `sql`, `json`, `yaml`) never spawn processes.
 //! - Concurrent servers are capped at [`MAX_SERVERS_PER_OWNER`] (`3`) and
-//!   [`MAX_GLOBAL_SERVERS`] (`3`), with total child RSS bounded by
-//!   [`LSP_RSS_BUDGET_BYTES`] (`1.2 GiB`). The RSS sweep only ever evicts servers
+//!   [`MAX_GLOBAL_SERVERS`] (`3`) (ESLint servers apart, at [`MAX_ESLINT_SERVERS`]), with
+//!   total child RSS bounded by [`LSP_RSS_BUDGET_BYTES`] (`1.2 GiB`). The RSS sweep only ever evicts servers
 //!   with no attached socket (going over budget beats killing an open editor's
 //!   server); a new spawn over the count cap evicts a socket-less server first
 //!   and an in-use one only when there is no other choice, telling its sockets
@@ -39,6 +39,9 @@ pub(super) const POST_DOC_IDLE_GRACE: Duration = Duration::from_millis(450);
 pub const MAX_SERVERS_PER_OWNER: usize = 3;
 /// Maximum concurrent pooled language servers across the entire daemon (`<= 3` LRU).
 pub const MAX_GLOBAL_SERVERS: usize = 3;
+/// ESLint servers (one per open package), counted apart from the caps above so a linter
+/// never evicts the file's own language server.
+pub const MAX_ESLINT_SERVERS: usize = 2;
 /// Total child RSS budget across all pooled language servers (`1.2 GiB`).
 pub const LSP_RSS_BUDGET_BYTES: u64 = 1_288_490_188;
 /// Queued client → server messages per pooled server (backpressure).

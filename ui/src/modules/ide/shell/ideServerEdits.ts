@@ -1,0 +1,163 @@
+// Applying a language server's edits: quick fixes, and the WorkspaceEdits of
+// refactors and source actions (several files, new files). An edit to more than
+// one file, or to a file that is not open, is shown in the Rename preview first.
+// An open tab takes its edits as ONE undo step; a closed file goes through the
+// IDE's write path; either way Local History keeps the file as it was.
+
+import { api, ApiError } from '../../../lib/api/client';
+import type { PooledLspAction } from '../../../lib/components/cm-ide-lsp-actions';
+import { readIdePreferences } from '../../../lib/components/cm-ide-prefs';
+import { toasts } from '../../../lib/toast.svelte';
+import { toastError } from '../../../lib/toastError';
+import { ideEditPreview } from './ideEditPreview.svelte';
+import { findContainingRoot } from './ideProjectHelpers';
+import { applyTextEditsToString, changedLines, diskWriteNote, textEditToOffsets } from './ideTextEdits';
+import type { IdeBufferHost, IdeBufferPerfController } from '../store/ideBufferPerf';
+import {
+  detectTextEol,
+  diskEolsOf,
+  normalizeEditorLf,
+  serializeTabDiskContent,
+  type IdeFileReadResp,
+  type IdeRenameEdit,
+  type IdeTextEdit,
+} from '../store/ideTypes';
+
+export interface IdeServerEditHost extends IdeBufferHost {
+  applyAgentEdit(path: string, nextContent: string, range?: { from: number; to: number }): Promise<boolean>;
+}
+
+function fileTargetOf(host: IdeBufferHost, filePath: string): { query: string; target: IdeBufferHost['targetPayload'] } {
+  const containing = host.target.kind === 'local' && host.projectRoots ? findContainingRoot(filePath, host.projectRoots) : null;
+  return containing && !containing.isPrimary && host.target.kind === 'local'
+    ? { query: host.targetQuery({ root: containing.path, path: filePath }), target: { ...host.targetPayload, root: containing.path } }
+    : { query: host.targetQuery({ path: filePath }), target: host.targetPayload };
+}
+
+/** The file on disk; `null` when it does not exist yet (a refactor that creates it). */
+async function readDiskFile(host: IdeBufferHost, filePath: string): Promise<IdeFileReadResp | null> {
+  try {
+    return await api.get<IdeFileReadResp>(`/ide/fs/file?${fileTargetOf(host, filePath).query}`);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return null;
+    throw e;
+  }
+}
+
+function groupByFile(host: IdeBufferHost, edits: IdeTextEdit[]): Map<string, IdeTextEdit[]> {
+  const byFile = new Map<string, IdeTextEdit[]>();
+  for (const e of edits) {
+    const p = host.resolvePath(e.path);
+    byFile.set(p, [...(byFile.get(p) ?? []), { ...e, path: p }]);
+  }
+  return byFile;
+}
+
+async function applyEditsNow(host: IdeServerEditHost, bufPerf: IdeBufferPerfController, byFile: Map<string, IdeTextEdit[]>, title: string): Promise<boolean> {
+  const origin = host.activePath;
+  const prefs = readIdePreferences();
+  let anyApplied = false;
+  for (const [filePath, fileEdits] of byFile.entries()) {
+    const editedLines = new Set(fileEdits.map((e) => e.start_line));
+    if (host.tabs.some((t) => t.path === filePath)) {
+      const current = bufPerf.flush(host, filePath);
+      const next = applyTextEditsToString(current, fileEdits);
+      // One change over the span the edits cover: one undo step, folds and marks elsewhere kept.
+      const spans = fileEdits.map((e) => textEditToOffsets(current, e));
+      const from = Math.min(...spans.map((s) => s.from));
+      const to = Math.max(...spans.map((s) => s.to));
+      bufPerf.pushHistorySnapshot(host, filePath, current, `Before ${title}`);
+      if (!(await host.applyAgentEdit(filePath, next.slice(from, next.length - (current.length - to)), { from, to }))) continue;
+      host.problems = host.problems.filter((d) => !(host.resolvePath(d.path) === filePath && editedLines.has(d.line)));
+      anyApplied = true;
+      continue;
+    }
+    try {
+      const { target } = fileTargetOf(host, filePath);
+      const read = await readDiskFile(host, filePath);
+      if (read && (read.truncated || read.read_only)) continue;
+      const rawPrev = read?.content ?? '';
+      const prevLf = normalizeEditorLf(rawPrev);
+      if (read && prefs.localHistoryEnabled && host.target.kind === 'local') {
+        void api.post('/ide/history/snapshot', { target, path: filePath, content: rawPrev, label: `Before ${title}` }).catch(() => {});
+      }
+      const nextLf = applyTextEditsToString(prevLf, fileEdits);
+      const nextDisk = read ? serializeTabDiskContent({ eol: detectTextEol(rawPrev), diskEols: diskEolsOf(rawPrev), savedContent: prevLf }, nextLf) : nextLf;
+      await api.put('/ide/fs/file', {
+        target,
+        path: filePath,
+        content: nextDisk,
+        expected_sha256: read?.sha256 || undefined,
+        create_dirs: !read,
+        local_history_enabled: prefs.localHistoryEnabled,
+        local_history_retention_days: prefs.localHistoryRetentionDays,
+      });
+      host.problems = host.problems.filter((d) => !(host.resolvePath(d.path) === filePath && editedLines.has(d.line)));
+      anyApplied = true;
+    } catch (e) {
+      toastError('Couldn’t apply the change to a file', e);
+    }
+  }
+  // Editing another open tab switches to it; come back to where the action started.
+  if (origin && host.activePath !== origin && host.tabs.some((t) => t.path === origin)) await host.openFile(origin, { preview: false });
+  if (anyApplied) toasts.info(title);
+  return anyApplied;
+}
+
+/** Per-file before/after lines of `edits`, as the Rename preview lists them, and its line on the files written straight to disk. */
+async function previewFiles(host: IdeServerEditHost, bufPerf: IdeBufferPerfController, byFile: Map<string, IdeTextEdit[]>): Promise<{ files: IdeRenameEdit[]; note?: string }> {
+  const written: string[] = [];
+  const created: string[] = [];
+  const files = await Promise.all([...byFile.entries()].map(async ([path, fileEdits]) => {
+    const open = host.tabs.some((t) => t.path === path);
+    const read = open ? null : await readDiskFile(host, path);
+    // typescript-language-server creates a moved-to file empty before it sends the edit.
+    if (!open) (read?.content ? written : created).push(path);
+    const before = open ? bufPerf.flush(host, path) : normalizeEditorLf(read?.content ?? '');
+    const preview_lines = changedLines(before, applyTextEditsToString(before, fileEdits));
+    return { path, occurrences: fileEdits.length, preview_lines };
+  }));
+  return { files, note: diskWriteNote(written, created, readIdePreferences().localHistoryEnabled && host.target.kind === 'local') };
+}
+
+/**
+ * Apply quick-fix or code-action edits: one open file directly, anything else
+ * (several files, a closed or new file) after the Rename preview. `false` when
+ * nothing applied (cancelled, or the edits could not be written).
+ */
+export async function runApplyQuickFixEdits(
+  host: IdeServerEditHost,
+  bufPerf: IdeBufferPerfController,
+  edits: IdeTextEdit[],
+  title = 'Applied quick fix',
+): Promise<boolean> {
+  const byFile = groupByFile(host, edits ?? []);
+  if (byFile.size === 0) return false;
+  const [only] = byFile.keys();
+  if (byFile.size === 1 && host.tabs.some((t) => t.path === only)) return applyEditsNow(host, bufPerf, byFile, title);
+  let preview: { files: IdeRenameEdit[]; note?: string };
+  try {
+    preview = await previewFiles(host, bufPerf, byFile);
+  } catch (e) {
+    toastError('Couldn’t preview the change', e);
+    return false;
+  }
+  ideEditPreview.current?.decide(false);
+  const apply = await new Promise<boolean>((resolve) => { ideEditPreview.current = { title, ...preview, decide: resolve }; });
+  ideEditPreview.current = null;
+  return apply && applyEditsNow(host, bufPerf, byFile, title);
+}
+
+/** Run a server code action chosen in ⌥⏎ or Refactor ▸. */
+export async function runLspAction(host: IdeServerEditHost, bufPerf: IdeBufferPerfController, action: PooledLspAction): Promise<boolean> {
+  try {
+    // A command's edit comes back through `workspace/applyEdit` (the IDE's sink applies it here too).
+    if (action.execute) { await action.execute(); return true; }
+    const edits = (await action.edits?.()) ?? [];
+    if (edits.length === 0) { toasts.info(`“${action.title}” has nothing to change here`); return false; }
+    return await runApplyQuickFixEdits(host, bufPerf, edits, action.title);
+  } catch (e) {
+    toastError(`Couldn’t run “${action.title}”`, e);
+    return false;
+  }
+}

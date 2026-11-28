@@ -46,6 +46,8 @@ export interface IdeDebugLaunchMemo {
     is_test?: boolean;
     test_framework?: string;
     attach_port?: number;
+    attach_pid?: number;
+    core_file?: string;
     env?: Record<string, string>;
     env_file?: string | null;
     inherit_shell_env?: boolean;

@@ -15,8 +15,6 @@ import {
   supportsModelSelection,
 } from '../src/lib/providerModels.ts';
 import {
-  computeInlineVariableEdit,
-  computeIntroduceVariableEdit,
   detectInlineRefactorHints,
   transformStringManipulation,
 } from '../src/lib/components/cm-ide-refactor-core.ts';
@@ -191,6 +189,8 @@ describe('Round 4 — Per-repository Go build tags & Run/Coverage/Debug All Test
     assert.equal(goCov.adhoc.cwd, '/ws/koala-justslots-go');
     assert.equal(goCov.adhoc.runner, 'go_test');
     assert.equal(goCov.adhoc.target_path, './...');
+    // `args` must stay empty, or the daemon drops `./...` and tests the root package only.
+    assert.deepEqual(goCov.adhoc.args, []);
     assert.equal(goCov.adhoc.coverage, true);
     assert.deepEqual(goCov.adhoc.build_flags, ['-tags=component']);
 
@@ -283,24 +283,9 @@ describe('Round 4 — IDE CodeVision inline refactor hints & editor refactorings
     assert.equal(detectInlineRefactorHints('class Square {}\n', null, 'typescript').length, 0);
   });
 
-  it('transforms string cases and computes Introduce Variable / Inline Variable edits', () => {
+  it('transforms string cases', () => {
     assert.equal(transformStringManipulation('genericHttpResponse', 'snake'), 'generic_http_response');
     assert.equal(transformStringManipulation('generic_http_response', 'pascal'), 'GenericHttpResponse');
     assert.equal(transformStringManipulation('genericHttpResponse', 'screaming_snake'), 'GENERIC_HTTP_RESPONSE');
-
-    const goSrc = 'func demo() {\n\tresp := fetchUser(ctx, 42)\n\tuse(resp)\n}\n';
-    const exprStart = goSrc.indexOf('fetchUser(ctx, 42)');
-    const exprEnd = exprStart + 'fetchUser(ctx, 42)'.length;
-    const intro = computeIntroduceVariableEdit(goSrc, exprStart, exprEnd, 'go', false);
-    assert.ok(intro);
-    assert.equal(intro.changes.length, 2);
-    assert.equal(intro.changes[0].insert, '\textracted := fetchUser(ctx, 42)\n');
-    assert.equal(intro.changes[1].insert, 'extracted');
-
-    const inlineEdit = computeInlineVariableEdit(goSrc, goSrc.indexOf('resp :='));
-    assert.ok(inlineEdit);
-    assert.equal(inlineEdit.changes.length, 2);
-    assert.equal(inlineEdit.changes[0].insert, '');
-    assert.equal(inlineEdit.changes[1].insert, '(fetchUser(ctx, 42))');
   });
 });

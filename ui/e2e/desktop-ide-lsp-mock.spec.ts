@@ -4,8 +4,10 @@ import { apiCtx, seedWorkspace } from './seed';
 // The IDE's language-server client against a scripted server: `/ws/lsp` is answered in
 // the page (routeWebSocket), so no real tsserver is needed. Covers the client lifecycle:
 // re-attach after the socket drops, one `didChange` per edit with a split view, no
-// duplicate lint marks after a tab swap, Problems for files no editor shows, and the
-// server's own quick fixes and references taking precedence over Otto's heuristics.
+// duplicate lint marks after a tab swap, Problems for files no editor shows, the
+// server's own quick fixes and references taking precedence over Otto's heuristics, and
+// its refactors: resolved on demand, a two-file edit through the preview, a command's
+// edit sent back as `workspace/applyEdit`.
 
 const A = `const x = 1;\nconsole.log(x);\n`;
 const B = `export const y = 2;\n`;
@@ -25,6 +27,8 @@ class MockLsp {
   docs = new Map<string, string>();
   /** Extra publishes (uri → message) sent right after each `didOpen`. */
   ghosts: Array<{ uri: (openUri: string) => string; message: string }> = [];
+  /** The client's answers to the server's `workspace/applyEdit` requests. */
+  applyEditAnswers: unknown[] = [];
 
   async install(page: Page): Promise<void> {
     await page.route('**/api/v1/lsp/capabilities', (r) =>
@@ -57,7 +61,10 @@ class MockLsp {
     const uri: string | undefined = m.params?.textDocument?.uri;
     switch (m.method) {
       case 'initialize':
-        this.acceptInitialize = () => this.reply(c, m.id!, { capabilities: { textDocumentSync: 1, definitionProvider: true, referencesProvider: true, codeActionProvider: { codeActionKinds: ['quickfix'] } } });
+        this.acceptInitialize = () => this.reply(c, m.id!, { capabilities: {
+          textDocumentSync: 1, definitionProvider: true, referencesProvider: true,
+          codeActionProvider: { codeActionKinds: ['quickfix', 'refactor'], resolveProvider: true }, executeCommandProvider: { commands: ['mock.moveToNewFile'] },
+        } });
         if (!this.pauseInitialize) this.acceptInitialize();
         return;
       case 'textDocument/didOpen':
@@ -86,15 +93,42 @@ class MockLsp {
         const answer = () => this.reply(c, m.id!, [
           { title: 'Mock: refactor (never a fix)', kind: 'refactor.move', edit: { changes: { [uri!]: [{ range: m.params.range, newText: '' }] } } },
           { title: 'Mock: fix BAD', kind: 'quickfix', isPreferred: true, edit: { changes: { [uri!]: [{ range: { start: { line, character: 0 }, end: { line, character: 3 } }, newText: 'OK_' }] } } },
+          // Resolved on demand: an edit to this file and to lsp-mock-b.ts.
+          { title: 'Mock: share x with b', kind: 'refactor.extract', data: { uri } },
+          // Command-only: the server makes the edit and sends it back.
+          { title: 'Mock: move to a new file', kind: 'refactor.move', command: { title: 'Move', command: 'mock.moveToNewFile', arguments: [uri] } },
         ]);
         if (this.heldCodeActions) this.heldCodeActions.push(answer);
         else answer();
         return;
       }
+      case 'codeAction/resolve': {
+        const a = m.params.data.uri as string;
+        const b = a.replace('lsp-mock-a.ts', 'lsp-mock-b.ts');
+        const top = { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } };
+        this.reply(c, m.id!, { ...m.params, edit: { changes: { [a]: [{ range: top, newText: '// shared with b\n' }], [b]: [{ range: top, newText: '// x lives in a\n' }] } } });
+        return;
+      }
+      case 'workspace/executeCommand': {
+        const created = (m.params.arguments[0] as string).replace('lsp-mock-a.ts', 'lsp-mock-moved.ts');
+        const id = 9000 + this.applyEditAnswers.length;
+        c.ws.send(JSON.stringify({ jsonrpc: '2.0', id, method: 'workspace/applyEdit', params: { edit: { documentChanges: [
+          { kind: 'create', uri: created },
+          { textDocument: { uri: created, version: 0 }, edits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: 'export const moved = 1;\n' }] },
+        ] } } }));
+        this.pendingCommand = { c, id: m.id! };
+        return;
+      }
       default:
-        if (m.id != null && m.method) this.reply(c, m.id, null);
+        if (m.id != null && !m.method && this.pendingCommand) {
+          this.applyEditAnswers.push((m as { result?: unknown }).result);
+          this.reply(this.pendingCommand.c, this.pendingCommand.id, null);
+          this.pendingCommand = undefined;
+        } else if (m.id != null && m.method) this.reply(c, m.id, null);
     }
   }
+
+  private pendingCommand?: { c: Conn; id: number };
 
   live(): Conn[] { return this.conns.filter((c) => !c.closed); }
   count(method: string, c?: Conn): number {
@@ -207,7 +241,7 @@ test('diagnostics for a file no editor shows are listed under Problems', async (
   await expect(page.getByTestId('ide-problems-panel')).toContainText('ghost file error', { timeout: 10_000 });
 });
 
-test('⌥⏎ lists the server’s quick fix first (no refactors) and applies it; Find Usages asks the server', async ({ page }) => {
+test('⌥⏎ lists the server’s quick fix first, its refactors under Refactor, and applies the fix; Find Usages asks the server', async ({ page }) => {
   const lsp = await openIde(page);
   const textRefs: string[] = [];
   page.on('request', (r) => { if (r.url().includes('/ide/lsp/references')) textRefs.push(r.url()); });
@@ -218,7 +252,13 @@ test('⌥⏎ lists the server’s quick fix first (no refactors) and applies it;
   await page.keyboard.press('Alt+Enter');
   const options = page.getByTestId('ide-intention-popover').getByTestId('ide-intention-option');
   await expect(options.first()).toContainText('Mock: fix BAD');
-  await expect(page.getByTestId('ide-intention-popover')).not.toContainText('never a fix');
+  // The refactor is offered, but as a refactor: after the fixes, under the Refactor heading.
+  const labels = await options.allInnerTexts();
+  const fixAt = labels.findIndex((l) => l.includes('Mock: fix BAD'));
+  const refactorAt = labels.findIndex((l) => l.includes('never a fix'));
+  expect(refactorAt).toBeGreaterThan(fixAt);
+  expect(refactorAt).toBeLessThan(labels.findIndex((l) => l.includes('Rename symbol')));
+  await expect(page.getByTestId('ide-intention-popover').locator('.ide-int-group', { hasText: 'Refactor' })).toBeVisible();
   await options.first().click();
   await expect(editor(page, 'console.log(x)')).toContainText('OK_();');
 
@@ -254,10 +294,14 @@ test('the lint tooltip lists only quick fixes, as themed buttons in light and da
   await expect(mark).toHaveCount(1, { timeout: 10_000 });
   for (const scheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: scheme });
-    await page.mouse.move(0, 0);
-    await mark.hover();
     const action = page.locator('.cm-tooltip-lint .cm-diagnosticAction');
-    await expect(action).toHaveText(['Mock: fix BAD'], { timeout: 10_000 });
+    // CodeMirror drops a hover whose text is redrawn before its delay ends (the editor
+    // redecorates the line just typed), so hover again until the tooltip opens.
+    await expect(async () => {
+      await page.mouse.move(0, 0);
+      await mark.hover();
+      await expect(action).toHaveText(['Mock: fix BAD'], { timeout: 1_000 });
+    }).toPass({ timeout: 10_000 });
     const [bg, want] = await action.evaluate((el) => {
       const probe = document.createElement('span');
       probe.style.backgroundColor = 'var(--accent-soft)';
@@ -373,4 +417,44 @@ test('a definition outside the project opens read-only on the original target', 
   await expect(editor(page, 'LibraryDefinition').locator('.cm-content')).toContainText('LibraryDefinition');
   expect(requestedRoot.replace(/^\/private\/tmp\//, '/tmp/')).toBe(project.replace(/^\/private\/tmp\//, '/tmp/'));
   await expect(page.getByText('Read-only', { exact: true }).first()).toBeVisible();
+});
+
+test('a server refactor that edits two files applies after the preview, and a command’s edit comes back through workspace/applyEdit', async ({ page }) => {
+  const lsp = await openIde(page);
+  await openFile(page, lsp, 'lsp-mock-a.ts');
+  await editor(page, 'console.log(x)').locator('.cm-line', { hasText: 'const x' }).click();
+  await page.keyboard.press('Alt+Enter');
+  const pop = page.getByTestId('ide-intention-popover');
+  const share = pop.getByTestId('ide-intention-option').filter({ hasText: 'Mock: share x with b' });
+  await share.hover();
+  // Resolved when highlighted: the preview says the other file changes too.
+  await expect(page.getByTestId('ide-intention-preview')).toContainText('Also changes 1 other file');
+  expect(lsp.count('codeAction/resolve')).toBe(1);
+  await share.click();
+  const preview = page.getByTestId('ide-edit-preview');
+  await expect(preview).toContainText('lsp-mock-a.ts');
+  await expect(preview).toContainText('lsp-mock-b.ts');
+  await expect(preview).toContainText('// x lives in a');
+  await page.getByRole('button', { name: 'Apply', exact: true }).click();
+  await expect(editor(page, 'console.log(x)')).toContainText('// shared with b');
+  const { ctx, base } = await apiCtx();
+  const readScratch = async (path: string) => ((await (await ctx.get(`${base}/api/v1/scratches/file?path=${path}`)).json()) as { content: string }).content;
+  await expect.poll(() => readScratch('lsp-mock-b.ts')).toContain('// x lives in a');
+  expect(lsp.count('codeAction/resolve'), 'the preview\'s resolve is reused').toBe(1);
+
+  // One undo step takes this file's part back.
+  await editor(page, 'console.log(x)').locator('.cm-line', { hasText: 'const x' }).click();
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(editor(page, 'console.log(x)')).not.toContainText('// shared with b');
+
+  // Command-only (the e2e user is root): the server's own edit creates a file, after the preview.
+  await page.keyboard.press('Alt+Enter');
+  await pop.getByTestId('ide-intention-option').filter({ hasText: 'Mock: move to a new file' }).click();
+  await expect(preview).toContainText('lsp-mock-moved.ts');
+  await page.getByRole('button', { name: 'Apply', exact: true }).click();
+  await expect.poll(() => lsp.applyEditAnswers.length).toBe(1);
+  expect(lsp.applyEditAnswers[0]).toEqual({ applied: true });
+  await expect.poll(() => readScratch('lsp-mock-moved.ts')).toContain('export const moved = 1;');
+  await ctx.delete(`${base}/api/v1/scratches/file?path=lsp-mock-moved.ts`).catch(() => {});
+  await ctx.dispose();
 });

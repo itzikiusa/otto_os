@@ -417,7 +417,7 @@ class RuntimeThreads {
   /** A thread an AGENT opened (`otto.thread_open`) is first seen through its
    *  events: fetch the row once so it appears in the sidebar and the group. */
   private adopt(id: string): void {
-    if (this.fetching.has(id)) return;
+    if (this.fetching.has(id) || this.gone.has(id)) return;
     this.fetching.add(id);
     void api
       .get<RuntimeSession>(`/runtime-sessions/${id}`)

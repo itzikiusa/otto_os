@@ -111,6 +111,7 @@ fn parses_batched_ssh_probe_for_remote_linux_aarch64() {
         "LSP:go:/home/dev/.otto/toolchains/go/bin/gopls\n",
         "DAP:go:/usr/local/bin/dlv\n",
         "LSP:shell:/usr/local/bin/bash-language-server\n",
+        "LSP:kotlin:/home/dev/.otto/toolchains/kotlin/bin/kotlin-language-server\n",
     );
     let (platform, map) = parse_ssh_probe_output(sample);
     assert_eq!(platform.os.as_str(), "linux");
@@ -138,6 +139,10 @@ fn parses_batched_ssh_probe_for_remote_linux_aarch64() {
 
     let sh = map.get(&EcosystemKind::Shell).unwrap();
     assert!(sh.lsp.as_ref().unwrap().available);
+
+    // The SSH install is fwcd's server: the row names it, not kotlin-lsp.
+    let kotlin = map.get(&EcosystemKind::Kotlin).unwrap();
+    assert_eq!(kotlin.lsp.as_ref().unwrap().name, "kotlin-language-server");
 }
 
 #[test]
@@ -588,4 +593,23 @@ LSP_SLOT:zig:0.14:/home/dev/.otto/toolchains/zig/zls/0.14/zls
         status.path.as_deref(),
         Some("/home/dev/.otto/toolchains/zig/zls/0.13/zls")
     );
+}
+
+/// Toolchains names the Kotlin server it found: kotlin-lsp first, fwcd's otherwise.
+#[test]
+fn kotlin_lsp_status_prefers_kotlin_lsp_and_names_the_server_found() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tc = tmp.path().join("toolchains");
+    let bin = tc.join("kotlin/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["kotlin-language-server", "kotlin-lsp"] {
+        std::fs::write(bin.join(name), "#!/bin/sh\n").unwrap();
+        make_executable(&bin.join(name)).unwrap();
+        let status = discover_local_lsp(std::slice::from_ref(&tc), EcosystemKind::Kotlin);
+        assert_eq!(status.name, name);
+        assert_eq!(
+            status.path,
+            Some(bin.join(name).to_string_lossy().into_owned())
+        );
+    }
 }

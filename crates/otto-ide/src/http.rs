@@ -27,6 +27,8 @@ mod security_dast;
 mod spring_boot;
 #[path = "http/sse_framing.rs"]
 mod sse_framing;
+#[path = "http/test_runs.rs"]
+mod test_runs;
 #[path = "http/toolchains_env.rs"]
 mod toolchains_env;
 #[path = "http/tree_watch.rs"]
@@ -65,12 +67,14 @@ use self::projects_deps::{
     list_projects, scan_repos, upsert_project,
 };
 use self::runtime_debug::{
-    create_python_venv, debug_command, debug_evaluate, debug_port, debug_set_variable,
-    debug_variables, delete_run_config, get_debug_session, get_run, list_debug_sessions,
-    list_run_configs, set_debug_breakpoints, start_debug_session, start_run, stop_run,
-    stream_debug_events, stream_run_events, unity_instances, upsert_run_config,
+    create_python_venv, debug_command, debug_disassemble, debug_evaluate, debug_port,
+    debug_processes, debug_read_memory, debug_set_variable, debug_variables, delete_run_config,
+    get_debug_session, get_run, list_debug_sessions, list_run_configs, set_debug_breakpoints,
+    start_debug_session, start_run, stop_run, stream_debug_events, stream_run_events,
+    unity_instances, upsert_run_config,
 };
 use self::spring_boot::{spring_actuator, spring_devtools_restart};
+use self::test_runs::{get_run_coverage, get_run_history};
 use self::toolchains_env::{
     add_project_folder, delete_local_sdk, get_environments, get_shell_env, get_toolchain_job,
     install_toolchain, list_toolchains, put_environments, register_local_sdk, reload_shell_env,
@@ -266,6 +270,8 @@ pub fn api_router<S: IdeCtx>() -> Router<S> {
             .route("/ide/runs/{run_id}", get(get_run::<S>))
             .route("/ide/runs/{run_id}/events", get(stream_run_events::<S>))
             .route("/ide/runs/{run_id}/stop", post(stop_run::<S>))
+            .route("/ide/runs/{run_id}/coverage", get(get_run_coverage::<S>))
+            .route("/ide/runs/{run_id}/history", get(get_run_history::<S>))
             // C2. Jupyter / Python Notebooks
             .route("/ide/notebooks/kernels", post(notebook_kernels::<S>))
             .route("/ide/notebooks/execute", post(notebook_execute::<S>))
@@ -303,6 +309,15 @@ pub fn api_router<S: IdeCtx>() -> Router<S> {
                 post(debug_set_variable::<S>),
             )
             .route("/ide/debug/sessions/{id}/port", get(debug_port::<S>))
+            .route(
+                "/ide/debug/sessions/{id}/memory",
+                post(debug_read_memory::<S>),
+            )
+            .route(
+                "/ide/debug/sessions/{id}/disassemble",
+                post(debug_disassemble::<S>),
+            )
+            .route("/ide/debug/processes", get(debug_processes))
             .route("/ide/debug/unity/instances", post(unity_instances::<S>))
             // E. "Share with Friends" Host Routes
             .route(

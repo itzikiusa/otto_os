@@ -17,6 +17,7 @@ pub use super::servers_root::{
     resolve_lsp_module_root_with_markers,
 };
 use crate::plugins::IdePluginRegistry;
+use crate::toolchains::discovery::is_executable_file;
 use crate::types::PluginLspServerSpec;
 
 /// One entry in the built-in registry: a language and how to launch its server.
@@ -28,6 +29,17 @@ pub struct ServerDef {
     pub fallback_args: &'static [&'static str],
     pub extensions: &'static [&'static str],
     pub install_command: Option<&'static str>,
+}
+
+/// The Jenkinsfile language server's registry `lang`.
+pub const JENKINSFILE_LANG: &str = "jenkinsfile";
+
+/// The daemon's own binary when this process is `ottod` (the Tauri sidecar keeps the name);
+/// `None` in any other host (a test binary must never be spawned as a server).
+fn own_ottod() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.file_name()?.to_str()?;
+    (name == "ottod" || name.starts_with("ottod-")).then(|| exe.to_string_lossy().into_owned())
 }
 
 /// Normalize language aliases (`sh`/`bash`/`zsh` -> `shell`, `tsx` -> `typescript`, etc.).
@@ -131,12 +143,13 @@ pub static REGISTRY: &[ServerDef] = &[
     },
     ServerDef {
         lang: "kotlin",
-        cmd: "kotlin-language-server",
-        args: &[],
-        fallback_cmd: None,
+        // JetBrains' official server; fwcd's deprecated one when only that is installed.
+        cmd: "kotlin-lsp",
+        args: &["--stdio"],
+        fallback_cmd: Some("kotlin-language-server"),
         fallback_args: &[],
         extensions: &[".kt", ".kts"],
-        install_command: Some("brew install kotlin-language-server"),
+        install_command: Some("brew install JetBrains/utils/kotlin-lsp"),
     },
     ServerDef {
         lang: "rust",
@@ -172,6 +185,17 @@ pub static REGISTRY: &[ServerDef] = &[
         fallback_cmd: Some("html-languageserver"),
         fallback_args: &["--stdio"],
         extensions: &[".html", ".htm"],
+        install_command: Some("npm install -g vscode-langservers-extracted"),
+    },
+    // ESLint is a companion of the JS / TS server, never a file's own language: no extensions
+    // (`lsp_host/eslint.rs`).
+    ServerDef {
+        lang: "eslint",
+        cmd: "vscode-eslint-language-server",
+        args: &["--stdio"],
+        fallback_cmd: None,
+        fallback_args: &[],
+        extensions: &[],
         install_command: Some("npm install -g vscode-langservers-extracted"),
     },
     ServerDef {
@@ -228,6 +252,18 @@ pub static REGISTRY: &[ServerDef] = &[
         fallback_args: &["-lsp"],
         extensions: &[".cs", ".csx", ".razor"],
         install_command: Some("dotnet tool install --global csharp-ls"),
+    },
+    // Otto's own Jenkinsfile / Groovy server, `ottod lsp jenkinsfile` (otto_jenkins::lsp):
+    // the command is the running daemon's binary (`resolve_def`). It runs no project code
+    // and makes no network calls, so it needs no trust; local projects only.
+    ServerDef {
+        lang: JENKINSFILE_LANG,
+        cmd: "ottod",
+        args: &["lsp", "jenkinsfile"],
+        fallback_cmd: None,
+        fallback_args: &[],
+        extensions: &["Jenkinsfile", ".jenkinsfile", ".groovy"],
+        install_command: None,
     },
     ServerDef {
         lang: "fsharp",
@@ -569,27 +605,28 @@ pub fn detect_local_typescript_tsdk(data_dir: &Path, server_cmd: Option<&str>) -
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// The first EXECUTABLE file named `executable` (a mode-644 file on the way is skipped).
 fn which_in(executable: &str, extra_dirs: &[PathBuf]) -> Option<String> {
     let exec_path = Path::new(executable);
     if exec_path.is_absolute() {
-        return exec_path.is_file().then(|| executable.to_string());
+        return is_executable_file(exec_path).then(|| executable.to_string());
     }
     for dir in extra_dirs {
         let candidate = dir.join(executable);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate.to_string_lossy().into_owned());
         }
     }
     let path_var = std::env::var("PATH").unwrap_or_default();
     for dir in path_var.split(':').filter(|d| !d.is_empty()) {
         let candidate = Path::new(dir).join(executable);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate.to_string_lossy().into_owned());
         }
     }
     for dir in collect_developer_bin_dirs(None, true) {
         let candidate = dir.join(executable);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate.to_string_lossy().into_owned());
         }
     }
@@ -642,6 +679,16 @@ fn runs_version_in(cmd: &str, rustup_home: Option<&Path>) -> bool {
 }
 
 fn resolve_def(def: &ServerDef, extra_dirs: &[PathBuf]) -> Resolved {
+    if def.lang == JENKINSFILE_LANG {
+        let exe = own_ottod();
+        return Resolved {
+            lang: def.lang.to_string(),
+            available: exe.is_some(),
+            command: exe.unwrap_or_else(|| def.cmd.to_string()),
+            args: def.args.iter().map(|s| s.to_string()).collect(),
+            install_command: None,
+        };
+    }
     let primary =
         which_in(def.cmd, extra_dirs).filter(|cmd| def.lang != "rust" || runs_version(cmd));
     if let Some(resolved) = primary {
@@ -874,7 +921,11 @@ pub fn resolve_remote_lang(lang: &str, plugins: &IdePluginRegistry) -> Option<Re
             });
         }
     }
-    if is_lightweight_non_lsp_lang(norm) {
+    // ESLint and the Jenkinsfile server run for local projects only.
+    if is_lightweight_non_lsp_lang(norm)
+        || norm == super::eslint::ESLINT_LANG
+        || norm == JENKINSFILE_LANG
+    {
         return None;
     }
     REGISTRY
@@ -892,6 +943,64 @@ pub fn resolve_remote_lang(lang: &str, plugins: &IdePluginRegistry) -> Option<Re
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+
+    /// The Jenkinsfile server is the daemon's own binary: in any other host (this test
+    /// binary) it is unavailable rather than a PATH lookup, and never offered over SSH.
+    #[test]
+    fn jenkinsfile_server_is_the_running_ottod_only() {
+        let def = REGISTRY
+            .iter()
+            .find(|d| d.lang == JENKINSFILE_LANG)
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("ottod");
+        std::fs::write(&fake, "#!/bin/sh\n").unwrap();
+        let r = resolve_def(def, &[tmp.path().to_path_buf()]);
+        assert!(!r.available, "{r:?}");
+        assert_eq!(r.args, ["lsp", "jenkinsfile"]);
+        assert!(resolve_remote_lang("jenkinsfile", &IdePluginRegistry::default()).is_none());
+    }
+
+    /// `kotlin-lsp` wins over `kotlin-language-server`; the old server alone still serves Kotlin.
+    #[test]
+    fn kotlin_prefers_the_official_server_and_falls_back_to_fwcd() {
+        let def = REGISTRY.iter().find(|d| d.lang == "kotlin").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = [tmp.path().to_path_buf()];
+        let (fwcd, official) = (
+            tmp.path().join("kotlin-language-server"),
+            tmp.path().join("kotlin-lsp"),
+        );
+        let exec = |p: &Path| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(p, "").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        exec(&fwcd);
+        let old = resolve_def(def, &dirs);
+        assert_eq!(old.command, fwcd.to_string_lossy());
+        assert!(old.args.is_empty());
+        exec(&official);
+        let new = resolve_def(def, &dirs);
+        assert_eq!(new.command, official.to_string_lossy());
+        assert_eq!(new.args, ["--stdio"]);
+    }
+
+    /// A file on the way that is not executable (`/usr/local/bin/zls` at mode 644 on one
+    /// Mac) is not the server: the lookup goes on to the working one after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_executable_file_is_not_the_server() {
+        use std::os::unix::fs::PermissionsExt;
+        let def = REGISTRY.iter().find(|d| d.lang == "zig").unwrap();
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(first.path().join("zls"), "").unwrap();
+        let zls = second.path().join("zls");
+        std::fs::write(&zls, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&zls, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dirs = [first.path().to_path_buf(), second.path().to_path_buf()];
+        assert_eq!(resolve_def(def, &dirs).command, zls.to_string_lossy());
+    }
 
     #[test]
     fn rustup_proxy_without_the_component_is_unavailable() {

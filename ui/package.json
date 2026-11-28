@@ -1,7 +1,7 @@
 {
   "name": "ui",
   "private": true,
-  "version": "0.7.0",
+  "version": "0.7.1-rc.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -57,6 +57,7 @@
     "@codemirror/lang-rust": "6.0.2",
     "@codemirror/lang-sql": "6.10.0",
     "@codemirror/language": "6.13.1",
+    "@codemirror/legacy-modes": "6.5.5",
     "@codemirror/lint": "6.9.7",
     "@codemirror/search": "6.7.2",
     "@codemirror/state": "6.7.6",
@@ -69,6 +70,7 @@
     "@gltf-transform/functions": "4.5.1",
     "@marimo-team/codemirror-languageserver": "2.0.1",
     "@open-rpc/client-js": "2.1.0",
+    "@replit/codemirror-vim": "6.4.0",
     "@tauri-apps/api": "2.12.4",
     "@terrastruct/d2": "0.1.33",
     "@types/three": "0.187.0",

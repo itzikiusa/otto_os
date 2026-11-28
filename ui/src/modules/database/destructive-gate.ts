@@ -6,15 +6,19 @@
 //    left to the daemon — Prod's typed confirmation (asking twice would teach
 //    people to click through both), Read-only's outright refusal —
 //    (`destructive-sql.ts`; the per-device preference in `runSafety`).
+import type { Connection } from '../../lib/api/types';
 import { confirmer } from '../../lib/confirm.svelte';
 import { database } from '../../lib/stores/database.svelte';
 import { runSafety } from '../../lib/stores/database/runSafety.svelte';
 import { destructiveMessage, destructiveStatements } from './destructive-sql';
 import { txShape, txUnclosedWarning } from './tx-shape';
 
-/** True when `sql` may run: nothing to warn about, or the person confirmed. */
-export async function confirmRun(sql: string): Promise<boolean> {
-  const conn = database.selectedConn;
+/** True when `sql` may run on `conn` (the Explorer's selected connection unless
+ *  another is named — an IDE .sql file's): nothing to warn about, or the person confirmed. */
+export async function confirmRun(
+  sql: string,
+  conn: Pick<Connection, 'kind' | 'name' | 'environment' | 'read_only'> | null = database.selectedConn,
+): Promise<boolean> {
   const kind = conn?.kind ?? null;
   if ((kind === 'mysql' || kind === 'postgres') && txShape(sql, kind)?.unclosed) {
     const ok = await confirmer.ask(txUnclosedWarning(kind), {
@@ -25,7 +29,8 @@ export async function confirmRun(sql: string): Promise<boolean> {
     });
     if (!ok) return false;
   }
-  if (!runSafety.confirmDestructive || database.isGuarded) return true;
+  const guarded = conn?.environment === 'prod' || conn?.read_only === true;
+  if (!runSafety.confirmDestructive || guarded) return true;
   const risky = destructiveStatements(sql, kind);
   if (risky.length === 0) return true;
   return confirmer.ask(destructiveMessage(risky, conn?.name ?? 'this connection'), {

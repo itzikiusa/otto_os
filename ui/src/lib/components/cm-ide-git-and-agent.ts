@@ -597,7 +597,12 @@ export function createIdeGitAndAgentExtensions(opts: CreateIdeGitAndAgentOptions
       const navItems: MenuItem[] = [];
       if (cbs.onDefinitionJump) navItems.push({ label: 'Go to Definition', icon: 'arrow', hint: '⌘B', action: () => cbs.onDefinitionJump?.({ line: sym.line, column: sym.column, symbol: sym.word || undefined }) });
       if (cbs.onImplementationJump) navItems.push({ label: 'Go to Implementation', icon: 'layers', hint: '⌥⌘B', action: () => cbs.onImplementationJump?.({ line: sym.line, column: sym.column, symbol: sym.word || undefined }) });
-      if (cbs.onFindUsages) navItems.push({ label: 'Find Usages', icon: 'search', hint: '⌥F7', action: () => cbs.onFindUsages?.({ line: sym.line, column: sym.column, symbol: sym.word || undefined }) });
+      if (cbs.onFindUsages) {
+        navItems.push({ label: 'Find Usages', icon: 'search', hint: '⌥F7', action: () => cbs.onFindUsages?.({ line: sym.line, column: sym.column, symbol: sym.word || undefined }) });
+        // The language server's hierarchies, drawn in the Usages dock (ideEditorWindowEvents.ts).
+        const hierarchy = (kind: 'call' | 'type') => () => view.dom.dispatchEvent(new CustomEvent('otto:ide-hierarchy', { bubbles: true, detail: { kind, line: sym.line, column: sym.column } }));
+        navItems.push({ label: 'Call Hierarchy', icon: 'function', hint: '⌃⌥H', action: hierarchy('call') }, { label: 'Type Hierarchy', icon: 'layers', action: hierarchy('type') });
+      }
       if (cbs.onFileStructure) navItems.push({ label: 'File Structure…', icon: 'book', hint: '⌘F12', action: () => cbs.onFileStructure?.() });
       if (cbs.onQuickFix) navItems.push({ label: 'Quick Fixes…', icon: 'bulb', hint: '⌥⏎', action: () => cbs.onQuickFix?.({ line: sym.line, column: sym.column, symbol: sym.word || undefined }) });
       if (cbs.onRenameSymbol && sym.word) navItems.push({ label: 'Rename Symbol…', icon: 'edit', hint: '⇧F6', disabled: view.state.readOnly, action: () => cbs.onRenameSymbol?.({ line: sym.line, column: sym.column, symbol: sym.word }) });

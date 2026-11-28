@@ -198,8 +198,19 @@ impl DapWireClient {
         command: &str,
         arguments: Option<Value>,
     ) -> Result<DapResponse> {
+        self.request_within(command, arguments, REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::request`] for a request that may take longer (HotSwap runs a build).
+    pub(super) async fn request_within(
+        &self,
+        command: &str,
+        arguments: Option<Value>,
+        timeout: Duration,
+    ) -> Result<DapResponse> {
         let rx = self.send_request_nowait(command, arguments).await?;
-        let resp = tokio::time::timeout(REQUEST_TIMEOUT, rx)
+        let resp = tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| Error::Upstream(format!("DAP '{command}' timed out")))?
             .map_err(|_| Error::Upstream(format!("DAP adapter closed during '{command}'")))?;
@@ -330,6 +341,9 @@ impl SessionEntry {
             error_ecosystem: None,
             target_root: Some(req.target.root.clone()).filter(|r| !r.is_empty()),
             supports_set_variable: false,
+            supports_hot_swap: false,
+            supports_read_memory: false,
+            supports_disassemble: false,
             steps: Vec::new(),
             current_step: None,
             targets: Vec::new(),

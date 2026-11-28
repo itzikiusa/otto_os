@@ -1,0 +1,50 @@
+# Throwaway Jenkins controller for Otto's Jenkins work (design:
+# jenkins-devops.md §5). Use up.sh / down.sh, not compose directly: up.sh
+# creates the API tokens and the agent secret this file reads from the env.
+# Everything is named otto-jenkins-sandbox-*, so down.sh removes exactly these.
+name: otto-jenkins-sandbox
+services:
+  controller:
+    build: .
+    image: otto-jenkins-sandbox-controller:2.580.3
+    container_name: otto-jenkins-sandbox-controller
+    environment:
+      JAVA_OPTS: "-Djenkins.install.runSetupWizard=false -Xmx768m"
+      CASC_JENKINS_CONFIG: /var/jenkins_home/casc
+      OTTO_JS_ADMIN_PASSWORD: ${OTTO_JS_ADMIN_PASSWORD:-}
+      OTTO_JS_READER_PASSWORD: ${OTTO_JS_READER_PASSWORD:-}
+      OTTO_JS_BUILDER_PASSWORD: ${OTTO_JS_BUILDER_PASSWORD:-}
+      OTTO_JS_NOREPLAY_PASSWORD: ${OTTO_JS_NOREPLAY_PASSWORD:-}
+      OTTO_JS_DEMO_TOKEN: ${OTTO_JS_DEMO_TOKEN:-}
+    ports:
+      - "127.0.0.1:18080:8080"
+    volumes:
+      - home:/var/jenkins_home
+      - ./casc:/var/jenkins_home/casc:ro
+    networks: [net]
+    depends_on: [git]
+  git:
+    # The controller image has git; `git daemon` serves the fixture repos.
+    image: otto-jenkins-sandbox-controller:2.580.3
+    container_name: otto-jenkins-sandbox-git
+    user: root
+    entrypoint: ["/bin/bash", "/fixtures/serve.sh"]
+    volumes:
+      - ./git:/fixtures:ro
+    networks: [net]
+  agent:
+    image: jenkins/inbound-agent:3396.ve02b_5cde31b_2-5-jdk21
+    container_name: otto-jenkins-sandbox-agent
+    environment:
+      JENKINS_URL: http://otto-jenkins-sandbox-controller:8080
+      JENKINS_AGENT_NAME: agent-linux
+      JENKINS_SECRET: ${OTTO_JS_AGENT_SECRET:-}
+      JENKINS_WEB_SOCKET: "true"
+    networks: [net]
+    profiles: [agent]
+volumes:
+  home:
+    name: otto-jenkins-sandbox-home
+networks:
+  net:
+    name: otto-jenkins-sandbox-net

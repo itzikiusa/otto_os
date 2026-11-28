@@ -9,10 +9,12 @@
 
 pub(crate) mod cdp;
 mod events;
+mod mapped;
+mod sourcemap;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -90,12 +92,19 @@ pub(crate) async fn spawn_node_inspector_bridge(
     Ok((client_io, guard))
 }
 
-pub(super) struct PendingBrowserBpBatch {
+pub(super) struct PendingBpBatch {
     pub(super) req_seq: i64,
     pub(super) path: String,
     pub(super) requested_lines: Vec<u32>,
     pub(super) results: Vec<Option<Value>>,
     pub(super) remaining: usize,
+}
+
+/// A breakpoint the client set: its 1-based line and the CDP condition built for it.
+#[derive(Clone)]
+pub(super) struct UserBp {
+    pub(super) line: u32,
+    pub(super) condition: String,
 }
 
 pub(super) struct NodeBridgeState {
@@ -108,9 +117,19 @@ pub(super) struct NodeBridgeState {
     /// Maps CDP `breakpointId` -> `(dap_bp_id, orig_path, current_1based_line)`.
     pub(super) bp_meta_by_id: HashMap<String, (i64, String, u32)>,
     pub(super) next_dap_bp_id: i64,
-    pub(super) pending_browser_bp_batches: HashMap<i64, PendingBrowserBpBatch>,
+    pub(super) pending_bp_batches: HashMap<i64, PendingBpBatch>,
     pub(super) next_bp_batch_id: i64,
-    pub(super) user_bp_lines: HashMap<String, Vec<u32>>,
+    pub(super) user_bps: HashMap<String, Vec<UserBp>>,
+    /// Node targets: the source map of each script that has one, by CDP `scriptId`.
+    pub(super) source_maps: HashMap<String, sourcemap::ScriptMap>,
+    /// Paths a loaded script's map names: their breakpoints bind through the map.
+    pub(super) mapped_sources: HashSet<String>,
+    /// CDP ids of the breakpoints set at mapped positions, by original path.
+    pub(super) mapped_bp_ids: HashMap<String, Vec<String>>,
+    /// The pause before each source-mapped script is on (asked for), and its CDP id once
+    /// V8 answered (see `mapped::sync_instrumentation`).
+    pub(super) instr_on: bool,
+    pub(super) instr_bp: Option<String>,
     pub(super) initial_brk_skipped: bool,
     /// `configurationDone` arrived, so the debuggee may run.
     pub(super) config_done: bool,
@@ -130,9 +149,14 @@ impl NodeBridgeState {
             bp_ids_by_file: HashMap::new(),
             bp_meta_by_id: HashMap::new(),
             next_dap_bp_id: 1,
-            pending_browser_bp_batches: HashMap::new(),
+            pending_bp_batches: HashMap::new(),
             next_bp_batch_id: 1,
-            user_bp_lines: HashMap::new(),
+            user_bps: HashMap::new(),
+            source_maps: HashMap::new(),
+            mapped_sources: HashSet::new(),
+            mapped_bp_ids: HashMap::new(),
+            instr_on: false,
+            instr_bp: None,
             initial_brk_skipped: false,
             config_done: false,
             frames: Vec::new(),
@@ -482,7 +506,10 @@ async fn handle_node_dap_req<W: AsyncWrite + Unpin>(
                 .await?;
             dap_w.send_event("initialized", Some(json!({}))).await?;
         }
-        "setBreakpoints" => handle_node_set_bps(req.seq, args, st, ws, dap_w).await?,
+        "setBreakpoints" => {
+            handle_node_set_bps(req.seq, args, st, ws, dap_w).await?;
+            mapped::sync_instrumentation(st, ws).await?;
+        }
         "setExceptionBreakpoints" => {
             let filters = args
                 .and_then(|a| a.get("filters"))
@@ -615,92 +642,116 @@ async fn handle_node_set_bps<W: AsyncWrite + Unpin>(
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or(decoded_raw);
-    if let Some(old_ids) = st.bp_ids_by_file.remove(&path) {
-        for bid in old_ids {
-            let cid = st.alloc_cdp();
-            ws.send_json(&json!({
-                "id": cid,
-                "method": "Debugger.removeBreakpoint",
-                "params": { "breakpointId": bid }
-            }))
-            .await?;
-        }
-    }
-    let bps = args
-        .and_then(|a| a.get("breakpoints"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut lines = Vec::new();
-    let url_re = path_to_url_regex_in_cwd(&path, &st.workspace_cwd);
-    if st.is_browser_attach && !bps.is_empty() {
-        // BUG-31: In browser CDP attach mode, wait for CDP `Debugger.setBreakpointByUrl`
-        // replies before responding so `verified` reflects actual CDP bound `locations`
-        // rather than optimistic path heuristics.
-        let batch_id = st.next_bp_batch_id;
-        st.next_bp_batch_id += 1;
-        for bp in &bps {
-            lines.push(bp.get("line").and_then(Value::as_u64).unwrap_or(1) as u32);
-        }
-        st.pending_browser_bp_batches.insert(
-            batch_id,
-            PendingBrowserBpBatch {
-                req_seq,
-                path: path.clone(),
-                requested_lines: lines.clone(),
-                results: vec![None; bps.len()],
-                remaining: bps.len(),
-            },
-        );
-        for (idx, bp) in bps.iter().enumerate() {
-            let line = lines[idx];
-            let cond = build_cdp_bp_condition(bp);
-            let cid = st.alloc_cdp();
-            st.pending_cdp.insert(
-                cid,
-                (batch_id, "setBpBrowser".into(), format!("{idx}:{path}")),
-            );
-            ws.send_json(&json!({
-                "id": cid,
-                "method": "Debugger.setBreakpointByUrl",
-                "params": {
-                    "lineNumber": line.saturating_sub(1),
-                    "urlRegex": url_re,
-                    "condition": cond
-                }
-            }))
-            .await?;
-        }
-        st.user_bp_lines.insert(path, lines);
-        return Ok(());
-    }
-
-    let mut verified = Vec::new();
-    for bp in bps {
-        let line = bp.get("line").and_then(Value::as_u64).unwrap_or(1) as u32;
-        let cond = build_cdp_bp_condition(&bp);
-        lines.push(line);
+    let old_ids = st
+        .bp_ids_by_file
+        .remove(&path)
+        .into_iter()
+        .chain(st.mapped_bp_ids.remove(&path))
+        .flatten();
+    for bid in old_ids.collect::<Vec<_>>() {
+        st.bp_meta_by_id.remove(&bid);
         let cid = st.alloc_cdp();
-        st.pending_cdp
-            .insert(cid, (0, "setBp".into(), path.clone()));
         ws.send_json(&json!({
             "id": cid,
-            "method": "Debugger.setBreakpointByUrl",
-            "params": {
-                "lineNumber": line.saturating_sub(1),
-                "urlRegex": url_re,
-                "condition": cond
-            }
+            "method": "Debugger.removeBreakpoint",
+            "params": { "breakpointId": bid }
         }))
         .await?;
-        verified.push(json!({ "verified": true, "line": line, "source": { "path": path } }));
     }
-    st.user_bp_lines.insert(path, lines);
+    let specs: Vec<UserBp> = args
+        .and_then(|a| a.get("breakpoints"))
+        .and_then(Value::as_array)
+        .map(|bps| {
+            bps.iter()
+                .map(|bp| UserBp {
+                    line: bp.get("line").and_then(Value::as_u64).unwrap_or(1) as u32,
+                    condition: build_cdp_bp_condition(bp),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    st.user_bps.insert(path.clone(), specs.clone());
+
+    // BUG-31: answer once V8 says where each breakpoint bound, so `verified` reflects real
+    // CDP locations. A source a loaded script's map names binds at its mapped positions.
+    let batch_id = st.next_bp_batch_id;
+    st.next_bp_batch_id += 1;
+    let mut batch = PendingBpBatch {
+        req_seq,
+        path: path.clone(),
+        requested_lines: specs.iter().map(|s| s.line).collect(),
+        results: vec![None; specs.len()],
+        remaining: 0,
+    };
+    let url_re = path_to_url_regex_in_cwd(&path, &st.workspace_cwd);
+    let mapped = !st.is_browser_attach && st.mapped_sources.contains(&path);
+    for (idx, sp) in specs.iter().enumerate() {
+        let msgs: Vec<(&str, Value)> = if mapped {
+            mapped::mapped_targets(st, &path, sp.line)
+                .into_iter()
+                .map(|(sid, gl, gc)| {
+                    let loc = json!({ "scriptId": sid, "lineNumber": gl, "columnNumber": gc });
+                    let params = json!({ "location": loc, "condition": sp.condition });
+                    (
+                        "setBpMapped",
+                        json!({ "method": "Debugger.setBreakpoint", "params": params }),
+                    )
+                })
+                .collect()
+        } else {
+            let params = json!({
+                "lineNumber": sp.line.saturating_sub(1),
+                "urlRegex": url_re,
+                "condition": sp.condition
+            });
+            vec![(
+                "setBpUrl",
+                json!({ "method": "Debugger.setBreakpointByUrl", "params": params }),
+            )]
+        };
+        for (kind, mut msg) in msgs {
+            let cid = st.alloc_cdp();
+            msg["id"] = json!(cid);
+            st.pending_cdp
+                .insert(cid, (batch_id, kind.into(), format!("{idx}:{path}")));
+            ws.send_json(&msg).await?;
+            batch.remaining += 1;
+        }
+    }
+    if batch.remaining == 0 {
+        return finish_bp_batch(dap_w, batch).await;
+    }
+    st.pending_bp_batches.insert(batch_id, batch);
+    Ok(())
+}
+
+/// Answer a `setBreakpoints` once every CDP reply of its batch arrived; a breakpoint
+/// nothing bound is `verified: false`.
+pub(super) async fn finish_bp_batch<W: AsyncWrite + Unpin>(
+    dap_w: &mut DapWriter<W>,
+    batch: PendingBpBatch,
+) -> io::Result<()> {
+    let out: Vec<Value> = batch
+        .results
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            v.unwrap_or_else(|| {
+                let line = batch.requested_lines.get(i).copied().unwrap_or(1);
+                json!({
+                    "verified": false,
+                    "line": line,
+                    "source": { "path": batch.path },
+                    "message": "No code on this line in the loaded script"
+                })
+            })
+        })
+        .collect();
     dap_w
         .send_response(
-            req_seq,
+            batch.req_seq,
             "setBreakpoints",
-            Ok(Some(json!({ "breakpoints": verified }))),
+            Ok(Some(json!({ "breakpoints": out }))),
         )
         .await?;
     Ok(())
@@ -716,35 +767,11 @@ fn build_node_stack_frames(st: &NodeBridgeState) -> Vec<Value> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("(anonymous)");
-            let url = cf.get("url").and_then(Value::as_str).unwrap_or("");
-            let script_id = cf
-                .get("location")
-                .and_then(|l| l.get("scriptId"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let resolved_url = if !url.is_empty() {
-                url.to_string()
-            } else {
-                st.script_urls.get(script_id).cloned().unwrap_or_default()
-            };
-            let source = file_url_to_path_in_cwd(&resolved_url, &st.workspace_cwd)
-                .map(|p| json!({ "path": p }));
-            let line = cf
-                .get("location")
-                .and_then(|l| l.get("lineNumber"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                + 1;
-            let col = cf
-                .get("location")
-                .and_then(|l| l.get("columnNumber"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                + 1;
+            let (path, line, col) = mapped::frame_position(st, cf);
             json!({
                 "id": (idx + 1) as i64,
                 "name": name,
-                "source": source,
+                "source": path.map(|p| json!({ "path": p })),
                 "line": line,
                 "column": col
             })

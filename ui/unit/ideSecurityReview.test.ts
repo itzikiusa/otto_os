@@ -303,3 +303,59 @@ test('scheduled active checks are allowed only with the exact offer the confirm 
   await state.toggleScheduledActive(input);
   assert.deepEqual(calls[1], ['del', '/security/dast/schedule']);
 });
+
+test('the audit URL form writes OTTO_SECURITY_URL into the chosen run configuration', async () => {
+  const config = { id: 'cfg-1', name: 'Dev server', runner: 'npm', args: [], env_overrides: { PORT: '3000' } };
+  const saves: unknown[] = [];
+  const state: Record<string, any> = componentFunctions(security, ['saveAuditUrl'], {
+    auditTarget: config, auditUrl: ' http://localhost:3000/ ', auditError: '', passive: null,
+    passiveConfig: '', editingUrl: false,
+    async action(run: () => Promise<void>) { await run(); },
+    ide: { async saveRunConfig(cfg: unknown) { saves.push(cfg); return { ...config }; } },
+    async refreshPassive() { state.passive = { candidates: [{ run_config_id: 'cfg-1' }] }; },
+  });
+  await state.saveAuditUrl();
+  assert.deepEqual(JSON.parse(JSON.stringify(saves)), [
+    { ...config, env_overrides: { PORT: '3000', OTTO_SECURITY_URL: 'http://localhost:3000/' } },
+  ]);
+  assert.equal(state.auditError, '');
+
+  // A URL the audit refuses yields no candidate: the form says so in place.
+  state.refreshPassive = async () => { state.passive = { candidates: [] }; };
+  await state.saveAuditUrl();
+  assert.match(state.auditError, /can’t audit this URL/);
+});
+
+test('a confirmation shows only for the selected configuration and the URL it saves', () => {
+  const state: Record<string, any> = componentFunctions(security, ['confirmationFor'], {});
+  const confirmed = { run_config_id: 'cfg-1', url: 'http://localhost:3000/', confirmed_at: '2026-11-28T10:00:00Z' };
+  const candidate = (id: string, url: string) => ({ run_config_id: id, run_config_name: id, url, public: false });
+  const audit = { confirmed, candidates: [candidate('cfg-1', 'http://localhost:3000/'), candidate('cfg-2', 'http://localhost:4000/')] };
+  assert.equal(state.confirmationFor(audit, 'cfg-1'), confirmed);
+  assert.equal(state.confirmationFor(audit, 'cfg-2'), null);
+  // The URL was changed or removed since: nothing confirmed for it.
+  assert.equal(state.confirmationFor({ confirmed, candidates: [candidate('cfg-1', 'http://localhost:3001/')] }, 'cfg-1'), null);
+  assert.equal(state.confirmationFor({ confirmed, candidates: [] }, 'cfg-1'), null);
+  assert.equal(state.confirmationFor(null, 'cfg-1'), null);
+});
+
+test('Edit reopens the saved URL of the selected configuration and a valid save closes it', async () => {
+  const config = { id: 'cfg-2', name: 'API', runner: 'npm', args: [], env_overrides: { OTTO_SECURITY_URL: 'http://localhost:4000/' } };
+  const state: Record<string, any> = componentFunctions(security, ['editAuditUrl', 'saveAuditUrl'], {
+    passiveConfig: 'cfg-2', passiveCandidate: { run_config_id: 'cfg-2', url: 'http://localhost:4000/' },
+    auditConfig: '', auditUrl: '', auditError: 'old', editingUrl: false, passive: null,
+    auditTarget: config,
+    async action(run: () => Promise<void>) { await run(); },
+    ide: { async saveRunConfig(cfg: typeof config) { return cfg; } },
+    async refreshPassive() { state.passive = { candidates: [{ run_config_id: 'cfg-2' }] }; state.passiveConfig = 'cfg-1'; },
+  });
+  state.editAuditUrl();
+  assert.equal(state.editingUrl, true);
+  assert.equal(state.auditConfig, 'cfg-2');
+  assert.equal(state.auditUrl, 'http://localhost:4000/');
+  assert.equal(state.auditError, '');
+  state.auditUrl = 'http://localhost:4001/';
+  await state.saveAuditUrl();
+  assert.equal(state.editingUrl, false);
+  assert.equal(state.passiveConfig, 'cfg-2');
+});

@@ -1,0 +1,49 @@
+@Library('demo-lib') _
+
+pipeline {
+    agent { label 'linux' }
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+        timestamps()
+    }
+    parameters {
+        string(name: 'GREETING', defaultValue: 'hello', description: 'Text the Build stage prints')
+        booleanParam(name: 'FAIL_TESTS', defaultValue: false, description: 'Make the Test stage fail')
+        choice(name: 'TARGET', choices: ['dev', 'staging'], description: 'Pretend deploy target')
+        string(name: 'SLEEP_SECONDS', defaultValue: '0', description: 'Seconds the Build stage sleeps (abort tests)')
+    }
+    stages {
+        stage('Build') {
+            steps {
+                sayHello(params.GREETING)
+                // ${VAR:-default}: the very first build runs before Jenkins knows the parameters.
+                sh 'echo "building for ${TARGET:-dev}"; sleep "${SLEEP_SECONDS:-0}"; mkdir -p out; echo artefact > out/app.txt'
+            }
+        }
+        stage('Test') {
+            parallel {
+                stage('Unit') {
+                    steps {
+                        sh './run-tests.sh'
+                    }
+                    post {
+                        always {
+                            junit 'reports/*.xml'
+                        }
+                    }
+                }
+                stage('Lint') {
+                    steps {
+                        sh 'echo lint ok'
+                    }
+                }
+            }
+        }
+        stage('Archive') {
+            steps {
+                archiveArtifacts artifacts: 'out/*.txt'
+            }
+        }
+    }
+}

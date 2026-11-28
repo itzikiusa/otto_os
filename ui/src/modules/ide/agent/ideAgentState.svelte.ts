@@ -15,6 +15,7 @@ import {
   type RuntimeSessionPort,
 } from '../../../lib/runtimeThreadPort';
 import { lsGet, lsRemove, lsSet } from '../../../lib/storage';
+import { IDE_OPEN_HANDOFF_KEY, IDE_OPEN_THREAD_EVENT } from '../../../lib/ideProjectsModel';
 import type { ComposerFile } from '../../../lib/stores/runtimeDrafts.svelte';
 import { ide, ideBasename } from '../ideStore.svelte';
 import {
@@ -35,8 +36,7 @@ export const AGENT_PROVIDER_KEY = 'otto.ide.agent.provider';
 export const AGENT_MODEL_KEY = 'otto.ide.agent.model';
 export const AGENT_EFFORT_KEY = 'otto.ide.agent.effort';
 export const IDE_LAST_ROOT_KEY = 'otto.ide.lastRoot';
-export const IDE_OPEN_HANDOFF_KEY = 'otto.ide.openThreadHandoff';
-export const IDE_OPEN_THREAD_EVENT = 'otto:ide-open-thread';
+export { IDE_OPEN_HANDOFF_KEY, IDE_OPEN_THREAD_EVENT };
 
 const EFFORT_LEVELS = new Set<string>(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 

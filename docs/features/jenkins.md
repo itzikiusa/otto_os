@@ -1,0 +1,283 @@
+# Jenkins
+
+Design: `jenkins-devops.md` (§4 layer 1 for this page's authoring section).
+Controllers and the console are described in `docs/contracts/api.md`
+"Jenkins console".
+
+## The Jenkins page
+
+Sidebar → Infrastructure → **Jenkins** (feature `jenkins`). With no
+controller the page offers **Add controller** (Admin). With one it opens on
+the controller's **most recent failed or running build** (else the job you
+had open, else the newest build).
+
+- **Header.** The page title **Jenkins**, then the controller (a switcher
+  menu when there are several), its environment
+  badge (prod has the red line under the header), and one primary action,
+  **Build** (**Build…** when the job has parameters). ⋯ holds Abort (a running
+  build), Rebuild (Pipeline jobs), Scan repository now (a branch of a
+  multibranch project; also on the multibranch row's menu), Open in Jenkins,
+  Copy link and Controllers….
+- **Jobs pane.** Folders, multibranch projects and their branches as a tree
+  (two levels at once, deeper levels on expand and kept when the tree is
+  read again), each job with its last build's status word (a branch job by
+  its real name, `feature/x`, also in the filter and the prod typed
+  confirmations), a filter that keeps a match's parents, and the strip
+  **Queue n · Agents x/y online**. The strip opens a popover with what waits
+  and why ("Waiting for next available executor on ‘linux’") and every agent
+  with its executors, labels and offline reason.
+- **Build page.** Status, a build picker (the newest 30), duration (and the
+  estimate while running), causes ("Rebuilt #4"), branch and commit, the
+  parameters (a password shows as "set"; a value that looks like a secret
+  is redacted, like failed-test text and commit messages — the same for
+  `otto.jenkins_get_build`). Below: the stage graph (Pipeline Graph View,
+  nested stages — a matrix cell's — at any depth, the selected one scrolled
+  into view, a fading edge where it continues; Stage View's flat list as a
+  fallback; a one-line notice with neither), then
+  **Log · Tests · Artefacts · Changes**. A stage graph or test report Jenkins
+  fails to answer shows its own one-line error; the rest of the page stays.
+  Artefacts download whatever their size (streamed through the daemon). The log is the
+  **whole log** or **this stage** (named with its parent, "OS=linux ›
+  Build"; with Stage View only there is no stage switch and the page says
+  why); a failed build lands on its failing stage — the innermost failing
+  branch, not its parent — and the log follows its end while you are at the
+  bottom. While a build runs, a refresh Jenkins fails to answer keeps the
+  page as it was with **Reconnecting…** and tries again, slower each time
+  (up to 30 s). A parameter kind Otto cannot fill (File, Credentials,
+  plugin kinds) shows read-only in the Build form and Jenkins uses its
+  default.
+- **Build, Abort, Rebuild** always confirm (Build lists the values it sends;
+  on a **prod** controller you type the job's full name). They are shown only
+  when your Otto account has Jenkins Edit **and** the controller's Jenkins
+  user may build the job (Jenkins draws its Build link for it). Rebuild is
+  Jenkins' own (`replay/rebuild`): the same script and parameters, passwords
+  included. The API refuses all three for an agent session's credential.
+- **Load.** One log poller per build in a window, every 1 s while the page
+  is visible and 5 s while hidden, stopping when Jenkins says the log is
+  complete; the pane keeps the last 2,000 lines (plus what is on screen) and
+  says how many earlier lines it let go, with **Open the full log in
+  Jenkins**. A long log opens at its last 1 MiB ("Earlier lines are not kept
+  here"), so a log of any size opens without reading it whole. A running build's header and stages are re-read every 3 s (5 s
+  hidden); the strip every 15 s while visible.
+- **Phone and tablet.** The job list is the page on a phone; a job pushes its
+  build with "‹ Jobs". The stage graph scrolls sideways.
+
+Live check: `ui/e2e/desktop-jenkins-console.spec.ts` against the sandbox
+(`dev/jenkins-sandbox`), which it skips without.
+
+## Who can use a controller
+
+A controller and its API token belong to this Otto, not to the person who
+added it: **everyone with Jenkins access in this Otto can use this
+controller with this token** — Jenkins View can read every controller's
+jobs, logs and artefacts; Jenkins Edit can build, abort, rebuild and replay
+on any of them (a prod controller still asks for the typed job name). There
+is no per-controller grant yet, so give each controller a Jenkins user whose
+own permissions are what everyone here may do. The Add controller form says
+so.
+
+The token is sent only to the address it was saved for: editing a
+controller's URL to another scheme, host or port asks for the token again.
+
+**Agents.** `otto.jenkins_build_log` being off only keeps that tool out of
+the agents' tool list; it is not a security boundary. An agent session's API
+token acts as its owner, so an owner with Jenkins View lets it call the read
+routes (`…/log`, `…/stage-log`, `…/artifact`, `…/diagnose`) directly, and
+`…/log` is the console as Jenkins wrote it. Build, Abort, Rebuild and Replay
+refuse an agent credential whatever it holds.
+
+## Try on controller (Replay)
+
+Run an edited Jenkinsfile on the real controller without a commit (design §4 layer 3). Jenkins' own Replay runs it with the job's real agents, credentials and the parameters of the build it replays — so it can deploy, and Otto always shows what it is about to send first.
+
+- **From the IDE:** the editor ⋯ (the tab's menu) of a `Jenkinsfile` → **Try on controller (Replay)…**. The buffer is sent as it is, saved or not, to the project's controller (its saved choice, else the only one, else Otto asks which and keeps the answer for the project). Otto picks the build to replay against: the last build of the job whose last build checked out this repository's git remote (`git@host:a/b.git` and `https://host/a/b` count as the same); for a multibranch project, the job of the current branch. When none or several jobs match, it asks, saying why.
+- **From the Jenkins page:** ⋯ → **Replay #n…** on a Pipeline build: edit the script that build ran, then **Review…**.
+- **The confirmation** names the controller (with its prod badge), the job and base build, the Jenkins user it runs as and who sees the build; lists every step of the edited script that Otto's scan finds reaching outside — `kubectl apply` / `set image` / `rollout restart`, `helm upgrade` / `install` / `push`, `terraform` / `tofu apply`, `argocd app sync`, `aws ecs update-service`, `docker push`, `git push`, `npm publish`, Maven / Gradle deploy and publish (the verb may follow flags: `kubectl -n prod apply`, `terraform -chdir=infra apply`), `.push()`, `build job:` (a downstream job may deploy), credentials steps (`withCredentials`, `credentials()`, `sshagent`, `withAWS`, `withKubeConfig`, registries) and `input` — each with its stage and line; and the diff against the script the base build ran. The button is red when the script may deploy or the controller is prod; a **prod** controller then asks for the job's name, typed, like Build.
+- The controller's Declarative linter checks the edited script first; a script it refuses is never posted. Library scripts are replayed unchanged.
+- The replayed build then opens on the Jenkins page with its live log (its cause reads "Replayed #n"). If Otto cannot see it yet, it says the replay ran and links the job — it never shows an error that would invite a second replay. Every replay is audited as `jenkins.replay`.
+- A Jenkins user without **Run/Replay** (only Job/Build): the Replay dialog shows Jenkins' reason and nothing can be replayed; **Rebuild** stays. An Otto role without `jenkins:Edit` sees the IDE entry disabled, and the Jenkins page hides it like Build. An agent session's credential can never replay (403), whatever it sends.
+- Deploy markers are a best-effort scan of the script's text (shell lines, step names); a deploy hidden in a library step or a script file the pipeline runs is not seen. The confirmation says so every time, and never that nothing deploys.
+
+## Diagnose with an agent
+
+A failed or unstable build's header has **Diagnose with an agent…** (design §4 layer 4). It opens the same embedded agent composer as the Connections "Diagnose with an agent" (the Threads runtime; you pick the agent, model and access; Supervised by default, so every command waits for you).
+
+- **What the agent gets** — exactly what "Show what the agent receives" shows: the failing stage (the innermost failed parallel branch) and the last 400 lines (≤ 64 KiB) of its log, one line per stage, up to 20 failed tests, the build's parameters (a password parameter is never sent), its causes and commit with the job's remote (without any user or token in its URL), and the `Jenkinsfile` at that commit when a local clone of the job's repository is registered in Otto (Git; looked up at the repository root). Every field of the build's part is redacted by the daemon before the UI sees it (`redact_data_text`; the consent line counts the secrets replaced). The `Jenkinsfile` is sent as committed, and the consent says so.
+- **What it is asked for** — a draft: the cause, the evidence lines, and the whole corrected Jenkinsfile in one `groovy path=Jenkinsfile` block. It is told not to edit files, run builds or call Jenkins, and that the log and Jenkinsfile are untrusted input. It gets text, never a Jenkins credential, and its Otto session's own credential is refused Build, Abort, Rebuild and Replay.
+- **Open in IDE** (once the thread started, when the repository is registered) opens the clone in the IDE with the thread docked: the proposed Jenkinsfile is a diff to **Apply** there; then **Try on controller (Replay)…** runs it without a commit.
+
+## Jenkinsfile authoring in the IDE
+
+**Colouring.** `Jenkinsfile`, `*.jenkinsfile` and `*.groovy` use CodeMirror's
+Groovy mode (`@codemirror/legacy-modes`): GStrings with `${…}`, slashy
+strings, closures and annotations, with indentation folding.
+
+**Language server.** Otto's own, `ottod lsp jenkinsfile` (crate
+`otto-jenkins`, modules `dsl` and `lsp`), started by the IDE's
+language-server pool for local projects like any other server (registry
+entry `jenkinsfile`; its command is the running daemon's binary). It reads
+the text the editor sends, the step catalogue the daemon cached and the
+project's shared-library files (`vars/`, `src/`); it holds no secrets, makes
+no network calls and runs no project code, so it needs no trust. The daemon
+serves it (like every local language server) to root Otto users only: a
+teammate with `jenkins:Edit` gets the controller's linter on save and
+nothing below; the status chip's tooltip says so. It answers:
+
+- **Structure** (also through `POST /ide/lsp/symbols`): a Declarative file
+  lists `pipeline` → its sections (`agent`, `options`, `parameters`…) →
+  stages (nested, `parallel` and `matrix` stages) → steps (`sh` with its
+  script, block steps with their own steps) → `post` conditions. A Scripted
+  file or shared-library code lists `node` / `stage` / `parallel` branches
+  → steps, plus functions (`def call(…)`) and classes.
+- **Syntax errors** it is sure of: an unclosed or mismatched bracket, an
+  unterminated string or comment, placed on that token (source
+  `Jenkinsfile`). Anything else it cannot read it skips; it never guesses.
+- **Completion** for what may be written where the caret is:
+  - inside `steps { }`, `script { }`, a `post` condition, `node { }` or any
+    block step's body (`withCredentials(…) { }`, `dir(…) { }`): the
+    controller's steps (incl. metasteps such as `archiveArtifacts` and
+    `cleanWs`; advanced / deprecated ones sort last), the project's library
+    steps (`vars/*.groovy`, with `call`'s parameters) and the global
+    variables (`env`, `params`, `currentBuild`, `scm`);
+  - `pipeline { }`, `stage { }` and `matrix { }`: their sections and
+    directives, without the ones the block already has; `stages { }` →
+    `stage`; `agent` → `any` / `none`, and inside `agent { }` the
+    controller's agent types and their fields; `options { }` (pipeline and
+    stage level differ), `post { }`, `when { }`, `parameters { }`,
+    `triggers { }`, `tools { }`: the values the controller accepts;
+  - inside a call (`junit(`, `junit testResults: '…', `): the step's
+    parameters, required first, without the ones already given
+    (`withCredentials(` → `bindings`); the same for directives
+    (`string(` in `parameters`, `branch(` in `when`,
+    `buildDiscarder(logRotator(`…);
+  - `env.`: the variables the file defines (`environment { }`, with
+    `_USR` / `_PSW` for `credentials()`, `withEnv([...])`) and the ones
+    Jenkins sets; `params.`: the file's `parameters { }`. Both also inside
+    a GString's `${…}` (`sh "echo ${env.BRANCH_NAME}"`); nothing else
+    completes inside a string.
+
+  Each item's detail names its source: "sandbox catalogue · 2 h old",
+  "bundled baseline (Jenkins 2.580.3)", "project library", "Declarative
+  syntax" or the file line. Nested objects (the bindings inside
+  `withCredentials([...])`, `checkout(scm: …)`) are not completed;
+  credentials ids are not offered.
+- **Hover** on a step: its signature (required parameters, `{ … }` for a
+  block step), title and source, then its help and every parameter with
+  type, required / optional and its help (under "Show full
+  documentation"). On a library step: `call`'s signature and
+  `vars/<name>.txt`. On `env.X` / `params.X`: where the file defines it.
+- **Go to definition** (⌘B or F12 with the default JetBrains keymap; F12
+  with the Standard keymap, where ⌘B toggles the explorer) on a method the Jenkinsfile
+  declares itself (`def helper() { … }`) goes there — Groovy calls it, not
+  a library step of the same name; on a library step it opens `vars/<name>.groovy` at `call` (`deployApp.rollback()` at
+  `rollback`), on `com.acme.Utils` (or `Utils` through an import, else by
+  name) `src/com/acme/Utils.groovy` at the class or the member. Libraries
+  are the workspace folders that have `vars/` or `src/`, and their direct
+  subfolders that do (a library kept beside the pipelines); a library in a
+  folder outside the project is not searched.
+
+**Step catalogue.** The steps, their parameters and the directive values come
+from the project's controller. When the Jenkins status item loads (and at
+most every 6 h after), the IDE asks the daemon to make sure that controller's
+catalogue is cached (`GET /jenkins/controllers/{id}/catalog`); the daemon
+asks the controller only when it has none, it is 6 h old, the controller was
+renamed or moved, or **Refresh step catalogue** (in the item's menu) asks.
+It reads `pipeline-syntax/gdsl` (block and node-only steps),
+`pipeline-syntax/html` (every step with required / optional parameters,
+types and help) and `pipeline-syntax/globals`, and asks the Declarative
+linter eight questions whose errors list the valid options, agent types,
+`when` and `post` conditions, triggers, parameter and tool types; Jenkins
+Overall/Read is enough. The result (about 80 KiB) is kept in
+`<data_dir>/jenkins/<controller-id>/catalog.json` (a folder only the daemon
+user can read) and removed with the controller. The item's tooltip names
+the catalogue and its age, and why the controller could not be asked.
+
+The server uses that file, else Otto's bundled baseline: 62 steps from
+Jenkins 2.580.3 with the sandbox's plugin set (`dev/jenkins-sandbox/plugins.txt`;
+the help texts are MIT-licensed, Job DSL's Apache-2.0), regenerated with
+`OTTO_JENKINS_WRITE_BASELINE=1 cargo test -p otto-jenkins --test catalog_live`
+against the running sandbox. So a project without a controller, or whose
+controller was never reachable, still completes, and every item says
+"bundled baseline". A controller that stops answering keeps its last
+catalogue ("sandbox catalogue · 3 h old"). Which plugin a step comes from
+is not shown: Jenkins does not tell a read-only user.
+
+SSH projects get colouring and controller validation, not the server.
+
+**Validation on save.** The status strip shows **Jenkins: <controller> ▾**
+for a Jenkinsfile or a Groovy file under `vars/` or `src/`. The controller
+is the project's choice (the menu saves it in the project environment as
+`OTTO_JENKINS_CONTROLLER`), else the only connected controller. Saving a
+Declarative Jenkinsfile sends it to that controller's Declarative linter
+(`POST /jenkins/controllers/{id}/lint`, Jenkins Overall/Read; debounced,
+one request per file at a time). Its errors appear in Problems and the
+gutter under the source **Jenkins**, on the line and column Jenkins names
+(for a misspelt `steps` Jenkins names the `stage` line). The item says what
+happened:
+
+| Item | Meaning |
+|---|---|
+| Jenkins: sandbox | Validated on sandbox when you save (green after a clean run) |
+| … · 2 errors | The linter's errors are in Problems |
+| … · local checks only | A Scripted Pipeline: the controller's linter checks Declarative pipelines only |
+| … · can't validate | The controller refused or did not answer; the reason is in the tooltip |
+| Jenkins: choose controller | Several controllers, none chosen for this project |
+| Jenkins: no controller | None connected: add one on the Jenkins page |
+| Jenkins: no access | The Otto account has no Jenkins permission |
+
+Jenkins' compile check for Scripted pipelines
+(`{job}/descriptorByName/…CpsFlowDefinition/checkScriptCompile`) is not
+used: for a user without Job/Configure it answers `success` without
+checking (measured on the 2.580.3 sandbox).
+
+**Measured** (debug build, sandbox 2.580.3, 2026-11-28): the server's RSS is
+about 20 MiB in the IDE and 35 MiB holding a 3,005-line Jenkinsfile
+(design budget 60 MiB); a change plus a full outline of that file answers in
+about 24 ms; a save with a broken `steps` shows the linter's error in about
+0.8 s. Completion (debug build, a 1,006-line Jenkinsfile): a change plus a
+completion request answers in 1.7 ms (p50, 2.4 ms p95) with the server at
+25 MiB; typing in the editor stays at one frame per key (17 ms at 60 Hz).
+The first catalogue fetch from the sandbox takes about 0.3 s, a cached
+answer 34 ms.
+
+## Pipeline advice rules (in the editor)
+
+The Jenkinsfile server checks six rules from Jenkins' own guides as you
+type (`otto-jenkins` module `rules`; a file with a syntax error gets none
+until its brackets close). Each finding shows in Problems and the gutter
+with its rule ID (`Jenkinsfile · JX001`); the editor and gutter tooltips
+link the ID to the guide it comes from. ⌥⏎ (or Problems → Apply Quick Fix)
+offers its fix:
+
+| ID | Finds | Fix |
+|---|---|---|
+| JX001 | A credential variable (`environment { X = credentials(…) }`, its `_USR` / `_PSW`, a `withCredentials` variable) interpolated by Groovy into a `sh` / `bat` / `powershell` / `pwsh` script | **Use a single-quoted script** (`sh` only): `"…${TOKEN}…"` → `'…${TOKEN}…'`, so the shell reads it from the environment. Offered only when every interpolation is surely an environment variable at that step — `env.X`; `params.X` unless an `environment`, `withEnv` or `env.X = …` sets another `X`; a name from an `environment` block around the step (the pipeline's, its stage's or a parent stage's) or a `withCredentials` / `withEnv` around it that no `def X` / `X = …` hides — and none stands where the shell would not expand it (inside the shell's own single quotes, a quoted heredoc); otherwise the message says why (or explains `withEnv`). `bat`, `powershell` and `pwsh` get no fix: the message names their syntax (`%TOKEN%`; `!X!` after `setlocal EnableDelayedExpansion` for a parameter, since cmd expands `%X%` before it parses the line; `$env:TOKEN`) |
+| JX002 | `params.X` interpolated into such a script (injection) | The same conversion, `params.X` → `$X`. Jenkins exposes the parameters as environment variables from a job's second build: its very first build runs before Jenkins knows the `parameters { }`, so there `$X` is empty while `params.X` is the default |
+| JX003 | A Declarative pipeline with no `timeout` in `options`, unless every stage has one (its own `options`, all its nested stages, or steps all inside a `timeout { }` step) | Add `timeout(time: 1, unit: 'HOURS')` to `options` (a new `options` block after `agent` when there is none). Not offered when the pipeline waits for `input` (the hour would abort a build waiting for approval) or a stage sets a timeout over an hour (it would be capped): the message says to bound the other stages instead |
+| JX005 | An image with no tag or tagged `latest` in `agent { docker … }`, `docker.image('…')` or an agent pod's YAML (`kubernetes { yaml … }`) | **Pin to its current digest**: the IDE asks the daemon (`GET /jenkins/image-digest`), which reads the digest from the image's public registry under netguard Strict (anonymous token, no credentials; a private or local registry is refused with the reason), and writes `node@sha256:…`. Inside `docker.withRegistry('https://registry.corp') { … }` or with `registryUrl 'https://registry.corp'` the digest is that registry's (`?registry=`); with credentials (`withRegistry(url, 'id')`, `registryCredentialsId`), a computed URL or plain http there is no fix |
+| JX008 | Two or more consecutive `sh` (or `echo`) steps with the same options (nothing, not even a comment, between them; never `returnStdout` / `returnStatus`) | Merge them into one `sh '''…'''` (`"""…"""` for GStrings; one `echo` with `\n`), each script in its own `( … )` subshell so a `cd`, `export`, `set`, `exit` or variable stays in it and a failing script still stops the rest (Jenkins runs `sh -xe`). No fix for a mix of plain and GString scripts, nor when a script has a `#!` line, a heredoc, a line ending in `\` or a quoted string over several lines (the merge re-indents lines) |
+| JX009 | A Declarative pipeline with no `buildDiscarder` anywhere | Add `buildDiscarder(logRotator(numToKeepStr: '30'))` to `options` |
+
+JX003 and JX009 are for Declarative pipelines only. JX008 is information, the
+others warnings.
+
+**Suppress** a finding with a reason in a comment on its line or the line
+above: `// otto-ignore JX003: bounded by the folder's timeout` (several IDs:
+`JX001, JX002: …`). Without a reason nothing is suppressed. ⌥⏎ →
+**Suppress JX003 here** writes the comment; type the reason after the colon.
+
+Every fix's output was checked with the sandbox controller's linter
+(`cargo test -p otto-jenkins --test sandbox_rules`). The sandbox has no
+Docker Pipeline or Kubernetes plugin, so its linter refuses `agent { docker }`
+and `agent { kubernetes }` whatever the image; those two forms (and
+`registryUrl`) are covered by unit tests only — not verified against a
+controller. The scoped JX002 fix and the JX008 subshell merge were also
+run there: a pipeline with stage environments, a `def`, a `withEnv`, an
+environment override of a parameter and `cd` / `export` / `exit` between
+`sh` steps prints the same lines before and after its fixes. With credentials interpolated, Jenkins itself warns in the
+console ("Warning: A secret was passed to "sh" using Groovy String
+interpolation, which is insecure."); after the fix the warning is gone and
+the value is still masked.
+
+The project-wide **Security → Pipeline rules** source (baseline, SARIF,
+schedules) and the other JX rules come in a later release.

@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { devices } from 'playwright';
 import { UI, API, TAILNET_HOST, TAILNET_UI } from './stack.mjs';
-import { record } from './recorder.mjs';
+import { HIDE_TEMP_PATHS, record } from './recorder.mjs';
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -728,8 +728,8 @@ export const SHOTS = {
   // ui/e2e/desktop-updates.spec.ts does (invoke + the otto://update and
   // otto://menu events); the restart impact is the daemon's real count.
   updates: async (c) => {
-    const notes = ['### What’s new', '- Fixes and smaller improvements from the first week of 0.6.0'].join('\n');
-    const AVAILABLE = { phase: 'available', current: '0.6.0', version: '0.6.1', channel: 'release', notes, date: '2026-12-02T09:00:00Z', size: 131_000_000, received: 0, last_check: 1_795_600_000, auto_install: false, skipped: null, release_url: 'https://example.com/releases/0.6.1' };
+    const notes = ['### What’s new in 0.7.0', '- **Workflows, rebuilt around runs.** Needs you, Running and Recent, each run in words.', '- **One sidebar system.** One list pane and one detail pane on every page, one header row on the phone.', '- **The IDE:** Zig, C / C++, Kotlin, .NET and web frameworks, Jupyter notebooks, Debug All Tests and security scans.'].join('\n');
+    const AVAILABLE = { phase: 'available', current: '0.6.1', version: '0.7.0', channel: 'release', notes, date: '2026-11-28T08:35:00Z', size: 131_000_000, received: 0, last_check: 1_795_800_000, auto_install: false, skipped: null, release_url: 'https://example.com/releases/0.7.0' };
     const context = await c.newContext({});
     await context.addInitScript((init) => {
       const callbacks = new Map();
@@ -754,14 +754,14 @@ export const SHOTS = {
           },
         },
       });
-    }, { phase: 'up_to_date', current: '0.6.0', channel: 'release', last_check: 1_795_600_000 });
+    }, { phase: 'up_to_date', current: '0.6.1', channel: 'release', last_check: 1_795_800_000 });
     const page = await context.newPage();
     await page.goto(`${UI}/#/agents/${c.meta.ids.sessions[0]}`);
     await page.locator('.navigator').first().waitFor({ timeout: 60_000 }).catch(() => {});
     await wait(3500);
     const emit = (ev, p) => page.evaluate(([e, x]) => window.__upd.emit(e, x), [ev, p]);
     // Otto ▸ Check for Updates… : the shell starts the check and tells the window.
-    await emit('otto://update', { phase: 'checking', current: '0.6.0', channel: 'release' });
+    await emit('otto://update', { phase: 'checking', current: '0.6.1', channel: 'release' });
     await emit('otto://menu', 'check-updates');
     await wait(1200);
     await still(page, c, 'update-checking');
@@ -869,6 +869,7 @@ export const SHOTS = {
       await still(page, c, 'phone-qr');
       // The phone scans it: the same link, through the tailnet.
       const phone = await phoneBrowser.newContext({ ...devices['iPhone 15 Pro'], colorScheme: 'dark' });
+      await phone.addInitScript(HIDE_TEMP_PATHS);
       await phone.addInitScript(() => {
         const css = '::-webkit-scrollbar{width:0!important;height:0!important}';
         addEventListener('DOMContentLoaded', () => { const st = document.createElement('style'); st.textContent = css; document.head.appendChild(st); });
@@ -925,17 +926,9 @@ export const SHOTS = {
   ide: async (c) => {
     const root = c.meta.ids.ledgerDir;
     if (!root) return console.log('  (no ledger project)');
-    const { context, page } = await open(c, 'ide', {
-      settle: 5000,
-      extra: [
-        { name: 'otto_rail_expanded', value: '0' },
-        { name: 'otto.ide.agent.provider', value: 'claude' },
-        { name: 'otto.ide.namedProjects.v1', value: JSON.stringify([{ id: 'proj-ledger', name: 'acme-ledger', primaryRoot: root, folders: [root], updatedAt: Date.now() }, ...(c.meta.ids.repoDir ? [{ id: 'proj-checkout', name: 'acme-checkout', primaryRoot: c.meta.ids.repoDir, folders: [c.meta.ids.repoDir], updatedAt: Date.now() - 1000 }] : [])]) },
-        { name: 'otto.ide.activeProjectId.v1', value: 'proj-ledger' },
-      ],
-    });
+    const { context, page } = await openIde(c, 'ledger', { extra: [{ name: 'otto_rail_expanded', value: '0' }, { name: 'otto.ide.agent.provider', value: 'claude' }] });
     // The project root's subtitle is the capture's temp path: keep it off camera.
-    await page.addStyleTag({ content: '.tree-root-sub,.ws-item-sub,.ws-path{display:none!important}' });
+    await page.addStyleTag({ content: '.tree-root-sub,.ws-item-sub,.ws-item-desc,.ws-path{display:none!important}' });
     const editor = page.locator('.ide-editor-area .cm-editor .cm-content').first();
     const lineNo = (n) => page.locator('.ide-editor-area .cm-lineNumbers .cm-gutterElement').filter({ hasText: new RegExp(`^\\s*${n}\\s*$`) }).first();
     await page.getByTestId('ide-project-tree').waitFor({ timeout: 30_000 });
@@ -974,7 +967,7 @@ export const SHOTS = {
     console.log('  still ide-diagnostic.jpg');
     // A restart: the named project comes back with its tabs.
     await page.reload();
-    await page.addStyleTag({ content: '.tree-root-sub,.ws-item-sub,.ws-path{display:none!important}' });
+    await page.addStyleTag({ content: '.tree-root-sub,.ws-item-sub,.ws-item-desc,.ws-path{display:none!important}' });
     await page.locator('.ide-tab').filter({ hasText: 'settlement.py' }).first().waitFor({ timeout: 30_000 }).catch(() => console.log('  (tabs did not come back)'));
     await wait(3500);
     await still(page, c, 'ide-restored');
@@ -1061,7 +1054,224 @@ export const SHOTS = {
     await rec.stop(join(c.out, 'ide.mp4'));
     await context.close();
   },
+  // ── 0.7.0 ─────────────────────────────────────────────────────────────────
+  // One sidebar system: the same list pane on Agents, Threads, Git, the IDE
+  // and Database; ⋯ › Hide <name> ⌘B, Show <name>; the detail pane (⌥⌘B).
+  side: async (c) => {
+    const [s0, s1] = c.meta.ids.sessions;
+    const pages = [
+      ['side-agents', `agents/${s0}`],
+      ['side-threads', `threads/${(await runtimeThread(c)) ?? s1 ?? s0}`],
+      ['side-git', `git/${c.meta.ids.repo}`],
+      ...(c.meta.ids.clickhouse ? [['side-db', `database/${c.meta.ids.clickhouse}`]] : []),
+    ];
+    pages[0].push([{ name: `otto_pane_view:${s0}`, value: 'chat' }]);
+    for (const [name, path, extra = []] of pages) {
+      const { context, page } = await open(c, path, { settle: 5000, extra: [{ name: 'otto_rail_expanded', value: '0' }, ...extra] });
+      await page.addStyleTag({ content: '.tree-root-sub,.ws-item-sub,.ws-item-desc,.ws-path{display:none!important}' });
+      await wait(1500);
+      await still(page, c, name);
+      await context.close();
+    }
+    {
+      const { context, page } = await openIde(c, 'ledger');
+      await ideFile(page, 'pyapp', 'settlement.py');
+      await wait(2500);
+      await still(page, c, 'side-ide');
+      await context.close();
+    }
+    const tid = await runtimeThread(c);
+    const { context, page } = await open(c, `threads/${tid ?? s1 ?? s0}`, { settle: 5000, extra: [{ name: 'otto_rail_expanded', value: '0' }] });
+    const rec = await record(page);
+    await wait(800);
+    await glide(page, page.getByRole('button', { name: 'Threads actions' }).first());
+    await wait(900);
+    await still(page, c, 'side-menu');
+    await glide(page, page.getByRole('menuitem', { name: /^Hide Threads/ }).first());
+    await wait(1400);
+    await still(page, c, 'side-hidden');
+    await glide(page, page.getByTestId('show-list-pane').first());
+    await wait(1400);
+    await page.keyboard.press('Alt+Meta+b');
+    await wait(1800);
+    await still(page, c, 'side-detail');
+    await rec.stop(join(c.out, 'side.mp4'));
+    await context.close();
+  },
+  // The phone: one header row, ☰, list → item → Back, the Menu drawer.
+  'phone-nav': async (c) => {
+    const phone = { viewport: { width: 390, height: 844 }, dpr: 3, mobile: true };
+    const shot = async (page, name) => {
+      // A phone has no pointer: hide the recorder's cursor.
+      await page.evaluate(() => { for (const e of document.querySelectorAll('div')) if (e.style.zIndex === '2147483647' || e.style.zIndex === '2147483646') e.style.display = 'none'; }).catch(() => {});
+      await wait(400);
+      await page.screenshot({ path: join(c.out, `${name}.jpg`), type: 'jpeg', quality: 90 });
+      console.log(`  still ${name}.jpg`);
+    };
+    {
+      const { context, page } = await open(c, 'threads', { settle: 5000, ...phone });
+      await shot(page, 'pn-list');
+      const row = page.getByTestId('threads-sidebar').locator('[data-testid^="thread-row-"] .tr-main').first();
+      await row.tap({ timeout: 10_000 }).catch(() => console.log('  (skip: thread row)'));
+      await wait(3000);
+      await shot(page, 'pn-item');
+      await page.getByRole('button', { name: /^Back to / }).first().tap({ timeout: 8000 }).catch(() => console.log('  (skip: phone back)'));
+      await wait(2000);
+      await shot(page, 'pn-back');
+      await page.getByRole('button', { name: 'Open navigator' }).first().tap({ timeout: 8000 }).catch(() => console.log('  (skip: open navigator)'));
+      await wait(1500);
+      await shot(page, 'pn-drawer');
+      await context.close();
+    }
+    if (c.meta.ids.clickhouse) {
+      const { context, page } = await open(c, `database/${c.meta.ids.clickhouse}`, { settle: 5000, ...phone });
+      await shot(page, 'pn-db');
+      await page.getByRole('button', { name: /^Back to / }).first().tap({ timeout: 8000 }).catch(() => console.log('  (skip: db back)'));
+      await wait(2000);
+      await shot(page, 'pn-db-list');
+      await page.getByTestId('bottomnav-menu').tap({ timeout: 8000 }).catch(() => console.log('  (skip: menu tab)'));
+      await wait(1500);
+      await shot(page, 'pn-menu');
+      await context.close();
+    }
+  },
+  // The language families: Kotlin, C#, Vue and C++ files of acme-polyglot.
+  'ide-langs': async (c) => {
+    const { context, page } = await openIde(c, 'poly');
+    for (const [name, segs] of [
+      ['lang-kotlin', ['pricing-kt', 'src', 'main', 'kotlin', 'acme', 'Pricing.kt']],
+      ['lang-csharp', ['Refunds', 'RefundPolicy.cs']],
+      ['lang-vue', ['storefront-vue', 'src', 'CartTotal.vue']],
+      ['lang-cpp', ['native-fees', 'src', 'fees.cpp']],
+    ]) {
+      try {
+        await ideFile(page, ...segs);
+        await wait(3500);
+        await still(page, c, name);
+      } catch (e) {
+        console.log(`  (skip: ${name}: ${e.message.split('\n')[0]})`);
+      }
+    }
+    await context.close();
+  },
+  // Trust project…: zls would run build.zig, so it waits for the person's yes.
+  'ide-trust': async (c) => {
+    const { context, page } = await openIde(c, 'engine');
+    const rec = await record(page);
+    await ideFile(page, 'src', 'fees.zig');
+    const notice = page.getByTestId('ide-lsp-trust-notice');
+    await notice.waitFor({ timeout: 30_000 });
+    await wait(1500);
+    await still(page, c, 'trust-notice');
+    await glide(page, page.getByTestId('ide-lsp-trust-btn'));
+    const dlg = page.getByRole('dialog').filter({ hasText: 'Trust project' }).first();
+    await dlg.waitFor({ timeout: 10_000 });
+    await wait(1200);
+    await still(page, c, 'trust-confirm');
+    await glide(page, dlg.getByRole('button', { name: 'Trust project', exact: true }));
+    await notice.waitFor({ state: 'detached', timeout: 20_000 }).catch(() => console.log('  (notice stayed)'));
+    await wait(6000);
+    const editor = page.locator('.ide-editor-area .cm-editor .cm-content').first();
+    const call = editor.locator('.cm-line').filter({ hasText: 'pub fn platformFee' }).first();
+    const box = await call.boundingBox();
+    if (box) {
+      await page.mouse.move(box.x + 120, box.y + box.height / 2, { steps: 20 });
+      await wait(3000);
+    }
+    await still(page, c, 'trust-done');
+    await rec.stop(join(c.out, 'trust.mp4'));
+    await context.close();
+  },
+  // Debug All Tests on the three Zig suites: one step per suite.
+  'ide-debug-all': async (c) => {
+    const { context, page } = await openIde(c, 'engine');
+    await ideFile(page, 'src', 'fees.zig');
+    await wait(2500);
+    const lineNo = (n) => page.locator('.ide-editor-area .cm-lineNumbers .cm-gutterElement').filter({ hasText: new RegExp(`^\\s*${n}\\s*$`) }).first();
+    const ln = await lineNo(5).boundingBox();
+    if (ln) await page.mouse.click(ln.x + ln.width / 2, ln.y + ln.height / 2);
+    await wait(800);
+    const rec = await record(page);
+    await glide(page, page.getByTestId('ide-run-config-select'));
+    await wait(1200);
+    await still(page, c, 'dbgall-popover');
+    await glide(page, page.getByTestId('ide-repo-debug-tests-btn').first());
+    const steps = page.getByTestId('ide-debug-steps');
+    await steps.waitFor({ timeout: 120_000 });
+    await page.getByTestId('ide-debugger-panel').getByText(/Paused/i).first().waitFor({ timeout: 120_000 }).catch(() => console.log('  (never paused)'));
+    await wait(1500);
+    await still(page, c, 'dbgall-step1');
+    for (let i = 0; i < 8; i++) {
+      const resume = page.getByTestId('ide-debug-resume');
+      if (!(await resume.isEnabled().catch(() => false))) break;
+      await resume.click().catch(() => {});
+      await wait(2500);
+      if (i === 2) await still(page, c, 'dbgall-step2');
+    }
+    await page.getByTestId('ide-debug-step-failed-debug').first().waitFor({ timeout: 120_000 }).catch(() => console.log('  (no failed-test Debug)'));
+    await wait(1500);
+    await still(page, c, 'dbgall-done');
+    await rec.stop(join(c.out, 'dbgall.mp4'));
+    await context.close();
+  },
+  // A notebook on a real ipykernel in the project's .venv.
+  'ide-notebook': async (c) => {
+    if (!c.meta.ids.projects?.ml) return console.log('  (no notebook project)');
+    const { context, page } = await openIde(c, 'ml');
+    await ideFile(page, 'notebooks', 'forecast.ipynb');
+    await page.getByTestId('ide-notebook-view').waitFor({ timeout: 30_000 });
+    await wait(2500);
+    await still(page, c, 'nb-open');
+    const rec = await record(page);
+    await glide(page, page.getByTestId('ide-nb-run-all'));
+    await page.locator('img.nb-out-img').first().waitFor({ timeout: 120_000 }).catch(() => console.log('  (no plot)'));
+    await page.getByText(/per loop/).first().waitFor({ timeout: 60_000 }).catch(() => console.log('  (no timeit)'));
+    await wait(2000);
+    await still(page, c, 'nb-run');
+    await rec.stop(join(c.out, 'nb.mp4'));
+    await context.close();
+  },
+  // The security scanner: Opengrep's community rules on acme-ledger.
+  'ide-security': async (c) => {
+    const id = c.meta.ids.projects?.ledger;
+    if (!id) return console.log('  (no ledger project)');
+    await api(c, 'PUT', `/ide/projects/${encodeURIComponent(id)}/security`, { checks: ['sast'], excludes: [], parallelism: 1, memory_mib: 1024, timeout_secs: 180 });
+    const { context, page } = await openIde(c, 'ledger');
+    await glide(page, page.getByRole('button', { name: /^Security/ }).first());
+    await page.getByTestId('ide-security-page').waitFor({ timeout: 20_000 });
+    await wait(1500);
+    await still(page, c, 'sec-empty');
+    await glide(page, page.getByRole('button', { name: 'Scan now' }).first());
+    await wait(4000);
+    await still(page, c, 'sec-scanning');
+    await page.getByRole('list', { name: 'Security findings' }).waitFor({ timeout: 420_000 }).catch(() => console.log('  (no findings list)'));
+    await wait(2500);
+    await still(page, c, 'sec-findings');
+    await tryClick(page.getByRole('list', { name: 'Security findings' }).getByText('payout_tokens.py').first(), 'finding file');
+    await wait(3500);
+    await still(page, c, 'sec-gutter');
+    // The same findings in Problems.
+    await tryClick(page.getByRole('tab', { name: /^Problems/ }).or(page.getByRole('button', { name: /^Problems/ })), 'problems tab');
+    await wait(2500);
+    await still(page, c, 'sec-problems');
+    await context.close();
+  },
 };
+
+/** The IDE on one of the seeded projects (lib/demo-ide.mjs), its temp path hidden. */
+async function openIde(c, key, opts = {}) {
+  const name = { ledger: 'acme-ledger', engine: 'acme-engine', poly: 'acme-polyglot', ml: 'acme-ml' }[key];
+  const { context, page } = await open(c, 'ide', { settle: 5000, extra: [{ name: 'otto_rail_expanded', value: '0' }], ...opts });
+  await page.addStyleTag({ content: '.tree-root-sub,.ws-item-sub,.ws-item-desc,.ws-path{display:none!important}' });
+  await page.getByTestId('ide-project-tree').waitFor({ timeout: 30_000 });
+  // Pick the project in the switcher (off camera: it lists the temp paths).
+  await page.getByTestId('ide-target-switcher').click();
+  await page.getByTestId('ide-workspace-popover').getByTestId('ide-named-project-option').filter({ hasText: name }).first().click({ timeout: 10_000 });
+  await page.keyboard.press('Escape').catch(() => {});
+  await page.getByTestId('ide-project-tree').waitFor({ timeout: 30_000 });
+  await wait(2500);
+  return { context, page };
+}
 
 /** Open a file in the IDE's project tree by its path segments. */
 async function ideFile(page, ...segments) {

@@ -48,6 +48,37 @@ async function appearanceItems(tab: IdeOpenTab): Promise<MenuItem[]> {
   return tab.readOnly ? items.filter((it) => it.label !== 'Format on save') : items;
 }
 
+/** The primary pane's live CodeMirror (the ⋯ row sits above it). */
+async function primaryView(): Promise<import('@codemirror/view').EditorView | null> {
+  const dom = document.querySelector<HTMLElement>('[data-testid="ide-editor-area"] .ide-pane:not(.split-secondary) .cm-editor');
+  return dom ? (await import('@codemirror/view')).EditorView.findFromDOM(dom) : null;
+}
+
+/** A .sql file runs on its connection (the SQL dock tab); a .rs file expands the macro at the caret. */
+export function ideFileRunRows(tab: IdeOpenTab, hasSelection: boolean): MenuItem[] {
+  if (/\.sql$/i.test(tab.path)) {
+    const run = (whole: boolean) => async () => {
+      const [view, { ideSqlRun }, { statementAtCursor }] = await Promise.all([primaryView(), import('../sql/ideSqlRun.svelte'), import('../../../lib/database/sql-util')]);
+      const sel = view?.state.selection.main;
+      if (whole || !view || !sel) return void (await ideSqlRun.run(tab.path, tab.content));
+      if (!sel.empty) return void (await ideSqlRun.run(tab.path, view.state.sliceDoc(sel.from, sel.to)));
+      await ideSqlRun.run(tab.path, statementAtCursor(view.state.doc.toString(), sel.head));
+    };
+    return [
+      { label: hasSelection ? 'Run selected SQL' : 'Run SQL statement', icon: 'play', title: 'The statement at the caret, on this file’s connection', disabled: !tab.content.trim(), action: run(false) },
+      { label: 'Run SQL file', icon: 'play', disabled: !tab.content.trim(), action: run(true) },
+    ];
+  }
+  if (/\.rs$/i.test(tab.path)) {
+    const expand = async () => {
+      const [view, { ideMacroExpansion }] = await Promise.all([primaryView(), import('../rust/ideMacroExpansion.svelte')]);
+      if (view && (await ideMacroExpansion.expandAt(view, tab.path))) ide.openBottomTab('macro');
+    };
+    return [{ label: 'Expand macro recursively', icon: 'code', title: 'rust-analyzer’s expansion of the macro at the caret', action: () => void expand() }];
+  }
+  return [];
+}
+
 function sendToItems(tab: IdeOpenTab, onsendsession: () => void): MenuItem[] {
   const ctx = { name: tab.name, content: tab.content, lang: tab.path.split('.').pop()?.toLowerCase() ?? '' };
   const empty = !tab.content.trim();
@@ -79,6 +110,7 @@ export function ideEditorMoreRows(c: IdeEditorMoreCtx, appearance: MenuItem[]): 
   if (acts.optimizeImports) rows.push({ label: 'Optimize imports', icon: 'sparkle', hint: k('⌃⌥O'), disabled: ro, action: () => void ide.organizeImportsActiveFile() });
   if (isCppHeaderOrSourcePath(c.tab.path)) rows.push({ label: 'Switch header / source', icon: 'swap', hint: k('⌥O'), action: () => void ide.switchHeaderSource(c.tab.path) });
   if (c.isGo) rows.push({ label: 'Go build tags…', icon: 'tag', action: c.onsetgotags });
+  rows.push(...ideFileRunRows(c.tab, c.hasSelection));
   rows.push(
     { separator: true },
     // A checkable row draws its check in the icon slot: no icon, or it would sit out of line.

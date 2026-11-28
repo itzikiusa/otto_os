@@ -988,6 +988,7 @@ pub fn module_routers(ctx: &ServerCtx) -> (Vec<Router<ServerCtx>>, Vec<Router>) 
         otto_agent_protocol::api_router::<ServerCtx>(),
         otto_k8s::api_router::<ServerCtx>(),
         otto_containers::api_router::<ServerCtx>(),
+        otto_jenkins::api_router::<ServerCtx>(),
         otto_dbviewer::api_router::<ServerCtx>(),
         otto_brokers::api_router::<ServerCtx>(),
         otto_mcp::api_router::<ServerCtx>(),

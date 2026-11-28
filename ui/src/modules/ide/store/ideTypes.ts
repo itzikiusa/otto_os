@@ -3,6 +3,7 @@
 
 import { getToken, laneFetch } from '../../../lib/api/client';
 import { LANG_KEYS, langKeyFor, sniffLangKey } from '../../../lib/components/langForPath';
+import type { PooledLspAction } from '../../../lib/components/cm-ide-lsp-actions';
 import type {
   IdeBridgedServiceSummary,
   IdeDebugLaunch,
@@ -52,8 +53,8 @@ export type {
 };
 
 export type IdeTargetKind = 'local' | 'ssh';
-export type IdeKeymapPreset = 'jetbrains' | 'standard';
-export type IdeBottomTab = 'debug' | 'run' | 'git' | 'problems' | 'usages' | 'terminal' | 'dbwatch' | 'devices';
+export type IdeKeymapPreset = 'jetbrains' | 'standard' | 'vim';
+export type IdeBottomTab = 'debug' | 'run' | 'git' | 'problems' | 'usages' | 'terminal' | 'dbwatch' | 'devices' | 'console' | 'sql' | 'macro';
 export type BottomTab = IdeBottomTab;
 export type IdeSearchMode = 'files' | 'text' | 'symbols' | 'all';
 export type IdeCollabRole = 'viewer' | 'editor';
@@ -243,11 +244,20 @@ export interface IdeCodeAction {
   command?: string | null;
   edit_preview?: string | null;
   replacement_content?: string | null;
+  /** A live language server's refactor or source action (edits resolved, or its command run, on apply). */
+  lsp?: PooledLspAction;
+}
+
+/** Problems › Quick fixes lists fixes only, not the server's refactors and source actions ⌥⏎ adds. */
+export function quickFixActionsOnly<T extends { lsp?: unknown }>(actions: T[]): T[] {
+  return actions.filter((a) => !a.lsp);
 }
 
 export interface IdeDiagnostic {
   path: string; line: number; col?: number; column?: number; end_line?: number; end_col?: number; end_column?: number;
   severity: 'error' | 'warning' | 'info' | 'hint'; message: string; source?: string | null; code?: string | null;
+  /** The rule's "why" page (an LSP diagnostic's `codeDescription.href`). */
+  href?: string | null;
   quick_fixes?: (IdeQuickFix | IdeCodeAction)[];
 }
 
@@ -349,7 +359,7 @@ export interface IdeTestResult {
 export interface IdeRunState {
   id: string; title: string; runner: string; status: 'running' | 'passed' | 'failed' | 'stopped';
   exit_code?: number | null; started_at?: string; duration_ms?: number | null; output_seq?: number; output: string[]; tests: IdeTestResult[];
-  coverage_pct?: number | null; coverage_summary?: string | null;
+  coverage_pct?: number | null; coverage_summary?: string | null; coverage_report?: boolean;
 }
 
 export interface IdeBreakpoint {
@@ -364,8 +374,8 @@ export interface IdeBreakpoint {
 export interface IdeBreakpointAgentTag { session_id: string; name: string; id: string; line: number }
 
 export interface IdeThread { id: number; name: string }
-export interface IdeStackFrame { id: number; name: string; path?: string | null; line: number; column?: number }
-export interface IdeVariable { name: string; value: string; var_type?: string | null; variables_reference: number; indexed_variables?: number | null }
+export interface IdeStackFrame { id: number; name: string; path?: string | null; line: number; column?: number; instruction_pointer_reference?: string | null }
+export interface IdeVariable { name: string; value: string; var_type?: string | null; variables_reference: number; indexed_variables?: number | null; memory_reference?: string | null }
 export interface IdeScope { name: string; variables_reference: number; variables: IdeVariable[]; expensive?: boolean | null }
 export interface IdeInlineValue { line: number; name: string; value: string }
 export interface IdeDebugOutputEntry { category: 'stdout' | 'stderr' | 'console' | string; text: string; seq?: number }
@@ -382,6 +392,10 @@ export interface IdeDebugSessionSnapshot {
   inline_values: IdeInlineValue[]; breakpoints: IdeBreakpoint[]; output: IdeDebugOutputEntry[]; error?: string | null;
   error_kind?: 'adapter_missing' | 'toolchain_missing' | 'build_failed' | null; error_ecosystem?: string | null;
   target_root?: string | null; supports_set_variable?: boolean;
+  /** The adapter can apply code changes to the running program (`hot_swap`, Java). */
+  supports_hot_swap?: boolean;
+  /** The adapter answers DAP `readMemory` / `disassemble` (the Memory and Disassembly views). */
+  supports_read_memory?: boolean; supports_disassemble?: boolean;
   /** Debug All runs: one step per test project / framework or test suite. */
   steps?: IdeDebugStep[]; current_step?: number | null;
   /** js-debug sessions: one entry per debugged process (`IdeDebugTarget`). */

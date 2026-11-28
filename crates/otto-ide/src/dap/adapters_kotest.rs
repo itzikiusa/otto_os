@@ -201,6 +201,7 @@ pub(super) async fn resolve_kotest_adapter(
             source_roots,
             source_map,
             companion: Some(companion),
+            hot_swap: None,
         }),
         initialize_args: json!({
             "adapterID": "java",

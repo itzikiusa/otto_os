@@ -188,6 +188,13 @@ pub const GROUPS: &[ToolGroup] = &[
         exact: &[],
     },
     ToolGroup {
+        id: "jenkins",
+        label: "Jenkins",
+        description: "Jenkins: controllers, jobs, builds, bounded logs, the linter and the step catalogue.",
+        prefixes: &["jenkins_"],
+        exact: &[],
+    },
+    ToolGroup {
         id: "browser",
         label: "Browser & Simulators",
         description: "The in-app browser and embedded iOS/Android simulators: navigate, read, screenshot, tap/swipe/type, and inspect logs.",

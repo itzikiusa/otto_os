@@ -458,3 +458,134 @@ async fn network_bridge_persists_preserves_when_omitted_and_clears_when_empty() 
         .unwrap();
     assert_eq!(cleared.network_bridge, None);
 }
+
+/// 0.7.0 saved a project opened through a symlink (/tmp, /var, a linked code folder) under
+/// the raw root; `project_key()` now resolves it. Hydration copies those rows over once (the
+/// originals stay for a rollback), and the secret still resolves through the Keychain name the
+/// row stored.
+#[cfg(unix)]
+#[tokio::test]
+async fn rows_saved_under_a_symlinked_root_in_0_7_0_are_found_at_the_canonical_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("real-repo");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = tmp.path().join("linked-repo");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let pool = otto_state::db::open(&tmp.path().join("compat.db"))
+        .await
+        .unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemSecrets::default());
+    let target = IdeTargetSpec::local(link.to_string_lossy().into_owned());
+
+    // Write through today's code, then put the rows under the 0.7.0 raw key.
+    let writer = EnvironmentManager::new(tmp.path().join("data-old"));
+    writer
+        .update_environment(
+            &pool,
+            &secrets,
+            IdeUpdateEnvironmentReq {
+                target: target.clone(),
+                java_home: Some("/opt/jdk-21".into()),
+                env_vars: vec![IdeEnvVarEntry {
+                    key: "API_TOKEN".into(),
+                    value: Some("tok_0_7_0".into()),
+                    secret: true,
+                    has_secret: false,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut saved = Vec::new();
+    for (id, name) in [("rc_old", "Suite"), ("rc_lint", "Lint")] {
+        let rc = writer
+            .upsert_run_config(
+                &pool,
+                IdeUpsertRunConfigReq {
+                    target: target.clone(),
+                    config: IdeRunConfig {
+                        id: id.into(),
+                        name: name.into(),
+                        runner: IdeRunnerKind::GoTest,
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        saved.push(rc);
+    }
+    let rc = saved.remove(0);
+    let raw_key = format!("local:{}", link.to_string_lossy());
+    assert_ne!(raw_key, target.project_key());
+    for table in ["ide_project_environments", "ide_run_configs"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET project_key = ?"
+        )))
+        .bind(&raw_key)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let mgr = EnvironmentManager::new(tmp.path().join("data"));
+    mgr.ensure_hydrated(&pool).await;
+    let env = mgr.get_project_env(&pool, &target).await.unwrap();
+    assert_eq!(env.java_home.as_deref(), Some("/opt/jdk-21"));
+    assert!(env
+        .env_vars
+        .iter()
+        .any(|v| v.key == "API_TOKEN" && v.has_secret));
+    let configs = mgr.list_run_configs(&pool, &target).await.unwrap();
+    let mut names: Vec<&str> = configs.iter().map(|c| c.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Lint", "Suite"]);
+    let eff = mgr
+        .build_effective_env_for_run_as(&pool, secrets.as_ref(), &target, Some(&rc), true)
+        .await
+        .unwrap();
+    assert_eq!(eff.get("API_TOKEN").map(String::as_str), Some("tok_0_7_0"));
+
+    // The rows were copied: 0.7.0 (after a rollback) still finds them at the raw key.
+    async fn rows(pool: &otto_state::DbPool, table: &str, key: &str) -> i64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {table} WHERE project_key = ?"
+        )))
+        .bind(key)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+    assert_eq!(rows(&pool, "ide_project_environments", &raw_key).await, 1);
+    assert_eq!(rows(&pool, "ide_run_configs", &raw_key).await, 2);
+
+    // A second start changes nothing: a newer canonical setting stays, a deleted copy stays gone.
+    mgr.update_environment(
+        &pool,
+        &secrets,
+        IdeUpdateEnvironmentReq {
+            target: target.clone(),
+            java_home: Some("/opt/jdk-25".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let lint = configs.iter().find(|c| c.name == "Lint").unwrap();
+    mgr.delete_run_config(&pool, &target, &lint.id)
+        .await
+        .unwrap();
+    let again = EnvironmentManager::new(tmp.path().join("data-again"));
+    again.ensure_hydrated(&pool).await;
+    let env = again.get_project_env(&pool, &target).await.unwrap();
+    assert_eq!(env.java_home.as_deref(), Some("/opt/jdk-25"));
+    let configs = again.list_run_configs(&pool, &target).await.unwrap();
+    assert_eq!(
+        configs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        ["Suite"]
+    );
+    let canonical = target.project_key();
+    assert_eq!(rows(&pool, "ide_project_environments", &canonical).await, 1);
+    assert_eq!(rows(&pool, "ide_run_configs", &raw_key).await, 2);
+}

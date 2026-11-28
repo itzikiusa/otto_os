@@ -6,7 +6,7 @@ import { ChapterHeader, ProgressRail } from './components/Titles';
 import { Desktop } from './components/Desktop';
 import { Intro } from './components/Intro';
 import { Outro } from './components/Outro';
-import { PhoneLight, PhonePair, PhoneWorkflows } from './components/PhonePair';
+import { PhoneLight, PhonePair, PhoneSet, PhoneWorkflows } from './components/PhonePair';
 import { BEAT, CHAPTERS, SHOTS, T, type PlacedShot } from './layout';
 import { C, GROUP_TINT } from './theme';
 import { SNAP, clamp, easeInOut, sp } from './motion';
@@ -127,5 +127,6 @@ const ShotView: React.FC<{ s: PlacedShot; lead: number; inE: Edge; outE: Edge }>
   else if (s.shot.id === 'phone-pair') body = <PhonePair frames={n} />;
   else if (s.shot.id === 'phone-light') body = <PhoneLight frames={n} />;
   else if (s.shot.id === 'wf-phone') body = <PhoneWorkflows frames={n} />;
+  else if (s.shot.id === 'phone-nav' || s.shot.id === 'phone-db' || s.shot.id === 'phone-menu') body = <PhoneSet id={s.shot.id} frames={n} />;
   return <AbsoluteFill style={style}>{body}</AbsoluteFill>;
 };

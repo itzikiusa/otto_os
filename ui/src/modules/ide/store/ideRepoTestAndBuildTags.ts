@@ -331,8 +331,9 @@ export function resolveRepoTestPlan(opts: {
         adhoc: {
           ...common,
           runner: 'go_test',
+          // No args: the daemon adds `-v` and runs `target_path` only when `args` is empty.
           target_path: './...',
-          args: ['-v'],
+          args: [],
           build_flags: goFlags,
         },
       };

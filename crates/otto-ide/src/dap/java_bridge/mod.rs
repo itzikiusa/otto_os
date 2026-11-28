@@ -6,6 +6,7 @@
 //! local variables + `this` + object/array child expansion, expression evaluation, stepping,
 //! stdout/stderr streaming, and clean process teardown.
 
+pub(crate) mod hotswap;
 pub(crate) mod jdwp;
 
 use std::collections::{BTreeMap, HashMap};
@@ -45,6 +46,9 @@ pub struct JavaJdwpBridgeSpec {
     /// The build that started the JVM this attaches to (Kotest Debug): its output goes to
     /// the console and it lives as long as the session.
     pub companion: Option<Arc<BridgeGuard>>,
+    /// How the Debug start built the program, so "Apply code changes" can build it again
+    /// (`None`: an attach or a build Otto did not run; HotSwap is not offered).
+    pub hot_swap: Option<Box<hotswap::JavaRebuild>>,
 }
 
 /// Infer the fully qualified Java or Kotlin JVM class name for `path`.
@@ -317,6 +321,9 @@ struct JdwpBridgeState {
     file_req_ids: HashMap<String, Vec<(u8, i32)>>,
     req_to_bp: HashMap<i32, (String, u32)>,
     step_req_id: Option<i32>,
+    hot_swap: Option<hotswap::HotSwapState>,
+    /// The class-file snapshot still being read (off the start path); the first Apply waits.
+    hot_swap_snapshot: Option<tokio::task::JoinHandle<hotswap::HotSwapState>>,
     vm_started: bool,
     config_done: bool,
     initial_resumed: bool,
@@ -340,6 +347,8 @@ impl JdwpBridgeState {
             file_req_ids: HashMap::new(),
             req_to_bp: HashMap::new(),
             step_req_id: None,
+            hot_swap: None,
+            hot_swap_snapshot: None,
             vm_started: is_attach,
             config_done: false,
             initial_resumed: false,
@@ -406,6 +415,14 @@ async fn run_jdwp_bridge_loop(
     let mut dap_rx = DapReader::new(r).into_channel();
     let mut dap_w = DapWriter::new(w);
     let mut st = JdwpBridgeState::new(target, &spec);
+    // The class files the JVM starts from, read beside the start (nothing rebuilds them
+    // meanwhile); the first Apply waits for it.
+    if let Some(rebuild) = spec.hot_swap.clone() {
+        let cp = spec.classpath.clone();
+        st.hot_swap_snapshot = Some(tokio::task::spawn_blocking(move || {
+            hotswap::HotSwapState::take(*rebuild, &cp)
+        }));
+    }
 
     loop {
         tokio::select! {
@@ -416,15 +433,19 @@ async fn run_jdwp_bridge_loop(
                 while let Ok((cat, text)) = out_rx.try_recv() {
                     dap_w.send_event("output", Some(json!({ "category": cat, "output": text }))).await?;
                 }
-                let Some(Some(pkt)) = maybe_pkt else {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                    while let Ok((cat, text)) = out_rx.try_recv() {
+                // The VM died (or its socket closed): its last output may still be on the
+                // way through the pipes, which close as the JVM exits; hand it on first.
+                let ended = match maybe_pkt {
+                    Some(Some(pkt)) => handle_jdwp_composite(&pkt, &client, &mut st, &mut dap_w).await?,
+                    _ => true,
+                };
+                if ended {
+                    // A child process holding the pipes open is cut off after 2 s.
+                    let until = tokio::time::Instant::now() + Duration::from_secs(2);
+                    while let Ok(Some((cat, text))) = tokio::time::timeout_at(until, out_rx.recv()).await {
                         let _ = dap_w.send_event("output", Some(json!({ "category": cat, "output": text }))).await;
                     }
                     let _ = dap_w.send_event("terminated", Some(json!({}))).await;
-                    break;
-                };
-                if handle_jdwp_composite(&pkt, &client, &mut st, &mut dap_w).await? {
                     break;
                 }
             }
@@ -462,10 +483,7 @@ async fn handle_jdwp_composite<W: AsyncWrite + Unpin>(
                     let _ = client.vm_resume().await;
                 }
             }
-            JdwpEvent::VmDeath => {
-                dap_w.send_event("terminated", Some(json!({}))).await?;
-                return Ok(true);
-            }
+            JdwpEvent::VmDeath => return Ok(true),
             JdwpEvent::ClassPrepare {
                 ref_type_tag,
                 type_id,
@@ -662,6 +680,7 @@ async fn handle_dap_request<W: AsyncWrite + Unpin>(
                         "supportsLogPoints": true,
                         "supportsTerminateRequest": true,
                         "supportsEvaluateForHovers": true,
+                        "supportsOttoHotSwap": st.hot_swap_snapshot.is_some() || st.hot_swap.is_some(),
                     }))),
                 )
                 .await?;
@@ -679,6 +698,9 @@ async fn handle_dap_request<W: AsyncWrite + Unpin>(
             dap_w
                 .send_response(req.seq, "setExceptionBreakpoints", Ok(Some(json!({}))))
                 .await?;
+        }
+        "ottoHotSwap" => {
+            hotswap::apply_hot_swap(req.seq, client, st, dap_w, guard.killed_flag()).await?
         }
         "configurationDone" => {
             st.config_done = true;
@@ -862,3 +884,108 @@ use eval::{evaluate_java_expr, register_step_request, should_auto_resume_bp};
 use inspect::{
     apply_java_breakpoints, list_jdwp_threads, populate_stopped_frames, resolve_variables,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The JVM reports its own exit (VMDeath) before its last output line has come
+    /// through the stdout pipe: that line still reaches the console before "terminated".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_still_in_transit_at_vm_death_reaches_the_console() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let mark = tmp.path().join("vm-died");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The "JVM": announces the JDWP port, then prints its last line only once the
+        // VM death has been reported (as a pipe slower than the socket would).
+        let java = tmp.path().join("java");
+        std::fs::write(
+            &java,
+            format!(
+                "#!/bin/sh\necho 'Listening for transport dt_socket at address: {port}'\nwhile [ ! -f '{}' ]; do /bin/sleep 0.05; done\necho 'LAST LINE'\n",
+                mark.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut hs = [0u8; 14];
+            sock.read_exact(&mut hs).await.unwrap();
+            sock.write_all(b"JDWP-Handshake").await.unwrap();
+            let mut died = false;
+            loop {
+                let mut hdr = [0u8; 11];
+                if sock.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                let mut body = vec![0u8; len - 11];
+                sock.read_exact(&mut body).await.unwrap();
+                let data: Vec<u8> = if (hdr[9], hdr[10]) == (1, 7) {
+                    [8i32; 5].iter().flat_map(|n| n.to_be_bytes()).collect()
+                } else {
+                    Vec::new()
+                };
+                let mut reply = ((11 + data.len()) as u32).to_be_bytes().to_vec();
+                reply.extend_from_slice(&hdr[4..8]);
+                reply.extend([0x80, 0, 0]);
+                reply.extend(data);
+                sock.write_all(&reply).await.unwrap();
+                if !died {
+                    died = true;
+                    // Composite event: suspend none, one VM_DEATH (request 0).
+                    let mut ev = 21u32.to_be_bytes().to_vec();
+                    ev.extend([0, 0, 0, 1, 0, 64, 100, 0, 0, 0, 0, 1, 99, 0, 0, 0, 0]);
+                    sock.write_all(&ev).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    std::fs::write(&mark, b"").unwrap();
+                }
+            }
+        });
+        let spec = JavaJdwpBridgeSpec {
+            java_bin: java.to_string_lossy().into_owned(),
+            jvm_flags: Vec::new(),
+            classpath: String::new(),
+            main_class: "App".into(),
+            args: Vec::new(),
+            cwd: tmp.path().to_string_lossy().into_owned(),
+            env: BTreeMap::new(),
+            attach_port: None,
+            source_roots: Vec::new(),
+            source_map: HashMap::new(),
+            companion: None,
+            hot_swap: None,
+        };
+        let target = IdeTargetSpec::local(tmp.path().to_string_lossy().as_ref());
+        let (io, _guard) = spawn_java_jdwp_bridge(&target, None, spec).await.unwrap();
+        let (r, _w) = tokio::io::split(io);
+        let mut rx = DapReader::new(r).into_channel();
+        let mut out = String::new();
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(Some(DapMessage::Event(ev)))) = rx.recv().await {
+                match ev.event.as_str() {
+                    "terminated" => return true,
+                    "output" => out.push_str(
+                        ev.body
+                            .as_ref()
+                            .and_then(|b| b["output"].as_str())
+                            .unwrap_or(""),
+                    ),
+                    _ => {}
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(ended, Ok(true), "no terminated event; output: {out:?}");
+        assert!(
+            out.contains("LAST LINE"),
+            "the last line was dropped: {out:?}"
+        );
+    }
+}

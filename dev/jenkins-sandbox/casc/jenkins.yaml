@@ -1,0 +1,115 @@
+# JCasC of the Jenkins sandbox (design jenkins-devops.md §5). Passwords and the
+# demo secret come from the environment up.sh writes; nothing here is a secret.
+jenkins:
+  systemMessage: "Otto Jenkins sandbox (throwaway)"
+  numExecutors: 0
+  securityRealm:
+    local:
+      allowsSignup: false
+      users:
+        - id: admin
+          password: "${OTTO_JS_ADMIN_PASSWORD}"
+        - id: otto-reader
+          password: "${OTTO_JS_READER_PASSWORD}"
+        - id: otto-builder
+          password: "${OTTO_JS_BUILDER_PASSWORD}"
+        - id: otto-builder-noreplay
+          password: "${OTTO_JS_NOREPLAY_PASSWORD}"
+  authorizationStrategy:
+    globalMatrix:
+      entries:
+        - user:
+            name: admin
+            permissions:
+              - "Overall/Administer"
+        - user:
+            name: otto-reader
+            permissions:
+              - "Overall/Read"
+              - "Job/Read"
+              - "View/Read"
+        - user:
+            name: otto-builder
+            permissions:
+              - "Overall/Read"
+              - "Job/Read"
+              - "View/Read"
+              - "Job/Build"
+              - "Job/Cancel"
+              - "Run/Replay"
+        - user:
+            name: otto-builder-noreplay
+            permissions:
+              - "Overall/Read"
+              - "Job/Read"
+              - "View/Read"
+              - "Job/Build"
+              - "Job/Cancel"
+  nodes:
+    - permanent:
+        name: agent-linux
+        labelString: linux
+        numExecutors: 2
+        remoteFS: /home/jenkins/agent
+        launcher:
+          inbound:
+            webSocket: true
+unclassified:
+  location:
+    url: "http://127.0.0.1:18080/"
+  # Untrusted: runs in the Groovy sandbox like folder libraries (§2.1).
+  globalUntrustedLibraries:
+    libraries:
+      - name: demo-lib
+        defaultVersion: main
+        implicit: false
+        allowVersionOverride: true
+        retriever:
+          modernSCM:
+            scm:
+              git:
+                remote: "git://otto-jenkins-sandbox-git/demo-lib.git"
+credentials:
+  system:
+    domainCredentials:
+      - credentials:
+          - string:
+              scope: GLOBAL
+              id: demo-token
+              description: "Sandbox secret text"
+              secret: "${OTTO_JS_DEMO_TOKEN}"
+          - usernamePassword:
+              scope: GLOBAL
+              id: demo-user
+              description: "Sandbox username/password"
+              username: demo
+              password: "${OTTO_JS_DEMO_TOKEN}"
+jobs:
+  - script: |
+      folder('team') {
+        description('Sandbox folder')
+      }
+      pipelineJob('team/app') {
+        description('Declarative pipeline from the sandbox git server')
+        definition {
+          cpsScm {
+            scm {
+              git {
+                remote { url('git://otto-jenkins-sandbox-git/app.git') }
+                branch('*/main')
+              }
+            }
+            scriptPath('Jenkinsfile')
+            lightweight(true)
+          }
+        }
+      }
+      multibranchPipelineJob('team/svc') {
+        description('Multibranch project: branches main and feature-x')
+        branchSources {
+          git {
+            id('svc')
+            remote('git://otto-jenkins-sandbox-git/svc.git')
+          }
+        }
+      }

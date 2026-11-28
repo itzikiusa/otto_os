@@ -1,7 +1,8 @@
 # Otto product tour film
 
 One music-led film (3:00, 1920×1080, 30 fps, H.264 + AAC) that walks through
-every main area of the app, chaptered by sidebar section. The Help →
+every main area of the app, chaptered by sidebar section, and leads with what
+the release brings (edition 20261128: Otto 0.7.0). The Help →
 Walkthroughs page plays it from `ui/src/lib/walkthroughs/film.json`.
 
 The edit is cut to its own score. The score runs at 120 BPM, so a beat is
@@ -28,6 +29,7 @@ scripts/reuse-rooms.mjs   the same genuine Rooms clips, cut from the published (
 scripts/lib/demo-codex.mjs scripted `codex app-server` for Threads / Personal Agents on the structured runtime
 scripts/lib/demo-claude.mjs scripted stream-json `claude` for Council seats, the judge, child threads and the IDE agent dock
 scripts/lib/demo-ledger.mjs the fictional multi-language project (Python, Go, TypeScript) the IDE chapter opens
+scripts/lib/demo-ide.mjs  the 0.7.0 IDE projects: Zig suites (Debug All Tests, Trust project…), Kotlin / C# / Vue / C++ files, a notebook on a real ipykernel
 scripts/lib/stack.mjs     the isolated stack, incl. the fictional tailnet for Phone access
 scripts/lib/shots.mjs     the shot list (routes, clicks, stills, flow clips)
 scripts/render.mjs        Remotion render → loudnorm → poster → out/film.candidate.json
@@ -45,12 +47,12 @@ and is arranged from the edit's music sections in `chapters.json`:
 | Section | Chapters | What plays |
 |---|---|---|
 | Intro build | Meet Otto | The filter opens on a supersaw pad, the pluck arp comes in, then the kick from bar 3, a snare roll, a riser and half a beat of silence |
-| Drop / chorus | Home → Threads | Four-on-the-floor kick, clap with a short room, swung 16th hats with open off-beats, pumping 8th bass, side-chained pad, arp and the lead hook. The last 4 bars are a post-chorus. |
+| Drop / chorus | Home → Threads (incl. One sidebar system) | Four-on-the-floor kick, clap with a short room, swung 16th hats with open off-beats, pumping 8th bass, side-chained pad, arp and the lead hook. The last 4 bars are a post-chorus. |
 | Verse | Workflows, Personal Agents | Lighter hats, a syncopated bass, a darker pad and a prominent arp, with the hook's figure answered on the pluck |
-| Chorus | IDE (Beta) → Vault and Skills Lab (incl. Debug with an agent, DB Watch, Git) | Riser and impact in, then the hook again. The last 4 bars are a post-chorus. |
-| Verse | Database Explorer, Connections and cloud | As the first verse |
-| Breakdown | Insights | Drums out, a resonant pad sweep, the hook on the pluck, then a 2-bar riser and snare roll |
-| Final chorus | Rooms, Phone access, Updates | Full energy, with the hook harmonised a third below |
+| Chorus | IDE (Beta), Languages and trust, Debug All Tests, Jupyter notebooks, Security scans | Riser and impact in, then the hook again. The last 4 bars are a post-chorus. |
+| Verse | Debug with an agent → Database Explorer | As the first verse |
+| Breakdown | Connections and cloud, Insights and Usage | Drums out, a resonant pad sweep, the hook on the pluck, then a 2-bar riser and snare roll |
+| Final chorus | On your phone, Updates | Full energy, with the hook harmonised a third below |
 | Outro | Everywhere | vi–IV–V resolves to I under the logo lockup, followed by a tonic hit and the hook's tag. The track then rings out. |
 
 Sound design (all in code):
@@ -98,9 +100,9 @@ ffmpeg -hide_banner -nostats -i public/audio/music.wav -af ebur128=peak=true -f 
   flashing.
 - **Montages.** Connections and cloud is quick cuts, one every two beats,
   each with a glass name card.
-- **Rooms** is the final chorus. It uses five genuine room clips: start and
-  invite, live screen share, annotation, terminal hand-over, and the recap
-  draft.
+- **Rooms** (editions up to 20261126) used five genuine room clips. Edition
+  20261128 has no Rooms chapter: that footage predates the 0.7.0 sidebars,
+  and the film shows only the UI as it is.
 - **Outro.** Snip, Slack & Telegram and the phone view land on successive beats.
   The logo, the line and "Download Otto for macOS" arrive on the tonic hit.
 
@@ -135,7 +137,12 @@ Run these one at a time; each is CPU-bound. `nice` keeps the Mac responsive.
 cd marketing/videos/tour
 
 # 1. Footage from the current UI (isolated daemon on its own port; never touches :7700).
-OTTO_E2E_BIN=/path/to/ottod OTTO_E2E_PORT=7811 OTTO_E2E_PW_PORT=5211 \
+#    Give it a TMPDIR with no symlink in its path (not /var or /tmp: the IDE keeps
+#    /var/… roots while its language-server trust check resolves /private/var/…),
+#    and a PATH holding only the tools below. The 0.7.0 IDE chapters also want
+#    OTTO_TOUR_UV + OTTO_TOUR_PYTHON (the notebook's .venv), OTTO_TOUR_ZIG_HOME
+#    (a Zig 0.16 the engine project builds with) and OTTO_TOUR_ZLS (its zls).
+TMPDIR=/Users/Shared/otto-tour-tmp/ OTTO_E2E_BIN=/path/to/ottod OTTO_E2E_PORT=7811 OTTO_E2E_PW_PORT=5211 \
   nice -n 10 node scripts/capture.mjs
 node scripts/contact.mjs public/capture            # optional: contact sheets in .cache/cs/ to eyeball
 
@@ -146,13 +153,14 @@ OTTO_E2E_BIN=/path/to/ottod OTTO_E2E_GO_DIR=/dir/with/dlv \
 
 # 1c. Workflows: real runs acted out by the build's fake agents (otto-fake-claude,
 #     -codex, -agent next to OTTO_E2E_BIN), never a real agent CLI.
-OTTO_E2E_BIN=/path/to/ottod nice -n 10 node scripts/capture-workflows.mjs
+#     TMPDIR outside /var/folders (the prompts on screen name it; /var/folders/… is hidden).
+TMPDIR=/private/tmp/acme-wf/ OTTO_E2E_BIN=/path/to/ottod nice -n 10 node scripts/capture-workflows.mjs
 
 # 2. Rooms footage: re-capture, OR reuse a previous genuine capture verbatim.
 OTTO_E2E_BIN=/path/to/ottod OTTO_E2E_PORT=7831 OTTO_E2E_PW_PORT=5231 \
 OTTO_TOUR_WHISPER=/path/to/whisper-cli OTTO_TOUR_WHISPER_MODEL=/path/to/ggml-small.bin \
   nice -n 10 node scripts/capture-rooms.mjs
-#   (or: cp -R <checkout>/marketing/videos/tour/public/capture/rooms public/capture/)
+#   (only for an edit with a Rooms chapter; or: cp -R <checkout>/marketing/videos/tour/public/capture/rooms public/capture/)
 #   (or, with no raw clips anywhere: node scripts/reuse-rooms.mjs — cuts them out of
 #    the published otto-tour-rooms-20260928.mp4, refusing any file whose SHA-256
 #    differs from script/rooms-validation.md; validate.mjs checks that hash)
@@ -247,6 +255,29 @@ basename.
   and the phone browser reaches the UI through a local proxy that adds what
   `tailscale serve` adds (the ts.net Host and a 100.x `X-Forwarded-For`). The
   real tailnet, hostname and device tokens never appear on screen.
+
+## The 0.7.0 chapters: what is staged
+
+- **One sidebar system** and **On your phone** are the production UI on the
+  capture stack (`side` and `phone-nav` in `scripts/lib/shots.mjs`; the
+  phone at 390 px with touch, the recorder's pointer hidden).
+- **Languages and trust**, **Debug All Tests**, **Jupyter notebooks** and
+  **Security scans** open the projects of `scripts/lib/demo-ide.mjs`, each a
+  named IDE project. The tools are real and live in throwaway places:
+  - Zig 0.16.0 (the official tarball, SHA-256 checked against
+    ziglang.org's index) as the engine project's `zig_home`, added as a local
+    toolchain (`OTTO_TOUR_ZIG_HOME`), with zls 0.16.1 from zigtools' release
+    selector (checked against its digest) in the stack's toolchains dir
+    (`OTTO_TOUR_ZLS`). Trust project… is clicked on camera; the debugger is
+    the Xcode `lldb-dap`.
+  - The notebook's `.venv` is built by uv (`OTTO_TOUR_UV`, the given
+    `OTTO_TOUR_PYTHON`, a throwaway `OTTO_TOUR_UV_CACHE`) with ipykernel,
+    numpy and matplotlib; Run All runs on that real ipykernel.
+  - The scan is Otto's own Opengrep download (into the stack's data dir) with
+    the checks set to SAST; `pyapp/payout_tokens.py` holds the two lines its
+    community rules flag.
+- **Updates** mocks the desktop shell as below, offering 0.7.0 to a 0.6.1 with
+  the release's real headline notes.
 
 ## Workflows: what is staged
 

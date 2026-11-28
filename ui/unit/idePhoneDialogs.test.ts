@@ -74,9 +74,11 @@ describe('run-configuration footer on a phone', () => {
   });
 });
 
-function runTargetModule(ideState: Record<string, unknown>, saved: unknown[]) {
+function runTargetModule(ideState: Record<string, unknown>, saved: unknown[], isRoot = true) {
   return loadSource(new URL('../src/modules/ide/shell/ideRunTargetMenu.ts', import.meta.url), {
     '../ideStore.svelte': { ide: ideState },
+    '../../../lib/stores/auth.svelte': { auth: { isRoot } },
+    '../debug/ideAttachState.svelte': { attachDialog: { open: false } },
     '../store/ideLaunchTarget': {
       CURRENT_FILE_CONFIG_ID: 'current-file',
       currentFileRunnable: (tab: { name: string } | null) => (tab ? { ok: true, reason: null } : { ok: false, reason: 'Open a file first' }),
@@ -122,11 +124,17 @@ describe('run target from the phone ⋯', () => {
     assert.equal(mod.runTargetRowLabel(), 'Run target: Current file (main.go)');
     const items = mod.runTargetMenuItems() as { label?: string; separator?: boolean; action?: () => void }[];
     const labels = items.map((i) => (i.separator ? '—' : i.label));
-    assert.deepEqual(plain(labels), ['Current file — main.go', '—', 'Python Settlement Debug', '—', 'Go Test ./...', 'Go Run app', '—', 'Edit run configurations…']);
+    assert.deepEqual(plain(labels), ['Current file — main.go', '—', 'Python Settlement Debug', '—', 'Go Test ./...', 'Go Run app', '—', 'Edit run configurations…', 'Attach to process…']);
     items.find((i) => i.label === 'Go Test ./...')!.action!();
     assert.equal(ide.selectedConfigId, 'a2');
     assert.deepEqual(plain(saved), [{ selected: 'a2' }]);
     assert.equal(mod.runTargetRowLabel(), 'Run target: Go Test ./...');
+  });
+
+  it('a member who is not root gets no "Attach to process…" (the daemon refuses it)', () => {
+    const ide = { runConfigs: configs, selectedConfigId: 'a1', activeTab: null, target: { kind: 'local', root: '/repo' } };
+    const items = runTargetModule(ide, [], false).runTargetMenuItems() as { label?: string }[];
+    assert.ok(!items.some((i) => i.label === 'Attach to process…'));
   });
 });
 
@@ -134,14 +142,18 @@ describe('phone ⋯ rows (ideActions)', () => {
   // Every runtime import is a no-op stub: the test reads which rows the ⋯ builds.
   const stub: Record<string, unknown> = new Proxy({}, { get: () => () => undefined });
   const ide = { hasTarget: true, activePath: '/repo/main.go', target: { kind: 'local', root: '/repo' }, keymapPreset: 'jetbrains', bottomDockOpen: false, buildToolKind: null };
+  const auth = { isRoot: true };
   const mod = loadSource(new URL('../src/modules/ide/shell/ideActions.ts', import.meta.url), {
+    '../../../lib/stores/auth.svelte': { auth },
     '../../../lib/stores/workspace.svelte': { SCRATCH_WORKSPACE_ID: 'scratch', ws: { workspaces: [] } },
     '../../../lib/toast.svelte': { toasts: stub },
     '../editor/ideEditorStoreBridge.svelte': stub,
     '../editor/idePreviewMode.svelte': { idePreviewMode: stub },
+    '../debug/ideAttachState.svelte': { attachDialog: { open: false } },
     '../ideStore.svelte': { ide },
     '../search/ideQuickOpen.svelte': stub,
     '../store/ideAgentController.svelte': { ideAgent: { panelOpen: false } },
+    '../console/ideConsoleOpen': { isPythonFile: (p: string) => /\.py$/.test(p), openPythonConsole: () => {} },
     './ideProjectRecents.svelte': stub,
     './ideShellCommands': stub,
     './ideRunTargetMenu': { runTargetRowLabel: () => 'Run target: Go Run app', runTargetMenuItems: () => [{ label: 'Go Run app', checked: true }] },
@@ -173,6 +185,14 @@ describe('phone ⋯ rows (ideActions)', () => {
     const tools = desk.find((i: { label?: string }) => i.label === 'Tool windows') as { children: { label: string }[] };
     assert.ok(tools.children.some((c) => c.label === 'Git changes'));
     assert.ok(tools.children.some((c) => /AI agent/.test(c.label)));
+  });
+
+  it('the palette offers "Attach to process…" to root only', () => {
+    const attach = mod.IDE_ACTIONS.find((a: { id: string }) => a.id === 'attachProcess');
+    assert.equal(attach.when(), true);
+    auth.isRoot = false;
+    assert.equal(attach.when(), false);
+    auth.isRoot = true;
   });
 
   it('no shortcut hints on a touch screen', () => {

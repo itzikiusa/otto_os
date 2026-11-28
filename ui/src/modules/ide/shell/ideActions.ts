@@ -11,6 +11,7 @@
 import type { Command } from '../../../lib/commands.svelte';
 import type { IconName } from '../../../lib/components/Icon.svelte';
 import type { MenuItem } from '../../../lib/contextmenu.svelte';
+import { auth } from '../../../lib/stores/auth.svelte';
 import { SCRATCH_WORKSPACE_ID, ws } from '../../../lib/stores/workspace.svelte';
 import { toasts } from '../../../lib/toast.svelte';
 import {
@@ -23,6 +24,7 @@ import {
   toggleIdeBreakpointsMuted,
 } from '../editor/ideEditorStoreBridge.svelte';
 import { idePreviewMode } from '../editor/idePreviewMode.svelte';
+import { attachDialog } from '../debug/ideAttachState.svelte';
 import { ide } from '../ideStore.svelte';
 import {
   openGoToFile,
@@ -32,6 +34,7 @@ import {
   openSearchEverywhereAll,
 } from '../search/ideQuickOpen.svelte';
 import { ideAgent } from '../store/ideAgentController.svelte';
+import { isPythonFile, openPythonConsole } from '../console/ideConsoleOpen';
 import { ideKnownProjects, ideProjectPaletteCommands, openIdeProjectSwitcher } from './ideProjectRecents.svelte';
 import { dispatchOpenLocalHistory } from './ideShellCommands';
 import { runTargetMenuItems, runTargetRowLabel } from './ideRunTargetMenu';
@@ -91,12 +94,18 @@ const PS: readonly IdeActionHome[] = ['palette', 'search'];
 
 /** Stacked: a tool window is a pane; pick its tab without touching the workbench's
  *  persisted "dock open" preference. */
-function showTool(ctx: IdeActionCtx, tab: 'git' | 'dbwatch' | 'devices' | 'terminal' | 'problems' | 'debug'): void {
+function showTool(ctx: IdeActionCtx, tab: 'git' | 'dbwatch' | 'devices' | 'terminal' | 'problems' | 'debug' | 'console'): void {
   if (ctx.stack) {
     ide.activeBottomTab = tab;
     ctx.onShowPane?.('tools');
   } else ide.openBottomTab(tab);
 }
+
+/** The language server's hierarchy at the focused (or first) editor's caret, in the Usages dock (ideEditorWindowEvents.ts). */
+const openHierarchy = (kind: 'call' | 'type'): void => void window.dispatchEvent(new CustomEvent('otto:ide-hierarchy', { detail: { kind } }));
+
+const NEXT_KEYMAP = { jetbrains: 'standard', standard: 'vim', vim: 'jetbrains' } as const;
+const KEYMAP_NAME = { jetbrains: 'JetBrains', standard: 'Standard', vim: 'Vim' } as const;
 
 export const IDE_ACTIONS: readonly IdeAction[] = [
   // Search & go to
@@ -113,12 +122,15 @@ export const IDE_ACTIONS: readonly IdeAction[] = [
   { id: 'run', title: 'Run current configuration', group: 'Run', icon: 'play', homes: PS, shortcut: 'run', disabled: noTarget, run: () => void ide.startRun() },
   { id: 'stop', title: 'Stop run or debug', group: 'Run', icon: 'stop', homes: PS, shortcut: 'stop', run: () => void ide.stopActiveExecution() },
   { id: 'runCoverage', title: 'Run with coverage', group: 'Run', icon: 'shield', homes: ['palette', 'search', 'more'], keywords: 'tests coverage', disabled: noTarget, run: () => void ide.startRun({ coverage: true }) },
+  { id: 'attachProcess', title: 'Attach to process…', group: 'Run', icon: 'bug', homes: PS, keywords: 'debug pid port core dump running', when: () => auth.isRoot, disabled: () => !ide.hasTarget || ide.target.kind !== 'local', run: () => { attachDialog.open = true; } },
   { id: 'editConfigs', title: 'Edit run configurations…', group: 'Run', icon: 'play', homes: ['palette', 'search', 'more'], keywords: 'launch debug environments', run: () => ide.openEnvironmentsModal('configs') },
   // Code
   { id: 'reformat', title: 'Reformat code', group: 'Code', icon: 'format', homes: PS, shortcut: 'reformat', keywords: 'format gofmt prettier rustfmt', disabled: noFile, run: () => void ide.formatActiveFile() },
   { id: 'optimizeImports', title: 'Optimize imports', group: 'Code', icon: 'layers', homes: PS, shortcut: 'optimizeImports', keywords: 'organize imports unused goimports', disabled: noFile, run: () => void ide.organizeImportsActiveFile() },
   { id: 'rename', title: 'Rename symbol…', group: 'Code', icon: 'edit', homes: PS, shortcut: 'rename', keywords: 'refactor', disabled: noFile, run: () => { if (ide.activePath) void ide.openRenameModal(ide.activePath, ide.cursorInfo.line, ide.cursorInfo.col); } },
   { id: 'findUsages', title: 'Find usages', group: 'Code', icon: 'search', homes: PS, shortcut: 'findUsages', keywords: 'references', disabled: noFile, run: () => { if (ide.activePath) void ide.findReferences(ide.activePath, ide.cursorInfo.line, ide.cursorInfo.col); } },
+  { id: 'callHierarchy', title: 'Show call hierarchy', group: 'Code', icon: 'function', homes: PS, shortcut: 'callHierarchy', keywords: 'callers callees incoming outgoing calls usages', disabled: noFile, run: () => openHierarchy('call') },
+  { id: 'typeHierarchy', title: 'Show type hierarchy', group: 'Code', icon: 'layers', homes: PS, keywords: 'subtypes supertypes implementations inheritance class interface', disabled: noFile, run: () => openHierarchy('type') },
   { id: 'inlineEdit', title: 'Edit selection with AI…', group: 'Code', icon: 'sparkle', homes: PS, shortcut: 'inlineEdit', keywords: 'ai refactor rewrite inline', disabled: noFile, run: () => ideAgent.openInlineEdit() },
   { id: 'addSelectionToAgent', title: 'Add selection to agent', group: 'Code', icon: 'assistant', homes: PS, shortcut: 'addSelectionToAgent', keywords: 'ai context chat', disabled: noFile, run: () => void ideAgent.markSelectionFromEditor({ openPanel: true }) },
   { id: 'splitLines', title: 'Split selection into cursors', group: 'Code', icon: 'layers', homes: ['search'], shortcut: 'splitSelection', disabled: noFile, run: () => ide.splitSelectionToLines() },
@@ -153,6 +165,8 @@ export const IDE_ACTIONS: readonly IdeAction[] = [
   { id: 'terminal', title: 'Open terminal', group: 'Tool windows', icon: 'terminal', homes: PS, shortcut: 'terminal', disabled: noTarget, run: (c) => showTool(c, 'terminal') },
   { id: 'debugger', title: 'Open debugger', group: 'Tool windows', icon: 'bug', homes: PS, shortcut: 'debugPanel', keywords: 'debug variables frames console breakpoints', disabled: noTarget, run: (c) => showTool(c, 'debug') },
   { id: 'problems', title: 'Open problems', group: 'Tool windows', icon: 'warning', homes: PS, shortcut: 'problemsPanel', disabled: noTarget, run: (c) => showTool(c, 'problems') },
+  { id: 'pythonConsole', title: 'Open Python console', group: 'Tool windows', icon: 'code', homes: ['palette', 'search', 'more'], keywords: 'repl ipython jupyter kernel variables', label: () => 'Python console', disabled: noTarget, run: (c) => showTool(c, 'console') },
+  { id: 'executeInConsole', title: 'Execute selection in Python console', group: 'Run', icon: 'play', homes: ['palette', 'search'], shortcut: 'executeInConsole', keywords: 'repl run line python', disabled: () => !isPythonFile(ide.activePath), run: () => openPythonConsole(ide.getSelectionRange()?.text) },
   { id: 'dbWatch', title: 'Open live DB watch', group: 'Tool windows', icon: 'db', homes: ['palette', 'search', 'more'], keywords: 'database testcontainers mysql postgres mongo redis clickhouse diff', label: () => 'Live DB watch', disabled: noTarget, run: (c) => showTool(c, 'dbwatch') },
   { id: 'mobileDevices', title: 'Open mobile devices & simulators', group: 'Tool windows', icon: 'phone', homes: ['palette', 'search', 'more'], keywords: 'ios android simulator emulator avd xcode logcat adb preview', label: () => 'Mobile devices', run: (c) => showTool(c, 'devices') },
   { id: 'security', title: 'Open project security', group: 'Tool windows', icon: 'shield', homes: ['more'], label: () => 'Security', when: (c) => Boolean(c.onOpenSecurity), run: (c) => c.onOpenSecurity?.() },
@@ -160,7 +174,7 @@ export const IDE_ACTIONS: readonly IdeAction[] = [
   // Settings
   { id: 'settings', title: 'Open settings…', group: 'Settings', icon: 'gear', homes: ['palette', 'search', 'more'], shortcut: 'settings', keywords: 'preferences project structure goroot jdk sdk', run: () => ide.openSettings('project.project') },
   { id: 'keymap', title: 'Show keyboard shortcuts', group: 'Settings', icon: 'command', homes: PS, keywords: 'keymap hotkeys keys jetbrains vscode', run: () => ide.openSettings('keymap') },
-  { id: 'switchKeymap', title: 'Switch keymap preset', group: 'Settings', icon: 'command', homes: PS, keywords: 'jetbrains vscode standard', label: () => (ide.keymapPreset === 'jetbrains' ? 'Switch keymap to Standard' : 'Switch keymap to JetBrains'), run: () => ide.setKeymapPreset(ide.keymapPreset === 'jetbrains' ? 'standard' : 'jetbrains') },
+  { id: 'switchKeymap', title: 'Switch keymap preset', group: 'Settings', icon: 'command', homes: PS, keywords: 'jetbrains vscode standard vim', label: () => `Switch keymap to ${KEYMAP_NAME[NEXT_KEYMAP[ide.keymapPreset]]}`, run: () => ide.setKeymapPreset(NEXT_KEYMAP[ide.keymapPreset]) },
   { id: 'sdks', title: 'Open SDKs & toolchains…', group: 'Settings', icon: 'box', homes: PS, keywords: 'goroot jdk node python rust toolchain download', run: () => ide.openSettings('project.sdks') },
   { id: 'shellEnv', title: 'Edit shell environment…', group: 'Settings', icon: 'terminal', homes: PS, keywords: 'environment variables zshrc path goprivate', run: () => ide.openSettings('build.env') },
   { id: 'plugins', title: 'Manage plugins & language servers…', group: 'Settings', icon: 'plug', homes: PS, keywords: 'lsp gopls pyright jdtls', run: () => ide.openSettings('plugins') },

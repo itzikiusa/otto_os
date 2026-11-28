@@ -558,6 +558,8 @@ export interface IdeRunState {
   tests: IdeTestResult[];
   coverage_pct?: number | null;
   coverage_summary?: string | null;
+  /** The percentage comes from a report `GET /ide/runs/{id}/coverage` serves (else from the console). */
+  coverage_report?: boolean;
 }
 
 export interface IdeStartRunReq {
@@ -573,10 +575,48 @@ export interface IdeStartRunReq {
   confirm_prod_targets?: boolean;
   device_id?: string | null;
   device_platform?: 'ios' | 'android' | null;
+  /** Rerun only the tests this earlier run failed (Go, Cargo, pytest, Vitest, Jest, Maven). */
+  rerun_failed_of?: string | null;
 }
 
 export interface IdeRunResp {
   run: IdeRunState;
+}
+
+/** `GET /ide/runs/{id}/coverage`: a "Run with Coverage" run's merged report. */
+export interface IdeCoverageFile {
+  /** Relative to the target root; absolute when outside it. */
+  path: string;
+  covered: number[];
+  partial: number[];
+  missed: number[];
+}
+
+export interface IdeCoverageReport {
+  pct: number;
+  covered_lines: number;
+  total_lines: number;
+  files: IdeCoverageFile[];
+}
+
+export interface IdeCoverageResp {
+  run_id: string;
+  report: IdeCoverageReport;
+}
+
+/** `GET /ide/runs/{id}/history`: the last 10 test sessions of the run's configuration. */
+export interface IdeTestSession {
+  run_id: string;
+  title: string;
+  runner: string;
+  status: IdeRunStatus;
+  started_at: string;
+  duration_ms?: number | null;
+  tests: IdeTestResult[];
+}
+
+export interface IdeTestHistoryResp {
+  sessions: IdeTestSession[];
 }
 
 // ── DAP Debugger Engine ──────────────────────────────────────────────────────
@@ -628,6 +668,8 @@ export interface IdeStackFrame {
   path?: string | null;
   line: number;
   column?: number;
+  /** DAP `instructionPointerReference`: where the Disassembly view starts. */
+  instruction_pointer_reference?: string | null;
 }
 
 export interface IdeVariable {
@@ -636,6 +678,8 @@ export interface IdeVariable {
   var_type?: string | null;
   variables_reference: number;
   indexed_variables?: number | null;
+  /** DAP `memoryReference`: the variable's address (the Memory view). */
+  memory_reference?: string | null;
 }
 
 export interface IdeScope {
@@ -684,6 +728,11 @@ export interface IdeDebugSessionSnapshot {
   /** Next-step class of a start failure next to `error`. */
   error_kind?: 'adapter_missing' | 'toolchain_missing' | 'build_failed' | null;
   supports_set_variable?: boolean;
+  /** The adapter can apply code changes to the running program (`hot_swap`, Java). */
+  supports_hot_swap?: boolean;
+  /** The adapter answers DAP `readMemory` / `disassemble` (lldb-dap, CodeLLDB). */
+  supports_read_memory?: boolean;
+  supports_disassemble?: boolean;
   /** Toolchain ecosystem of that failure (`go`, `python`, `rust`, `java`, `node`, `shell`). */
   error_ecosystem?: string | null;
   /** Root of the IDE target the session was launched from. */
@@ -701,9 +750,12 @@ export type { IdeDebugAction, IdeDebugCommandReq, IdeDebugEvaluateReq, IdeDebugS
 import type { IdeDebugStep } from './ide-debug-steps';
 
 export interface IdeDebugSessionResp { session: IdeDebugSessionSnapshot; }
+/** `POST /ide/debug/sessions/{id}/command`: `notice` says what `hot_swap` reloaded. */
+export interface IdeDebugCommandResp { session: IdeDebugSessionSnapshot; notice?: string | null; }
 export interface IdeDebugSessionsResp { sessions: IdeDebugSessionSnapshot[]; }
 export interface IdeDebugVariablesResp { variables: IdeVariable[]; }
-export interface IdeDebugEvaluateResp { result: string; var_type?: string | null; variables_reference: number; }
+export interface IdeDebugEvaluateResp { result: string; var_type?: string | null; variables_reference: number; memory_reference?: string | null; }
+export type { IdeDebugDisassembleResp, IdeDebugReadMemoryResp, IdeDisassembledInstruction, IdeProcessInfo, IdeProcessListResp } from './ide-debug';
 export interface IdeDebugSetVariableResp { value: string; var_type?: string | null; variables_reference: number; }
 /** GET /ide/debug/sessions/{id}/port?port= — the debuggee listens there (an agent start's `ready_port`). */
 export interface IdeDebugPortResp { open: boolean; }

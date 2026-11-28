@@ -417,6 +417,7 @@ export function analyzeStatement(
  * The statement containing `cursor` (trimmed, no trailing `;`). With a single
  * statement, returns the whole thing. When the cursor sits in trailing
  * whitespace after the last delimiter, returns the nearest preceding statement.
+ * A caret at the end of a line, right after its `;`, picks the statement that `;` ends.
  */
 export function statementAtCursor(sql: string, cursor: number, mode: SplitMode = 'sql'): string {
   if (hasMysqlDelimiter(sql, mode)) return sql.trim();
@@ -428,6 +429,10 @@ export function statementAtCursor(sql: string, cursor: number, mode: SplitMode =
   if (nonEmpty.length <= 1) return sql.trim().length ? nonEmpty[0]?.text ?? sql.trim() : '';
   const c = Math.max(0, Math.min(cursor, sql.length));
   let hit = segs.find((s) => c >= s.from && c < s.to) ?? segs[segs.length - 1];
+  // A caret at the end of a line, just past its `;`, means that line's statement.
+  const prev = segs[segs.indexOf(hit) - 1];
+  const atLineEnd = /^[ \t]*$/.test(sql.slice(hit.from, c)) && /^[ \t]*(\r|\n|$)/.test(sql.slice(c));
+  if (mode !== 'line' && prev?.text && atLineEnd) hit = prev;
   if (!hit.text) {
     const before = nonEmpty.filter((s) => s.from <= c);
     hit = before.length ? before[before.length - 1] : nonEmpty[0];

@@ -303,6 +303,8 @@ pub fn pin_global(tool: &str) -> bool {
         || tool.starts_with("aws_")
         || tool.starts_with("k8s_")
         || tool.starts_with("sim_")
+        // Jenkins controllers are global rows; lint's `path` is a workspace file.
+        || (tool.starts_with("jenkins_") && tool != "jenkins_lint")
         || DIRECTORY_TOOLS.iter().any(|(t, _)| *t == tool)
         || matches!(
             tool,

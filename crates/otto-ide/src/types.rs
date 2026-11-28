@@ -263,7 +263,7 @@ impl IdeTargetSpec {
         let trimmed = self.root.trim_end_matches('/');
         let norm_root = if trimmed.is_empty() { "/" } else { trimmed };
         match self.kind {
-            IdeTargetKind::Local => format!("local:{norm_root}"),
+            IdeTargetKind::Local => format!("local:{}", canonical_local_root(norm_root)),
             IdeTargetKind::Ssh => {
                 let cid = self.connection_id.as_deref().unwrap_or("");
                 format!("ssh:{cid}:{norm_root}")
@@ -279,6 +279,20 @@ impl IdeTargetSpec {
         let full = hex::encode(hasher.finalize());
         full[..16].to_string()
     }
+}
+
+/// A local root as saved environments, run configurations and notebooks key it: symlinks
+/// resolved, so the `/var/…` or `/tmp/…` root the UI opens and the `/private/var/…` one the
+/// language server, runner and debugger work on are one project. A root that does not exist
+/// (or is not absolute) stays as given.
+pub fn canonical_local_root(root: &str) -> String {
+    let trimmed = root.trim_end_matches('/');
+    if !trimmed.starts_with('/') {
+        return root.to_string();
+    }
+    std::fs::canonicalize(trimmed)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| trimmed.to_string())
 }
 
 /// Common query-string representation of [`IdeTargetSpec`] for `GET` endpoints.
@@ -403,6 +417,7 @@ pub fn detect_language(path: &str) -> Option<&'static str> {
         "CMakeLists.txt" => return Some("cmake"),
         "meson.build" | "meson.options" | "meson_options.txt" => return Some("meson"),
         "Dockerfile" => return Some("dockerfile"),
+        "Jenkinsfile" => return Some("jenkinsfile"),
         "Podfile" | "Fastfile" | "Appfile" | "Matchfile" => return Some("ruby"),
         ".bashrc" | ".bash_profile" | ".zshrc" | ".zshenv" | ".zprofile" => return Some("shell"),
         _ if base.starts_with("Dockerfile.") => return Some("dockerfile"),
@@ -449,7 +464,8 @@ pub fn detect_language(path: &str) -> Option<&'static str> {
         "sh" | "bash" | "zsh" | "ksh" | "bats" => "shell",
         "proto" => "protobuf",
         "graphql" | "gql" => "graphql",
-        "gradle" => "groovy",
+        "gradle" | "groovy" => "groovy",
+        "jenkinsfile" => "jenkinsfile",
         "xcconfig" => "ini",
         _ => return None,
     };
@@ -552,6 +568,9 @@ mod tests {
         assert_eq!(detect_language("Makefile"), Some("makefile"));
         assert_eq!(detect_language("Dockerfile.prod"), Some("dockerfile"));
         assert_eq!(detect_language("src/App.kt"), Some("kotlin"));
+        assert_eq!(detect_language("ci/Jenkinsfile"), Some("jenkinsfile"));
+        assert_eq!(detect_language("deploy.jenkinsfile"), Some("jenkinsfile"));
+        assert_eq!(detect_language("vars/deployApp.groovy"), Some("groovy"));
         assert_eq!(detect_language("README"), None);
     }
 

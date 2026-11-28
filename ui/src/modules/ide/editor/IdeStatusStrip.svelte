@@ -17,6 +17,7 @@
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { ideGit } from '../git/ideGitController.svelte';
   import { ide } from '../ideStore.svelte';
+  import { isJenkinsProjectFile } from '../jenkins/ideJenkinsModel';
   import { openGoToLine } from '../search/ideQuickOpen.svelte';
   import {
     applyIdeLspLink, ideEolLabel, ideLanguageLabel, ideLanguageSettingsSection, ideLspItem, ideLspLangFor,
@@ -55,6 +56,18 @@
     const rec = lang ? ideLspRecordFor(lspRecords, lang, tab.path) : null;
     return lang ? ideLspItem(lang, rec, ideLspTrustedAt(ide.projectEnv?.env_vars, lang, rec, ide.target.root)) : null;
   });
+
+  // "Jenkins: <controller> ▾" for a Jenkinsfile or shared-library Groovy file (ide/jenkins; the
+  // editor area loads it, lints on save and syncs the step catalogue in every layout).
+  let jenkins = $state<typeof import('../jenkins/ideJenkins.svelte') | null>(null);
+  $effect(() => {
+    if (!jenkins && tab && isJenkinsProjectFile(tab.path)) void import('../jenkins/ideJenkins.svelte').then((m) => { jenkins = m; });
+  });
+  const jenkinsChip = $derived(jenkins && tab && isJenkinsProjectFile(tab.path) ? jenkins.ideJenkins.chip(tab.path) : null);
+
+  function openJenkins(e: MouseEvent): void {
+    if (jenkins && tab) void jenkins.ideJenkins.openMenu(e.currentTarget as HTMLElement, tab.path);
+  }
 
   function openBranches(e: MouseEvent): void {
     const anchor = e.currentTarget as HTMLElement;
@@ -118,6 +131,11 @@
         <span class="st-item static" data-testid="ide-status-language">{ideLanguageLabel(tab.path, tab.language)}</span>
       {/if}
       {#if eol}<span class="st-item static" title="Line endings as read from disk; kept on save" data-testid="ide-status-eol">{eol}</span>{/if}
+      {#if jenkinsChip}
+        <button type="button" class="st-item" title={jenkinsChip.title} aria-haspopup="menu" onclick={openJenkins} data-testid="ide-status-jenkins" data-tone={jenkinsChip.tone}>
+          <span class="st-dot {jenkinsChip.tone}" aria-hidden="true"></span><span class="st-text">{jenkinsChip.label}</span><span aria-hidden="true">▾</span>
+        </button>
+      {/if}
       {#if lsp}
         <button type="button" class="st-item" title={lsp.title} onclick={onLsp} data-testid="ide-status-lsp" data-tone={lsp.tone}>
           <span class="st-dot {lsp.tone}" aria-hidden="true"></span><span class="st-text">{lsp.label}</span>

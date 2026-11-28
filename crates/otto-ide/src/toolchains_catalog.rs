@@ -321,7 +321,7 @@ impl EcosystemKind {
     pub const fn lsp_name(self) -> &'static str {
         match self {
             Self::Java => "jdtls",
-            Self::Kotlin => "kotlin-language-server",
+            Self::Kotlin => "kotlin-lsp",
             Self::Go => "gopls",
             Self::Rust => "rust-analyzer",
             Self::Zig => "zls",
@@ -491,20 +491,89 @@ pub fn rust_analyzer_gz_url(platform: TargetPlatform) -> String {
     )
 }
 
+/// CodeLLDB Otto installs. Releases before 1.12.2 crash in their bundled
+/// liblldb on binaries from Xcode 27 (see [`CODELLDB_MIN_WORKING`]).
+pub const CODELLDB_VERSION: &str = "1.12.3";
+
+/// The oldest CodeLLDB that debugs a program built by Xcode 27: 1.11.4 dies
+/// with SIGBUS in `ObjectFileMachO::ParseSymtab`, 1.11.8 – 1.12.1 with SIGILL
+/// at the first stop.
+pub const CODELLDB_MIN_WORKING: (u32, u32, u32) = (1, 12, 2);
+
 pub fn codelldb_vsix_url(platform: TargetPlatform) -> String {
     format!(
-        "https://github.com/vadimcn/codelldb/releases/download/v1.11.4/codelldb-{}.vsix",
+        "https://github.com/vadimcn/codelldb/releases/download/v{CODELLDB_VERSION}/codelldb-{}.vsix",
         platform.codelldb_slug()
     )
 }
 
+/// SHA-256 of [`codelldb_vsix_url`], from the release's own asset digests
+/// (`gh api repos/vadimcn/codelldb/releases/tags/v1.12.3` → `assets[].digest`).
+pub const fn codelldb_vsix_sha256(platform: TargetPlatform) -> &'static str {
+    match (platform.os, platform.arch) {
+        (TargetOs::Macos, TargetArch::Aarch64) => {
+            "2f114a990e1b368dd1dbd33c80c0e719767af2d228391ec0df0571c957f9ac91"
+        }
+        (TargetOs::Macos, TargetArch::X86_64) => {
+            "e25cc716b94c62c07fec268ff2785d2b797245b160502baef8b9c970a0c4d8e8"
+        }
+        (TargetOs::Linux, TargetArch::Aarch64) => {
+            "0887f67d440554617894266f80706b700907c36b95e6e49d23b95a0e05318101"
+        }
+        (TargetOs::Linux, TargetArch::X86_64) => {
+            "1cd7f386598022b51a5b93b9ffa23e812b23f519cfe1833384ec4bef4bfd1be1"
+        }
+    }
+}
+
+#[cfg(test)]
+mod codelldb_pin_tests {
+    use super::*;
+
+    /// Every platform installs the 1.12.3 asset of its own os / arch, checked
+    /// against that asset's own digest.
+    #[test]
+    fn codelldb_installs_1_12_3_with_each_assets_digest() {
+        let mut digests = std::collections::BTreeSet::new();
+        for (os, arch, name) in [
+            (TargetOs::Macos, TargetArch::Aarch64, "darwin-arm64"),
+            (TargetOs::Macos, TargetArch::X86_64, "darwin-x64"),
+            (TargetOs::Linux, TargetArch::Aarch64, "linux-arm64"),
+            (TargetOs::Linux, TargetArch::X86_64, "linux-x64"),
+        ] {
+            let platform = TargetPlatform { os, arch };
+            assert_eq!(
+                codelldb_vsix_url(platform),
+                format!(
+                    "https://github.com/vadimcn/codelldb/releases/download/v1.12.3/codelldb-{name}.vsix"
+                )
+            );
+            let sha = codelldb_vsix_sha256(platform);
+            assert!(sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit()));
+            digests.insert(sha);
+        }
+        assert_eq!(digests.len(), 4);
+    }
+}
+
+/// ziglang.org names the archive `zig-<arch>-<os>-<ver>` from 0.14.1 on and
+/// `zig-<os>-<arch>-<ver>` before it (download/index.json).
 pub fn zig_tarball_url(version: &str, platform: TargetPlatform) -> String {
     let clean = version.trim().trim_start_matches('v');
-    format!(
-        "https://ziglang.org/download/{clean}/zig-{}-{}-{clean}.tar.xz",
-        platform.os.as_str(),
-        platform.arch.as_str()
-    )
+    let mut nums = clean
+        .split(['.', '-', '+'])
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    let semver = (
+        nums.next().unwrap_or(0),
+        nums.next().unwrap_or(0),
+        nums.next().unwrap_or(0),
+    );
+    let pair = if semver >= (0, 14, 1) {
+        platform.zig_index_key().to_string()
+    } else {
+        format!("{}-{}", platform.os.as_str(), platform.arch.as_str())
+    };
+    format!("https://ziglang.org/download/{clean}/zig-{pair}-{clean}.tar.xz")
 }
 
 pub fn zls_tarball_url(version: &str, platform: TargetPlatform) -> String {
@@ -531,8 +600,40 @@ pub fn kotlin_compiler_zip_url(version: &str) -> String {
     format!("https://github.com/JetBrains/kotlin/releases/download/v{clean}/kotlin-compiler-{clean}.zip")
 }
 
-pub fn kotlin_lsp_zip_url() -> String {
+/// fwcd `kotlin-language-server` (deprecated upstream): what SSH hosts still get.
+pub fn kotlin_language_server_zip_url() -> String {
     "https://github.com/fwcd/kotlin-language-server/releases/latest/download/server.zip".to_string()
+}
+
+/// JetBrains' official Kotlin LSP (github.com/Kotlin/kotlin-lsp, alpha). Its GitHub release
+/// has no assets: the standalone archives and their `.sha256` files are on JetBrains' CDN.
+pub const KOTLIN_LSP_VERSION: &str = "271.2085.0";
+
+/// The pinned standalone Kotlin LSP archive for `platform` as `(url, sha256)`: a zip named
+/// `.sit` on macOS, a `.tar.gz` on Linux, each holding `kotlin-server-<version>/`.
+pub fn kotlin_lsp_download(platform: TargetPlatform) -> (String, &'static str) {
+    let (suffix, sha) = match (platform.os, platform.arch) {
+        (TargetOs::Macos, TargetArch::Aarch64) => (
+            "-aarch64.sit",
+            "2d22388f58be6f4dfa7a8f18c1e231871164dcacc16e407559029d7232816b4a",
+        ),
+        (TargetOs::Macos, TargetArch::X86_64) => (
+            ".sit",
+            "68457ab1825331e3eac85191b7c32737cbd8993867f5a9c50dfe012c5509e8f7",
+        ),
+        (TargetOs::Linux, TargetArch::Aarch64) => (
+            "-aarch64.tar.gz",
+            "877aee612a17dab48144466282a6414ec58ab428a10b97c7e13edd9b6b3dc96e",
+        ),
+        (TargetOs::Linux, TargetArch::X86_64) => (
+            ".tar.gz",
+            "e398e799027f41749ea33faa57470307d13d40f910961858c7e30adbd778ae08",
+        ),
+    };
+    (
+        format!("https://download.jetbrains.com/language-server/kotlin-server/{KOTLIN_LSP_VERSION}/kotlin-server-{KOTLIN_LSP_VERSION}{suffix}"),
+        sha,
+    )
 }
 
 pub fn dotnet_sdk_tarball_url(version: &str, platform: TargetPlatform) -> String {
@@ -1711,6 +1812,30 @@ impl CatalogClient {
 mod tests {
     use super::*;
 
+    #[test]
+    fn kotlin_lsp_download_is_pinned_per_platform() {
+        let got: Vec<_> = ALL_PLATFORMS.map(kotlin_lsp_download).into();
+        let names: Vec<_> = got
+            .iter()
+            .map(|(u, _)| u.rsplit('/').next().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "kotlin-server-271.2085.0-aarch64.sit",
+                "kotlin-server-271.2085.0.sit",
+                "kotlin-server-271.2085.0-aarch64.tar.gz",
+                "kotlin-server-271.2085.0.tar.gz",
+            ]
+        );
+        for (url, sha) in &got {
+            assert!(url.starts_with(
+                "https://download.jetbrains.com/language-server/kotlin-server/271.2085.0/"
+            ));
+            assert!(sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+
     const ALL_PLATFORMS: [TargetPlatform; 4] = [
         TargetPlatform {
             os: TargetOs::Macos,
@@ -1962,5 +2087,50 @@ mod tests {
         assert_eq!(csharp_ls_version_for_dotnet_sdk(Some("10.0.100")), "0.26.0");
         assert_eq!(csharp_ls_version_for_dotnet_sdk(Some("11.0.100")), "0.29.0");
         assert_eq!(csharp_ls_version_for_dotnet_sdk(None), "0.20.0");
+    }
+
+    /// ziglang.org's download/index.json names the archive arch-os from 0.14.1 on
+    /// (`zig-aarch64-macos-0.16.0.tar.xz`) and os-arch before it. Every curated Zig on
+    /// every platform, and an explicit version outside the catalog, must be the index's URL.
+    #[test]
+    fn zig_urls_match_the_ziglang_index_for_every_version_and_platform() {
+        // Archive stems per ALL_PLATFORMS, copied from download/index.json.
+        let new = [
+            "zig-aarch64-macos",
+            "zig-x86_64-macos",
+            "zig-aarch64-linux",
+            "zig-x86_64-linux",
+        ];
+        let old = [
+            "zig-macos-aarch64",
+            "zig-macos-x86_64",
+            "zig-linux-aarch64",
+            "zig-linux-x86_64",
+        ];
+        let url = |ver: &str, stem: &str| {
+            format!("https://ziglang.org/download/{ver}/{stem}-{ver}.tar.xz")
+        };
+        for (i, platform) in ALL_PLATFORMS.into_iter().enumerate() {
+            let curated: Vec<(String, String)> = curated_catalog(EcosystemKind::Zig, platform)
+                .into_iter()
+                .map(|e| (e.version, e.url))
+                .collect();
+            assert_eq!(
+                curated,
+                [
+                    ("0.16.0".to_string(), url("0.16.0", new[i])),
+                    ("0.14.0".to_string(), url("0.14.0", old[i])),
+                    ("0.13.0".to_string(), url("0.13.0", old[i])),
+                ]
+            );
+            let explicit = |ver: &str| {
+                resolve_sdk_download(EcosystemKind::Zig, Some(ver), platform, &[])
+                    .unwrap()
+                    .url
+            };
+            assert_eq!(explicit("0.15.2"), url("0.15.2", new[i]));
+            assert_eq!(explicit("0.14.1"), url("0.14.1", new[i]));
+            assert_eq!(explicit("0.12.1"), url("0.12.1", old[i]));
+        }
     }
 }

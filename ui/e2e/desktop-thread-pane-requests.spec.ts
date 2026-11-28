@@ -144,6 +144,15 @@ test('a closed thread and another workspace’s thread read once too; so does Th
 
 test('deleting a thread open as a pane reads it no more; the saved layout forgets its pane', async ({ page }) => {
   const id = await thread(wsA, 'Inzaghi chat');
+  // A slow runner: the agent stopping sends its events over the WS, and they
+  // can land after the DELETE's answer. Hold them until it has.
+  let holding = false;
+  const held: (() => void)[] = [];
+  await page.routeWebSocket(/\/ws\/events/, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((m) => server.send(m));
+    server.onMessage((m) => (holding && String(m).includes(id) ? held.push(() => ws.send(m)) : ws.send(m)));
+  });
   await page.goto(`/#/agents/${id}`);
   await paneReady(page, id);
   const hits = readsOf(page, id);
@@ -153,8 +162,11 @@ test('deleting a thread open as a pane reads it no more; the saved layout forget
   });
   await pane(page, id).getByRole('button', { name: /^More…/ }).click();
   await page.getByRole('menuitem', { name: 'Delete thread…' }).click();
+  holding = true;
   await page.getByRole('dialog').getByRole('button', { name: /^Delete/ }).click();
   await expect(pane(page, id)).toHaveCount(0, { timeout: 10_000 });
+  await expect.poll(() => held.length, { message: 'the agent stopping sent events' }).toBeGreaterThan(0);
+  held.forEach((send) => send());
   await page.waitForTimeout(2000); // ui-guards: allow — proves an absence (no read after the delete)
   expect(atDelete, 'the thread was deleted').toBeGreaterThanOrEqual(0);
   expect(hits.slice(atDelete), 'reads after the delete').toEqual([]);

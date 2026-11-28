@@ -22,8 +22,9 @@ use super::{EnvironmentManager, SecretAccess};
 use crate::projects::ProjectStore;
 use crate::target::TargetManager;
 use crate::types::{
-    IdeRunConfig, IdeRunState, IdeRunnerKind, IdeSshSpec, IdeStartRunReq, IdeTargetKind,
-    IdeTargetSpec, IdeUpsertRunConfigReq,
+    IdeCoverageResp, IdeRunConfig, IdeRunState, IdeRunnerKind, IdeSshSpec, IdeStartRunReq,
+    IdeTargetKind, IdeTargetSpec, IdeTestCaseResult, IdeTestCaseStatus, IdeTestHistoryResp,
+    IdeUpsertRunConfigReq,
 };
 
 const SELECT_RUN_CONFIG_SQL: &str = r#"SELECT id, name, runner, command, args_json, build_flags_json, cwd,
@@ -383,6 +384,54 @@ impl EnvironmentManager {
         Ok((snap, rx))
     }
 
+    fn accessible_run(&self, user: &User, run_id: &str) -> Result<Arc<ActiveRunHandle>> {
+        let entry = self
+            .runs
+            .get(run_id)
+            .ok_or_else(|| Error::NotFound(format!("IDE run '{run_id}'")))?;
+        if !can_access_run(entry.value(), user) {
+            return Err(Error::Forbidden(
+                "cannot access an IDE run owned by another user".into(),
+            ));
+        }
+        Ok(Arc::clone(entry.value()))
+    }
+
+    /// The failed tests of an earlier run, for "Rerun Failed Tests". An internal caller
+    /// (no user) reads any run.
+    fn failed_tests_of(&self, user: Option<&User>, run_id: &str) -> Result<Vec<IdeTestCaseResult>> {
+        let handle = match user {
+            Some(u) => self.accessible_run(u, run_id)?,
+            None => self
+                .runs
+                .get(run_id)
+                .map(|e| Arc::clone(e.value()))
+                .ok_or_else(|| Error::NotFound(format!("IDE run '{run_id}'")))?,
+        };
+        let mut tests = handle.snapshot_with_tail(Some(0)).tests;
+        tests.retain(|t| t.status == IdeTestCaseStatus::Failed);
+        Ok(tests)
+    }
+
+    /// The "Run with Coverage" report of a finished run.
+    pub fn coverage_for_user(&self, user: &User, run_id: &str) -> Result<IdeCoverageResp> {
+        let report = self
+            .accessible_run(user, run_id)?
+            .coverage()
+            .ok_or_else(|| Error::NotFound(format!("coverage report of IDE run '{run_id}'")))?;
+        Ok(IdeCoverageResp {
+            run_id: run_id.to_string(),
+            report: (*report).clone(),
+        })
+    }
+
+    /// The last test sessions of `run_id`'s configuration.
+    pub fn test_history_for_user(&self, user: &User, run_id: &str) -> Result<IdeTestHistoryResp> {
+        Ok(IdeTestHistoryResp {
+            sessions: self.test_history.sessions_for(user, run_id)?,
+        })
+    }
+
     pub async fn stop_run_for_user(&self, user: &User, run_id: &str) -> Result<IdeRunState> {
         let snap = {
             let entry = self
@@ -466,6 +515,10 @@ impl EnvironmentManager {
         }
         if req.coverage {
             cfg.coverage = true;
+        }
+        if let Some(prev) = req.rerun_failed_of.as_deref() {
+            let failed = self.failed_tests_of(user, prev)?;
+            super::rerun_failed::select_failed(&mut cfg, &failed)?;
         }
 
         let caller_is_root = user.map(otto_core::auth::root_authority).unwrap_or(true);
@@ -599,16 +652,23 @@ impl EnvironmentManager {
             events_tx,
         });
         let initial = handle.snapshot();
+        self.test_history.begin(
+            &run_id,
+            &handle.owner_user_id,
+            &req.target.project_key(),
+            &initial.title,
+        );
         self.runs.insert(run_id, Arc::clone(&handle));
         evict_finished_runs(&self.runs);
 
         let runs_clone = Arc::clone(&self.runs);
+        let history = Arc::clone(&self.test_history);
         let targets_clone = targets.clone();
         let target_spec = req.target;
         tokio::spawn(async move {
             execute_run_task(
                 runs_clone,
-                handle,
+                Arc::clone(&handle),
                 targets_clone,
                 target_spec,
                 ssh,
@@ -617,6 +677,7 @@ impl EnvironmentManager {
                 stop_rx,
             )
             .await;
+            history.record(&handle.snapshot_with_tail(Some(0)));
         });
 
         Ok(initial)

@@ -26,6 +26,7 @@ pub(crate) mod adapters_zig;
 pub(crate) mod java_bridge;
 pub(crate) mod lldb_bridge;
 pub(crate) mod node_bridge;
+pub(crate) mod processes;
 pub(crate) mod py_bridge;
 pub(crate) mod rust_build_cache;
 mod rust_build_depinfo;
@@ -34,6 +35,7 @@ pub(crate) mod session_children;
 pub(crate) mod session_entry;
 pub(crate) mod session_inline;
 pub(crate) mod session_inspect;
+mod session_memory;
 pub(crate) mod session_steps;
 pub(crate) mod session_transport;
 pub(crate) mod shell_bridge;
@@ -73,6 +75,8 @@ pub struct BridgeGuard {
     companions: Mutex<Vec<Arc<BridgeGuard>>>,
     /// A companion's output lines (`dotnet test`), forwarded to the session console.
     output: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
+    /// Set by [`Self::kill_all`] (Stop): a build the bridge runs meanwhile (HotSwap) stops too.
+    killed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BridgeGuard {
@@ -133,7 +137,14 @@ impl BridgeGuard {
         self.pgids.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
+    /// The cancel flag [`Self::kill_all`] sets.
+    pub(crate) fn killed_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.killed)
+    }
+
     pub(crate) fn kill_all(&self) {
+        self.killed
+            .store(true, std::sync::atomic::Ordering::Release);
         #[cfg(unix)]
         let pgids_to_kill: Vec<u32> = self
             .pgids

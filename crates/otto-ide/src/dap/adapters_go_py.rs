@@ -104,25 +104,29 @@ pub(super) async fn resolve_go_adapter(
         "pathFormat": "path"
     });
 
+    // A local process: `attach_pid`, or the older `attach_port` + `DLV_ATTACH_PID`.
+    let attach_pid = req.launch.attach_pid.map(i64::from).or_else(|| {
+        req.launch.attach_port?;
+        env.get("DLV_ATTACH_PID").map(|s| s.parse().unwrap_or(0))
+    });
+    if let Some(pid) = attach_pid {
+        return Ok(ResolvedDapAdapter {
+            adapter_name: "dlv".into(),
+            language: "go".into(),
+            transport: DapAdapterTransport::TcpListen {
+                command: dlv_bin,
+                args: vec!["dap".into(), "--listen=127.0.0.1:0".into()],
+                cwd: effective_cwd.clone(),
+                env,
+            },
+            initialize_args: init_args,
+            launch_command: "attach".into(),
+            launch_args: json!({ "mode": "local", "processId": pid }),
+            normalized_cwd: effective_cwd,
+            initial_output: Vec::new(),
+        });
+    }
     if let Some(port) = req.launch.attach_port {
-        if let Some(pid_str) = env.get("DLV_ATTACH_PID") {
-            let pid: i64 = pid_str.parse().unwrap_or(0);
-            return Ok(ResolvedDapAdapter {
-                adapter_name: "dlv".into(),
-                language: "go".into(),
-                transport: DapAdapterTransport::TcpListen {
-                    command: dlv_bin,
-                    args: vec!["dap".into(), "--listen=127.0.0.1:0".into()],
-                    cwd: effective_cwd.clone(),
-                    env,
-                },
-                initialize_args: init_args,
-                launch_command: "attach".into(),
-                launch_args: json!({ "mode": "local", "processId": pid }),
-                normalized_cwd: effective_cwd,
-                initial_output: Vec::new(),
-            });
-        }
         return Ok(ResolvedDapAdapter {
             adapter_name: "dlv".into(),
             language: "go".into(),

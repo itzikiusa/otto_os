@@ -1,10 +1,11 @@
 // Seed the throwaway daemon with a believable, entirely FICTIONAL company
 // ("Acme Storefront") through its public HTTP API. Nothing here touches the
 // user's real daemon, data or accounts. Returns the ids the capture needs.
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildDemoRepo } from './demo-repo.mjs';
 import { buildLedger } from './demo-ledger.mjs';
+import { buildEngine, buildNotebook, buildPolyglot, VULNERABLE_PY } from './demo-ide.mjs';
 import { writeVault } from './vault.mjs';
 import { writeInsights } from './insights.mjs';
 
@@ -424,11 +425,43 @@ export async function seedAll(api, { dataDir, home, fakeBin, repoRoot, docker })
   // ── IDE: the multi-language acme-ledger project, its run configurations ──
   ids.ledgerDir = buildLedger(join(code, 'acme-ledger'), home);
   const ideTarget = { kind: 'local', workspace_id: ws.id, root: ids.ledgerDir, connection_id: null };
-  await api.try('PUT', '/ide/environments', { target: ideTarget, extra_path: '/opt/homebrew/bin:/usr/local/bin', env_vars: [] });
+  // The IDE's tools: OTTO_TOUR_TOOLS_PATH (capture: a dir of links to the needed tools only).
+  const tools = process.env.OTTO_TOUR_TOOLS_PATH ?? '/opt/homebrew/bin:/usr/local/bin';
+  await api.try('PUT', '/ide/environments', { target: ideTarget, extra_path: tools, env_vars: [] });
   for (const rc of [
     { id: 'ledger-tests', name: 'pytest · settlement', runner: 'pytest', command: 'pytest', args: ['-v', '--no-header'], cwd: ids.ledgerDir, target_path: join(ids.ledgerDir, 'tests') },
     { id: 'ledger-settle', name: 'Settle payouts', runner: 'python', command: 'python3', args: [], cwd: ids.ledgerDir, target_path: join(ids.ledgerDir, 'pyapp', 'settlement.py') },
   ]) await api.try('POST', '/ide/run-configs', { target: ideTarget, ...rc });
+
+  // ── IDE (0.7.0): Zig suites, the language families, a notebook, a scan ──
+  writeFileSync(join(ids.ledgerDir, 'pyapp', 'payout_tokens.py'), VULNERABLE_PY);
+  ids.engineDir = buildEngine(join(code, 'acme-engine'), home);
+  // zls for the trust chapter: a dev dir earlier in the IDE's discovery can
+  // hold a stale one, so the tour's own copy sits in the throwaway toolchains dir.
+  if (process.env.OTTO_TOUR_ZLS) {
+    mkdirSync(join(dataDir, 'toolchains', 'zls', 'bin'), { recursive: true });
+    symlinkSync(process.env.OTTO_TOUR_ZLS, join(dataDir, 'toolchains', 'zls', 'bin', 'zls'));
+  }
+  ids.polyDir = buildPolyglot(join(code, 'acme-polyglot'), home);
+  const uv = process.env.OTTO_TOUR_UV;
+  if (uv && process.env.OTTO_TOUR_PYTHON) {
+    try {
+      ids.mlDir = buildNotebook(join(code, 'acme-ml'), home, { uv, python: process.env.OTTO_TOUR_PYTHON, cache: process.env.OTTO_TOUR_UV_CACHE ?? join(dataDir, 'uv-cache') });
+    } catch (e) {
+      console.warn(`[seed] notebook venv failed: ${e.message.split('\n')[0]}`);
+    }
+  }
+  ids.projects = {};
+  for (const [key, name, dir] of [['ledger', 'acme-ledger', ids.ledgerDir], ['engine', 'acme-engine', ids.engineDir], ['poly', 'acme-polyglot', ids.polyDir], ['ml', 'acme-ml', ids.mlDir]]) {
+    if (!dir) continue;
+    const target = { kind: 'local', workspace_id: ws.id, root: dir, connection_id: null };
+    // The engine builds with Zig 0.16 (OTTO_TOUR_ZIG_HOME), added as a local toolchain.
+    const zig = key === 'engine' && process.env.OTTO_TOUR_ZIG_HOME;
+    if (zig) await api.try('POST', '/ide/toolchains/local', { target, ecosystem: 'zig', path: zig });
+    if (key !== 'ledger') await api.try('PUT', '/ide/environments', { target, extra_path: tools, env_vars: [], ...(zig ? { zig_home: zig } : {}) });
+    const p = await api.try('POST', '/ide/projects', { name, primary_root: dir, folders: [dir] });
+    ids.projects[key] = p?.project?.id ?? p?.id ?? null;
+  }
 
   await clearCredentialNotices(api);
   return ids;

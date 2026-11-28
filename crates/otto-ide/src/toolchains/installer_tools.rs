@@ -3,12 +3,13 @@
 use std::path::{Path, PathBuf};
 
 use crate::toolchains_catalog::{
-    clangd_download_url, codelldb_vsix_url, csharp_ls_version_for_dotnet_sdk,
-    dotnet_sdk_major_slot, jq_binary_url, kotlin_lsp_zip_url, netcoredbg_download_asset,
-    rust_analyzer_gz_url, uv_tarball_url, EcosystemKind, TargetPlatform, BASH_LSP_NPM_PACKAGES,
-    CSHARP_LS_TOOL, DEBUGPY_PKG, DLV_PKG, FSAUTOCOMPLETE_TOOL, FSAUTOCOMPLETE_VERSION, GOPLS_PKG,
-    JAVA_DEBUG_JAR_NAME, JAVA_DEBUG_JAR_URL, JDTLS_TARBALL_URL, JSON_LSP_NPM_PACKAGES,
-    JS_DEBUG_SHA256, JS_DEBUG_TARBALL_URL, PYRIGHT_PKG, TS_LSP_NPM_PACKAGES,
+    clangd_download_url, codelldb_vsix_sha256, codelldb_vsix_url, csharp_ls_version_for_dotnet_sdk,
+    dotnet_sdk_major_slot, jq_binary_url, kotlin_lsp_download, netcoredbg_download_asset,
+    rust_analyzer_gz_url, uv_tarball_url, EcosystemKind, TargetOs, TargetPlatform,
+    BASH_LSP_NPM_PACKAGES, CSHARP_LS_TOOL, DEBUGPY_PKG, DLV_PKG, FSAUTOCOMPLETE_TOOL,
+    FSAUTOCOMPLETE_VERSION, GOPLS_PKG, JAVA_DEBUG_JAR_NAME, JAVA_DEBUG_JAR_URL, JDTLS_TARBALL_URL,
+    JSON_LSP_NPM_PACKAGES, JS_DEBUG_SHA256, JS_DEBUG_TARBALL_URL, KOTLIN_LSP_VERSION, PYRIGHT_PKG,
+    TS_LSP_NPM_PACKAGES,
 };
 
 use super::installer::{
@@ -129,7 +130,7 @@ pub(super) async fn install_local_lsp(
             install_local_zig_lsp(mgr, job_id, root, &tmp, platform, zig_home).await
         }
         EcosystemKind::Cpp => install_local_cpp_lsp(mgr, job_id, root, &tmp, platform).await,
-        EcosystemKind::Kotlin => install_local_kotlin_lsp(mgr, job_id, root, &tmp).await,
+        EcosystemKind::Kotlin => install_local_kotlin_lsp(mgr, job_id, root, &tmp, platform).await,
         EcosystemKind::Dotnet => install_local_dotnet_lsp(mgr, job_id, root, dotnet_root).await,
         EcosystemKind::Node => {
             let npm = resolve_best_sdk_bin(mgr, root, EcosystemKind::Node, "npm")
@@ -376,49 +377,40 @@ async fn install_local_cpp_lsp(
     staged_res
 }
 
+/// JetBrains' Kotlin LSP, pinned and checksum-verified, linked as `kotlin/bin/kotlin-lsp`
+/// (the registry's first choice; an older `kotlin-language-server` stays as its fallback).
 async fn install_local_kotlin_lsp(
     mgr: &ToolchainManager,
     job_id: &str,
     root: &Path,
     tmp: &Path,
+    platform: TargetPlatform,
 ) -> std::result::Result<String, String> {
-    let zip = tmp.join("kotlin-language-server.zip");
-    download_https_to_file(mgr, job_id, &kotlin_lsp_zip_url(), &zip, None, 65).await?;
-    let dest = root.join("kotlin/lsp");
+    let (url, sha) = kotlin_lsp_download(platform);
+    let archive = tmp.join("kotlin-lsp-archive");
+    download_https_to_file(mgr, job_id, &url, &archive, Some(sha), 65).await?;
+    let dest = root.join("kotlin/kotlin-lsp");
     let _ = tokio::fs::remove_dir_all(&dest).await;
     tokio::fs::create_dir_all(&dest)
         .await
         .map_err(|e| e.to_string())?;
-    run_local_cmd(
-        mgr,
-        job_id,
-        75,
-        Path::new("unzip"),
-        &[
-            "-q",
-            "-o",
-            &zip.to_string_lossy(),
-            "-d",
-            &dest.to_string_lossy(),
-        ],
-        &[],
-    )
-    .await?;
-    let _ = tokio::fs::remove_file(&zip).await;
-    let bin = [
-        dest.join("server/bin/kotlin-language-server"),
-        dest.join("bin/kotlin-language-server"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
-    .ok_or("kotlin-language-server archive missing bin/kotlin-language-server")?;
+    let (archive_s, dest_s) = (archive.to_string_lossy(), dest.to_string_lossy());
+    let (tool, args) = match platform.os {
+        TargetOs::Macos => ("unzip", ["-q", "-o", &*archive_s, "-d", &*dest_s].to_vec()),
+        TargetOs::Linux => ("tar", ["-xzf", &*archive_s, "-C", &*dest_s].to_vec()),
+    };
+    run_local_cmd(mgr, job_id, 75, Path::new(tool), &args, &[]).await?;
+    let _ = tokio::fs::remove_file(&archive).await;
+    let bin = dest.join(format!(
+        "kotlin-server-{KOTLIN_LSP_VERSION}/bin/intellij-server"
+    ));
+    if !bin.is_file() {
+        return Err("Kotlin LSP archive missing bin/intellij-server".into());
+    }
     make_executable(&bin)?;
-    let bin_dir = root.join("kotlin/bin");
-    tokio::fs::create_dir_all(&bin_dir)
-        .await
-        .map_err(|e| e.to_string())?;
-    relink_current(&bin_dir.join("kotlin-language-server"), &bin);
-    Ok(bin.to_string_lossy().into_owned())
+    let link = root.join("kotlin/bin/kotlin-lsp");
+    relink_current(&link, &bin);
+    Ok(link.to_string_lossy().into_owned())
 }
 
 async fn install_local_dotnet_lsp(
@@ -572,8 +564,15 @@ pub(super) async fn install_local_dap(
                 .map_err(|e| e.to_string())?;
             let vsix = stage_dir.join("codelldb.vsix");
             let staged_res = async {
-                download_https_to_file(mgr, job_id, &codelldb_vsix_url(platform), &vsix, None, 85)
-                    .await?;
+                download_https_to_file(
+                    mgr,
+                    job_id,
+                    &codelldb_vsix_url(platform),
+                    &vsix,
+                    Some(codelldb_vsix_sha256(platform)),
+                    85,
+                )
+                .await?;
                 run_local_cmd(
                     mgr,
                     job_id,

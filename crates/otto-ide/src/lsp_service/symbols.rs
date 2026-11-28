@@ -43,6 +43,10 @@ pub fn parse_document_symbols(path: &str, lang: &str, content: &str) -> Vec<IdeS
     if matches!(lower.as_str(), "json" | "jsonc" | "jsonl") {
         return parse_json_symbols(path, &lower, content);
     }
+    // Jenkinsfiles and Groovy (shared-library) files: the pipeline parser's outline.
+    if lower == "jenkinsfile" || (lower == "groovy" && path.ends_with(".groovy")) {
+        return jenkins_symbols(content);
+    }
     let lines: Vec<&str> = content.lines().collect();
     if lines.is_empty() {
         return Vec::new();
@@ -55,6 +59,26 @@ pub fn parse_document_symbols(path: &str, lang: &str, content: &str) -> Vec<IdeS
         "makefile" => parse_makefile_symbols(&lines),
         other => parse_brace_language_symbols(other, &lines),
     }
+}
+
+/// pipeline → sections, stages → steps (parallel / matrix stages, `post`), or the
+/// Scripted `node` / `stage` / `parallel` tree with functions and classes.
+fn jenkins_symbols(content: &str) -> Vec<IdeSymbolNode> {
+    fn node(p: &otto_jenkins::dsl::Parsed, n: &otto_jenkins::dsl::OutlineNode) -> IdeSymbolNode {
+        IdeSymbolNode {
+            name: n.name.clone(),
+            kind: n.kind.to_string(),
+            detail: n.detail.clone(),
+            line: p.line_col(n.span.start).0,
+            end_line: p.line_col(n.span.end).0,
+            children: n.children.iter().map(|c| node(p, c)).collect(),
+        }
+    }
+    let p = otto_jenkins::dsl::parse(content);
+    otto_jenkins::dsl::outline(&p)
+        .iter()
+        .map(|n| node(&p, n))
+        .collect()
 }
 
 fn parse_brace_language_symbols(lang: &str, lines: &[&str]) -> Vec<IdeSymbolNode> {

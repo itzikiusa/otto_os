@@ -1,0 +1,327 @@
+// Jenkins console — mirrors crates/otto-jenkins (docs/contracts/api.md "Jenkins console").
+
+import type { Environment } from './connections';
+
+/** `GET /jenkins/controllers` row. The API token never leaves the daemon. */
+export interface JenkinsController {
+  id: string;
+  workspace_id?: string;
+  name: string;
+  url: string;
+  username: string;
+  /** A token is stored in the Keychain. */
+  has_token: boolean;
+  environment: Environment;
+  color?: string;
+  /** Loopback / LAN address allowed (metadata and Otto's port never). */
+  allow_private: boolean;
+  created_by?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** `POST /jenkins/controllers`. */
+export interface CreateJenkinsControllerReq {
+  name: string;
+  url: string;
+  username: string;
+  token: string;
+  workspace_id?: string;
+  environment?: Environment;
+  color?: string;
+  allow_private?: boolean;
+}
+
+/** `PATCH /jenkins/controllers/{id}`: `token` absent/empty keeps the stored
+ *  one; `""` clears `color`. */
+export type PatchJenkinsControllerReq = Partial<CreateJenkinsControllerReq>;
+
+/** What the connection test could prove. */
+export type JenkinsProof = 'yes' | 'no' | 'unknown';
+
+export type JenkinsProblem =
+  | 'refused'
+  | 'unreachable'
+  | 'auth'
+  | 'permission'
+  | 'not_found'
+  | 'redirected'
+  | 'too_large'
+  | 'upstream';
+
+/** `POST /jenkins/controllers/{id}/test` — always 200; `ok:false` carries the
+ *  next step in `message`. */
+export interface JenkinsTestResp {
+  ok: boolean;
+  latency_ms: number;
+  message: string;
+  problem?: JenkinsProblem;
+  version?: string;
+  user?: { id: string; full_name: string };
+  permissions: { read: JenkinsProof; build: JenkinsProof; replay: JenkinsProof; administer: JenkinsProof };
+  plugins: { graph_view: JenkinsProof; stage_view: JenkinsProof };
+  /** The job the build / replay probes used. */
+  probe_job?: string;
+}
+
+export type JenkinsJobKind = 'folder' | 'multibranch' | 'org_folder' | 'pipeline' | 'freestyle' | 'other';
+
+/** A build list row / a job's newest build. `result` is absent while it runs. */
+export interface JenkinsBuildSummary {
+  number: number;
+  /** SUCCESS, FAILURE, UNSTABLE, ABORTED, NOT_BUILT. */
+  result?: string | null;
+  building: boolean;
+  /** Start, epoch ms. */
+  timestamp: number;
+  duration_ms: number;
+}
+
+/** `GET …/jobs` node. `children` absent = not loaded yet; `[]` = empty. */
+export interface JenkinsJob {
+  name: string;
+  /** Slash path from the root (`team/svc/main`): what every call takes as `job`. */
+  full_name: string;
+  kind: JenkinsJobKind;
+  class: string;
+  color?: string;
+  children?: JenkinsJob[];
+  last_build?: JenkinsBuildSummary;
+}
+
+export interface JenkinsQueueItem {
+  id: number;
+  task: string;
+  why?: string;
+  blocked: boolean;
+  stuck: boolean;
+  in_queue_since: number;
+}
+
+export interface JenkinsAgent {
+  name: string;
+  offline: boolean;
+  temporarily_offline: boolean;
+  offline_reason?: string;
+  executors: number;
+  idle: boolean;
+  labels: string[];
+}
+
+/** `GET …/status`: the queue / agents strip. */
+export interface JenkinsStatus {
+  queue: JenkinsQueueItem[];
+  agents: { busy_executors: number; total_executors: number; agents: JenkinsAgent[] };
+}
+
+/** `GET …/queue/{item}`. */
+export interface JenkinsQueueState extends JenkinsQueueItem {
+  cancelled: boolean;
+  build_number?: number;
+}
+
+export interface JenkinsParamDef {
+  name: string;
+  /** string, text, boolean, choice, password, or Jenkins' own type name. */
+  kind: string;
+  description: string;
+  default?: unknown;
+  choices?: string[];
+}
+
+/** `GET …/job?job=`. */
+export interface JenkinsJobView {
+  builds: JenkinsBuildSummary[];
+  parameters: JenkinsParamDef[];
+  /** The controller's user has Job/Build (Jenkins draws its Build / Scan link). */
+  can_build: boolean;
+}
+
+export interface JenkinsStage {
+  id: string;
+  name: string;
+  /** success, failed, running, skipped, aborted, unstable, not_built, paused, queued, … */
+  status: string;
+  start_ms: number;
+  duration_ms: number;
+  /** Parallel branches (Graph View only). */
+  children: JenkinsStage[];
+}
+
+export interface JenkinsBuildDetail extends JenkinsBuildSummary {
+  display_name: string;
+  estimated_duration_ms: number;
+  causes: string[];
+  /** A password parameter has no `value` (`secret: true`). */
+  parameters: { name: string; value?: unknown; secret: boolean }[];
+  revision?: string;
+  branch?: string;
+  changes: { commit: string; message: string; author: string }[];
+  artifacts: { file_name: string; relative_path: string }[];
+}
+
+export interface JenkinsTestSummary {
+  passed: number;
+  failed: number;
+  skipped: number;
+  failures: { class_name: string; name: string; status: string; error?: string }[];
+}
+
+/** `GET …/build?job=&number=`. */
+export interface JenkinsBuildView {
+  detail: JenkinsBuildDetail;
+  stages: { source: 'graph_view' | 'stage_view' | 'none'; stages: JenkinsStage[] };
+  tests?: JenkinsTestSummary | null;
+  /** Why the stages could not be read (the rest of the page still is). */
+  stages_error?: string;
+  /** Why the test report could not be read. */
+  tests_error?: string;
+}
+
+/** `GET …/log`: the console after `start`, at most its last 2,000 lines. */
+export interface JenkinsLog {
+  text: string;
+  next_offset: number;
+  more: boolean;
+  dropped_lines: number;
+  /** The first read of a long log began at its tail: earlier lines were not read. */
+  truncated: boolean;
+}
+
+/** `GET …/stage-log`. */
+export interface JenkinsStageLog {
+  text: string;
+  dropped_lines: number;
+}
+
+/** `GET …/job-list`: the tree flattened and filtered, one page (agents' list). */
+export interface JenkinsJobList {
+  jobs: { full_name: string; kind: JenkinsJob['kind']; color?: string; last_build?: JenkinsBuildSummary }[];
+  total: number;
+  next_offset?: number;
+}
+
+/** `GET …/log-slice`: a bounded, redacted piece of a console (agents' log). */
+export interface JenkinsLogSlice {
+  text: string;
+  /** Raw log offset of the first line (0 for a stage). */
+  start: number;
+  /** The `offset` to read on from; none for a stage. */
+  next_offset?: number;
+  /** Lines before `text` were left out. */
+  truncated: boolean;
+  more: boolean;
+}
+
+/** `POST …/lint` with `{ text }` or `{ path, workspace_id? }`. */
+export interface JenkinsLintResp {
+  ok: boolean;
+  errors: { message: string; line?: number; column?: number }[];
+  /** The resolved file, when the call named a `path`. */
+  file?: string;
+}
+
+/** `GET …/steps`: the controller's own step catalogue (its GDSL). */
+export interface JenkinsSteps {
+  steps: { name: string; kind: 'step' | 'variable'; doc?: string; requires_node: boolean; signatures?: string[] }[];
+  total: number;
+}
+
+/** `GET …/catalog?refresh=`: the step catalogue the IDE's Jenkinsfile server completes from. */
+export interface JenkinsCatalogMeta {
+  /** `controller`: its cached catalogue; `baseline`: none cached, the bundled one. */
+  source: 'controller' | 'baseline';
+  jenkins_version: string;
+  steps: number;
+  /** Unix ms; absent for the baseline. */
+  fetched_at?: number;
+  checked_at?: number;
+  /** This call fetched content that differs from the cached one. */
+  changed: boolean;
+  /** Why the controller could not be asked (the cache or the baseline is used). */
+  error?: string;
+}
+
+/** GET /jenkins/image-digest — an image pinned to the digest its registry reports now (JX005's fix). */
+export interface JenkinsPinnedImage {
+  image: string;
+  /** `sha256:…` */
+  digest: string;
+  /** `<image without tag>@<digest>` */
+  pinned: string;
+}
+
+/** One Pipeline job an edited Jenkinsfile can replay against (`GET …/replay-targets`). */
+export interface JenkinsReplayJob {
+  job: string;
+  /** A multibranch project's branch (decoded: `feature/x`). */
+  branch?: string;
+  last_build: number;
+  /** Its last build checked out the project's remote. */
+  matches: boolean;
+}
+
+/** `GET /jenkins/controllers/{id}/replay-targets?remote=&branch=`. */
+export interface JenkinsReplayTargets {
+  /** Matching jobs first, then every other Pipeline job with a build. */
+  jobs: JenkinsReplayJob[];
+  /** The job to preselect; absent = ask. */
+  default?: string;
+  /** How the default was found, or why the person picks. */
+  why: string;
+}
+
+/** A step that reaches outside the build (deploy / publish / credentials / input). */
+export interface JenkinsDeployMarker {
+  line: number;
+  stage?: string;
+  kind: 'deploy' | 'publish' | 'credentials' | 'input';
+  text: string;
+}
+
+/** `POST /jenkins/controllers/{id}/replay/preview`. */
+export interface JenkinsReplayPreview {
+  can_replay: boolean;
+  /** Why not, with the next step. */
+  reason?: string;
+  /** The Jenkins user the replay runs as. */
+  user: string;
+  /** The base build's script (empty without Run/Replay). */
+  base_script: string;
+  /** Library scripts Jenkins also loaded (replayed unchanged). */
+  loaded_scripts: string[];
+  markers: JenkinsDeployMarker[];
+  /** The controller's Declarative linter on the edited script. */
+  lint_errors: { message: string; line?: number; column?: number }[];
+}
+
+/** `POST /jenkins/controllers/{id}/replay`: the replayed build's queue item or number. */
+export interface JenkinsReplayStarted {
+  queue_id?: number;
+  number?: number;
+}
+
+/** `GET /jenkins/controllers/{id}/diagnose?job=&number=` — what the agent
+ *  session is given, bounded and redacted by the daemon. */
+export interface JenkinsDiagnoseContext {
+  job: string;
+  number: number;
+  result: string | null;
+  causes: string[];
+  revision?: string;
+  branch?: string;
+  /** The remote(s) of the job's own checkout. */
+  remotes: string[];
+  /** Redacted; a password parameter reads "(set, not shown)". */
+  parameters: { name: string; value: string }[];
+  /** One line per stage, parallel branches indented. */
+  stages: string[];
+  failing_stage?: string;
+  /** The failing stage's log tail (last 400 lines), redacted. */
+  log: string;
+  log_source: 'stage' | 'console';
+  log_lines_dropped: number;
+  tests: string[];
+  /** Secrets the redaction replaced. */
+  redacted: number;
+}

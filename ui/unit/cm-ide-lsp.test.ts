@@ -70,6 +70,7 @@ test('LSP pool limits and shouldAttachIdeLsp gate code buffers strictly and skip
     'shell',
     'css',
     'html',
+    'jenkinsfile',
   ]);
 
   assert.equal(shouldAttachIdeLsp('/ws/cmd/main.go', 'go', '/ws'), true);

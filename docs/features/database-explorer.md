@@ -714,6 +714,14 @@ it a run keeps its status and counts only). The sheet shows the first 200
 rows of a result. Agents can use the same endpoints (`docs/contracts/api.md` →
 "DB Explorer — multi-target runs"); `read_only: true` refuses any write.
 
+### From an IDE `.sql` file
+
+The IDE runs a `.sql` file's statement (or the whole file) on a saved MySQL,
+PostgreSQL or ClickHouse connection chosen once per file, and shows the result in
+this results grid, read-only, in its **SQL** dock tab (docs/features/ide.md
+§14c). It is this same `POST …/db/query` run: the pre-run confirms, Read-only,
+Production and reviewed-change guards apply unchanged, and History records it.
+
 ### MongoDB: distinct values
 
 Run `db.users.distinct("country")` or add an optional filter:

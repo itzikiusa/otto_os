@@ -1,0 +1,52 @@
+//! Jenkins console — design `jenkins-devops.md` (§0 decision 2, §4 "Layer 4").
+//!
+//! Controllers are DB rows (`jenkins_controllers`, migration 0243) with the
+//! API token in the Keychain (`controllers.rs`); every request goes through
+//! [`client::JenkinsClient`] (otto-netguard guarded, preemptive Basic auth,
+//! no crumbs or cookies, same-origin redirects only, capped bodies). The
+//! REST calls the console and the editor need are free functions over a
+//! client, grouped by area (`jobs`, `builds`, `nodes`, `actions`,
+//! `pipeline`). The `/jenkins/*` router (`http.rs`) is generic over
+//! [`JenkinsCtx`]; otto-server implements it in `modules/ctx_impls.rs`.
+pub mod actions;
+pub mod assist;
+pub mod builds;
+pub mod catalog;
+pub mod client;
+pub mod console;
+pub mod controllers;
+pub mod diagnose;
+pub mod dsl;
+pub mod http;
+pub mod jobs;
+pub mod lsp;
+pub mod nodes;
+pub mod pipeline;
+pub mod reads;
+pub mod registry;
+pub mod replay;
+pub mod rules;
+pub mod steps;
+
+use std::sync::Arc;
+
+use axum::Router;
+use otto_core::secrets::SecretStore;
+use otto_state::DbPool;
+
+pub use client::{JenkinsClient, JenkinsError};
+pub use controllers::{
+    CreateControllerReq, JenkinsController, JenkinsTestResp, PatchControllerReq,
+};
+pub use http::route_capability;
+
+/// Server-side context required by the Jenkins routes.
+pub trait JenkinsCtx: Clone + Send + Sync + 'static {
+    fn pool(&self) -> DbPool;
+    fn secrets(&self) -> &Arc<dyn SecretStore>;
+}
+
+/// All `/jenkins/*` routes (handler-relative templates; nested under `/api/v1`).
+pub fn api_router<S: JenkinsCtx>() -> Router<S> {
+    http::api_router::<S>()
+}

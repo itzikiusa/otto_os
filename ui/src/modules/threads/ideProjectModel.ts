@@ -5,6 +5,8 @@
 import type { Session } from '../../lib/api/types';
 import {
   basenameOfProjectPath,
+  IDE_OPEN_HANDOFF_KEY,
+  IDE_OPEN_THREAD_EVENT,
   IDE_PROJECTS_CHANGED_EVENT,
   LS_IDE_PROJECTS,
   normalizeProjectPath,
@@ -14,10 +16,8 @@ import {
 export const IDE_NAMED_PROJECTS_KEY = LS_IDE_PROJECTS;
 export const IDE_LAST_ROOT_KEY = 'otto.ide.lastRoot';
 export const IDE_ROOTS_KEY_PREFIX = 'otto.ide.roots:local:';
-export const IDE_OPEN_HANDOFF_KEY = 'otto.ide.openThreadHandoff';
-export { IDE_PROJECTS_CHANGED_EVENT };
+export { IDE_OPEN_HANDOFF_KEY, IDE_OPEN_THREAD_EVENT, IDE_PROJECTS_CHANGED_EVENT };
 export const IDE_CONTEXT_CHANGED_EVENT = 'otto:ide-context-changed';
-export const IDE_OPEN_THREAD_EVENT = 'otto:ide-open-thread';
 
 export interface NamedIdeProjectRecord {
   id: string;

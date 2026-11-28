@@ -1,12 +1,16 @@
-// Native, dependency-free port of the bundled `skills-reviewer`
-// `scripts/skill_review.py`. Included into `skill_review.rs` (shares its imports:
-// SkillFinding, SkillScoreRow, SkillStaticReport, Path). Deterministic; produces
-// the same verdicts as the reference script on its bundled fixtures.
-//
-// Three checks go BEYOND the reference script (it has no equivalent):
-// `CITED_REFERENCE_MISSING`, `DEAD_PATH` and `PROHIBITION_HEAVY`. None of them
-// fire on the bundled fixtures, so the verdict parity asserted above still
-// holds; `scripts/skill_review.py` is simply the narrower of the two now.
+//! Native, dependency-free port of the bundled `skills-reviewer`
+//! `scripts/skill_review.py`: the static half of a skill review (otto-server's
+//! `skill_review` runs it before the agent reviewers). Deterministic; produces
+//! the same verdicts as the reference script on its bundled fixtures.
+//!
+//! Three checks go BEYOND the reference script (it has no equivalent):
+//! `CITED_REFERENCE_MISSING`, `DEAD_PATH` and `PROHIBITION_HEAVY`. None of them
+//! fire on the bundled fixtures, so the verdict parity asserted in the tests
+//! still holds; `scripts/skill_review.py` is simply the narrower of the two now.
+
+use std::path::{Path, PathBuf};
+
+use otto_core::domain::{SkillFinding, SkillScoreRow, SkillStaticReport};
 
 fn sev_order(s: &str) -> i32 {
     match s {
@@ -292,7 +296,7 @@ const RISKY_TERMS: &[&str] = &[
 ];
 
 /// The deterministic static review of a skill package rooted at `dir`.
-fn static_review(dir: &Path) -> SkillStaticReport {
+pub fn static_review(dir: &Path) -> SkillStaticReport {
     let mut findings: Vec<SkillFinding> = Vec::new();
     let mut scorecard: Vec<SkillScoreRow> = Vec::new();
     let mut score = |area: &str, s: i32, notes: &str| {
@@ -1038,13 +1042,29 @@ fn has_version_metadata(text: &str) -> bool {
 mod static_tests {
     use super::*;
 
+    #[test]
+    fn static_proximity_handles_multibyte_window_edges() {
+        assert!(!contains_near(
+            &format!("ignore{}tail", "€".repeat(20)),
+            &["ignore"],
+            &["system"],
+            40
+        ));
+        assert!(contains_near(
+            "ignore é system",
+            &["ignore"],
+            &["system"],
+            40
+        ));
+    }
+
     /// Stage the bundled skills-reviewer (with its eval fixtures) into a tempdir
     /// and run the native static reviewer against each fixture case — asserting
     /// the same verdicts the reference python script produces.
     fn staged_cases() -> (tempfile::TempDir, std::path::PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let lib = otto_context::Library::new(tmp.path());
-        assert!(otto_skills::install_into(&lib, "skills-reviewer").unwrap());
+        assert!(crate::install_into(&lib, "skills-reviewer").unwrap());
         let cases = tmp.path().join("skills/skills-reviewer/evals/cases");
         (tmp, cases)
     }

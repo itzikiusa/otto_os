@@ -690,7 +690,7 @@ async fn run_review_inner(
     let staging_source = source.to_string();
     let (staged, static_report) = tokio::task::spawn_blocking(move || {
         let staged = stage_target(&staging_ctx, &staging_name, &staging_source)?;
-        let report = static_review(staged.path());
+        let report = otto_skills::review_static::static_review(staged.path());
         Ok::<_, otto_core::Error>((staged, report))
     })
     .await
@@ -1531,31 +1531,9 @@ fn merge_summary(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Native static reviewer (deterministic port of scripts/skill_review.py)
-// ---------------------------------------------------------------------------
-
-include!("skill_review_static.rs");
-
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // sync fs in test fixtures
 mod staging_tests {
-    #[test]
-    fn static_proximity_handles_multibyte_window_edges() {
-        assert!(!contains_near(
-            &format!("ignore{}tail", "€".repeat(20)),
-            &["ignore"],
-            &["system"],
-            40
-        ));
-        assert!(contains_near(
-            "ignore é system",
-            &["ignore"],
-            &["system"],
-            40
-        ));
-    }
-
     use super::*;
 
     fn write(p: &Path, body: &str) {

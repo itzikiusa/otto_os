@@ -111,7 +111,7 @@ class IdeStore {
   pendingTerminalCwd = $state<{ cwd: string; seq: number } | null>(null);
   bottomDockOpen = $state(lsGet(DOCK_OPEN_KEY) === '1');
   activeBottomTab = $state<IdeBottomTab>(
-    (['debug', 'run', 'git', 'problems', 'usages', 'terminal', 'dbwatch'].includes(lsGet(DOCK_TAB_KEY) ?? '') ? lsGet(DOCK_TAB_KEY) : 'run') as IdeBottomTab,
+    (['debug', 'run', 'git', 'problems', 'usages', 'terminal', 'dbwatch', 'console'].includes(lsGet(DOCK_TAB_KEY) ?? '') ? lsGet(DOCK_TAB_KEY) : 'run') as IdeBottomTab,
   );
 
   // Delegated sub-store accessors (single source of truth on `envState` / `debugState` / `collabState`)
@@ -176,7 +176,7 @@ class IdeStore {
   get canEditCollab() { return this.collabState.canEditCollab; }
 
   get keymapPreset(): IdeKeymapPreset { return idePreferences.current.keymapPreset; }
-  set keymapPreset(v: IdeKeymapPreset) { idePreferences.update({ keymapPreset: v === 'standard' ? 'standard' : 'jetbrains' }); }
+  set keymapPreset(v: IdeKeymapPreset) { idePreferences.update({ keymapPreset: v === 'standard' || v === 'vim' ? v : 'jetbrains' }); }
   get formatOnSave(): boolean { return idePreferences.current.formatOnSave; }
   set formatOnSave(v: boolean) { idePreferences.update({ formatOnSave: Boolean(v) }); }
 
@@ -509,7 +509,7 @@ class IdeStore {
   }
 
   async saveFile(path?: string, forceOverwrite = false, opts: { silent?: boolean } = {}): Promise<boolean> {
-    if (this.formatOnSave && !opts.silent && (!path || path === this._activePath)) await this.formatActiveFile();
+    if (!opts.silent && (!path || path === this._activePath)) await import('./editor/ideSavePrep').then((m) => m.prepareActiveSave(this));
     const ok = await performSaveFile(this, this.bufPerf, path, forceOverwrite, opts);
     this.syncWorkspacePort();
     return ok;
@@ -554,8 +554,8 @@ class IdeStore {
   splitSelectionToLines(): void { this.editorHandles.primary?.splitSelectionToLines(); }
   loadGutter(path: string, content?: string): Promise<void> { return this.bufPerf.scheduleGutter(this, path, content); }
   loadSymbols(path: string, content?: string): Promise<void> { return this.bufPerf.scheduleSymbols(this, path, content); }
-  setDiagnostics(path: string, items: readonly IncomingIdeDiagnostic[]): void {
-    this.problems = [...this.problems.filter((d) => d.path !== path), ...normalizePathDiagnostics(path, items)];
+  setDiagnostics(path: string, items: readonly IncomingIdeDiagnostic[], source?: string): void {
+    this.problems = [...this.problems.filter((d) => d.path !== path || (source === 'eslint') !== (d.source === 'eslint')), ...normalizePathDiagnostics(path, items)];
   }
 
   findReferences(path: string, line: number, column: number, symbol?: string): Promise<void> { return loadLspMod().then((m) => m.runFindReferences(this, path, line, column, symbol, this.bufPerf)); }
@@ -602,7 +602,12 @@ class IdeStore {
     const memo = (runId ? this.envState.runLaunchById[runId] : null) ?? this.envState.lastRunLaunch ?? {};
     return this.startRun(memo);
   }
-  async startRun(opts: { configId?: string; adhoc?: Partial<IdeRunConfig>; keepTestcontainers?: boolean; coverage?: boolean; skipProdConfirm?: boolean } = {}): Promise<void> {
+  /** Run `runId`'s configuration again on the tests it failed only. */
+  rerunFailedTests(runId: string): Promise<void> {
+    const memo = this.envState.runLaunchById[runId] ?? this.envState.lastRunLaunch ?? {};
+    return this.startRun({ ...memo, rerunFailedOf: runId });
+  }
+  async startRun(opts: { configId?: string; adhoc?: Partial<IdeRunConfig>; keepTestcontainers?: boolean; coverage?: boolean; skipProdConfirm?: boolean; rerunFailedOf?: string } = {}): Promise<void> {
     const k = `${this.target.kind}:${this.target.connection_id ?? ''}:${this.target.root}`;
     const gate = await (await loadRepoActionsMod()).confirmIdeTargetProdLaunch(this.target, this.projectEnv, opts.skipProdConfirm);
     if (!gate.allowed || `${this.target.kind}:${this.target.connection_id ?? ''}:${this.target.root}` !== k) return;

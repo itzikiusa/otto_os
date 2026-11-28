@@ -85,11 +85,12 @@ zero-rebuild **runtime IDE plugins**.
     (system, Xcode/CLT, python.org, Homebrew, pyenv/uv/mise/asdf/rye/conda,
     Otto toolchains).
   - **Language servers that run project code.** `zls` (runs `build.zig`),
-    `kotlin-language-server` (imports the Gradle / Maven build), the
+    `kotlin-lsp` / `kotlin-language-server` (import the Gradle / Maven build), the
     standalone `vue-language-server` (loads the plugins the project's
     `tsconfig.json` names) and the .NET servers `csharp-ls` / `fsautocomplete`
-    (load the MSBuild project, whose design-time build runs its targets) start
-    only for a project you trust. When one is refused, a one-line notice
+    (load the MSBuild project, whose design-time build runs its targets) and
+    ESLint (runs the project's `eslint.config.js`) start only for a project you
+    trust. When one is refused, a one-line notice
     above the editor says so with **Trust project…** (it confirms what may
     run, on this Mac or the SSH host, then starts the server); the status
     strip's "<server> needs trust" item does the same. **Edit run
@@ -226,6 +227,13 @@ active:
   gutter breakpoint toggle, `⌘D` duplicate line/selection / compare files,
   `⌘⇧V` clipboard history, `⌘⌫` delete line) and **Standard** (`F12`, `⌘.`,
   `F2`, `⇧⌥F`, `F9`, `⌘D` next occurrence).
+- **Vim preset:** the third preset (Settings › Keymap › Vim, or ⌘K › Switch keymap
+  preset). The editor edits like Vim (`@replit/codemirror-vim`, MIT, fetched only once
+  Vim is chosen): Normal / Insert / Visual modes with the mode shown under the editor,
+  motions, operators, counts, registers, `.`, `u` / `⌃R`, `/` search, and `:w` saves
+  through the IDE's own save (format on save, Local History). Every other key keeps
+  its JetBrains binding, as IdeaVim does; Vim binds no `⌘` key, so `⌘1`, `⌘B`, `⌥⌘B`,
+  `⌘J` and `⌘S` work in Normal mode (`lib/components/cm-ide-vim.ts`).
 - **Quick open (one panel, ⇧⇧ Search Everywhere):** `⌘P` files (both presets), `⌘E`
   recent files (Standard `⌃R`), and `⌘G` (Standard `⌃G`) opens it in `:line[:column]`
   mode. Settings › Keymap lists every key for the active preset (`shell/ideShortcuts.ts`
@@ -263,7 +271,7 @@ global system directories:
 | Ecosystem | Components |
 |-----------|------------|
 | **Java / JVM** | Adoptium Temurin JDK (17, 21 LTS), Maven, Gradle, Eclipse `jdtls`, `java-debug-adapter` |
-| **Kotlin** | Kotlin Compiler (`kotlinc` / `KOTLIN_HOME`, SDKMAN / Homebrew / official archive), `kotlin-language-server`, `ktfmt` / `ktlint`, Gradle Kotlin DSL (`build.gradle.kts`) & Version Catalog (`gradle/libs.versions.toml`), mixed Java/Kotlin Maven & Gradle modules, JUnit 5 (incl. backtick names) gutter runs; Kotest gutter Run / Debug on every spec, container and test whose name is a fixed string (all ten spec styles; Gradle `--tests 'pkg.Spec.a -- b'`, Maven `-Dtest=Spec` + `KOTEST_INCLUDE_PATTERN`; Debug through the build tool's own debug switch with the JDWP bridge attached; needs Kotest 6.1+, older projects keep spec items with a note; names with templates, dots or ` -- ` and `withData` rows run through their container), JVM JDWP debugging via `java-debug` |
+| **Kotlin** | Kotlin Compiler (`kotlinc` / `KOTLIN_HOME`, SDKMAN / Homebrew / official archive), JetBrains' `kotlin-lsp` (alpha; Toolchains installs 271.2085.0 from JetBrains' CDN, checksum-verified; it runs with a 1 GiB heap, `-Xmx1024m` in `IJ_JAVA_OPTIONS` unless that already sets `-Xmx`; `kotlin-language-server` is used when only that is installed; SSH hosts still get `kotlin-language-server`, and their Toolchains row names it), `ktfmt` / `ktlint`, Gradle Kotlin DSL (`build.gradle.kts`) & Version Catalog (`gradle/libs.versions.toml`), mixed Java/Kotlin Maven & Gradle modules, JUnit 5 (incl. backtick names) gutter runs; Kotest gutter Run / Debug on every spec, container and test whose name is a fixed string (all ten spec styles; Gradle `--tests 'pkg.Spec.a -- b'`, Maven `-Dtest=Spec` + `KOTEST_INCLUDE_PATTERN`; Debug through the build tool's own debug switch with the JDWP bridge attached; needs Kotest 6.1+, older projects keep spec items with a note; names with templates, dots or ` -- ` and `withData` rows run through their container), JVM JDWP debugging via `java-debug` |
 | **Spring Boot** | Auto-detected from `@SpringBootApplication`, `pom.xml`, and `build.gradle*` (including multi-module sub-projects); Spring Boot run/debug configs & gutter icons with profile activation (`SPRING_PROFILES_ACTIVE` / `-Dspring-boot.run.profiles`), `application*.{properties,yml}` completion, hover, diagnostics (with deprecated-property Quick Fixes in `.properties`), bidirectional `@Value` / `@ConfigurationProperties` ↔ config navigation, loopback-only Actuator inspector (Health incl. 503 DOWN/OUT_OF_SERVICE, Endpoints/Mappings, Beans, redacted Env), and DevTools classpath trigger touch |
 | **Python** | `uv`, standalone CPython (3.11 / 3.12 / 3.13), `pyright`, `ruff`, `debugpy` |
 | **Rust** | `rustup` (`rustc` + `cargo`), `rust-analyzer`, `CodeLLDB` (`codelldb`) |
@@ -361,7 +369,33 @@ secret environment variable values stored in the macOS Keychain via
   per test with its time and failure message, instead of the console's one row
   per class. A test run with a filter (`go_test`, `cargo_test`, `zig_test`, `ctest`, `cpp_run`, `meson`, `dotnet_test`, `pytest`,
   `vitest`, `jest`, `playwright`, `karma`, `java_junit`, `maven`, `gradle`) that exits 0 with no tests fails
-  with `No tests matched '<filter>'` instead of showing green.
+  with `No tests matched '<filter>'` instead of showing green. A test run that
+  exits 0 while a test failed fails too when it is a `cargo llvm-cov --ignore-run-fail` coverage
+  run (Run shows "Failed — tests failed"); any other runner's exit 0 stands.
+- **Rerun Failed** in the Run bar starts the run's configuration again on its
+  failed tests only (`POST /ide/runs` with `rerun_failed_of`): Go `-run
+  '^(TestA|TestB)$'` (a failed subtest reruns its top-level test), Cargo
+  `-- <names> --exact`, pytest `-k`, Vitest/Jest `-t`, Maven
+  `-Dtest=Class#a+b`. Other runners do not offer it. The clock button lists the
+  **test history**: the last 10 finished sessions of the configuration
+  (`GET /ide/runs/{run_id}/history`, in memory, 200 at most). A session no
+  longer kept as a run opens read-only: its tests, no console output.
+- **Run with Coverage** (the Run toolbar ⋯, a folder's menu, ⌘K) reads the
+  report the run wrote — Go `-coverprofile`, lcov (cargo-llvm-cov, pytest-cov,
+  Vitest, Jest), JaCoCo XML (Maven `jacoco:report`, Gradle
+  `jacocoTestReport` with its XML report on) and Cobertura XML (coverage.py
+  `xml`, coverlet) — into green / yellow / red gutter bars (covered, partly
+  covered, not covered) and a per-directory **Coverage** tree in the Run panel
+  (the `% lines` toggle), `GET /ide/runs/{run_id}/coverage`. The bars and
+  the tree need a local target; a file's bars go once it is edited (its lines
+  moved), and a report over 256 MiB is skipped. Without a report (an SSH
+  target, c8, a Vitest npm script, Jest with the text reporter only) the run
+  still shows the percentage the tool printed (`coverage: N% of statements`,
+  `TOTAL … N%`, `All files | N`). Vitest keeps its default reporters, so
+  `coverage/index.html` is still written, and adds lcov there.
+  Maven writes no report when a test fails (the build stops before
+  `jacoco:report`); Vitest gets `--coverage.reportOnFailure` and
+  cargo-llvm-cov `--ignore-run-fail`, so they do.
 - A config's `before_launch` hook runs before the program, in its own process
   group, with its stdout/stderr streamed into the Run console. A non-zero exit
   fails the run (`before_launch failed (exit N)`); a hook that never exits
@@ -425,8 +459,13 @@ How each item runs:
   (`node_modules/jest/bin/jest.js --runInBand` or `node_modules/vitest/vitest.mjs
   run --no-file-parallelism` with Vitest's `--inspect-brk`, so the bridge attaches
   to the worker that runs the test); only `node:test` files use `node --test`.
-  Vitest transforms the file, and the Node bridge doesn't read source maps yet, so
-  a breakpoint in a Vitest test may not stop on the line you set it.
+  Vitest transforms the file; the Node bridge reads each script's source map (inline
+  `data:` or a `.map` file next to it, never a remote one, not under
+  `node_modules`), so a breakpoint in a TypeScript test binds at the line you set
+  and the paused frame shows the TypeScript line. V8 pauses before every script
+  with a source map runs (`beforeScriptWithSourceMapExecution`) so the bridge binds
+  it first. A breakpoint stays hollow ("Not bound yet") until a loaded script has
+  its line. The built-in browser CDP bridge still reads no source maps.
 - **Shell:** `Run fn()` sources the script and calls the function, so it is
   offered only when sourcing runs nothing else: the top level holds just function
   definitions, assignments, `set`/`shopt`/`export`/`readonly`/`declare`,
@@ -447,11 +486,39 @@ or built-in `otto-node-cdp` (`node --inspect-brk=0` CDP), `codelldb` /
 `lldb-dap` or built-in `otto-lldb-dap` (`/usr/bin/lldb` for Rust, Zig, and C/C++ / Unreal, with Zig, C++ STL, and Unreal LLDB pretty-printers, PID/process-name attach, post-mortem core-dump loading, `POST /ide/debug/sessions/{id}/set-variable`, and Zig panic / C++ `__cxa_throw` exception breakpoints), and
 `otto-sh-dap` (`DEBUG` trap for Bash/Zsh), plus a deterministic mock adapter.
 
+**Attach to process…** (the launch-target menu's footer, the phone ⋯ › Run
+target, or ⌘K; offered to the root user on a local project only) debugs a
+program that is already running. Pick the debugger (Go, Python, Java/Kotlin over
+JDWP, Node.js, or C/C++/Rust/Zig through LLDB), then **Process** (Go and native:
+a filterable list of your own processes), **Port** (headless `dlv`, `python -m debugpy --listen`,
+JDWP, `node --inspect`; a process whose command line already opens a debug port
+fills it in) or **Core file** (native: the core and the executable for its
+symbols). Gutter breakpoints apply. Python attach by PID and .NET attach are not
+offered. When the debug adapter declares DAP `readMemory` / `disassemble`
+(lldb-dap and CodeLLDB do; the built-in `otto-lldb-dap` bridge does not), the
+debugger's ⋯ has **Memory view** (a hex dump, 256 bytes a page, at an address, at
+an expression's address such as `&buf`, or at a variable's: **View memory** in
+its row menu) and **Disassembly view** (48 instructions starting 16 before the
+selected frame's, `file:line` markers where the source line changes, the current
+instruction marked ▶). They read while the program is paused, again on every
+stop and frame change.
+
 **Stop** on an attach session (a PID, port or gdb-remote attach) detaches: Otto
 sends `disconnect` with `terminateDebuggee: false` and never `terminate`, and
 the built-in Java bridge sends JDWP `Dispose` instead of `Exit`, so the process
 keeps running. Only Otto's own processes (the adapter, a `dotnet test` it
 started) are ended.
+
+**Apply code changes** (Java HotSwap, under the debugger's ⋯ while the program is
+paused or running): Otto saves the open edits, builds the program again the way its
+Debug start did (Maven, Gradle or javac), and redefines every loaded class whose
+class file changed through JDWP `RedefineClasses`. The breakpoints of those classes
+are set again, and a toast and the console say what was reloaded. Method bodies only,
+as in IntelliJ: adding or removing a method or field, or changing a signature, a
+modifier or the class hierarchy, is refused with the reason, and the program keeps
+its old code until you restart. A frame already running in a changed method keeps
+the old code until it returns. Offered for a Java program the built-in JDWP bridge
+launched after a local build; not for an attach, a Kotest run or an SSH target.
 
 **Debug All Tests** of a .NET solution or folder with several test projects (or
 one multi-targeted project), and of a `build.zig` project with several test
@@ -680,6 +747,31 @@ Combines live LSP multiplexing with zero-roundtrip editor intelligence:
   `workspace/didChangeWatchedFiles`, so gopls and pyright see closed files
   change. A dependency opened by `⌘B` (Go module cache, GOROOT, `site-packages`)
   is served by the workspace's server, not a new one per module.
+- **ESLint:** a JavaScript / TypeScript file in a package whose `package.json`
+  lists `eslint` also gets `vscode-eslint-language-server` (shipped by the
+  `vscode-langservers-extracted` install that serves CSS / HTML / JSON), one
+  server per package, loading the project's own `node_modules/eslint` (never a
+  downloaded one; nothing runs, and no trust notice asks, until `npm install` has
+  put `node_modules/eslint` in the package or above it). Its problems show in the
+  gutter and **Problems** (source `eslint`) as you type, each config file
+  (`eslint.config.js`) applies to its own package, and its fixes (fix, disable
+  for this line / file, fix all) are in `⌥⏎`. **Settings › Editor › General &
+  Font → Fix ESLint problems on save** (off by default) applies ESLint's fix-all
+  before the active file is saved. Local projects only, and only once the
+  project is trusted (an ESLint config is JavaScript).
+- **Inlay hints, usage lenses and hierarchies:** once the file's language server
+  answers, its `textDocument/inlayHint` hints for the visible lines (parameter
+  names, inferred and chained-call types) and its "N references" / "N
+  implementations" code lenses replace Otto's same-file parameter guesses and "N
+  in file" counts (rust-analyzer, tsserver and gopls hints; rust-analyzer,
+  tsserver and jdtls lenses; gopls and pyright have no usage lenses, so Go and
+  Python keep the in-file count). **Inlay hints** and **CodeVision** stay the
+  switches. A lens click lists its places in **Usages**. **Call Hierarchy**
+  (editor menu, ⌘K, ⌃⌥H, Standard ⌥⇧H) and **Type Hierarchy** (editor menu, ⌘K)
+  draw the server's `callHierarchy/*` / `typeHierarchy/*` answer as a tree in
+  the **Usages** dock: Callers / Callees, Subtypes / Supertypes, each node
+  loading its next level as it opens; a row opens its call site or declaration.
+  A server without that hierarchy (pyright has no type hierarchy) says so.
 - **Structured IDE intelligence (`/api/v1/ide/lsp/*`):** Provides document
   outline symbols (TS class fields, abstract methods, enum members and typed
   arrow functions included), workspace symbol search, go-to-definition, find
@@ -695,7 +787,29 @@ Combines live LSP multiplexing with zero-roundtrip editor intelligence:
   neighbor-comment bleed), and `⌥⏎` **Quick Fixes** applied as native
   `⌘Z`-undoable CodeMirror transactions: the language server's own `quickfix`
   code actions first (also on the hover's Quick Fix line and Problems › Apply
-  Quick Fix), then Otto's `<10ms` deterministic fixes. "Remove unused import"
+  Quick Fix), then Otto's `<10ms` deterministic fixes. Below the fixes `⌥⏎`
+  lists the server's **Refactor** and **Source** actions for the selection or the
+  caret (gopls extract / fill struct / add test, rust-analyzer assists, jdtls
+  extract method / generate, tsserver extract / move to a new file), resolving an
+  action's edit (`codeAction/resolve`) when its row is highlighted; the editor
+  menu's **Refactor ▸** lists the same refactorings; **Problems › Quick fixes**
+  lists the fixes only. `⌥⌘V` / `⌥⌘C` / `⌥⌘M` / `⌥⌘N` ask the server for
+  Extract variable / Extract constant / Extract function (method) / Inline at the
+  selection: the one action of that kind runs, several (or none of that kind)
+  open `⌥⏎` on its Refactor rows, and with no server nothing happens. An edit to
+  the open file applies as one `⌘Z` step; an edit to several, closed or new
+  files opens the Rename preview first, which names the files written straight
+  to disk and the ones created (`⌘Z` undoes only open tabs; Local History keeps
+  the version each closed file had). Each touched file gets a "Before <action>"
+  Local History entry. Command-only actions (tsserver refactors, gopls Add test)
+  are offered to the root user on a local project only; every server edit is
+  written through the IDE's own file writes, which refuse a path outside the
+  project's folders. Where no server answers, Refactor ▸ offers only Rename and
+  the file operations; Otto no longer guesses extract, inline, introduce or
+  generate edits from the text. That leaves Rename, Move, Copy and Safe Delete
+  for Python (pyright offers no extract or inline), Bash and languages with no
+  language server, SSH projects with none installed, and every non-root user of
+  a local project (local language servers run for root only). "Remove unused import"
   is offered only for an import nothing uses, and "Prefix with `_`" only with an
   unused-variable diagnostic; `⌥⇧⏎` applies only a fix marked Preferred.
   Completion filters the server's list by what you typed before capping it, and
@@ -719,6 +833,18 @@ Combines live LSP multiplexing with zero-roundtrip editor intelligence:
   daemon Local History journal that snapshots every save, refactor, and
   deletion so deleted files can be restored with 1 click from folder **Local
   History (`Deleted`)**.
+- **Rust: Clippy on save, Expand macro recursively.** Settings › Languages &
+  Frameworks › Rust › **Check with Clippy on save** makes rust-analyzer's check
+  on save run `cargo clippy` instead of `cargo check` (its `check.command`);
+  Clippy's lints land in Problems and the gutter. The switch reaches a running
+  rust-analyzer (the pool answers its `workspace/configuration` with the
+  editor's settings), and it applies only where the check on save already runs
+  (not for another user's session). It needs the clippy component (`rustup
+  component add clippy`). In a `.rs` file, the editor's ⋯ › **Expand macro
+  recursively** asks rust-analyzer (`rust-analyzer/expandMacro`) for the macro
+  at the caret — a macro call, or a proc-macro derive with the caret on its
+  name — and shows the expansion read-only in the **Macro Expansion** dock tab.
+  rust-analyzer gives nothing for built-in derives such as `Debug`.
 
 ### 8. Share with Friends (Live Collaboration)
 
@@ -830,7 +956,8 @@ composer capability parity, the shared `ModelPicker`, and the thread switcher:
   rebuild), collab
   rooms (`32` rooms, `2h` idle TTL, `32` buffers / `16 MiB` per room, zero buffer
   clones on cursor moves), and pooled module-scoped LSP servers
-  (`MAX_SERVERS_PER_OWNER = 3`, `MAX_GLOBAL_SERVERS = 3`, `1.2 GiB` combined LSP
+  (`MAX_SERVERS_PER_OWNER = 3`, `MAX_GLOBAL_SERVERS = 3`, ESLint apart at
+  `MAX_ESLINT_SERVERS = 2` so it never evicts tsserver, `1.2 GiB` combined LSP
   RSS budget, observable via `GET /ide/lsp/status`) are all strictly bounded
   with zero stale FS/tree caches.
 - **LSP eviction rules:** the RSS budget only ever stops servers no editor
@@ -927,7 +1054,7 @@ IDE and `⌘K` opens the app's command bar, so a `⌘K V` chord can't exist.
   `.hcl`), `.diff` / `.patch`, PowerShell, `.bat` / `.cmd`, and lock files that
   are TOML (`Cargo.lock`, `poetry.lock`, `uv.lock`), YAML (`yarn.lock`) or JSON.
   XML-family files (`.plist`, `.xsd`, `.csproj`…) use the HTML grammar,
-  `.groovy` / `Jenkinsfile` the Java one, Svelte / Vue the HTML one. A file with
+  `.groovy` / `Jenkinsfile` the Groovy mode (local projects also get Otto's own Jenkinsfile language server, see `jenkins.md`), Svelte / Vue the HTML one. A file with
   no known name whose first lines read like `key = value`, `[section]` and
   `# comments` (or YAML, JSON, a shebang) is sniffed and coloured as such.
 - **Structure** lists a `.properties` file's keys (dotted keys grouped by their
@@ -997,6 +1124,46 @@ in an isolated Python process on the built-in kernel; on Jupyter kernels it is
 not available yet. The kernel env is the project's run environment only (the
 spec's `env` expands `${VAR}` from it, never from the daemon).
 
+### 14b. Python console
+
+A REPL on the same kernels the notebooks use: the dock's **Python Console** tab
+(⌘K › Open Python console, or the dock's ⋯). It runs on the project's Jupyter
+kernel (ipykernel of the project venv) or, without ipykernel, on the built-in one;
+the select switches between them. Nothing starts until code runs.
+
+1. Type Python and press **⏎** (⇧⏎ adds a line; ↑ / ↓ recall earlier input). Outputs,
+   tracebacks, figures and `input()` show as in a notebook cell.
+2. In a `.py` file, **Execute Selection in Python Console** (editor context menu,
+   `⌥⇧E` in both presets, or ⌘K) runs the selection, or the current line.
+3. **Variables** opens the kernel's variables beside the log; **Interrupt** and
+   **Restart** work as in a notebook; **⋯ › Stop kernel** ends the kernel and
+   **Clear console** empties the log.
+
+The console is one kernel per project (counted in the 12) under the key
+`<project>/.otto-python-console`, which is never a file. Switching to another
+project stops its kernel and empties the log. A project kernelspec asks before it
+starts, as for notebooks. A run while another runs is refused (wait for it or
+Interrupt). Local projects only, like notebooks.
+
+### 14c. Run a .sql file
+
+1. In a `.sql` file, the editor's ⋯ › **Run SQL statement** runs the selection,
+   or the statement at the caret (a caret just past a line's `;` means that
+   line); **Run SQL file** runs the whole buffer as one batch.
+2. The first run of a file asks which saved MySQL, PostgreSQL or ClickHouse
+   connection it runs on; the choice is remembered for that file on this device.
+   The connection button in the **SQL** dock tab changes it.
+3. The **SQL** dock tab shows the statement and its result in the DB Explorer's
+   result grid (switch, filter, export), read-only: cell edits stay in the
+   Explorer, behind its review.
+
+A run is the Explorer's own (`POST /connections/{id}/db/query`) with its guards
+unchanged: the Explorer's pre-run confirms (an open-ended transaction,
+destructive SQL on an unguarded connection), a Read-only connection's refusal,
+the typed confirmation a write on a Production connection needs, and an
+approved reviewed change where access is enforced. Statements run on the
+connection's default database; qualify names or `USE` another one in the batch.
+
 ## API & WebSocket summary
 
 Full schemas and route tables live in [`docs/contracts/api.md`](../contracts/api.md)
@@ -1023,6 +1190,7 @@ Full schemas and route tables live in [`docs/contracts/api.md`](../contracts/api
   `DELETE /ide/run-configs/{id}`.
 - Run & DAP Debugger: `POST /ide/runs`, `GET /ide/runs/{run_id}`,
   `GET /ide/runs/{run_id}/events`, `POST /ide/runs/{run_id}/stop`,
+  `GET /ide/runs/{run_id}/coverage`, `GET /ide/runs/{run_id}/history`,
   `POST /ide/debug/sessions`,
   `GET /ide/debug/sessions`, `GET /ide/debug/sessions/{id}`,
   `GET /ide/debug/sessions/{id}/events`,

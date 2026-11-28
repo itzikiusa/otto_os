@@ -38,6 +38,8 @@
   import { ideCollabNotices } from './store/ideCollabNotices.svelte';
   import { ideDbWatch } from './dbwatch/ideDbWatchState.svelte';
   import IdeDbWatchStrip from './dbwatch/IdeDbWatchStrip.svelte';
+  import { lowLevel } from './debug/ideLowLevel.svelte';
+  import { hotSwapRun } from './debug/ideHotSwapState.svelte';
 
   let activeSubTab = $state<'debugger' | 'console'>('debugger');
   let replInput = $state('');
@@ -71,13 +73,22 @@
   const latestRepl = $derived(
     ide.replEntries.length > 0 ? ide.replEntries[ide.replEntries.length - 1] : null,
   );
-  const isPaused = $derived(dbg?.state === 'paused');
+  // "Apply code changes" rebuilding: the program can't be resumed, paused or stepped meanwhile.
+  const swapping = $derived(hotSwapRun.busy);
+  const isPaused = $derived(dbg?.state === 'paused' && !swapping);
   const isRunning = $derived(dbg?.state === 'running' || dbg?.state === 'starting');
   const isLive = $derived(Boolean(dbg && dbg.state !== 'terminated' && dbg.state !== 'error'));
   // Debug All: the step line, loaded only for a run of several steps.
   const hasSteps = $derived((dbg?.steps?.length ?? 0) > 1);
   const canSkipStep = $derived(Boolean(isLive && dbg?.steps?.some((s) => s.state === 'pending')));
+  const hotSwapReady = $derived(dbg?.state === 'paused' || dbg?.state === 'running');
   const stepsView = $derived(hasSteps ? import('./debug/IdeDebugSteps.svelte') : null);
+  // Memory / Disassembly (LLDB adapters that advertise readMemory / disassemble).
+  const lowLevelOn = $derived(
+    (lowLevel.view === 'memory' && Boolean(dbg?.supports_read_memory))
+    || (lowLevel.view === 'disassembly' && Boolean(dbg?.supports_disassemble)),
+  );
+  const lowLevelView = $derived(lowLevelOn ? import('./debug/IdeLowLevelView.svelte') : null);
 
 
   const errorCard = $derived.by(() => {
@@ -87,8 +98,10 @@
 
   const statusBadge = $derived.by((): { label: string; tone: BadgeTone; live: boolean } => {
     if (!dbg) return { label: 'Inactive', tone: 'neutral', live: false };
+    if (swapping) return { label: 'Applying code changes', tone: 'info', live: true };
     if (dbg.state === 'paused') {
-      const why = dbg.stopped_reason ? ` · ${dbg.stopped_reason}` : '';
+      // A Pause needs no reason; a breakpoint, step or exception says which.
+      const why = dbg.stopped_reason && dbg.stopped_reason !== 'pause' ? ` · ${dbg.stopped_reason}` : '';
       return { label: `Paused${why}`, tone: 'warn', live: false };
     }
     if (dbg.state === 'running') return { label: 'Running', tone: 'info', live: true };
@@ -230,6 +243,21 @@
       { label: 'Mute breakpoints', checked: areIdeBreakpointsMuted(), action: () => toggleIdeBreakpointsMuted() },
       { label: 'Break on exceptions', checked: ide.breakOnExceptions, action: () => setExceptions(!ide.breakOnExceptions) },
       { label: `Breakpoints (${ide.allBreakpoints.length})…`, icon: 'dot', action: () => void openBreakpointsList() },
+      ...(dbg?.supports_read_memory || dbg?.supports_disassemble ? [{ separator: true as const }] : []),
+      ...(dbg?.supports_read_memory ? [{ label: 'Memory view', icon: 'layers' as const, checked: lowLevel.view === 'memory', action: () => lowLevel.show('memory') }] : []),
+      ...(dbg?.supports_disassemble ? [{ label: 'Disassembly view', icon: 'code' as const, checked: lowLevel.view === 'disassembly', action: () => lowLevel.show('disassembly') }] : []),
+      ...(dbg?.supports_hot_swap
+        ? [
+            { separator: true as const },
+            {
+              label: 'Apply code changes',
+              icon: 'zap' as const,
+              disabled: !hotSwapReady || swapping,
+              title: hotSwapReady ? 'Build and reload changed method bodies into the running program' : 'The program is not running',
+              action: () => void import('./debug/ideHotSwap').then((m) => m.applyCodeChanges(ide)),
+            },
+          ]
+        : []),
       ...(hasSteps
         ? [
             { separator: true },
@@ -285,7 +313,7 @@
   <header class="dbg-bar" data-testid="ide-debug-bar">
     <div class="dbg-controls" role="toolbar" aria-label="Debugger execution controls">
       {#if isRunning}
-        <button type="button" class="icon-btn" aria-label="Pause program" title="Pause program" onclick={() => void ide.pauseDebug()} data-testid="ide-debug-pause"><Icon name="pause" size={13} /></button>
+        <button type="button" class="icon-btn" aria-label="Pause program" title="Pause program" disabled={swapping} onclick={() => void ide.pauseDebug()} data-testid="ide-debug-pause"><Icon name="pause" size={13} /></button>
       {:else}
         <button type="button" class="icon-btn" aria-label={tip('resume', 'Resume program')} title={tip('resume', 'Resume program')} aria-keyshortcuts={keys('resume')} disabled={!isPaused} onclick={() => void ide.resumeDebug()} data-testid="ide-debug-resume"><Icon name="play" size={13} /></button>
       {/if}
@@ -362,6 +390,8 @@
         </LoadState>
       </div>
     {/if}
+  {:else if lowLevelView}
+    {#await lowLevelView then m}<m.default {dbg} />{/await}
   {:else if ideDockPrefs.debuggerLayout === 'tabbed'}
     {#if activeSubTab === 'console'}
       <div class="dbg-full-console" data-testid="ide-debug-console-full">
@@ -440,7 +470,7 @@
   .dbg-loc { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
   .dbg-compact-btn { block-size: 22px; padding-block: 0; }
   .dbg-subtabs { block-size: 22px; flex-shrink: 0; }
-  .dbg-subtabs button { padding-block: 0; padding-inline: 8px; font-size: var(--fs-xs); white-space: nowrap; flex-shrink: 0; }
+  .dbg-subtabs button { block-size: auto; padding-block: 0; padding-inline: 8px; font-size: var(--fs-xs); white-space: nowrap; flex-shrink: 0; }
   .dbg-more { flex-shrink: 0; }
   .dbg-stop.is-live { color: var(--danger); }
   .dbg-pane-btn {

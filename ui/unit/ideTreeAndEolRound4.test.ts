@@ -151,6 +151,7 @@ test('G11: leaving the IDE page keeps which proposals were applied; a project sw
       IDE_OPEN_THREAD_EVENT: 'otto:ide-open-thread',
     },
     '../../../lib/storage': { lsGet: () => null, lsSet: () => {}, lsRemove: () => {} },
+    '../../../lib/ideProjectsModel': { IDE_OPEN_HANDOFF_KEY: 'otto.ide.openThreadHandoff', IDE_OPEN_THREAD_EVENT: 'otto:ide-open-thread' },
     '../ideStore.svelte': { ide: {}, ideBasename: (p: string) => p },
     '../store/ideDiffApplier': { detectProposalLanguage: () => '', lineRangeFromOffsets: () => null, offsetsForLineRange: () => null },
     './ideSymbolChip': { upsertIdeContextChipList: (l: unknown) => l },

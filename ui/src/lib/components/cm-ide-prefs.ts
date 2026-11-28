@@ -14,7 +14,7 @@ export type ConcreteIdeColorSchemeId =
   | 'vscode-light-modern';
 
 export type IdeColorSchemeId = 'auto' | ConcreteIdeColorSchemeId;
-export type IdeKeymapPreset = 'jetbrains' | 'standard';
+export type IdeKeymapPreset = 'jetbrains' | 'standard' | 'vim';
 
 export interface IdeColorSchemeOption {
   id: IdeColorSchemeId;
@@ -90,11 +90,15 @@ export interface IdePreferences {
   autoSave: boolean;
   maxOpenTabs: number;
   formatOnSave: boolean;
+  /** Apply ESLint's fix-all before a save (off by default). */
+  eslintFixOnSave: boolean;
   autoFoldImports: boolean;
   breadcrumbs: boolean;
   /** Alias mirror kept in lockstep with `breadcrumbs`. */
   showBreadcrumbs: boolean;
   inlayHints: boolean;
+  /** rust-analyzer checks on save with `cargo clippy` instead of `cargo check` (off by default). */
+  rustClippyCheck: boolean;
   codeVision: boolean;
   compactHover: boolean;
   javaUnresolvedImports: boolean;
@@ -140,10 +144,12 @@ export const DEFAULT_IDE_PREFERENCES: IdePreferences = {
   autoSave: true,
   maxOpenTabs: 20,
   formatOnSave: false,
+  eslintFixOnSave: false,
   autoFoldImports: true,
   breadcrumbs: true,
   showBreadcrumbs: true,
   inlayHints: true,
+  rustClippyCheck: false,
   codeVision: true,
   compactHover: true,
   javaUnresolvedImports: true,
@@ -261,7 +267,7 @@ export function normalizeIdePreferencesRecord(
   const breadcrumbs = asBool(p.breadcrumbs ?? p.showBreadcrumbs, d.breadcrumbs);
   const keymapRaw = p.keymapPreset ?? p.keymap ?? legacyKeymap;
   const keymapPreset: IdeKeymapPreset =
-    keymapRaw === 'standard' || keymapRaw === 'vscode' ? 'standard' : 'jetbrains';
+    keymapRaw === 'standard' || keymapRaw === 'vscode' ? 'standard' : keymapRaw === 'vim' ? 'vim' : 'jetbrains';
 
   return {
     colorScheme: asScheme(p.colorScheme ?? p.editorScheme ?? p.scheme ?? p.theme, d.colorScheme),
@@ -283,10 +289,12 @@ export function normalizeIdePreferencesRecord(
     autoSave: asBool(p.autoSave, d.autoSave),
     maxOpenTabs: Math.round(asNum(p.maxOpenTabs, 15, 40, d.maxOpenTabs)),
     formatOnSave: asBool(p.formatOnSave, legacyFmt),
+    eslintFixOnSave: asBool(p.eslintFixOnSave, d.eslintFixOnSave),
     autoFoldImports: asBool(p.autoFoldImports ?? p.foldImports, d.autoFoldImports),
     breadcrumbs,
     showBreadcrumbs: breadcrumbs,
     inlayHints: asBool(p.inlayHints ?? p.showInlayHints ?? p.parameterHints, d.inlayHints),
+    rustClippyCheck: asBool(p.rustClippyCheck, d.rustClippyCheck),
     codeVision: asBool(p.codeVision ?? p.showCodeVision, d.codeVision),
     compactHover: asBool(p.compactHover, d.compactHover),
     javaUnresolvedImports: asBool(p.javaUnresolvedImports, d.javaUnresolvedImports),

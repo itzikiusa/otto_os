@@ -8,7 +8,7 @@
 export const PAGE_ROUTES: readonly string[] = [
   'agents', 'threads', 'home', 'ide', 'git', 'connections', 'database', 'vault', 'workbench', 'api', 'rooms', 'workflows',
   'scheduled-tasks', 'personal-agents', 'loops', 'product', 'design', 'canvas', 'browser', 'mcp',
-  'brokers', 'kubernetes', 'containers', 'aws', 'insights', 'usage', 'skills-eval', 'settings', 'walkthroughs',
+  'brokers', 'kubernetes', 'containers', 'jenkins', 'aws', 'insights', 'usage', 'skills-eval', 'settings', 'walkthroughs',
   'plugin', 'snip',
 ];
 

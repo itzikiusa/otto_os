@@ -13,8 +13,8 @@ use sqlx::Row;
 use crate::netbridge::sanitize_network_bridge;
 use crate::toolchains::read_subdirs;
 use crate::types::{
-    IdeNetworkBridgeConfig, IdeProjectEnvironment, IdePythonVenvInfo, IdeRunConfig, IdeRunnerKind,
-    IdeTargetKind, IdeTargetSpec,
+    canonical_local_root, IdeNetworkBridgeConfig, IdeProjectEnvironment, IdePythonVenvInfo,
+    IdeRunConfig, IdeRunnerKind, IdeTargetKind, IdeTargetSpec,
 };
 
 use super::module_sdks::{sanitize_module_go_build_tags, sanitize_module_sdks};
@@ -551,6 +551,61 @@ pub(super) async fn load_stored_project_env(
         return Ok((IdeProjectEnvironment::default(), Vec::new()));
     };
     Ok(decode_project_env_row(&row))
+}
+
+/// 0.7.0 keyed a local project by the root as opened; `IdeTargetSpec::project_key` now
+/// resolves symlinks. Copy such rows (environment, run configurations) to the canonical key
+/// unless that key already has its own; the originals stay, so a rollback to 0.7.0 still finds
+/// them. Runs once (a settings marker), so a copy the person deletes later stays deleted. A
+/// secret keeps working: the row stores its Keychain `secret_ref`, it is not derived from the key.
+pub(super) async fn adopt_canonical_local_keys(pool: &DbPool) -> Result<()> {
+    const DONE: &str = "ide.symlinked_project_keys_copied";
+    let settings = otto_state::SettingsRepo::new(pool.clone());
+    if settings.get(DONE).await?.is_some() {
+        return Ok(());
+    }
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT project_key FROM ide_project_environments WHERE project_key LIKE 'local:%'
+         UNION SELECT project_key FROM ide_run_configs WHERE project_key LIKE 'local:%'",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| Error::Internal(format!("query local project keys: {e}")))?;
+    for old in keys {
+        let new = format!("local:{}", canonical_local_root(&old["local:".len()..]));
+        if new == old {
+            continue;
+        }
+        for table in ["ide_project_environments", "ide_run_configs"] {
+            let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?1)")
+                .bind(table)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| Error::Internal(format!("columns of {table}: {e}")))?;
+            let pick: Vec<&str> = cols
+                .iter()
+                .map(|c| match c.as_str() {
+                    "project_key" => "?1",
+                    // A run configuration's id is the table's key: the copy gets its own.
+                    "id" => "'rc_' || lower(hex(randomblob(8)))",
+                    c => c,
+                })
+                .collect();
+            let sql = format!(
+                "INSERT INTO {table} ({}) SELECT {} FROM {table} WHERE project_key = ?2
+                 AND NOT EXISTS (SELECT 1 FROM {table} WHERE project_key = ?1)",
+                cols.join(", "),
+                pick.join(", ")
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(&new)
+                .bind(&old)
+                .execute(pool)
+                .await
+                .map_err(|e| Error::Internal(format!("copy {table} rows: {e}")))?;
+        }
+    }
+    settings.put(DONE, &serde_json::json!(true)).await
 }
 
 pub(super) async fn load_all_stored_project_envs(

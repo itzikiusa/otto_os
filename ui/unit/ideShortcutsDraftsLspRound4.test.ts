@@ -108,6 +108,7 @@ function shellModule() {
     },
     './ideShortcuts': shortcutsModule,
     '../store/ideAgentController.svelte': { ideAgent: { markSelectionFromEditor: () => { calls.push('agent'); return null; }, openInlineEdit: () => {} } },
+    '../console/ideConsoleOpen': { isPythonFile: (p: string) => /\.py$/.test(p), openPythonConsole: () => {} },
   }, { Element: FakeEl, window: { location: { reload() {} }, dispatchEvent() {} }, CustomEvent: class {} });
   return { mod, calls };
 }

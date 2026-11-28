@@ -7,9 +7,10 @@ use std::sync::atomic::Ordering;
 
 use tokio::sync::mpsc;
 
+use super::eslint::ESLINT_LANG;
 use super::pool::{
-    Ctl, Entry, EvictReason, LspPool, PoolKey, LSP_RSS_BUDGET_BYTES, MAX_GLOBAL_SERVERS,
-    MAX_SERVERS_PER_OWNER,
+    Ctl, Entry, EvictReason, LspPool, PoolKey, LSP_RSS_BUDGET_BYTES, MAX_ESLINT_SERVERS,
+    MAX_GLOBAL_SERVERS, MAX_SERVERS_PER_OWNER,
 };
 #[cfg(unix)]
 use super::pool_spawn::kill_process_group_sync;
@@ -17,6 +18,10 @@ use super::pool_spawn::{sample_pids_fd_counts, sample_pids_rss_bytes};
 use super::servers;
 use crate::plugins::IdePluginRegistry;
 use crate::types::{IdeLspAvailableServer, IdeLspServerStat, IdeLspStatusResp};
+
+fn is_companion(k: &PoolKey) -> bool {
+    k.lang == ESLINT_LANG
+}
 
 fn is_build_manifest_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
@@ -369,11 +374,14 @@ impl LspPool {
         entries: &HashMap<PoolKey, Entry>,
         protected_key: Option<&PoolKey>,
         owner_filter: Option<&str>,
+        companion_filter: Option<bool>,
         inactive_only: bool,
     ) -> Option<PoolKey> {
         let candidates = || {
             entries.iter().filter(|(k, _)| {
-                protected_key != Some(*k) && owner_filter.is_none_or(|o| k.owner == o)
+                protected_key != Some(*k)
+                    && owner_filter.is_none_or(|o| k.owner == o)
+                    && companion_filter.is_none_or(|c| is_companion(k) == c)
             })
         };
         let tier1 = candidates()
@@ -398,6 +406,9 @@ impl LspPool {
             .map(|(k, _)| k.clone())
     }
 
+    /// Make room for `protected_key` among the servers of its own class: an ESLint
+    /// server counts against [`MAX_ESLINT_SERVERS`] and only ever evicts another ESLint
+    /// server, so linting never costs the user their tsserver (and the reverse).
     pub(super) fn evict_count_excess(
         entries: &mut HashMap<PoolKey, Entry>,
         owner: &str,
@@ -405,24 +416,38 @@ impl LspPool {
         reserve_slot: usize,
     ) -> Vec<Entry> {
         let mut out = Vec::new();
-        let owner_cap = MAX_SERVERS_PER_OWNER.saturating_sub(reserve_slot);
+        let companion = is_companion(protected_key);
+        let (owner_cap, global_cap) = if companion {
+            (MAX_ESLINT_SERVERS, MAX_ESLINT_SERVERS)
+        } else {
+            (MAX_SERVERS_PER_OWNER, MAX_GLOBAL_SERVERS)
+        };
+        let peer = |k: &PoolKey| k != protected_key && is_companion(k) == companion;
+        let owner_cap = owner_cap.saturating_sub(reserve_slot);
         while entries
             .keys()
-            .filter(|k| k.owner == owner && *k != protected_key)
+            .filter(|k| k.owner == owner && peer(k))
             .count()
             > owner_cap
         {
-            let Some(victim) = Self::pick_victim(entries, Some(protected_key), Some(owner), false)
-            else {
+            let Some(victim) = Self::pick_victim(
+                entries,
+                Some(protected_key),
+                Some(owner),
+                Some(companion),
+                false,
+            ) else {
                 break;
             };
             if let Some(evicted) = entries.remove(&victim) {
                 out.push(evicted);
             }
         }
-        let global_cap = MAX_GLOBAL_SERVERS.saturating_sub(reserve_slot);
-        while entries.keys().filter(|k| *k != protected_key).count() > global_cap {
-            let Some(victim) = Self::pick_victim(entries, Some(protected_key), None, false) else {
+        let global_cap = global_cap.saturating_sub(reserve_slot);
+        while entries.keys().filter(|k| peer(k)).count() > global_cap {
+            let Some(victim) =
+                Self::pick_victim(entries, Some(protected_key), None, Some(companion), false)
+            else {
                 break;
             };
             if let Some(evicted) = entries.remove(&victim) {
@@ -454,7 +479,7 @@ impl LspPool {
         {
             let mut entries = self.lock();
             while total > LSP_RSS_BUDGET_BYTES && entries.len() > 1 {
-                let victim = Self::pick_victim(&entries, protected_key, None, true);
+                let victim = Self::pick_victim(&entries, protected_key, None, None, true);
                 let Some(vk) = victim else {
                     break;
                 };

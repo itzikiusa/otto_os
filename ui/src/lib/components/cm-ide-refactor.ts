@@ -24,15 +24,11 @@ import { requestIdeDiveAtPos } from './cm-ide-lsp-dive.ts';
 import { showIdeDocsAtCaret } from './cm-ide-touch.ts';
 import { isCoarsePointer, touchShapeIdeMenu } from './cm-ide-touch-menu.ts';
 import {
-  computeExtractInterfaceEdit, computeExtractMethodEdit, computeGenerateCodeSnippet,
-  computeInlineVariableEdit, computeIntroduceTypeEdit, computeIntroduceVariableEdit,
   detectInlineRefactorHints, MAX_CODEVISION_LINES, transformStringManipulation,
   type IdeInlineRefactorHint, type StringManipKind,
 } from './cm-ide-refactor-core.ts';
 
 export {
-  computeExtractInterfaceEdit, computeExtractMethodEdit, computeGenerateCodeSnippet,
-  computeInlineVariableEdit, computeIntroduceTypeEdit, computeIntroduceVariableEdit,
   detectInlineRefactorHints, transformStringManipulation,
   type IdeInlineRefactorHint, type StringManipKind,
 };
@@ -268,67 +264,29 @@ export function toggleColumnSelectionMode(view: EditorView): boolean {
   return true;
 }
 
-function runIntroduceVariableInView(view: EditorView, language?: string, asConstant = false): boolean {
-  if (view.state.readOnly) return false;
-  const main = view.state.selection.main;
-  const res = computeIntroduceVariableEdit(view.state.doc.toString(), main.from, main.to, language, asConstant);
-  if (!res) return false;
-  view.dispatch({
-    changes: res.changes,
-    selection: EditorSelection.range(res.selectFrom, res.selectTo),
-    scrollIntoView: true,
-    userEvent: 'input',
-  });
-  view.focus();
-  return true;
+const SERVER_REFACTORS_LOADING = 'Loading refactorings…';
+
+function findMenuItem(items: MenuItem[], label: string): MenuItem | null {
+  for (const it of items) {
+    if (it.label === label) return it;
+    const inner = it.children ? findMenuItem(it.children, label) : null;
+    if (inner) return inner;
+  }
+  return null;
 }
 
-function runInlineVariableInView(view: EditorView): boolean {
-  if (view.state.readOnly) return false;
-  const res = computeInlineVariableEdit(view.state.doc.toString(), view.state.selection.main.head);
-  if (!res) return false;
-  view.dispatch({ changes: res.changes, userEvent: 'input' });
-  view.focus();
-  return true;
-}
-
-function runExtractMethodInView(view: EditorView, language?: string): boolean {
-  if (view.state.readOnly) return false;
-  const main = view.state.selection.main;
-  const res = computeExtractMethodEdit(view.state.doc.toString(), main.from, main.to, language);
-  if (!res) return false;
-  view.dispatch({ changes: res.changes, scrollIntoView: true, userEvent: 'input' });
-  view.focus();
-  return true;
-}
-
-function runExtractInterfaceInView(view: EditorView, language?: string): boolean {
-  if (view.state.readOnly) return false;
-  const res = computeExtractInterfaceEdit(view.state.doc.toString(), view.state.selection.main.head, language);
-  if (!res) return false;
-  view.dispatch({ changes: { from: res.insertPos, to: res.insertPos, insert: res.insertText }, scrollIntoView: true, userEvent: 'input' });
-  view.focus();
-  return true;
-}
-
-function runIntroduceTypeInView(view: EditorView, language?: string): boolean {
-  if (view.state.readOnly) return false;
-  const main = view.state.selection.main;
-  const res = computeIntroduceTypeEdit(view.state.doc.toString(), main.from, main.to, language);
-  if (!res) return false;
-  view.dispatch({ changes: res.changes, scrollIntoView: true, userEvent: 'input' });
-  view.focus();
-  return true;
-}
-
-function runGenerateInView(view: EditorView, kind: 'constructor' | 'getters' | 'test_stub', language?: string): boolean {
-  if (view.state.readOnly) return false;
-  const w = wordAtCursor(view.state).word || 'Feature';
-  const res = computeGenerateCodeSnippet(view.state.doc.toString(), view.state.selection.main.head, kind, w, language);
-  if (!res) return false;
-  view.dispatch({ changes: { from: res.insertPos, to: res.insertPos, insert: res.insertText }, scrollIntoView: true, userEvent: 'input' });
-  view.focus();
-  return true;
+/** Fill the open menu's Refactor ▸ with the language server's refactorings (the IDE
+ *  answers `otto:ide-server-refactors`); with none, the loading row just goes. */
+function requestServerRefactors(view: EditorView, line: number, column: number): void {
+  const seq = ctxMenu.seq;
+  const done = (rows: MenuItem[]): void => {
+    if (!ctxMenu.open || ctxMenu.seq !== seq) return;
+    const refactor = findMenuItem(ctxMenu.items, 'Refactor');
+    if (refactor?.children) refactor.children = refactor.children.flatMap((c) => (c.label === SERVER_REFACTORS_LOADING ? rows : [c]));
+  };
+  const detail = { view, line, column, done, handled: false };
+  window.dispatchEvent(new CustomEvent('otto:ide-server-refactors', { detail }));
+  if (!detail.handled) done([]);
 }
 
 function dispatchFileRefactorEvent(op: 'move' | 'copy' | 'safe-delete', filePath: string): void {
@@ -432,10 +390,6 @@ export function createIdeRefactorExtensions(opts: {
 
   const refactorKeymap = Prec.high(keymap.of([
     { key: 'Shift-Mod-8', run: (v) => toggleColumnSelectionMode(v) },
-    { key: 'Alt-Mod-v', run: (v) => runIntroduceVariableInView(v, opts.language, false) },
-    { key: 'Alt-Mod-c', run: (v) => runIntroduceVariableInView(v, opts.language, true) },
-    { key: 'Alt-Mod-m', run: (v) => runExtractMethodInView(v, opts.language) },
-    { key: 'Alt-Mod-n', run: (v) => runInlineVariableInView(v) },
     { key: 'F6', run: () => { if (!fPath) return false; dispatchFileRefactorEvent('move', fPath); return true; } },
     { key: 'F5', run: () => { if (!fPath) return false; dispatchFileRefactorEvent('copy', fPath); return true; } },
   ]));
@@ -453,7 +407,6 @@ export function createIdeRefactorExtensions(opts: {
       const symbolPos = view.state.selection.main.head;
       const dive = (mode: 'definition' | 'implementation') => void requestIdeDiveAtPos(view, symbolPos, mode, cbs);
       const ro = view.state.readOnly;
-      const hasSel = !view.state.selection.main.empty;
       const baseName = fPath.split('/').pop() || fPath;
 
       const showMain = () => {
@@ -544,6 +497,10 @@ export function createIdeRefactorExtensions(opts: {
             { label: 'Inline Edit with Agent', icon: 'sparkle', hint: '⌘I', disabled: ro, action: () => cbs.onAgentAction?.('inline', selectionOrCurrentLine(view.state)) },
           );
         }
+        if (cbs.onConsoleAction) {
+          const what = view.state.selection.main.empty ? 'Line' : 'Selection';
+          items.push({ label: `Execute ${what} in Python Console`, icon: 'play', hint: '⌥⇧E', action: () => cbs.onConsoleAction?.(selectionOrCurrentLine(view.state)) });
+        }
         items.push({
           label: 'Column Selection Mode',
           checked: isColumnSelectionMode(view.state),
@@ -582,6 +539,9 @@ export function createIdeRefactorExtensions(opts: {
         );
         if (cbs.onFindUsages) {
           items.push({ label: 'Find Usages', icon: 'search', hint: '⌥F7', action: () => cbs.onFindUsages?.({ line: sym.line, column: sym.column, symbol: sym.word || undefined }) });
+          // The language server's hierarchies, drawn in the Usages dock (ideEditorWindowEvents.ts).
+          const hierarchy = (kind: 'call' | 'type') => () => view.dom.dispatchEvent(new CustomEvent('otto:ide-hierarchy', { bubbles: true, detail: { kind, line: sym.line, column: sym.column } }));
+          items.push({ label: 'Call Hierarchy', icon: 'function', hint: '⌃⌥H', action: hierarchy('call') }, { label: 'Type Hierarchy', icon: 'layers', action: hierarchy('type') });
         }
 
         const goToChildren: MenuItem[] = [];
@@ -633,45 +593,12 @@ export function createIdeRefactorExtensions(opts: {
                 disabled: ro || !sym.word,
                 action: () => cbs.onRenameSymbol?.({ line: sym.line, column: sym.column, symbol: sym.word }),
               },
-              { label: 'Introduce Variable…', icon: 'plus', hint: '⌥⌘V', disabled: ro, action: () => { runIntroduceVariableInView(view, opts.language, false); } },
-              { label: 'Introduce Constant…', icon: 'plus', hint: '⌥⌘C', disabled: ro, action: () => { runIntroduceVariableInView(view, opts.language, true); } },
-              {
-                label: 'Extract Method…',
-                icon: 'procedure',
-                hint: '⌥⌘M',
-                disabled: ro || !hasSel,
-                title: !hasSel ? 'Select statements to extract into a helper function' : undefined,
-                action: () => { runExtractMethodInView(view, opts.language); },
-              },
-              { label: 'Extract Interface…', icon: 'layers', disabled: ro, action: () => { runExtractInterfaceInView(view, opts.language); } },
-              {
-                label: 'Introduce Type…',
-                icon: 'shapes',
-                disabled: ro || !hasSel,
-                title: !hasSel ? 'Select a type expression to alias' : undefined,
-                action: () => { runIntroduceTypeInView(view, opts.language); },
-              },
-              { label: 'Inline…', icon: 'arrow', hint: '⌥⌘N', disabled: ro, action: () => { runInlineVariableInView(view); } },
+              // The language server's refactorings for the selection, filled in once it answers.
+              { label: SERVER_REFACTORS_LOADING, disabled: true },
               { separator: true },
               { label: 'Move…', icon: 'folder', hint: 'F6', disabled: ro || !fPath, action: () => dispatchFileRefactorEvent('move', fPath) },
               { label: 'Copy File…', icon: 'copy', hint: 'F5', disabled: !fPath, action: () => dispatchFileRefactorEvent('copy', fPath) },
               { label: 'Safe Delete…', icon: 'trash', hint: '⌘⌫', danger: true, disabled: ro || !fPath, action: () => dispatchFileRefactorEvent('safe-delete', fPath) },
-            ],
-          },
-          {
-            label: 'Generate…',
-            icon: 'sparkle',
-            hint: '⌘N',
-            disabled: ro,
-            children: [
-              { label: 'Constructor / Factory', icon: 'function', action: () => { runGenerateInView(view, 'constructor', opts.language); } },
-              { label: 'Getter Methods', icon: 'procedure', action: () => { runGenerateInView(view, 'getters', opts.language); } },
-              {
-                label: 'Implement Interface…',
-                icon: 'layers',
-                action: () => cbs.onQuickFix?.({ line: sym.line, column: sym.column, symbol: sym.word || undefined, clientX: event.clientX, clientY: event.clientY }),
-              },
-              { label: 'Test Function / Stub', icon: 'flask', action: () => { runGenerateInView(view, 'test_stub', opts.language); } },
             ],
           },
         );
@@ -714,7 +641,7 @@ export function createIdeRefactorExtensions(opts: {
         }
 
         const syn = new MouseEvent('contextmenu', { clientX: event.clientX, clientY: event.clientY, bubbles: true });
-        if (!touch && !isCoarsePointer()) { ctxMenu.show(syn, items); return; }
+        if (!touch && !isCoarsePointer()) { ctxMenu.show(syn, items); requestServerRefactors(view, sym.line, sym.column); return; }
         const at = { line: sym.line, column: sym.column, symbol: sym.word || undefined };
         ctxMenu.show(syn, touchShapeIdeMenu(items, {
           symbol: sym.word, readOnly: ro,
@@ -730,6 +657,7 @@ export function createIdeRefactorExtensions(opts: {
           back: touch?.back ?? null,
           canBack: touch?.canBack,
         }));
+        requestServerRefactors(view, sym.line, sym.column);
       };
       showMain();
   };

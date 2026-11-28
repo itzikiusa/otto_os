@@ -174,6 +174,12 @@ pub const DEFAULT_ENABLED: &[&str] = &[
     "k8s_pod_actions_list",
     // Mobile Simulators & Emulators device list (`browser`: View).
     "sim_list",
+    // Jenkins reads (`jenkins`: View); the build log is opt-in.
+    "jenkins_list_controllers",
+    "jenkins_list_jobs",
+    "jenkins_get_build",
+    "jenkins_lint",
+    "jenkins_steps",
     // (Vault v2 structural reads removed — Vault feature disabled.)
 ];
 pub const DANGEROUS: &[&str] = &[
@@ -612,6 +618,7 @@ pub const OPT_IN_READS: &[&str] = &[
     "aws_logs_filter",
     "k8s_logs",
     "sim_logs",
+    "jenkins_build_log",
     // (search_memory + Vault v2 content reads removed — Vault feature disabled.)
 ];
 
@@ -1235,6 +1242,7 @@ fn extra_tool_specs() -> impl Iterator<Item = Value> {
         .into_iter()
         .chain(super::goals::specs())
         .chain(super::simulators::specs())
+        .chain(super::jenkins::specs())
         .chain(ui_commands::specs())
 }
 

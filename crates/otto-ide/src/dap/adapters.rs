@@ -34,9 +34,14 @@ use super::node_bridge::NodeInspectorBridgeSpec;
 use super::shell_bridge::ShellBridgeSpec;
 use super::{run_target_command, DapStartContext};
 use crate::environments::EnvironmentManager;
+use crate::toolchains::discovery::is_executable_file;
 use crate::types::{
     IdeDebugOutputEntry, IdeStartDebugReq, IdeTargetKind, IdeTargetSpec, PluginDapAdapterSpec,
 };
+
+/// A [`DapAdapterTransport::TcpListen`] argument holding it gets the loopback
+/// port Otto picked (`--port {otto_dap_port}`); Otto then connects to that port.
+pub const PICK_PORT: &str = "{otto_dap_port}";
 
 /// Transport mechanism used by [`super::session::DapManager`] to connect to an adapter.
 #[derive(Clone)]
@@ -57,7 +62,9 @@ pub enum DapAdapterTransport {
         env: BTreeMap<String, String>,
         companion: std::sync::Arc<super::BridgeGuard>,
     },
-    /// Adapter spawns a headless loopback TCP server and prints its port on stdout/stderr.
+    /// Adapter spawns a headless loopback TCP server and prints its port on
+    /// stdout/stderr, or listens on the free port Otto puts in place of an
+    /// argument's [`PICK_PORT`] (CodeLLDB prints none).
     TcpListen {
         command: String,
         args: Vec<String>,
@@ -240,13 +247,13 @@ pub(super) async fn locate_binary(
             let path_var = env.get("PATH").cloned().unwrap_or_default();
             for cand in candidates {
                 if cand.contains('/') {
-                    if Path::new(cand).is_file() {
+                    if is_executable_file(Path::new(cand)) {
                         return Some(cand.clone());
                     }
                 } else {
                     for dir in path_var.split(':').filter(|d| !d.is_empty()) {
                         let full = Path::new(dir).join(cand);
-                        if full.is_file() {
+                        if is_executable_file(&full) {
                             return Some(full.to_string_lossy().into_owned());
                         }
                     }
@@ -647,6 +654,28 @@ mod tests {
             parse_cargo_artifact_executable(sample, true, Some("demo")).as_deref(),
             Some("/tmp/target/debug/deps/demo-1234abcd")
         );
+    }
+
+    /// The debugger lookup skips a non-executable file on PATH, as the language-server one does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn locate_binary_skips_a_non_executable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(first.path().join("lldb-dap"), "").unwrap();
+        let bin = second.path().join("lldb-dap");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = BTreeMap::from([(
+            "PATH".to_string(),
+            format!("{}:{}", first.path().display(), second.path().display()),
+        )]);
+        let target = IdeTargetSpec::local(first.path().to_string_lossy());
+        let ctx = DapStartContext::new();
+        let found = locate_binary(&target, &ctx, &env, &["lldb-dap".into()]).await;
+        assert_eq!(found.as_deref(), Some(bin.to_string_lossy().as_ref()));
+        let absolute = first.path().join("lldb-dap").to_string_lossy().into_owned();
+        assert_eq!(locate_binary(&target, &ctx, &env, &[absolute]).await, None);
     }
 
     #[test]

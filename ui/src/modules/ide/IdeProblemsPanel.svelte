@@ -1,5 +1,6 @@
 <script lang="ts">
   import { projectSecurity } from './security/projectSecurity.svelte';
+  import { openExternal } from '../../lib/external';
   // Workspace & current-file Diagnostics panel: grouped by file, filterable by
   // Error / Warning / Info and search text, click-to-jump to line:col, and
   // Quick Fix… (⌥⏎) anchored menu powered by LSP / code-actions.
@@ -16,6 +17,7 @@
     type IdeDiagnostic,
     type IdeQuickFix,
   } from './ideStore.svelte';
+  import { quickFixActionsOnly } from './store/ideTypes';
   import { ideAgent } from './store/ideAgentController.svelte';
   import { pushIdeNavLocation } from './editor/ideEditorStoreBridge.svelte';
 
@@ -173,7 +175,8 @@
     try {
       const fetched = await ide.fetchCodeActions(d.path, d.line, d.column ?? 1);
       if (!anchor?.isConnected) return;
-      const actions = fetched.length > 0 ? fetched : (d.quick_fixes ?? []);
+      const fixes = quickFixActionsOnly(fetched);
+      const actions = fixes.length > 0 ? fixes : (d.quick_fixes ?? []);
       const items: MenuItem[] =
         actions.length > 0
           ? actions.map((act) => ({
@@ -197,6 +200,8 @@
           icon: 'copy',
           action: () => void copyWithToast(d.message, 'diagnostic'),
         },
+        // The rule's guide (JX001 → jenkins.io …), as the editor tooltip links it.
+        ...(d.href ? [{ label: `Why ${d.code ?? 'this rule'}? Open the guide`, icon: 'external' as const, action: () => void openExternal(d.href) }] : []),
         { separator: true },
         {
           label: 'Ask Agent to fix…',

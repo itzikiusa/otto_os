@@ -35,12 +35,13 @@ pub(crate) const JDTLS_JVM_FLAGS: &[&str] = &[
     "-Dsun.zip.disableMemoryMapping=true",
 ];
 
-pub(crate) fn jdtls_workspace_data_dir(root: &str) -> PathBuf {
+/// A per-root cache directory for `server` (jdtls `-data`, kotlin-lsp `--system-path`).
+pub(crate) fn lsp_root_cache_dir(server: &str, root: &str) -> PathBuf {
     let mut hasher = Sha256::new();
     hasher.update(root.trim().trim_end_matches('/').as_bytes());
     let hex = hex::encode(hasher.finalize());
     crate::go_build_cache::ide_build_cache_root()
-        .join("jdtls")
+        .join(server)
         .join(&hex[..16])
 }
 
@@ -323,10 +324,23 @@ pub(crate) fn apply_language_memory_caps(
                 command.arg(format!("--jvm-arg=-javaagent:{}", jar.display()));
             }
             if !existing_args.iter().any(|a| a == "-data") {
-                let data_dir = jdtls_workspace_data_dir(root);
+                let data_dir = lsp_root_cache_dir("jdtls", root);
                 #[allow(clippy::disallowed_methods)]
                 let _ = std::fs::create_dir_all(&data_dir);
                 command.arg("-data").arg(data_dir);
+            }
+        }
+        // One kotlin-lsp per instance directory: a second project's server on the shared
+        // default exits with "Another language server already uses the instance directory".
+        "kotlin" if cmd_name.ends_with("kotlin-lsp") => {
+            let system = lsp_root_cache_dir("kotlin-lsp", root);
+            command.arg(format!("--system-path={}", system.display()));
+            // Its launcher's own -Xmx2048m held 2.1-2.5 GiB RSS on a small Gradle project,
+            // over the pool's whole 1.2 GiB budget; a 1 GiB heap held 0.8-0.95 GiB (jdtls
+            // gets 768m). The launcher reads JVM flags from IJ_JAVA_OPTIONS.
+            let existing = inherited.get("IJ_JAVA_OPTIONS").map_or("", String::as_str);
+            if !existing.contains("-Xmx") {
+                command.env("IJ_JAVA_OPTIONS", format!("{existing} -Xmx1024m").trim());
             }
         }
         "typescript" | "javascript" | "svelte" | "vue" | "angular" | "shell" | "css" | "html" => {
@@ -749,7 +763,9 @@ pub(crate) fn build_process_spawner(
             };
             effective_env.retain(|k, _| {
                 !is_daemon_internal_secret_key(k)
-                    && !crate::environments::is_dangerous_loader_env_key(k)
+                    && (!crate::environments::is_dangerous_loader_env_key(k)
+                        // rustup finds its toolchains there (rust-analyzer runs cargo).
+                        || (owner_is_root && matches!(k.as_str(), "RUSTUP_HOME" | "CARGO_HOME")))
             });
             if owner_is_root {
                 for go_key in ["GOPRIVATE", "GONOSUMDB", "GOPATH", "GOMODCACHE"] {
@@ -1698,5 +1714,155 @@ mod resource_metric_tests {
             std::fs::canonicalize(&managed_tsdk).unwrap(),
             "RED-2: remote probe must prefer managed ~/.otto typescript/lib"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod rustup_env_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::AsyncReadExt;
+
+    /// rustup finds its toolchains through RUSTUP_HOME / CARGO_HOME: a root owner's
+    /// language server keeps the values from the login shell, or rust-analyzer's cargo
+    /// proxy finds no toolchain and the workspace fails to load.
+    #[tokio::test]
+    async fn a_root_owners_server_keeps_rustup_home_and_cargo_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = tmp.path().join("print-env");
+        std::fs::write(&server, "#!/bin/sh\nenv\n").unwrap();
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shell = BTreeMap::from([
+            ("RUSTUP_HOME".to_string(), "/opt/rust/rustup".to_string()),
+            ("CARGO_HOME".to_string(), "/opt/rust/cargo".to_string()),
+        ]);
+        let envs = EnvironmentManager::with_shell_env(
+            tmp.path().join("data"),
+            crate::environments::ShellEnvResolver::with_seeded_vars(shell),
+        );
+        let owners = Arc::new(DashMap::from_iter([
+            ("root".to_string(), true),
+            ("member".to_string(), false),
+        ]));
+        let spawner = build_process_spawner(tmp.path().join("data"), Some(envs), owners);
+        let launch = SpawnLaunch {
+            cmd: server.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        for (owner, expect) in [("root", true), ("member", false)] {
+            let key = PoolKey {
+                owner: owner.into(),
+                lang: "rust".into(),
+                root: tmp.path().to_string_lossy().into_owned(),
+                ssh: None,
+                go_build_tags: vec![],
+            };
+            let mut io = spawner(&key, &launch).unwrap();
+            let mut out = String::new();
+            io.reader.read_to_string(&mut out).await.unwrap();
+            assert_eq!(
+                out.contains("RUSTUP_HOME=/opt/rust/rustup\n"),
+                expect,
+                "{owner}: {out}"
+            );
+            assert_eq!(
+                out.contains("CARGO_HOME=/opt/rust/cargo\n"),
+                expect,
+                "{owner}: {out}"
+            );
+        }
+    }
+
+    async fn read_lsp(io: &mut ServerIo) -> serde_json::Value {
+        use tokio::io::AsyncBufReadExt;
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            io.reader.read_line(&mut line).await.unwrap();
+            let line = line.trim();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(v) = line.strip_prefix("Content-Length:") {
+                len = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; len];
+        io.reader.read_exact(&mut body).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn send_lsp(io: &mut ServerIo, msg: serde_json::Value) {
+        use tokio::io::AsyncWriteExt;
+        let body = msg.to_string();
+        let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+        io.writer.write_all(frame.as_bytes()).await.unwrap();
+        io.writer.flush().await.unwrap();
+    }
+
+    /// Live: the real rust-analyzer (OTTO_LIVE_RA) on a Cargo project (OTTO_LIVE_RUST_PROJECT),
+    /// run with this process's HOME / RUSTUP_HOME / CARGO_HOME (a non-default rustup). Prints
+    /// rust-analyzer's quiescent server status.
+    #[tokio::test]
+    #[ignore]
+    async fn live_rust_analyzer_loads_the_workspace_with_a_non_default_rustup_home() {
+        let (Ok(ra), Ok(project)) = (
+            std::env::var("OTTO_LIVE_RA"),
+            std::env::var("OTTO_LIVE_RUST_PROJECT"),
+        ) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let envs = EnvironmentManager::with_shell_env(
+            tmp.path().join("data"),
+            crate::environments::ShellEnvResolver::with_seeded_vars(BTreeMap::new()),
+        );
+        let owners = Arc::new(DashMap::from_iter([("root".to_string(), true)]));
+        let spawner = build_process_spawner(tmp.path().join("data"), Some(envs), owners);
+        let key = PoolKey {
+            owner: "root".into(),
+            lang: "rust".into(),
+            root: project.clone(),
+            ssh: None,
+            go_build_tags: vec![],
+        };
+        let launch = SpawnLaunch {
+            cmd: ra,
+            ..Default::default()
+        };
+        let mut io = spawner(&key, &launch).unwrap();
+        send_lsp(
+            &mut io,
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"processId": null, "rootUri": format!("file://{project}"),
+                "capabilities": {"experimental": {"serverStatusNotification": true}}}}),
+        )
+        .await;
+        send_lsp(
+            &mut io,
+            serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+        )
+        .await;
+        let status = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            loop {
+                let msg = read_lsp(&mut io).await;
+                if msg["method"] == "experimental/serverStatus"
+                    && msg["params"]["quiescent"] == true
+                {
+                    return msg["params"].clone();
+                }
+                if msg.get("id").is_some() && msg.get("method").is_some() {
+                    send_lsp(
+                        &mut io,
+                        serde_json::json!({"jsonrpc": "2.0", "id": msg["id"], "result": null}),
+                    )
+                    .await;
+                }
+            }
+        })
+        .await
+        .expect("rust-analyzer went quiescent");
+        println!("LIVE serverStatus: {status}");
+        assert_eq!(status["health"], "ok", "{status}");
     }
 }

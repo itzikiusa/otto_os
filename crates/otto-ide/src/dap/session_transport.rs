@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use super::adapters::{DapAdapterTransport, ResolvedDapAdapter};
+use super::adapters::{DapAdapterTransport, ResolvedDapAdapter, PICK_PORT};
 use super::java_bridge::spawn_java_jdwp_bridge;
 use super::node_bridge::spawn_node_inspector_bridge;
 use super::session::{
@@ -58,6 +58,13 @@ pub(super) async fn resolve_target_endpoint(
     let local_port = tunnel.local_port();
     guard.push_tunnel(tunnel);
     Ok(("127.0.0.1".to_string(), local_port))
+}
+
+fn free_loopback_port() -> Result<u16> {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .map_err(|e| Error::Upstream(format!("no free loopback port for the DAP adapter: {e}")))
 }
 
 pub(super) fn parse_listening_port(line: &str) -> Option<u16> {
@@ -297,8 +304,21 @@ async fn spawn_tcp_listen_adapter(
     ctx: &DapStartContext,
     guard: Arc<BridgeGuard>,
 ) -> Result<((BoxRead, BoxWrite, Arc<BridgeGuard>), (String, u16))> {
+    // An adapter that prints no port gets one: free now, bound by the adapter next.
+    let picked = args
+        .iter()
+        .any(|a| a.contains(PICK_PORT))
+        .then(free_loopback_port)
+        .transpose()?;
+    let args: Vec<String> = match picked {
+        Some(p) => args
+            .iter()
+            .map(|a| a.replace(PICK_PORT, &p.to_string()))
+            .collect(),
+        None => args.to_vec(),
+    };
     let mut child =
-        spawn_target_process(&req.target, ctx.ssh.as_ref(), command, args, cwd, env).await?;
+        spawn_target_process(&req.target, ctx.ssh.as_ref(), command, &args, cwd, env).await?;
     let (port_tx, mut port_rx) = mpsc::unbounded_channel::<(String, String)>();
     if let Some(out) = child.stdout.take() {
         let tx = port_tx.clone();
@@ -314,10 +334,10 @@ async fn spawn_tcp_listen_adapter(
     }
     drop(port_tx);
 
-    let mut found_port: Option<u16> = None;
+    let mut found_port = picked;
     let mut diag = String::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while tokio::time::Instant::now() < deadline {
+    while found_port.is_none() && tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_secs(3), port_rx.recv()).await {
             Ok(Some((_, line))) => {
                 if let Some(p) = parse_listening_port(&line) {
@@ -350,9 +370,20 @@ async fn spawn_tcp_listen_adapter(
 
     let (connect_host, connect_port) =
         resolve_target_endpoint(req, ctx, &guard, "127.0.0.1".into(), remote_port).await?;
-    let tcp = TcpStream::connect((connect_host.as_str(), connect_port))
-        .await
-        .map_err(|e| Error::Upstream(format!("connect DAP {connect_host}:{connect_port}: {e}")))?;
+    // A picked port is listening once the adapter has started: retry until then.
+    let mut attempts = if picked.is_some() { 150 } else { 1 };
+    let tcp = loop {
+        attempts -= 1;
+        match TcpStream::connect((connect_host.as_str(), connect_port)).await {
+            Ok(tcp) => break tcp,
+            Err(e) if attempts == 0 => {
+                return Err(Error::Upstream(format!(
+                    "connect DAP {connect_host}:{connect_port}: {e}"
+                )))
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
     let _ = tcp.set_nodelay(true);
     let (r, w) = tcp.into_split();
     Ok((
@@ -372,6 +403,11 @@ pub(super) async fn handshake_and_run(
 
     spawn_event_driver(Arc::clone(sessions), entry.clone(), wire.clone(), ev_rx);
 
+    // Without it an adapter may leave `memoryReference` off variables (the Memory view).
+    let mut initialize_args = initialize_args;
+    if let Some(o) = initialize_args.as_object_mut() {
+        o.insert("supportsMemoryReferences".into(), Value::Bool(true));
+    }
     let init_resp = wire.request("initialize", Some(initialize_args)).await?;
     let caps = init_resp.body.as_ref();
     let supports_config_done = caps
@@ -381,10 +417,13 @@ pub(super) async fn handshake_and_run(
         .and_then(|c| c.get("supportsTerminateRequest"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let supports_set_variable = caps
-        .and_then(|c| c.get("supportsSetVariable"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let cap = |k: &str| caps.and_then(|c| c.get(k)).and_then(Value::as_bool) == Some(true);
+    let supports_set_variable = cap("supportsSetVariable");
+    let supports_hot_swap = cap("supportsOttoHotSwap");
+    let (supports_read_memory, supports_disassemble) = (
+        cap("supportsReadMemoryRequest"),
+        cap("supportsDisassembleRequest"),
+    );
     let exception_filters: Vec<String> = caps
         .and_then(|c| c.get("exceptionBreakpointFilters"))
         .and_then(Value::as_array)
@@ -406,6 +445,9 @@ pub(super) async fn handshake_and_run(
     *entry.conn.write().unwrap_or_else(|e| e.into_inner()) = Some(active_conn.clone());
     entry.mutate_and_broadcast(|snap| {
         snap.supports_set_variable = supports_set_variable;
+        snap.supports_hot_swap = supports_hot_swap;
+        snap.supports_read_memory = supports_read_memory;
+        snap.supports_disassemble = supports_disassemble;
     });
 
     let mut launch_rx = wire
@@ -529,13 +571,7 @@ fn spawn_event_driver(
                     }
                 }
                 "stopped" => {
-                    let reason = ev
-                        .body
-                        .as_ref()
-                        .and_then(|b| b.get("reason"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("breakpoint")
-                        .to_string();
+                    let reason = stop_reason(ev.body.as_ref());
                     if entry.suppress_transient_pause.load(Ordering::SeqCst)
                         && matches!(reason.as_str(), "pause" | "halt" | "interrupt")
                     {
@@ -609,6 +645,16 @@ fn spawn_event_driver(
 /// Delve refuses a newer Go ("Version of Delve is too old for Go version 1.25.0
 /// (maximum supported version 1.24, …)"): a stable `tool_outdated:go:dap` prefix
 /// lets the UI offer "Update Delve" instead of the raw adapter text.
+/// A `stopped` event's reason. lldb-dap reports a Pause of an attached process (and any
+/// `kill -STOP`) as an `exception` "signal SIGSTOP": a pause, not a crash.
+fn stop_reason(body: Option<&Value>) -> String {
+    let field = |k: &str| body.and_then(|b| b.get(k)).and_then(Value::as_str);
+    match field("reason").unwrap_or("breakpoint") {
+        "exception" if field("description") == Some("signal SIGSTOP") => "pause".into(),
+        other => other.to_string(),
+    }
+}
+
 pub(crate) fn outdated_tool_message(msg: &str) -> Option<String> {
     let rest = msg
         .split("Version of Delve is too old for Go version")
@@ -634,5 +680,87 @@ mod outdated_tool_tests {
             Some("tool_outdated:go:dap — Delve is too old for Go 1.25. Update Delve.")
         );
         assert_eq!(super::outdated_tool_message("exec: no such file"), None);
+    }
+}
+
+#[cfg(test)]
+mod stop_reason_tests {
+    use serde_json::json;
+
+    #[test]
+    fn a_sigstop_stop_is_a_pause_and_a_real_exception_stays_one() {
+        let lldb_pause =
+            json!({ "reason": "exception", "description": "signal SIGSTOP", "threadId": 1 });
+        assert_eq!(super::stop_reason(Some(&lldb_pause)), "pause");
+        let crash =
+            json!({ "reason": "exception", "description": "EXC_BAD_ACCESS (code=1, address=0x0)" });
+        assert_eq!(super::stop_reason(Some(&crash)), "exception");
+        assert_eq!(
+            super::stop_reason(Some(&json!({ "reason": "step" }))),
+            "step"
+        );
+        assert_eq!(super::stop_reason(None), "breakpoint");
+    }
+}
+
+#[cfg(test)]
+mod listen_port_tests {
+    use std::collections::BTreeMap;
+
+    use tokio::io::AsyncReadExt;
+
+    use super::super::adapters::{DapAdapterTransport, PICK_PORT};
+    use super::super::session::SessionEntry;
+    use super::super::DapStartContext;
+    use super::connect_adapter_transport;
+    use crate::types::{IdeStartDebugReq, IdeTargetSpec};
+
+    /// Serves `hello` to the first client on the port it is given (argv[1], or
+    /// a free one it prints dlv-style), after a delay before it listens.
+    const SERVER: &str = "import socket, sys, time\n\
+        time.sleep(0.4)\n\
+        s = socket.socket()\n\
+        s.bind(('127.0.0.1', int(sys.argv[1]) if len(sys.argv) > 1 else 0))\n\
+        s.listen(1)\n\
+        if len(sys.argv) == 1: print('DAP server listening at: 127.0.0.1:%d' % s.getsockname()[1], flush=True)\n\
+        c, _ = s.accept()\n\
+        c.sendall(b'hello')\n\
+        c.recv(1)\n";
+
+    async fn first_bytes(args: Vec<String>) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let req = IdeStartDebugReq {
+            target: IdeTargetSpec::local(dir.path().to_string_lossy()),
+            ..Default::default()
+        };
+        let meta = ("s1".into(), "t".into(), "cpp".into(), "codelldb".into());
+        let entry = SessionEntry::new(1, meta, Vec::new(), req.clone(), DapStartContext::new());
+        let transport = DapAdapterTransport::TcpListen {
+            command: "python3".into(),
+            args: [vec!["-c".to_string(), SERVER.to_string()], args].concat(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            env: BTreeMap::new(),
+        };
+        let ctx = DapStartContext::new();
+        let (mut r, _w, _guard) =
+            connect_adapter_transport(&entry, "codelldb", transport, &req, &ctx)
+                .await
+                .unwrap();
+        let mut buf = [0u8; 5];
+        r.read_exact(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// CodeLLDB prints no port: Otto picks one, passes it and connects once the
+    /// adapter listens (it used to wait 15 s for a line and fail).
+    #[tokio::test]
+    async fn an_adapter_that_prints_no_port_listens_on_the_one_otto_picks() {
+        assert_eq!(first_bytes(vec![PICK_PORT.to_string()]).await, "hello");
+    }
+
+    /// dlv / js-debug print the port they bound: still read from that line.
+    #[tokio::test]
+    async fn an_adapter_that_prints_its_port_is_reached_there() {
+        assert_eq!(first_bytes(Vec::new()).await, "hello");
     }
 }

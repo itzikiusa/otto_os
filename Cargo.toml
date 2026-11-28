@@ -52,13 +52,14 @@ members = [
     "crates/otto-simulators",
     "crates/otto-containers",
     "crates/otto-media",
+    "crates/otto-jenkins",
 ]
 # Custom plugins are out-of-process sidecars installed at RUNTIME under
 # ~/otto-plugins (not workspace members, not compiled into the app). See
 # docs/superpowers/specs/2026-06-21-runtime-plugins-design.md.
 
 [workspace.package]
-version = "0.7.0"
+version = "0.7.1-rc.1"
 edition = "2021"
 license = "MIT"
 
@@ -113,6 +114,7 @@ otto-ide = { path = "crates/otto-ide" }
 otto-security = { path = "crates/otto-security" }
 otto-simulators = { path = "crates/otto-simulators" }
 otto-media = { path = "crates/otto-media" }
+otto-jenkins = { path = "crates/otto-jenkins" }
 
 # Tree-sitter repo map (otto-context). A coherent grammar set pinned to one
 # tree-sitter ABI; `ignore` walks the repo honoring .gitignore.

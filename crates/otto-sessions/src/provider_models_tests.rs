@@ -148,6 +148,16 @@ async fn unauthenticated_cli_stays_provisional_and_refreshes_after_login() {
         perms.set_mode(0o755);
         std::fs::set_permissions(b, perms).unwrap();
     }
+    // Signed in to agy and grok before (their files), failing until "login".
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join(".gemini/antigravity-cli/cache")).unwrap();
+    std::fs::write(
+        home.join(".gemini/antigravity-cli/cache/last_conversations.json"),
+        "{}",
+    )
+    .unwrap();
+    std::fs::create_dir_all(home.join(".grok")).unwrap();
+    std::fs::write(home.join(".grok/auth.json"), "{}").unwrap();
 
     *CACHE.lock().await = None;
     let probe = ModelProbe {
@@ -159,6 +169,7 @@ async fn unauthenticated_cli_stays_provisional_and_refreshes_after_login() {
         agy_program: Some(agy_bin.to_string_lossy().into_owned()),
         pi_program: Some(pi_bin.to_string_lossy().into_owned()),
         grok_program: Some(grok_bin.to_string_lossy().into_owned()),
+        home,
         ..Default::default()
     };
 
@@ -193,6 +204,39 @@ async fn unauthenticated_cli_stays_provisional_and_refreshes_after_login() {
     assert_eq!(after["agy"][0].id, "gemini-4-live");
     assert_eq!(after["pi"][0].id, "openai/gpt-live");
     assert_eq!(after["grok"][0].id, "grok-live");
+}
+
+/// Signed out, agy and grok start a browser sign-in from a background run
+/// (the owner got Google sign-in pages from daemons under a throwaway HOME):
+/// discovery never runs them there and settles on agy's built-in list. The
+/// fake records any run.
+#[cfg(unix)]
+#[tokio::test]
+async fn signed_out_agy_and_grok_are_never_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let fake = dir.path().join("fake-cli");
+    std::fs::write(
+        &fake,
+        format!("#!/bin/sh\necho \"$*\" >> '{}'\n", ran.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let program = Some(fake.to_string_lossy().into_owned());
+    let probe = ModelProbe {
+        families: vec![("agy".into(), "agy".into()), ("grok".into(), "grok".into())],
+        agy_program: program.clone(),
+        grok_program: program,
+        home: dir.path().join("home"),
+        ..Default::default()
+    };
+    let (models, incomplete) = discover_models_with_status(&probe).await;
+    assert!(!ran.exists(), "ran: {:?}", std::fs::read_to_string(&ran));
+    let ids = |m: &[ProviderModelOption]| m.iter().map(|o| o.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&models["agy"]), ids(&fallback_agy_models()));
+    assert!(!models.contains_key("grok"));
+    assert!(!incomplete, "signed out is settled, not re-asked every 3 s");
 }
 
 #[test]

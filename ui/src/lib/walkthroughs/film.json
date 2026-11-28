@@ -1,8 +1,8 @@
 {
-  "file": "otto-tour-20261126.mp4",
-  "poster": "otto-tour-20261126-poster.jpg",
-  "captions": "otto-tour-20261126.vtt",
-  "duration": 188.01,
+  "file": "otto-tour-20261128.mp4",
+  "poster": "otto-tour-20261128-poster.jpg",
+  "captions": "otto-tour-20261128.vtt",
+  "duration": 180.01,
   "chapters": [
     {
       "id": "intro",
@@ -16,132 +16,160 @@
       "section": "home",
       "title": "Home",
       "start": 8,
-      "duration": 6
+      "duration": 4
     },
     {
       "id": "command-bar",
       "section": "command-bar",
       "title": "The command bar",
-      "start": 14,
-      "duration": 8
+      "start": 12,
+      "duration": 4
+    },
+    {
+      "id": "sidebars",
+      "section": "getting-started",
+      "title": "One sidebar system",
+      "start": 16,
+      "duration": 12
     },
     {
       "id": "agents",
       "section": "agents",
       "title": "Agents",
-      "start": 22,
-      "duration": 12
+      "start": 28,
+      "duration": 6
     },
     {
       "id": "threads",
       "section": "threads",
       "title": "Threads",
       "start": 34,
-      "duration": 14
+      "duration": 6
     },
     {
       "id": "workflows",
       "section": "workflows",
       "title": "Workflows",
-      "start": 48,
+      "start": 40,
       "duration": 18
     },
     {
       "id": "personal-agents",
       "section": "personal-agents",
       "title": "Personal Agents",
-      "start": 66,
+      "start": 58,
       "duration": 6
     },
     {
       "id": "ide",
       "section": "ide",
       "title": "IDE (Beta)",
+      "start": 64,
+      "duration": 8
+    },
+    {
+      "id": "ide-languages",
+      "section": "ide",
+      "title": "Languages and trust",
       "start": 72,
-      "duration": 12
+      "duration": 8
+    },
+    {
+      "id": "debug-all",
+      "section": "ide",
+      "title": "Debug All Tests",
+      "start": 80,
+      "duration": 8
+    },
+    {
+      "id": "notebooks",
+      "section": "ide",
+      "title": "Jupyter notebooks",
+      "start": 88,
+      "duration": 8
+    },
+    {
+      "id": "security",
+      "section": "ide",
+      "title": "Security scans",
+      "start": 96,
+      "duration": 8
     },
     {
       "id": "agent-debug",
       "section": "ide",
       "title": "Debug with an agent",
-      "start": 84,
-      "duration": 12
+      "start": 104,
+      "duration": 8
     },
     {
       "id": "dbwatch",
       "section": "ide",
       "title": "DB Watch",
-      "start": 96,
+      "start": 112,
       "duration": 4
     },
     {
       "id": "git",
       "section": "git",
       "title": "Git and AI review",
-      "start": 100,
-      "duration": 8
+      "start": 116,
+      "duration": 6
     },
     {
       "id": "product",
       "section": "product",
       "title": "Product and Design Hall",
-      "start": 108,
-      "duration": 8
+      "start": 122,
+      "duration": 4
     },
     {
       "id": "vault",
       "section": "vault",
       "title": "Vault and Skills Lab",
-      "start": 116,
+      "start": 126,
       "duration": 4
     },
     {
       "id": "database",
       "section": "database",
       "title": "Database Explorer",
-      "start": 120,
-      "duration": 8
+      "start": 130,
+      "duration": 6
     },
     {
       "id": "infra",
       "section": "connections",
       "title": "Connections and cloud",
-      "start": 128,
-      "duration": 8
+      "start": 136,
+      "duration": 4
     },
     {
       "id": "insights",
       "section": "insights",
       "title": "Insights and Usage",
-      "start": 136,
-      "duration": 8
-    },
-    {
-      "id": "rooms",
-      "section": "rooms",
-      "title": "Rooms · collaborate and recap",
-      "start": 144,
-      "duration": 16
+      "start": 140,
+      "duration": 4
     },
     {
       "id": "phone",
       "section": "phone-and-remote",
-      "title": "Phone access",
-      "start": 160,
-      "duration": 8
+      "title": "On your phone",
+      "start": 144,
+      "duration": 16
     },
     {
       "id": "updates",
       "section": "desktop-app",
       "title": "Updates",
-      "start": 168,
+      "start": 160,
       "duration": 8
     },
     {
       "id": "outro",
       "section": "channels",
       "title": "Everywhere",
-      "start": 176,
+      "start": 168,
       "duration": 12
     }
   ]

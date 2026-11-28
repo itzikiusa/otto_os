@@ -44,3 +44,27 @@ export interface IdeDebugTarget {
   /** Why it could not be attached. */
   error?: string | null;
 }
+
+/** POST /ide/debug/sessions/{id}/memory (DAP `readMemory`). */
+export interface IdeDebugReadMemoryResp {
+  /** Address of the first byte. */
+  address: string;
+  /** Base64 bytes; `unreadable_bytes` more after them could not be read. */
+  data: string;
+  unreadable_bytes: number;
+}
+
+/** POST /ide/debug/sessions/{id}/disassemble (DAP `disassemble`). */
+export interface IdeDisassembledInstruction {
+  address: string;
+  instruction_bytes?: string | null;
+  instruction: string;
+  symbol?: string | null;
+  path?: string | null;
+  line?: number | null;
+}
+export interface IdeDebugDisassembleResp { instructions: IdeDisassembledInstruction[]; }
+
+/** GET /ide/debug/processes: the person's own local processes (root only). */
+export interface IdeProcessInfo { pid: number; name: string; command: string; }
+export interface IdeProcessListResp { processes: IdeProcessInfo[]; }

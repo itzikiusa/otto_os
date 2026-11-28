@@ -119,3 +119,38 @@ export const PhoneWorkflows: React.FC<{ frames: number }> = () => {
     </AbsoluteFill>
   );
 };
+
+/**
+ * The phone in 0.7.0 (captured at 390 px by the phone-nav shot): one header
+ * row, the list as the page with ‹ Back, and the one drawer. Two or three
+ * phones landing on successive beats.
+ */
+const SETS: Record<'phone-nav' | 'phone-db' | 'phone-menu', [string, string][]> = {
+  'phone-nav': [
+    ['capture/pn-list.jpg', 'One header row'],
+    ['capture/pn-item.jpg', 'An item, with ‹ Back'],
+    ['capture/pn-back.jpg', 'Back on the list'],
+  ],
+  'phone-db': [
+    ['capture/pn-db.jpg', '‹ Tables, the same Back'],
+    ['capture/pn-db-list.jpg', 'The list is the page'],
+  ],
+  'phone-menu': [
+    ['capture/pn-drawer.jpg', '☰ opens the drawer'],
+    ['capture/pn-menu.jpg', 'So does the Menu tab'],
+  ],
+};
+
+export const PhoneSet: React.FC<{ id: keyof typeof SETS; frames: number }> = ({ id }) => {
+  const f = useCurrentFrame();
+  const set = SETS[id];
+  const xs = set.length === 3 ? [180, 780, 1380] : [430, 1130];
+  const rots = set.length === 3 ? [-2.5, 0, 2.5] : [-2.5, 2.5];
+  return (
+    <AbsoluteFill>
+      {set.map(([src, label], i) => (
+        <Phone key={src} src={src} step={String(i + 1)} label={label} k={sp(f, beats(0.25 + i * 1.25), SNAP)} x={xs[i]} rot={rots[i]} />
+      ))}
+    </AbsoluteFill>
+  );
+};

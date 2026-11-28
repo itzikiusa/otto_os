@@ -100,6 +100,12 @@
     "otto_git_pr_review",
     "otto_git_status",
     "otto_instructions_propose",
+    "otto_jenkins_build_log",
+    "otto_jenkins_get_build",
+    "otto_jenkins_lint",
+    "otto_jenkins_list_controllers",
+    "otto_jenkins_list_jobs",
+    "otto_jenkins_steps",
     "otto_list_3d_jobs",
     "otto_list_3d_providers",
     "otto_list_agent_rooms",
@@ -445,6 +451,12 @@
     "otto_git_pr_review",
     "otto_git_status",
     "otto_instructions_propose",
+    "otto_jenkins_build_log",
+    "otto_jenkins_get_build",
+    "otto_jenkins_lint",
+    "otto_jenkins_list_controllers",
+    "otto_jenkins_list_jobs",
+    "otto_jenkins_steps",
     "otto_list_3d_jobs",
     "otto_list_3d_providers",
     "otto_list_agent_rooms",
@@ -616,6 +628,12 @@
     "otto_get_self_improvement_config",
     "otto_get_workflow",
     "otto_git_status",
+    "otto_jenkins_build_log",
+    "otto_jenkins_get_build",
+    "otto_jenkins_lint",
+    "otto_jenkins_list_controllers",
+    "otto_jenkins_list_jobs",
+    "otto_jenkins_steps",
     "otto_list_3d_jobs",
     "otto_list_3d_providers",
     "otto_list_audio_jobs",
@@ -5248,6 +5266,125 @@
         },
         "key": {
           "type": "string"
+        }
+      }
+    },
+    "otto_jenkins_list_controllers": {
+      "type": "object",
+      "properties": {}
+    },
+    "otto_jenkins_list_jobs": {
+      "type": "object",
+      "required": [
+        "controller_id"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "q": {
+          "type": "string"
+        },
+        "depth": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer"
+        }
+      }
+    },
+    "otto_jenkins_get_build": {
+      "type": "object",
+      "required": [
+        "controller_id",
+        "job",
+        "number"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string",
+          "description": "Full name, e.g. team/svc/main"
+        },
+        "number": {
+          "type": "integer"
+        }
+      }
+    },
+    "otto_jenkins_build_log": {
+      "type": "object",
+      "required": [
+        "controller_id",
+        "job",
+        "number"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string",
+          "description": "Full name, e.g. team/svc/main"
+        },
+        "number": {
+          "type": "integer"
+        },
+        "node": {
+          "type": "string"
+        },
+        "tail": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "max_bytes": {
+          "type": "integer"
+        }
+      }
+    },
+    "otto_jenkins_lint": {
+      "type": "object",
+      "required": [
+        "controller_id"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      }
+    },
+    "otto_jenkins_steps": {
+      "type": "object",
+      "required": [
+        "controller_id"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "q": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer"
         }
       }
     },
