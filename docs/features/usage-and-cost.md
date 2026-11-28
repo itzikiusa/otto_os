@@ -562,7 +562,9 @@ Signed out, agy and grok open a browser sign-in from a run like these, so Otto
 asks them only once they have signed in under the daemon's HOME: agy once
 `~/.gemini/antigravity-cli/cache/last_conversations.json` exists (agy keeps its
 token in the Keychain; that file appears after its first signed-in turn), grok
-once `~/.grok/auth.json` exists. The same rule holds for their model lists.
+once `~/.grok/auth.json` exists. The same rule holds for their model lists, so
+after signing in to agy the model picker keeps agy's built-in list until the
+first agy turn has run.
 
 Root also sees the machine's default CLI homes; everyone sees their own
 subscription profiles (Settings ▸ Providers). **Freshness:** a reading older
