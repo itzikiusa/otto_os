@@ -198,12 +198,18 @@ pub async fn replay(
         json.insert(name.clone(), text.as_str().into());
     }
     let body = serde_json::Value::Object(json).to_string();
-    c.post_form(
-        &format!("{}{number}/replay/run", job_path(job)),
-        &[("json".into(), body)],
-    )
-    .await?;
-    Ok(())
+    match c
+        .post_form(
+            &format!("{}{number}/replay/run", job_path(job)),
+            &[("json".into(), body)],
+        )
+        .await
+    {
+        // Jenkins answers the run with a redirect to the job: one the client
+        // does not follow (another origin) still means the replay was taken.
+        Ok(_) | Err(JenkinsError::Redirected(_)) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

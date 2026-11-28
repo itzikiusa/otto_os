@@ -117,9 +117,11 @@ pub struct ReplayTargets {
     pub why: String,
 }
 
+/// At most 200 jobs per level (a job past that is not offered here; the
+/// console's tree still pages to it).
 const TARGETS_TREE: &str = "jobs[name,_class,lastBuild[number,actions[remoteUrls]],\
     jobs[name,_class,lastBuild[number,actions[remoteUrls]],\
-    jobs[name,_class,lastBuild[number,actions[remoteUrls]]]]]";
+    jobs[name,_class,lastBuild[number,actions[remoteUrls]]]{0,200}]{0,200}]{0,200}";
 
 /// Pipeline jobs, their last build and the remotes it checked out (three
 /// levels: folder → multibranch → branch), in one request.
@@ -609,37 +611,51 @@ fn replayed_in(builds: &Value, queue: &Value, job: &str, base: u64, next: u64) -
     }
 }
 
-/// Replay, then look for the new build for up to ~10 s.
-pub async fn replay_and_follow(
+/// Replay `number` with `script`. `Ok` = Jenkins took it (audit it now);
+/// the value is the build number the replay should get at the earliest
+/// (the job's `nextBuildNumber` before, for [`follow_replayed`]).
+pub async fn post_replay(c: &JenkinsClient, job: &str, number: u64, script: &str) -> JResult<u64> {
+    let next = c
+        .get_json::<Value>(&format!("{}api/json?tree=nextBuildNumber", job_path(job)))
+        .await
+        .ok()
+        .and_then(|v| v.get("nextBuildNumber").and_then(Value::as_u64))
+        .unwrap_or(number + 1);
+    actions::replay(c, job, number, script, &[]).await?;
+    Ok(next)
+}
+
+/// Look for the replayed build (or its queue item) for up to ~10 s. Best
+/// effort AFTER the replay ran: a failed read ends the search with nothing
+/// found, never an error (one would invite a second, real replay).
+pub async fn follow_replayed(
     c: &JenkinsClient,
     job: &str,
     number: u64,
-    script: &str,
-) -> JResult<ReplayStarted> {
-    let next = c
-        .get_json::<Value>(&format!("{}api/json?tree=nextBuildNumber", job_path(job)))
-        .await?
-        .get("nextBuildNumber")
-        .and_then(Value::as_u64)
-        .unwrap_or(number + 1);
-    actions::replay(c, job, number, script, &[]).await?;
+    next: u64,
+) -> ReplayStarted {
     for _ in 0..20 {
-        let builds: Value = c
-            .get_json(&format!(
+        let builds = c
+            .get_json::<Value>(&format!(
                 "{}api/json?tree=builds[number,actions[causes[shortDescription]]]{{0,5}}",
                 job_path(job)
             ))
-            .await?;
-        let queue: Value = c
-            .get_json("queue/api/json?tree=items[id,task[url],actions[causes[shortDescription]]]")
-            .await?;
+            .await;
+        let queue = c
+            .get_json::<Value>(
+                "queue/api/json?tree=items[id,task[url],actions[causes[shortDescription]]]",
+            )
+            .await;
+        let (Ok(builds), Ok(queue)) = (builds, queue) else {
+            return ReplayStarted::default();
+        };
         let found = replayed_in(&builds, &queue, job, number, next);
         if found != ReplayStarted::default() {
-            return Ok(found);
+            return found;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    Ok(ReplayStarted::default())
+    ReplayStarted::default()
 }
 
 async fn run<S: JenkinsCtx>(
@@ -661,7 +677,8 @@ async fn run<S: JenkinsCtx>(
         .into());
     }
     let markers = deploy_markers(&req.script);
-    let started = replay_and_follow(&c, &req.job, req.number, &req.script).await?;
+    let next = post_replay(&c, &req.job, req.number, &req.script).await?;
+    // Jenkins replayed: the audit row comes first, whatever the reads after it do.
     audit(
         &ctx,
         &user,
@@ -672,12 +689,10 @@ async fn run<S: JenkinsCtx>(
             "base": req.number,
             "script_bytes": req.script.len(),
             "markers": markers.iter().map(|m| format!("{} line {}", m.kind, m.line)).collect::<Vec<_>>(),
-            "queue_id": started.queue_id,
-            "number": started.number,
         }),
     )
     .await;
-    Ok(Json(started))
+    Ok(Json(follow_replayed(&c, &req.job, req.number, next).await))
 }
 
 #[cfg(test)]

@@ -117,9 +117,8 @@ async fn an_edited_jenkinsfile_replays_against_the_jobs_build() {
         edited, form.main_script,
         "the fixture's Build stage changed"
     );
-    let started = replay::replay_and_follow(&c, APP, base, &edited)
-        .await
-        .unwrap();
+    let next = replay::post_replay(&c, APP, base, &edited).await.unwrap();
+    let started = replay::follow_replayed(&c, APP, base, next).await;
     let n = match (started.number, started.queue_id) {
         (Some(n), _) => n,
         (None, Some(q)) => loop {
@@ -152,7 +151,7 @@ async fn an_edited_jenkinsfile_replays_against_the_jobs_build() {
             .unwrap()
             .can_replay
     );
-    let refused = replay::replay_and_follow(&noreplay, APP, base, &edited)
+    let refused = replay::post_replay(&noreplay, APP, base, &edited)
         .await
         .unwrap_err();
     assert!(refused.to_string().contains("not replay it"), "{refused}");

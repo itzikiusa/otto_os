@@ -203,3 +203,98 @@ fn the_replayed_build_is_found_by_its_cause_and_number() {
         }
     );
 }
+
+/// A controller that takes the replay and then fails every read: the replay
+/// still counts (`post_replay` is Ok, so the route audits it) and the search
+/// for the new build ends with nothing found instead of an error.
+#[tokio::test]
+async fn a_failed_read_after_the_replay_is_not_an_error() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let posted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = posted.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut n = 0;
+                loop {
+                    let Ok(k) = s.read(&mut buf[n..]).await else {
+                        return;
+                    };
+                    n += k;
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let Some(end) = head.find("\r\n\r\n") else {
+                        if k == 0 {
+                            return;
+                        } else {
+                            continue;
+                        }
+                    };
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if n >= end + 4 + len || k == 0 {
+                        break;
+                    }
+                }
+                let line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let (status, body) = if line.starts_with("GET /job/team/job/app/4/replay/ ") {
+                    (
+                        "200 OK",
+                        r#"<form action="run"><textarea name="_.mainScript">pipeline {}</textarea></form>"#,
+                    )
+                } else if line.starts_with("POST /job/team/job/app/4/replay/run ") {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ("200 OK", "")
+                } else {
+                    ("500 Server Error", "boom")
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    let c = JenkinsClient::new(&crate::client::Target {
+        url: format!("http://127.0.0.1:{port}/"),
+        username: "u".into(),
+        token: "t".into(),
+        allow_private: true,
+        proxy: None,
+    })
+    .unwrap();
+    // nextBuildNumber failed too: the base's number + 1.
+    let next = post_replay(&c, "team/app", 4, "pipeline { agent any }")
+        .await
+        .unwrap();
+    assert_eq!(next, 5);
+    assert_eq!(
+        posted.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "replayed once"
+    );
+    let started = tokio::time::timeout(
+        Duration::from_secs(5),
+        follow_replayed(&c, "team/app", 4, next),
+    )
+    .await
+    .expect("a failed read ends the search at once");
+    assert_eq!(started, ReplayStarted::default());
+}
