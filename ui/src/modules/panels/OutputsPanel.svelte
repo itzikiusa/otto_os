@@ -419,10 +419,8 @@
     padding: 10px 10px 6px;
   }
   .section-title {
-    font-size: var(--fs-xs);
+    font-size: var(--fs-s);
     font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: .06em;
     color: var(--text-dim);
   }
   .count {

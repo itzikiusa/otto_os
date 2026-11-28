@@ -883,9 +883,8 @@
     align-items: center;
     gap: 6px;
     padding: 4px 8px;
-    font-size: var(--fs-xs);
-    text-transform: uppercase;
-    letter-spacing: .06em;
+    font-size: var(--fs-s);
+    font-weight: 600;
     color: var(--text-dim);
   }
   .hit-scan {

@@ -699,10 +699,8 @@
     display: flex;
     align-items: center;
     gap: 4px;
-    font-size: var(--fs-xs);
+    font-size: var(--fs-s);
     font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
     font-family: var(--font-mono);
     flex: 1;
     min-width: 0;
