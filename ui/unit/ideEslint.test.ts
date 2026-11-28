@@ -33,15 +33,24 @@ test('each package that lists eslint gets its own server; nothing above the proj
     '/mono/packages/b/package.json': '{"devDependencies":{"eslint":"^9"}}',
     '/mono/packages/c/package.json': '{"dependencies":{}}',
     '/package.json': '{"devDependencies":{"eslint":"^9"}}',
+    // A workspace hoists eslint to the root.
+    '/mono/node_modules/eslint/package.json': '{"name":"eslint"}',
   };
   const reads: string[] = [];
-  const read = async (dir: string) => { reads.push(dir); return files[`${dir === '/' ? '' : dir}/package.json`] ?? null; };
+  const read = async (path: string) => { reads.push(path.slice(0, path.lastIndexOf('/'))); return files[path] ?? null; };
   assert.equal(await eslintPackageDirFor('/mono/packages/a/src/deep/x.js', '/mono', read), '/mono/packages/a');
   assert.equal(await eslintPackageDirFor('/mono/packages/b/index.ts', '/mono/', read), '/mono/packages/b');
   reads.length = 0;
   assert.equal(await eslintPackageDirFor('/mono/packages/c/x.js', '/mono', read), null);
   assert.deepEqual(reads, ['/mono/packages/c', '/mono/packages', '/mono'], 'the walk stops at the project root');
   assert.equal(await eslintPackageDirFor('/elsewhere/x.js', '/mono', read), null);
+
+  // A fresh clone before `npm install`: package.json lists eslint, but there is no ESLint to run,
+  // so nothing dials (and no notice asks to trust the project for it).
+  delete files['/mono/node_modules/eslint/package.json'];
+  assert.equal(await eslintPackageDirFor('/mono/packages/a/src/deep/x.js', '/mono', read), null);
+  files['/mono/packages/a/node_modules/eslint/package.json'] = '{"name":"eslint"}';
+  assert.equal(await eslintPackageDirFor('/mono/packages/a/src/deep/x.js', '/mono', read), '/mono/packages/a');
 });
 
 test('ESLint problems carry the eslint source and 1-based positions', () => {

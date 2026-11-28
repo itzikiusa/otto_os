@@ -78,8 +78,8 @@ type CodeEditorLspOpts = {
 let eslintMod: typeof import('./cm-ide-eslint') | null = null;
 const packageJsonReads = new Map<string, { at: number; text: Promise<string | null> }>();
 
-function readPackageJson(root: string, dir: string): Promise<string | null> {
-  const path = `${dir}/package.json`;
+/** A file ESLint's attach rule reads (a package.json, node_modules/eslint's), cached 30 s; null when absent. */
+function readPackageFile(root: string, path: string): Promise<string | null> {
   const hit = packageJsonReads.get(path);
   if (hit && Date.now() - hit.at < 30_000) return hit.text;
   const text = api.get<{ content?: string }>(`/ide/fs/file?${new URLSearchParams({ kind: 'local', root, path })}`).then((r) => r.content ?? null, () => null);
@@ -93,7 +93,7 @@ async function attachEslint(opts: CodeEditorLspOpts, absFile: string, comp: Comp
   if (opts.connId || !opts.ideMode || !auth.isRoot || !eslintLanguageId(absFile)) return;
   const caps = await getLspCapabilities(false);
   if (!caps?.servers.some((s) => s.lang === 'eslint' && s.available)) return;
-  if (!(await eslintPackageDirFor(absFile, opts.rootPath, (dir) => readPackageJson(opts.rootPath, dir))) || !opts.isCurrent()) return;
+  if (!(await eslintPackageDirFor(absFile, opts.rootPath, (path) => readPackageFile(opts.rootPath, path))) || !opts.isCurrent()) return;
   const m = (eslintMod ??= await import('./cm-ide-eslint'));
   if (!opts.isCurrent()) return;
   const token = getToken();

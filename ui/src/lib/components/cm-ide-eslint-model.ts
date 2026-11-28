@@ -35,21 +35,24 @@ export function packageListsEslint(text: string | null): boolean {
 }
 
 /** The package an ESLint server lints `file` under: the nearest directory at or above it,
- *  never above `projectRoot`, whose package.json lists eslint (the daemon checks the same
- *  and that node_modules/eslint is installed). `readPackageJson(dir)` is null when absent. */
+ *  never above `projectRoot`, whose package.json lists eslint, once node_modules/eslint is
+ *  installed there or in an ancestor inside the project (the daemon's rule, eslint.rs).
+ *  `readFile(path)` is null when absent. */
 export async function eslintPackageDirFor(
   file: string,
   projectRoot: string,
-  readPackageJson: (dir: string) => Promise<string | null>,
+  readFile: (path: string) => Promise<string | null>,
 ): Promise<string | null> {
   const root = projectRoot.replace(/\/+$/, '') || '/';
   if (!file.startsWith(`${root === '/' ? '' : root}/`)) return null;
-  let dir = file.slice(0, file.lastIndexOf('/'));
-  for (;;) {
-    if (packageListsEslint(await readPackageJson(dir))) return dir;
-    if (dir === root || dir.length <= root.length) return null;
-    dir = dir.slice(0, dir.lastIndexOf('/')) || '/';
+  const up = (dir: string): string | null => (dir === root || dir.length <= root.length ? null : dir.slice(0, dir.lastIndexOf('/')) || '/');
+  let pkg: string | null = file.slice(0, file.lastIndexOf('/'));
+  while (pkg && !packageListsEslint(await readFile(`${pkg}/package.json`))) pkg = up(pkg);
+  // Before `npm install` there is no ESLint to run: no socket, and no trust notice for it.
+  for (let dir: string | null = pkg; dir; dir = up(dir)) {
+    if ((await readFile(`${dir}/node_modules/eslint/package.json`)) != null) return pkg;
   }
+  return null;
 }
 
 export interface RawEslintDiagnostic {
