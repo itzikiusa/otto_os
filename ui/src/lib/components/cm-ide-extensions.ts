@@ -53,6 +53,7 @@ import {
   type IdeInlineRefactorHint,
 } from './cm-ide-refactor.ts';
 import { readIdeEditorPreferences } from './cm-ide-theme.ts';
+import { ideVimExtension } from './cm-ide-vim.ts';
 import { isIdeManifestPath } from './cm-ide-manifest.ts';
 import {
   breakpointAppearance, mapBreakpointLines, pendingBreakpointMoves, sameBreakpointLines, selectedFrameMark, shouldMapBreakpoints,
@@ -259,7 +260,7 @@ export interface CreateIdeExtensionsOptions {
   pausedLine: number | null; inlineValues: IdeInlineValue[]; peerCursors: PeerCursorInput[];
   diskSavedContent?: string | null; savedContent?: string | null; baselineSource?: IdeDiffBaselineSource;
   blameByLine?: Record<number, string> | null;
-  keymapPreset: 'jetbrains' | 'standard'; getCallbacks: () => IdeEditorCallbacks & IdeDebugEditorCallbacks;
+  keymapPreset: 'jetbrains' | 'standard' | 'vim'; getCallbacks: () => IdeEditorCallbacks & IdeDebugEditorCallbacks;
   selectedFrameLine?: number | null;
 }
 
@@ -682,6 +683,7 @@ export function createIdeExtensions(opts: CreateIdeExtensionsOptions): Extension
   const isManifest = isIdeManifestPath(fPath);
 
   return [
+    opts.keymapPreset === 'vim' ? ideVimExtension(() => opts.getCallbacks().onSave?.()) : [],
     ideEditorTheme, debugField, peersField, ideCompactExtension(),
     createIdeRefactorExtensions({
       filePath: fPath,
@@ -716,6 +718,6 @@ export function createIdeExtensions(opts: CreateIdeExtensionsOptions): Extension
     }),
     ...(isCsv ? [createIdeCsvExtension(fPath)] : []),
     ...(isShell ? [createShellVarHighlightExtension()] : []),
-    buildIdeKeymap(opts.keymapPreset, opts.getCallbacks, fPath, opts.language),
+    buildIdeKeymap(opts.keymapPreset === 'standard' ? 'standard' : 'jetbrains', opts.getCallbacks, fPath, opts.language),
   ];
 }
