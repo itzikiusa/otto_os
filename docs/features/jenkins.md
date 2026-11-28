@@ -105,3 +105,41 @@ about 20 MiB in the IDE and 35 MiB holding a 3,005-line Jenkinsfile
 (design budget 60 MiB); a change plus a full outline of that file answers in
 about 24 ms; a save with a broken `steps` shows the linter's error in about
 0.8 s.
+
+## Pipeline advice rules (in the editor)
+
+The Jenkinsfile server checks six rules from Jenkins' own guides as you
+type (`otto-jenkins` module `rules`; a file with a syntax error gets none
+until its brackets close). Each finding shows in Problems and the gutter
+with its rule ID (`Jenkinsfile · JX001`); the editor and gutter tooltips
+link the ID to the guide it comes from. ⌥⏎ (or Problems → Apply Quick Fix)
+offers its fix:
+
+| ID | Finds | Fix |
+|---|---|---|
+| JX001 | A credential variable (`environment { X = credentials(…) }`, its `_USR` / `_PSW`, a `withCredentials` variable) interpolated by Groovy into a `sh` / `bat` / `powershell` / `pwsh` script | **Use a single-quoted script**: `"…${TOKEN}…"` → `'…${TOKEN}…'`, so the shell reads it from the environment. Offered only when every interpolation is an environment variable (`env.X`, `params.X`, an `environment` / `withCredentials` / `withEnv` name); otherwise the message explains `withEnv` |
+| JX002 | `params.X` interpolated into such a script (injection) | The same conversion, `params.X` → `$X` |
+| JX003 | A Declarative pipeline with no `timeout` in `options`, unless every stage has one (its own `options`, all its nested stages, or steps all inside a `timeout { }` step) | Add `timeout(time: 1, unit: 'HOURS')` to `options` (a new `options` block after `agent` when there is none) |
+| JX005 | An image with no tag or tagged `latest` in `agent { docker … }`, `docker.image('…')` or an agent pod's YAML (`kubernetes { yaml … }`) | **Pin to its current digest**: the IDE asks the daemon (`GET /jenkins/image-digest`), which reads the digest from the image's public registry under netguard Strict (anonymous token, no credentials; a private or local registry is refused with the reason), and writes `node@sha256:…` |
+| JX008 | Two or more consecutive `sh` (or `echo`) steps with the same options (nothing, not even a comment, between them; never `returnStdout` / `returnStatus`) | Merge them into one `sh '''…'''` (`"""…"""` for GStrings; one `echo` with `\n`); a mix of plain and GString scripts gets the finding without a fix |
+| JX009 | A Declarative pipeline with no `buildDiscarder` anywhere | Add `buildDiscarder(logRotator(numToKeepStr: '30'))` to `options` |
+
+JX003 and JX009 are for Declarative pipelines only. JX008 is information, the
+others warnings.
+
+**Suppress** a finding with a reason in a comment on its line or the line
+above: `// otto-ignore JX003: bounded by the folder's timeout` (several IDs:
+`JX001, JX002: …`). Without a reason nothing is suppressed. ⌥⏎ →
+**Suppress JX003 here** writes the comment; type the reason after the colon.
+
+Every fix's output was checked with the sandbox controller's linter
+(`cargo test -p otto-jenkins --test sandbox_rules`). The sandbox has no
+Docker Pipeline or Kubernetes plugin, so its linter refuses `agent { docker }`
+and `agent { kubernetes }` whatever the image; those two forms are covered
+by unit tests. With credentials interpolated, Jenkins itself warns in the
+console ("Warning: A secret was passed to "sh" using Groovy String
+interpolation, which is insecure."); after the fix the warning is gone and
+the value is still masked.
+
+The project-wide **Security → Pipeline rules** source (baseline, SARIF,
+schedules) and the other JX rules come in a later release.
