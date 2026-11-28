@@ -21,7 +21,8 @@ use crate::types::{
 
 #[allow(clippy::disallowed_methods)] // a test's scratch directory
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("otto-cov-test-{name}-{}", std::process::id()));
+    // One fixed directory per test (recreated each run), so runs leave nothing growing.
+    let dir = std::env::temp_dir().join(format!("otto-cov-test-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
