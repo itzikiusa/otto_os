@@ -33,8 +33,33 @@ async function filmed(page: Page, call: () => Promise<Out>, button: string, name
   return out;
 }
 
+// The temp dirs stay off camera (the same rule as scripts/lib/recorder.mjs HIDE_TEMP_PATHS).
+const HIDE_TEMP_PATHS = (): void => {
+  const bad = /\/var\/folders\/|otto-tour-/;
+  const hide = (n: Node): void => {
+    const e = n.parentElement;
+    if (e && bad.test(n.textContent ?? '')) e.style.setProperty('visibility', 'hidden', 'important');
+  };
+  const scan = (root: Node): void => {
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) hide(n);
+  };
+  const start = () => {
+    scan(document.body);
+    new MutationObserver((ms) => {
+      for (const m of ms) {
+        if (m.type === 'characterData') hide(m.target);
+        for (const a of m.addedNodes) if (a.nodeType === 3) hide(a); else if (a.nodeType === 1) scan(a);
+      }
+    }).observe(document.body, { subtree: true, childList: true, characterData: true });
+  };
+  if (document.body) start();
+  else addEventListener('DOMContentLoaded', start);
+};
+
 test('film: an agent debugs the orders service while the person watches', async ({ page }) => {
   test.setTimeout(600_000);
+  await page.addInitScript(HIDE_TEMP_PATHS);
   await page.setViewportSize({ width: 1600, height: 900 });
   const bp1 = lineOf('main.go', 'id, err := insertOrder(');
   const bp2 = lineOf('main.go', 'if err := redisSetEx(');

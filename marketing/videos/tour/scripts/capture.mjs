@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 import { client, startStack, storageState, UI, PORT } from './lib/stack.mjs';
 import { seedAll, clearCredentialNotices } from './lib/seed.mjs';
 import { writeTranscripts } from './lib/transcripts.mjs';
-import { CURSOR_SCRIPT } from './lib/recorder.mjs';
+import { CURSOR_SCRIPT, HIDE_TEMP_PATHS } from './lib/recorder.mjs';
 import { SHOTS } from './lib/shots.mjs';
 
 const tour = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -47,7 +47,7 @@ const META = join(CACHE, 'stack.json');
 // ── demo containers ─────────────────────────────────────────────────────────
 const DOCKER = [
   {
-    key: 'mysql', name: 'otto-tour-mariadb', image: 'mariadb:11.8.4', port: 13811, inner: 3306,
+    key: 'mysql', name: 'otto-tour-mariadb', image: 'mariadb:11.8.9', port: 13811, inner: 3306,
     args: ['-e', 'MARIADB_ROOT_PASSWORD=rootpw', '-e', 'MARIADB_DATABASE=shopdb', '-e', 'MARIADB_USER=otto', '-e', 'MARIADB_PASSWORD=ottopw', '-v', `${join(tour, 'scripts/demo-db/mysql')}:/docker-entrypoint-initdb.d:ro`],
     ready: ['mariadb', '-uotto', '-pottopw', 'shopdb', '-e', 'SELECT COUNT(*) FROM order_items'],
   },
@@ -246,6 +246,7 @@ async function newContext(browser, meta, { scheme = 'dark', viewport = VIEW, dpr
     ]),
   });
   await ctx.addInitScript(CURSOR_SCRIPT);
+  await ctx.addInitScript(HIDE_TEMP_PATHS);
   // Hide scrollbars + the blinking caret jitter for cleaner footage.
   await ctx.addInitScript(() => {
     const css = '::-webkit-scrollbar{width:0!important;height:0!important}';

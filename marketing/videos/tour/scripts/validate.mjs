@@ -62,20 +62,24 @@ const peak = Number(summary.match(/Peak:\s+(-?[\d.]+) dBFS/)[1]);
 assert(Math.abs(lufs + 16) < 1, `integrated loudness ${lufs} LUFS, expected −16`);
 assert(peak <= -1, `true peak ${peak} dBFS, expected ≤ −1`);
 
-// Rooms: the clips are the genuine capture (real recap evidence, no runtime errors).
-const rooms = join(tour, 'public/capture/rooms');
-const provenance = json(join(rooms, 'provenance.json'));
-assert.deepEqual(provenance.runtimeErrors, []);
-if (provenance.reused) {
-  // Cut from the published capture (scripts/reuse-rooms.mjs): it must be the
-  // exact movie whose recap evidence rooms-validation.md records.
-  const recorded = readFileSync(join(tour, 'script/rooms-validation.md'), 'utf8').match(/^SHA-256: `([0-9a-f]{64})`/m)?.[1];
-  assert.equal(provenance.sha256, recorded, 'reused Rooms footage is not the validated capture');
-} else {
-  const evidence = json(join(rooms, 'recap-evidence.json'));
-  assert.equal(evidence.metadata.summary_status, 'ready');
-  assert(evidence.draft.decisions.length && evidence.draft.actions.length);
+// Rooms (only when the edit has a Rooms chapter): the clips are the genuine capture.
+const hasRooms = timing.chapters.some((c) => c.id === 'rooms');
+if (hasRooms) {
+  // Real recap evidence, no runtime errors.
+  const rooms = join(tour, 'public/capture/rooms');
+  const provenance = json(join(rooms, 'provenance.json'));
+  assert.deepEqual(provenance.runtimeErrors, []);
+  if (provenance.reused) {
+    // Cut from the published capture (scripts/reuse-rooms.mjs): it must be the
+    // exact movie whose recap evidence rooms-validation.md records.
+    const recorded = readFileSync(join(tour, 'script/rooms-validation.md'), 'utf8').match(/^SHA-256: `([0-9a-f]{64})`/m)?.[1];
+    assert.equal(provenance.sha256, recorded, 'reused Rooms footage is not the validated capture');
+  } else {
+    const evidence = json(join(rooms, 'recap-evidence.json'));
+    assert.equal(evidence.metadata.summary_status, 'ready');
+    assert(evidence.draft.decisions.length && evidence.draft.actions.length);
+  }
 }
 
 const mb = (statSync(join(out, film.file)).size / 1048576).toFixed(1);
-console.log(`PASS: ${film.file} ${film.duration.toFixed(2)}s, ${mb} MiB, 1080p30 H.264/AAC, ${film.chapters.length} chapters on the bar grid, ${stamps.length} captions, ${lufs} LUFS / ${peak} dBTP, genuine Rooms evidence.`);
+console.log(`PASS: ${film.file} ${film.duration.toFixed(2)}s, ${mb} MiB, 1080p30 H.264/AAC, ${film.chapters.length} chapters on the bar grid, ${stamps.length} captions, ${lufs} LUFS / ${peak} dBTP${hasRooms ? ', genuine Rooms evidence' : ''}.`);

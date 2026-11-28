@@ -9,9 +9,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { agentStep, cancelStarted, chain, createWorkflow, node, startRun, waitRun, settled, needsYou, wfApi, type WfApi } from 'UI_E2E/workflowsFixture';
-import { openRun, runRow, stepRow, selectStep } from 'UI_E2E/workflowsUi';
+import { canvasNode, openRun, runRow, stepRow } from 'UI_E2E/workflowsUi';
 // @ts-expect-error plain ESM helper of the tour pipeline
-import { record, CURSOR_SCRIPT } from 'TOUR_LIB/recorder.mjs';
+import { record, CURSOR_SCRIPT, HIDE_TEMP_PATHS } from 'TOUR_LIB/recorder.mjs';
 
 const FILM = process.env.OTTO_TOUR_FILM_DIR!;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -72,6 +72,9 @@ test('film: Workflows', async ({ page, browser }) => {
 
   await page.addInitScript((ws) => { localStorage.setItem('otto_workspace', ws as string); }, api.ws);
   await page.addInitScript(CURSOR_SCRIPT);
+  // The machine's temp dir stays off camera; run with TMPDIR=/private/tmp/acme-wf/
+  // so the prompts' paths (the reviewers' writable root) can show.
+  await page.addInitScript(HIDE_TEMP_PATHS);
 
   // ── The workflows ──────────────────────────────────────────────────────
   const review = { reviewers: LENSES.map((lens, i) => ({ lens, provider: i % 2 ? 'codex' : 'claude' })), mode: 'fan_out', threshold: 0 };
@@ -128,7 +131,8 @@ test('film: Workflows', async ({ page, browser }) => {
   await waitRun(api, ids.prRun, (r) => r.nodes.some((n) => n.node_id === 'review' && n.status === 'running'), 120_000);
   await openRun(page, ids.pr, ids.prRun, 'review');
   await expect(page.getByTestId('wf-run-orbit')).toBeVisible({ timeout: 20_000 });
-  await waitRun(api, ids.prRun, (r) => (r.nodes.find((n) => n.node_id === 'review')?.children?.length ?? 0) >= 12, 60_000);
+  // In 0.7.0 the twelve reviewers never list at once: wait for the first six.
+  await waitRun(api, ids.prRun, (r) => (r.nodes.find((n) => n.node_id === 'review')?.children?.length ?? 0) >= 6, 60_000);
   await sleep(2500);
   const rec = await record(page);
   await sleep(4000);
@@ -145,6 +149,7 @@ test('film: Workflows', async ({ page, browser }) => {
   const phone = await browser.newContext({ baseURL: process.env.OTTO_TOUR_BASE_URL, storageState: process.env.OTTO_TOUR_STATE, viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, colorScheme: 'dark' });
   const ph = await phone.newPage();
   await ph.addInitScript((ws) => { localStorage.setItem('otto_workspace', ws as string); }, api.ws);
+  await ph.addInitScript(HIDE_TEMP_PATHS);
   await openRun(ph, ids.pr, ids.prRun);
   await sleep(2500);
   await snap(ph, 'wf-phone-run');
@@ -175,7 +180,9 @@ test('film: Workflows', async ({ page, browser }) => {
   await page.goto('/#/workflows/' + ids.pr);
   await expect(page.getByTestId('wf-editor-canvas')).toBeVisible({ timeout: 20_000 });
   await sleep(1500);
-  await selectStep(page, 'context');
+  // The step's inspector is the editor's detail pane (0.7.0 has two wf-inspector nodes: the pane and its body).
+  await canvasNode(page, 'context').getByRole('button').first().click();
+  await expect(page.getByTestId('wf-inspector').first()).toBeVisible({ timeout: 10_000 });
   await page.getByTestId('wf-step-model').click();
   const picker = page.getByTestId('model-picker');
   await expect(picker).toBeVisible();
