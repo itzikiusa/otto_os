@@ -290,6 +290,8 @@ struct Mux {
     clients: BTreeMap<u64, Client>,
     pending: HashMap<u64, (u64, Value)>,
     server_reqs: HashMap<String, (u64, Value)>,
+    /// The client whose `workspace/executeCommand` went out last: the command's edit is its.
+    exec_client: Option<u64>,
     init: Init,
     initialized_sent: bool,
     docs: HashMap<String, usize>,
@@ -336,6 +338,7 @@ impl Mux {
             clients: BTreeMap::new(),
             pending: HashMap::new(),
             server_reqs: HashMap::new(),
+            exec_client: None,
             init: Init::NotStarted,
             initialized_sent: false,
             docs: HashMap::new(),

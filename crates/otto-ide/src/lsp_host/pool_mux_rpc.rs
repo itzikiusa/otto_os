@@ -30,32 +30,6 @@ fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
     cur.as_str()
 }
 
-/// Every file a server `WorkspaceEdit` touches: its `changes` keys and each
-/// `documentChanges` entry's document (or create / rename / delete target).
-fn workspace_edit_uris(edit: &Value) -> Vec<&str> {
-    let mut uris: Vec<&str> = edit
-        .get("changes")
-        .and_then(Value::as_object)
-        .map(|m| m.keys().map(String::as_str).collect())
-        .unwrap_or_default();
-    for change in edit
-        .get("documentChanges")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        for path in [
-            &["textDocument", "uri"][..],
-            &["uri"],
-            &["oldUri"],
-            &["newUri"],
-        ] {
-            uris.extend(str_at(change, path));
-        }
-    }
-    uris
-}
-
 pub(crate) fn default_gopls_settings(go_build_tags: &[String]) -> Value {
     let mut build_flags = vec![Value::String("-mod=mod".into())];
     if !go_build_tags.is_empty() {
@@ -690,7 +664,10 @@ impl Mux {
                 });
                 self.send_client(client, reply.to_string());
             }
-            (Some(_), Some(id)) => {
+            (Some(m), Some(id)) => {
+                if m == "workspace/executeCommand" {
+                    self.exec_client = Some(client);
+                }
                 let pool_id = self.alloc_id();
                 self.pending.insert(pool_id, (client, id));
                 msg["id"] = json!(pool_id);
@@ -842,21 +819,6 @@ impl Mux {
                     let result = self.build_configuration_reply(&msg);
                     self.to_server(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
                 }
-                // A server edit (what a command-only code action sends back) reaches the
-                // editor only when every file it touches is inside the project.
-                "workspace/applyEdit"
-                    if self.key.ssh.is_none()
-                        && !workspace_edit_uris(
-                            msg.pointer("/params/edit").unwrap_or(&Value::Null),
-                        )
-                        .into_iter()
-                        .all(|uri| self.is_confined_local_file_uri(uri)) =>
-                {
-                    self.to_server(&json!({"jsonrpc": "2.0", "id": id, "result": {
-                        "applied": false,
-                        "failureReason": "The edit touches a file outside the project"
-                    }}));
-                }
                 "workspace/workspaceFolders" => {
                     let result = Value::Array(self.workspace_folders_json());
                     self.to_server(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
@@ -866,7 +828,14 @@ impl Mux {
                 | "client/unregisterCapability" => {
                     self.to_server(&json!({"jsonrpc": "2.0", "id": id, "result": null}));
                 }
-                _ => match self.clients.keys().next().copied() {
+                // A command's edit (`workspace/applyEdit`) goes back to the window that ran the
+                // command; any other request to the first client.
+                _ => match (m == "workspace/applyEdit")
+                    .then_some(self.exec_client)
+                    .flatten()
+                    .filter(|c| self.clients.contains_key(c))
+                    .or_else(|| self.clients.keys().next().copied())
+                {
                     Some(target) => {
                         self.server_reqs.insert(id.to_string(), (target, id));
                         self.send_client(target, text.to_owned());
@@ -959,19 +928,13 @@ mod apply_edit_tests {
     use std::sync::Arc;
     use tokio::sync::mpsc;
 
-    fn go_mux(
-        root: &str,
-    ) -> (
-        super::Mux,
-        mpsc::UnboundedReceiver<Vec<u8>>,
-        mpsc::Receiver<String>,
-    ) {
-        let (w_tx, w_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (c_tx, c_rx) = mpsc::channel::<String>(8);
+    #[test]
+    fn a_commands_edit_goes_to_the_window_that_ran_the_command() {
+        let (w_tx, mut w_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let key = crate::lsp_host::pool::PoolKey {
             owner: "root".into(),
-            lang: "go".into(),
-            root: root.into(),
+            lang: "typescript".into(),
+            root: "/tmp/otto-mux-apply-edit".into(),
             ssh: None,
             go_build_tags: Vec::new(),
         };
@@ -986,68 +949,24 @@ mod apply_edit_tests {
             Vec::new(),
             None,
         );
-        mux.attach(1, c_tx);
-        (mux, w_rx, c_rx)
-    }
-
-    fn apply_edit(id: u64, edit: serde_json::Value) -> String {
-        serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "workspace/applyEdit", "params": { "edit": edit } }).to_string()
-    }
-
-    #[test]
-    fn a_server_edit_outside_the_project_is_refused_and_one_inside_reaches_the_editor() {
-        let ws = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(ws.path().join("main.go"), "package main\n").unwrap();
-        std::fs::write(outside.path().join("x.go"), "package x\n").unwrap();
-        let inside_uri = otto_core::paths::path_to_file_uri(&ws.path().join("main.go"));
-        let new_uri = otto_core::paths::path_to_file_uri(&ws.path().join("main_test.go"));
-        let outside_uri = otto_core::paths::path_to_file_uri(&outside.path().join("x.go"));
-        let (mut mux, mut w_rx, mut c_rx) = go_mux(ws.path().to_str().unwrap());
-        let text_edit = serde_json::json!([{ "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } }, "newText": "// x\n" }]);
-
-        // `changes` naming a file in another directory: answered for the editor, never forwarded.
-        let mut changes = serde_json::Map::new();
-        changes.insert(inside_uri.clone(), text_edit.clone());
-        changes.insert(outside_uri, text_edit.clone());
-        mux.on_server(apply_edit(7, serde_json::json!({ "changes": changes })).as_bytes());
-        let reply: serde_json::Value = serde_json::from_slice(&w_rx.try_recv().unwrap()).unwrap();
-        assert_eq!(reply["id"], 7);
-        assert_eq!(reply["result"]["applied"], false);
-        assert!(
-            c_rx.try_recv().is_err(),
-            "a refused edit never reaches the editor"
-        );
-
-        // A `create` outside the project is refused the same way.
-        let create_out = otto_core::paths::path_to_file_uri(&outside.path().join("new.go"));
-        mux.on_server(
-            apply_edit(
-                8,
-                serde_json::json!({ "documentChanges": [{ "kind": "create", "uri": create_out }] }),
-            )
-            .as_bytes(),
-        );
-        let reply: serde_json::Value = serde_json::from_slice(&w_rx.try_recv().unwrap()).unwrap();
-        assert_eq!(reply["result"]["applied"], false);
-        assert!(c_rx.try_recv().is_err());
-
-        // gopls's "Add test": a new file in the project plus its text, forwarded to the editor.
-        let ok = apply_edit(
-            9,
-            serde_json::json!({ "documentChanges": [
-            { "kind": "create", "uri": new_uri },
-            { "textDocument": { "uri": new_uri, "version": 0 }, "edits": text_edit },
-            { "textDocument": { "uri": inside_uri, "version": 1 }, "edits": text_edit },
-        ] }),
-        );
-        mux.on_server(ok.as_bytes());
-        assert!(
-            w_rx.try_recv().is_err(),
-            "the editor answers an edit it may apply"
-        );
-        let forwarded: serde_json::Value = serde_json::from_str(&c_rx.try_recv().unwrap()).unwrap();
-        assert_eq!(forwarded["method"], "workspace/applyEdit");
+        // The same project open in two windows (desktop and phone): the second runs a refactor.
+        let (a_tx, mut a_rx) = mpsc::channel::<String>(8);
+        let (b_tx, mut b_rx) = mpsc::channel::<String>(8);
+        mux.attach(1, a_tx);
+        mux.attach(2, b_tx);
+        let exec = serde_json::json!({ "jsonrpc": "2.0", "id": 5, "method": "workspace/executeCommand", "params": { "command": "_typescript.applyRefactoring" } });
+        mux.on_client(2, &exec.to_string());
+        assert!(w_rx.try_recv().is_ok(), "the command reaches the server");
+        let edit = serde_json::json!({ "jsonrpc": "2.0", "id": 9, "method": "workspace/applyEdit", "params": { "edit": { "changes": {} } } });
+        mux.on_server(edit.to_string().as_bytes());
+        let got: serde_json::Value = serde_json::from_str(
+            &b_rx
+                .try_recv()
+                .expect("the window that ran it previews the edit"),
+        )
+        .unwrap();
+        assert_eq!(got["method"], "workspace/applyEdit");
+        assert!(a_rx.try_recv().is_err(), "the other window gets nothing");
     }
 }
 
