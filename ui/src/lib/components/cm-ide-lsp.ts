@@ -407,7 +407,7 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
       ...defaults,
       window: { ...defaults?.window, workDoneProgress: true },
       // A command-only code action's edit comes back as `workspace/applyEdit` (a new file as `create`).
-      workspace: { ...defaults?.workspace, applyEdit: true, workspaceEdit: { documentChanges: true, resourceOperations: ['create'] } },
+      workspace: { ...defaults?.workspace, inlayHint: { refreshSupport: true }, codeLens: { refreshSupport: true }, applyEdit: true, workspaceEdit: { documentChanges: true, resourceOperations: ['create'] } },
       textDocument: {
         ...defaults?.textDocument,
         synchronization: {
