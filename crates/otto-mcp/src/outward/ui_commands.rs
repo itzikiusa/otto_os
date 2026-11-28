@@ -331,6 +331,8 @@ const DENIED_ENV_PREFIXES: &[&str] = &[
     "JAVA_",
     "_JAVA_",
     "JDK_",
+    // JetBrains launchers (kotlin-lsp) take JVM flags (a -javaagent) from IJ_JAVA_OPTIONS.
+    "IJ_",
     "CARGO_",
     "GIT_",
     "BUN_",

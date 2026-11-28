@@ -335,6 +335,13 @@ pub(crate) fn apply_language_memory_caps(
         "kotlin" if cmd_name.ends_with("kotlin-lsp") => {
             let system = lsp_root_cache_dir("kotlin-lsp", root);
             command.arg(format!("--system-path={}", system.display()));
+            // Its launcher's own -Xmx2048m held 2.1-2.5 GiB RSS on a small Gradle project,
+            // over the pool's whole 1.2 GiB budget; a 1 GiB heap held 0.8-0.95 GiB (jdtls
+            // gets 768m). The launcher reads JVM flags from IJ_JAVA_OPTIONS.
+            let existing = inherited.get("IJ_JAVA_OPTIONS").map_or("", String::as_str);
+            if !existing.contains("-Xmx") {
+                command.env("IJ_JAVA_OPTIONS", format!("{existing} -Xmx1024m").trim());
+            }
         }
         "typescript" | "javascript" | "svelte" | "vue" | "angular" | "shell" | "css" | "html" => {
             set_node_heap_cap(command, inherited);

@@ -525,6 +525,36 @@ fn kotlin_lsp_gets_a_system_path_per_root() {
 }
 
 #[test]
+fn kotlin_lsp_heap_is_capped_unless_the_caller_sets_one() {
+    let opts = |inherited: BTreeMap<String, String>| -> Option<String> {
+        let mut c = tokio::process::Command::new("/tc/kotlin/bin/kotlin-lsp");
+        apply_language_memory_caps(
+            &mut c,
+            "kotlin",
+            "/repo-a",
+            "/tc/kotlin/bin/kotlin-lsp",
+            &[],
+            &inherited,
+        );
+        c.as_std()
+            .get_envs()
+            .find(|(k, _)| *k == "IJ_JAVA_OPTIONS")
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    };
+    assert_eq!(opts(BTreeMap::new()).as_deref(), Some("-Xmx1024m"));
+    let caller = |v: &str| BTreeMap::from([("IJ_JAVA_OPTIONS".to_string(), v.to_string())]);
+    assert_eq!(
+        opts(caller("-Dfoo=1")).as_deref(),
+        Some("-Dfoo=1 -Xmx1024m")
+    );
+    assert_eq!(
+        opts(caller("-Xmx3g")),
+        None,
+        "the caller's own heap size stands"
+    );
+}
+
+#[test]
 fn jdtls_gets_the_newest_lombok_javaagent_from_the_local_m2() {
     let m2 = tempfile::tempdir().unwrap();
     let base = m2.path().join("org/projectlombok/lombok");
