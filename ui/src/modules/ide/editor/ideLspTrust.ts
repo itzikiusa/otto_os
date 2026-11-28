@@ -13,12 +13,13 @@ import { IDE_TRUST_PROJECT_ENV, ideLspServerName, type IdeLspRecord } from './id
 export { IDE_TRUST_PROJECT_ENV, ideProjectTrusted } from './ideStatusModel.ts';
 
 const DOTNET = { needs: 'load this project’s MSBuild project, which runs its build targets', runs: 'its MSBuild targets' };
-const TRUST_LANGS: Record<string, { name: string; needs: string; runs: string }> = {
+const TRUST_LANGS: Record<string, { name: string; needs: string; runs: string; off?: string }> = {
   zig: { name: 'Zig', needs: 'run this project’s build.zig', runs: 'its build.zig' },
   kotlin: { name: 'Kotlin', needs: 'import this project’s Gradle or Maven build', runs: 'its Gradle or Maven build scripts' },
   vue: { name: 'Vue', needs: 'load the plugins this project’s tsconfig.json names', runs: 'the plugins its tsconfig.json names' },
   csharp: { name: 'C#', ...DOTNET },
   fsharp: { name: 'F#', ...DOTNET },
+  eslint: { name: 'ESLint', needs: 'run this project’s ESLint config', runs: 'its ESLint config', off: 'ESLint problems are off' },
 };
 
 /** The Project environment switch: the project-wide key only (per-language keys stay rows). */
@@ -41,7 +42,7 @@ export interface IdeTrustPlace { kind: 'local' | 'ssh'; host?: string | null }
 export function ideLspTrustNotice(lang: string, rec: IdeLspRecord | null, trusted: boolean | null): string | null {
   const t = TRUST_LANGS[lang];
   if (!t || rec?.phase !== 'unavailable' || rec.reason !== 'trust_or_unavailable' || trusted !== false) return null;
-  return `Code completion for ${t.name} is off: ${ideLspServerName(lang)} needs to ${t.needs}.`;
+  return `${t.off ?? `Code completion for ${t.name} is off`}: ${ideLspServerName(lang)} needs to ${t.needs}.`;
 }
 
 /** What "Trust project" grants, for the confirm. */

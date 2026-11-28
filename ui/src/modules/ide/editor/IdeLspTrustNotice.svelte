@@ -11,6 +11,7 @@
   import { dismissIdeTrustNotice, ideLspTrustNotice, ideTrustNoticeDismissed } from './ideLspTrust';
   import { ideLspTrust } from './ideLspTrustAction.svelte';
   import { applyIdeLspLink, ideLspLangFor, ideLspRecordFor, ideLspTrustedAt, type IdeLspRecord } from './ideStatusModel';
+  import { ESLINT_LANG, eslintLanguageId } from '../../../lib/components/cm-ide-eslint-model';
 
   let { tab }: { tab: IdeOpenTab } = $props();
 
@@ -25,12 +26,16 @@
   });
 
   const project = $derived(ideTargetKey(ide.target));
-  const lang = $derived(ideLspLangFor(tab.path, tab.language));
-  const rec = $derived(lang ? ideLspRecordFor(records, lang, tab.path) : null);
-  const text = $derived.by(() => {
+  // A JS / TS file has two servers: its own (tsserver) and ESLint beside it.
+  const notice = $derived.by(() => {
     void ideLspTrust.rev;
-    if (!lang || ideTrustNoticeDismissed(project)) return null;
-    return ideLspTrustNotice(lang, rec, ideLspTrustedAt(ide.projectEnv?.env_vars, lang, rec, ide.target.root));
+    if (ideTrustNoticeDismissed(project)) return null;
+    for (const lang of [ideLspLangFor(tab.path, tab.language), eslintLanguageId(tab.path) ? ESLINT_LANG : null]) {
+      const rec = lang ? ideLspRecordFor(records, lang, tab.path) : null;
+      const text = lang ? ideLspTrustNotice(lang, rec, ideLspTrustedAt(ide.projectEnv?.env_vars, lang, rec, ide.target.root)) : null;
+      if (lang && rec && text) return { lang, rec, text };
+    }
+    return null;
   });
   const error = $derived(ideLspTrust.error?.project === project ? ideLspTrust.error.text : null);
 
@@ -41,16 +46,16 @@
   }
 </script>
 
-{#if text && lang && rec}
-  <div class="ide-trust-notice" use:announceShown={text} data-testid="ide-lsp-trust-notice">
+{#if notice}
+  <div class="ide-trust-notice" use:announceShown={notice.text} data-testid="ide-lsp-trust-notice">
     <Icon name="lock" size={12} />
     {#if error}
       <span class="msg err" use:announceShown={{ text: error, assertive: true }} data-testid="ide-lsp-trust-error">{error}</span>
     {:else}
-      <span class="msg">{text}</span>
+      <span class="msg">{notice.text}</span>
     {/if}
     <span class="actions">
-      <button type="button" class="btn small" disabled={ideLspTrust.busy} onclick={() => void ideLspTrust.trust(lang, rec.rootPath)} data-testid="ide-lsp-trust-btn">Trust project…</button>
+      <button type="button" class="btn small" disabled={ideLspTrust.busy} onclick={() => void ideLspTrust.trust(notice.lang, notice.rec.rootPath)} data-testid="ide-lsp-trust-btn">Trust project…</button>
       <button type="button" class="icon-btn" aria-label="Hide trust notice" title="Hide for this project until Otto restarts" onclick={hide} data-testid="ide-lsp-trust-hide"><Icon name="x" size={12} /></button>
     </span>
   </div>

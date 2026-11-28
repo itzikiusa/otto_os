@@ -48,8 +48,8 @@ export function attachIdeEditorWindowEvents(host: IdeEditorWindowEventsHost): ()
     host.reconnectLspClients(rootPath);
   };
   const onLspDiags = (e: Event): void => {
-    const d = (e as CustomEvent<{ path: string; diagnostics: IdeDiagnostic[] }>).detail;
-    ide.setDiagnostics(d.path, d.diagnostics);
+    const d = (e as CustomEvent<{ path: string; diagnostics: IdeDiagnostic[]; source?: string }>).detail;
+    ide.setDiagnostics(d.path, d.diagnostics, d.source);
   };
   const onGitReloaded = (e: Event): void => {
     const reloadedPath = (e as CustomEvent<{ path?: string }>).detail?.path;

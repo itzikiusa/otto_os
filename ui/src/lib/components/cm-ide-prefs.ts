@@ -90,6 +90,8 @@ export interface IdePreferences {
   autoSave: boolean;
   maxOpenTabs: number;
   formatOnSave: boolean;
+  /** Apply ESLint's fix-all before a save (off by default). */
+  eslintFixOnSave: boolean;
   autoFoldImports: boolean;
   breadcrumbs: boolean;
   /** Alias mirror kept in lockstep with `breadcrumbs`. */
@@ -140,6 +142,7 @@ export const DEFAULT_IDE_PREFERENCES: IdePreferences = {
   autoSave: true,
   maxOpenTabs: 20,
   formatOnSave: false,
+  eslintFixOnSave: false,
   autoFoldImports: true,
   breadcrumbs: true,
   showBreadcrumbs: true,
@@ -283,6 +286,7 @@ export function normalizeIdePreferencesRecord(
     autoSave: asBool(p.autoSave, d.autoSave),
     maxOpenTabs: Math.round(asNum(p.maxOpenTabs, 15, 40, d.maxOpenTabs)),
     formatOnSave: asBool(p.formatOnSave, legacyFmt),
+    eslintFixOnSave: asBool(p.eslintFixOnSave, d.eslintFixOnSave),
     autoFoldImports: asBool(p.autoFoldImports ?? p.foldImports, d.autoFoldImports),
     breadcrumbs,
     showBreadcrumbs: breadcrumbs,

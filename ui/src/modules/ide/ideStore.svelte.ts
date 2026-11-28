@@ -509,7 +509,7 @@ class IdeStore {
   }
 
   async saveFile(path?: string, forceOverwrite = false, opts: { silent?: boolean } = {}): Promise<boolean> {
-    if (this.formatOnSave && !opts.silent && (!path || path === this._activePath)) await this.formatActiveFile();
+    if (!opts.silent && (!path || path === this._activePath)) await import('./editor/ideSavePrep').then((m) => m.prepareActiveSave(this));
     const ok = await performSaveFile(this, this.bufPerf, path, forceOverwrite, opts);
     this.syncWorkspacePort();
     return ok;
@@ -554,8 +554,8 @@ class IdeStore {
   splitSelectionToLines(): void { this.editorHandles.primary?.splitSelectionToLines(); }
   loadGutter(path: string, content?: string): Promise<void> { return this.bufPerf.scheduleGutter(this, path, content); }
   loadSymbols(path: string, content?: string): Promise<void> { return this.bufPerf.scheduleSymbols(this, path, content); }
-  setDiagnostics(path: string, items: readonly IncomingIdeDiagnostic[]): void {
-    this.problems = [...this.problems.filter((d) => d.path !== path), ...normalizePathDiagnostics(path, items)];
+  setDiagnostics(path: string, items: readonly IncomingIdeDiagnostic[], source?: string): void {
+    this.problems = [...this.problems.filter((d) => d.path !== path || (source === 'eslint') !== (d.source === 'eslint')), ...normalizePathDiagnostics(path, items)];
   }
 
   findReferences(path: string, line: number, column: number, symbol?: string): Promise<void> { return loadLspMod().then((m) => m.runFindReferences(this, path, line, column, symbol, this.bufPerf)); }

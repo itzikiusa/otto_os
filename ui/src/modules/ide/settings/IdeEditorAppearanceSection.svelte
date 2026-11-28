@@ -277,6 +277,10 @@
         <span class="ea-title">Format code on save (<code>gofmt</code> / LSP formatter)</span>
       </div>
       <div class="ea-sw-row">
+        <Switch checked={ideSettings.draft.eslintFixOnSave} label="Fix ESLint problems on save" onchange={(v) => (ideSettings.draft.eslintFixOnSave = v)} />
+        <span class="ea-title">Fix ESLint problems on save (ESLint’s automatic fixes, JavaScript and TypeScript)</span>
+      </div>
+      <div class="ea-sw-row">
         <Switch checked={ideSettings.draft.autoFoldImports} label="Auto-fold import blocks" onchange={(v) => (ideSettings.draft.autoFoldImports = v)} />
         <span class="ea-title">Collapse multi-line Go &amp; Java <code>import</code> blocks on open</span>
       </div>
