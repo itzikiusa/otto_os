@@ -297,11 +297,6 @@
     margin: 0;
     overflow-wrap: anywhere;
   }
-  /* Sections inside the pane sit on its own plane (the sticky head would
-     otherwise paint the list-pane colour). */
-  .dp-body :global(.side-section-head) {
-    background: var(--surface);
-  }
   .dp-foot {
     flex: none;
     display: flex;
