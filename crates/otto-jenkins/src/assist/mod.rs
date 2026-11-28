@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 
 use crate::catalog::{self, CatStep, Catalog};
-use crate::dsl::{Call, Expr, Parsed, Stmt, TokenKind};
+use crate::dsl::{Call, Expr, Parsed, Span, Stmt, StrLit, TokenKind};
 
 /// LSP `CompletionItemKind`s.
 const FUNCTION: u8 = 3;
@@ -108,7 +108,13 @@ impl Assist {
                 Value::Null,
                 |md| json!({ "contents": { "kind": "markdown", "value": md } }),
             ),
-            _ => self.definition(p, offset).unwrap_or(Value::Null),
+            _ => self
+                .definition(
+                    p,
+                    offset,
+                    params.pointer("/textDocument/uri").and_then(Value::as_str),
+                )
+                .unwrap_or(Value::Null),
         }
     }
 
@@ -254,6 +260,11 @@ pub fn spot(p: &Parsed, offset: usize) -> (Spot, usize) {
     if k > 0 {
         let t = &toks[k - 1];
         if t.span.end > offset {
+            if let TokenKind::Str(s) = &t.kind {
+                if let Some(member) = interpolated_member(p, s, offset) {
+                    return member;
+                }
+            }
             return (Spot::Nothing, offset); // inside a string or a word
         }
         if t.kind == TokenKind::Ident && t.span.end == offset {
@@ -321,6 +332,48 @@ pub fn spot(p: &Parsed, offset: usize) -> (Spot, usize) {
         },
         from,
     )
+}
+
+/// `env.` / `params.` typed inside a GString's `${…}`: a member, like outside strings.
+fn interpolated_member(p: &Parsed, s: &StrLit, offset: usize) -> Option<(Spot, usize)> {
+    let sp = s
+        .interpolations
+        .iter()
+        .find(|sp| sp.start < offset && offset <= sp.end)?;
+    let before = &p.text()[sp.start..offset];
+    let head = before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
+    let receiver = head
+        .strip_suffix('.')?
+        .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .next()?;
+    matches!(receiver, "env" | "params").then(|| {
+        (
+            Spot::Member {
+                receiver: receiver.to_string(),
+            },
+            offset - (before.len() - head.len()),
+        )
+    })
+}
+
+/// The span of the name of a method the file itself declares at the top level
+/// (`def helper() { … }`): Groovy calls it, not a library step of that name.
+fn own_def<'a>(p: &'a Parsed, name: &str) -> Option<(Span, &'a str)> {
+    p.body.iter().find_map(|s| {
+        let s = match s {
+            Stmt::Annotated { stmt, .. } => stmt.as_ref(),
+            s => s,
+        };
+        match s {
+            Stmt::Def {
+                name: n,
+                name_span,
+                params,
+                ..
+            } if n == name => Some((*name_span, p.slice(*params))),
+            _ => None,
+        }
+    })
 }
 
 /// One completion item.
@@ -616,6 +669,12 @@ impl Assist {
                 &self.catalog.origin.jenkins,
             ));
         }
+        if let Some((at, params)) = own_def(p, name) {
+            return Some(format!(
+                "```groovy\ndef {name}{params}\n```\n\nDefined in this file, line {}.",
+                p.line_col(at.start).0
+            ));
+        }
         let libs = self.libraries();
         if let Some(file) = library::var_file(&libs, name) {
             let sig = library::call_signature(&file).unwrap_or_default();
@@ -639,8 +698,9 @@ impl Assist {
             })
     }
 
-    /// Go to a library step (`vars/<name>.groovy`) or class (`src/…`).
-    pub fn definition(&self, p: &Parsed, offset: usize) -> Option<Value> {
+    /// Go to a method of the file itself (in `uri`, the open document), a library
+    /// step (`vars/<name>.groovy`) or class (`src/…`).
+    pub fn definition(&self, p: &Parsed, offset: usize, uri: Option<&str>) -> Option<Value> {
         let i = p.tokens.iter().position(|t| {
             t.span.start <= offset && offset <= t.span.end && t.kind == TokenKind::Ident
         })?;
@@ -657,6 +717,11 @@ impl Assist {
             .filter_map(|j| ident(p, j))
             .collect();
         let cur = (i - start) / 2;
+        if let (1, Some((at, _)), Some(uri)) = (parts.len(), own_def(p, parts[0]), uri) {
+            let (line, character) = p.lsp_position(at.start);
+            let pos = json!({ "line": line, "character": character });
+            return Some(json!({ "uri": uri, "range": { "start": pos, "end": pos } }));
+        }
         let libs = self.libraries();
         let target = if let Some(file) = library::var_file(&libs, parts[0]) {
             // A library step, or one of the other methods of its vars file.

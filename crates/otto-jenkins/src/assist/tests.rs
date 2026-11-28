@@ -270,7 +270,7 @@ fn project() -> (tempfile::TempDir, Assist) {
 
 fn jump(a: &Assist, src: &str) -> (String, u64, u64) {
     let (p, o) = at(src);
-    let v = a.definition(&p, o).expect("a definition");
+    let v = a.definition(&p, o, None).expect("a definition");
     let file = library::uri_to_path(v["uri"].as_str().unwrap()).unwrap();
     (
         file.to_string_lossy()
@@ -316,7 +316,10 @@ fn library_steps_and_classes_go_to_their_files() {
         "found by name"
     );
     let (p, o) = at(&with(PIPE, "s‸h 'x'"));
-    assert!(a.definition(&p, o).is_none(), "a Jenkins step has no file");
+    assert!(
+        a.definition(&p, o, None).is_none(),
+        "a Jenkins step has no file"
+    );
     // The library's steps complete and hover with their help.
     let item = find(&a, PIPE, "deployApp");
     assert_eq!(
@@ -441,4 +444,57 @@ fn completion_stays_fast_on_a_thousand_line_jenkinsfile() {
     eprintln!("1,000-line Jenkinsfile: parse {parsed:?}, parse + completion {total:?}");
     assert!(items.iter().any(|i| i.label == "junit"));
     assert!(total < std::time::Duration::from_millis(250), "{total:?}");
+}
+
+/// U19: `env.` / `params.` complete inside `"${…}"`, where they are typed most.
+#[test]
+fn env_and_params_complete_inside_a_gstring_interpolation() {
+    let a = Assist::default();
+    let env = labels(&a, &with(PIPE, "sh \"echo ${env.T‸}\""));
+    assert!(
+        env.contains(&"TOKEN".into()) && env.contains(&"BUILD_NUMBER".into()),
+        "{env:?}"
+    );
+    assert_eq!(
+        labels(&a, &with(PIPE, "echo \"hi ${params.‸}\"")),
+        ["GREETING", "FAIL_TESTS"]
+    );
+    // The typed word starts after the dot.
+    let (p, o) = at(&with(PIPE, "echo \"${ x + params.GRE‸}\""));
+    assert_eq!(
+        spot(&p, o),
+        (
+            Spot::Member {
+                receiver: "params".into()
+            },
+            o - 3
+        )
+    );
+    // Elsewhere in a string: nothing.
+    assert!(labels(&a, &with(PIPE, "echo \"plain env.‸\"")).is_empty());
+    assert!(labels(&a, &with(PIPE, "echo \"${other.‸}\"")).is_empty());
+}
+
+/// U20: the Jenkinsfile's own `def` is what Groovy calls, not the library step.
+#[test]
+fn the_files_own_method_wins_over_a_library_step_of_that_name() {
+    let (_dir, a) = project();
+    let src = format!(
+        "def deployApp(String to) {{\n  echo to\n}}\n{}",
+        with(PIPE, "deploy‸App('prod')")
+    );
+    let (p, o) = at(&src);
+    let v = a.definition(&p, o, Some("file:///p/Jenkinsfile")).unwrap();
+    assert_eq!(
+        (
+            v["uri"].as_str(),
+            v["range"]["start"]["line"].as_u64(),
+            v["range"]["start"]["character"].as_u64()
+        ),
+        (Some("file:///p/Jenkinsfile"), Some(0), Some(4))
+    );
+    assert_eq!(
+        a.hover(&p, o).unwrap(),
+        "```groovy\ndef deployApp(String to)\n```\n\nDefined in this file, line 1."
+    );
 }
