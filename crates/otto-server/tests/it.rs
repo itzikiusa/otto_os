@@ -42,6 +42,8 @@ mod ide_db_watch;
 mod ide_ssh_and_rbac;
 #[path = "impersonation.rs"]
 mod impersonation;
+#[path = "jenkins_agent.rs"]
+mod jenkins_agent;
 #[path = "k8s_backfill_budget.rs"]
 mod k8s_backfill_budget;
 #[path = "k8s_monitor_clickhouse.rs"]
