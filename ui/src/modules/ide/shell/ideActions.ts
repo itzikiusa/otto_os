@@ -11,6 +11,7 @@
 import type { Command } from '../../../lib/commands.svelte';
 import type { IconName } from '../../../lib/components/Icon.svelte';
 import type { MenuItem } from '../../../lib/contextmenu.svelte';
+import { auth } from '../../../lib/stores/auth.svelte';
 import { SCRATCH_WORKSPACE_ID, ws } from '../../../lib/stores/workspace.svelte';
 import { toasts } from '../../../lib/toast.svelte';
 import {
@@ -121,7 +122,7 @@ export const IDE_ACTIONS: readonly IdeAction[] = [
   { id: 'run', title: 'Run current configuration', group: 'Run', icon: 'play', homes: PS, shortcut: 'run', disabled: noTarget, run: () => void ide.startRun() },
   { id: 'stop', title: 'Stop run or debug', group: 'Run', icon: 'stop', homes: PS, shortcut: 'stop', run: () => void ide.stopActiveExecution() },
   { id: 'runCoverage', title: 'Run with coverage', group: 'Run', icon: 'shield', homes: ['palette', 'search', 'more'], keywords: 'tests coverage', disabled: noTarget, run: () => void ide.startRun({ coverage: true }) },
-  { id: 'attachProcess', title: 'Attach to process…', group: 'Run', icon: 'bug', homes: PS, keywords: 'debug pid port core dump running', disabled: () => !ide.hasTarget || ide.target.kind !== 'local', run: () => { attachDialog.open = true; } },
+  { id: 'attachProcess', title: 'Attach to process…', group: 'Run', icon: 'bug', homes: PS, keywords: 'debug pid port core dump running', when: () => auth.isRoot, disabled: () => !ide.hasTarget || ide.target.kind !== 'local', run: () => { attachDialog.open = true; } },
   { id: 'editConfigs', title: 'Edit run configurations…', group: 'Run', icon: 'play', homes: ['palette', 'search', 'more'], keywords: 'launch debug environments', run: () => ide.openEnvironmentsModal('configs') },
   // Code
   { id: 'reformat', title: 'Reformat code', group: 'Code', icon: 'format', homes: PS, shortcut: 'reformat', keywords: 'format gofmt prettier rustfmt', disabled: noFile, run: () => void ide.formatActiveFile() },

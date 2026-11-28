@@ -11,6 +11,7 @@
   import { UNITY_ATTACH_RUNNER, unityTargetLabel } from '../debug/ideUnityAttach';
   import { refreshUnityEditors, unityAttach } from '../debug/ideUnityState.svelte';
   import { attachDialog } from '../debug/ideAttachState.svelte';
+  import { auth } from '../../../lib/stores/auth.svelte';
 
   interface Props {
     triggerEl: HTMLButtonElement | undefined;
@@ -250,7 +251,7 @@
       <Icon name="gear" size={12} />
       <span>Edit configurations…</span>
     </button>
-    {#if ide.target.kind === 'local'}
+    {#if ide.target.kind === 'local' && auth.isRoot}
       <button type="button" class="btn small" onclick={() => { onclose(); attachDialog.open = true; }} data-testid="ide-attach-open">
         <Icon name="bug" size={12} />
         <span>Attach to process…</span>

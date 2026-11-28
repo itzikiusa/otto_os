@@ -6,6 +6,7 @@
 // — and a pick sets the same store field and launch memory the popover does.
 
 import type { MenuItem } from '../../../lib/contextmenu.svelte';
+import { auth } from '../../../lib/stores/auth.svelte';
 import { ide } from '../ideStore.svelte';
 import { attachDialog } from '../debug/ideAttachState.svelte';
 import {
@@ -90,6 +91,7 @@ export function runTargetMenuItems(): MenuItem[] {
     out.push({ label: r.label, checked: r.checked, disabled: r.disabled, title: r.title, action: () => selectRunTarget(r.id) });
   }
   out.push({ separator: true }, { label: 'Edit run configurations…', icon: 'gear', action: () => ide.openEnvironmentsModal('configs') });
-  if (ide.target.kind === 'local') out.push({ label: 'Attach to process…', icon: 'bug', action: () => { attachDialog.open = true; } });
+  // The daemon lists and attaches to processes for root only.
+  if (ide.target.kind === 'local' && auth.isRoot) out.push({ label: 'Attach to process…', icon: 'bug', action: () => { attachDialog.open = true; } });
   return out;
 }
