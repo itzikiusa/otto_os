@@ -142,6 +142,7 @@ function shell(over: Record<string, unknown> = {}) {
     },
     './ideShortcuts': shortcutsModule,
     '../store/ideAgentController.svelte': { ideAgent: { markSelectionFromEditor: () => null, openInlineEdit: () => {} } },
+    '../console/ideConsoleOpen': { isPythonFile: (p: string) => /\.py$/.test(p), openPythonConsole: () => {} },
   }, { Element: class {}, window: { location: { reload() {} }, dispatchEvent() {} }, CustomEvent: class {} });
   const key = (k: string, code: string, mods: { meta?: boolean; shift?: boolean } = {}) => ({
     target: page, key: k, code, ctrlKey: false, metaKey: Boolean(mods.meta), shiftKey: Boolean(mods.shift), altKey: false,

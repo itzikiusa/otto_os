@@ -142,6 +142,7 @@ describe('phone ⋯ rows (ideActions)', () => {
     '../ideStore.svelte': { ide },
     '../search/ideQuickOpen.svelte': stub,
     '../store/ideAgentController.svelte': { ideAgent: { panelOpen: false } },
+    '../console/ideConsoleOpen': { isPythonFile: (p: string) => /\.py$/.test(p), openPythonConsole: () => {} },
     './ideProjectRecents.svelte': stub,
     './ideShellCommands': stub,
     './ideRunTargetMenu': { runTargetRowLabel: () => 'Run target: Go Run app', runTargetMenuItems: () => [{ label: 'Go Run app', checked: true }] },

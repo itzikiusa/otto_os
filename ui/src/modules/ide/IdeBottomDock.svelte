@@ -39,6 +39,7 @@
   const IdeRunPanelLazy = lazyComponent(() => import('./IdeRunPanel.svelte'));
   const IdeTerminalPanelLazy = lazyComponent(() => import('./IdeTerminalPanel.svelte'));
   const IdeUsagesPanelLazy = lazyComponent(() => import('./debug/IdeUsagesPanel.svelte'));
+  const IdePythonConsoleLazy = lazyComponent(() => import('./console/IdePythonConsole.svelte'));
 
   interface Props {
     defaultHeight?: number;
@@ -192,6 +193,7 @@
       testid: 'ide-tab-devices',
     },
     { id: 'terminal', label: 'Terminal', icon: 'terminal', testid: 'ide-tab-terminal' },
+    { id: 'console', label: 'Python Console', icon: 'code', testid: 'ide-tab-console' },
   ]));
 
   /** Does an on-demand tool hold something right now (a session, a result, an armed watch)? */
@@ -200,6 +202,7 @@
     if (id === 'usages') return ide.usages.length > 0 || ide.usagesLoading;
     if (id === 'dbwatch') return Boolean(ideDbWatch.watch || ideDbWatch.pendingTarget || ideDbWatch.prodWaiting);
     if (id === 'devices') return ideDevices.hasMobileContext;
+    if (id === 'console') return false;
     return true;
   }
 
@@ -388,6 +391,8 @@
         <LazyMount lazy={IdeDevicesPanelLazy} what="mobile simulators & emulators" variant="panel" />
       {:else if activeDockTab === 'terminal'}
         <LazyMount lazy={IdeTerminalPanelLazy} what="the terminal" variant="panel" />
+      {:else if activeDockTab === 'console'}
+        <LazyMount lazy={IdePythonConsoleLazy} what="the Python console" variant="panel" />
       {/if}
     </div>
   {/if}

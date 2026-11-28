@@ -32,6 +32,7 @@ export interface IdeAgentMenuCallbacks {
   onRenameSymbol?: ((ctx: { line: number; column: number; symbol: string; newName?: string }) => void) | null;
   onFormat?: (() => void) | null;
   onToggleBlame?: (() => void) | null;
+  onConsoleAction?: ((sel: IdeEditorSelectionRange) => void) | null;
 }
 
 export interface IdeDiffHunk {
@@ -592,6 +593,10 @@ export function createIdeGitAndAgentExtensions(opts: CreateIdeGitAndAgentOptions
           { label: 'Add Selection to Agent', icon: 'assistant', hint: '⌘L', action: () => cbs.onAgentAction?.('chat', selectionOrCurrentLine(view.state)) },
           { label: 'Inline Edit with Agent (⌘I)', icon: 'sparkle', disabled: view.state.readOnly, action: () => cbs.onAgentAction?.('inline', selectionOrCurrentLine(view.state)) },
         );
+      }
+      if (cbs.onConsoleAction) {
+        const what = view.state.selection.main.empty ? 'Line' : 'Selection';
+        items.push({ label: `Execute ${what} in Python Console`, icon: 'play', hint: '⌥⇧E', action: () => cbs.onConsoleAction?.(selectionOrCurrentLine(view.state)) });
       }
       const sym = opts.wordAtCursor(view.state);
       const navItems: MenuItem[] = [];

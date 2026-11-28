@@ -8,8 +8,9 @@
 //
 // Pure TS without imports, so Node runs it directly in unit tests.
 
-/** Same union as `store/ideTypes.ts` `IdeKeymapPreset` (kept import-free here). */
-export type IdeKeymapPreset = 'jetbrains' | 'standard';
+/** Same union as `store/ideTypes.ts` `IdeKeymapPreset` (kept import-free here). Vim edits
+ *  like Vim and keeps the JetBrains chords for everything else, as IdeaVim does. */
+export type IdeKeymapPreset = 'jetbrains' | 'standard' | 'vim';
 
 export interface IdeChord {
   /** `KeyboardEvent.key` (any case) or a named key: 'p', ',', '`', 'F5', 'ArrowDown'. */
@@ -84,6 +85,7 @@ export const IDE_SHORTCUTS = [
   { id: 'addSelectionToAgent', title: 'Add selection to agent', category: 'Agent', scope: 'window', ...both(m('l')) },
   { id: 'toggleAgent', title: 'Toggle AI agent', category: 'Agent', scope: 'window', ...both(m('l', { shift: true })) },
   { id: 'inlineEdit', title: 'Edit selection with AI', category: 'Agent', scope: 'window', ...both(m('i')) },
+  { id: 'executeInConsole', title: 'Execute selection in Python console', category: 'Run', scope: 'window', ...both(k('e', { alt: true, shift: true })) },
   { id: 'run', title: 'Run selected configuration', category: 'Run', scope: 'window', jetbrains: [k('r', { ctrl: true })], standard: [k('F5', { ctrl: true })] },
   { id: 'debug', title: 'Debug selected configuration', category: 'Run', scope: 'window', jetbrains: [k('d', { ctrl: true })], standard: [k('F5')] },
   { id: 'stop', title: 'Stop run or debug', category: 'Run', scope: 'window', jetbrains: [m('F2')], standard: [k('F5', { shift: true })] },
@@ -179,7 +181,7 @@ export function matchIdeShortcuts(
   return out;
 }
 
-/** Normalised preset: anything but 'standard' is JetBrains (the default). */
+/** Normalised preset: anything but 'standard' or 'vim' is JetBrains (the default). */
 export function ideKeymapPresetOf(raw: unknown): IdeKeymapPreset {
-  return raw === 'standard' ? 'standard' : 'jetbrains';
+  return raw === 'standard' || raw === 'vim' ? raw : 'jetbrains';
 }

@@ -102,6 +102,10 @@ export interface IdeEditorCallbacks {
   onAgentAction?: ((mode: 'chat' | 'inline', sel: IdeEditorSelectionRange) => void) | null;
   onPasteFromHistory?: (() => void) | null;
   onGoToLine?: (() => void) | null;
+  /** The IDE's save of this file (Vim `:w`). */
+  onSave?: (() => void) | null;
+  /** A Python file: run the selection (or the line) in the Python console. */
+  onConsoleAction?: ((sel: IdeEditorSelectionRange) => void) | null;
 }
 
 export type IdeDiveHandler = (

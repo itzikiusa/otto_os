@@ -13,6 +13,7 @@ import {
 import { ide } from '../ideStore.svelte';
 import { openGoToFile, openGoToLine, openGoToSymbol, openRecentFiles } from '../search/ideQuickOpen.svelte';
 import { ideAgent } from '../store/ideAgentController.svelte';
+import { isPythonFile, openPythonConsole } from '../console/ideConsoleOpen';
 import { ideKeymapPresetOf, matchIdeShortcuts, type IdeChord, type IdeShortcutId } from './ideShortcuts';
 
 export type IdeQuickSchemeId = IdeColorSchemeId;
@@ -163,6 +164,8 @@ export const WINDOW_COMMANDS: Record<IdeShortcutId, WindowCommand | undefined> =
   addSelectionToAgent: { window: true, run: () => void ideAgent.markSelectionFromEditor({ openPanel: true }) },
   toggleAgent: { window: true, run: (c) => (c.triggerAgent ? c.triggerAgent() : false) },
   inlineEdit: { window: true, run: () => ideAgent.openInlineEdit() },
+  // ⌥⇧E (PyCharm's key): the selection, or the current line, of a .py file.
+  executeInConsole: { file: true, noTerm: true, run: () => (isPythonFile(ide.activePath) ? openPythonConsole(ide.getSelectionRange()?.text) : false) },
   run: { noTerm: true, run: () => void ide.startRun() },
   debug: { noTerm: true, run: () => void ide.startDebug() },
   stop: { window: true, run: () => void ide.stopActiveExecution() },
