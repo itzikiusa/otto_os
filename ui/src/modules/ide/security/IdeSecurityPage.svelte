@@ -57,6 +57,7 @@
   let auditConfig = $state('');
   let auditUrl = $state('');
   let auditError = $state('');
+  let editingUrl = $state(false);
   let importInput = $state<HTMLInputElement>();
   let request = 0;
   let alive = true;
@@ -66,6 +67,7 @@
   const base = $derived(projectSecurityPath(projectId));
   const passiveCandidate = $derived(passive?.candidates.find((candidate) => candidate.run_config_id === passiveConfig));
   const auditTarget = $derived(ide.runConfigs.find((config) => config.id === auditConfig) ?? ide.runConfigs[0]);
+  const confirmedHere = $derived(confirmationFor(passive, passiveConfig));
   const passiveRunReady = $derived(!!passive?.confirmed && passive.candidates.some((candidate) =>
     candidate.run_config_id === passive?.confirmed?.run_config_id && candidate.url === passive?.confirmed?.url));
   const active = $derived(overview?.scans.find((scan) => scan.status === 'running' || scan.status === 'queued'));
@@ -201,6 +203,21 @@
     });
   }
 
+  /** The confirmation of `configId`'s saved URL; a confirmation of another configuration or URL is not shown as this one's. */
+  function confirmationFor(audit: ProjectPassiveAudit | null, configId: string) {
+    const confirmed = audit?.confirmed;
+    return confirmed && confirmed.run_config_id === configId
+      && audit.candidates.some((candidate) => candidate.run_config_id === configId && candidate.url === confirmed.url) ? confirmed : null;
+  }
+
+  /** Reopens the URL field for the selected run configuration, filled with its saved URL. */
+  function editAuditUrl() {
+    auditConfig = passiveConfig;
+    auditUrl = passiveCandidate?.url ?? '';
+    auditError = '';
+    editingUrl = true;
+  }
+
   /** Writes the audit URL into the run configuration (`OTTO_SECURITY_URL`); confirming it stays a separate step. */
   async function saveAuditUrl() {
     const config = auditTarget;
@@ -213,7 +230,10 @@
       await refreshPassive();
       if (!passive?.candidates.some((candidate) => candidate.run_config_id === saved.id)) {
         auditError = 'Otto can’t audit this URL. Use http://localhost:… or a public https:// address, without a login, query or #fragment.';
+        return;
       }
+      passiveConfig = saved.id;
+      editingUrl = false;
     });
   }
 
@@ -464,20 +484,23 @@
             <LoadState what="audit targets" variant="compact" error={passiveError} empty onretry={() => void refreshPassive()} />
           {:else if passiveLoading || !passive}
             <LoadState what="audit targets" variant="compact" loading empty />
-          {:else if passive.candidates.length}
+          {:else if passive.candidates.length && !editingUrl}
             <label>Saved run configuration<select bind:value={passiveConfig}>
               {#each passive.candidates as candidate (candidate.run_config_id)}
                 <option value={candidate.run_config_id}>{candidate.run_config_name}</option>
               {/each}
             </select></label>
             {#if passiveCandidate}
-              <p class="audit-url" dir="ltr">{passiveCandidate.url}</p>
+              <div class="actions">
+                <span class="audit-url" dir="ltr">{passiveCandidate.url}</span>
+                <button type="button" class="btn small ghost" onclick={editAuditUrl} disabled={acting}>Edit</button>
+              </div>
             {/if}
             <label class="audit-toggle">
               <input type="checkbox" bind:checked={passiveScheduled} />
               Include passive audit in scheduled scans
             </label>
-            {#if passive?.confirmed}
+            {#if confirmedHere}
               <label class="audit-toggle">
                 <input type="checkbox" role="switch" checked={scheduledActiveOn}
                   disabled={acting || (!scheduledActiveOn && !passive.active_schedule.offer)}
@@ -488,24 +511,24 @@
             {/if}
             <div class="actions">
               <button type="button" class="btn small" onclick={() => void confirmPassive()} disabled={acting || !passiveCandidate}>
-                {passive?.confirmed ? 'Update confirmation' : 'Review and confirm'}
+                {confirmedHere ? 'Update confirmation' : 'Review and confirm'}
               </button>
-              {#if passiveRunReady}
+              {#if confirmedHere}
                 <button type="button" class="btn small ghost" onclick={() => void runActiveDast()} disabled={acting || passiveLoading || !!active}>
                   Run active scan (Nuclei)…
                 </button>
               {/if}
-              {#if passive?.confirmed}
+              {#if confirmedHere}
                 <button type="button" class="btn small ghost" onclick={revokePassive} disabled={acting}>Revoke confirmation</button>
               {/if}
             </div>
-            {#if passive?.confirmed}
-              <p class="muted">Confirmed {passive.confirmed.url} · {when(passive.confirmed.confirmed_at)}</p>
+            {#if confirmedHere}
+              <p class="muted">Confirmed {confirmedHere.url} · {when(confirmedHere.confirmed_at)}</p>
             {/if}
           {:else}
             {#if auditTarget}
               <form class="audit-form" onsubmit={(event) => { event.preventDefault(); void saveAuditUrl(); }}>
-                {#if ide.runConfigs.length > 1}
+                {#if !editingUrl && ide.runConfigs.length > 1}
                   <label>Run configuration that serves the app<select value={auditTarget.id} onchange={(event) => (auditConfig = event.currentTarget.value)}>
                     {#each ide.runConfigs as config (config.id)}
                       <option value={config.id}>{config.name}</option>
@@ -515,16 +538,16 @@
                   <p class="audit-url">Run configuration: {auditTarget.name}</p>
                 {/if}
                 <label>URL it serves<input type="url" dir="ltr" required placeholder="http://localhost:3000/" bind:value={auditUrl} /></label>
-                <div class="actions"><button type="submit" class="btn small" disabled={acting || !auditUrl.trim()}>Save</button></div>
+                <div class="actions">
+                  <button type="submit" class="btn small" disabled={acting || !auditUrl.trim()}>Save</button>
+                  {#if editingUrl}<button type="button" class="btn small ghost" onclick={() => { editingUrl = false; auditError = ''; }}>Cancel</button>{/if}
+                </div>
               </form>
               {#if auditError}<p class="error" use:announceShown={{ text: auditError, assertive: true }}>{auditError}</p>{/if}
             {:else}
               <p class="muted">Add a run configuration that starts the app, then give its URL here.</p>
             {/if}
             <p class="muted">Active scanning (Nuclei) runs only when you start it: Run active scan, here or under ⋯, once the URL is confirmed and the app is running.</p>
-            {#if passive.confirmed}
-              <button type="button" class="btn small ghost" onclick={revokePassive} disabled={acting}>Revoke confirmation</button>
-            {/if}
           {/if}
         </section>
       {/if}
