@@ -1693,6 +1693,61 @@ async fn hot_swap_flow(f: &Fixture) {
     }
 }
 
+/// HotSwap while the program runs (no breakpoint, no pause): the loop picks up the new body.
+#[tokio::test]
+async fn matrix_java_maven_hot_swap_while_running() {
+    if !java_ready() {
+        return;
+    }
+    let slow = HS_APP
+        .replace("i <= 3", "i <= 40")
+        .replace(
+            "System.out.println(\"GREETING \" + line);",
+            "System.out.println(\"GREETING \" + line);\n            try { Thread.sleep(150); } catch (InterruptedException e) { return; }",
+        );
+    let env = passthrough_build_env();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let f = Fixture::new(&[("pom.xml", HS_POM), (HS_APP_REL, &slow)], &env).await;
+    let item = f.gutter(HS_APP_REL, "main", "main").await;
+    let sid = f.start_debug(&item, Vec::new()).await;
+    let text = |s: &Value| -> String {
+        s["output"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|e| e["text"].as_str()).collect())
+            .unwrap_or_default()
+    };
+    let snap = wait_for(&f.app, &sid, FIRST_PAUSE, |s| {
+        text(s).contains("GREETING HELLO 2")
+    })
+    .await;
+    assert_eq!(snap["state"], "running", "{}", brief(&snap));
+    std::fs::write(f.path(HS_APP_REL), slow.replace("\"HELLO \"", "\"HOWDY \"")).unwrap();
+    let (st, body) = send_json(
+        &f.app,
+        Method::POST,
+        &format!("/ide/debug/sessions/{sid}/command"),
+        Some(json!({ "action": "hot_swap" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "hot_swap failed: {body}");
+    println!("hot_swap (running) notice: {}", body["notice"]);
+    let end = wait_for(&f.app, &sid, Duration::from_secs(60), |s| {
+        s["state"] == "terminated" || s["state"] == "error"
+    })
+    .await;
+    assert_eq!(end["state"], "terminated", "{}", brief(&end));
+    let out = text(&end);
+    assert!(out.contains("GREETING HOWDY 40"), "output:\n{out}");
+    println!(
+        "{}",
+        out.lines()
+            .filter(|l| l.contains("GREETING"))
+            .take(40)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+}
+
 #[tokio::test]
 async fn matrix_java_maven_hot_swap_while_paused() {
     if !java_ready() {
