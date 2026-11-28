@@ -115,7 +115,7 @@
   function lspRow(sa: IdeCodeAction, act: PooledLspAction): IntentionRow {
     const p = lspPreviews[`srv-${sa.id}`];
     return {
-      id: `srv-${sa.id}`, label: sa.title, kind: act.group === 'source' ? 'source' : 'refactor', disabled: readOnly, lspAction: act,
+      id: `srv-${sa.id}`, label: sa.title, kind: act.group === 'fix' ? 'fix' : act.group === 'source' ? 'source' : 'refactor', disabled: readOnly, lspAction: act,
       previewMinus: p?.before ?? [], previewPlus: p?.after ?? [], previewNote: p ? p.note : 'Loading preview…',
       run: () => { onapplyserveraction(sa); closePopover(true); },
     };
@@ -136,7 +136,7 @@
       const others = new Set(edits.filter((e) => !mine.includes(e)).map((e) => e.path)).size;
       const p = mine.length ? splitPreview(mine) : { before: [], after: [] };
       lspPreviews[id] = { ...p, note: others ? `Also changes ${plural(others, 'other file')}, shown before it applies` : edits.length ? undefined : 'Nothing to change here' };
-    }).catch(() => { lspPreviews[id] = { before: [], after: [], note: 'No preview available' }; });
+    }).catch((e) => { lspPreviews[id] = { before: [], after: [], note: e instanceof Error && e.message ? e.message : 'No preview available' }; });
   });
 
   const rows = $derived.by((): IntentionRow[] => {
@@ -274,8 +274,12 @@
 
     // Server actions first: the language server's own fixes lead the list (runFetchCodeActions ranks them).
     for (const sa of serverActions) {
-      if (sa.lsp && sa.lsp.group !== 'fix') {
-        (sa.lsp.group === 'source' ? serverSources : serverRefactors).push(lspRow(sa, sa.lsp));
+      if (sa.lsp?.group === 'fix' && sa.is_preferred) {
+        out.unshift(lspRow(sa, sa.lsp)); // a preferred fix whose edit is fetched on demand (the Jenkinsfile digest pin) leads
+        continue;
+      }
+      if (sa.lsp) {
+        (sa.lsp.group === 'fix' ? out : sa.lsp.group === 'source' ? serverSources : serverRefactors).push(lspRow(sa, sa.lsp));
         continue;
       }
       const sEdits = (sa as IdeCodeAction & { edits?: IdeConcreteTextEdit[] }).edits;

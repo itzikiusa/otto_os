@@ -59,7 +59,7 @@ export async function answerLspApplyEdit(params: unknown): Promise<{ applied: bo
 
 /**
  * A `textDocument/codeAction` answer as actions to offer: no disabled, quick-fix or
- * browse-only ones; a plain edit where there is one (`codeAction/resolve` asked on first
+ * browse-only ones (but the Jenkinsfile server's digest pin, a quick fix whose edit needs the daemon); a plain edit where there is one (`codeAction/resolve` asked on first
  * use when `canResolve`); a command-only action only when `commands`.
  */
 export function lspActionsFrom(raw: RawAction[], rpc: Rpc, opts: { canResolve: boolean; commands: boolean }): PooledLspAction[] {
@@ -67,6 +67,13 @@ export function lspActionsFrom(raw: RawAction[], rpc: Rpc, opts: { canResolve: b
   const out: PooledLspAction[] = [];
   for (const item of raw) {
     const kind = typeof item.kind === 'string' ? item.kind : '';
+    if (typeof item.command === 'object' && item.command?.command === JENKINS_PIN_IMAGE) {
+      // The Jenkinsfile server's JX005 fix: the daemon looks the digest up when the row is shown.
+      const arg = item.command.arguments?.[0];
+      let pinned: Promise<LspFileTextEdit[]> | null = null;
+      out.push({ title: item.title, kind, group: 'fix', isPreferred: Boolean(item.isPreferred), edits: () => (pinned ??= pinImageDigestEdits(arg)) });
+      continue;
+    }
     if (item.disabled || BROWSE_ONLY_KINDS.has(kind) || lspActionGroup(kind) === 'fix') continue;
     const base = { title: item.title, kind, group: lspActionGroup(kind), isPreferred: Boolean(item.isPreferred) };
     const cmd: RawCommand | null = typeof item.command === 'string' ? (item as RawCommand) : (item.command ?? null);
@@ -95,6 +102,15 @@ export function lspActionsFrom(raw: RawAction[], rpc: Rpc, opts: { canResolve: b
     }
   }
   return out;
+}
+
+const JENKINS_PIN_IMAGE = 'otto.jenkins.pinImageDigest';
+
+/** JX005's edit: the image at `range` pinned to the digest its registry reports now (`GET /jenkins/image-digest`). */
+async function pinImageDigestEdits(arg: unknown): Promise<LspFileTextEdit[]> {
+  const { uri, range, image } = arg as { uri: string; range: LspRange; image: string };
+  const { pinned } = await (await import('../api/jenkins.ts')).jenkinsApi.imageDigest(image);
+  return workspaceEditToTextEdits({ changes: { [uri]: [{ range, newText: pinned }] } });
 }
 
 /** `queryPooledLspActions` for the editor showing `path` (its first view). */
