@@ -12,6 +12,7 @@ import { plural } from '../../../lib/plural';
 import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
 import { buildFallbackQuickFixes } from './ideFallbackQuickFixes';
+import { ideHierarchy } from '../store/ideHierarchy.svelte';
 import { findContainingRoot } from './ideProjectHelpers';
 import { namesOf, noteFormatSkipped, stillDirtyTabsIn, toastKeptTabs, type IdeFormatAnswer } from './ideWorkspaceOpGuards';
 import { ideCollabNotices } from '../store/ideCollabNotices.svelte';
@@ -119,6 +120,7 @@ export async function runFindReferences(
   bufPerf?: IdeBufferPerfController,
 ): Promise<void> {
   const ticket = findReferencesGate.begin();
+  ideHierarchy.close();
   host.usagesLoading = true;
   host.openBottomTab('usages');
   try {
@@ -128,14 +130,7 @@ export async function runFindReferences(
     const lspLocs = await host.editorHandleForPath(host.resolvePath(path))?.lspReferences?.(line, column).catch(() => null);
     if (!ticket.current) return;
     if (lspLocs) {
-      const texts = new Map<string, string[]>();
-      for (const p of new Set(lspLocs.map((l) => l.path))) {
-        texts.set(p, (await readProjectFile(host, p)).split('\n'));
-        if (!ticket.current) return;
-      }
-      host.usagesSymbol = symbol || '';
-      host.usages = lspLocs.map((l) => ({ ...l, preview: (texts.get(l.path)?.[l.line - 1] ?? '').trim() }));
-      host.usagesSource = 'lsp';
+      await fillServerUsages(host, lspLocs, symbol, () => ticket.current);
       return;
     }
     const resp = await api.post<{ symbol: string; locations: IdeReferenceLocation[] }>('/ide/lsp/references', {
@@ -153,6 +148,31 @@ export async function runFindReferences(
     host.usagesSource = 'text';
   } catch (e) {
     if (ticket.current) toastError('Couldn’t find usages', e);
+  } finally {
+    if (ticket.current) host.usagesLoading = false;
+  }
+}
+
+/** Server locations as Usages rows, each with its line's text. */
+async function fillServerUsages(host: IdeLspSearchHost, locs: ReadonlyArray<{ path: string; line: number; column: number }>, symbol: string | undefined, isCurrent: () => boolean): Promise<void> {
+  const texts = new Map<string, string[]>();
+  for (const p of new Set(locs.map((l) => l.path))) {
+    texts.set(p, (await readProjectFile(host, p)).split('\n'));
+    if (!isCurrent()) return;
+  }
+  host.usagesSymbol = symbol || '';
+  host.usages = locs.map((l) => ({ ...l, preview: (texts.get(l.path)?.[l.line - 1] ?? '').trim() }));
+  host.usagesSource = 'lsp';
+}
+
+/** A server code lens's references or implementations, listed in the Usages dock. */
+export async function runShowLocations(host: IdeLspSearchHost, locs: ReadonlyArray<{ path: string; line: number; column: number }>, symbol?: string): Promise<void> {
+  const ticket = findReferencesGate.begin();
+  ideHierarchy.close();
+  host.usagesLoading = true;
+  host.openBottomTab('usages');
+  try {
+    await fillServerUsages(host, locs, symbol, () => ticket.current);
   } finally {
     if (ticket.current) host.usagesLoading = false;
   }

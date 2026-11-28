@@ -11,7 +11,7 @@
 import { StateEffect, StateField, type Extension, type Range, type Text } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { IDE_PREFS_EVENT, readIdePreferences } from './cm-ide-prefs.ts';
-import { normalizeLocations } from './cm-ide-lsp-dive.ts';
+import { fileUriToPath } from '../fileUri.ts';
 
 /** Which of the editor's hints the language server now draws for this view. */
 export interface LspServerHints { hints: boolean; lenses: boolean }
@@ -60,6 +60,13 @@ export function inlayLabelText(h: RawInlayHint): string {
   return (typeof h.label === 'string' ? h.label : h.label.map((p) => p.value).join('')).trim();
 }
 
+/** A show-references command's `Location[]` argument as 1-based places. */
+function locationsOf(raw: unknown): UsageLens['locations'] {
+  if (!Array.isArray(raw)) return [];
+  return (raw as Array<{ uri?: string; range?: LspRange }>).filter((l) => l?.uri && l.range)
+    .map((l) => ({ path: fileUriToPath(l.uri!), line: l.range!.start.line + 1, column: l.range!.start.character + 1 }));
+}
+
 /** The usage lenses among a server's (resolved) lenses: a references/implementations
  *  command with its locations, or the server's own "0 references" (nothing to open). */
 export function usageLenses(doc: Text, lenses: readonly RawCodeLens[]): UsageLens[] {
@@ -77,14 +84,22 @@ export function usageLenses(doc: Text, lenses: readonly RawCodeLens[]): UsageLen
       line: l.range.start.line + 1,
       title,
       symbol: /^[\w$]{1,64}$/.test(name) ? name : '',
-      locations: opens ? normalizeLocations(l.command?.arguments?.[2]) : [],
+      locations: opens ? locationsOf(l.command?.arguments?.[2]) : [],
     });
   }
   return out;
 }
 
 class ServerInlayWidget extends WidgetType {
-  constructor(readonly label: string, readonly after: boolean, readonly tip: string) { super(); }
+  readonly label: string;
+  readonly after: boolean;
+  readonly tip: string;
+  constructor(label: string, after: boolean, tip: string) {
+    super();
+    this.label = label;
+    this.after = after;
+    this.tip = tip;
+  }
   eq(o: ServerInlayWidget): boolean { return o.label === this.label && o.after === this.after && o.tip === this.tip; }
   toDOM(): HTMLElement {
     const el = document.createElement('span');
@@ -96,7 +111,11 @@ class ServerInlayWidget extends WidgetType {
 }
 
 class UsageLensWidget extends WidgetType {
-  constructor(readonly lens: UsageLens) { super(); }
+  readonly lens: UsageLens;
+  constructor(lens: UsageLens) {
+    super();
+    this.lens = lens;
+  }
   eq(o: UsageLensWidget): boolean { return o.lens.title === this.lens.title && o.lens.line === this.lens.line && o.lens.locations.length === this.lens.locations.length; }
   toDOM(): HTMLElement {
     const { lens } = this;
@@ -149,8 +168,10 @@ export function createLspInlayExtension(opts: {
     /** 1-based lines the shown hints cover; a scroll inside them asks nothing. */
     private covered: { from: number; to: number } | null = null;
     private readonly onPrefs: () => void;
+    readonly view: EditorView;
 
-    constructor(readonly view: EditorView) {
+    constructor(view: EditorView) {
+      this.view = view;
       this.onPrefs = () => { this.covered = null; this.schedule(0); };
       window.addEventListener(IDE_PREFS_EVENT, this.onPrefs);
       this.schedule(140);
