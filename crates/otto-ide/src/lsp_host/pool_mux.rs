@@ -283,6 +283,10 @@ struct Mux {
     owner_is_root: bool,
     go_build_tags: Vec<String>,
     vue_tsdk: Option<String>,
+    /// A root owner's rust-analyzer settings (the editor's `initializationOptions`, then
+    /// each `workspace/didChangeConfiguration`): the answer to the server's
+    /// `workspace/configuration`, which is how rust-analyzer reads a changed setting.
+    rust_settings: Value,
     clients: BTreeMap<u64, Client>,
     pending: HashMap<u64, (u64, Value)>,
     server_reqs: HashMap<String, (u64, Value)>,
@@ -328,6 +332,7 @@ impl Mux {
             owner_is_root,
             go_build_tags,
             vue_tsdk,
+            rust_settings: Value::Null,
             clients: BTreeMap::new(),
             pending: HashMap::new(),
             server_reqs: HashMap::new(),

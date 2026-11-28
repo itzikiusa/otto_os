@@ -44,7 +44,12 @@ fn workspace_edit_uris(edit: &Value) -> Vec<&str> {
         .into_iter()
         .flatten()
     {
-        for path in [&["textDocument", "uri"][..], &["uri"], &["oldUri"], &["newUri"]] {
+        for path in [
+            &["textDocument", "uri"][..],
+            &["uri"],
+            &["oldUri"],
+            &["newUri"],
+        ] {
             uris.extend(str_at(change, path));
         }
     }
@@ -547,6 +552,9 @@ impl Mux {
                     && (section.is_empty() || section == "rust-analyzer")
                 {
                     non_root_rust_settings()
+                } else if norm_lang == "rust" && (section.is_empty() || section == "rust-analyzer")
+                {
+                    self.rust_settings.clone()
                 } else if !self.owner_is_root
                     && norm_lang == "zig"
                     && (section.is_empty() || section == "zls")
@@ -654,6 +662,12 @@ impl Mux {
                     let pool_id = self.alloc_id();
                     msg["id"] = json!(pool_id);
                     self.enrich_initialize_params(&mut msg);
+                    if servers::normalize_lsp_lang(&self.key.lang) == "rust" {
+                        self.rust_settings = msg
+                            .pointer("/params/initializationOptions")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                    }
                     self.init = Init::Pending {
                         pool_id,
                         waiters: vec![(client, id)],
@@ -711,6 +725,16 @@ impl Mux {
                         "method": "workspace/didChangeConfiguration",
                         "params": { "settings": settings }
                     }));
+                } else if norm_lang == "rust" && self.owner_is_root {
+                    // The editor's changed rust-analyzer settings (Clippy on save): kept for
+                    // the `workspace/configuration` the server asks next, and sent on only
+                    // when they differ (every open editor of the project sends them).
+                    let next = msg.pointer("/params/settings/rust-analyzer");
+                    if let Some(next) = next.filter(|v| v.is_object() && **v != self.rust_settings)
+                    {
+                        self.rust_settings = next.clone();
+                        self.to_server_raw(text);
+                    }
                 } else if self.owner_is_root {
                     self.to_server_raw(text);
                 }
@@ -822,9 +846,11 @@ impl Mux {
                 // editor only when every file it touches is inside the project.
                 "workspace/applyEdit"
                     if self.key.ssh.is_none()
-                        && !workspace_edit_uris(msg.pointer("/params/edit").unwrap_or(&Value::Null))
-                            .into_iter()
-                            .all(|uri| self.is_confined_local_file_uri(uri)) =>
+                        && !workspace_edit_uris(
+                            msg.pointer("/params/edit").unwrap_or(&Value::Null),
+                        )
+                        .into_iter()
+                        .all(|uri| self.is_confined_local_file_uri(uri)) =>
                 {
                     self.to_server(&json!({"jsonrpc": "2.0", "id": id, "result": {
                         "applied": false,
@@ -933,7 +959,13 @@ mod apply_edit_tests {
     use std::sync::Arc;
     use tokio::sync::mpsc;
 
-    fn go_mux(root: &str) -> (super::Mux, mpsc::UnboundedReceiver<Vec<u8>>, mpsc::Receiver<String>) {
+    fn go_mux(
+        root: &str,
+    ) -> (
+        super::Mux,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+        mpsc::Receiver<String>,
+    ) {
         let (w_tx, w_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (c_tx, c_rx) = mpsc::channel::<String>(8);
         let key = crate::lsp_host::pool::PoolKey {
@@ -982,23 +1014,38 @@ mod apply_edit_tests {
         let reply: serde_json::Value = serde_json::from_slice(&w_rx.try_recv().unwrap()).unwrap();
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["result"]["applied"], false);
-        assert!(c_rx.try_recv().is_err(), "a refused edit never reaches the editor");
+        assert!(
+            c_rx.try_recv().is_err(),
+            "a refused edit never reaches the editor"
+        );
 
         // A `create` outside the project is refused the same way.
         let create_out = otto_core::paths::path_to_file_uri(&outside.path().join("new.go"));
-        mux.on_server(apply_edit(8, serde_json::json!({ "documentChanges": [{ "kind": "create", "uri": create_out }] })).as_bytes());
+        mux.on_server(
+            apply_edit(
+                8,
+                serde_json::json!({ "documentChanges": [{ "kind": "create", "uri": create_out }] }),
+            )
+            .as_bytes(),
+        );
         let reply: serde_json::Value = serde_json::from_slice(&w_rx.try_recv().unwrap()).unwrap();
         assert_eq!(reply["result"]["applied"], false);
         assert!(c_rx.try_recv().is_err());
 
         // gopls's "Add test": a new file in the project plus its text, forwarded to the editor.
-        let ok = apply_edit(9, serde_json::json!({ "documentChanges": [
+        let ok = apply_edit(
+            9,
+            serde_json::json!({ "documentChanges": [
             { "kind": "create", "uri": new_uri },
             { "textDocument": { "uri": new_uri, "version": 0 }, "edits": text_edit },
             { "textDocument": { "uri": inside_uri, "version": 1 }, "edits": text_edit },
-        ] }));
+        ] }),
+        );
         mux.on_server(ok.as_bytes());
-        assert!(w_rx.try_recv().is_err(), "the editor answers an edit it may apply");
+        assert!(
+            w_rx.try_recv().is_err(),
+            "the editor answers an edit it may apply"
+        );
         let forwarded: serde_json::Value = serde_json::from_str(&c_rx.try_recv().unwrap()).unwrap();
         assert_eq!(forwarded["method"], "workspace/applyEdit");
     }
@@ -1267,5 +1314,66 @@ mod python_path_tests {
                 .is_none(),
             "RED-2: SSH Vue mux must never inject daemon-local tsdk path: {forwarded_ssh_none}"
         );
+    }
+}
+
+#[cfg(test)]
+mod rust_settings_tests {
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    fn sent(w_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<serde_json::Value> {
+        std::iter::from_fn(|| w_rx.try_recv().ok())
+            .map(|b| serde_json::from_slice(&b).unwrap())
+            .collect()
+    }
+
+    /// rust-analyzer reads a changed setting by asking `workspace/configuration`: the
+    /// mux answers with the editor's latest settings, so Clippy on save applies live.
+    #[test]
+    fn a_rust_settings_change_reaches_rust_analyzer_through_workspace_configuration() {
+        let ws = tempfile::tempdir().unwrap();
+        let (w_tx, mut w_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (c_tx, _c_rx) = mpsc::channel::<String>(8);
+        let key = crate::lsp_host::pool::PoolKey {
+            owner: "root".into(),
+            lang: "rust".into(),
+            root: ws.path().to_str().unwrap().into(),
+            ssh: None,
+            go_build_tags: Vec::new(),
+        };
+        let mut mux = super::Mux::new(
+            key,
+            w_tx,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            true,
+            Vec::new(),
+            None,
+        );
+        mux.attach(1, c_tx);
+        let check = serde_json::json!({ "checkOnSave": true, "check": { "command": "check" } });
+        let clippy = serde_json::json!({ "checkOnSave": true, "check": { "command": "clippy" } });
+        let ask = r#"{"jsonrpc":"2.0","id":41,"method":"workspace/configuration","params":{"items":[{"section":"rust-analyzer"}]}}"#;
+        let change = serde_json::json!({ "jsonrpc": "2.0", "method": "workspace/didChangeConfiguration", "params": { "settings": { "rust-analyzer": clippy } } }).to_string();
+
+        mux.on_client(1, &serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "initializationOptions": check } }).to_string());
+        let _ = sent(&mut w_rx);
+        mux.on_server(ask.as_bytes());
+        assert_eq!(sent(&mut w_rx)[0]["result"], serde_json::json!([check]));
+
+        mux.on_client(1, &change);
+        let out = sent(&mut w_rx);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["method"], "workspace/didChangeConfiguration");
+        mux.on_server(ask.as_bytes());
+        assert_eq!(sent(&mut w_rx)[0]["result"], serde_json::json!([clippy]));
+
+        // A second editor of the project sends the same settings: rust-analyzer is not asked to reload.
+        mux.on_client(1, &change);
+        assert!(sent(&mut w_rx).is_empty());
     }
 }
