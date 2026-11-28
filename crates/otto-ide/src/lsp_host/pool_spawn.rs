@@ -1765,4 +1765,97 @@ mod rustup_env_tests {
             );
         }
     }
+
+    async fn read_lsp(io: &mut ServerIo) -> serde_json::Value {
+        use tokio::io::AsyncBufReadExt;
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            io.reader.read_line(&mut line).await.unwrap();
+            let line = line.trim();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(v) = line.strip_prefix("Content-Length:") {
+                len = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; len];
+        io.reader.read_exact(&mut body).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn send_lsp(io: &mut ServerIo, msg: serde_json::Value) {
+        use tokio::io::AsyncWriteExt;
+        let body = msg.to_string();
+        let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+        io.writer.write_all(frame.as_bytes()).await.unwrap();
+        io.writer.flush().await.unwrap();
+    }
+
+    /// Live: the real rust-analyzer (OTTO_LIVE_RA) on a Cargo project (OTTO_LIVE_RUST_PROJECT),
+    /// run with this process's HOME / RUSTUP_HOME / CARGO_HOME (a non-default rustup). Prints
+    /// rust-analyzer's quiescent server status.
+    #[tokio::test]
+    #[ignore]
+    async fn live_rust_analyzer_loads_the_workspace_with_a_non_default_rustup_home() {
+        let (Ok(ra), Ok(project)) = (
+            std::env::var("OTTO_LIVE_RA"),
+            std::env::var("OTTO_LIVE_RUST_PROJECT"),
+        ) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let envs = EnvironmentManager::with_shell_env(
+            tmp.path().join("data"),
+            crate::environments::ShellEnvResolver::with_seeded_vars(BTreeMap::new()),
+        );
+        let owners = Arc::new(DashMap::from_iter([("root".to_string(), true)]));
+        let spawner = build_process_spawner(tmp.path().join("data"), Some(envs), owners);
+        let key = PoolKey {
+            owner: "root".into(),
+            lang: "rust".into(),
+            root: project.clone(),
+            ssh: None,
+            go_build_tags: vec![],
+        };
+        let launch = SpawnLaunch {
+            cmd: ra,
+            ..Default::default()
+        };
+        let mut io = spawner(&key, &launch).unwrap();
+        send_lsp(
+            &mut io,
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"processId": null, "rootUri": format!("file://{project}"),
+                "capabilities": {"experimental": {"serverStatusNotification": true}}}}),
+        )
+        .await;
+        send_lsp(
+            &mut io,
+            serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+        )
+        .await;
+        let status = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            loop {
+                let msg = read_lsp(&mut io).await;
+                if msg["method"] == "experimental/serverStatus"
+                    && msg["params"]["quiescent"] == true
+                {
+                    return msg["params"].clone();
+                }
+                if msg.get("id").is_some() && msg.get("method").is_some() {
+                    send_lsp(
+                        &mut io,
+                        serde_json::json!({"jsonrpc": "2.0", "id": msg["id"], "result": null}),
+                    )
+                    .await;
+                }
+            }
+        })
+        .await
+        .expect("rust-analyzer went quiescent");
+        println!("LIVE serverStatus: {status}");
+        assert_eq!(status["health"], "ok", "{status}");
+    }
 }
