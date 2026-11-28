@@ -73,7 +73,7 @@
   let autoLoadedId = '';
   $effect(() => {
     const run = ide.activeRun;
-    if (run && run.id !== autoLoadedId && run.status !== 'running' && run.coverage_pct != null) {
+    if (run && run.id !== autoLoadedId && run.status !== 'running' && run.coverage_report) {
       autoLoadedId = run.id;
       untrack(() => void ideCoverage.load(run.id, resolveReportPath));
     }
@@ -159,7 +159,8 @@
   });
 
   const tests = $derived(historySession?.tests ?? shownRun?.tests ?? []);
-  const hasCoverage = $derived(!historySession && shownRun?.coverage_pct != null);
+  // A per-file report opens as a tree; a percentage from the console is a plain badge.
+  const hasCoverage = $derived(!historySession && shownRun?.coverage_report === true);
   const coverageShown = $derived(hasCoverage && listMode === 'coverage');
   let coverageQuery = $state('');
   const coverageDirs = $derived(
@@ -349,6 +350,8 @@
           <Icon name="shield" size={12} />
           <span>{shownRun.coverage_summary ?? `${shownRun.coverage_pct?.toFixed(1)}% lines`}</span>
         </button>
+      {:else if !historySession && shownRun.coverage_pct != null}
+        <Badge tone="neutral" variant="outline" label={shownRun.coverage_summary ?? `${shownRun.coverage_pct.toFixed(1)}%`} />
       {/if}
 
       {#if tests.length > 0}

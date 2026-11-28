@@ -296,6 +296,7 @@ fn the_report_percentage_wins_over_the_console_one() {
     let snap = h.snapshot();
     assert_eq!(snap.coverage_pct, Some(80.0));
     assert_eq!(snap.coverage_summary.as_deref(), Some("80.0% statements"));
+    assert!(!snap.coverage_report, "no per-file report to open");
 
     let root = scratch("pct");
     write(&root.join("a.ts"), "x\n");
@@ -316,6 +317,7 @@ fn the_report_percentage_wins_over_the_console_one() {
     let snap = h.snapshot();
     assert_eq!(snap.coverage_pct, Some(66.7));
     assert_eq!(snap.coverage_summary.as_deref(), Some("66.7% lines"));
+    assert!(snap.coverage_report);
     assert_eq!(h.coverage().unwrap().files[0].missed, vec![3]);
 }
 
@@ -452,6 +454,7 @@ fn finished(id: &str, title: &str, tests: usize) -> IdeRunState {
         tests: (0..tests).map(|i| failed(&format!("T{i}"), None)).collect(),
         coverage_pct: None,
         coverage_summary: None,
+        coverage_report: false,
     }
 }
 
@@ -566,6 +569,8 @@ async fn a_stopped_coverage_run_removes_its_report_folder() {
         coverage: true,
         ..Default::default()
     };
+    let dir = super::coverage::report_dir("run_stopped_cov");
+    let _ = tokio::fs::remove_dir_all(&dir).await; // an earlier failed run's
     let (stop_tx, stop_rx) = watch::channel(false);
     let task = tokio::spawn(execute_run_task(
         runs,
@@ -577,7 +582,6 @@ async fn a_stopped_coverage_run_removes_its_report_folder() {
         None,
         stop_rx,
     ));
-    let dir = super::coverage::report_dir("run_stopped_cov");
     for _ in 0..500 {
         if dir.is_dir() {
             break;

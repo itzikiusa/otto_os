@@ -558,6 +558,8 @@ export interface IdeRunState {
   tests: IdeTestResult[];
   coverage_pct?: number | null;
   coverage_summary?: string | null;
+  /** The percentage comes from a report `GET /ide/runs/{id}/coverage` serves (else from the console). */
+  coverage_report?: boolean;
 }
 
 export interface IdeStartRunReq {

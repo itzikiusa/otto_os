@@ -764,6 +764,10 @@ pub struct IdeRunState {
     pub coverage_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_summary: Option<String>,
+    /// The percentage comes from a report `GET /ide/runs/{id}/coverage` serves (else from
+    /// the console: no per-file report).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coverage_report: bool,
 }
 
 /// The line coverage a "Run with Coverage" run's report files hold (Go coverprofile, lcov,

@@ -169,6 +169,7 @@ impl RunStateInner {
                 Some(c) => Some(coverage::summary(c)),
                 None => self.parser.coverage_summary.clone(),
             },
+            coverage_report: self.coverage.is_some(),
         }
     }
 }

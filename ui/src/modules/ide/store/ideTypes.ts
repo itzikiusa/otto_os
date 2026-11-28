@@ -357,7 +357,7 @@ export interface IdeTestResult {
 export interface IdeRunState {
   id: string; title: string; runner: string; status: 'running' | 'passed' | 'failed' | 'stopped';
   exit_code?: number | null; started_at?: string; duration_ms?: number | null; output_seq?: number; output: string[]; tests: IdeTestResult[];
-  coverage_pct?: number | null; coverage_summary?: string | null;
+  coverage_pct?: number | null; coverage_summary?: string | null; coverage_report?: boolean;
 }
 
 export interface IdeBreakpoint {
