@@ -34,6 +34,8 @@ import { resolveLocalFastDive } from './ideLangAnalyzer';
 import { isMakefilePath } from '../../../lib/components/makefilePath';
 import { findMakefileDefinition, makefileOutline, makefileWordAt } from '../../../lib/components/makefileModel';
 import type { IdeFileReadResp } from '../../../lib/api/types';
+import { auth } from '../../../lib/stores/auth.svelte';
+import { isJenkinsfilePath } from '../jenkins/ideJenkinsModel';
 
 export function openIdeTabContextMenu(
   anchor: HTMLElement | MouseEvent,
@@ -76,6 +78,17 @@ export function openIdeTabContextMenu(
     { label: 'Open in terminal', icon: 'terminal', action: () => void openIdeTerminalForPath(tab.path) },
     { label: 'Add to Agent context', icon: 'assistant', action: () => void ideAgent.attachFile(tab.path, { openPanel: true }) },
   ];
+  // A Jenkinsfile: replay the buffer on the project's controller (design §4 layer 3).
+  if (isJenkinsfilePath(tab.path) && ide.target.kind === 'local') {
+    const may = auth.can('jenkins', 'edit');
+    items.push({ separator: true }, {
+      label: 'Try on controller (Replay)…',
+      icon: 'pipeline',
+      disabled: !may,
+      title: may ? 'Run this buffer on the Jenkins controller without a commit' : 'Your Otto role may not start Jenkins builds (jenkins:Edit)',
+      action: () => void import('../jenkins/ideJenkinsReplay').then((m) => m.tryOnController(tab.path)),
+    });
+  }
   if (anchor instanceof HTMLElement) ctxMenu.showAt(anchor, items, { align: 'start' });
   else ctxMenu.show(anchor, items);
 }

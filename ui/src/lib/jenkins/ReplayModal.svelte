@@ -1,0 +1,363 @@
+<script lang="ts">
+  // "Try on controller (Replay)…" (design §4 layer 3, decisions 6c and 8):
+  // pick the build to replay against (the IDE: the job whose last build
+  // checked out the project's remote; asked when none or several), or edit
+  // the build's own script (the Jenkins page), then review before anything is
+  // sent: controller (prod badge), job, base build, who runs and sees it, the
+  // steps of the edited script that reach outside (deploy / publish /
+  // credentials / input) and the diff against the script that build ran. A
+  // prod controller then asks for the typed job name (confirmProd, as Build
+  // does). The daemon refuses an agent session's credential and a script the
+  // controller's linter rejects. Lives in lib/ because the IDE's editor ⋯
+  // opens it too.
+  import Modal from '../components/Modal.svelte';
+  import EnvBadge from '../components/EnvBadge.svelte';
+  import LoadState from '../components/LoadState.svelte';
+  import Icon from '../components/Icon.svelte';
+  import { confirmProd, isProdEnv } from '../confirmProd';
+  import { loadErrorText } from '../loadError';
+  import { toastError } from '../toastError';
+  import { jenkinsApi } from '../api/jenkins';
+  import type { JenkinsController, JenkinsReplayPreview, JenkinsReplayStarted, JenkinsReplayTargets } from '../api/types';
+  import { announceShown } from '../announce.svelte';
+  import { diffCounts, markerTitle, replayAudience, replayDiff } from './replayModel';
+
+  interface Props {
+    controller: JenkinsController;
+    /** The edited script (an IDE buffer); null: edit the base build's script here. */
+    script: string | null;
+    /** The build to replay (the Jenkins page). Absent: chosen from the controller's jobs. */
+    job?: string;
+    number?: number;
+    /** The project's git remote and branch (the IDE), for the default job. */
+    remote?: string | null;
+    branch?: string | null;
+    /** Where the edited script comes from ("Jenkinsfile (unsaved)"). */
+    source?: string;
+    onclose: () => void;
+    onstarted: (job: string, started: JenkinsReplayStarted) => void;
+  }
+  let { controller, script, job, number, remote = null, branch = null, source, onclose, onstarted }: Props = $props();
+
+  type Phase = 'pick' | 'edit' | 'review';
+  // svelte-ignore state_referenced_locally
+  const start: Phase = script === null ? 'edit' : job ? 'review' : 'pick';
+  let phase = $state<Phase>(start);
+  let targets = $state<JenkinsReplayTargets | null>(null);
+  // svelte-ignore state_referenced_locally
+  let chosen = $state<string>(job ?? '');
+  let error = $state('');
+  let loading = $state(false);
+  let preview = $state<JenkinsReplayPreview | null>(null);
+  // svelte-ignore state_referenced_locally
+  let edited = $state(script ?? '');
+  let sending = $state(false);
+
+  const prod = $derived(isProdEnv(controller.environment));
+  const base = $derived(job ? (number ?? 0) : (targets?.jobs.find((j) => j.job === chosen)?.last_build ?? 0));
+  const rows = $derived(preview ? replayDiff(preview.base_script, edited) : []);
+  const counts = $derived(diffCounts(rows));
+  const blocked = $derived(!preview ? 'Reading the build’s script…' : !preview.can_replay ? (preview.reason ?? 'Replay is not allowed') : preview.lint_errors.length ? 'The controller’s linter refuses this script' : '');
+
+  async function loadTargets(): Promise<void> {
+    loading = true;
+    error = '';
+    try {
+      const t = await jenkinsApi.replayTargets(controller.id, remote ?? undefined, branch ?? undefined);
+      targets = t;
+      chosen = t.default ?? t.jobs[0]?.job ?? '';
+      if (t.default) void review();
+    } catch (e) {
+      error = loadErrorText(e);
+    } finally {
+      loading = false;
+    }
+  }
+
+  /** The base build's script (the Jenkins page edits it). */
+  async function loadBase(): Promise<void> {
+    if (!job || number === undefined) return;
+    loading = true;
+    error = '';
+    try {
+      const p = await jenkinsApi.replayPreview(controller.id, job, number);
+      preview = p;
+      if (!edited) edited = p.base_script;
+    } catch (e) {
+      error = loadErrorText(e);
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function review(): Promise<void> {
+    if (!chosen || !base) return;
+    phase = 'review';
+    preview = null;
+    loading = true;
+    error = '';
+    try {
+      preview = await jenkinsApi.replayPreview(controller.id, chosen, base, edited);
+    } catch (e) {
+      error = loadErrorText(e);
+    } finally {
+      loading = false;
+    }
+  }
+
+  if (start === 'pick') void loadTargets();
+  else if (start === 'edit') void loadBase();
+  else void review();
+
+  async function replay(): Promise<void> {
+    if (!preview || blocked || sending) return;
+    const what = `#${base}’s script with ${counts.added} added and ${counts.removed} removed lines${preview.markers.length ? `; ${preview.markers.length} steps reach outside the build` : ''}.`;
+    if (prod) {
+      const ok = await confirmProd({ env: controller.environment, where: `${chosen} #${base} on ${controller.name}`, verb: 'Replay', what, typed: chosen, danger: true });
+      if (!ok) return;
+    }
+    sending = true;
+    try {
+      const started = await jenkinsApi.replay(controller.id, chosen, base, edited, chosen);
+      onstarted(chosen, started);
+      onclose();
+    } catch (e) {
+      toastError(`Couldn’t replay ${chosen} #${base}`, e);
+    } finally {
+      sending = false;
+    }
+  }
+</script>
+
+<Modal title={phase === 'edit' ? `Replay ${job} #${number}` : 'Try on controller (Replay)'} width={760} {onclose} dismissable={!sending}>
+  <div class="rp" data-testid="jk-replay">
+    {#if error}
+      <LoadState variant="panel" empty what="the Replay" {error} onretry={() => void (phase === 'pick' ? loadTargets() : phase === 'edit' ? loadBase() : review())} />
+    {:else if phase === 'pick'}
+      {#if loading || !targets}
+        <LoadState variant="panel" empty what="the jobs on {controller.name}" loading />
+      {:else if targets.jobs.length === 0}
+        <p class="note">No Pipeline job on {controller.name} has a build to replay against.</p>
+      {:else}
+        <p class="note" data-testid="jk-replay-why">{targets.why}</p>
+        <label class="field">
+          <span>Replay against the last build of</span>
+          <select class="input" bind:value={chosen} data-testid="jk-replay-job">
+            {#each targets.jobs as j (j.job)}
+              <option value={j.job}>{j.job}{j.branch ? ` (branch ${j.branch})` : ''} · #{j.last_build}{j.matches ? ' · builds this repository' : ''}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
+    {:else if phase === 'edit'}
+      {#if loading || !preview}
+        <LoadState variant="panel" empty what="#{number}’s script" loading />
+      {:else if !preview.can_replay}
+        <p class="refused" use:announceShown={{ text: preview.reason ?? '', assertive: true }} data-testid="jk-replay-refused"><Icon name="lock" size={13} /> {preview.reason}</p>
+      {:else}
+        <p class="note">Edit the script build #{number} ran. Nothing is sent until you review and confirm.</p>
+        <textarea class="input mono script" dir="ltr" rows="18" spellcheck="false" aria-label="Pipeline script" bind:value={edited} data-testid="jk-replay-script"></textarea>
+      {/if}
+    {:else if loading || !preview}
+      <LoadState variant="panel" empty what="the Replay of {chosen} #{base}" loading />
+    {:else}
+      <dl class="facts">
+        <dt>Controller</dt><dd>{controller.name} <EnvBadge env={controller.environment} /></dd>
+        <dt>Job</dt><dd class="mono" data-testid="jk-replay-target">{chosen} #{base}</dd>
+        {#if source}<dt>Script</dt><dd>{source}</dd>{/if}
+      </dl>
+      <p class="note">{replayAudience(chosen, controller.name, preview.user)}</p>
+      {#if !preview.can_replay}
+        <p class="refused" use:announceShown={{ text: preview.reason ?? '', assertive: true }} data-testid="jk-replay-refused"><Icon name="lock" size={13} /> {preview.reason}</p>
+      {/if}
+      {#if preview.lint_errors.length}
+        <div class="refused" use:announceShown={{ text: 'The controller’s linter refuses this script', assertive: true }} data-testid="jk-replay-lint">
+          <strong>The controller’s linter refuses this script — nothing can be replayed until it passes:</strong>
+          <ul>{#each preview.lint_errors as e, i (i)}<li>{e.line ? `Line ${e.line}: ` : ''}{e.message}</li>{/each}</ul>
+        </div>
+      {/if}
+      {#if preview.markers.length}
+        <div class="markers" data-testid="jk-replay-markers">
+          <strong><Icon name="warning" size={13} /> This script reaches outside the build. A Replay runs it with real agents and real credentials, so it may deploy:</strong>
+          <ul>
+            {#each preview.markers as m, i (i)}
+              <li data-kind={m.kind}><span class="m-what">{markerTitle(m)}</span> <code class="mono">{m.text}</code></li>
+            {/each}
+          </ul>
+        </div>
+      {:else}
+        <p class="note">No step of this script deploys, publishes, uses credentials or waits for a person (as far as Otto can tell from the script).</p>
+      {/if}
+      <h3 class="sub">Changes from #{base}’s script {#if rows.length}<span class="count">+{counts.added} −{counts.removed}</span>{/if}</h3>
+      {#if rows.length === 0}
+        <p class="note" data-testid="jk-replay-nodiff">The script is the same as the one #{base} ran.</p>
+      {:else}
+        <div class="diff mono" data-testid="jk-replay-diff">
+          {#each rows as r, i (i)}
+            {#if r.kind === 'gap'}
+              <div class="drow gap">⋯ {r.count} unchanged lines</div>
+            {:else}
+              <div class="drow {r.kind}"><span class="ln">{r.kind === 'add' ? '' : r.old}</span><span class="ln">{r.kind === 'del' ? '' : r.new}</span><span class="sign">{r.kind === 'add' ? '+' : r.kind === 'del' ? '−' : ' '}</span><span class="txt">{r.text}</span></div>
+            {/if}
+          {/each}
+        </div>
+      {/if}
+      {#if preview.loaded_scripts.length}
+        <p class="note">Library scripts replayed unchanged: {preview.loaded_scripts.join(', ')}.</p>
+      {/if}
+    {/if}
+  </div>
+  {#snippet footer()}
+    <span class="spacer"></span>
+    {#if phase === 'review' && (script === null || !job)}
+      <button type="button" class="btn" onclick={() => (phase = script === null ? 'edit' : 'pick')} disabled={sending}>Back</button>
+    {/if}
+    <button type="button" class="btn" onclick={onclose} disabled={sending}>Cancel</button>
+    {#if phase === 'review'}
+      <!-- Red when it may deploy or runs on prod (the commit of a risky act, patterns.md §7). -->
+      <button
+        type="button"
+        class={prod || preview?.markers.length ? 'btn danger-solid' : 'btn primary'}
+        disabled={!!blocked || sending}
+        title={blocked || undefined}
+        onclick={() => void replay()}
+        data-testid="jk-replay-go"
+      >{sending ? 'Replaying…' : prod ? 'Replay…' : 'Replay'}</button>
+    {:else}
+      <button type="button" class="btn primary" disabled={loading || !chosen || (phase === 'edit' && !preview?.can_replay)} onclick={() => void review()} data-testid="jk-replay-review">Review…</button>
+    {/if}
+  {/snippet}
+</Modal>
+
+<style>
+  .rp {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+  }
+  .note {
+    margin: 0;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+    line-height: 1.5;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: var(--fs-s);
+  }
+  .facts {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 4px 12px;
+    margin: 0;
+    font-size: var(--fs-s);
+  }
+  .facts dt {
+    color: var(--text-dim);
+  }
+  .facts dd {
+    margin: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .refused,
+  .markers {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: var(--radius-s);
+    font-size: var(--fs-s);
+    line-height: 1.5;
+  }
+  .refused {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+  .markers {
+    background: var(--warning-soft);
+    color: var(--text);
+  }
+  .markers strong,
+  .refused strong {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .markers ul,
+  .refused ul {
+    margin: 6px 0 0;
+    padding-inline-start: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .m-what {
+    font-weight: 600;
+  }
+  .markers code {
+    font-size: var(--fs-xs);
+    overflow-wrap: anywhere;
+  }
+  .sub {
+    margin: 4px 0 0;
+    font-size: var(--fs-s);
+    font-weight: 600;
+  }
+  .count {
+    font-weight: 400;
+    color: var(--text-dim);
+    margin-inline-start: 6px;
+  }
+  .diff {
+    max-height: 40vh;
+    overflow: auto;
+    border: 1px solid var(--separator);
+    border-radius: var(--radius-s);
+    font-size: var(--fs-xs);
+    line-height: 1.55;
+  }
+  .drow {
+    display: grid;
+    grid-template-columns: 3.2em 3.2em 1.4em max-content;
+    white-space: pre;
+    min-width: max-content;
+  }
+  .drow.add {
+    background: var(--success-soft);
+  }
+  .drow.del {
+    background: var(--danger-soft);
+  }
+  .drow.gap {
+    display: block;
+    padding: 2px 8px;
+    color: var(--text-dim);
+  }
+  .ln {
+    color: var(--text-dim);
+    text-align: end;
+    padding-inline-end: 6px;
+    user-select: none;
+  }
+  .sign {
+    text-align: center;
+    user-select: none;
+  }
+  .script {
+    height: auto;
+    min-height: 260px;
+    max-height: 50vh;
+    font-size: var(--fs-xs);
+    padding-block: 6px;
+    white-space: pre;
+    overflow: auto;
+  }
+  .spacer {
+    flex: 1;
+  }
+</style>

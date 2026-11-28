@@ -29,8 +29,10 @@
     refresh: number;
     /** The build's page in Jenkins. */
     buildUrl: string;
+    /** "Diagnose with an agent" (a failed or unstable build). */
+    ondiagnose?: () => void;
   }
-  let { controller, job, builds, view, stage, onstage, onpick, refresh, buildUrl }: Props = $props();
+  let { controller, job, builds, view, stage, onstage, onpick, refresh, buildUrl, ondiagnose }: Props = $props();
 
   type Tab = 'log' | 'tests' | 'artefacts' | 'changes';
   let tab = $state<Tab>('log');
@@ -74,6 +76,9 @@
       <span class="meta mono" title={d.revision}><Icon name="branch" size={12} /> {(d.branch ?? '').replace(/^refs\/remotes\/origin\//, '')}{d.revision ? ` @ ${d.revision.slice(0, 8)}` : ''}</span>
     {/if}
     {#each shownParams as p (p)}<Badge variant="outline" label={p} title={p} />{/each}
+    {#if ondiagnose && !d.building && (d.result === 'FAILURE' || d.result === 'UNSTABLE')}
+      <button type="button" class="btn small diag" onclick={ondiagnose} data-testid="jk-diagnose-btn"><Icon name="assistant" size={12} />Diagnose with an agent…</button>
+    {/if}
   </div>
 
   {#if view.stages.source === 'none'}
@@ -165,6 +170,9 @@
     align-items: center;
     gap: 6px 10px;
     padding: 10px 16px 4px;
+  }
+  .diag {
+    margin-inline-start: auto;
   }
   .num {
     width: auto;

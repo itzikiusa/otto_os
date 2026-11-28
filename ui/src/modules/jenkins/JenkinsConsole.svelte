@@ -35,6 +35,12 @@
   import ParamsModal from './ParamsModal.svelte';
   import QueuePopover from './QueuePopover.svelte';
   import { buildStatus, findJob, isContainer, landingStage, openingJob, parentOf, visibleRows } from './jenkinsModel';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+  import { jenkinsOpen, type JenkinsOpenRequest } from '../../lib/jenkins/jenkinsOpen.svelte';
+
+  // Replay (design §4 layer 3) and Diagnose (layer 4) load as their own chunks.
+  const Replay = lazyComponent(() => import('../../lib/jenkins/ReplayModal.svelte'));
+  const Diagnose = lazyComponent(() => import('./JenkinsDiagnoseAside.svelte'));
 
   interface Props {
     controllers: JenkinsController[];
@@ -68,6 +74,12 @@
   let paramsOpen = $state(false);
   let popAnchor = $state<HTMLElement | null>(null);
   let seq = 0;
+  let replayOpen = $state(false);
+  let diagnoseFor = $state<{ job: string; number: number } | null>(null);
+  /** Whether the controller's user may replay the open build (Jenkins' Replay page). */
+  let replayable = $state<{ key: string; can: boolean; reason?: string } | null>(null);
+  /** Another module opened a build here (jenkinsOpen): no landing over it. */
+  let handedOff = false;
 
   const job = $derived(selected ? findJob(tree, selected) : null);
   const mayBuild = $derived(canEdit && !!jobView?.can_build);
@@ -104,7 +116,7 @@
       if (my !== seq) return;
       tree = t;
       treeError = '';
-      if (land) {
+      if (land && !handedOff) {
         const full = openingJob(t, recallSelection(`jenkins.job.${id}`));
         if (full) void selectJob(full, findJob(t, full)?.last_build?.number);
       }
@@ -354,6 +366,61 @@
     }
   }
 
+  // A build another module started (the IDE's Replay): open its job and follow it.
+  $effect(() => {
+    const p = jenkinsOpen.pending;
+    if (!p) return;
+    untrack(() => {
+      if (p.controller !== ctrl.id) {
+        if (controllers.some((c) => c.id === p.controller)) ctrlId = p.controller;
+        else jenkinsOpen.take(p.controller);
+        return;
+      }
+      const req = jenkinsOpen.take(ctrl.id);
+      if (req) void openRequest(req);
+    });
+  });
+
+  async function openRequest(req: JenkinsOpenRequest): Promise<void> {
+    handedOff = true;
+    phoneOpen = true;
+    await selectJob(req.job, req.number);
+    if (req.number === undefined && req.queue_id !== undefined) void follow(req.job, req.queue_id);
+    else if (req.number === undefined) replayedUnseen(req.job);
+  }
+
+  // Replay needs Run/Replay of the controller's user: ask Jenkins once per open build.
+  const replayKey = $derived(selected && number !== null && mayBuild && job?.kind === 'pipeline' ? `${ctrl.id}|${selected}|${number}` : null);
+  $effect(() => {
+    const key = replayKey;
+    if (!key || replayable?.key === key) return;
+    const [id, full, n] = [ctrl.id, selected!, number!];
+    untrack(() => {
+      replayable = null;
+      jenkinsApi.replayPreview(id, full, n).then(
+        (p) => { if (replayKey === key) replayable = { key, can: p.can_replay, reason: p.reason }; },
+        (e) => { if (replayKey === key) replayable = { key, can: false, reason: loadErrorText(e) }; },
+      );
+    });
+  });
+
+  function replayStarted(full: string, r: { queue_id?: number; number?: number }): void {
+    void loadStatus();
+    if (r.number !== undefined || r.queue_id !== undefined) toasts.success('Replay started', where(full));
+    if (r.number !== undefined) void loadJobBuilds().then(() => openBuild(r.number!, false));
+    else if (r.queue_id !== undefined) void follow(full, r.queue_id);
+    else replayedUnseen(full);
+  }
+
+  /** Jenkins took the replay but Otto could not see the new build yet: say
+   *  so (never an error that invites a second replay) and link the job. */
+  function replayedUnseen(full: string): void {
+    void loadJobBuilds();
+    toasts.push('info', 'Replayed — Otto could not load the new build yet', `It appears in ${full}’s builds on ${ctrl.name} once Jenkins lists it.`, 8000, {
+      action: { label: 'Open in Jenkins', run: () => void openExternal(jobUrl(full)) },
+    });
+  }
+
   const multibranch = $derived(selected && findJob(tree, parentOf(selected))?.kind === 'multibranch' ? parentOf(selected) : null);
 
   function more(): MenuItem[] {
@@ -361,6 +428,17 @@
     if (selected && view && mayBuild) {
       if (view.detail.building) items.push({ label: `Abort #${view.detail.number}…`, icon: 'stop', danger: true, action: () => void abort() });
       if (job?.kind === 'pipeline') items.push({ label: `Rebuild #${view.detail.number}…`, icon: 'refresh', action: () => void rebuild() });
+      if (job?.kind === 'pipeline') {
+        const r = replayable?.key === replayKey ? replayable : null;
+        // Still unknown: the dialog checks it again and says why not.
+        items.push({
+          label: `Replay #${view.detail.number}…`,
+          icon: 'play',
+          disabled: r ? !r.can : false,
+          title: r && !r.can ? r.reason : undefined,
+          action: () => (replayOpen = true),
+        });
+      }
     }
     if (multibranch && canEdit) items.push({ label: 'Scan repository now…', icon: 'refresh', action: () => void scan(multibranch) });
     if (selected) {
@@ -500,9 +578,17 @@
               onpick={(n) => void openBuild(n)}
               {refresh}
               buildUrl="{jobUrl(selected)}{view.detail.number}/"
+              ondiagnose={() => (diagnoseFor = { job: selected!, number: view!.detail.number })}
             />
           {/if}
         {/if}
+        {#snippet detail()}
+          {#if diagnoseFor && Diagnose.component}
+            {#key `${diagnoseFor.job}#${diagnoseFor.number}`}
+              <Diagnose.component controller={ctrl} job={diagnoseFor.job} number={diagnoseFor.number} onclose={() => (diagnoseFor = null)} />
+            {/key}
+          {/if}
+        {/snippet}
       </ListDetail>
     {/if}
   </PageBody>
@@ -510,6 +596,9 @@
 
 {#if paramsOpen && selected && jobView}
   <ParamsModal job={selected} params={jobView.parameters} onsubmit={(v) => void confirmBuild(v)} onclose={() => (paramsOpen = false)} />
+{/if}
+{#if replayOpen && selected && number !== null && Replay.component}
+  <Replay.component controller={ctrl} script={null} job={selected} {number} onclose={() => (replayOpen = false)} onstarted={replayStarted} />
 {/if}
 {#if popAnchor && status}
   <QueuePopover {status} anchor={popAnchor} onclose={() => (popAnchor = null)} />
