@@ -77,6 +77,7 @@ describe('run-configuration footer on a phone', () => {
 function runTargetModule(ideState: Record<string, unknown>, saved: unknown[]) {
   return loadSource(new URL('../src/modules/ide/shell/ideRunTargetMenu.ts', import.meta.url), {
     '../ideStore.svelte': { ide: ideState },
+    '../debug/ideAttachState.svelte': { attachDialog: { open: false } },
     '../store/ideLaunchTarget': {
       CURRENT_FILE_CONFIG_ID: 'current-file',
       currentFileRunnable: (tab: { name: string } | null) => (tab ? { ok: true, reason: null } : { ok: false, reason: 'Open a file first' }),
@@ -122,7 +123,7 @@ describe('run target from the phone ⋯', () => {
     assert.equal(mod.runTargetRowLabel(), 'Run target: Current file (main.go)');
     const items = mod.runTargetMenuItems() as { label?: string; separator?: boolean; action?: () => void }[];
     const labels = items.map((i) => (i.separator ? '—' : i.label));
-    assert.deepEqual(plain(labels), ['Current file — main.go', '—', 'Python Settlement Debug', '—', 'Go Test ./...', 'Go Run app', '—', 'Edit run configurations…']);
+    assert.deepEqual(plain(labels), ['Current file — main.go', '—', 'Python Settlement Debug', '—', 'Go Test ./...', 'Go Run app', '—', 'Edit run configurations…', 'Attach to process…']);
     items.find((i) => i.label === 'Go Test ./...')!.action!();
     assert.equal(ide.selectedConfigId, 'a2');
     assert.deepEqual(plain(saved), [{ selected: 'a2' }]);
@@ -139,6 +140,7 @@ describe('phone ⋯ rows (ideActions)', () => {
     '../../../lib/toast.svelte': { toasts: stub },
     '../editor/ideEditorStoreBridge.svelte': stub,
     '../editor/idePreviewMode.svelte': { idePreviewMode: stub },
+    '../debug/ideAttachState.svelte': { attachDialog: { open: false } },
     '../ideStore.svelte': { ide },
     '../search/ideQuickOpen.svelte': stub,
     '../store/ideAgentController.svelte': { ideAgent: { panelOpen: false } },
