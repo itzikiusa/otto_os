@@ -69,8 +69,8 @@
   testid="row-detail"
 >
   <div class="row-detail">
-    <div class="rd-search">
-      <Icon name="search" size={12} />
+    <div class="rd-search side-search">
+      <Icon name="search" size={14} />
       <input dir="ltr"
         class="rd-search-input"
         type="text"
@@ -133,27 +133,11 @@
     text-align: center;
     font-variant-numeric: tabular-nums;
   }
+  /* The shared quiet field (app.css .side-search), inset like the rows. */
   .rd-search {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
-    color: var(--text-dim);
-  }
-  /* Full-width bar, so the focus cue is an accent underline, not a ring. */
-  .rd-search:focus-within {
-    border-bottom-color: var(--accent-text);
-    box-shadow: inset 0 -1px 0 var(--accent-text);
-  }
-  .rd-search-input {
-    flex: 1;
-    min-width: 0;
-    border: none;
-    background: transparent;
-    color: var(--text);
-    font-size: var(--fs-s);
-    outline: none;
+    flex: none;
+    margin: 8px;
+    inline-size: auto;
   }
   .rd-fields {
     flex: 1;
