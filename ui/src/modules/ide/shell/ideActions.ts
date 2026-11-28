@@ -100,6 +100,9 @@ function showTool(ctx: IdeActionCtx, tab: 'git' | 'dbwatch' | 'devices' | 'termi
   } else ide.openBottomTab(tab);
 }
 
+/** The language server's hierarchy at the focused (or first) editor's caret, in the Usages dock (ideEditorWindowEvents.ts). */
+const openHierarchy = (kind: 'call' | 'type'): void => void window.dispatchEvent(new CustomEvent('otto:ide-hierarchy', { detail: { kind } }));
+
 const NEXT_KEYMAP = { jetbrains: 'standard', standard: 'vim', vim: 'jetbrains' } as const;
 const KEYMAP_NAME = { jetbrains: 'JetBrains', standard: 'Standard', vim: 'Vim' } as const;
 
@@ -125,6 +128,8 @@ export const IDE_ACTIONS: readonly IdeAction[] = [
   { id: 'optimizeImports', title: 'Optimize imports', group: 'Code', icon: 'layers', homes: PS, shortcut: 'optimizeImports', keywords: 'organize imports unused goimports', disabled: noFile, run: () => void ide.organizeImportsActiveFile() },
   { id: 'rename', title: 'Rename symbol…', group: 'Code', icon: 'edit', homes: PS, shortcut: 'rename', keywords: 'refactor', disabled: noFile, run: () => { if (ide.activePath) void ide.openRenameModal(ide.activePath, ide.cursorInfo.line, ide.cursorInfo.col); } },
   { id: 'findUsages', title: 'Find usages', group: 'Code', icon: 'search', homes: PS, shortcut: 'findUsages', keywords: 'references', disabled: noFile, run: () => { if (ide.activePath) void ide.findReferences(ide.activePath, ide.cursorInfo.line, ide.cursorInfo.col); } },
+  { id: 'callHierarchy', title: 'Show call hierarchy', group: 'Code', icon: 'function', homes: PS, shortcut: 'callHierarchy', keywords: 'callers callees incoming outgoing calls usages', disabled: noFile, run: () => openHierarchy('call') },
+  { id: 'typeHierarchy', title: 'Show type hierarchy', group: 'Code', icon: 'layers', homes: PS, keywords: 'subtypes supertypes implementations inheritance class interface', disabled: noFile, run: () => openHierarchy('type') },
   { id: 'inlineEdit', title: 'Edit selection with AI…', group: 'Code', icon: 'sparkle', homes: PS, shortcut: 'inlineEdit', keywords: 'ai refactor rewrite inline', disabled: noFile, run: () => ideAgent.openInlineEdit() },
   { id: 'addSelectionToAgent', title: 'Add selection to agent', group: 'Code', icon: 'assistant', homes: PS, shortcut: 'addSelectionToAgent', keywords: 'ai context chat', disabled: noFile, run: () => void ideAgent.markSelectionFromEditor({ openPanel: true }) },
   { id: 'splitLines', title: 'Split selection into cursors', group: 'Code', icon: 'layers', homes: ['search'], shortcut: 'splitSelection', disabled: noFile, run: () => ide.splitSelectionToLines() },
