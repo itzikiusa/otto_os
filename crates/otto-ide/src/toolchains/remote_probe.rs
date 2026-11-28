@@ -314,7 +314,13 @@ pub(crate) fn parse_ssh_probe_output(
         {
             if let Some(eco) = EcosystemKind::parse(eco_s) {
                 map.entry(eco).or_default().lsp = Some(IdeToolBinaryStatus {
-                    name: eco.lsp_name().to_string(),
+                    // Kotlin has two servers: name the one found (an SSH install is fwcd's).
+                    name: match eco {
+                        EcosystemKind::Kotlin => {
+                            path.rsplit('/').next().unwrap_or(path).to_string()
+                        }
+                        _ => eco.lsp_name().to_string(),
+                    },
                     available: true,
                     path: Some(path.to_string()),
                     version: None,

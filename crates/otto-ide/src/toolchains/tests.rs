@@ -111,6 +111,7 @@ fn parses_batched_ssh_probe_for_remote_linux_aarch64() {
         "LSP:go:/home/dev/.otto/toolchains/go/bin/gopls\n",
         "DAP:go:/usr/local/bin/dlv\n",
         "LSP:shell:/usr/local/bin/bash-language-server\n",
+        "LSP:kotlin:/home/dev/.otto/toolchains/kotlin/bin/kotlin-language-server\n",
     );
     let (platform, map) = parse_ssh_probe_output(sample);
     assert_eq!(platform.os.as_str(), "linux");
@@ -138,6 +139,10 @@ fn parses_batched_ssh_probe_for_remote_linux_aarch64() {
 
     let sh = map.get(&EcosystemKind::Shell).unwrap();
     assert!(sh.lsp.as_ref().unwrap().available);
+
+    // The SSH install is fwcd's server: the row names it, not kotlin-lsp.
+    let kotlin = map.get(&EcosystemKind::Kotlin).unwrap();
+    assert_eq!(kotlin.lsp.as_ref().unwrap().name, "kotlin-language-server");
 }
 
 #[test]
