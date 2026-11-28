@@ -571,13 +571,7 @@ fn spawn_event_driver(
                     }
                 }
                 "stopped" => {
-                    let reason = ev
-                        .body
-                        .as_ref()
-                        .and_then(|b| b.get("reason"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("breakpoint")
-                        .to_string();
+                    let reason = stop_reason(ev.body.as_ref());
                     if entry.suppress_transient_pause.load(Ordering::SeqCst)
                         && matches!(reason.as_str(), "pause" | "halt" | "interrupt")
                     {
@@ -651,6 +645,16 @@ fn spawn_event_driver(
 /// Delve refuses a newer Go ("Version of Delve is too old for Go version 1.25.0
 /// (maximum supported version 1.24, …)"): a stable `tool_outdated:go:dap` prefix
 /// lets the UI offer "Update Delve" instead of the raw adapter text.
+/// A `stopped` event's reason. lldb-dap reports a Pause of an attached process (and any
+/// `kill -STOP`) as an `exception` "signal SIGSTOP": a pause, not a crash.
+fn stop_reason(body: Option<&Value>) -> String {
+    let field = |k: &str| body.and_then(|b| b.get(k)).and_then(Value::as_str);
+    match field("reason").unwrap_or("breakpoint") {
+        "exception" if field("description") == Some("signal SIGSTOP") => "pause".into(),
+        other => other.to_string(),
+    }
+}
+
 pub(crate) fn outdated_tool_message(msg: &str) -> Option<String> {
     let rest = msg
         .split("Version of Delve is too old for Go version")
@@ -676,6 +680,26 @@ mod outdated_tool_tests {
             Some("tool_outdated:go:dap — Delve is too old for Go 1.25. Update Delve.")
         );
         assert_eq!(super::outdated_tool_message("exec: no such file"), None);
+    }
+}
+
+#[cfg(test)]
+mod stop_reason_tests {
+    use serde_json::json;
+
+    #[test]
+    fn a_sigstop_stop_is_a_pause_and_a_real_exception_stays_one() {
+        let lldb_pause =
+            json!({ "reason": "exception", "description": "signal SIGSTOP", "threadId": 1 });
+        assert_eq!(super::stop_reason(Some(&lldb_pause)), "pause");
+        let crash =
+            json!({ "reason": "exception", "description": "EXC_BAD_ACCESS (code=1, address=0x0)" });
+        assert_eq!(super::stop_reason(Some(&crash)), "exception");
+        assert_eq!(
+            super::stop_reason(Some(&json!({ "reason": "step" }))),
+            "step"
+        );
+        assert_eq!(super::stop_reason(None), "breakpoint");
     }
 }
 
