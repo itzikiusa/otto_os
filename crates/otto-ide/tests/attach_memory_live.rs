@@ -6,6 +6,8 @@
 //! toolchains/python/dap):
 //! cargo test -p otto-ide --test attach_memory_live -- --ignored --nocapture --test-threads=1
 
+#![allow(clippy::disallowed_methods)] // fixture builds and process checks in a live test
+
 mod common;
 
 use std::path::{Path, PathBuf};
