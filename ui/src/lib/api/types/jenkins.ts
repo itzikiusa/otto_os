@@ -187,3 +187,36 @@ export interface JenkinsStageLog {
   text: string;
   dropped_lines: number;
 }
+
+/** `GET …/job-list`: the tree flattened and filtered, one page (agents' list). */
+export interface JenkinsJobList {
+  jobs: { full_name: string; kind: JenkinsJob['kind']; color?: string; last_build?: JenkinsBuildSummary }[];
+  total: number;
+  next_offset?: number;
+}
+
+/** `GET …/log-slice`: a bounded, redacted piece of a console (agents' log). */
+export interface JenkinsLogSlice {
+  text: string;
+  /** Raw log offset of the first line (0 for a stage). */
+  start: number;
+  /** The `offset` to read on from; none for a stage. */
+  next_offset?: number;
+  /** Lines before `text` were left out. */
+  truncated: boolean;
+  more: boolean;
+}
+
+/** `POST …/lint` with `{ text }` or `{ path, workspace_id? }`. */
+export interface JenkinsLintResp {
+  ok: boolean;
+  errors: { message: string; line?: number; column?: number }[];
+  /** The resolved file, when the call named a `path`. */
+  file?: string;
+}
+
+/** `GET …/steps`: the controller's own step catalogue (its GDSL). */
+export interface JenkinsSteps {
+  steps: { name: string; kind: 'step' | 'variable'; doc?: string; requires_node: boolean; signatures?: string[] }[];
+  total: number;
+}

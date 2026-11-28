@@ -540,6 +540,8 @@ const READ_ONLY_POST_ALLOW: &[&str] = &[
     "/workspaces/{}/mcp/context-packet",
     "/brokers/clusters/{}/topics/{}/consume",
     "/aws/accounts/{}/logs/insights",
+    // The Jenkins Declarative linter only parses (`otto.jenkins_lint`).
+    "/jenkins/controllers/{}/lint",
 ];
 
 fn template_matches(pattern: &str, template: &str) -> bool {

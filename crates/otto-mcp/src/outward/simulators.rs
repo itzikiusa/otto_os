@@ -103,7 +103,7 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
             }
             SelfCall::post(format!("/api/v1/simulators/devices/{id}/input"), body)
         }
-        other => return Err(Error::Invalid(format!("unknown otto tool '{other}'"))),
+        other => return super::jenkins::route_for(other, args),
     })
 }
 
