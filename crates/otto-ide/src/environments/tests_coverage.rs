@@ -249,7 +249,7 @@ fn coverage_flags_write_their_reports_to_the_run_directory() {
 
     let mut vt = vec!["vitest".into(), "run".into(), "--coverage".into()];
     request_reports(IdeRunnerKind::Vitest, &mut vt, &dir);
-    let reports_dir = format!("--coverage.reportsDirectory={d}");
+    // Vitest's defaults (the project's coverage/index.html stays) plus lcov, in its own folder.
     assert_eq!(
         vt,
         [
@@ -258,8 +258,10 @@ fn coverage_flags_write_their_reports_to_the_run_directory() {
             "--coverage.enabled=true",
             "--coverage.reportOnFailure=true",
             "--coverage.reporter=text",
+            "--coverage.reporter=html",
+            "--coverage.reporter=clover",
+            "--coverage.reporter=json",
             "--coverage.reporter=lcov",
-            &reports_dir
         ]
     );
 }
@@ -282,19 +284,18 @@ fn handle(id: &str, runner: IdeRunnerKind) -> Arc<ActiveRunHandle> {
     })
 }
 
+/// The console's percentage stands in until a report is read (SSH targets, c8, a Vitest
+/// npm script without lcov), then the report's wins.
 #[test]
-fn the_percentage_comes_from_the_report_not_from_console_lines() {
+fn the_report_percentage_wins_over_the_console_one() {
     let h = handle("run_pct", IdeRunnerKind::GoTest);
     append_run_line(
         &h,
         "ok  \texample.com/m\t0.1s\tcoverage: 80.0% of statements".into(),
     );
     let snap = h.snapshot();
-    assert_eq!(
-        snap.coverage_pct, None,
-        "console output alone gives no coverage"
-    );
-    assert_eq!(snap.coverage_summary, None);
+    assert_eq!(snap.coverage_pct, Some(80.0));
+    assert_eq!(snap.coverage_summary.as_deref(), Some("80.0% statements"));
 
     let root = scratch("pct");
     write(&root.join("a.ts"), "x\n");
@@ -490,21 +491,25 @@ fn test_history_keeps_the_last_ten_sessions_of_each_configuration() {
     );
 }
 
-/// `cargo llvm-cov --ignore-run-fail` exits 0 so it can write the report: a test run whose
-/// tests failed still fails.
-#[tokio::test]
-async fn a_test_run_that_exits_0_with_failed_tests_fails() {
-    let root = scratch("exit0");
-    let h = handle("run_exit0", IdeRunnerKind::Pytest);
+/// An executable stand-in for the runner's tool (it ignores the arguments Otto adds).
+fn fake_tool(root: &Path, script: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = root.join("fake-tool");
+    write(&path, &format!("#!/bin/sh\n{script}\n"));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// Run `script` as one local step of `runner` with `args`.
+async fn run_sh(id: &str, runner: IdeRunnerKind, script: &str, args: &[&str]) -> IdeRunState {
+    let root = scratch(id);
+    let h = handle(id, runner);
     let runs = Arc::new(dashmap::DashMap::new());
-    runs.insert("run_exit0".to_string(), Arc::clone(&h));
+    runs.insert(id.to_string(), Arc::clone(&h));
     let cfg = IdeRunConfig {
-        runner: IdeRunnerKind::Pytest,
-        command: Some("sh".into()),
-        args: vec![
-            "-c".into(),
-            "echo 'tests/t.py::test_ok PASSED'; echo 'tests/t.py::test_bad FAILED'; exit 0".into(),
-        ],
+        runner,
+        command: Some(fake_tool(&root, script)),
+        args: args.iter().map(|a| a.to_string()).collect(),
         ..Default::default()
     };
     let (_stop_tx, stop_rx) = watch::channel(false);
@@ -519,8 +524,102 @@ async fn a_test_run_that_exits_0_with_failed_tests_fails() {
         stop_rx,
     )
     .await;
-    let snap = h.snapshot();
-    assert_eq!(snap.tests.len(), 2);
-    assert_eq!(snap.exit_code, Some(0));
-    assert_eq!(snap.status, IdeRunStatus::Failed);
+    h.snapshot()
+}
+
+/// `cargo llvm-cov --ignore-run-fail` exits 0 so it can write the report: that run fails
+/// when its tests failed. Any other exit 0 stays the runner's word (a Playwright test that
+/// passed on retry, a Node script printing "✖ …").
+#[tokio::test]
+async fn only_an_ignore_run_fail_run_that_exits_0_with_failed_tests_fails() {
+    let cargo = run_sh(
+        "exit0-cargo",
+        IdeRunnerKind::CargoTest,
+        "echo 'test t::ok ... ok'; echo 'test t::bad ... FAILED'; exit 0",
+        &["--ignore-run-fail"],
+    )
+    .await;
+    assert_eq!(cargo.tests.len(), 2);
+    assert_eq!(cargo.exit_code, Some(0));
+    assert_eq!(cargo.status, IdeRunStatus::Failed);
+
+    let pytest = run_sh(
+        "exit0-pytest",
+        IdeRunnerKind::Pytest,
+        "echo 'tests/t.py::test_ok PASSED'; echo 'tests/t.py::test_bad FAILED'; exit 0",
+        &[],
+    )
+    .await;
+    assert_eq!(pytest.tests.len(), 2);
+    assert_eq!(pytest.status, IdeRunStatus::Passed);
+}
+
+/// A stopped coverage run leaves no report folder behind.
+#[tokio::test]
+async fn a_stopped_coverage_run_removes_its_report_folder() {
+    let root = scratch("stopped");
+    let h = handle("run_stopped_cov", IdeRunnerKind::GoTest);
+    let runs = Arc::new(dashmap::DashMap::new());
+    let cfg = IdeRunConfig {
+        runner: IdeRunnerKind::GoTest,
+        command: Some(fake_tool(&root, "sleep 30")),
+        coverage: true,
+        ..Default::default()
+    };
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(execute_run_task(
+        runs,
+        Arc::clone(&h),
+        TargetManager::new(),
+        IdeTargetSpec::local(root.to_string_lossy().into_owned()),
+        None,
+        vec![(cfg, BTreeMap::new())],
+        None,
+        stop_rx,
+    ));
+    let dir = super::coverage::report_dir("run_stopped_cov");
+    for _ in 0..500 {
+        if dir.is_dir() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        dir.is_dir(),
+        "the coverage step asked for its report folder"
+    );
+    stop_tx.send(true).unwrap();
+    task.await.unwrap();
+    assert_eq!(h.snapshot().status, IdeRunStatus::Stopped);
+    assert!(!dir.exists());
+}
+
+/// A report too big to read (a `-coverpkg=./...` profile of a huge module) is skipped.
+#[test]
+fn a_report_over_256_mib_is_not_read() {
+    let root = scratch("huge");
+    write(&root.join("go.mod"), "module example.com/m\n");
+    write(&root.join("a.go"), "package a\n");
+    let out = root.join("out");
+    let prof = out.join("go.coverprofile");
+    write(&prof, "mode: set\nexample.com/m/a.go:3.1,4.2 1 1\n");
+    let read = || {
+        collect_report(
+            IdeRunnerKind::GoTest,
+            &[],
+            &root,
+            &root,
+            &out,
+            since_long_ago(),
+        )
+    };
+    assert!(read().is_some());
+    // Sparse: no 256 MiB written to disk.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&prof)
+        .unwrap()
+        .set_len((256 << 20) + 1)
+        .unwrap();
+    assert!(read().is_none());
 }

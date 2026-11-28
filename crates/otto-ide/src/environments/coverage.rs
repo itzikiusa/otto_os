@@ -14,6 +14,8 @@ use super::runner::ActiveRunHandle;
 use crate::types::{IdeCoverageFile, IdeCoverageReport, IdeRunnerKind};
 
 const MAX_REPORT_FILES: usize = 5_000;
+/// A bigger report (a `-coverpkg=./...` profile of a huge module) is skipped, not read.
+const MAX_REPORT_BYTES: u64 = 256 << 20;
 
 /// One line across a report: `hit` when it ran; `missed_part` when a branch or block on it
 /// did not (partly covered).
@@ -79,17 +81,20 @@ pub(super) fn request_reports(runner: IdeRunnerKind, args: &mut Vec<String>, dir
         {
             args.push(format!("--cov-report=lcov:{}", file("lcov.info")));
         }
+        // Vitest's default reporters plus lcov, in the project's own coverage folder
+        // (found there like Jest's); a reporter flag replaces the configured list.
         IdeRunnerKind::Vitest => {
             if let Some(i) = args.iter().position(|a| a == "--coverage") {
+                let reporters = ["text", "html", "clover", "json", "lcov"]
+                    .map(|r| format!("--coverage.reporter={r}"));
                 args.splice(
                     i..=i,
                     [
                         "--coverage.enabled=true".into(),
                         "--coverage.reportOnFailure=true".into(),
-                        "--coverage.reporter=text".into(),
-                        "--coverage.reporter=lcov".into(),
-                        format!("--coverage.reportsDirectory={}", dir.to_string_lossy()),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(reporters),
                 );
             }
         }
@@ -172,6 +177,10 @@ pub(super) fn collect_report(
     found.dedup();
     let mut raw = Raw::new();
     for path in &found {
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_REPORT_BYTES) {
+            tracing::warn!(path = %path.display(), "coverage report over 256 MiB skipped");
+            continue;
+        }
         if let Ok(text) = std::fs::read_to_string(path) {
             parse_report(&text, path, cwd, &mut raw);
         }

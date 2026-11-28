@@ -158,8 +158,17 @@ impl RunStateInner {
             output_seq: self.output_seq,
             output,
             tests: self.parser.results.clone(),
-            coverage_pct: self.coverage.as_ref().map(|c| c.pct),
-            coverage_summary: self.coverage.as_deref().map(coverage::summary),
+            // The console's percentage when no report file was read (SSH, c8, a Vitest
+            // npm script without lcov).
+            coverage_pct: self
+                .coverage
+                .as_ref()
+                .map(|c| c.pct)
+                .or(self.parser.coverage_pct),
+            coverage_summary: match self.coverage.as_deref() {
+                Some(c) => Some(coverage::summary(c)),
+                None => self.parser.coverage_summary.clone(),
+            },
         }
     }
 }
@@ -254,6 +263,7 @@ pub(super) async fn execute_run_task(
     let mut last_exit = Some(0);
     let mut last_filter: Option<String> = None;
     let mut kotest_err: Option<String> = None;
+    let mut ignore_run_fail = false;
     if let Some(ref nb) = netbridge {
         append_run_line(&handle, nb.summary_banner().await);
     }
@@ -432,6 +442,7 @@ pub(super) async fn execute_run_task(
         if cfg.coverage && target.kind == IdeTargetKind::Local {
             coverage::request_reports(cfg.runner, &mut args, &coverage::report_dir(&run_id));
         }
+        ignore_run_fail |= args.iter().any(|a| a == "--ignore-run-fail");
         append_run_line(
             &handle,
             format!("$ {} {}", program, shell_words::join(&args))
@@ -529,6 +540,7 @@ pub(super) async fn execute_run_task(
 
         match wait_res {
             None => {
+                let _ = tokio::fs::remove_dir_all(coverage::report_dir(&run_id)).await;
                 finish_run(
                     &handle,
                     IdeRunStatus::Stopped,
@@ -568,15 +580,15 @@ pub(super) async fn execute_run_task(
         }
     }
 
-    // A filtered test run that ran nothing exits 0 but didn't pass, nor did one whose tests
-    // failed (`cargo llvm-cov --ignore-run-fail` exits 0 to write its coverage report).
+    // A filtered test run that ran nothing exits 0 but didn't pass, nor did a
+    // `cargo llvm-cov --ignore-run-fail` run whose tests failed (it exits 0 to write its report).
     let (ran_nothing, any_failed) = {
         let guard = handle.state.lock().unwrap_or_else(|e| e.into_inner());
         let results = &guard.parser.results;
         let failed = results
             .iter()
             .any(|t| t.status == IdeTestCaseStatus::Failed);
-        (results.is_empty(), failed && is_test_runner(guard.runner))
+        (results.is_empty(), failed && ignore_run_fail)
     };
     let no_match = last_filter.filter(|_| ran_nothing);
     let (status, err) = match (kotest_err, no_match) {

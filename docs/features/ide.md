@@ -370,7 +370,8 @@ secret environment variable values stored in the macOS Keychain via
   per class. A test run with a filter (`go_test`, `cargo_test`, `zig_test`, `ctest`, `cpp_run`, `meson`, `dotnet_test`, `pytest`,
   `vitest`, `jest`, `playwright`, `karma`, `java_junit`, `maven`, `gradle`) that exits 0 with no tests fails
   with `No tests matched '<filter>'` instead of showing green. A test run that
-  exits 0 while a test failed fails too.
+  exits 0 while a test failed fails too when it is a `cargo llvm-cov --ignore-run-fail` coverage
+  run (Run shows "Failed — tests failed"); any other runner's exit 0 stands.
 - **Rerun Failed** in the Run bar starts the run's configuration again on its
   failed tests only (`POST /ide/runs` with `rerun_failed_of`): Go `-run
   '^(TestA|TestB)$'` (a failed subtest reruns its top-level test), Cargo
@@ -385,8 +386,13 @@ secret environment variable values stored in the macOS Keychain via
   `jacocoTestReport` with its XML report on) and Cobertura XML (coverage.py
   `xml`, coverlet) — into green / yellow / red gutter bars (covered, partly
   covered, not covered) and a per-directory **Coverage** tree in the Run panel
-  (the `% lines` toggle), `GET /ide/runs/{run_id}/coverage`. Only a local
-  target, and only after a coverage run: nothing is parsed from console text.
+  (the `% lines` toggle), `GET /ide/runs/{run_id}/coverage`. The bars and
+  the tree need a local target; a file's bars go once it is edited (its lines
+  moved), and a report over 256 MiB is skipped. Without a report (an SSH
+  target, c8, a Vitest npm script, Jest with the text reporter only) the run
+  still shows the percentage the tool printed (`coverage: N% of statements`,
+  `TOTAL … N%`, `All files | N`). Vitest keeps its default reporters, so
+  `coverage/index.html` is still written, and adds lcov there.
   Maven writes no report when a test fails (the build stops before
   `jacoco:report`); Vitest gets `--coverage.reportOnFailure` and
   cargo-llvm-cov `--ignore-run-fail`, so they do.
