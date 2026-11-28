@@ -108,6 +108,7 @@ jobs:
         id: ver
         run: echo "version=$(python3 packaging/release-manifest.py check-version "$TAG")" >> "$GITHUB_OUTPUT"
 
+      # A candidate needs its own "#### X.Y.Z-rc.N" part (docs/RELEASE.md).
       - name: Release notes exist
         run: python3 packaging/release-manifest.py notes "${{ steps.ver.outputs.version }}" > /dev/null
 

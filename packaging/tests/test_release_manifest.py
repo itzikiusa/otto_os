@@ -16,6 +16,16 @@ README = """# Otto
 
 - **Updates.** Otto checks for a new release.
 
+### What's new in 0.5.5
+
+#### 0.5.5-rc.2
+
+- **Badges.** The sidebar counts what runs.
+
+#### 0.5.5-rc.1
+
+- **Tabs.** Detail panes underline their tabs.
+
 ### What's new in 0.5.3
 
 - Older notes.
@@ -68,10 +78,31 @@ class ReleaseManifest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(r.stdout, "- **Updates.** Otto checks for a new release.\n")
 
-    def test_prerelease_notes_come_from_the_base_version(self):
+    def test_candidate_notes_are_only_its_own_part(self):
         with tempfile.TemporaryDirectory() as d:
             self.tree(Path(d))
-            self.assertIn("Otto checks", run("notes", "0.5.4-rc.2", cwd=d).stdout)
+            r = run("notes", "0.5.5-rc.2", cwd=d)
+            self.assertEqual((r.returncode, r.stdout), (0, "- **Badges.** The sidebar counts what runs.\n"), r.stderr)
+            r = run("notes", "0.5.5-rc.1", cwd=d)
+            self.assertEqual((r.returncode, r.stdout), (0, "- **Tabs.** Detail panes underline their tabs.\n"), r.stderr)
+
+    def test_final_notes_are_every_candidate_part_of_the_section(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.tree(Path(d))
+            r = run("notes", "0.5.5", cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("Badges", r.stdout)
+            self.assertIn("Tabs", r.stdout)
+            self.assertNotIn("Older notes", r.stdout)
+
+    def test_a_candidate_without_its_own_part_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.tree(Path(d))
+            for v in ("0.5.5-rc.3", "0.5.4-rc.2"):
+                r = run("notes", v, cwd=d)
+                self.assertNotEqual(r.returncode, 0, v)
+                self.assertIn(f"#### {v}", r.stderr)
+                self.assertEqual(r.stdout, "")
 
     def test_missing_notes_fail(self):
         with tempfile.TemporaryDirectory() as d:

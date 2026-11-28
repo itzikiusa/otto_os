@@ -15,6 +15,8 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 ### What's new in 0.7.1
 
+#### 0.7.1-rc.2
+
 - **The sidebars have a new look.** The workspace switcher sits at the top of
   the Navigator, in place of the Workspaces section at the bottom. Under it,
   the **Now** block lists what needs you (MCP approvals, sessions and threads
@@ -31,6 +33,8 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
   it is open shows that project's shell if it has one, or "No open terminal"
   with **New terminal** — so no new session appears in Agents for every
   project you click. Shells that were already made stay where they are.
+
+#### 0.7.1-rc.1
 
 - **Refactorings and quick fixes from the language server.** ⌥⏎ lists the
   server's own actions under *Fixes*, *Refactor* and *Source*, and right-click

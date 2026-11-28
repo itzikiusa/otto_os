@@ -2,7 +2,8 @@
 """Release metadata for .github/workflows/release.yml (run from the repo root).
 
   check-version <tag>            tag v<semver> must equal the three version files; prints it
-  notes <version>                the README's "### What's new in <version>" body
+  notes <version>                a final X.Y.Z: the README's whole "### What's new in X.Y.Z" body;
+                                 a candidate X.Y.Z-rc.N: only its "#### X.Y.Z-rc.N" part of it
   latest-json <v> <sig> <url>    the updater manifest (tauri-plugin-updater format)
   check-release-config           refuse the TEST signing identity / TEST update key
   identity                       the release signing identity name
@@ -56,7 +57,15 @@ def notes(version):
                   Path("README.md").read_text(), re.M | re.S)
     if not m or not m.group(1).strip():
         fail(f"README.md has no \"### What's new in {base}\" section")
-    return m.group(1).strip() + "\n"
+    if version == base:
+        return m.group(1).strip() + "\n"
+    # A candidate ships only what it adds: its own part, never the section
+    # (that repeated every earlier candidate's text in each release).
+    part = re.search(rf"^#### {re.escape(version)}\n(.*?)(?=^#{{1,4}} |\Z)", m.group(1), re.M | re.S)
+    if not part or not part.group(1).strip():
+        fail(f"README.md's \"### What's new in {base}\" section has no \"#### {version}\" part"
+             " (every release candidate needs its own)")
+    return part.group(1).strip() + "\n"
 
 
 def latest_json(version, sig_file, url):
