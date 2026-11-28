@@ -294,10 +294,14 @@ test('the lint tooltip lists only quick fixes, as themed buttons in light and da
   await expect(mark).toHaveCount(1, { timeout: 10_000 });
   for (const scheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: scheme });
-    await page.mouse.move(0, 0);
-    await mark.hover();
     const action = page.locator('.cm-tooltip-lint .cm-diagnosticAction');
-    await expect(action).toHaveText(['Mock: fix BAD'], { timeout: 10_000 });
+    // CodeMirror drops a hover whose text is redrawn before its delay ends (the editor
+    // redecorates the line just typed), so hover again until the tooltip opens.
+    await expect(async () => {
+      await page.mouse.move(0, 0);
+      await mark.hover();
+      await expect(action).toHaveText(['Mock: fix BAD'], { timeout: 1_000 });
+    }).toPass({ timeout: 10_000 });
     const [bg, want] = await action.evaluate((el) => {
       const probe = document.createElement('span');
       probe.style.backgroundColor = 'var(--accent-soft)';
