@@ -227,8 +227,8 @@ fn kotlin_lsp_gutter_kotest_deps_symbols_and_mixed_jvm_workspace_work() {
     use crate::java_workspace::{infer_java_fqcn_from_file, scan_java_workspace};
     use crate::lsp_host::servers::{resolve_lsp_module_root, REGISTRY};
     use crate::toolchains_catalog::{
-        curated_catalog, kotlin_compiler_zip_url, kotlin_lsp_zip_url, resolve_sdk_download,
-        EcosystemKind, TargetPlatform,
+        curated_catalog, kotlin_compiler_zip_url, kotlin_language_server_zip_url,
+        resolve_sdk_download, EcosystemKind, TargetPlatform,
     };
     use crate::types::{IdeEcosystemKind, IdeGutterKind, IdeSymbolNode};
 
@@ -241,13 +241,14 @@ fn kotlin_lsp_gutter_kotest_deps_symbols_and_mixed_jvm_workspace_work() {
     assert!(!cat.is_empty());
     let resolved = resolve_sdk_download(EcosystemKind::Kotlin, Some("2.1.20"), plat, &cat).unwrap();
     assert_eq!(resolved.url, kotlin_compiler_zip_url("2.1.20"));
-    assert!(kotlin_lsp_zip_url().contains("kotlin-language-server"));
+    assert!(kotlin_language_server_zip_url().contains("kotlin-language-server"));
 
     let srv = REGISTRY
         .iter()
         .find(|s| s.lang == "kotlin")
-        .expect("built-in kotlin-language-server");
-    assert_eq!(srv.cmd, "kotlin-language-server");
+        .expect("built-in Kotlin server");
+    assert_eq!(srv.cmd, "kotlin-lsp");
+    assert_eq!(srv.fallback_cmd, Some("kotlin-language-server"));
 
     // 2. Mixed Java + Kotlin Gradle workspace discovery + module root resolution
     let tmp = tempfile::tempdir().unwrap();

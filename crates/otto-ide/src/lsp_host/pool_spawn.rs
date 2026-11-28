@@ -35,12 +35,13 @@ pub(crate) const JDTLS_JVM_FLAGS: &[&str] = &[
     "-Dsun.zip.disableMemoryMapping=true",
 ];
 
-pub(crate) fn jdtls_workspace_data_dir(root: &str) -> PathBuf {
+/// A per-root cache directory for `server` (jdtls `-data`, kotlin-lsp `--system-path`).
+pub(crate) fn lsp_root_cache_dir(server: &str, root: &str) -> PathBuf {
     let mut hasher = Sha256::new();
     hasher.update(root.trim().trim_end_matches('/').as_bytes());
     let hex = hex::encode(hasher.finalize());
     crate::go_build_cache::ide_build_cache_root()
-        .join("jdtls")
+        .join(server)
         .join(&hex[..16])
 }
 
@@ -323,11 +324,17 @@ pub(crate) fn apply_language_memory_caps(
                 command.arg(format!("--jvm-arg=-javaagent:{}", jar.display()));
             }
             if !existing_args.iter().any(|a| a == "-data") {
-                let data_dir = jdtls_workspace_data_dir(root);
+                let data_dir = lsp_root_cache_dir("jdtls", root);
                 #[allow(clippy::disallowed_methods)]
                 let _ = std::fs::create_dir_all(&data_dir);
                 command.arg("-data").arg(data_dir);
             }
+        }
+        // One kotlin-lsp per instance directory: a second project's server on the shared
+        // default exits with "Another language server already uses the instance directory".
+        "kotlin" if cmd_name.ends_with("kotlin-lsp") => {
+            let system = lsp_root_cache_dir("kotlin-lsp", root);
+            command.arg(format!("--system-path={}", system.display()));
         }
         "typescript" | "javascript" | "svelte" | "vue" | "angular" | "shell" | "css" | "html" => {
             set_node_heap_cap(command, inherited);

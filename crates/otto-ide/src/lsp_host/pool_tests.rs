@@ -501,6 +501,29 @@ fn language_memory_caps_set_go_java_rust_and_node_flags() {
     assert!(java_args.contains(&"-data".to_string()));
 }
 
+/// Each project's kotlin-lsp gets its own instance directory (one server per directory);
+/// fwcd's kotlin-language-server takes no such flag.
+#[test]
+fn kotlin_lsp_gets_a_system_path_per_root() {
+    let empty = BTreeMap::new();
+    let args = |cmd: &str, root: &str| -> Vec<String> {
+        let mut c = tokio::process::Command::new(cmd);
+        apply_language_memory_caps(&mut c, "kotlin", root, cmd, &[], &empty);
+        c.as_std()
+            .get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect()
+    };
+    let (a, b) = (
+        args("/tc/kotlin/bin/kotlin-lsp", "/repo-a"),
+        args("/tc/kotlin/bin/kotlin-lsp", "/repo-b"),
+    );
+    assert_eq!(a.len(), 1);
+    assert!(a[0].starts_with("--system-path=") && a[0].contains("kotlin-lsp"));
+    assert_ne!(a, b);
+    assert!(args("kotlin-language-server", "/repo-a").is_empty());
+}
+
 #[test]
 fn jdtls_gets_the_newest_lombok_javaagent_from_the_local_m2() {
     let m2 = tempfile::tempdir().unwrap();

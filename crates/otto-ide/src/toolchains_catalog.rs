@@ -321,7 +321,7 @@ impl EcosystemKind {
     pub const fn lsp_name(self) -> &'static str {
         match self {
             Self::Java => "jdtls",
-            Self::Kotlin => "kotlin-language-server",
+            Self::Kotlin => "kotlin-lsp",
             Self::Go => "gopls",
             Self::Rust => "rust-analyzer",
             Self::Zig => "zls",
@@ -531,8 +531,40 @@ pub fn kotlin_compiler_zip_url(version: &str) -> String {
     format!("https://github.com/JetBrains/kotlin/releases/download/v{clean}/kotlin-compiler-{clean}.zip")
 }
 
-pub fn kotlin_lsp_zip_url() -> String {
+/// fwcd `kotlin-language-server` (deprecated upstream): what SSH hosts still get.
+pub fn kotlin_language_server_zip_url() -> String {
     "https://github.com/fwcd/kotlin-language-server/releases/latest/download/server.zip".to_string()
+}
+
+/// JetBrains' official Kotlin LSP (github.com/Kotlin/kotlin-lsp, alpha). Its GitHub release
+/// has no assets: the standalone archives and their `.sha256` files are on JetBrains' CDN.
+pub const KOTLIN_LSP_VERSION: &str = "271.2085.0";
+
+/// The pinned standalone Kotlin LSP archive for `platform` as `(url, sha256)`: a zip named
+/// `.sit` on macOS, a `.tar.gz` on Linux, each holding `kotlin-server-<version>/`.
+pub fn kotlin_lsp_download(platform: TargetPlatform) -> (String, &'static str) {
+    let (suffix, sha) = match (platform.os, platform.arch) {
+        (TargetOs::Macos, TargetArch::Aarch64) => (
+            "-aarch64.sit",
+            "2d22388f58be6f4dfa7a8f18c1e231871164dcacc16e407559029d7232816b4a",
+        ),
+        (TargetOs::Macos, TargetArch::X86_64) => (
+            ".sit",
+            "68457ab1825331e3eac85191b7c32737cbd8993867f5a9c50dfe012c5509e8f7",
+        ),
+        (TargetOs::Linux, TargetArch::Aarch64) => (
+            "-aarch64.tar.gz",
+            "877aee612a17dab48144466282a6414ec58ab428a10b97c7e13edd9b6b3dc96e",
+        ),
+        (TargetOs::Linux, TargetArch::X86_64) => (
+            ".tar.gz",
+            "e398e799027f41749ea33faa57470307d13d40f910961858c7e30adbd778ae08",
+        ),
+    };
+    (
+        format!("https://download.jetbrains.com/language-server/kotlin-server/{KOTLIN_LSP_VERSION}/kotlin-server-{KOTLIN_LSP_VERSION}{suffix}"),
+        sha,
+    )
 }
 
 pub fn dotnet_sdk_tarball_url(version: &str, platform: TargetPlatform) -> String {
@@ -1710,6 +1742,30 @@ impl CatalogClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kotlin_lsp_download_is_pinned_per_platform() {
+        let got: Vec<_> = ALL_PLATFORMS.map(kotlin_lsp_download).into();
+        let names: Vec<_> = got
+            .iter()
+            .map(|(u, _)| u.rsplit('/').next().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "kotlin-server-271.2085.0-aarch64.sit",
+                "kotlin-server-271.2085.0.sit",
+                "kotlin-server-271.2085.0-aarch64.tar.gz",
+                "kotlin-server-271.2085.0.tar.gz",
+            ]
+        );
+        for (url, sha) in &got {
+            assert!(url.starts_with(
+                "https://download.jetbrains.com/language-server/kotlin-server/271.2085.0/"
+            ));
+            assert!(sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
 
     const ALL_PLATFORMS: [TargetPlatform; 4] = [
         TargetPlatform {

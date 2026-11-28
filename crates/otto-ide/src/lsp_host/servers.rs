@@ -131,12 +131,13 @@ pub static REGISTRY: &[ServerDef] = &[
     },
     ServerDef {
         lang: "kotlin",
-        cmd: "kotlin-language-server",
-        args: &[],
-        fallback_cmd: None,
+        // JetBrains' official server; fwcd's deprecated one when only that is installed.
+        cmd: "kotlin-lsp",
+        args: &["--stdio"],
+        fallback_cmd: Some("kotlin-language-server"),
         fallback_args: &[],
         extensions: &[".kt", ".kts"],
-        install_command: Some("brew install kotlin-language-server"),
+        install_command: Some("brew install JetBrains/utils/kotlin-lsp"),
     },
     ServerDef {
         lang: "rust",
@@ -903,6 +904,26 @@ pub fn resolve_remote_lang(lang: &str, plugins: &IdePluginRegistry) -> Option<Re
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+
+    /// `kotlin-lsp` wins over `kotlin-language-server`; the old server alone still serves Kotlin.
+    #[test]
+    fn kotlin_prefers_the_official_server_and_falls_back_to_fwcd() {
+        let def = REGISTRY.iter().find(|d| d.lang == "kotlin").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = [tmp.path().to_path_buf()];
+        let (fwcd, official) = (
+            tmp.path().join("kotlin-language-server"),
+            tmp.path().join("kotlin-lsp"),
+        );
+        std::fs::write(&fwcd, "").unwrap();
+        let old = resolve_def(def, &dirs);
+        assert_eq!(old.command, fwcd.to_string_lossy());
+        assert!(old.args.is_empty());
+        std::fs::write(&official, "").unwrap();
+        let new = resolve_def(def, &dirs);
+        assert_eq!(new.command, official.to_string_lossy());
+        assert_eq!(new.args, ["--stdio"]);
+    }
 
     #[test]
     fn rustup_proxy_without_the_component_is_unavailable() {

@@ -572,6 +572,7 @@ pub(super) fn discover_local_lsp_with_shell(
     let rels: &[&str] = match eco {
         EcosystemKind::Java => &["java/lsp/bin/jdtls"],
         EcosystemKind::Kotlin => &[
+            "kotlin/bin/kotlin-lsp",
             "kotlin/bin/kotlin-language-server",
             "kotlin/lsp/server/bin/kotlin-language-server",
         ],
@@ -593,23 +594,28 @@ pub(super) fn discover_local_lsp_with_shell(
         ],
         EcosystemKind::Ios | EcosystemKind::Android | EcosystemKind::Flutter => &[],
     };
+    // Kotlin has two servers (kotlin-lsp, or fwcd's kotlin-language-server): name the one found.
+    let found = |p: &std::path::Path| IdeToolBinaryStatus {
+        name: match (eco, p.file_name()) {
+            (EcosystemKind::Kotlin, Some(file)) => file.to_string_lossy().into_owned(),
+            _ => name.clone(),
+        },
+        available: true,
+        path: Some(p.to_string_lossy().into_owned()),
+        version: None,
+        outdated: None,
+    };
     for cand in roots
         .iter()
         .flat_map(|r| rels.iter().map(move |rel| r.join(rel)))
     {
         if cand.is_file() {
-            return IdeToolBinaryStatus {
-                name,
-                available: true,
-                path: Some(cand.to_string_lossy().into_owned()),
-                version: None,
-                outdated: None,
-            };
+            return found(&cand);
         }
     }
     let sys_names: &[&str] = match eco {
         EcosystemKind::Java => &["jdtls"],
-        EcosystemKind::Kotlin => &["kotlin-language-server"],
+        EcosystemKind::Kotlin => &["kotlin-lsp", "kotlin-language-server"],
         EcosystemKind::Go => &["gopls"],
         EcosystemKind::Rust => &["rust-analyzer"],
         EcosystemKind::Zig => &["zls"],
@@ -647,13 +653,7 @@ pub(super) fn discover_local_lsp_with_shell(
         }
     }
     if let Some(sys) = find_executable_in(&search, sys_names) {
-        return IdeToolBinaryStatus {
-            name,
-            available: true,
-            path: Some(sys.to_string_lossy().into_owned()),
-            version: None,
-            outdated: None,
-        };
+        return found(&sys);
     }
     empty_tool(&name)
 }

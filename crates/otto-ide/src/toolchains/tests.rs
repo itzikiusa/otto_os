@@ -589,3 +589,22 @@ LSP_SLOT:zig:0.14:/home/dev/.otto/toolchains/zig/zls/0.14/zls
         Some("/home/dev/.otto/toolchains/zig/zls/0.13/zls")
     );
 }
+
+/// Toolchains names the Kotlin server it found: kotlin-lsp first, fwcd's otherwise.
+#[test]
+fn kotlin_lsp_status_prefers_kotlin_lsp_and_names_the_server_found() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tc = tmp.path().join("toolchains");
+    let bin = tc.join("kotlin/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["kotlin-language-server", "kotlin-lsp"] {
+        std::fs::write(bin.join(name), "#!/bin/sh\n").unwrap();
+        make_executable(&bin.join(name)).unwrap();
+        let status = discover_local_lsp(std::slice::from_ref(&tc), EcosystemKind::Kotlin);
+        assert_eq!(status.name, name);
+        assert_eq!(
+            status.path,
+            Some(bin.join(name).to_string_lossy().into_owned())
+        );
+    }
+}
