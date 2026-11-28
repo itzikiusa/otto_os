@@ -572,13 +572,14 @@
     );
   }
   /* One header for every tab (redesign.md "Side panel"): the tab's name 15/600,
-     then expand + collapse as 28 px icon buttons, on a hairline. */
+     then expand + collapse as 28 px icon buttons, on a hairline that lines up
+     with the page header's beside it (PageHeader: a 46 px row + 1 px line). */
   .rpanel-head {
     flex: none;
     display: flex;
     align-items: center;
     gap: 2px;
-    block-size: 44px;
+    block-size: 47px;
     padding-inline: 16px 6px;
     border-block-end: 1px solid var(--separator);
     color: var(--text-dim);
