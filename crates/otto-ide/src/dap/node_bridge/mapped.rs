@@ -4,7 +4,9 @@
 //! `beforeScriptWithSourceMapExecution` instrumentation breakpoint). By then
 //! `Debugger.scriptParsed` has delivered its map: the bridge sets the breakpoints of the
 //! map's sources at their generated positions, drops the by-URL breakpoints of those
-//! sources (they would bind generated lines), and resumes.
+//! sources (they would bind generated lines), and resumes. That pause is on only while a
+//! breakpoint may still be pending (`sync_instrumentation`): the round trip per script cost
+//! about 0.4 s over 1,000 Vitest modules.
 
 use std::io;
 use std::path::Path;
@@ -139,6 +141,44 @@ pub(super) async fn on_script_with_map<W: AsyncWrite + Unpin>(
                     "location": { "scriptId": script_id, "lineNumber": gl, "columnNumber": gc },
                     "condition": bp.condition
                 }
+            }))
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Keep the pause before each source-mapped script only while a breakpoint may still be
+/// pending, one in a file no loaded script's map has named yet: with no breakpoints, or all
+/// of them bound, scripts load without it. Turned off once V8 has answered with its id.
+pub(super) async fn sync_instrumentation(
+    st: &mut NodeBridgeState,
+    ws: &mut InspectorWs,
+) -> io::Result<()> {
+    let want = !st.is_browser_attach
+        && st
+            .user_bps
+            .iter()
+            .any(|(path, bps)| !bps.is_empty() && !st.mapped_sources.contains(path));
+    if want && !st.instr_on {
+        st.instr_on = true;
+        let cid = st.alloc_cdp();
+        st.pending_cdp
+            .insert(cid, (0, "instrBp".into(), String::new()));
+        ws.send_json(&json!({
+            "id": cid,
+            "method": "Debugger.setInstrumentationBreakpoint",
+            "params": { "instrumentation": "beforeScriptWithSourceMapExecution" }
+        }))
+        .await?;
+    } else if !want && st.instr_on {
+        if let Some(bid) = st.instr_bp.take() {
+            st.instr_on = false;
+            let cid = st.alloc_cdp();
+            ws.send_json(&json!({
+                "id": cid,
+                "method": "Debugger.removeBreakpoint",
+                "params": { "breakpointId": bid }
             }))
             .await?;
         }

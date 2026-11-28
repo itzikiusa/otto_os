@@ -71,6 +71,7 @@ pub(super) async fn handle_node_cdp_msg<W: AsyncWrite + Unpin>(
                     .unwrap_or("");
                 if !st.is_browser_attach && !map_url.is_empty() {
                     mapped::on_script_with_map(st, ws, dap_w, sid, url, map_url).await?;
+                    mapped::sync_instrumentation(st, ws).await?;
                 }
             }
         }
@@ -293,6 +294,12 @@ async fn handle_node_cdp_reply<W: AsyncWrite + Unpin>(
             }
         }
         "setBpLate" => mapped::on_late_bp_reply(st, dap_w, &meta, result).await?,
+        "instrBp" => {
+            st.instr_bp = result
+                .and_then(|r| r.get("breakpointId"))
+                .and_then(Value::as_str)
+                .map(String::from);
+        }
         "variables" => {
             let mut vars = Vec::new();
             if let Some(props) = result

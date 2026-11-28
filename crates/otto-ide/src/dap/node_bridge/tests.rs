@@ -493,14 +493,22 @@ async fn node_breakpoint_in_source_mapped_typescript_binds_through_the_map() {
         sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
             .await
             .unwrap();
-        let mut resumed = 0;
+        let (mut resumed, mut set_up) = (0, 0);
         while let Some(msg) = read_client_json(&mut sock).await {
             seen_srv.lock().unwrap().push(msg.clone());
             let id = msg["id"].as_i64().unwrap_or(0);
             match msg["method"].as_str().unwrap_or("") {
-                "Debugger.setBreakpointByUrl" => {
-                    let result = json!({ "breakpointId": "url-1", "locations": [] });
+                m @ ("Debugger.setBreakpointByUrl" | "Debugger.setInstrumentationBreakpoint") => {
+                    let result = if m == "Debugger.setBreakpointByUrl" {
+                        json!({ "breakpointId": "url-1", "locations": [] })
+                    } else {
+                        json!({ "breakpointId": "instr-1" })
+                    };
                     write_server_json(&mut sock, json!({ "id": id, "result": result })).await;
+                    set_up += 1;
+                    if set_up < 2 {
+                        continue;
+                    }
                     // The test file loads: parsed with its map, then the pause before it runs.
                     let parsed = json!({ "scriptId": "7", "url": ts_url, "sourceMapURL": map_url });
                     write_server_json(
@@ -600,6 +608,11 @@ async fn node_breakpoint_in_source_mapped_typescript_binds_through_the_map() {
         .iter()
         .any(|m| method_is(m, "Debugger.removeBreakpoint")
             && m["params"]["breakpointId"] == json!("url-1")));
+    // Its only breakpoint is bound: the next scripts load without the pause.
+    assert!(sent
+        .iter()
+        .any(|m| method_is(m, "Debugger.removeBreakpoint")
+            && m["params"]["breakpointId"] == json!("instr-1")));
     let set = sent
         .iter()
         .find(|m| method_is(m, "Debugger.setBreakpoint"))
@@ -629,6 +642,78 @@ async fn node_breakpoint_in_source_mapped_typescript_binds_through_the_map() {
     assert_eq!(top["source"]["path"], json!(ts_path));
     assert_eq!(top["line"], json!(16));
 
+    bridge.abort();
+    server.abort();
+}
+
+/// Node target with no breakpoints: nothing can be pending, so V8 is never asked to pause
+/// before each source-mapped script (one round trip per module otherwise).
+#[tokio::test]
+async fn node_launch_without_breakpoints_never_pauses_before_mapped_scripts() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen_srv = std::sync::Arc::clone(&seen);
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req = BufReader::new(&mut sock);
+        let mut line = String::new();
+        while req.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+            line.clear();
+        }
+        sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+            .await
+            .unwrap();
+        while let Some(msg) = read_client_json(&mut sock).await {
+            seen_srv.lock().unwrap().push(msg.clone());
+            write_server_json(&mut sock, json!({ "id": msg["id"], "result": {} })).await;
+        }
+    });
+    let ws = InspectorWs::connect(port, "/x").await.unwrap();
+    let (client_io, server_io) = tokio::io::duplex(65536);
+    let (_out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let bridge = tokio::spawn(async move {
+        let _ = run_node_bridge_loop(
+            server_io,
+            ws,
+            &mut out_rx,
+            BridgeGuard::new(),
+            "/".into(),
+            false,
+        )
+        .await;
+    });
+    let (r, w) = tokio::io::split(client_io);
+    let mut dap_r = DapReader::new(r);
+    let mut dap_w = DapWriter::new(w);
+    dap_w.send_request("launch", Some(json!({}))).await.unwrap();
+    let done = dap_w
+        .send_request("configurationDone", Some(json!({})))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(DapMessage::Response(r)) = dap_r.next_message().await.unwrap() {
+                if r.request_seq == done {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("configurationDone answered");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let sent = seen.lock().unwrap().clone();
+    assert!(
+        sent.iter().any(|m| m["method"] == json!("Debugger.enable")),
+        "{sent:?}"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|m| m["method"] == json!("Debugger.setInstrumentationBreakpoint")),
+        "{sent:?}"
+    );
     bridge.abort();
     server.abort();
 }

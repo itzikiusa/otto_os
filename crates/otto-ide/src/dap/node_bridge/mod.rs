@@ -126,6 +126,10 @@ pub(super) struct NodeBridgeState {
     pub(super) mapped_sources: HashSet<String>,
     /// CDP ids of the breakpoints set at mapped positions, by original path.
     pub(super) mapped_bp_ids: HashMap<String, Vec<String>>,
+    /// The pause before each source-mapped script is on (asked for), and its CDP id once
+    /// V8 answered (see `mapped::sync_instrumentation`).
+    pub(super) instr_on: bool,
+    pub(super) instr_bp: Option<String>,
     pub(super) initial_brk_skipped: bool,
     /// `configurationDone` arrived, so the debuggee may run.
     pub(super) config_done: bool,
@@ -151,6 +155,8 @@ impl NodeBridgeState {
             source_maps: HashMap::new(),
             mapped_sources: HashSet::new(),
             mapped_bp_ids: HashMap::new(),
+            instr_on: false,
+            instr_bp: None,
             initial_brk_skipped: false,
             config_done: false,
             frames: Vec::new(),
@@ -495,22 +501,15 @@ async fn handle_node_dap_req<W: AsyncWrite + Unpin>(
             let id3 = st.alloc_cdp();
             ws.send_json(&json!({ "id": id3, "method": "NodeRuntime.enable" }))
                 .await?;
-            if !st.is_browser_attach {
-                // Pause before each script with a source map runs, to bind its breakpoints.
-                let id4 = st.alloc_cdp();
-                ws.send_json(&json!({
-                    "id": id4,
-                    "method": "Debugger.setInstrumentationBreakpoint",
-                    "params": { "instrumentation": "beforeScriptWithSourceMapExecution" }
-                }))
-                .await?;
-            }
             dap_w
                 .send_response(req.seq, &req.command, Ok(Some(json!({}))))
                 .await?;
             dap_w.send_event("initialized", Some(json!({}))).await?;
         }
-        "setBreakpoints" => handle_node_set_bps(req.seq, args, st, ws, dap_w).await?,
+        "setBreakpoints" => {
+            handle_node_set_bps(req.seq, args, st, ws, dap_w).await?;
+            mapped::sync_instrumentation(st, ws).await?;
+        }
         "setExceptionBreakpoints" => {
             let filters = args
                 .and_then(|a| a.get("filters"))
