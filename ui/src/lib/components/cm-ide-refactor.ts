@@ -539,6 +539,9 @@ export function createIdeRefactorExtensions(opts: {
         );
         if (cbs.onFindUsages) {
           items.push({ label: 'Find Usages', icon: 'search', hint: '⌥F7', action: () => cbs.onFindUsages?.({ line: sym.line, column: sym.column, symbol: sym.word || undefined }) });
+          // The language server's hierarchies, drawn in the Usages dock (ideEditorWindowEvents.ts).
+          const hierarchy = (kind: 'call' | 'type') => () => view.dom.dispatchEvent(new CustomEvent('otto:ide-hierarchy', { bubbles: true, detail: { kind, line: sym.line, column: sym.column } }));
+          items.push({ label: 'Call Hierarchy', icon: 'function', hint: '⌃⌥H', action: hierarchy('call') }, { label: 'Type Hierarchy', icon: 'layers', action: hierarchy('type') });
         }
 
         const goToChildren: MenuItem[] = [];
