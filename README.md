@@ -54,7 +54,7 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
   `vcpkg`/`conan`/CMake/`.uproject` inspection, and LLDB debugging (STL &
   Unreal formatters, exception breakpoints, PID/process-name attach and core
   dumps). Kotlin & Spring Boot get Kotlin highlighting,
-  `kotlin-language-server`, mixed Java/Kotlin modules, JUnit 5 gutter runs
+  JetBrains' `kotlin-lsp` (`kotlin-language-server` when only that is installed), mixed Java/Kotlin modules, JUnit 5 gutter runs
   and Kotest gutter Run / Debug of one spec, container or test (Kotest 6.1+, Gradle or Maven, local or SSH), Gradle `libs.versions.toml` inspection, JVM JDWP debugging,
   `application.properties`/`application.yml` completion, hover, and navigation
   (plus `.properties` deprecation quick fixes), a loopback-only Actuator
@@ -69,7 +69,7 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
   `vue-language-server` (standalone mode) / `ngserver`, Vitest/Jest/Playwright/Karma runners, and
   Node + Browser CDP debugging, plus Playwright and Angular Karma test
   debugging through js-debug (local projects; plain Karma and SSH targets are
-  Run-only). `zls`, `kotlin-language-server`, `vue-language-server` and
+  Run-only). `zls`, `kotlin-lsp` / `kotlin-language-server`, `vue-language-server` and
   the .NET servers (`csharp-ls`, `fsautocomplete`) run code from the project
   (its build, the plugins its `tsconfig.json` names, or its MSBuild targets),
   so they do not start until you trust the project: **Trust project…** in the
@@ -573,7 +573,7 @@ including behaviour changes to know before upgrading.
   structured recap (decisions, actions, open questions) once participants consent.
 - **IDE (Beta)** — a multi-language IDE (`#/ide`) on your local or SSH
   projects (Go, Java & Spring Boot, Kotlin, Rust, Zig, C/C++ & Unreal Engine, .NET C#/F#, TypeScript/JS & web frameworks, Python & Jupyter notebooks, Shell): language servers
-  (`gopls`, `jdtls`, `kotlin-language-server`, `rust-analyzer`, `zls`, `clangd`, `csharp-ls`, `svelteserver`, `vue-language-server`, `ngserver`, `pyright`, `tsserver`), header/source switch (`⌥O`), a git gutter,
+  (`gopls`, `jdtls`, `kotlin-lsp`, `rust-analyzer`, `zls`, `clangd`, `csharp-ls`, `svelteserver`, `vue-language-server`, `ngserver`, `pyright`, `tsserver`), header/source switch (`⌥O`), a git gutter,
   run configurations (CMake/CTest, Meson, Make, Unreal, Go, Cargo, Zig, .NET, Maven/Gradle, pytest, npm/Vitest/Jest/Playwright/Karma) with live output and test trees, a DAP debugger with
   breakpoints, watches, variable editing, PID/core attach, and an agent dock that proposes diffs
   you apply or undo. See `docs/features/ide.md`.

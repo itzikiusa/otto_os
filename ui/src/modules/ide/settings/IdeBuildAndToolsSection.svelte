@@ -25,7 +25,7 @@
   const LSP_SERVERS: readonly { name: string; eco: string; lang: string }[] = [
     { name: 'gopls', eco: 'go', lang: 'Go' },
     { name: 'jdtls', eco: 'java', lang: 'Java' },
-    { name: 'kotlin-language-server', eco: 'kotlin', lang: 'Kotlin' },
+    { name: 'kotlin-lsp', eco: 'kotlin', lang: 'Kotlin' },
     { name: 'typescript-language-server', eco: 'node', lang: 'TypeScript / JS / React / Next.js' },
     { name: 'svelteserver', eco: 'node', lang: 'Svelte / SvelteKit' },
     { name: 'vue-language-server', eco: 'node', lang: 'Vue / Nuxt' },
