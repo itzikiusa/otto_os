@@ -24,7 +24,7 @@ test('typing maps semantic marks and rebuilds the model once after the keys paus
   const inst = plugin.create(view);
   const upd = (tr: Transaction): void => {
     state = tr.state;
-    inst.update({ view, state, changes: tr.changes, transactions: [tr], docChanged: tr.docChanged, selectionSet: Boolean(tr.selection), viewportChanged: false } as unknown as ViewUpdate);
+    inst.update({ view, state, startState: tr.startState, changes: tr.changes, transactions: [tr], docChanged: tr.docChanged, selectionSet: Boolean(tr.selection), viewportChanged: false } as unknown as ViewUpdate);
   };
   assert.equal(computes, 1);
   const firstFrom = (): number => { let f = -1; inst.decorations.between(0, state.doc.length, (from) => { f = from; return false; }); return f; };
