@@ -206,10 +206,17 @@ export async function watchOnce(): Promise<void> {
   }
 }
 
+/** After "Failed": the exit code, or why a run that exited 0 failed (`cargo llvm-cov
+ *  --ignore-run-fail` exits 0 when tests fail). */
+export function failedReason(run: Pick<IdeRunState, 'exit_code' | 'tests'>): string {
+  if (run.exit_code) return ` (exit ${run.exit_code})`;
+  return run.tests?.some((t) => t.status === 'failed') ? ' — tests failed' : '';
+}
+
 export function runEndedCopy(p: Pick<ParkedRun, 'title' | 'label'>, run: Pick<IdeRunState, 'status' | 'exit_code'>): { level: 'info' | 'error'; title: string } {
   const failed = run.status === 'failed';
   const verb = run.status === 'stopped' ? 'stopped' : failed ? 'failed' : 'finished';
-  const code = failed && typeof run.exit_code === 'number' ? ` (exit ${run.exit_code})` : '';
+  const code = failed && run.exit_code ? ` (exit ${run.exit_code})` : '';
   return { level: failed ? 'error' : 'info', title: `${p.title} ${verb}${code} in ${p.label}` };
 }
 

@@ -38,6 +38,7 @@
   import { runOutputSeqBase } from './store/ideDebugSnapshotSync';
   import { ideCoverage } from './store/ideCoverage.svelte';
   import { coverageTree } from './store/ideCoverageTree';
+  import { failedReason } from './store/ideParkedRuns';
   import { api } from '../../lib/api/client';
   import { toastError } from '../../lib/toastError';
   import type { IdeTestHistoryResp, IdeTestSession } from '../../lib/api/types';
@@ -153,10 +154,7 @@
     if (!shownRun) return { label: 'Idle', tone: 'neutral', live: false, dot: false };
     if (shownRun.status === 'running') return { label: 'Running', tone: 'info', live: true, dot: true };
     if (shownRun.status === 'passed') return { label: 'Passed', tone: 'ok', live: false, dot: true };
-    if (shownRun.status === 'failed') {
-      const code = shownRun.exit_code != null ? ` (exit ${shownRun.exit_code})` : '';
-      return { label: `Failed${code}`, tone: 'bad', live: false, dot: true };
-    }
+    if (shownRun.status === 'failed') return { label: `Failed${failedReason(shownRun)}`, tone: 'bad', live: false, dot: true };
     return { label: 'Stopped', tone: 'neutral', live: false, dot: false };
   });
 
