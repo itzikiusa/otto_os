@@ -256,17 +256,18 @@
   .dp-views :global(.otabs-list) {
     gap: 14px;
   }
-  .dp-views :global(.otab) {
+  /* Beats Tabs' own .small .otab (its padding and 11 px). */
+  .dp-head .dp-views :global(.otabs .otab) {
     padding-block: 0;
     padding-inline: 2px;
     margin-block-end: 0;
     font-size: var(--fs-m);
     font-weight: 500;
   }
-  .dp-views :global(.otab.on) {
+  .dp-head .dp-views :global(.otabs .otab.on) {
     font-weight: 600;
   }
-  .dp-views :global(.otab-count) {
+  .dp-head .dp-views :global(.otabs .otab-count) {
     font-size: var(--fs-xs);
     font-weight: 500;
   }
