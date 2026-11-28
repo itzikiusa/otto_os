@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import { answerLspApplyEdit, lspActionGroup, lspActionsFrom, setLspApplyEditSink, type RawAction } from '../src/lib/components/cm-ide-lsp-actions.ts';
 import { applyTextEditsToString, changedLines } from '../src/modules/ide/shell/ideTextEdits.ts';
 
@@ -84,4 +84,24 @@ test('edits at one position apply in their given order, and the preview shows th
     { line: 3, before: '\tfmt.Println(a)', after: '\tfmt.Println(a)' },
   ]);
   assert.deepEqual(changedLines('', 'package main\n'), [{ line: 1, before: '', after: 'package main' }]);
+});
+
+test('a command whose preview stays open past the client\'s 10 s default still finishes', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    // The JSON-RPC client rejects at its timeout (10 s unless the call names one); the server
+    // answers executeCommand only once the person closes its applyEdit preview, 30 s later.
+    const rpc = {
+      request: (_method: string, _params: unknown, timeout = 10_000) => new Promise((resolve, reject) => {
+        setTimeout(() => reject(new Error('Request timed out')), timeout);
+        setTimeout(() => resolve(null), 30_000);
+      }),
+    };
+    const [move] = lspActionsFrom([{ title: 'Move to a new file', kind: 'refactor.move.newFile', command: { title: 'Move', command: '_typescript.applyRefactoring' } }], rpc, { canResolve: true, commands: true });
+    const done = move.execute!();
+    mock.timers.tick(30_000);
+    await done;
+  } finally {
+    mock.timers.reset();
+  }
 });

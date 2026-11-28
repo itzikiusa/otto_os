@@ -23,7 +23,10 @@ export interface PooledLspAction {
 
 type RawCommand = { title: string; command: string; arguments?: unknown[] };
 export type RawAction = { title: string; kind?: string; isPreferred?: boolean; edit?: unknown; command?: RawCommand | string; arguments?: unknown[]; data?: unknown; disabled?: unknown };
-export type Rpc = { request: (method: string, params: unknown) => Promise<unknown> };
+export type Rpc = { request: (method: string, params: unknown, timeoutMs?: number) => Promise<unknown> };
+
+/** A command's `workspace/applyEdit` preview waits for the person, longer than the client's 10 s default. */
+const COMMAND_TIMEOUT_MS = 10 * 60_000;
 
 /** Fixes, then Refactor, then Source; a kind-less or custom-kind assist (rust-analyzer's "Generate `new`") is a refactor. */
 export function lspActionGroup(kind: string | undefined): LspActionGroup {
@@ -83,7 +86,7 @@ export function lspActionsFrom(raw: RawAction[], rpc: Rpc, opts: { canResolve: b
         execute: async () => {
           runningCommandTitle = item.title;
           try {
-            await rpc.request('workspace/executeCommand', { command: cmd.command, arguments: cmd.arguments });
+            await rpc.request('workspace/executeCommand', { command: cmd.command, arguments: cmd.arguments }, COMMAND_TIMEOUT_MS);
           } finally {
             runningCommandTitle = null;
           }
