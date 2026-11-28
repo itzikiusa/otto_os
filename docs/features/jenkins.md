@@ -4,6 +4,51 @@ Design: `jenkins-devops.md` (§4 layer 1 for this page's authoring section).
 Controllers and the console are described in `docs/contracts/api.md`
 "Jenkins console".
 
+## The Jenkins page
+
+Sidebar → Infrastructure → **Jenkins** (feature `jenkins`). With no
+controller the page offers **Add controller** (Admin). With one it opens on
+the controller's **most recent failed or running build** (else the job you
+had open, else the newest build).
+
+- **Header.** The controller picker (several controllers), its environment
+  badge (prod has the red line under the header), and one primary action,
+  **Build** (**Build…** when the job has parameters). ⋯ holds Abort (a running
+  build), Rebuild (Pipeline jobs), Scan repository now (a branch of a
+  multibranch project; also on the multibranch row's menu), Open in Jenkins,
+  Copy link and Controllers….
+- **Jobs pane.** Folders, multibranch projects and their branches as a tree
+  (three levels at once, deeper levels on expand), each job with its last
+  build's status word, a filter that keeps a match's parents, and the strip
+  **Queue n · Agents x/y online**. The strip opens a popover with what waits
+  and why ("Waiting for next available executor on ‘linux’") and every agent
+  with its executors, labels and offline reason.
+- **Build page.** Status, a build picker (the newest 30), duration (and the
+  estimate while running), causes ("Rebuilt #4"), branch and commit, the
+  parameters (a password shows as "set"). Below: the stage graph (Pipeline
+  Graph View; Stage View's flat list as a fallback; a one-line notice with
+  neither), then **Log · Tests · Artefacts · Changes**. The log is the
+  **whole log** or **this stage** (needs Graph View); a failed build lands on
+  its failing stage — the failing parallel branch, not its parent — and the
+  log follows its end while you are at the bottom.
+- **Build, Abort, Rebuild** always confirm (Build lists the values it sends;
+  on a **prod** controller you type the job's full name). They are shown only
+  when your Otto account has Jenkins Edit **and** the controller's Jenkins
+  user may build the job (Jenkins draws its Build link for it). Rebuild is
+  Jenkins' own (`replay/rebuild`): the same script and parameters, passwords
+  included. The API refuses all three for an agent session's credential.
+- **Load.** One log poller per build in a window, every 1 s while the page
+  is visible and 5 s while hidden, stopping when Jenkins says the log is
+  complete; the pane keeps the last 2,000 lines (plus what is on screen) and
+  says how many earlier lines it let go, with **Open the full log in
+  Jenkins**. A running build's header and stages are re-read every 3 s (5 s
+  hidden); the strip every 15 s while visible.
+- **Phone and tablet.** The job list is the page on a phone; a job pushes its
+  build with "‹ Jobs". The stage graph scrolls sideways.
+
+Live check: `ui/e2e/desktop-jenkins-console.spec.ts` against the sandbox
+(`dev/jenkins-sandbox`), which it skips without.
+
 ## Jenkinsfile authoring in the IDE
 
 **Colouring.** `Jenkinsfile`, `*.jenkinsfile` and `*.groovy` use CodeMirror's
