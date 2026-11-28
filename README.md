@@ -125,20 +125,26 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
   interpolates into a shell script, no `timeout` (JX003), an image with no tag
   or `latest` (JX005), consecutive `sh` steps (JX008) and no `buildDiscarder`
   (JX009). Each links its guide, and ⌥⏎ offers the fix with a preview:
-  single-quote the script, add the option, pin the image to its registry
-  digest, merge the steps. `// otto-ignore JX003: <reason>` suppresses one;
-  without a reason nothing is suppressed.
+  single-quote an `sh` script (a `bat` or PowerShell script keeps the
+  finding, which names that shell's own syntax), add the option, pin the image
+  to its registry digest, merge the steps (each script in its own `( … )`
+  subshell, so a `cd`, `export` or `exit` stays in its step). JX003 offers
+  no pipeline-wide timeout when the pipeline waits for input or a stage's own
+  timeout is longer than an hour. `// otto-ignore JX003: <reason>` suppresses
+  one; without a reason nothing is suppressed.
 - **Try on controller (Replay).** A Jenkinsfile's editor ⋯ ▸ **Try on
   controller (Replay)…** runs the buffer, saved or not, with Jenkins' Replay
   of the last build of the job that builds this repository (the current
-  branch's job for a multibranch project; Otto asks when it cannot tell). The
+  branch's job for a multibranch project; Otto asks when it cannot tell, and
+  asks which controller when there are several and the project has none). The
   controller's linter checks it first. The confirmation shows the controller,
   the job and build, the Jenkins user it runs as, the diff against the script
   that build ran, and every line that may deploy or use credentials
   (`kubectl apply`, `helm upgrade`, `terraform apply`, `docker push`,
-  `withCredentials`, …), as far as Otto can tell from the script; on prod you
-  type the job name. The new build then opens with its live log. On the
-  Jenkins page, **Replay #n…** edits and replays a build's own script.
+  `build job:`, `withCredentials`, …), as far as Otto can tell from the
+  script; on prod you type the job name. The new build then opens with its
+  live log. On the Jenkins page, **Replay #n…** edits and replays a build's
+  own script.
 - **Diagnose with an agent.** A failed build's **Diagnose with an agent…**
   starts an agent thread (you pick the agent, model and access; Supervised by
   default) with the failing stage's last 400 log lines, the stages, the failed
