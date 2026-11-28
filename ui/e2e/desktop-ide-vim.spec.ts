@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { daemonCall } from './ide-polyglot-fixtures';
@@ -16,6 +16,8 @@ test.afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
 
 let wsId = '';
 async function boot(page: Page, scheme: 'dark' | 'light'): Promise<void> {
+  // A worker can run this file's tests on both sides of its afterAll (fullyParallel).
+  mkdirSync(ROOT, { recursive: true });
   writeFileSync(FILE, TEXT);
   if (!wsId) {
     const c = await apiCtx();
