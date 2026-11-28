@@ -6,7 +6,7 @@
   // row (account, Help, Customize, Settings).
   import { navBadge, type NavBadge } from '../lib/navBadge';
   import NavWorkspace from './NavWorkspace.svelte';
-  import NavNow from './NavNow.svelte';
+  import NavNowSlot from './NavNowSlot.svelte';
   import NavFoot from './NavFoot.svelte';
   import SidebarMore from './SidebarMore.svelte';
   import { navUsage } from '../lib/stores/navUsage.svelte';
@@ -427,7 +427,7 @@
     </button>
   </div>
   <NavWorkspace />
-  <NavNow />
+  <NavNowSlot />
 
   <!-- ↑ / ↓ / Home / End walk the section heads and rows; → / ← open and
        fold a section (use:listNav, the one keyboard walk of every list). -->
