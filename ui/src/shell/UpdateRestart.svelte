@@ -1,6 +1,8 @@
 <script lang="ts">
   // "Restart to update to <version>": the one small accent button by the
-  // account chip (rail: an icon) while a downloaded, verified update is
+  // account chip — the restart glyph + "Update", so it never truncates and the
+  // chip keeps its name; the version is in its title / name and the confirm
+  // (rail: an icon) — while a downloaded, verified update is
   // staged. It counts what keeps running, confirms once when anything does
   // (updates.restartNow), then the shell installs and relaunches. Desktop app
   // + root + release build only; nothing renders otherwise.
@@ -28,25 +30,17 @@
       <Icon name="refresh" size={16} />
       <span class="dot" aria-hidden="true"></span>
     {:else}
-      <span class="t">{busy ? 'Restarting…' : 'Restart'}</span>{#if !busy}<span class="v">{v}</span>{/if}
+      <Icon name="refresh" size={12} />Update
     {/if}
   </button>
 {/if}
 
 <style>
   .restart {
-    flex: 0 1 auto;
-    min-inline-size: 0;
-    overflow: hidden;
-    margin-inline-end: 4px;
-  }
-  .restart .v {
-    min-inline-size: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    flex-shrink: 0;
+    gap: 4px;
+    padding-inline: 6px;
     white-space: nowrap;
-    font-weight: 400;
-    opacity: 0.85;
   }
   .rail-restart {
     position: relative;

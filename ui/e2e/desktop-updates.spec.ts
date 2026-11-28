@@ -323,6 +323,11 @@ for (const scheme of ['light', 'dark'] as const) {
     await fx(page).emit({ ...AVAILABLE, auto_install: true, phase: 'staged' });
     await expect(restart).toHaveAccessibleName('Restart to update to 0.5.4');
     await expect(restart).toHaveAttribute('title', 'Restart to update to 0.5.4');
+    // Compact at the default 240 px: glyph + "Update", never cut; the
+    // account chip keeps its avatar and the start of its name beside it.
+    await expect(restart).toHaveText('Update');
+    expect(await restart.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await expect(page.getByTestId('nav-account').locator('.me-n')).toBeVisible();
     await expect(row).toHaveCount(0);
     const [chip, btn, help] = await Promise.all([page.getByTestId('nav-account').boundingBox(), restart.boundingBox(), page.locator('.nav-foot button[title="Help"]').boundingBox()]);
     expect(Math.abs(chip!.y + chip!.height / 2 - (btn!.y + btn!.height / 2))).toBeLessThan(3);
