@@ -13,11 +13,11 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
-  import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideRow from '../../lib/components/side/SideRow.svelte';
+  import type { GlyphStatus } from '../../lib/components/StatusGlyph.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -478,6 +478,8 @@
     return items;
   }
 
+  /** A job's last build as the row's leading glyph; the meta line says it in words. */
+  const GLYPH: Record<string, GlyphStatus> = { running: 'running', succeeded: 'success', failed: 'failed', unstable: 'needs', aborted: 'idle', not_built: 'idle', none: 'idle' };
   const ICONS: Record<string, IconName> = { folder: 'folder', multibranch: 'branch', org_folder: 'folder', pipeline: 'pipeline', freestyle: 'box', other: 'file' };
   const online = $derived(status ? status.agents.agents.filter((a) => !a.offline).length : 0);
 </script>
@@ -515,6 +517,8 @@
                 <SideRow
                   tree
                   icon={ICONS[j.kind] ?? 'file'}
+                  status={j.last_build && !isContainer(j) ? GLYPH[buildStatus(j.last_build).key] : undefined}
+                  meta={j.last_build && !isContainer(j) ? `#${j.last_build.number} · ${buildStatus(j.last_build).label}` : undefined}
                   title={jobLabel(j.name)}
                   depth={r.depth}
                   expanded={isContainer(j) ? open.has(j.full_name) || !!filter.trim() : undefined}
@@ -530,9 +534,6 @@
                     }
                   }}
                 >
-                  {#snippet trailing()}
-                    {#if j.last_build}<StatusBadge variant="text" status={buildStatus(j.last_build)} />{/if}
-                  {/snippet}
                 </SideRow>
               {:else}
                 <p class="none">No jobs match “{filter}”. <button type="button" class="btn link small" onclick={() => (filter = '')}>Clear</button></p>
