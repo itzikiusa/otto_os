@@ -279,13 +279,13 @@
     flex-direction: column;
   }
   /* The key / value facts of the item: a 96 px dim key column, 12 px.
-     `<dl class="dp-kv"><dt>State</dt><dd>…</dd>…</dl>` in the body. */
+     `<dl class="dp-kv"><dt>State</dt><dd>…</dd>…</dl>` inside the pane's
+     padded content (16 px in, like the rows' text edge). */
   .dp-body :global(.dp-kv) {
     display: grid;
     grid-template-columns: 96px minmax(0, 1fr);
     gap: 8px 12px;
     margin: 0;
-    padding: 14px 16px;
     font-size: var(--fs-s);
   }
   .dp-body :global(.dp-kv dt) {
