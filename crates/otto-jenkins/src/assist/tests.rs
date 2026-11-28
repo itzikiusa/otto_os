@@ -211,12 +211,12 @@ fn env_and_params_names_come_from_the_file() {
     let (p, o) = at(&with(PIPE, "echo params.GREET‸ING"));
     assert_eq!(
         a.hover(&p, o).unwrap(),
-        "**params.GREETING** — `string` parameter\n\nWho to greet"
+        "`params.GREETING` — `string` parameter.\n\nWho to greet"
     );
     let (p, o) = at(&with(PIPE, "echo env.TOK‸EN_PSW"));
     assert_eq!(
         a.hover(&p, o).unwrap(),
-        "**env.TOKEN_PSW** — credentials binding defined on line 4"
+        "`env.TOKEN_PSW` — credentials binding defined on line 4."
     );
 }
 
@@ -226,19 +226,15 @@ fn hover_shows_the_signature_docs_and_source() {
     let (p, o) = at(&with(PIPE, "s‸h 'make'"));
     let md = a.hover(&p, o).unwrap();
     assert!(
-        md.starts_with("**sh** — Shell Script\n\n```groovy\nsh(script: String, …)\n```"),
+        md.starts_with("```groovy\nsh(script: String, …)\n```\n\nShell Script — from the bundled baseline (Jenkins 2.580.3).\n"),
         "{md}"
     );
     assert!(
-        md.contains("- `script` (String, required) — Runs a Bourne shell script"),
+        md.contains("\n`script` (String, required) — Runs a Bourne shell script"),
         "{md}"
     );
-    assert!(md.contains("- `returnStdout` (boolean, optional)"));
-    assert!(md.contains("Needs an agent"));
-    assert!(
-        md.ends_with("_From the bundled baseline (Jenkins 2.580.3)._"),
-        "{md}"
-    );
+    assert!(md.contains("\n`returnStdout` (boolean, optional) — If checked"));
+    assert!(md.ends_with("Needs an agent (a node workspace).\n"), "{md}");
     let (p, o) = at(&with(PIPE, "withCre‸dentials([]) { }"));
     let md = a.hover(&p, o).unwrap();
     assert!(
@@ -263,7 +259,7 @@ fn project() -> (tempfile::TempDir, Assist) {
     .unwrap();
     std::fs::write(
         lib.join("vars/deployApp.txt"),
-        "Deploys the app to TARGET.\n",
+        "Deploys the app to <code>TARGET</code>.\n",
     )
     .unwrap();
     std::fs::write(lib.join("src/com/acme/Utils.groovy"), "package com.acme\n\nclass Utils implements Serializable {\n  static String slug(String s) { s }\n}\n").unwrap();
@@ -328,7 +324,7 @@ fn library_steps_and_classes_go_to_their_files() {
         "vars/deployApp.groovy(Map args) · project library"
     );
     let (p, o) = at(&with(PIPE, "deploy‸App()"));
-    assert_eq!(a.hover(&p, o).unwrap(), "**deployApp**(Map args) — project library step\n\nDeploys the app to TARGET.\n\n_From `vars/deployApp.groovy`._");
+    assert_eq!(a.hover(&p, o).unwrap(), "```groovy\ndeployApp(Map args)\n```\n\nProject library step — `vars/deployApp.groovy`.\n\nDeploys the app to `TARGET`.\n");
 }
 
 #[test]
@@ -341,7 +337,7 @@ fn a_cached_controller_catalogue_replaces_the_baseline() {
         jenkins: "2.580.3".into(),
         plugins: vec![],
     };
-    cat.fetched_at = now() - 2 * 3600 - 60;
+    cat.checked_at = now() - 2 * 3600 - 60;
     cat.steps.push(CatStep {
         name: "httpRequest".into(),
         title: "Perform an HTTP Request".into(),

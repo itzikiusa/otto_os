@@ -27,7 +27,7 @@ test('the catalogue line names its source and age', () => {
   assert.equal(catalogAge(2 * 3600_000 + 5), '2 h old');
   assert.equal(catalogAge(3 * 86_400_000), '3 days old');
   assert.equal(
-    catalogLine({ source: 'controller', jenkins_version: '2.580.3', steps: 62, fetched_at: now - 2 * 3600_000, checked_at: now, changed: false }, 'sandbox', now),
+    catalogLine({ source: 'controller', jenkins_version: '2.580.3', steps: 62, fetched_at: now - 9 * 86_400_000, checked_at: now - 2 * 3600_000, changed: false }, 'sandbox', now),
     'Catalogue: sandbox’s, 62 steps, 2 h old',
   );
   assert.equal(

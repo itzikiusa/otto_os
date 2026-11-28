@@ -619,8 +619,12 @@ impl Assist {
         let libs = self.libraries();
         if let Some(file) = library::var_file(&libs, name) {
             let sig = library::call_signature(&file).unwrap_or_default();
-            let help = library::var_help(&file).unwrap_or_default();
-            return Some(format!("**{name}**{sig} — project library step\n\n{help}\n\n_From `vars/{name}.groovy`._").replace("\n\n\n\n", "\n\n"));
+            let help =
+                library::var_help(&file).map(|h| format!("\n{}\n", catalog::html::to_markdown(&h)));
+            return Some(format!(
+                "```groovy\n{name}{sig}\n```\n\nProject library step — `vars/{name}.groovy`.\n{}",
+                help.unwrap_or_default()
+            ));
         }
         self.catalog
             .globals
@@ -628,9 +632,9 @@ impl Assist {
             .find(|g| g.name == name)
             .map(|g| {
                 format!(
-                    "**{name}** — global variable\n\n{}\n\n_From the {}._",
-                    g.doc,
-                    self.label()
+                    "```groovy\n{name}\n```\n\nGlobal variable — from the {}.\n\n{}",
+                    self.label(),
+                    g.doc
                 )
             })
     }
@@ -692,6 +696,8 @@ impl Assist {
     }
 }
 
+/// A step's hover: its signature as the first code block (the IDE's hover card shows it
+/// as the signature), then its title and source, its help and one paragraph per parameter.
 fn step_markdown(s: &CatStep, src: &str, jenkins: &str) -> String {
     let required: Vec<String> = s
         .params
@@ -705,55 +711,44 @@ fn step_markdown(s: &CatStep, src: &str, jenkins: &str) -> String {
             }
         })
         .collect();
-    let more = if s.params.iter().any(|p| !p.required) {
-        if required.is_empty() {
-            "…"
-        } else {
-            ", …"
-        }
-    } else {
-        ""
+    let more = match (s.params.iter().any(|p| !p.required), required.is_empty()) {
+        (false, _) => "",
+        (true, true) => "…",
+        (true, false) => ", …",
     };
     let body = if s.block { " { … }" } else { "" };
-    let mut md = format!(
-        "**{}** — {}\n\n```groovy\n{}({}{more}){body}\n```\n",
-        s.name,
-        s.title,
-        s.name,
-        required.join(", ")
-    );
-    if !s.doc.is_empty() {
-        md.push_str(&format!("\n{}\n", s.doc));
-    }
-    if !s.params.is_empty() {
-        md.push_str("\n**Parameters**\n");
-        for p in &s.params {
-            let ty = [
-                p.ty.as_str(),
-                if p.required { "required" } else { "optional" },
-            ]
-            .iter()
-            .filter(|t| !t.is_empty())
-            .copied()
-            .collect::<Vec<_>>()
-            .join(", ");
-            let doc = p.doc.replace('\n', " ");
-            md.push_str(&format!(
-                "- `{}` ({ty}){}{doc}\n",
-                p.name,
-                if doc.is_empty() { "" } else { " — " }
-            ));
-        }
-    }
-    if s.node {
-        md.push_str("\nNeeds an agent (a node workspace).\n");
-    }
     let version = if jenkins.is_empty() || src.contains(jenkins) {
         String::new()
     } else {
         format!(", Jenkins {jenkins}")
     };
-    md.push_str(&format!("\n_From the {src}{version}._"));
+    let mut md = format!(
+        "```groovy\n{}({}{more}){body}\n```\n\n{} — from the {src}{version}.\n",
+        s.name,
+        required.join(", "),
+        if s.title.is_empty() {
+            &s.name
+        } else {
+            &s.title
+        },
+    );
+    if !s.doc.is_empty() {
+        md.push_str(&format!("\n{}\n", s.doc));
+    }
+    for p in &s.params {
+        let need = if p.required { "required" } else { "optional" };
+        let ty = if p.ty.is_empty() {
+            need.to_string()
+        } else {
+            format!("{}, {need}", p.ty)
+        };
+        let doc = p.doc.replace('\n', " ");
+        let sep = if doc.is_empty() { "" } else { " — " };
+        md.push_str(&format!("\n`{}` ({ty}){sep}{doc}\n", p.name));
+    }
+    if s.node {
+        md.push_str("\nNeeds an agent (a node workspace).\n");
+    }
     md
 }
 
@@ -847,12 +842,12 @@ fn env_hover(p: &Parsed, cat: &Catalog, name: &str) -> Option<String> {
         } else {
             "environment variable"
         };
-        return Some(format!("**env.{name}** — {what} defined on line {line}"));
+        return Some(format!("`env.{name}` — {what} defined on line {line}."));
     }
     cat.env_vars
         .iter()
         .find(|e| e.name == name)
-        .map(|e| format!("**env.{name}** — set by Jenkins\n\n{}", e.doc))
+        .map(|e| format!("`env.{name}` — set by Jenkins.\n\n{}", e.doc))
 }
 
 fn param_hover(p: &Parsed, name: &str) -> Option<String> {
@@ -860,7 +855,7 @@ fn param_hover(p: &Parsed, name: &str) -> Option<String> {
         .into_iter()
         .find(|(n, ..)| n == name)
         .map(|(n, ty, desc)| {
-            format!("**params.{n}** — `{ty}` parameter\n\n{desc}")
+            format!("`params.{n}` — `{ty}` parameter.\n\n{desc}")
                 .trim()
                 .to_string()
         })

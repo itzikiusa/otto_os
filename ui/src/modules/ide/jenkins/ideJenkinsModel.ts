@@ -71,7 +71,7 @@ export function catalogLine(meta: JenkinsCatalogMeta | null, controller: string,
   if (!meta) return 'Catalogue: Otto’s bundled baseline until the controller’s is cached';
   const why = meta.error ? ` (couldn’t ask ${controller}: ${meta.error})` : '';
   if (meta.source === 'baseline') return `Catalogue: Otto’s bundled baseline${meta.jenkins_version ? ` (Jenkins ${meta.jenkins_version})` : ''}${why}`;
-  return `Catalogue: ${controller}’s, ${meta.steps} steps, ${catalogAge(now - (meta.fetched_at ?? now))}${why}`;
+  return `Catalogue: ${controller}’s, ${meta.steps} steps, ${catalogAge(now - (meta.checked_at ?? now))}${why}`;
 }
 
 /** What the last save's validation of a file found. */

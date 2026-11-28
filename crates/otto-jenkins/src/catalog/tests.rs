@@ -158,7 +158,7 @@ fn the_bundled_baseline_comes_from_the_sandbox() {
     let mut c = b.clone();
     c.origin.kind = "controller".into();
     c.origin.name = "ci".into();
-    c.fetched_at = 0;
+    c.checked_at = 0;
     assert_eq!(c.label(2 * 3600 + 5), "ci catalogue · 2 h old");
     assert_eq!(age(30), "just now");
     assert_eq!(age(3 * 86_400), "3 days old");

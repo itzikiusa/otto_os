@@ -146,7 +146,7 @@ impl Catalog {
         format!(
             "{} catalogue · {}",
             self.origin.name,
-            age(now - self.fetched_at)
+            age(now - self.checked_at)
         )
     }
 
