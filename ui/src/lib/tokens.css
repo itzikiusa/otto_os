@@ -178,6 +178,39 @@
   --cat-5: #ff8fb1;
   --cat-6: #5ad1d1;
 
+  /* Sidebar redesign (sidebars/redesign.md "New tokens"). Dark values here,
+     light below; each theme that differs sets its own --sel-fill.
+     --sel-fill / --sel-edge  the raised neutral selection pill (Navigator,
+                              Rail, list-pane rows, Side-panel strip): a state
+                              carried by weight + edge too, never fill alone
+     --field-fill             the quiet filled search field (no border)
+     --tint-<group>           Navigator group icon tints — aliases of --cat-*
+                              so the palette doesn't grow; GRAPHICS only
+     --knock                  the check / ✕ / ! knocked out of a status glyph
+     --run-track              the running ring's track (the arc is
+                              --status-working)
+     --env-dev / --env-prod   the workspace environment dot (always with the word)
+     --badge-*                live Navigator / Rail / BottomNav badges */
+  --sel-fill: #38383f;
+  --sel-edge: inset 0 0 0 0.5px rgba(255, 255, 255, 0.07);
+  --field-fill: rgba(255, 255, 255, 0.07);
+  --tint-work: var(--cat-1);
+  --tint-automate: var(--cat-4);
+  --tint-build: var(--cat-2);
+  --tint-infra: var(--cat-6);
+  --tint-insight: var(--cat-5);
+  --knock: #1b1b20;
+  --run-track: color-mix(in srgb, var(--status-working) 25%, transparent);
+  --env-dev: #3fcf8e;
+  --env-prod: #ff8a83;
+  --badge-needs-bg: #4a3d1e;
+  --badge-needs-text: #f2cb6b;
+  --badge-fail-bg: #4d2a29;
+  --badge-fail-text: #ffb3ae;
+  --badge-solid-needs: #e3b64a;
+  --badge-solid-fail: #ff8a83;
+  --badge-solid-text: #1b1b20;
+
   /* Code (highlight.js tokens + find-in-page highlights). Every --code-* text
      colour is >= 4.5:1 on --surface, --surface-2 and --surface-3 in its scheme
      (docs/design/guidelines/foundations.md §1.4). Light values below. */
@@ -217,6 +250,22 @@ html[data-scheme='light']:not([data-theme='pro-dark']) {
   --cat-4: #7a4fd6;
   --cat-5: #c2417a;
   --cat-6: #0f8a8a;
+  --sel-fill: #ffffff;
+  --sel-edge:
+    0 0 0 0.5px rgba(0, 0, 0, 0.07),
+    0 1px 2px rgba(0, 0, 0, 0.08);
+  --field-fill: rgba(0, 0, 0, 0.055);
+  --knock: #ffffff;
+  --run-track: color-mix(in srgb, var(--status-working) 22%, transparent);
+  --env-dev: #178a4c;
+  --env-prod: #b3261e;
+  --badge-needs-bg: #f7e5c3;
+  --badge-needs-text: #6b3f00;
+  --badge-fail-bg: #f6d9d7;
+  --badge-fail-text: #8f1c18;
+  --badge-solid-needs: #9a5200;
+  --badge-solid-fail: #b3261e;
+  --badge-solid-text: #ffffff;
   --code-keyword: #8e24c8;
   --code-string: #166b2c;
   --code-number: #a8470c;
@@ -276,6 +325,7 @@ html[data-theme='pro-dark'][data-scheme='dark'] {
   --accent-text: color-mix(in srgb, var(--accent) 51%, var(--text));
   --term-bg: #0f0f14;
   --accent: #6c5ce7;
+  --sel-fill: #2e2e38;
 }
 
 /* ---------- Warm theme ---------- */
@@ -312,6 +362,7 @@ html[data-theme='warm'][data-scheme='dark'] {
   --accent-text: color-mix(in srgb, var(--accent) 48%, var(--text));
   --term-bg: #1a1916;
   --accent: #2bb673;
+  --sel-fill: #3b3832;
   /* White on this bright green is 2.61:1 — fill with the accent itself and
      put dark text on it instead (6.8:1). */
   --accent-solid: var(--accent);
