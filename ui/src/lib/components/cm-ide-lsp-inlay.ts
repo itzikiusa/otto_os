@@ -246,7 +246,9 @@ export function createLspInlayExtension(opts: {
         await opts.notify('workspace/didChangeConfiguration', { settings: { typescript: TS_SETTINGS, javascript: TS_SETTINGS } });
       }
       // rust-analyzer reads a changed setting by asking the pool, which answers with the
-      // last one sent (and passes on only a real change).
+      // last one sent (and passes on only a real change). The Clippy-on-save switch rides on
+      // this refresh because it is the one place that talks to the server per editor; the
+      // switch is per device, so two devices that differ take turns setting it.
       if (opts.serverLang === 'rust') {
         const settings = rustAnalyzerSettings(prefs.rustClippyCheck);
         const key = JSON.stringify(settings);
