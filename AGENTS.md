@@ -50,6 +50,7 @@ Otto.app (Tauri / otto-desktop)
 | `otto-brokers` | Message Brokers (Kafka viewer) |
 | `otto-aws` | AWS console — accounts (DB rows + Keychain secrets), the `aws` CLI v2 wrapper and per-service normalizers (S3, SQS, Athena, Logs, EC2, EKS, RDS, …) and the `/aws/*` router; host glue (`AwsCtx`) in `otto-server`'s `modules/ctx_impls.rs` |
 | `otto-k8s` | Kubernetes console — everything via `kubectl -o json` (resources, logs, actions, `exec`/k9s PTY sessions, pod HTTP, monitoring) and the `/k8s/*` router; host glue (`K8sCtx`) in `otto-server`'s `modules/ctx_impls.rs` |
+| `otto-jenkins` | Jenkins — controllers (DB rows + Keychain API tokens) behind the netguarded `JenkinsClient`, the console's reads and actions (jobs, builds, stages, logs, tests, queue, agents; Build / Abort / Rebuild), Replay and Diagnose, the Jenkinsfile language server (`dsl` parser, the JX `rules` and their quick fixes, the controller's step `catalog`) and the `/jenkins/*` router; host glue (`JenkinsCtx`) in `otto-server`'s `modules/ctx_impls.rs` |
 | `otto-browser` | In-app browser — reader/live tabs, DOM annotations, Lightpanda-sidecar-or-plain-fetch fetch engine |
 | `otto-orchestrator` | Claude-PTY agent runner + ⌘K plan parsing (summaries, PR/commit drafts) |
 | `otto-git` | Repos, diffs, commits, PRs |
@@ -99,7 +100,7 @@ Otto.app (Tauri / otto-desktop)
 3D Studio, Voice Studio —
 embedded under unified `Product`), `desktop` (menu-bar tray & floating bar
 pages), `git`, `help`, `home` (personal dashboard of live boxes), `ide`
-(multi-language IDE), `insights`,
+(multi-language IDE), `insights`, `jenkins` (Jenkins console),
 `kubernetes` (Kubernetes console), `loops` (goal loops), `mcp` (MCP control
 plane), `panels`, `personal-agents` (embedded under unified `Scheduled Tasks`),
 `phone` (Phone access QR pairing page), `plugins`, `product` (unified Stories · Designs · Learnings hub), `rooms`
