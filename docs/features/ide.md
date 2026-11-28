@@ -271,7 +271,7 @@ global system directories:
 | Ecosystem | Components |
 |-----------|------------|
 | **Java / JVM** | Adoptium Temurin JDK (17, 21 LTS), Maven, Gradle, Eclipse `jdtls`, `java-debug-adapter` |
-| **Kotlin** | Kotlin Compiler (`kotlinc` / `KOTLIN_HOME`, SDKMAN / Homebrew / official archive), JetBrains' `kotlin-lsp` (alpha; Toolchains installs 271.2085.0 from JetBrains' CDN, checksum-verified; `kotlin-language-server` is used when only that is installed; SSH hosts still get `kotlin-language-server`), `ktfmt` / `ktlint`, Gradle Kotlin DSL (`build.gradle.kts`) & Version Catalog (`gradle/libs.versions.toml`), mixed Java/Kotlin Maven & Gradle modules, JUnit 5 (incl. backtick names) gutter runs; Kotest gutter Run / Debug on every spec, container and test whose name is a fixed string (all ten spec styles; Gradle `--tests 'pkg.Spec.a -- b'`, Maven `-Dtest=Spec` + `KOTEST_INCLUDE_PATTERN`; Debug through the build tool's own debug switch with the JDWP bridge attached; needs Kotest 6.1+, older projects keep spec items with a note; names with templates, dots or ` -- ` and `withData` rows run through their container), JVM JDWP debugging via `java-debug` |
+| **Kotlin** | Kotlin Compiler (`kotlinc` / `KOTLIN_HOME`, SDKMAN / Homebrew / official archive), JetBrains' `kotlin-lsp` (alpha; Toolchains installs 271.2085.0 from JetBrains' CDN, checksum-verified; it runs with a 1 GiB heap, `-Xmx1024m` in `IJ_JAVA_OPTIONS` unless that already sets `-Xmx`; `kotlin-language-server` is used when only that is installed; SSH hosts still get `kotlin-language-server`, and their Toolchains row names it), `ktfmt` / `ktlint`, Gradle Kotlin DSL (`build.gradle.kts`) & Version Catalog (`gradle/libs.versions.toml`), mixed Java/Kotlin Maven & Gradle modules, JUnit 5 (incl. backtick names) gutter runs; Kotest gutter Run / Debug on every spec, container and test whose name is a fixed string (all ten spec styles; Gradle `--tests 'pkg.Spec.a -- b'`, Maven `-Dtest=Spec` + `KOTEST_INCLUDE_PATTERN`; Debug through the build tool's own debug switch with the JDWP bridge attached; needs Kotest 6.1+, older projects keep spec items with a note; names with templates, dots or ` -- ` and `withData` rows run through their container), JVM JDWP debugging via `java-debug` |
 | **Spring Boot** | Auto-detected from `@SpringBootApplication`, `pom.xml`, and `build.gradle*` (including multi-module sub-projects); Spring Boot run/debug configs & gutter icons with profile activation (`SPRING_PROFILES_ACTIVE` / `-Dspring-boot.run.profiles`), `application*.{properties,yml}` completion, hover, diagnostics (with deprecated-property Quick Fixes in `.properties`), bidirectional `@Value` / `@ConfigurationProperties` ↔ config navigation, loopback-only Actuator inspector (Health incl. 503 DOWN/OUT_OF_SERVICE, Endpoints/Mappings, Beans, redacted Env), and DevTools classpath trigger touch |
 | **Python** | `uv`, standalone CPython (3.11 / 3.12 / 3.13), `pyright`, `ruff`, `debugpy` |
 | **Rust** | `rustup` (`rustc` + `cargo`), `rust-analyzer`, `CodeLLDB` (`codelldb`) |
@@ -487,21 +487,21 @@ or built-in `otto-node-cdp` (`node --inspect-brk=0` CDP), `codelldb` /
 `otto-sh-dap` (`DEBUG` trap for Bash/Zsh), plus a deterministic mock adapter.
 
 **Attach to process…** (the launch-target menu's footer, the phone ⋯ › Run
-target, or ⌘K) debugs a program that is already running in a local project. Pick
-the debugger (Go, Python, Java/Kotlin over JDWP, Node.js, or C/C++/Rust/Zig
-through LLDB), then **Process** (Go and native: a filterable list of your own
-processes; root only), **Port** (headless `dlv`, `python -m debugpy --listen`,
+target, or ⌘K; offered to the root user on a local project only) debugs a
+program that is already running. Pick the debugger (Go, Python, Java/Kotlin over
+JDWP, Node.js, or C/C++/Rust/Zig through LLDB), then **Process** (Go and native:
+a filterable list of your own processes), **Port** (headless `dlv`, `python -m debugpy --listen`,
 JDWP, `node --inspect`; a process whose command line already opens a debug port
 fills it in) or **Core file** (native: the core and the executable for its
 symbols). Gutter breakpoints apply. Python attach by PID and .NET attach are not
-offered. While an LLDB session (lldb-dap or CodeLLDB) is paused, the debugger's
-⋯ has **Memory view** (a hex dump, 256 bytes a page, at an address, at an
-expression's address such as `&buf`, or at a variable's: **View memory** in its
-row menu) and **Disassembly view** (about 48 instructions around the selected
-frame, `file:line` markers where the source line changes, the current
-instruction marked ▶). Both read again on every stop and show only when the
-adapter answers `readMemory` / `disassemble` (the built-in `otto-lldb-dap`
-bridge does not).
+offered. When the debug adapter declares DAP `readMemory` / `disassemble`
+(lldb-dap and CodeLLDB do; the built-in `otto-lldb-dap` bridge does not), the
+debugger's ⋯ has **Memory view** (a hex dump, 256 bytes a page, at an address, at
+an expression's address such as `&buf`, or at a variable's: **View memory** in
+its row menu) and **Disassembly view** (48 instructions starting 16 before the
+selected frame's, `file:line` markers where the source line changes, the current
+instruction marked ▶). They read while the program is paused, again on every
+stop and frame change.
 
 **Stop** on an attach session (a PID, port or gdb-remote attach) detaches: Otto
 sends `disconnect` with `terminateDebuggee: false` and never `terminate`, and
@@ -751,7 +751,8 @@ Combines live LSP multiplexing with zero-roundtrip editor intelligence:
   lists `eslint` also gets `vscode-eslint-language-server` (shipped by the
   `vscode-langservers-extracted` install that serves CSS / HTML / JSON), one
   server per package, loading the project's own `node_modules/eslint` (never a
-  downloaded one; nothing runs without `npm install`). Its problems show in the
+  downloaded one; nothing runs, and no trust notice asks, until `npm install` has
+  put `node_modules/eslint` in the package or above it). Its problems show in the
   gutter and **Problems** (source `eslint`) as you type, each config file
   (`eslint.config.js`) applies to its own package, and its fixes (fix, disable
   for this line / file, fix all) are in `⌥⏎`. **Settings › Editor › General &
@@ -791,14 +792,24 @@ Combines live LSP multiplexing with zero-roundtrip editor intelligence:
   caret (gopls extract / fill struct / add test, rust-analyzer assists, jdtls
   extract method / generate, tsserver extract / move to a new file), resolving an
   action's edit (`codeAction/resolve`) when its row is highlighted; the editor
-  menu's **Refactor ▸** lists the same refactorings. An edit to the open file
-  applies as one `⌘Z` step; an edit to several, closed or new files opens the
-  Rename preview first. Each touched file gets a "Before <action>" Local History
-  entry. Command-only actions (tsserver refactors, gopls Add test) are offered
-  to the root user on a local project only, and a server edit that touches a
-  file outside the project is refused. Where no server answers, Refactor ▸ offers
-  only Rename and the file operations; Otto no longer guesses extract, inline,
-  introduce or generate edits from the text. "Remove unused import"
+  menu's **Refactor ▸** lists the same refactorings; **Problems › Quick fixes**
+  lists the fixes only. `⌥⌘V` / `⌥⌘C` / `⌥⌘M` / `⌥⌘N` ask the server for
+  Extract variable / Extract constant / Extract function (method) / Inline at the
+  selection: the one action of that kind runs, several (or none of that kind)
+  open `⌥⏎` on its Refactor rows, and with no server nothing happens. An edit to
+  the open file applies as one `⌘Z` step; an edit to several, closed or new
+  files opens the Rename preview first, which names the files written straight
+  to disk and the ones created (`⌘Z` undoes only open tabs; Local History keeps
+  the version each closed file had). Each touched file gets a "Before <action>"
+  Local History entry. Command-only actions (tsserver refactors, gopls Add test)
+  are offered to the root user on a local project only; every server edit is
+  written through the IDE's own file writes, which refuse a path outside the
+  project's folders. Where no server answers, Refactor ▸ offers only Rename and
+  the file operations; Otto no longer guesses extract, inline, introduce or
+  generate edits from the text. That leaves Rename, Move, Copy and Safe Delete
+  for Python (pyright offers no extract or inline), Bash and languages with no
+  language server, SSH projects with none installed, and every non-root user of
+  a local project (local language servers run for root only). "Remove unused import"
   is offered only for an import nothing uses, and "Prefix with `_`" only with an
   unused-variable diagnostic; `⌥⇧⏎` applies only a fix marked Preferred.
   Completion filters the server's list by what you typed before capping it, and
