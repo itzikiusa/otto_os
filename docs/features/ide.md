@@ -750,7 +750,19 @@ Combines live LSP multiplexing with zero-roundtrip editor intelligence:
   neighbor-comment bleed), and `⌥⏎` **Quick Fixes** applied as native
   `⌘Z`-undoable CodeMirror transactions: the language server's own `quickfix`
   code actions first (also on the hover's Quick Fix line and Problems › Apply
-  Quick Fix), then Otto's `<10ms` deterministic fixes. "Remove unused import"
+  Quick Fix), then Otto's `<10ms` deterministic fixes. Below the fixes `⌥⏎`
+  lists the server's **Refactor** and **Source** actions for the selection or the
+  caret (gopls extract / fill struct / add test, rust-analyzer assists, jdtls
+  extract method / generate, tsserver extract / move to a new file), resolving an
+  action's edit (`codeAction/resolve`) when its row is highlighted; the editor
+  menu's **Refactor ▸** lists the same refactorings. An edit to the open file
+  applies as one `⌘Z` step; an edit to several, closed or new files opens the
+  Rename preview first. Each touched file gets a "Before <action>" Local History
+  entry. Command-only actions (tsserver refactors, gopls Add test) are offered
+  to the root user on a local project only, and a server edit that touches a
+  file outside the project is refused. Where no server answers, Refactor ▸ offers
+  only Rename and the file operations; Otto no longer guesses extract, inline,
+  introduce or generate edits from the text. "Remove unused import"
   is offered only for an import nothing uses, and "Prefix with `_`" only with an
   unused-variable diagnostic; `⌥⇧⏎` applies only a fix marked Preferred.
   Completion filters the server's list by what you typed before capping it, and
