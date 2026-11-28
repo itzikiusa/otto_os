@@ -2856,6 +2856,9 @@ pub enum Feature {
     /// lifecycle/exec/run/pull/prune (`Edit`), context switch & embedded runtime
     /// start/stop/restart (`Admin`).
     Containers,
+    /// Jenkins — controllers and builds: read (`View`), build / abort /
+    /// replay / answer inputs (`Edit`), controller management (`Admin`).
+    Jenkins,
 }
 
 impl Feature {
@@ -2893,6 +2896,7 @@ impl Feature {
             "aws_rds" => Some(Self::AwsRds),
             "kubernetes" => Some(Self::Kubernetes),
             "containers" => Some(Self::Containers),
+            "jenkins" => Some(Self::Jenkins),
             _ => None,
         }
     }
@@ -2931,6 +2935,7 @@ impl Feature {
             Self::AwsRds => "aws_rds",
             Self::Kubernetes => "kubernetes",
             Self::Containers => "containers",
+            Self::Jenkins => "jenkins",
         }
     }
 }
@@ -3015,6 +3020,7 @@ mod tests {
             ("aws_rds", Feature::AwsRds),
             ("kubernetes", Feature::Kubernetes),
             ("containers", Feature::Containers),
+            ("jenkins", Feature::Jenkins),
         ] {
             assert_eq!(Feature::parse(k), Some(f));
             assert_eq!(f.as_str(), k);

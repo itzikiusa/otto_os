@@ -6344,6 +6344,32 @@ Restart classes (spec `docs/superpowers/specs/2026-09-05-k8s-monitoring-dashboar
 `completed` (Jobs), else `unknown` with the raw reason kept. Restart counters are
 per pod, so a rollout never inflates "restarts" — it shows up as churn.
 
+## Jenkins console (`/jenkins/*`)
+
+Jenkins controllers Otto talks to over their REST API (`crates/otto-jenkins`;
+design `jenkins-devops.md` §4 "Layer 4"). A controller row holds the URL,
+username, environment, colour and the private-address opt-in; the **API token lives only in the Keychain** (`jenkins-<id>`)
+and is never returned. Every request runs under otto-netguard: public
+addresses only unless `allow_private` (loopback / LAN; cloud metadata and
+Otto's own port are always refused), plain `http` only for loopback (a LAN
+controller must use https; "Connect through SSH" is not in this slice), redirects followed
+only within the controller's origin. Basic `user:token` is sent
+preemptively; no crumb or cookie is ever sent (token requests are
+CSRF-exempt). Auth is the `jenkins` feature: View = reads and the
+connection test, Edit = build / abort / replay / input under a controller,
+Admin = the controller registry (person-only: an agent credential is refused,
+`RouteClass::Admin`). Controller writes are audited as
+`jenkins.controller_create` / `_update` / `_delete`.
+
+| Method & path | Auth | Request | Response |
+|---|---|---|---|
+| GET /jenkins/controllers | jenkins:View | — | `JenkinsController[]` (name-sorted) — `{ id, workspace_id?, name, url, username, has_token, environment: "dev"\|"staging"\|"prod", color?, allow_private, created_by?, created_at, updated_at }`; never the token |
+| POST /jenkins/controllers | jenkins:Admin | `CreateJenkinsControllerReq { name, url, username, token, workspace_id?, environment?, color?, allow_private? }` | 201 `JenkinsController` — `url` normalised (trailing `/`, query/fragment dropped); 400 with the next step for a URL with credentials, a non-http(s) scheme, plain http to a non-loopback host, a private / loopback address without `allow_private`, or cloud metadata |
+| GET /jenkins/controllers/{id} | jenkins:View | — | `JenkinsController` |
+| PATCH /jenkins/controllers/{id} | jenkins:Admin | partial `{ name?, url?, username?, token?, workspace_id?, environment?, color?, allow_private? }` (`token` absent or empty keeps the stored one; `""` clears `color`) | `JenkinsController` — the URL rules are re-checked on the merged values |
+| DELETE /jenkins/controllers/{id} | jenkins:Admin | — | 204 — also deletes the Keychain item |
+| POST /jenkins/controllers/{id}/test | jenkins:View | — | `JenkinsTestResp { ok, latency_ms, message, problem?, version?, user?: { id, full_name }, permissions: { read, build, replay, administer }, plugins: { graph_view, stage_view }, probe_job? }` — always 200; a failure is `ok:false` with the next step in `message` and `problem ∈ refused\|unreachable\|auth\|permission\|not_found\|redirected\|too_large\|upstream`. Each permission / plugin is `"yes"\|"no"\|"unknown"`: read = the root API answered; build = `GET {probe_job}/build` (405 yes, 403 no); replay = the probe job's last build's Replay form posts to `run` (Rebuild-only or 404 = no); administer = `GET /pluginManager/api/json` answered; plugins = the last build's `stages/tree` (Graph View) / `wfapi/describe` (Stage View) answered (404 = no). `probe_job` is the first Pipeline found three levels deep, preferring one with a build; no job ⇒ build / replay `unknown` |
+
 ## Resource access (connections, MCP, AWS, Kubernetes)
 
 Feature grants decide page availability. Enforced resource policies separately decide which resources/children are visible and which operations are allowed. Workspace membership, token scope, native credentials and approval requirements remain independent ceilings. Root bypasses resource rules; disabled identities do not. Ordinary feature administrators do not bypass enforced rules.

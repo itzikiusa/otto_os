@@ -1551,7 +1551,8 @@ fn containers_policy(p: &str, get: bool) -> Option<PolicyDecision> {
     if p == "/containers" || p.starts_with("/containers/") {
         return Some(Require(Containers, if get { View } else { Edit }));
     }
-    None
+    // Jenkins (`/jenkins/*`): the crate owns its route → capability table.
+    otto_jenkins::route_capability(p, get).map(|c| Require(Feature::Jenkins, c))
 }
 
 /// The credential class of `(method, matched_path)`, or `None` for an
@@ -1707,6 +1708,7 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                     | "/workspaces/{wid}/mcp/allowlist"
                     | "/mcp/otto-server/enabled"
             )
+            || matches!(p, "/jenkins/controllers" | "/jenkins/controllers/{id}")
             // Kubeconfigs name an `exec` plugin the daemon runs (S11-303).
             || matches!(
                 p,

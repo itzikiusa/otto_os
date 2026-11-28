@@ -1,0 +1,559 @@
+//! The REST client every controller request goes through.
+//!
+//! - Outbound rules are otto-netguard's [`Guard`]: `Strict` (public
+//!   addresses only) by default, `AllowLocal` when the controller opted in to
+//!   a loopback / LAN address, `Tunnelled` through an Otto SSH connection.
+//!   Cloud metadata and the daemon's own port are refused in every mode.
+//! - Basic `user:token` is sent preemptively (Jenkins answers 403, not 401,
+//!   to an anonymous request). Token requests are exempt from CSRF crumbs, so
+//!   the client never fetches a crumb and keeps no cookies.
+//! - Redirects are followed only within the controller's origin, so the
+//!   Authorization header never leaves it.
+//! - Bodies are read with a cap ([`MAX_BODY`] unless the call says less).
+//!
+//! Errors are [`JenkinsError`]s whose text says what to do next.
+
+use std::time::Duration;
+
+use otto_netguard::Guard;
+use reqwest::header::HeaderMap;
+use reqwest::{Method, StatusCode, Url};
+use serde::de::DeserializeOwned;
+
+/// Largest body read from a controller (a long console log chunk, the GDSL).
+pub const MAX_BODY: usize = 32 * 1024 * 1024;
+/// Per-request timeout (connect + whole response).
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A failed controller request, with the next step in its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JenkinsError {
+    /// Refused before sending: bad URL, plain http to a non-loopback host,
+    /// or an address the outbound guard blocks.
+    Refused(String),
+    /// No connection (DNS, refused, timeout, TLS, SSH tunnel).
+    Unreachable(String),
+    /// HTTP 401: Jenkins did not accept the username + API token.
+    Auth(String),
+    /// HTTP 403: the user lacks the permission for this call.
+    Permission(String),
+    /// HTTP 404.
+    NotFound(String),
+    /// A redirect to another origin (followed only within the controller).
+    Redirected(String),
+    /// The body exceeded the cap.
+    TooLarge(String),
+    /// Any other non-2xx answer, or a body that was not what we expected.
+    Upstream(String),
+}
+
+impl JenkinsError {
+    /// Stable snake_case kind for the wire (`JenkinsTestResp.problem`).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Refused(_) => "refused",
+            Self::Unreachable(_) => "unreachable",
+            Self::Auth(_) => "auth",
+            Self::Permission(_) => "permission",
+            Self::NotFound(_) => "not_found",
+            Self::Redirected(_) => "redirected",
+            Self::TooLarge(_) => "too_large",
+            Self::Upstream(_) => "upstream",
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Refused(m)
+            | Self::Unreachable(m)
+            | Self::Auth(m)
+            | Self::Permission(m)
+            | Self::NotFound(m)
+            | Self::Redirected(m)
+            | Self::TooLarge(m)
+            | Self::Upstream(m) => m,
+        }
+    }
+}
+
+impl std::fmt::Display for JenkinsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for JenkinsError {}
+
+impl From<JenkinsError> for otto_core::Error {
+    fn from(e: JenkinsError) -> Self {
+        match e {
+            JenkinsError::Refused(m) => otto_core::Error::Invalid(m),
+            JenkinsError::NotFound(m) => otto_core::Error::NotFound(m),
+            JenkinsError::TooLarge(m) => otto_core::Error::PayloadTooLarge(m),
+            // Never `Unauthorized`: that is Otto's own 401 and logs the
+            // person out of Otto.
+            other => otto_core::Error::Upstream(other.message().to_string()),
+        }
+    }
+}
+
+pub type JResult<T> = std::result::Result<T, JenkinsError>;
+
+/// Where and how a client connects.
+#[derive(Debug, Clone, Default)]
+pub struct Target {
+    /// Controller base URL (any context path kept, e.g. `https://ci/jenkins/`).
+    pub url: String,
+    pub username: String,
+    pub token: String,
+    /// Loopback / LAN addresses allowed (per-controller opt-in).
+    pub allow_private: bool,
+    /// `socks5h://127.0.0.1:<port>` of an SSH tunnel, when the controller
+    /// is reached through one.
+    pub proxy: Option<String>,
+}
+
+/// A response that passed the status checks.
+#[derive(Debug)]
+pub struct Reply {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+}
+
+/// One controller's client. Keep it for a burst of calls (a page load, a
+/// log poller): its connection pool is reused across them.
+#[derive(Clone)]
+pub struct JenkinsClient {
+    http: reqwest::Client,
+    base: Url,
+    username: String,
+    token: String,
+}
+
+/// Normalise a controller URL: http(s), a host, no credentials / query /
+/// fragment, a trailing `/`. The transport rule is checked separately.
+pub fn normalize_url(raw: &str) -> JResult<Url> {
+    let mut url = Url::parse(raw.trim())
+        .map_err(|e| JenkinsError::Refused(format!("\"{}\" is not a URL ({e}). Enter the address you open Jenkins at, e.g. https://ci.example.com/", raw.trim())))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(JenkinsError::Refused(format!(
+            "Jenkins is reached over http or https, not {}.",
+            url.scheme()
+        )));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(JenkinsError::Refused("The URL has no host.".into()));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(JenkinsError::Refused(
+            "Put the username in its own field and the API token in the token field, not in the URL."
+                .into(),
+        ));
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    if !url.path().ends_with('/') {
+        let path = format!("{}/", url.path());
+        url.set_path(&path);
+    }
+    Ok(url)
+}
+
+/// The guard a controller's requests run under.
+pub fn guard_for(target: &Target) -> Guard {
+    Guard::for_fetch(target.proxy.is_some(), target.allow_private)
+}
+
+/// The DNS-free checks every request repeats before sending: transport (TLS
+/// unless loopback; a tunnel carries plain http safely to its far end) and
+/// the guard's literal check.
+pub fn precheck(url: &Url, target: &Target) -> JResult<()> {
+    let guard = guard_for(target);
+    if guard != Guard::Tunnelled {
+        otto_netguard::require_tls_or_loopback(url.as_str()).map_err(|e| {
+            JenkinsError::Refused(format!("{e}. Use the controller's https address."))
+        })?;
+    }
+    match guard {
+        Guard::Tunnelled => otto_netguard::precheck_url_tunnelled(url.as_str()),
+        Guard::AllowLocal => otto_netguard::precheck_url_allow_local(url.as_str()),
+        Guard::Strict => {
+            if otto_netguard::check_url_literal(url) {
+                Ok(())
+            } else {
+                Err(private_hint(url))
+            }
+        }
+    }
+    .map_err(JenkinsError::Refused)
+}
+
+/// The refusal text of a Strict-mode block, with the opt-in named when it
+/// would help (a private / loopback address, not metadata or the daemon).
+fn private_hint(url: &Url) -> String {
+    if otto_netguard::check_url_literal_allow_local(url) {
+        format!(
+            "{} is a private or local address. Turn on \"Allow a private or local address\" for this controller.",
+            url.host_str().unwrap_or("The host")
+        )
+    } else {
+        format!(
+            "{} is always blocked (cloud metadata or Otto's own port).",
+            url.host_str().unwrap_or("The host")
+        )
+    }
+}
+
+/// Same-origin redirects only, each hop re-checked by the guard.
+fn redirect_policy(guard: Guard) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > otto_netguard::MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() == attempt.url().origin());
+        if same_origin && guard.hop_allowed(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// The HTTP client of a (guard, proxy) pair. It holds no credential and no
+/// cookie store. Built per [`JenkinsClient`]: a pooled client is bound to the
+/// runtime that first used it.
+fn http_client(guard: Guard, proxy: Option<&str>) -> JResult<reqwest::Client> {
+    let mut builder = match guard {
+        Guard::Strict => otto_netguard::guarded_client_builder(),
+        Guard::AllowLocal => otto_netguard::allow_local_client_builder(),
+        Guard::Tunnelled => reqwest::Client::builder(),
+    }
+    .redirect(redirect_policy(guard))
+    .user_agent("Otto-Jenkins/1.0")
+    .timeout(TIMEOUT)
+    .connect_timeout(Duration::from_secs(10));
+    if let Some(p) = proxy {
+        // socks5h: the bastion resolves the controller's name.
+        let px = reqwest::Proxy::all(p).map_err(|e| {
+            JenkinsError::Unreachable(format!("Couldn't route through the SSH tunnel ({e})."))
+        })?;
+        builder = builder.proxy(px);
+    }
+    builder
+        .build()
+        .map_err(|e| JenkinsError::Unreachable(format!("Couldn't build the HTTP client ({e}).")))
+}
+
+impl JenkinsClient {
+    /// A client for `target` (URL normalised and pre-checked, no DNS).
+    pub fn new(target: &Target) -> JResult<Self> {
+        let base = normalize_url(&target.url)?;
+        precheck(&base, target)?;
+        Ok(Self {
+            http: http_client(guard_for(target), target.proxy.as_deref())?,
+            base,
+            username: target.username.clone(),
+            token: target.token.clone(),
+        })
+    }
+
+    pub fn base(&self) -> &Url {
+        &self.base
+    }
+
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    /// `path` relative to the controller base (no leading `/`).
+    pub fn url(&self, path: &str) -> JResult<Url> {
+        self.base
+            .join(path.trim_start_matches('/'))
+            .map_err(|e| JenkinsError::Refused(format!("bad Jenkins path {path}: {e}")))
+    }
+
+    /// Send one request and read its body (capped at `cap` bytes). Any
+    /// non-2xx answer becomes a [`JenkinsError`]; so does a 3xx that was not
+    /// followed (a redirect to another origin).
+    pub async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        form: Option<&[(String, String)]>,
+        cap: usize,
+    ) -> JResult<Reply> {
+        let url = self.url(path)?;
+        let mut req = self
+            .http
+            .request(method, url.clone())
+            .basic_auth(&self.username, Some(&self.token));
+        if let Some(form) = form {
+            req = req.form(form);
+        }
+        let mut resp = req.send().await.map_err(|e| self.transport_error(&e))?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if status.is_redirection() {
+            let to = headers
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("another address");
+            return Err(JenkinsError::Redirected(format!(
+                "Jenkins redirected {path} to {to}, outside {}. If the controller moved, edit its URL to the new address.",
+                self.origin()
+            )));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| self.transport_error(&e))? {
+            if body.len() + chunk.len() > cap {
+                return Err(JenkinsError::TooLarge(format!(
+                    "Jenkins answered {path} with more than {} MiB; Otto reads at most that.",
+                    cap / (1024 * 1024)
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if !status.is_success() {
+            return Err(self.status_error(status, path, &body));
+        }
+        Ok(Reply {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    /// The HTTP status of a GET of `path` (body discarded): for permission
+    /// probes such as `GET {job}/build` (405 = may build, 403 = may not).
+    /// Only a failed connection is an error.
+    pub async fn probe_status(&self, path: &str) -> JResult<StatusCode> {
+        let url = self.url(path)?;
+        let resp = self
+            .http
+            .get(url)
+            .basic_auth(&self.username, Some(&self.token))
+            .send()
+            .await
+            .map_err(|e| self.transport_error(&e))?;
+        Ok(resp.status())
+    }
+
+    /// GET a JSON document.
+    pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> JResult<T> {
+        let reply = self.send(Method::GET, path, None, MAX_BODY).await?;
+        serde_json::from_slice(&reply.body).map_err(|e| {
+            JenkinsError::Upstream(format!(
+                "Jenkins answered {path} with unexpected JSON ({e})."
+            ))
+        })
+    }
+
+    /// GET a body as text plus its headers.
+    pub async fn get(&self, path: &str) -> JResult<Reply> {
+        self.send(Method::GET, path, None, MAX_BODY).await
+    }
+
+    /// POST a urlencoded form (an empty one when `form` is empty).
+    pub async fn post_form(&self, path: &str, form: &[(String, String)]) -> JResult<Reply> {
+        self.send(Method::POST, path, Some(form), MAX_BODY).await
+    }
+
+    /// [`Self::post_form`] with an owned path (for retrying closures).
+    pub async fn post_form_owned(&self, path: String, form: &[(String, String)]) -> JResult<Reply> {
+        self.post_form(&path, form).await
+    }
+
+    fn origin(&self) -> String {
+        self.base.origin().ascii_serialization()
+    }
+
+    fn transport_error(&self, e: &reqwest::Error) -> JenkinsError {
+        // The whole source chain: reqwest's own text is just "error sending request".
+        let mut detail = e.to_string();
+        let mut src = std::error::Error::source(e);
+        while let Some(s) = src {
+            detail.push_str(": ");
+            detail.push_str(&s.to_string());
+            src = s.source();
+        }
+        if detail.contains("SSRF guard") || detail.contains("blocked address") {
+            return JenkinsError::Refused(format!("{detail}. Turn on \"Allow a private or local address\" only if this controller really is on your network."));
+        }
+        let hint = if e.is_timeout() {
+            "Jenkins did not answer in time. Check that it is running and reachable from this Mac."
+        } else if detail.contains("certificate") || detail.contains("tls") || detail.contains("TLS")
+        {
+            "The TLS handshake failed. Check the controller's certificate (an internal CA must be trusted by macOS)."
+        } else {
+            "Check the URL and that the controller is running and reachable from this Mac."
+        };
+        JenkinsError::Unreachable(format!(
+            "Couldn't reach Jenkins at {} ({detail}). {hint}",
+            self.origin()
+        ))
+    }
+
+    fn status_error(&self, status: StatusCode, path: &str, body: &[u8]) -> JenkinsError {
+        let user = &self.username;
+        match status {
+            StatusCode::UNAUTHORIZED => JenkinsError::Auth(format!(
+                "Jenkins did not accept the API token for \"{user}\" (HTTP 401). Check the username, create a new token in Jenkins (your name → Security → API Token) and edit this controller."
+            )),
+            StatusCode::FORBIDDEN => JenkinsError::Permission(format!(
+                "\"{user}\" may not do this on Jenkins (HTTP 403 on {path}). Ask a Jenkins admin for the permission, or use a user that has it."
+            )),
+            StatusCode::NOT_FOUND => JenkinsError::NotFound(format!(
+                "Jenkins has nothing at {path} (HTTP 404): the job or build may be gone, or \"{user}\" cannot see it."
+            )),
+            _ => {
+                let text = String::from_utf8_lossy(body);
+                // Jetty / Jenkins error pages carry the reason in <title>.
+                let text = match (text.find("<title>"), text.find("</title>")) {
+                    (Some(a), Some(b)) if b > a => text[a + "<title>".len()..b].to_string(),
+                    _ => text.into_owned(),
+                };
+                let snippet: String = text.trim().chars().take(300).collect();
+                JenkinsError::Upstream(format!(
+                    "Jenkins answered {path} with HTTP {}{}",
+                    status.as_u16(),
+                    if snippet.is_empty() { String::new() } else { format!(": {snippet}") }
+                ))
+            }
+        }
+    }
+}
+
+/// `team/svc/main` → `job/team/job/svc/job/main/` (each name
+/// percent-encoded; a multibranch branch name such as `feature%2Fx` is
+/// encoded again, as Jenkins expects).
+pub fn job_path(full_name: &str) -> String {
+    let mut out = String::new();
+    for seg in full_name.split('/').filter(|s| !s.is_empty()) {
+        out.push_str("job/");
+        out.push_str(&encode_segment(seg));
+        out.push('/');
+    }
+    out
+}
+
+/// Percent-encode one URL path segment (RFC 3986 unreserved kept).
+pub fn encode_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(url: &str, allow_private: bool) -> Target {
+        Target {
+            url: url.into(),
+            username: "u".into(),
+            token: "t".into(),
+            allow_private,
+            proxy: None,
+        }
+    }
+
+    #[test]
+    fn urls_are_normalised_and_credentials_refused() {
+        assert_eq!(
+            normalize_url(" https://ci.example.com/jenkins ")
+                .unwrap()
+                .as_str(),
+            "https://ci.example.com/jenkins/"
+        );
+        assert_eq!(
+            normalize_url("https://ci.example.com/?x=1#f")
+                .unwrap()
+                .as_str(),
+            "https://ci.example.com/"
+        );
+        assert!(matches!(
+            normalize_url("https://u:p@ci.example.com/"),
+            Err(JenkinsError::Refused(_))
+        ));
+        assert!(matches!(
+            normalize_url("ftp://ci.example.com/"),
+            Err(JenkinsError::Refused(_))
+        ));
+        assert!(matches!(
+            normalize_url("ci.example.com"),
+            Err(JenkinsError::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn plain_http_is_loopback_only_and_private_needs_the_opt_in() {
+        // Loopback over http: needs allow_private (Strict refuses loopback).
+        let e = JenkinsClient::new(&target("http://127.0.0.1:18080", false))
+            .err()
+            .unwrap();
+        assert!(
+            e.message().contains("Allow a private or local address"),
+            "{e}"
+        );
+        assert!(JenkinsClient::new(&target("http://127.0.0.1:18080", true)).is_ok());
+        // LAN over plain http: refused even with the opt-in (token in clear).
+        let e = JenkinsClient::new(&target("http://192.168.1.20:8080", true))
+            .err()
+            .unwrap();
+        assert!(e.message().contains("https address"), "{e}");
+        // LAN over https: only with the opt-in.
+        assert!(JenkinsClient::new(&target("https://192.168.1.20/", false)).is_err());
+        assert!(JenkinsClient::new(&target("https://192.168.1.20/", true)).is_ok());
+        // Cloud metadata: never, even with the opt-in.
+        assert!(JenkinsClient::new(&target("http://169.254.169.254/", true)).is_err());
+        // Through a tunnel plain http to a LAN name is fine; metadata is not.
+        let mut t = target("http://jenkins.internal:8080", false);
+        t.proxy = Some("socks5h://127.0.0.1:1".into());
+        assert!(JenkinsClient::new(&t).is_ok());
+        t.url = "http://169.254.169.254/".into();
+        assert!(JenkinsClient::new(&t).is_err());
+    }
+
+    #[test]
+    fn job_paths_nest_and_encode() {
+        assert_eq!(
+            job_path("team/svc/feature%2Fx"),
+            "job/team/job/svc/job/feature%252Fx/"
+        );
+        assert_eq!(job_path("my job"), "job/my%20job/");
+        assert_eq!(job_path(""), "");
+    }
+
+    #[test]
+    fn errors_say_what_to_do_and_never_become_ottos_401() {
+        let c = JenkinsClient::new(&target("https://ci.example.com", false)).unwrap();
+        let e = c.status_error(StatusCode::UNAUTHORIZED, "api/json", b"");
+        assert_eq!(e.kind(), "auth");
+        assert!(e.message().contains("API Token"));
+        assert!(matches!(
+            otto_core::Error::from(e),
+            otto_core::Error::Upstream(_)
+        ));
+        let e = c.status_error(StatusCode::FORBIDDEN, "job/x/build", b"");
+        assert!(e.message().contains("Ask a Jenkins admin"));
+    }
+}

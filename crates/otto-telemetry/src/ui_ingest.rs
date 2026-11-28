@@ -61,6 +61,7 @@ const UI_COMPONENTS: &[&str] = &[
     "brokers",
     "kubernetes",
     "containers",
+    "jenkins",
     "aws",
     "insights",
     "usage",

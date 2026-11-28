@@ -60,6 +60,7 @@ otto-agent-protocol.workspace = true
 otto-aws.workspace = true
 otto-k8s.workspace = true
 otto-containers.workspace = true
+otto-jenkins.workspace = true
 otto-ssh.workspace = true
 otto-ide.workspace = true
 otto-simulators.workspace = true

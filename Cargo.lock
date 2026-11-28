@@ -4634,6 +4634,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "otto-jenkins"
+version = "0.7.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "otto-core",
+ "otto-netguard",
+ "otto-state",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "otto-k8s"
 version = "0.7.0"
 dependencies = [
@@ -4984,6 +5002,7 @@ dependencies = [
  "otto-improve",
  "otto-insights",
  "otto-issues",
+ "otto-jenkins",
  "otto-k8s",
  "otto-keychain",
  "otto-mcp",

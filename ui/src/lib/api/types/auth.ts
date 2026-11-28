@@ -43,7 +43,8 @@ export type Feature =
   | 'aws_eks'
   | 'aws_rds'
   | 'kubernetes'
-  | 'containers';
+  | 'containers'
+  | 'jenkins';
 
 /** Capability ladder (None < View < Edit < Admin). */
 export type Capability = 'none' | 'view' | 'edit' | 'admin';
