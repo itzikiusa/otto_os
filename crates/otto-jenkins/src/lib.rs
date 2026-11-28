@@ -11,6 +11,7 @@
 pub mod actions;
 pub mod builds;
 pub mod client;
+pub mod console;
 pub mod controllers;
 pub mod http;
 pub mod jobs;

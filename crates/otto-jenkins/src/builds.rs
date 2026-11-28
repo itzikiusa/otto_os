@@ -22,7 +22,7 @@ pub struct BuildSummary {
 }
 
 #[derive(Deserialize)]
-struct RawBuild {
+pub(crate) struct RawBuild {
     number: u64,
     #[serde(default)]
     result: Option<String>,

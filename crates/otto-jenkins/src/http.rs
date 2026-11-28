@@ -90,6 +90,7 @@ pub fn api_router<S: JenkinsCtx>() -> Router<S> {
                 .delete(delete_controller::<S>),
         )
         .route("/jenkins/controllers/{id}/test", post(test_controller::<S>))
+        .merge(crate::console::router::<S>())
 }
 
 /// Audit a controller write; a failed audit insert is logged, never fatal.

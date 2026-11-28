@@ -63,3 +63,127 @@ export interface JenkinsTestResp {
   /** The job the build / replay probes used. */
   probe_job?: string;
 }
+
+export type JenkinsJobKind = 'folder' | 'multibranch' | 'org_folder' | 'pipeline' | 'freestyle' | 'other';
+
+/** A build list row / a job's newest build. `result` is absent while it runs. */
+export interface JenkinsBuildSummary {
+  number: number;
+  /** SUCCESS, FAILURE, UNSTABLE, ABORTED, NOT_BUILT. */
+  result?: string | null;
+  building: boolean;
+  /** Start, epoch ms. */
+  timestamp: number;
+  duration_ms: number;
+}
+
+/** `GET …/jobs` node. `children` absent = not loaded yet; `[]` = empty. */
+export interface JenkinsJob {
+  name: string;
+  /** Slash path from the root (`team/svc/main`): what every call takes as `job`. */
+  full_name: string;
+  kind: JenkinsJobKind;
+  class: string;
+  color?: string;
+  children?: JenkinsJob[];
+  last_build?: JenkinsBuildSummary;
+}
+
+export interface JenkinsQueueItem {
+  id: number;
+  task: string;
+  why?: string;
+  blocked: boolean;
+  stuck: boolean;
+  in_queue_since: number;
+}
+
+export interface JenkinsAgent {
+  name: string;
+  offline: boolean;
+  temporarily_offline: boolean;
+  offline_reason?: string;
+  executors: number;
+  idle: boolean;
+  labels: string[];
+}
+
+/** `GET …/status`: the queue / agents strip. */
+export interface JenkinsStatus {
+  queue: JenkinsQueueItem[];
+  agents: { busy_executors: number; total_executors: number; agents: JenkinsAgent[] };
+}
+
+/** `GET …/queue/{item}`. */
+export interface JenkinsQueueState extends JenkinsQueueItem {
+  cancelled: boolean;
+  build_number?: number;
+}
+
+export interface JenkinsParamDef {
+  name: string;
+  /** string, text, boolean, choice, password, or Jenkins' own type name. */
+  kind: string;
+  description: string;
+  default?: unknown;
+  choices?: string[];
+}
+
+/** `GET …/job?job=`. */
+export interface JenkinsJobView {
+  builds: JenkinsBuildSummary[];
+  parameters: JenkinsParamDef[];
+  /** The controller's user has Job/Build (Jenkins draws its Build / Scan link). */
+  can_build: boolean;
+}
+
+export interface JenkinsStage {
+  id: string;
+  name: string;
+  /** success, failed, running, skipped, aborted, unstable, not_built, paused, queued, … */
+  status: string;
+  start_ms: number;
+  duration_ms: number;
+  /** Parallel branches (Graph View only). */
+  children: JenkinsStage[];
+}
+
+export interface JenkinsBuildDetail extends JenkinsBuildSummary {
+  display_name: string;
+  estimated_duration_ms: number;
+  causes: string[];
+  /** A password parameter has no `value` (`secret: true`). */
+  parameters: { name: string; value?: unknown; secret: boolean }[];
+  revision?: string;
+  branch?: string;
+  changes: { commit: string; message: string; author: string }[];
+  artifacts: { file_name: string; relative_path: string }[];
+}
+
+export interface JenkinsTestSummary {
+  passed: number;
+  failed: number;
+  skipped: number;
+  failures: { class_name: string; name: string; status: string; error?: string }[];
+}
+
+/** `GET …/build?job=&number=`. */
+export interface JenkinsBuildView {
+  detail: JenkinsBuildDetail;
+  stages: { source: 'graph_view' | 'stage_view' | 'none'; stages: JenkinsStage[] };
+  tests?: JenkinsTestSummary | null;
+}
+
+/** `GET …/log`: the console after `start`, at most its last 2,000 lines. */
+export interface JenkinsLog {
+  text: string;
+  next_offset: number;
+  more: boolean;
+  dropped_lines: number;
+}
+
+/** `GET …/stage-log`. */
+export interface JenkinsStageLog {
+  text: string;
+  dropped_lines: number;
+}

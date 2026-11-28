@@ -65,6 +65,18 @@ pub async fn abort(c: &JenkinsClient, job: &str, number: u64) -> JResult<()> {
     Ok(())
 }
 
+/// Rebuild `number` the way Jenkins' own Rebuild button does
+/// (`{build}/replay/rebuild`, workflow-cps: every Pipeline has it and it needs
+/// only Job/Build): the same script and the same parameters, passwords
+/// included (Jenkins copies them; Otto never sees them). The new build's
+/// cause reads "Rebuilt #<number>". `NotFound` without Job/Build, or for a
+/// job that is not a Pipeline.
+pub async fn rebuild(c: &JenkinsClient, job: &str, number: u64) -> JResult<()> {
+    c.post_form(&format!("{}{number}/replay/rebuild", job_path(job)), &[])
+        .await?;
+    Ok(())
+}
+
 /// What the Replay page offers for a build.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplayForm {

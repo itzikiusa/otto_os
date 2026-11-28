@@ -548,3 +548,71 @@ async fn errors_name_the_problem_and_the_next_step() {
     .unwrap();
     assert!(matches!(e, JenkinsError::Refused(_)), "{e:?}");
 }
+
+/// The console's own calls: the tree carries each job's newest build, the
+/// Build link decides who may build (a multibranch's Scan link too), and
+/// Rebuild runs the same parameters again ("Rebuilt #N").
+#[tokio::test]
+async fn the_console_sees_last_builds_who_may_build_and_rebuilds() {
+    let Some(sb) = sandbox().await else { return };
+    let _g = build_lock().lock().await;
+    let c = sb.builder();
+    ensure_built(&c).await;
+    let marker = format!("otto-rebuild-{}", std::process::id());
+    let base = run_app(&c, &[("GREETING", &marker)], true).await;
+    let tree = jobs::job_tree(&c, None, 3).await.unwrap();
+    let team = tree.iter().find(|j| j.name == "team").unwrap();
+    assert!(team.last_build.is_none(), "a folder has no build");
+    let app = team
+        .children
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|j| j.full_name == APP)
+        .unwrap();
+    assert_eq!(app.last_build.as_ref().map(|b| b.number), Some(base));
+    for (user, key, may) in [
+        ("otto-builder", "BUILDER", true),
+        ("otto-builder-noreplay", "NOREPLAY", true),
+        ("otto-reader", "READER", false),
+    ] {
+        let cl = sb.client(user, key);
+        assert_eq!(
+            jobs::can_build(&cl, APP).await.unwrap(),
+            may,
+            "{user} on {APP}"
+        );
+        assert_eq!(
+            jobs::can_build(&cl, "team/svc").await.unwrap(),
+            may,
+            "{user} scan team/svc"
+        );
+    }
+    assert!(matches!(
+        actions::rebuild(&sb.client("otto-reader", "READER"), APP, base).await,
+        Err(JenkinsError::NotFound(_))
+    ));
+    // Rebuild as the user who may build but not replay.
+    actions::rebuild(&sb.client("otto-builder-noreplay", "NOREPLAY"), APP, base)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let again = loop {
+        let newest = builds::list_builds(&c, APP, 1).await.unwrap();
+        if let Some(b) = newest.first().filter(|b| b.number > base) {
+            break b.number;
+        }
+        assert!(Instant::now() < deadline, "the rebuild never started");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let d = wait_done_build(&c, again).await;
+    assert!(
+        d.causes.iter().any(|x| x == &format!("Rebuilt #{base}")),
+        "{:?}",
+        d.causes
+    );
+    assert!(d
+        .parameters
+        .iter()
+        .any(|p| p.name == "GREETING" && p.value == Some(marker.clone().into())));
+}

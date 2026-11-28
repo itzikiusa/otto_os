@@ -11,6 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::builds::{BuildSummary, RawBuild};
 use crate::client::{job_path, JResult, JenkinsClient};
 
 /// Children read per level.
@@ -64,6 +65,10 @@ pub struct JobNode {
     /// Children when the depth reached them; `None` when not loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<JobNode>>,
+    /// The newest build (none for a folder or a job that never ran): what the
+    /// console opens on (the most recent failed or running build).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_build: Option<BuildSummary>,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +80,8 @@ struct RawJob {
     color: Option<String>,
     #[serde(default)]
     jobs: Option<Vec<RawJob>>,
+    #[serde(default, rename = "lastBuild")]
+    last_build: Option<RawBuild>,
 }
 
 #[derive(Deserialize)]
@@ -85,7 +92,7 @@ struct RawList {
 
 /// The `tree=` value for `depth` nested levels (1 = direct children only).
 fn tree_param(depth: u8) -> String {
-    let fields = "_class,name,color";
+    let fields = "_class,name,color,lastBuild[number,result,building,timestamp,duration]";
     let mut t = format!("jobs[{fields}]{{0,{MAX_JOBS}}}");
     for _ in 1..depth.max(1) {
         t = format!("jobs[{fields},{}]{{0,{MAX_JOBS}}}", t);
@@ -111,6 +118,7 @@ fn convert(parent: &str, raw: RawJob) -> JobNode {
         class: raw.class,
         color: raw.color,
         children,
+        last_build: raw.last_build.map(Into::into),
     }
 }
 
@@ -124,6 +132,17 @@ pub async fn job_tree(c: &JenkinsClient, folder: Option<&str>, depth: u8) -> JRe
         .await?;
     let parent = folder.unwrap_or("").trim_matches('/');
     Ok(list.jobs.into_iter().map(|j| convert(parent, j)).collect())
+}
+
+/// Whether the controller's user may start `job` (Job/Build): Jenkins draws
+/// the Build Now / Build with Parameters link (`build?delay=0sec`; a
+/// multibranch project's Scan link is `build?delay=0`) only with it. A GET
+/// of `{job}/build` can't tell: a parameterized job answers 405 to everyone.
+pub async fn can_build(c: &JenkinsClient, job: &str) -> JResult<bool> {
+    Ok(c.get(&job_path(job))
+        .await?
+        .text()
+        .contains("build?delay=0"))
 }
 
 /// One parameter a job declares (the Build form's fields).
@@ -211,10 +230,11 @@ mod tests {
 
     #[test]
     fn tree_param_nests_per_level() {
-        assert_eq!(tree_param(1), "jobs[_class,name,color]{0,500}");
+        let f = "_class,name,color,lastBuild[number,result,building,timestamp,duration]";
+        assert_eq!(tree_param(1), format!("jobs[{f}]{{0,500}}"));
         assert_eq!(
             tree_param(2),
-            "jobs[_class,name,color,jobs[_class,name,color]{0,500}]{0,500}"
+            format!("jobs[{f},jobs[{f}]{{0,500}}]{{0,500}}")
         );
     }
 
@@ -222,7 +242,8 @@ mod tests {
     fn classes_map_to_kinds_and_full_names_nest() {
         let raw: RawList = serde_json::from_str(
             r#"{"jobs":[{"_class":"com.cloudbees.hudson.plugins.folder.Folder","name":"team","jobs":[
-                {"_class":"org.jenkinsci.plugins.workflow.job.WorkflowJob","name":"app","color":"blue"},
+                {"_class":"org.jenkinsci.plugins.workflow.job.WorkflowJob","name":"app","color":"red",
+                 "lastBuild":{"number":7,"result":"FAILURE","building":false,"timestamp":5,"duration":9}},
                 {"_class":"org.jenkinsci.plugins.workflow.multibranch.WorkflowMultiBranchProject","name":"svc"}]}]}"#,
         )
         .unwrap();
@@ -231,6 +252,9 @@ mod tests {
         let kids = tree[0].children.as_ref().unwrap();
         assert_eq!(kids[0].full_name, "team/app");
         assert_eq!(kids[0].kind, JobKind::Pipeline);
+        let last = kids[0].last_build.as_ref().unwrap();
+        assert_eq!((last.number, last.result.as_deref()), (7, Some("FAILURE")));
+        assert!(tree[0].last_build.is_none(), "a folder has no build");
         assert_eq!(kids[1].kind, JobKind::Multibranch);
         assert!(kids[1].children.is_none(), "not loaded is not empty");
     }

@@ -5,12 +5,21 @@
 import { api } from './client';
 import type {
   CreateJenkinsControllerReq,
+  JenkinsBuildView,
   JenkinsController,
+  JenkinsJob,
+  JenkinsJobView,
+  JenkinsLog,
+  JenkinsQueueState,
+  JenkinsStageLog,
+  JenkinsStatus,
   JenkinsTestResp,
   PatchJenkinsControllerReq,
 } from './types';
 
 const ctl = (id: string) => `/jenkins/controllers/${encodeURIComponent(id)}`;
+const q = (o: Record<string, string | number | undefined>) =>
+  new URLSearchParams(Object.entries(o).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)])).toString();
 
 export const jenkinsApi = {
   listControllers: () => api.get<JenkinsController[]>('/jenkins/controllers'),
@@ -23,4 +32,23 @@ export const jenkinsApi = {
   deleteController: (id: string) => api.del<void>(ctl(id)),
   /** Always resolves (a failed connection is `ok: false`). */
   testController: (id: string) => api.post<JenkinsTestResp>(`${ctl(id)}/test`, {}),
+
+  jobs: (id: string, folder?: string, depth?: number) => api.get<JenkinsJob[]>(`${ctl(id)}/jobs?${q({ folder, depth })}`),
+  status: (id: string) => api.bg.get<JenkinsStatus>(`${ctl(id)}/status`),
+  queueItem: (id: string, item: number) => api.bg.get<JenkinsQueueState>(`${ctl(id)}/queue/${item}`),
+  job: (id: string, job: string) => api.get<JenkinsJobView>(`${ctl(id)}/job?${q({ job })}`),
+  build: (id: string, job: string, number: number) => api.get<JenkinsBuildView>(`${ctl(id)}/build?${q({ job, number })}`),
+  log: (id: string, job: string, number: number, start: number) =>
+    api.bg.get<JenkinsLog>(`${ctl(id)}/log?${q({ job, number, start })}`),
+  stageLog: (id: string, job: string, number: number, node: string) =>
+    api.get<JenkinsStageLog>(`${ctl(id)}/stage-log?${q({ job, number, node })}`),
+  /** Handler-relative path of an artefact download (`authedBlobUrl`). */
+  artifactPath: (id: string, job: string, number: number, path: string) => `${ctl(id)}/artifact?${q({ job, number, path })}`,
+  /** `confirm_name` = the job's full name, after the person confirmed (typed on prod). */
+  startBuild: (id: string, job: string, parameters: Record<string, string>, confirm_name: string) =>
+    api.post<{ queue_id?: number }>(`${ctl(id)}/build`, { job, parameters, confirm_name }),
+  abort: (id: string, job: string, number: number, confirm_name: string) =>
+    api.post<void>(`${ctl(id)}/abort`, { job, number, confirm_name }),
+  rebuild: (id: string, job: string, number: number, confirm_name: string) =>
+    api.post<void>(`${ctl(id)}/rebuild`, { job, number, confirm_name }),
 };
