@@ -39,3 +39,17 @@ test('no active runs, or only paused ones: no badge', () => {
   assert.equal(badgeFor([]), null);
   assert.equal(badgeFor(['paused']), null);
 });
+
+test('the Now block\'s running count: working agents + threads + runs neither paused nor waiting on you', () => {
+  const activeWorkflowRuns = [
+    { run_id: 'a', overview: { state: 'running' } },
+    { run_id: 'b', overview: { state: 'paused' } },
+    { run_id: 'c', overview: { state: 'needs_you' } },
+    { run_id: 'd', status: 'running', waiting_approval: true },
+    { run_id: 'e', status: 'running' },
+  ];
+  const { runningCount } = loadSource(new URL('../src/lib/navBadge.ts', import.meta.url), {
+    './stores/workspace.svelte': { ws: { activeWorkflowRuns, workingCount: 2, threadsWorkingCount: 1 } },
+  });
+  assert.equal(runningCount(), 2 + 1 + 2);
+});
