@@ -15,7 +15,7 @@ use otto_core::Error;
 use serde::{Deserialize, Serialize};
 
 use super::pool::{Attached, LspPool, PoolKey, SpawnLaunch};
-use super::servers;
+use super::{eslint, servers};
 use crate::{IdeCtx, IdeEngine};
 
 /// One entry in the capabilities response (`GET /api/v1/lsp/capabilities`).
@@ -355,6 +355,49 @@ pub fn vue_lsp_execution_trusted(
     vue_lsp_execution_trusted_for_project(envs, root, root, ssh_conn_id)
 }
 
+/// The package an ESLint server lints `file` under (`eslint::eslint_package_root`), once the
+/// opened project is trusted: an ESLint config is JavaScript the server runs.
+async fn eslint_root_for(
+    envs: &crate::environments::EnvironmentManager,
+    project_root: &str,
+    opened_root: &str,
+    file: Option<String>,
+) -> std::result::Result<String, LspWsError> {
+    let Some(file) = file else {
+        return Err(LspWsError::bad_request("ESLint needs the ?file= it lints"));
+    };
+    let root = PathBuf::from(project_root);
+    let pkg =
+        tokio::task::spawn_blocking(move || eslint::eslint_package_root(Path::new(&file), &root))
+            .await
+            .map_err(|_| LspWsError::internal("ESLint package lookup failed"))?
+            .map_err(|e| LspWsError {
+                status: StatusCode::NOT_FOUND,
+                code: match e {
+                    eslint::EslintRootError::NotConfigured => "eslint_not_configured",
+                    eslint::EslintRootError::NotInstalled => "eslint_not_installed",
+                },
+                message: e.message().into(),
+            })?;
+    let pkg = pkg.to_string_lossy().into_owned();
+    if !lsp_execution_trusted_for_key(
+        envs,
+        &pkg,
+        Some(opened_root),
+        None,
+        TRUST_PROJECT_EXECUTION_ENV,
+    ) {
+        return Err(LspWsError {
+            status: StatusCode::FORBIDDEN,
+            code: "eslint_requires_trust",
+            message: format!(
+                "ESLint runs this project's eslint.config.js; set {TRUST_PROJECT_EXECUTION_ENV}=1 in project environment settings to start it"
+            ),
+        });
+    }
+    Ok(pkg)
+}
+
 /// Validate query parameters, authorize SSH or local workspace roots, sync
 /// effective Go build tags for `go`, and prepare the [`PoolKey`] + [`SpawnLaunch`].
 pub async fn prepare_lsp_ws_session<C: IdeCtx>(
@@ -467,6 +510,11 @@ pub async fn prepare_lsp_ws_session<C: IdeCtx>(
                     "vue-language-server loads project-configured Vue/TypeScript plugins from tsconfig.json; set {TRUST_VUE_LSP_ENV}=1 (or {TRUST_PROJECT_EXECUTION_ENV}=1) in project environment settings to start it"
                 ),
             });
+        }
+        if remote.lang == eslint::ESLINT_LANG {
+            return Err(LspWsError::bad_request(
+                "ESLint runs for local projects only",
+            ));
         }
         if matches!(remote.lang.as_str(), "csharp" | "fsharp")
             && !lsp_execution_trusted_for_key(
@@ -660,6 +708,14 @@ pub async fn prepare_lsp_ws_session<C: IdeCtx>(
     {
         return Err(dotnet_lsp_untrusted());
     }
+    let (resolved_root, file_hint) = if resolved.lang == eslint::ESLINT_LANG {
+        (
+            eslint_root_for(&ide.environments, &expanded_root, &opened_root, file_hint).await?,
+            None,
+        )
+    } else {
+        (resolved_root, file_hint)
+    };
 
     let mut launch_cmd = resolved.command;
     let local_vue_tsdk = if resolved.lang == "vue" {
@@ -1332,6 +1388,77 @@ mod root_tests {
         .await
         .unwrap();
         assert_eq!(ok_local.key.root, canon_dotnet.to_string_lossy());
+
+        // 5. ESLint runs the project's eslint.config.js: one server per package that lists
+        //    eslint, only once the opened project is trusted, and only on this Mac.
+        let eslint_ls = ctx
+            .data_dir
+            .join("toolchains/json/lsp/node_modules/.bin/vscode-eslint-language-server");
+        std::fs::create_dir_all(eslint_ls.parent().unwrap()).unwrap();
+        std::fs::write(&eslint_ls, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&eslint_ls, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mono = std::fs::canonicalize(tmp.path()).unwrap().join("mono");
+        std::fs::create_dir_all(mono.join("node_modules/eslint")).unwrap();
+        std::fs::write(mono.join("node_modules/eslint/package.json"), "{}").unwrap();
+        for p in ["a", "b"] {
+            std::fs::create_dir_all(mono.join(format!("packages/{p}/src"))).unwrap();
+            std::fs::write(
+                mono.join(format!("packages/{p}/package.json")),
+                r#"{"devDependencies":{"eslint":"^9"}}"#,
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(mono.join("tools")).unwrap();
+        let mono_s = mono.to_string_lossy().into_owned();
+        let lint = |file: &str, conn: Option<&str>| LspWsQuery {
+            lang: Some("eslint".into()),
+            root: Some(mono_s.clone()),
+            file: Some(mono.join(file).to_string_lossy().into_owned()),
+            connection_id: conn.map(String::from),
+        };
+        let err = prepare_lsp_ws_session(&ctx, &root_user, lint("packages/a/src/x.js", None))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.status, err.code),
+            (StatusCode::FORBIDDEN, "eslint_requires_trust")
+        );
+        let err = prepare_lsp_ws_session(&ctx, &root_user, lint("tools/x.js", None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "eslint_not_configured");
+        ide.environments.seed_snapshot(
+            &format!("local:{mono_s}"),
+            crate::types::IdeProjectEnvironment {
+                env_vars: vec![crate::types::IdeEnvVarEntry {
+                    key: TRUST_PROJECT_EXECUTION_ENV.into(),
+                    value: Some("1".into()),
+                    secret: false,
+                    has_secret: false,
+                }],
+                ..Default::default()
+            },
+        );
+        for p in ["a", "b"] {
+            let ok = prepare_lsp_ws_session(
+                &ctx,
+                &root_user,
+                lint(&format!("packages/{p}/src/x.js"), None),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ok.key.lang, "eslint");
+            assert_eq!(
+                ok.key.root,
+                mono.join(format!("packages/{p}")).to_string_lossy()
+            );
+            assert!(ok.file_hint.is_none(), "the pool keeps the package root");
+        }
+        let err =
+            prepare_lsp_ws_session(&ctx, &root_user, lint("packages/a/src/x.js", Some("ssh-1")))
+                .await
+                .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 
     #[cfg(unix)]

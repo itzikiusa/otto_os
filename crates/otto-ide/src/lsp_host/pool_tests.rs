@@ -14,8 +14,8 @@ use tokio::io::BufReader;
 use super::framing;
 use super::pool::{
     Attached, LspPool, PoolKey, RssProbe, ServerIo, SpawnLaunch, Spawner, DATA_CAPACITY,
-    IDLE_TIMEOUT, LSP_RSS_BUDGET_BYTES, MAX_GLOBAL_SERVERS, MAX_SERVERS_PER_OWNER,
-    WRITE_QUEUE_MAX_BYTES,
+    IDLE_TIMEOUT, LSP_RSS_BUDGET_BYTES, MAX_ESLINT_SERVERS, MAX_GLOBAL_SERVERS,
+    MAX_SERVERS_PER_OWNER, WRITE_QUEUE_MAX_BYTES,
 };
 use super::pool_spawn::{apply_language_memory_caps, build_remote_lsp_script, JDTLS_JVM_FLAGS};
 use crate::types::IdeSshSpec;
@@ -649,4 +649,44 @@ async fn a_changed_cpp_toolchain_stops_only_that_projects_local_clangd() {
         4,
         "reattach spawns a new server"
     );
+}
+
+#[tokio::test]
+async fn eslint_servers_have_their_own_cap_and_never_evict_the_language_servers() {
+    let (pool, fake) = fake_pool(IDLE_TIMEOUT);
+    let lint = |root: &str| PoolKey {
+        lang: "eslint".into(),
+        ..key(root)
+    };
+    // Three open TypeScript editors fill the language-server cap.
+    let ts: Vec<Attached> = ["/t1", "/t2", "/t3"]
+        .iter()
+        .map(|r| pool.attach(key(r), "tsls", &[]).unwrap())
+        .collect();
+    let e1 = pool.attach(lint("/e1"), "eslint-ls", &[]).unwrap();
+    let e2 = pool.attach(lint("/e2"), "eslint-ls", &[]).unwrap();
+    assert_eq!(pool.live_servers(), 3 + MAX_ESLINT_SERVERS);
+    // A third package's ESLint server takes an ESLint slot, never a tsserver's.
+    drop(e1);
+    let _e3 = pool.attach(lint("/e3"), "eslint-ls", &[]).unwrap();
+    let mut live: Vec<(String, String)> = pool
+        .status_snapshot(None, None, None)
+        .servers
+        .into_iter()
+        .map(|s| (s.language, s.root))
+        .collect();
+    live.sort();
+    assert_eq!(
+        live,
+        [
+            ("eslint", "/e2"),
+            ("eslint", "/e3"),
+            ("typescript", "/t1"),
+            ("typescript", "/t2"),
+            ("typescript", "/t3"),
+        ]
+        .map(|(l, r)| (l.to_string(), r.to_string()))
+    );
+    assert_eq!(fake.spawns.load(Ordering::SeqCst), 6);
+    drop((ts, e2));
 }

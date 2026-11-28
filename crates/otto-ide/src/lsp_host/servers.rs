@@ -174,6 +174,17 @@ pub static REGISTRY: &[ServerDef] = &[
         extensions: &[".html", ".htm"],
         install_command: Some("npm install -g vscode-langservers-extracted"),
     },
+    // ESLint is a companion of the JS / TS server, never a file's own language: no extensions
+    // (`lsp_host/eslint.rs`).
+    ServerDef {
+        lang: "eslint",
+        cmd: "vscode-eslint-language-server",
+        args: &["--stdio"],
+        fallback_cmd: None,
+        fallback_args: &[],
+        extensions: &[],
+        install_command: Some("npm install -g vscode-langservers-extracted"),
+    },
     ServerDef {
         lang: "swift",
         cmd: "sourcekit-lsp",

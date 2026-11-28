@@ -10,7 +10,7 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::super::servers;
+use super::super::{eslint, servers};
 use super::{Init, Mux};
 use crate::go_build_tags::is_gopls_build_tag_exclusion_msg;
 
@@ -536,6 +536,12 @@ impl Mux {
                         settings.pointer(&ptr)
                     };
                     found.cloned().unwrap_or(Value::Null)
+                } else if norm_lang == eslint::ESLINT_LANG {
+                    let folder = &self.workspace_folders_json()[0];
+                    eslint::eslint_settings(
+                        &self.primary_root_uri(),
+                        folder["name"].as_str().unwrap_or(""),
+                    )
                 } else {
                     Value::Null
                 }
@@ -962,6 +968,44 @@ mod python_path_tests {
                 "SEC-7: Mux::on_client must force isTrusted=false for owner_is_root={owner_is_root}: {forwarded}"
             );
         }
+    }
+
+    #[test]
+    fn eslint_asks_its_settings_and_gets_the_package_as_its_workspace_folder() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        let (w_tx, mut w_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let key = crate::lsp_host::pool::PoolKey {
+            owner: "u1".into(),
+            lang: "eslint".into(),
+            root: "/r/packages/a".into(),
+            ssh: None,
+            go_build_tags: Vec::new(),
+        };
+        let mut mux = super::Mux::new(
+            key,
+            w_tx,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            true,
+            Vec::new(),
+            None,
+        );
+        let req = serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "workspace/configuration",
+            "params": { "items": [{ "scopeUri": "file:///r/packages/a/src/x.js", "section": "" }] }
+        });
+        mux.on_server(req.to_string().as_bytes());
+        let reply: serde_json::Value = serde_json::from_slice(&w_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(reply["id"], 3);
+        let settings = &reply["result"][0];
+        assert_eq!(settings["validate"], "on");
+        assert_eq!(settings["workspaceFolder"]["uri"], "file:///r/packages/a");
+        assert_eq!(settings["workspaceFolder"]["name"], "a");
     }
 
     #[test]

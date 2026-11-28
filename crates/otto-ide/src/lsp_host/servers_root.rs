@@ -102,6 +102,7 @@ fn manifest_names_for_lang(norm_lang: &str) -> &'static [&'static str] {
             "package.json",
         ],
         "makefile" => &["Makefile", "GNUmakefile", "makefile"],
+        "eslint" => &["package.json"],
         "dockerfile" => &["docker-compose.yml", "docker-compose.yaml", "compose.yaml"],
         _ => &[],
     }

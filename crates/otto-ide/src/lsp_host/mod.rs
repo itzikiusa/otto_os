@@ -2,6 +2,7 @@
 //! runtime IDE plugin discovery), module-root scoping, and bounded Local /
 //! Remote-SSH server pool with total RSS enforcement.
 
+pub mod eslint;
 pub mod framing;
 pub mod pool;
 mod pool_evict;
