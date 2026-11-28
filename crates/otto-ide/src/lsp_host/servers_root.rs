@@ -485,6 +485,11 @@ mod tests {
         std::fs::create_dir_all(&go_bin).unwrap();
         let fake_gopls = go_bin.join("gopls");
         std::fs::write(&fake_gopls, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(
+            &fake_gopls,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
 
         let bins = collect_toolchain_bin_dirs(tmp.path());
         assert!(bins.contains(&go_bin));
@@ -550,6 +555,11 @@ mod tests {
         std::fs::create_dir_all(&fake_bin_dir).unwrap();
         let fake_els = fake_bin_dir.join("elixir-ls");
         std::fs::write(&fake_els, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(
+            &fake_els,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
 
         std::fs::write(
             plugin_dir.join("otto-ide-plugin.json"),
@@ -590,6 +600,11 @@ mod tests {
         std::fs::create_dir_all(&fake_bin_dir).unwrap();
         let fake_dls = fake_bin_dir.join("docker-langserver");
         std::fs::write(&fake_dls, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(
+            &fake_dls,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
         std::fs::write(
             plugin_dir.join("otto-ide-plugin.json"),
             r#"{

@@ -17,6 +17,7 @@ pub use super::servers_root::{
     resolve_lsp_module_root_with_markers,
 };
 use crate::plugins::IdePluginRegistry;
+use crate::toolchains::discovery::is_executable_file;
 use crate::types::PluginLspServerSpec;
 
 /// One entry in the built-in registry: a language and how to launch its server.
@@ -581,27 +582,28 @@ pub fn detect_local_typescript_tsdk(data_dir: &Path, server_cmd: Option<&str>) -
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// The first EXECUTABLE file named `executable` (a mode-644 file on the way is skipped).
 fn which_in(executable: &str, extra_dirs: &[PathBuf]) -> Option<String> {
     let exec_path = Path::new(executable);
     if exec_path.is_absolute() {
-        return exec_path.is_file().then(|| executable.to_string());
+        return is_executable_file(exec_path).then(|| executable.to_string());
     }
     for dir in extra_dirs {
         let candidate = dir.join(executable);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate.to_string_lossy().into_owned());
         }
     }
     let path_var = std::env::var("PATH").unwrap_or_default();
     for dir in path_var.split(':').filter(|d| !d.is_empty()) {
         let candidate = Path::new(dir).join(executable);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate.to_string_lossy().into_owned());
         }
     }
     for dir in collect_developer_bin_dirs(None, true) {
         let candidate = dir.join(executable);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate.to_string_lossy().into_owned());
         }
     }
@@ -916,14 +918,35 @@ mod probe_tests {
             tmp.path().join("kotlin-language-server"),
             tmp.path().join("kotlin-lsp"),
         );
-        std::fs::write(&fwcd, "").unwrap();
+        let exec = |p: &Path| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(p, "").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        exec(&fwcd);
         let old = resolve_def(def, &dirs);
         assert_eq!(old.command, fwcd.to_string_lossy());
         assert!(old.args.is_empty());
-        std::fs::write(&official, "").unwrap();
+        exec(&official);
         let new = resolve_def(def, &dirs);
         assert_eq!(new.command, official.to_string_lossy());
         assert_eq!(new.args, ["--stdio"]);
+    }
+
+    /// A file on the way that is not executable (`/usr/local/bin/zls` at mode 644 on one
+    /// Mac) is not the server: the lookup goes on to the working one after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_executable_file_is_not_the_server() {
+        use std::os::unix::fs::PermissionsExt;
+        let def = REGISTRY.iter().find(|d| d.lang == "zig").unwrap();
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(first.path().join("zls"), "").unwrap();
+        let zls = second.path().join("zls");
+        std::fs::write(&zls, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&zls, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dirs = [first.path().to_path_buf(), second.path().to_path_buf()];
+        assert_eq!(resolve_def(def, &dirs).command, zls.to_string_lossy());
     }
 
     #[test]
