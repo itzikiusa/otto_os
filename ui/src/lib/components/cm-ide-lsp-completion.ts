@@ -8,6 +8,7 @@ import { EditorSelection, EditorState, type ChangeSpec, type Extension } from '@
 import { EditorView } from '@codemirror/view';
 import { isSecretIdePath } from './cm-ide-drafts.ts';
 import { fileUriToPath } from '../fileUri.ts';
+import { readIdePreferences } from './cm-ide-prefs.ts';
 
 export const MAX_POOLED_LSP_CLIENTS = 3;
 export const IDLE_CLOSE_MS = 180_000;
@@ -345,6 +346,20 @@ export function dedupeLspJsonRpcMessage<T>(
   } as unknown as T;
 }
 
+/** rust-analyzer's settings: its initialization options, and what a settings change
+ *  sends (Clippy on save is the one the person chooses). */
+export function rustAnalyzerSettings(clippy: boolean): Record<string, unknown> {
+  return {
+    cargo: { buildScripts: { enable: false } },
+    checkOnSave: true,
+    check: { command: clippy ? 'clippy' : 'check' },
+    // Usage lenses ("N references", "N implementations") replace Otto's in-file count;
+    // Run / Debug stay in the gutter.
+    lens: { references: { adt: { enable: true }, method: { enable: true }, trait: { enable: true } }, run: { enable: false }, debug: { enable: false } },
+    files: { excludeDirs: ['.git', 'node_modules', 'target'] },
+  };
+}
+
 export function buildLspInitializationOptions(languageId: string): Record<string, unknown> | undefined {
   const lang = normalizeIdeLspLanguage(languageId) ?? languageId.toLowerCase();
   if (lang === 'svelte') {
@@ -364,16 +379,7 @@ export function buildLspInitializationOptions(languageId: string): Record<string
       directoryFilters: ['-**/vendor', '-**/node_modules', '-**/testdata', '-**/.git'],
     };
   }
-  if (lang === 'rust') {
-    return {
-      cargo: { buildScripts: { enable: false } },
-      checkOnSave: true,
-      // Usage lenses ("N references", "N implementations") replace Otto's in-file count;
-      // Run / Debug stay in the gutter.
-      lens: { references: { adt: { enable: true }, method: { enable: true }, trait: { enable: true } }, run: { enable: false }, debug: { enable: false } },
-      files: { excludeDirs: ['.git', 'node_modules', 'target'] },
-    };
-  }
+  if (lang === 'rust') return rustAnalyzerSettings(readIdePreferences().rustClippyCheck);
   if (lang === 'typescript' || lang === 'javascript') {
     return {
       preferences: {

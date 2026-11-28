@@ -40,6 +40,8 @@
   const IdeTerminalPanelLazy = lazyComponent(() => import('./IdeTerminalPanel.svelte'));
   const IdeUsagesPanelLazy = lazyComponent(() => import('./debug/IdeUsagesPanel.svelte'));
   const IdePythonConsoleLazy = lazyComponent(() => import('./console/IdePythonConsole.svelte'));
+  const IdeSqlPanelLazy = lazyComponent(() => import('./sql/IdeSqlPanel.svelte'));
+  const IdeMacroPanelLazy = lazyComponent(() => import('./rust/IdeMacroPanel.svelte'));
 
   interface Props {
     defaultHeight?: number;
@@ -194,6 +196,8 @@
     },
     { id: 'terminal', label: 'Terminal', icon: 'terminal', testid: 'ide-tab-terminal' },
     { id: 'console', label: 'Python Console', icon: 'code', testid: 'ide-tab-console' },
+    { id: 'sql', label: 'SQL', icon: 'db', testid: 'ide-tab-sql' },
+    { id: 'macro', label: 'Macro Expansion', icon: 'code', testid: 'ide-tab-macro' },
   ]));
 
   /** Does an on-demand tool hold something right now (a session, a result, an armed watch)? */
@@ -202,7 +206,7 @@
     if (id === 'usages') return ide.usages.length > 0 || ide.usagesLoading;
     if (id === 'dbwatch') return Boolean(ideDbWatch.watch || ideDbWatch.pendingTarget || ideDbWatch.prodWaiting);
     if (id === 'devices') return ideDevices.hasMobileContext;
-    if (id === 'console') return false;
+    if (id === 'console' || id === 'sql' || id === 'macro') return false;
     return true;
   }
 
@@ -393,6 +397,10 @@
         <LazyMount lazy={IdeTerminalPanelLazy} what="the terminal" variant="panel" />
       {:else if activeDockTab === 'console'}
         <LazyMount lazy={IdePythonConsoleLazy} what="the Python console" variant="panel" />
+      {:else if activeDockTab === 'sql'}
+        <LazyMount lazy={IdeSqlPanelLazy} what="the SQL results" variant="panel" />
+      {:else if activeDockTab === 'macro'}
+        <LazyMount lazy={IdeMacroPanelLazy} what="the macro expansion" variant="panel" />
       {/if}
     </div>
   {/if}

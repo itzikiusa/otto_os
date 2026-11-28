@@ -97,6 +97,8 @@ export interface IdePreferences {
   /** Alias mirror kept in lockstep with `breadcrumbs`. */
   showBreadcrumbs: boolean;
   inlayHints: boolean;
+  /** rust-analyzer checks on save with `cargo clippy` instead of `cargo check` (off by default). */
+  rustClippyCheck: boolean;
   codeVision: boolean;
   compactHover: boolean;
   javaUnresolvedImports: boolean;
@@ -147,6 +149,7 @@ export const DEFAULT_IDE_PREFERENCES: IdePreferences = {
   breadcrumbs: true,
   showBreadcrumbs: true,
   inlayHints: true,
+  rustClippyCheck: false,
   codeVision: true,
   compactHover: true,
   javaUnresolvedImports: true,
@@ -291,6 +294,7 @@ export function normalizeIdePreferencesRecord(
     breadcrumbs,
     showBreadcrumbs: breadcrumbs,
     inlayHints: asBool(p.inlayHints ?? p.showInlayHints ?? p.parameterHints, d.inlayHints),
+    rustClippyCheck: asBool(p.rustClippyCheck, d.rustClippyCheck),
     codeVision: asBool(p.codeVision ?? p.showCodeVision, d.codeVision),
     compactHover: asBool(p.compactHover, d.compactHover),
     javaUnresolvedImports: asBool(p.javaUnresolvedImports, d.javaUnresolvedImports),

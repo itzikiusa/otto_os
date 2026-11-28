@@ -54,7 +54,7 @@ export type {
 
 export type IdeTargetKind = 'local' | 'ssh';
 export type IdeKeymapPreset = 'jetbrains' | 'standard';
-export type IdeBottomTab = 'debug' | 'run' | 'git' | 'problems' | 'usages' | 'terminal' | 'dbwatch' | 'devices';
+export type IdeBottomTab = 'debug' | 'run' | 'git' | 'problems' | 'usages' | 'terminal' | 'dbwatch' | 'devices' | 'sql' | 'macro';
 export type BottomTab = IdeBottomTab;
 export type IdeSearchMode = 'files' | 'text' | 'symbols' | 'all';
 export type IdeCollabRole = 'viewer' | 'editor';

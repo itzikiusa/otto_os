@@ -738,6 +738,18 @@ Combines live LSP multiplexing with zero-roundtrip editor intelligence:
   daemon Local History journal that snapshots every save, refactor, and
   deletion so deleted files can be restored with 1 click from folder **Local
   History (`Deleted`)**.
+- **Rust: Clippy on save, Expand macro recursively.** Settings › Languages &
+  Frameworks › Rust › **Check with Clippy on save** makes rust-analyzer's check
+  on save run `cargo clippy` instead of `cargo check` (its `check.command`);
+  Clippy's lints land in Problems and the gutter. The switch reaches a running
+  rust-analyzer (the pool answers its `workspace/configuration` with the
+  editor's settings), and it applies only where the check on save already runs
+  (not for another user's session). It needs the clippy component (`rustup
+  component add clippy`). In a `.rs` file, the editor's ⋯ › **Expand macro
+  recursively** asks rust-analyzer (`rust-analyzer/expandMacro`) for the macro
+  at the caret — a macro call, or a proc-macro derive with the caret on its
+  name — and shows the expansion read-only in the **Macro Expansion** dock tab.
+  rust-analyzer gives nothing for built-in derives such as `Debug`.
 
 ### 8. Share with Friends (Live Collaboration)
 
@@ -1037,6 +1049,25 @@ The console is one kernel per project (counted in the 12) under the key
 project stops its kernel and empties the log. A project kernelspec asks before it
 starts, as for notebooks. A run while another runs is refused (wait for it or
 Interrupt). Local projects only, like notebooks.
+
+### 14c. Run a .sql file
+
+1. In a `.sql` file, the editor's ⋯ › **Run SQL statement** runs the selection,
+   or the statement at the caret (a caret just past a line's `;` means that
+   line); **Run SQL file** runs the whole buffer as one batch.
+2. The first run of a file asks which saved MySQL, PostgreSQL or ClickHouse
+   connection it runs on; the choice is remembered for that file on this device.
+   The connection button in the **SQL** dock tab changes it.
+3. The **SQL** dock tab shows the statement and its result in the DB Explorer's
+   result grid (switch, filter, export), read-only: cell edits stay in the
+   Explorer, behind its review.
+
+A run is the Explorer's own (`POST /connections/{id}/db/query`) with its guards
+unchanged: the Explorer's pre-run confirms (an open-ended transaction,
+destructive SQL on an unguarded connection), a Read-only connection's refusal,
+the typed confirmation a write on a Production connection needs, and an
+approved reviewed change where access is enforced. Statements run on the
+connection's default database; qualify names or `USE` another one in the batch.
 
 ## API & WebSocket summary
 

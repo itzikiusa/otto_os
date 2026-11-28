@@ -349,6 +349,10 @@
           {#each rustEco?.installed ?? [] as sdk (sdk.path)}<option value={sdk.version}>{sdk.version} ({sdk.path})</option>{/each}
         </select>
       </div>
+      <div class="lg-switch-row">
+        <Switch checked={ideSettings.draft.rustClippyCheck} label="Check with Clippy on save" onchange={(v) => (ideSettings.draft.rustClippyCheck = v)} />
+        <span class="lg-sub">rust-analyzer runs <code>cargo clippy</code> instead of <code>cargo check</code>; its lints show in Problems</span>
+      </div>
     </div>
   </div>
 

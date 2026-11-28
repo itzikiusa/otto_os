@@ -11,6 +11,7 @@
 import { StateEffect, StateField, type Extension, type Range, type Text } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { IDE_PREFS_EVENT, readIdePreferences } from './cm-ide-prefs.ts';
+import { rustAnalyzerSettings } from './cm-ide-lsp-completion.ts';
 import { fileUriToPath } from '../fileUri.ts';
 
 /** Which of the editor's hints the language server now draws for this view. */
@@ -172,6 +173,8 @@ const TS_SETTINGS = {
   implementationsCodeLens: { enabled: true },
 };
 const configuredClients = new WeakSet<object>();
+/** The rust-analyzer settings each client last sent (Clippy on save can change any time). */
+const rustSettingsSent = new WeakMap<object, string>();
 
 export function createLspInlayExtension(opts: {
   documentUri: string;
@@ -241,6 +244,16 @@ export function createLspInlayExtension(opts: {
       if ((wantHints || wantLenses) && (opts.serverLang === 'typescript' || opts.serverLang === 'javascript') && !configuredClients.has(client)) {
         configuredClients.add(client);
         await opts.notify('workspace/didChangeConfiguration', { settings: { typescript: TS_SETTINGS, javascript: TS_SETTINGS } });
+      }
+      // rust-analyzer reads a changed setting by asking the pool, which answers with the
+      // last one sent (and passes on only a real change).
+      if (opts.serverLang === 'rust') {
+        const settings = rustAnalyzerSettings(prefs.rustClippyCheck);
+        const key = JSON.stringify(settings);
+        if (rustSettingsSent.get(client) !== key) {
+          rustSettingsSent.set(client, key);
+          await opts.notify('workspace/didChangeConfiguration', { settings: { 'rust-analyzer': settings } });
+        }
       }
       const doc = view.state.doc;
       const vis = this.visibleLines();
