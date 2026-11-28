@@ -16,15 +16,16 @@ import { fileUriToPath } from '../fileUri.ts';
 /** Which of the editor's hints the language server now draws for this view. */
 export interface LspServerHints { hints: boolean; lenses: boolean }
 
-const setServerHints = StateEffect.define<{ owned: LspServerHints; decos: DecorationSet }>();
+interface ServerHintsState { owned: LspServerHints; hints: DecorationSet; lenses: DecorationSet }
+const setServerHints = StateEffect.define<ServerHintsState>();
 
-export const lspServerHintsField = StateField.define<{ owned: LspServerHints; decos: DecorationSet }>({
-  create: () => ({ owned: { hints: false, lenses: false }, decos: Decoration.none }),
+export const lspServerHintsField = StateField.define<ServerHintsState>({
+  create: () => ({ owned: { hints: false, lenses: false }, hints: Decoration.none, lenses: Decoration.none }),
   update(v, tr) {
     for (const e of tr.effects) if (e.is(setServerHints)) return e.value;
-    return tr.docChanged ? { owned: v.owned, decos: v.decos.map(tr.changes) } : v;
+    return tr.docChanged ? { owned: v.owned, hints: v.hints.map(tr.changes), lenses: v.lenses.map(tr.changes) } : v;
   },
-  provide: (f) => EditorView.decorations.from(f, (v) => v.decos),
+  provide: (f) => [EditorView.decorations.from(f, (v) => v.hints), EditorView.decorations.from(f, (v) => v.lenses)],
 });
 
 interface LspPosition { line: number; character: number }
@@ -144,6 +145,23 @@ export interface LspInlayClient {
   ready?: boolean;
   initializePromise?: Promise<unknown>;
   capabilities?: ServerCaps | null;
+  onRequest?: (method: string, handler: () => unknown) => unknown;
+}
+
+/** Views to refresh when a server asks (`workspace/inlayHint/refresh`, `workspace/codeLens/refresh`):
+ *  rust-analyzer and gopls answer empty while they load the workspace, then ask. */
+const refreshers = new WeakMap<object, Set<() => void>>();
+function onServerRefresh(client: LspInlayClient, refresh: () => void): () => void {
+  let set = refreshers.get(client);
+  if (!set) {
+    const views = (set = new Set());
+    refreshers.set(client, views);
+    const all = () => { for (const r of views) r(); return null; };
+    client.onRequest?.('workspace/inlayHint/refresh', all);
+    client.onRequest?.('workspace/codeLens/refresh', all);
+  }
+  set.add(refresh);
+  return () => set.delete(refresh);
 }
 
 /** typescript-language-server keeps inlay hints off and reads its lens switches only
@@ -169,12 +187,16 @@ export function createLspInlayExtension(opts: {
     /** 1-based lines the shown hints cover; a scroll inside them asks nothing. */
     private covered: { from: number; to: number } | null = null;
     private readonly onPrefs: () => void;
+    private readonly offRefresh: () => void;
+    /** Consecutive failed requests (a server still loading answers "content modified"). */
+    private failures = 0;
     readonly view: EditorView;
 
     constructor(view: EditorView) {
       this.view = view;
       this.onPrefs = () => { this.covered = null; this.schedule(0); };
       window.addEventListener(IDE_PREFS_EVENT, this.onPrefs);
+      this.offRefresh = onServerRefresh(opts.client, () => { this.covered = null; this.schedule(50); });
       this.schedule(140);
     }
 
@@ -189,6 +211,7 @@ export function createLspInlayExtension(opts: {
       this.destroyed = true;
       if (this.timer) clearTimeout(this.timer);
       window.removeEventListener(IDE_PREFS_EVENT, this.onPrefs);
+      this.offRefresh();
     }
 
     visibleLines(): { from: number; to: number } {
@@ -229,14 +252,21 @@ export function createLspInlayExtension(opts: {
       const textDocument = { uri: opts.documentUri };
       const prev = view.state.field(lspServerHintsField);
       const owned: LspServerHints = { ...prev.owned };
-      const items: Range<Decoration>[] = [];
       const [hints, lenses] = await Promise.all([
-        wantHints ? opts.request('textDocument/inlayHint', { textDocument, range }).then((r) => (r ?? []) as RawInlayHint[], () => null) : null,
+        wantHints ? opts.request('textDocument/inlayHint', { textDocument, range }).then((r) => (r ?? []) as RawInlayHint[], () => undefined) : null,
         wantLenses ? this.fetchLenses(textDocument, span) : null,
       ]);
       if (this.destroyed || view.state.doc !== doc) return;
+      if (hints === undefined || lenses === undefined) {
+        // A server still loading answers "content modified": ask again shortly, a few
+        // times (a scroll, an edit or the server's own refresh request asks too).
+        if (++this.failures <= 5) this.schedule(2000);
+      } else this.failures = 0;
+      // A kind that failed keeps what it showed.
+      let hintSet = prefs.inlayHints ? prev.hints : Decoration.none;
       if (hints) {
         owned.hints = true;
+        const items: Range<Decoration>[] = [];
         for (const h of hints) {
           const pos = lspToPos(doc, h.position);
           const label = inlayLabelText(h);
@@ -245,17 +275,19 @@ export function createLspInlayExtension(opts: {
           const tip = typeof h.tooltip === 'string' ? h.tooltip : h.tooltip?.value ?? '';
           items.push(Decoration.widget({ widget: new ServerInlayWidget(label, after, tip), side: after ? 1 : -1 }).range(pos));
         }
-      } else if (!prefs.inlayHints) owned.hints = false;
+        hintSet = Decoration.set(items, true);
+      }
+      let lensSet = prefs.codeVision ? prev.lenses : Decoration.none;
       if (lenses) {
         const found = usageLenses(doc, lenses);
         if (found.length) owned.lenses = true;
-        for (const l of found) items.push(Decoration.widget({ widget: new UsageLensWidget(l), side: 2 }).range(doc.line(l.line).to));
-      } else if (!prefs.codeVision) owned.lenses = false;
-      this.covered = span;
-      view.dispatch({ effects: setServerHints.of({ owned, decos: items.length ? Decoration.set(items, true) : Decoration.none }) });
+        lensSet = Decoration.set(found.map((l) => Decoration.widget({ widget: new UsageLensWidget(l), side: 2 }).range(doc.line(l.line).to)), true);
+      }
+      if (hints !== undefined && lenses !== undefined) this.covered = span;
+      view.dispatch({ effects: setServerHints.of({ owned, hints: hintSet, lenses: lensSet }) });
     }
 
-    async fetchLenses(textDocument: { uri: string }, span: { from: number; to: number }): Promise<RawCodeLens[] | null> {
+    async fetchLenses(textDocument: { uri: string }, span: { from: number; to: number }): Promise<RawCodeLens[] | undefined> {
       try {
         const all = ((await opts.request('textDocument/codeLens', { textDocument })) ?? []) as RawCodeLens[];
         const inSpan = all.filter((l) => l.range.start.line + 1 >= span.from && l.range.start.line + 1 <= span.to).slice(0, MAX_RESOLVE);
@@ -265,7 +297,7 @@ export function createLspInlayExtension(opts: {
           ? l
           : opts.request('codeLens/resolve', l).then((r) => (r ?? l) as RawCodeLens, () => l))));
       } catch {
-        return null;
+        return undefined;
       }
     }
   });

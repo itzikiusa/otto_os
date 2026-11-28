@@ -65,7 +65,8 @@ test('server inlay hints and usage lenses replace the heuristic hints and in-fil
     const tr: Transaction = state.update(dispatched[0]);
     state = tr.state;
     assert.deepEqual(state.field(lspServerHintsField).owned, { hints: true, lenses: true });
-    const server = widgets(state.field(lspServerHintsField).decos, state.doc.length) as Array<{ label?: string; lens?: { title: string; locations: unknown[] } }>;
+    const field = state.field(lspServerHintsField);
+    const server = [...widgets(field.hints, state.doc.length), ...widgets(field.lenses, state.doc.length)] as Array<{ label?: string; lens?: { title: string; locations: unknown[] } }>;
     assert.deepEqual(server.filter((w) => w.label).map((w) => w.label).sort(), [': i32', 'a:']);
     assert.deepEqual(server.filter((w) => w.lens).map((w) => [w.lens!.title, w.lens!.locations.length]), [['1 reference', 1]], 'the run lens is left out');
 
@@ -74,6 +75,35 @@ test('server inlay hints and usage lenses replace the heuristic hints and in-fil
     assert.ok(!after.some((w) => w instanceof InlayHintWidget), 'no heuristic hint once the server answers');
     assert.ok(!after.some((w) => w instanceof CodeVisionWidget), 'no in-file count once the server has usage lenses');
     semInst.destroy();
+  } finally {
+    delete g.window;
+  }
+});
+
+// rust-analyzer answers no hints while it loads the workspace, then sends workspace/inlayHint/refresh.
+test('a server refresh request asks for the hints again', async () => {
+  const g = globalThis as Record<string, unknown>;
+  g.window = { addEventListener() {}, removeEventListener() {} };
+  try {
+    const handlers = new Map<string, () => unknown>();
+    let asked = 0;
+    const inlay = createLspInlayExtension({
+      documentUri: 'file:///p/main.rs',
+      serverLang: 'rust',
+      client: { ready: true, capabilities: { inlayHintProvider: true }, onRequest: (m, h) => handlers.set(m, h) },
+      isLive: () => true,
+      notify: () => {},
+      request: async () => { asked++; return []; },
+    }) as unknown[];
+    const state = EditorState.create({ doc: DOC, extensions: inlay as never });
+    const view = { state, visibleRanges: [{ from: 0, to: state.doc.length }], dom: { isConnected: true }, dispatch() {} } as unknown as EditorView;
+    const inst = (inlay[1] as Plugin).create(view);
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(asked, 1);
+    assert.equal(handlers.get('workspace/inlayHint/refresh')?.(), null, 'the request is answered');
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(asked, 2, 'asked again after the refresh request');
+    inst.destroy();
   } finally {
     delete g.window;
   }
