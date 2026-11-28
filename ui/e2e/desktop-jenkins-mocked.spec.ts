@@ -159,7 +159,7 @@ test('a matrix build: duplicate test cases and commits render, the nested failin
   const build = page.getByTestId('jk-build');
   await expect(build).toHaveAttribute('data-number', '7', { timeout: 20_000 });
   // The page title is CI; the controller is the connection switcher beside it.
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText(/^CI/);
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('CI');
   await expect(page.getByTestId('jk-controller')).toContainText('ci-dev');
   // Two levels down: Matrix › OS=linux › Build has its own box, and the log landed on it.
   await expect(page.locator('[data-testid="jk-stage"][data-stage="Build"]')).toHaveCount(2);
@@ -297,13 +297,14 @@ test('a controller switch closes Diagnose; a hand-off for another controller ope
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '7', { timeout: 20_000 });
 });
 
-test('the CI page: the switcher names each connection’s provider, Add connection shows it, a phone keeps the title', async ({ page }) => {
+test('the CI page: the switcher names each connection’s provider, Add connection shows it, a phone pushes the list', async ({ page }) => {
   await standIn(page);
   await openPage(page, 'ci');
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '7', { timeout: 20_000 });
   await shot(page, 'ci-page');
   await page.getByTestId('jk-controller').click();
-  await expect(page.getByRole('menuitemcheckbox', { name: /ci-prod/ })).toContainText('Jenkins · prod');
+  await expect(page.getByRole('menuitemcheckbox', { name: /ci-prod/ })).toContainText('ci-prod · prod');
+  await expect(page.getByRole('menuitemcheckbox', { name: /ci-prod/ })).toContainText('Jenkins');
   await expect(page.getByRole('menuitemcheckbox', { name: /ci-dev/ })).toContainText('Jenkins');
   await shot(page, 'ci-switcher');
   await page.getByRole('menuitem', { name: 'Add connection…' }).click();
@@ -312,9 +313,13 @@ test('the CI page: the switcher names each connection’s provider, Add connecti
   await shot(page, 'ci-add-connection');
   await page.keyboard.press('Escape');
   await expect(dlg).toBeHidden();
+  // A phone: the Jobs list is the page (its header names it), then a job's build.
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText(/^CI/);
+  await expect(page.getByRole('heading', { level: 1, name: 'Jobs' })).toBeVisible();
   await shot(page, 'ci-phone');
+  await page.getByTestId('jk-job-team/app').click();
+  await expect(page.getByTestId('jk-build')).toBeVisible();
+  await shot(page, 'ci-phone-build');
 });
 
 test('no connection yet: the CI empty state offers Add connection', async ({ page }) => {

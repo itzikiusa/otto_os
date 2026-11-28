@@ -21,7 +21,8 @@
   const consoles = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.console)]));
   const dialogs = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.dialog)]));
 
-  let entries = $state<CiEntry[]>([]);
+  // Raw: replaced whole on every load, and a proxy would break the provider identity.
+  let entries = $state.raw<CiEntry[]>([]);
   let loading = $state(true);
   let error = $state('');
   // 0.7.1-rc.1 remembered the Jenkins page's controller under its own key.
@@ -31,7 +32,7 @@
   const sel = $derived(pickEntry(entries, selectedId));
   const Console = $derived(sel ? consoles.get(sel.provider.id) : undefined);
   const Dialog = $derived(dialog ? dialogs.get(dialog.provider.id) : undefined);
-  const mine = (p: CiProvider) => entries.filter((e) => e.provider === p).map((e) => e.connection);
+  const mine = (p: CiProvider) => entries.filter((e) => e.provider.id === p.id).map((e) => e.connection);
 
   // Only the first load shows the page loader: a save in a connections
   // dialog re-reads the list under the open console, which keeps its build.
@@ -61,10 +62,9 @@
 
   function pick(e: MouseEvent): void {
     const items: MenuItem[] = entries.map(({ provider, connection: c }) => ({
-      label: c.name,
-      icon: provider.icon,
+      label: isProdEnv(c.environment) ? `${c.name} · prod` : c.name,
       checked: c.id === sel?.connection.id,
-      hint: isProdEnv(c.environment) ? `${provider.label} · prod` : provider.label,
+      hint: provider.label,
       action: () => select(c.id),
     }));
     if (canAdmin) items.push({ separator: true }, { label: 'Add connection…', icon: 'plus', action: add });

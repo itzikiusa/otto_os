@@ -507,7 +507,7 @@
     {#if treeLoading || (treeError && tree.length === 0)}
       <LoadState variant="page" empty what="the jobs on {ctrl.name}" loading={treeLoading} error={treeError} onretry={() => void loadTree(true)} />
     {:else}
-      <ListDetail module="jenkins" name="Jobs" open={phoneOpen} onback={() => (phoneOpen = false)} empty={tree.length === 0} title={selected ? jobLabel(selected) : undefined}>
+      <ListDetail module="ci" legacy={{ w: 'otto.pane.jenkins.list.w' }} name="Jobs" open={phoneOpen} onback={() => (phoneOpen = false)} empty={tree.length === 0} title={selected ? jobLabel(selected) : undefined}>
         {#snippet list()}
           <ListPane menu={() => [{ label: 'Refresh', icon: 'refresh', action: () => void loadTree() }]} testid="jk-jobs">
             {#snippet searchRow()}<input class="input" dir="auto" aria-label="Filter jobs" placeholder="Filter jobs…" bind:value={filter} />{/snippet}

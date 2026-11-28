@@ -148,7 +148,8 @@
 {/snippet}
 
 <DetailPane
-  module="jenkins"
+  module="ci"
+  legacy={{ w: 'otto.pane.jenkins.diagnose.w' }}
   pane="diagnose"
   title="Diagnose {jobLabel(job)} #{number}"
   open
