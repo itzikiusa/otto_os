@@ -3,6 +3,7 @@
 
 import { getToken, laneFetch } from '../../../lib/api/client';
 import { LANG_KEYS, langKeyFor, sniffLangKey } from '../../../lib/components/langForPath';
+import type { PooledLspAction } from '../../../lib/components/cm-ide-lsp-actions';
 import type {
   IdeBridgedServiceSummary,
   IdeDebugLaunch,
@@ -243,6 +244,8 @@ export interface IdeCodeAction {
   command?: string | null;
   edit_preview?: string | null;
   replacement_content?: string | null;
+  /** A live language server's refactor or source action (edits resolved, or its command run, on apply). */
+  lsp?: PooledLspAction;
 }
 
 export interface IdeDiagnostic {

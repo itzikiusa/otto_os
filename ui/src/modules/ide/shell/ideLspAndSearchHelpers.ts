@@ -11,7 +11,9 @@ import { loadErrorText } from '../../../lib/loadError';
 import { plural } from '../../../lib/plural';
 import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
+import { auth } from '../../../lib/stores/auth.svelte';
 import { buildFallbackQuickFixes } from './ideFallbackQuickFixes';
+import { runApplyQuickFixEdits, runLspAction } from './ideServerEdits';
 import { ideHierarchy } from '../store/ideHierarchy.svelte';
 import { findContainingRoot } from './ideProjectHelpers';
 import { namesOf, noteFormatSkipped, stillDirtyTabsIn, toastKeptTabs, type IdeFormatAnswer } from './ideWorkspaceOpGuards';
@@ -24,10 +26,7 @@ import {
 } from '../store/ideBufferPerf';
 import {
   collabGuestPost,
-  detectTextEol,
-  diskEolsOf,
   normalizeEditorLf,
-  serializeTabDiskContent,
   type IdeCodeAction,
   type IdeCollabRole,
   type IdeCollabRoom,
@@ -288,37 +287,8 @@ export async function runFormatActiveFile(
   }
 }
 
-function lineStartsOf(src: string): number[] {
-  const starts = [0];
-  for (let i = 0; i < src.length; i++) if (src.charCodeAt(i) === 10) starts.push(i + 1);
-  return starts;
-}
-
-export function textEditToOffsets(src: string, edit: IdeTextEdit): { from: number; to: number } {
-  const starts = lineStartsOf(src);
-  const toOff = (ln: number, col: number): number => {
-    if (Math.floor(ln) > starts.length) return src.length; // past EOF: append (no trailing newline case)
-    const idx = Math.max(0, Math.floor(ln) - 1);
-    const lineStart = starts[idx];
-    const limit = idx + 1 < starts.length ? starts[idx + 1] : src.length;
-    return Math.min(limit, Math.max(lineStart, lineStart + Math.max(0, Math.floor(col) - 1)));
-  };
-  const from = toOff(edit.start_line, edit.start_col);
-  const to = Math.max(from, toOff(edit.end_line, edit.end_col));
-  return { from, to };
-}
-
-function applyTextEditsToString(src: string, edits: IdeTextEdit[]): string {
-  const resolved = edits
-    .map((e) => ({ ...textEditToOffsets(src, e), newText: e.new_text }))
-    .sort((a, b) => b.from - a.from || b.to - a.to);
-  let out = src;
-  for (let i = 0; i < resolved.length; i++) {
-    const r = resolved[i];
-    out = out.slice(0, r.from) + r.newText + out.slice(r.to);
-  }
-  return out;
-}
+export { runApplyQuickFixEdits } from './ideServerEdits';
+export { textEditToOffsets } from './ideTextEdits';
 
 export function toIdeCodeAction(
   path: string,
@@ -379,7 +349,12 @@ export async function runFetchCodeActions(
   const content = await readProjectFile(host, resolved, bufPerf);
   // The live server's own fixes (an import for an unknown name, …) rank first.
   const lspFixes = (await host.editorHandleForPath(resolved)?.lspQuickFixes?.(line).catch(() => null)) ?? [];
-  const lspActions: IdeCodeAction[] = lspFixes.map((f, idx) => ({ id: `lsp-${line}-${idx}`, title: f.title, kind: 'quickfix', is_preferred: f.isPreferred, edits: f.edits }));
+  // Its refactors and source actions for the selection or caret (command-only ones for root on a local project).
+  const lspMore = (await import('../../../lib/components/cm-ide-lsp-actions').then((m) => m.queryPooledLspActionsAt(resolved, line, column, auth.isRoot && host.target.kind === 'local')).catch(() => null)) ?? [];
+  const lspActions: IdeCodeAction[] = [
+    ...lspFixes.map((f, idx): IdeCodeAction => ({ id: `lsp-${line}-${idx}`, title: f.title, kind: 'quickfix', is_preferred: f.isPreferred, edits: f.edits })),
+    ...lspMore.map((a, idx): IdeCodeAction => ({ id: `lsp-r-${line}-${idx}`, title: a.title, kind: a.kind, is_preferred: a.isPreferred, lsp: a })),
+  ];
   const diagOnLine = host.problems.find((d) => host.resolvePath(d.path) === resolved && d.line === line);
   const diagActions = (diagOnLine?.quick_fixes ?? []).map((qf, idx) => toIdeCodeAction(resolved, qf, idx, content));
   try {
@@ -402,78 +377,6 @@ export async function runFetchCodeActions(
   }
 }
 
-export async function runApplyQuickFixEdits(
-  host: IdeLspSearchHost,
-  bufPerf: IdeBufferPerfController,
-  edits: IdeTextEdit[],
-  title = 'Applied quick fix',
-): Promise<boolean> {
-  if (!edits || edits.length === 0) return false;
-  const byFile = new Map<string, IdeTextEdit[]>();
-  for (let i = 0; i < edits.length; i++) {
-    const p = host.resolvePath(edits[i].path);
-    const arr = byFile.get(p) ?? [];
-    arr.push({ ...edits[i], path: p });
-    byFile.set(p, arr);
-  }
-  let anyApplied = false;
-  for (const [filePath, fileEdits] of byFile.entries()) {
-    const openTab = host.tabs.find((t) => t.path === filePath);
-    if (openTab) {
-      const current = bufPerf.flush(host, filePath);
-      if (fileEdits.length === 1 && filePath === host.activePath) {
-        const span = textEditToOffsets(current, fileEdits[0]);
-        await host.applyAgentEdit(filePath, fileEdits[0].new_text, span);
-      } else {
-        const nextDoc = applyTextEditsToString(current, fileEdits);
-        await host.applyAgentEdit(filePath, nextDoc);
-      }
-      const editedLines = new Set(fileEdits.map((e) => e.start_line));
-      host.problems = host.problems.filter((d) => !(host.resolvePath(d.path) === filePath && editedLines.has(d.line)));
-      anyApplied = true;
-    } else {
-      try {
-        const prefs = readIdePreferences();
-        const containing = host.target.kind === 'local' && host.projectRoots
-          ? findContainingRoot(filePath, host.projectRoots)
-          : null;
-        const readQuery = containing && !containing.isPrimary && host.target.kind === 'local'
-          ? host.targetQuery({ root: containing.path, path: filePath })
-          : host.targetQuery({ path: filePath });
-        const fileTarget = containing && !containing.isPrimary && host.target.kind === 'local'
-          ? { ...host.targetPayload, root: containing.path }
-          : host.targetPayload;
-        const read = await api.get<IdeFileReadResp>(`/ide/fs/file?${readQuery}`);
-        if (read.truncated || read.read_only) continue;
-        const rawPrev = read.content ?? '';
-        const eol = detectTextEol(rawPrev);
-        const prevLf = normalizeEditorLf(rawPrev);
-        if (prefs.localHistoryEnabled && host.target.kind === 'local') {
-          void api.post('/ide/history/snapshot', { target: fileTarget, path: filePath, content: rawPrev, label: 'Before Quick Fix' }).catch(() => {});
-        }
-        const nextLf = applyTextEditsToString(prevLf, fileEdits);
-        const nextDisk = serializeTabDiskContent({ eol, diskEols: diskEolsOf(rawPrev), savedContent: prevLf }, nextLf);
-        await api.put('/ide/fs/file', {
-          target: fileTarget,
-          path: filePath,
-          content: nextDisk,
-          expected_sha256: read.sha256 || undefined,
-          create_dirs: false,
-          local_history_enabled: prefs.localHistoryEnabled,
-          local_history_retention_days: prefs.localHistoryRetentionDays,
-        });
-        const editedLines = new Set(fileEdits.map((e) => e.start_line));
-        host.problems = host.problems.filter((d) => !(host.resolvePath(d.path) === filePath && editedLines.has(d.line)));
-        anyApplied = true;
-      } catch (e) {
-        toastError('Couldn’t apply quick fix to file', e);
-      }
-    }
-  }
-  if (anyApplied) toasts.info(title);
-  return anyApplied;
-}
-
 export async function runApplyCodeAction(
   host: IdeLspSearchHost,
   bufPerf: IdeBufferPerfController,
@@ -482,6 +385,7 @@ export async function runApplyCodeAction(
 ): Promise<boolean> {
   const resolved = host.resolvePath(path);
   const action = 'id' in rawAction ? rawAction : toIdeCodeAction(resolved, rawAction, 0, bufPerf.flush(host, resolved));
+  if (action.lsp) return runLspAction(host, bufPerf, action.lsp);
   if (action.edits && action.edits.length > 0) {
     return runApplyQuickFixEdits(host, bufPerf, action.edits, action.title);
   }

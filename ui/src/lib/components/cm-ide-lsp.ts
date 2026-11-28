@@ -62,6 +62,7 @@ import {
 } from './cm-ide-lsp-dive.ts';
 import { appLive } from '../live.ts';
 import { answerLspApplyEdit } from './cm-ide-lsp-actions.ts';
+import { closeTransportSilently } from './cm-ide-lsp-transport.ts';
 import { createLspInlayExtension } from './cm-ide-lsp-inlay.ts';
 import { cancelLspReconnects, IDE_LSP_DIAGNOSTICS_EVENT, isLspReconnecting, lspCooldownKey, lspHandshakeFailureReason, noteLspDaemonShutdown, noteLspSessionReady, noteLspSocketClosed, noteLspStatus } from './cm-ide-lsp-reconnect.ts';
 
@@ -183,30 +184,6 @@ function resolvePoolKeyForFile(
 function loadMarimo(): Promise<MarimoMod> {
   if (marimoCache) return Promise.resolve(marimoCache);
   return (marimoPromise ??= import('@marimo-team/codemirror-languageserver').then((m) => ((marimoCache = m), m)));
-}
-
-function closeTransportSilently(transport: InstanceType<MarimoMod['WebSocketTransport']>): void {
-  const internal = transport as unknown as { closed?: boolean; socket?: WebSocket | null };
-  internal.closed = true;
-  const ws = internal.socket;
-  if (ws) {
-    ws.onopen = null;
-    ws.onclose = null;
-    ws.onerror = null;
-    ws.onmessage = null;
-    try {
-      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-        ws.close(1000, 'idle');
-      }
-    } catch {
-      /* ignore */
-    }
-  }
-  try {
-    transport.close();
-  } catch {
-    /* ignore */
-  }
 }
 
 function disposePooledEntry(entry: PooledClientEntry): void {

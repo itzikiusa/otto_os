@@ -2,6 +2,7 @@
   // GoLand / IntelliJ `⌥⏎` Intention & Quick-Fix Popover with Live `- / +` Diff Preview
   // AND 4-Mode Dependency Update Preview on manifest files (`go.mod`, `pom.xml`, etc.).
   // Deterministic fixes apply concrete code edits in `<5ms` (undoable with `⌘Z`), never forcing Agent!
+  // The language server's own actions come grouped: Fixes, then Refactor, then Source.
   import { tick } from 'svelte';
   import { placeAnchored, type AnchorPlacement } from '../../../lib/anchorPlace';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -10,6 +11,8 @@
   import { detectManifestEcosystem, executeIdeDepAction, type IdeDepItem } from '../../../lib/components/cm-ide-deps';
   import { previewConcreteEdits, type IdeConcreteTextEdit, type IdeQuickFixAction } from '../../../lib/components/cm-ide-quickfix';
   import type { ClientDiagQuickFix } from '../../../lib/components/cm-ide-semantic';
+  import type { PooledLspAction } from '../../../lib/components/cm-ide-lsp-actions';
+  import { plural } from '../../../lib/plural';
   import { ide } from '../ideStore.svelte';
   import type { IdeCodeAction } from '../store/ideTypes';
 
@@ -52,13 +55,17 @@
     id: string;
     label: string;
     hint?: string;
-    kind: 'fix' | 'dep' | 'refactor' | 'agent';
+    kind: 'fix' | 'dep' | 'refactor' | 'source' | 'agent';
     disabled?: boolean;
+    /** A server refactor or source action: its preview loads when the row is highlighted. */
+    lspAction?: PooledLspAction;
     previewMinus: string[];
     previewPlus: string[];
     previewNote?: string;
     run: () => void;
   }
+
+  const GROUP_LABELS: Partial<Record<IntentionRow['kind'], string>> = { fix: 'Fixes', refactor: 'Refactor', source: 'Source' };
 
   const eco = $derived(detectManifestEcosystem(filePath));
   const returnFocusEl =
@@ -106,8 +113,40 @@
     });
   }
 
+  // Server action previews, by row id, resolved the first time a row is highlighted.
+  let lspPreviews = $state<Record<string, { before: string[]; after: string[]; note?: string }>>({});
+
+  function lspRow(sa: IdeCodeAction, act: PooledLspAction): IntentionRow {
+    const p = lspPreviews[`srv-${sa.id}`];
+    return {
+      id: `srv-${sa.id}`, label: sa.title, kind: act.group === 'source' ? 'source' : 'refactor', disabled: readOnly, lspAction: act,
+      previewMinus: p?.before ?? [], previewPlus: p?.after ?? [], previewNote: p ? p.note : 'Loading preview…',
+      run: () => { onapplyserveraction(sa); closePopover(true); },
+    };
+  }
+
+  $effect(() => {
+    const row = activeRow;
+    const act = row?.lspAction;
+    if (!row || !act || lspPreviews[row.id]) return;
+    const id = row.id;
+    if (!act.edits) {
+      lspPreviews[id] = { before: [], after: [], note: 'The language server makes this change' };
+      return;
+    }
+    lspPreviews[id] = { before: [], after: [], note: 'Loading preview…' };
+    void act.edits().then((edits) => {
+      const mine = edits.filter((e) => ide.resolvePath(e.path) === ide.resolvePath(filePath));
+      const others = new Set(edits.filter((e) => !mine.includes(e)).map((e) => e.path)).size;
+      const p = mine.length ? splitPreview(mine) : { before: [], after: [] };
+      lspPreviews[id] = { ...p, note: others ? `Also changes ${plural(others, 'other file')}, shown before it applies` : edits.length ? undefined : 'Nothing to change here' };
+    }).catch(() => { lspPreviews[id] = { before: [], after: [], note: 'No preview available' }; });
+  });
+
   const rows = $derived.by((): IntentionRow[] => {
     const out: IntentionRow[] = [];
+    const serverRefactors: IntentionRow[] = [];
+    const serverSources: IntentionRow[] = [];
     if (filePath.toLowerCase().endsWith('.go')) {
       const fileTags = extractGoBuildTagsFromSource(docText);
       const activeTags = ide.getRepoGoBuildTags(filePath);
@@ -239,6 +278,10 @@
 
     // Server actions first: the language server's own fixes lead the list (runFetchCodeActions ranks them).
     for (const sa of serverActions) {
+      if (sa.lsp && sa.lsp.group !== 'fix') {
+        (sa.lsp.group === 'source' ? serverSources : serverRefactors).push(lspRow(sa, sa.lsp));
+        continue;
+      }
       const sEdits = (sa as IdeCodeAction & { edits?: IdeConcreteTextEdit[] }).edits;
       if (!sEdits?.length && !sa.replacement_content) continue;
       if (out.some((r) => r.label === sa.title)) continue;
@@ -290,9 +333,11 @@
     }
 
     out.push(
+      ...serverRefactors,
       { id: 'ref-rename', label: 'Rename symbol…', hint: '⇧F6', kind: 'refactor', disabled: readOnly, previewMinus: [], previewPlus: [], previewNote: 'Workspace-wide symbol rename with preview', run: () => { closePopover(true); onrename(); } },
       { id: 'ref-usages', label: 'Find usages', hint: '⌥F7', kind: 'refactor', previewMinus: [], previewPlus: [], previewNote: 'Search all references across workspace', run: () => { closePopover(true); onfindusages(); } },
-      { id: 'ref-format', label: 'Reformat code', hint: '⌥⌘L', kind: 'refactor', disabled: readOnly, previewMinus: [], previewPlus: [], previewNote: 'Format current file with language formatter', run: () => { closePopover(true); onformat(); } },
+      ...serverSources,
+      { id: 'ref-format', label: 'Reformat code', hint: '⌥⌘L', kind: 'source', disabled: readOnly, previewMinus: [], previewPlus: [], previewNote: 'Format current file with language formatter', run: () => { closePopover(true); onformat(); } },
       { id: 'ask-agent', label: 'Ask Agent to fix…', hint: '⌘I', kind: 'agent', previewMinus: [], previewPlus: [], previewNote: 'Optional: open inline AI assistant on current line', run: () => { closePopover(true); onaskagent(); } },
     );
     return out;
@@ -311,6 +356,9 @@
   }
 
   function handleKeydown(e: KeyboardEvent): void {
+    // The ⌥⏎ that opened the popover reaches this window listener too once the popover
+    // mounts within that event: it must not run the first row.
+    if (e.altKey || e.metaKey || e.ctrlKey) return;
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePopover(true); }
     else if (e.key === 'ArrowDown') { e.preventDefault(); selectedIdx = (selectedIdx + 1) % Math.max(1, rows.length); scrollSelectedIntoView(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); selectedIdx = (selectedIdx - 1 + rows.length) % Math.max(1, rows.length); scrollSelectedIntoView(); }
@@ -357,8 +405,11 @@
   {#if eco}<span class="sr-only" data-testid="ide-dep-intention-popover"></span>{/if}
   <div bind:this={listEl} class="ide-int-list" role="listbox" aria-label="Available actions">
     {#each rows as row, idx (row.id)}
-      {#if row.kind === 'agent' || (idx > 0 && rows[idx - 1].kind !== row.kind && (row.kind === 'refactor' || row.kind === 'fix'))}
+      {#if row.kind === 'agent' || (idx > 0 && rows[idx - 1].kind !== row.kind && row.kind !== 'dep')}
         <div class="ide-int-divider" role="separator"></div>
+      {/if}
+      {#if GROUP_LABELS[row.kind] && rows[idx - 1]?.kind !== row.kind}
+        <div class="ide-int-group" aria-hidden="true">{GROUP_LABELS[row.kind]}</div>
       {/if}
       <button
         type="button"
@@ -372,7 +423,7 @@
         onclick={() => row.run()}
         data-testid="ide-intention-option"
       >
-        <Icon name={row.kind === 'fix' ? 'bulb' : row.kind === 'dep' ? 'refresh' : row.kind === 'agent' ? 'sparkle' : 'edit'} size={13} />
+        <Icon name={row.kind === 'fix' ? 'bulb' : row.kind === 'dep' ? 'refresh' : row.kind === 'agent' ? 'sparkle' : row.kind === 'source' ? 'format' : 'edit'} size={13} />
         <span class="ide-int-label">{row.label}</span>
         {#if row.hint}<span class="ide-int-hint">{row.hint}</span>{/if}
       </button>
@@ -403,6 +454,7 @@
   }
   .ide-int-list { display: flex; flex-direction: column; padding: var(--sp-2); min-inline-size: 250px; overflow-y: auto; }
   .ide-int-divider { block-size: 1px; background: var(--border); margin-block: var(--sp-1); flex-shrink: 0; }
+  .ide-int-group { padding: 2px var(--sp-3); font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); flex-shrink: 0; }
   .ide-int-item {
     display: flex; align-items: center; gap: var(--sp-2); padding: 4px var(--sp-3);
     background: transparent; border: none; border-radius: var(--radius-s);

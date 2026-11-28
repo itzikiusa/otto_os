@@ -22,8 +22,8 @@ export interface PooledLspAction {
 }
 
 type RawCommand = { title: string; command: string; arguments?: unknown[] };
-type RawAction = { title: string; kind?: string; isPreferred?: boolean; edit?: unknown; command?: RawCommand | string; arguments?: unknown[]; data?: unknown; disabled?: unknown };
-type Rpc = { request: (method: string, params: unknown) => Promise<unknown> };
+export type RawAction = { title: string; kind?: string; isPreferred?: boolean; edit?: unknown; command?: RawCommand | string; arguments?: unknown[]; data?: unknown; disabled?: unknown };
+export type Rpc = { request: (method: string, params: unknown) => Promise<unknown> };
 
 /** Fixes, then Refactor, then Source; a kind-less or custom-kind assist (rust-analyzer's "Generate `new`") is a refactor. */
 export function lspActionGroup(kind: string | undefined): LspActionGroup {
@@ -52,6 +52,46 @@ export async function answerLspApplyEdit(params: unknown): Promise<{ applied: bo
   if (!applyEditSink || edits.length === 0) return { applied: false, failureReason: 'Nothing to apply' };
   const applied = await applyEditSink(p?.label || runningCommandTitle || 'Language server edit', edits);
   return applied ? { applied } : { applied, failureReason: 'Not applied' };
+}
+
+/**
+ * A `textDocument/codeAction` answer as actions to offer: no disabled, quick-fix or
+ * browse-only ones; a plain edit where there is one (`codeAction/resolve` asked on first
+ * use when `canResolve`); a command-only action only when `commands`.
+ */
+export function lspActionsFrom(raw: RawAction[], rpc: Rpc, opts: { canResolve: boolean; commands: boolean }): PooledLspAction[] {
+  const { canResolve, commands } = opts;
+  const out: PooledLspAction[] = [];
+  for (const item of raw) {
+    const kind = typeof item.kind === 'string' ? item.kind : '';
+    if (item.disabled || BROWSE_ONLY_KINDS.has(kind) || lspActionGroup(kind) === 'fix') continue;
+    const base = { title: item.title, kind, group: lspActionGroup(kind), isPreferred: Boolean(item.isPreferred) };
+    const cmd: RawCommand | null = typeof item.command === 'string' ? (item as RawCommand) : (item.command ?? null);
+    if (item.edit) {
+      const edits = workspaceEditToTextEdits(item.edit);
+      out.push({ ...base, edits: () => Promise.resolve(edits) });
+    } else if (cmd?.command === 'java.apply.workspaceEdit') {
+      // jdtls: a command the client runs itself, carrying the edit.
+      const edits = workspaceEditToTextEdits(cmd.arguments?.[0]);
+      out.push({ ...base, edits: () => Promise.resolve(edits) });
+    } else if (canResolve && (item.data !== undefined || !cmd)) {
+      let resolved: Promise<LspFileTextEdit[]> | null = null;
+      out.push({ ...base, edits: () => (resolved ??= rpc.request('codeAction/resolve', item).then((r) => workspaceEditToTextEdits((r as RawAction | null)?.edit))) });
+    } else if (cmd && commands) {
+      out.push({
+        ...base,
+        execute: async () => {
+          runningCommandTitle = item.title;
+          try {
+            await rpc.request('workspace/executeCommand', { command: cmd.command, arguments: cmd.arguments });
+          } finally {
+            runningCommandTitle = null;
+          }
+        },
+      });
+    }
+  }
+  return out;
 }
 
 /** `queryPooledLspActions` for the editor showing `path` (its first view). */
@@ -83,37 +123,7 @@ export async function queryPooledLspActions(view: EditorView, line: number, colu
   try {
     // Straight to the server: the pooled client narrows an `only`-less request to quick fixes (for the lint tooltip).
     const raw = (await rpc.request('textDocument/codeAction', { textDocument: { uri: plugin.documentUri }, range, context: { diagnostics: [] } })) as RawAction[] | null;
-    const out: PooledLspAction[] = [];
-    for (const item of raw ?? []) {
-      const kind = typeof item.kind === 'string' ? item.kind : '';
-      if (item.disabled || BROWSE_ONLY_KINDS.has(kind) || lspActionGroup(kind) === 'fix') continue;
-      const base = { title: item.title, kind, group: lspActionGroup(kind), isPreferred: Boolean(item.isPreferred) };
-      const cmd: RawCommand | null = typeof item.command === 'string' ? (item as RawCommand) : (item.command ?? null);
-      if (item.edit) {
-        const edits = workspaceEditToTextEdits(item.edit);
-        out.push({ ...base, edits: () => Promise.resolve(edits) });
-      } else if (cmd?.command === 'java.apply.workspaceEdit') {
-        // jdtls: a command the client runs itself, carrying the edit.
-        const edits = workspaceEditToTextEdits(cmd.arguments?.[0]);
-        out.push({ ...base, edits: () => Promise.resolve(edits) });
-      } else if (canResolve && (item.data !== undefined || !cmd)) {
-        let resolved: Promise<LspFileTextEdit[]> | null = null;
-        out.push({ ...base, edits: () => (resolved ??= rpc.request('codeAction/resolve', item).then((r) => workspaceEditToTextEdits((r as RawAction | null)?.edit))) });
-      } else if (cmd && commands) {
-        out.push({
-          ...base,
-          execute: async () => {
-            runningCommandTitle = item.title;
-            try {
-              await rpc.request('workspace/executeCommand', { command: cmd.command, arguments: cmd.arguments });
-            } finally {
-              runningCommandTitle = null;
-            }
-          },
-        });
-      }
-    }
-    return out;
+    return lspActionsFrom(raw ?? [], rpc, { canResolve, commands });
   } catch {
     return null;
   }

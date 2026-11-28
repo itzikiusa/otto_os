@@ -1,9 +1,11 @@
 <script lang="ts">
-  // Workspace-wide Rename Symbol Modal (`⇧F6`).
+  // Workspace-wide Rename Symbol Modal (`⇧F6`), and the same preview for a language
+  // server's multi-file edit (a refactor or source action) before it applies.
   import { announceShown } from '../../../lib/announce.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
   import { plural } from '../../../lib/plural';
   import { ide } from '../ideStore.svelte';
+  import { ideEditPreview } from '../shell/ideEditPreview.svelte';
 
   let renameMode = $state<'preview' | 'apply' | null>(null);
   // Rename applies only a preview the user has seen, for the name now in the box.
@@ -22,7 +24,27 @@
   }
 </script>
 
-{#if ide.renameState.open}
+{#if ideEditPreview.current}
+  {@const preview = ideEditPreview.current}
+  <Modal title={preview.title} width={580} onclose={() => preview.decide(false)}>
+    <div class="rename-preview" data-testid="ide-edit-preview">
+      <div class="rename-summary">Updates {plural(preview.files.length, 'file')}</div>
+      {#each preview.files as edit (edit.path)}
+        <div class="rename-file" dir="ltr">
+          <div class="rename-file-head">{ide.relativePath(edit.path)} ({plural(edit.occurrences, 'change')})</div>
+          {#each edit.preview_lines as pl (`${edit.path}:${pl.line}`)}
+            {#if pl.before}<div class="rename-before">- L{pl.line}: {pl.before}</div>{/if}
+            {#if pl.after || !pl.before}<div class="rename-after">+ L{pl.line}: {pl.after}</div>{/if}
+          {/each}
+        </div>
+      {/each}
+    </div>
+    {#snippet footer()}
+      <button type="button" class="btn" onclick={() => preview.decide(false)}>Cancel</button>
+      <button type="button" class="btn primary" onclick={() => preview.decide(true)}>Apply</button>
+    {/snippet}
+  </Modal>
+{:else if ide.renameState.open}
   <Modal
     title="Rename symbol across workspace"
     width={580}

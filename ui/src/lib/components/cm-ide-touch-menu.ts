@@ -2,7 +2,7 @@
 // right-click (iOS shows its own Copy/Paste callout on a long-press in an editable area
 // and never fires `contextmenu`), so the code's own verbs come first, as a short block,
 // and no row carries a keyboard-shortcut hint a person on glass cannot press. The rest of
-// the desktop menu follows unchanged (Cut/Copy/Paste, Agent, Refactor ›, Generate ›, …).
+// the desktop menu follows unchanged (Cut/Copy/Paste, Agent, Refactor ›, …).
 //
 // Entry points: the phone tab row's ⋯ (`openIdeEditorMenu`, cm-ide-refactor.ts) and a
 // long-press on Android (Chrome fires `contextmenu`); the desktop menu never changes.

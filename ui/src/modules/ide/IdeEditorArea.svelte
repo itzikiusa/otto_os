@@ -26,6 +26,7 @@
   import { lsGet, lsSet } from '../../lib/storage';
   import { toasts } from '../../lib/toast.svelte';
   import { ide, type IdeCodeAction, type IdeEditorHandle, type IdeOpenTab, type IdeSymbolNode } from './ideStore.svelte';
+  import { ideEditPreview } from './shell/ideEditPreview.svelte';
   import { ideAgent } from './store/ideAgentController.svelte';
   import { ideEditorDebugProps } from './editor/ideEditorDebugBridge';
   import { computeSplitRatioFromKey } from './editor/ideEditorHelpers';
@@ -754,7 +755,7 @@
   />
 {/if}
 
-{#if ide.renameState.open}
+{#if ide.renameState.open || ideEditPreview.current}
   <LazyMount lazy={IdeRenameModalLazy} what="rename symbol dialog" quiet onerror={() => (ide.renameState.open = false)} />
 {/if}
 

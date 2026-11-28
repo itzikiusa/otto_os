@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { answerLspApplyEdit, lspActionGroup, lspActionsFrom, setLspApplyEditSink, type RawAction } from '../src/lib/components/cm-ide-lsp-actions.ts';
+import { applyTextEditsToString, changedLines } from '../src/modules/ide/shell/ideTextEdits.ts';
+
+const URI = 'file:///p/main.go';
+const at = (line: number, character: number) => ({ start: { line, character }, end: { line, character } });
+
+// Must #1: every code-action kind, not only quickfix (answers as gopls, rust-analyzer, jdtls and tsserver send them).
+test('server refactors and source actions become actions: resolved edits, client-side jdtls edits, root-only commands', async () => {
+  const calls: Array<[string, unknown]> = [];
+  const rpc = {
+    request: async (method: string, params: unknown) => {
+      calls.push([method, params]);
+      if (method === 'codeAction/resolve') return { ...(params as object), edit: { documentChanges: [{ textDocument: { uri: URI, version: 1 }, edits: [{ range: at(10, 0), newText: 'func newFunction() {}\n' }] }] } };
+      return null;
+    },
+  };
+  const raw: RawAction[] = [
+    { title: 'Extract function', kind: 'refactor.extract.function', data: { uri: URI } },
+    { title: 'Add test for main', kind: 'source.addTest', command: { title: 'Add test', command: 'gopls.add_test', arguments: [{ uri: URI }] } },
+    { title: 'Browse documentation for package main', kind: 'source.doc', command: { title: 'doc', command: 'gopls.doc' } },
+    { title: 'Extract to type alias', kind: 'refactor.extract.type', disabled: { reason: 'Selection is not a valid type node' } },
+    { title: 'Add import', kind: 'quickfix', edit: { changes: { [URI]: [{ range: at(1, 0), newText: 'import "fmt"\n' }] } } },
+    { title: 'Generate `new`', kind: '', data: 7 },
+    { title: 'Organize imports', kind: 'source.organizeImports', edit: { changes: { [URI]: [{ range: at(2, 0), newText: '' }] } } },
+    { title: 'Extract method', command: 'java.apply.workspaceEdit', arguments: [{ changes: { [URI]: [{ range: at(3, 0), newText: 'x' }] } }] } as unknown as RawAction,
+  ];
+
+  const user = lspActionsFrom(raw, rpc, { canResolve: true, commands: false });
+  assert.deepEqual(user.map((a) => [a.title, a.group]), [
+    ['Extract function', 'refactor'], ['Generate `new`', 'refactor'], ['Organize imports', 'source'], ['Extract method', 'refactor'],
+  ], 'no quick fix (asked apart), no disabled or browse-only action, and no command for a non-root caller');
+
+  const extract = user[0];
+  assert.equal(calls.length, 0, 'nothing is resolved before it is wanted');
+  const [e1, e2] = await Promise.all([extract.edits!(), extract.edits!()]);
+  assert.equal(calls.filter(([m]) => m === 'codeAction/resolve').length, 1, 'resolved once, however often the preview asks');
+  assert.deepEqual(e1, [{ path: '/p/main.go', start_line: 11, start_col: 1, end_line: 11, end_col: 1, new_text: 'func newFunction() {}\n' }]);
+  assert.equal(e2, e1);
+  assert.equal((await user[3].edits!())[0].new_text, 'x', 'jdtls\'s client-side java.apply.workspaceEdit carries the edit');
+
+  const root = lspActionsFrom(raw, rpc, { canResolve: true, commands: true });
+  const addTest = root.find((a) => a.title === 'Add test for main');
+  assert.ok(addTest?.execute && !addTest.edits, 'a command-only action runs on the server, for root');
+  assert.equal(addTest.group, 'source');
+  await addTest.execute();
+  assert.deepEqual(calls.at(-1), ['workspace/executeCommand', { command: 'gopls.add_test', arguments: [{ uri: URI }] }]);
+
+  assert.equal(lspActionsFrom(raw, rpc, { canResolve: false, commands: false }).some((a) => a.title === 'Extract function'), false, 'a server without codeAction/resolve gets no edit-less action');
+  assert.equal(lspActionGroup('quickfix.import'), 'fix');
+  assert.equal(lspActionGroup('refactor.rewrite.fillStruct'), 'refactor');
+  assert.equal(lspActionGroup('quickassist'), 'refactor');
+});
+
+test('a server-sent workspace/applyEdit goes to the IDE sink under the running command\'s title', async () => {
+  const seen: Array<[string, number]> = [];
+  let decision = true;
+  setLspApplyEditSink(async (title, edits) => { seen.push([title, edits.length]); return decision; });
+  const edit = { changes: { [URI]: [{ range: at(0, 0), newText: 'a' }], 'file:///p/Helper.ts': [{ range: at(0, 0), newText: 'export class Helper {}\n' }] } };
+  let answer: unknown = null;
+  // tsserver's "Move to a new file": executeCommand, and the edit arrives while it runs.
+  const rpc = { request: async (method: string) => { if (method === 'workspace/executeCommand') answer = await answerLspApplyEdit({ edit }); return null; } };
+  const [move] = lspActionsFrom([{ title: 'Move to a new file', kind: 'refactor.move.newFile', command: { title: 'Move', command: '_typescript.applyRefactoring' } }], rpc, { canResolve: true, commands: true });
+  await move.execute!();
+  assert.deepEqual(seen, [['Move to a new file', 2]]);
+  assert.deepEqual(answer, { applied: true });
+  decision = false;
+  assert.deepEqual(await answerLspApplyEdit({ edit, label: 'Cancelled' }), { applied: false, failureReason: 'Not applied' }, 'a cancelled preview is reported as not applied');
+  setLspApplyEditSink(null);
+  assert.equal((await answerLspApplyEdit({ edit })).applied, false, 'no IDE mounted: nothing applies');
+});
+
+test('edits at one position apply in their given order, and the preview shows the changed block', () => {
+  // gopls "Add test" fills a new file with three inserts at 0:0.
+  const ins = (t: string) => ({ path: '/p/main_test.go', start_line: 1, start_col: 1, end_line: 1, end_col: 1, new_text: t });
+  const out = applyTextEditsToString('', [ins('package main\n'), ins('\nimport "testing"\n'), ins('\nfunc Test_main(t *testing.T) {}\n')]);
+  assert.equal(out, 'package main\n\nimport "testing"\n\nfunc Test_main(t *testing.T) {}\n');
+
+  const before = 'func main() {\n\ta := 1\n\tfmt.Println(a)\n}\n';
+  const after = 'func main() {\n\ta := newFunction()\n\tfmt.Println(a)\n}\n\nfunc newFunction() int {\n\treturn 1\n}\n';
+  assert.deepEqual(changedLines(before, after).slice(0, 2), [
+    { line: 2, before: '\ta := 1', after: '\ta := newFunction()' },
+    { line: 3, before: '\tfmt.Println(a)', after: '\tfmt.Println(a)' },
+  ]);
+  assert.deepEqual(changedLines('', 'package main\n'), [{ line: 1, before: '', after: 'package main' }]);
+});
