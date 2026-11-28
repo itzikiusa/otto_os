@@ -25,7 +25,7 @@
   import type { JenkinsController, Repo, RuntimeAccessMode } from '../../lib/api/types';
   import { openIdeThread } from '../../lib/ideOpenThread';
   import { plural } from '../../lib/plural';
-  import { diagnosePrompt, normalizeRemote, type DiagnoseFile } from '../../lib/jenkins/replayModel';
+  import { diagnosePrompt, jobLabel, normalizeRemote, type DiagnoseFile } from '../../lib/jenkins/replayModel';
 
   interface Props {
     controller: JenkinsController;
@@ -146,7 +146,7 @@
 <DetailPane
   module="jenkins"
   pane="diagnose"
-  title="Diagnose {job} #{number}"
+  title="Diagnose {jobLabel(job)} #{number}"
   open
   {onclose}
   {maximized}

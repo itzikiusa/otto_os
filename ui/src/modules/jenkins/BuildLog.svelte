@@ -11,7 +11,7 @@
   import { openExternal } from '../../lib/external';
   import type { JenkinsStage } from '../../lib/api/types';
   import { acquireFeed, releaseFeed, type BuildFeed } from './buildFeed.svelte';
-  import { logRows } from './jenkinsModel';
+  import { logRows, stageStatus, stripAnsi } from './jenkinsModel';
 
   interface Props {
     controller: string;
@@ -27,8 +27,6 @@
   let { controller, job, number, stage, refresh, consoleUrl }: Props = $props();
 
   const LINE_H = 18;
-  // eslint-disable-next-line no-control-regex
-  const ANSI = /\u001b\[[0-9;]*[A-Za-z]/g;
 
   let feed = $state<BuildFeed | null>(null);
   $effect(() => {
@@ -61,16 +59,22 @@
       if (my === seq) stageLoading = false;
     }
   }
-  // (Re)read the stage's log when the stage changes or the build ticks;
-  // untracked: loadStage reads and writes stageText.
+  // (Re)read the stage's log when the stage changes, and on each tick of the
+  // build while that stage still runs; untracked: loadStage reads and writes
+  // stageText.
+  // (and once more on the tick it ends, for its last lines)
   let shownStage = '';
+  let wasLive = false;
   $effect(() => {
     void refresh;
     const s = stage;
     untrack(() => {
-      if (s?.id !== shownStage) stageText = [];
+      const changed = s?.id !== shownStage;
+      const live = !!s && !!stageStatus(s.status).live;
+      if (changed) stageText = [];
       shownStage = s?.id ?? '';
-      if (s) void loadStage(s);
+      if (s && (changed || live || wasLive)) void loadStage(s);
+      wasLive = live;
     });
   });
 
@@ -91,7 +95,26 @@
   function onscroll(e: Event): void {
     const el = e.target as HTMLElement;
     follow = el.scrollTop + el.clientHeight >= el.scrollHeight - LINE_H * 2;
+    edges(el);
   }
+
+  // Lines wider than the pane scroll sideways; the edge they continue past
+  // fades (the stage graph's and the Tabs strip's affordance), so a phone
+  // shows there is more to the right.
+  let scroller = $state<HTMLElement | null>(null);
+  let fadeStart = $state(false);
+  let fadeEnd = $state(false);
+  function edges(el: Element): void {
+    const x = Math.abs(el.scrollLeft);
+    fadeStart = x > 1;
+    fadeEnd = x + el.clientWidth < el.scrollWidth - 1;
+  }
+  $effect(() => {
+    void rows.length;
+    void feed?.version;
+    const el = scroller?.querySelector('.vlist');
+    if (el) untrack(() => edges(el));
+  });
 </script>
 
 <div class="log" data-testid="jk-log">
@@ -108,7 +131,7 @@
   {:else if rows.length === 0}
     <p class="none">{stage ? 'This stage wrote nothing to the log.' : 'Nothing in the log yet.'}</p>
   {:else}
-    <div class="scroller" onscrollcapture={onscroll}>
+    <div class="scroller" class:fade-start={fadeStart} class:fade-end={fadeEnd} bind:this={scroller} onscrollcapture={onscroll}>
       <VirtualList
         items={rows}
         estimateHeight={LINE_H}
@@ -118,7 +141,7 @@
         {scrollVersion}
         findText={(l) => l}
       >
-        {#snippet row(line, i)}<div class="line" data-line={i}>{line.replace(ANSI, '') || ' '}</div>{/snippet}
+        {#snippet row(line, i)}<div class="line" data-line={i}>{stripAnsi(line) || ' '}</div>{/snippet}
       </VirtualList>
     </div>
   {/if}
@@ -141,6 +164,18 @@
     flex: 1;
     min-height: 0;
     padding-block: 4px;
+  }
+  .scroller.fade-end :global(.lines) {
+    -webkit-mask-image: linear-gradient(to right, var(--text) calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, var(--text) calc(100% - 28px), transparent);
+  }
+  .scroller.fade-start :global(.lines) {
+    -webkit-mask-image: linear-gradient(to left, var(--text) calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to left, var(--text) calc(100% - 28px), transparent);
+  }
+  .scroller.fade-start.fade-end :global(.lines) {
+    -webkit-mask-image: linear-gradient(to right, transparent, var(--text) 28px, var(--text) calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, transparent, var(--text) 28px, var(--text) calc(100% - 28px), transparent);
   }
   .line {
     height: 18px;

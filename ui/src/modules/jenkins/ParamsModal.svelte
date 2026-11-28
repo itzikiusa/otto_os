@@ -1,8 +1,10 @@
 <script lang="ts">
   // The Build form for a parameterized job (design §3: "Build" opens it).
   // Fields follow Jenkins' parameter kinds; a password left empty is not sent
-  // (Jenkins uses its default). Submitting hands the values to the console,
-  // which asks the confirmation (decision 8) before anything is sent.
+  // (Jenkins uses its default), nor is a kind Otto cannot fill (File, Run,
+  // Credentials, plugin kinds): it shows read-only with its default.
+  // Submitting hands the values to the console, which asks the confirmation
+  // (decision 8) before anything is sent; the form stays open until then.
   import Modal from '../../lib/components/Modal.svelte';
   import type { JenkinsParamDef } from '../../lib/api/types';
 
@@ -14,6 +16,7 @@
   }
   let { job, params, onsubmit, onclose }: Props = $props();
 
+  const KNOWN = new Set(['string', 'text', 'boolean', 'choice', 'password']);
   const initial = (p: JenkinsParamDef): string =>
     p.kind === 'password' ? '' : p.default === undefined || p.default === null ? (p.choices?.[0] ?? '') : String(p.default);
   // svelte-ignore state_referenced_locally
@@ -24,7 +27,7 @@
     const out: Record<string, string> = {};
     for (const p of params) {
       const v = values[p.name] ?? '';
-      if (p.kind === 'password' && v === '') continue;
+      if (!KNOWN.has(p.kind) || (p.kind === 'password' && v === '')) continue;
       out[p.name] = v;
     }
     onsubmit(out);
@@ -35,7 +38,13 @@
   <form id="jk-params" class="form" onsubmit={submit} data-testid="jk-params">
     {#each params as p (p.name)}
       {@const id = `jk-p-${p.name}`}
-      {#if p.kind === 'boolean'}
+      {#if !KNOWN.has(p.kind)}
+        <div class="field" data-param-unknown={p.name}>
+          <span class="field-label mono">{p.name}</span>
+          <span class="hint">{p.kind.replace(/ParameterDefinition$/, '')} parameter: Otto can’t fill this kind, so Jenkins uses its default{p.default !== undefined && p.default !== null && p.default !== '' ? ` (${String(p.default)})` : ''}.</span>
+          {#if p.description}<span class="hint">{p.description}</span>{/if}
+        </div>
+      {:else if p.kind === 'boolean'}
         <label class="check">
           <input type="checkbox" checked={values[p.name] === 'true'} onchange={(e) => (values[p.name] = String(e.currentTarget.checked))} data-param={p.name} />
           <span class="mono">{p.name}</span>

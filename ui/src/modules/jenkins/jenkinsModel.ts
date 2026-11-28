@@ -3,6 +3,9 @@
 // status words, and the capped log buffer (design jenkins-devops.md §3, §6).
 import type { JenkinsBuildSummary, JenkinsJob, JenkinsStage } from '../../lib/api/types';
 import type { StatusInfo } from '../../lib/status';
+import { jobLabel } from '../../lib/jenkins/replayModel.ts';
+
+export { jobLabel };
 
 /** Lines the log pane keeps: the visible window plus 2,000 (design §6). */
 export const LOG_KEEP = 2_000 + 120;
@@ -62,7 +65,7 @@ export function visibleRows(tree: readonly JenkinsJob[], open: ReadonlySet<strin
   const q = filter.trim().toLowerCase();
   const out: TreeRow[] = [];
   const matches = (j: JenkinsJob): boolean =>
-    j.full_name.toLowerCase().includes(q) || (j.children ?? []).some(matches);
+    jobLabel(j.full_name).toLowerCase().includes(q) || (j.children ?? []).some(matches);
   const walk = (nodes: readonly JenkinsJob[], depth: number): void => {
     for (const j of nodes) {
       if (q && !matches(j)) continue;
@@ -79,6 +82,19 @@ function* jobsOf(tree: readonly JenkinsJob[]): Generator<JenkinsJob> {
     if (!isContainer(j)) yield j;
     if (j.children) yield* jobsOf(j.children);
   }
+}
+
+/** A re-read tree keeps the children loaded since (expanded folders deeper
+ *  than the read): a node the new read left without children takes the old
+ *  node's. */
+export function keepLoaded(next: JenkinsJob[], prev: readonly JenkinsJob[]): JenkinsJob[] {
+  const old = new Map(prev.map((j) => [j.full_name, j]));
+  for (const j of next) {
+    const o = old.get(j.full_name);
+    if (!o?.children) continue;
+    j.children = j.children ? keepLoaded(j.children, o.children) : o.children;
+  }
+  return next;
 }
 
 export function findJob(tree: readonly JenkinsJob[], full: string): JenkinsJob | null {
@@ -115,6 +131,15 @@ export function landingStage(stages: readonly JenkinsStage[]): JenkinsStage | nu
   };
   return find(stages, (s) => s === 'failed' || s === 'failure') ?? find(stages, (s) => s === 'unstable') ?? find(stages, (s) => s === 'running');
 }
+
+// Every escape sequence a console carries: CSI (colours, cursor), OSC
+// (titles, OSC 8 links; ended by BEL or ESC \) and the two-byte ones
+// (charset selects, keypad modes).
+// eslint-disable-next-line no-control-regex
+const ESCAPES = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|[()][0-9A-Za-z]|[=>78ABDEHMNOZc])/g;
+
+/** A console line without its escape sequences. */
+export const stripAnsi = (line: string): string => line.replace(ESCAPES, '');
 
 /** "1 h 3 min", "2 min 5 s", "12 s", "0.4 s". */
 export function durationText(ms: number): string {

@@ -1,8 +1,11 @@
 <script lang="ts">
   // Horizontal stage graph (design §3): one column per stage, a stage's
-  // parallel branches stacked in its column. Each stage is a button; the
-  // selected one's log is shown below ("this stage"). Status is an icon and a
-  // word in the accessible name, never colour alone.
+  // parallel branches stacked in its column, their own stages (a matrix
+  // cell's) nested below them, any depth. With Graph View each stage is a
+  // button and the selected one's log is shown below ("this stage"), scrolled
+  // into view; without it (onselect absent) the boxes are plain. Status is an
+  // icon and a word in the accessible name, never colour alone. A graph wider
+  // than its pane fades at the edge it scrolls to (as the shared Tabs strip).
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import type { JenkinsStage } from '../../lib/api/types';
   import { durationText, stageStatus } from './jenkinsModel';
@@ -10,45 +13,77 @@
   interface Props {
     stages: JenkinsStage[];
     selected: string | null;
-    onselect: (s: JenkinsStage) => void;
+    /** Absent: the controller has no stage logs (Stage View only). */
+    onselect?: (s: JenkinsStage) => void;
   }
   let { stages, selected, onselect }: Props = $props();
+
+  let graph = $state<HTMLElement | null>(null);
+  let fadeStart = $state(false);
+  let fadeEnd = $state(false);
+  function edges(): void {
+    if (!graph) return;
+    const x = Math.abs(graph.scrollLeft);
+    fadeStart = x > 1;
+    fadeEnd = x + graph.clientWidth < graph.scrollWidth - 1;
+  }
+  $effect(() => {
+    void stages;
+    if (!graph) return;
+    edges();
+    const ro = new ResizeObserver(edges);
+    ro.observe(graph);
+    return () => ro.disconnect();
+  });
+  $effect(() => {
+    if (selected) graph?.querySelector('.stage.sel')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  });
 
   const ICON: Record<string, IconName> = { succeeded: 'check', failed: 'x', unstable: 'warning', waiting: 'pause', aborted: 'stop', queued: 'clock', skipped: 'minus' };
 </script>
 
-{#snippet box(s: JenkinsStage)}
-  {@const st = stageStatus(s.status)}
-  <button
-    type="button"
-    class="stage tone-{st.tone}"
-    class:sel={s.id === selected}
-    aria-pressed={s.id === selected}
-    aria-label="{s.name}: {st.label}, {durationText(s.duration_ms)}"
-    title="{s.name} · {st.label} · {durationText(s.duration_ms)}"
-    data-testid="jk-stage"
-    data-stage={s.name}
-    data-status={st.key}
-    onclick={() => onselect(s)}
-  >
-    {#if st.live}<span class="spinner" style:--spinner-size="12px" aria-hidden="true"></span>{:else}<span class="st-icon"><Icon name={ICON[st.key] ?? 'dot'} size={12} /></span>{/if}
-    <span class="st-name">{s.name}</span>
-    <span class="st-dur">{durationText(s.duration_ms)}</span>
-  </button>
+{#snippet face(s: JenkinsStage, st: ReturnType<typeof stageStatus>)}
+  {#if st.live}<span class="spinner" style:--spinner-size="12px" aria-hidden="true"></span>{:else}<span class="st-icon"><Icon name={ICON[st.key] ?? 'dot'} size={12} /></span>{/if}
+  <span class="st-name">{s.name}</span>
+  <span class="st-dur">{durationText(s.duration_ms)}</span>
 {/snippet}
 
-<div class="graph" role="group" aria-label="Stages" data-testid="jk-stages">
+{#snippet box(s: JenkinsStage)}
+  {@const st = stageStatus(s.status)}
+  {#if onselect}
+    <button
+      type="button"
+      class="stage tone-{st.tone}"
+      class:sel={s.id === selected}
+      aria-pressed={s.id === selected}
+      aria-label="{s.name}: {st.label}, {durationText(s.duration_ms)}"
+      title="{s.name} · {st.label} · {durationText(s.duration_ms)}"
+      data-testid="jk-stage"
+      data-stage={s.name}
+      data-status={st.key}
+      onclick={() => onselect(s)}
+    >{@render face(s, st)}</button>
+  {:else}
+    <span class="stage plain tone-{st.tone}" role="img" aria-label="{s.name}: {st.label}, {durationText(s.duration_ms)}" title="{s.name} · {st.label} · {durationText(s.duration_ms)}" data-testid="jk-stage" data-stage={s.name} data-status={st.key}>{@render face(s, st)}</span>
+  {/if}
+{/snippet}
+
+<!-- A stage and, nested below it, its branches' own stages (any depth). -->
+{#snippet nested(list: JenkinsStage[])}
+  <div class="branches">
+    {#each list as b (b.id)}
+      {@render box(b)}
+      {#if b.children.length > 0}{@render nested(b.children)}{/if}
+    {/each}
+  </div>
+{/snippet}
+
+<div class="graph" class:fade-start={fadeStart} class:fade-end={fadeEnd} role="group" aria-label="Stages" data-testid="jk-stages" bind:this={graph} onscroll={edges}>
   {#each stages as s, i (s.id)}
     {#if i > 0}<span class="link" aria-hidden="true"></span>{/if}
     <div class="col">
-      {#if s.children.length > 0}
-        {@render box(s)}
-        <div class="branches">
-          {#each s.children as b (b.id)}{@render box(b)}{/each}
-        </div>
-      {:else}
-        {@render box(s)}
-      {/if}
+      {@render box(s)}
+      {#if s.children.length > 0}{@render nested(s.children)}{/if}
     </div>
   {/each}
 </div>
@@ -61,6 +96,27 @@
     overflow-x: auto;
     padding: 8px 16px 10px;
     scrollbar-width: thin;
+  }
+  /* Edge fades (the shared Tabs strip's): a stage hides past this edge. */
+  .graph.fade-end {
+    -webkit-mask-image: linear-gradient(to right, var(--text) calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, var(--text) calc(100% - 28px), transparent);
+  }
+  .graph.fade-start {
+    -webkit-mask-image: linear-gradient(to left, var(--text) calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to left, var(--text) calc(100% - 28px), transparent);
+  }
+  .graph:dir(rtl).fade-end {
+    -webkit-mask-image: linear-gradient(to left, var(--text) calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to left, var(--text) calc(100% - 28px), transparent);
+  }
+  .graph:dir(rtl).fade-start {
+    -webkit-mask-image: linear-gradient(to right, var(--text) calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, var(--text) calc(100% - 28px), transparent);
+  }
+  .graph.fade-start.fade-end {
+    -webkit-mask-image: linear-gradient(to right, transparent, var(--text) 28px, var(--text) calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, transparent, var(--text) 28px, var(--text) calc(100% - 28px), transparent);
   }
   .col {
     display: flex;
@@ -98,8 +154,11 @@
     cursor: pointer;
     text-align: start;
   }
-  .stage:hover {
+  button.stage:hover {
     background: var(--hover);
+  }
+  .stage.plain {
+    cursor: default;
   }
   .stage.sel {
     border-color: var(--accent-solid);

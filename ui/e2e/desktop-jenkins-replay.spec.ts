@@ -206,7 +206,7 @@ test('Jenkins page ⋯ Replay… on a prod controller asks for the typed job nam
   await setEnvironment('builder', 'dev');
 });
 
-test('the Rebuild-only user sees Replay disabled with the reason', async ({ page }) => {
+test('the Rebuild-only user is told why in the Replay dialog', async ({ page }) => {
   await setEnvironment('builder', 'dev');
   await addController('noreplay', 'otto-builder-noreplay', env!.OTTO_JS_NOREPLAY_TOKEN);
   await page.addInitScript((id) => localStorage.setItem('otto.lastSelection.jenkins.controller', id), ids.noreplay);
@@ -215,18 +215,14 @@ test('the Rebuild-only user sees Replay disabled with the reason', async ({ page
   const build = page.getByTestId('jk-build');
   await expect(build).toHaveAttribute('data-result', /succeeded|failed/, { timeout: 30_000 });
   const n = Number(await build.getAttribute('data-number'));
-  // The open build's Replay page has been read (the menu is drawn once).
-  await expect.poll(async () => {
-    await page.getByRole('button', { name: 'More actions' }).click();
-    const disabled = await page.getByRole('menuitem', { name: `Replay #${n}…` }).isDisabled();
-    if (!disabled) await page.keyboard.press('Escape');
-    return disabled;
-  }, { timeout: 15_000 }).toBe(true);
-  const item = page.getByRole('menuitem', { name: `Replay #${n}…` });
-  await item.hover();
-  await expect(item).toHaveAttribute('title', /“?otto-builder-noreplay"? may rebuild team\/app but not replay it \(Run\/Replay permission\)/);
-  await shot(page, 'desktop-light-noreplay-disabled');
-  await page.keyboard.press('Escape');
+  // The page never asks Jenkins' Replay page for an open build; the dialog does, and says why not.
+  await page.getByRole('button', { name: 'More actions' }).click();
+  await page.getByRole('menuitem', { name: `Replay #${n}…` }).click();
+  const dlg = page.getByRole('dialog', { name: `Replay team/app #${n}` });
+  await expect(dlg.getByTestId('jk-replay-refused')).toContainText(/“?otto-builder-noreplay"? may rebuild team\/app but not replay it \(Run\/Replay permission\)/, { timeout: 30_000 });
+  await expect(dlg.getByTestId('jk-replay-review')).toBeDisabled();
+  await shot(page, 'desktop-light-noreplay-refused');
+  await dlg.getByRole('button', { name: 'Cancel' }).click();
   await api!.ctx.delete(`${api!.base}/api/v1/jenkins/controllers/${ids.noreplay}`);
   delete ids.noreplay;
 });

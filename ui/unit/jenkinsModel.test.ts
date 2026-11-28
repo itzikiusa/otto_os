@@ -3,7 +3,7 @@
 // capped log buffer.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendLog, emptyLog, landingStage, logRows, openingJob, visibleRows, buildStatus } from '../src/modules/jenkins/jenkinsModel.ts';
+import { appendLog, emptyLog, jobLabel, keepLoaded, landingStage, logRows, openingJob, stripAnsi, visibleRows, buildStatus } from '../src/modules/jenkins/jenkinsModel.ts';
 import type { JenkinsJob, JenkinsStage } from '../src/lib/api/types/jenkins.ts';
 
 const job = (full: string, kind: JenkinsJob['kind'], extra: Partial<JenkinsJob> = {}): JenkinsJob => ({
@@ -70,4 +70,38 @@ test('build results read as words', () => {
   assert.equal(buildStatus(b(1, 1, 'FAILURE')).label, 'Failed');
   assert.equal(buildStatus(b(1, 1, 'UNSTABLE')).tone, 'warning');
   assert.equal(buildStatus(b(1, 1, 'ABORTED')).label, 'Aborted');
+});
+
+// U8: a re-read of the tree (after a build finishes, after a Scan) reads two
+// levels; the folders the person opened deeper than that keep their children.
+test('a re-read tree keeps the children loaded since', () => {
+  const deep = { name: 'main', full_name: 'org/team/repo/main', kind: 'pipeline' as const, class: 'x' };
+  const prev = [{ name: 'org', full_name: 'org', kind: 'folder' as const, class: 'x', children: [
+    { name: 'team', full_name: 'org/team', kind: 'folder' as const, class: 'x', children: [
+      { name: 'repo', full_name: 'org/team/repo', kind: 'multibranch' as const, class: 'x', children: [deep] }] }] }];
+  const next = [{ name: 'org', full_name: 'org', kind: 'folder' as const, class: 'x', children: [
+    { name: 'team', full_name: 'org/team', kind: 'folder' as const, class: 'x' }] }];
+  const t = keepLoaded(next, prev);
+  assert.equal(t[0].children?.[0].children?.[0].children?.[0].full_name, 'org/team/repo/main');
+  // A node the new read did load keeps the new read's children.
+  const fresh = [{ name: 'org', full_name: 'org', kind: 'folder' as const, class: 'x', children: [] }];
+  assert.deepEqual(keepLoaded(fresh, prev)[0].children, []);
+});
+
+// U11: multibranch branch jobs arrive URL-encoded.
+test('a branch job reads as its real name and filters by it', () => {
+  assert.equal(jobLabel('team/svc/feature%2Fx'), 'team/svc/feature/x');
+  assert.equal(jobLabel('team/100%'), 'team/100%');
+  const tree = [{ name: 'svc', full_name: 'team/svc', kind: 'multibranch' as const, class: 'x', children: [
+    { name: 'feature%2Fx', full_name: 'team/svc/feature%2Fx', kind: 'pipeline' as const, class: 'x' },
+    { name: 'main', full_name: 'team/svc/main', kind: 'pipeline' as const, class: 'x' }] }];
+  assert.deepEqual(visibleRows(tree, new Set(), 'feature/x').map((r) => r.job.full_name), ['team/svc', 'team/svc/feature%2Fx']);
+});
+
+// U25: colours, OSC 8 links and charset selects all leave the line.
+test('a console line loses every escape sequence', () => {
+  assert.equal(stripAnsi('\u001b[1;31merror\u001b[0m done'), 'error done');
+  assert.equal(stripAnsi('see \u001b]8;;https://x.test\u001b\\the docs\u001b]8;;\u001b\\ now'), 'see the docs now');
+  assert.equal(stripAnsi('\u001b]0;title\u0007\u001b(Bline\u001b='), 'line');
+  assert.equal(stripAnsi('plain [1;31m text'), 'plain [1;31m text');
 });

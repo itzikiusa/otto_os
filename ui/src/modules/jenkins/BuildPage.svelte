@@ -46,6 +46,19 @@
     { id: 'artefacts' as const, label: 'Artefacts', count: d.artifacts.length || undefined },
     { id: 'changes' as const, label: 'Changes', count: d.changes.length || undefined },
   ]);
+  const graphView = $derived(view.stages.source === 'graph_view');
+  /** "Matrix › OS=linux › Build": the selected stage with its parents. */
+  const stagePath = $derived.by(() => {
+    const path = (list: JenkinsStage[], id: string): string[] | null => {
+      for (const s of list) {
+        if (s.id === id) return [s.name];
+        const sub = path(s.children, id);
+        if (sub) return [s.name, ...sub];
+      }
+      return null;
+    };
+    return stage ? (path(view.stages.stages, stage.id) ?? [stage.name]).join(' › ') : '';
+  });
   const shownParams = $derived(d.parameters.map((p) => `${p.name}=${p.secret ? '••• (set)' : String(p.value ?? '')}`));
 
   function pickStage(s: JenkinsStage): void {
@@ -75,7 +88,7 @@
     {#if d.branch || d.revision}
       <span class="meta mono" title={d.revision}><Icon name="branch" size={12} /> {(d.branch ?? '').replace(/^refs\/remotes\/origin\//, '')}{d.revision ? ` @ ${d.revision.slice(0, 8)}` : ''}</span>
     {/if}
-    {#each shownParams as p (p)}<Badge variant="outline" label={p} title={p} />{/each}
+    {#each shownParams as p, i (i)}<Badge variant="outline" label={p} title={p} />{/each}
     {#if ondiagnose && !d.building && (d.result === 'FAILURE' || d.result === 'UNSTABLE')}
       <button type="button" class="btn small diag" onclick={ondiagnose} data-testid="jk-diagnose-btn"><Icon name="assistant" size={12} />Diagnose with an agent…</button>
     {/if}
@@ -88,7 +101,8 @@
   {:else if view.stages.source === 'none'}
     <p class="notice">This controller has neither Pipeline Graph View nor Stage View, so Otto shows the console only.</p>
   {:else if view.stages.stages.length > 0}
-    <StageGraph stages={view.stages.stages} selected={stage?.id ?? null} onselect={pickStage} />
+    <!-- A stage's own log is Graph View's: with Stage View only the boxes are not buttons. -->
+    <StageGraph stages={view.stages.stages} selected={stage?.id ?? null} onselect={graphView ? pickStage : undefined} />
   {/if}
 
   <div class="tabs-row">
@@ -97,20 +111,23 @@
 
   <div class="panel" role="tabpanel" id="jk-build-panel-{tab}" aria-labelledby="jk-build-tab-{tab}">
     {#if tab === 'log'}
-      <div class="log-bar">
-        <div class="segmented" role="group" aria-label="Log">
-          <button type="button" class:active={!stage} aria-pressed={!stage} onclick={() => onstage(null)} data-testid="jk-log-whole">Whole log</button>
-          <button
-            type="button"
-            class:active={!!stage}
-            aria-pressed={!!stage}
-            disabled={!stage && view.stages.source !== 'graph_view'}
-            title={view.stages.source === 'graph_view' ? 'Pick a stage in the graph' : 'A stage’s own log needs Pipeline Graph View'}
-            onclick={() => { const first = view.stages.stages[0]; if (first) onstage(first); }}
-            data-testid="jk-log-stage"
-          >{stage ? `This stage: ${stage.name}` : 'This stage'}</button>
+      {#if graphView}
+        <div class="log-bar">
+          <div class="segmented" role="group" aria-label="Log">
+            <button type="button" class:active={!stage} aria-pressed={!stage} onclick={() => onstage(null)} data-testid="jk-log-whole">Whole log</button>
+            <button
+              type="button"
+              class:active={!!stage}
+              aria-pressed={!!stage}
+              title={stage ? stagePath : 'Pick a stage in the graph'}
+              onclick={() => { const first = view.stages.stages[0]; if (first) onstage(first); }}
+              data-testid="jk-log-stage"
+            >{stage ? `This stage: ${stagePath}` : 'This stage'}</button>
+          </div>
         </div>
-      </div>
+      {:else if view.stages.source === 'stage_view'}
+        <p class="notice" data-testid="jk-log-whole-only">The whole log: a stage’s own log needs the Pipeline Graph View plugin on this controller.</p>
+      {/if}
       {#key `${controller}|${job}|${d.number}`}
         <BuildLog {controller} {job} number={d.number} {stage} {refresh} consoleUrl="{buildUrl}console" />
       {/key}
@@ -124,7 +141,8 @@
           <p class="none">This build recorded no test results.</p>
         {:else}
           <p class="sum">{tests.passed} passed · {tests.failed} failed · {tests.skipped} skipped</p>
-          {#each tests.failures as f (f.class_name + f.name)}
+          <!-- By index: the same case fails in several parallel or matrix branches. -->
+          {#each tests.failures as f, i (i)}
             <div class="fail">
               <div class="fail-name"><Icon name="x" size={12} /> <span class="mono">{f.class_name}.{f.name}</span></div>
               {#if f.error}<pre class="mono">{f.error}</pre>{/if}
@@ -154,7 +172,8 @@
           <p class="none">No changes since the previous build.</p>
         {:else}
           <ul class="list">
-            {#each d.changes as c (c.commit)}
+            <!-- By index: a build that checks the same repository out twice lists a commit twice. -->
+            {#each d.changes as c, i (i)}
               <li><span class="mono sha">{c.commit.slice(0, 8)}</span><span class="grow" dir="auto">{c.message}</span><span class="meta">{c.author}</span></li>
             {/each}
           </ul>

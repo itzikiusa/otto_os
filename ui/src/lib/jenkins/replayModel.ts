@@ -21,6 +21,22 @@ export function normalizeRemote(url: string): string {
   return rest.endsWith('.git') ? rest.slice(0, -4) : rest;
 }
 
+/** A job's full name as Jenkins shows it: multibranch branch jobs arrive
+ *  URL-encoded (`team/svc/feature%2Fx` → `team/svc/feature/x`). The raw
+ *  name stays what Otto sends. */
+export function jobLabel(full: string): string {
+  return full
+    .split('/')
+    .map((s) => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s;
+      }
+    })
+    .join('/');
+}
+
 export type DiffRow =
   | { kind: 'same' | 'add' | 'del'; text: string; old: number; new: number }
   | { kind: 'gap'; count: number };

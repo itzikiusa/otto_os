@@ -20,7 +20,7 @@
   import { jenkinsApi } from '../api/jenkins';
   import type { JenkinsController, JenkinsReplayPreview, JenkinsReplayStarted, JenkinsReplayTargets } from '../api/types';
   import { announceShown } from '../announce.svelte';
-  import { diffCounts, markerTitle, replayAudience, replayDiff } from './replayModel';
+  import { diffCounts, jobLabel, markerTitle, replayAudience, replayDiff } from './replayModel';
 
   interface Props {
     controller: JenkinsController;
@@ -113,7 +113,7 @@
     if (!preview || blocked || sending) return;
     const what = `#${base}’s script with ${counts.added} added and ${counts.removed} removed lines${preview.markers.length ? `; ${preview.markers.length} steps reach outside the build` : ''}.`;
     if (prod) {
-      const ok = await confirmProd({ env: controller.environment, where: `${chosen} #${base} on ${controller.name}`, verb: 'Replay', what, typed: chosen, danger: true });
+      const ok = await confirmProd({ env: controller.environment, where: `${jobLabel(chosen)} #${base} on ${controller.name}`, verb: 'Replay', what, typed: jobLabel(chosen), danger: true });
       if (!ok) return;
     }
     sending = true;
@@ -129,7 +129,7 @@
   }
 </script>
 
-<Modal title={phase === 'edit' ? `Replay ${job} #${number}` : 'Try on controller (Replay)'} width={760} {onclose} dismissable={!sending}>
+<Modal title={phase === 'edit' ? `Replay ${jobLabel(job ?? '')} #${number}` : 'Try on controller (Replay)'} width={760} {onclose} dismissable={!sending}>
   <div class="rp" data-testid="jk-replay">
     {#if error}
       <LoadState variant="panel" empty what="the Replay" {error} onretry={() => void (phase === 'pick' ? loadTargets() : phase === 'edit' ? loadBase() : review())} />
@@ -144,7 +144,7 @@
           <span>Replay against the last build of</span>
           <select class="input" bind:value={chosen} data-testid="jk-replay-job">
             {#each targets.jobs as j (j.job)}
-              <option value={j.job}>{j.job}{j.branch ? ` (branch ${j.branch})` : ''} · #{j.last_build}{j.matches ? ' · builds this repository' : ''}</option>
+              <option value={j.job}>{jobLabel(j.job)}{j.branch ? ` (branch ${j.branch})` : ''} · #{j.last_build}{j.matches ? ' · builds this repository' : ''}</option>
             {/each}
           </select>
         </label>
@@ -163,7 +163,7 @@
     {:else}
       <dl class="facts">
         <dt>Controller</dt><dd>{controller.name} <EnvBadge env={controller.environment} /></dd>
-        <dt>Job</dt><dd class="mono" data-testid="jk-replay-target">{chosen} #{base}</dd>
+        <dt>Job</dt><dd class="mono" data-testid="jk-replay-target">{jobLabel(chosen)} #{base}</dd>
         {#if source}<dt>Script</dt><dd>{source}</dd>{/if}
       </dl>
       <p class="note">{replayAudience(chosen, controller.name, preview.user)}</p>

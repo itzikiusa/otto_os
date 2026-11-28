@@ -7,6 +7,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { toastError } from '../../lib/toastError';
   import { jenkinsApi } from '../../lib/api/jenkins';
   import type { JenkinsController } from '../../lib/api/types';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -22,13 +23,16 @@
   let dialog = $state<'list' | 'add' | null>(null);
   const canAdmin = $derived(auth.can('jenkins', 'admin'));
 
+  // Only the first load shows the page loader: a save in the Controllers
+  // dialog re-reads the list under the open console, which keeps its build.
   async function load(): Promise<void> {
-    loading = true;
+    loading = controllers.length === 0;
     try {
       controllers = await jenkinsApi.listControllers();
       error = '';
     } catch (e) {
-      error = loadErrorText(e);
+      if (controllers.length) toastError('Couldn’t reload the controllers', e);
+      else error = loadErrorText(e);
     } finally {
       loading = false;
     }
@@ -39,7 +43,7 @@
 </script>
 
 <div class="jk-page" data-testid="jenkins-page">
-  {#if !loading && !error && controllers.length > 0 && Console.component}
+  {#if controllers.length > 0 && Console.component}
     <Console.component {controllers} onmanage={() => (dialog = 'list')} />
   {:else}
   <PageHeader title="Jenkins" icon="pipeline" more={controllers.length > 0 ? more : undefined} />

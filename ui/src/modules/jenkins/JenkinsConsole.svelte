@@ -27,14 +27,15 @@
   import { toastError } from '../../lib/toastError';
   import { copyWithToast } from '../../lib/clipboard';
   import { openExternal } from '../../lib/external';
-  import { announce } from '../../lib/announce.svelte';
+  import { announce, announceShown } from '../../lib/announce.svelte';
   import { pollWhileVisible } from '../../lib/poll';
   import { jenkinsApi } from '../../lib/api/jenkins';
   import type { JenkinsBuildView, JenkinsController, JenkinsJob, JenkinsJobView, JenkinsQueueState, JenkinsStage, JenkinsStatus } from '../../lib/api/types';
   import BuildPage from './BuildPage.svelte';
   import ParamsModal from './ParamsModal.svelte';
   import QueuePopover from './QueuePopover.svelte';
-  import { buildStatus, findJob, isContainer, landingStage, openingJob, parentOf, visibleRows } from './jenkinsModel';
+  import { buildStatus, findJob, isContainer, jobLabel, keepLoaded, landingStage, openingJob, parentOf, visibleRows } from './jenkinsModel';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { jenkinsOpen, type JenkinsOpenRequest } from '../../lib/jenkins/jenkinsOpen.svelte';
 
@@ -76,10 +77,11 @@
   let seq = 0;
   let replayOpen = $state(false);
   let diagnoseFor = $state<{ job: string; number: number } | null>(null);
-  /** Whether the controller's user may replay the open build (Jenkins' Replay page). */
-  let replayable = $state<{ key: string; can: boolean; reason?: string } | null>(null);
   /** Another module opened a build here (jenkinsOpen): no landing over it. */
   let handedOff = false;
+  /** Refreshes of the running build that failed in a row (the last view stays; polling backs off). */
+  let missed = $state(0);
+  let missedError = $state('');
 
   const job = $derived(selected ? findJob(tree, selected) : null);
   const mayBuild = $derived(canEdit && !!jobView?.can_build);
@@ -99,8 +101,13 @@
       selected = null;
       jobView = null;
       view = null;
+      stage = null;
       queued = null;
       status = null;
+      diagnoseFor = null;
+      replayOpen = false;
+      // A hand-off for this controller lands it; any other switch lands as usual.
+      handedOff = jenkinsOpen.pending?.controller === id;
       open.clear();
       void loadTree(true);
       void loadStatus();
@@ -114,7 +121,7 @@
     try {
       const t = await jenkinsApi.jobs(id);
       if (my !== seq) return;
-      tree = t;
+      tree = keepLoaded(t, tree);
       treeError = '';
       if (land && !handedOff) {
         const full = openingJob(t, recallSelection(`jenkins.job.${id}`));
@@ -142,14 +149,31 @@
     }
   }
 
+  /** A job deeper than the tree read (a hand-off): load its folders from the top. */
+  async function loadAncestors(full: string): Promise<void> {
+    const parts = full.split('/');
+    for (let i = 1; i < parts.length; i++) {
+      const node = findJob(tree, parts.slice(0, i).join('/'));
+      if (!node || node.children) continue;
+      try {
+        node.children = await jenkinsApi.jobs(ctrl.id, node.full_name, 2);
+        tree = [...tree];
+      } catch {
+        return; // the row stays out of the tree; the build page still opens
+      }
+    }
+  }
+
   async function selectJob(full: string, pick?: number): Promise<void> {
     selected = full;
     rememberSelection(`jenkins.job.${ctrl.id}`, full);
     for (let p = parentOf(full); p; p = parentOf(p)) open.add(p);
+    void loadAncestors(full);
     jobView = null;
     jobError = '';
     view = null;
     viewError = '';
+    missed = 0;
     await loadJob(pick);
   }
 
@@ -172,6 +196,7 @@
     number = n;
     view = null;
     viewError = '';
+    missed = 0;
     stage = null;
     if (n === null || !selected) return;
     await loadBuild(land);
@@ -187,6 +212,7 @@
       const finished = view?.detail.building && !v.detail.building;
       view = v;
       viewError = '';
+      missed = 0;
       // A failed build lands on its failing stage (also when it just failed
       // while watched, unless a stage was picked).
       if ((land || (finished && !stage)) && !v.detail.building && v.stages.source === 'graph_view') {
@@ -200,7 +226,12 @@
         void loadTree();
       }
     } catch (e) {
-      if (selected === full && number === n) viewError = loadErrorText(e);
+      if (selected !== full || number !== n) return;
+      // A refresh that fails keeps the last view and tries again, slower.
+      if (view) {
+        missedError = loadErrorText(e);
+        missed++;
+      } else viewError = loadErrorText(e);
     }
   }
 
@@ -226,9 +257,11 @@
 
   // While the open build runs: re-read its header and stages (3 s visible,
   // 5 s hidden); the log has its own poller (buildFeed).
+  // A failed refresh waits 6, 12, 24, then 30 s.
   $effect(() => {
     if (!view?.detail.building) return;
-    const t = setTimeout(() => void loadBuild(), hidden() ? 5000 : 3000);
+    const ms = Math.min(30_000, (hidden() ? 5000 : 3000) * 2 ** missed);
+    const t = setTimeout(() => void loadBuild(), ms);
     return () => clearTimeout(t);
   });
 
@@ -251,7 +284,7 @@
   // ---- actions ----
 
   function where(full: string, n?: number): string {
-    return `${full}${n ? ` #${n}` : ''} on ${ctrl.name}`;
+    return `${jobLabel(full)}${n ? ` #${n}` : ''} on ${ctrl.name}`;
   }
 
   function startBuild(): void {
@@ -261,15 +294,16 @@
   }
 
   async function confirmBuild(values: Record<string, string>): Promise<void> {
-    paramsOpen = false;
     const full = selected;
     if (!full || !jobView) return;
     const secret = new Set(jobView.parameters.filter((p) => p.kind === 'password').map((p) => p.name));
     const what = Object.entries(values)
       .map(([k, v]) => `${k} = ${secret.has(k) ? '••• (set)' : v}`)
       .join('\n');
-    const ok = await confirmProd({ env: ctrl.environment, where: where(full), verb: 'Build', what: what || 'No parameters (the job’s defaults).', typed: prod ? full : undefined });
+    const ok = await confirmProd({ env: ctrl.environment, where: where(full), verb: 'Build', what: what || 'No parameters (the job’s defaults).', typed: prod ? jobLabel(full) : undefined });
+    // Cancel keeps the form and what was typed in it.
     if (!ok) return;
+    paramsOpen = false;
     try {
       const r = await jenkinsApi.startBuild(ctrl.id, full, values, full);
       toasts.success('Build queued', full);
@@ -314,7 +348,7 @@
     const full = selected;
     const n = number;
     if (!full || n === null) return;
-    const ok = await confirmProd({ env: ctrl.environment, where: where(full, n), verb: 'Abort', what: 'The running build stops and Jenkins marks it Aborted.', typed: prod ? full : undefined, danger: true });
+    const ok = await confirmProd({ env: ctrl.environment, where: where(full, n), verb: 'Abort', what: 'The running build stops and Jenkins marks it Aborted.', typed: prod ? jobLabel(full) : undefined, danger: true });
     if (!ok) return;
     try {
       await jenkinsApi.abort(ctrl.id, full, n, full);
@@ -329,7 +363,7 @@
     const full = selected;
     const n = number;
     if (!full || n === null) return;
-    const ok = await confirmProd({ env: ctrl.environment, where: where(full, n), verb: 'Rebuild', what: `Run #${n} again with the same script and parameters.`, typed: prod ? full : undefined });
+    const ok = await confirmProd({ env: ctrl.environment, where: where(full, n), verb: 'Rebuild', what: `Run #${n} again with the same script and parameters.`, typed: prod ? jobLabel(full) : undefined });
     if (!ok) return;
     try {
       await jenkinsApi.rebuild(ctrl.id, full, n, full);
@@ -351,7 +385,7 @@
   }
 
   async function scan(mb: string): Promise<void> {
-    const ok = await confirmProd({ env: ctrl.environment, where: where(mb), verb: 'Scan', title: 'Scan the repository now?', what: 'Jenkins re-reads the repository and adds or removes branch jobs.', typed: prod ? mb : undefined });
+    const ok = await confirmProd({ env: ctrl.environment, where: where(mb), verb: 'Scan', title: 'Scan the repository now?', what: 'Jenkins re-reads the repository and adds or removes branch jobs.', typed: prod ? jobLabel(mb) : undefined });
     if (!ok) return;
     try {
       await jenkinsApi.startBuild(ctrl.id, mb, {}, mb);
@@ -369,14 +403,15 @@
   // A build another module started (the IDE's Replay): open its job and follow it.
   $effect(() => {
     const p = jenkinsOpen.pending;
+    const cur = ctrl.id;
     if (!p) return;
     untrack(() => {
-      if (p.controller !== ctrl.id) {
+      if (p.controller !== cur) {
         if (controllers.some((c) => c.id === p.controller)) ctrlId = p.controller;
         else jenkinsOpen.take(p.controller);
         return;
       }
-      const req = jenkinsOpen.take(ctrl.id);
+      const req = jenkinsOpen.take(cur);
       if (req) void openRequest(req);
     });
   });
@@ -388,21 +423,6 @@
     if (req.number === undefined && req.queue_id !== undefined) void follow(req.job, req.queue_id);
     else if (req.number === undefined) replayedUnseen(req.job);
   }
-
-  // Replay needs Run/Replay of the controller's user: ask Jenkins once per open build.
-  const replayKey = $derived(selected && number !== null && mayBuild && job?.kind === 'pipeline' ? `${ctrl.id}|${selected}|${number}` : null);
-  $effect(() => {
-    const key = replayKey;
-    if (!key || replayable?.key === key) return;
-    const [id, full, n] = [ctrl.id, selected!, number!];
-    untrack(() => {
-      replayable = null;
-      jenkinsApi.replayPreview(id, full, n).then(
-        (p) => { if (replayKey === key) replayable = { key, can: p.can_replay, reason: p.reason }; },
-        (e) => { if (replayKey === key) replayable = { key, can: false, reason: loadErrorText(e) }; },
-      );
-    });
-  });
 
   function replayStarted(full: string, r: { queue_id?: number; number?: number }): void {
     void loadStatus();
@@ -421,6 +441,10 @@
     });
   }
 
+  function pickController(e: MouseEvent): void {
+    ctxMenu.show(e, controllers.map((c) => ({ label: c.name, icon: 'pipeline', checked: c.id === ctrl.id, hint: isProdEnv(c.environment) ? 'prod' : undefined, action: () => (ctrlId = c.id) })));
+  }
+
   const multibranch = $derived(selected && findJob(tree, parentOf(selected))?.kind === 'multibranch' ? parentOf(selected) : null);
 
   function more(): MenuItem[] {
@@ -428,17 +452,8 @@
     if (selected && view && mayBuild) {
       if (view.detail.building) items.push({ label: `Abort #${view.detail.number}…`, icon: 'stop', danger: true, action: () => void abort() });
       if (job?.kind === 'pipeline') items.push({ label: `Rebuild #${view.detail.number}…`, icon: 'refresh', action: () => void rebuild() });
-      if (job?.kind === 'pipeline') {
-        const r = replayable?.key === replayKey ? replayable : null;
-        // Still unknown: the dialog checks it again and says why not.
-        items.push({
-          label: `Replay #${view.detail.number}…`,
-          icon: 'play',
-          disabled: r ? !r.can : false,
-          title: r && !r.can ? r.reason : undefined,
-          action: () => (replayOpen = true),
-        });
-      }
+      // The dialog asks Jenkins whether its user may replay, and says why not.
+      if (job?.kind === 'pipeline') items.push({ label: `Replay #${view.detail.number}…`, icon: 'play', action: () => (replayOpen = true) });
     }
     if (multibranch && canEdit) items.push({ label: 'Scan repository now…', icon: 'refresh', action: () => void scan(multibranch) });
     if (selected) {
@@ -465,17 +480,17 @@
 </script>
 
 <div class="jk" class:prod data-testid="jenkins-console">
-  <PageHeader title="Jenkins" class="jk-topbar" {more}>
-    {#snippet titleContent()}
+  <PageHeader title="Jenkins" icon="pipeline" class="jk-topbar" {more}>
+    {#snippet badge()}
       {#if controllers.length > 1}
-        <select class="input ctl-sel" aria-label="Controller" value={ctrl.id} onchange={(e) => (ctrlId = e.currentTarget.value)} data-testid="jk-controller">
-          {#each controllers as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
-        </select>
+        <button type="button" class="btn small ghost ctl-pick" aria-haspopup="menu" aria-label="Controller: {ctrl.name}" title="Switch controller" onclick={pickController} data-testid="jk-controller">
+          <span class="ctl-name" dir="auto">{ctrl.name}</span><Icon name="chevronDown" size={12} />
+        </button>
       {:else}
-        <span data-testid="jk-controller-name">{ctrl.name}</span>
+        <span class="ctl-name" dir="auto" data-testid="jk-controller-name">{ctrl.name}</span>
       {/if}
+      <EnvBadge env={ctrl.environment} />
     {/snippet}
-    {#snippet badge()}<EnvBadge env={ctrl.environment} />{/snippet}
     {#snippet actions()}
       {#if mayBuild && job && !isContainer(job)}
         <button type="button" class="btn primary" onclick={startBuild} data-testid="jk-build-btn">{jobView?.parameters.length ? 'Build…' : 'Build'}</button>
@@ -487,7 +502,7 @@
     {#if treeLoading || (treeError && tree.length === 0)}
       <LoadState variant="page" empty what="the jobs on {ctrl.name}" loading={treeLoading} error={treeError} onretry={() => void loadTree(true)} />
     {:else}
-      <ListDetail module="jenkins" name="Jobs" open={phoneOpen} onback={() => (phoneOpen = false)} empty={tree.length === 0} title={selected ?? undefined}>
+      <ListDetail module="jenkins" name="Jobs" open={phoneOpen} onback={() => (phoneOpen = false)} empty={tree.length === 0} title={selected ? jobLabel(selected) : undefined}>
         {#snippet list()}
           <ListPane menu={() => [{ label: 'Refresh', icon: 'refresh', action: () => void loadTree() }]} testid="jk-jobs">
             {#snippet searchRow()}<input class="input" dir="auto" aria-label="Filter jobs" placeholder="Filter jobs…" bind:value={filter} />{/snippet}
@@ -497,7 +512,7 @@
                 <SideRow
                   tree
                   icon={ICONS[j.kind] ?? 'file'}
-                  title={j.name}
+                  title={jobLabel(j.name)}
                   depth={r.depth}
                   expanded={isContainer(j) ? open.has(j.full_name) || !!filter.trim() : undefined}
                   ontoggle={() => void expand(j)}
@@ -549,6 +564,9 @@
         {:else if !jobView}
           <LoadState variant="page" empty what={selected} loading />
         {:else}
+          {#if missed > 0 && view}
+            <p class="queued" title={missedError} use:announceShown={{ text: `Reconnecting to ${ctrl.name}` }} data-testid="jk-reconnecting"><span class="spinner" style:--spinner-size="12px" aria-hidden="true"></span> Reconnecting to {ctrl.name}… The build below is as of the last answer.</p>
+          {/if}
           {#if queued}
             <p class="queued" data-testid="jk-queued"><Icon name="clock" size={13} /> Queued: {queued.why ?? 'waiting for an executor'}</p>
           {/if}
@@ -614,10 +632,18 @@
   .jk.prod :global(.jk-topbar) {
     box-shadow: inset 0 2px 0 color-mix(in srgb, var(--danger) 60%, transparent);
   }
-  .ctl-sel {
-    max-width: 220px;
-    font: inherit;
-    font-weight: 600;
+  .ctl-pick {
+    max-width: 240px;
+  }
+  .ctl-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-dim);
+  }
+  .ctl-pick .ctl-name {
+    color: var(--text);
   }
   .strip {
     width: 100%;
