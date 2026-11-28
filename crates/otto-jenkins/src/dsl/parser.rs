@@ -925,9 +925,8 @@ impl<'a> P<'a> {
                         let before = self.i;
                         parts.push(self.expr());
                         self.skip_newlines();
-                        if self.is_op(",") {
-                            self.i += 1;
-                        } else if self.i == before && !self.closing() {
+                        // A comma, or a token nothing consumed: step over it.
+                        if self.is_op(",") || (self.i == before && !self.closing()) {
                             self.i += 1;
                         }
                     }
@@ -990,9 +989,7 @@ impl<'a> P<'a> {
                 items.push(a.value);
             }
             self.skip_newlines();
-            if self.is_op(",") {
-                self.i += 1;
-            } else if self.i == before && !self.closing() {
+            if self.is_op(",") || (self.i == before && !self.closing()) {
                 self.i += 1;
             }
         }

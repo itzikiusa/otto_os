@@ -93,7 +93,7 @@ impl StrLit {
     }
 
     /// The expression of one interpolation: `${a.b}` and `$a.b` → `a.b`.
-    pub fn interpolation_expr<'t>(span: Span, text: &'t str) -> &'t str {
+    pub fn interpolation_expr(span: Span, text: &str) -> &str {
         let s = span.of(text);
         s.strip_prefix("${")
             .and_then(|s| s.strip_suffix('}'))
