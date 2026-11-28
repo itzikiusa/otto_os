@@ -5,11 +5,11 @@
   // clamped into the window, height capped against window.innerHeight;
   // Esc, an outside click and Close return focus to the strip.
   import { untrack } from 'svelte';
-  import { dialogFocus } from '../../lib/dialogFocus';
-  import { ui } from '../../lib/stores/ui.svelte';
-  import Icon from '../../lib/components/Icon.svelte';
-  import type { JenkinsStatus } from '../../lib/api/types';
-  import { plural } from '../../lib/plural';
+  import { dialogFocus } from '../../../lib/dialogFocus';
+  import { ui } from '../../../lib/stores/ui.svelte';
+  import Icon from '../../../lib/components/Icon.svelte';
+  import type { JenkinsStatus } from '../../../lib/api/types';
+  import { plural } from '../../../lib/plural';
 
   interface Props {
     status: JenkinsStatus;

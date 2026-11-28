@@ -1,35 +1,37 @@
 <script lang="ts">
-  // Controllers dialog (design jenkins-devops.md §4 "Layer 4"): list, add,
+  // The CI page's connections dialog for its Jenkins provider (../providers.ts;
+  // design jenkins-devops.md §4 "Layer 4"): list, add,
   // edit, remove and test Jenkins controllers. The API token goes straight to
   // the daemon (Keychain) and is never shown again; Test reports the version,
   // the user Jenkins authenticated and what that user may do. A failed test
   // shows inline with Retry. Admins manage; everyone with View may test.
   import { untrack } from 'svelte';
-  import Modal from '../../lib/components/Modal.svelte';
-  import EmptyState from '../../lib/components/EmptyState.svelte';
-  import EnvBadge from '../../lib/components/EnvBadge.svelte';
-  import Icon from '../../lib/components/Icon.svelte';
-  import LoadState from '../../lib/components/LoadState.svelte';
-  import { announceShown } from '../../lib/announce.svelte';
-  import { radioKey } from '../../lib/radioKey';
-  import { auth } from '../../lib/stores/auth.svelte';
-  import { confirmer } from '../../lib/confirm.svelte';
-  import { toasts } from '../../lib/toast.svelte';
-  import { loadErrorText } from '../../lib/loadError';
-  import { jenkinsApi } from '../../lib/api/jenkins';
-  import type { Environment, JenkinsController, JenkinsProof, JenkinsTestResp } from '../../lib/api/types';
+  import Modal from '../../../lib/components/Modal.svelte';
+  import EmptyState from '../../../lib/components/EmptyState.svelte';
+  import EnvBadge from '../../../lib/components/EnvBadge.svelte';
+  import Icon from '../../../lib/components/Icon.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
+  import { announceShown } from '../../../lib/announce.svelte';
+  import { radioKey } from '../../../lib/radioKey';
+  import { auth } from '../../../lib/stores/auth.svelte';
+  import { confirmer } from '../../../lib/confirm.svelte';
+  import { toasts } from '../../../lib/toast.svelte';
+  import { loadErrorText } from '../../../lib/loadError';
+  import { jenkinsApi } from '../../../lib/api/jenkins';
+  import type { Environment, JenkinsController, JenkinsProof, JenkinsTestResp } from '../../../lib/api/types';
 
   interface Props {
-    controllers: JenkinsController[];
+    /** The CI page's Jenkins connections (providers.ts list). */
+    connections: JenkinsController[];
     /** Open straight on the Add form. */
     startAdding?: boolean;
     onchange: () => void;
     onclose: () => void;
   }
-  let { controllers, startAdding = false, onchange, onclose }: Props = $props();
+  let { connections: controllers, startAdding = false, onchange, onclose }: Props = $props();
 
   const ENVS: Environment[] = ['dev', 'staging', 'prod'];
-  const canAdmin = $derived(auth.can('jenkins', 'admin'));
+  const canAdmin = $derived(auth.can('ci', 'admin'));
 
   // null = the list; 'new' = add form; a controller = edit form.
   let editing = $state<JenkinsController | 'new' | null>(untrack(() => (startAdding ? 'new' : null)));
@@ -142,19 +144,19 @@
   const proofLabel = (p: JenkinsProof): string => (p === 'yes' ? 'yes' : p === 'no' ? 'no' : 'not proven');
 </script>
 
-<Modal title={editing === null ? 'Jenkins controllers' : editing === 'new' ? 'Add controller' : 'Edit controller'} width={600} {onclose}>
+<Modal title={editing === null ? 'CI connections' : editing === 'new' ? 'Add connection' : 'Edit connection'} width={600} {onclose}>
   <div class="jc" data-testid="jenkins-controllers">
     {#if editing === null}
       {#if controllers.length === 0}
         <EmptyState
           icon="pipeline"
-          title="No controller is connected"
+          title="No CI connection yet"
           body="Add a Jenkins controller with a user and an API token."
-          actionLabel={canAdmin ? 'Add controller' : undefined}
+          actionLabel={canAdmin ? 'Add connection' : undefined}
           onaction={canAdmin ? () => openForm('new') : undefined}
         />
       {:else}
-        <ul class="list" aria-label="Controllers">
+        <ul class="list" aria-label="Connections">
           {#each controllers as c (c.id)}
             {@const t = tests[c.id]}
             <li class="jc-row" data-testid="jenkins-controller-row">
@@ -193,7 +195,11 @@
         </ul>
       {/if}
     {:else}
-      <p class="hint" data-testid="jenkins-shared-note">Everyone with Jenkins access in this Otto can use this controller with this token: View can read, Edit can build.</p>
+      <div class="field">
+        <span class="field-label">Provider</span>
+        <span class="provider" data-testid="ci-provider">Jenkins</span>
+      </div>
+      <p class="hint" data-testid="jenkins-shared-note">Everyone with CI access in this Otto can use this controller with this token: View can read, Edit can build.</p>
       <div class="field">
         <label for="jc-name">Name</label>
         <input id="jc-name" class="input" dir="auto" bind:value={name} placeholder="ci-prod" />
@@ -246,7 +252,7 @@
       <span class="spacer"></span>
       <button type="button" class="btn" onclick={onclose}>Done</button>
       {#if canAdmin && controllers.length > 0}
-        <button type="button" class="btn primary" onclick={() => openForm('new')}>Add controller</button>
+        <button type="button" class="btn primary" onclick={() => openForm('new')}>Add connection</button>
       {/if}
     {:else}
       <button type="button" class="btn ghost" disabled={busy} onclick={() => (editing = null)}>Back</button>
@@ -263,6 +269,9 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+  .provider {
+    font-size: var(--fs-m);
   }
   .list {
     list-style: none;

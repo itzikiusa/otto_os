@@ -6,8 +6,8 @@
   // into view; without it (onselect absent) the boxes are plain. Status is an
   // icon and a word in the accessible name, never colour alone. A graph wider
   // than its pane fades at the edge it scrolls to (as the shared Tabs strip).
-  import Icon, { type IconName } from '../../lib/components/Icon.svelte';
-  import type { JenkinsStage } from '../../lib/api/types';
+  import Icon, { type IconName } from '../../../lib/components/Icon.svelte';
+  import type { JenkinsStage } from '../../../lib/api/types';
   import { durationText, stageStatus } from './jenkinsModel';
 
   interface Props {

@@ -80,12 +80,12 @@ export function openIdeTabContextMenu(
   ];
   // A Jenkinsfile: replay the buffer on the project's controller (design §4 layer 3).
   if (isJenkinsfilePath(tab.path) && ide.target.kind === 'local') {
-    const may = auth.can('jenkins', 'edit');
+    const may = auth.can('ci', 'edit');
     items.push({ separator: true }, {
       label: 'Try on controller (Replay)…',
       icon: 'pipeline',
       disabled: !may,
-      title: may ? 'Run this buffer on the Jenkins controller without a commit' : 'Your Otto role may not start Jenkins builds (jenkins:Edit)',
+      title: may ? 'Run this buffer on the Jenkins controller without a commit' : 'Your Otto role may not start Jenkins builds (CI: Edit)',
       action: () => void import('../jenkins/ideJenkinsReplay').then((m) => m.tryOnController(tab.path)),
     });
   }

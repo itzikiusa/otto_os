@@ -1,65 +1,69 @@
 <script lang="ts">
-  // The Jenkins console (design jenkins-devops.md §3 "Jenkins page", layer 4):
-  // a controller picker, the job tree in the shared list pane with the
+  // The Jenkins console (design jenkins-devops.md §3 "Jenkins page", layer 4),
+  // the CI page's Jenkins provider (../providers.ts; the page shell CiPage
+  // owns which controller is selected and its switcher): the job tree in the shared list pane with the
   // "Queue n · Agents x/y online" strip, and the build page. Opens on the
   // most recent failed or running build of the controller. Build / Abort /
   // Rebuild confirm first (decision 8; a prod controller asks for the typed
-  // job name) and appear only when the Otto user has jenkins:Edit AND the
+  // job name) and appear only when the Otto user has CI: Edit AND the
   // controller's Jenkins user may build the job.
-  import { untrack } from 'svelte';
+  import { untrack, type Snippet } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
-  import PageHeader from '../../lib/components/PageHeader.svelte';
-  import PageBody from '../../lib/components/PageBody.svelte';
-  import EmptyState from '../../lib/components/EmptyState.svelte';
-  import LoadState from '../../lib/components/LoadState.svelte';
-  import EnvBadge from '../../lib/components/EnvBadge.svelte';
-  import Icon, { type IconName } from '../../lib/components/Icon.svelte';
-  import ListDetail from '../../lib/components/side/ListDetail.svelte';
-  import ListPane from '../../lib/components/side/ListPane.svelte';
-  import SideRow from '../../lib/components/side/SideRow.svelte';
-  import type { GlyphStatus } from '../../lib/components/StatusGlyph.svelte';
-  import type { MenuItem } from '../../lib/contextmenu.svelte';
-  import { auth } from '../../lib/stores/auth.svelte';
-  import { loadErrorText } from '../../lib/loadError';
-  import { recallSelection, rememberSelection } from '../../lib/lastSelection';
-  import { confirmProd, isProdEnv } from '../../lib/confirmProd';
-  import { toasts } from '../../lib/toast.svelte';
-  import { toastError } from '../../lib/toastError';
-  import { copyWithToast } from '../../lib/clipboard';
-  import { openExternal } from '../../lib/external';
-  import { announce, announceShown } from '../../lib/announce.svelte';
-  import { pollWhileVisible } from '../../lib/poll';
-  import { viewport } from '../../lib/stores/viewport.svelte';
-  import { rel } from '../../lib/stores/now.svelte';
-  import { jenkinsApi } from '../../lib/api/jenkins';
-  import type { JenkinsBuildView, JenkinsController, JenkinsJob, JenkinsJobView, JenkinsQueueState, JenkinsStage, JenkinsStatus } from '../../lib/api/types';
+  import PageHeader from '../../../lib/components/PageHeader.svelte';
+  import PageBody from '../../../lib/components/PageBody.svelte';
+  import EmptyState from '../../../lib/components/EmptyState.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
+  import EnvBadge from '../../../lib/components/EnvBadge.svelte';
+  import Icon, { type IconName } from '../../../lib/components/Icon.svelte';
+  import ListDetail from '../../../lib/components/side/ListDetail.svelte';
+  import ListPane from '../../../lib/components/side/ListPane.svelte';
+  import SideRow from '../../../lib/components/side/SideRow.svelte';
+  import type { GlyphStatus } from '../../../lib/components/StatusGlyph.svelte';
+  import type { MenuItem } from '../../../lib/contextmenu.svelte';
+  import { auth } from '../../../lib/stores/auth.svelte';
+  import { loadErrorText } from '../../../lib/loadError';
+  import { recallSelection, rememberSelection } from '../../../lib/lastSelection';
+  import { confirmProd, isProdEnv } from '../../../lib/confirmProd';
+  import { toasts } from '../../../lib/toast.svelte';
+  import { toastError } from '../../../lib/toastError';
+  import { copyWithToast } from '../../../lib/clipboard';
+  import { openExternal } from '../../../lib/external';
+  import { announce, announceShown } from '../../../lib/announce.svelte';
+  import { pollWhileVisible } from '../../../lib/poll';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
+  import { rel } from '../../../lib/stores/now.svelte';
+  import { jenkinsApi } from '../../../lib/api/jenkins';
+  import type { JenkinsBuildView, JenkinsController, JenkinsJob, JenkinsJobView, JenkinsQueueState, JenkinsStage, JenkinsStatus } from '../../../lib/api/types';
   import BuildPage from './BuildPage.svelte';
   import ParamsModal from './ParamsModal.svelte';
   import QueuePopover from './QueuePopover.svelte';
   import { buildStatus, findJob, isContainer, jobLabel, keepLoaded, landingStage, openingJob, parentOf, visibleRows } from './jenkinsModel';
-  import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import { jenkinsOpen, type JenkinsOpenRequest } from '../../lib/jenkins/jenkinsOpen.svelte';
+  import { lazyComponent } from '../../../lib/lazy-component.svelte';
+  import { jenkinsOpen, type JenkinsOpenRequest } from '../../../lib/jenkins/jenkinsOpen.svelte';
 
   // Replay (design §4 layer 3) and Diagnose (layer 4) load as their own chunks.
-  const Replay = lazyComponent(() => import('../../lib/jenkins/ReplayModal.svelte'));
+  const Replay = lazyComponent(() => import('../../../lib/jenkins/ReplayModal.svelte'));
   const Diagnose = lazyComponent(() => import('./JenkinsDiagnoseAside.svelte'));
 
   interface Props {
-    controllers: JenkinsController[];
+    /** The CI page's Jenkins connections (providers.ts list). */
+    connections: JenkinsController[];
+    /** The selected controller's id (the page shell keeps it). */
+    selected: string;
+    onselect: (id: string) => void;
     onmanage: () => void;
+    /** The page's connection switcher, shown in this header (not on a phone). */
+    switcher?: Snippet;
   }
-  let { controllers, onmanage }: Props = $props();
+  let { connections: controllers, selected: ctrlId, onselect, onmanage, switcher }: Props = $props();
 
   const hidden = () => document.visibilityState === 'hidden';
-  // svelte-ignore state_referenced_locally
-  let ctrlId = $state(recallSelection('jenkins.controller') ?? controllers[0].id);
   const ctrl = $derived(controllers.find((c) => c.id === ctrlId) ?? controllers[0]);
   /** The controller's id alone: a reload of the list (a save in the
    *  Controllers dialog) gives `ctrl` a new object, which must not start over. */
   const ctrlKey = $derived(ctrl.id);
   const prod = $derived(isProdEnv(ctrl.environment));
-  const canEdit = $derived(auth.can('jenkins', 'edit'));
+  const canEdit = $derived(auth.can('ci', 'edit'));
 
   let tree = $state<JenkinsJob[]>([]);
   let treeLoading = $state(true);
@@ -101,7 +105,6 @@
   $effect(() => {
     const id = ctrlKey;
     untrack(() => {
-      rememberSelection('jenkins.controller', id);
       tree = [];
       selected = null;
       jobView = null;
@@ -412,7 +415,7 @@
     if (!p) return;
     untrack(() => {
       if (p.controller !== cur) {
-        if (controllers.some((c) => c.id === p.controller)) ctrlId = p.controller;
+        if (controllers.some((c) => c.id === p.controller)) onselect(p.controller);
         else jenkinsOpen.take(p.controller);
         return;
       }
@@ -446,10 +449,6 @@
     });
   }
 
-  function pickController(e: MouseEvent): void {
-    ctxMenu.show(e, controllers.map((c) => ({ label: c.name, icon: 'pipeline', checked: c.id === ctrl.id, hint: isProdEnv(c.environment) ? 'prod' : undefined, action: () => (ctrlId = c.id) })));
-  }
-
   const multibranch = $derived(selected && findJob(tree, parentOf(selected))?.kind === 'multibranch' ? parentOf(selected) : null);
 
   function more(): MenuItem[] {
@@ -470,9 +469,9 @@
     if (items.length) items.push({ separator: true });
     // A phone's one header row has no room for the switcher: it is here.
     if (viewport.navDrawer && controllers.length > 1) {
-      items.push({ label: 'Controller', icon: 'pipeline', hint: ctrl.name, children: controllers.map((c) => ({ label: c.name, checked: c.id === ctrl.id, action: () => (ctrlId = c.id) })) });
+      items.push({ label: 'Connection', icon: 'pipeline', hint: ctrl.name, children: controllers.map((c) => ({ label: c.name, checked: c.id === ctrl.id, action: () => onselect(c.id) })) });
     }
-    items.push({ label: 'Controllers…', icon: 'pipeline', action: onmanage });
+    items.push({ label: 'Connections…', icon: 'pipeline', action: onmanage });
     return items;
   }
 
@@ -491,17 +490,10 @@
 </script>
 
 <div class="jk" class:prod data-testid="jenkins-console">
-  <PageHeader title="Jenkins" icon="pipeline" class="jk-topbar" {more}>
+  <PageHeader title="CI" icon="pipeline" class="jk-topbar" {more}>
     {#snippet badge()}
-      {#if viewport.navDrawer}
-        <!-- A phone: the switcher is under ⋯, the title keeps the room. -->
-      {:else if controllers.length > 1}
-        <button type="button" class="btn small ghost ctl-pick" aria-haspopup="menu" aria-label="Controller: {ctrl.name}" title="Switch controller" onclick={pickController} data-testid="jk-controller">
-          <span class="ctl-name" dir="auto">{ctrl.name}</span><Icon name="chevronDown" size={12} />
-        </button>
-      {:else}
-        <span class="ctl-name" dir="auto" data-testid="jk-controller-name">{ctrl.name}</span>
-      {/if}
+      <!-- A phone: the switcher is under ⋯, the title keeps the room. -->
+      {#if !viewport.navDrawer}{@render switcher?.()}{/if}
       <EnvBadge env={ctrl.environment} />
     {/snippet}
     {#snippet actions()}
@@ -644,19 +636,6 @@
   }
   .jk.prod :global(.jk-topbar) {
     box-shadow: inset 0 2px 0 color-mix(in srgb, var(--danger) 60%, transparent);
-  }
-  .ctl-pick {
-    max-width: 240px;
-  }
-  .ctl-name {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--text-dim);
-  }
-  .ctl-pick .ctl-name {
-    color: var(--text);
   }
   .strip {
     width: 100%;

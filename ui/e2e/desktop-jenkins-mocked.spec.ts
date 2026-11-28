@@ -153,11 +153,13 @@ test.afterEach(() => {
 
 test('a matrix build: duplicate test cases and commits render, the nested failing cell is drawn and selected', async ({ page }) => {
   const w = await standIn(page);
+  // The 0.7.1-rc.1 route still lands: the hash becomes #/ci.
   await openPage(page, 'jenkins');
+  await expect(page).toHaveURL(/#\/ci$/);
   const build = page.getByTestId('jk-build');
   await expect(build).toHaveAttribute('data-number', '7', { timeout: 20_000 });
-  // The page title is Jenkins; the controller is the switcher beside it.
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText(/Jenkins/);
+  // The page title is CI; the controller is the connection switcher beside it.
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText(/^CI/);
   await expect(page.getByTestId('jk-controller')).toContainText('ci-dev');
   // Two levels down: Matrix › OS=linux › Build has its own box, and the log landed on it.
   await expect(page.locator('[data-testid="jk-stage"][data-stage="Build"]')).toHaveCount(2);
@@ -179,7 +181,7 @@ test('a matrix build: duplicate test cases and commits render, the nested failin
 
 test('a branch name shows decoded and filters by its real name', async ({ page }) => {
   await standIn(page);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await expect(page.getByTestId('jk-build')).toBeVisible({ timeout: 20_000 });
   await page.getByTestId('jk-job-team/svc').click();
   const row = page.getByTestId('jk-job-team/svc/feature%2Fx');
@@ -192,7 +194,7 @@ test('a branch name shows decoded and filters by its real name', async ({ page }
 
 test('Stage View only: plain stage boxes, no per-stage switch, and why', async ({ page }) => {
   await standIn(page);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await expect(page.getByTestId('jk-build')).toBeVisible({ timeout: 20_000 });
   await page.getByTestId('jk-job-team/legacy').click();
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '2');
@@ -209,7 +211,7 @@ test('Stage View only: plain stage boxes, no per-stage switch, and why', async (
 
 test('a failed refresh of a running build keeps its view, says reconnecting, and recovers', async ({ page }) => {
   const w = await standIn(page);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await expect(page.getByTestId('jk-build')).toBeVisible({ timeout: 20_000 });
   await page.getByTestId('jk-job-team/run').click();
   const build = page.getByTestId('jk-build');
@@ -230,7 +232,7 @@ test('a failed refresh of a running build keeps its view, says reconnecting, and
 
 test('a job four levels deep keeps its row and Build after its build finishes', async ({ page }) => {
   const w = await standIn(page);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await expect(page.getByTestId('jk-build')).toBeVisible({ timeout: 20_000 });
   await page.getByTestId('jk-job-org').click();
   await page.getByTestId('jk-job-org/team').click();
@@ -247,12 +249,12 @@ test('a job four levels deep keeps its row and Build after its build finishes', 
 
 test('saving in the Controllers dialog keeps the open build', async ({ page }) => {
   const w = await standIn(page);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '7', { timeout: 20_000 });
   await page.getByTestId('jk-job-team/legacy').click();
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '2');
   await page.getByRole('button', { name: 'More actions' }).click();
-  await page.getByRole('menuitem', { name: 'Controllers…' }).click();
+  await page.getByRole('menuitem', { name: 'Connections…' }).click();
   const dlg = page.getByTestId('jenkins-controllers');
   await dlg.getByRole('button', { name: 'Edit ci-dev' }).click();
   await page.getByTestId('jenkins-save').click();
@@ -270,7 +272,7 @@ test('a controller switch closes Diagnose; a hand-off for another controller ope
   // Wide enough for Diagnose to sit beside the build (narrower, it is a sheet over the header).
   await page.setViewportSize({ width: 1800, height: 1000 });
   const w = await standIn(page);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '7', { timeout: 20_000 });
   await page.getByTestId('jk-diagnose-btn').click();
   await expect(page.getByTestId('jk-diagnose')).toBeVisible();
@@ -295,9 +297,39 @@ test('a controller switch closes Diagnose; a hand-off for another controller ope
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '7', { timeout: 20_000 });
 });
 
+test('the CI page: the switcher names each connection’s provider, Add connection shows it, a phone keeps the title', async ({ page }) => {
+  await standIn(page);
+  await openPage(page, 'ci');
+  await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '7', { timeout: 20_000 });
+  await shot(page, 'ci-page');
+  await page.getByTestId('jk-controller').click();
+  await expect(page.getByRole('menuitemcheckbox', { name: /ci-prod/ })).toContainText('Jenkins · prod');
+  await expect(page.getByRole('menuitemcheckbox', { name: /ci-dev/ })).toContainText('Jenkins');
+  await shot(page, 'ci-switcher');
+  await page.getByRole('menuitem', { name: 'Add connection…' }).click();
+  const dlg = page.getByRole('dialog', { name: 'Add connection' });
+  await expect(dlg.getByTestId('ci-provider')).toHaveText('Jenkins');
+  await shot(page, 'ci-add-connection');
+  await page.keyboard.press('Escape');
+  await expect(dlg).toBeHidden();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText(/^CI/);
+  await shot(page, 'ci-phone');
+});
+
+test('no connection yet: the CI empty state offers Add connection', async ({ page }) => {
+  await standIn(page);
+  await page.route('**/api/v1/jenkins/controllers', (route) => route.fulfill({ json: [] }));
+  await openPage(page, 'ci');
+  await expect(page.getByText('No CI connection yet')).toBeVisible({ timeout: 20_000 });
+  await shot(page, 'ci-empty');
+  await page.getByRole('button', { name: 'Add connection' }).click();
+  await expect(page.getByRole('dialog', { name: 'Add connection' }).getByTestId('ci-provider')).toHaveText('Jenkins');
+});
+
 test('a parameter kind Otto cannot fill is shown, not sent; Cancel on the confirmation keeps the form', async ({ page }) => {
   const w = await standIn(page);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await expect(page.getByTestId('jk-build')).toBeVisible({ timeout: 20_000 });
   await page.getByTestId('jk-job-team/legacy').click();
   await page.getByTestId('jk-build-btn').click();

@@ -13,7 +13,7 @@ import { isEmbedded } from './desktop';
 import { captureRoomInvite } from './rooms/invites';
 import { parsePairRoute, savePairState } from './phonePair';
 import { activeNavId, moduleHome } from './sidebar';
-import { ephemeralHash as ephemeralRoute, knownHash, parseResumePoints } from './routeKeys';
+import { ephemeralHash as ephemeralRoute, knownHash, parseResumePoints, renamedRoute } from './routeKeys';
 
 // ---------------------------------------------------------------------------
 // Share-token in-memory store (Task 3.1)
@@ -233,7 +233,13 @@ class Router {
 
   /** The hash as route segments (and the share/room-invite token capture). */
   private read(): string[] {
-    const raw = window.location.hash.replace(/^#\/?/, '');
+    let raw = window.location.hash.replace(/^#\/?/, '');
+    // A renamed module's old route (`#/jenkins` → `#/ci`) lands on its page.
+    const renamed = renamedRoute(raw);
+    if (renamed !== null) {
+      raw = renamed;
+      history.replaceState(null, '', '#/' + raw);
+    }
     let parts = raw === '' ? [] : raw.split('/').map(safeDecode);
 
     // `#/room/<id>/<invite>[/<sha256>]` — the optional pinned-certificate

@@ -1,9 +1,9 @@
 // Pure helpers of the Jenkins console (no Svelte, no I/O): the job tree's
 // visible rows, the build the page opens on, the stage the log lands on,
 // status words, and the capped log buffer (design jenkins-devops.md §3, §6).
-import type { JenkinsBuildSummary, JenkinsJob, JenkinsStage } from '../../lib/api/types';
-import type { StatusInfo } from '../../lib/status';
-import { jobLabel } from '../../lib/jenkins/replayModel.ts';
+import type { JenkinsBuildSummary, JenkinsJob, JenkinsStage } from '../../../lib/api/types';
+import type { StatusInfo } from '../../../lib/status';
+import { jobLabel } from '../../../lib/jenkins/replayModel.ts';
 
 export { jobLabel };
 

@@ -8,13 +8,25 @@
 export const PAGE_ROUTES: readonly string[] = [
   'agents', 'threads', 'home', 'ide', 'git', 'connections', 'database', 'vault', 'workbench', 'api', 'rooms', 'workflows',
   'scheduled-tasks', 'personal-agents', 'loops', 'product', 'design', 'canvas', 'browser', 'mcp',
-  'brokers', 'kubernetes', 'containers', 'jenkins', 'aws', 'insights', 'usage', 'skills-eval', 'settings', 'walkthroughs',
+  'brokers', 'kubernetes', 'containers', 'ci', 'aws', 'insights', 'usage', 'skills-eval', 'settings', 'walkthroughs',
   'plugin', 'snip',
 ];
 
 /** Routes handled outside the page map: the default route, the root App's
  *  own views (share, bar, tray, rooms, pairing), aliases and redirects. */
-const OTHER_ROUTES: readonly string[] = ['', 's', 'bar', 'tray', 'clipboard', 'room', 'room-host', 'pair', 'projects'];
+const OTHER_ROUTES: readonly string[] = ['', 's', 'bar', 'tray', 'clipboard', 'room', 'room-host', 'pair', 'projects', 'jenkins'];
+
+/** A renamed module's old first segment → its new one; the router rewrites
+ *  such a hash in place, so an old link, saved route or resume point lands. */
+const RENAMED = new Map([['jenkins', 'ci']]);
+
+/** `raw` (a hash without `#/`) under the module's current name, or null when
+ *  its first segment was never renamed: `jenkins/x?y` → `ci/x?y`. */
+export function renamedRoute(raw: string): string | null {
+  const m = /^([^/?]*)(.*)$/s.exec(raw);
+  const to = m ? RENAMED.get(m[1]) : undefined;
+  return to && m ? to + m[2] : null;
+}
 
 const KNOWN = new Set([...PAGE_ROUTES, ...OTHER_ROUTES]);
 

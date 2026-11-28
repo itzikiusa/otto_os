@@ -12,21 +12,21 @@
   // "Try on controller (Replay)…". The agent gets text, never a Jenkins
   // credential, and its own session credential cannot build or replay.
   import { untrack } from 'svelte';
-  import DetailPane from '../../lib/components/side/DetailPane.svelte';
-  import LoadState from '../../lib/components/LoadState.svelte';
-  import Icon from '../../lib/components/Icon.svelte';
-  import { confirmer } from '../../lib/confirm.svelte';
-  import { loadErrorText } from '../../lib/loadError';
-  import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import { loadRuntimeThreadView, openInThreads, type RuntimeEmbedDraft, type RuntimeEmbedStatus } from '../../lib/runtimeThreadPort';
-  import { ws } from '../../lib/stores/workspace.svelte';
-  import { git } from '../../lib/stores/git.svelte';
-  import { gitApi } from '../../lib/api/git';
-  import { jenkinsApi } from '../../lib/api/jenkins';
-  import type { JenkinsController, Repo, RuntimeAccessMode } from '../../lib/api/types';
-  import { openIdeThread } from '../../lib/ideOpenThread';
-  import { plural } from '../../lib/plural';
-  import { diagnosePrompt, jobLabel, normalizeRemote, type DiagnoseFile } from '../../lib/jenkins/replayModel';
+  import DetailPane from '../../../lib/components/side/DetailPane.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
+  import Icon from '../../../lib/components/Icon.svelte';
+  import { confirmer } from '../../../lib/confirm.svelte';
+  import { loadErrorText } from '../../../lib/loadError';
+  import { lazyComponent } from '../../../lib/lazy-component.svelte';
+  import { loadRuntimeThreadView, openInThreads, type RuntimeEmbedDraft, type RuntimeEmbedStatus } from '../../../lib/runtimeThreadPort';
+  import { ws } from '../../../lib/stores/workspace.svelte';
+  import { git } from '../../../lib/stores/git.svelte';
+  import { gitApi } from '../../../lib/api/git';
+  import { jenkinsApi } from '../../../lib/api/jenkins';
+  import type { JenkinsController, Repo, RuntimeAccessMode } from '../../../lib/api/types';
+  import { openIdeThread } from '../../../lib/ideOpenThread';
+  import { plural } from '../../../lib/plural';
+  import { diagnosePrompt, jobLabel, normalizeRemote, type DiagnoseFile } from '../../../lib/jenkins/replayModel';
 
   interface Props {
     controller: JenkinsController;

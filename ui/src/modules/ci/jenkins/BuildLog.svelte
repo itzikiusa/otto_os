@@ -4,12 +4,12 @@
   // (VirtualList), at most the visible window + 2,000 lines kept, following
   // the end while the reader is at the bottom.
   import { untrack } from 'svelte';
-  import VirtualList from '../../lib/components/VirtualList.svelte';
-  import LoadState from '../../lib/components/LoadState.svelte';
-  import { jenkinsApi } from '../../lib/api/jenkins';
-  import { loadErrorText } from '../../lib/loadError';
-  import { openExternal } from '../../lib/external';
-  import type { JenkinsStage } from '../../lib/api/types';
+  import VirtualList from '../../../lib/components/VirtualList.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
+  import { jenkinsApi } from '../../../lib/api/jenkins';
+  import { loadErrorText } from '../../../lib/loadError';
+  import { openExternal } from '../../../lib/external';
+  import type { JenkinsStage } from '../../../lib/api/types';
   import { acquireFeed, releaseFeed, type BuildFeed } from './buildFeed.svelte';
   import { logRows, stageStatus, stripAnsi } from './jenkinsModel';
 

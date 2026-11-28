@@ -1,9 +1,9 @@
-// Jenkins console model (modules/jenkins/jenkinsModel.ts): the tree's
+// Jenkins console model (modules/ci/jenkins/jenkinsModel.ts): the tree's
 // visible rows, the job the page opens on, the stage the log lands on, the
 // capped log buffer.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendLog, emptyLog, jobLabel, keepLoaded, landingStage, logRows, openingJob, stripAnsi, visibleRows, buildStatus } from '../src/modules/jenkins/jenkinsModel.ts';
+import { appendLog, emptyLog, jobLabel, keepLoaded, landingStage, logRows, openingJob, stripAnsi, visibleRows, buildStatus } from '../src/modules/ci/jenkins/jenkinsModel.ts';
 import type { JenkinsJob, JenkinsStage } from '../src/lib/api/types/jenkins.ts';
 
 const job = (full: string, kind: JenkinsJob['kind'], extra: Partial<JenkinsJob> = {}): JenkinsJob => ({

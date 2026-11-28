@@ -5,8 +5,8 @@
   // Credentials, plugin kinds): it shows read-only with its default.
   // Submitting hands the values to the console, which asks the confirmation
   // (decision 8) before anything is sent; the form stays open until then.
-  import Modal from '../../lib/components/Modal.svelte';
-  import type { JenkinsParamDef } from '../../lib/api/types';
+  import Modal from '../../../lib/components/Modal.svelte';
+  import type { JenkinsParamDef } from '../../../lib/api/types';
 
   interface Props {
     job: string;

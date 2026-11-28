@@ -1054,7 +1054,7 @@ IDE and `⌘K` opens the app's command bar, so a `⌘K V` chord can't exist.
   `.hcl`), `.diff` / `.patch`, PowerShell, `.bat` / `.cmd`, and lock files that
   are TOML (`Cargo.lock`, `poetry.lock`, `uv.lock`), YAML (`yarn.lock`) or JSON.
   XML-family files (`.plist`, `.xsd`, `.csproj`…) use the HTML grammar,
-  `.groovy` / `Jenkinsfile` the Groovy mode (local projects also get Otto's own Jenkinsfile language server, see `jenkins.md`), Svelte / Vue the HTML one. A file with
+  `.groovy` / `Jenkinsfile` the Groovy mode (local projects also get Otto's own Jenkinsfile language server, see `ci.md`), Svelte / Vue the HTML one. A file with
   no known name whose first lines read like `key = value`, `[section]` and
   `# comments` (or YAML, JSON, a shebang) is sniffed and coloured as such.
 - **Structure** lists a `.properties` file's keys (dotted keys grouped by their

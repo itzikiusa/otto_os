@@ -3,20 +3,20 @@
   // cause, branch / commit, parameters), the stage graph (parallel branches
   // stacked), then Log · Tests · Artefacts · Changes. A failed build opens
   // on its failing stage's log (the console picks the stage).
-  import StatusBadge from '../../lib/components/StatusBadge.svelte';
-  import Badge from '../../lib/components/Badge.svelte';
-  import Tabs from '../../lib/components/Tabs.svelte';
-  import LoadState from '../../lib/components/LoadState.svelte';
-  import Icon from '../../lib/components/Icon.svelte';
-  import { authedBlobUrl } from '../../lib/api/client';
-  import { downloadBlobUrl } from '../../lib/downloadBlob';
-  import { toastError } from '../../lib/toastError';
-  import { jenkinsApi } from '../../lib/api/jenkins';
-  import type { JenkinsBuildSummary, JenkinsBuildView, JenkinsStage } from '../../lib/api/types';
+  import StatusBadge from '../../../lib/components/StatusBadge.svelte';
+  import Badge from '../../../lib/components/Badge.svelte';
+  import Tabs from '../../../lib/components/Tabs.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
+  import Icon from '../../../lib/components/Icon.svelte';
+  import { authedBlobUrl } from '../../../lib/api/client';
+  import { downloadBlobUrl } from '../../../lib/downloadBlob';
+  import { toastError } from '../../../lib/toastError';
+  import { jenkinsApi } from '../../../lib/api/jenkins';
+  import type { JenkinsBuildSummary, JenkinsBuildView, JenkinsStage } from '../../../lib/api/types';
   import StageGraph from './StageGraph.svelte';
   import BuildLog from './BuildLog.svelte';
   import { buildStatus, durationText } from './jenkinsModel';
-  import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { ctxMenu } from '../../../lib/contextmenu.svelte';
 
   interface Props {
     controller: string;
