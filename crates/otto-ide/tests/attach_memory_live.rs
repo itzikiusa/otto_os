@@ -524,6 +524,38 @@ async fn live_attach_native_by_pid_and_core_file() {
         Some(json!({ "action": "stop" })),
     )
     .await;
+
+    // Without the executable: the debugger finds it where the core says it ran.
+    let sid = start(
+        &app,
+        &ws,
+        "cpp",
+        json!({ "program": "", "cwd": ws, "core_file": core }),
+        (&src, 6),
+    )
+    .await;
+    let s = wait_state(&app, &sid, &["paused"]).await;
+    let frames: Vec<String> = s["stack_frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| format!("{}@{}", f["name"].as_str().unwrap_or(""), f["line"]))
+        .collect();
+    println!(
+        "native core, no executable: adapter={} frames={frames:?}",
+        s["adapter"]
+    );
+    assert!(
+        frames.iter().any(|f| f.starts_with("tick")),
+        "core frames without the executable {frames:?}"
+    );
+    let _ = send_json(
+        &app,
+        Method::POST,
+        &format!("/ide/debug/sessions/{sid}/command"),
+        Some(json!({ "action": "stop" })),
+    )
+    .await;
 }
 
 async fn read_hex(app: &Router, sid: &str, mref: &str, count: u32, label: &str) -> String {
