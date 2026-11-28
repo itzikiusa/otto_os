@@ -85,7 +85,7 @@ zero-rebuild **runtime IDE plugins**.
     (system, Xcode/CLT, python.org, Homebrew, pyenv/uv/mise/asdf/rye/conda,
     Otto toolchains).
   - **Language servers that run project code.** `zls` (runs `build.zig`),
-    `kotlin-language-server` (imports the Gradle / Maven build), the
+    `kotlin-lsp` / `kotlin-language-server` (import the Gradle / Maven build), the
     standalone `vue-language-server` (loads the plugins the project's
     `tsconfig.json` names) and the .NET servers `csharp-ls` / `fsautocomplete`
     (load the MSBuild project, whose design-time build runs its targets) and
@@ -271,7 +271,7 @@ global system directories:
 | Ecosystem | Components |
 |-----------|------------|
 | **Java / JVM** | Adoptium Temurin JDK (17, 21 LTS), Maven, Gradle, Eclipse `jdtls`, `java-debug-adapter` |
-| **Kotlin** | Kotlin Compiler (`kotlinc` / `KOTLIN_HOME`, SDKMAN / Homebrew / official archive), `kotlin-language-server`, `ktfmt` / `ktlint`, Gradle Kotlin DSL (`build.gradle.kts`) & Version Catalog (`gradle/libs.versions.toml`), mixed Java/Kotlin Maven & Gradle modules, JUnit 5 (incl. backtick names) gutter runs; Kotest gutter Run / Debug on every spec, container and test whose name is a fixed string (all ten spec styles; Gradle `--tests 'pkg.Spec.a -- b'`, Maven `-Dtest=Spec` + `KOTEST_INCLUDE_PATTERN`; Debug through the build tool's own debug switch with the JDWP bridge attached; needs Kotest 6.1+, older projects keep spec items with a note; names with templates, dots or ` -- ` and `withData` rows run through their container), JVM JDWP debugging via `java-debug` |
+| **Kotlin** | Kotlin Compiler (`kotlinc` / `KOTLIN_HOME`, SDKMAN / Homebrew / official archive), JetBrains' `kotlin-lsp` (alpha; Toolchains installs 271.2085.0 from JetBrains' CDN, checksum-verified; `kotlin-language-server` is used when only that is installed; SSH hosts still get `kotlin-language-server`), `ktfmt` / `ktlint`, Gradle Kotlin DSL (`build.gradle.kts`) & Version Catalog (`gradle/libs.versions.toml`), mixed Java/Kotlin Maven & Gradle modules, JUnit 5 (incl. backtick names) gutter runs; Kotest gutter Run / Debug on every spec, container and test whose name is a fixed string (all ten spec styles; Gradle `--tests 'pkg.Spec.a -- b'`, Maven `-Dtest=Spec` + `KOTEST_INCLUDE_PATTERN`; Debug through the build tool's own debug switch with the JDWP bridge attached; needs Kotest 6.1+, older projects keep spec items with a note; names with templates, dots or ` -- ` and `withData` rows run through their container), JVM JDWP debugging via `java-debug` |
 | **Spring Boot** | Auto-detected from `@SpringBootApplication`, `pom.xml`, and `build.gradle*` (including multi-module sub-projects); Spring Boot run/debug configs & gutter icons with profile activation (`SPRING_PROFILES_ACTIVE` / `-Dspring-boot.run.profiles`), `application*.{properties,yml}` completion, hover, diagnostics (with deprecated-property Quick Fixes in `.properties`), bidirectional `@Value` / `@ConfigurationProperties` ↔ config navigation, loopback-only Actuator inspector (Health incl. 503 DOWN/OUT_OF_SERVICE, Endpoints/Mappings, Beans, redacted Env), and DevTools classpath trigger touch |
 | **Python** | `uv`, standalone CPython (3.11 / 3.12 / 3.13), `pyright`, `ruff`, `debugpy` |
 | **Rust** | `rustup` (`rustc` + `cargo`), `rust-analyzer`, `CodeLLDB` (`codelldb`) |
