@@ -73,7 +73,7 @@ const ALL_FEATURES: &[Feature] = &[
     Feature::AwsRds,
     Feature::Kubernetes,
     Feature::Containers,
-    Feature::Jenkins,
+    Feature::Ci,
 ];
 
 // ---------------------------------------------------------------------------

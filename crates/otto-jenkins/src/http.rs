@@ -1,7 +1,7 @@
 //! `/jenkins/*` REST router (contract: `docs/contracts/api.md` "Jenkins").
 //!
 //! Page-level authorization is [`route_capability`], which the server's
-//! policy table (`otto-server/src/policy.rs`) applies as `Feature::Jenkins`;
+//! policy table (`otto-server/src/policy.rs`) applies as `Feature::Ci`;
 //! controller writes are also person-only there (`route_class` Admin).
 //! Controller writes are audited as `jenkins.controller_*`.
 
@@ -54,7 +54,7 @@ impl IntoResponse for ApiErr {
 
 pub type ApiResult<T> = std::result::Result<T, ApiErr>;
 
-/// The `Feature::Jenkins` capability a `/jenkins/*` route template needs
+/// The `Feature::Ci` capability a `/jenkins/*` route template needs
 /// (`p` without `/api/v1`), `None` for any other path. View = read, test
 /// and lint; Edit = every other write under a controller (build, abort,
 /// replay, input); Admin = add / edit / remove controllers.

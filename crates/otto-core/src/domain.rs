@@ -2856,9 +2856,11 @@ pub enum Feature {
     /// lifecycle/exec/run/pull/prune (`Edit`), context switch & embedded runtime
     /// start/stop/restart (`Admin`).
     Containers,
-    /// Jenkins — controllers and builds: read (`View`), build / abort /
-    /// replay / answer inputs (`Edit`), controller management (`Admin`).
-    Jenkins,
+    /// CI — today its one provider, Jenkins: read controllers and builds
+    /// (`View`), build / abort / replay / answer inputs (`Edit`), controller
+    /// management (`Admin`). Key `ci`; `jenkins` (0.7.1-rc.1) still reads.
+    #[serde(alias = "jenkins")]
+    Ci,
 }
 
 impl Feature {
@@ -2896,7 +2898,7 @@ impl Feature {
             "aws_rds" => Some(Self::AwsRds),
             "kubernetes" => Some(Self::Kubernetes),
             "containers" => Some(Self::Containers),
-            "jenkins" => Some(Self::Jenkins),
+            "ci" | "jenkins" => Some(Self::Ci),
             _ => None,
         }
     }
@@ -2935,7 +2937,7 @@ impl Feature {
             Self::AwsRds => "aws_rds",
             Self::Kubernetes => "kubernetes",
             Self::Containers => "containers",
-            Self::Jenkins => "jenkins",
+            Self::Ci => "ci",
         }
     }
 }
@@ -3020,11 +3022,16 @@ mod tests {
             ("aws_rds", Feature::AwsRds),
             ("kubernetes", Feature::Kubernetes),
             ("containers", Feature::Containers),
-            ("jenkins", Feature::Jenkins),
+            ("ci", Feature::Ci),
         ] {
             assert_eq!(Feature::parse(k), Some(f));
             assert_eq!(f.as_str(), k);
         }
+        // A grant or token saved by 0.7.1-rc.1 names the feature "jenkins".
+        assert_eq!(Feature::parse("jenkins"), Some(Feature::Ci));
+        let old: Feature = serde_json::from_str(r#""jenkins""#).unwrap();
+        assert_eq!(old, Feature::Ci);
+        assert_eq!(serde_json::to_string(&Feature::Ci).unwrap(), r#""ci""#);
     }
 
     #[test]

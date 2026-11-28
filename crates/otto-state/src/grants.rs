@@ -206,13 +206,14 @@ impl GrantsRepo {
                 .fetch_all(&self.pool)
                 .await
                 .map_err(|e| Error::Internal(format!("capability_of: {e}")))?;
+        // Keyed by the current name, so a row an older build stored under a
+        // renamed key (`jenkins` → `ci`) still answers.
         Ok(rows
             .iter()
             .map(|r| {
-                (
-                    r.get::<String, _>("feature"),
-                    r.get::<String, _>("capability"),
-                )
+                let f = r.get::<String, _>("feature");
+                let f = Feature::parse(&f).map_or(f, |k| k.as_str().to_owned());
+                (f, r.get::<String, _>("capability"))
             })
             .collect())
     }
@@ -263,24 +264,8 @@ impl GrantsRepo {
             cache.store(&user.id, started, rows, None);
             return Self::parse_cap(stored);
         }
-        let row = sqlx::query(
-            "SELECT capability FROM user_feature_grants WHERE user_id = ? AND feature = ?",
-        )
-        .bind(&user.id)
-        .bind(feature.as_str())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| Error::Internal(format!("capability_of: {e}")))?;
-
-        match row {
-            None => Ok(Capability::None),
-            Some(r) => {
-                use sqlx::Row;
-                let s: String = r.get("capability");
-                Capability::parse(&s)
-                    .ok_or_else(|| Error::Internal(format!("bad capability value '{s}'")))
-            }
-        }
+        let rows = self.load_features(&user.id).await?;
+        Self::parse_cap(rows.get(feature.as_str()).cloned())
     }
 
     /// Gate a **global** (workspace-less) resource on the feature axis.
@@ -678,6 +663,41 @@ mod tests {
 
         let grants = repo.grants_for(&u.id).await.unwrap();
         assert_eq!(grants, vec![(Feature::Git, Capability::Edit)]);
+    }
+
+    /// 0.7.1-rc.1 stored CI access as `jenkins`: the person keeps it, cached
+    /// or not, and the next save writes the new key.
+    #[tokio::test]
+    async fn an_rc1_jenkins_grant_still_grants_ci() {
+        let pool = mem_pool().await;
+        let u = seed_user(&pool, "rc1", false).await;
+        sqlx::query(
+            "INSERT INTO user_feature_grants (user_id, feature, capability) VALUES (?, 'jenkins', 'edit')",
+        )
+        .bind(&u.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for repo in [
+            GrantsRepo::new(pool.clone()),
+            GrantsRepo::new(pool.clone()).with_cache(GrantCache::new()),
+        ] {
+            assert_eq!(
+                repo.capability_of(&u, Feature::Ci).await.unwrap(),
+                Capability::Edit
+            );
+        }
+        let repo = GrantsRepo::new(pool.clone());
+        let grants = repo.grants_for(&u.id).await.unwrap();
+        assert_eq!(grants, vec![(Feature::Ci, Capability::Edit)]);
+        repo.set_grants(&u.id, &grants).await.unwrap();
+        let key: String =
+            sqlx::query_scalar("SELECT feature FROM user_feature_grants WHERE user_id = ?")
+                .bind(&u.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(key, "ci");
     }
 
     // ── SG-11 grant cache ──────────────────────────────────────────────────
