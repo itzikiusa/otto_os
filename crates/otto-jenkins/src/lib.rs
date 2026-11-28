@@ -17,6 +17,8 @@ pub mod http;
 pub mod jobs;
 pub mod nodes;
 pub mod pipeline;
+pub mod reads;
+pub mod steps;
 
 use std::sync::Arc;
 

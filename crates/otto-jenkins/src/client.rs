@@ -295,6 +295,26 @@ impl JenkinsClient {
         form: Option<&[(String, String)]>,
         cap: usize,
     ) -> JResult<Reply> {
+        Ok(self.read(method, path, form, cap, false).await?.0)
+    }
+
+    /// GET `path` reading at most `cap` body bytes; the rest is left
+    /// unread (the connection is dropped) and the flag is `true`. For a
+    /// bounded slice of a console log that may be hundreds of MiB.
+    pub async fn get_prefix(&self, path: &str, cap: usize) -> JResult<(Reply, bool)> {
+        self.read(Method::GET, path, None, cap, true).await
+    }
+
+    /// [`Self::send`]; with `cut_at_cap` a body over `cap` is cut there
+    /// instead of failing [`JenkinsError::TooLarge`].
+    async fn read(
+        &self,
+        method: Method,
+        path: &str,
+        form: Option<&[(String, String)]>,
+        cap: usize,
+        cut_at_cap: bool,
+    ) -> JResult<(Reply, bool)> {
         let url = self.url(path)?;
         let mut req = self
             .http
@@ -317,7 +337,13 @@ impl JenkinsClient {
             )));
         }
         let mut body = Vec::new();
+        let mut cut = false;
         while let Some(chunk) = resp.chunk().await.map_err(|e| self.transport_error(&e))? {
+            if body.len() + chunk.len() > cap && cut_at_cap {
+                body.extend_from_slice(&chunk[..cap - body.len()]);
+                cut = true;
+                break;
+            }
             if body.len() + chunk.len() > cap {
                 return Err(JenkinsError::TooLarge(format!(
                     "Jenkins answered {path} with more than {} MiB; Otto reads at most that.",
@@ -329,11 +355,14 @@ impl JenkinsClient {
         if !status.is_success() {
             return Err(self.status_error(status, path, &body));
         }
-        Ok(Reply {
-            status,
-            headers,
-            body,
-        })
+        Ok((
+            Reply {
+                status,
+                headers,
+                body,
+            },
+            cut,
+        ))
     }
 
     /// The HTTP status of a GET of `path` (body discarded): for permission

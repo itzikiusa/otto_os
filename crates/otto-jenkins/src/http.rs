@@ -55,12 +55,12 @@ impl IntoResponse for ApiErr {
 pub type ApiResult<T> = std::result::Result<T, ApiErr>;
 
 /// The `Feature::Jenkins` capability a `/jenkins/*` route template needs
-/// (`p` without `/api/v1`), `None` for any other path. View = read and
-/// test; Edit = every other write under a controller (build, abort, replay,
-/// input); Admin = add / edit / remove controllers.
+/// (`p` without `/api/v1`), `None` for any other path. View = read, test
+/// and lint; Edit = every other write under a controller (build, abort,
+/// replay, input); Admin = add / edit / remove controllers.
 pub fn route_capability(p: &str, get: bool) -> Option<Capability> {
     if let Some(rest) = p.strip_prefix("/jenkins/controllers/{id}/") {
-        return Some(if get || rest == "test" {
+        return Some(if get || matches!(rest, "test" | "lint") {
             Capability::View
         } else {
             Capability::Edit
@@ -91,6 +91,7 @@ pub fn api_router<S: JenkinsCtx>() -> Router<S> {
         )
         .route("/jenkins/controllers/{id}/test", post(test_controller::<S>))
         .merge(crate::console::router::<S>())
+        .merge(crate::reads::router::<S>())
 }
 
 /// Audit a controller write; a failed audit insert is logged, never fatal.
