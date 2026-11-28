@@ -34,8 +34,10 @@ use axum::Router;
 use common::{build_test_app, ensure_bins_or_skip, extended_path, find_bin, send_json};
 use serde_json::{json, Value};
 
-/// Budget for the first pause: it includes the build (go, javac + mvn, cargo).
-const FIRST_PAUSE: Duration = Duration::from_secs(180);
+/// Budget for the first pause: it includes the build (go, javac + mvn, cargo). Under
+/// CI's 120 s per-test kill (.config/nextest.toml), so a stalled build fails with the
+/// session's state instead of a bare TIMEOUT.
+const FIRST_PAUSE: Duration = Duration::from_secs(110);
 
 /// Variable names only: a failure message must never print values.
 fn var_names<'a>(vars: &[&'a Value]) -> Vec<&'a str> {
