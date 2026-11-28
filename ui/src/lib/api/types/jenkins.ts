@@ -172,6 +172,10 @@ export interface JenkinsBuildView {
   detail: JenkinsBuildDetail;
   stages: { source: 'graph_view' | 'stage_view' | 'none'; stages: JenkinsStage[] };
   tests?: JenkinsTestSummary | null;
+  /** Why the stages could not be read (the rest of the page still is). */
+  stages_error?: string;
+  /** Why the test report could not be read. */
+  tests_error?: string;
 }
 
 /** `GET …/log`: the console after `start`, at most its last 2,000 lines. */
@@ -180,6 +184,8 @@ export interface JenkinsLog {
   next_offset: number;
   more: boolean;
   dropped_lines: number;
+  /** The first read of a long log began at its tail: earlier lines were not read. */
+  truncated: boolean;
 }
 
 /** `GET …/stage-log`. */

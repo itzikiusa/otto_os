@@ -357,10 +357,13 @@ async fn a_parameterized_build_streams_its_log_stages_tests_and_artefacts() {
         .unwrap();
     assert_eq!((tests.passed, tests.failed), (2, 0));
     assert_eq!(d.artifacts[0].relative_path, "out/app.txt");
-    let bytes = builds::download_artifact(&c, APP, number, "out/app.txt", 1024)
+    let bytes = builds::download_artifact(&c, APP, number, "out/app.txt")
+        .await
+        .unwrap()
+        .bytes()
         .await
         .unwrap();
-    assert_eq!(bytes, b"artefact\n");
+    assert_eq!(&bytes[..], b"artefact\n");
     assert!(builds::list_builds(&c, APP, 5)
         .await
         .unwrap()

@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::client::{job_path, JResult, JenkinsClient, JenkinsError, MAX_BODY};
+use crate::client::{job_path, JResult, JenkinsClient, JenkinsError};
 
 /// One row of a job's build list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -380,6 +380,23 @@ pub fn strip_console_notes(raw: &str) -> String {
     out
 }
 
+/// The console's size in (LF) bytes: a HEAD answers `X-Text-Size` without the
+/// body (a `start` past the end would make Jenkins send all of it).
+pub async fn log_size(c: &JenkinsClient, job: &str, number: u64) -> JResult<u64> {
+    let head = c
+        .send(
+            reqwest::Method::HEAD,
+            &format!("{}logText/progressiveText?start=0", build_path(job, number)),
+            None,
+            0,
+        )
+        .await?;
+    Ok(head
+        .header("x-text-size")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0))
+}
+
 /// The console from byte `start` (`logText/progressiveText`).
 pub async fn progressive_log(
     c: &JenkinsClient,
@@ -494,15 +511,14 @@ pub async fn test_summary(
     }))
 }
 
-/// Download one artefact (`relative_path` from [`BuildDetail::artifacts`]),
-/// capped at `cap` bytes.
+/// Start downloading one artefact (`relative_path` from
+/// [`BuildDetail::artifacts`]); the caller streams the body, of any size.
 pub async fn download_artifact(
     c: &JenkinsClient,
     job: &str,
     number: u64,
     relative_path: &str,
-    cap: usize,
-) -> JResult<Vec<u8>> {
+) -> JResult<reqwest::Response> {
     if relative_path
         .split('/')
         .any(|seg| seg == ".." || seg.is_empty())
@@ -515,15 +531,12 @@ pub async fn download_artifact(
         .split('/')
         .map(crate::client::encode_segment)
         .collect();
-    let reply = c
-        .send(
-            reqwest::Method::GET,
-            &format!("{}artifact/{}", build_path(job, number), encoded.join("/")),
-            None,
-            cap.min(MAX_BODY),
-        )
-        .await?;
-    Ok(reply.body)
+    c.get_stream(&format!(
+        "{}artifact/{}",
+        build_path(job, number),
+        encoded.join("/")
+    ))
+    .await
 }
 
 #[cfg(test)]

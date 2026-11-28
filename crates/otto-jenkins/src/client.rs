@@ -2,8 +2,8 @@
 //!
 //! - Outbound rules are otto-netguard's [`Guard`]: `Strict` (public
 //!   addresses only) by default, `AllowLocal` when the controller opted in to
-//!   a loopback / LAN address, `Tunnelled` through an Otto SSH connection.
-//!   Cloud metadata and the daemon's own port are refused in every mode.
+//!   a loopback / LAN address. Cloud metadata and the daemon's own port are
+//!   refused in both.
 //! - Basic `user:token` is sent preemptively (Jenkins answers 403, not 401,
 //!   to an anonymous request). Token requests are exempt from CSRF crumbs, so
 //!   the client never fetches a crumb and keeps no cookies.
@@ -24,6 +24,8 @@ use serde::de::DeserializeOwned;
 pub const MAX_BODY: usize = 32 * 1024 * 1024;
 /// Per-request timeout (connect + whole response).
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// The same for a streamed artefact download, which may be hundreds of MiB.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// A failed controller request, with the next step in its text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +33,7 @@ pub enum JenkinsError {
     /// Refused before sending: bad URL, plain http to a non-loopback host,
     /// or an address the outbound guard blocks.
     Refused(String),
-    /// No connection (DNS, refused, timeout, TLS, SSH tunnel).
+    /// No connection (DNS, refused, timeout, TLS).
     Unreachable(String),
     /// HTTP 401: Jenkins did not accept the username + API token.
     Auth(String),
@@ -108,8 +110,7 @@ pub struct Target {
     pub token: String,
     /// Loopback / LAN addresses allowed (per-controller opt-in).
     pub allow_private: bool,
-    /// `socks5h://127.0.0.1:<port>` of an SSH tunnel, when the controller
-    /// is reached through one.
+    /// Unused (the SSH tunnel was cut); removed once no caller sets it.
     pub proxy: Option<String>,
 }
 
@@ -171,31 +172,21 @@ pub fn normalize_url(raw: &str) -> JResult<Url> {
 
 /// The guard a controller's requests run under.
 pub fn guard_for(target: &Target) -> Guard {
-    Guard::for_fetch(target.proxy.is_some(), target.allow_private)
+    Guard::for_fetch(false, target.allow_private)
 }
 
 /// The DNS-free checks every request repeats before sending: transport (TLS
-/// unless loopback; a tunnel carries plain http safely to its far end) and
-/// the guard's literal check.
+/// unless loopback) and the guard's literal check.
 pub fn precheck(url: &Url, target: &Target) -> JResult<()> {
-    let guard = guard_for(target);
-    if guard != Guard::Tunnelled {
-        otto_netguard::require_tls_or_loopback(url.as_str()).map_err(|e| {
-            JenkinsError::Refused(format!("{e}. Use the controller's https address."))
-        })?;
+    otto_netguard::require_tls_or_loopback(url.as_str())
+        .map_err(|e| JenkinsError::Refused(format!("{e}. Use the controller's https address.")))?;
+    if target.allow_private {
+        otto_netguard::precheck_url_allow_local(url.as_str()).map_err(JenkinsError::Refused)
+    } else if otto_netguard::check_url_literal(url) {
+        Ok(())
+    } else {
+        Err(JenkinsError::Refused(private_hint(url)))
     }
-    match guard {
-        Guard::Tunnelled => otto_netguard::precheck_url_tunnelled(url.as_str()),
-        Guard::AllowLocal => otto_netguard::precheck_url_allow_local(url.as_str()),
-        Guard::Strict => {
-            if otto_netguard::check_url_literal(url) {
-                Ok(())
-            } else {
-                Err(private_hint(url))
-            }
-        }
-    }
-    .map_err(JenkinsError::Refused)
 }
 
 /// The refusal text of a Strict-mode block, with the opt-in named when it
@@ -232,42 +223,47 @@ fn redirect_policy(guard: Guard) -> reqwest::redirect::Policy {
     })
 }
 
-/// The HTTP client of a (guard, proxy) pair. It holds no credential and no
-/// cookie store. Built per [`JenkinsClient`]: a pooled client is bound to the
-/// runtime that first used it.
-fn http_client(guard: Guard, proxy: Option<&str>) -> JResult<reqwest::Client> {
-    let mut builder = match guard {
-        Guard::Strict => otto_netguard::guarded_client_builder(),
-        Guard::AllowLocal => otto_netguard::allow_local_client_builder(),
-        Guard::Tunnelled => reqwest::Client::builder(),
+/// The HTTP client of a guard. It holds no credential and no cookie store.
+/// Its pool is bound to the runtime that first used it.
+fn http_client(guard: Guard) -> JResult<reqwest::Client> {
+    if guard == Guard::AllowLocal {
+        otto_netguard::allow_local_client_builder()
+    } else {
+        otto_netguard::guarded_client_builder()
     }
     .redirect(redirect_policy(guard))
     .user_agent("Otto-Jenkins/1.0")
     .timeout(TIMEOUT)
-    .connect_timeout(Duration::from_secs(10));
-    if let Some(p) = proxy {
-        // socks5h: the bastion resolves the controller's name.
-        let px = reqwest::Proxy::all(p).map_err(|e| {
-            JenkinsError::Unreachable(format!("Couldn't route through the SSH tunnel ({e})."))
-        })?;
-        builder = builder.proxy(px);
-    }
-    builder
-        .build()
-        .map_err(|e| JenkinsError::Unreachable(format!("Couldn't build the HTTP client ({e}).")))
+    .connect_timeout(Duration::from_secs(10))
+    .build()
+    .map_err(|e| JenkinsError::Unreachable(format!("Couldn't build the HTTP client ({e}).")))
 }
 
 impl JenkinsClient {
     /// A client for `target` (URL normalised and pre-checked, no DNS).
     pub fn new(target: &Target) -> JResult<Self> {
+        Self::with_http(target, None)
+    }
+
+    /// [`Self::new`] on `http`, a client [`Self::http`] handed out for the
+    /// same guard (its open connections are reused), or a new one.
+    pub fn with_http(target: &Target, http: Option<reqwest::Client>) -> JResult<Self> {
         let base = normalize_url(&target.url)?;
         precheck(&base, target)?;
         Ok(Self {
-            http: http_client(guard_for(target), target.proxy.as_deref())?,
+            http: match http {
+                Some(h) => h,
+                None => http_client(guard_for(target))?,
+            },
             base,
             username: target.username.clone(),
             token: target.token.clone(),
         })
+    }
+
+    /// The HTTP client (no credential in it) for [`Self::with_http`].
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
     }
 
     pub fn base(&self) -> &Url {
@@ -305,6 +301,52 @@ impl JenkinsClient {
         self.read(Method::GET, path, None, cap, true).await
     }
 
+    /// GET `path` with its body left to the caller to stream (an artefact of
+    /// any size): the status checks of [`Self::send`], a 30 min timeout.
+    pub async fn get_stream(&self, path: &str) -> JResult<reqwest::Response> {
+        let mut resp = self.begin(Method::GET, path, None, STREAM_TIMEOUT).await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        // An error page: its first chunk carries the reason.
+        let body = resp.chunk().await.ok().flatten().unwrap_or_default();
+        Err(self.status_error(status, path, &body))
+    }
+
+    /// Send one request; a 3xx that was not followed (another origin) is
+    /// [`JenkinsError::Redirected`].
+    async fn begin(
+        &self,
+        method: Method,
+        path: &str,
+        form: Option<&[(String, String)]>,
+        timeout: Duration,
+    ) -> JResult<reqwest::Response> {
+        let url = self.url(path)?;
+        let mut req = self
+            .http
+            .request(method, url)
+            .timeout(timeout)
+            .basic_auth(&self.username, Some(&self.token));
+        if let Some(form) = form {
+            req = req.form(form);
+        }
+        let resp = req.send().await.map_err(|e| self.transport_error(&e))?;
+        if resp.status().is_redirection() {
+            let to = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("another address");
+            return Err(JenkinsError::Redirected(format!(
+                "Jenkins redirected {path} to {to}, outside {}. If the controller moved, edit its URL to the new address.",
+                self.origin()
+            )));
+        }
+        Ok(resp)
+    }
+
     /// [`Self::send`]; with `cut_at_cap` a body over `cap` is cut there
     /// instead of failing [`JenkinsError::TooLarge`].
     async fn read(
@@ -315,27 +357,9 @@ impl JenkinsClient {
         cap: usize,
         cut_at_cap: bool,
     ) -> JResult<(Reply, bool)> {
-        let url = self.url(path)?;
-        let mut req = self
-            .http
-            .request(method, url.clone())
-            .basic_auth(&self.username, Some(&self.token));
-        if let Some(form) = form {
-            req = req.form(form);
-        }
-        let mut resp = req.send().await.map_err(|e| self.transport_error(&e))?;
+        let mut resp = self.begin(method, path, form, TIMEOUT).await?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        if status.is_redirection() {
-            let to = headers
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("another address");
-            return Err(JenkinsError::Redirected(format!(
-                "Jenkins redirected {path} to {to}, outside {}. If the controller moved, edit its URL to the new address.",
-                self.origin()
-            )));
-        }
         let mut body = Vec::new();
         let mut cut = false;
         while let Some(chunk) = resp.chunk().await.map_err(|e| self.transport_error(&e))? {
@@ -554,12 +578,66 @@ mod tests {
         assert!(JenkinsClient::new(&target("https://192.168.1.20/", true)).is_ok());
         // Cloud metadata: never, even with the opt-in.
         assert!(JenkinsClient::new(&target("http://169.254.169.254/", true)).is_err());
-        // Through a tunnel plain http to a LAN name is fine; metadata is not.
-        let mut t = target("http://jenkins.internal:8080", false);
-        t.proxy = Some("socks5h://127.0.0.1:1".into());
-        assert!(JenkinsClient::new(&t).is_ok());
-        t.url = "http://169.254.169.254/".into();
-        assert!(JenkinsClient::new(&t).is_err());
+    }
+
+    /// A tiny HTTP server on loopback answering every request with
+    /// `reply(request line)`; returns its port and how many requests it got.
+    async fn serve(
+        reply: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (seen, reply) = (hits.clone(), std::sync::Arc::new(reply));
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let (seen, reply) = (seen.clone(), reply.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    let mut n = 0;
+                    while !String::from_utf8_lossy(&buf[..n]).contains("\r\n\r\n") {
+                        match s.read(&mut buf[n..]).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(k) => n += k,
+                        }
+                    }
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let out = reply(head.lines().next().unwrap_or_default());
+                    let _ = s.write_all(out.as_bytes()).await;
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    fn redirect_to(location: &str) -> String {
+        format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    /// The Basic header stays on the controller's origin: a redirect to
+    /// another port is refused before anything is sent there; one within the
+    /// origin is followed.
+    #[tokio::test]
+    async fn redirects_are_followed_only_within_the_origin() {
+        let (other, other_hits) =
+            serve(|_| "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into()).await;
+        let (port, _) = serve(move |line| {
+            if line.starts_with("GET /away ") {
+                redirect_to(&format!("http://127.0.0.1:{other}/steal"))
+            } else if line.starts_with("GET /hop ") {
+                redirect_to("/ok")
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into()
+            }
+        })
+        .await;
+        let c = JenkinsClient::new(&target(&format!("http://127.0.0.1:{port}/"), true)).unwrap();
+        let e = c.get("away").await.unwrap_err();
+        assert!(matches!(e, JenkinsError::Redirected(_)), "{e:?}");
+        assert_eq!(other_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(c.get("hop").await.unwrap().text(), "ok");
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! the API token in the Keychain under `jenkins-<id>` (the row holds only
 //! that reference), and the connection test.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -211,13 +213,21 @@ pub async fn update<S: JenkinsCtx>(
         Some(c) => clean(Some(c)),
         None => cur.color.clone(),
     };
-    let mut sref = cur.secret_ref.clone();
-    if let Some(token) = req
+    let token = req
         .token
         .as_deref()
         .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
+        .filter(|t| !t.is_empty());
+    // The stored token was given for its address: a new one needs it again,
+    // or an edit of the URL would send someone else's token to any host.
+    if token.is_none() && origin(&url) != origin(&cur.url) {
+        return Err(Error::Invalid(
+            "The address changed: paste the API token again. Otto sends a stored token only to the address it was saved for."
+                .into(),
+        ));
+    }
+    let mut sref = cur.secret_ref.clone();
+    if let Some(token) = token {
         let r = secret_ref_for(id);
         otto_core::secrets::put_async(ctx.secrets(), &r, token).await?;
         sref = Some(r);
@@ -242,6 +252,13 @@ pub async fn update<S: JenkinsCtx>(
     get(&ctx.pool(), id).await
 }
 
+/// Scheme, host and port of a saved (normalized) controller URL.
+fn origin(url: &str) -> Option<reqwest::Url> {
+    let mut u = reqwest::Url::parse(url).ok()?;
+    u.set_path("");
+    Some(u)
+}
+
 /// Remove a controller and its Keychain item.
 pub async fn delete<S: JenkinsCtx>(ctx: &S, id: &Id) -> Result<()> {
     let cur = get(&ctx.pool(), id).await?;
@@ -256,6 +273,13 @@ pub async fn delete<S: JenkinsCtx>(ctx: &S, id: &Id) -> Result<()> {
     crate::catalog::forget(id).await;
     Ok(())
 }
+
+/// One HTTP client (connection pool) per controller version, so the console's
+/// 1 s log tick and 3 s refresh reuse an open connection instead of a new TCP
+/// and TLS handshake each. It holds no credential; an edit changes
+/// `updated_at` and so takes a new one. (The daemon runs one runtime.)
+static HTTP: LazyLock<Mutex<HashMap<Id, Versioned>>> = LazyLock::new(Mutex::default);
+type Versioned = (DateTime<Utc>, reqwest::Client);
 
 /// A ready client for `controller` with its Keychain token.
 pub async fn client_for<S: JenkinsCtx>(
@@ -277,13 +301,27 @@ pub async fn client_for<S: JenkinsCtx>(
             "No API token is stored for this controller. Edit it and paste a token.".into(),
         )
     })?;
-    JenkinsClient::new(&Target {
+    let target = Target {
         url: controller.url.clone(),
         username: controller.username.clone(),
         token,
         allow_private: controller.allow_private,
         proxy: None,
-    })
+    };
+    let mut cache = HTTP.lock().unwrap_or_else(|p| p.into_inner());
+    let kept = cache
+        .get(&controller.id)
+        .filter(|(at, _)| *at == controller.updated_at)
+        .map(|(_, h)| h.clone());
+    let fresh = kept.is_none();
+    let client = JenkinsClient::with_http(&target, kept)?;
+    if fresh {
+        cache.insert(
+            controller.id.clone(),
+            (controller.updated_at, client.http().clone()),
+        );
+    }
+    Ok(client)
 }
 
 /// What the connection test could prove.
@@ -374,8 +412,9 @@ fn presence(status: StatusCode) -> Proof {
     }
 }
 
-/// The first Pipeline job (folders and multibranch projects searched three
-/// levels deep) that has a build, with that build's number.
+/// The first Pipeline job (folders and multibranch projects searched two
+/// levels deep, like the page's first load) that has a build, with that
+/// build's number.
 async fn probe_target(c: &JenkinsClient) -> Option<(String, Option<u64>)> {
     fn pipelines(nodes: &[JobNode], out: &mut Vec<String>) {
         for n in nodes {
@@ -387,7 +426,9 @@ async fn probe_target(c: &JenkinsClient) -> Option<(String, Option<u64>)> {
             }
         }
     }
-    let tree = job_tree(c, None, 3).await.ok()?;
+    let tree = job_tree(c, None, crate::console::DEFAULT_TREE_DEPTH)
+        .await
+        .ok()?;
     let mut jobs = Vec::new();
     pipelines(&tree, &mut jobs);
     let first = jobs.first().cloned()?;

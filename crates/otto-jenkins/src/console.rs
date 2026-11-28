@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
@@ -21,13 +22,14 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use otto_core::auth::AuthUser;
 use otto_core::domain::Environment;
+use otto_core::redact::redact_data_text;
 use otto_core::{Error, Id, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::actions::{self, Triggered};
 use crate::builds::{self, BuildDetail, BuildSummary, LogChunk, Stages, TestSummary};
-use crate::client::{JenkinsClient, JenkinsError, MAX_BODY};
+use crate::client::{JenkinsClient, JenkinsError};
 use crate::controllers::{self, JenkinsController};
 use crate::http::{audit, ApiErr, ApiResult};
 use crate::jobs::{self, JobNode, ParamDef};
@@ -40,6 +42,12 @@ use crate::JenkinsCtx;
 pub const MAX_LOG_LINES: usize = 2_000;
 /// Builds a job view lists.
 const BUILDS_LISTED: usize = 30;
+/// Bytes of a long console the first read starts from its end (well over
+/// [`MAX_LOG_LINES`] lines); the rest is "open the full log in Jenkins".
+const LOG_TAIL_BYTES: u64 = 1024 * 1024;
+/// Job-tree levels read when the caller names none: the UI loads deeper
+/// folders as they are opened.
+pub const DEFAULT_TREE_DEPTH: u8 = 2;
 
 /// The refusal for a write an agent session's credential asked for.
 pub const AGENT_REFUSED: &str = "an agent session's credential cannot start, abort or rebuild a \
@@ -149,7 +157,7 @@ struct ArtifactQ {
 }
 
 /// GET …/jobs?folder=&depth= — the tree under `folder` (root when absent),
-/// `depth` levels (1–4, default 3) in one request.
+/// `depth` levels (1–4, default 2) in one request.
 async fn job_tree<S: JenkinsCtx>(
     State(ctx): State<S>,
     Path(id): Path<Id>,
@@ -158,7 +166,7 @@ async fn job_tree<S: JenkinsCtx>(
     let (_, c) = open(&ctx, &id).await?;
     let folder = q.folder.as_deref().filter(|f| !f.is_empty());
     Ok(Json(
-        jobs::job_tree(&c, folder, q.depth.unwrap_or(3)).await?,
+        jobs::job_tree(&c, folder, q.depth.unwrap_or(DEFAULT_TREE_DEPTH)).await?,
     ))
 }
 
@@ -218,11 +226,36 @@ async fn job_view<S: JenkinsCtx>(
 }
 
 /// The build page: header, stages, tests (`None` when it recorded none).
+/// A failed stages or tests read leaves the rest standing, its reason in
+/// `stages_error` / `tests_error`.
 #[derive(Debug, Serialize)]
 pub struct BuildView {
     pub detail: BuildDetail,
     pub stages: Stages,
     pub tests: Option<TestSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stages_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests_error: Option<String>,
+}
+
+/// Parameter values, failed-test text and commit messages are written by
+/// whoever ran or committed: redacted like the log (`diagnose` does the
+/// same), for the page and `otto.jenkins_get_build` alike.
+fn redact_view(detail: &mut BuildDetail, tests: &mut Option<TestSummary>) {
+    for p in &mut detail.parameters {
+        if let Some(serde_json::Value::String(v)) = &mut p.value {
+            *v = redact_data_text(v).value;
+        }
+    }
+    for ch in &mut detail.changes {
+        ch.message = redact_data_text(&ch.message).value;
+    }
+    for f in tests.iter_mut().flat_map(|t| &mut t.failures) {
+        if let Some(e) = &mut f.error {
+            *e = redact_data_text(e).value;
+        }
+    }
 }
 
 async fn build_view<S: JenkinsCtx>(
@@ -236,10 +269,28 @@ async fn build_view<S: JenkinsCtx>(
         builds::stages(&c, &q.job, q.number),
         builds::test_summary(&c, &q.job, q.number),
     );
+    let mut detail = detail?;
+    let (stages, stages_error) = match stages {
+        Ok(s) => (s, None),
+        Err(e) => (
+            Stages {
+                source: builds::StageSource::None,
+                stages: Vec::new(),
+            },
+            Some(e.message().to_string()),
+        ),
+    };
+    let (mut tests, tests_error) = match tests {
+        Ok(t) => (t, None),
+        Err(e) => (None, Some(e.message().to_string())),
+    };
+    redact_view(&mut detail, &mut tests);
     Ok(Json(BuildView {
-        detail: detail?,
-        stages: stages?,
-        tests: tests?,
+        detail,
+        stages,
+        tests,
+        stages_error,
+        tests_error,
     }))
 }
 
@@ -250,6 +301,9 @@ pub struct LogView {
     pub chunk: LogChunk,
     /// Lines of this chunk left out before `text`.
     pub dropped_lines: usize,
+    /// The first read of a long log began at its last [`LOG_TAIL_BYTES`]:
+    /// the lines before were not read (nor counted in `dropped_lines`).
+    pub truncated: bool,
 }
 
 async fn log<S: JenkinsCtx>(
@@ -258,7 +312,22 @@ async fn log<S: JenkinsCtx>(
     Query(q): Query<LogQ>,
 ) -> ApiResult<Json<LogView>> {
     let (_, c) = open(&ctx, &id).await?;
-    let mut chunk = builds::progressive_log(&c, &q.job, q.number, q.start).await?;
+    // The first read asks the size and reads only the tail: a log of any
+    // length opens, without reading megabytes for 2,000 lines.
+    let mut start = q.start;
+    if start == 0 {
+        start = builds::log_size(&c, &q.job, q.number)
+            .await?
+            .saturating_sub(LOG_TAIL_BYTES);
+    }
+    let mut chunk = builds::progressive_log(&c, &q.job, q.number, start).await?;
+    let truncated = start > q.start;
+    if truncated {
+        // It began mid-line.
+        if let Some(i) = chunk.text.find('\n') {
+            chunk.text.drain(..=i);
+        }
+    }
     let (kept, dropped_lines) = keep_tail(&chunk.text, MAX_LOG_LINES);
     if dropped_lines > 0 {
         chunk.text = kept.to_string();
@@ -266,6 +335,7 @@ async fn log<S: JenkinsCtx>(
     Ok(Json(LogView {
         chunk,
         dropped_lines,
+        truncated,
     }))
 }
 
@@ -312,8 +382,9 @@ async fn artifact<S: JenkinsCtx>(
     Query(q): Query<ArtifactQ>,
 ) -> ApiResult<Response> {
     let (_, c) = open(&ctx, &id).await?;
-    let bytes = builds::download_artifact(&c, &q.job, q.number, &q.path, MAX_BODY).await?;
-    Ok((
+    let resp = builds::download_artifact(&c, &q.job, q.number, &q.path).await?;
+    let len = resp.content_length();
+    let mut out = (
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
             (
@@ -321,9 +392,13 @@ async fn artifact<S: JenkinsCtx>(
                 format!("attachment; filename=\"{}\"", download_name(&q.path)),
             ),
         ],
-        bytes,
+        Body::from_stream(resp.bytes_stream()),
     )
-        .into_response())
+        .into_response();
+    if let Some(len) = len {
+        out.headers_mut().insert(header::CONTENT_LENGTH, len.into());
+    }
+    Ok(out)
 }
 
 /// POST …/build — start `job` (a multibranch project: scan it).
@@ -353,20 +428,11 @@ async fn build<S: JenkinsCtx>(
 ) -> ApiResult<Json<Triggered>> {
     let (ctl, c) = open(&ctx, &id).await?;
     check_confirm(&ctl, &req.job, "build", req.confirm_name.as_deref())?;
-    // The audit records a value only for a parameter the job declares as
-    // not a password.
     let kinds: BTreeMap<String, String> = jobs::parameters(&c, &req.job)
         .await
         .map(|defs| defs.into_iter().map(|d| (d.name, d.kind)).collect())
         .unwrap_or_default();
-    let shown: BTreeMap<&String, &str> = req
-        .parameters
-        .iter()
-        .map(|(k, v)| {
-            let plain = kinds.get(k).is_some_and(|kind| kind != "password");
-            (k, if plain { v.as_str() } else { "set" })
-        })
-        .collect();
+    let shown = audited_parameters(&kinds, &req.parameters);
     let params: Vec<(String, String)> = req.parameters.clone().into_iter().collect();
     let t = actions::trigger(&c, &req.job, &params).await?;
     audit(
@@ -378,6 +444,27 @@ async fn build<S: JenkinsCtx>(
     )
     .await;
     Ok(Json(t))
+}
+
+/// The parameters as the build audit row keeps them: every name; a value
+/// only for a parameter the job declares as not a password, and redacted
+/// like the log (an audit row lives forever); "set" otherwise.
+fn audited_parameters(
+    kinds: &BTreeMap<String, String>,
+    given: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    given
+        .iter()
+        .map(|(k, v)| {
+            let plain = kinds.get(k).is_some_and(|kind| kind != "password");
+            let shown = if plain {
+                redact_data_text(v).value
+            } else {
+                "set".into()
+            };
+            (k.clone(), shown)
+        })
+        .collect()
 }
 
 async fn abort<S: JenkinsCtx>(
@@ -444,6 +531,62 @@ mod tests {
         let (kept, dropped) = keep_tail(&big, MAX_LOG_LINES);
         assert_eq!(dropped, 3000);
         assert!(kept.starts_with("line 3000\n") && kept.ends_with("line 4999\n"));
+    }
+
+    const GH: &str = "ghp_1234567890abcdef1234567890abcdef1234";
+
+    /// What a person or a commit wrote is redacted like the log (B3): the
+    /// page and `otto.jenkins_get_build` read the same view.
+    #[test]
+    fn parameter_test_and_commit_text_is_redacted() {
+        let mut detail: BuildDetail = serde_json::from_value(json!({
+            "number": 1, "result": "FAILURE", "building": false, "timestamp": 0, "duration_ms": 0,
+            "display_name": "#1", "estimated_duration_ms": 0, "causes": [],
+            "parameters": [
+                {"name": "GREETING", "value": format!("hi {GH}"), "secret": false},
+                {"name": "N", "value": 3, "secret": false},
+                {"name": "PW", "secret": true}],
+            "changes": [{"commit": "c1", "message": format!("rotate {GH}"), "author": "a"}],
+            "artifacts": []
+        }))
+        .unwrap();
+        let mut tests = Some(TestSummary {
+            passed: 0,
+            failed: 1,
+            skipped: 0,
+            failures: vec![builds::TestCase {
+                class_name: "app.T".into(),
+                name: "t".into(),
+                status: "FAILED".into(),
+                error: Some(format!("token {GH} rejected")),
+            }],
+        });
+        redact_view(&mut detail, &mut tests);
+        let all = serde_json::to_string(&(&detail, &tests)).unwrap();
+        assert!(!all.contains(GH), "{all}");
+        assert!(all.contains("hi ") && all.contains("rejected"), "{all}");
+        assert_eq!(detail.parameters[1].value, Some(json!(3)));
+    }
+
+    /// The build audit row keeps every name, a declared non-password value
+    /// redacted, and "set" for a password or an undeclared parameter.
+    #[test]
+    fn the_build_audit_keeps_names_and_redacted_values() {
+        let kinds: BTreeMap<String, String> = [("GREETING", "string"), ("PW", "password")]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into();
+        let given: BTreeMap<String, String> = [("GREETING", GH), ("PW", "pw"), ("OTHER", "x")]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into();
+        let shown = audited_parameters(&kinds, &given);
+        assert_eq!(shown.len(), 3);
+        assert!(!shown["GREETING"].contains(GH), "{shown:?}");
+        assert_eq!(shown["PW"], "set");
+        assert_eq!(shown["OTHER"], "set");
+        assert_eq!(
+            audited_parameters(&kinds, &[("GREETING".into(), "hello".into())].into())["GREETING"],
+            "hello"
+        );
     }
 
     #[test]

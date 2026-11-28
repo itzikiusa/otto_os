@@ -98,7 +98,7 @@ pub fn flatten(nodes: Vec<JobNode>, q: &str, out: &mut Vec<JobRow>) {
 }
 
 /// GET …/job-list?folder=&q=&depth=&offset=&limit= — the jobs under
-/// `folder` (root when absent), `depth` levels (1–4, default 3), as one
+/// `folder` (root when absent), `depth` levels (1–4, default 2), as one
 /// flat page (`limit` 1–500, default 100).
 async fn job_list<S: JenkinsCtx>(
     State(ctx): State<S>,
@@ -107,9 +107,13 @@ async fn job_list<S: JenkinsCtx>(
 ) -> ApiResult<Json<JobList>> {
     let (_, c) = open(&ctx, &id).await?;
     let folder = q.folder.as_deref().filter(|f| !f.is_empty());
-    let tree = jobs::job_tree(&c, folder, q.depth.unwrap_or(3))
-        .await
-        .map_err(Error::from)?;
+    let tree = jobs::job_tree(
+        &c,
+        folder,
+        q.depth.unwrap_or(crate::console::DEFAULT_TREE_DEPTH),
+    )
+    .await
+    .map_err(Error::from)?;
     let mut rows = Vec::new();
     flatten(
         tree,
@@ -259,18 +263,9 @@ pub async fn console_slice(
     let path = format!("{}{number}/logText/progressiveText", job_path(job));
     let start = match offset {
         Some(o) => o,
-        // A HEAD answers the log's size without its body (checked on the
-        // harness; a `start` past the end makes Jenkins send it all).
-        None => {
-            let head = c
-                .send(reqwest::Method::HEAD, &format!("{path}?start=0"), None, 0)
-                .await?;
-            let size: u64 = head
-                .header("x-text-size")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            size.saturating_sub(max_bytes as u64)
-        }
+        None => builds::log_size(c, job, number)
+            .await?
+            .saturating_sub(max_bytes as u64),
     };
     // progressiveText ends lines in CRLF where the log file (and so every
     // offset) has LF: read up to twice the bytes, count the LF form.
