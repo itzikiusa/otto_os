@@ -305,7 +305,7 @@
             <button type="button" aria-pressed={sourceFilter === t.id} onclick={() => (sourceFilter = t.id)}>{t.label}</button>
           {/each}
         </div>
-        <input dir="ltr" class="search" placeholder="Filter…" aria-label="Filter the trail" bind:value={query} spellcheck="false" />
+        <div class="side-search search"><Icon name="search" size={14} /><input dir="ltr" placeholder="Filter…" aria-label="Filter the trail" bind:value={query} spellcheck="false" /></div>
       </div>
 
       {#if canEdit}
@@ -560,21 +560,10 @@
     align-items: center;
     gap: 6px;
   }
+  /* The shared quiet field (app.css .side-search) beside the source switch. */
   .search {
     flex: 1;
-    min-width: 0;
-    height: 22px;
-    border: 1px solid var(--control-border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text);
-    font-size: var(--fs-xs);
-    padding: 0 6px;
-    outline: none;
-  }
-  .search:focus {
-    border-color: var(--accent-text);
-    box-shadow: 0 0 0 3px var(--accent-soft-strong);
+    inline-size: auto;
   }
 
   /* Note input */

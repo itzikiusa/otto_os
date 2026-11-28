@@ -352,13 +352,16 @@
     <div class="cp-footer">
       {#if attachOpen}
         <div class="attach-picker">
-          <input dir="ltr"
-            class="attach-search"
-            placeholder="Filter scenes to attach…"
-            aria-label="Filter scenes to attach"
-            bind:value={attachQuery}
-            spellcheck="false"
-          />
+          <div class="side-search">
+            <Icon name="search" size={14} />
+            <input dir="ltr"
+              class="attach-search"
+              placeholder="Filter scenes to attach…"
+              aria-label="Filter scenes to attach"
+              bind:value={attachQuery}
+              spellcheck="false"
+            />
+          </div>
           {#if attachLoading || attachError}
             <LoadState what="scenes" variant="compact" loading={attachLoading} error={attachError} empty onretry={() => void loadAllScenes()} />
           {:else if attachCandidates.length === 0}
@@ -520,22 +523,6 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-s);
     background: var(--surface-2);
-  }
-  .attach-search {
-    width: 100%;
-    height: 22px;
-    border: 1px solid var(--control-border);
-    border-radius: var(--radius-s);
-    background: var(--bg);
-    color: var(--text);
-    font-size: var(--fs-xs);
-    padding: 0 6px;
-    outline: none;
-    box-sizing: border-box;
-  }
-  .attach-search:focus {
-    border-color: var(--accent-text);
-    box-shadow: 0 0 0 3px var(--accent-soft-strong);
   }
   .candidates {
     list-style: none;
