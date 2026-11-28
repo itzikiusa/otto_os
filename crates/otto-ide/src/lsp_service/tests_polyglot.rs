@@ -2605,7 +2605,8 @@ async fn cpp_review_fixes_clangd_llvm_codelldb_core_unreal_cc_override_cmake_and
         "CONC-2: concurrent promotion must never nest extract/ inside rust/dap"
     );
 
-    // API-9: CodeLLDB 1.11.4 core dumps use `launch` + `targetCreateCommands` (not `initCommands` / `attach`).
+    // API-9: CodeLLDB core dumps use `launch` + `targetCreateCommands` (not `initCommands` / `attach`),
+    // and no process create: 1.12 would launch the program over the core.
     let (cmd, args) = build_codelldb_request(
         "/app/build/demo",
         &[],
@@ -2626,6 +2627,7 @@ async fn cpp_review_fixes_clangd_llvm_codelldb_core_unreal_cc_override_cmake_and
         .as_str()
         .unwrap_or("")
         .contains("target create '/app/build/demo' -c '/app/core.123'")));
+    assert_eq!(args["processCreateCommands"], serde_json::json!([]));
     assert!(
         args["initCommands"]
             .as_array()

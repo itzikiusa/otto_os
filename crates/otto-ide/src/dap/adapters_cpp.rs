@@ -596,8 +596,8 @@ pub(crate) fn codelldb_usable(
         category: "console".into(),
         text: format!(
             "CodeLLDB {version} crashes on programs built by this Xcode, so Otto debugs with \
-             LLDB instead. Install the debugger again in IDE → Toolchains to update CodeLLDB \
-             to {CODELLDB_VERSION}.\n"
+             LLDB instead. To use CodeLLDB, choose Reinstall debugger in IDE → Toolchains (it \
+             installs {CODELLDB_VERSION}).\n"
         ),
         seq: 0,
     });
@@ -617,8 +617,9 @@ pub(crate) fn build_codelldb_request(
     attach_port: Option<u16>,
 ) -> (String, serde_json::Value) {
     if let Some(core) = core_file {
-        // CodeLLDB 1.11.4 `handle_launch` requires `targetCreateCommands` (or `program`)
-        // on `launch` for custom target / core-dump creation (not `initCommands` alone).
+        // CodeLLDB `launch` creates the target from `targetCreateCommands` (not
+        // `initCommands` alone); an empty `processCreateCommands` keeps 1.12 from
+        // launching the program over the loaded core ("a process is already being debugged").
         let q_core = core.replace('\'', "'\\''");
         let target_cmd = if executable.is_empty() {
             format!("target create -c '{q_core}'")
@@ -631,6 +632,7 @@ pub(crate) fn build_codelldb_request(
             json!({
                 "cwd": cwd,
                 "targetCreateCommands": [target_cmd],
+                "processCreateCommands": [],
                 "initCommands": init_commands
             }),
         )
@@ -1823,11 +1825,7 @@ mod codelldb_version_tests {
                     "{}",
                     line.text
                 );
-                assert!(
-                    line.text.contains("update CodeLLDB to 1.12.3"),
-                    "{}",
-                    line.text
-                );
+                assert!(line.text.contains("(it installs 1.12.3)"), "{}", line.text);
             }
         }
         // A remote target's files are not on this Mac: never judged here.
