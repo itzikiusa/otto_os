@@ -342,7 +342,7 @@ pub(super) async fn resolve_cpp_adapter(
             language: "cpp".into(),
             transport: DapAdapterTransport::TcpListen {
                 command: codelldb_bin,
-                args: vec!["--port".into(), PICK_PORT.into()],
+                args: codelldb_args(),
                 cwd: cwd.to_string(),
                 env,
             },
@@ -567,6 +567,21 @@ pub(crate) fn plan_unreal_debug_launch(
         None
     };
     Ok((editor_bin.to_string_lossy().into_owned(), uproj_arg))
+}
+
+/// CodeLLDB on the port Otto picks, its console evaluating expressions like
+/// lldb-dap's (an LLDB command starts with a backtick): in its default
+/// `commands` mode the debug console and the agent's `evaluate` fail with
+/// "'x' is not a valid command".
+pub(crate) fn codelldb_args() -> Vec<String> {
+    [
+        "--port",
+        PICK_PORT,
+        "--settings",
+        r#"{"consoleMode":"evaluate"}"#,
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 /// False, with one debug-console line, for a local CodeLLDB older than
@@ -1792,6 +1807,20 @@ mod codelldb_version_tests {
             std::fs::write(ext.join("package.json"), manifest).unwrap();
         }
         ext.join("adapter/codelldb").to_string_lossy().into_owned()
+    }
+
+    /// Expressions typed in the debug console evaluate, as on lldb-dap.
+    #[test]
+    fn codelldb_starts_on_the_picked_port_with_an_evaluating_console() {
+        assert_eq!(
+            super::codelldb_args(),
+            [
+                "--port",
+                crate::dap::adapters::PICK_PORT,
+                "--settings",
+                r#"{"consoleMode":"evaluate"}"#
+            ]
+        );
     }
 
     /// CodeLLDB before 1.12.2 crashes on Xcode 27 binaries: Otto says so once

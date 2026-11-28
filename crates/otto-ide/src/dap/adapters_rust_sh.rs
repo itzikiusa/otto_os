@@ -9,9 +9,9 @@ use otto_core::{Error, Result};
 use serde_json::{json, Value};
 
 use super::adapters::{
-    locate_binary, normalize_target_path, DapAdapterTransport, ResolvedDapAdapter, PICK_PORT,
+    locate_binary, normalize_target_path, DapAdapterTransport, ResolvedDapAdapter,
 };
-use super::adapters_cpp::codelldb_usable;
+use super::adapters_cpp::{codelldb_args, codelldb_usable};
 use super::adapters_env::canonical_target_roots;
 pub(super) use super::adapters_shell::resolve_shell_adapter;
 use super::lldb_bridge::LLDB_PYTHON_DAP_BRIDGE;
@@ -156,7 +156,7 @@ pub(super) async fn resolve_rust_adapter(
             language: "rust".into(),
             transport: DapAdapterTransport::TcpListen {
                 command: codelldb_bin,
-                args: vec!["--port".into(), PICK_PORT.into()],
+                args: codelldb_args(),
                 cwd: cwd.to_string(),
                 env,
             },
