@@ -1,7 +1,7 @@
 <script lang="ts">
-  // Jenkins page shell (design jenkins-devops.md §3). This slice: the
-  // controller registry (ControllersModal). The console (job tree, builds,
-  // stages, log) fills the loaded state.
+  // Jenkins page shell (design jenkins-devops.md §3): the controller
+  // registry (ControllersModal) and, once a controller exists, the console
+  // (job tree, builds, stages, log), loaded as its own chunk.
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -9,7 +9,12 @@
   import { loadErrorText } from '../../lib/loadError';
   import { jenkinsApi } from '../../lib/api/jenkins';
   import type { JenkinsController } from '../../lib/api/types';
-  import ControllersModal from './ControllersModal.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+
+  // Both load as their own chunks: the page itself stays the empty / error
+  // shell (bundle budget page:jenkins).
+  const Console = lazyComponent(() => import('./JenkinsConsole.svelte'));
+  const Controllers = lazyComponent(() => import('./ControllersModal.svelte'));
 
   let controllers = $state<JenkinsController[]>([]);
   let loading = $state(true);
@@ -34,6 +39,9 @@
 </script>
 
 <div class="jk-page" data-testid="jenkins-page">
+  {#if !loading && !error && controllers.length > 0 && Console.component}
+    <Console.component {controllers} onmanage={() => (dialog = 'list')} />
+  {:else}
   <PageHeader title="Jenkins" icon="pipeline" more={controllers.length > 0 ? more : undefined} />
   {#if loading || error}
     <LoadState variant="page" what="Jenkins controllers" {loading} {error} onretry={() => void load()} />
@@ -47,20 +55,13 @@
       onaction={canAdmin ? () => (dialog = 'add') : undefined}
     />
   {:else}
-    <EmptyState
-      variant="page"
-      icon="pipeline"
-      title={controllers.length === 1 ? `Connected to ${controllers[0].name}` : `${controllers.length} controllers connected`}
-      body="Test a controller to see its version and what its user may do."
-      actionLabel="Controllers…"
-      actionKind="secondary"
-      onaction={() => (dialog = 'list')}
-    />
+    <LoadState variant="page" what="the Jenkins console" loading={!Console.error} error={Console.error ?? ''} onretry={Console.retry} />
+  {/if}
   {/if}
 </div>
 
-{#if dialog}
-  <ControllersModal {controllers} startAdding={dialog === 'add'} onchange={() => void load()} onclose={() => (dialog = null)} />
+{#if dialog && Controllers.component}
+  <Controllers.component {controllers} startAdding={dialog === 'add'} onchange={() => void load()} onclose={() => (dialog = null)} />
 {/if}
 
 <style>

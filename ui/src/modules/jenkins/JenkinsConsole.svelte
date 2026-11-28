@@ -1,0 +1,562 @@
+<script lang="ts">
+  // The Jenkins console (design jenkins-devops.md §3 "Jenkins page", layer 4):
+  // a controller picker, the job tree in the shared list pane with the
+  // "Queue n · Agents x/y online" strip, and the build page. Opens on the
+  // most recent failed or running build of the controller. Build / Abort /
+  // Rebuild confirm first (decision 8; a prod controller asks for the typed
+  // job name) and appear only when the Otto user has jenkins:Edit AND the
+  // controller's Jenkins user may build the job.
+  import { untrack } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
+  import PageHeader from '../../lib/components/PageHeader.svelte';
+  import PageBody from '../../lib/components/PageBody.svelte';
+  import EmptyState from '../../lib/components/EmptyState.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
+  import EnvBadge from '../../lib/components/EnvBadge.svelte';
+  import StatusBadge from '../../lib/components/StatusBadge.svelte';
+  import Icon, { type IconName } from '../../lib/components/Icon.svelte';
+  import ListDetail from '../../lib/components/side/ListDetail.svelte';
+  import ListPane from '../../lib/components/side/ListPane.svelte';
+  import SideRow from '../../lib/components/side/SideRow.svelte';
+  import type { MenuItem } from '../../lib/contextmenu.svelte';
+  import { auth } from '../../lib/stores/auth.svelte';
+  import { loadErrorText } from '../../lib/loadError';
+  import { recallSelection, rememberSelection } from '../../lib/lastSelection';
+  import { confirmProd, isProdEnv } from '../../lib/confirmProd';
+  import { toasts } from '../../lib/toast.svelte';
+  import { toastError } from '../../lib/toastError';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { openExternal } from '../../lib/external';
+  import { announce } from '../../lib/announce.svelte';
+  import { pollWhileVisible } from '../../lib/poll';
+  import { jenkinsApi } from '../../lib/api/jenkins';
+  import type { JenkinsBuildView, JenkinsController, JenkinsJob, JenkinsJobView, JenkinsQueueState, JenkinsStage, JenkinsStatus } from '../../lib/api/types';
+  import BuildPage from './BuildPage.svelte';
+  import ParamsModal from './ParamsModal.svelte';
+  import QueuePopover from './QueuePopover.svelte';
+  import { buildStatus, findJob, isContainer, landingStage, openingJob, parentOf, visibleRows } from './jenkinsModel';
+
+  interface Props {
+    controllers: JenkinsController[];
+    onmanage: () => void;
+  }
+  let { controllers, onmanage }: Props = $props();
+
+  const hidden = () => document.visibilityState === 'hidden';
+  // svelte-ignore state_referenced_locally
+  let ctrlId = $state(recallSelection('jenkins.controller') ?? controllers[0].id);
+  const ctrl = $derived(controllers.find((c) => c.id === ctrlId) ?? controllers[0]);
+  const prod = $derived(isProdEnv(ctrl.environment));
+  const canEdit = $derived(auth.can('jenkins', 'edit'));
+
+  let tree = $state<JenkinsJob[]>([]);
+  let treeLoading = $state(true);
+  let treeError = $state('');
+  const open = new SvelteSet<string>();
+  let filter = $state('');
+  let selected = $state<string | null>(null);
+  let jobView = $state<JenkinsJobView | null>(null);
+  let jobError = $state('');
+  let number = $state<number | null>(null);
+  let view = $state<JenkinsBuildView | null>(null);
+  let viewError = $state('');
+  let stage = $state<JenkinsStage | null>(null);
+  let refresh = $state(0);
+  let status = $state<JenkinsStatus | null>(null);
+  let queued = $state<JenkinsQueueState | null>(null);
+  let phoneOpen = $state(false);
+  let paramsOpen = $state(false);
+  let popAnchor = $state<HTMLElement | null>(null);
+  let seq = 0;
+
+  const job = $derived(selected ? findJob(tree, selected) : null);
+  const mayBuild = $derived(canEdit && !!jobView?.can_build);
+  const rows = $derived(visibleRows(tree, open, filter));
+
+  /** `https://ci/job/team/job/app/` for a job's full name. */
+  function jobUrl(full: string): string {
+    return ctrl.url + full.split('/').map((s) => `job/${encodeURIComponent(s)}/`).join('');
+  }
+
+  // A controller switch starts over.
+  $effect(() => {
+    const id = ctrl.id;
+    untrack(() => {
+      rememberSelection('jenkins.controller', id);
+      tree = [];
+      selected = null;
+      jobView = null;
+      view = null;
+      queued = null;
+      status = null;
+      open.clear();
+      void loadTree(true);
+      void loadStatus();
+    });
+  });
+
+  async function loadTree(land = false): Promise<void> {
+    const my = ++seq;
+    const id = ctrl.id;
+    treeLoading = tree.length === 0;
+    try {
+      const t = await jenkinsApi.jobs(id);
+      if (my !== seq) return;
+      tree = t;
+      treeError = '';
+      if (land) {
+        const full = openingJob(t, recallSelection(`jenkins.job.${id}`));
+        if (full) void selectJob(full, findJob(t, full)?.last_build?.number);
+      }
+    } catch (e) {
+      if (my === seq) treeError = loadErrorText(e);
+    } finally {
+      if (my === seq) treeLoading = false;
+    }
+  }
+
+  async function expand(j: JenkinsJob): Promise<void> {
+    if (open.has(j.full_name)) {
+      open.delete(j.full_name);
+      return;
+    }
+    open.add(j.full_name);
+    if (j.children) return;
+    try {
+      j.children = await jenkinsApi.jobs(ctrl.id, j.full_name, 2);
+      tree = [...tree];
+    } catch (e) {
+      toastError(`Couldn’t load ${j.full_name}`, e);
+    }
+  }
+
+  async function selectJob(full: string, pick?: number): Promise<void> {
+    selected = full;
+    rememberSelection(`jenkins.job.${ctrl.id}`, full);
+    for (let p = parentOf(full); p; p = parentOf(p)) open.add(p);
+    jobView = null;
+    jobError = '';
+    view = null;
+    viewError = '';
+    await loadJob(pick);
+  }
+
+  async function loadJob(pick?: number): Promise<void> {
+    const full = selected;
+    if (!full) return;
+    try {
+      const v = await jenkinsApi.job(ctrl.id, full);
+      if (selected !== full) return;
+      jobView = v;
+      jobError = '';
+      const n = pick ?? v.builds[0]?.number ?? null;
+      if (n !== number || !view) void openBuild(n);
+    } catch (e) {
+      if (selected === full) jobError = loadErrorText(e);
+    }
+  }
+
+  async function openBuild(n: number | null, land = true): Promise<void> {
+    number = n;
+    view = null;
+    viewError = '';
+    stage = null;
+    if (n === null || !selected) return;
+    await loadBuild(land);
+  }
+
+  async function loadBuild(land = false): Promise<void> {
+    const full = selected;
+    const n = number;
+    if (!full || n === null) return;
+    try {
+      const v = await jenkinsApi.build(ctrl.id, full, n);
+      if (selected !== full || number !== n) return;
+      const finished = view?.detail.building && !v.detail.building;
+      view = v;
+      viewError = '';
+      // A failed build lands on its failing stage (also when it just failed
+      // while watched, unless a stage was picked).
+      if ((land || (finished && !stage)) && !v.detail.building && v.stages.source === 'graph_view') {
+        stage = landingStage(v.stages.stages);
+      } else if (stage) {
+        stage = findStage(v.stages.stages, stage.id) ?? stage;
+      }
+      refresh++;
+      if (finished) {
+        void loadJobBuilds();
+        void loadTree();
+      }
+    } catch (e) {
+      if (selected === full && number === n) viewError = loadErrorText(e);
+    }
+  }
+
+  function findStage(list: JenkinsStage[], id: string): JenkinsStage | null {
+    for (const s of list) {
+      if (s.id === id) return s;
+      const c = findStage(s.children, id);
+      if (c) return c;
+    }
+    return null;
+  }
+
+  async function loadJobBuilds(): Promise<void> {
+    const full = selected;
+    if (!full) return;
+    try {
+      const v = await jenkinsApi.job(ctrl.id, full);
+      if (selected === full) jobView = v;
+    } catch {
+      /* the list keeps its last good load */
+    }
+  }
+
+  // While the open build runs: re-read its header and stages (3 s visible,
+  // 5 s hidden); the log has its own poller (buildFeed).
+  $effect(() => {
+    if (!view?.detail.building) return;
+    const t = setTimeout(() => void loadBuild(), hidden() ? 5000 : 3000);
+    return () => clearTimeout(t);
+  });
+
+  async function loadStatus(): Promise<void> {
+    const id = ctrl.id;
+    try {
+      const s = await jenkinsApi.status(id);
+      if (ctrl.id === id) status = s;
+    } catch {
+      status = null;
+    }
+  }
+  // The strip refreshes every 15 s while the page is visible.
+  $effect(() => {
+    void ctrl.id;
+    const p = pollWhileVisible(() => loadStatus(), { ms: 15_000, immediate: false });
+    return () => p.stop();
+  });
+
+  // ---- actions ----
+
+  function where(full: string, n?: number): string {
+    return `${full}${n ? ` #${n}` : ''} on ${ctrl.name}`;
+  }
+
+  function startBuild(): void {
+    if (!selected || !jobView) return;
+    if (jobView.parameters.length > 0) paramsOpen = true;
+    else void confirmBuild({});
+  }
+
+  async function confirmBuild(values: Record<string, string>): Promise<void> {
+    paramsOpen = false;
+    const full = selected;
+    if (!full || !jobView) return;
+    const secret = new Set(jobView.parameters.filter((p) => p.kind === 'password').map((p) => p.name));
+    const what = Object.entries(values)
+      .map(([k, v]) => `${k} = ${secret.has(k) ? '••• (set)' : v}`)
+      .join('\n');
+    const ok = await confirmProd({ env: ctrl.environment, where: where(full), verb: 'Build', what: what || 'No parameters (the job’s defaults).', typed: prod ? full : undefined });
+    if (!ok) return;
+    try {
+      const r = await jenkinsApi.startBuild(ctrl.id, full, values, full);
+      toasts.success('Build queued', full);
+      void loadStatus();
+      if (r.queue_id !== undefined) void follow(full, r.queue_id);
+    } catch (e) {
+      toastError(`Couldn’t start ${full}`, e);
+    }
+  }
+
+  /** Follow a triggered build's queue item until it has a number. */
+  async function follow(full: string, item: number): Promise<void> {
+    for (;;) {
+      if (selected !== full) return;
+      try {
+        const q = await jenkinsApi.queueItem(ctrl.id, item);
+        if (selected !== full) return;
+        if (q.cancelled) {
+          queued = null;
+          toasts.info('The queued build was canceled', full);
+          return;
+        }
+        if (q.build_number !== undefined) {
+          queued = null;
+          await loadJobBuilds();
+          await openBuild(q.build_number, false);
+          void loadStatus();
+          return;
+        }
+        if (!queued) announce(`${full} is queued`);
+        queued = q;
+      } catch (e) {
+        queued = null;
+        toastError('Couldn’t follow the queued build', e);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, hidden() ? 5000 : 1000));
+    }
+  }
+
+  async function abort(): Promise<void> {
+    const full = selected;
+    const n = number;
+    if (!full || n === null) return;
+    const ok = await confirmProd({ env: ctrl.environment, where: where(full, n), verb: 'Abort', what: 'The running build stops and Jenkins marks it Aborted.', typed: prod ? full : undefined, danger: true });
+    if (!ok) return;
+    try {
+      await jenkinsApi.abort(ctrl.id, full, n, full);
+      toasts.success('Abort sent', where(full, n));
+      setTimeout(() => void loadBuild(), 1000);
+    } catch (e) {
+      toastError(`Couldn’t abort ${full} #${n}`, e);
+    }
+  }
+
+  async function rebuild(): Promise<void> {
+    const full = selected;
+    const n = number;
+    if (!full || n === null) return;
+    const ok = await confirmProd({ env: ctrl.environment, where: where(full, n), verb: 'Rebuild', what: `Run #${n} again with the same script and parameters.`, typed: prod ? full : undefined });
+    if (!ok) return;
+    try {
+      await jenkinsApi.rebuild(ctrl.id, full, n, full);
+      toasts.success('Rebuild queued', where(full, n));
+      // Jenkins answers Rebuild with no queue item: pick the new build up.
+      const before = jobView?.builds[0]?.number ?? 0;
+      for (let i = 0; i < 20 && selected === full; i++) {
+        await new Promise((r) => setTimeout(r, 1000));
+        await loadJobBuilds();
+        const newest = jobView?.builds[0]?.number ?? 0;
+        if (newest > before) {
+          await openBuild(newest, false);
+          break;
+        }
+      }
+    } catch (e) {
+      toastError(`Couldn’t rebuild ${full} #${n}`, e);
+    }
+  }
+
+  async function scan(mb: string): Promise<void> {
+    const ok = await confirmProd({ env: ctrl.environment, where: where(mb), verb: 'Scan', title: 'Scan the repository now?', what: 'Jenkins re-reads the repository and adds or removes branch jobs.', typed: prod ? mb : undefined });
+    if (!ok) return;
+    try {
+      await jenkinsApi.startBuild(ctrl.id, mb, {}, mb);
+      toasts.success('Scan started', mb);
+      setTimeout(() => {
+        const node = findJob(tree, mb);
+        if (node) node.children = undefined;
+        void loadTree();
+      }, 4000);
+    } catch (e) {
+      toastError(`Couldn’t scan ${mb}`, e);
+    }
+  }
+
+  const multibranch = $derived(selected && findJob(tree, parentOf(selected))?.kind === 'multibranch' ? parentOf(selected) : null);
+
+  function more(): MenuItem[] {
+    const items: MenuItem[] = [];
+    if (selected && view && mayBuild) {
+      if (view.detail.building) items.push({ label: `Abort #${view.detail.number}…`, icon: 'stop', danger: true, action: () => void abort() });
+      if (job?.kind === 'pipeline') items.push({ label: `Rebuild #${view.detail.number}…`, icon: 'refresh', action: () => void rebuild() });
+    }
+    if (multibranch && canEdit) items.push({ label: 'Scan repository now…', icon: 'refresh', action: () => void scan(multibranch) });
+    if (selected) {
+      const url = number !== null ? `${jobUrl(selected)}${number}/` : jobUrl(selected);
+      if (items.length) items.push({ separator: true });
+      items.push({ label: 'Open in Jenkins', icon: 'external', action: () => void openExternal(url) });
+      items.push({ label: 'Copy link', icon: 'link', action: () => void copyWithToast(url, 'Link') });
+    }
+    if (items.length) items.push({ separator: true });
+    items.push({ label: 'Controllers…', icon: 'pipeline', action: onmanage });
+    return items;
+  }
+
+  function rowMenu(j: JenkinsJob): MenuItem[] {
+    const items: MenuItem[] = [];
+    if (j.kind === 'multibranch' && canEdit) items.push({ label: 'Scan repository now…', icon: 'refresh', action: () => void scan(j.full_name) });
+    items.push({ label: 'Open in Jenkins', icon: 'external', action: () => void openExternal(jobUrl(j.full_name)) });
+    items.push({ label: 'Copy link', icon: 'link', action: () => void copyWithToast(jobUrl(j.full_name), 'Link') });
+    return items;
+  }
+
+  const ICONS: Record<string, IconName> = { folder: 'folder', multibranch: 'branch', org_folder: 'folder', pipeline: 'pipeline', freestyle: 'box', other: 'file' };
+  const online = $derived(status ? status.agents.agents.filter((a) => !a.offline).length : 0);
+</script>
+
+<div class="jk" class:prod data-testid="jenkins-console">
+  <PageHeader title="Jenkins" class="jk-topbar" {more}>
+    {#snippet titleContent()}
+      {#if controllers.length > 1}
+        <select class="input ctl-sel" aria-label="Controller" value={ctrl.id} onchange={(e) => (ctrlId = e.currentTarget.value)} data-testid="jk-controller">
+          {#each controllers as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
+        </select>
+      {:else}
+        <span data-testid="jk-controller-name">{ctrl.name}</span>
+      {/if}
+    {/snippet}
+    {#snippet badge()}<EnvBadge env={ctrl.environment} />{/snippet}
+    {#snippet actions()}
+      {#if mayBuild && job && !isContainer(job)}
+        <button type="button" class="btn primary" onclick={startBuild} data-testid="jk-build-btn">{jobView?.parameters.length ? 'Build…' : 'Build'}</button>
+      {/if}
+    {/snippet}
+  </PageHeader>
+
+  <PageBody fill padded={false}>
+    {#if treeLoading || (treeError && tree.length === 0)}
+      <LoadState variant="page" empty what="the jobs on {ctrl.name}" loading={treeLoading} error={treeError} onretry={() => void loadTree(true)} />
+    {:else}
+      <ListDetail module="jenkins" name="Jobs" open={phoneOpen} onback={() => (phoneOpen = false)} empty={tree.length === 0} title={selected ?? undefined}>
+        {#snippet list()}
+          <ListPane menu={() => [{ label: 'Refresh', icon: 'refresh', action: () => void loadTree() }]} testid="jk-jobs">
+            {#snippet searchRow()}<input class="input" dir="auto" aria-label="Filter jobs" placeholder="Filter jobs…" bind:value={filter} />{/snippet}
+            <div role="tree" aria-label="Jobs">
+              {#each rows as r (r.job.full_name)}
+                {@const j = r.job}
+                <SideRow
+                  tree
+                  icon={ICONS[j.kind] ?? 'file'}
+                  title={j.name}
+                  depth={r.depth}
+                  expanded={isContainer(j) ? open.has(j.full_name) || !!filter.trim() : undefined}
+                  ontoggle={() => void expand(j)}
+                  selected={j.full_name === selected}
+                  menu={() => rowMenu(j)}
+                  testid="jk-job-{j.full_name}"
+                  onclick={() => {
+                    if (isContainer(j)) void expand(j);
+                    else {
+                      phoneOpen = true;
+                      if (j.full_name !== selected) void selectJob(j.full_name);
+                    }
+                  }}
+                >
+                  {#snippet trailing()}
+                    {#if j.last_build}<StatusBadge variant="text" status={buildStatus(j.last_build)} />{/if}
+                  {/snippet}
+                </SideRow>
+              {:else}
+                <p class="none">No jobs match “{filter}”. <button type="button" class="btn link small" onclick={() => (filter = '')}>Clear</button></p>
+              {/each}
+            </div>
+            {#snippet footer()}
+              <button type="button" class="strip" aria-haspopup="dialog" onclick={(e) => { popAnchor = e.currentTarget; void loadStatus(); }} disabled={!status} data-testid="jk-strip">
+                {#if status}
+                  Queue {status.queue.length} · Agents {online}/{status.agents.agents.length} online
+                {:else}
+                  Queue and agents unavailable
+                {/if}
+              </button>
+            {/snippet}
+          </ListPane>
+        {/snippet}
+
+        {#if tree.length === 0}
+          <EmptyState
+            variant="page"
+            icon="pipeline"
+            title="No jobs on {ctrl.name}"
+            body="Jenkins shows “{ctrl.username}” no jobs. Create one in Jenkins, or connect with a user that can see them."
+            actionLabel="Open in Jenkins"
+            actionKind="secondary"
+            onaction={() => void openExternal(ctrl.url)}
+          />
+        {:else if !selected}
+          <EmptyState variant="page" icon="pipeline" title="Pick a job" body="Choose a job in the list to see its builds." />
+        {:else if jobError}
+          <LoadState variant="page" empty what={selected} error={jobError} onretry={() => void loadJob()} />
+        {:else if !jobView}
+          <LoadState variant="page" empty what={selected} loading />
+        {:else}
+          {#if queued}
+            <p class="queued" data-testid="jk-queued"><Icon name="clock" size={13} /> Queued: {queued.why ?? 'waiting for an executor'}</p>
+          {/if}
+          {#if jobView.builds.length === 0 && number === null}
+            {#if !queued}
+              <EmptyState
+                variant="page"
+                icon="pipeline"
+                title="No builds of {selected} yet"
+                body={mayBuild ? 'Build it to see its stages and log here.' : 'Nothing has run here yet.'}
+                actionLabel={mayBuild ? 'Build' : undefined}
+                onaction={mayBuild ? startBuild : undefined}
+              />
+            {/if}
+          {:else if viewError}
+            <LoadState variant="page" empty what="build #{number}" error={viewError} onretry={() => void loadBuild(true)} />
+          {:else if !view}
+            <LoadState variant="page" empty what="build #{number}" loading />
+          {:else}
+            <BuildPage
+              controller={ctrl.id}
+              job={selected}
+              builds={jobView.builds}
+              {view}
+              {stage}
+              onstage={(s) => (stage = s)}
+              onpick={(n) => void openBuild(n)}
+              {refresh}
+              buildUrl="{jobUrl(selected)}{view.detail.number}/"
+            />
+          {/if}
+        {/if}
+      </ListDetail>
+    {/if}
+  </PageBody>
+</div>
+
+{#if paramsOpen && selected && jobView}
+  <ParamsModal job={selected} params={jobView.parameters} onsubmit={(v) => void confirmBuild(v)} onclose={() => (paramsOpen = false)} />
+{/if}
+{#if popAnchor && status}
+  <QueuePopover {status} anchor={popAnchor} onclose={() => (popAnchor = null)} />
+{/if}
+
+<style>
+  .jk {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
+  .jk.prod :global(.jk-topbar) {
+    box-shadow: inset 0 2px 0 color-mix(in srgb, var(--danger) 60%, transparent);
+  }
+  .ctl-sel {
+    max-width: 220px;
+    font: inherit;
+    font-weight: 600;
+  }
+  .strip {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    text-align: start;
+    padding: 4px 16px;
+    cursor: pointer;
+  }
+  .strip:hover:not(:disabled) {
+    color: var(--text);
+  }
+  .none {
+    margin: 0;
+    padding: 8px 16px;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .queued {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    padding: 8px 16px;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+    border-bottom: 1px solid var(--separator);
+  }
+</style>

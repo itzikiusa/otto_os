@@ -38,8 +38,8 @@ export const jenkinsApi = {
   queueItem: (id: string, item: number) => api.bg.get<JenkinsQueueState>(`${ctl(id)}/queue/${item}`),
   job: (id: string, job: string) => api.get<JenkinsJobView>(`${ctl(id)}/job?${q({ job })}`),
   build: (id: string, job: string, number: number) => api.get<JenkinsBuildView>(`${ctl(id)}/build?${q({ job, number })}`),
-  log: (id: string, job: string, number: number, start: number) =>
-    api.bg.get<JenkinsLog>(`${ctl(id)}/log?${q({ job, number, start })}`),
+  log: (id: string, job: string, number: number, start: number, signal?: AbortSignal) =>
+    api.get<JenkinsLog>(`${ctl(id)}/log?${q({ job, number, start })}`, signal),
   stageLog: (id: string, job: string, number: number, node: string) =>
     api.get<JenkinsStageLog>(`${ctl(id)}/stage-log?${q({ job, number, node })}`),
   /** Handler-relative path of an artefact download (`authedBlobUrl`). */
