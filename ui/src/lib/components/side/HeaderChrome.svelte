@@ -51,8 +51,8 @@
     </button>
   {/if}
   {#if show}
-    <button type="button" class="icon-btn" onclick={show.onclick} title="Show {show.label} (⌘B)" aria-label="Show {show.label}" aria-keyshortcuts="Meta+B" data-testid="show-list-pane">
-      <Icon name="sidebar" size={14} />
+    <button type="button" class="icon-btn hc-show" onclick={show.onclick} title="Show {show.label} (⌘B)" aria-label="Show {show.label}" aria-keyshortcuts="Meta+B" data-testid="show-list-pane">
+      <Icon name="sidebar" size={16} />
     </button>
   {/if}
 {/if}
@@ -64,7 +64,13 @@
     inline-size: 38px;
     block-size: min(44px, var(--ph-h, 44px));
   }
+  /* The Side panel toggle: accent-tinted while the panel is open. */
   .hc-btn.on {
     color: var(--accent-text);
+  }
+  /* "Show <pane>": the header row's 28 px icon button (PageHeader's ⋯ size). */
+  .hc-show {
+    inline-size: 28px;
+    block-size: 28px;
   }
 </style>
