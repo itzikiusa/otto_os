@@ -735,6 +735,19 @@ Combines live LSP multiplexing with zero-roundtrip editor intelligence:
   Font → Fix ESLint problems on save** (off by default) applies ESLint's fix-all
   before the active file is saved. Local projects only, and only once the
   project is trusted (an ESLint config is JavaScript).
+- **Inlay hints, usage lenses and hierarchies:** once the file's language server
+  answers, its `textDocument/inlayHint` hints for the visible lines (parameter
+  names, inferred and chained-call types) and its "N references" / "N
+  implementations" code lenses replace Otto's same-file parameter guesses and "N
+  in file" counts (rust-analyzer, tsserver and gopls hints; rust-analyzer,
+  tsserver and jdtls lenses; gopls and pyright have no usage lenses, so Go and
+  Python keep the in-file count). **Inlay hints** and **CodeVision** stay the
+  switches. A lens click lists its places in **Usages**. **Call Hierarchy**
+  (editor menu, ⌘K, ⌃⌥H, Standard ⌥⇧H) and **Type Hierarchy** (editor menu, ⌘K)
+  draw the server's `callHierarchy/*` / `typeHierarchy/*` answer as a tree in
+  the **Usages** dock: Callers / Callees, Subtypes / Supertypes, each node
+  loading its next level as it opens; a row opens its call site or declaration.
+  A server without that hierarchy (pyright has no type hierarchy) says so.
 - **Structured IDE intelligence (`/api/v1/ide/lsp/*`):** Provides document
   outline symbols (TS class fields, abstract methods, enum members and typed
   arrow functions included), workspace symbol search, go-to-definition, find
