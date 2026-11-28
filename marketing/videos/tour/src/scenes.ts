@@ -11,18 +11,18 @@
 // half), and the Rooms clips from scripts/capture-rooms.mjs (or
 // scripts/reuse-rooms.mjs: the same footage, cropped clear of the published
 // movie's caption band — hence the Rooms coordinates below are in that crop)
-// → public/capture/rooms/.
+// → public/capture/rooms/ (the 20261128 edition has no Rooms chapter: its
+// footage predates the 0.7.0 sidebars).
 import type { ChapterSpec } from './types';
 
 const cap = (f: string) => `capture/${f}`;
 const dbg = (f: string) => `capture/dbg/${f}`;
 const wf = (f: string) => `capture/wf/${f}`;
-const room = (f: string) => `capture/rooms/${f}`;
 
 export const SCENES: Record<string, ChapterSpec> = {
   intro: { id: 'intro', group: 'Shell', title: 'Meet Otto', shots: [{ kind: 'custom', id: 'intro', beats: 16 }] },
 
-  // 3 bars = 12 beats
+  // 2 bars = 8 beats
   home: {
     id: 'home',
     group: 'Work',
@@ -32,31 +32,26 @@ export const SCENES: Record<string, ChapterSpec> = {
       {
         kind: 'screen',
         src: cap('home.jpg'),
-        beats: 8,
+        beats: 5,
         label: 'Live sessions, dashboards, usage and findings',
         cam: [
           { b: 0, x: 0.5, y: 0.5, z: 1 },
-          { b: 2.5, x: 0.45, y: 0.32, z: 1.35 },
-        ],
-        callouts: [
-          { b: 0.75, until: 2.5, x: 0.07, y: 0.475, label: 'Grouped sidebar', side: 'right' },
-          { b: 3, x: 0.25, y: 0.3, label: 'Live sessions', side: 'bottom' },
-          { b: 4.5, x: 0.65, y: 0.32, label: 'Dashboards & usage', side: 'bottom' },
+          { b: 2, x: 0.45, y: 0.32, z: 1.3 },
         ],
       },
       {
         kind: 'screen',
         src: cap('home.jpg'),
-        beats: 4,
+        beats: 3,
         transition: 'push',
         label: 'Light, dark and right-to-left, one design system',
-        wipeTo: { src: cap('home-light.jpg'), b0: 0.5, b1: 2.5 },
+        wipeTo: { src: cap('home-light.jpg'), b0: 0.25, b1: 2 },
         cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.06 }],
       },
     ],
   },
 
-  // 4 bars = 16 beats
+  // 2 bars = 8 beats
   'command-bar': {
     id: 'command-bar',
     group: 'Shell',
@@ -67,86 +62,96 @@ export const SCENES: Record<string, ChapterSpec> = {
         kind: 'screen',
         src: cap('cmdk.mp4'),
         from: 0.6,
-        rate: 2,
-        beats: 5,
+        rate: 2.4,
+        beats: 4,
         label: 'Run any command from one bar',
         cam: [
           { b: 0, x: 0.5, y: 0.66, z: 1.3 },
-          { b: 3.6, x: 0.5, y: 0.5, z: 1 },
+          { b: 3, x: 0.5, y: 0.5, z: 1 },
         ],
-        callouts: [
-          { b: 0.3, until: 3.2, x: 0.33, y: 0.93, label: 'Press', keys: '⌘ K', side: 'top' },
-          { b: 4, x: 0.5, y: 0.985, label: 'Docks into the status bar', side: 'top' },
+        callouts: [{ b: 0.3, until: 3.2, x: 0.33, y: 0.93, label: 'Press', keys: '⌘ K', side: 'top' }],
+      },
+      { kind: 'custom', id: 'desktop', beats: 4, label: '⌥Space from any app, the menu bar, pop-out windows' },
+    ],
+  },
+
+  // 6 bars = 24 beats — 0.7.0: one sidebar system on every page with a list
+  sidebars: {
+    id: 'sidebars',
+    group: 'Shell',
+    title: 'One sidebar system',
+    kicker: 'The same list pane, detail pane and header on every page',
+    shots: [
+      {
+        kind: 'screen',
+        src: cap('side-agents.jpg'),
+        beats: 4,
+        label: 'Agents: name, count, one action, ⋯ and one search row',
+        cam: [
+          { b: 0, x: 0.5, y: 0.5, z: 1 },
+          { b: 1, x: 0.15, y: 0.2, z: 2.1 },
+        ],
+      },
+      { kind: 'screen', src: cap('side-threads.jpg'), beats: 3, transition: 'whip', label: 'Threads', cam: [{ b: 0, x: 0.3, y: 0.32, z: 1.3 }, { b: 1.5, x: 0.16, y: 0.24, z: 1.9 }] },
+      { kind: 'screen', src: cap('side-git.jpg'), beats: 3, transition: 'whip', label: 'Git', cam: [{ b: 0, x: 0.3, y: 0.32, z: 1.3 }, { b: 1.5, x: 0.16, y: 0.26, z: 1.9 }] },
+      { kind: 'screen', src: cap('side-ide.jpg'), beats: 3, transition: 'whip', label: 'The IDE', cam: [{ b: 0, x: 0.3, y: 0.32, z: 1.3 }, { b: 1.5, x: 0.16, y: 0.26, z: 1.9 }] },
+      { kind: 'screen', src: cap('side-db.jpg'), beats: 3, transition: 'whip', label: 'Database', cam: [{ b: 0, x: 0.3, y: 0.32, z: 1.3 }, { b: 1.5, x: 0.16, y: 0.24, z: 1.9 }] },
+      {
+        kind: 'screen',
+        src: cap('side-menu.jpg'),
+        beats: 3,
+        transition: 'push',
+        label: '⋯ starts with Hide Threads ⌘B',
+        cam: [
+          { b: 0, x: 0.3, y: 0.3, z: 1.4 },
+          { b: 1, x: 0.15, y: 0.15, z: 2.4 },
         ],
       },
       {
         kind: 'screen',
-        src: cap('cmdk.mp4'),
-        from: 7,
-        rate: 2.2,
-        beats: 4,
+        src: cap('side-hidden.jpg'),
+        beats: 2,
+        transition: 'whip',
+        label: 'Show Threads brings it back',
+        cam: [{ b: 0, x: 0.35, y: 0.25, z: 1.5 }],
+      },
+      {
+        kind: 'screen',
+        src: cap('side-detail.jpg'),
+        beats: 3,
         transition: 'push',
-        label: 'Jump straight to any module or ask Otto',
+        label: 'The detail pane: ⌥⌘B',
         cam: [
-          { b: 0, x: 0.5, y: 0.74, z: 1.35 },
-          { b: 2.6, x: 0.55, y: 0.78, z: 1.45 },
+          { b: 0, x: 0.6, y: 0.4, z: 1.15 },
+          { b: 1, x: 0.82, y: 0.32, z: 1.75 },
         ],
       },
-      { kind: 'custom', id: 'desktop', beats: 7, label: '⌥Space from any app, the menu bar, pop-out windows' },
     ],
   },
 
-  // 6 bars = 24 beats — Agents is one workspace: the inbox beside the canvas,
-  // a session in its Chat view, tiled with the terminals, broadcast
+  // 3 bars = 12 beats
   agents: {
     id: 'agents',
     group: 'Work',
     title: 'Agents',
-    kicker: 'One workspace: an inbox of sessions beside the canvas',
+    kicker: 'Your sessions beside the canvas, status in words',
     shots: [
       {
         kind: 'screen',
         src: cap('agents-chat.jpg'),
-        beats: 10,
+        beats: 5,
         label: 'A session in its Chat view',
         cam: [
           { b: 0, x: 0.5, y: 0.5, z: 1 },
-          { b: 2, x: 0.16, y: 0.36, z: 1.6 },
-          { b: 5, x: 0.5, y: 0.38, z: 1.4 },
-        ],
-        callouts: [
-          { b: 2.5, until: 4.75, x: 0.2, y: 0.17, label: 'Status in words, what needs you first', side: 'right' },
-          { b: 5.5, x: 0.94, y: 0.07, label: 'Terminal or Chat', side: 'left' },
+          { b: 2, x: 0.5, y: 0.38, z: 1.35 },
         ],
       },
-      {
-        kind: 'screen',
-        src: cap('agents-tiled.jpg'),
-        beats: 7,
-        transition: 'push',
-        label: 'Tile chat threads and terminals together',
-        cam: [
-          { b: 0, x: 0.5, y: 0.5, z: 1.2 },
-          { b: 1.5, x: 0.55, y: 0.5, z: 1 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('agents-broadcast.jpg'),
-        beats: 7,
-        transition: 'whip',
-        label: 'Broadcast one prompt to many agents',
-        cam: [
-          { b: 0, x: 0.5, y: 0.5, z: 1.1 },
-          { b: 1.5, x: 0.5, y: 0.5, z: 1.38 },
-        ],
-      },
+      { kind: 'screen', src: cap('agents-tiled.jpg'), beats: 3, transition: 'push', label: 'Tile chats and terminals', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.15 }, { b: 1.5, x: 0.55, y: 0.5, z: 1 }] },
+      { kind: 'screen', src: cap('agents-broadcast.jpg'), beats: 4, transition: 'whip', label: 'Broadcast one prompt to many agents', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.1 }, { b: 1.5, x: 0.5, y: 0.5, z: 1.35 }] },
     ],
   },
 
-  // 7 bars = 28 beats — Threads on the structured runtime: the picker lists
-  // every structured agent (stand-ins in scripts/lib/stack.mjs), a Codex
-  // thread driven by the capture's scripted app-server (scripts/lib/demo-codex.mjs)
+  // 3 bars = 12 beats
   threads: {
     id: 'threads',
     group: 'Work',
@@ -156,55 +161,18 @@ export const SCENES: Record<string, ChapterSpec> = {
       {
         kind: 'screen',
         src: cap('threads-picker.jpg'),
-        beats: 5,
+        beats: 4,
         label: 'Every structured agent, one picker',
         cam: [
           { b: 0, x: 0.5, y: 0.45, z: 1.15 },
-          { b: 1, x: 0.42, y: 0.42, z: 1.7 },
+          { b: 1, x: 0.42, y: 0.42, z: 1.6 },
         ],
-        callouts: [{ b: 1.5, x: 0.255, y: 0.45, label: 'Claude, Codex, Antigravity, OpenCode, pi, Gemini, Grok, Muse', side: 'right' }],
       },
-      {
-        kind: 'screen',
-        src: cap('threads-runtime.jpg'),
-        beats: 8,
-        transition: 'push',
-        label: 'A Codex thread: plan, commands and edits, streamed',
-        cam: [
-          { b: 0, x: 0.5, y: 0.5, z: 1.05 },
-          { b: 2, x: 0.5, y: 0.3, z: 1.55 },
-        ],
-        callouts: [{ b: 2.5, until: 7.5, x: 0.28, y: 0.27, label: 'Tasks, commands, the edit and the test run', side: 'right' }],
-      },
-      {
-        kind: 'screen',
-        src: cap('threads-approval.jpg'),
-        beats: 7,
-        transition: 'push',
-        label: 'It asks before anything outward-facing',
-        cam: [
-          { b: 0, x: 0.6, y: 0.6, z: 1.15 },
-          { b: 1, x: 0.75, y: 0.86, z: 1.8 },
-        ],
-        callouts: [{ b: 2, x: 0.86, y: 0.955, label: 'Allow once, inline', side: 'top' }],
-      },
-      {
-        kind: 'screen',
-        src: cap('council-stage.jpg'),
-        beats: 8,
-        transition: 'whip',
-        label: 'Compare models: one prompt, several agents side by side',
-        cam: [
-          { b: 0, x: 0.5, y: 0.5, z: 1.3 },
-          { b: 1, x: 0.5, y: 0.5, z: 1.9 },
-        ],
-        callouts: [{ b: 2, x: 0.3, y: 0.535, label: 'Claude Opus and GPT', side: 'bottom' }],
-      },
+      { kind: 'screen', src: cap('threads-runtime.jpg'), beats: 4, transition: 'push', label: 'Plan, commands and edits, streamed', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.05 }, { b: 1.5, x: 0.5, y: 0.35, z: 1.45 }] },
+      { kind: 'screen', src: cap('threads-approval.jpg'), beats: 4, transition: 'push', label: 'It asks before anything outward-facing', cam: [{ b: 0, x: 0.55, y: 0.6, z: 1.15 }, { b: 1, x: 0.6, y: 0.75, z: 1.6 }] },
     ],
   },
 
-  // 9 bars = 36 beats — verse: Workflows on the Threads runtime, captured by
-  // scripts/capture-workflows.mjs (isolated e2e daemon, fake agents, real runs).
   workflows: {
     id: 'workflows',
     group: 'Automate',
@@ -308,7 +276,6 @@ export const SCENES: Record<string, ChapterSpec> = {
     ],
   },
 
-  // 3 bars = 12 beats — a personal agent's Chat is a runtime thread; Scheduled Tasks
   'personal-agents': {
     id: 'personal-agents',
     group: 'Automate',
@@ -341,155 +308,114 @@ export const SCENES: Record<string, ChapterSpec> = {
     ],
   },
 
-  // 6 bars = 24 beats — chorus 2: IDE (Beta) on the fictional acme-ledger
-  // project (scripts/lib/demo-ledger.mjs): projects in the order added, tabs
-  // back after a restart, typing, a pytest run, a breakpoint hit, the agent dock.
+  // 4 bars = 16 beats — chorus 2: IDE (Beta) on the fictional acme-ledger project
   ide: {
     id: 'ide',
     group: 'Build',
     title: 'IDE (Beta)',
-    kicker: 'Edit, run, debug and ask an agent, in one project',
+    kicker: 'Edit, run and debug, in one project',
     shots: [
-      {
-        kind: 'screen',
-        src: cap('ide-projects.jpg'),
-        beats: 4,
-        label: 'Your projects, in the order you added them',
-        cam: [
-          { b: 0, x: 0.5, y: 0.5, z: 1 },
-          { b: 1, x: 0.21, y: 0.22, z: 2 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('ide-restored.jpg'),
-        beats: 4,
-        transition: 'push',
-        label: 'After a restart, every tab comes back',
-        cam: [
-          { b: 0, x: 0.5, y: 0.4, z: 1.2 },
-          { b: 1, x: 0.4, y: 0.25, z: 1.6 },
-        ],
-        callouts: [{ b: 1.5, x: 0.36, y: 0.07, label: 'The same tabs, the same active file', side: 'bottom' }],
-      },
-      {
-        kind: 'screen',
-        src: cap('ide-typing.jpg'),
-        beats: 4,
-        transition: 'whip',
-        label: 'Type with the language server beside you',
-        cam: [
-          { b: 0, x: 0.45, y: 0.4, z: 1.3 },
-          { b: 1, x: 0.4, y: 0.33, z: 1.85 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('ide-run.jpg'),
-        beats: 4,
-        transition: 'push',
-        label: 'Run configurations: live output and a test tree',
-        cam: [
-          { b: 0, x: 0.55, y: 0.5, z: 1.05 },
-          { b: 1, x: 0.4, y: 0.8, z: 1.5 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('ide-debug.jpg'),
-        beats: 4,
-        transition: 'whip',
-        label: 'A breakpoint hit: frames, variables, evaluate',
-        cam: [
-          { b: 0, x: 0.5, y: 0.5, z: 1.1 },
-          { b: 1, x: 0.5, y: 0.72, z: 1.45 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('ide-agent.jpg'),
-        beats: 4,
-        transition: 'push',
-        label: 'Ask the agent about the selected code, then apply its diff',
-        cam: [
-          { b: 0, x: 0.7, y: 0.45, z: 1.2 },
-          { b: 1, x: 0.86, y: 0.4, z: 1.75 },
-        ],
-      },
+      { kind: 'screen', src: cap('ide-projects.jpg'), beats: 4, label: 'Your projects, in the order you added them', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1 }, { b: 1, x: 0.25, y: 0.22, z: 1.8 }] },
+      { kind: 'screen', src: cap('ide-typing.jpg'), beats: 4, transition: 'whip', label: 'Type with the language server beside you', cam: [{ b: 0, x: 0.45, y: 0.4, z: 1.3 }, { b: 1, x: 0.4, y: 0.33, z: 1.75 }] },
+      { kind: 'screen', src: cap('ide-run.jpg'), beats: 4, transition: 'push', label: 'Run configurations: live output and a test tree', cam: [{ b: 0, x: 0.55, y: 0.5, z: 1.05 }, { b: 1, x: 0.45, y: 0.8, z: 1.45 }] },
+      { kind: 'screen', src: cap('ide-debug.jpg'), beats: 4, transition: 'whip', label: 'A breakpoint hit: frames, variables, evaluate', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.1 }, { b: 1, x: 0.5, y: 0.72, z: 1.4 }] },
     ],
   },
 
-  // 6 bars = 24 beats — an agent debugs a real Go service with real delve
-  // and a real MariaDB (the e2e fixture ui/e2e/fixtures/go-orders); the IDE
-  // opens beside the agent's session, so every shot frames the right half.
+  // 4 bars = 16 beats — the 0.7.0 language families, and Trust project…
+  'ide-languages': {
+    id: 'ide-languages',
+    group: 'Build',
+    title: 'Languages and trust',
+    kicker: 'Zig, C and C++, Kotlin, .NET and the web frameworks',
+    shots: [
+      { kind: 'screen', src: cap('lang-kotlin.jpg'), beats: 2, card: { title: 'Kotlin & Spring Boot', sub: 'kotlin-language-server, JUnit, Kotest' }, cam: [{ b: 0, x: 0.45, y: 0.3, z: 1.55 }] },
+      { kind: 'screen', src: cap('lang-csharp.jpg'), beats: 2, transition: 'whip', card: { title: '.NET', sub: 'C#, F#, Unity · netcoredbg' }, cam: [{ b: 0, x: 0.45, y: 0.3, z: 1.55 }] },
+      { kind: 'screen', src: cap('lang-vue.jpg'), beats: 2, transition: 'whip', card: { title: 'Web frameworks', sub: 'Vue, Svelte, Angular, React, Next.js' }, cam: [{ b: 0, x: 0.5, y: 0.3, z: 1.55 }] },
+      { kind: 'screen', src: cap('lang-cpp.jpg'), beats: 2, transition: 'whip', card: { title: 'C / C++ & Unreal', sub: 'clangd, CMake, LLDB' }, cam: [{ b: 0, x: 0.45, y: 0.3, z: 1.55 }] },
+      {
+        kind: 'screen',
+        src: cap('trust-notice.jpg'),
+        beats: 3,
+        transition: 'push',
+        label: 'zls would run build.zig, so it waits for you',
+        cam: [
+          { b: 0, x: 0.5, y: 0.3, z: 1.2 },
+          { b: 1, x: 0.45, y: 0.1, z: 2.1 },
+        ],
+        callouts: [{ b: 1.5, x: 0.93, y: 0.068, label: 'Trust project…', side: 'bottom' }],
+      },
+      {
+        kind: 'screen',
+        src: cap('trust-confirm.jpg'),
+        beats: 3,
+        transition: 'whip',
+        label: 'Trust project… says what runs, and where',
+        cam: [
+          { b: 0, x: 0.5, y: 0.5, z: 1.3 },
+          { b: 1, x: 0.5, y: 0.5, z: 2.2 },
+        ],
+      },
+      { kind: 'screen', src: cap('trust-done.jpg'), beats: 2, transition: 'push', label: 'Then zls starts', cam: [{ b: 0, x: 0.6, y: 0.6, z: 1.3 }, { b: 1, x: 0.69, y: 0.69, z: 1.6 }], callouts: [{ b: 1, x: 0.962, y: 0.988, label: 'zls is running', side: 'top' }] },
+    ],
+  },
+
+  // 4 bars = 16 beats — Debug All Tests as steps (real Zig 0.16 + lldb-dap)
+  'debug-all': {
+    id: 'debug-all',
+    group: 'Build',
+    title: 'Debug All Tests',
+    kicker: 'One debug session, one step per test suite',
+    shots: [
+      { kind: 'screen', src: cap('dbgall-popover.jpg'), beats: 3, label: 'Repository test suites: Debug all tests', cam: [{ b: 0, x: 0.55, y: 0.3, z: 1.2 }, { b: 1, x: 0.67, y: 0.2, z: 2 }] },
+      { kind: 'screen', src: cap('dbgall-step1.jpg'), beats: 5, transition: 'push', label: 'Step 1 of 3, stopped at your breakpoint', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.05 }, { b: 1.5, x: 0.38, y: 0.5, z: 1.4 }] },
+      { kind: 'screen', src: cap('dbgall-step2.jpg'), beats: 4, transition: 'whip', label: 'A result chip for each finished step', cam: [{ b: 0, x: 0.38, y: 0.52, z: 1.4 }, { b: 2, x: 0.38, y: 0.58, z: 1.55 }] },
+      { kind: 'screen', src: cap('dbgall-done.jpg'), beats: 4, transition: 'push', label: 'The failed test, with its own Debug', cam: [{ b: 0, x: 0.5, y: 0.6, z: 1.3 }, { b: 1.5, x: 0.5, y: 0.68, z: 1.6 }] },
+    ],
+  },
+
+  // 4 bars = 16 beats — a notebook on a real ipykernel in the project's .venv
+  notebooks: {
+    id: 'notebooks',
+    group: 'Build',
+    title: 'Jupyter notebooks',
+    kicker: 'Real kernels, streamed output, inline plots',
+    shots: [
+      { kind: 'screen', src: cap('nb-open.jpg'), beats: 5, label: 'The project’s .venv, its own ipykernel', cam: [{ b: 0, x: 0.5, y: 0.45, z: 1.1 }, { b: 1.5, x: 0.72, y: 0.12, z: 1.9 }] },
+      { kind: 'screen', src: cap('nb-run.jpg'), beats: 6, transition: 'push', label: 'Run All: output streams in, plots inline', cam: [{ b: 0, x: 0.5, y: 0.45, z: 1.1 }, { b: 1.5, x: 0.5, y: 0.5, z: 1.6 }] },
+      { kind: 'screen', src: cap('nb-run.jpg'), beats: 5, transition: 'whip', label: '%timeit, !commands and input(), as in Jupyter', cam: [{ b: 0, x: 0.45, y: 0.8, z: 1.7 }, { b: 2, x: 0.45, y: 0.85, z: 1.9 }] },
+    ],
+  },
+
+  // 4 bars = 16 beats — the security scanner (Opengrep on acme-ledger)
+  security: {
+    id: 'security',
+    group: 'Build',
+    title: 'Security scans',
+    kicker: 'Scans on your Mac, confined, findings where you work',
+    shots: [
+      { kind: 'screen', src: cap('sec-empty.jpg'), beats: 2, label: 'Security, from the IDE toolbar', cam: [{ b: 0, x: 0.5, y: 0.35, z: 1.4 }] },
+      { kind: 'screen', src: cap('sec-scanning.jpg'), beats: 2, transition: 'push', label: 'Opengrep runs on this Mac, on its own queue', cam: [{ b: 0, x: 0.5, y: 0.18, z: 1.8 }] },
+      { kind: 'screen', src: cap('sec-findings.jpg'), beats: 6, transition: 'whip', label: 'Findings by severity, file and line', cam: [{ b: 0, x: 0.5, y: 0.35, z: 1.2 }, { b: 1.5, x: 0.45, y: 0.3, z: 1.75 }] },
+      { kind: 'screen', src: cap('sec-problems.jpg'), beats: 6, transition: 'push', label: 'In Problems and in the editor gutter', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.05 }, { b: 1.5, x: 0.6, y: 0.75, z: 1.4 }] },
+    ],
+  },
+
+  // 4 bars = 16 beats — an agent debugs a real Go service (real delve, MariaDB);
+  // the IDE opens beside the agent's session, so every shot frames the right half.
   'agent-debug': {
     id: 'agent-debug',
     group: 'Build',
     title: 'Debug with an agent',
     kicker: 'It drives the debugger; you watch, and you decide',
     shots: [
-      {
-        kind: 'screen',
-        src: dbg('dbg-start-confirm.jpg'),
-        beats: 5,
-        label: 'Before anything runs: exactly what will start',
-        cam: [
-          { b: 0, x: 0.6, y: 0.5, z: 1.1 },
-          { b: 1, x: 0.76, y: 0.48, z: 2.1 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: dbg('dbg-running.jpg'),
-        beats: 4,
-        transition: 'push',
-        label: 'The agent says what it is doing',
-        cam: [
-          { b: 0, x: 0.75, y: 0.4, z: 1.9 },
-          { b: 1.5, x: 0.76, y: 0.2, z: 2.2 },
-        ],
-        callouts: [{ b: 1.5, x: 0.83, y: 0.08, label: 'Driving the IDE, in its own words', side: 'bottom' }],
-      },
-      {
-        kind: 'screen',
-        src: dbg('dbg-stop.jpg'),
-        beats: 5,
-        transition: 'whip',
-        label: 'Stopped at its breakpoint in the handler',
-        cam: [
-          { b: 0, x: 0.75, y: 0.45, z: 1.9 },
-          { b: 1.5, x: 0.72, y: 0.35, z: 2.2 },
-        ],
-        callouts: [{ b: 2, x: 0.535, y: 0.385, label: 'The agent’s breakpoint', side: 'right' }],
-      },
-      {
-        kind: 'screen',
-        src: dbg('dbg-step-added.jpg'),
-        beats: 5,
-        transition: 'push',
-        label: 'At every stop it explains, and waits',
-        cam: [
-          { b: 0, x: 0.75, y: 0.4, z: 1.9 },
-          { b: 1.5, x: 0.76, y: 0.6, z: 2 },
-        ],
-        callouts: [{ b: 2, x: 0.535, y: 0.7, label: 'DB: the row it just wrote', side: 'top' }],
-      },
-      {
-        kind: 'screen',
-        src: dbg('dbg-proceed.jpg'),
-        beats: 5,
-        transition: 'whip',
-        label: 'Press Proceed, or take over the debugger yourself',
-        cam: [
-          { b: 0, x: 0.75, y: 0.4, z: 1.9 },
-          { b: 1, x: 0.84, y: 0.2, z: 2.4 },
-        ],
-        callouts: [{ b: 1.5, x: 0.924, y: 0.075, label: 'Proceed', side: 'bottom' }],
-      },
+      { kind: 'screen', src: dbg('dbg-start-confirm.jpg'), beats: 4, label: 'Before anything runs: exactly what will start', cam: [{ b: 0, x: 0.6, y: 0.5, z: 1.1 }, { b: 1, x: 0.76, y: 0.48, z: 2.1 }] },
+      { kind: 'screen', src: dbg('dbg-stop.jpg'), beats: 4, transition: 'whip', label: 'Stopped at its breakpoint in the handler', cam: [{ b: 0, x: 0.75, y: 0.45, z: 1.9 }, { b: 1.5, x: 0.72, y: 0.35, z: 2.2 }] },
+      { kind: 'screen', src: dbg('dbg-step-added.jpg'), beats: 4, transition: 'push', label: 'At every stop it explains, and waits', cam: [{ b: 0, x: 0.75, y: 0.4, z: 1.9 }, { b: 1.5, x: 0.76, y: 0.6, z: 2 }] },
+      { kind: 'screen', src: dbg('dbg-proceed.jpg'), beats: 4, transition: 'whip', label: 'Press Proceed, or take over the debugger', cam: [{ b: 0, x: 0.75, y: 0.4, z: 1.9 }, { b: 1, x: 0.84, y: 0.2, z: 2.4 }] },
     ],
   },
 
-  // 2 bars = 8 beats — DB Watch on the same run's MariaDB container
   dbwatch: {
     id: 'dbwatch',
     group: 'Build',
@@ -522,121 +448,31 @@ export const SCENES: Record<string, ChapterSpec> = {
     ],
   },
 
-  // 4 bars = 16 beats — Git lands on History; uncommitted changes are its top row
+  // 3 bars = 12 beats — Git lands on History; uncommitted changes are its top row
   git: {
     id: 'git',
     group: 'Build',
     title: 'Git and AI review',
     kicker: 'History first, your changes on top, multi-lens review',
     shots: [
-      {
-        kind: 'screen',
-        src: cap('git.jpg'),
-        beats: 6,
-        label: 'Git opens on History',
-        cam: [
-          { b: 0, x: 0.5, y: 0.5, z: 1 },
-          { b: 1.5, x: 0.38, y: 0.3, z: 1.4 },
-        ],
-        callouts: [
-          { b: 1.5, x: 0.42, y: 0.12, label: 'Uncommitted changes: the top row', side: 'right' },
-          { b: 3.5, x: 0.08, y: 0.32, label: 'Branches, stashes and worktrees', side: 'right' },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('git-wip.jpg'),
-        beats: 4,
-        transition: 'push',
-        label: 'Stage, commit and draft the message with AI',
-        cam: [
-          { b: 0, x: 0.7, y: 0.4, z: 1.15 },
-          { b: 1, x: 0.78, y: 0.3, z: 1.6 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('git-review.jpg'),
-        beats: 6,
-        transition: 'whip',
-        label: 'Multi-agent AI review with tracked findings',
-        cam: [
-          { b: 0, x: 0.5, y: 0.45, z: 1.05 },
-          { b: 1.5, x: 0.55, y: 0.25, z: 1.5 },
-        ],
-      },
+      { kind: 'screen', src: cap('git.jpg'), beats: 5, label: 'Git opens on History', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1 }, { b: 1.5, x: 0.4, y: 0.25, z: 1.4 }] },
+      { kind: 'screen', src: cap('git-wip.jpg'), beats: 3, transition: 'push', label: 'Stage, commit and draft the message', cam: [{ b: 0, x: 0.7, y: 0.4, z: 1.15 }, { b: 1, x: 0.78, y: 0.3, z: 1.5 }] },
+      { kind: 'screen', src: cap('git-review.jpg'), beats: 4, transition: 'whip', label: 'Multi-agent review with tracked findings', cam: [{ b: 0, x: 0.5, y: 0.45, z: 1.05 }, { b: 1.5, x: 0.55, y: 0.3, z: 1.4 }] },
     ],
   },
 
+  // 2 bars = 8 beats
   product: {
     id: 'product',
     group: 'Build',
     title: 'Product and Design Hall',
     kicker: 'Stories and designs, one home',
     shots: [
-      {
-        kind: 'screen',
-        src: cap('product-design.jpg'),
-        beats: 3,
-        label: "A story's Design tab lists its designs",
-        cam: [
-          { b: 0, x: 0.55, y: 0.4, z: 1.08 },
-          { b: 1, x: 0.52, y: 0.38, z: 1.4 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('design-lobby.jpg'),
-        beats: 4,
-        transition: 'push',
-        label: 'Design Hall: one prompt, every design',
-        cam: [
-          { b: 0, x: 0.5, y: 0.5, z: 1 },
-          { b: 1.5, x: 0.45, y: 0.35, z: 1.25 },
-        ],
-        callouts: [
-          { b: 1, until: 3, x: 0.45, y: 0.13, label: 'Describe it, Generate', side: 'bottom' },
-          { b: 3, x: 0.255, y: 0.23, label: 'Grouped by story', side: 'bottom' },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('design-versions.jpg'),
-        beats: 3,
-        transition: 'whip',
-        label: 'Autosaved, with every version kept',
-        cam: [
-          { b: 0, x: 0.6, y: 0.4, z: 1.05 },
-          { b: 1, x: 0.86, y: 0.25, z: 1.6 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('design-compare.jpg'),
-        beats: 3,
-        transition: 'push',
-        label: 'Compare two versions, then restore or approve',
-        cam: [
-          { b: 0, x: 0.5, y: 0.5, z: 1.05 },
-          { b: 1.5, x: 0.5, y: 0.45, z: 1.25 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('design-comments.jpg'),
-        beats: 3,
-        transition: 'whip',
-        label: 'Comments pin to the design',
-        cam: [
-          { b: 0, x: 0.6, y: 0.4, z: 1.1 },
-          { b: 1, x: 0.65, y: 0.38, z: 1.3 },
-        ],
-        callouts: [{ b: 1, x: 0.357, y: 0.535, label: 'A pinned comment', side: 'bottom' }],
-      },
+      { kind: 'screen', src: cap('design-lobby.jpg'), beats: 4, label: 'Design Hall: every design, grouped by story', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1 }, { b: 1.5, x: 0.45, y: 0.35, z: 1.25 }] },
+      { kind: 'screen', src: cap('design-compare.jpg'), beats: 4, transition: 'push', label: 'Compare versions, then restore or approve', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.05 }, { b: 1.5, x: 0.5, y: 0.45, z: 1.25 }] },
     ],
   },
 
-  // 2 bars = 8 beats
   vault: {
     id: 'vault',
     group: 'Build',
@@ -667,206 +503,56 @@ export const SCENES: Record<string, ChapterSpec> = {
     ],
   },
 
-  // 4 bars = 16 beats — verse 2 (a throwaway local ClickHouse, capture.mjs)
+  // 3 bars = 12 beats — verse 2 (a throwaway local ClickHouse, capture.mjs)
   database: {
     id: 'database',
     group: 'Infrastructure',
     title: 'Database Explorer',
     kicker: 'MySQL · Postgres · MongoDB · Redis · ClickHouse',
     shots: [
-      {
-        kind: 'screen',
-        src: cap('db-query.jpg'),
-        beats: 6,
-        label: 'Query and read the results in a grid',
-        cam: [
-          { b: 0, x: 0.5, y: 0.45, z: 1.1 },
-          { b: 1.5, x: 0.38, y: 0.28, z: 1.6 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('db-readonly.jpg'),
-        beats: 5,
-        transition: 'push',
-        label: 'A read-only connection refuses writes',
-        cam: [
-          { b: 0, x: 0.55, y: 0.35, z: 1.2 },
-          { b: 1, x: 0.6, y: 0.3, z: 1.75 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('db-history.jpg'),
-        beats: 5,
-        transition: 'whip',
-        label: 'History across every connection',
-        cam: [
-          { b: 0, x: 0.4, y: 0.3, z: 1.3 },
-          { b: 1, x: 0.2, y: 0.14, z: 2.3 },
-        ],
-      },
+      { kind: 'screen', src: cap('db-query.jpg'), beats: 5, label: 'Query and read the results in a grid', cam: [{ b: 0, x: 0.5, y: 0.45, z: 1.1 }, { b: 1.5, x: 0.45, y: 0.35, z: 1.5 }] },
+      { kind: 'screen', src: cap('db-readonly.jpg'), beats: 4, transition: 'push', label: 'A read-only connection refuses writes', cam: [{ b: 0, x: 0.55, y: 0.35, z: 1.2 }, { b: 1, x: 0.6, y: 0.3, z: 1.6 }] },
+      { kind: 'screen', src: cap('db-history.jpg'), beats: 3, transition: 'whip', label: 'History across every connection', cam: [{ b: 0, x: 0.4, y: 0.3, z: 1.3 }, { b: 1, x: 0.3, y: 0.22, z: 1.8 }] },
     ],
   },
 
-  // 4 bars = 16 beats
+  // 2 bars = 8 beats — breakdown
   infra: {
     id: 'infra',
     group: 'Infrastructure',
     title: 'Connections and cloud',
     kicker: 'SSH, AWS, Kubernetes, APIs, the web and MCP',
     shots: [
-      { kind: 'screen', src: cap('connections.jpg'), beats: 2, card: { title: 'Connections', sub: 'SSH, databases, brokers' }, cam: [{ b: 0, x: 0.3, y: 0.3, z: 1.6 }, { b: 1, x: 0.3, y: 0.28, z: 1.75 }] },
-      { kind: 'screen', src: cap('aws.jpg'), beats: 2, transition: 'whip', card: { title: 'AWS', sub: 'S3 · SQS · EC2 · Athena · EKS' }, cam: [{ b: 0, x: 0.22, y: 0.2, z: 1.8 }] },
-      { kind: 'screen', src: cap('kubernetes.jpg'), beats: 2, transition: 'whip', card: { title: 'Kubernetes', sub: 'Clusters, workloads, logs' }, cam: [{ b: 0, x: 0.3, y: 0.2, z: 1.45 }] },
-      { kind: 'screen', src: cap('api.jpg'), beats: 2, transition: 'whip', card: { title: 'API client', sub: 'Requests, environments, history' }, cam: [{ b: 0, x: 0.5, y: 0.3, z: 1.2 }] },
-      { kind: 'screen', src: cap('browser.jpg'), beats: 2, transition: 'whip', card: { title: 'Browser', sub: 'Reader and live tabs for agents' }, cam: [{ b: 0, x: 0.6, y: 0.4, z: 1.15 }] },
-      {
-        kind: 'screen',
-        src: cap('mcp-scope.jpg'),
-        beats: 3,
-        transition: 'push',
-        label: 'An MCP server, available in every workspace',
-        cam: [
-          { b: 0, x: 0.5, y: 0.45, z: 1.2 },
-          { b: 1, x: 0.5, y: 0.47, z: 2 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('mcp-scope-shared.jpg'),
-        beats: 3,
-        transition: 'whip',
-        label: 'Another workspace has it, with the same credentials',
-        cam: [
-          { b: 0, x: 0.4, y: 0.25, z: 1.5 },
-          { b: 1, x: 0.3, y: 0.22, z: 2 },
-        ],
-        callouts: [{ b: 1.5, x: 0.27, y: 0.215, label: 'Shared from Acme Storefront', side: 'bottom' }],
-      },
+      { kind: 'screen', src: cap('connections.jpg'), beats: 2, card: { title: 'Connections', sub: 'SSH, databases, brokers' }, cam: [{ b: 0, x: 0.3, y: 0.3, z: 1.5 }, { b: 1, x: 0.3, y: 0.28, z: 1.65 }] },
+      { kind: 'screen', src: cap('aws.jpg'), beats: 2, transition: 'whip', card: { title: 'AWS', sub: 'S3 · SQS · EC2 · Athena · EKS' }, cam: [{ b: 0, x: 0.3, y: 0.25, z: 1.5 }] },
+      { kind: 'screen', src: cap('kubernetes.jpg'), beats: 2, transition: 'whip', card: { title: 'Kubernetes', sub: 'Clusters, workloads, logs' }, cam: [{ b: 0, x: 0.3, y: 0.25, z: 1.45 }] },
+      { kind: 'screen', src: cap('mcp-scope.jpg'), beats: 2, transition: 'whip', card: { title: 'MCP', sub: 'One server, every workspace' }, cam: [{ b: 0, x: 0.5, y: 0.45, z: 1.3 }] },
     ],
   },
 
-  // 4 bars = 16 beats — breakdown
+  // 2 bars = 8 beats
   insights: {
     id: 'insights',
     group: 'Insight',
     title: 'Insights and Usage',
     kicker: 'Key findings, tokens, cost and plan usage left',
     shots: [
-      {
-        kind: 'screen',
-        src: cap('insights.jpg'),
-        beats: 6,
-        label: 'Reports with key findings',
-        cam: [
-          { b: 0, x: 0.5, y: 0.45, z: 1.05 },
-          { b: 2, x: 0.55, y: 0.35, z: 1.3 },
-        ],
-        callouts: [{ b: 2.5, x: 0.45, y: 0.24, label: 'Key findings', side: 'right' }],
-      },
-      {
-        kind: 'screen',
-        src: cap('usage.jpg'),
-        beats: 10,
-        transition: 'wipe',
-        label: 'Usage: what is left on each plan, per login',
-        cam: [
-          { b: 0, x: 0.55, y: 0.35, z: 1.1 },
-          { b: 1.5, x: 0.55, y: 0.2, z: 1.5 },
-          { b: 6.5, x: 0.6, y: 0.22, z: 1.35 },
-        ],
-        callouts: [{ b: 2, until: 6, x: 0.2, y: 0.1, label: 'Remaining, per login', side: 'bottom' }],
-      },
+      { kind: 'screen', src: cap('insights.jpg'), beats: 4, label: 'Reports with key findings', cam: [{ b: 0, x: 0.5, y: 0.45, z: 1.05 }, { b: 2, x: 0.55, y: 0.35, z: 1.3 }] },
+      { kind: 'screen', src: cap('usage.jpg'), beats: 4, transition: 'wipe', label: 'What is left on each plan, per login', cam: [{ b: 0, x: 0.55, y: 0.35, z: 1.1 }, { b: 1.5, x: 0.55, y: 0.2, z: 1.45 }] },
     ],
   },
 
-  // 8 bars = 32 beats — the final chorus
-  rooms: {
-    id: 'rooms',
-    group: 'Work',
-    title: 'Rooms',
-    kicker: 'Collaborate on a live session, then recap it',
-    shots: [
-      {
-        kind: 'screen',
-        src: room('01-start.mp4'),
-        from: 0.5,
-        rate: 1.3,
-        beats: 6,
-        label: 'Start a room from a live session',
-        cam: [
-          { b: 0, x: 0.5, y: 0.558, z: 1.05 },
-          { b: 2, x: 0.5, y: 0.558, z: 1.6 },
-        ],
-        callouts: [{ b: 3, x: 0.634, y: 0.547, label: 'The host admits who joins', side: 'right' }],
-      },
-      {
-        kind: 'screen',
-        src: room('04-screen.mp4'),
-        from: 0.6,
-        rate: 1.4,
-        beats: 6,
-        transition: 'whip',
-        label: 'Share a live screen and talk it through',
-        cam: [
-          { b: 0, x: 0.444, y: 0.558, z: 1.1 },
-          { b: 1.5, x: 0.31, y: 0.614, z: 1.75 },
-        ],
-        highlights: [{ b: 2.5, until: 5.5, x: 0.12, y: 0.424, w: 0.335, h: 0.424 }],
-      },
-      {
-        kind: 'screen',
-        src: room('05-draw.mp4'),
-        from: 0.4,
-        rate: 1.3,
-        beats: 6,
-        transition: 'push',
-        label: 'Teammates draw on the shared screen, with permission',
-        cam: [
-          { b: 0, x: 0.332, y: 0.558, z: 1.4 },
-          { b: 1, x: 0.243, y: 0.591, z: 1.9 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: room('07-request-control.mp4'),
-        from: 0.5,
-        rate: 1.3,
-        beats: 6,
-        transition: 'whip',
-        label: 'Hand over terminal control, take it back any time',
-        cam: [
-          { b: 0, x: 0.5, y: 0.558, z: 1 },
-          { b: 2, x: 0.254, y: 0.893, z: 1.7 },
-        ],
-        callouts: [{ b: 3, x: 0.165, y: 0.926, label: 'A real test, in the shared terminal', side: 'right' }],
-      },
-      {
-        kind: 'screen',
-        src: room('11-summary.mp4'),
-        from: 0.8,
-        rate: 1.6,
-        beats: 8,
-        transition: 'push',
-        label: 'A local recap, only after everyone consents',
-        cam: [
-          { b: 0, x: 0.5, y: 0.502, z: 1.05 },
-          { b: 1.5, x: 0.5, y: 0.368, z: 1.45 },
-        ],
-        callouts: [{ b: 2.5, x: 0.344, y: 0.268, label: 'Decisions · actions · open questions', side: 'right' }],
-      },
-    ],
-  },
-
-  // 4 bars = 16 beats — Phone access over a FICTIONAL tailnet (scripted
-  // Tailscale CLI + a serve-like proxy in scripts/lib/stack.mjs)
+  // 8 bars = 32 beats — the final chorus: the phone, one header row (0.7.0),
+  // then Phone access over a FICTIONAL tailnet (scripts/lib/stack.mjs)
   phone: {
     id: 'phone',
     group: 'Everywhere',
-    title: 'Phone access',
-    kicker: 'Your tailnet only, paired with a QR code you approve',
+    title: 'On your phone',
+    kicker: 'One header row, the list as the page, one drawer',
     shots: [
+      { kind: 'custom', id: 'phone-nav', beats: 8, label: '☰ · Threads · one action; an item; ‹ Back' },
+      { kind: 'custom', id: 'phone-db', beats: 6, label: 'Database: the same Back, the list is the page' },
+      { kind: 'custom', id: 'phone-menu', beats: 6, label: '☰ and the Menu tab open the one drawer' },
       {
         kind: 'screen',
         src: cap('phone-pair.mp4'),
@@ -879,8 +565,7 @@ export const SCENES: Record<string, ChapterSpec> = {
           { b: 1, x: 0.5, y: 0.5, z: 1.75 },
         ],
       },
-      { kind: 'custom', id: 'phone-pair', beats: 5, label: 'The same thread, on your phone' },
-      { kind: 'custom', id: 'phone-light', beats: 5, label: 'Or the light version: five tabs' },
+      { kind: 'custom', id: 'phone-pair', beats: 6, label: 'The same thread, on your phone' },
     ],
   },
 
@@ -893,39 +578,9 @@ export const SCENES: Record<string, ChapterSpec> = {
     title: 'Updates',
     kicker: 'Check for Updates…, then restart when you choose',
     shots: [
-      {
-        kind: 'screen',
-        src: cap('update-checking.jpg'),
-        beats: 4,
-        label: 'Otto ▸ Check for Updates…',
-        cam: [
-          { b: 0, x: 0.5, y: 0.5, z: 1.2 },
-          { b: 1, x: 0.5, y: 0.5, z: 2.2 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('update-available.jpg'),
-        beats: 6,
-        transition: 'push',
-        label: 'What is new, then download',
-        cam: [
-          { b: 0, x: 0.5, y: 0.5, z: 1.6 },
-          { b: 1, x: 0.5, y: 0.5, z: 2.4 },
-        ],
-      },
-      {
-        kind: 'screen',
-        src: cap('update-staged.jpg'),
-        beats: 6,
-        transition: 'whip',
-        label: 'Restart to finish: what keeps running comes first',
-        cam: [
-          { b: 0, x: 0.5, y: 0.5, z: 1.6 },
-          { b: 1, x: 0.5, y: 0.48, z: 2.4 },
-        ],
-        callouts: [{ b: 2, x: 0.62, y: 0.65, label: 'Restart now', side: 'bottom' }],
-      },
+      { kind: 'screen', src: cap('update-checking.jpg'), beats: 4, label: 'Otto ▸ Check for Updates…', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.2 }, { b: 1, x: 0.5, y: 0.5, z: 2.2 }] },
+      { kind: 'screen', src: cap('update-available.jpg'), beats: 6, transition: 'push', label: 'What is new in 0.7.0, then download', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.6 }, { b: 1, x: 0.5, y: 0.5, z: 2.4 }] },
+      { kind: 'screen', src: cap('update-staged.jpg'), beats: 6, transition: 'whip', label: 'Restart to finish: what keeps running comes first', cam: [{ b: 0, x: 0.5, y: 0.5, z: 1.6 }, { b: 1, x: 0.5, y: 0.48, z: 2.4 }] },
     ],
   },
 

@@ -29,7 +29,7 @@ export const Poster: React.FC = () => (
       <div style={{ font: `800 128px ${FONT}`, color: C.text, letterSpacing: -5, marginTop: 20 }}>Otto</div>
       <div style={{ font: `650 46px ${FONT}`, color: '#d6d8e2', letterSpacing: -0.8, marginTop: 4 }}>The product tour</div>
       <div style={{ font: `500 28px ${FONT}`, color: C.textDim, marginTop: 18, lineHeight: 1.4 }}>
-        Threads, agents, git, design, data, infra and rooms — in one native Mac app.
+        Agents, threads, workflows, the IDE, git, data and infra — in one native Mac app.
       </div>
       <div
         style={{
