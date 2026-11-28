@@ -7,12 +7,13 @@
 import { ideWorkspacePort } from './ideWorkspacePort.svelte';
 import { router } from './router.svelte';
 import { lsSet } from './storage';
+import { IDE_OPEN_HANDOFF_KEY, IDE_OPEN_THREAD_EVENT } from './ideProjectsModel';
 
 export function openIdeThread(root: string, sessionId: string): void {
   const detail = { root, projectId: null, sessionId };
   ideWorkspacePort.setLastRoot(root);
   ideWorkspacePort.setAgentDockOpen(true);
-  lsSet('otto.ide.openThreadHandoff', JSON.stringify({ ...detail, ts: Date.now() }));
-  window.dispatchEvent(new CustomEvent('otto:ide-open-thread', { detail }));
+  lsSet(IDE_OPEN_HANDOFF_KEY, JSON.stringify({ ...detail, ts: Date.now() }));
+  window.dispatchEvent(new CustomEvent(IDE_OPEN_THREAD_EVENT, { detail }));
   router.go(`ide?${new URLSearchParams({ root, session: sessionId, t: String(Date.now()) })}`);
 }

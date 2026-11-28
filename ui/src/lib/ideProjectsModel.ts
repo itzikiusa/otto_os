@@ -16,6 +16,11 @@ export interface NamedIdeProject {
 export const LS_IDE_PROJECTS = 'otto.ide.projects.v1';
 export const LS_IDE_PROJECTS_LEGACY = 'otto.ide.namedProjects.v1';
 export const IDE_PROJECTS_CHANGED_EVENT = 'otto:ide-projects-changed';
+/** "Open in IDE with this thread docked": the localStorage handoff a fresh
+ *  IDE reads, and the event a mounted one hears (Threads, Jenkins Diagnose →
+ *  the IDE agent dock). */
+export const IDE_OPEN_HANDOFF_KEY = 'otto.ide.openThreadHandoff';
+export const IDE_OPEN_THREAD_EVENT = 'otto:ide-open-thread';
 
 export function normalizeProjectPath(p: string): string {
   const trimmed = (p ?? '').trim();
