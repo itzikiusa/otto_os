@@ -29,6 +29,8 @@
   import { openExternal } from '../../lib/external';
   import { announce, announceShown } from '../../lib/announce.svelte';
   import { pollWhileVisible } from '../../lib/poll';
+  import { viewport } from '../../lib/stores/viewport.svelte';
+  import { rel } from '../../lib/stores/now.svelte';
   import { jenkinsApi } from '../../lib/api/jenkins';
   import type { JenkinsBuildView, JenkinsController, JenkinsJob, JenkinsJobView, JenkinsQueueState, JenkinsStage, JenkinsStatus } from '../../lib/api/types';
   import BuildPage from './BuildPage.svelte';
@@ -466,6 +468,10 @@
       items.push({ label: 'Copy link', icon: 'link', action: () => void copyWithToast(url, 'Link') });
     }
     if (items.length) items.push({ separator: true });
+    // A phone's one header row has no room for the switcher: it is here.
+    if (viewport.navDrawer && controllers.length > 1) {
+      items.push({ label: 'Controller', icon: 'pipeline', hint: ctrl.name, children: controllers.map((c) => ({ label: c.name, checked: c.id === ctrl.id, action: () => (ctrlId = c.id) })) });
+    }
     items.push({ label: 'Controllers…', icon: 'pipeline', action: onmanage });
     return items;
   }
@@ -487,7 +493,9 @@
 <div class="jk" class:prod data-testid="jenkins-console">
   <PageHeader title="Jenkins" icon="pipeline" class="jk-topbar" {more}>
     {#snippet badge()}
-      {#if controllers.length > 1}
+      {#if viewport.navDrawer}
+        <!-- A phone: the switcher is under ⋯, the title keeps the room. -->
+      {:else if controllers.length > 1}
         <button type="button" class="btn small ghost ctl-pick" aria-haspopup="menu" aria-label="Controller: {ctrl.name}" title="Switch controller" onclick={pickController} data-testid="jk-controller">
           <span class="ctl-name" dir="auto">{ctrl.name}</span><Icon name="chevronDown" size={12} />
         </button>
@@ -534,6 +542,7 @@
                     }
                   }}
                 >
+                  {#snippet trailing()}{#if j.last_build && !isContainer(j)}{rel(j.last_build.timestamp, { compact: true })}{/if}{/snippet}
                 </SideRow>
               {:else}
                 <p class="none">No jobs match “{filter}”. <button type="button" class="btn link small" onclick={() => (filter = '')}>Clear</button></p>
