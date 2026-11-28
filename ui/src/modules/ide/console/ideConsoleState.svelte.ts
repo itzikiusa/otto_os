@@ -41,6 +41,9 @@ export const consoleKernelPath = (root: string): string => `${root.replace(/\/+$
 const MAX_ENTRIES = 200;
 const MAX_HISTORY = 100;
 
+/** The kernel's names: debugpy also lists its "special variables" / "function variables" groups. */
+const ownVariables = (vars: IdeNotebookVariable[] | undefined): IdeNotebookVariable[] => (vars ?? []).filter((v) => !/\s/.test(v.name));
+
 const errorLine = (e: unknown): string =>
   loadErrorText(e).replace(/^(invalid|upstream|conflict|forbidden|not found):\s*/i, '');
 
@@ -159,7 +162,7 @@ class IdePythonConsole {
       const resp = await api.post<IdeNotebookExecuteResp>('/ide/notebooks/execute', { ...this.body(), code: src, run_id: runId } satisfies IdeNotebookExecuteReq);
       if (target !== this.target) return false;
       this.patch(id, () => ({ count: resp.execution_count, outputs: (resp.outputs ?? []) as unknown as NotebookOutput[] }));
-      this.variables = resp.variables ?? [];
+      this.variables = ownVariables(resp.variables);
       return true;
     } catch (e) {
       if (target === this.target) this.error = errorLine(e);
@@ -222,7 +225,7 @@ class IdePythonConsole {
     if (!target) return;
     try {
       const resp = await api.post<IdeNotebookVariablesResp>('/ide/notebooks/variables', this.body());
-      if (target === this.target) this.variables = resp.variables ?? [];
+      if (target === this.target) this.variables = ownVariables(resp.variables);
     } catch {
       /* keep the last known variables */
     }

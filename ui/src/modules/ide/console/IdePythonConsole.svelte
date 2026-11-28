@@ -32,11 +32,11 @@
   });
 
   // Follow the newest output unless the person scrolled up to read.
+  let stick = true;
   $effect(() => {
     void pc.entries;
     const el = logEl;
-    if (!el || el.scrollHeight - el.scrollTop - el.clientHeight > 80) return;
-    requestAnimationFrame(() => el.scrollTo({ top: el.scrollHeight }));
+    if (el && stick) requestAnimationFrame(() => el.scrollTo({ top: el.scrollHeight }));
   });
 
   async function submit(): Promise<void> {
@@ -100,7 +100,7 @@
         <option value="">{pc.kernelsLoading ? 'Finding kernels…' : 'No Python kernel'}</option>
       {:else}
         {#each pc.kernels as k (k.id)}
-          <option value={k.id}>{k.kind === 'builtin' ? `${k.display_name} (built-in)` : k.display_name}</option>
+          <option value={k.id}>{k.display_name}</option>
         {/each}
       {/if}
     </select>
@@ -130,7 +130,7 @@
 
   <div class="pc-body">
     <div class="pc-main">
-      <div class="pc-log" bind:this={logEl} data-testid="ide-console-log">
+      <div class="pc-log" bind:this={logEl} onscroll={() => { if (logEl) stick = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 80; }} data-testid="ide-console-log">
         {#if pc.entries.length === 0}
           <EmptyState headingLevel={3} icon="code" title="Python console" body="Type Python below and press ⏎ to run it on this project’s kernel (⇧⏎ adds a line). In a .py file, choose Execute Selection in Python Console." />
         {:else}

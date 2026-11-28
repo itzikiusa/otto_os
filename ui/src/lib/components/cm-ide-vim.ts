@@ -4,7 +4,7 @@
 // The app's ⌘ chords (⌘1, ⌘B, ⌥⌘B, ⌘J, ⌘S, …) keep working in Normal mode: Vim binds
 // no ⌘ key, so it hands them on, and keys.ts claims its chords before the editor sees them.
 import { Compartment, Facet, Prec, type Extension } from '@codemirror/state';
-import { ViewPlugin } from '@codemirror/view';
+import { EditorView, ViewPlugin } from '@codemirror/view';
 
 type VimModule = typeof import('@replit/codemirror-vim');
 
@@ -14,7 +14,12 @@ const vimSlot = new Compartment();
 let vimMod: VimModule | null = null;
 let loading: Promise<VimModule> | null = null;
 
-const vimNow = (m: VimModule): Extension => Prec.highest(m.vim({ status: true }));
+// The block cursor in the app's accent (Vim's own is a fixed pink).
+const vimTheme = Prec.highest(EditorView.theme({
+  '.cm-fat-cursor': { background: 'var(--accent-solid)', color: 'var(--accent-contrast) !important' },
+  '&:not(.cm-focused) .cm-fat-cursor': { background: 'none', outline: 'solid 1px var(--accent-solid)' },
+}));
+const vimNow = (m: VimModule): Extension => [vimTheme, Prec.highest(m.vim({ status: true }))];
 
 function loadVim(): Promise<VimModule> {
   return (loading ??= import('@replit/codemirror-vim').then((m) => {

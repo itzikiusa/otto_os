@@ -29,7 +29,7 @@ function harness(opts: { kernels?: Record<string, unknown>[]; trust?: boolean } 
         return {
           session_id: 's1', interpreter: 'python', execution_count: 1, status: 'ok', elapsed_ms: 3,
           outputs: [{ output_type: 'stream', name: 'stdout', text: '3\n' }],
-          variables: [{ name: 'x', var_type: 'int', preview: '3' }],
+          variables: [{ name: 'special variables', var_type: '', preview: '' }, { name: 'x', var_type: 'int', preview: '3' }],
         };
       }
       return { ok: true };
