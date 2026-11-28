@@ -29,6 +29,7 @@
   <Modal title={preview.title} width={580} onclose={() => preview.decide(false)}>
     <div class="rename-preview" data-testid="ide-edit-preview">
       <div class="rename-summary">Updates {plural(preview.files.length, 'file')}</div>
+      {#if preview.note}<div class="rename-source" data-testid="ide-edit-preview-note">{preview.note}</div>{/if}
       {#each preview.files as edit (edit.path)}
         <div class="rename-file" dir="ltr">
           <div class="rename-file-head">{ide.relativePath(edit.path)} ({plural(edit.occurrences, 'change')})</div>

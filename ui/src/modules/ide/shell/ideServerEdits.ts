@@ -11,7 +11,7 @@ import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
 import { ideEditPreview } from './ideEditPreview.svelte';
 import { findContainingRoot } from './ideProjectHelpers';
-import { applyTextEditsToString, changedLines, textEditToOffsets } from './ideTextEdits';
+import { applyTextEditsToString, changedLines, diskWriteNote, textEditToOffsets } from './ideTextEdits';
 import type { IdeBufferHost, IdeBufferPerfController } from '../store/ideBufferPerf';
 import {
   detectTextEol,
@@ -104,13 +104,19 @@ async function applyEditsNow(host: IdeServerEditHost, bufPerf: IdeBufferPerfCont
   return anyApplied;
 }
 
-/** Per-file before/after lines of `edits`, as the Rename preview lists them. */
-async function previewFiles(host: IdeServerEditHost, bufPerf: IdeBufferPerfController, byFile: Map<string, IdeTextEdit[]>): Promise<IdeRenameEdit[]> {
-  return Promise.all([...byFile.entries()].map(async ([path, fileEdits]) => {
-    const before = host.tabs.some((t) => t.path === path) ? bufPerf.flush(host, path) : normalizeEditorLf((await readDiskFile(host, path))?.content ?? '');
+/** Per-file before/after lines of `edits`, as the Rename preview lists them, and its line on the files written straight to disk. */
+async function previewFiles(host: IdeServerEditHost, bufPerf: IdeBufferPerfController, byFile: Map<string, IdeTextEdit[]>): Promise<{ files: IdeRenameEdit[]; note?: string }> {
+  const written: string[] = [];
+  const created: string[] = [];
+  const files = await Promise.all([...byFile.entries()].map(async ([path, fileEdits]) => {
+    const open = host.tabs.some((t) => t.path === path);
+    const read = open ? null : await readDiskFile(host, path);
+    if (!open) (read ? written : created).push(path);
+    const before = open ? bufPerf.flush(host, path) : normalizeEditorLf(read?.content ?? '');
     const preview_lines = changedLines(before, applyTextEditsToString(before, fileEdits));
     return { path, occurrences: fileEdits.length, preview_lines };
   }));
+  return { files, note: diskWriteNote(written, created, readIdePreferences().localHistoryEnabled && host.target.kind === 'local') };
 }
 
 /**
@@ -128,15 +134,15 @@ export async function runApplyQuickFixEdits(
   if (byFile.size === 0) return false;
   const [only] = byFile.keys();
   if (byFile.size === 1 && host.tabs.some((t) => t.path === only)) return applyEditsNow(host, bufPerf, byFile, title);
-  let files: IdeRenameEdit[];
+  let preview: { files: IdeRenameEdit[]; note?: string };
   try {
-    files = await previewFiles(host, bufPerf, byFile);
+    preview = await previewFiles(host, bufPerf, byFile);
   } catch (e) {
     toastError('Couldn’t preview the change', e);
     return false;
   }
   ideEditPreview.current?.decide(false);
-  const apply = await new Promise<boolean>((resolve) => { ideEditPreview.current = { title, files, decide: resolve }; });
+  const apply = await new Promise<boolean>((resolve) => { ideEditPreview.current = { title, ...preview, decide: resolve }; });
   ideEditPreview.current = null;
   return apply && applyEditsNow(host, bufPerf, byFile, title);
 }

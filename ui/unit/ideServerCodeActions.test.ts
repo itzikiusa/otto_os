@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
-import { answerLspApplyEdit, lspActionGroup, lspActionsFrom, setLspApplyEditSink, type RawAction } from '../src/lib/components/cm-ide-lsp-actions.ts';
-import { applyTextEditsToString, changedLines } from '../src/modules/ide/shell/ideTextEdits.ts';
+import { answerLspApplyEdit, lspActionGroup, lspActionsFrom, refactorChordMatches, runRefactorChord, setLspApplyEditSink, type RawAction } from '../src/lib/components/cm-ide-lsp-actions.ts';
+import { applyTextEditsToString, changedLines, diskWriteNote } from '../src/modules/ide/shell/ideTextEdits.ts';
 import type { IdeCodeAction } from '../src/modules/ide/store/ideTypes.ts';
 import { loadSource } from './sourceHarness.ts';
 
@@ -120,4 +120,40 @@ test('a Problems row\'s Quick fixes menu lists the fixes, not the refactors ⌥�
     '../../../lib/components/langForPath': { LANG_KEYS: [], langKeyFor: () => null, sniffLangKey: () => null },
   });
   assert.deepEqual(quickFixActionsOnly(fetched).map((a: IdeCodeAction) => a.title), ['Add import "fmt"', 'Prefix with _']);
+});
+
+test('⌥⌘V / ⌥⌘C / ⌥⌘M / ⌥⌘N stand for the server action of that kind', () => {
+  const edit = { changes: {} };
+  const acts = lspActionsFrom([
+    // gopls / jdtls / tsserver name the kind; rust-analyzer files every extraction under refactor.extract.
+    { title: 'Extract variable', kind: 'refactor.extract.variable', edit },
+    { title: 'Extract to constant in enclosing scope', kind: 'refactor.extract.constant', edit },
+    { title: 'Extract method', kind: 'refactor.extract.method', edit },
+    { title: 'Extract into function', kind: 'refactor.extract', edit },
+    { title: 'Extract into variable', kind: 'refactor.extract', edit },
+    { title: 'Inline call to f', kind: 'refactor.inline.call', edit },
+    { title: 'Organize imports', kind: 'source.organizeImports', edit },
+  ], { request: async () => null }, { canResolve: true, commands: false });
+  const titles = (c: Parameters<typeof refactorChordMatches>[0]) => refactorChordMatches(c, acts).map((a) => a.title);
+  assert.deepEqual(titles('variable'), ['Extract variable', 'Extract into variable']);
+  assert.deepEqual(titles('constant'), ['Extract to constant in enclosing scope']);
+  assert.deepEqual(titles('function'), ['Extract method', 'Extract into function']);
+  assert.deepEqual(titles('inline'), ['Inline call to f']);
+  assert.deepEqual(refactorChordMatches('variable', acts.filter((a) => a.group === 'source')), [], 'nothing of that kind');
+
+  // On the fetched rows: one match runs; several, or none of that kind, list ⌥⏎'s Refactor rows; no server, nothing.
+  const rows = acts.map((lsp, i) => ({ id: `lsp-r-1-${i}`, lsp })) as Array<{ id: string; lsp?: (typeof acts)[number] }>;
+  const seen: string[] = [];
+  const chord = (c: Parameters<typeof refactorChordMatches>[0], fetched: typeof rows) => runRefactorChord(c, fetched, (a) => seen.push(`run ${a.lsp?.title}`), () => seen.push('list'));
+  chord('constant', rows);
+  chord('variable', rows);
+  chord('variable', rows.filter((r) => r.lsp?.group === 'source'));
+  chord('inline', [{ id: 'qf-0' }]);
+  assert.deepEqual(seen, ['run Extract to constant in enclosing scope', 'list', 'list']);
+});
+
+test('the preview says which files go straight to disk, which are new, and that ⌘Z leaves them', () => {
+  assert.equal(diskWriteNote(['/p/src/Other.java'], ['/p/src/Helper.ts'], true), 'Written to disk: Other.java (Local History keeps the previous version). Created: Helper.ts. ⌘Z undoes only the open tabs.');
+  assert.equal(diskWriteNote(['/p/a.go', '/p/b.go'], [], false), 'Written to disk: a.go, b.go. ⌘Z undoes only the open tabs.', 'no Local History (off, or SSH): it claims none');
+  assert.equal(diskWriteNote([], [], true), undefined, 'only open tabs: nothing to say');
 });

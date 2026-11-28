@@ -49,3 +49,16 @@ export function changedLines(before: string, after: string, max = 25): Array<{ l
   const added = a.slice(head, a.length - tail);
   return Array.from({ length: Math.min(max, Math.max(removed.length, added.length)) }, (_, i) => ({ line: head + i + 1, before: removed[i] ?? '', after: added[i] ?? '' }));
 }
+
+/**
+ * The preview's line on the files an edit writes straight to disk (none is open in a tab, so
+ * ⌘Z in the editor cannot undo it): which, which are new, and whether Local History keeps
+ * the version each replaces.
+ */
+export function diskWriteNote(written: string[], created: string[], history: boolean): string | undefined {
+  const names = (paths: string[]): string => paths.map((p) => p.slice(p.lastIndexOf('/') + 1)).join(', ');
+  const parts: string[] = [];
+  if (written.length) parts.push(`Written to disk: ${names(written)}${history ? ' (Local History keeps the previous version)' : ''}`);
+  if (created.length) parts.push(`Created: ${names(created)}`);
+  return parts.length ? `${parts.join('. ')}. ⌘Z undoes only the open tabs.` : undefined;
+}

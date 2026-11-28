@@ -6,6 +6,8 @@ import type { IdeRenameEdit } from '../store/ideTypes';
 export interface IdeEditPreview {
   title: string;
   files: IdeRenameEdit[];
+  /** The files written straight to disk, which ⌘Z in the editor does not undo. */
+  note?: string;
   decide: (apply: boolean) => void;
 }
 
