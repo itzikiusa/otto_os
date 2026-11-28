@@ -38,6 +38,7 @@
   import { ideCollabNotices } from './store/ideCollabNotices.svelte';
   import { ideDbWatch } from './dbwatch/ideDbWatchState.svelte';
   import IdeDbWatchStrip from './dbwatch/IdeDbWatchStrip.svelte';
+  import { lowLevel } from './debug/ideLowLevel.svelte';
 
   let activeSubTab = $state<'debugger' | 'console'>('debugger');
   let replInput = $state('');
@@ -78,6 +79,12 @@
   const hasSteps = $derived((dbg?.steps?.length ?? 0) > 1);
   const canSkipStep = $derived(Boolean(isLive && dbg?.steps?.some((s) => s.state === 'pending')));
   const stepsView = $derived(hasSteps ? import('./debug/IdeDebugSteps.svelte') : null);
+  // Memory / Disassembly (LLDB adapters that advertise readMemory / disassemble).
+  const lowLevelOn = $derived(
+    (lowLevel.view === 'memory' && Boolean(dbg?.supports_read_memory))
+    || (lowLevel.view === 'disassembly' && Boolean(dbg?.supports_disassemble)),
+  );
+  const lowLevelView = $derived(lowLevelOn ? import('./debug/IdeLowLevelView.svelte') : null);
 
 
   const errorCard = $derived.by(() => {
@@ -230,6 +237,9 @@
       { label: 'Mute breakpoints', checked: areIdeBreakpointsMuted(), action: () => toggleIdeBreakpointsMuted() },
       { label: 'Break on exceptions', checked: ide.breakOnExceptions, action: () => setExceptions(!ide.breakOnExceptions) },
       { label: `Breakpoints (${ide.allBreakpoints.length})…`, icon: 'dot', action: () => void openBreakpointsList() },
+      ...(dbg?.supports_read_memory || dbg?.supports_disassemble ? [{ separator: true as const }] : []),
+      ...(dbg?.supports_read_memory ? [{ label: 'Memory view', icon: 'layers' as const, checked: lowLevel.view === 'memory', action: () => lowLevel.show('memory') }] : []),
+      ...(dbg?.supports_disassemble ? [{ label: 'Disassembly view', icon: 'code' as const, checked: lowLevel.view === 'disassembly', action: () => lowLevel.show('disassembly') }] : []),
       ...(hasSteps
         ? [
             { separator: true },
@@ -362,6 +372,8 @@
         </LoadState>
       </div>
     {/if}
+  {:else if lowLevelView}
+    {#await lowLevelView then m}<m.default {dbg} />{/await}
   {:else if ideDockPrefs.debuggerLayout === 'tabbed'}
     {#if activeSubTab === 'console'}
       <div class="dbg-full-console" data-testid="ide-debug-console-full">

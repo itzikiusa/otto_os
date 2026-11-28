@@ -12,6 +12,7 @@
   import { rowMenu } from '../../../lib/rowMenu';
   import { ide, type IdeVariable } from '../ideStore.svelte';
   import { copyExpression, varPath } from './ideVarTree';
+  import { lowLevel } from './ideLowLevel.svelte';
 
   interface Props {
     vars: readonly IdeVariable[];
@@ -74,6 +75,9 @@
       { separator: true },
       { label: 'Add to watches', icon: 'eye', action: () => ide.addWatch(expr) },
       { label: 'View value…', action: () => (viewing = { name: expr, value: v.value }) },
+      ...(v.memory_reference && ide.activeDebug?.supports_read_memory
+        ? [{ label: 'View memory', icon: 'layers' as const, action: () => lowLevel.show('memory', v.memory_reference ?? '') }]
+        : []),
     ]);
   }
 </script>

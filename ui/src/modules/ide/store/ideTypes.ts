@@ -367,8 +367,8 @@ export interface IdeBreakpoint {
 export interface IdeBreakpointAgentTag { session_id: string; name: string; id: string; line: number }
 
 export interface IdeThread { id: number; name: string }
-export interface IdeStackFrame { id: number; name: string; path?: string | null; line: number; column?: number }
-export interface IdeVariable { name: string; value: string; var_type?: string | null; variables_reference: number; indexed_variables?: number | null }
+export interface IdeStackFrame { id: number; name: string; path?: string | null; line: number; column?: number; instruction_pointer_reference?: string | null }
+export interface IdeVariable { name: string; value: string; var_type?: string | null; variables_reference: number; indexed_variables?: number | null; memory_reference?: string | null }
 export interface IdeScope { name: string; variables_reference: number; variables: IdeVariable[]; expensive?: boolean | null }
 export interface IdeInlineValue { line: number; name: string; value: string }
 export interface IdeDebugOutputEntry { category: 'stdout' | 'stderr' | 'console' | string; text: string; seq?: number }
@@ -385,6 +385,8 @@ export interface IdeDebugSessionSnapshot {
   inline_values: IdeInlineValue[]; breakpoints: IdeBreakpoint[]; output: IdeDebugOutputEntry[]; error?: string | null;
   error_kind?: 'adapter_missing' | 'toolchain_missing' | 'build_failed' | null; error_ecosystem?: string | null;
   target_root?: string | null; supports_set_variable?: boolean;
+  /** The adapter answers DAP `readMemory` / `disassemble` (the Memory and Disassembly views). */
+  supports_read_memory?: boolean; supports_disassemble?: boolean;
   /** Debug All runs: one step per test project / framework or test suite. */
   steps?: IdeDebugStep[]; current_step?: number | null;
   /** js-debug sessions: one entry per debugged process (`IdeDebugTarget`). */

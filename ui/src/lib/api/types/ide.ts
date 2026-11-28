@@ -628,6 +628,8 @@ export interface IdeStackFrame {
   path?: string | null;
   line: number;
   column?: number;
+  /** DAP `instructionPointerReference`: where the Disassembly view starts. */
+  instruction_pointer_reference?: string | null;
 }
 
 export interface IdeVariable {
@@ -636,6 +638,8 @@ export interface IdeVariable {
   var_type?: string | null;
   variables_reference: number;
   indexed_variables?: number | null;
+  /** DAP `memoryReference`: the variable's address (the Memory view). */
+  memory_reference?: string | null;
 }
 
 export interface IdeScope {
@@ -684,6 +688,9 @@ export interface IdeDebugSessionSnapshot {
   /** Next-step class of a start failure next to `error`. */
   error_kind?: 'adapter_missing' | 'toolchain_missing' | 'build_failed' | null;
   supports_set_variable?: boolean;
+  /** The adapter answers DAP `readMemory` / `disassemble` (lldb-dap, CodeLLDB). */
+  supports_read_memory?: boolean;
+  supports_disassemble?: boolean;
   /** Toolchain ecosystem of that failure (`go`, `python`, `rust`, `java`, `node`, `shell`). */
   error_ecosystem?: string | null;
   /** Root of the IDE target the session was launched from. */
@@ -703,7 +710,8 @@ import type { IdeDebugStep } from './ide-debug-steps';
 export interface IdeDebugSessionResp { session: IdeDebugSessionSnapshot; }
 export interface IdeDebugSessionsResp { sessions: IdeDebugSessionSnapshot[]; }
 export interface IdeDebugVariablesResp { variables: IdeVariable[]; }
-export interface IdeDebugEvaluateResp { result: string; var_type?: string | null; variables_reference: number; }
+export interface IdeDebugEvaluateResp { result: string; var_type?: string | null; variables_reference: number; memory_reference?: string | null; }
+export type { IdeDebugDisassembleResp, IdeDebugReadMemoryResp, IdeDisassembledInstruction, IdeProcessInfo, IdeProcessListResp } from './ide-debug';
 export interface IdeDebugSetVariableResp { value: string; var_type?: string | null; variables_reference: number; }
 /** GET /ide/debug/sessions/{id}/port?port= — the debuggee listens there (an agent start's `ready_port`). */
 export interface IdeDebugPortResp { open: boolean; }

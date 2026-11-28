@@ -42,6 +42,7 @@
     readQuickSchemePrefs,
   } from './shell/ideShellCommands';
   import { ideAgent } from './store/ideAgentController.svelte';
+  import { attachDialog } from './debug/ideAttachState.svelte';
 
   const loadShellMenus = () => import('./shell/ideShellMenus');
 
@@ -63,6 +64,7 @@
   const IdePluginsModalLazy = lazyComponent(() => import('./IdePluginsModal.svelte'));
   const IdeComparisonModalLazy = lazyComponent(() => import('./history/IdeComparisonModal.svelte'));
   const IdePhoneTabRowLazy = lazyComponent(() => import('./editor/IdePhoneTabRow.svelte'));
+  const IdeAttachModalLazy = lazyComponent(() => import('./debug/IdeAttachModal.svelte'));
 
   let quickPrefs = $state(readQuickSchemePrefs());
   let securityOpen = $state(false);
@@ -666,6 +668,9 @@
       quiet
       onerror={() => (ide.pluginsOpen = false)}
     />
+  {/if}
+  {#if attachDialog.open}
+    <LazyMount lazy={IdeAttachModalLazy} what="attach to process" quiet props={{ onclose: () => (attachDialog.open = false) }} onerror={() => (attachDialog.open = false)} />
   {/if}
   {#if compareTarget}
     <LazyMount lazy={IdeComparisonModalLazy} what="comparison tool" quiet props={{ ...compareTarget, onclose: () => (compareTarget = null) }} onerror={() => (compareTarget = null)} />

@@ -23,6 +23,7 @@ import {
   toggleIdeBreakpointsMuted,
 } from '../editor/ideEditorStoreBridge.svelte';
 import { idePreviewMode } from '../editor/idePreviewMode.svelte';
+import { attachDialog } from '../debug/ideAttachState.svelte';
 import { ide } from '../ideStore.svelte';
 import {
   openGoToFile,
@@ -113,6 +114,7 @@ export const IDE_ACTIONS: readonly IdeAction[] = [
   { id: 'run', title: 'Run current configuration', group: 'Run', icon: 'play', homes: PS, shortcut: 'run', disabled: noTarget, run: () => void ide.startRun() },
   { id: 'stop', title: 'Stop run or debug', group: 'Run', icon: 'stop', homes: PS, shortcut: 'stop', run: () => void ide.stopActiveExecution() },
   { id: 'runCoverage', title: 'Run with coverage', group: 'Run', icon: 'shield', homes: ['palette', 'search', 'more'], keywords: 'tests coverage', disabled: noTarget, run: () => void ide.startRun({ coverage: true }) },
+  { id: 'attachProcess', title: 'Attach to process…', group: 'Run', icon: 'bug', homes: PS, keywords: 'debug pid port core dump running', disabled: () => !ide.hasTarget || ide.target.kind !== 'local', run: () => { attachDialog.open = true; } },
   { id: 'editConfigs', title: 'Edit run configurations…', group: 'Run', icon: 'play', homes: ['palette', 'search', 'more'], keywords: 'launch debug environments', run: () => ide.openEnvironmentsModal('configs') },
   // Code
   { id: 'reformat', title: 'Reformat code', group: 'Code', icon: 'format', homes: PS, shortcut: 'reformat', keywords: 'format gofmt prettier rustfmt', disabled: noFile, run: () => void ide.formatActiveFile() },
