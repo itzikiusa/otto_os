@@ -11,6 +11,10 @@ use otto_jenkins::pipeline;
 use otto_jenkins::rules::{self, Edit, Fix};
 
 const ALL_SIX: &str = include_str!("fixtures/all-six.Jenkinsfile");
+/// Stage environments, a def, a withEnv and an environment override of a
+/// parameter (only one JX002 is fixable), cd / export / exit between sh steps
+/// (merged into subshells) and an image pinned on its withRegistry registry.
+const SCOPED: &str = include_str!("fixtures/scoped.Jenkinsfile");
 
 async fn reader() -> Option<JenkinsClient> {
     let path = std::env::var("OTTO_JENKINS_SANDBOX_ENV").unwrap_or_else(|_| {
@@ -87,12 +91,15 @@ fn fix_steps(text: &str) -> Vec<(String, String)> {
 async fn every_quick_fix_output_lints_clean_on_the_controller() {
     let Some(c) = reader().await else { return };
     let fixtures = [
+        SCOPED.to_string(),
         ALL_SIX.to_string(),
         // Each rule alone (the others satisfied), in other shapes than ALL_SIX.
         "pipeline {\n  agent any\n  stages {\n    stage('A') {\n      steps {\n        echo 'one'\n        echo 'two'\n      }\n    }\n  }\n}\n".into(),
         "pipeline {\n    agent { label 'linux' }\n    options { buildDiscarder(logRotator(numToKeepStr: '5')) }\n    stages {\n        stage('A') {\n            steps {\n                withCredentials([usernamePassword(credentialsId: 'demo-user', usernameVariable: 'U', passwordVariable: 'P')]) {\n                    sh \"\"\"\n                        echo \\$HOME\n                        login -u ${U} -p ${env.P} 'it\\'s'\n                    \"\"\"\n                }\n                sh script: \"echo ${params.TARGET}\", label: 'deploy'\n            }\n        }\n    }\n}\n".into(),
     ];
     for fixture in fixtures {
+        // The findings Otto offers no fix for, by design.
+        let unfixable = if fixture == SCOPED { 3 } else { 0 };
         let lint = pipeline::lint(&c, &fixture).await.expect("lint");
         assert!(
             lint.ok,
@@ -114,7 +121,7 @@ async fn every_quick_fix_output_lints_clean_on_the_controller() {
             .iter()
             .map(|f| f.rule)
             .collect();
-        assert!(left.is_empty(), "{left:?} still fire on\n{last}");
+        assert_eq!(left.len(), unfixable, "{left:?} still fire on\n{last}");
         eprintln!(
             "linted clean after {:?}",
             steps.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>()

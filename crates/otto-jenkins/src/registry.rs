@@ -414,5 +414,15 @@ mod tests {
             "{p:?}"
         );
         assert_eq!(p.pinned, format!("alpine@{}", p.digest));
+        // Inside docker.withRegistry('https://quay.io'): quay's digest, written as named.
+        let q = digest("prometheus/busybox", Some("quay.io")).await.unwrap();
+        assert!(q.pinned.starts_with("prometheus/busybox@sha256:"), "{q:?}");
+        eprintln!("quay.io prometheus/busybox: {}", q.digest);
+        eprintln!(
+            "Docker Hub prometheus/busybox: {}",
+            digest("prometheus/busybox", None)
+                .await
+                .map_or_else(|e| e.to_string(), |p| p.digest)
+        );
     }
 }
