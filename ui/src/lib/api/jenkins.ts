@@ -51,6 +51,9 @@ export const jenkinsApi = {
     api.post<void>(`${ctl(id)}/abort`, { job, number, confirm_name }),
   rebuild: (id: string, job: string, number: number, confirm_name: string) =>
     api.post<void>(`${ctl(id)}/rebuild`, { job, number, confirm_name }),
+  /** Cache the controller's step catalogue for the Jenkinsfile server (at most every 6 h; `refresh` asks now). */
+  catalog: (id: string, refresh = false) =>
+    api.bg.get<import('./types').JenkinsCatalogMeta>(`${ctl(id)}/catalog${refresh ? '?refresh=true' : ''}`),
   /** The image pinned to its registry's current digest (the JX005 quick fix). */
   imageDigest: (image: string) => api.get<import('./types').JenkinsPinnedImage>(`/jenkins/image-digest?${q({ image })}`),
 };

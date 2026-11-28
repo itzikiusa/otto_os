@@ -221,6 +221,21 @@ export interface JenkinsSteps {
   total: number;
 }
 
+/** `GET …/catalog?refresh=`: the step catalogue the IDE's Jenkinsfile server completes from. */
+export interface JenkinsCatalogMeta {
+  /** `controller`: its cached catalogue; `baseline`: none cached, the bundled one. */
+  source: 'controller' | 'baseline';
+  jenkins_version: string;
+  steps: number;
+  /** Unix ms; absent for the baseline. */
+  fetched_at?: number;
+  checked_at?: number;
+  /** This call fetched content that differs from the cached one. */
+  changed: boolean;
+  /** Why the controller could not be asked (the cache or the baseline is used). */
+  error?: string;
+}
+
 /** GET /jenkins/image-digest — an image pinned to the digest its registry reports now (JX005's fix). */
 export interface JenkinsPinnedImage {
   image: string;
