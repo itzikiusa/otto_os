@@ -74,7 +74,9 @@ test.describe('usage remaining limits (desktop)', () => {
     const reset = row.getByTestId('limits-window-primary');
     await expect(reset).toContainText('Reset since the last reading');
     await expect(reset).not.toContainText('%');
-    await expect(reset.getByRole('meter')).not.toHaveAttribute('aria-valuenow', /.+/);
+    // A meter needs a value, so a window with none is an image labelled with its line.
+    await expect(reset.getByRole('meter')).toHaveCount(0);
+    await expect(reset.getByRole('img', { name: /Reset since the last reading/ })).toHaveCount(1);
   });
 
   test('a failed first load shows the error inline with Retry', async ({ page }) => {
