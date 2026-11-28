@@ -311,6 +311,9 @@ async fn live_attach_go_by_pid_and_by_port() {
             .current_dir(&ws),
     );
     wait_port(port).await;
+    // dlv --continue resumes the program a moment after it listens; attaching inside that
+    // moment races its own continue (configurationDone: "Unable to process").
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let sid = start(
         &app,
         &ws,
