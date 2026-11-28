@@ -556,13 +556,24 @@ mod codelldb_pin_tests {
     }
 }
 
+/// ziglang.org names the archive `zig-<arch>-<os>-<ver>` from 0.14.1 on and
+/// `zig-<os>-<arch>-<ver>` before it (download/index.json).
 pub fn zig_tarball_url(version: &str, platform: TargetPlatform) -> String {
     let clean = version.trim().trim_start_matches('v');
-    format!(
-        "https://ziglang.org/download/{clean}/zig-{}-{}-{clean}.tar.xz",
-        platform.os.as_str(),
-        platform.arch.as_str()
-    )
+    let mut nums = clean
+        .split(['.', '-', '+'])
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    let semver = (
+        nums.next().unwrap_or(0),
+        nums.next().unwrap_or(0),
+        nums.next().unwrap_or(0),
+    );
+    let pair = if semver >= (0, 14, 1) {
+        platform.zig_index_key().to_string()
+    } else {
+        format!("{}-{}", platform.os.as_str(), platform.arch.as_str())
+    };
+    format!("https://ziglang.org/download/{clean}/zig-{pair}-{clean}.tar.xz")
 }
 
 pub fn zls_tarball_url(version: &str, platform: TargetPlatform) -> String {
@@ -2076,5 +2087,50 @@ mod tests {
         assert_eq!(csharp_ls_version_for_dotnet_sdk(Some("10.0.100")), "0.26.0");
         assert_eq!(csharp_ls_version_for_dotnet_sdk(Some("11.0.100")), "0.29.0");
         assert_eq!(csharp_ls_version_for_dotnet_sdk(None), "0.20.0");
+    }
+
+    /// ziglang.org's download/index.json names the archive arch-os from 0.14.1 on
+    /// (`zig-aarch64-macos-0.16.0.tar.xz`) and os-arch before it. Every curated Zig on
+    /// every platform, and an explicit version outside the catalog, must be the index's URL.
+    #[test]
+    fn zig_urls_match_the_ziglang_index_for_every_version_and_platform() {
+        // Archive stems per ALL_PLATFORMS, copied from download/index.json.
+        let new = [
+            "zig-aarch64-macos",
+            "zig-x86_64-macos",
+            "zig-aarch64-linux",
+            "zig-x86_64-linux",
+        ];
+        let old = [
+            "zig-macos-aarch64",
+            "zig-macos-x86_64",
+            "zig-linux-aarch64",
+            "zig-linux-x86_64",
+        ];
+        let url = |ver: &str, stem: &str| {
+            format!("https://ziglang.org/download/{ver}/{stem}-{ver}.tar.xz")
+        };
+        for (i, platform) in ALL_PLATFORMS.into_iter().enumerate() {
+            let curated: Vec<(String, String)> = curated_catalog(EcosystemKind::Zig, platform)
+                .into_iter()
+                .map(|e| (e.version, e.url))
+                .collect();
+            assert_eq!(
+                curated,
+                [
+                    ("0.16.0".to_string(), url("0.16.0", new[i])),
+                    ("0.14.0".to_string(), url("0.14.0", old[i])),
+                    ("0.13.0".to_string(), url("0.13.0", old[i])),
+                ]
+            );
+            let explicit = |ver: &str| {
+                resolve_sdk_download(EcosystemKind::Zig, Some(ver), platform, &[])
+                    .unwrap()
+                    .url
+            };
+            assert_eq!(explicit("0.15.2"), url("0.15.2", new[i]));
+            assert_eq!(explicit("0.14.1"), url("0.14.1", new[i]));
+            assert_eq!(explicit("0.12.1"), url("0.12.1", old[i]));
+        }
     }
 }
