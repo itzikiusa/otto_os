@@ -46,7 +46,7 @@
       <LazyMount lazy={ResultsGridLazy} what="the result grid" variant="panel" props={{ result: sq.result, error: sq.error, statement: sq.statement, connectionId: null, running: sq.running, startedAt: sq.startedAt, oncancel: () => sq.stop() }} />
     </div>
   {:else}
-    <EmptyState headingLevel={3} icon="db" title="Run SQL from the editor" body="In a .sql file, right-click and choose Run SQL, or Run SQL File from the editor’s ⋯ menu. You pick the connection once per file." />
+    <EmptyState headingLevel={3} icon="db" title="Run SQL from the editor" body="In a .sql file, choose Run SQL statement or Run SQL file from the editor’s ⋯ menu. You pick the connection once per file." />
   {/if}
 </div>
 
