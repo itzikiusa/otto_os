@@ -139,8 +139,8 @@ const JENKINS_PIN_IMAGE = 'otto.jenkins.pinImageDigest';
 
 /** JX005's edit: the image at `range` pinned to the digest its registry reports now (`GET /jenkins/image-digest`). */
 async function pinImageDigestEdits(arg: unknown): Promise<LspFileTextEdit[]> {
-  const { uri, range, image } = arg as { uri: string; range: LspRange; image: string };
-  const { pinned } = await (await import('../api/jenkins.ts')).jenkinsApi.imageDigest(image);
+  const { uri, range, image, registry } = arg as { uri: string; range: LspRange; image: string; registry?: string | null };
+  const { pinned } = await (await import('../api/jenkins.ts')).jenkinsApi.imageDigest(image, registry ?? undefined);
   return workspaceEditToTextEdits({ changes: { [uri]: [{ range, newText: pinned }] } });
 }
 

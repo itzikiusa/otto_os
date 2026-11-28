@@ -63,9 +63,14 @@ pub fn code_actions(p: &Parsed, uri: &str, params: &Value) -> Vec<Value> {
             Some(Fix::Edits { title, edits }) => Some(json!({
                 "title": title, "kind": "quickfix", "isPreferred": true, "diagnostics": diags, "edit": edit(edits),
             })),
-            Some(Fix::PinImage { title, image, span }) => Some(json!({
+            Some(Fix::PinImage {
+                title,
+                image,
+                registry,
+                span,
+            }) => Some(json!({
                 "title": title, "kind": "quickfix", "isPreferred": true, "diagnostics": diags,
-                "command": { "title": title, "command": PIN_IMAGE_COMMAND, "arguments": [{ "uri": uri, "range": range(p, *span), "image": image }] },
+                "command": { "title": title, "command": PIN_IMAGE_COMMAND, "arguments": [{ "uri": uri, "range": range(p, *span), "image": image, "registry": registry }] },
             })),
             None => None,
         };

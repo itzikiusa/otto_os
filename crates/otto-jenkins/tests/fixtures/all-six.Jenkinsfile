@@ -9,7 +9,7 @@ pipeline {
     stages {
         stage('Build') {
             steps {
-                sh "curl -s -H 'Authorization: Bearer ${TOKEN}' https://example.invalid/ping || true"
+                sh "curl -s -H \"Authorization: Bearer ${TOKEN}\" https://example.invalid/ping || true"
                 sh "echo deploying to ${params.TARGET}"
                 sh 'echo make'
                 sh 'echo make test'

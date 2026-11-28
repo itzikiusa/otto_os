@@ -66,6 +66,7 @@ export const jenkinsApi = {
   /** What "Diagnose with an agent" gives the agent (bounded, redacted). */
   diagnose: (id: string, job: string, number: number) =>
     api.get<import('./types').JenkinsDiagnoseContext>(`${ctl(id)}/diagnose?${q({ job, number })}`),
-  /** The image pinned to its registry's current digest (the JX005 quick fix). */
-  imageDigest: (image: string) => api.get<import('./types').JenkinsPinnedImage>(`/jenkins/image-digest?${q({ image })}`),
+  /** The image pinned to its registry's current digest (the JX005 quick fix); `registry`: the
+   *  host a docker.withRegistry / registryUrl pulls it from. */
+  imageDigest: (image: string, registry?: string) => api.get<import('./types').JenkinsPinnedImage>(`/jenkins/image-digest?${q({ image, registry })}`),
 };

@@ -41,10 +41,12 @@ pub enum Fix {
     /// Edits applied together.
     Edits { title: String, edits: Vec<Edit> },
     /// Replace `span` (the image reference) with the image pinned to the digest
-    /// its registry reports now — the daemon looks it up (`GET /jenkins/image-digest`).
+    /// its registry reports now — the daemon looks it up (`GET /jenkins/image-digest`);
+    /// `registry`: the host a `docker.withRegistry` / `registryUrl` pulls it from.
     PinImage {
         title: String,
         image: String,
+        registry: Option<String>,
         span: Span,
     },
 }
@@ -141,16 +143,58 @@ fn timeout(p: &Parsed, pl: &Pipeline, out: &mut Vec<Finding>) {
     {
         return;
     }
+    // A pipeline-wide limit also counts a wait for approval, and caps the
+    // stages that already chose their own: no one-hour fix for those.
+    let (mut input, mut timed) = (false, false);
+    p.for_each_call(&mut |c| {
+        input |= c.name == "input";
+        timed |= c.name == "timeout" && over_an_hour(c, p.text());
+    });
+    let why = if input {
+        " It waits for input, so a pipeline-wide timeout would also abort a build waiting for approval: add timeout(…) to the options of each stage that does not wait."
+    } else if timed {
+        " Some stages set their own timeout, which a pipeline-wide one would cap: add timeout(…) to the options of each stage that has none."
+    } else {
+        ""
+    };
     out.push(Finding {
         rule: "JX003",
         severity: Severity::Warning,
-        message: "This pipeline has no timeout: a hung step holds its executor until someone aborts the build. Add timeout(…) to options { } (of the pipeline, or of every stage).".into(),
+        message: format!("This pipeline has no timeout: a hung step holds its executor until someone aborts the build. Add timeout(…) to options {{ }} (of the pipeline, or of every stage).{why}"),
         span: pl.call.name_span,
-        fix: Some(Fix::Edits {
+        fix: why.is_empty().then(|| Fix::Edits {
             title: "Add timeout(time: 1, unit: 'HOURS') to options".into(),
             edits: vec![add_option(p, pl, "timeout(time: 1, unit: 'HOURS')")],
         }),
     });
+}
+
+/// A `timeout(…)` longer than an hour, or one whose length Otto cannot read.
+fn over_an_hour(c: &Call, text: &str) -> bool {
+    let time = c.named("time").or_else(|| {
+        c.args
+            .first()
+            .filter(|a| a.name.is_none())
+            .map(|a| &a.value)
+    });
+    let Some(Expr::Number(n)) = time else {
+        return true;
+    };
+    let minutes = match c.named("unit") {
+        None => 1.0,
+        Some(Expr::Str(s)) => match s.value(text) {
+            "NANOSECONDS" | "MICROSECONDS" | "MILLISECONDS" => 0.0,
+            "SECONDS" => 1.0 / 60.0,
+            "MINUTES" => 1.0,
+            "HOURS" => 60.0,
+            "DAYS" => 1440.0,
+            _ => return true,
+        },
+        Some(_) => return true,
+    };
+    n.of(text)
+        .parse::<f64>()
+        .map_or(true, |t| t * minutes > 60.0)
 }
 
 /// JX009: no `buildDiscarder` anywhere in a Declarative pipeline.
@@ -163,7 +207,7 @@ fn discarder(p: &Parsed, pl: &Pipeline, out: &mut Vec<Finding>) {
     out.push(Finding {
         rule: "JX009",
         severity: Severity::Warning,
-        message: "Old builds of this pipeline are never discarded: their logs and artifacts keep filling the controller's disk. Add buildDiscarder(logRotator(…)) to options { }.".into(),
+        message: "Old builds of this pipeline are never discarded (unless the controller or its folder discards them): their logs and artifacts keep filling the controller's disk. Add buildDiscarder(logRotator(…)) to options { }.".into(),
         span: pl.call.name_span,
         fix: Some(Fix::Edits {
             title: "Add buildDiscarder(logRotator(numToKeepStr: '30')) to options".into(),
@@ -230,27 +274,55 @@ fn insert_in_block(text: &str, block: &crate::dsl::Block, stmt: &str) -> Edit {
 /// JX005: unpinned images in `agent { docker }`, `docker.image()` and agent pod YAML.
 fn images(p: &Parsed, out: &mut Vec<Finding>) {
     let text = p.text();
-    let mut check = |image: &str, span: Span| {
-        if let Some(f) = unpinned(image, span) {
+    // `docker.withRegistry(url[, credentialsId]) { … }`: the bodies and where they pull from.
+    let mut registries: Vec<(Span, Pull)> = Vec::new();
+    p.for_each_call(&mut |c| {
+        if let (true, Some(b)) = (c.name == "withRegistry" && is_docker(c), &c.closure) {
+            let mut pos = c.args.iter().filter(|a| a.name.is_none());
+            let url = pos.next().map(|a| &a.value);
+            registries.push((b.span, pull(url, pos.next().is_some(), text)));
+        }
+    });
+    let mut check = |image: &str, span: Span, from: &Pull| {
+        if let Some(f) = unpinned(image, span, from) {
             out.push(f);
         }
     };
     let literal = |s: &StrLit| s.interpolations.is_empty().then_some(s.inner);
     p.for_each_call(&mut |c| match c.name.as_str() {
         "docker" if c.receiver.is_none() => {
+            // `agent { docker { image 'x'; registryUrl 'u'; registryCredentialsId 'c' } }`.
+            let field = |name: &str| {
+                c.named(name).or_else(|| {
+                    c.body().iter().find_map(|st| match st {
+                        Stmt::Call(i) if i.name == name => i.args.first().map(|a| &a.value),
+                        _ => None,
+                    })
+                })
+            };
+            let from = pull(
+                field("registryUrl"),
+                field("registryCredentialsId").is_some(),
+                text,
+            );
             let inner = c.body().iter().filter_map(|st| match st {
                 Stmt::Call(i) if i.name == "image" => i.first_string(),
                 _ => None,
             });
             for s in c.first_string().into_iter().chain(inner) {
                 if let Some(span) = literal(s) {
-                    check(span.of(text), span);
+                    check(span.of(text), span, &from);
                 }
             }
         }
-        "image" if matches!(c.receiver.as_deref(), Some(Expr::Ident { name, .. }) if name == "docker") => {
+        "image" if is_docker(c) => {
+            let from = registries
+                .iter()
+                .filter(|(body, _)| body.contains(c.span.start))
+                .max_by_key(|(body, _)| body.start)
+                .map_or(Pull::Hub, |(_, from)| from.clone());
             if let Some(span) = c.first_string().and_then(literal) {
-                check(span.of(text), span);
+                check(span.of(text), span, &from);
             }
         }
         "kubernetes" if c.receiver.is_none() => {
@@ -265,13 +337,51 @@ fn images(p: &Parsed, out: &mut Vec<Finding>) {
             for s in named.into_iter().chain(inner) {
                 if let Some(span) = literal(s) {
                     for (image, at) in yaml_images(text, span) {
-                        check(image, at);
+                        check(image, at, &Pull::Hub);
                     }
                 }
             }
         }
         _ => {}
     });
+}
+
+fn is_docker(c: &Call) -> bool {
+    matches!(c.receiver.as_deref(), Some(Expr::Ident { name, .. }) if name == "docker")
+}
+
+/// Where an image is pulled from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pull {
+    /// As its name says (Docker Hub, or the host it names).
+    Hub,
+    /// Prefixed with this registry host (`withRegistry` / `registryUrl`).
+    On(String),
+    /// With a login, or from an address Otto cannot read (computed, not https).
+    Login,
+}
+
+/// The pull of a registry URL argument and whether credentials come with it.
+fn pull(url: Option<&Expr>, creds: bool, text: &str) -> Pull {
+    let url = match url {
+        _ if creds => return Pull::Login,
+        None => return Pull::Hub,
+        Some(Expr::Str(s)) if s.interpolations.is_empty() => s.value(text).trim(),
+        Some(_) => return Pull::Login,
+    };
+    if url.is_empty() {
+        return Pull::Hub;
+    }
+    match url
+        .strip_prefix("https://")
+        .map(|h| h.split('/').next().unwrap_or(""))
+    {
+        Some(
+            "index.docker.io" | "registry.hub.docker.com" | "registry-1.docker.io" | "docker.io",
+        ) => Pull::Hub,
+        Some(h) if !h.is_empty() && !h.contains('@') => Pull::On(h.to_string()),
+        _ => Pull::Login,
+    }
 }
 
 /// The `image:` values of a pod YAML inside `span`, with their spans.
@@ -296,7 +406,7 @@ fn yaml_images(text: &str, span: Span) -> Vec<(&str, Span)> {
     out
 }
 
-fn unpinned(image: &str, span: Span) -> Option<Finding> {
+fn unpinned(image: &str, span: Span, from: &Pull) -> Option<Finding> {
     let image = image.trim();
     if image.is_empty() || image.contains('@') {
         return None;
@@ -307,14 +417,28 @@ fn unpinned(image: &str, span: Span) -> Option<Finding> {
         Some(_) => format!("The image {image} is tagged latest, so each build may run a different image. Pin it to a version tag or a digest."),
         None => format!("The image {image} has no tag, so it means {image}:latest and each build may run a different image. Pin it to a version tag or a digest."),
     };
+    let (registry, on) = match from {
+        Pull::Hub => (None, String::new()),
+        Pull::On(host) => (Some(host.clone()), format!(" on {host}")),
+        Pull::Login => {
+            return Some(Finding {
+                rule: "JX005",
+                severity: Severity::Warning,
+                message: format!("{message} It is pulled with a login (or from a registry address Otto cannot read), so Otto offers no digest: take it from that registry."),
+                span,
+                fix: None,
+            })
+        }
+    };
     Some(Finding {
         rule: "JX005",
         severity: Severity::Warning,
         message,
         span,
         fix: Some(Fix::PinImage {
-            title: format!("Pin {image} to its current digest"),
+            title: format!("Pin {image} to its current digest{on}"),
             image: image.to_string(),
+            registry,
             span,
         }),
     })

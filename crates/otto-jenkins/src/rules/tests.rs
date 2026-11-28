@@ -78,7 +78,7 @@ fn the_six_rule_file_breaks_each_rule_once_and_its_fixes_leave_none() {
         after.contains("buildDiscarder(logRotator(numToKeepStr: '30'))"),
         "{after}"
     );
-    assert!(after.contains("Bearer ${TOKEN}\\' https"), "{after}");
+    assert!(after.contains("Bearer ${TOKEN}\" https"), "{after}");
     assert!(after.contains("echo deploying to ${TARGET}"), "{after}");
     assert!(after.contains("docker.image('node@sha256:"), "{after}");
     assert_eq!(after.matches("sh '''").count(), 1, "{after}");
@@ -111,10 +111,10 @@ fn jx001_credentials_in_a_gstring_passed_to_a_shell() {
         "JX001",
     );
     // The fix: single quotes, the shell expands ${TOKEN}; escapes kept or undone.
-    let text = declarative(r#"                sh "curl -H 'X: ${TOKEN}' \$HOME \"q\" \n""#);
+    let text = declarative(r#"                sh "curl -H \"X: ${TOKEN}\" \$HOME 'q' \n""#);
     let after = fixed(&text, &one(&text, "JX001"));
     assert!(
-        after.contains(r#"sh 'curl -H \'X: ${TOKEN}\' $HOME "q" \n'"#),
+        after.contains(r#"sh 'curl -H "X: ${TOKEN}" $HOME \'q\' \n'"#),
         "{after}"
     );
     assert!(!rules(&after).contains(&"JX001"), "{after}");
@@ -333,13 +333,13 @@ fn jx008_consecutive_shell_steps() {
         f.message
     );
     let after = fixed(&text, &f);
-    assert!(after.contains("                sh '''\n                    make\n                    make test\n                    ls\n                      out\n                '''\n            }"), "{after}");
+    assert!(after.contains("                sh '''\n                    (\n                        make\n                    )\n                    (\n                        make test\n                    )\n                    (\n                        ls\n                          out\n                    )\n                '''\n            }"), "{after}");
     assert!(rules(&after).is_empty(), "{after}");
     // GStrings merge into a GString.
     let g =
         declarative("                sh \"echo ${BUILD_NUMBER}\"\n                sh \"echo two\"");
     let after = fixed(&g, &one(&g, "JX008"));
-    assert!(after.contains("sh \"\"\"\n                    echo ${BUILD_NUMBER}\n                    echo two\n                \"\"\""), "{after}");
+    assert!(after.contains("sh \"\"\"\n                    (\n                        echo ${BUILD_NUMBER}\n                    )\n                    (\n                        echo two\n                    )\n                \"\"\""), "{after}");
     // echo merges into one message.
     let e = declarative("                echo 'one'\n                echo 'two'");
     let after = fixed(&e, &one(&e, "JX008"));
@@ -362,6 +362,8 @@ fn jx008_does_not_merge_separated_or_different_steps() {
         "                sh 'a'\n                // a comment between\n                sh 'b'",
         "                sh 'a'\n                sh label: 'x', script: 'b'",
         "                sh 'a'\n                sh script: 'b', returnStatus: true",
+        "                sh 'a'\n                sh script: 'b', returnStdout: true",
+        "                sh label: 'x', script: 'a'\n                sh label: 'y', script: 'b'",
         "                sh 'a'\n                dir('x') { sh 'b' }",
         "                sh 'a'",
     ] {
@@ -415,4 +417,226 @@ fn a_reasoned_comment_suppresses_a_finding() {
         "{after}"
     );
     assert!(rules(&after.replacen(": \n", ": discarded by the job config\n", 1)).is_empty());
+}
+
+/// U1: cmd.exe and PowerShell read other variable syntax (and cmd expands %X%
+/// before it parses the line): the finding names their syntax, with no fix.
+#[test]
+fn jx001_jx002_on_windows_steps_advise_their_syntax_without_a_fix() {
+    for (step, cred, param) in [
+        (
+            "bat",
+            "%TOKEN%",
+            "!TARGET! after setlocal EnableDelayedExpansion",
+        ),
+        ("powershell", "$env:TOKEN", "$env:TARGET"),
+        ("pwsh", "$env:TOKEN", "$env:TARGET"),
+    ] {
+        let text = declarative(&format!(
+            "                {step} \"curl -H ${{TOKEN}} ${{params.TARGET}} x\""
+        ));
+        for (rule, read) in [("JX001", cred), ("JX002", param)] {
+            let f = one(&text, rule);
+            assert!(f.fix.is_none(), "{step} {rule}: {:?}", f.fix);
+            assert!(f.message.contains(read), "{step}: {}", f.message);
+            assert!(!f.message.contains("$TOKEN"), "{step}: {}", f.message);
+        }
+    }
+}
+
+/// The shell expands nothing inside its single quotes or a quoted heredoc: a
+/// GString value there gets no single-quote fix (it would send "${TOKEN}" literally).
+#[test]
+fn jx001_offers_no_fix_where_the_shell_would_not_expand_the_variable() {
+    for steps in [
+        r#"                sh "curl -H 'Authorization: Bearer ${TOKEN}' x""#,
+        "                sh \"\"\"\n                    cat <<'EOF'\n                    ${TOKEN}\n                    EOF\n                \"\"\"",
+    ] {
+        let f = one(&declarative(steps), "JX001");
+        assert!(f.fix.is_none(), "{steps}");
+        assert!(f.message.contains("single quotes"), "{}", f.message);
+    }
+    // In the shell's double quotes it expands; a ' there opens nothing.
+    let text = declarative(r#"                sh "curl -H \"it's ${TOKEN}\" x""#);
+    let after = fixed(&text, &one(&text, "JX001"));
+    assert!(
+        after.contains(r#"sh 'curl -H "it\'s ${TOKEN}" x'"#),
+        "{after}"
+    );
+}
+
+/// U2: names resolve where the step stands — a stage's environment holds in that
+/// stage, a def hides an environment variable, environment / withEnv / env.X
+/// override a parameter of the same name.
+#[test]
+fn jx002_fixes_only_names_that_are_environment_variables_at_the_step() {
+    const SCOPED: &str = r#"pipeline {
+    agent any
+    options {
+        timeout(time: 5, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '5'))
+    }
+    parameters {
+        string(name: 'ENV', defaultValue: 'dev')
+        string(name: 'TARGET', defaultValue: 'staging')
+    }
+    environment {
+        TARGET = "eu-${params.TARGET}"
+    }
+    stages {
+        stage('Build') {
+            environment {
+                VERSION = '1.0'
+            }
+            steps {
+                sh "build --version ${VERSION} --env ${params.ENV}"
+            }
+        }
+        stage('Deploy') {
+            steps {
+                script {
+                    def VERSION = readFile('version.txt').trim()
+                    sh "deploy --version ${VERSION} --env ${params.ENV}"
+                }
+                sh "ship --to ${params.TARGET}"
+                withEnv(['ENV=prod']) {
+                    sh "tag --env ${params.ENV}"
+                }
+            }
+        }
+        stage('Other') {
+            steps {
+                sh "check --version ${VERSION} --env ${params.ENV}"
+            }
+        }
+    }
+}
+"#;
+    let jx002 = |text: &str| -> Vec<Finding> {
+        check(&parse(text))
+            .into_iter()
+            .filter(|f| f.rule == "JX002")
+            .collect()
+    };
+    let found = jx002(SCOPED);
+    assert_eq!(
+        found.iter().map(|f| f.fix.is_some()).collect::<Vec<_>>(),
+        [true, false, false, false, false],
+        "{found:#?}"
+    );
+    let after = fixed(SCOPED, &found[0]);
+    assert!(
+        after.contains("sh 'build --version ${VERSION} --env ${ENV}'"),
+        "{after}"
+    );
+    for f in &found[1..] {
+        assert!(f.message.contains("withEnv"), "{}", f.message);
+    }
+    // A bare assignment is a script variable everywhere; env.ENV = … overrides the parameter.
+    let bare = SCOPED.replace("def VERSION", "VERSION");
+    assert!(jx002(&bare)[0].fix.is_none());
+    let set = SCOPED.replace(
+        "def VERSION = readFile('version.txt').trim()",
+        "env.ENV = 'qa'",
+    );
+    assert!(jx002(&set)[0].fix.is_none());
+}
+
+/// U3: a cd, export, exit or variable of one script must not reach the next.
+#[test]
+fn jx008_keeps_each_script_in_its_own_subshell() {
+    let text = declarative("                sh 'cd docs && make html'\n                sh 'exit 0'\n                sh 'make test'");
+    let after = fixed(&text, &one(&text, "JX008"));
+    assert!(after.contains("                sh '''\n                    (\n                        cd docs && make html\n                    )\n                    (\n                        exit 0\n                    )\n                    (\n                        make test\n                    )\n                '''\n            }"), "{after}");
+    // No merge where re-indenting or wrapping would change a script.
+    for (second, why) in [
+        ("sh '''#!/bin/bash\n                    echo $BASH_VERSION\n                '''", "#!"),
+        ("sh '''\n                    cat <<EOF\n                    x\n                    EOF\n                '''", "heredoc"),
+        ("sh 'make \\\\'", "backslash"),
+        ("sh '''\n                    echo \"a\n                    b\"\n                '''", "several lines"),
+    ] {
+        let f = one(&declarative(&format!("                sh 'make'\n                {second}")), "JX008");
+        assert!(f.fix.is_none(), "{second}");
+        assert!(f.message.contains("no automatic merge") && f.message.contains(why), "{}", f.message);
+    }
+}
+
+/// U15: a pipeline-wide hour would abort a build waiting for approval, or cap a
+/// stage that allows itself longer.
+#[test]
+fn jx003_offers_no_pipeline_wide_timeout_that_would_cut_a_wait_or_a_longer_stage() {
+    let input = "pipeline {\n    agent none\n    options { buildDiscarder(logRotator(numToKeepStr: '5')) }\n    stages {\n        stage('A') {\n            options { timeout(time: 5, unit: 'MINUTES') }\n            steps { echo 'a' }\n        }\n        stage('Approve') {\n            steps { input message: 'Deploy?' }\n        }\n    }\n}\n";
+    let directive = input.replace(
+        "steps { input message: 'Deploy?' }",
+        "input { message 'Deploy?' }\n            steps { echo 'go' }",
+    );
+    for text in [input.to_string(), directive] {
+        let f = one(&text, "JX003");
+        assert!(f.fix.is_none(), "{text}");
+        assert!(f.message.contains("waits for input"), "{}", f.message);
+    }
+    let long = input
+        .replace("time: 5, unit: 'MINUTES'", "time: 2, unit: 'HOURS'")
+        .replace("steps { input message: 'Deploy?' }", "steps { echo 'b' }");
+    let f = one(&long, "JX003");
+    assert!(f.fix.is_none(), "{long}");
+    assert!(f.message.contains("set their own timeout"), "{}", f.message);
+}
+
+/// U4: an image inside docker.withRegistry / with registryUrl is pulled from that
+/// registry: the pin looks it up there, or is not offered without a login.
+#[test]
+fn jx005_pins_on_the_registry_the_image_is_pulled_from() {
+    let script = |s: &str| {
+        declarative(&format!(
+            "                script {{\n                    {s}\n                }}"
+        ))
+    };
+    let pin = |f: &Finding| match &f.fix {
+        Some(Fix::PinImage { registry, .. }) => Some(registry.clone()),
+        _ => None,
+    };
+    let text = script("docker.withRegistry('https://registry.corp') {\n                        docker.image('team/tool').inside { sh 'x' }\n                    }");
+    let f = one(&text, "JX005");
+    assert_eq!(pin(&f), Some(Some("registry.corp".to_string())));
+    let p = parse(&text);
+    let line = p.lsp_position(f.span.start).0;
+    let params = serde_json::json!({ "range": { "start": { "line": line, "character": 0 }, "end": { "line": line, "character": 0 } }, "context": { "diagnostics": [] } });
+    let actions = lsp::code_actions(&p, "file:///Jenkinsfile", &params);
+    assert_eq!(
+        actions[0]["command"]["arguments"][0]["registry"], "registry.corp",
+        "{actions:#?}"
+    );
+    // Docker Hub's own address is Docker Hub.
+    let hub = script(
+        "docker.withRegistry('https://index.docker.io/v1/') { docker.image('team/tool').pull() }",
+    );
+    assert_eq!(pin(&one(&hub, "JX005")), Some(None));
+    // With credentials, a computed or plain-http address: no digest without a login.
+    for reg in [
+        "docker.withRegistry('https://registry.corp', 'corp-creds')",
+        "docker.withRegistry(env.REGISTRY)",
+        "docker.withRegistry('http://registry.corp:5000')",
+    ] {
+        let f = one(
+            &script(&format!("{reg} {{ docker.image('team/tool').pull() }}")),
+            "JX005",
+        );
+        assert_eq!(pin(&f), None, "{reg}");
+        assert!(f.message.contains("login"), "{}", f.message);
+    }
+    let agent = |a: &str| {
+        format!("pipeline {{\n    agent {{ docker {{ image 'team/app'\n{a} }} }}\n    options {{\n        timeout(time: 5, unit: 'MINUTES')\n        buildDiscarder(logRotator(numToKeepStr: '5'))\n    }}\n    stages {{\n        stage('S') {{ steps {{ sh 'x' }} }}\n    }}\n}}\n")
+    };
+    assert_eq!(
+        pin(&one(&agent("registryUrl 'https://registry.corp'"), "JX005")),
+        Some(Some("registry.corp".to_string()))
+    );
+    assert_eq!(
+        pin(&one(
+            &agent("registryUrl 'https://registry.corp'\nregistryCredentialsId 'corp'"),
+            "JX005"
+        )),
+        None
+    );
 }

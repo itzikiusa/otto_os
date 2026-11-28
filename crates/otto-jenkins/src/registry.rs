@@ -112,9 +112,22 @@ pub struct PinnedImage {
     pub pinned: String,
 }
 
-/// The digest `image`'s registry reports for its tag now.
-pub async fn digest(image: &str) -> Result<PinnedImage, Error> {
-    let r = parse_ref(image)?;
+/// The digest `image`'s registry reports for its tag now; `registry`: the host
+/// a `docker.withRegistry` / `registryUrl` pulls it from (`<registry>/<image>`).
+pub async fn digest(image: &str, registry: Option<&str>) -> Result<PinnedImage, Error> {
+    let written = parse_ref(image)?;
+    let r = match registry {
+        Some(host)
+            if host.is_empty()
+                || !host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c)) =>
+        {
+            return Err(Error::Invalid(format!("{host:?} is not a registry host.")))
+        }
+        Some(host) => parse_ref(&format!("{host}/{}", image.trim()))?,
+        None => written.clone(),
+    };
     let url = format!(
         "https://{}/v2/{}/manifests/{}",
         r.registry, r.repository, r.tag
@@ -225,7 +238,7 @@ pub async fn digest(image: &str) -> Result<PinnedImage, Error> {
         .to_string();
     Ok(PinnedImage {
         image: image.trim().to_string(),
-        pinned: format!("{}@{digest}", r.name),
+        pinned: format!("{}@{digest}", written.name),
         digest,
     })
 }
@@ -233,6 +246,7 @@ pub async fn digest(image: &str) -> Result<PinnedImage, Error> {
 #[derive(Deserialize)]
 struct DigestQuery {
     image: String,
+    registry: Option<String>,
 }
 
 pub fn router<S: JenkinsCtx>() -> Router<S> {
@@ -240,7 +254,7 @@ pub fn router<S: JenkinsCtx>() -> Router<S> {
 }
 
 async fn image_digest(Query(q): Query<DigestQuery>) -> ApiResult<Json<PinnedImage>> {
-    Ok(Json(digest(&q.image).await?))
+    Ok(Json(digest(&q.image, q.registry.as_deref()).await?))
 }
 
 #[cfg(test)]
@@ -369,19 +383,32 @@ mod tests {
 
     #[tokio::test]
     async fn private_and_local_registries_are_refused_before_any_request() {
-        let e = digest("127.0.0.1:5000/app").await.unwrap_err();
+        let e = digest("127.0.0.1:5000/app", None).await.unwrap_err();
         assert!(
             e.to_string()
                 .contains("Otto does not look up 127.0.0.1:5000"),
             "{e}"
         );
+        // The registry of a withRegistry / registryUrl: the image is looked up there.
+        let e = digest("team/app", Some("127.0.0.1:5000"))
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("Otto does not look up 127.0.0.1:5000"),
+            "{e}"
+        );
+        let e = digest("team/app", Some("evil.example/x?"))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("is not a registry host"), "{e}");
     }
 
     /// Network: `cargo test -p otto-jenkins --lib registry -- --ignored`.
     #[tokio::test]
     #[ignore]
     async fn docker_hub_reports_the_digest_of_a_tag() {
-        let p = digest("alpine:3.20").await.unwrap();
+        let p = digest("alpine:3.20", None).await.unwrap();
         assert!(
             p.digest.starts_with("sha256:") && p.digest.len() == 71,
             "{p:?}"

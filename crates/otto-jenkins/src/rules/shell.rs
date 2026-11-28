@@ -17,6 +17,7 @@ pub(super) fn check(p: &Parsed, out: &mut Vec<Finding>) {
             return;
         }
         let Some(s) = script(c) else { return };
+        let at = s.span.start;
         let exprs: Vec<&str> = s
             .interpolations
             .iter()
@@ -25,7 +26,7 @@ pub(super) fn check(p: &Parsed, out: &mut Vec<Finding>) {
         let mut creds: Vec<&str> = exprs
             .iter()
             .map(|e| root(e.strip_prefix("env.").unwrap_or(e)))
-            .filter(|r| scope.creds.contains(*r))
+            .filter(|r| scope.has(r, at, &[Kind::Cred]))
             .collect();
         creds.dedup();
         let params: Vec<&str> = exprs
@@ -36,15 +37,34 @@ pub(super) fn check(p: &Parsed, out: &mut Vec<Finding>) {
         if creds.is_empty() && params.is_empty() {
             return;
         }
-        let fix = single_quoted(text, s, &scope).map(|q| Fix::Edits {
+        let step = c.name.as_str();
+        // Only `sh` is rewritten: cmd.exe and PowerShell read other variable
+        // syntax, and cmd expands %X% before it parses the line.
+        let quoted = if step == "sh" {
+            single_quoted(text, s, &scope)
+        } else {
+            Err(NoFix::NotSh)
+        };
+        let how = match &quoted {
+            Ok(_) => String::new(),
+            Err(NoFix::NotSh) => format!(" Otto does not rewrite {step} scripts: change the quotes and the variable syntax by hand."),
+            Err(NoFix::ShellQuoted) => " Otto offers no fix here: the value sits inside the shell's single quotes (or a quoted heredoc), where the shell would not expand a variable; use double quotes there first.".into(),
+            Err(NoFix::Groovy) => " Pass the other Groovy values in with withEnv([\"NAME=${value}\"]) and read them as $NAME too.".into(),
+        };
+        let fix = quoted.ok().map(|q| Fix::Edits {
             title: SINGLE_QUOTE_FIX.into(),
             edits: vec![Edit { span: s.span, text: q }],
         });
-        let step = &c.name;
-        let how = if fix.is_some() {
-            String::new()
-        } else {
-            " Pass the other Groovy values in with withEnv([\"NAME=${value}\"]) and read them as $NAME too.".into()
+        let read = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| match step {
+                    "sh" => format!("${n}"),
+                    "bat" => format!("%{n}%"),
+                    _ => format!("$env:{n}"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         if !creds.is_empty() {
             out.push(Finding {
@@ -53,20 +73,29 @@ pub(super) fn check(p: &Parsed, out: &mut Vec<Finding>) {
                 message: format!(
                     "Groovy interpolates the credential {} into this {step} script, so the secret lands in the process arguments (visible with ps) and any shell metacharacters in it run. Use a single-quoted script and let the shell read {} from the environment.{how}",
                     creds.join(", "),
-                    creds.iter().map(|c| format!("${c}")).collect::<Vec<_>>().join(", "),
+                    read(&creds),
                 ),
                 span: s.span,
                 fix: fix.clone(),
             });
         }
         if !params.is_empty() {
+            // cmd expands %X% before it parses the line, so a value's & | < > would
+            // still run: delayed expansion (!X!) reads it after parsing.
+            let reads = if step == "bat" {
+                format!(
+                    "{} after setlocal EnableDelayedExpansion (cmd expands %X% before it parses the line, so its metacharacters would still run)",
+                    params.iter().map(|p| format!("!{p}!")).collect::<Vec<_>>().join(", ")
+                )
+            } else {
+                read(&params)
+            };
             out.push(Finding {
                 rule: "JX002",
                 severity: Severity::Warning,
                 message: format!(
-                    "Groovy interpolates {} into this {step} script: a value with shell metacharacters (; | $( )) runs as a command. Use a single-quoted script and read {} — Jenkins exposes every parameter as an environment variable.{how}",
+                    "Groovy interpolates {} into this {step} script: a value with shell metacharacters (; | $( )) runs as a command. Use a single-quoted script and read {reads} — Jenkins exposes every parameter as an environment variable.{how}",
                     params.iter().map(|p| format!("params.{p}")).collect::<Vec<_>>().join(", "),
-                    params.iter().map(|p| format!("${p}")).collect::<Vec<_>>().join(", "),
                 ),
                 span: s.span,
                 fix,
@@ -92,73 +121,143 @@ fn root(e: &str) -> &str {
     &e[..end]
 }
 
-/// The names a script can read from the environment: `environment { }`
-/// entries, `withCredentials` and `withEnv` variables; `creds` are the secret ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// An environment variable.
+    Env,
+    /// An environment variable holding a secret.
+    Cred,
+    /// A Groovy variable: `${X}` reads it, not the environment.
+    Groovy,
+}
+
+/// The names bound around the steps, each for the part of the file it holds in:
+/// `environment { }` entries for the block they are written in (nested stages
+/// and `post` included), `withEnv` / `withCredentials` variables for their
+/// body, `def X` for the rest of its block and a bare `X = …` everywhere.
+/// `env_set`: names a script assigns as `env.X = …` (they hide a parameter).
 struct Scope {
-    creds: HashSet<String>,
-    env: HashSet<String>,
+    bound: Vec<(String, Span, Kind)>,
+    env_set: HashSet<String>,
 }
 
 impl Scope {
     fn of(p: &Parsed) -> Scope {
         let text = p.text();
-        let mut creds = HashSet::new();
-        let mut env = HashSet::new();
-        p.for_each_call(&mut |c| match c.name.as_str() {
-            "environment" => {
-                for st in c.body() {
-                    let Stmt::Assign {
-                        target: Expr::Ident { name, .. },
-                        value,
-                        ..
-                    } = st
-                    else {
-                        continue;
-                    };
-                    env.insert(name.clone());
-                    if matches!(value, Expr::Call(v) if v.name == "credentials") {
-                        for n in [name.clone(), format!("{name}_USR"), format!("{name}_PSW")] {
-                            env.insert(n.clone());
-                            creds.insert(n);
+        let mut bound = Vec::new();
+        let mut env_set = HashSet::new();
+        let mut env_bodies = Vec::new();
+        p.for_each_call(&mut |c| {
+            let Some(body) = c.closure.as_ref().map(|b| b.span) else {
+                return;
+            };
+            match c.name.as_str() {
+                "environment" => env_bodies.push(body),
+                "withCredentials" => {
+                    for b in items(c) {
+                        let Expr::Call(b) = b else { continue };
+                        for a in &b.args {
+                            let var = a
+                                .name
+                                .as_deref()
+                                .is_some_and(|n| n == "variable" || n.ends_with("Variable"));
+                            if let (true, Expr::Str(s)) = (var, &a.value) {
+                                bound.push((s.value(text).to_string(), body, Kind::Cred));
+                            }
                         }
                     }
                 }
-            }
-            "withCredentials" => {
-                for b in items(c) {
-                    let Expr::Call(b) = b else { continue };
-                    for a in &b.args {
-                        let var = a
-                            .name
-                            .as_deref()
-                            .is_some_and(|n| n == "variable" || n.ends_with("Variable"));
-                        if let (true, Expr::Str(s)) = (var, &a.value) {
-                            env.insert(s.value(text).to_string());
-                            creds.insert(s.value(text).to_string());
+                "withEnv" => {
+                    for e in items(c) {
+                        if let Expr::Str(s) = e {
+                            if let Some((name, _)) = s.value(text).split_once('=') {
+                                bound.push((name.trim().to_string(), body, Kind::Env));
+                            }
                         }
                     }
                 }
+                _ => {}
             }
-            "withEnv" => {
-                for e in items(c) {
-                    if let Expr::Str(s) = e {
-                        if let Some((name, _)) = s.value(text).split_once('=') {
-                            env.insert(name.trim().to_string());
-                        }
-                    }
-                }
-            }
-            _ => {}
         });
-        Scope { creds, env }
+        let whole = Span::new(0, text.len());
+        for_each_list(&p.body, &mut |stmts| {
+            let (Some(first), Some(last)) = (stmts.first(), stmts.last()) else {
+                return;
+            };
+            let block = Span::new(first.span().start, last.span().end);
+            for st in stmts {
+                match st {
+                    Stmt::Call(c) if c.name == "environment" && c.receiver.is_none() => {
+                        for e in c.body() {
+                            let Stmt::Assign {
+                                target: Expr::Ident { name, .. },
+                                value,
+                                ..
+                            } = e
+                            else {
+                                continue;
+                            };
+                            if matches!(value, Expr::Call(v) if v.name == "credentials") {
+                                for n in
+                                    [name.clone(), format!("{name}_USR"), format!("{name}_PSW")]
+                                {
+                                    bound.push((n, block, Kind::Cred));
+                                }
+                            } else {
+                                bound.push((name.clone(), block, Kind::Env));
+                            }
+                        }
+                    }
+                    Stmt::Assign {
+                        target: Expr::Ident { name, .. },
+                        declared,
+                        span,
+                        ..
+                    } if !env_bodies.iter().any(|b| b.contains(span.start)) => {
+                        let region = if *declared {
+                            Span::new(span.start, block.end)
+                        } else {
+                            whole
+                        };
+                        bound.push((name.clone(), region, Kind::Groovy));
+                    }
+                    Stmt::Assign {
+                        target: Expr::Property { receiver, name, .. },
+                        ..
+                    } if matches!(receiver.as_ref(), Expr::Ident { name: r, .. } if r == "env") => {
+                        env_set.insert(name.clone());
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Scope { bound, env_set }
     }
 
-    /// The environment variable an interpolated expression reads, if it is one.
-    fn env_name<'e>(&self, e: &'e str) -> Option<&'e str> {
-        let name = e
-            .strip_prefix("env.")
-            .or_else(|| e.strip_prefix("params."))
-            .or_else(|| self.env.contains(e).then_some(e))?;
+    /// `name` is bound as one of `kinds` at offset `at`.
+    fn has(&self, name: &str, at: usize, kinds: &[Kind]) -> bool {
+        self.bound
+            .iter()
+            .any(|(n, region, k)| n == name && region.contains(at) && kinds.contains(k))
+    }
+
+    /// `${name}` at `at` reads an environment variable.
+    fn env_at(&self, name: &str, at: usize) -> bool {
+        self.has(name, at, &[Kind::Env, Kind::Cred]) && !self.has(name, at, &[Kind::Groovy])
+    }
+
+    /// The environment variable an interpolated expression at `at` surely reads:
+    /// `env.X`, `params.X` unless `environment` / `withEnv` / `env.X = …` sets
+    /// another X, or a bound environment name no Groovy variable hides.
+    fn env_name<'e>(&self, e: &'e str, at: usize) -> Option<&'e str> {
+        let name = if let Some(n) = e.strip_prefix("env.") {
+            n
+        } else if let Some(n) = e.strip_prefix("params.") {
+            (!self.has(n, at, &[Kind::Env, Kind::Cred]) && !self.env_set.contains(n))
+                .then_some(n)?
+        } else {
+            self.env_at(e, at).then_some(e)?
+        };
         (!name.is_empty() && root(name) == name).then_some(name)
     }
 }
@@ -171,30 +270,90 @@ fn items(c: &Call) -> impl Iterator<Item = &Expr> {
     })
 }
 
+/// Why a script gets no single-quote fix.
+enum NoFix {
+    /// Not `sh`.
+    NotSh,
+    /// An interpolation the shell would not expand where it stands.
+    ShellQuoted,
+    /// An interpolation that is not surely an environment variable (or a quote
+    /// form that is not a plain GString).
+    Groovy,
+}
+
+/// A POSIX shell's quoting state, fed the script one character at a time.
+#[derive(Default)]
+struct ShQuote {
+    single: bool,
+    double: bool,
+    escaped: bool,
+}
+
+impl ShQuote {
+    fn feed(&mut self, c: char) {
+        if self.escaped {
+            self.escaped = false;
+        } else if self.single {
+            self.single = c != '\'';
+        } else if c == '\\' {
+            self.escaped = true;
+        } else if c == '"' {
+            self.double = !self.double;
+        } else if c == '\'' && !self.double {
+            self.single = true;
+        }
+    }
+}
+
+/// `<<'EOF'`, `<<"EOF"`, `<<\EOF`: a heredoc whose body the shell does not expand.
+fn quoted_heredoc(v: &str) -> bool {
+    v.match_indices("<<").any(|(i, _)| {
+        v[i + 2..]
+            .trim_start_matches('-')
+            .trim_start()
+            .starts_with(['\'', '"', '\\'])
+    })
+}
+
 /// `s` rewritten as a single-quoted string whose `${NAME}` the shell expands —
-/// `None` unless every interpolation is an environment variable.
-fn single_quoted(text: &str, s: &StrLit, scope: &Scope) -> Option<String> {
+/// only when every interpolation surely is an environment variable and stands
+/// where the shell expands variables.
+fn single_quoted(text: &str, s: &StrLit, scope: &Scope) -> Result<String, NoFix> {
     let quote = match s.quote {
         Quote::Double => "'",
         Quote::TripleDouble => "'''",
-        _ => return None,
+        _ => return Err(NoFix::Groovy),
     };
+    if quoted_heredoc(s.value(text)) {
+        return Err(NoFix::ShellQuoted);
+    }
     let mut out = String::new();
+    let mut shell = ShQuote::default();
     let mut i = s.inner.start;
     let mut interps = s.interpolations.iter().peekable();
     while i < s.inner.end {
         if let Some(sp) = interps.next_if(|sp| sp.start == i) {
-            let name = scope.env_name(StrLit::interpolation_expr(*sp, text))?;
+            let name = scope
+                .env_name(StrLit::interpolation_expr(*sp, text), s.span.start)
+                .ok_or(NoFix::Groovy)?;
+            if shell.single {
+                return Err(NoFix::ShellQuoted);
+            }
             out.push_str(&format!("${{{name}}}"));
             i = sp.end;
             continue;
         }
-        let ch = text[i..].chars().next()?;
+        let ch = text[i..].chars().next().ok_or(NoFix::Groovy)?;
         i += ch.len_utf8();
         match ch {
             '\\' => {
-                let next = text[i..].chars().next()?;
+                let next = text[i..].chars().next().ok_or(NoFix::Groovy)?;
                 i += next.len_utf8();
+                shell.feed(match next {
+                    'n' => '\n',
+                    't' => '\t',
+                    c => c,
+                });
                 match next {
                     '$' | '"' => out.push(next),
                     _ => {
@@ -203,11 +362,17 @@ fn single_quoted(text: &str, s: &StrLit, scope: &Scope) -> Option<String> {
                     }
                 }
             }
-            '\'' => out.push_str("\\'"),
-            _ => out.push(ch),
+            '\'' => {
+                shell.feed(ch);
+                out.push_str("\\'");
+            }
+            _ => {
+                shell.feed(ch);
+                out.push(ch);
+            }
         }
     }
-    Some(format!("{quote}{out}{quote}"))
+    Ok(format!("{quote}{out}{quote}"))
 }
 
 /// Every statement list of the file: bodies of closures, methods, classes, control blocks.
@@ -313,20 +478,25 @@ fn merge(p: &Parsed, run: &[Stmt]) -> Finding {
     let merged = match (name, family.iter().next()) {
         (_, Some(None)) | (_, None) => None,
         _ if family.len() > 1 => None,
+        ("sh", Some(Some(_))) if unsafe_merge(&parts, text).is_some() => None,
         ("sh", Some(Some(gstring))) => {
+            // Each script in its own ( … ) subshell: a cd, export, set, exit or
+            // variable stays inside it, as it did in its own sh step, and under
+            // the step's -e a failing script still stops the rest.
             let q = if *gstring { "\"\"\"" } else { "'''" };
             let indent = indent_at(text, run[0].span().start);
-            let lines: Vec<String> = parts
-                .iter()
-                .flat_map(|(_, s)| script_lines(s, text))
-                .map(|l| {
+            let mut lines = Vec::new();
+            for (_, s) in &parts {
+                lines.push(format!("{indent}    ("));
+                lines.extend(script_lines(s, text).into_iter().map(|l| {
                     if l.is_empty() {
                         l
                     } else {
-                        format!("{indent}    {l}")
+                        format!("{indent}        {l}")
                     }
-                })
-                .collect();
+                }));
+                lines.push(format!("{indent}    )"));
+            }
             Some(format!("{q}\n{}\n{indent}{q}", lines.join("\n")))
         }
         // echo: one message, the lines joined with \n (single-line strings only).
@@ -359,16 +529,45 @@ fn merge(p: &Parsed, run: &[Stmt]) -> Finding {
     } else {
         "is its own step in the log and the build's flow graph"
     };
+    let why = match unsafe_merge(&parts, text).filter(|_| name == "sh") {
+        Some(reason) => format!(" Otto offers no automatic merge: {reason}."),
+        None => String::new(),
+    };
     Finding {
         rule: "JX008",
         severity: Severity::Info,
         message: format!(
-            "{} consecutive {name} steps: each one {what}. Merge them into one {name} step.",
+            "{} consecutive {name} steps: each one {what}. Merge them into one {name} step.{why}",
             parts.len()
         ),
         span,
         fix,
     }
+}
+
+/// Why the scripts cannot be merged without changing what they run: the
+/// merge re-indents their lines and wraps them in `( … )`.
+fn unsafe_merge(parts: &[(&Call, &StrLit)], text: &str) -> Option<&'static str> {
+    for (_, s) in parts {
+        let v = s.value(text);
+        if v.trim_start().starts_with("#!") {
+            return Some("a script names its interpreter (#!)");
+        }
+        if v.contains("<<") {
+            return Some("a script has a heredoc, whose lines must stay as written");
+        }
+        if v.lines().any(|l| l.trim_end().ends_with('\\')) {
+            return Some("a script continues a line with a backslash");
+        }
+        let mut shell = ShQuote::default();
+        for ch in v.chars() {
+            if ch == '\n' && (shell.single || shell.double) {
+                return Some("a script has a quoted string over several lines");
+            }
+            shell.feed(ch);
+        }
+    }
+    None
 }
 
 /// A script's lines: a one-line string as is, a triple-quoted one without its
