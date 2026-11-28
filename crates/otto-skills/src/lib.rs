@@ -19,6 +19,7 @@ use otto_core::paths::safe_component;
 
 pub mod http;
 pub mod product;
+pub mod review_static;
 
 /// The embedded skill tree: `assets/skills/<category>/<name>/{SKILL.md,…}`.
 static BUNDLED: Dir = include_dir!("$CARGO_MANIFEST_DIR/assets/skills");
