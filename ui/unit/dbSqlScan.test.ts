@@ -29,6 +29,18 @@ test('delimiter text inside a string or comment does not change execution select
   }
 });
 
+test('a caret just past a line\'s ; runs that line, not the next statement', () => {
+  const sql = 'SELECT 1;\nSELECT 2;\nSELECT 3;';
+  const after = (s: string) => sql.indexOf(s) + s.length;
+  assert.equal(statementAtCursor(sql, after('SELECT 1;')), 'SELECT 1');
+  assert.equal(statementAtCursor('SELECT 1;  \nSELECT 2;', 'SELECT 1;  '.length), 'SELECT 1');
+  assert.equal(statementAtCursor(sql, after('SELECT 2;')), 'SELECT 2');
+  assert.equal(statementAtCursor(sql, sql.indexOf('SELECT 2')), 'SELECT 2');
+  assert.equal(statementAtCursor('SELECT 1; SELECT 2;', 'SELECT 1;'.length), 'SELECT 2');
+  assert.equal(statementAtCursor('SELECT 1; SELECT 2;', 'SELECT 1; '.length), 'SELECT 2');
+  assert.equal(statementAtCursor('GET a\nGET b\n', 'GET a\n'.length, 'line'), 'GET b');
+});
+
 // The editor derives "Run all N" and the Variables bar from `analyzeStatement`
 // (one pass, no mask array) instead of `countStatements` + `extractVars` (two
 // full-buffer scans per keystroke). Both must agree EXACTLY — this pins it.

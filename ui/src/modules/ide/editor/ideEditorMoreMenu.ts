@@ -62,12 +62,7 @@ export function ideFileRunRows(tab: IdeOpenTab, hasSelection: boolean): MenuItem
       const sel = view?.state.selection.main;
       if (whole || !view || !sel) return void (await ideSqlRun.run(tab.path, tab.content));
       if (!sel.empty) return void (await ideSqlRun.run(tab.path, view.state.sliceDoc(sel.from, sel.to)));
-      // A caret just past a line's `;` means that line's statement, not the next one.
-      const line = view.state.doc.lineAt(sel.head);
-      const before = view.state.sliceDoc(line.from, sel.head).trimEnd();
-      const caret = before.endsWith(';') ? line.from + before.length - 1 : sel.head;
-      const sql = statementAtCursor(view.state.doc.toString(), caret);
-      await ideSqlRun.run(tab.path, sql);
+      await ideSqlRun.run(tab.path, statementAtCursor(view.state.doc.toString(), sel.head));
     };
     return [
       { label: hasSelection ? 'Run selected SQL' : 'Run SQL statement', icon: 'play', title: 'The statement at the caret, on this file’s connection', disabled: !tab.content.trim(), action: run(false) },
