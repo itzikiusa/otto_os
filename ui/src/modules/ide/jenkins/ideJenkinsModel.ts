@@ -3,7 +3,7 @@
 // OTTO_JENKINS_CONTROLLER, else the only controller), the linter's errors as Problems, and
 // the status strip's "Jenkins: <controller> ▾" text. The store is ideJenkins.svelte.ts.
 
-import type { JenkinsController, JenkinsLintResp } from '../../../lib/api/types';
+import type { JenkinsCatalogMeta, JenkinsController, JenkinsLintResp } from '../../../lib/api/types';
 import type { IdeDiagnostic, IdeEnvVar } from '../store/ideTypes';
 
 /** The project-environment entry that names the project's controller (a non-secret id). */
@@ -57,6 +57,23 @@ export function lintDiagnostics(path: string, resp: JenkinsLintResp): IdeDiagnos
   }));
 }
 
+/** "just now", "12 min old", "2 h old", "3 days old" (as the language server says it). */
+export function catalogAge(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)} min old`;
+  if (s < 2 * 86_400) return `${Math.floor(s / 3600)} h old`;
+  return `${Math.floor(s / 86_400)} days old`;
+}
+
+/** Which step catalogue completes and hovers this project's Jenkinsfiles (`now` in ms). */
+export function catalogLine(meta: JenkinsCatalogMeta | null, controller: string, now: number): string {
+  if (!meta) return 'Catalogue: Otto’s bundled baseline until the controller’s is cached';
+  const why = meta.error ? ` (couldn’t ask ${controller}: ${meta.error})` : '';
+  if (meta.source === 'baseline') return `Catalogue: Otto’s bundled baseline${meta.jenkins_version ? ` (Jenkins ${meta.jenkins_version})` : ''}${why}`;
+  return `Catalogue: ${controller}’s, ${meta.steps} steps, ${catalogAge(now - (meta.fetched_at ?? now))}${why}`;
+}
+
 /** What the last save's validation of a file found. */
 export type JenkinsLintState =
   | { kind: 'running' }
@@ -74,7 +91,14 @@ export function jenkinsChip(o: {
   listError: string | null;
   controller: JenkinsController | null;
   lint: JenkinsLintState | undefined;
+  /** `catalogLine`, added to the tooltip. */
+  catalog?: string;
 }): JenkinsChip {
+  const chip = lintChip(o);
+  return o.catalog && o.controller ? { ...chip, title: `${chip.title}\n${o.catalog}` } : chip;
+}
+
+function lintChip(o: Parameters<typeof jenkinsChip>[0]): JenkinsChip {
   if (o.listError === 'forbidden') {
     return { label: 'Jenkins: no access', tone: 'idle', title: 'Your Otto account has no Jenkins permission, so Jenkinsfiles are not validated on a controller.' };
   }

@@ -3,22 +3,27 @@
 // environment editor's PUT /ide/environments, re-read first, every other entry kept), and the
 // controller's Declarative linter on save — debounced, one request in flight per file, the
 // newest text wins. Its errors join Problems and the gutter beside the security findings
-// (projectSecurity), source "Jenkins". Loaded with the status strip's Jenkins item.
+// (projectSecurity), source "Jenkins". Loaded with the status strip's Jenkins item. It also has
+// the daemon cache the controller's step catalogue and points the Jenkinsfile server at it
+// (cm-ide-lsp-jenkins.ts); with no controller the server completes from the bundled baseline.
 
 import { api, ApiError } from '../../../lib/api/client';
 import { jenkinsApi } from '../../../lib/api/jenkins';
-import type { JenkinsController, JenkinsLintResp } from '../../../lib/api/types';
+import type { JenkinsCatalogMeta, JenkinsController, JenkinsLintResp } from '../../../lib/api/types';
+import { setJenkinsLspController } from '../../../lib/components/cm-ide-lsp-jenkins';
 import { toasts } from '../../../lib/toast.svelte';
 import { ide } from '../ideStore.svelte';
 import { projectSecurity } from '../security/projectSecurity.svelte';
 import { subscribeIdeFileSaved } from '../store/ideBufferPerf';
 import { ideTargetKey, type IdeProjectEnvironment } from '../store/ideTypes';
 import {
-  boundController, isDeclarativeText, isJenkinsfilePath, jenkinsChip, lintDiagnostics, withControllerChoice,
+  boundController, catalogLine, isDeclarativeText, isJenkinsfilePath, jenkinsChip, lintDiagnostics, withControllerChoice,
   type JenkinsChip, type JenkinsLintState,
 } from './ideJenkinsModel';
 
 const DEBOUNCE_MS = 600;
+/** The daemon asks the controller at most this often (design §6); the store asks the daemon again after it. */
+const CATALOG_CHECK_MS = 6 * 3600_000;
 
 const errorText = (e: unknown): string => (e instanceof Error && e.message ? e.message : 'The controller did not answer.');
 
@@ -27,6 +32,11 @@ class IdeJenkins {
   /** 'forbidden' (no Jenkins access in Otto) or why the list failed. */
   listError = $state<string | null>(null);
   lint = $state<Record<string, JenkinsLintState>>({});
+  /** The project's controller's catalogue as the daemon last reported it. */
+  catalog = $state<JenkinsCatalogMeta | null>(null);
+  catalogBusy = $state(false);
+  private catalogFor: string | null | undefined = undefined;
+  private catalogAt = 0;
   private loading: Promise<void> | null = null;
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private latest = new Map<string, string>();
@@ -46,7 +56,35 @@ class IdeJenkins {
   }
 
   chip(path: string): JenkinsChip {
-    return jenkinsChip({ path, controllers: this.controllers, listError: this.listError, controller: this.controller, lint: this.lint[path] });
+    const c = this.controller;
+    const catalog = c ? catalogLine(this.catalog, c.name, Date.now()) : undefined;
+    return jenkinsChip({ path, controllers: this.controllers, listError: this.listError, controller: c, lint: this.lint[path], catalog });
+  }
+
+  /** Have the daemon cache the project's controller's catalogue (it asks the controller at most
+   *  every 6 h; `refresh` asks now) and point the Jenkinsfile server at it — or at the bundled
+   *  baseline when the project has no controller. */
+  async syncCatalog(refresh = false): Promise<void> {
+    await this.load();
+    const id = this.controller?.id ?? null;
+    if (!refresh && id === this.catalogFor && Date.now() - this.catalogAt < CATALOG_CHECK_MS) return;
+    this.catalogFor = id;
+    this.catalogAt = Date.now();
+    setJenkinsLspController(id);
+    if (!id) { this.catalog = null; return; }
+    this.catalogBusy = true;
+    try {
+      const meta = await jenkinsApi.catalog(id, refresh);
+      if (this.catalogFor !== id) return;
+      this.catalog = meta;
+      setJenkinsLspController(id); // the server re-reads the (possibly new) file
+      if (refresh && meta.error) toasts.error('Couldn’t refresh the step catalogue', meta.error);
+      else if (refresh) toasts.success('Step catalogue refreshed', `${meta.steps} steps${meta.changed ? ' — the plugins changed it' : ', unchanged'}`);
+    } catch (e) {
+      if (this.catalogFor === id) this.catalog = { source: 'baseline', jenkins_version: '', steps: 0, changed: false, error: errorText(e) };
+    } finally {
+      this.catalogBusy = false;
+    }
   }
 
   /** A save of `path`: validate its text once saves settle. */
@@ -115,6 +153,7 @@ class IdeJenkins {
       toasts.error('Couldn’t save the Jenkins controller for this project', errorText(e));
       return;
     }
+    void this.syncCatalog();
     if (path && isJenkinsfilePath(path)) this.validateNow(path);
   }
 }

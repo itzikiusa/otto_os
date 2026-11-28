@@ -65,7 +65,7 @@
     if (!jenkins && tab && isJenkinsProjectFile(tab.path)) void import('../jenkins/ideJenkins.svelte').then((m) => { jenkins = m; });
   });
   const jenkinsChip = $derived(jenkins && tab && isJenkinsProjectFile(tab.path) ? jenkins.ideJenkins.chip(tab.path) : null);
-  $effect(() => { if (jenkins && jenkinsChip) void jenkins.ideJenkins.load(); });
+  $effect(() => { if (jenkins && jenkinsChip) void jenkins.ideJenkins.syncCatalog(); });
 
   function openJenkins(e: MouseEvent): void {
     if (!jenkins || !tab) return;
@@ -77,6 +77,7 @@
       ...(list.length ? [] : [{ label: 'No controller connected', disabled: true }]),
       { separator: true },
       { label: 'Validate now', icon: 'check', disabled: !j.controller || !jenkins.isJenkinsfilePath(path), action: () => j.validateNow(path) },
+      { label: 'Refresh step catalogue', icon: 'refresh', disabled: !j.controller || j.catalogBusy, action: () => void j.syncCatalog(true) },
       { label: 'Open Jenkins', icon: 'pipeline', action: () => router.go('jenkins') },
     ], { align: 'end' });
   }

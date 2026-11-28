@@ -64,6 +64,7 @@ import { appLive } from '../live.ts';
 import { answerLspApplyEdit } from './cm-ide-lsp-actions.ts';
 import { closeTransportSilently } from './cm-ide-lsp-transport.ts';
 import { createLspInlayExtension } from './cm-ide-lsp-inlay.ts';
+import { jenkinsLspSettings, onJenkinsLspSettings } from './cm-ide-lsp-jenkins.ts';
 import { cancelLspReconnects, IDE_LSP_DIAGNOSTICS_EVENT, isLspReconnecting, lspCooldownKey, lspHandshakeFailureReason, noteLspDaemonShutdown, noteLspSessionReady, noteLspSocketClosed, noteLspStatus } from './cm-ide-lsp-reconnect.ts';
 
 export {
@@ -344,6 +345,7 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
       try {
         await super.initialize();
         unavailableLangUntil.delete(langProbeKey);
+        if (this.ready && serverLang === 'jenkinsfile') void this.notify('workspace/didChangeConfiguration', { settings: jenkinsLspSettings() });
         if (this.ready) { noteLspSessionReady(resolvedRoot); noteLspStatus(resolvedRoot, 'ready', serverLang); }
       } catch {
         const self = this as unknown as { isClosed?: boolean };
@@ -467,6 +469,13 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
     disposed: false,
   };
   entry.evictFn = () => disposePooledEntry(entry);
+  // The Jenkinsfile server reads the catalogue of the controller the IDE's Jenkins store names.
+  if (serverLang === 'jenkinsfile') {
+    const off = onJenkinsLspSettings(() => {
+      if (entry.disposed) off();
+      else if (client.ready) void client.notify('workspace/didChangeConfiguration', { settings: jenkinsLspSettings() });
+    });
+  }
   // A dropped socket (any close: plain, with a reason, or after an eviction notice) evicts
   // the entry; a working session with editors attached then reattaches with backoff, and
   // a failed reattach attempt continues that sequence instead of cooling the language off.
