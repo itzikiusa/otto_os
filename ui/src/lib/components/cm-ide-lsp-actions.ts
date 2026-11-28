@@ -104,6 +104,37 @@ export function lspActionsFrom(raw: RawAction[], rpc: Rpc, opts: { canResolve: b
   return out;
 }
 
+/** ⌥⌘V / ⌥⌘C / ⌥⌘M / ⌥⌘N: Extract variable, Extract constant, Extract function / method, Inline. */
+export type RefactorChord = 'variable' | 'constant' | 'function' | 'inline';
+
+const CHORD_KINDS: Record<RefactorChord, string[]> = {
+  variable: ['refactor.extract.variable'],
+  constant: ['refactor.extract.constant'],
+  function: ['refactor.extract.function', 'refactor.extract.method'],
+  inline: ['refactor.inline'],
+};
+// rust-analyzer files every extraction under plain `refactor.extract`; its title says which.
+const CHORD_TITLES: Record<RefactorChord, RegExp> = {
+  variable: /^Extract into variable/, constant: /^Extract into constant/, function: /^Extract into function/, inline: /^Inline /,
+};
+
+/** The server's actions a refactoring chord stands for. */
+export function refactorChordMatches(chord: RefactorChord, actions: PooledLspAction[]): PooledLspAction[] {
+  return actions.filter((a) => CHORD_KINDS[chord].some((k) => a.kind === k || a.kind.startsWith(`${k}.`)) || (a.kind === 'refactor.extract' && CHORD_TITLES[chord].test(a.title)));
+}
+
+/**
+ * A refactoring chord on the actions fetched at the caret: `run` the one server action it
+ * stands for; with several, or none of that kind, `list` (⌥⏎ on its Refactor rows); with
+ * no server action at all (no server answers), nothing.
+ */
+export function runRefactorChord<T extends { lsp?: PooledLspAction }>(chord: RefactorChord, actions: T[], run: (action: T) => void, list: () => void): void {
+  const server = actions.filter((a) => a.lsp);
+  const hits = server.filter((a) => refactorChordMatches(chord, [a.lsp!]).length > 0);
+  if (hits.length === 1) run(hits[0]);
+  else if (server.length) list();
+}
+
 const JENKINS_PIN_IMAGE = 'otto.jenkins.pinImageDigest';
 
 /** JX005's edit: the image at `range` pinned to the digest its registry reports now (`GET /jenkins/image-digest`). */

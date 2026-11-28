@@ -65,6 +65,11 @@ export const IDE_SHORTCUTS = [
   { id: 'callHierarchy', title: 'Call hierarchy', category: 'Code', scope: 'editor', jetbrains: [k('h', { ctrl: true, alt: true })], standard: [k('h', { alt: true, shift: true })] },
   { id: 'rename', title: 'Rename symbol', category: 'Code', scope: 'window', jetbrains: [k('F6', { shift: true })], standard: [k('F2')] },
   { id: 'quickFix', title: 'Quick fix / show intentions', category: 'Code', scope: 'editor', jetbrains: [k('Enter', { alt: true })], standard: [m('.')] },
+  // The language server's action of that kind; several, or none, open ⌥⏎ on its Refactor rows.
+  { id: 'extractVariable', title: 'Extract variable', category: 'Code', scope: 'editor', ...both(m('v', { alt: true })) },
+  { id: 'extractConstant', title: 'Extract constant', category: 'Code', scope: 'editor', ...both(m('c', { alt: true })) },
+  { id: 'extractFunction', title: 'Extract function / method', category: 'Code', scope: 'editor', ...both(m('m', { alt: true })) },
+  { id: 'inline', title: 'Inline', category: 'Code', scope: 'editor', ...both(m('n', { alt: true })) },
   { id: 'reformat', title: 'Reformat code', category: 'Code', scope: 'window', jetbrains: [m('l', { alt: true })], standard: [k('f', { alt: true, shift: true })] },
   { id: 'optimizeImports', title: 'Optimize imports', category: 'Code', scope: 'window', jetbrains: [k('o', { ctrl: true, alt: true }), m('o', { alt: true })], standard: [k('o', { alt: true, shift: true })] },
   { id: 'toggleComment', title: 'Toggle line comment', category: 'Editor', scope: 'editor', ...both(m('/')) },

@@ -118,7 +118,7 @@
   let intentionState = $state<{
     path: string; line: number; col: number; x: number; y: number; symbol?: string;
     manifestDep: CmIdeDepsMod.IdeDepItem | null;
-    serverActions: IdeCodeAction[];
+    serverActions: IdeCodeAction[]; refactorOnly?: boolean;
   } | null>(null);
   let manifestModeByPath = $state<Record<string, 'text' | 'analyzer'>>({});
   let manifestDepsByPath = $state<Record<string, CmIdeDepsMod.IdeDepItem[]>>({});
@@ -397,14 +397,16 @@
 
   function openIntentionPopoverAt(
     filePath: string, line: number, col: number,
-    opts?: { x?: number; y?: number; symbol?: string; manifestDep?: CmIdeDepsMod.IdeDepItem | null },
+    opts?: { x?: number; y?: number; symbol?: string; manifestDep?: CmIdeDepsMod.IdeDepItem | null; refactor?: import('../../lib/components/cm-ide-lsp-actions').RefactorChord },
   ): void {
     const rect = document.querySelector<HTMLElement>('[data-testid="ide-editor-more-btn"]')?.getBoundingClientRect();
     const x = opts?.x ?? (rect ? rect.left - 180 : 280);
     const y = opts?.y ?? (rect ? rect.bottom + 6 : 160);
     const dep = opts?.manifestDep ?? (manifestDepsByPath[filePath] ?? []).find((d) => line >= (d.block_start_line ?? d.line) && line <= (d.end_line ?? d.block_end_line ?? d.line)) ?? null;
-    intentionState = { path: filePath, line, col, x, y, symbol: opts?.symbol, manifestDep: dep, serverActions: [] };
-    void ide.fetchCodeActions(filePath, line, col).then((acts) => {
+    if (!opts?.refactor) intentionState = { path: filePath, line, col, x, y, symbol: opts?.symbol, manifestDep: dep, serverActions: [] };
+    void Promise.all([ide.fetchCodeActions(filePath, line, col), opts?.refactor && import('../../lib/components/cm-ide-lsp-actions')]).then(([acts, m]) => {
+      if (m && opts?.refactor) return m.runRefactorChord(opts.refactor, acts, (a) => void ide.applyCodeAction(filePath, a),
+        () => (intentionState = { path: filePath, line, col, x, y, symbol: opts.symbol, manifestDep: dep, serverActions: acts, refactorOnly: true }));
       if (intentionState?.path === filePath && intentionState.line === line) intentionState = { ...intentionState, serverActions: acts };
     }).catch(() => {});
   }
@@ -563,7 +565,7 @@
               if (!items.length && (!prev || !prev.length)) return;
               manifestDepsByPath = { ...manifestDepsByPath, [pTab.path]: items };
             })}
-            onQuickFix={(ctx) => openIntentionPopoverAt(pTab.path, ctx.line, ctx.column, { x: ctx.clientX, y: ctx.clientY, symbol: ctx.symbol })}
+            onQuickFix={(ctx) => openIntentionPopoverAt(pTab.path, ctx.line, ctx.column, { x: ctx.clientX, y: ctx.clientY, symbol: ctx.symbol, refactor: ctx.refactor })}
             onRenameSymbol={(ctx) => void ide.openRenameModal(pTab.path, ctx.line, ctx.column, ctx.symbol, ctx.newName)}
             onFormat={() => void ide.formatActiveFile()}
             securityFindings={projectSecurity.problems.filter((item) => item.path === pTab.path)}
@@ -642,7 +644,7 @@
                 onNavigateBack={() => void navigateIdeBack()}
                 onNavigateForward={() => void navigateIdeForward()}
                 onToggleBlame={() => toggleBlameFor(sTab.path)}
-                onQuickFix={(ctx) => openIntentionPopoverAt(sTab.path, ctx.line, ctx.column, { x: ctx.clientX, y: ctx.clientY, symbol: ctx.symbol })}
+                onQuickFix={(ctx) => openIntentionPopoverAt(sTab.path, ctx.line, ctx.column, { x: ctx.clientX, y: ctx.clientY, symbol: ctx.symbol, refactor: ctx.refactor })}
                 onRenameSymbol={(ctx) => void ide.openRenameModal(sTab.path, ctx.line, ctx.column, ctx.symbol, ctx.newName)}
                 onFormat={() => void ide.formatActiveFile(sTab.path)}
                 securityFindings={projectSecurity.problems.filter((item) => item.path === sTab.path)}
@@ -684,7 +686,7 @@
       anchorX: intentionState.x, anchorY: intentionState.y,
       readOnly: Boolean(iTab?.readOnly || !ide.canEditCollab),
       clientFixes: qfBundle.clientFixes, deterministicFixes: qfBundle.deterministicFixes,
-      serverActions: intentionState.serverActions, manifestDep: intentionState.manifestDep,
+      serverActions: intentionState.serverActions, manifestDep: intentionState.manifestDep, refactorOnly: intentionState.refactorOnly,
       allManifestDeps: manifestDepsByPath[intentionState.path] ?? [],
       onapplyclientfix: (fix: CmIdeMod.ClientDiagQuickFix) => { iRef?.applyClientDiagFix?.(fix); },
       onapplyedits: (edits: CmIdeMod.IdeConcreteTextEdit[]) => { iRef?.applyQuickFixEdits?.(edits); },

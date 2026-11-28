@@ -15,6 +15,7 @@ import {
 import { EditorView, keymap, type KeyBinding } from '@codemirror/view';
 import type { IdeDiagnostic, IdeGutterItem } from '../api/types.ts';
 import type { IdeEditorSelectionRange } from './cm-ide-git-and-agent.ts';
+import type { RefactorChord } from './cm-ide-lsp-actions.ts';
 import { applyConcreteEditsToView, computeDeterministicQuickFixes } from './cm-ide-quickfix.ts';
 import { applyClientQuickFix, getIdeQuickFixesAtLine } from './cm-ide-semantic.ts';
 
@@ -96,7 +97,8 @@ export interface IdeEditorCallbacks {
   onJumpSymbol?: ((delta: -1 | 1) => void) | null;
   onNavigateBack?: (() => void) | null;
   onNavigateForward?: (() => void) | null;
-  onQuickFix?: ((ctx: { line: number; column: number; symbol?: string; clientX?: number; clientY?: number }) => void) | null;
+  /** `refactor`: a refactoring chord (⌥⌘V / ⌥⌘C / ⌥⌘M / ⌥⌘N) asks for that server action. */
+  onQuickFix?: ((ctx: { line: number; column: number; symbol?: string; clientX?: number; clientY?: number; refactor?: RefactorChord }) => void) | null;
   onRenameSymbol?: ((ctx: { line: number; column: number; symbol: string; newName?: string }) => void) | null;
   onFormat?: (() => void) | null;
   onToggleBlame?: (() => void) | null;
@@ -354,12 +356,12 @@ export function buildIdeKeymapSpecs(
     return true;
   };
 
-  const runQuickFix = (v: EditorView): boolean => {
+  const runQuickFix = (v: EditorView, refactor?: RefactorChord): boolean => {
     const cb = getCallbacks().onQuickFix;
-    if (!cb) return applyFirstFix(v);
+    if (!cb) return refactor ? false : applyFirstFix(v);
     const i = wordAtCursor(v.state);
     const c = v.coordsAtPos(v.state.selection.main.head);
-    cb({ line: i.line, column: i.column, symbol: i.word || undefined, clientX: c?.left, clientY: c?.bottom });
+    cb({ line: i.line, column: i.column, symbol: i.word || undefined, clientX: c?.left, clientY: c?.bottom, refactor });
     return true;
   };
 
@@ -429,6 +431,11 @@ export function buildIdeKeymapSpecs(
       },
     },
     { key: 'Alt-Enter', run: runQuickFix },
+    // JetBrains' Introduce Variable / Constant, Extract Method and Inline: the server's action of that kind.
+    { key: 'Alt-Mod-v', run: (v) => runQuickFix(v, 'variable') },
+    { key: 'Alt-Mod-c', run: (v) => runQuickFix(v, 'constant') },
+    { key: 'Alt-Mod-m', run: (v) => runQuickFix(v, 'function') },
+    { key: 'Alt-Mod-n', run: (v) => runQuickFix(v, 'inline') },
     { key: 'Alt-Shift-Enter', run: applyFirstFix },
     { key: 'Shift-F6', run: renameSymbol },
     { key: 'Mod-Alt-l', run: reformat },

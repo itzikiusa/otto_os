@@ -32,6 +32,8 @@
     serverActions: IdeCodeAction[];
     manifestDep?: IdeDepItem | null;
     allManifestDeps?: IdeDepItem[];
+    /** Opened by a refactoring chord that matched several server actions, or none: the Refactor rows only. */
+    refactorOnly?: boolean;
     onapplyclientfix: (fix: ClientDiagQuickFix) => void;
     onapplyedits: (edits: IdeConcreteTextEdit[]) => void;
     /** A dependency action rewrote the manifest on disk: reload the tab from it. */
@@ -46,7 +48,7 @@
 
   let {
     filePath, root, connectionId = null, projectFolders = [], docText, line, anchorX, anchorY, readOnly,
-    clientFixes, deterministicFixes, serverActions, manifestDep = null, allManifestDeps = [],
+    clientFixes, deterministicFixes, serverActions, manifestDep = null, allManifestDeps = [], refactorOnly = false,
     onapplyclientfix, onapplyedits, onfilewritten, onapplyserveraction,
     onrename, onfindusages, onformat, onaskagent, onclose,
   }: Props = $props();
@@ -341,7 +343,7 @@
       { id: 'ref-format', label: 'Reformat code', hint: '⌥⌘L', kind: 'source', disabled: readOnly, previewMinus: [], previewPlus: [], previewNote: 'Format current file with language formatter', run: () => { closePopover(true); onformat(); } },
       { id: 'ask-agent', label: 'Ask Agent to fix…', hint: '⌘I', kind: 'agent', previewMinus: [], previewPlus: [], previewNote: 'Optional: open inline AI assistant on current line', run: () => { closePopover(true); onaskagent(); } },
     );
-    return out;
+    return refactorOnly ? out.filter((r) => r.kind === 'refactor') : out;
   });
 
   let selectedIdx = $state(0);
