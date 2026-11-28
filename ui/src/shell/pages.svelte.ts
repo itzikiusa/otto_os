@@ -73,6 +73,7 @@ const LOADERS: Record<string, Loader> = {
   brokers: () => import('../modules/brokers/BrokersPage.svelte'),
   kubernetes: () => import('../modules/kubernetes/KubernetesPage.svelte'),
   containers: () => import('../modules/containers/ContainersPage.svelte'),
+  jenkins: () => import('../modules/jenkins/JenkinsPage.svelte'),
   aws: () => import('../modules/aws/AwsPage.svelte'),
   insights: () => import('../modules/insights/InsightsPage.svelte'),
   usage: () => import('../modules/usage/UsagePage.svelte'),

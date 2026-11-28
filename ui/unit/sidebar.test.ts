@@ -221,7 +221,7 @@ test('resolveOrder: an id missing from the saved order lands after its section p
   const infra = ids(resolveOrder(all(), swapped).filter((m) => m.group === 'infra'));
   // Registry: connections, aws, kubernetes, containers, api … — Kubernetes follows AWS
   // wherever the user put AWS.
-  assert.deepEqual(infra, ['connections', 'api', 'containers', 'aws', 'kubernetes', 'browser', 'mcp']);
+  assert.deepEqual(infra, ['connections', 'api', 'containers', 'jenkins', 'aws', 'kubernetes', 'browser', 'mcp']);
 });
 
 test('resolveOrder: the first module of a section anchors before its successor', () => {
@@ -229,7 +229,7 @@ test('resolveOrder: the first module of a section anchors before its successor',
   const infra = ids(resolveOrder(all(), reversed).filter((m) => m.group === 'infra'));
   // Saved reversed: mcp, browser, api, containers, kubernetes, aws — connections goes
   // before its nearest placed successor (aws).
-  assert.deepEqual(infra, ['mcp', 'browser', 'api', 'containers', 'kubernetes', 'connections', 'aws']);
+  assert.deepEqual(infra, ['mcp', 'browser', 'api', 'jenkins', 'containers', 'kubernetes', 'connections', 'aws']);
 });
 
 test('resolveOrder: a new plugin anchors after the plugin before it; empty saved order = registry order', () => {
@@ -264,7 +264,8 @@ test('saving while a module is gated off, then granting it, puts it back where i
   const moved = moveAmong(ids(before), 'mcp', -1)!;
   const stored = mergeSavedOrder(moved, saved);
   const infra = ids(resolveOrder(all(), stored).filter((m) => m.group === 'infra'));
-  assert.deepEqual(infra, ['connections', 'kubernetes', 'aws', 'containers', 'api', 'mcp', 'browser']);
+  // Jenkins was never in the saved order: it lands after its sidebar neighbour.
+  assert.deepEqual(infra, ['connections', 'kubernetes', 'aws', 'containers', 'jenkins', 'api', 'mcp', 'browser']);
 });
 
 test('reconcileNewSidebarModules: a module is known only once it has been available', () => {
