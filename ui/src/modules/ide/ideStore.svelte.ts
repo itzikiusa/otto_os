@@ -111,7 +111,7 @@ class IdeStore {
   pendingTerminalCwd = $state<{ cwd: string; seq: number } | null>(null);
   bottomDockOpen = $state(lsGet(DOCK_OPEN_KEY) === '1');
   activeBottomTab = $state<IdeBottomTab>(
-    (['debug', 'run', 'git', 'problems', 'usages', 'terminal', 'dbwatch'].includes(lsGet(DOCK_TAB_KEY) ?? '') ? lsGet(DOCK_TAB_KEY) : 'run') as IdeBottomTab,
+    (['debug', 'run', 'git', 'problems', 'usages', 'terminal', 'dbwatch', 'console'].includes(lsGet(DOCK_TAB_KEY) ?? '') ? lsGet(DOCK_TAB_KEY) : 'run') as IdeBottomTab,
   );
 
   // Delegated sub-store accessors (single source of truth on `envState` / `debugState` / `collabState`)
@@ -176,7 +176,7 @@ class IdeStore {
   get canEditCollab() { return this.collabState.canEditCollab; }
 
   get keymapPreset(): IdeKeymapPreset { return idePreferences.current.keymapPreset; }
-  set keymapPreset(v: IdeKeymapPreset) { idePreferences.update({ keymapPreset: v === 'standard' ? 'standard' : 'jetbrains' }); }
+  set keymapPreset(v: IdeKeymapPreset) { idePreferences.update({ keymapPreset: v === 'standard' || v === 'vim' ? v : 'jetbrains' }); }
   get formatOnSave(): boolean { return idePreferences.current.formatOnSave; }
   set formatOnSave(v: boolean) { idePreferences.update({ formatOnSave: Boolean(v) }); }
 

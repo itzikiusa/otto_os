@@ -14,7 +14,7 @@ export type ConcreteIdeColorSchemeId =
   | 'vscode-light-modern';
 
 export type IdeColorSchemeId = 'auto' | ConcreteIdeColorSchemeId;
-export type IdeKeymapPreset = 'jetbrains' | 'standard';
+export type IdeKeymapPreset = 'jetbrains' | 'standard' | 'vim';
 
 export interface IdeColorSchemeOption {
   id: IdeColorSchemeId;
@@ -267,7 +267,7 @@ export function normalizeIdePreferencesRecord(
   const breadcrumbs = asBool(p.breadcrumbs ?? p.showBreadcrumbs, d.breadcrumbs);
   const keymapRaw = p.keymapPreset ?? p.keymap ?? legacyKeymap;
   const keymapPreset: IdeKeymapPreset =
-    keymapRaw === 'standard' || keymapRaw === 'vscode' ? 'standard' : 'jetbrains';
+    keymapRaw === 'standard' || keymapRaw === 'vscode' ? 'standard' : keymapRaw === 'vim' ? 'vim' : 'jetbrains';
 
   return {
     colorScheme: asScheme(p.colorScheme ?? p.editorScheme ?? p.scheme ?? p.theme, d.colorScheme),

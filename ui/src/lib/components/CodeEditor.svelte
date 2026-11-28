@@ -67,7 +67,7 @@
     onToggleBreakpoint?: ((line: number) => void) | null; onEditBreakpoint?: ((line: number, event?: MouseEvent) => void) | null; onBreakpointsMoved?: ((path: string, moves: CmIdeMod.IdeBreakpointMove[]) => void) | null;
     gutterItems?: IdeGutterItem[]; onGutterAction?: ((item: IdeGutterItem, mode: 'run' | 'debug' | 'run_keep_tc') => void) | null;
     pausedLine?: number | null; executionLine?: number | null; inlineValues?: IdeInlineValue[]; selectedFrameLine?: number | null; onDebugHover?: ((expression: string) => Promise<string>) | null;
-    peerCursors?: (IdePeerCursor | IdeCollabPeer)[]; keymapPreset?: 'jetbrains' | 'standard'; fontLigatures?: boolean;
+    peerCursors?: (IdePeerCursor | IdeCollabPeer)[]; keymapPreset?: 'jetbrains' | 'standard' | 'vim'; fontLigatures?: boolean; onSave?: (() => void) | null; onConsoleAction?: ((sel: CmIdeMod.IdeEditorSelectionRange) => void) | null;
     jumpToLine?: { line: number; column?: number | null; seq?: number } | number | null;
     onCursorChange?: ((info: CursorChangeInfo) => void) | null;
     onDefinitionJump?: ((target: JumpTarget) => void) | null; onImplementationJump?: ((target: JumpTarget) => void) | null;
@@ -97,7 +97,7 @@
     onFindUsages = null, onFileStructure = null, onJumpSymbol = null, onNavigateBack = null, onNavigateForward = null,
     onQuickFix = null, onRenameSymbol = null, onFormat = null, onToggleBlame = null,
     securityFindings = [], coverage = null, onDiagnostics = null, onAgentAction = null, onGoToLine = null, onPasteFromHistory = null,
-    onOpenLocalHistory = null, onOpenDepAnalyzer = null, onOpenManifestIntention = null, onManifestDepsUpdated = null,
+    onOpenLocalHistory = null, onOpenDepAnalyzer = null, onOpenManifestIntention = null, onManifestDepsUpdated = null, onSave = null, onConsoleAction = null,
   }: Props = $props();
 
   let idePrefs = $state<CmIdeThemeType.IdeEditorPreferences | null>(coreThemeMod ? coreThemeMod.readIdeEditorPreferences() : null);
@@ -143,7 +143,7 @@
 
   let ideMod: typeof CmIdeMod | null = loadedIdeMod, ideModPromise: Promise<typeof CmIdeMod> | null = null;
   let ideMounted = false, appliedIdePath = '', appliedManifestDepsPath = '';
-  let appliedKeymapPreset: 'jetbrains' | 'standard' = 'jetbrains';
+  let appliedKeymapPreset: 'jetbrains' | 'standard' | 'vim' = 'jetbrains';
 
   const ensureIdeMod = (): Promise<typeof CmIdeMod> => ideMod ? Promise.resolve(ideMod) : (ideModPromise ??= import('./cm-ide-extensions').then((m) => ((ideMod = loadedIdeMod = m), m)));
 
@@ -160,7 +160,7 @@
     onToggleBreakpoint, onEditBreakpoint, onGutterAction, onDefinitionJump, onImplementationJump,
     onFindUsages, onFileStructure, onJumpSymbol, onNavigateBack, onNavigateForward,
     onQuickFix, onRenameSymbol, onFormat, onToggleBlame, onDiagnostics, onAgentAction,
-    onGoToLine, onPasteFromHistory, onBreakpointsMoved, onDebugHover,
+    onGoToLine, onPasteFromHistory, onBreakpointsMoved, onDebugHover, onSave, onConsoleAction,
   });
 
   const effectiveDiffBaseline = (): string | null =>

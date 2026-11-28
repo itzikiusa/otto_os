@@ -22,6 +22,7 @@
     savePaneWidth,
   } from '../../lib/paneResizer';
   import { ideDockPrefs } from './debug/ideDockPrefs.svelte';
+  import { consoleHooks } from './console/ideConsoleOpen';
   import { ideDbWatch } from './dbwatch/ideDbWatchState.svelte';
   import { ideDevices } from './devices/ideDevicesState.svelte';
   import { ideGit } from './git/ideGitController.svelte';
@@ -83,6 +84,12 @@
     void ide.target.root;
     void ide.projectRoots.length;
     untrack(() => ideGit.syncVisibleRoots({ probeAll: false }));
+  });
+
+  // A Python console in use follows the project: the old project's kernel stops.
+  $effect(() => {
+    void ide.target.root;
+    untrack(() => consoleHooks.sync?.());
   });
 
   // The agent-debug `db` command and every Stop read this same watch.

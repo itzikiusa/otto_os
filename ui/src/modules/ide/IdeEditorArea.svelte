@@ -29,6 +29,7 @@
   import { ideEditPreview } from './shell/ideEditPreview.svelte';
   import { ideAgent } from './store/ideAgentController.svelte';
   import { ideCoverage } from './store/ideCoverage.svelte';
+  import { isPythonFile, openPythonConsole } from './console/ideConsoleOpen';
   import { ideEditorDebugProps } from './editor/ideEditorDebugBridge';
   import { computeSplitRatioFromKey } from './editor/ideEditorHelpers';
   import { needsGitBaseRead, settledGitBaseDigest } from './editor/ideGitBaseDigest';
@@ -537,7 +538,7 @@
             onGutterAction={(item, mode) => ide.runFromGutter(item, mode)}
             {...ideEditorDebugProps(pTab.path)}
             peerCursors={ide.peerCursors.filter((p) => p.path === pTab.path)}
-            keymapPreset={ide.keymapPreset}
+            keymapPreset={ide.keymapPreset} onSave={() => void saveWithOptionalFormat(pTab.path)} onConsoleAction={isPythonFile(pTab.path) ? (sel) => openPythonConsole(sel.text) : null}
             fontLigatures={prefs.fontLigatures}
             jumpToLine={ide.jumpRequest?.path === pTab.path ? { line: ide.jumpRequest.line, column: ide.jumpRequest.col, seq: ide.jumpRequest.seq } : null}
             onchange={(val) => { ide.updateBuffer(pTab.path, val); }}
@@ -631,7 +632,7 @@
                 onGutterAction={(item, mode) => ide.runFromGutter(item, mode)}
                 {...ideEditorDebugProps(sTab.path)}
                 peerCursors={ide.peerCursors.filter((p) => p.path === sTab.path)}
-                keymapPreset={ide.keymapPreset}
+                keymapPreset={ide.keymapPreset} onSave={() => void saveWithOptionalFormat(sTab.path)} onConsoleAction={isPythonFile(sTab.path) ? (sel) => openPythonConsole(sel.text) : null}
                 fontLigatures={prefs.fontLigatures}
                 onchange={(val) => { ide.updateBuffer(sTab.path, val); }}
                 onCursorChange={(info) => ide.updateCursor(sTab.path, { line: info.line, col: info.column, cursors: info.cursorCount, selections: info.selections })}

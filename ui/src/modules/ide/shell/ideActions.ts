@@ -33,6 +33,7 @@ import {
   openSearchEverywhereAll,
 } from '../search/ideQuickOpen.svelte';
 import { ideAgent } from '../store/ideAgentController.svelte';
+import { isPythonFile, openPythonConsole } from '../console/ideConsoleOpen';
 import { ideKnownProjects, ideProjectPaletteCommands, openIdeProjectSwitcher } from './ideProjectRecents.svelte';
 import { dispatchOpenLocalHistory } from './ideShellCommands';
 import { runTargetMenuItems, runTargetRowLabel } from './ideRunTargetMenu';
@@ -92,12 +93,15 @@ const PS: readonly IdeActionHome[] = ['palette', 'search'];
 
 /** Stacked: a tool window is a pane; pick its tab without touching the workbench's
  *  persisted "dock open" preference. */
-function showTool(ctx: IdeActionCtx, tab: 'git' | 'dbwatch' | 'devices' | 'terminal' | 'problems' | 'debug'): void {
+function showTool(ctx: IdeActionCtx, tab: 'git' | 'dbwatch' | 'devices' | 'terminal' | 'problems' | 'debug' | 'console'): void {
   if (ctx.stack) {
     ide.activeBottomTab = tab;
     ctx.onShowPane?.('tools');
   } else ide.openBottomTab(tab);
 }
+
+const NEXT_KEYMAP = { jetbrains: 'standard', standard: 'vim', vim: 'jetbrains' } as const;
+const KEYMAP_NAME = { jetbrains: 'JetBrains', standard: 'Standard', vim: 'Vim' } as const;
 
 export const IDE_ACTIONS: readonly IdeAction[] = [
   // Search & go to
@@ -155,6 +159,8 @@ export const IDE_ACTIONS: readonly IdeAction[] = [
   { id: 'terminal', title: 'Open terminal', group: 'Tool windows', icon: 'terminal', homes: PS, shortcut: 'terminal', disabled: noTarget, run: (c) => showTool(c, 'terminal') },
   { id: 'debugger', title: 'Open debugger', group: 'Tool windows', icon: 'bug', homes: PS, shortcut: 'debugPanel', keywords: 'debug variables frames console breakpoints', disabled: noTarget, run: (c) => showTool(c, 'debug') },
   { id: 'problems', title: 'Open problems', group: 'Tool windows', icon: 'warning', homes: PS, shortcut: 'problemsPanel', disabled: noTarget, run: (c) => showTool(c, 'problems') },
+  { id: 'pythonConsole', title: 'Open Python console', group: 'Tool windows', icon: 'code', homes: ['palette', 'search', 'more'], keywords: 'repl ipython jupyter kernel variables', label: () => 'Python console', disabled: noTarget, run: (c) => showTool(c, 'console') },
+  { id: 'executeInConsole', title: 'Execute selection in Python console', group: 'Run', icon: 'play', homes: ['palette', 'search'], shortcut: 'executeInConsole', keywords: 'repl run line python', disabled: () => !isPythonFile(ide.activePath), run: () => openPythonConsole(ide.getSelectionRange()?.text) },
   { id: 'dbWatch', title: 'Open live DB watch', group: 'Tool windows', icon: 'db', homes: ['palette', 'search', 'more'], keywords: 'database testcontainers mysql postgres mongo redis clickhouse diff', label: () => 'Live DB watch', disabled: noTarget, run: (c) => showTool(c, 'dbwatch') },
   { id: 'mobileDevices', title: 'Open mobile devices & simulators', group: 'Tool windows', icon: 'phone', homes: ['palette', 'search', 'more'], keywords: 'ios android simulator emulator avd xcode logcat adb preview', label: () => 'Mobile devices', run: (c) => showTool(c, 'devices') },
   { id: 'security', title: 'Open project security', group: 'Tool windows', icon: 'shield', homes: ['more'], label: () => 'Security', when: (c) => Boolean(c.onOpenSecurity), run: (c) => c.onOpenSecurity?.() },
@@ -162,7 +168,7 @@ export const IDE_ACTIONS: readonly IdeAction[] = [
   // Settings
   { id: 'settings', title: 'Open settings…', group: 'Settings', icon: 'gear', homes: ['palette', 'search', 'more'], shortcut: 'settings', keywords: 'preferences project structure goroot jdk sdk', run: () => ide.openSettings('project.project') },
   { id: 'keymap', title: 'Show keyboard shortcuts', group: 'Settings', icon: 'command', homes: PS, keywords: 'keymap hotkeys keys jetbrains vscode', run: () => ide.openSettings('keymap') },
-  { id: 'switchKeymap', title: 'Switch keymap preset', group: 'Settings', icon: 'command', homes: PS, keywords: 'jetbrains vscode standard', label: () => (ide.keymapPreset === 'jetbrains' ? 'Switch keymap to Standard' : 'Switch keymap to JetBrains'), run: () => ide.setKeymapPreset(ide.keymapPreset === 'jetbrains' ? 'standard' : 'jetbrains') },
+  { id: 'switchKeymap', title: 'Switch keymap preset', group: 'Settings', icon: 'command', homes: PS, keywords: 'jetbrains vscode standard vim', label: () => `Switch keymap to ${KEYMAP_NAME[NEXT_KEYMAP[ide.keymapPreset]]}`, run: () => ide.setKeymapPreset(NEXT_KEYMAP[ide.keymapPreset]) },
   { id: 'sdks', title: 'Open SDKs & toolchains…', group: 'Settings', icon: 'box', homes: PS, keywords: 'goroot jdk node python rust toolchain download', run: () => ide.openSettings('project.sdks') },
   { id: 'shellEnv', title: 'Edit shell environment…', group: 'Settings', icon: 'terminal', homes: PS, keywords: 'environment variables zshrc path goprivate', run: () => ide.openSettings('build.env') },
   { id: 'plugins', title: 'Manage plugins & language servers…', group: 'Settings', icon: 'plug', homes: PS, keywords: 'lsp gopls pyright jdtls', run: () => ide.openSettings('plugins') },

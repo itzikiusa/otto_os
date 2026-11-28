@@ -206,6 +206,13 @@
             onclick={() => (ideSettings.draft.keymapPreset = 'standard')}
             data-testid="ide-keymap-preset-standard"
           >VS Code / Standard</button>
+          <button
+            type="button"
+            aria-pressed={ideSettings.draft.keymapPreset === 'vim'}
+            onclick={() => (ideSettings.draft.keymapPreset = 'vim')}
+            title="Vim editing (Esc for Normal mode, :w saves) with the JetBrains shortcuts"
+            data-testid="ide-keymap-preset-vim"
+          >Vim</button>
         </div>
       </div>
       <div class="ea-field ea-grow">
@@ -228,7 +235,7 @@
           <tr>
             <th>Action</th>
             <th>Category</th>
-            <th>JetBrains / GoLand</th>
+            <th>JetBrains / GoLand / Vim</th>
             <th>VS Code / Standard</th>
           </tr>
         </thead>
@@ -237,7 +244,7 @@
             <tr data-testid="ide-keymap-row" data-shortcut={row.id}>
               <td class="km-act">{row.action}</td>
               <td><Badge tone="neutral" variant="outline" label={row.category} /></td>
-              <td><code class="km-kbd" class:is-selected={ideSettings.draft.keymapPreset === 'jetbrains'}>{row.jetbrains}</code></td>
+              <td><code class="km-kbd" class:is-selected={ideSettings.draft.keymapPreset !== 'standard'}>{row.jetbrains}</code></td>
               <td><code class="km-kbd" class:is-selected={ideSettings.draft.keymapPreset === 'standard'}>{row.standard}</code></td>
             </tr>
           {/each}
