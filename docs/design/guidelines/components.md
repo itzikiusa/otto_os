@@ -110,6 +110,12 @@ Rules:
     null`; `ConfirmDialog` shows the message under its input and stays open.
 - **Explain disabled controls.** Give them a `title`, or a `.hint` saying why
   ("Connect a Git account to enable").
+- **Search and scope in panes.** A list-pane filter is the quiet field
+  (`--field-fill`, no border; ListPane's `searchRow` and the bare `.input` /
+  `.input-group` shapes in it get it from app.css — write no module CSS). A
+  scope picker in a pane or Detail header (branch, cluster, period, thread) is
+  a menu button opening `ctxMenu`, not a native `<select>`; native selects
+  stay for values inside forms.
 - Paths use `PathField` / `FolderPicker`. Model selection uses `ModelPicker`.
   Code and query input uses `CodeEditor`. Don't build new pickers for these.
 - Secrets (tokens, passwords) are `type="password"` fields that are **written
@@ -155,7 +161,9 @@ views inside a pane or drawer (Messages / Send / Attributes, Overview / Logs /
 Manifest) is `<Tabs>`, not a local `.tabs` style. It is the one underline
 look: dim labels, the selected one in `--text` over a 2 px accent underline on
 the strip's hairline, `role="tablist"` / `role="tab"` / `aria-selected`,
-roving focus with arrow keys, disabled tabs skipped.
+roving focus with arrow keys, disabled tabs skipped. A `DetailPane`'s `views`
+and a list pane's `views` header use the same strip, its underline sitting on
+the pane header's own hairline (no second border).
 
 | Prop | Notes |
 |---|---|
@@ -186,6 +194,7 @@ controls in `trailing`.
 |---|---|
 | `.chip` | A neutral pill (`--fs-xs`, 20 px): tags, kinds, env, counts |
 | `.chip.ok` / `.chip.bad` / `.chip.accent` | A tone pill: success / danger / selected-or-link |
+| `StatusGlyph` | A side row's leading state at 16 px (`status`: success · failed · needs · question · approval · running · queued · idle): a tone disc with a `--knock` mark, the global spinner for running (static under reduced motion). `aria-hidden` — the row's words say the same. `SideRow` takes it as `status` |
 | `StatusDot` | The live state of a session. Pass `state={sessionState(…)}` (lib/status.ts); the legacy `status` + `needsYou` props derive the same state. `role="img"` + `aria-label`; pulses stop under reduced motion. See [patterns.md §1](./patterns.md#1-agent-presence-and-live-status) |
 | `StatusBadge` | Dot + sentence-case word for any status: `status={runStatus(raw)}` for runs/steps/jobs, or `tone` + `label`. `variant="pill"` (tinted) or `"text"` (dense rows) |
 | `EnvBadge` | A connection / cluster / account environment: prod (danger), staging (warning), dev (neutral); `readOnly` shows "RO" on non-prod |
@@ -238,7 +247,7 @@ Rules for plain tables and dense lists:
 - Header row: `--fs-xs` or `--fs-s`, weight 600, `--text-dim`, **sticky**, with
   a `--border` bottom edge.
 - Table rows 28–32 px, a hairline between rows, `--hover` on hover,
-  `--accent-soft` when selected. Rows in a side pane are `SideRow` (30 px line,
+  the `--sel-fill` pill when selected. Rows in a side pane are `SideRow` (30 px line,
   44 px two-line, `InboxRow` 64 / 56 / 46) — [layout.md §4.1](./layout.md#41-listdetail-and-the-side-surfaces).
 - **Right-align numbers** with `font-variant-numeric: tabular-nums`. Units go
   in the header ("Size (MB)") or come from the formatters.
