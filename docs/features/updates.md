@@ -1,7 +1,7 @@
 # Updates — Check for Updates and automatic download
 
 Otto's desktop app updates itself from the project's GitHub releases. The
-desktop shell (`apps/desktop/src-tauri/src/updater.rs`) checks, downloads,
+desktop shell (`apps/desktop/src-tauri/src/updater/mod.rs`) checks, downloads,
 verifies and stages a release; the UI only shows it and asks before the
 restart. Nothing restarts on its own.
 
@@ -11,8 +11,10 @@ built from source only says where its updates come from (git).
 
 ## Setup
 
-Nothing to set up. A release build checks a minute after launch and then every
-six hours. A source build (`packaging/deploy.sh`, `tauri dev`) never installs
+Nothing to set up. A release build checks in the background a minute after
+launch and then every 30 minutes (one small manifest read; a tick is skipped
+while a download runs or an update is ready, and a failed check is silent and
+tried again at the next tick — a background check never opens a dialog). A source build (`packaging/deploy.sh`, `tauri dev`) never installs
 anything: pull and run `packaging/deploy.sh` instead.
 
 ## Walkthrough
@@ -26,22 +28,34 @@ anything: pull and run `packaging/deploy.sh` instead.
    date and size, and the release notes.
 3. **One button** that follows the state: **Download and install** →
    **Downloading… 42 %** (the sidebar row shows the same) → **Restart to
-   finish**. **Later** closes the dialog; the download keeps going.
-4. **Restart** — the dialog lists what keeps running and what ends, counted by
+   finish**. **Later** closes the dialog; the download keeps going. A
+   download already running in the background shows here as its progress,
+   never as a second download.
+4. **Ready** — once a download is verified and staged, the sidebar row gives
+   way to one small accent button in the footer row by the account chip:
+   **↻ Restart 0.6.1** (its name and tooltip: *Restart to update to 0.6.1*;
+   in the collapsed rail, one accent icon). **Otto → Restart to Update to
+   0.6.1** appears right under Check for Updates… for as long as it is ready.
+   Both count what a restart touches first: when something ends they ask
+   exactly as the dialog does (below); when only sessions run they ask once —
+   "4 agent and shell sessions keep running; Otto restarts and picks up where
+   it was."; when nothing runs they restart at once.
+5. **Restart** — the dialog lists what keeps running and what ends, counted by
    the daemon (`GET /api/v1/system/restart-impact`): sessions by kind,
    connection terminals, background agents, IDE runs and debug sessions,
    containers, tunnels, phone/remote clients. When nothing ends the button is
    **Restart now** (one click). When something ends it reads **Restart and end
    3** and asks once more, naming what ends. If the count fails, it asks.
-5. **After the relaunch** — a toast **Updated to 0.6.1**. If the new version
+6. **After the relaunch** — a toast **Updated to 0.6.1**. If the new version
    did not start, the shell put the old app back; the row reads **Update failed
    and was undone · Details** and the dialog shows why, with **Show the update
    log** (reveals it in Finder). That version is skipped so it is not tried again.
 
 **⋯ in the dialog**: **Skip this version** (the row hides it; a newer version
 shows again), **View release on GitHub**, **Install updates automatically**
-(download and prepare in the background, then show **Restart to update** — no
-unattended restart).
+(off by default: download and prepare in the background at the next check,
+then show **Restart to update to …** — no unattended restart; a failed
+download is tried again at the next check).
 
 **Otto → Check for Updates…** checks now and always answers: **You're up to
 date**, the new version, **Couldn't check for updates** with the cause
@@ -74,9 +88,10 @@ the installed version until a newer final one is out.
 | Piece | Where |
 |---|---|
 | State store (row label, dialog state machine, restart plan) | `ui/src/lib/stores/updates.svelte.ts` |
-| Sidebar row / rail icon | `ui/src/shell/UpdateRow.svelte` (in `Navigator.svelte`, `Rail.svelte`) |
+| Sidebar row / rail icon | `ui/src/shell/UpdateRow.svelte` (in `NavFoot.svelte`, `Rail.svelte`) |
+| Restart button (ready) | `ui/src/shell/UpdateRestart.svelte` (footer row, rail); `updates.restartNow()` / `restartAsk()` |
 | Update dialog, per-window host | `ui/src/shell/UpdateDialog.svelte`, `UpdateHost.svelte` (lazy, `overlays.svelte.ts`) |
-| Menu item | `check-updates` in `ui/src/lib/menu.ts` |
+| Menu items | `check-updates`, `restart-update` (inserted / removed by the shell while staged) in `ui/src/lib/menu.ts` |
 | Settings | `ui/src/modules/settings/UpdatesSettings.svelte` (`sections.ts` id `updates`, `desktopOnly`) |
 | Shell commands | `update_state`, `update_check`, `update_download`, `update_restart`, `update_set_auto`, `update_set_prereleases`, `update_skip`, `update_result_seen`; event `otto://update` (the finisher's log is revealed with the opener's `reveal_item_in_dir`) |
 | Daemon | `GET /api/v1/system/restart-impact` (see `docs/contracts/api.md`) |

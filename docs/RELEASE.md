@@ -228,9 +228,13 @@ Latest; every installed copy would update to it.
    (Accessibility), take a snip (Screen Recording), dictate (Microphone), save a
    secret (one Keychain "Always Allow" for `ottod`).
 3. Start a shell session, a Threads conversation mid-turn and an SSH terminal.
-4. Publish rc.2 (above). Within 6 h (or Otto ▸ Check for
+4. Publish rc.2 (above). Within 30 min (or Otto ▸ Check for
    Updates…) the sidebar shows the update. Download it; the restart dialog must list the SSH terminal as
-   ending and the shell and thread as kept.
+   ending and the shell and thread as kept. With **Install updates
+   automatically** on, the download starts by itself and, once verified,
+   **Restart to update to rc.2** appears by the account chip and as
+   **Otto ▸ Restart to Update to …** under Check for Updates…; both name what
+   keeps running and ask once before the restart.
 5. Restart to update. Check:
    - no "Background Items Added" banner blocks it, and no App Management
      prompt ("Otto wants to modify apps") appears;
