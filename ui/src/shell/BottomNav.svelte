@@ -52,7 +52,6 @@
     // What he uses most first (sidebarMore.ts `barOrder`: pinned, then by use), so the tabs are his; the rest in More.
     const split = navUsage.split(
       sidebarSections(visibleOrder(resolveOrder(available, ui.sidebarOrder), ui.sidebarHidden), ui.sidebarFavorites, ui.sidebarGroupOrder),
-      current,
     );
     return barOrder([...split.sections.flatMap((s) => s.modules), ...split.more], ui.sidebarFavorites, navUsage.used);
   });

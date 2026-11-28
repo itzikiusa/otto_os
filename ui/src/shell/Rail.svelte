@@ -77,7 +77,7 @@
     return activeId === id;
   }
   // What he uses stays; the rest folds under one More button (sidebarMore.ts).
-  const split = $derived(navUsage.split(sections, activeId));
+  const split = $derived(navUsage.split(sections));
 
   // Same row menu as the Navigator (minus in-section moves): the side-by-side
   // entries, Favorites, and a way into Customize — which lives in the
@@ -215,7 +215,7 @@
         {@render railRow(m)}
       {/each}
     {/each}
-    <SidebarMore modules={split.more} row={railRow} rail />
+    <SidebarMore modules={split.more} row={railRow} active={activeId} rail />
   </div>
 
   <div class="rail-bottom">

@@ -3,12 +3,21 @@
   // it expands the rest in place, and the open state is remembered per device
   // (stores/navUsage). The host renders each row (`row`), so a module looks
   // the same here as above. `rail`: the collapsed icon rail's version.
-  import type { Snippet } from 'svelte';
+  // Membership changes only in Customize sidebar (and by usage / badges at
+  // load), never on a click: the page you open from More stays in More.
+  import { untrack, type Snippet } from 'svelte';
   import Icon from '../lib/components/Icon.svelte';
   import { navUsage } from '../lib/stores/navUsage.svelte';
 
-  let { modules, row, rail = false }: { modules: M[]; row: Snippet<[M]>; rail?: boolean } = $props();
+  let { modules, row, active = '', rail = false }: { modules: M[]; row: Snippet<[M]>; active?: string; rail?: boolean } = $props();
   const open = $derived(navUsage.moreOpen);
+  // The page you land on lives here (a click, a deep link, ⌘K "Go to"): open
+  // More so its row shows selected in place — it never moves into its group.
+  // Only a change of page re-opens it; folding More afterwards is respected.
+  $effect(() => {
+    const id = active;
+    if (untrack(() => modules.some((m) => m.id === id))) navUsage.revealMore();
+  });
   const label = $derived(open ? 'Show fewer modules' : `Show ${modules.length} more modules`);
 </script>
 

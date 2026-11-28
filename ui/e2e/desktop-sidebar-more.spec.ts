@@ -37,12 +37,40 @@ test('no usage yet: the defaults show, the rest folds under one More row that is
   await expect(page.locator('.navigator')).toBeVisible();
   await expect(more(page)).toHaveAttribute('aria-expanded', 'true');
 
-  // A module opened from More stays in the list while it is the page.
-  await navRow(page, 'vault').click();
-  await expect.poll(() => page.evaluate(() => location.hash)).toBe('#/vault');
+});
+
+// Where every module row sits: its section (or More) and its top edge.
+const layout = (page: Page) =>
+  nav(page).evaluate((el) =>
+    [...el.querySelectorAll<HTMLElement>('.nav-item[data-nav-id]')].map((r) => ({
+      id: r.dataset.navId,
+      in: r.closest('[data-testid="sidebar-more"]') ? 'more' : (r.closest<HTMLElement>('[data-testid^="sidebar-group-"]')?.dataset.testid ?? '?'),
+      top: Math.round(r.getBoundingClientRect().top),
+    })),
+  );
+const inMore = (page: Page, id: string) => page.getByTestId('sidebar-more').first().locator(`.nav-item[data-nav-id="${id}"]`);
+
+test('opening a module from More moves nothing: it stays in More, selected, and More stays open', async ({ page }) => {
+  await boot(page, 'home');
   await more(page).click();
-  await expect(navRow(page, 'vault')).toBeVisible();
-  await expect(navRow(page, 'kubernetes')).toHaveCount(0);
+  const before = await layout(page);
+  const vault = before.find((r) => r.id === 'vault');
+  expect(vault?.in).toBe('more');
+
+  await inMore(page, 'vault').click();
+  await expect.poll(() => page.evaluate(() => location.hash)).toBe('#/vault');
+  await expect(inMore(page, 'vault')).toHaveAttribute('aria-current', 'page');
+  await expect(more(page)).toHaveAttribute('aria-expanded', 'true');
+  await expect(more(page)).toContainText(String(before.filter((r) => r.in === 'more').length));
+  // Every group keeps its rows and every row its place (the clicked one included).
+  expect(await layout(page)).toEqual(before);
+});
+
+test('a deep link to a module under More opens More and shows it selected there', async ({ page }) => {
+  await boot(page, 'vault');
+  await expect(more(page)).toHaveAttribute('aria-expanded', 'true');
+  await expect(inMore(page, 'vault')).toHaveAttribute('aria-current', 'page');
+  expect((await layout(page)).filter((r) => r.in !== 'more').map((r) => r.id)).not.toContain('vault');
 });
 
 test('used lately replaces the defaults; a favorite from More moves up; Customize lists everything', async ({ page }) => {
@@ -69,4 +97,13 @@ test('the collapsed rail follows the same rule', async ({ page }) => {
   await expect(rail.getByTestId('rail-vault')).toHaveCount(0);
   await rail.getByTestId('sidebar-more-toggle').click();
   await expect(rail.getByTestId('rail-vault')).toBeVisible();
+
+  // Opening it from More moves nothing on the rail either.
+  const tops = () => rail.locator('.rail-modules').evaluate((el) => [...el.querySelectorAll<HTMLElement>('[data-testid^="rail-"]')].map((b) => [b.dataset.testid, Math.round(b.getBoundingClientRect().top)]));
+  const before = await tops();
+  await rail.getByTestId('rail-vault').click();
+  await expect.poll(() => page.evaluate(() => location.hash)).toBe('#/vault');
+  await expect(rail.getByTestId('rail-vault')).toHaveClass(/active/);
+  await expect(rail.getByTestId('sidebar-more').locator('[data-testid="rail-vault"]')).toBeVisible();
+  expect(await tops()).toEqual(before);
 });
