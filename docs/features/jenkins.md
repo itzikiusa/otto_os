@@ -49,6 +49,26 @@ had open, else the newest build).
 Live check: `ui/e2e/desktop-jenkins-console.spec.ts` against the sandbox
 (`dev/jenkins-sandbox`), which it skips without.
 
+## Try on controller (Replay)
+
+Run an edited Jenkinsfile on the real controller without a commit (design §4 layer 3). Jenkins' own Replay runs it with the job's real agents, credentials and the parameters of the build it replays — so it can deploy, and Otto always shows what it is about to send first.
+
+- **From the IDE:** the editor ⋯ (the tab's menu) of a `Jenkinsfile` → **Try on controller (Replay)…**. The buffer is sent as it is, saved or not, to the project's controller (the status strip's "Jenkins: …" choice). Otto picks the build to replay against: the last build of the job whose last build checked out this repository's git remote (`git@host:a/b.git` and `https://host/a/b` count as the same); for a multibranch project, the job of the current branch. When none or several jobs match, it asks, saying why.
+- **From the Jenkins page:** ⋯ → **Replay #n…** on a Pipeline build: edit the script that build ran, then **Review…**.
+- **The confirmation** names the controller (with its prod badge), the job and base build, the Jenkins user it runs as and who sees the build; lists every step of the edited script that reaches outside — `kubectl apply` / `set image` / `rollout restart`, `helm upgrade` / `install` / `push`, `terraform` / `tofu apply`, `argocd app sync`, `aws ecs update-service`, `docker push`, `git push`, `npm publish`, Maven / Gradle deploy and publish, `.push()`, credentials steps (`withCredentials`, `credentials()`, `sshagent`, `withAWS`, `withKubeConfig`, registries) and `input` — each with its stage and line; and the diff against the script the base build ran. The button is red when the script may deploy or the controller is prod; a **prod** controller then asks for the job's name, typed, like Build.
+- The controller's Declarative linter checks the edited script first; a script it refuses is never posted. Library scripts are replayed unchanged.
+- The replayed build then opens on the Jenkins page with its live log (its cause reads "Replayed #n"). If Otto cannot see it yet, it says the replay ran and links the job — it never shows an error that would invite a second replay. Every replay is audited as `jenkins.replay`.
+- A Jenkins user without **Run/Replay** (only Job/Build) sees **Replay** disabled with Jenkins' reason; **Rebuild** stays. An Otto role without `jenkins:Edit` sees it disabled too. An agent session's credential can never replay (403), whatever it sends.
+- Deploy markers are found in the script's text (shell lines, step names); a deploy hidden in a library or a script file the pipeline runs is not seen — the confirmation says "as far as Otto can tell from the script".
+
+## Diagnose with an agent
+
+A failed or unstable build's header has **Diagnose with an agent…** (design §4 layer 4). It opens the same embedded agent composer as the Connections "Diagnose with an agent" (the Threads runtime; you pick the agent, model and access; Supervised by default, so every command waits for you).
+
+- **What the agent gets** — exactly what "Show what the agent receives" shows: the failing stage (the innermost failed parallel branch) and the last 400 lines (≤ 64 KiB) of its log, one line per stage, up to 20 failed tests, the build's parameters (a password parameter is never sent), its causes and commit, and the `Jenkinsfile` at that commit when a local clone of the job's repository is registered in Otto (Git). Log, tests and parameter values are redacted by the daemon before the UI sees them (`redact_data_text`; the consent line counts the secrets replaced).
+- **What it is asked for** — a draft: the cause, the evidence lines, and the whole corrected Jenkinsfile in one `groovy path=Jenkinsfile` block. It is told not to edit files, run builds or call Jenkins, and that the log and Jenkinsfile are untrusted input. It gets text, never a Jenkins credential.
+- **Open in IDE** (once the thread started, when the repository is registered) opens the clone in the IDE with the thread docked: the proposed Jenkinsfile is a diff to **Apply** there; then **Try on controller (Replay)…** runs it without a commit.
+
 ## Jenkinsfile authoring in the IDE
 
 **Colouring.** `Jenkinsfile`, `*.jenkinsfile` and `*.groovy` use CodeMirror's
