@@ -385,6 +385,8 @@ export interface IdeDebugSessionSnapshot {
   inline_values: IdeInlineValue[]; breakpoints: IdeBreakpoint[]; output: IdeDebugOutputEntry[]; error?: string | null;
   error_kind?: 'adapter_missing' | 'toolchain_missing' | 'build_failed' | null; error_ecosystem?: string | null;
   target_root?: string | null; supports_set_variable?: boolean;
+  /** The adapter can apply code changes to the running program (`hot_swap`, Java). */
+  supports_hot_swap?: boolean;
   /** The adapter answers DAP `readMemory` / `disassemble` (the Memory and Disassembly views). */
   supports_read_memory?: boolean; supports_disassemble?: boolean;
   /** Debug All runs: one step per test project / framework or test suite. */
