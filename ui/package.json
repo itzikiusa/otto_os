@@ -69,6 +69,7 @@
     "@gltf-transform/functions": "4.5.1",
     "@marimo-team/codemirror-languageserver": "2.0.1",
     "@open-rpc/client-js": "2.1.0",
+    "@replit/codemirror-vim": "6.4.0",
     "@tauri-apps/api": "2.12.4",
     "@terrastruct/d2": "0.1.33",
     "@types/three": "0.187.0",
