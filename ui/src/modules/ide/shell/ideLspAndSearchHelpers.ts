@@ -347,13 +347,16 @@ export async function runFetchCodeActions(
 ): Promise<IdeCodeAction[]> {
   const resolved = host.resolvePath(path);
   const content = await readProjectFile(host, resolved, bufPerf);
-  // The live server's own fixes (an import for an unknown name, …) rank first.
-  const lspFixes = (await host.editorHandleForPath(resolved)?.lspQuickFixes?.(line).catch(() => null)) ?? [];
-  // Its refactors and source actions for the selection or caret (command-only ones for root on a local project).
-  const lspMore = (await import('../../../lib/components/cm-ide-lsp-actions').then((m) => m.queryPooledLspActionsAt(resolved, line, column, auth.isRoot && host.target.kind === 'local')).catch(() => null)) ?? [];
+  // The live server's own fixes (an import for an unknown name, …) rank first; its refactors and
+  // source actions for the selection or caret (command-only ones for root on a local project)
+  // are asked at the same time.
+  const [lspFixes, lspMore] = await Promise.all([
+    host.editorHandleForPath(resolved)?.lspQuickFixes?.(line).catch(() => null),
+    import('../../../lib/components/cm-ide-lsp-actions').then((m) => m.queryPooledLspActionsAt(resolved, line, column, auth.isRoot && host.target.kind === 'local')).catch(() => null),
+  ]);
   const lspActions: IdeCodeAction[] = [
-    ...lspFixes.map((f, idx): IdeCodeAction => ({ id: `lsp-${line}-${idx}`, title: f.title, kind: 'quickfix', is_preferred: f.isPreferred, edits: f.edits })),
-    ...lspMore.map((a, idx): IdeCodeAction => ({ id: `lsp-r-${line}-${idx}`, title: a.title, kind: a.kind, is_preferred: a.isPreferred, lsp: a })),
+    ...(lspFixes ?? []).map((f, idx): IdeCodeAction => ({ id: `lsp-${line}-${idx}`, title: f.title, kind: 'quickfix', is_preferred: f.isPreferred, edits: f.edits })),
+    ...(lspMore ?? []).map((a, idx): IdeCodeAction => ({ id: `lsp-r-${line}-${idx}`, title: a.title, kind: a.kind, is_preferred: a.isPreferred, lsp: a })),
   ];
   const diagOnLine = host.problems.find((d) => host.resolvePath(d.path) === resolved && d.line === line);
   const diagActions = (diagOnLine?.quick_fixes ?? []).map((qf, idx) => toIdeCodeAction(resolved, qf, idx, content));
