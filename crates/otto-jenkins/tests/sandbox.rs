@@ -36,7 +36,6 @@ impl Sandbox {
             username: user.into(),
             token: self.token(key),
             allow_private: true,
-            proxy: None,
         })
         .unwrap()
     }
@@ -527,7 +526,6 @@ async fn errors_name_the_problem_and_the_next_step() {
         username: "otto-reader".into(),
         token: "not-a-token".into(),
         allow_private: true,
-        proxy: None,
     })
     .unwrap();
     let e = bad.get("api/json").await.unwrap_err();
@@ -545,7 +543,6 @@ async fn errors_name_the_problem_and_the_next_step() {
         username: "otto-reader".into(),
         token: sb.token("READER"),
         allow_private: false,
-        proxy: None,
     })
     .err()
     .unwrap();

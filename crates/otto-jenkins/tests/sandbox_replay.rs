@@ -38,7 +38,6 @@ fn client(env: &HashMap<String, String>, user: &str, token_key: &str) -> Jenkins
         username: user.into(),
         token: env[token_key].clone(),
         allow_private: true,
-        proxy: None,
     })
     .unwrap()
 }

@@ -34,7 +34,6 @@ async fn reader() -> Option<JenkinsClient> {
         username: "otto-reader".into(),
         token: get("OTTO_JS_READER_TOKEN")?,
         allow_private: true,
-        proxy: None,
     })
     .ok()?;
     match c.get("api/json?tree=_class").await {

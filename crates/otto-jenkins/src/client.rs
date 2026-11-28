@@ -110,8 +110,6 @@ pub struct Target {
     pub token: String,
     /// Loopback / LAN addresses allowed (per-controller opt-in).
     pub allow_private: bool,
-    /// Unused (the SSH tunnel was cut); removed once no caller sets it.
-    pub proxy: Option<String>,
 }
 
 /// A response that passed the status checks.
@@ -525,7 +523,6 @@ mod tests {
             username: "u".into(),
             token: "t".into(),
             allow_private,
-            proxy: None,
         }
     }
 

@@ -26,7 +26,6 @@ async fn reader() -> Option<JenkinsClient> {
         username: "otto-reader".into(),
         token: env.get("OTTO_JS_READER_TOKEN")?.to_string(),
         allow_private: true,
-        proxy: None,
     })
     .ok()?;
     match builds::list_builds(&c, APP, 1).await {

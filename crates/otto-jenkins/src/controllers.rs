@@ -306,7 +306,6 @@ pub async fn client_for<S: JenkinsCtx>(
         username: controller.username.clone(),
         token,
         allow_private: controller.allow_private,
-        proxy: None,
     };
     let mut cache = HTTP.lock().unwrap_or_else(|p| p.into_inner());
     let kept = cache

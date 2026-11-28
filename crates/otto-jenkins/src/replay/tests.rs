@@ -277,7 +277,6 @@ async fn a_failed_read_after_the_replay_is_not_an_error() {
         username: "u".into(),
         token: "t".into(),
         allow_private: true,
-        proxy: None,
     })
     .unwrap();
     // nextBuildNumber failed too: the base's number + 1.
