@@ -564,7 +564,8 @@ button.chip:focus-visible {
    Put it in ListPane's `searchRow` (or a tree's own search row). Whatever
    a page put in its search row — a bare .input, an .input-group, its own
    wrapper around a search input — gets the same look. While the pane holds
-   focus an empty .side-search shows the ⌘F hint (ListPane: ⌘F focuses it). */
+   focus an empty .side-search with no buttons of its own shows the ⌘F hint
+   (ListPane: ⌘F focuses it). */
 .side-search,
 .side-pane-search > :is(.input-group, .input, :has(> input[type='search'])) {
   display: flex;
@@ -623,10 +624,16 @@ button.chip:focus-visible {
   inline-size: 22px;
   block-size: 22px;
 }
-.side-list:focus-within .side-pane-search .side-search:not(:focus-within):has(input:placeholder-shown)::after {
+/* Over the empty input's end (no layout shift, clicks fall through to the
+   input), and only in a field with no buttons of its own. */
+.side-pane-search .side-search {
+  position: relative;
+}
+.side-list:focus-within .side-pane-search .side-search:not(:focus-within, :has(button)):has(input:placeholder-shown)::after {
   content: '⌘F';
-  flex: none;
-  padding-inline-end: 4px;
+  position: absolute;
+  inset-inline-end: 10px;
+  pointer-events: none;
   font-size: var(--fs-xs);
   color: var(--text-dim);
 }
