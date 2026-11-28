@@ -107,7 +107,10 @@ language-server pool for local projects like any other server (registry
 entry `jenkinsfile`; its command is the running daemon's binary). It reads
 the text the editor sends, the step catalogue the daemon cached and the
 project's shared-library files (`vars/`, `src/`); it holds no secrets, makes
-no network calls and runs no project code, so it needs no trust. It answers:
+no network calls and runs no project code, so it needs no trust. The daemon
+serves it (like every local language server) to root Otto users only: a
+teammate with `jenkins:Edit` gets the controller's linter on save and
+nothing below; the status chip's tooltip says so. It answers:
 
 - **Structure** (also through `POST /ide/lsp/symbols`): a Declarative file
   lists `pipeline` → its sections (`agent`, `options`, `parameters`…) →
@@ -138,7 +141,9 @@ no network calls and runs no project code, so it needs no trust. It answers:
     `buildDiscarder(logRotator(`…);
   - `env.`: the variables the file defines (`environment { }`, with
     `_USR` / `_PSW` for `credentials()`, `withEnv([...])`) and the ones
-    Jenkins sets; `params.`: the file's `parameters { }`.
+    Jenkins sets; `params.`: the file's `parameters { }`. Both also inside
+    a GString's `${…}` (`sh "echo ${env.BRANCH_NAME}"`); nothing else
+    completes inside a string.
 
   Each item's detail names its source: "sandbox catalogue · 2 h old",
   "bundled baseline (Jenkins 2.580.3)", "project library", "Declarative
@@ -150,8 +155,10 @@ no network calls and runs no project code, so it needs no trust. It answers:
   type, required / optional and its help (under "Show full
   documentation"). On a library step: `call`'s signature and
   `vars/<name>.txt`. On `env.X` / `params.X`: where the file defines it.
-- **Go to definition** (F12; ⌘B with the JetBrains keymap) on a library
-  step opens `vars/<name>.groovy` at `call` (`deployApp.rollback()` at
+- **Go to definition** (⌘B or F12 with the default JetBrains keymap; F12
+  with the Standard keymap, where ⌘B toggles the explorer) on a method the Jenkinsfile
+  declares itself (`def helper() { … }`) goes there — Groovy calls it, not
+  a library step of the same name; on a library step it opens `vars/<name>.groovy` at `call` (`deployApp.rollback()` at
   `rollback`), on `com.acme.Utils` (or `Utils` through an import, else by
   name) `src/com/acme/Utils.groovy` at the class or the member. Libraries
   are the workspace folders that have `vars/` or `src/`, and their direct
@@ -233,11 +240,11 @@ offers its fix:
 
 | ID | Finds | Fix |
 |---|---|---|
-| JX001 | A credential variable (`environment { X = credentials(…) }`, its `_USR` / `_PSW`, a `withCredentials` variable) interpolated by Groovy into a `sh` / `bat` / `powershell` / `pwsh` script | **Use a single-quoted script**: `"…${TOKEN}…"` → `'…${TOKEN}…'`, so the shell reads it from the environment. Offered only when every interpolation is an environment variable (`env.X`, `params.X`, an `environment` / `withCredentials` / `withEnv` name); otherwise the message explains `withEnv` |
-| JX002 | `params.X` interpolated into such a script (injection) | The same conversion, `params.X` → `$X` |
-| JX003 | A Declarative pipeline with no `timeout` in `options`, unless every stage has one (its own `options`, all its nested stages, or steps all inside a `timeout { }` step) | Add `timeout(time: 1, unit: 'HOURS')` to `options` (a new `options` block after `agent` when there is none) |
-| JX005 | An image with no tag or tagged `latest` in `agent { docker … }`, `docker.image('…')` or an agent pod's YAML (`kubernetes { yaml … }`) | **Pin to its current digest**: the IDE asks the daemon (`GET /jenkins/image-digest`), which reads the digest from the image's public registry under netguard Strict (anonymous token, no credentials; a private or local registry is refused with the reason), and writes `node@sha256:…` |
-| JX008 | Two or more consecutive `sh` (or `echo`) steps with the same options (nothing, not even a comment, between them; never `returnStdout` / `returnStatus`) | Merge them into one `sh '''…'''` (`"""…"""` for GStrings; one `echo` with `\n`); a mix of plain and GString scripts gets the finding without a fix |
+| JX001 | A credential variable (`environment { X = credentials(…) }`, its `_USR` / `_PSW`, a `withCredentials` variable) interpolated by Groovy into a `sh` / `bat` / `powershell` / `pwsh` script | **Use a single-quoted script** (`sh` only): `"…${TOKEN}…"` → `'…${TOKEN}…'`, so the shell reads it from the environment. Offered only when every interpolation is surely an environment variable at that step — `env.X`; `params.X` unless an `environment`, `withEnv` or `env.X = …` sets another `X`; a name from an `environment` block around the step (the pipeline's, its stage's or a parent stage's) or a `withCredentials` / `withEnv` around it that no `def X` / `X = …` hides — and none stands where the shell would not expand it (inside the shell's own single quotes, a quoted heredoc); otherwise the message says why (or explains `withEnv`). `bat`, `powershell` and `pwsh` get no fix: the message names their syntax (`%TOKEN%`; `!X!` after `setlocal EnableDelayedExpansion` for a parameter, since cmd expands `%X%` before it parses the line; `$env:TOKEN`) |
+| JX002 | `params.X` interpolated into such a script (injection) | The same conversion, `params.X` → `$X`. Jenkins exposes the parameters as environment variables from a job's second build: its very first build runs before Jenkins knows the `parameters { }`, so there `$X` is empty while `params.X` is the default |
+| JX003 | A Declarative pipeline with no `timeout` in `options`, unless every stage has one (its own `options`, all its nested stages, or steps all inside a `timeout { }` step) | Add `timeout(time: 1, unit: 'HOURS')` to `options` (a new `options` block after `agent` when there is none). Not offered when the pipeline waits for `input` (the hour would abort a build waiting for approval) or a stage sets a timeout over an hour (it would be capped): the message says to bound the other stages instead |
+| JX005 | An image with no tag or tagged `latest` in `agent { docker … }`, `docker.image('…')` or an agent pod's YAML (`kubernetes { yaml … }`) | **Pin to its current digest**: the IDE asks the daemon (`GET /jenkins/image-digest`), which reads the digest from the image's public registry under netguard Strict (anonymous token, no credentials; a private or local registry is refused with the reason), and writes `node@sha256:…`. Inside `docker.withRegistry('https://registry.corp') { … }` or with `registryUrl 'https://registry.corp'` the digest is that registry's (`?registry=`); with credentials (`withRegistry(url, 'id')`, `registryCredentialsId`), a computed URL or plain http there is no fix |
+| JX008 | Two or more consecutive `sh` (or `echo`) steps with the same options (nothing, not even a comment, between them; never `returnStdout` / `returnStatus`) | Merge them into one `sh '''…'''` (`"""…"""` for GStrings; one `echo` with `\n`), each script in its own `( … )` subshell so a `cd`, `export`, `set`, `exit` or variable stays in it and a failing script still stops the rest (Jenkins runs `sh -xe`). No fix for a mix of plain and GString scripts, nor when a script has a `#!` line, a heredoc, a line ending in `\` or a quoted string over several lines (the merge re-indents lines) |
 | JX009 | A Declarative pipeline with no `buildDiscarder` anywhere | Add `buildDiscarder(logRotator(numToKeepStr: '30'))` to `options` |
 
 JX003 and JX009 are for Declarative pipelines only. JX008 is information, the
@@ -251,8 +258,12 @@ above: `// otto-ignore JX003: bounded by the folder's timeout` (several IDs:
 Every fix's output was checked with the sandbox controller's linter
 (`cargo test -p otto-jenkins --test sandbox_rules`). The sandbox has no
 Docker Pipeline or Kubernetes plugin, so its linter refuses `agent { docker }`
-and `agent { kubernetes }` whatever the image; those two forms are covered
-by unit tests. With credentials interpolated, Jenkins itself warns in the
+and `agent { kubernetes }` whatever the image; those two forms (and
+`registryUrl`) are covered by unit tests only — not verified against a
+controller. The scoped JX002 fix and the JX008 subshell merge were also
+run there: a pipeline with stage environments, a `def`, a `withEnv`, an
+environment override of a parameter and `cd` / `export` / `exit` between
+`sh` steps prints the same lines before and after its fixes. With credentials interpolated, Jenkins itself warns in the
 console ("Warning: A secret was passed to "sh" using Groovy String
 interpolation, which is insecure."); after the fix the warning is gone and
 the value is still masked.
