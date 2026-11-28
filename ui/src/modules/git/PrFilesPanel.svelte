@@ -133,7 +133,7 @@
     {:else}
       {#if files.length > 8}
         <div class="pfp-filter">
-          <input class="input pfp-filter-input" type="search" dir="ltr" placeholder="Filter files" aria-label="Filter files" bind:value={filter} />
+          <div class="side-search"><Icon name="search" size={14} /><input class="pfp-filter-input" type="search" dir="ltr" placeholder="Filter files" aria-label="Filter files" bind:value={filter} /></div>
         </div>
       {/if}
       <div class="pfp-list">
@@ -213,7 +213,6 @@
   .pfp-icon:disabled { opacity: var(--disabled-opacity); cursor: default; }
   .pfp-icon[aria-pressed='true'] { color: var(--accent-text); }
   .pfp-filter { flex: none; padding: 0 8px 6px; }
-  .pfp-filter-input { width: 100%; height: 26px; font-size: var(--fs-s); }
   .pfp-list { flex: 1; min-height: 0; overflow-y: auto; padding-block-end: 6px; }
   .pfp-note { margin: 0; padding: 8px 12px; font-size: var(--fs-s); color: var(--text-dim); }
   @media (pointer: coarse) {

@@ -84,14 +84,10 @@
     <div class="mo-list-head">
       <span class="k">Sub-meshes ({meshes.length})</span>
       {#if meshes.length > 4}
-        <input
-          dir="auto"
-          type="search"
-          class="mo-filter"
-          placeholder="Filter meshes…"
-          aria-label="Filter sub-meshes"
-          bind:value={filter}
-        />
+        <div class="side-search mo-filter">
+          <Icon name="search" size={14} />
+          <input dir="auto" type="search" placeholder="Filter meshes…" aria-label="Filter sub-meshes" bind:value={filter} />
+        </div>
       {/if}
     </div>
     <ul class="mo-list">
@@ -220,15 +216,9 @@
   .mo-blabel.over {
     color: var(--danger);
   }
+  /* The shared quiet field (app.css .side-search), narrow beside the list's label. */
   .mo-filter {
-    inline-size: 110px;
-    font: inherit;
-    font-size: var(--fs-xs);
-    padding: 2px 6px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--bg);
-    color: var(--text);
+    flex: 0 1 160px;
   }
   .mo-list {
     list-style: none;
