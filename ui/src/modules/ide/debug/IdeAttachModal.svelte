@@ -86,7 +86,7 @@
         <input class="input mono" dir="ltr" bind:value={coreFile} placeholder="/path/to/core" data-testid="ide-attach-core" />
       </label>
       <label class="att-field">
-        <span>Executable (for symbols)</span>
+        <span>Executable (optional, for symbols)</span>
         <input class="input mono" dir="ltr" bind:value={executable} placeholder="/path/to/program" />
       </label>
     {:else}

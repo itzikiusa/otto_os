@@ -76,7 +76,7 @@ test.describe('Desktop IDE — attach to a running process, memory and disassemb
       await expect(row).toHaveCount(1);
       await row.click();
       await expect(row).toHaveAttribute('aria-selected', 'true');
-      await shot(page, `attach-picker-${scheme}.png`);
+      // No screenshot of the picker: it lists the real user's processes.
       await page.getByTestId('ide-attach-go').click();
       await expect(modal).toHaveCount(0);
 
@@ -84,6 +84,8 @@ test.describe('Desktop IDE — attach to a running process, memory and disassemb
       await expect(status).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
       await page.getByTestId('ide-debug-pause').click();
       await expect(status).toContainText('Paused', { timeout: 30_000 });
+      // lldb-dap reports this Pause as an "exception" (signal SIGSTOP): it reads as a pause.
+      await expect(status).not.toContainText('exception');
       // The program's own frame (the top one is inside the sleep).
       await page.getByRole('button', { name: /^main/ }).first().click();
 
@@ -128,6 +130,5 @@ test.describe('Desktop IDE — attach to a running process, memory and disassemb
     await expect(modal).toBeVisible();
     await expect(modal.locator('button[role="option"]').first()).toBeVisible({ timeout: 15_000 });
     await expectFullyInViewport(page, page.getByTestId('ide-attach-go'), 'Attach button');
-    await shot(page, 'attach-picker-phone.png');
   });
 });
