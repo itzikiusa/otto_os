@@ -384,6 +384,8 @@ function makeEditorSurfaceTheme(
         userSelect: 'none',
         pointerEvents: 'none',
       },
+      // A type hint follows its name: the gap goes before it.
+      '.cm-ide-inlay-hint.cm-ide-inlay-after': { marginInlineStart: '3px', marginInlineEnd: '0' },
       '.cm-ide-codevision': {
         appearance: 'none',
         border: 'none',

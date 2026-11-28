@@ -1,0 +1,251 @@
+// Server inlay hints (`textDocument/inlayHint`) and usage code lenses
+// (`textDocument/codeLens` + `codeLens/resolve`) for a pooled LSP editor. Once
+// the server answers for a view, `lspServerHintsField` says so and
+// `cm-ide-semantic.ts` stops drawing its same-file guesses there.
+//
+// Load: hints are asked for the visible lines plus a margin, debounced like the
+// semantic tokens; scrolling inside that window asks nothing. Lenses are kept
+// only when they show references or implementations (a click lists them in the
+// Usages dock); run/debug/command lenses are left out — the gutter has Run.
+
+import { StateEffect, StateField, type Extension, type Range, type Text } from '@codemirror/state';
+import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from '@codemirror/view';
+import { IDE_PREFS_EVENT, readIdePreferences } from './cm-ide-prefs.ts';
+import { normalizeLocations } from './cm-ide-lsp-dive.ts';
+
+/** Which of the editor's hints the language server now draws for this view. */
+export interface LspServerHints { hints: boolean; lenses: boolean }
+
+const setServerHints = StateEffect.define<{ owned: LspServerHints; decos: DecorationSet }>();
+
+export const lspServerHintsField = StateField.define<{ owned: LspServerHints; decos: DecorationSet }>({
+  create: () => ({ owned: { hints: false, lenses: false }, decos: Decoration.none }),
+  update(v, tr) {
+    for (const e of tr.effects) if (e.is(setServerHints)) return e.value;
+    return tr.docChanged ? { owned: v.owned, decos: v.decos.map(tr.changes) } : v;
+  },
+  provide: (f) => EditorView.decorations.from(f, (v) => v.decos),
+});
+
+interface LspPosition { line: number; character: number }
+interface LspRange { start: LspPosition; end: LspPosition }
+export interface RawInlayHint {
+  position: LspPosition;
+  label: string | Array<{ value: string }>;
+  kind?: number;
+  paddingLeft?: boolean;
+  paddingRight?: boolean;
+  tooltip?: string | { value?: string };
+}
+export interface RawCodeLens {
+  range: LspRange;
+  command?: { title?: string; command?: string; arguments?: unknown[] };
+  data?: unknown;
+}
+
+/** A located usage lens: its title, where to draw it, and the places it lists. */
+export interface UsageLens { line: number; title: string; symbol: string; locations: Array<{ path: string; line: number; column: number }> }
+
+const SHOW_LOCATIONS_RE = /show\.?(references|implementations)/i;
+const MARGIN_LINES = 60;
+const MAX_RESOLVE = 40;
+
+function lspToPos(doc: Text, p: LspPosition): number | null {
+  if (p.line < 0 || p.line >= doc.lines) return null;
+  const ln = doc.line(p.line + 1);
+  return ln.from + Math.min(ln.length, Math.max(0, p.character));
+}
+
+export function inlayLabelText(h: RawInlayHint): string {
+  return (typeof h.label === 'string' ? h.label : h.label.map((p) => p.value).join('')).trim();
+}
+
+/** The usage lenses among a server's (resolved) lenses: a references/implementations
+ *  command with its locations, or the server's own "0 references" (nothing to open). */
+export function usageLenses(doc: Text, lenses: readonly RawCodeLens[]): UsageLens[] {
+  const out: UsageLens[] = [];
+  for (const l of lenses) {
+    const title = l.command?.title?.trim();
+    const cmd = l.command?.command ?? '';
+    if (!title || l.range.start.line >= doc.lines) continue;
+    const opens = SHOW_LOCATIONS_RE.test(cmd);
+    if (!opens && !(cmd === '' && /\b(references?|implementations?|usages?)\b/i.test(title))) continue;
+    const from = lspToPos(doc, l.range.start);
+    const to = lspToPos(doc, l.range.end);
+    const name = from != null && to != null ? doc.sliceString(from, to) : '';
+    out.push({
+      line: l.range.start.line + 1,
+      title,
+      symbol: /^[\w$]{1,64}$/.test(name) ? name : '',
+      locations: opens ? normalizeLocations(l.command?.arguments?.[2]) : [],
+    });
+  }
+  return out;
+}
+
+class ServerInlayWidget extends WidgetType {
+  constructor(readonly label: string, readonly after: boolean, readonly tip: string) { super(); }
+  eq(o: ServerInlayWidget): boolean { return o.label === this.label && o.after === this.after && o.tip === this.tip; }
+  toDOM(): HTMLElement {
+    const el = document.createElement('span');
+    el.className = this.after ? 'cm-ide-inlay-hint cm-ide-inlay-after' : 'cm-ide-inlay-hint';
+    el.textContent = this.label;
+    if (this.tip) el.title = this.tip;
+    return el;
+  }
+}
+
+class UsageLensWidget extends WidgetType {
+  constructor(readonly lens: UsageLens) { super(); }
+  eq(o: UsageLensWidget): boolean { return o.lens.title === this.lens.title && o.lens.line === this.lens.line && o.lens.locations.length === this.lens.locations.length; }
+  toDOM(): HTMLElement {
+    const { lens } = this;
+    const clickable = lens.locations.length > 0;
+    const el = document.createElement(clickable ? 'button' : 'span');
+    if (el instanceof HTMLButtonElement) el.type = 'button';
+    el.className = 'cm-ide-codevision';
+    el.dataset.testid = 'ide-codelens';
+    el.textContent = lens.title;
+    if (clickable) {
+      el.title = `Show ${lens.title}${lens.symbol ? ` of ${lens.symbol}` : ''} in Usages`;
+      el.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation(); });
+      el.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        el.dispatchEvent(new CustomEvent('otto:ide-show-locations', { bubbles: true, detail: { symbol: lens.symbol, title: lens.title, locations: lens.locations } }));
+      });
+    }
+    return el;
+  }
+}
+
+type ServerCaps = { inlayHintProvider?: unknown; codeLensProvider?: { resolveProvider?: boolean } | boolean };
+export interface LspInlayClient {
+  ready?: boolean;
+  initializePromise?: Promise<unknown>;
+  capabilities?: ServerCaps | null;
+}
+
+/** typescript-language-server keeps inlay hints off and reads its lens switches only
+ *  from workspace settings: tell it once per client. */
+const TS_SETTINGS = {
+  inlayHints: { includeInlayParameterNameHints: 'all', includeInlayParameterNameHintsWhenArgumentMatchesName: false, includeInlayEnumMemberValueHints: true },
+  referencesCodeLens: { enabled: true },
+  implementationsCodeLens: { enabled: true },
+};
+const configuredClients = new WeakSet<object>();
+
+export function createLspInlayExtension(opts: {
+  documentUri: string;
+  serverLang: string;
+  client: LspInlayClient;
+  isLive: () => boolean;
+  request: (method: string, params: unknown) => Promise<unknown>;
+  notify: (method: string, params: unknown) => Promise<void> | void;
+}): Extension {
+  const plugin = ViewPlugin.fromClass(class {
+    private timer: ReturnType<typeof setTimeout> | null = null;
+    private destroyed = false;
+    /** 1-based lines the shown hints cover; a scroll inside them asks nothing. */
+    private covered: { from: number; to: number } | null = null;
+    private readonly onPrefs: () => void;
+
+    constructor(readonly view: EditorView) {
+      this.onPrefs = () => { this.covered = null; this.schedule(0); };
+      window.addEventListener(IDE_PREFS_EVENT, this.onPrefs);
+      this.schedule(140);
+    }
+
+    update(u: ViewUpdate) {
+      if (u.docChanged) { this.covered = null; this.schedule(250); return; }
+      if (!u.viewportChanged || !this.covered) return;
+      const { from, to } = this.visibleLines();
+      if (from < this.covered.from || to > this.covered.to) this.schedule(120);
+    }
+
+    destroy() {
+      this.destroyed = true;
+      if (this.timer) clearTimeout(this.timer);
+      window.removeEventListener(IDE_PREFS_EVENT, this.onPrefs);
+    }
+
+    visibleLines(): { from: number; to: number } {
+      const { doc } = this.view.state;
+      const vr = this.view.visibleRanges;
+      if (!vr.length) return { from: 1, to: 1 };
+      return { from: doc.lineAt(vr[0].from).number, to: doc.lineAt(vr[vr.length - 1].to).number };
+    }
+
+    schedule(ms: number) {
+      if (this.timer) clearTimeout(this.timer);
+      this.timer = setTimeout(() => { this.timer = null; void this.refresh(); }, ms);
+    }
+
+    async refresh() {
+      const { view } = this;
+      if (this.destroyed || !view.dom.isConnected) return;
+      const client = opts.client;
+      if (!client.ready) {
+        await client.initializePromise?.catch(() => {});
+        if (this.destroyed || !opts.isLive() || !client.ready) return;
+      }
+      const caps = client.capabilities ?? {};
+      const prefs = readIdePreferences();
+      const wantHints = Boolean(prefs.inlayHints && caps.inlayHintProvider);
+      const wantLenses = Boolean(prefs.codeVision && caps.codeLensProvider);
+      if ((wantHints || wantLenses) && (opts.serverLang === 'typescript' || opts.serverLang === 'javascript') && !configuredClients.has(client)) {
+        configuredClients.add(client);
+        await opts.notify('workspace/didChangeConfiguration', { settings: { typescript: TS_SETTINGS, javascript: TS_SETTINGS } });
+      }
+      const doc = view.state.doc;
+      const vis = this.visibleLines();
+      const span = { from: Math.max(1, vis.from - MARGIN_LINES), to: Math.min(doc.lines, vis.to + MARGIN_LINES) };
+      const range: LspRange = {
+        start: { line: span.from - 1, character: 0 },
+        end: span.to < doc.lines ? { line: span.to, character: 0 } : { line: doc.lines - 1, character: doc.line(doc.lines).length },
+      };
+      const textDocument = { uri: opts.documentUri };
+      const prev = view.state.field(lspServerHintsField);
+      const owned: LspServerHints = { ...prev.owned };
+      const items: Range<Decoration>[] = [];
+      const [hints, lenses] = await Promise.all([
+        wantHints ? opts.request('textDocument/inlayHint', { textDocument, range }).then((r) => (r ?? []) as RawInlayHint[], () => null) : null,
+        wantLenses ? this.fetchLenses(textDocument, span) : null,
+      ]);
+      if (this.destroyed || view.state.doc !== doc) return;
+      if (hints) {
+        owned.hints = true;
+        for (const h of hints) {
+          const pos = lspToPos(doc, h.position);
+          const label = inlayLabelText(h);
+          if (pos == null || !label) continue;
+          const after = h.kind !== 2;
+          const tip = typeof h.tooltip === 'string' ? h.tooltip : h.tooltip?.value ?? '';
+          items.push(Decoration.widget({ widget: new ServerInlayWidget(label, after, tip), side: after ? 1 : -1 }).range(pos));
+        }
+      } else if (!prefs.inlayHints) owned.hints = false;
+      if (lenses) {
+        const found = usageLenses(doc, lenses);
+        if (found.length) owned.lenses = true;
+        for (const l of found) items.push(Decoration.widget({ widget: new UsageLensWidget(l), side: 2 }).range(doc.line(l.line).to));
+      } else if (!prefs.codeVision) owned.lenses = false;
+      this.covered = span;
+      view.dispatch({ effects: setServerHints.of({ owned, decos: items.length ? Decoration.set(items, true) : Decoration.none }) });
+    }
+
+    async fetchLenses(textDocument: { uri: string }, span: { from: number; to: number }): Promise<RawCodeLens[] | null> {
+      try {
+        const all = ((await opts.request('textDocument/codeLens', { textDocument })) ?? []) as RawCodeLens[];
+        const inSpan = all.filter((l) => l.range.start.line + 1 >= span.from && l.range.start.line + 1 <= span.to).slice(0, MAX_RESOLVE);
+        const lensCaps = opts.client.capabilities?.codeLensProvider;
+        const canResolve = typeof lensCaps === 'object' && Boolean(lensCaps?.resolveProvider);
+        return await Promise.all(inSpan.map((l) => (l.command || !canResolve
+          ? l
+          : opts.request('codeLens/resolve', l).then((r) => (r ?? l) as RawCodeLens, () => l))));
+      } catch {
+        return null;
+      }
+    }
+  });
+  return [lspServerHintsField, plugin];
+}

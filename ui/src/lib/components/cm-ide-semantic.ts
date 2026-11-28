@@ -7,6 +7,7 @@ import { EditorState, StateEffect, StateField, type Extension, type Range } from
 import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import type { IdeDiagnostic } from '../api/types.ts';
 import { hasLiveLspDiagnosticsForFile } from './cm-ide-drafts.ts';
+import { lspServerHintsField } from './cm-ide-lsp-inlay.ts';
 import { extractGoBuildTagsFromSource, rewriteGoBuildTagDiagnostic } from './cm-ide-lsp-completion.ts';
 import { isSpringConfigPath, springConfigCompletion } from './cm-spring-config.ts';
 import type { IdeEditorPreferences } from './cm-ide-theme.ts';
@@ -436,6 +437,12 @@ const serverUnresolvedField = StateField.define<Set<string>>({
   },
 });
 
+function serverHintsChanged(u: ViewUpdate): boolean {
+  const a = u.startState.field(lspServerHintsField, false)?.owned;
+  const b = u.state.field(lspServerHintsField, false)?.owned;
+  return a?.hints !== b?.hints || a?.lenses !== b?.lenses;
+}
+
 export function getIdeQuickFixesAtLine(state: EditorState, line: number): ClientDiagQuickFix[] {
   return state.field(lineQuickFixesField, false)?.get(line) ?? [];
 }
@@ -497,7 +504,8 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
             view.dispatch({ effects: semanticRefreshEffect.of(null) });
           }, SEMANTIC_REFRESH_MS);
           this.scheduleDiagnostics(u.view, 250);
-        } else if (has(semanticRefreshEffect) || u.viewportChanged || has(setServerUnresolvedEffect) || (u.selectionSet && !this.refreshTimer)) {
+        } else if (has(semanticRefreshEffect) || u.viewportChanged || has(setServerUnresolvedEffect) || (u.selectionSet && !this.refreshTimer)
+          || serverHintsChanged(u)) {
           if (this.refreshTimer) clearTimeout(this.refreshTimer);
           this.refreshTimer = null;
           this.decorations = this.compute(u.view);
@@ -701,7 +709,10 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
         const docLen = view.state.doc.length;
         const extraUnres = view.state.field(serverUnresolvedField, false);
         const wantBrackets = Boolean(prefs.rainbowBrackets && lang !== 'csv');
-        const wantCv = Boolean(prefs.codeVision && lang !== 'csv' && lang !== 'json');
+        // The language server's hints and usage lenses, once it answers, replace the guesses below.
+        const server = view.state.field(lspServerHintsField, false)?.owned;
+        const wantHints = Boolean(prefs.inlayHints && !server?.hints);
+        const wantCv = Boolean(prefs.codeVision && !server?.lenses && lang !== 'csv' && lang !== 'json');
         const { docText, model, identCounts, brackets } = getCachedSemanticDoc(view.state.doc, lang, extraUnres, prefs, wantBrackets, wantCv);
         const items: Range<Decoration>[] = [];
 
@@ -730,13 +741,13 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
           }
         }
 
-        if ((prefs.inlayHints || prefs.codeVision) && docText.length <= 131072 && lang !== 'csv' && lang !== 'json') {
-          if (prefs.inlayHints && (model.funcParams.size || model.methodDecls.length)) {
+        if ((wantHints || wantCv) && docText.length <= 131072 && lang !== 'csv' && lang !== 'json') {
+          if (wantHints && (model.funcParams.size || model.methodDecls.length)) {
             for (const h of computeInlayParameterHintsWithModel(docText, lang, model, vis, 24)) {
               items.push(Decoration.widget({ widget: new InlayHintWidget(h.label), side: -1 }).range(h.pos));
             }
           }
-          if (prefs.codeVision && identCounts) {
+          if (wantCv && identCounts) {
             let cvCount = 0;
             for (const decl of model.funcDecls) {
               if (cvCount >= 16 || !vis.some((r) => decl.lineEnd >= r.from && decl.lineEnd <= r.to)) continue;

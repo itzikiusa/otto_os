@@ -61,6 +61,7 @@ import {
   type IdeLspJumpTarget,
 } from './cm-ide-lsp-dive.ts';
 import { appLive } from '../live.ts';
+import { createLspInlayExtension } from './cm-ide-lsp-inlay.ts';
 import { cancelLspReconnects, IDE_LSP_DIAGNOSTICS_EVENT, isLspReconnecting, lspCooldownKey, lspHandshakeFailureReason, noteLspDaemonShutdown, noteLspSessionReady, noteLspSocketClosed, noteLspStatus } from './cm-ide-lsp-reconnect.ts';
 
 export {
@@ -431,6 +432,10 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
         definition: { dynamicRegistration: false, linkSupport: true },
         typeDefinition: { dynamicRegistration: false, linkSupport: true },
         implementation: { dynamicRegistration: false, linkSupport: true },
+        inlayHint: { dynamicRegistration: false },
+        codeLens: { dynamicRegistration: false },
+        callHierarchy: { dynamicRegistration: false },
+        typeHierarchy: { dynamicRegistration: false },
         semanticTokens: {
           dynamicRegistration: false,
           requests: { full: true, range: false },
@@ -702,7 +707,17 @@ export async function buildPooledLspExtensions(opts: AttachPooledLspOptions): Pr
     },
   });
 
-  return [lspTooltipTheme, lifecycleCleanup, ...exts, syncGate, completionExt, semanticExt];
+  const inlayExt = createLspInlayExtension({
+    documentUri,
+    serverLang,
+    client: pooled.client,
+    isLive: () => !pooled.disposed,
+    request: (method, params) => getPooledRpc(pooled.client)?.request(method, params) ?? Promise.reject(new Error('no LSP connection')),
+    // `notify` is protected in the typings; the pooled subclass above swallows its errors.
+    notify: (method, params) => (pooled.client as unknown as { notify: (m: string, p: unknown) => Promise<void> }).notify(method, params),
+  });
+
+  return [lspTooltipTheme, lifecycleCleanup, ...exts, syncGate, completionExt, semanticExt, inlayExt];
 }
 
 export interface PooledLspHoverResult {
