@@ -18,16 +18,20 @@ had open, else the newest build).
   multibranch project; also on the multibranch row's menu), Open in Jenkins,
   Copy link and Controllers….
 - **Jobs pane.** Folders, multibranch projects and their branches as a tree
-  (three levels at once, deeper levels on expand), each job with its last
+  (two levels at once, deeper levels on expand), each job with its last
   build's status word, a filter that keeps a match's parents, and the strip
   **Queue n · Agents x/y online**. The strip opens a popover with what waits
   and why ("Waiting for next available executor on ‘linux’") and every agent
   with its executors, labels and offline reason.
 - **Build page.** Status, a build picker (the newest 30), duration (and the
   estimate while running), causes ("Rebuilt #4"), branch and commit, the
-  parameters (a password shows as "set"). Below: the stage graph (Pipeline
-  Graph View; Stage View's flat list as a fallback; a one-line notice with
-  neither), then **Log · Tests · Artefacts · Changes**. The log is the
+  parameters (a password shows as "set"; a value that looks like a secret
+  is redacted, like failed-test text and commit messages — the same for
+  `otto.jenkins_get_build`). Below: the stage graph (Pipeline Graph View;
+  Stage View's flat list as a fallback; a one-line notice with neither), then
+  **Log · Tests · Artefacts · Changes**. A stage graph or test report Jenkins
+  fails to answer shows its own one-line error; the rest of the page stays.
+  Artefacts download whatever their size (streamed through the daemon). The log is the
   **whole log** or **this stage** (needs Graph View); a failed build lands on
   its failing stage — the failing parallel branch, not its parent — and the
   log follows its end while you are at the bottom.
@@ -41,13 +45,35 @@ had open, else the newest build).
   is visible and 5 s while hidden, stopping when Jenkins says the log is
   complete; the pane keeps the last 2,000 lines (plus what is on screen) and
   says how many earlier lines it let go, with **Open the full log in
-  Jenkins**. A running build's header and stages are re-read every 3 s (5 s
+  Jenkins**. A long log opens at its last 1 MiB ("Earlier lines are not kept
+  here"), so a log of any size opens without reading it whole. A running build's header and stages are re-read every 3 s (5 s
   hidden); the strip every 15 s while visible.
 - **Phone and tablet.** The job list is the page on a phone; a job pushes its
   build with "‹ Jobs". The stage graph scrolls sideways.
 
 Live check: `ui/e2e/desktop-jenkins-console.spec.ts` against the sandbox
 (`dev/jenkins-sandbox`), which it skips without.
+
+## Who can use a controller
+
+A controller and its API token belong to this Otto, not to the person who
+added it: **everyone with Jenkins access in this Otto can use this
+controller with this token** — Jenkins View can read every controller's
+jobs, logs and artefacts; Jenkins Edit can build, abort, rebuild and replay
+on any of them (a prod controller still asks for the typed job name). There
+is no per-controller grant yet, so give each controller a Jenkins user whose
+own permissions are what everyone here may do. The Add controller form says
+so.
+
+The token is sent only to the address it was saved for: editing a
+controller's URL to another scheme, host or port asks for the token again.
+
+**Agents.** `otto.jenkins_build_log` being off only keeps that tool out of
+the agents' tool list; it is not a security boundary. An agent session's API
+token acts as its owner, so an owner with Jenkins View lets it call the read
+routes (`…/log`, `…/stage-log`, `…/artifact`, `…/diagnose`) directly, and
+`…/log` is the console as Jenkins wrote it. Build, Abort, Rebuild and Replay
+refuse an agent credential whatever it holds.
 
 ## Try on controller (Replay)
 

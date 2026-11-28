@@ -16,9 +16,9 @@ person.
 | Tool | Use it for |
 |---|---|
 | `otto_jenkins_list_controllers` | The controllers and their `id` (every other tool's `controller_id`). Prod controllers say `environment: prod`. |
-| `otto_jenkins_list_jobs` | Find a job: `q` filters names, `folder` narrows, `depth` 1–4. A row's `full_name` is the `job` other tools take; `color` `red` means its last build failed, `*_anime` that one runs now; `last_build.number` is the newest build. |
+| `otto_jenkins_list_jobs` | Find a job: `q` filters names, `folder` narrows, `depth` 1–4 (2 by default; ask deeper for branches of a multibranch project in a folder). A row's `full_name` is the `job` other tools take; `color` `red` means its last build failed, `*_anime` that one runs now; `last_build.number` is the newest build. |
 | `otto_jenkins_get_build` | One build (`number` from `last_build`): `result`, causes, parameters (password values are never shown), revision, changes, artifacts, `stages` and the failed tests. |
-| `otto_jenkins_build_log` | A bounded piece of the console, secrets redacted: the last `tail` lines (200 by default, at most 2000); `node` = one stage's log; `offset` = read forward from a previous `next_offset`. It is off until the person enables it under MCP → Otto server; if it is missing, ask them. |
+| `otto_jenkins_build_log` | A bounded piece of the console, secrets redacted: the last `tail` lines (200 by default, at most 2000); `node` = one stage's log; `offset` = read forward from a previous `next_offset`. It is not listed until the person enables it under MCP → Otto server; if it is missing, ask them. |
 | `otto_jenkins_lint` | Validate a Declarative Jenkinsfile on the controller: `path` (relative to your folder) or `text`. |
 | `otto_jenkins_steps` | Which steps and globals this controller really has, with their parameters (`q`: `withCredentials`, `docker`, `junit`…). |
 

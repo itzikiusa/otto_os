@@ -454,6 +454,16 @@ credentials are refused with 403 (`RootRoute::Lsp`).
   are commands whose `workspace/applyEdit` reaches a socket of that server. Own cap
   `MAX_ESLINT_SERVERS = 2`, outside the language-server caps.
 
+- **Jenkinsfile (`lang=jenkinsfile`, local only):** Otto's own server, `ottod lsp
+  jenkinsfile` — always the running daemon's binary, never a `PATH` lookup — for
+  `Jenkinsfile`, `*.jenkinsfile` and `*.groovy`. It runs no project code and makes no
+  network calls, so it needs no project trust. The bridge sets `initialize`'s
+  `initializationOptions.catalogs` to the daemon's catalogue cache
+  (`otto_jenkins::catalog::cache_root()`, under the data dir), never a client's path; the
+  client names the controller whose catalogue to read with
+  `workspace/didChangeConfiguration { settings: { jenkins: { controller } } }` (`null` =
+  the bundled baseline). An SSH target has no Jenkinsfile server.
+
 - **Local target (`connection_id` omitted or empty):** Requires a root
   account: any other caller gets `403` `lsp_requires_root` before the upgrade
   (the UI then attaches no language server, silently). `root` must be an existing directory
