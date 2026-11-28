@@ -31,11 +31,18 @@ describes the settings and scan routes.
 
 ## Audit a running HTTP service (passive and opt-in active DAST)
 
-For a saved local project run configuration, set `OTTO_SECURITY_URL` in its
-environment overrides to the exact HTTP or HTTPS URL it serves. Start that
-configuration. In **Security → Settings → HTTP audit & DAST**, select the
-configuration and review the destination before confirming it. Public
-destinations require HTTPS and an explicit public-target confirmation.
+This checks a running app's security headers and cookies with one request.
+Code and dependency scans don't need it.
+
+In **Security → Settings → HTTP audit & DAST**, pick the run configuration that
+starts the app (a project with one shows its name), enter the URL it serves, for
+example `http://localhost:3000/`, and select **Save**. Otto writes the URL into
+that run configuration as the `OTTO_SECURITY_URL` environment override (you can
+also set it there yourself). Nothing is sent yet: review the destination with
+**Review and confirm**, then start the configuration. Public destinations require
+HTTPS and an explicit public-target confirmation. A URL the audit refuses (a
+login, a query string, a fragment, or plain HTTP to a public host) is reported
+under the form.
 
 **Run passive audit** (the default) sends one HEAD request without credentials,
 cookies, a query string, or a body. The audit stays at the confirmed URL and

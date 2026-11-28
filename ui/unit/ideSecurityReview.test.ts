@@ -303,3 +303,24 @@ test('scheduled active checks are allowed only with the exact offer the confirm 
   await state.toggleScheduledActive(input);
   assert.deepEqual(calls[1], ['del', '/security/dast/schedule']);
 });
+
+test('the audit URL form writes OTTO_SECURITY_URL into the chosen run configuration', async () => {
+  const config = { id: 'cfg-1', name: 'Dev server', runner: 'npm', args: [], env_overrides: { PORT: '3000' } };
+  const saves: unknown[] = [];
+  const state: Record<string, any> = componentFunctions(security, ['saveAuditUrl'], {
+    auditTarget: config, auditUrl: ' http://localhost:3000/ ', auditError: '', passive: null,
+    async action(run: () => Promise<void>) { await run(); },
+    ide: { async saveRunConfig(cfg: unknown) { saves.push(cfg); return { ...config }; } },
+    async refreshPassive() { state.passive = { candidates: [{ run_config_id: 'cfg-1' }] }; },
+  });
+  await state.saveAuditUrl();
+  assert.deepEqual(JSON.parse(JSON.stringify(saves)), [
+    { ...config, env_overrides: { PORT: '3000', OTTO_SECURITY_URL: 'http://localhost:3000/' } },
+  ]);
+  assert.equal(state.auditError, '');
+
+  // A URL the audit refuses yields no candidate: the form says so in place.
+  state.refreshPassive = async () => { state.passive = { candidates: [] }; };
+  await state.saveAuditUrl();
+  assert.match(state.auditError, /can’t audit this URL/);
+});

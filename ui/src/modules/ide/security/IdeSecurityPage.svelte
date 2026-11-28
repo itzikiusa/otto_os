@@ -18,6 +18,7 @@
   import PageHeader from '../../../lib/components/PageHeader.svelte';
   import type { IdeDiagnostic } from '../store/ideTypes';
   import { diagnostics, latestFileScan, projectSecurityPath, scanDetailChanged } from './projectSecurityData';
+  import { ide } from '../ideStore.svelte';
 
   interface Props {
     projectId: string;
@@ -53,6 +54,9 @@
   let passiveScheduled = $state(false);
   let passiveError = $state('');
   let passiveLoading = $state(false);
+  let auditConfig = $state('');
+  let auditUrl = $state('');
+  let auditError = $state('');
   let importInput = $state<HTMLInputElement>();
   let request = 0;
   let alive = true;
@@ -61,6 +65,7 @@
 
   const base = $derived(projectSecurityPath(projectId));
   const passiveCandidate = $derived(passive?.candidates.find((candidate) => candidate.run_config_id === passiveConfig));
+  const auditTarget = $derived(ide.runConfigs.find((config) => config.id === auditConfig) ?? ide.runConfigs[0]);
   const passiveRunReady = $derived(!!passive?.confirmed && passive.candidates.some((candidate) =>
     candidate.run_config_id === passive?.confirmed?.run_config_id && candidate.url === passive?.confirmed?.url));
   const active = $derived(overview?.scans.find((scan) => scan.status === 'running' || scan.status === 'queued'));
@@ -193,6 +198,22 @@
     await action(async () => {
       await api.put<PassiveAuditTarget>(`${base}/dast`, command);
       await refreshPassive();
+    });
+  }
+
+  /** Writes the audit URL into the run configuration (`OTTO_SECURITY_URL`); confirming it stays a separate step. */
+  async function saveAuditUrl() {
+    const config = auditTarget;
+    const url = auditUrl.trim();
+    if (!config || !url) return;
+    auditError = '';
+    await action(async () => {
+      const saved = await ide.saveRunConfig({ ...config, env_overrides: { ...config.env_overrides, OTTO_SECURITY_URL: url } });
+      if (!saved) return;
+      await refreshPassive();
+      if (!passive?.candidates.some((candidate) => candidate.run_config_id === saved.id)) {
+        auditError = 'Otto can’t audit this URL. Use http://localhost:… or a public https:// address, without a login, query or #fragment.';
+      }
     });
   }
 
@@ -438,6 +459,7 @@
         </form>
         <section class="settings" aria-label="HTTP audit and DAST">
           <h2>HTTP audit &amp; DAST</h2>
+          <p class="muted">Checks the running app’s security headers and cookies with one request. Code and dependency scans don’t need this.</p>
           {#if !passiveLoading && passiveError}
             <LoadState what="audit targets" variant="compact" error={passiveError} empty onretry={() => void refreshPassive()} />
           {:else if passiveLoading || !passive}
@@ -481,7 +503,25 @@
               <p class="muted">Confirmed {passive.confirmed.url} · {when(passive.confirmed.confirmed_at)}</p>
             {/if}
           {:else}
-            <p class="muted">Set OTTO_SECURITY_URL in a saved run configuration for this project.</p>
+            {#if auditTarget}
+              <form class="audit-form" onsubmit={(event) => { event.preventDefault(); void saveAuditUrl(); }}>
+                {#if ide.runConfigs.length > 1}
+                  <label>Run configuration that serves the app<select value={auditTarget.id} onchange={(event) => (auditConfig = event.currentTarget.value)}>
+                    {#each ide.runConfigs as config (config.id)}
+                      <option value={config.id}>{config.name}</option>
+                    {/each}
+                  </select></label>
+                {:else}
+                  <p class="audit-url">Run configuration: {auditTarget.name}</p>
+                {/if}
+                <label>URL it serves<input type="url" dir="ltr" required placeholder="http://localhost:3000/" bind:value={auditUrl} /></label>
+                <div class="actions"><button type="submit" class="btn small" disabled={acting || !auditUrl.trim()}>Save</button></div>
+              </form>
+              {#if auditError}<p class="error" use:announceShown={{ text: auditError, assertive: true }}>{auditError}</p>{/if}
+            {:else}
+              <p class="muted">Add a run configuration that starts the app, then give its URL here.</p>
+            {/if}
+            <p class="muted">Active scanning (Nuclei) runs only when you start it: Run active scan, here or under ⋯, once the URL is confirmed and the app is running.</p>
             {#if passive.confirmed}
               <button type="button" class="btn small ghost" onclick={revokePassive} disabled={acting}>Revoke confirmation</button>
             {/if}
@@ -621,4 +661,5 @@
   .settings h2 { margin: 0; font-size: var(--fs-m); }
   .settings .audit-toggle { display: flex; align-items: center; }
   .audit-url { margin: 0; overflow-wrap: anywhere; }
+  .audit-form { display: grid; gap: 8px; }
 </style>
