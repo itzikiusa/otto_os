@@ -26,7 +26,7 @@
             ui.openPalette('commands');
           }}
         >
-          <Icon name="command" size={14} />
+          <Icon name="command" size={16} />
           <span class="pnd-grow">Commands</span>
           <kbd>⌘K</kbd>
         </button>
@@ -40,7 +40,7 @@
               void lightMode.set(!lightMode.active);
             }}
           >
-            <Icon name={lightMode.active ? 'maximize' : 'minimize'} size={14} />
+            <Icon name={lightMode.active ? 'maximize' : 'minimize'} size={16} />
             <span class="pnd-grow">{lightMode.active ? 'Full app' : 'Light version'}</span>
           </button>
         {/if}
@@ -81,15 +81,15 @@
   .pnd-machine {
     display: flex;
     align-items: center;
-    gap: 8px;
-    min-block-size: 40px;
+    gap: 10px;
+    min-block-size: 44px;
     padding-inline: 8px;
     border: none;
     border-radius: var(--radius-s);
     background: transparent;
     color: var(--text);
     font: inherit;
-    font-size: var(--fs-m);
+    font-size: var(--fs-l);
     text-align: start;
     cursor: pointer;
   }
