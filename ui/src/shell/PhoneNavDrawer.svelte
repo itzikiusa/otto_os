@@ -1,7 +1,8 @@
 <script lang="ts">
   // The ONE phone drawer (design.md §2, §7.1–§7.2), opened by the page
   // header's ☰ and by BottomNav's "Menu" tab, portrait or on its side: the
-  // Navigator (bell and Close at its top, modules, workspaces) with what the
+  // Navigator (bell and Close, the workspace switcher, the Now block, the
+  // modules, the footer row) with what the
   // old BottomNav "More" sheet carried at the top of its footer — Commands,
   // the Light / Full switch and the machine status — then Help, Settings and
   // the account. The whole drawer scrolls as one: a phone on its side has
@@ -66,6 +67,7 @@
   .pnd :global(.nav-scroll) {
     flex: none;
     overflow: visible;
+    mask-image: none;
   }
   .pnd-extras {
     display: flex;

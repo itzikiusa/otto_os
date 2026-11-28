@@ -68,12 +68,12 @@ test('full app by default; one tap to the light version and one tap back', async
   await expect.poll(() => page.evaluate(() => location.hash)).toBe('#/threads');
   await expect.poll(() => navIds(page)).toEqual(LIGHT_TABS);
 
-  // The one drawer: back to the full app, the bell, Commands, Usage, Settings, sign out.
+  // The one drawer: back to the full app, the bell, Commands, Usage, Settings, the account (sign out).
   await more(page).click();
   await expect(sheet(page).locator('[data-nav-id="usage"]').first()).toBeAttached();
   await expect(sheet(page).getByTestId('light-toggle')).toContainText('Full app');
   await expect(sheet(page).getByRole('button', { name: /^Notifications/ }).first()).toBeVisible();
-  for (const name of [/^Commands/, /^Settings/, /^Sign out/]) {
+  for (const name of [/^Commands/, /^Settings/, /^Account/]) {
     await expect(sheet(page).getByRole('button', { name }).first()).toBeAttached();
   }
   await sheet(page).getByTestId('light-toggle').click();

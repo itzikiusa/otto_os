@@ -42,8 +42,7 @@ async function boot(page: Page, wsId: string, extra: Record<string, string> = {}
   await page.goto(`/${hash}`);
 }
 
-const workspacesSection = (page: Page) =>
-  page.locator('.nav-section', { has: page.locator('.nav-label', { hasText: 'Workspaces' }) });
+const switcher = (page: Page) => page.getByTestId('nav-ws-switcher');
 
 test('an unknown route shows "Page not found" with a way back, and is never remembered', async ({ page }) => {
   const ws = await seedWorkspace(ctx, base, `Routes ${run}`);
@@ -106,14 +105,17 @@ test('removing a workspace with sessions asks about them; "Removed workspaces" r
   expect(r.ok()).toBeTruthy();
   const sessionId = (await r.json()).id as string;
   await boot(page, home, { otto_rail_expanded: '1', otto_agents_fold_nav: '0' });
-  const row = workspacesSection(page).locator('.nav-item', { hasText: `Doomed ${run}` });
-  await expect(row).toBeVisible({ timeout: 20_000 });
-  await row.click({ button: 'right' });
+  // Switch to it through the Navigator's switcher; right-click manages it.
+  await expect(switcher(page)).toBeVisible({ timeout: 20_000 });
+  await switcher(page).click();
+  await page.locator('.ctx-item', { hasText: `Doomed ${run}` }).click();
+  await expect(switcher(page)).toContainText(`Doomed ${run}`, { timeout: 10_000 });
+  await switcher(page).click({ button: 'right' });
   await page.locator('.ctx-item', { hasText: 'Remove workspace…' }).click();
   const dialog = page.getByRole('dialog');
   await expect(dialog).toContainText('still has 1 session');
   await dialog.getByRole('button', { name: 'Stop and archive its sessions' }).click();
-  await expect(row).toHaveCount(0, { timeout: 10_000 });
+  await expect(switcher(page)).not.toContainText(`Doomed ${run}`, { timeout: 10_000 });
   await expect
     .poll(async () => ((await (await ctx.get(`${base}/api/v1/sessions/${sessionId}`)).json()) as { archived: boolean }).archived, { timeout: 15_000 })
     .toBe(true);
@@ -126,5 +128,6 @@ test('removing a workspace with sessions asks about them; "Removed workspaces" r
   await list.locator('li', { hasText: `Doomed ${run}` }).getByRole('button', { name: 'Restore' }).click();
   await expect(list.locator('li', { hasText: `Doomed ${run}` })).toHaveCount(0);
   await page.keyboard.press('Escape');
-  await expect(workspacesSection(page).locator('.nav-item', { hasText: `Doomed ${run}` })).toBeVisible();
+  await switcher(page).click();
+  await expect(page.locator('.ctx-item', { hasText: `Doomed ${run}` })).toBeVisible();
 });

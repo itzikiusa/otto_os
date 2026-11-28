@@ -26,7 +26,7 @@
       {#if rail}
         <Icon name={open ? 'chevronUp' : 'more'} />
       {:else}
-        <Icon name="more" size={14} />
+        <Icon name="more" size={16} />
         <span class="sm-label">More</span>
         <span class="sm-count">{modules.length}</span>
         <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
@@ -53,12 +53,12 @@
   .sm-toggle {
     display: flex;
     align-items: center;
-    gap: var(--sp-4);
+    gap: 10px;
     inline-size: 100%;
     block-size: 28px;
     padding-inline: var(--sp-4);
     border: none;
-    border-radius: var(--radius-s);
+    border-radius: var(--radius-m);
     background: transparent;
     color: var(--text-dim);
     font-size: var(--fs-m);
@@ -66,8 +66,12 @@
     cursor: pointer;
   }
   .sm-toggle:hover {
-    background: color-mix(in srgb, var(--text-dim) 12%, transparent);
+    background: var(--hover);
     color: var(--text);
+  }
+  .sm-toggle:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: -2px;
   }
   .sm.rail .sm-toggle {
     justify-content: center;
@@ -79,7 +83,7 @@
     flex: 1;
   }
   .sm-count {
-    font-size: var(--fs-s);
+    font-size: var(--fs-xs);
     font-variant-numeric: tabular-nums;
   }
   @media (pointer: coarse) {
