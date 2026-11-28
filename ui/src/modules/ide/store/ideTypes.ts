@@ -248,6 +248,11 @@ export interface IdeCodeAction {
   lsp?: PooledLspAction;
 }
 
+/** Problems › Quick fixes lists fixes only, not the server's refactors and source actions ⌥⏎ adds. */
+export function quickFixActionsOnly<T extends { lsp?: unknown }>(actions: T[]): T[] {
+  return actions.filter((a) => !a.lsp);
+}
+
 export interface IdeDiagnostic {
   path: string; line: number; col?: number; column?: number; end_line?: number; end_col?: number; end_column?: number;
   severity: 'error' | 'warning' | 'info' | 'hint'; message: string; source?: string | null; code?: string | null;

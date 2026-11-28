@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { answerLspApplyEdit, lspActionGroup, lspActionsFrom, setLspApplyEditSink, type RawAction } from '../src/lib/components/cm-ide-lsp-actions.ts';
 import { applyTextEditsToString, changedLines } from '../src/modules/ide/shell/ideTextEdits.ts';
+import type { IdeCodeAction } from '../src/modules/ide/store/ideTypes.ts';
+import { loadSource } from './sourceHarness.ts';
 
 const URI = 'file:///p/main.go';
 const at = (line: number, character: number) => ({ start: { line, character }, end: { line, character } });
@@ -104,4 +106,18 @@ test('a command whose preview stays open past the client\'s 10 s default still f
   } finally {
     mock.timers.reset();
   }
+});
+
+test('a Problems row\'s Quick fixes menu lists the fixes, not the refactors ⌥⏎ adds', () => {
+  const [extract] = lspActionsFrom([{ title: 'Extract function', kind: 'refactor.extract.function', edit: { changes: {} } }], { request: async () => null }, { canResolve: true, commands: false });
+  const fetched: IdeCodeAction[] = [
+    { id: 'lsp-3-0', title: 'Add import "fmt"', kind: 'quickfix', edits: [] },
+    { id: 'lsp-r-3-0', title: 'Extract function', kind: extract.kind, lsp: extract },
+    { id: 'qf-0', title: 'Prefix with _', edits: [] },
+  ];
+  const { quickFixActionsOnly } = loadSource(new URL('../src/modules/ide/store/ideTypes.ts', import.meta.url), {
+    '../../../lib/api/client': { getToken: () => '', laneFetch: async () => new Response('{}') },
+    '../../../lib/components/langForPath': { LANG_KEYS: [], langKeyFor: () => null, sniffLangKey: () => null },
+  });
+  assert.deepEqual(quickFixActionsOnly(fetched).map((a: IdeCodeAction) => a.title), ['Add import "fmt"', 'Prefix with _']);
 });

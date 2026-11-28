@@ -16,6 +16,7 @@
     type IdeDiagnostic,
     type IdeQuickFix,
   } from './ideStore.svelte';
+  import { quickFixActionsOnly } from './store/ideTypes';
   import { ideAgent } from './store/ideAgentController.svelte';
   import { pushIdeNavLocation } from './editor/ideEditorStoreBridge.svelte';
 
@@ -173,7 +174,8 @@
     try {
       const fetched = await ide.fetchCodeActions(d.path, d.line, d.column ?? 1);
       if (!anchor?.isConnected) return;
-      const actions = fetched.length > 0 ? fetched : (d.quick_fixes ?? []);
+      const fixes = quickFixActionsOnly(fetched);
+      const actions = fixes.length > 0 ? fixes : (d.quick_fixes ?? []);
       const items: MenuItem[] =
         actions.length > 0
           ? actions.map((act) => ({
