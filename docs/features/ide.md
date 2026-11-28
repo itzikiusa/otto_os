@@ -453,8 +453,13 @@ How each item runs:
   (`node_modules/jest/bin/jest.js --runInBand` or `node_modules/vitest/vitest.mjs
   run --no-file-parallelism` with Vitest's `--inspect-brk`, so the bridge attaches
   to the worker that runs the test); only `node:test` files use `node --test`.
-  Vitest transforms the file, and the Node bridge doesn't read source maps yet, so
-  a breakpoint in a Vitest test may not stop on the line you set it.
+  Vitest transforms the file; the Node bridge reads each script's source map (inline
+  `data:` or a `.map` file next to it, never a remote one, not under
+  `node_modules`), so a breakpoint in a TypeScript test binds at the line you set
+  and the paused frame shows the TypeScript line. V8 pauses before every script
+  with a source map runs (`beforeScriptWithSourceMapExecution`) so the bridge binds
+  it first. A breakpoint stays hollow ("Not bound yet") until a loaded script has
+  its line. The built-in browser CDP bridge still reads no source maps.
 - **Shell:** `Run fn()` sources the script and calls the function, so it is
   offered only when sourcing runs nothing else: the top level holds just function
   definitions, assignments, `set`/`shopt`/`export`/`readonly`/`declare`,
@@ -480,6 +485,17 @@ sends `disconnect` with `terminateDebuggee: false` and never `terminate`, and
 the built-in Java bridge sends JDWP `Dispose` instead of `Exit`, so the process
 keeps running. Only Otto's own processes (the adapter, a `dotnet test` it
 started) are ended.
+
+**Apply code changes** (Java HotSwap, under the debugger's ⋯ while the program is
+paused or running): Otto saves the open edits, builds the program again the way its
+Debug start did (Maven, Gradle or javac), and redefines every loaded class whose
+class file changed through JDWP `RedefineClasses`. The breakpoints of those classes
+are set again, and a toast and the console say what was reloaded. Method bodies only,
+as in IntelliJ: adding or removing a method or field, or changing a signature, a
+modifier or the class hierarchy, is refused with the reason, and the program keeps
+its old code until you restart. A frame already running in a changed method keeps
+the old code until it returns. Offered for a Java program the built-in JDWP bridge
+launched after a local build; not for an attach, a Kotest run or an SSH target.
 
 **Debug All Tests** of a .NET solution or folder with several test projects (or
 one multi-targeted project), and of a `build.zig` project with several test
