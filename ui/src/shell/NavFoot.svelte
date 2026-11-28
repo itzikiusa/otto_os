@@ -1,8 +1,9 @@
 <script lang="ts">
   // The Navigator's footer: ONE row — the account chip (name, role; click =
   // the account menu with Sign out) and Help, Customize sidebar and Settings
-  // as icon buttons. The update row and (touch) the Light / Full switch sit
-  // above it only while they apply; `extras` is the phone drawer's rows
+  // as icon buttons. A staged update adds "Restart to update to <v>" by the
+  // chip. The update row and (touch) the Light / Full switch sit above it
+  // only while they apply; `extras` is the phone drawer's rows
   // (PhoneNavDrawer). While customizing, the row is Reset + Done instead.
   import type { Snippet } from 'svelte';
   import Icon from '../lib/components/Icon.svelte';
@@ -13,6 +14,7 @@
   import { ws } from '../lib/stores/workspace.svelte';
   import NavLightToggle from './NavLightToggle.svelte';
   import UpdateRow from './UpdateRow.svelte';
+  import UpdateRestart from './UpdateRestart.svelte';
 
   let { extras }: { extras?: Snippet } = $props();
   const name = $derived(auth.me?.display_name ?? '');
@@ -46,6 +48,7 @@
           <span class="me-s">{role}</span>
         </span>
       </button>
+      <UpdateRestart />
       <button
         class="foot-btn"
         class:on={router.module === 'walkthroughs'}
@@ -92,7 +95,8 @@
     flex: 1;
     align-items: center;
     gap: 8px;
-    min-inline-size: 0;
+    /* The avatar stays whole when the update's Restart button shares the row. */
+    min-inline-size: 30px;
     block-size: 36px;
     padding-inline: 2px 6px;
     border: none;

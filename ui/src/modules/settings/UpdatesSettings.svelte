@@ -19,8 +19,8 @@
   <PageHeader title={sectionLabel('updates')} subtitle="Keep this Otto up to date" />
   <PageBody width="readable">
     <SectionIntro>
-      Otto checks for a new release a minute after it starts and every six hours. A new version shows in the sidebar;
-      restarting to install it is always your click, and Otto lists what keeps running first.
+      Otto checks for a new release a minute after it starts and every 30 minutes. A new version shows in the sidebar;
+      restarting to install it is always your click, and Otto names what keeps running first.
     </SectionIntro>
     <div class="card upd-card" data-testid="updates-settings">
       <div class="upd-row">

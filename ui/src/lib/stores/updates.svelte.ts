@@ -8,7 +8,11 @@
 // Restarting ends some work (connection terminals, background agents, debug
 // runs…): the dialog lists what keeps running and what ends from the daemon's
 // own count (`GET /system/restart-impact`) and asks once more only when
-// something would end. Nothing here restarts on its own.
+// something would end. The shell checks every 30 min and, with "Install
+// updates automatically", downloads in the background; a staged update then
+// shows "Restart to update to <v>" by the account chip and in the Otto menu,
+// which name what keeps running before the restart. Nothing here restarts on
+// its own.
 
 import { isTauri } from '../desktop';
 import { api } from '../api/client';
@@ -66,15 +70,21 @@ export function progressText(s: UpdateState): string {
 }
 
 /** The quiet sidebar row, or null when there is nothing to say. Silent for
- *  up-to-date, checking, a failed automatic check, a skipped version and a
- *  source build. */
+ *  up-to-date, checking, a failed automatic check, a skipped version, a
+ *  source build, and a staged update (the footer's Restart button says that). */
 export function rowLabel(s: UpdateState | null, failed: UpdateResult | null): string | null {
   if (failed) return 'Update failed and was undone';
   if (!s || s.channel !== 'release' || !s.version) return null;
   if (s.phase === 'downloading') return progressText(s);
-  if (s.phase === 'staged' || s.phase === 'restarting') return 'Restart to update';
   if ((s.phase === 'available' || s.phase === 'error') && s.version !== s.skipped) return `Update to ${s.version}`;
   return null;
+}
+
+/** The version a downloaded, verified update installs on restart (the
+ *  Navigator footer's button, Otto ▸ Restart to Update to …), else null. */
+export function readyVersion(s: UpdateState | null): string | null {
+  if (!s || s.channel !== 'release' || !s.version) return null;
+  return s.phase === 'staged' || s.phase === 'restarting' ? s.version : null;
 }
 
 export type DialogKind = 'checking' | 'uptodate' | 'available' | 'downloading' | 'staged' | 'restarting' | 'error' | 'source' | 'failed';
@@ -127,6 +137,28 @@ export function restartPlan(impact: RestartImpact | null): { keeps: string[]; en
     label: endCount ? `Restart and end ${endCount}` : 'Restart now',
     confirm: endCount > 0 || impact === null,
   };
+}
+
+/** The one confirm before a restart, or null to restart at once. Something
+ *  ends (or the count failed): always asked, as in the dialog. `shown` = the
+ *  dialog already lists what keeps running; from the footer button or the
+ *  menu, running work is named once ("4 sessions keep running…"). */
+export function restartAsk(
+  impact: RestartImpact | null,
+  version: string | null | undefined,
+  shown: boolean,
+): { message: string; title: string; confirmLabel: string; danger: boolean } | null {
+  const plan = restartPlan(impact);
+  const title = `Restart to update to ${version ?? 'the new version'}?`;
+  if (plan.confirm) {
+    const message = plan.endCount
+      ? `Restarting Otto ends: ${plan.ends.join('; ')}. Everything else keeps running.`
+      : 'Otto couldn’t count what a restart ends. Some work may stop.';
+    return { message, title, confirmLabel: plan.label, danger: plan.endCount > 0 };
+  }
+  if (shown || !plan.keeps.length) return null;
+  const one = (impact?.keeps ?? []).filter((l) => l.count > 0).reduce((n, l) => n + l.count, 0) === 1;
+  return { message: `${plan.keeps.join(', ')} ${one ? 'keeps' : 'keep'} running; Otto restarts and picks up where it was.`, title, confirmLabel: plan.label, danger: false };
 }
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -229,17 +261,10 @@ class UpdatesStore {
     }
   }
 
-  async restart(): Promise<void> {
-    const plan = restartPlan(this.impact);
-    if (plan.confirm) {
-      const ok = await confirmer.ask(
-        plan.endCount
-          ? `Restarting Otto ends: ${plan.ends.join('; ')}. Everything else keeps running.`
-          : 'Otto couldn’t count what a restart ends. Some work may stop.',
-        { title: `Restart to update to ${this.state?.version ?? 'the new version'}?`, confirmLabel: plan.label, danger: plan.endCount > 0 },
-      );
-      if (!ok) return;
-    }
+  /** `shown`: the dialog lists what keeps running (see `restartAsk`). */
+  async restart(shown = true): Promise<void> {
+    const ask = restartAsk(this.impact, this.state?.version, shown);
+    if (ask && !(await confirmer.ask(ask.message, { title: ask.title, confirmLabel: ask.confirmLabel, danger: ask.danger }))) return;
     this.actionError = null;
     this.restarting = true;
     try {
@@ -247,7 +272,16 @@ class UpdatesStore {
     } catch (e) {
       this.restarting = false;
       this.actionError = loadErrorText(e);
+      if (!this.open) toasts.error('Couldn’t restart to update', this.actionError);
     }
+  }
+
+  /** The footer button and Otto ▸ Restart to Update to …: count what keeps
+   *  running, confirm once, install + relaunch. A no-op unless one is staged. */
+  async restartNow(): Promise<void> {
+    if (!isTauri || this.restarting || this.state?.phase !== 'staged' || !readyVersion(this.state)) return;
+    await this.loadImpact();
+    await this.restart(false);
   }
 
   /** "Install updates automatically": download + stage in the background. */

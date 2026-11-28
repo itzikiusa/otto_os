@@ -109,6 +109,10 @@ export function handleMenu(id: string): void {
       // and started the check; its result arrives as `otto://update`.
       updates.openDialog();
       break;
+    case 'restart-update':
+      // Otto ▸ Restart to Update to <version> (only while one is staged).
+      void updates.restartNow();
+      break;
   }
 }
 

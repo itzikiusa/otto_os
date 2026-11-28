@@ -32,6 +32,7 @@
   import SidebarMore from './SidebarMore.svelte';
   import { listNav } from '../lib/components/side/listNav';
   import UpdateRow from './UpdateRow.svelte';
+  import UpdateRestart from './UpdateRestart.svelte';
   import { navUsage } from '../lib/stores/navUsage.svelte';
 
   // The collapsed rail mirrors the same resolved module list as the Navigator
@@ -233,6 +234,7 @@
       </button>
     {/if}
     <UpdateRow rail />
+    <UpdateRestart rail />
     <button
       class="rail-btn"
       class:active={router.module === 'walkthroughs'}
