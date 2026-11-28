@@ -12,7 +12,7 @@ import {
   EditorSelection, EditorState, Prec,
   type ChangeSpec, type Extension, type SelectionRange,
 } from '@codemirror/state';
-import { EditorView, keymap, type KeyBinding } from '@codemirror/view';
+import { closeHoverTooltips, EditorView, keymap, type KeyBinding } from '@codemirror/view';
 import type { IdeDiagnostic, IdeGutterItem } from '../api/types.ts';
 import type { IdeEditorSelectionRange } from './cm-ide-git-and-agent.ts';
 import type { RefactorChord } from './cm-ide-lsp-actions.ts';
@@ -306,6 +306,9 @@ export function buildIdeKeymapSpecs(
 
   const runDive = (v: EditorView, mode: 'definition' | 'implementation'): boolean => {
     const cbs = getCallbacks();
+    // The jump may show another file in this view: a hover card left on the old text would be
+    // measured against the new one (RangeError: Invalid position … in document of length …).
+    v.dispatch({ effects: closeHoverTooltips });
     if (mode === 'definition' && !cbs.onDefinitionJump) return false;
     if (mode === 'implementation' && !cbs.onImplementationJump && !cbs.onDefinitionJump) return false;
     if (diveAtPos) {
