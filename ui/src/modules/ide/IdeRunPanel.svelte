@@ -5,8 +5,10 @@
   // `IdeConsoleView` (structured JSON logs, file:line links, wrap, filter). A
   // phone pushes: the tests fill the tool, a tapped test shows the output with
   // "‹ Tests" in the page header (the one Back).
+  import { untrack } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
@@ -34,6 +36,14 @@
   import { ideDevices } from './devices/ideDevicesState.svelte';
   import { planFailedTestDebug, type FailedTestDebugPlan } from './debug/ideFailedTestDebug';
   import { runOutputSeqBase } from './store/ideDebugSnapshotSync';
+  import { ideCoverage } from './store/ideCoverage.svelte';
+  import { coverageTree } from './store/ideCoverageTree';
+  import { api } from '../../lib/api/client';
+  import { toastError } from '../../lib/toastError';
+  import type { IdeTestHistoryResp, IdeTestSession } from '../../lib/api/types';
+
+  /** Runners whose failed tests the daemon can select (`rerun_failed::supports`). */
+  const RERUN_FAILED_RUNNERS = new Set(['go_test', 'cargo_test', 'pytest', 'vitest', 'jest', 'maven']);
 
   let selectedRunId = $state<string | null>(null);
   let filterMode = $state<'all' | 'failed'>('all');
@@ -42,6 +52,9 @@
   let selectedTestKey = $state<string | null>(null);
   let debuggingTestKey = $state<string | null>(null);
   let showTestsPane = $state(true);
+  let listMode = $state<'tests' | 'coverage'>('tests');
+  /** A past session from the test history, shown instead of the run's own results. */
+  let historySession = $state<IdeTestSession | null>(null);
   const phone = $derived(viewport.navDrawer);
   let phoneOpen = $state(false);
 
@@ -51,8 +64,78 @@
     if (id && id !== lastActiveId) {
       lastActiveId = id;
       selectedRunId = id;
+      historySession = null;
     }
   });
+
+  // A coverage run that finished shows its report in the editor (once).
+  let autoLoadedId = '';
+  $effect(() => {
+    const run = ide.activeRun;
+    if (run && run.id !== autoLoadedId && run.status !== 'running' && run.coverage_pct != null) {
+      autoLoadedId = run.id;
+      untrack(() => void ideCoverage.load(run.id, resolveReportPath));
+    }
+  });
+
+  function resolveReportPath(p: string): string {
+    return ide.resolvePath(p);
+  }
+
+  function toggleCoverageView(): void {
+    if (!shownRun) return;
+    listMode = listMode === 'coverage' ? 'tests' : 'coverage';
+    if (listMode === 'coverage') {
+      showTestsPane = true;
+      if (ideCoverage.runId !== shownRun.id) void ideCoverage.load(shownRun.id, resolveReportPath);
+    }
+  }
+
+  function sessionTime(s: IdeTestSession): string {
+    const when = new Date(s.started_at);
+    if (Number.isNaN(when.getTime())) return s.started_at;
+    const today = when.toDateString() === new Date().toDateString();
+    return today ? when.toLocaleTimeString(undefined, { timeStyle: 'short' }) : when.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
+  }
+
+  function sessionResult(s: IdeTestSession): string {
+    const failed = s.tests.filter((t) => t.status === 'failed').length;
+    return `${failed > 0 ? `${failed} failed` : 'passed'} · ${s.tests.length} tests`;
+  }
+
+  async function openHistory(e: MouseEvent): Promise<void> {
+    if (!shownRun) return;
+    const anchor = e.currentTarget as HTMLElement;
+    let sessions: IdeTestSession[];
+    try {
+      sessions = (await api.get<IdeTestHistoryResp>(`/ide/runs/${encodeURIComponent(shownRun.id)}/history`)).sessions;
+    } catch (err) {
+      toastError('Couldn’t load test history', err);
+      return;
+    }
+    if (sessions.length === 0) {
+      ctxMenu.showAt(anchor, [{ label: 'No finished test sessions yet', disabled: true, action: () => {} }]);
+      return;
+    }
+    const current = historySession?.run_id ?? shownRun.id;
+    ctxMenu.showAt(
+      anchor,
+      sessions.map((s) => ({
+        label: sessionTime(s),
+        hint: sessionResult(s),
+        checked: s.run_id === current,
+        action: () => {
+          if (allRuns.some((r) => r.id === s.run_id)) {
+            selectedRunId = s.run_id;
+            historySession = null;
+          } else {
+            historySession = s;
+          }
+          listMode = 'tests';
+        },
+      })),
+    );
+  }
 
   const allRuns = $derived.by((): IdeRunState[] => {
     const cur = ide.activeRun;
@@ -77,7 +160,16 @@
     return { label: 'Stopped', tone: 'neutral', live: false, dot: false };
   });
 
-  const tests = $derived(shownRun?.tests ?? []);
+  const tests = $derived(historySession?.tests ?? shownRun?.tests ?? []);
+  const hasCoverage = $derived(!historySession && shownRun?.coverage_pct != null);
+  const coverageShown = $derived(hasCoverage && listMode === 'coverage');
+  let coverageQuery = $state('');
+  const coverageDirs = $derived(
+    coverageShown && ideCoverage.runId === shownRun?.id && ideCoverage.report ? coverageTree(ideCoverage.report.files, coverageQuery) : [],
+  );
+  const canRerunFailed = $derived(
+    !!shownRun && !historySession && shownRun.status !== 'running' && RERUN_FAILED_RUNNERS.has(shownRun.runner) && ide.hasTarget && !ide.collabIsGuest,
+  );
   const passedCount = $derived(tests.filter((t) => t.status === 'passed').length);
   const failedCount = $derived(tests.filter((t) => t.status === 'failed').length);
   const skippedCount = $derived(tests.filter((t) => t.status === 'skipped').length);
@@ -228,7 +320,10 @@
           dir="ltr"
           aria-label="Select run"
           value={shownRun.id}
-          onchange={(e) => (selectedRunId = (e.currentTarget as HTMLSelectElement).value)}
+          onchange={(e) => {
+            selectedRunId = (e.currentTarget as HTMLSelectElement).value;
+            historySession = null;
+          }}
         >
           {#each allRuns as r (r.id)}
             <option value={r.id}>{r.title} ({r.status})</option>
@@ -240,12 +335,22 @@
 
       <Badge tone={runBadge.tone} label={runBadge.label} dot={runBadge.dot} live={runBadge.live} status={shownRun.status} />
       <Badge tone="neutral" variant="outline" label={shownRun.runner} />
-      {#if shownRun.coverage_summary || shownRun.coverage_pct != null}
-        <Badge
-          tone="info"
-          variant="outline"
-          label={shownRun.coverage_summary || `Coverage ${shownRun.coverage_pct?.toFixed(1)}%`}
-        />
+      {#if historySession}
+        <Badge tone="neutral" variant="outline" label={`History · ${sessionTime(historySession)}`} />
+      {/if}
+      {#if hasCoverage}
+        <button
+          type="button"
+          class="run-pane-toggle"
+          class:is-on={coverageShown}
+          aria-pressed={coverageShown}
+          title={coverageShown ? 'Show the test results' : 'Show the coverage of each file'}
+          onclick={toggleCoverageView}
+          data-testid="ide-run-coverage-toggle"
+        >
+          <Icon name="shield" size={12} />
+          <span>{shownRun.coverage_summary ?? `${shownRun.coverage_pct?.toFixed(1)}% lines`}</span>
+        </button>
       {/if}
 
       {#if tests.length > 0}
@@ -256,12 +361,36 @@
         </span>
       {/if}
 
-      {#if shownRun.duration_ms != null}
-        <span class="run-dur dim">{formatSeconds(shownRun.duration_ms / 1000)}</span>
+      {#if (historySession ?? shownRun).duration_ms != null}
+        <span class="run-dur dim">{formatSeconds(((historySession ?? shownRun).duration_ms ?? 0) / 1000)}</span>
       {/if}
 
       <span class="grow"></span>
 
+      {#if canRerunFailed && failedCount > 0}
+        <button
+          type="button"
+          class="btn small run-compact-btn"
+          title="Run only the {failedCount} failed {failedCount === 1 ? 'test' : 'tests'} again"
+          onclick={() => void ide.rerunFailedTests(shownRun.id)}
+          data-testid="ide-run-rerun-failed"
+        >
+          <Icon name="refresh" size={12} />
+          <span>Rerun Failed</span>
+        </button>
+      {/if}
+      {#if tests.length > 0 || historySession}
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="Test history"
+          title="Test history: the last 10 sessions of this configuration"
+          onclick={(e) => void openHistory(e)}
+          data-testid="ide-run-history"
+        >
+          <Icon name="clock" size={13} />
+        </button>
+      {/if}
       {#if tests.length > 0}
         <button
           type="button"
@@ -342,22 +471,79 @@
     {/if}
 
     <div class="run-flex">
-      <ListDetail module="ide" pane="runTree" name="Tests" open={phoneOpen} onback={() => (phoneOpen = false)} empty={!(tests.length > 0 && showTestsPane)} defaultWidth={320} legacy={{ w: 'otto.ide.runTreeW' }}>
+      <ListDetail module="ide" pane="runTree" name={coverageShown ? 'Coverage' : 'Tests'} open={phoneOpen} onback={() => (phoneOpen = false)} empty={!(showTestsPane && (tests.length > 0 || coverageShown))} defaultWidth={320} legacy={{ w: 'otto.ide.runTreeW' }}>
         {#snippet list()}
-          <ListPane count={tests.length}>
+          <ListPane count={coverageShown ? (ideCoverage.report?.files.length ?? 0) : tests.length}>
             {#snippet searchRow()}
               <div class="input-group">
                 <Icon name="search" size={12} />
-                <input type="search" dir="ltr" aria-label="Filter tests by name" placeholder="Filter tests…" bind:value={query} />
+                {#if coverageShown}
+                  <input type="search" dir="ltr" aria-label="Filter files by path" placeholder="Filter files…" bind:value={coverageQuery} />
+                {:else}
+                  <input type="search" dir="ltr" aria-label="Filter tests by name" placeholder="Filter tests…" bind:value={query} />
+                {/if}
               </div>
             {/snippet}
             {#snippet filterRow()}
-              <div class="segmented" role="group" aria-label="Filter tests by status">
-                <button type="button" aria-pressed={filterMode === 'all'} onclick={() => (filterMode = 'all')}>All</button>
-                <button type="button" aria-pressed={filterMode === 'failed'} onclick={() => (filterMode = 'failed')}>Failed ({failedCount})</button>
-              </div>
+              {#if coverageShown}
+                <button
+                  type="button"
+                  class="btn small ghost"
+                  aria-pressed={ideCoverage.visible}
+                  disabled={!ideCoverage.report}
+                  onclick={() => (ideCoverage.visible = !ideCoverage.visible)}
+                  data-testid="ide-coverage-editor-toggle"
+                >
+                  <Icon name={ideCoverage.visible ? 'eyeOff' : 'eye'} size={12} />
+                  <span>{ideCoverage.visible ? 'Hide in editor' : 'Show in editor'}</span>
+                </button>
+              {:else}
+                <div class="segmented" role="group" aria-label="Filter tests by status">
+                  <button type="button" aria-pressed={filterMode === 'all'} onclick={() => (filterMode = 'all')}>All</button>
+                  <button type="button" aria-pressed={filterMode === 'failed'} onclick={() => (filterMode = 'failed')}>Failed ({failedCount})</button>
+                </div>
+              {/if}
             {/snippet}
-            {#if filteredTests.length === 0}
+            {#if coverageShown}
+              <LoadState
+                what="the coverage report"
+                variant="compact"
+                loading={ideCoverage.runId !== shownRun.id || (!ideCoverage.report && !ideCoverage.loadError)}
+                error={ideCoverage.runId === shownRun.id ? ideCoverage.loadError : null}
+                empty={coverageDirs.length === 0}
+                onretry={() => void ideCoverage.load(shownRun.id, resolveReportPath, true)}
+              >
+                {#snippet emptyView()}<div class="run-filter-empty"><p class="dim">No files match.</p></div>{/snippet}
+                <div role="tree" aria-label="Coverage by file" data-testid="ide-coverage-tree">
+                  {#each coverageDirs as d (d.dir)}
+                    {@const collapsed = Boolean(collapsedSuites[`cov:${d.dir}`])}
+                    <SideRow
+                      tree
+                      title={d.dir}
+                      tip={`${d.dir} — ${d.covered} of ${d.total} lines`}
+                      expanded={!collapsed}
+                      ontoggle={() => toggleSuite(`cov:${d.dir}`)}
+                      onclick={() => toggleSuite(`cov:${d.dir}`)}
+                    >
+                      {#snippet trailing()}{d.pct.toFixed(1)}%{/snippet}
+                    </SideRow>
+                    {#if !collapsed}
+                      {#each d.files as f (f.path)}
+                        <SideRow
+                          tree
+                          depth={1}
+                          title={f.name}
+                          tip={`${f.path} — ${f.covered} of ${f.total} lines`}
+                          onclick={() => void ide.openFile(f.path)}
+                        >
+                          {#snippet trailing()}<span class:run-cnt-bad={f.pct < 50} class:run-cnt-ok={f.pct >= 80}>{f.pct.toFixed(1)}%</span>{/snippet}
+                        </SideRow>
+                      {/each}
+                    {/if}
+                  {/each}
+                </div>
+              </LoadState>
+            {:else if filteredTests.length === 0}
               <div class="run-filter-empty">
                 <p class="dim">No tests match.</p>
                 <button
@@ -449,7 +635,7 @@
                             onclick={() =>
                               ideAgent.attachTestFailure(
                                 t,
-                                (shownRun?.output ?? []).map((line) => stripAnsiCodes(line)),
+                                (historySession ? [] : (shownRun?.output ?? [])).map((line) => stripAnsiCodes(line)),
                                 { openPanel: true },
                               )}
                             data-testid="ide-test-fix-agent"
@@ -470,9 +656,9 @@
         {/snippet}
         <section class="run-log-pane" aria-label="Console output">
         <IdeConsoleView
-          sessionKey={shownRun.id}
-          lines={consoleLines}
-          emptyText={isRunning ? 'Waiting for process output…' : 'Process finished with no console output.'}
+          sessionKey={historySession ? `history:${historySession.run_id}` : shownRun.id}
+          lines={historySession ? [] : consoleLines}
+          emptyText={historySession ? 'Test history keeps the results, not the console output.' : isRunning ? 'Waiting for process output…' : 'Process finished with no console output.'}
         />
         </section>
       </ListDetail>

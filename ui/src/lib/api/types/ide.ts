@@ -573,10 +573,48 @@ export interface IdeStartRunReq {
   confirm_prod_targets?: boolean;
   device_id?: string | null;
   device_platform?: 'ios' | 'android' | null;
+  /** Rerun only the tests this earlier run failed (Go, Cargo, pytest, Vitest, Jest, Maven). */
+  rerun_failed_of?: string | null;
 }
 
 export interface IdeRunResp {
   run: IdeRunState;
+}
+
+/** `GET /ide/runs/{id}/coverage`: a "Run with Coverage" run's merged report. */
+export interface IdeCoverageFile {
+  /** Relative to the target root; absolute when outside it. */
+  path: string;
+  covered: number[];
+  partial: number[];
+  missed: number[];
+}
+
+export interface IdeCoverageReport {
+  pct: number;
+  covered_lines: number;
+  total_lines: number;
+  files: IdeCoverageFile[];
+}
+
+export interface IdeCoverageResp {
+  run_id: string;
+  report: IdeCoverageReport;
+}
+
+/** `GET /ide/runs/{id}/history`: the last 10 test sessions of the run's configuration. */
+export interface IdeTestSession {
+  run_id: string;
+  title: string;
+  runner: string;
+  status: IdeRunStatus;
+  started_at: string;
+  duration_ms?: number | null;
+  tests: IdeTestResult[];
+}
+
+export interface IdeTestHistoryResp {
+  sessions: IdeTestSession[];
 }
 
 // ── DAP Debugger Engine ──────────────────────────────────────────────────────

@@ -28,6 +28,7 @@
   import { ide, type IdeCodeAction, type IdeEditorHandle, type IdeOpenTab, type IdeSymbolNode } from './ideStore.svelte';
   import { ideEditPreview } from './shell/ideEditPreview.svelte';
   import { ideAgent } from './store/ideAgentController.svelte';
+  import { ideCoverage } from './store/ideCoverage.svelte';
   import { ideEditorDebugProps } from './editor/ideEditorDebugBridge';
   import { computeSplitRatioFromKey } from './editor/ideEditorHelpers';
   import { needsGitBaseRead, settledGitBaseDigest } from './editor/ideGitBaseDigest';
@@ -565,6 +566,7 @@
             onRenameSymbol={(ctx) => void ide.openRenameModal(pTab.path, ctx.line, ctx.column, ctx.symbol, ctx.newName)}
             onFormat={() => void ide.formatActiveFile()}
             securityFindings={projectSecurity.problems.filter((item) => item.path === pTab.path)}
+            coverage={ideCoverage.linesFor(pTab.path)}
             onDiagnostics={(diags) => ide.setDiagnostics(pTab.path, diags)}
             onAgentAction={(mode, sel) => {
               if (mode === 'inline') ideAgent.openInlineEdit({ path: pTab.path, ...sel });
@@ -643,6 +645,7 @@
                 onRenameSymbol={(ctx) => void ide.openRenameModal(sTab.path, ctx.line, ctx.column, ctx.symbol, ctx.newName)}
                 onFormat={() => void ide.formatActiveFile(sTab.path)}
                 securityFindings={projectSecurity.problems.filter((item) => item.path === sTab.path)}
+                coverage={ideCoverage.linesFor(sTab.path)}
                 onDiagnostics={(diags) => ide.setDiagnostics(sTab.path, diags)}
                 onAgentAction={(mode, sel) => {
                   if (mode === 'inline') ideAgent.openInlineEdit({ path: sTab.path, ...sel });

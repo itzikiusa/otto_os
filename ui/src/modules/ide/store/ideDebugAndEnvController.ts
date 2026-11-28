@@ -416,13 +416,8 @@ function resolveModuleSdkOverride(host: DebugAndEnvHost, candidatePath?: string 
 
 export async function launchIdeRun(
   host: DebugAndEnvHost,
-  opts: {
-    configId?: string;
-    adhoc?: Partial<IdeRunConfig>;
-    keepTestcontainers?: boolean;
-    coverage?: boolean;
-    confirmProdTargets?: boolean;
-  },
+  // `rerunFailedOf`: run only the tests that run failed.
+  opts: { configId?: string; adhoc?: Partial<IdeRunConfig>; keepTestcontainers?: boolean; coverage?: boolean; confirmProdTargets?: boolean; rerunFailedOf?: string },
   prevPoller: Poller | null,
   prevSseCtl: AbortController | null = null,
 ): Promise<{ poller: Poller | null; sseCtl: AbortController | null }> {
@@ -482,6 +477,7 @@ export async function launchIdeRun(
       skip_tests: host.buildSkipTests,
       offline: host.buildOffline,
       coverage: wantCoverage || undefined,
+      rerun_failed_of: opts.rerunFailedOf,
       ...getIdeMobileRunTarget(),
       ...(opts.confirmProdTargets ? { confirm_prod_targets: true } : {}),
     });

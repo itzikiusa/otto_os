@@ -369,7 +369,27 @@ secret environment variable values stored in the macOS Keychain via
   per test with its time and failure message, instead of the console's one row
   per class. A test run with a filter (`go_test`, `cargo_test`, `zig_test`, `ctest`, `cpp_run`, `meson`, `dotnet_test`, `pytest`,
   `vitest`, `jest`, `playwright`, `karma`, `java_junit`, `maven`, `gradle`) that exits 0 with no tests fails
-  with `No tests matched '<filter>'` instead of showing green.
+  with `No tests matched '<filter>'` instead of showing green. A test run that
+  exits 0 while a test failed fails too.
+- **Rerun Failed** in the Run bar starts the run's configuration again on its
+  failed tests only (`POST /ide/runs` with `rerun_failed_of`): Go `-run
+  '^(TestA|TestB)$'` (a failed subtest reruns its top-level test), Cargo
+  `-- <names> --exact`, pytest `-k`, Vitest/Jest `-t`, Maven
+  `-Dtest=Class#a+b`. Other runners do not offer it. The clock button lists the
+  **test history**: the last 10 finished sessions of the configuration
+  (`GET /ide/runs/{run_id}/history`, in memory, 200 at most). A session no
+  longer kept as a run opens read-only: its tests, no console output.
+- **Run with Coverage** (the Run toolbar ⋯, a folder's menu, ⌘K) reads the
+  report the run wrote — Go `-coverprofile`, lcov (cargo-llvm-cov, pytest-cov,
+  Vitest, Jest), JaCoCo XML (Maven `jacoco:report`, Gradle
+  `jacocoTestReport` with its XML report on) and Cobertura XML (coverage.py
+  `xml`, coverlet) — into green / yellow / red gutter bars (covered, partly
+  covered, not covered) and a per-directory **Coverage** tree in the Run panel
+  (the `% lines` toggle), `GET /ide/runs/{run_id}/coverage`. Only a local
+  target, and only after a coverage run: nothing is parsed from console text.
+  Maven writes no report when a test fails (the build stops before
+  `jacoco:report`); Vitest gets `--coverage.reportOnFailure` and
+  cargo-llvm-cov `--ignore-run-fail`, so they do.
 - A config's `before_launch` hook runs before the program, in its own process
   group, with its stdout/stderr streamed into the Run console. A non-zero exit
   fails the run (`before_launch failed (exit N)`); a hook that never exits
@@ -1095,6 +1115,7 @@ Full schemas and route tables live in [`docs/contracts/api.md`](../contracts/api
   `DELETE /ide/run-configs/{id}`.
 - Run & DAP Debugger: `POST /ide/runs`, `GET /ide/runs/{run_id}`,
   `GET /ide/runs/{run_id}/events`, `POST /ide/runs/{run_id}/stop`,
+  `GET /ide/runs/{run_id}/coverage`, `GET /ide/runs/{run_id}/history`,
   `POST /ide/debug/sessions`,
   `GET /ide/debug/sessions`, `GET /ide/debug/sessions/{id}`,
   `GET /ide/debug/sessions/{id}/events`,

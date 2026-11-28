@@ -50,8 +50,8 @@
   import { ui } from '../stores/ui.svelte';
   import { keyContext } from '../keys';
   import { registerFindProvider } from '../findProviders';
-  import { securityGutter, refreshSecurityGutter } from './cm-security-gutter';
-  const themeCompartment = new Compartment(), securityCompartment = new Compartment();
+  import { securityGutter, refreshSecurityGutter } from './cm-security-gutter'; import { coverageGutter, refreshCoverageGutter, type CoverageLines } from './cm-coverage-gutter';
+  const themeCompartment = new Compartment(), securityCompartment = new Compartment(), coverageCompartment = new Compartment();
   type JumpTarget = { path?: string; line: number; column: number; symbol?: string; originLine?: number; originColumn?: number };
   interface Props {
     path: string; content: string; root: string; language?: string; readOnly?: boolean;
@@ -77,7 +77,7 @@
     onQuickFix?: ((ctx: { line: number; column: number; symbol?: string; clientX?: number; clientY?: number }) => void) | null;
     onRenameSymbol?: ((ctx: { line: number; column: number; symbol: string; newName?: string }) => void) | null;
     onFormat?: (() => void) | null; onToggleBlame?: (() => void) | null;
-    securityFindings?: readonly Pick<IdeDiagnostic, 'line' | 'message'>[]; onDiagnostics?: ((diags: IdeDiagnostic[]) => void) | null;
+    securityFindings?: readonly Pick<IdeDiagnostic, 'line' | 'message'>[]; coverage?: CoverageLines | null; onDiagnostics?: ((diags: IdeDiagnostic[]) => void) | null;
     onAgentAction?: ((mode: 'chat' | 'inline', sel: CmIdeMod.IdeEditorSelectionRange) => void) | null;
     onGoToLine?: (() => void) | null; onPasteFromHistory?: (() => void) | null;
     onOpenLocalHistory?: (() => void) | null; onOpenDepAnalyzer?: (() => void) | null;
@@ -96,7 +96,7 @@
     onCursorChange = null, onDefinitionJump = null, onImplementationJump = null,
     onFindUsages = null, onFileStructure = null, onJumpSymbol = null, onNavigateBack = null, onNavigateForward = null,
     onQuickFix = null, onRenameSymbol = null, onFormat = null, onToggleBlame = null,
-    securityFindings = [], onDiagnostics = null, onAgentAction = null, onGoToLine = null, onPasteFromHistory = null,
+    securityFindings = [], coverage = null, onDiagnostics = null, onAgentAction = null, onGoToLine = null, onPasteFromHistory = null,
     onOpenLocalHistory = null, onOpenDepAnalyzer = null, onOpenManifestIntention = null, onManifestDepsUpdated = null,
   }: Props = $props();
 
@@ -461,7 +461,7 @@
     appliedLangReady = langExt != null || !cmLangPending(langExtOf(filePath, language));
 
     const baseExtensions: Extension[] = [
-      ...(minimal ? [] : [lineNumbers()]), ideBpCompartment.of(buildIdeBpExtIfLoaded(filePath)), securityCompartment.of(securityGutter(securityFindings)), // an IDE file keeps the gutters its language uses
+      ...(minimal ? [] : [lineNumbers()]), ideBpCompartment.of(buildIdeBpExtIfLoaded(filePath)), securityCompartment.of(securityGutter(securityFindings)), coverageCompartment.of(coverageGutter(coverage)), // an IDE file keeps the gutters its language uses
       indentOnInput(), indentCompartment.of(indentExt(filePath)), bracketMatching(),
       ideCompartment.of(buildIdeExtIfLoaded(filePath)),
       ideDepsCompartment.of(ideMode && isIdeManifestPath(filePath) ? coldGutters.deps : []),
@@ -637,7 +637,7 @@
       ];
       if (lsp) effects.push(...[setDiagnostics(kept.state, []).effects ?? []].flat()); // the kept marks belong to the detached LSP plugin
       if (ideMod && isIdeActive()) {
-        effects.push(ideBpCompartment.reconfigure(buildIdeBpExtIfLoaded(toPath)), ideCompartment.reconfigure(buildIdeExtIfLoaded(toPath)), securityCompartment.reconfigure(securityGutter(securityFindings)));
+        effects.push(ideBpCompartment.reconfigure(buildIdeBpExtIfLoaded(toPath)), ideCompartment.reconfigure(buildIdeExtIfLoaded(toPath)), securityCompartment.reconfigure(securityGutter(securityFindings)), coverageCompartment.reconfigure(coverageGutter(coverage)));
       }
       appliedDialect = kept.dialect; appliedLangReady = kept.langReady; appliedLanguage = kept.language;
       if (sqlDialect !== kept.dialect || !kept.langReady || language !== kept.language) {
@@ -729,7 +729,7 @@
   });
   $effect(() => { const v = blameByLine; syncIdeEffect('blame', v != null, (m) => m.setBlameLinesEffect.of(v)); });
   $effect(() => { const b = breakpoints, mu = breakpointsMuted; syncIdeEffect('bp', b.length > 0 || !!onToggleBreakpoint, (m) => m.setBreakpointsEffect.of({ breakpoints: b, muted: mu })); });
-  $effect(() => { const items = securityFindings; untrack(() => refreshSecurityGutter(view, securityCompartment, items)); });
+  $effect(() => { const items = securityFindings, lines = coverage; untrack(() => { refreshSecurityGutter(view, securityCompartment, items); refreshCoverageGutter(view, coverageCompartment, lines); }); });
   $effect(() => { const v = gutterItems; syncIdeEffect('gutter', v.length > 0, (m) => m.setGutterItemsEffect.of(v)); });
   $effect(() => {
     const p = effectivePausedLine, sf = selectedFrameLine, iv = inlineValues, curPath = path;

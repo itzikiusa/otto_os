@@ -602,7 +602,12 @@ class IdeStore {
     const memo = (runId ? this.envState.runLaunchById[runId] : null) ?? this.envState.lastRunLaunch ?? {};
     return this.startRun(memo);
   }
-  async startRun(opts: { configId?: string; adhoc?: Partial<IdeRunConfig>; keepTestcontainers?: boolean; coverage?: boolean; skipProdConfirm?: boolean } = {}): Promise<void> {
+  /** Run `runId`'s configuration again on the tests it failed only. */
+  rerunFailedTests(runId: string): Promise<void> {
+    const memo = this.envState.runLaunchById[runId] ?? this.envState.lastRunLaunch ?? {};
+    return this.startRun({ ...memo, rerunFailedOf: runId });
+  }
+  async startRun(opts: { configId?: string; adhoc?: Partial<IdeRunConfig>; keepTestcontainers?: boolean; coverage?: boolean; skipProdConfirm?: boolean; rerunFailedOf?: string } = {}): Promise<void> {
     const k = `${this.target.kind}:${this.target.connection_id ?? ''}:${this.target.root}`;
     const gate = await (await loadRepoActionsMod()).confirmIdeTargetProdLaunch(this.target, this.projectEnv, opts.skipProdConfirm);
     if (!gate.allowed || `${this.target.kind}:${this.target.connection_id ?? ''}:${this.target.root}` !== k) return;
