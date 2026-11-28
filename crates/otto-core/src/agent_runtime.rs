@@ -34,6 +34,24 @@ use crate::Id;
 /// every spawn: set on every `muse` Otto runs except its update command.
 pub const MUSE_NO_AUTO_UPDATE: (&str, &str) = ("MUSE_NO_AUTO_UPDATE", "1");
 
+/// Whether `cli` has signed in under `home`, as far as its files show. A
+/// non-interactive agy or grok run that finds no login starts the browser
+/// sign-in (agy 1.5: "Headless auth: no valid auth; starting login"), so the
+/// daemon's background runs of them (model list, plan usage) wait for this.
+/// agy keeps its token in the macOS Keychain, with no file to look at: its
+/// map of recent conversations (written by a signed-in turn) stands in for
+/// "signed in here". grok writes `~/.grok/auth.json`. The other CLIs answer a
+/// background run signed out without a prompt.
+pub fn cli_signed_in_here(cli: &str, home: &std::path::Path) -> bool {
+    match cli {
+        "agy" => home
+            .join(".gemini/antigravity-cli/cache/last_conversations.json")
+            .is_file(),
+        "grok" => home.join(".grok/auth.json").is_file(),
+        _ => true,
+    }
+}
+
 /// The agent CLIs the structured runtime can drive (distinct from the PTY
 /// provider registry): `claude` over the Agent SDK's stream-json control
 /// protocol, `codex` over `codex app-server`, `gemini` (`gemini --acp`) and

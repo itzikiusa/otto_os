@@ -46,6 +46,9 @@ pub struct ModelProbe {
     /// Extra `CLAUDE_CONFIG_DIR` roots configured/inferred for enabled
     /// Claude-family custom providers (e.g. `~/.claude-work`).
     pub claude_config_dirs: Vec<PathBuf>,
+    /// The HOME the CLIs run under: agy and grok are asked only when they
+    /// signed in there ([`otto_core::agent_runtime::cli_signed_in_here`]).
+    pub home: PathBuf,
 }
 
 impl ModelProbe {
@@ -70,6 +73,7 @@ impl ModelProbe {
             muse_program: program_of("muse"),
             families,
             claude_config_dirs: Vec::new(),
+            home: PathBuf::new(),
         }
     }
 
@@ -85,9 +89,10 @@ impl ModelProbe {
         let names = reg.names();
         let specs =
             crate::tool_probe::tool_specs(names.iter().map(|n| (n.as_str(), reg.program_for(n))));
-        Self::from_tool_specs(reg.model_families(), &specs).with_claude_config_dirs(
-            reg.active_claude_config_dirs(&otto_transcript::roots::home_dir()),
-        )
+        let home = otto_transcript::roots::home_dir();
+        let probe = Self::from_tool_specs(reg.model_families(), &specs)
+            .with_claude_config_dirs(reg.active_claude_config_dirs(&home));
+        Self { home, ..probe }
     }
 }
 
@@ -307,17 +312,18 @@ async fn discover_models_with_status(
         let pi_program = probe.pi_program.clone();
         let muse_program = probe.muse_program.clone();
         let claude_dirs = probe.claude_config_dirs.clone();
+        let signed_in = otto_core::agent_runtime::cli_signed_in_here(&family, &probe.home);
         tasks.push(tokio::spawn(async move {
             let (models, incomplete) = match family.as_str() {
                 "claude" => (discover_claude_models(&home, &claude_dirs).await, false),
                 "codex" => (discover_codex_models(&codex_home).await, false),
                 "agy" => {
-                    let prog = resolve_cli_program(agy_program).await;
+                    let prog = resolve_cli_program(agy_program.filter(|_| signed_in)).await;
                     discover_agy_models_with_status(prog.as_deref()).await
                 }
                 "gemini" => (fallback_gemini_models(), false),
                 "grok" => {
-                    let prog = resolve_cli_program(grok_program).await;
+                    let prog = resolve_cli_program(grok_program.filter(|_| signed_in)).await;
                     let m = discover_grok_models(prog.as_deref()).await;
                     let inc = prog.is_some() && m.is_empty();
                     (m, inc)

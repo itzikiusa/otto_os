@@ -262,6 +262,7 @@ pub async fn probe_catalog_cli(
     provider: &str,
     program: &str,
     budget: Duration,
+    home: &std::path::Path,
 ) -> Option<Result<Vec<(String, String)>, String>> {
     if provider == "muse" {
         let models = super::run_muse_model_list(program, budget)
@@ -272,6 +273,9 @@ pub async fn probe_catalog_cli(
             Ok(m) => Ok(m.into_iter().map(|m| (m.id, m.label)).collect()),
             Err(e) => Err(e),
         });
+    }
+    if !otto_core::agent_runtime::cli_signed_in_here(provider, home) {
+        return Some(Err(format!("{provider}: not signed in")));
     }
     let args: &[&str] = match provider {
         "agy" | "grok" | "opencode" => &["models"],
@@ -342,6 +346,34 @@ mod tests {
         for p in ["claude", "codex", "agy", "gemini", "grok"] {
             assert!(catalog_scrape_target(p).is_some(), "missing scrape for {p}");
         }
+    }
+
+    /// Signed out, agy and grok start a browser sign-in from a background run:
+    /// the catalog refresher never runs them there. The fake records any run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn catalog_never_runs_signed_out_agy_or_grok() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let fake = dir.path().join("fake-cli");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for provider in ["agy", "grok"] {
+            let got = probe_catalog_cli(
+                provider,
+                fake.to_str().unwrap(),
+                Duration::from_secs(5),
+                &dir.path().join("home"),
+            )
+            .await;
+            assert!(matches!(got, Some(Err(_))), "{provider}: {got:?}");
+        }
+        assert!(!ran.exists(), "ran: {:?}", std::fs::read_to_string(&ran));
     }
 
     #[test]

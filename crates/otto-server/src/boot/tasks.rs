@@ -197,10 +197,11 @@ fn spawn_boot_warmups(ctx: &ServerCtx) -> Vec<tokio::task::JoinHandle<()>> {
                 .map(|name| (name.as_str(), manager.providers().program_for(name))),
         );
         let probe = otto_sessions::provider_models::ModelProbe::for_registry(manager.providers());
+        let home = otto_transcript::roots::home_dir();
         let _ = tokio::join!(
             otto_sessions::tool_probe::probe_tools_cached(specs),
             otto_sessions::provider_models::probe_provider_models_cached(&probe),
-            otto_usage::limits::refresh_cli_limits(|p| manager
+            otto_usage::limits::refresh_cli_limits(&home, |p| manager
                 .providers()
                 .resolved_family_program(p)),
         );

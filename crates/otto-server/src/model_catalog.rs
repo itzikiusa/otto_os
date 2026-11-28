@@ -94,7 +94,10 @@ pub async fn refresh_provider(ctx: &ServerCtx, provider: &str) {
 
     for source in ["cli", "scrape", "catalog"] {
         let attempt = match source {
-            "cli" => probe_catalog_cli(provider, &program, FETCH_TIMEOUT).await,
+            "cli" => {
+                let home = otto_transcript::roots::home_dir();
+                probe_catalog_cli(provider, &program, FETCH_TIMEOUT, &home).await
+            }
             "scrape" => docs_scrape(provider).await,
             _ => Some(catalog_fallback(provider).await),
         };

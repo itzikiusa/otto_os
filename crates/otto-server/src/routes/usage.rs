@@ -450,7 +450,10 @@ pub async fn limits(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<otto_usage::limits::LimitsResp>> {
     if user.is_root {
-        otto_usage::limits::refresh_cli_limits(|p| enabled_provider_program(&ctx.manager, p)).await;
+        otto_usage::limits::refresh_cli_limits(&otto_transcript::roots::home_dir(), |p| {
+            enabled_provider_program(&ctx.manager, p)
+        })
+        .await;
     }
     let active = active_limit_providers(&ctx.manager);
     let l = otto_usage::limits::remaining_limits_filtered(

@@ -558,6 +558,12 @@ ClickHouse: the numbers come from files the CLIs already write, read on demand
 | Grok (root, when a `grok` provider is set up) | Nothing on disk. Otto starts `grok agent stdio` and asks the ACP `_x.ai/billing` extension after `initialize` — no session, no prompt. | One `Weekly`/`Monthly` window from the current billing period's credit use, plan = subscription tier; `Unknown` for an API-key login. |
 | Muse Code (root, when `muse` is installed and enabled) | Nothing Otto reads on disk. Otto runs `muse usage --json` (no model turn). | A `Session` window (its own length) and a `Weekly` window from `usedPercent` / `resetsAtMs`, plan = tier; `Unknown` with Muse's reason ("not logged in: run `muse login` first", or no usage in the window yet). |
 
+Signed out, agy and grok open a browser sign-in from a run like these, so Otto
+asks them only once they have signed in under the daemon's HOME: agy once
+`~/.gemini/antigravity-cli/cache/last_conversations.json` exists (agy keeps its
+token in the Keychain; that file appears after its first signed-in turn), grok
+once `~/.grok/auth.json` exists. The same rule holds for their model lists.
+
 Root also sees the machine's default CLI homes; everyone sees their own
 subscription profiles (Settings ▸ Providers). **Freshness:** a reading older
 than 30 min is marked **Stale** and every percent on it carries its age ("8% left

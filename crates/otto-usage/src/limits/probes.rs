@@ -91,11 +91,13 @@ pub(crate) fn readings() -> Readings {
 /// Make sure each installed CLI (`program(name)` is `Some`) has an answer: a
 /// cold probe waits briefly (`COLD_INLINE_BUDGET`) and otherwise finishes in
 /// the background; an expired one refreshes in the background immediately.
-pub async fn refresh(program: impl Fn(&str) -> Option<String>) {
+pub async fn refresh(home: &std::path::Path, program: impl Fn(&str) -> Option<String>) {
     let now = Utc::now();
     let mut handles = Vec::new();
     for cli in ProbedCli::ALL {
-        let Some(program) = program(cli.name()) else {
+        let Some(program) = program(cli.name())
+            .filter(|_| otto_core::agent_runtime::cli_signed_in_here(cli.name(), home))
+        else {
             continue;
         };
         let held = readings().get(cli.name()).map(|r| r.taken_at);
@@ -625,6 +627,25 @@ mod tests {
         std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p.display().to_string()
+    }
+
+    /// Signed out, agy and grok start a browser sign-in from a background run:
+    /// `refresh` never runs them there. The fake records any run.
+    #[tokio::test]
+    async fn refresh_never_runs_signed_out_agy_or_grok() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let fake = script(
+            dir.path(),
+            "cli",
+            &format!("echo \"$*\" >> '{}'", ran.display()),
+        );
+        refresh(&dir.path().join("home"), |cli| {
+            (cli != "muse").then(|| fake.clone())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!ran.exists(), "ran: {:?}", std::fs::read_to_string(&ran));
     }
 
     #[tokio::test]
