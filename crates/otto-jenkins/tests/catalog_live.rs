@@ -124,8 +124,10 @@ async fn the_catalogue_comes_from_the_controller_and_is_cached() {
         serde_json::to_vec(&cat).unwrap().len() / 1024
     );
 
+    let url = cat.origin.url.as_str();
+    assert!(url.ends_with(":18080/"), "{url}");
     let dir = tempfile::tempdir().unwrap();
-    let first = catalog::ensure(Ok(c), "ctl-1", "sandbox", dir.path(), false, now).await;
+    let first = catalog::ensure(Ok(c), "ctl-1", "sandbox", url, dir.path(), false, now).await;
     assert_eq!(
         (first.source.as_str(), first.changed, first.error.as_deref()),
         ("controller", true, None)
@@ -140,17 +142,31 @@ async fn the_catalogue_comes_from_the_controller_and_is_cached() {
         Err("offline".into()),
         "ctl-1",
         "sandbox",
+        url,
         dir.path(),
         false,
         now + 3600,
     )
     .await;
     assert_eq!((cached.error, cached.checked_at), (None, Some(now * 1000)));
+    // A controller moved to another URL is asked again at once.
+    let moved = catalog::ensure(
+        Err("offline".into()),
+        "ctl-1",
+        "sandbox",
+        "http://127.0.0.1:18099/",
+        dir.path(),
+        false,
+        now + 3600,
+    )
+    .await;
+    assert_eq!(moved.error.as_deref(), Some("offline"));
     // …after it, a controller that cannot be asked leaves the cache in place.
     let stale = catalog::ensure(
         Err("offline".into()),
         "ctl-1",
         "sandbox",
+        url,
         dir.path(),
         false,
         now + 7 * 3600,
@@ -165,6 +181,7 @@ async fn the_catalogue_comes_from_the_controller_and_is_cached() {
         reader().await.ok_or("down".to_string()),
         "ctl-1",
         "sandbox",
+        url,
         dir.path(),
         true,
         now + 8 * 3600,
@@ -188,6 +205,7 @@ async fn write_the_bundled_baseline() {
     check(&cat);
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     cat.origin.kind = "baseline".into();
+    cat.origin.url.clear();
     cat.origin.plugins = std::fs::read_to_string(root.join("dev/jenkins-sandbox/plugins.txt"))
         .unwrap()
         .lines()

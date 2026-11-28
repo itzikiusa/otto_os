@@ -105,6 +105,9 @@ pub struct Origin {
     pub kind: String,
     /// The controller's name in Otto (`baseline`: the sandbox it was made on).
     pub name: String,
+    /// The controller's URL when it was fetched (a changed URL refetches).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
     /// Jenkins' version (`X-Jenkins`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub jenkins: String,
@@ -303,6 +306,7 @@ async fn directives(c: &JenkinsClient) -> JResult<Directives> {
 
 /// Fetch a catalogue from the controller (three pages and eight linter calls).
 pub async fn fetch(c: &JenkinsClient, controller_name: &str, now: i64) -> JResult<Catalog> {
+    let url = c.url("").map(|u| u.to_string()).unwrap_or_default();
     let gdsl = pipeline::gdsl(c).await?;
     let reference = c.get("pipeline-syntax/html").await?;
     let globals_page = c.get("pipeline-syntax/globals").await?.text();
@@ -311,6 +315,7 @@ pub async fn fetch(c: &JenkinsClient, controller_name: &str, now: i64) -> JResul
         origin: Origin {
             kind: "controller".into(),
             name: controller_name.to_string(),
+            url,
             jenkins: reference
                 .header("x-jenkins")
                 .unwrap_or_default()
@@ -402,12 +407,13 @@ fn meta(cat: &Catalog, changed: bool, error: Option<String>) -> CatalogMeta {
 }
 
 /// Make sure the controller's catalogue is cached and at most [`CHECK_EVERY`]
-/// old (`refresh`: ask now). A controller that cannot be asked leaves the
+/// old (`refresh`: ask now; a renamed or moved controller is asked again). A controller that cannot be asked leaves the
 /// cache as it is; the answer then names what the editor falls back to.
 pub async fn ensure(
     c: Result<JenkinsClient, String>,
     controller_id: &str,
     controller_name: &str,
+    controller_url: &str,
     root: &Path,
     refresh: bool,
     now: i64,
@@ -420,6 +426,7 @@ pub async fn ensure(
         !refresh
             && now - o.checked_at < CHECK_EVERY.as_secs() as i64
             && o.origin.name == controller_name
+            && o.origin.url == controller_url
     }) {
         return meta(old, false, None);
     }
@@ -505,6 +512,7 @@ async fn catalog_route<S: JenkinsCtx>(
             client,
             &id,
             &ctl.name,
+            &ctl.url,
             &root,
             q.refresh.unwrap_or(false),
             now,

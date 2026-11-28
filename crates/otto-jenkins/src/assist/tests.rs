@@ -334,6 +334,7 @@ fn a_cached_controller_catalogue_replaces_the_baseline() {
     cat.origin = catalog::Origin {
         kind: "controller".into(),
         name: "sandbox".into(),
+        url: String::new(),
         jenkins: "2.580.3".into(),
         plugins: vec![],
     };

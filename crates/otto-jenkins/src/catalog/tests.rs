@@ -120,6 +120,7 @@ async fn without_a_cache_or_a_controller_the_baseline_is_named() {
         Err("Jenkins is unreachable.".into()),
         "ctl-1",
         "ci",
+        "http://ci/",
         dir.path(),
         false,
         1_000,
