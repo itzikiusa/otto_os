@@ -1,0 +1,1 @@
+Prints a greeting. Usage: <code>sayHello('hi')</code>.
