@@ -719,7 +719,8 @@
   }
   /* The one row look (app.css .side-row): selected = tint + bold name, focus = inset ring. */
   .node.selected {
-    background: var(--accent-soft);
+    background: var(--sel-fill);
+    box-shadow: var(--sel-edge);
   }
   .node.selected .nl-text { font-weight: 600; }
   .node:focus-visible {
@@ -905,7 +906,8 @@
     cursor: pointer;
   }
   .hit.selected {
-    background: var(--accent-soft);
+    background: var(--sel-fill);
+    box-shadow: var(--sel-edge);
     color: var(--text);
   }
   .hit:hover {
