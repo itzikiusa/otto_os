@@ -406,6 +406,8 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
     capabilities: (defaults) => ({
       ...defaults,
       window: { ...defaults?.window, workDoneProgress: true },
+      // rust-analyzer makes its usage lenses only for a client that can show references.
+      experimental: { ...defaults?.experimental, commands: { commands: ['rust-analyzer.showReferences'] } },
       // A command-only code action's edit comes back as `workspace/applyEdit` (a new file as `create`).
       workspace: { ...defaults?.workspace, inlayHint: { refreshSupport: true }, codeLens: { refreshSupport: true }, applyEdit: true, workspaceEdit: { documentChanges: true, resourceOperations: ['create'] } },
       textDocument: {
