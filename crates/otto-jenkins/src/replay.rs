@@ -1,0 +1,684 @@
+//! "Try on controller (Replay)…" (design §4 layer 3 subset, decisions 6c and
+//! 8): which job's build an edited Jenkinsfile replays against, what the
+//! confirmation shows (the script of that build, and the steps of the edited
+//! script that reach outside — deploy / publish / push / credentials /
+//! input), and the replay itself.
+//!
+//! * `GET …/replay-targets?remote=&branch=` (View): every Pipeline job with a
+//!   build, and the default — the one job whose last build checked out the
+//!   project's git remote (for a multibranch project: the job of the current
+//!   branch). None or several: the person picks.
+//! * `POST …/replay/preview` (Edit): the base build's script, whether the
+//!   controller's user may replay it (and why not), the deploy markers and
+//!   the controller's lint errors of the edited script.
+//! * `POST …/replay` (Edit): confirmed like Build (`confirm_name` = the job's
+//!   full name, typed on prod; an agent session's credential is refused),
+//!   linted first (a Declarative script the linter refuses is never posted),
+//!   audited as `jenkins.replay`; answers the replayed build's queue item or
+//!   number (Jenkins' `replay/run` answers only a redirect to the job).
+
+use std::time::Duration;
+
+use axum::extract::{Path, Query, State};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use otto_core::auth::AuthUser;
+use otto_core::{Error, Id};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::actions;
+use crate::client::{job_path, JResult, JenkinsClient, JenkinsError};
+use crate::console::check_confirm;
+use crate::controllers;
+use crate::dsl::{self, Call, Expr, PipelineKind, Span};
+use crate::http::{audit, ApiResult};
+use crate::pipeline::{self, LintError};
+use crate::JenkinsCtx;
+
+pub fn router<S: JenkinsCtx>() -> Router<S> {
+    Router::new()
+        .route(
+            "/jenkins/controllers/{id}/replay-targets",
+            get(targets::<S>),
+        )
+        .route(
+            "/jenkins/controllers/{id}/replay/preview",
+            post(preview::<S>),
+        )
+        .route("/jenkins/controllers/{id}/replay", post(run::<S>))
+}
+
+// ---- which build ----
+
+/// A git remote as a comparable key: `git@host:a/b.git`,
+/// `https://user@host/a/b` and `ssh://git@host/a/b.git/` → `host/a/b`.
+pub fn normalize_remote(url: &str) -> String {
+    let u = url.trim().to_ascii_lowercase();
+    let scp = !u.contains("://");
+    let rest = u.split_once("://").map_or(u.as_str(), |(_, r)| r);
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
+    let rest = if scp {
+        rest.replacen(':', "/", 1)
+    } else {
+        rest.to_string()
+    };
+    // A port is not part of the repository (ssh://host:22/x vs host:x).
+    let rest = match rest.split_once('/') {
+        Some((host, path)) => format!("{}/{path}", host.split(':').next().unwrap_or(host)),
+        None => rest,
+    };
+    let rest = rest.trim_end_matches('/');
+    rest.strip_suffix(".git").unwrap_or(rest).to_string()
+}
+
+/// A branch job's name is URL-encoded (`feature%2Fx`).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16);
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if let (b'%', Some(Some(hi)), Some(Some(lo))) = (
+            b[i],
+            b.get(i + 1).map(|&c| hex(c)),
+            b.get(i + 2).map(|&c| hex(c)),
+        ) {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A Pipeline job an edited Jenkinsfile can replay against.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReplayJob {
+    pub job: String,
+    /// The branch of a multibranch project's job (decoded: `feature/x`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub last_build: u64,
+    /// Its last build checked out the project's remote.
+    pub matches: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReplayTargets {
+    /// Matching jobs first, then every other Pipeline job with a build.
+    pub jobs: Vec<ReplayJob>,
+    /// The job to preselect; `None` = ask.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// How the default was found, or why the person has to pick.
+    pub why: String,
+}
+
+const TARGETS_TREE: &str = "jobs[name,_class,lastBuild[number,actions[remoteUrls]],\
+    jobs[name,_class,lastBuild[number,actions[remoteUrls]],\
+    jobs[name,_class,lastBuild[number,actions[remoteUrls]]]]]";
+
+/// Pipeline jobs, their last build and the remotes it checked out (three
+/// levels: folder → multibranch → branch), in one request.
+pub async fn replay_targets(
+    c: &JenkinsClient,
+    remote: Option<&str>,
+    branch: Option<&str>,
+) -> JResult<ReplayTargets> {
+    let v: Value = c.get_json(&format!("api/json?tree={TARGETS_TREE}")).await?;
+    Ok(pick_targets(&v, remote, branch))
+}
+
+fn collect(
+    list: &Value,
+    prefix: &str,
+    in_multibranch: bool,
+    out: &mut Vec<(ReplayJob, Vec<String>)>,
+) {
+    for j in list.as_array().into_iter().flatten() {
+        let name = j.get("name").and_then(Value::as_str).unwrap_or_default();
+        let full = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let class = j.get("_class").and_then(Value::as_str).unwrap_or_default();
+        if class.ends_with(".WorkflowJob") {
+            let Some(last) = j.pointer("/lastBuild/number").and_then(Value::as_u64) else {
+                continue;
+            };
+            let remotes = j
+                .pointer("/lastBuild/actions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.get("remoteUrls").and_then(Value::as_array))
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(normalize_remote)
+                .collect();
+            let branch = in_multibranch.then(|| percent_decode(name));
+            out.push((
+                ReplayJob {
+                    job: full,
+                    branch,
+                    last_build: last,
+                    matches: false,
+                },
+                remotes,
+            ));
+        } else if let Some(children) = j.get("jobs") {
+            collect(
+                children,
+                &full,
+                class.ends_with(".WorkflowMultiBranchProject"),
+                out,
+            );
+        }
+    }
+}
+
+fn pick_targets(root: &Value, remote: Option<&str>, branch: Option<&str>) -> ReplayTargets {
+    let mut all = Vec::new();
+    collect(
+        root.get("jobs").unwrap_or(&Value::Null),
+        "",
+        false,
+        &mut all,
+    );
+    let want = remote.map(normalize_remote).filter(|r| !r.is_empty());
+    let mut jobs: Vec<ReplayJob> = all
+        .into_iter()
+        .map(|(mut j, remotes)| {
+            j.matches = want.as_ref().is_some_and(|w| remotes.contains(w));
+            j
+        })
+        .collect();
+    jobs.sort_by_key(|j| !j.matches);
+    let Some(want) = want else {
+        return ReplayTargets {
+            jobs,
+            default: None,
+            why:
+                "This file has no git remote, so Otto can't tell which job builds it: pick the job."
+                    .into(),
+        };
+    };
+    let matching: Vec<&ReplayJob> = jobs.iter().filter(|j| j.matches).collect();
+    // A multibranch project's job of the current branch is the most specific.
+    let on_branch: Vec<&ReplayJob> = matching
+        .iter()
+        .copied()
+        .filter(|j| j.branch.is_some() && j.branch.as_deref() == branch)
+        .collect();
+    let fit = if on_branch.is_empty() {
+        matching
+            .iter()
+            .copied()
+            .filter(|j| j.branch.is_none())
+            .collect()
+    } else {
+        on_branch
+    };
+    let (default, why) = match fit.as_slice() {
+        [one] => (
+            Some(one.job.clone()),
+            match &one.branch {
+                Some(b) => format!(
+                    "{} builds branch {b} of {want}; its last build is #{}.",
+                    one.job, one.last_build
+                ),
+                None => format!(
+                    "The last build of {} (#{}) checked out {want}.",
+                    one.job, one.last_build
+                ),
+            },
+        ),
+        [] if matching.is_empty() => (
+            None,
+            format!("No job's last build checked out {want}: pick the job to replay against."),
+        ),
+        [] => (
+            None,
+            format!(
+                "{} jobs build {want}, none of them branch {}: pick one.",
+                matching.len(),
+                branch.unwrap_or("?")
+            ),
+        ),
+        many => (None, format!("{} jobs build {want}: pick one.", many.len())),
+    };
+    ReplayTargets { jobs, default, why }
+}
+
+#[derive(Deserialize)]
+struct TargetsQ {
+    remote: Option<String>,
+    branch: Option<String>,
+}
+
+async fn targets<S: JenkinsCtx>(
+    State(ctx): State<S>,
+    Path(id): Path<Id>,
+    Query(q): Query<TargetsQ>,
+) -> ApiResult<Json<ReplayTargets>> {
+    let ctl = controllers::get(&ctx.pool(), &id).await?;
+    let c = controllers::client_for(&ctx, &ctl).await?;
+    let branch = q.branch.as_deref().filter(|b| !b.is_empty());
+    Ok(Json(replay_targets(&c, q.remote.as_deref(), branch).await?))
+}
+
+// ---- what reaches outside ----
+
+/// A step of the script that reaches outside the build: a person should know
+/// before a Replay with real agents and real credentials runs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeployMarker {
+    /// 1-based line of the step (of the matching line inside a shell script).
+    pub line: u32,
+    /// The innermost enclosing `stage('…')`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// `deploy`, `publish`, `credentials` or `input`.
+    pub kind: &'static str,
+    /// What was found ("kubectl apply -f k8s/", "withCredentials(demo-token)").
+    pub text: String,
+}
+
+/// Shell commands that deploy or publish (design §4 layer 3's list, plus
+/// the common publish commands). Matched as consecutive words.
+const SHELL_MARKERS: &[(&[&str], &str)] = &[
+    (&["kubectl", "apply"], "deploy"),
+    (&["kubectl", "set", "image"], "deploy"),
+    (&["kubectl", "rollout", "restart"], "deploy"),
+    (&["helm", "upgrade"], "deploy"),
+    (&["helm", "install"], "deploy"),
+    (&["terraform", "apply"], "deploy"),
+    (&["tofu", "apply"], "deploy"),
+    (&["argocd", "app", "sync"], "deploy"),
+    (&["aws", "ecs", "update-service"], "deploy"),
+    (&["docker", "push"], "publish"),
+    (&["helm", "push"], "publish"),
+    (&["git", "push"], "publish"),
+    (&["npm", "publish"], "publish"),
+    (&["mvn", "deploy"], "publish"),
+    (&["./mvnw", "deploy"], "publish"),
+    (&["gradle", "publish"], "publish"),
+    (&["./gradlew", "publish"], "publish"),
+];
+
+/// Steps that bind credentials (Jenkins masks them; the build can use them).
+const CREDENTIAL_STEPS: &[&str] = &[
+    "withCredentials",
+    "credentials",
+    "sshagent",
+    "withAWS",
+    "withKubeConfig",
+    "withDockerRegistry",
+    "withRegistry",
+];
+const SHELL_STEPS: &[&str] = &["sh", "bat", "powershell", "pwsh"];
+const MARKER_TEXT_MAX: usize = 160;
+
+fn short(s: &str) -> String {
+    let s = s.trim();
+    match s.char_indices().nth(MARKER_TEXT_MAX) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+/// The words of a shell line, a path stripped from the command
+/// (`/usr/local/bin/helm` → `helm`, but `./gradlew` stays).
+fn shell_marker(line: &str) -> Option<&'static str> {
+    let words: Vec<&str> = line
+        .split(|c: char| {
+            c.is_whitespace()
+                || c == ';'
+                || c == '&'
+                || c == '|'
+                || c == '('
+                || c == '\''
+                || c == '"'
+        })
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            if w.starts_with("./") {
+                w
+            } else {
+                w.rsplit('/').next().unwrap_or(w)
+            }
+        })
+        .collect();
+    SHELL_MARKERS.iter().find_map(|(seq, kind)| {
+        words
+            .windows(seq.len())
+            .any(|win| win == *seq)
+            .then_some(*kind)
+    })
+}
+
+/// The credential ids a credentials step names (`credentialsId: 'x'`,
+/// `credentials('x')`, `sshagent(['x'])`).
+fn credential_ids(call: &Call, text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut walk = |e: &Expr| collect_cred_ids(e, text, &mut ids);
+    for a in &call.args {
+        walk(&a.value);
+    }
+    ids.dedup();
+    ids
+}
+
+fn collect_cred_ids(e: &Expr, text: &str, ids: &mut Vec<String>) {
+    match e {
+        Expr::Str(s) => ids.push(s.value(text).to_string()),
+        Expr::List { items, .. } => items.iter().for_each(|i| collect_cred_ids(i, text, ids)),
+        Expr::Call(c) => {
+            for a in &c.args {
+                if a.name.as_deref().is_none_or(|n| n == "credentialsId") {
+                    collect_cred_ids(&a.value, text, ids);
+                }
+            }
+        }
+        Expr::Map { entries, .. } => entries
+            .iter()
+            .filter(|a| a.name.as_deref() == Some("credentialsId"))
+            .for_each(|a| collect_cred_ids(&a.value, text, ids)),
+        _ => {}
+    }
+}
+
+/// Every step of `text` that deploys, publishes, binds credentials or waits
+/// for a person, in source order, each with its stage.
+pub fn deploy_markers(text: &str) -> Vec<DeployMarker> {
+    let parsed = dsl::parse(text);
+    let mut stages: Vec<(Span, String)> = Vec::new();
+    let mut found: Vec<(usize, &'static str, String)> = Vec::new();
+    parsed.for_each_call(&mut |c| {
+        let name = c.name.as_str();
+        if name == "stage" {
+            if let Some(s) = c.first_string() {
+                stages.push((c.span, s.value(text).to_string()));
+            }
+        } else if SHELL_STEPS.contains(&name) && c.receiver.is_none() {
+            let script = c.first_string().or_else(|| match c.named("script") {
+                Some(Expr::Str(s)) => Some(s),
+                _ => None,
+            });
+            if let Some(s) = script {
+                let mut at = s.inner.start;
+                for line in s.inner.of(text).split('\n') {
+                    if let Some(kind) = shell_marker(line) {
+                        found.push((at, kind, short(line)));
+                    }
+                    at += line.len() + 1;
+                }
+            }
+        } else if name == "push" && c.receiver.is_some() {
+            // docker.image('x').push() / app.push('latest')
+            found.push((c.span.start, "publish", short(c.span.of(text))));
+        } else if CREDENTIAL_STEPS.contains(&name) {
+            let ids = credential_ids(c, text);
+            let what = if ids.is_empty() {
+                name.to_string()
+            } else {
+                format!("{name}({})", ids.join(", "))
+            };
+            found.push((c.span.start, "credentials", what));
+        } else if name == "input" && c.receiver.is_none() {
+            let msg = c
+                .first_string()
+                .or_else(|| match c.named("message") {
+                    Some(Expr::Str(s)) => Some(s),
+                    _ => None,
+                })
+                .map(|s| s.value(text).to_string());
+            found.push((
+                c.span.start,
+                "input",
+                short(&format!("input: {}", msg.unwrap_or_default())),
+            ));
+        }
+    });
+    found
+        .into_iter()
+        .map(|(at, kind, what)| DeployMarker {
+            line: parsed.line_col(at).0,
+            stage: stages
+                .iter()
+                .filter(|(span, _)| span.contains(at))
+                .min_by_key(|(span, _)| span.end - span.start)
+                .map(|(_, n)| n.clone()),
+            kind,
+            text: what,
+        })
+        .collect()
+}
+
+// ---- preview and replay ----
+
+#[derive(Debug, Deserialize)]
+pub struct PreviewReq {
+    pub job: String,
+    pub number: u64,
+    /// The edited script; absent: the base build's own.
+    #[serde(default)]
+    pub script: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReplayPreview {
+    /// The controller's user may replay this build.
+    pub can_replay: bool,
+    /// Why not, with the next step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The Jenkins user the replay runs as.
+    pub user: String,
+    /// The script the base build ran (empty without Run/Replay).
+    pub base_script: String,
+    /// Library scripts Jenkins also loaded (replayed unchanged).
+    pub loaded_scripts: Vec<String>,
+    pub markers: Vec<DeployMarker>,
+    /// The controller's Declarative linter on the edited script (empty for a
+    /// Scripted one, which it cannot check).
+    pub lint_errors: Vec<LintError>,
+}
+
+fn no_replay_reason(user: &str, job: &str) -> String {
+    format!(
+        "\"{user}\" may rebuild {job} but not replay it (Run/Replay permission). Ask a Jenkins admin for it, or rebuild instead."
+    )
+}
+
+/// The Declarative linter's errors (none for a Scripted script).
+async fn lint_errors(c: &JenkinsClient, script: &str) -> JResult<Vec<LintError>> {
+    if dsl::parse(script).kind() != PipelineKind::Declarative {
+        return Ok(Vec::new());
+    }
+    Ok(pipeline::lint(c, script).await?.errors)
+}
+
+async fn preview<S: JenkinsCtx>(
+    State(ctx): State<S>,
+    Path(id): Path<Id>,
+    Json(req): Json<PreviewReq>,
+) -> ApiResult<Json<ReplayPreview>> {
+    let ctl = controllers::get(&ctx.pool(), &id).await?;
+    let c = controllers::client_for(&ctx, &ctl).await?;
+    let user = c.username().to_string();
+    let form = match actions::replay_form(&c, &req.job, req.number).await {
+        Ok(f) => f,
+        // The replay page is 404 for a user with neither Replay nor Build.
+        Err(JenkinsError::NotFound(_)) => actions::ReplayForm {
+            can_replay: false,
+            main_script: String::new(),
+            loaded_scripts: Vec::new(),
+        },
+        Err(e) => return Err(e.into()),
+    };
+    let reason = (!form.can_replay).then(|| no_replay_reason(&user, &req.job));
+    let script = req.script.as_deref().unwrap_or(&form.main_script);
+    let lint = if req.script.is_some() {
+        lint_errors(&c, script).await?
+    } else {
+        Vec::new()
+    };
+    Ok(Json(ReplayPreview {
+        can_replay: form.can_replay,
+        reason,
+        user,
+        markers: deploy_markers(script),
+        lint_errors: lint,
+        loaded_scripts: form.loaded_scripts.into_iter().map(|(n, _)| n).collect(),
+        base_script: form.main_script,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReplayReq {
+    pub job: String,
+    /// The build replayed (its parameters and library versions are reused).
+    pub number: u64,
+    pub script: String,
+    #[serde(default)]
+    pub confirm_name: Option<String>,
+}
+
+/// The replayed build: its queue item while it waits, its number once it
+/// started (neither when it did not show within the wait).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct ReplayStarted {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+}
+
+fn has_cause(v: &Value, want: &str) -> bool {
+    v.get("actions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.get("causes").and_then(Value::as_array))
+        .flatten()
+        .any(|c| c.get("shortDescription").and_then(Value::as_str) == Some(want))
+}
+
+/// Find the build "Replayed #base" (number ≥ `next`) or its queue item.
+fn replayed_in(builds: &Value, queue: &Value, job: &str, base: u64, next: u64) -> ReplayStarted {
+    let want = format!("Replayed #{base}");
+    let number = builds
+        .get("builds")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|b| {
+            b.get("number")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n >= next)
+        })
+        .find(|b| has_cause(b, &want))
+        .and_then(|b| b.get("number").and_then(Value::as_u64));
+    if number.is_some() {
+        return ReplayStarted {
+            queue_id: None,
+            number,
+        };
+    }
+    let path = job_path(job);
+    let queue_id = queue
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|i| {
+            i.pointer("/task/url")
+                .and_then(Value::as_str)
+                .is_some_and(|u| u.ends_with(&path))
+        })
+        .find(|i| has_cause(i, &want))
+        .and_then(|i| i.get("id").and_then(Value::as_u64));
+    ReplayStarted {
+        queue_id,
+        number: None,
+    }
+}
+
+/// Replay, then look for the new build for up to ~10 s.
+pub async fn replay_and_follow(
+    c: &JenkinsClient,
+    job: &str,
+    number: u64,
+    script: &str,
+) -> JResult<ReplayStarted> {
+    let next = c
+        .get_json::<Value>(&format!("{}api/json?tree=nextBuildNumber", job_path(job)))
+        .await?
+        .get("nextBuildNumber")
+        .and_then(Value::as_u64)
+        .unwrap_or(number + 1);
+    actions::replay(c, job, number, script, &[]).await?;
+    for _ in 0..20 {
+        let builds: Value = c
+            .get_json(&format!(
+                "{}api/json?tree=builds[number,actions[causes[shortDescription]]]{{0,5}}",
+                job_path(job)
+            ))
+            .await?;
+        let queue: Value = c
+            .get_json("queue/api/json?tree=items[id,task[url],actions[causes[shortDescription]]]")
+            .await?;
+        let found = replayed_in(&builds, &queue, job, number, next);
+        if found != ReplayStarted::default() {
+            return Ok(found);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Ok(ReplayStarted::default())
+}
+
+async fn run<S: JenkinsCtx>(
+    State(ctx): State<S>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(req): Json<ReplayReq>,
+) -> ApiResult<Json<ReplayStarted>> {
+    let ctl = controllers::get(&ctx.pool(), &id).await?;
+    check_confirm(&ctl, &req.job, "replay", req.confirm_name.as_deref())?;
+    let c = controllers::client_for(&ctx, &ctl).await?;
+    let errors = lint_errors(&c, &req.script).await?;
+    if let Some(e) = errors.first() {
+        return Err(Error::Invalid(format!(
+            "The controller's linter refuses the edited script ({}{}), so nothing was replayed.",
+            e.line.map(|l| format!("line {l}: ")).unwrap_or_default(),
+            e.message
+        ))
+        .into());
+    }
+    let markers = deploy_markers(&req.script);
+    let started = replay_and_follow(&c, &req.job, req.number, &req.script).await?;
+    audit(
+        &ctx,
+        &user,
+        "replay",
+        &id,
+        json!({
+            "job": req.job,
+            "base": req.number,
+            "script_bytes": req.script.len(),
+            "markers": markers.iter().map(|m| format!("{} line {}", m.kind, m.line)).collect::<Vec<_>>(),
+            "queue_id": started.queue_id,
+            "number": started.number,
+        }),
+    )
+    .await;
+    Ok(Json(started))
+}
+
+#[cfg(test)]
+mod tests;

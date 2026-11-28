@@ -97,6 +97,8 @@ pub fn api_router<S: JenkinsCtx>() -> Router<S> {
         .merge(crate::reads::router::<S>())
         .merge(crate::catalog::router::<S>())
         .merge(crate::registry::router::<S>())
+        .merge(crate::replay::router::<S>())
+        .merge(crate::diagnose::router::<S>())
 }
 
 /// Audit a controller write; a failed audit insert is logged, never fatal.

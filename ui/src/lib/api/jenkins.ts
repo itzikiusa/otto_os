@@ -54,6 +54,18 @@ export const jenkinsApi = {
   /** Cache the controller's step catalogue for the Jenkinsfile server (at most every 6 h; `refresh` asks now). */
   catalog: (id: string, refresh = false) =>
     api.bg.get<import('./types').JenkinsCatalogMeta>(`${ctl(id)}/catalog${refresh ? '?refresh=true' : ''}`),
+  /** Pipeline jobs an edited Jenkinsfile can replay against, and the default for this remote / branch. */
+  replayTargets: (id: string, remote?: string, branch?: string) =>
+    api.get<import('./types').JenkinsReplayTargets>(`${ctl(id)}/replay-targets?${q({ remote, branch })}`),
+  /** The base build's script, Replay permission, deploy markers and lint of `script` (absent: the base's own). */
+  replayPreview: (id: string, job: string, number: number, script?: string) =>
+    api.post<import('./types').JenkinsReplayPreview>(`${ctl(id)}/replay/preview`, { job, number, script }),
+  /** `confirm_name` = the job's full name, after the person confirmed (typed on prod). */
+  replay: (id: string, job: string, number: number, script: string, confirm_name: string) =>
+    api.post<import('./types').JenkinsReplayStarted>(`${ctl(id)}/replay`, { job, number, script, confirm_name }),
+  /** What "Diagnose with an agent" gives the agent (bounded, redacted). */
+  diagnose: (id: string, job: string, number: number) =>
+    api.get<import('./types').JenkinsDiagnoseContext>(`${ctl(id)}/diagnose?${q({ job, number })}`),
   /** The image pinned to its registry's current digest (the JX005 quick fix). */
   imageDigest: (image: string) => api.get<import('./types').JenkinsPinnedImage>(`/jenkins/image-digest?${q({ image })}`),
 };

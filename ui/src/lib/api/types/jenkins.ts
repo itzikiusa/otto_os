@@ -244,3 +244,78 @@ export interface JenkinsPinnedImage {
   /** `<image without tag>@<digest>` */
   pinned: string;
 }
+
+/** One Pipeline job an edited Jenkinsfile can replay against (`GET …/replay-targets`). */
+export interface JenkinsReplayJob {
+  job: string;
+  /** A multibranch project's branch (decoded: `feature/x`). */
+  branch?: string;
+  last_build: number;
+  /** Its last build checked out the project's remote. */
+  matches: boolean;
+}
+
+/** `GET /jenkins/controllers/{id}/replay-targets?remote=&branch=`. */
+export interface JenkinsReplayTargets {
+  /** Matching jobs first, then every other Pipeline job with a build. */
+  jobs: JenkinsReplayJob[];
+  /** The job to preselect; absent = ask. */
+  default?: string;
+  /** How the default was found, or why the person picks. */
+  why: string;
+}
+
+/** A step that reaches outside the build (deploy / publish / credentials / input). */
+export interface JenkinsDeployMarker {
+  line: number;
+  stage?: string;
+  kind: 'deploy' | 'publish' | 'credentials' | 'input';
+  text: string;
+}
+
+/** `POST /jenkins/controllers/{id}/replay/preview`. */
+export interface JenkinsReplayPreview {
+  can_replay: boolean;
+  /** Why not, with the next step. */
+  reason?: string;
+  /** The Jenkins user the replay runs as. */
+  user: string;
+  /** The base build's script (empty without Run/Replay). */
+  base_script: string;
+  /** Library scripts Jenkins also loaded (replayed unchanged). */
+  loaded_scripts: string[];
+  markers: JenkinsDeployMarker[];
+  /** The controller's Declarative linter on the edited script. */
+  lint_errors: { message: string; line?: number; column?: number }[];
+}
+
+/** `POST /jenkins/controllers/{id}/replay`: the replayed build's queue item or number. */
+export interface JenkinsReplayStarted {
+  queue_id?: number;
+  number?: number;
+}
+
+/** `GET /jenkins/controllers/{id}/diagnose?job=&number=` — what the agent
+ *  session is given, bounded and redacted by the daemon. */
+export interface JenkinsDiagnoseContext {
+  job: string;
+  number: number;
+  result: string | null;
+  causes: string[];
+  revision?: string;
+  branch?: string;
+  /** The remote(s) of the job's own checkout. */
+  remotes: string[];
+  /** Redacted; a password parameter reads "(set, not shown)". */
+  parameters: { name: string; value: string }[];
+  /** One line per stage, parallel branches indented. */
+  stages: string[];
+  failing_stage?: string;
+  /** The failing stage's log tail (last 400 lines), redacted. */
+  log: string;
+  log_source: 'stage' | 'console';
+  log_lines_dropped: number;
+  tests: string[];
+  /** Secrets the redaction replaced. */
+  redacted: number;
+}

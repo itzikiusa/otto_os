@@ -15,6 +15,7 @@ pub mod catalog;
 pub mod client;
 pub mod console;
 pub mod controllers;
+pub mod diagnose;
 pub mod dsl;
 pub mod http;
 pub mod jobs;
@@ -23,6 +24,7 @@ pub mod nodes;
 pub mod pipeline;
 pub mod reads;
 pub mod registry;
+pub mod replay;
 pub mod rules;
 pub mod steps;
 
