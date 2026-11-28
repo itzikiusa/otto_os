@@ -25,6 +25,7 @@ import { toasts } from '../../../lib/toast.svelte';
 import { applyNotebookStreamOutput, pickNotebookKernel, type NotebookOutput } from '../editor/ideNotebookModel';
 import { ide } from '../ideStore.svelte';
 import { streamIdeSse } from '../store/ideTypes';
+import { consoleHooks } from './ideConsoleOpen';
 
 export interface IdeConsoleEntry {
   id: number;
@@ -242,3 +243,4 @@ class IdePythonConsole {
 }
 
 export const idePythonConsole = new IdePythonConsole();
+consoleHooks.sync = () => idePythonConsole.sync();

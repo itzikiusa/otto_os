@@ -227,6 +227,13 @@ active:
   gutter breakpoint toggle, `⌘D` duplicate line/selection / compare files,
   `⌘⇧V` clipboard history, `⌘⌫` delete line) and **Standard** (`F12`, `⌘.`,
   `F2`, `⇧⌥F`, `F9`, `⌘D` next occurrence).
+- **Vim preset:** the third preset (Settings › Keymap › Vim, or ⌘K › Switch keymap
+  preset). The editor edits like Vim (`@replit/codemirror-vim`, MIT, fetched only once
+  Vim is chosen): Normal / Insert / Visual modes with the mode shown under the editor,
+  motions, operators, counts, registers, `.`, `u` / `⌃R`, `/` search, and `:w` saves
+  through the IDE's own save (format on save, Local History). Every other key keeps
+  its JetBrains binding, as IdeaVim does; Vim binds no `⌘` key, so `⌘1`, `⌘B`, `⌥⌘B`,
+  `⌘J` and `⌘S` work in Normal mode (`lib/components/cm-ide-vim.ts`).
 - **Quick open (one panel, ⇧⇧ Search Everywhere):** `⌘P` files (both presets), `⌘E`
   recent files (Standard `⌃R`), and `⌘G` (Standard `⌃G`) opens it in `:line[:column]`
   mode. Settings › Keymap lists every key for the active preset (`shell/ideShortcuts.ts`
@@ -1009,6 +1016,27 @@ HTML outputs render in a script-less sandboxed iframe. **Debug Cell** runs the c
 in an isolated Python process on the built-in kernel; on Jupyter kernels it is
 not available yet. The kernel env is the project's run environment only (the
 spec's `env` expands `${VAR}` from it, never from the daemon).
+
+### 14b. Python console
+
+A REPL on the same kernels the notebooks use: the dock's **Python Console** tab
+(⌘K › Open Python console, or the dock's ⋯). It runs on the project's Jupyter
+kernel (ipykernel of the project venv) or, without ipykernel, on the built-in one;
+the select switches between them. Nothing starts until code runs.
+
+1. Type Python and press **⏎** (⇧⏎ adds a line; ↑ / ↓ recall earlier input). Outputs,
+   tracebacks, figures and `input()` show as in a notebook cell.
+2. In a `.py` file, **Execute Selection in Python Console** (editor context menu,
+   `⌥⇧E` in both presets, or ⌘K) runs the selection, or the current line.
+3. **Variables** opens the kernel's variables beside the log; **Interrupt** and
+   **Restart** work as in a notebook; **⋯ › Stop kernel** ends the kernel and
+   **Clear console** empties the log.
+
+The console is one kernel per project (counted in the 12) under the key
+`<project>/.otto-python-console`, which is never a file. Switching to another
+project stops its kernel and empties the log. A project kernelspec asks before it
+starts, as for notebooks. A run while another runs is refused (wait for it or
+Interrupt). Local projects only, like notebooks.
 
 ## API & WebSocket summary
 

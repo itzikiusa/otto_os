@@ -14,6 +14,7 @@ function harness(opts: { kernels?: Record<string, unknown>[]; trust?: boolean } 
   const toasts: string[] = [];
   let asked = 0;
   let release: (() => void) | null = null;
+  const hooks: { sync?: () => void } = {};
   const ide = { hasTarget: true, target: { kind: 'local', root: '/repo' } as Record<string, unknown> };
   const api = {
     post: async (url: string, body: Record<string, unknown>) => {
@@ -43,8 +44,9 @@ function harness(opts: { kernels?: Record<string, unknown>[]; trust?: boolean } 
     '../editor/ideNotebookModel': nbModel,
     '../ideStore.svelte': { ide },
     '../store/ideTypes': { streamIdeSse: () => new Promise(() => {}) },
+    './ideConsoleOpen': { consoleHooks: hooks },
   }, { URLSearchParams, AbortController });
-  return { pc: idePythonConsole, posts, toasts, ide, asked: () => asked, release: () => release?.() };
+  return { pc: idePythonConsole, hooks, posts, toasts, ide, asked: () => asked, release: () => release?.() };
 }
 
 test('code runs on the project\'s Python kernel under the console path, with outputs and variables', async () => {
@@ -102,7 +104,7 @@ test('moving to another project stops the old kernel and starts a clean console'
   const h = harness();
   await h.pc.run('x = 3');
   h.ide.target = { kind: 'local', root: '/other' };
-  h.pc.sync();
+  h.hooks.sync?.(); // what the dock calls when the project changes
   const stop = h.posts.find((p) => p.url === '/ide/notebooks/shutdown')!;
   assert.equal(stop.body.notebook_path, '/repo/.otto-python-console');
   assert.equal((stop.body.target as { root: string }).root, '/repo');
