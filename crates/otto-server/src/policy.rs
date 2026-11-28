@@ -1240,8 +1240,9 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
         return d;
     }
 
-    // ---- Containers console (`/containers/*`) -----------------------------
-    if let Some(d) = containers_policy(p, get) {
+    // ---- Containers console (`/containers/*`); Jenkins (`/jenkins/*`, its crate's table)
+    let jenkins = || otto_jenkins::route_capability(p, get).map(|c| Require(Jenkins, c));
+    if let Some(d) = containers_policy(p, get).or_else(jenkins) {
         return d;
     }
 
@@ -1548,11 +1549,8 @@ fn containers_policy(p: &str, get: bool) -> Option<PolicyDecision> {
     if p == "/containers/{id}/secrets/reveal" {
         return Some(Require(Containers, Edit));
     }
-    if p == "/containers" || p.starts_with("/containers/") {
-        return Some(Require(Containers, if get { View } else { Edit }));
-    }
-    // Jenkins (`/jenkins/*`): the crate owns its route → capability table.
-    otto_jenkins::route_capability(p, get).map(|c| Require(Feature::Jenkins, c))
+    (p == "/containers" || p.starts_with("/containers/"))
+        .then_some(Require(Containers, if get { View } else { Edit }))
 }
 
 /// The credential class of `(method, matched_path)`, or `None` for an
