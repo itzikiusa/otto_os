@@ -42,6 +42,8 @@
     fit(path);
     const ro = new ResizeObserver(() => fit(path));
     ro.observe(el);
+    // A web font landing after the first fit changes the width, not the box.
+    void document.fonts?.ready.then(() => fit(path));
     return {
       update(p: string): void {
         path = p;
