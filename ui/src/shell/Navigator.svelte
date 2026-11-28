@@ -93,15 +93,12 @@
   }
   // What he uses stays; the rest folds under one More row (sidebarMore.ts) — never while customizing.
   const split = $derived(ui.sidebarEditMode ? { sections, more: [] } : navUsage.split(sections));
-  // The section holding the current page — Favorites when it's favorited;
-  // none when the page lives under More (unfolding its group would shift More).
-  const activeGroup = $derived(
-    split.more.some((m) => m.id === activeId)
-      ? null
-      : ui.sidebarFavorites.includes(activeId) && resolved.some((m) => m.id === activeId)
-        ? FAVORITES_ID
-        : (resolved.find((m) => m.id === activeId)?.group ?? null),
-  );
+  // The section holding the current page (Favorites when favorited; none under More: unfolding it would shift More).
+  const activeGroup = $derived.by(() => {
+    if (split.more.some((m) => m.id === activeId)) return null;
+    if (ui.sidebarFavorites.includes(activeId) && resolved.some((m) => m.id === activeId)) return FAVORITES_ID;
+    return resolved.find((m) => m.id === activeId)?.group ?? null;
+  });
 
   /** A folded section's head carries its rows' badges summed (needs you
    *  outranks running), so nothing urgent hides behind a fold. */
