@@ -111,7 +111,13 @@ test.describe('all-workspaces sidebar + workspace management', () => {
     // manages the current workspace.
     const sw = page.getByTestId('nav-ws-switcher');
     await expect(sw).toBeVisible({ timeout: 15_000 });
-    await sw.click();
+    const narrow = async (name: string) => {
+      await sw.click();
+      await page.locator('.ctx-item').first().waitFor();
+      const filter = page.getByPlaceholder('Switch workspace…');
+      if (await filter.isVisible()) await filter.fill(name);
+    };
+    await narrow(WS_B);
     await page.locator('.ctx-item', { hasText: WS_B }).first().click();
     await expect(sw).toContainText(WS_B, { timeout: 15_000 });
 
@@ -131,7 +137,7 @@ test.describe('all-workspaces sidebar + workspace management', () => {
     await page.getByRole('menuitem', { name: 'Remove workspace…' }).click();
     await page.getByRole('button', { name: 'Stop and archive its sessions' }).click();
     await expect(sw).not.toContainText(`${WS_B} renamed`);
-    await sw.click();
+    await narrow(`${WS_B} renamed`);
     await expect(page.locator('.ctx-item', { hasText: `${WS_B} renamed` })).toHaveCount(0);
     await page.keyboard.press('Escape');
   });

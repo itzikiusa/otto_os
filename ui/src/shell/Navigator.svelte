@@ -718,13 +718,15 @@
     );
   }
   /* The title-bar row (the drag zone): ‹ › on the start side, the bell and
-     collapse on the end side. */
+     collapse on the end side. Its buttons centre 24 px down, where the
+     notification panel's caret can meet the bell (NotificationBell CARET_MIN). */
   .nav-head {
     display: flex;
     align-items: center;
     gap: 2px;
     flex-shrink: 0;
-    block-size: 38px;
+    block-size: 44px;
+    padding-block-start: 4px;
     padding-inline: 10px 8px;
   }
   .nav-head > :global(.icon-btn) {

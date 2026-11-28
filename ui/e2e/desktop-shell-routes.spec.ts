@@ -43,6 +43,14 @@ async function boot(page: Page, wsId: string, extra: Record<string, string> = {}
 }
 
 const switcher = (page: Page) => page.getByTestId('nav-ws-switcher');
+/** Open the Navigator's workspace switcher and narrow it to `name` (the
+ *  menu is filterable and capped once the daemon holds many workspaces). */
+async function switcherFor(page: Page, name: string): Promise<void> {
+  await switcher(page).click();
+  await page.locator('.ctx-item').first().waitFor();
+  const filter = page.getByPlaceholder('Switch workspace…');
+  if (await filter.isVisible()) await filter.fill(name);
+}
 
 test('an unknown route shows "Page not found" with a way back, and is never remembered', async ({ page }) => {
   const ws = await seedWorkspace(ctx, base, `Routes ${run}`);
@@ -107,7 +115,7 @@ test('removing a workspace with sessions asks about them; "Removed workspaces" r
   await boot(page, home, { otto_rail_expanded: '1', otto_agents_fold_nav: '0' });
   // Switch to it through the Navigator's switcher; right-click manages it.
   await expect(switcher(page)).toBeVisible({ timeout: 20_000 });
-  await switcher(page).click();
+  await switcherFor(page, `Doomed ${run}`);
   await page.locator('.ctx-item', { hasText: `Doomed ${run}` }).click();
   await expect(switcher(page)).toContainText(`Doomed ${run}`, { timeout: 10_000 });
   await switcher(page).click({ button: 'right' });
@@ -128,6 +136,6 @@ test('removing a workspace with sessions asks about them; "Removed workspaces" r
   await list.locator('li', { hasText: `Doomed ${run}` }).getByRole('button', { name: 'Restore' }).click();
   await expect(list.locator('li', { hasText: `Doomed ${run}` })).toHaveCount(0);
   await page.keyboard.press('Escape');
-  await switcher(page).click();
+  await switcherFor(page, `Doomed ${run}`);
   await expect(page.locator('.ctx-item', { hasText: `Doomed ${run}` })).toBeVisible();
 });
