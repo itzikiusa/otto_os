@@ -15,6 +15,23 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 ### What's new in 0.7.1
 
+- **The sidebars have a new look.** The workspace switcher sits at the top of
+  the Navigator, in place of the Workspaces section at the bottom. Under it,
+  the **Now** block lists what needs you (MCP approvals, sessions and threads
+  that ask) and counts what is running; each row jumps there, and the block
+  stays away when nothing needs you and nothing runs. Icons are tinted by
+  group, one selection pill marks where you are, search fields are quiet
+  until you use them, rows lead with a status glyph, Detail panes use
+  underline tabs, and pickers replace native selects in pane headers. The
+  collapsed strip speaks the same language. Every module that uses the shared
+  side blocks takes the new look; the behaviour, widths and shortcuts are as
+  before.
+- **Switching IDE projects no longer opens a shell.** The Terminal tab starts
+  one shell for the project showing when you open it. Switching projects while
+  it is open shows that project's shell if it has one, or "No open terminal"
+  with **New terminal** — so no new session appears in Agents for every
+  project you click. Shells that were already made stay where they are.
+
 - **Refactorings and quick fixes from the language server.** ⌥⏎ lists the
   server's own actions under *Fixes*, *Refactor* and *Source*, and right-click
   ▸ **Refactor ▸** lists the refactorings it offers for the selection.
