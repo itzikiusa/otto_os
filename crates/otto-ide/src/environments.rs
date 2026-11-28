@@ -3,6 +3,7 @@
 //! Python Virtualenv Manager, Run Configurations CRUD + Instant Auto-Discovery,
 //! and Multi-Language Test/Run Execution Engine (`EnvironmentManager`).
 
+mod coverage;
 mod crud;
 mod crud_folders;
 pub(crate) mod db_store;
@@ -13,6 +14,7 @@ mod discovery_mobile;
 mod env_layers;
 pub(crate) mod module_sdks;
 mod python_venv;
+mod rerun_failed;
 mod run_configs;
 mod runner;
 pub(crate) mod runner_cmd;
@@ -21,8 +23,11 @@ pub(crate) mod runner_parsers;
 mod runner_proc;
 mod runner_steps;
 pub mod shell_env;
+mod test_history;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_coverage;
 #[cfg(test)]
 mod tests_runs;
 
@@ -390,6 +395,7 @@ pub struct EnvironmentManager {
     data_dir: PathBuf,
     runs: Arc<DashMap<String, Arc<ActiveRunHandle>>>,
     run_seq: Arc<AtomicU64>,
+    test_history: Arc<self::test_history::TestHistory>,
     shell_env: Arc<ShellEnvResolver>,
     snapshots: Arc<RwLock<Vec<SyncProjectSnapshot>>>,
     snapshots_hydrated: Arc<AtomicBool>,
@@ -407,6 +413,7 @@ impl EnvironmentManager {
             data_dir,
             runs: Arc::new(DashMap::new()),
             run_seq: Arc::new(AtomicU64::new(0)),
+            test_history: Arc::default(),
             shell_env,
             snapshots: Arc::new(RwLock::new(Vec::new())),
             snapshots_hydrated: Arc::new(AtomicBool::new(false)),

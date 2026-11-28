@@ -27,6 +27,8 @@ mod security_dast;
 mod spring_boot;
 #[path = "http/sse_framing.rs"]
 mod sse_framing;
+#[path = "http/test_runs.rs"]
+mod test_runs;
 #[path = "http/toolchains_env.rs"]
 mod toolchains_env;
 #[path = "http/tree_watch.rs"]
@@ -72,6 +74,7 @@ use self::runtime_debug::{
     unity_instances, upsert_run_config,
 };
 use self::spring_boot::{spring_actuator, spring_devtools_restart};
+use self::test_runs::{get_run_coverage, get_run_history};
 use self::toolchains_env::{
     add_project_folder, delete_local_sdk, get_environments, get_shell_env, get_toolchain_job,
     install_toolchain, list_toolchains, put_environments, register_local_sdk, reload_shell_env,
@@ -267,6 +270,8 @@ pub fn api_router<S: IdeCtx>() -> Router<S> {
             .route("/ide/runs/{run_id}", get(get_run::<S>))
             .route("/ide/runs/{run_id}/events", get(stream_run_events::<S>))
             .route("/ide/runs/{run_id}/stop", post(stop_run::<S>))
+            .route("/ide/runs/{run_id}/coverage", get(get_run_coverage::<S>))
+            .route("/ide/runs/{run_id}/history", get(get_run_history::<S>))
             // C2. Jupyter / Python Notebooks
             .route("/ide/notebooks/kernels", post(notebook_kernels::<S>))
             .route("/ide/notebooks/execute", post(notebook_execute::<S>))

@@ -9,9 +9,11 @@ use tokio::sync::{broadcast, watch};
 
 use crate::target::TargetManager;
 use crate::types::{
-    IdeRunConfig, IdeRunState, IdeRunStatus, IdeRunnerKind, IdeSshSpec, IdeTargetKind,
-    IdeTargetSpec,
+    IdeCoverageReport, IdeRunConfig, IdeRunState, IdeRunStatus, IdeRunnerKind, IdeSshSpec,
+    IdeTargetKind, IdeTargetSpec, IdeTestCaseStatus,
 };
+
+use super::coverage;
 
 use super::runner_cmd::runner_kotest;
 pub(super) use super::runner_cmd::{
@@ -68,6 +70,8 @@ pub(super) struct RunStateInner {
     pub(super) active_local_pid: Option<u32>,
     /// A coalesced output snapshot is scheduled for the run's watchers.
     flush_pending: bool,
+    /// The "Run with Coverage" report, once a step wrote one.
+    coverage: Option<Arc<IdeCoverageReport>>,
 }
 
 impl RunStateInner {
@@ -91,6 +95,7 @@ impl RunStateInner {
             parser: IncrementalTestTracker::default(),
             active_local_pid: None,
             flush_pending: false,
+            coverage: None,
         }
     }
 
@@ -153,8 +158,8 @@ impl RunStateInner {
             output_seq: self.output_seq,
             output,
             tests: self.parser.results.clone(),
-            coverage_pct: self.parser.coverage_pct,
-            coverage_summary: self.parser.coverage_summary.clone(),
+            coverage_pct: self.coverage.as_ref().map(|c| c.pct),
+            coverage_summary: self.coverage.as_deref().map(coverage::summary),
         }
     }
 }
@@ -178,6 +183,32 @@ impl ActiveRunHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .to_snapshot(tail_lines)
+    }
+
+    pub(super) fn run_id(&self) -> String {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .id
+            .clone()
+    }
+
+    pub(super) fn coverage(&self) -> Option<Arc<IdeCoverageReport>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .coverage
+            .clone()
+    }
+
+    /// Keep a step's coverage report (merged into an earlier step's).
+    pub(super) fn set_coverage(&self, report: IdeCoverageReport) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let merged = match guard.coverage.as_deref() {
+            Some(prev) => coverage::merge_reports(prev, report),
+            None => report,
+        };
+        guard.coverage = Some(Arc::new(merged));
     }
 
     pub(super) fn finished_sort_key(&self) -> Option<(String, u64)> {
@@ -218,6 +249,7 @@ pub(super) async fn execute_run_task(
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let started = Instant::now();
+    let run_id = handle.run_id();
     let multi_step = steps.len() > 1;
     let mut last_exit = Some(0);
     let mut last_filter: Option<String> = None;
@@ -341,73 +373,7 @@ pub(super) async fn execute_run_task(
         } else {
             None
         };
-        // BUG2-2 + BUG-35: When running a single named Zig test in a `build.zig` project,
-        // attach our patched `--build-runner` + `OTTO_ZIG_TEST_FILTER` so `zig build test`
-        // runs only the selected case inside the real module graph (instead of running
-        // unrelated failing sibling tests).
-        if cfg.runner == IdeRunnerKind::ZigTest
-            && cfg.args.first().map(String::as_str) == Some("build")
-            && !cfg.args.iter().any(|a| a == "--build-runner")
-        {
-            if let Some(filter) = cfg
-                .test_filter
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let zig_prog = cfg
-                    .command
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("zig")
-                    .to_string();
-                let runner_path = if target.kind == IdeTargetKind::Local {
-                    let cache_root = crate::go_build_cache::ide_build_cache_root();
-                    tokio::task::spawn_blocking(move || {
-                        crate::dap::adapters_zig::prepare_local_zig_build_runner(
-                            &zig_prog,
-                            &cache_root,
-                        )
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|p| p.to_string_lossy().into_owned())
-                } else {
-                    crate::dap::adapters_zig::prepare_ssh_zig_build_runner(
-                        &target,
-                        ssh.as_ref(),
-                        &zig_prog,
-                        &cwd,
-                        &env_map,
-                    )
-                    .await
-                };
-                if let Some(rp) = runner_path {
-                    env_map.insert("OTTO_ZIG_TEST_FILTER".into(), filter.to_string());
-                    if let Some(tp) = cfg
-                        .target_path
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        env_map.insert("OTTO_ZIG_TEST_FILE".into(), tp.to_string());
-                    }
-                    cfg.args.insert(1, rp);
-                    cfg.args.insert(1, "--build-runner".into());
-                } else if cfg
-                    .target_path
-                    .as_deref()
-                    .is_some_and(|p| p.ends_with(".zig"))
-                {
-                    append_run_line(
-                        &handle,
-                        "otto: selected-test runs inside build.zig need Zig 0.14.x's build runner, which this SDK lacks; falling back to a standalone zig test of the file".into(),
-                    );
-                }
-            }
-        }
+        attach_zig_build_runner(&handle, &mut cfg, &target, ssh.as_ref(), &cwd, &mut env_map).await;
 
         // SSH C/C++: a source inside a remote CMake / Meson project fails like Debug
         // instead of compiling on its own (BUG-10).
@@ -443,7 +409,7 @@ pub(super) async fn execute_run_task(
             }
         }
 
-        let (program, args) = match compiled {
+        let (program, mut args) = match compiled {
             None => build_runner_command(&cfg, target.kind, &cwd, &env_map),
             Some(Some(Ok(built))) => built,
             Some(Some(Err(err))) => {
@@ -463,6 +429,9 @@ pub(super) async fn execute_run_task(
             }
         };
 
+        if cfg.coverage && target.kind == IdeTargetKind::Local {
+            coverage::request_reports(cfg.runner, &mut args, &coverage::report_dir(&run_id));
+        }
         append_run_line(
             &handle,
             format!("$ {} {}", program, shell_words::join(&args))
@@ -545,6 +514,17 @@ pub(super) async fn execute_run_task(
         }
         if is_local && matches!(wait_res, Some(Ok(_))) {
             kotest_err = adopt_junit_xml_results(&handle, &cfg, &cwd, step_started).await;
+            if cfg.coverage {
+                coverage::adopt_coverage(
+                    &handle,
+                    cfg.runner,
+                    &args,
+                    &cwd,
+                    &target.root,
+                    step_started,
+                )
+                .await;
+            }
         }
 
         match wait_res {
@@ -588,20 +568,97 @@ pub(super) async fn execute_run_task(
         }
     }
 
-    // A filtered test run that ran nothing exits 0 but didn't pass.
-    let no_match = last_filter.filter(|_| {
+    // A filtered test run that ran nothing exits 0 but didn't pass, nor did one whose tests
+    // failed (`cargo llvm-cov --ignore-run-fail` exits 0 to write its coverage report).
+    let (ran_nothing, any_failed) = {
         let guard = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.parser.results.is_empty()
-    });
+        let results = &guard.parser.results;
+        let failed = results
+            .iter()
+            .any(|t| t.status == IdeTestCaseStatus::Failed);
+        (results.is_empty(), failed && is_test_runner(guard.runner))
+    };
+    let no_match = last_filter.filter(|_| ran_nothing);
     let (status, err) = match (kotest_err, no_match) {
         (Some(e), _) => (IdeRunStatus::Failed, Some(e)),
         (None, Some(f)) => (
             IdeRunStatus::Failed,
             Some(format!("No tests matched '{f}'")),
         ),
+        (None, None) if any_failed => (IdeRunStatus::Failed, None),
         (None, None) => (IdeRunStatus::Passed, None),
     };
     end_run(&runs, &handle, status, last_exit, started, err);
+}
+
+/// BUG2-2 + BUG-35: When running a single named Zig test in a `build.zig` project,
+/// attach our patched `--build-runner` + `OTTO_ZIG_TEST_FILTER` so `zig build test`
+/// runs only the selected case inside the real module graph (instead of running
+/// unrelated failing sibling tests).
+async fn attach_zig_build_runner(
+    handle: &Arc<ActiveRunHandle>,
+    cfg: &mut IdeRunConfig,
+    target: &IdeTargetSpec,
+    ssh: Option<&IdeSshSpec>,
+    cwd: &str,
+    env_map: &mut BTreeMap<String, String>,
+) {
+    if cfg.runner == IdeRunnerKind::ZigTest
+        && cfg.args.first().map(String::as_str) == Some("build")
+        && !cfg.args.iter().any(|a| a == "--build-runner")
+    {
+        if let Some(filter) = cfg
+            .test_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let zig_prog = cfg
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("zig")
+                .to_string();
+            let runner_path = if target.kind == IdeTargetKind::Local {
+                let cache_root = crate::go_build_cache::ide_build_cache_root();
+                tokio::task::spawn_blocking(move || {
+                    crate::dap::adapters_zig::prepare_local_zig_build_runner(&zig_prog, &cache_root)
+                })
+                .await
+                .ok()
+                .flatten()
+                .map(|p| p.to_string_lossy().into_owned())
+            } else {
+                crate::dap::adapters_zig::prepare_ssh_zig_build_runner(
+                    target, ssh, &zig_prog, cwd, env_map,
+                )
+                .await
+            };
+            if let Some(rp) = runner_path {
+                env_map.insert("OTTO_ZIG_TEST_FILTER".into(), filter.to_string());
+                if let Some(tp) = cfg
+                    .target_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    env_map.insert("OTTO_ZIG_TEST_FILE".into(), tp.to_string());
+                }
+                cfg.args.insert(1, rp);
+                cfg.args.insert(1, "--build-runner".into());
+            } else if cfg
+                .target_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with(".zig"))
+            {
+                append_run_line(
+                    handle,
+                    "otto: selected-test runs inside build.zig need Zig 0.14.x's build runner, which this SDK lacks; falling back to a standalone zig test of the file".into(),
+                );
+            }
+        }
+    }
 }
 
 fn is_test_runner(runner: IdeRunnerKind) -> bool {

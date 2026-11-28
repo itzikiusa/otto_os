@@ -766,6 +766,50 @@ pub struct IdeRunState {
     pub coverage_summary: Option<String>,
 }
 
+/// The line coverage a "Run with Coverage" run's report files hold (Go coverprofile, lcov,
+/// JaCoCo XML, Cobertura XML), merged. `pct` counts partly covered lines as covered.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IdeCoverageReport {
+    pub pct: f64,
+    pub covered_lines: u64,
+    pub total_lines: u64,
+    pub files: Vec<IdeCoverageFile>,
+}
+
+/// One source file: `path` is relative to the target root (absolute when outside it); the
+/// 1-based line numbers are covered, partly covered (a branch or block not run) or missed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeCoverageFile {
+    pub path: String,
+    pub covered: Vec<u32>,
+    pub partial: Vec<u32>,
+    pub missed: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdeCoverageResp {
+    pub run_id: String,
+    pub report: IdeCoverageReport,
+}
+
+/// One finished test session of a run configuration, kept in the daemon's test history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeTestSession {
+    pub run_id: String,
+    pub title: String,
+    pub runner: IdeRunnerKind,
+    pub status: IdeRunStatus,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub tests: Vec<IdeTestCaseResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeTestHistoryResp {
+    pub sessions: Vec<IdeTestSession>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdeStartRunReq {
     pub target: IdeTargetSpec,
@@ -798,6 +842,9 @@ pub struct IdeStartRunReq {
     /// Optional simulator/emulator platform (`"ios"` | `"android"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_platform: Option<String>,
+    /// Rerun only the tests this earlier run (same user) failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_failed_of: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
