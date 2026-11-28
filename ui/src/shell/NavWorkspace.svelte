@@ -17,16 +17,39 @@
   import { workspaceMenuItems } from './workspaceActions';
   import { LS_WS_RECENT, parseRecent, switcherItems, workspaceActivity } from './workspaceSwitch';
 
+  /** `compact`: the collapsed Rail's tile alone (the same menus). */
+  let { compact = false }: { compact?: boolean } = $props();
   const WS_FILTER_MIN = 5;
   let removedOpen = $state(false);
   const activity = $derived(workspaceActivity([...ws.foregroundActive, ...ws.otherWsSessions], ws.statusMap, ws.needsYou));
   const cur = $derived(ws.workspaces.find((w) => w.id === ws.currentId) ?? null);
   const elsewhere = $derived([...activity].some(([id, a]) => id !== ws.currentId && a.needs > 0));
   /** The folder, home as ~. Activity lives only in the Now block (one source,
-   *  one number); the line truncates from the START so the last folders show. */
+   *  one number). */
   const folder = $derived(cur ? cur.root_path.replace(/^\/(Users|home)\/[^/]+/, '~') : 'Pick a workspace');
   const ADDS = new Set(['Add workspace…', 'Removed workspaces…']);
   const curItems = (): MenuItem[] => (cur ? workspaceMenuItems(cur, () => (removedOpen = true)) : []);
+
+  /** Fit the path by dropping WHOLE leading segments ("…/code/harbor"), so it
+   *  never cuts mid-name; the last segment is never cut from the start (a
+   *  longer one ellipsizes at its end, by CSS). Re-fits on resize. */
+  function fitPath(el: HTMLElement, path: string) {
+    const fit = (p: string): void => {
+      const segs = p.split('/');
+      el.textContent = p;
+      for (let i = 1; i < segs.length - 1 && el.scrollWidth > el.clientWidth; i++) el.textContent = `…/${segs.slice(i).join('/')}`;
+    };
+    fit(path);
+    const ro = new ResizeObserver(() => fit(path));
+    ro.observe(el);
+    return {
+      update(p: string): void {
+        path = p;
+        fit(p);
+      },
+      destroy: () => ro.disconnect(),
+    };
+  }
 
   function open(e: MouseEvent | KeyboardEvent): void {
     const items = switcherItems(ws.workspaces, parseRecent(lsGet(LS_WS_RECENT)), activity, ws.currentId, (id) => void ws.select(id));
@@ -45,6 +68,7 @@
 <button
   use:rowMenu
   class="ws-switch active-ws"
+  class:compact
   data-testid="nav-ws-switcher"
   aria-haspopup="menu"
   aria-label={`${cur?.name ?? 'No workspace'}, ${folder}${elsewhere ? ', another workspace needs you' : ''} — switch workspace`}
@@ -53,12 +77,14 @@
   oncontextmenu={(e) => (cur ? ctxMenu.show(e, curItems()) : open(e))}
 >
   <span class="ws-tile" aria-hidden="true">{(cur?.name ?? '?').slice(0, 1).toUpperCase()}</span>
-  <span class="ws-text">
-    <span class="ws-name">{cur?.name ?? 'No workspace'}</span>
-    <span class="ws-sub" dir="rtl"><bdi dir="ltr">{folder}</bdi></span>
-  </span>
+  {#if !compact}
+    <span class="ws-text">
+      <span class="ws-name">{cur?.name ?? 'No workspace'}</span>
+      <span class="ws-sub" use:fitPath={folder}></span>
+    </span>
+  {/if}
   {#if elsewhere}<span class="ws-dot" aria-hidden="true"></span>{/if}
-  <span class="ws-chev" aria-hidden="true"><Icon name="chevronUp" size={12} /><Icon name="chevronDown" size={12} /></span>
+  {#if !compact}<span class="ws-chev" aria-hidden="true"><Icon name="chevronUp" size={12} /><Icon name="chevronDown" size={12} /></span>{/if}
 </button>
 
 {#if removedOpen}<LazyMount lazy={RemovedWorkspacesChunk} what="removed workspaces" quiet onerror={() => (removedOpen = false)} props={{ onclose: () => (removedOpen = false) }} />{/if}
@@ -119,12 +145,9 @@
     font-size: var(--fs-m);
     font-weight: 600;
   }
-  /* dir="rtl" puts the overflow (and its ellipsis) at the START; the <bdi>
-     keeps the path itself reading left to right. */
   .ws-sub {
     font-size: var(--fs-xs);
     color: var(--text-dim);
-    text-align: end;
   }
   .ws-dot {
     flex-shrink: 0;
@@ -143,8 +166,23 @@
   .ws-chev :global(svg + svg) {
     margin-block-start: -6px;
   }
+  /* The collapsed Rail: the tile alone, the dot on its corner. */
+  .ws-switch.compact {
+    position: relative;
+    justify-content: center;
+    inline-size: 34px;
+    block-size: 34px;
+    margin: 0;
+    padding: 0;
+  }
+  .ws-switch.compact .ws-dot {
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-end: 0;
+    box-shadow: 0 0 0 2px var(--bg-sidebar);
+  }
   @media (pointer: coarse), (max-width: 640px) {
-    .ws-switch {
+    .ws-switch:not(.compact) {
       block-size: 52px;
     }
   }

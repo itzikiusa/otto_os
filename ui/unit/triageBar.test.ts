@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  approvalAsk,
   buildTriageItems,
   canDecideTriageApproval,
   triageBlockedReason,
@@ -135,6 +136,7 @@ test('TriageStore decide & cross-workspace jumpTo work cleanly', async () => {
         }),
       },
       '../lib/router.svelte': { router: { go: (r: string) => routes.push(r) } },
+      '../lib/poll': { pollWhileVisible: () => ({ stop: () => {}, now: () => {} }) },
       '../lib/stores/auth.svelte': {
         auth: { me: { id: 'u1' }, can: () => true },
       },
@@ -200,4 +202,16 @@ test('TriageStore decide & cross-workspace jumpTo work cleanly', async () => {
     route: 'threads/t-7',
   });
   assert.deepEqual(routes, ['threads/t-7']);
+});
+
+test('approvalAsk leads with the tool and its target, so two asks from one server differ', () => {
+  const a = (tool: string | null, args: unknown, kind = 'tool_call') =>
+    approvalAsk({ kind, tool, title: 'otto MCP server → something', args_redacted_json: JSON.stringify(args) });
+  assert.equal(a('db.write', { table: 'ledger', rows: 3 }), 'Approve db.write on ledger');
+  assert.equal(a('fs.delete', { path: '/tmp/cache' }), 'Approve fs.delete on /tmp/cache');
+  assert.equal(a('create_pr', { body: 'Line one\nLine two' }), 'Approve create_pr on Line one');
+  assert.equal(a('list_tools', {}), 'Approve list_tools');
+  assert.equal(a(null, {}), 'otto MCP server → something', 'no tool: its own title');
+  assert.equal(a('ask', { q: 'x' }, 'human_ask'), 'otto MCP server → something', 'a human ask keeps its question');
+  assert.equal(approvalAsk({ kind: 'tool_call', tool: 'x', title: 't', args_redacted_json: 'not json' }), 'Approve x');
 });

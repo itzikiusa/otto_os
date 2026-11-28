@@ -9,25 +9,20 @@
   // true while the block is on screen.
   import Icon from '../lib/components/Icon.svelte';
   import { lsGet, lsSet } from '../lib/storage';
-  import { pollWhileVisible } from '../lib/poll';
   import { runningCount } from '../lib/navBadge';
   import { ui } from '../lib/stores/ui.svelte';
   import { triage } from './triage.svelte';
-  import type { TriageItem } from './triageModel';
+  import { approvalAsk, type TriageItem } from './triageModel';
 
   const LS_FOLD = 'otto_nav_now_folded';
   const MAX_ROWS = 3;
-  const APPROVALS_POLL_MS = 60_000;
 
   let folded = $state(lsGet(LS_FOLD) === '1');
   const items = $derived(triage.items);
   const running = $derived(runningCount());
   const needsText = $derived(items.length === 1 ? '1 needs you' : `${items.length} need you`);
 
-  $effect(() => {
-    const p = pollWhileVisible((signal) => triage.refreshApprovals(signal), { ms: APPROVALS_POLL_MS });
-    return () => p.stop();
-  });
+  triage.watchApprovals();
 
   function toggle(): void {
     folded = !folded;
@@ -41,6 +36,8 @@
     ui.navDrawerOpen = false;
     triage.show();
   }
+  /** Lead with what is asked (the tool and its target), not the server. */
+  const label = (it: TriageItem): string => (it.approval ? approvalAsk(it.approval) : it.title);
   const source = (it: TriageItem): string => (it.kind === 'approval' ? 'MCP' : it.kind === 'thread' ? 'Threads' : 'Agents');
 </script>
 
@@ -48,17 +45,17 @@
   <section class="now" aria-label="Now" data-testid="nav-now">
     <button class="now-h" aria-expanded={!folded} onclick={toggle} title={folded ? 'Show what needs you' : 'Hide what needs you'}>
       <span class="now-t">Now</span>
-      {#if items.length > 0}<span class="now-needs">{needsText}</span>{:else}<span class="now-sub">Nothing needs you</span>{/if}
+      {#if items.length > 0}<span class="now-needs">{needsText}</span>{/if}
       <span class="now-grow"></span>
       {#if running > 0}<span class="now-sub now-run"><span class="spinner nav-ring" aria-hidden="true"></span>{running} running</span>{/if}
       {#if items.length > 0}<Icon name={folded ? 'chevronRight' : 'chevronDown'} size={12} />{/if}
     </button>
     {#if !folded}
       {#each items.slice(0, MAX_ROWS) as it (it.id)}
-        <button class="now-row" onclick={() => jump(it)} title={`${it.title} · ${it.detail} · ${it.workspaceName}`} data-testid="nav-now-row">
+        <button class="now-row" onclick={() => jump(it)} title={`${label(it)} · ${it.title} · ${it.detail} · ${it.workspaceName}`} data-testid="nav-now-row">
           <span class="now-g" aria-hidden="true">{#if it.kind === 'approval'}<Icon name="shield" size={12} />{:else}?{/if}</span>
           <span class="sr-only">{it.kind === 'approval' ? 'Approval: ' : 'Waiting on you: '}</span>
-          <span class="now-title">{it.title}</span>
+          <span class="now-title">{label(it)}</span>
           <span class="now-src">{source(it)}</span>
         </button>
       {/each}
@@ -95,7 +92,10 @@
     text-align: start;
     cursor: pointer;
   }
+  /* One line, always: the needs count gives way (ellipsis), never the
+     running counter. */
   .now-h {
+    white-space: nowrap;
     block-size: 24px;
     padding-inline: 10px 8px;
     border-radius: var(--radius-m);
@@ -106,7 +106,14 @@
     font-weight: 600;
     color: var(--text);
   }
+  .now-t,
+  .now-run {
+    flex-shrink: 0;
+  }
   .now-needs {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-size: var(--fs-xs);
     font-weight: 600;
     color: var(--badge-needs-text);

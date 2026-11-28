@@ -144,6 +144,25 @@ export function buildTriageItems(input: {
   return [...approvalRows, ...waitingRows];
 }
 
+/** What an approval asks, lead first, for a one-line row: the tool and its
+ *  target from the redacted arguments ("Approve db.write on ledger"), so two
+ *  asks from one server read differently; the server name is left to the
+ *  tooltip. A human ask (or a call with no tool) keeps its own title. */
+export function approvalAsk(a: Pick<McpApproval, 'kind' | 'tool' | 'title' | 'args_redacted_json'>): string {
+  if (a.kind === 'human_ask' || !a.tool) return a.title;
+  const tool = a.tool;
+  let target = '';
+  try {
+    const args = JSON.parse(a.args_redacted_json || '{}') as Record<string, unknown>;
+    const pick = ['path', 'file', 'table', 'repo', 'url', 'target', 'name', 'title', 'query'].find((k) => typeof args[k] === 'string');
+    const v = pick ? args[pick] : Object.values(args).find((x) => typeof x === 'string');
+    if (typeof v === 'string') target = v.trim().split('\n')[0];
+  } catch {
+    // Not JSON: no target.
+  }
+  return target ? `Approve ${tool} on ${target}` : `Approve ${tool}`;
+}
+
 /** Map a keydown inside the Triage Bar to a triage intent (ignoring modified
  *  chords or keys typed into an input/textarea). */
 export function triageKeyIntent(e: {

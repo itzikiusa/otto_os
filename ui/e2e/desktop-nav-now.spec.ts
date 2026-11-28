@@ -30,9 +30,11 @@ async function boot(page: Page, approvals: number): Promise<{ hits: number }> {
     return route.fulfill({
       json: Array.from({ length: approvals }, (_, i) => ({
         id: `ap${i}`,
-        title: `Approve tool call ${i + 1}`,
+        kind: 'tool_call',
+        title: 'ledger MCP server → db.write',
         server_name: 'ledger-db',
         tool: 'db.write',
+        args_redacted_json: JSON.stringify({ table: `table${i + 1}` }),
         status: 'pending',
         requested_by_kind: 'agent',
         workspace_id: wsId,
@@ -59,7 +61,9 @@ test('three rows, "+1 more" opens Triage, a row jumps, the fold is remembered', 
   await expect(now).toBeVisible({ timeout: 15_000 });
   await expect(now.getByRole('button', { name: /^Now 4 need you/ })).toHaveAttribute('aria-expanded', 'true');
   await expect(now.getByTestId('nav-now-row')).toHaveCount(3);
-  await expect(now.getByTestId('nav-now-row').first()).toContainText('Approve tool call 1');
+  // Rows lead with what is asked (tool + target), so they differ.
+  await expect(now.getByTestId('nav-now-row').first()).toContainText('Approve db.write on table1');
+  await expect(now.getByTestId('nav-now-row').nth(1)).toContainText('Approve db.write on table2');
 
   await now.getByRole('button', { name: /^\+1 more/ }).click();
   await expect(page.getByRole('region', { name: 'Pending items across workspaces' })).toBeVisible();
