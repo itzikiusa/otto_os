@@ -886,7 +886,8 @@ pub fn resolve_remote_lang(lang: &str, plugins: &IdePluginRegistry) -> Option<Re
             });
         }
     }
-    if is_lightweight_non_lsp_lang(norm) {
+    // ESLint runs for local projects only (`lsp_host/eslint.rs`).
+    if is_lightweight_non_lsp_lang(norm) || norm == super::eslint::ESLINT_LANG {
         return None;
     }
     REGISTRY

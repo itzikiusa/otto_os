@@ -193,8 +193,8 @@ pub async fn plan_lsp_install_compound(
 /// Project environment key opting a Zig project into automatic ZLS startup
 /// (ZLS evaluates `build.zig` during source discovery).
 pub const TRUST_ZIG_LSP_ENV: &str = "OTTO_IDE_TRUST_ZIG_BUILD";
-/// Project environment key opting a Kotlin project into automatic `kotlin-language-server`
-/// startup (KLS invokes Gradle/Maven build scripts during workspace import).
+/// Project environment key opting a Kotlin project into automatic `kotlin-lsp` /
+/// `kotlin-language-server` startup (both run Gradle/Maven build scripts during import).
 pub const TRUST_KOTLIN_LSP_ENV: &str = "OTTO_IDE_TRUST_KOTLIN_LSP";
 /// Project environment key opting a Vue project into automatic standalone `vue-language-server`
 /// startup (Vue 2.2.10 loads project-selected plugins from `tsconfig.json` / `jsconfig.json`).
@@ -355,47 +355,32 @@ pub fn vue_lsp_execution_trusted(
     vue_lsp_execution_trusted_for_project(envs, root, root, ssh_conn_id)
 }
 
-/// The package an ESLint server lints `file` under (`eslint::eslint_package_root`), once the
-/// opened project is trusted: an ESLint config is JavaScript the server runs.
-async fn eslint_root_for(
-    envs: &crate::environments::EnvironmentManager,
-    project_root: &str,
-    opened_root: &str,
-    file: Option<String>,
-) -> std::result::Result<String, LspWsError> {
-    let Some(file) = file else {
-        return Err(LspWsError::bad_request("ESLint needs the ?file= it lints"));
-    };
-    let root = PathBuf::from(project_root);
-    let pkg =
-        tokio::task::spawn_blocking(move || eslint::eslint_package_root(Path::new(&file), &root))
-            .await
-            .map_err(|_| LspWsError::internal("ESLint package lookup failed"))?
-            .map_err(|e| LspWsError {
-                status: StatusCode::NOT_FOUND,
-                code: match e {
-                    eslint::EslintRootError::NotConfigured => "eslint_not_configured",
-                    eslint::EslintRootError::NotInstalled => "eslint_not_installed",
-                },
-                message: e.message().into(),
-            })?;
-    let pkg = pkg.to_string_lossy().into_owned();
-    if !lsp_execution_trusted_for_key(
-        envs,
-        &pkg,
-        Some(opened_root),
-        None,
-        TRUST_PROJECT_EXECUTION_ENV,
-    ) {
-        return Err(LspWsError {
-            status: StatusCode::FORBIDDEN,
-            code: "eslint_requires_trust",
-            message: format!(
-                "ESLint runs this project's eslint.config.js; set {TRUST_PROJECT_EXECUTION_ENV}=1 in project environment settings to start it"
-            ),
-        });
+/// `eslint::eslint_package_root` as the `/ws/lsp` problem the UI gets.
+fn eslint_root_error(e: eslint::EslintRootError) -> LspWsError {
+    LspWsError {
+        status: StatusCode::NOT_FOUND,
+        code: match e {
+            eslint::EslintRootError::NotConfigured => "eslint_not_configured",
+            eslint::EslintRootError::NotInstalled => "eslint_not_installed",
+        },
+        message: e.message().into(),
     }
-    Ok(pkg)
+}
+
+/// The trust refusal of a server that loads project code at open: the .NET servers (their
+/// own opt-in key too) and ESLint (its config is JavaScript; the project switch only).
+fn project_code_trust(lang: &str) -> (&'static str, LspWsError) {
+    if lang != eslint::ESLINT_LANG {
+        return (TRUST_DOTNET_LSP_ENV, dotnet_lsp_untrusted());
+    }
+    let error = LspWsError {
+        status: StatusCode::FORBIDDEN,
+        code: "eslint_requires_trust",
+        message: format!(
+            "ESLint runs this project's eslint.config.js; set {TRUST_PROJECT_EXECUTION_ENV}=1 in project environment settings to start it"
+        ),
+    };
+    (TRUST_PROJECT_EXECUTION_ENV, error)
 }
 
 /// Validate query parameters, authorize SSH or local workspace roots, sync
@@ -496,7 +481,7 @@ pub async fn prepare_lsp_ws_session<C: IdeCtx>(
                 status: StatusCode::FORBIDDEN,
                 code: "kotlin_lsp_requires_trust",
                 message: format!(
-                    "kotlin-language-server runs Gradle/Maven build scripts during workspace import; set {TRUST_KOTLIN_LSP_ENV}=1 (or {TRUST_PROJECT_EXECUTION_ENV}=1) in project environment settings to start it"
+                    "The Kotlin language server runs Gradle/Maven build scripts during workspace import; set {TRUST_KOTLIN_LSP_ENV}=1 (or {TRUST_PROJECT_EXECUTION_ENV}=1) in project environment settings to start it"
                 ),
             });
         }
@@ -510,11 +495,6 @@ pub async fn prepare_lsp_ws_session<C: IdeCtx>(
                     "vue-language-server loads project-configured Vue/TypeScript plugins from tsconfig.json; set {TRUST_VUE_LSP_ENV}=1 (or {TRUST_PROJECT_EXECUTION_ENV}=1) in project environment settings to start it"
                 ),
             });
-        }
-        if remote.lang == eslint::ESLINT_LANG {
-            return Err(LspWsError::bad_request(
-                "ESLint runs for local projects only",
-            ));
         }
         if matches!(remote.lang.as_str(), "csharp" | "fsharp")
             && !lsp_execution_trusted_for_key(
@@ -677,7 +657,7 @@ pub async fn prepare_lsp_ws_session<C: IdeCtx>(
             status: StatusCode::FORBIDDEN,
             code: "kotlin_lsp_requires_trust",
             message: format!(
-                "kotlin-language-server runs Gradle/Maven build scripts during workspace import; set {TRUST_KOTLIN_LSP_ENV}=1 (or {TRUST_PROJECT_EXECUTION_ENV}=1) in project environment settings to start it"
+                "The Kotlin language server runs Gradle/Maven build scripts during workspace import; set {TRUST_KOTLIN_LSP_ENV}=1 (or {TRUST_PROJECT_EXECUTION_ENV}=1) in project environment settings to start it"
             ),
         });
     }
@@ -697,25 +677,20 @@ pub async fn prepare_lsp_ws_session<C: IdeCtx>(
             ),
         });
     }
-    if matches!(resolved.lang.as_str(), "csharp" | "fsharp")
+    let (trust_key, untrusted) = project_code_trust(&resolved.lang);
+    if matches!(resolved.lang.as_str(), "csharp" | "fsharp" | "eslint")
         && !lsp_execution_trusted_for_key(
             &ide.environments,
             &resolved_root,
             Some(&opened_root),
             None,
-            TRUST_DOTNET_LSP_ENV,
+            trust_key,
         )
     {
-        return Err(dotnet_lsp_untrusted());
+        return Err(untrusted);
     }
-    let (resolved_root, file_hint) = if resolved.lang == eslint::ESLINT_LANG {
-        (
-            eslint_root_for(&ide.environments, &expanded_root, &opened_root, file_hint).await?,
-            None,
-        )
-    } else {
-        (resolved_root, file_hint)
-    };
+    // ESLint's root is its package (resolve_local_lsp_module_root): the pool keeps it.
+    let file_hint = file_hint.filter(|_| resolved.lang != eslint::ESLINT_LANG);
 
     let mut launch_cmd = resolved.command;
     let local_vue_tsdk = if resolved.lang == "vue" {
@@ -880,6 +855,13 @@ fn resolve_local_lsp_module_root(
         )));
     }
     let norm = servers::normalize_lsp_lang(&lang.trim().to_ascii_lowercase()).to_string();
+    if norm == eslint::ESLINT_LANG {
+        let file =
+            file_hint.ok_or_else(|| LspWsError::bad_request("ESLint needs the ?file= it lints"))?;
+        return eslint::eslint_package_root(Path::new(&file), &expanded)
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(eslint_root_error);
+    }
     let mut extra_markers = Vec::new();
     for ls in plugins.active_languages() {
         if servers::normalize_lsp_lang(&ls.id.trim().to_ascii_lowercase()) == norm {
