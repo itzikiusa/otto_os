@@ -80,6 +80,8 @@ pub async fn recover_before_serve(ctx: &ServerCtx, boot: &mut BootPhases) -> Res
     crate::scheduled_tasks_scheduler::reap_interrupted(ctx).await;
     otto_product::run::reap_orphaned_agents_on_startup(ctx.clone()).await;
     recover_workflow_runs(ctx).await;
+    // IDE rows 0.7.0 saved under a symlinked root move to the canonical key first.
+    ctx.ide.environments.ensure_hydrated(&ctx.pool).await;
     Ok(())
 }
 

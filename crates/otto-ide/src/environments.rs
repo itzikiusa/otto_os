@@ -47,10 +47,12 @@ use crate::types::{canonical_local_root, IdeEnvVarEntry, IdeProjectEnvironment, 
 
 pub(crate) use self::crud::local_env_mutation_requires_root;
 pub use self::db_store::parse_dotenv;
+use self::db_store::{
+    adopt_canonical_local_keys, load_all_stored_project_envs, load_stored_project_env, StoredEnvVar,
+};
 pub(crate) use self::db_store::{
     is_dangerous_loader_env_key, is_reserved_internal_env_key, is_valid_env_key, push_unique,
 };
-use self::db_store::{load_all_stored_project_envs, load_stored_project_env, StoredEnvVar};
 pub use self::discovery::discover_run_configs;
 pub(crate) use self::env_layers::{
     apply_project_sdk_layers, extend_from_dotenv_str, insert_filtered_env_var,
@@ -467,6 +469,9 @@ impl EnvironmentManager {
     pub async fn ensure_hydrated(&self, pool: &DbPool) {
         if self.snapshots_hydrated.load(Ordering::Acquire) {
             return;
+        }
+        if let Err(err) = adopt_canonical_local_keys(pool).await {
+            tracing::warn!(error = %err, "failed to move 0.7.0 project rows to canonical keys");
         }
         match load_all_stored_project_envs(pool).await {
             Ok(all) => {
