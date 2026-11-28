@@ -2,10 +2,10 @@
 //! agent session is given, bounded and redacted HERE so the person sees in
 //! the UI exactly the text the agent receives — the failing stage and its
 //! log tail (last [`DIAGNOSE_LOG_LINES`] lines), the stage graph in one line
-//! per stage, failed tests, the build's parameters (password values never;
-//! every other value through `redact_data_text`, like the log), its causes,
-//! commit and the remote of the job's own checkout (the UI reads the
-//! Jenkinsfile at that commit from a local clone of that remote).
+//! per stage, failed tests, the build's parameters (password values never),
+//! its causes, commit and the remote of the job's own checkout without its
+//! userinfo (the UI reads the Jenkinsfile at that commit from a local clone
+//! of that remote). Every text field goes through `redact_data_text`.
 //!
 //! `GET /jenkins/controllers/{id}/diagnose?job=&number=` (View). Nothing
 //! here writes to Jenkins; the agent session gets text, not a credential.
@@ -131,6 +131,45 @@ fn value_text(v: &Value) -> String {
     }
 }
 
+/// `https://user:token@host/x` → `https://host/x` (Jenkins keeps a remote as
+/// configured; an scp-style `git@host:x` names no secret and stays).
+fn without_userinfo(url: &str) -> String {
+    let Some(i) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[i + 3..];
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    match rest[..host_end].rfind('@') {
+        Some(at) => format!("{}{}", &url[..i + 3], &rest[at + 1..]),
+        None => url.to_string(),
+    }
+}
+
+/// Every text field of `ctx` through the redaction, counting what it replaced.
+fn redacted(mut ctx: DiagnoseContext) -> DiagnoseContext {
+    let mut n = 0usize;
+    let mut clean = |s: &mut String| {
+        let r = redact_data_text(s);
+        n += r.hits.iter().map(|h| h.count).sum::<usize>();
+        *s = r.value;
+    };
+    clean(&mut ctx.job);
+    ctx.causes.iter_mut().for_each(&mut clean);
+    ctx.revision.iter_mut().for_each(&mut clean);
+    ctx.branch.iter_mut().for_each(&mut clean);
+    ctx.remotes.iter_mut().for_each(&mut clean);
+    for p in &mut ctx.parameters {
+        clean(&mut p.name);
+        clean(&mut p.value);
+    }
+    ctx.stages.iter_mut().for_each(&mut clean);
+    ctx.failing_stage.iter_mut().for_each(&mut clean);
+    clean(&mut ctx.log);
+    ctx.tests.iter_mut().for_each(&mut clean);
+    ctx.redacted = n;
+    ctx
+}
+
 /// The remotes of the job's own checkout: the LAST `BuildData` (libraries come first).
 async fn own_remotes(c: &JenkinsClient, job: &str, number: u64) -> JResult<Vec<String>> {
     let v: Value = c
@@ -148,7 +187,7 @@ async fn own_remotes(c: &JenkinsClient, job: &str, number: u64) -> JResult<Vec<S
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(str::to_string)
+        .map(without_userinfo)
         .collect())
 }
 
@@ -164,12 +203,6 @@ pub async fn diagnose_context(
         own_remotes(c, job, number),
     );
     let (detail, stages, tests) = (detail?, stages?, tests?);
-    let mut redacted = 0usize;
-    let mut clean = |s: &str| {
-        let r = redact_data_text(s);
-        redacted += r.hits.iter().map(|h| h.count).sum::<usize>();
-        r.value
-    };
     let failing = failing_stage(&stages.stages).cloned();
     let (raw_log, log_source, dropped) = match &failing {
         Some(st) if stages.source == StageSource::GraphView => {
@@ -190,7 +223,7 @@ pub async fn diagnose_context(
             (slice.text, "console", usize::from(slice.truncated))
         }
     };
-    let log = clean(tail_bytes(&raw_log, DIAGNOSE_LOG_BYTES));
+    let log = tail_bytes(&raw_log, DIAGNOSE_LOG_BYTES).to_string();
     let parameters = detail
         .parameters
         .iter()
@@ -199,7 +232,7 @@ pub async fn diagnose_context(
             value: if p.secret {
                 "(set, not shown)".into()
             } else {
-                clean(&p.value.as_ref().map(value_text).unwrap_or_default())
+                p.value.as_ref().map(value_text).unwrap_or_default()
             },
         })
         .collect();
@@ -210,19 +243,19 @@ pub async fn diagnose_context(
                 .filter(|f| f.status != "PASSED" && f.status != "SKIPPED")
                 .take(DIAGNOSE_TESTS)
                 .map(|f| {
-                    clean(&format!(
+                    format!(
                         "{}.{}: {}",
                         f.class_name,
                         f.name,
                         f.error.as_deref().unwrap_or("failed")
-                    ))
+                    )
                 })
                 .collect()
         })
         .unwrap_or_default();
     let mut lines = Vec::new();
     stage_lines(&stages.stages, 0, &mut lines);
-    Ok(DiagnoseContext {
+    Ok(redacted(DiagnoseContext {
         job: job.to_string(),
         number,
         result: detail.summary.result.clone(),
@@ -237,8 +270,8 @@ pub async fn diagnose_context(
         log_source,
         log_lines_dropped: dropped,
         tests,
-        redacted,
-    })
+        redacted: 0,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -297,6 +330,20 @@ mod tests {
         stage_lines(&list, 0, &mut out);
         assert_eq!(out[1], "Test: failed (0.4 s)");
         assert_eq!(out[2], "  Unit: failed (0.4 s)");
+    }
+
+    #[test]
+    fn a_remote_loses_its_userinfo() {
+        assert_eq!(
+            without_userinfo("https://x-access-token:ghp_x@github.com/a/b.git"),
+            "https://github.com/a/b.git"
+        );
+        assert_eq!(
+            without_userinfo("ssh://git@host:22/a.git"),
+            "ssh://host:22/a.git"
+        );
+        assert_eq!(without_userinfo("git@host:a/b.git"), "git@host:a/b.git");
+        assert_eq!(without_userinfo("https://host/a@b"), "https://host/a@b");
     }
 
     #[test]

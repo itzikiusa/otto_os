@@ -380,3 +380,63 @@ async fn the_job_tree_reads_two_levels_by_default() {
         );
     }
 }
+
+/// U6: Diagnose gives an agent text, so every field of its context is
+/// redacted: a remote's userinfo is dropped (any password, not only a token
+/// pattern) and a token in a parameter, a cause, a log line or a test message
+/// is replaced. Commit messages are not part of the context at all.
+#[tokio::test]
+async fn the_diagnosis_redacts_every_field() {
+    let detail = json!({"number": 7, "result": "FAILURE", "building": false, "timestamp": 1, "duration": 2,
+        "displayName": "#7", "actions": [
+            {"causes": [{"shortDescription": format!("Started by a hook {GH}")}]},
+            {"_class": "hudson.model.ParametersAction", "parameters": [
+                {"_class": "hudson.model.StringParameterValue", "name": "GREETING", "value": GH}]},
+            {"lastBuiltRevision": {"SHA1": "abc123", "branch": [{"name": "origin/main"}]}}],
+        "changeSets": [{"items": [{"commitId": "abc123", "msg": format!("rotate {GH}"), "author": {"fullName": "a"}}]}]})
+    .to_string();
+    let remotes = json!({"actions": [{"remoteUrls": ["https://x-access-token:hunter2-plain@github.com/acme/app.git"]}]}).to_string();
+    let stages =
+        json!({"data": {"stages": [{"id": "6", "name": "Test", "state": "FAILED", "children": [
+        {"id": "9", "name": "Unit", "state": "FAILED", "children": []}]}]}})
+        .to_string();
+    let tests = json!({"failCount": 1, "passCount": 0, "skipCount": 0, "suites": [{"cases": [
+        {"className": "app.Math", "name": "divides", "status": "FAILED", "errorDetails": format!("token {GH} rejected")}]}]})
+    .to_string();
+    let jenkins = fake(move |line| {
+        let body = if line.starts_with("GET /job/team/job/app/7/api/json")
+            && line.contains("remoteUrls")
+        {
+            remotes.clone()
+        } else if line.starts_with("GET /job/team/job/app/7/api/json") {
+            detail.clone()
+        } else if line.starts_with("GET /job/team/job/app/7/stages/tree") {
+            stages.clone()
+        } else if line.starts_with("GET /job/team/job/app/7/stages/log") {
+            format!("+ curl -H 'Authorization: token {GH}' https://api\nnpm test failed\n")
+        } else if line.starts_with("GET /job/team/job/app/7/testReport/") {
+            tests.clone()
+        } else {
+            return http("404 Not Found", "", b"");
+        };
+        http("200 OK", "", body.as_bytes())
+    })
+    .await;
+    let (base, id, _) = otto(jenkins.port).await;
+    let r = reqwest::get(format!(
+        "{base}/jenkins/controllers/{id}/diagnose?job=team/app&number=7"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["failing_stage"], "Unit", "{v}");
+    assert!(
+        v["log"].as_str().unwrap().contains("npm test failed"),
+        "{v}"
+    );
+    assert_eq!(v["remotes"], json!(["https://github.com/acme/app.git"]));
+    let text = v.to_string();
+    assert!(!text.contains(GH) && !text.contains("hunter2"), "{v}");
+    assert!(v["redacted"].as_u64().unwrap() >= 4, "{v}");
+}
