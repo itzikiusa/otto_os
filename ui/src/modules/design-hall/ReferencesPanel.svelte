@@ -149,7 +149,7 @@
 
 <div class="refs" data-testid="design-references">
   <div class="search">
-    <label class="box">
+    <label class="side-search">
       <Icon name="search" size={14} />
       <input dir="auto" type="search" bind:value={q} placeholder="Search the team library…" aria-label="Search references" data-testid="design-ref-search" />
     </label>
@@ -270,31 +270,6 @@
     inset-block-start: 0;
     background: var(--surface);
     z-index: 2;
-  }
-  .box {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    height: 27px;
-    padding: 0 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text-dim);
-  }
-  .box:focus-within {
-    border-color: var(--accent-text);
-    box-shadow: 0 0 0 3px var(--accent-soft-strong);
-  }
-  .box input {
-    flex: 1;
-    min-width: 0;
-    border: 0;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-s);
-    outline: none;
   }
   .filters {
     display: grid;

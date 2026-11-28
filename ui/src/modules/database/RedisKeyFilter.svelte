@@ -28,7 +28,8 @@
 
 <!-- role=group: a non-treeitem row the schema tree owns (aria-required-children). -->
 <div class="kf" role="group" aria-label="Key filter" style="padding-inline-start: {(depth + 1) * 13 + 4}px">
-  <Icon name="search" size={12} />
+  <div class="side-search">
+  <Icon name="search" size={14} />
   <input dir="auto" aria-label="Filter keys by prefix"
     class="kf-input"
     placeholder="filter by prefix…"
@@ -40,50 +41,17 @@
     onblur={apply}
   />
   {#if active}
-    <button class="kf-clear" title="Clear filter" aria-label="Clear filter" onclick={clear}>
+    <button class="icon-btn" title="Clear filter" aria-label="Clear filter" onclick={clear}>
       <Icon name="x" size={12} />
     </button>
   {/if}
+  </div>
 </div>
 
 <style>
+  /* An inline row of the schema tree, indented to its key's level: the shared quiet field (app.css .side-search). */
   .kf {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    height: 24px;
+    padding-block: 2px;
     padding-inline-end: 6px;
-    color: var(--text-dim);
-  }
-  .kf-input {
-    flex: 1;
-    min-width: 0;
-    height: 19px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text);
-    font-size: var(--fs-xs);
-    padding: 0 6px;
-    outline: none;
-  }
-  .kf-input:focus {
-    border-color: var(--accent-line-strong);
-  }
-  .kf-clear {
-    display: grid;
-    place-items: center;
-    width: 17px;
-    height: 17px;
-    flex-shrink: 0;
-    border: none;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-  }
-  .kf-clear:hover {
-    color: var(--text);
-    background: var(--hover);
   }
 </style>
