@@ -225,11 +225,10 @@ function scheduleIdleDispose(entry: PooledClientEntry, delayMs = IDLE_CLOSE_MS):
   }, delayMs);
 }
 
-/** The first on-screen editor a live pooled client syncs for `documentUri` (code actions read its
- *  selection; a view whose editor was torn down keeps the caret it had then). */
+/** The first editor a live pooled client syncs for `documentUri` (code actions read its selection). */
 export function pooledLspViewFor(documentUri: string): EditorView | null {
   for (const entry of new Set(clientPool.values())) {
-    const view = entry.disposed ? undefined : entry.openViews.get(documentUri)?.find((v) => v.dom.isConnected);
+    const view = entry.disposed ? undefined : entry.openViews.get(documentUri)?.[0];
     if (view) return view;
   }
   return null;
