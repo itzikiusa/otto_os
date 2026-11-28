@@ -113,11 +113,7 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> i32 {
                 continue;
             }
             "textDocument/codeAction" => match docs.get(&uri) {
-                Some(p) => Value::Array(crate::rules::lsp::code_actions(
-                    p,
-                    &uri,
-                    params.get("range"),
-                )),
+                Some(p) => Value::Array(crate::rules::lsp::code_actions(p, &uri, params)),
                 None => json!([]),
             },
             "textDocument/completion" | "textDocument/hover" | "textDocument/definition" => {

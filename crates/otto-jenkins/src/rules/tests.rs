@@ -179,13 +179,11 @@ fn jx002_params_in_a_shell_string() {
 fn jx002_and_jx001_on_one_string_share_one_fix() {
     let text = declarative("                sh \"echo ${TOKEN} ${params.X}\"");
     let p = parse(&text);
-    let actions = lsp::code_actions(
-        &p,
-        "file:///Jenkinsfile",
-        Some(
-            &serde_json::json!({ "start": { "line": 12, "character": 0 }, "end": { "line": 12, "character": 0 } }),
-        ),
-    );
+    let at = |diagnostics: serde_json::Value| {
+        let params = serde_json::json!({ "range": { "start": { "line": 12, "character": 0 }, "end": { "line": 12, "character": 0 } }, "context": { "diagnostics": diagnostics } });
+        lsp::code_actions(&p, "file:///Jenkinsfile", &params)
+    };
+    let actions = at(serde_json::json!([]));
     let titles: Vec<&str> = actions
         .iter()
         .map(|a| a["title"].as_str().unwrap())
@@ -195,6 +193,18 @@ fn jx002_and_jx001_on_one_string_share_one_fix() {
         [
             "Use a single-quoted script (the shell reads the variables)",
             "Suppress JX001 here (write the reason after the colon)",
+            "Suppress JX002 here (write the reason after the colon)"
+        ]
+    );
+    // Asked for one diagnostic (the lint tooltip): its actions only.
+    let titles: Vec<String> = at(serde_json::json!([{ "code": "JX002" }]))
+        .iter()
+        .map(|a| a["title"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            "Use a single-quoted script (the shell reads the variables)",
             "Suppress JX002 here (write the reason after the colon)"
         ]
     );

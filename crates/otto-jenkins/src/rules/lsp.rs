@@ -27,11 +27,20 @@ fn diagnostic(p: &Parsed, f: &Finding) -> Value {
     })
 }
 
-/// Quick fixes (and "Suppress …") for the findings on the lines of `range`.
-pub fn code_actions(p: &Parsed, uri: &str, range_param: Option<&Value>) -> Vec<Value> {
+/// Quick fixes (and "Suppress …") for the findings on the lines of the request's
+/// `range`; only those of its `context.diagnostics` when it names rules (the
+/// editor's lint tooltip asks per diagnostic).
+pub fn code_actions(p: &Parsed, uri: &str, params: &Value) -> Vec<Value> {
+    let asked: Vec<&str> = params
+        .pointer("/context/diagnostics")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
     let line = |key: &str| {
-        range_param
-            .and_then(|r| r.pointer(&format!("/{key}/line")))
+        params
+            .pointer(&format!("/range/{key}/line"))
             .and_then(Value::as_u64)
             .unwrap_or(0) as u32
     };
@@ -46,7 +55,7 @@ pub fn code_actions(p: &Parsed, uri: &str, range_param: Option<&Value>) -> Vec<V
     let mut out: Vec<Value> = Vec::new();
     for f in check(p) {
         let (start, end) = (p.lsp_position(f.span.start).0, p.lsp_position(f.span.end).0);
-        if end < first || start > last {
+        if end < first || start > last || !(asked.is_empty() || asked.contains(&f.rule)) {
             continue;
         }
         let diags = json!([diagnostic(p, &f)]);
