@@ -62,6 +62,7 @@ export const IDE_SHORTCUTS = [
   { id: 'fileStructure', title: 'File structure', category: 'Navigate', scope: 'editor', ...both(m('F12')) },
   { id: 'goToDefinition', title: 'Go to definition', category: 'Code', scope: 'editor', jetbrains: [m('b')], standard: [k('F12')] },
   { id: 'findUsages', title: 'Find usages', category: 'Code', scope: 'window', jetbrains: [k('F7', { alt: true })], standard: [k('F12', { shift: true })] },
+  { id: 'callHierarchy', title: 'Call hierarchy', category: 'Code', scope: 'window', jetbrains: [k('h', { ctrl: true, alt: true })], standard: [k('h', { alt: true, shift: true })] },
   { id: 'rename', title: 'Rename symbol', category: 'Code', scope: 'window', jetbrains: [k('F6', { shift: true })], standard: [k('F2')] },
   { id: 'quickFix', title: 'Quick fix / show intentions', category: 'Code', scope: 'editor', jetbrains: [k('Enter', { alt: true })], standard: [m('.')] },
   { id: 'reformat', title: 'Reformat code', category: 'Code', scope: 'window', jetbrains: [m('l', { alt: true })], standard: [k('f', { alt: true, shift: true })] },

@@ -139,6 +139,8 @@ export const WINDOW_COMMANDS: Record<IdeShortcutId, WindowCommand | undefined> =
   fileStructure: undefined,
   goToDefinition: undefined,
   findUsages: { file: true, run: () => { const p = pos(); if (p) void ide.findReferences(p.path, p.line, p.col); } },
+  // The editor area opens it (ideEditorWindowEvents.ts), at the caret of the active file.
+  callHierarchy: { file: true, run: () => { window.dispatchEvent(new CustomEvent('otto:ide-hierarchy', { detail: { kind: 'call' } })); } },
   rename: { file: true, run: () => { const p = pos(); if (p) void ide.openRenameModal(p.path, p.line, p.col); } },
   quickFix: undefined,
   reformat: { window: true, noTerm: true, run: () => void ide.formatActiveFile() },
