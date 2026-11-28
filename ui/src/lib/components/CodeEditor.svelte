@@ -50,9 +50,9 @@
   import { ui } from '../stores/ui.svelte';
   import { keyContext } from '../keys';
   import { registerFindProvider } from '../findProviders';
-  import { securityGutter, refreshSecurityGutter } from './cm-security-gutter'; import { coverageGutter, refreshCoverageGutter, type CoverageLines } from './cm-coverage-gutter';
+  import { securityGutter, refreshSecurityGutter } from './cm-security-gutter';
+  import { coverageGutter, refreshCoverageGutter, type CoverageLines } from './cm-coverage-gutter';
   const themeCompartment = new Compartment(), securityCompartment = new Compartment(), coverageCompartment = new Compartment();
-  type JumpTarget = { path?: string; line: number; column: number; symbol?: string; originLine?: number; originColumn?: number };
   interface Props {
     path: string; content: string; root: string; language?: string; readOnly?: boolean;
     onchange?: (value: string) => void; completionSource?: CompletionSource | null;
@@ -70,11 +70,11 @@
     peerCursors?: (IdePeerCursor | IdeCollabPeer)[]; keymapPreset?: 'jetbrains' | 'standard' | 'vim'; fontLigatures?: boolean; onSave?: (() => void) | null; onConsoleAction?: ((sel: CmIdeMod.IdeEditorSelectionRange) => void) | null;
     jumpToLine?: { line: number; column?: number | null; seq?: number } | number | null;
     onCursorChange?: ((info: CursorChangeInfo) => void) | null;
-    onDefinitionJump?: ((target: JumpTarget) => void) | null; onImplementationJump?: ((target: JumpTarget) => void) | null;
+    onDefinitionJump?: CmIdeMod.IdeEditorCallbacks['onDefinitionJump']; onImplementationJump?: CmIdeMod.IdeEditorCallbacks['onImplementationJump'];
     onFindUsages?: ((ctx: { line: number; column: number; symbol?: string }) => void) | null;
     onFileStructure?: (() => void) | null; onJumpSymbol?: ((delta: -1 | 1) => void) | null;
     onNavigateBack?: (() => void) | null; onNavigateForward?: (() => void) | null;
-    onQuickFix?: ((ctx: { line: number; column: number; symbol?: string; clientX?: number; clientY?: number }) => void) | null;
+    onQuickFix?: CmIdeMod.IdeEditorCallbacks['onQuickFix'];
     onRenameSymbol?: ((ctx: { line: number; column: number; symbol: string; newName?: string }) => void) | null;
     onFormat?: (() => void) | null; onToggleBlame?: (() => void) | null;
     securityFindings?: readonly Pick<IdeDiagnostic, 'line' | 'message'>[]; coverage?: CoverageLines | null; onDiagnostics?: ((diags: IdeDiagnostic[]) => void) | null;
