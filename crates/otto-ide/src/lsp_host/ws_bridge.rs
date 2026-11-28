@@ -226,10 +226,18 @@ fn lsp_execution_trusted_for_key(
     if trimmed.is_empty() {
         return false;
     }
+    // A local module root keeps the caller's spelling (`/var/…`) while the opened root is
+    // canonical (`/private/var/…`): compare both canonical, the form the saved key has.
+    let local = |p: &str| match ssh_conn_id {
+        None => crate::types::canonical_local_root(p),
+        Some(_) => p.to_string(),
+    };
+    let trimmed = &local(trimmed);
     let boundary = boundary_root
         .map(|b| b.trim().trim_end_matches('/'))
         .filter(|b| !b.is_empty())
-        .map(Path::new);
+        .map(local);
+    let boundary = boundary.as_deref().map(Path::new);
     let has_opt_in = |env: &crate::types::IdeProjectEnvironment| {
         env.env_vars.iter().any(|v| {
             !v.secret
@@ -1087,13 +1095,15 @@ mod root_tests {
                 ..Default::default()
             },
         );
-        let module = format!("{canon}/sub-pkg");
-        assert!(zig_lsp_execution_trusted_for_project(
-            &envs, &canon, &canon, None
-        ));
-        assert!(zig_lsp_execution_trusted_for_project(
-            &envs, &module, &canon, None
-        ));
+        // The socket resolves the module root in the caller's spelling and the opened
+        // root canonical (resolve_lsp_module_root_with_markers, prepare_lsp_ws_session).
+        let module = format!("{opened}/sub-pkg");
+        for root in [&opened, &canon, &module] {
+            assert!(
+                zig_lsp_execution_trusted_for_project(&envs, root, &canon, None),
+                "{root}"
+            );
+        }
         for root in [&opened, &canon] {
             assert_eq!(
                 envs.cached_project_env(root)
@@ -1104,7 +1114,7 @@ mod root_tests {
             );
         }
         assert_eq!(
-            envs.cached_project_env_for_module(&module, Some(&canon))
+            envs.cached_project_env_for_module(&format!("{canon}/sub-pkg"), Some(&canon))
                 .and_then(|e| e.zig_home)
                 .as_deref(),
             Some("/opt/zig-0.16.0")
