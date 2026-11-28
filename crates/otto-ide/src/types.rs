@@ -417,6 +417,7 @@ pub fn detect_language(path: &str) -> Option<&'static str> {
         "CMakeLists.txt" => return Some("cmake"),
         "meson.build" | "meson.options" | "meson_options.txt" => return Some("meson"),
         "Dockerfile" => return Some("dockerfile"),
+        "Jenkinsfile" => return Some("jenkinsfile"),
         "Podfile" | "Fastfile" | "Appfile" | "Matchfile" => return Some("ruby"),
         ".bashrc" | ".bash_profile" | ".zshrc" | ".zshenv" | ".zprofile" => return Some("shell"),
         _ if base.starts_with("Dockerfile.") => return Some("dockerfile"),
@@ -463,7 +464,8 @@ pub fn detect_language(path: &str) -> Option<&'static str> {
         "sh" | "bash" | "zsh" | "ksh" | "bats" => "shell",
         "proto" => "protobuf",
         "graphql" | "gql" => "graphql",
-        "gradle" => "groovy",
+        "gradle" | "groovy" => "groovy",
+        "jenkinsfile" => "jenkinsfile",
         "xcconfig" => "ini",
         _ => return None,
     };
@@ -566,6 +568,9 @@ mod tests {
         assert_eq!(detect_language("Makefile"), Some("makefile"));
         assert_eq!(detect_language("Dockerfile.prod"), Some("dockerfile"));
         assert_eq!(detect_language("src/App.kt"), Some("kotlin"));
+        assert_eq!(detect_language("ci/Jenkinsfile"), Some("jenkinsfile"));
+        assert_eq!(detect_language("deploy.jenkinsfile"), Some("jenkinsfile"));
+        assert_eq!(detect_language("vars/deployApp.groovy"), Some("groovy"));
         assert_eq!(detect_language("README"), None);
     }
 

@@ -29,6 +29,47 @@ fn document_symbols_hierarchical_across_5_languages() {
     assert_eq!(py_syms[1].children.len(), 2);
 }
 
+/// Jenkinsfiles and shared-library Groovy get the pipeline outline (otto_jenkins::dsl);
+/// a Gradle script, also "groovy", keeps the brace scanner.
+#[test]
+fn jenkinsfile_and_groovy_symbols_come_from_the_pipeline_parser() {
+    let src = "pipeline {\n  agent any\n  stages {\n    stage('Build') {\n      steps {\n        sh 'make'\n      }\n    }\n    stage('Test') {\n      parallel {\n        stage('Unit') { steps { sh './unit.sh' } }\n      }\n    }\n  }\n  post { always { echo 'done' } }\n}\n";
+    let syms = parse_document_symbols("/repo/Jenkinsfile", "", src);
+    assert_eq!(syms.len(), 1);
+    let root = &syms[0];
+    let head = (
+        root.name.as_str(),
+        root.kind.as_str(),
+        root.line,
+        root.end_line,
+    );
+    assert_eq!(head, ("pipeline", "pipeline", 1, 16));
+    let kids: Vec<_> = root
+        .children
+        .iter()
+        .map(|c| (c.kind.as_str(), c.name.as_str(), c.line))
+        .collect();
+    let want = [
+        ("section", "agent", 2),
+        ("stage", "Build", 4),
+        ("stage", "Test", 9),
+        ("post", "post", 15),
+    ];
+    assert_eq!(kids, want);
+    assert_eq!(root.children[1].children[0].name, "sh");
+    assert_eq!(root.children[1].children[0].detail.as_deref(), Some("make"));
+    assert_eq!(root.children[2].children[0].name, "Unit");
+    let lib_src = "def call(Map args = [:]) {\n  echo 'x'\n}\n";
+    let lib = parse_document_symbols("/lib/vars/deployApp.groovy", "groovy", lib_src);
+    assert_eq!(
+        (lib[0].name.as_str(), lib[0].kind.as_str()),
+        ("call", "function")
+    );
+    let gradle_src = "plugins {\n  id 'java'\n}\n";
+    let gradle = parse_document_symbols("/app/build.gradle", "groovy", gradle_src);
+    assert!(gradle.iter().all(|s| s.kind != "step"), "{gradle:?}");
+}
+
 #[test]
 fn references_and_rename_skip_comments_strings_and_substrings() {
     let src = "// computeTax comment mentions computeTax\nconst label = \"computeTax\";\nfunction computeTax(amount) {\n  return computeTaxHelper(amount) + computeTax(0);\n}\n";

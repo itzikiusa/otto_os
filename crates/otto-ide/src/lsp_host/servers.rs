@@ -31,6 +31,17 @@ pub struct ServerDef {
     pub install_command: Option<&'static str>,
 }
 
+/// The Jenkinsfile language server's registry `lang`.
+pub const JENKINSFILE_LANG: &str = "jenkinsfile";
+
+/// The daemon's own binary when this process is `ottod` (the Tauri sidecar keeps the name);
+/// `None` in any other host (a test binary must never be spawned as a server).
+fn own_ottod() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.file_name()?.to_str()?;
+    (name == "ottod" || name.starts_with("ottod-")).then(|| exe.to_string_lossy().into_owned())
+}
+
 /// Normalize language aliases (`sh`/`bash`/`zsh` -> `shell`, `tsx` -> `typescript`, etc.).
 pub fn normalize_lsp_lang(lang: &str) -> &str {
     match lang.trim() {
@@ -241,6 +252,18 @@ pub static REGISTRY: &[ServerDef] = &[
         fallback_args: &["-lsp"],
         extensions: &[".cs", ".csx", ".razor"],
         install_command: Some("dotnet tool install --global csharp-ls"),
+    },
+    // Otto's own Jenkinsfile / Groovy server, `ottod lsp jenkinsfile` (otto_jenkins::lsp):
+    // the command is the running daemon's binary (`resolve_def`). It runs no project code
+    // and makes no network calls, so it needs no trust; local projects only.
+    ServerDef {
+        lang: JENKINSFILE_LANG,
+        cmd: "ottod",
+        args: &["lsp", "jenkinsfile"],
+        fallback_cmd: None,
+        fallback_args: &[],
+        extensions: &["Jenkinsfile", ".jenkinsfile", ".groovy"],
+        install_command: None,
     },
     ServerDef {
         lang: "fsharp",
@@ -656,6 +679,16 @@ fn runs_version_in(cmd: &str, rustup_home: Option<&Path>) -> bool {
 }
 
 fn resolve_def(def: &ServerDef, extra_dirs: &[PathBuf]) -> Resolved {
+    if def.lang == JENKINSFILE_LANG {
+        let exe = own_ottod();
+        return Resolved {
+            lang: def.lang.to_string(),
+            available: exe.is_some(),
+            command: exe.unwrap_or_else(|| def.cmd.to_string()),
+            args: def.args.iter().map(|s| s.to_string()).collect(),
+            install_command: None,
+        };
+    }
     let primary =
         which_in(def.cmd, extra_dirs).filter(|cmd| def.lang != "rust" || runs_version(cmd));
     if let Some(resolved) = primary {
@@ -888,8 +921,11 @@ pub fn resolve_remote_lang(lang: &str, plugins: &IdePluginRegistry) -> Option<Re
             });
         }
     }
-    // ESLint runs for local projects only (`lsp_host/eslint.rs`).
-    if is_lightweight_non_lsp_lang(norm) || norm == super::eslint::ESLINT_LANG {
+    // ESLint and the Jenkinsfile server run for local projects only.
+    if is_lightweight_non_lsp_lang(norm)
+        || norm == super::eslint::ESLINT_LANG
+        || norm == JENKINSFILE_LANG
+    {
         return None;
     }
     REGISTRY
@@ -907,6 +943,23 @@ pub fn resolve_remote_lang(lang: &str, plugins: &IdePluginRegistry) -> Option<Re
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+
+    /// The Jenkinsfile server is the daemon's own binary: in any other host (this test
+    /// binary) it is unavailable rather than a PATH lookup, and never offered over SSH.
+    #[test]
+    fn jenkinsfile_server_is_the_running_ottod_only() {
+        let def = REGISTRY
+            .iter()
+            .find(|d| d.lang == JENKINSFILE_LANG)
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("ottod");
+        std::fs::write(&fake, "#!/bin/sh\n").unwrap();
+        let r = resolve_def(def, &[tmp.path().to_path_buf()]);
+        assert!(!r.available, "{r:?}");
+        assert_eq!(r.args, ["lsp", "jenkinsfile"]);
+        assert!(resolve_remote_lang("jenkinsfile", &IdePluginRegistry::default()).is_none());
+    }
 
     /// `kotlin-lsp` wins over `kotlin-language-server`; the old server alone still serves Kotlin.
     #[test]

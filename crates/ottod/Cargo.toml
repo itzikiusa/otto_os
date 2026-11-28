@@ -13,6 +13,8 @@ otto-core.workspace = true
 otto-state.workspace = true
 otto-keychain.workspace = true
 otto-server.workspace = true
+# `ottod lsp jenkinsfile`: the Jenkinsfile language server.
+otto-jenkins.workspace = true
 # The control-plane catalog (`otto_mcp::outward`) the native tool listing is
 # generated from, and the shared gateway budget (architecture-1-05, integrations-4-01).
 otto-mcp.workspace = true

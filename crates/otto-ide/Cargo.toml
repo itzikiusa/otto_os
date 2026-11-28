@@ -13,6 +13,8 @@ otto-netguard = { workspace = true }
 otto-git-cmd = { workspace = true }
 otto-sandbox = { workspace = true }
 otto-security = { workspace = true }
+# The Jenkinsfile parser (Structure outline) and its language server's registry entry.
+otto-jenkins = { workspace = true }
 otto-telemetry = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }

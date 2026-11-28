@@ -33,6 +33,14 @@ use tracing_subscriber::Layer;
 use crate::config::Config;
 
 fn main() -> ExitCode {
+    // `ottod lsp jenkinsfile`: the Jenkinsfile language server (otto_jenkins::lsp),
+    // spawned over stdio by the IDE's language-server pool. It needs none of the
+    // daemon's setup and stays small (design jenkins-devops.md §6: under 60 MiB).
+    if std::env::args().nth(1).as_deref() == Some("lsp")
+        && std::env::args().nth(2).as_deref() == Some("jenkinsfile")
+    {
+        return ExitCode::from(otto_jenkins::lsp::run_stdio().clamp(0, 255) as u8);
+    }
     // `ottod pty-holder`: a detached process that owns ONE session's PTY so the
     // session survives a daemon restart (otto_pty::holder). Dispatched before
     // anything else — it inherits the daemon's already-augmented environment,
