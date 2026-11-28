@@ -120,7 +120,7 @@ test('opens on the newest failed build, at its failing stage, with tests', async
   await expect(page.getByTestId('jk-job-team/app')).toHaveClass(/selected/);
   // The log is the failing parallel branch's.
   await expect(page.locator('[data-testid="jk-stage"][data-stage="Unit"]')).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.getByTestId('jk-log-stage')).toHaveText('This stage: Unit');
+  await expect(page.getByTestId('jk-log-stage')).toHaveText('This stage: Test › Unit');
   await expect(page.getByTestId('jk-log')).toContainText('npm test failed');
   await shot(page, 'desktop-light-failed-build');
   await page.getByRole('tab', { name: /Tests/ }).click();
