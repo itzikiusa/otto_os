@@ -194,6 +194,15 @@ test('Agents with no open tab shows no first-run coach to someone who has sessio
 
 test('deleting the thread open on Threads reads it no more and leaves nothing behind', async ({ page }) => {
   const id = await thread('Ambrosini chat');
+  // A slow runner: the agent stopping sends its events over the WS, and they
+  // can land after the DELETE's answer. Hold them until it has.
+  let holding = false;
+  const held: (() => void)[] = [];
+  await page.routeWebSocket(/\/ws\/events/, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((m) => server.send(m));
+    server.onMessage((m) => (holding && String(m).includes(id) ? held.push(() => ws.send(m)) : ws.send(m)));
+  });
   await page.goto(`/#/threads/${id}`);
   const view = page.getByTestId(`runtime-thread-${id}`).first();
   await expect(view).toBeVisible({ timeout: 30_000 });
@@ -207,8 +216,11 @@ test('deleting the thread open on Threads reads it no more and leaves nothing be
   });
   await page.getByTestId('threads-thread-menu').click();
   await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Delete thread…' }).click();
+  holding = true;
   await page.getByRole('dialog').getByRole('button', { name: /^Delete/ }).click();
   await expect(view).toHaveCount(0, { timeout: 10_000 });
+  await expect.poll(() => held.length, { message: 'the agent stopping sent events' }).toBeGreaterThan(0);
+  held.forEach((send) => send());
   await quietly(page);
   expect(deleted, 'the thread was deleted').toBe(true);
   expect(after, 'reads after the delete').toEqual([]);
