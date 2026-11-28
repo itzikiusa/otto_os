@@ -220,3 +220,47 @@ test('the global :focus-visible ring uses --accent-text', () => {
     }
   }
 });
+
+
+// Sidebar redesign tokens (sidebars/redesign.md "New tokens"), every theme:
+//   • --text / --text-dim on the --sel-fill pill >= 4.5:1, and the placeholder
+//     (--text-dim) on the quiet --field-fill over the list plane (--bg);
+//   • the group tints, the env dots and the solid badges are graphics:
+//     >= 3:1 on --bg-sidebar (tints also on the --sel-fill pill);
+//   • the --knock mark on a success / danger / warning glyph >= 3:1;
+//   • badge text on its pill and on a solid badge >= 4.5:1.
+for (const combo of COMBOS) {
+  const v = varsFor(combo.theme, combo.scheme);
+  const all = varsFor(combo.theme, combo.scheme, true);
+  /** A token's hex, following one `var(--other)` alias (the tints). */
+  const resolve = (name: string): Rgb => {
+    const alias = /^var\((--[\w-]+)\)$/.exec(all[name] ?? '');
+    return hex(v, alias ? alias[1] : name);
+  };
+  const atLeast = (fails: string[], fg: Rgb, bg: Rgb, min: number, what: string): void => {
+    const ratio = contrast(fg, bg);
+    if (ratio < min) fails.push(`${what} ${ratio.toFixed(2)}:1 (< ${min})`);
+  };
+
+  test(`${combo.name}: sidebar redesign tokens clear their contrast`, () => {
+    const fails: string[] = [];
+    const sel = hex(v, '--sel-fill');
+    const sidebar = hex(v, '--bg-sidebar');
+    const bg = hex(v, '--bg');
+    for (const t of ['--text', '--text-dim']) atLeast(fails, hex(v, t), sel, 4.5, `${t} on --sel-fill`);
+    const fill = /rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)/.exec(all['--field-fill'] ?? '');
+    assert.ok(fill, `--field-fill is an rgba() (got ${all['--field-fill']})`);
+    const field = mixSrgb([Number(fill[1]), Number(fill[2]), Number(fill[3])] as Rgb, bg, Number(fill[4]));
+    atLeast(fails, hex(v, '--text-dim'), field, 4.5, '--text-dim on --field-fill over --bg');
+    for (const t of ['--tint-work', '--tint-automate', '--tint-build', '--tint-infra', '--tint-insight']) {
+      atLeast(fails, resolve(t), sidebar, 3, `${t} on --bg-sidebar`);
+      atLeast(fails, resolve(t), sel, 3, `${t} on --sel-fill`);
+    }
+    for (const t of ['--env-dev', '--env-prod', '--badge-solid-needs', '--badge-solid-fail']) atLeast(fails, hex(v, t), sidebar, 3, `${t} on --bg-sidebar`);
+    for (const t of ['--success', '--danger', '--warning']) atLeast(fails, hex(v, '--knock'), hex(v, t), 3, `--knock on ${t}`);
+    atLeast(fails, hex(v, '--badge-needs-text'), hex(v, '--badge-needs-bg'), 4.5, 'needs pill text');
+    atLeast(fails, hex(v, '--badge-fail-text'), hex(v, '--badge-fail-bg'), 4.5, 'failed pill text');
+    for (const t of ['--badge-solid-needs', '--badge-solid-fail']) atLeast(fails, hex(v, '--badge-solid-text'), hex(v, t), 4.5, `--badge-solid-text on ${t}`);
+    assert.deepEqual(fails, []);
+  });
+}
