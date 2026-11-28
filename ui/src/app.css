@@ -545,6 +545,35 @@ button.chip:focus-visible {
   overflow-x: auto;
   scrollbar-width: none;
 }
+/* Views as the header (Files | Structure, Tables | Saved): underline tabs whose
+   2 px accent line sits on the header's own hairline, which runs the pane's
+   full width — the strip drops its own short border (as the Detail pane). */
+.side-pane-head.views {
+  padding-inline-start: 16px;
+  box-shadow: inset 0 -1px 0 var(--separator);
+}
+.side-pane-head .sph-views {
+  align-self: stretch;
+}
+.side-pane-head .sph-views .otabs {
+  flex: 1;
+  align-self: stretch;
+  padding-inline: 0;
+  border: 0;
+}
+.side-pane-head .sph-views .otabs .otabs-list {
+  gap: 14px;
+}
+.side-pane-head .sph-views .otabs .otab {
+  padding-block: 0;
+  padding-inline: 2px;
+  margin-block-end: 0;
+  font-size: var(--fs-m);
+  font-weight: 500;
+}
+.side-pane-head .sph-views .otabs .otab.on {
+  font-weight: 600;
+}
 .side-pane-head .icon-btn {
   inline-size: 28px;
   block-size: 28px;
@@ -903,32 +932,48 @@ button.chip:focus-visible {
   align-self: flex-start;
   margin-block-start: 1px;
 }
-/* Quick actions (≤ 2 icon buttons + ⋯) take the trailing meta's place while
-   the row is pointed at or holds focus. */
-.side-row-acts {
-  display: none;
+/* Quick actions (≤ 2 icon buttons + ⋯; rows that draw their own markup put
+   the ⋯ straight in the row) take the trailing meta's place while the row is
+   pointed at, holds focus or is the selected one. At rest they fold to no
+   width and no opacity — still in the DOM and the accessibility tree, never
+   display: none — so a column of ⋯ never runs down the pane. */
+.side-row-acts,
+.side-row > .side-row-more {
+  display: inline-flex;
   flex: none;
   align-items: center;
   gap: 2px;
-  margin-inline-end: 4px;
+  max-inline-size: 0;
+  overflow: hidden;
+  opacity: 0;
 }
 .side-row-acts .icon-btn {
   inline-size: 24px;
   block-size: 24px;
 }
-/* Rows that draw their own markup put the ⋯ straight in the row. */
-.side-row > .side-row-more {
-  display: none;
-  flex: none;
+.side-row:is(:hover, :focus-within, .selected) > :is(.side-row-acts, .side-row-more) {
+  max-inline-size: none;
+  overflow: visible;
+  opacity: 1;
   margin-inline-end: 4px;
 }
-.side-row:is(:hover, :focus-within) > :is(.side-row-acts, .side-row-more) {
-  display: inline-flex;
-}
-.side-row:is(:hover, :focus-within):has(> .side-row-acts, > .side-row-more) .side-row-trailing {
+.side-row:is(:hover, :focus-within, .selected):has(> .side-row-acts, > .side-row-more) .side-row-trailing {
   display: none;
 }
-/* Touch: finger-sized rows and a larger type; actions live in the long-press menu. */
+/* Touch (no hover): only the selected row shows them; the long-press menu
+   is unchanged. */
+@media (hover: none) {
+  .side-row:not(.selected) > :is(.side-row-acts, .side-row-more) {
+    max-inline-size: 0;
+    overflow: hidden;
+    opacity: 0;
+    margin-inline-end: 0;
+  }
+  .side-row:not(.selected):has(> .side-row-acts, > .side-row-more) .side-row-trailing {
+    display: inline-flex;
+  }
+}
+/* Touch: finger-sized rows and a larger type. */
 @media (pointer: coarse) {
   .side-row-main {
     min-block-size: 44px;
@@ -952,12 +997,6 @@ button.chip:focus-visible {
     block-size: 36px;
     border-radius: var(--radius-l);
     padding-inline-end: 0;
-  }
-  .side-row:is(:hover, :focus-within) > :is(.side-row-acts, .side-row-more) {
-    display: none;
-  }
-  .side-row:is(:hover, :focus-within):has(> .side-row-acts, > .side-row-more) .side-row-trailing {
-    display: inline-flex;
   }
 }
 

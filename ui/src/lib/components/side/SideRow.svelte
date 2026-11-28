@@ -10,8 +10,9 @@
   //   tree      `depth` indents 16 px a level; the twisty has its own 16 px
   //             column, so a level's icons line up with or without one
   //
-  // On hover / focus the trailing meta gives way to `actions` (≤ 2 icon
-  // buttons) and the ⋯ of `menu`.
+  // On hover / focus, and on the selected row, the trailing meta gives way to
+  // `actions` (≤ 2 icon buttons) and the ⋯ of `menu` (touch: the selected
+  // row only); at rest they fold away but stay in the DOM.
   //
   // The whole row is one button (Enter / Space opens). Its actions are `menu`:
   // the ⋯ on hover / focus, right-click, long-press and the ContextMenu key
