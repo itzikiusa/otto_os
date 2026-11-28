@@ -51,4 +51,6 @@ export const jenkinsApi = {
     api.post<void>(`${ctl(id)}/abort`, { job, number, confirm_name }),
   rebuild: (id: string, job: string, number: number, confirm_name: string) =>
     api.post<void>(`${ctl(id)}/rebuild`, { job, number, confirm_name }),
+  /** The image pinned to its registry's current digest (the JX005 quick fix). */
+  imageDigest: (image: string) => api.get<import('./types').JenkinsPinnedImage>(`/jenkins/image-digest?${q({ image })}`),
 };

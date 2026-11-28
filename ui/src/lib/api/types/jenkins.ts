@@ -220,3 +220,12 @@ export interface JenkinsSteps {
   steps: { name: string; kind: 'step' | 'variable'; doc?: string; requires_node: boolean; signatures?: string[] }[];
   total: number;
 }
+
+/** GET /jenkins/image-digest — an image pinned to the digest its registry reports now (JX005's fix). */
+export interface JenkinsPinnedImage {
+  image: string;
+  /** `sha256:…` */
+  digest: string;
+  /** `<image without tag>@<digest>` */
+  pinned: string;
+}
