@@ -178,7 +178,7 @@
       {/if}
       {#if preview.markers.length}
         <div class="markers" data-testid="jk-replay-markers">
-          <strong><Icon name="warning" size={13} /> This script reaches outside the build. A Replay runs it with real agents and real credentials, so it may deploy:</strong>
+          <strong><Icon name="warning" size={13} /> This script reaches outside the build. A Replay runs it with real agents and real credentials, so it may deploy. Otto’s scan found:</strong>
           <ul>
             {#each preview.markers as m, i (i)}
               <li data-kind={m.kind}><span class="m-what">{markerTitle(m)}</span> <code class="mono">{m.text}</code></li>
@@ -186,7 +186,7 @@
           </ul>
         </div>
       {:else}
-        <p class="note">No step of this script deploys, publishes, uses credentials or waits for a person (as far as Otto can tell from the script).</p>
+        <p class="note" data-testid="jk-replay-nomarkers">Otto’s scan found no step that deploys, publishes, uses credentials or waits for a person.</p>
       {/if}
       <h3 class="sub">Changes from #{base}’s script {#if rows.length}<span class="count">+{counts.added} −{counts.removed}</span>{/if}</h3>
       {#if rows.length === 0}
@@ -202,6 +202,7 @@
           {/each}
         </div>
       {/if}
+      <p class="note">The scan is best-effort: it reads this script’s own steps, not library steps or the scripts it runs. A Replay runs with real agents and credentials either way.</p>
       {#if preview.loaded_scripts.length}
         <p class="note">Library scripts replayed unchanged: {preview.loaded_scripts.join(', ')}.</p>
       {/if}

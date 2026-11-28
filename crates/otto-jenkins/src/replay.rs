@@ -291,7 +291,8 @@ pub struct DeployMarker {
 }
 
 /// Shell commands that deploy or publish (design §4 layer 3's list, plus
-/// the common publish commands). Matched as consecutive words.
+/// the common publish commands): the command, then its verb words in order
+/// later in the same command (`kubectl -n prod apply`). A best-effort scan.
 const SHELL_MARKERS: &[(&[&str], &str)] = &[
     (&["kubectl", "apply"], "deploy"),
     (&["kubectl", "set", "image"], "deploy"),
@@ -333,33 +334,29 @@ fn short(s: &str) -> String {
     }
 }
 
-/// The words of a shell line, a path stripped from the command
-/// (`/usr/local/bin/helm` → `helm`, but `./gradlew` stays).
+/// Each command of a shell line (split at `;`, `&`, `|`), a path stripped
+/// from its words (`/usr/local/bin/helm` → `helm`, but `./gradlew` stays).
 fn shell_marker(line: &str) -> Option<&'static str> {
-    let words: Vec<&str> = line
-        .split(|c: char| {
-            c.is_whitespace()
-                || c == ';'
-                || c == '&'
-                || c == '|'
-                || c == '('
-                || c == '\''
-                || c == '"'
+    line.split([';', '&', '|']).find_map(|cmd| {
+        let words: Vec<&str> = cmd
+            .split(|c: char| c.is_whitespace() || c == '(' || c == '\'' || c == '"')
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                if w.starts_with("./") {
+                    w
+                } else {
+                    w.rsplit('/').next().unwrap_or(w)
+                }
+            })
+            .collect();
+        SHELL_MARKERS.iter().find_map(|(seq, kind)| {
+            let at = words.iter().position(|w| *w == seq[0])?;
+            let mut rest = words[at + 1..].iter();
+            seq[1..]
+                .iter()
+                .all(|verb| rest.any(|w| w == verb))
+                .then_some(*kind)
         })
-        .filter(|w| !w.is_empty())
-        .map(|w| {
-            if w.starts_with("./") {
-                w
-            } else {
-                w.rsplit('/').next().unwrap_or(w)
-            }
-        })
-        .collect();
-    SHELL_MARKERS.iter().find_map(|(seq, kind)| {
-        words
-            .windows(seq.len())
-            .any(|win| win == *seq)
-            .then_some(*kind)
     })
 }
 
@@ -420,6 +417,9 @@ pub fn deploy_markers(text: &str) -> Vec<DeployMarker> {
                     at += line.len() + 1;
                 }
             }
+        } else if name == "build" && c.receiver.is_none() {
+            // build job: 'deploy-prod' starts another job, which may deploy.
+            found.push((c.span.start, "deploy", short(c.span.of(text))));
         } else if name == "push" && c.receiver.is_some() {
             // docker.image('x').push() / app.push('latest')
             found.push((c.span.start, "publish", short(c.span.of(text))));

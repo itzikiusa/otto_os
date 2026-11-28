@@ -170,6 +170,36 @@ fn deploy_markers_name_each_outside_step_and_its_stage() {
     .is_empty());
 }
 
+/// U16: a command's flags may sit between it and its verb, and a
+/// downstream `build job:` may deploy too.
+#[test]
+fn deploy_markers_see_past_flags_and_name_downstream_builds() {
+    let script = "pipeline { agent any\n stages { stage('D') { steps {\n\
+        sh 'terraform -chdir=infra apply -auto-approve'\n\
+        sh 'kubectl -n prod apply -f k8s/'\n\
+        sh 'helm --namespace x upgrade api ./chart'\n\
+        sh 'aws --region eu-west-1 ecs update-service --service api'\n\
+        sh 'docker image push registry.local/app:1'\n\
+        build job: 'deploy-prod', wait: false\n\
+        sh 'kubectl get pods; echo apply'\n\
+        } } } }";
+    let got: Vec<(u32, &str)> = deploy_markers(script)
+        .iter()
+        .map(|m| (m.line, m.kind))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (3, "deploy"),
+            (4, "deploy"),
+            (5, "deploy"),
+            (6, "deploy"),
+            (7, "publish"),
+            (8, "deploy"),
+        ]
+    );
+}
+
 #[test]
 fn the_replayed_build_is_found_by_its_cause_and_number() {
     let cause = |d: &str| json!({"causes": [{"shortDescription": "Started by user otto-builder"}, {"shortDescription": d}]});
