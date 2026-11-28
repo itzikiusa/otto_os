@@ -480,6 +480,23 @@ or built-in `otto-node-cdp` (`node --inspect-brk=0` CDP), `codelldb` /
 `lldb-dap` or built-in `otto-lldb-dap` (`/usr/bin/lldb` for Rust, Zig, and C/C++ / Unreal, with Zig, C++ STL, and Unreal LLDB pretty-printers, PID/process-name attach, post-mortem core-dump loading, `POST /ide/debug/sessions/{id}/set-variable`, and Zig panic / C++ `__cxa_throw` exception breakpoints), and
 `otto-sh-dap` (`DEBUG` trap for Bash/Zsh), plus a deterministic mock adapter.
 
+**Attach to process…** (the launch-target menu's footer, the phone ⋯ › Run
+target, or ⌘K) debugs a program that is already running in a local project. Pick
+the debugger (Go, Python, Java/Kotlin over JDWP, Node.js, or C/C++/Rust/Zig
+through LLDB), then **Process** (Go and native: a filterable list of your own
+processes; root only), **Port** (headless `dlv`, `python -m debugpy --listen`,
+JDWP, `node --inspect`; a process whose command line already opens a debug port
+fills it in) or **Core file** (native: the core and the executable for its
+symbols). Gutter breakpoints apply. Python attach by PID and .NET attach are not
+offered. While an LLDB session (lldb-dap or CodeLLDB) is paused, the debugger's
+⋯ has **Memory view** (a hex dump, 256 bytes a page, at an address, at an
+expression's address such as `&buf`, or at a variable's: **View memory** in its
+row menu) and **Disassembly view** (about 48 instructions around the selected
+frame, `file:line` markers where the source line changes, the current
+instruction marked ▶). Both read again on every stop and show only when the
+adapter answers `readMemory` / `disassemble` (the built-in `otto-lldb-dap`
+bridge does not).
+
 **Stop** on an attach session (a PID, port or gdb-remote attach) detaches: Otto
 sends `disconnect` with `terminateDebuggee: false` and never `terminate`, and
 the built-in Java bridge sends JDWP `Dispose` instead of `Exit`, so the process
