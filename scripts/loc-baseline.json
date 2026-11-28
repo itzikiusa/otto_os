@@ -7,7 +7,7 @@
     "crates/otto-sessions/src/manager.rs": 6200
   },
   "totals": {
-    "otto-server": 89160
+    "otto-server": 88718
   },
   "functions": {
     "crates/otto-design/src/site/render.rs::body": 408,
