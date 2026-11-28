@@ -59,8 +59,9 @@ strings, closures and annotations, with indentation folding.
 `otto-jenkins`, modules `dsl` and `lsp`), started by the IDE's
 language-server pool for local projects like any other server (registry
 entry `jenkinsfile`; its command is the running daemon's binary). It reads
-only the text the editor sends: no secrets, no network, no project code, so
-it needs no trust. It answers:
+the text the editor sends, the step catalogue the daemon cached and the
+project's shared-library files (`vars/`, `src/`); it holds no secrets, makes
+no network calls and runs no project code, so it needs no trust. It answers:
 
 - **Structure** (also through `POST /ide/lsp/symbols`): a Declarative file
   lists `pipeline` → its sections (`agent`, `options`, `parameters`…) →
@@ -71,6 +72,71 @@ it needs no trust. It answers:
 - **Syntax errors** it is sure of: an unclosed or mismatched bracket, an
   unterminated string or comment, placed on that token (source
   `Jenkinsfile`). Anything else it cannot read it skips; it never guesses.
+- **Completion** for what may be written where the caret is:
+  - inside `steps { }`, `script { }`, a `post` condition, `node { }` or any
+    block step's body (`withCredentials(…) { }`, `dir(…) { }`): the
+    controller's steps (incl. metasteps such as `archiveArtifacts` and
+    `cleanWs`; advanced / deprecated ones sort last), the project's library
+    steps (`vars/*.groovy`, with `call`'s parameters) and the global
+    variables (`env`, `params`, `currentBuild`, `scm`);
+  - `pipeline { }`, `stage { }` and `matrix { }`: their sections and
+    directives, without the ones the block already has; `stages { }` →
+    `stage`; `agent` → `any` / `none`, and inside `agent { }` the
+    controller's agent types and their fields; `options { }` (pipeline and
+    stage level differ), `post { }`, `when { }`, `parameters { }`,
+    `triggers { }`, `tools { }`: the values the controller accepts;
+  - inside a call (`junit(`, `junit testResults: '…', `): the step's
+    parameters, required first, without the ones already given
+    (`withCredentials(` → `bindings`); the same for directives
+    (`string(` in `parameters`, `branch(` in `when`,
+    `buildDiscarder(logRotator(`…);
+  - `env.`: the variables the file defines (`environment { }`, with
+    `_USR` / `_PSW` for `credentials()`, `withEnv([...])`) and the ones
+    Jenkins sets; `params.`: the file's `parameters { }`.
+
+  Each item's detail names its source: "sandbox catalogue · 2 h old",
+  "bundled baseline (Jenkins 2.580.3)", "project library", "Declarative
+  syntax" or the file line. Nested objects (the bindings inside
+  `withCredentials([...])`, `checkout(scm: …)`) are not completed;
+  credentials ids are not offered.
+- **Hover** on a step: its signature (required parameters, `{ … }` for a
+  block step), title and source, then its help and every parameter with
+  type, required / optional and its help (under "Show full
+  documentation"). On a library step: `call`'s signature and
+  `vars/<name>.txt`. On `env.X` / `params.X`: where the file defines it.
+- **Go to definition** (F12; ⌘B with the JetBrains keymap) on a library
+  step opens `vars/<name>.groovy` at `call` (`deployApp.rollback()` at
+  `rollback`), on `com.acme.Utils` (or `Utils` through an import, else by
+  name) `src/com/acme/Utils.groovy` at the class or the member. Libraries
+  are the workspace folders that have `vars/` or `src/`, and their direct
+  subfolders that do (a library kept beside the pipelines); a library in a
+  folder outside the project is not searched.
+
+**Step catalogue.** The steps, their parameters and the directive values come
+from the project's controller. When the Jenkins status item loads (and at
+most every 6 h after), the IDE asks the daemon to make sure that controller's
+catalogue is cached (`GET /jenkins/controllers/{id}/catalog`); the daemon
+asks the controller only when it has none, it is 6 h old, the controller was
+renamed or moved, or **Refresh step catalogue** (in the item's menu) asks.
+It reads `pipeline-syntax/gdsl` (block and node-only steps),
+`pipeline-syntax/html` (every step with required / optional parameters,
+types and help) and `pipeline-syntax/globals`, and asks the Declarative
+linter eight questions whose errors list the valid options, agent types,
+`when` and `post` conditions, triggers, parameter and tool types; Jenkins
+Overall/Read is enough. The result (about 80 KiB) is kept in
+`<data_dir>/jenkins/<controller-id>/catalog.json` (a folder only the daemon
+user can read) and removed with the controller. The item's tooltip names
+the catalogue and its age, and why the controller could not be asked.
+
+The server uses that file, else Otto's bundled baseline: 62 steps from
+Jenkins 2.580.3 with the sandbox's plugin set (`dev/jenkins-sandbox/plugins.txt`;
+the help texts are MIT-licensed, Job DSL's Apache-2.0), regenerated with
+`OTTO_JENKINS_WRITE_BASELINE=1 cargo test -p otto-jenkins --test catalog_live`
+against the running sandbox. So a project without a controller, or whose
+controller was never reachable, still completes, and every item says
+"bundled baseline". A controller that stops answering keeps its last
+catalogue ("sandbox catalogue · 3 h old"). Which plugin a step comes from
+is not shown: Jenkins does not tell a read-only user.
 
 SSH projects get colouring and controller validation, not the server.
 
@@ -104,7 +170,11 @@ checking (measured on the 2.580.3 sandbox).
 about 20 MiB in the IDE and 35 MiB holding a 3,005-line Jenkinsfile
 (design budget 60 MiB); a change plus a full outline of that file answers in
 about 24 ms; a save with a broken `steps` shows the linter's error in about
-0.8 s.
+0.8 s. Completion (debug build, a 1,006-line Jenkinsfile): a change plus a
+completion request answers in 1.7 ms (p50, 2.4 ms p95) with the server at
+25 MiB; typing in the editor stays at one frame per key (17 ms at 60 Hz).
+The first catalogue fetch from the sandbox takes about 0.3 s, a cached
+answer 34 ms.
 
 ## Pipeline advice rules (in the editor)
 
