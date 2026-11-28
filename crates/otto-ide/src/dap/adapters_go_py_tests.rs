@@ -310,10 +310,13 @@ async fn debugpy_installed_after_a_debug_is_used_by_the_next_one() {
 /// "Attach to process…" sends a Go PID as `attach_pid` alone (no port).
 #[tokio::test]
 async fn go_attach_pid_attaches_dlv_to_the_local_process() {
+    use std::os::unix::fs::PermissionsExt;
+    // A stand-in dlv where the Toolchains install puts it: only executables are found.
     let data = tempfile::tempdir().unwrap();
     let dlv = data.path().join("toolchains/go/bin/dlv");
     std::fs::create_dir_all(dlv.parent().unwrap()).unwrap();
     std::fs::write(&dlv, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&dlv, std::fs::Permissions::from_mode(0o755)).unwrap();
     let ws = tempfile::tempdir().unwrap();
     let cwd = ws.path().to_string_lossy().into_owned();
     let req = IdeStartDebugReq {
