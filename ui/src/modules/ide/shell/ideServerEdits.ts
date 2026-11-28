@@ -111,7 +111,8 @@ async function previewFiles(host: IdeServerEditHost, bufPerf: IdeBufferPerfContr
   const files = await Promise.all([...byFile.entries()].map(async ([path, fileEdits]) => {
     const open = host.tabs.some((t) => t.path === path);
     const read = open ? null : await readDiskFile(host, path);
-    if (!open) (read ? written : created).push(path);
+    // typescript-language-server creates a moved-to file empty before it sends the edit.
+    if (!open) (read?.content ? written : created).push(path);
     const before = open ? bufPerf.flush(host, path) : normalizeEditorLf(read?.content ?? '');
     const preview_lines = changedLines(before, applyTextEditsToString(before, fileEdits));
     return { path, occurrences: fileEdits.length, preview_lines };
