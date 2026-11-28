@@ -79,3 +79,13 @@ test('marks the rebuild as running until it answers, and one Apply at a time', a
   await first;
   assert.equal(hotSwapRun.busy, false);
 });
+
+test('a Stop during the rebuild ends it without an error toast', async () => {
+  const host = { activeDebug: session(), saveAll: async () => {}, applyDebugSnapshot: () => {} };
+  const { applyCodeChanges, shown } = load(async () => {
+    host.activeDebug = session({ state: 'terminated' });
+    throw new Error("upstream: DAP adapter closed during 'ottoHotSwap'");
+  });
+  await applyCodeChanges(host);
+  assert.ok(!shown.some((s) => s.startsWith('error:')), shown.join('|'));
+});

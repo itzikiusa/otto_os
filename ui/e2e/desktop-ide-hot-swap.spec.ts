@@ -186,6 +186,7 @@ test.describe('Desktop IDE — Java HotSwap (Apply code changes)', () => {
         await expect(page.locator('.cm-ide-paused-line').first()).toContainText('String line = greet(i);', { timeout: 180_000 });
 
         writeFileSync(join(root, 'slow'), '');
+        const swap = page.waitForResponse((res) => /\/command$/.test(res.url()) && (res.request().postData() ?? '').includes('hot_swap'), { timeout: 120_000 });
         await page.getByTestId('ide-debug-more').click();
         await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Apply code changes' }).click();
         const status = page.getByTestId('ide-debug-status');
@@ -202,6 +203,11 @@ test.describe('Desktop IDE — Java HotSwap (Apply code changes)', () => {
         await expect(status).toContainText('Terminated', { timeout: 15_000 });
         const alive = (): boolean => { try { process.kill(buildPid, 0); return true; } catch { return false; } };
         await expect.poll(alive, { timeout: 10_000, message: 'the rebuild outlived Stop' }).toBe(false);
+        // The cancelled Apply answers with an error; after a Stop it is not toasted.
+        await swap;
+        await page.waitForTimeout(300);
+        await expect(page.getByText('Couldn’t apply code changes')).toHaveCount(0);
+        await shot(page, `hotswap-stopped-${scheme}.png`);
       } finally {
         if (sid) await c.ctx.post(`${c.base}/api/v1/ide/debug/sessions/${sid}/command`, { data: { action: 'stop' } }).catch(() => {});
         await c.ctx.dispose();

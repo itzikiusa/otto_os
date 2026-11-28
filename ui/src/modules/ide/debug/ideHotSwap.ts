@@ -33,7 +33,8 @@ export async function applyCodeChanges(host: HotSwapHost): Promise<void> {
     const notice = resp.notice ?? 'code changes applied';
     toasts.success('Apply code changes', `${notice.charAt(0).toUpperCase()}${notice.slice(1)}`);
   } catch (e) {
-    toastError('Couldn’t apply code changes', e);
+    // Stop ended the session (and its rebuild): nothing failed that the person must hear of.
+    if (host.activeDebug?.state !== 'terminated') toastError('Couldn’t apply code changes', e);
   } finally {
     hotSwapRun.busy = false;
     toasts.dismiss(busy);
