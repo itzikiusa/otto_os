@@ -322,6 +322,8 @@ struct JdwpBridgeState {
     req_to_bp: HashMap<i32, (String, u32)>,
     step_req_id: Option<i32>,
     hot_swap: Option<hotswap::HotSwapState>,
+    /// The class-file snapshot still being read (off the start path); the first Apply waits.
+    hot_swap_snapshot: Option<tokio::task::JoinHandle<hotswap::HotSwapState>>,
     vm_started: bool,
     config_done: bool,
     initial_resumed: bool,
@@ -346,6 +348,7 @@ impl JdwpBridgeState {
             req_to_bp: HashMap::new(),
             step_req_id: None,
             hot_swap: None,
+            hot_swap_snapshot: None,
             vm_started: is_attach,
             config_done: false,
             initial_resumed: false,
@@ -412,13 +415,13 @@ async fn run_jdwp_bridge_loop(
     let mut dap_rx = DapReader::new(r).into_channel();
     let mut dap_w = DapWriter::new(w);
     let mut st = JdwpBridgeState::new(target, &spec);
-    // The class files the JVM starts from (it waits suspended, so none is loaded yet).
+    // The class files the JVM starts from, read beside the start (nothing rebuilds them
+    // meanwhile); the first Apply waits for it.
     if let Some(rebuild) = spec.hot_swap.clone() {
         let cp = spec.classpath.clone();
-        st.hot_swap =
-            tokio::task::spawn_blocking(move || hotswap::HotSwapState::take(*rebuild, &cp))
-                .await
-                .ok();
+        st.hot_swap_snapshot = Some(tokio::task::spawn_blocking(move || {
+            hotswap::HotSwapState::take(*rebuild, &cp)
+        }));
     }
 
     loop {
@@ -676,7 +679,7 @@ async fn handle_dap_request<W: AsyncWrite + Unpin>(
                         "supportsLogPoints": true,
                         "supportsTerminateRequest": true,
                         "supportsEvaluateForHovers": true,
-                        "supportsOttoHotSwap": st.hot_swap.is_some(),
+                        "supportsOttoHotSwap": st.hot_swap_snapshot.is_some() || st.hot_swap.is_some(),
                     }))),
                 )
                 .await?;
@@ -695,7 +698,9 @@ async fn handle_dap_request<W: AsyncWrite + Unpin>(
                 .send_response(req.seq, "setExceptionBreakpoints", Ok(Some(json!({}))))
                 .await?;
         }
-        "ottoHotSwap" => hotswap::apply_hot_swap(req.seq, client, st, dap_w).await?,
+        "ottoHotSwap" => {
+            hotswap::apply_hot_swap(req.seq, client, st, dap_w, guard.killed_flag()).await?
+        }
         "configurationDone" => {
             st.config_done = true;
             if st.vm_started && !st.initial_resumed && (!st.is_attach || st.start_suspended) {

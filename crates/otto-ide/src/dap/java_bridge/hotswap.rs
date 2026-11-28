@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use otto_core::{Error, Result};
 use serde_json::json;
@@ -57,10 +59,14 @@ impl HotSwapState {
         }
     }
 
-    /// Build again, then [`Self::diff`]. Blocking: runs Maven, Gradle or javac.
-    pub(super) fn rebuild_and_diff(&self) -> Result<(Vec<ChangedClass>, HashMap<PathBuf, u64>)> {
+    /// Build again, then [`Self::diff`]. Blocking: runs Maven, Gradle or javac, killed once
+    /// `cancel` is set (Stop).
+    pub(super) fn rebuild_and_diff(
+        &self,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(Vec<ChangedClass>, HashMap<PathBuf, u64>)> {
         let r = &self.rebuild;
-        crate::java_workspace::prepare_java_execution(
+        crate::java_workspace::prepare_java_execution_cancellable(
             &r.target_path,
             r.explicit_main.as_deref(),
             r.include_tests,
@@ -68,6 +74,7 @@ impl HotSwapState {
             &r.env,
             &r.javac_bin,
             &r.out_base,
+            cancel,
         )?;
         self.diff()
     }
@@ -154,13 +161,15 @@ pub(super) fn redefine_refusal(code: u16) -> String {
 
 /// The `ottoHotSwap` request: rebuild, redefine, re-set the breakpoints of the redefined
 /// classes, and answer with what happened (an error leaves the JVM on its old code).
+/// `cancel` (the bridge guard's, set by Stop) kills the build.
 pub(super) async fn apply_hot_swap<W: AsyncWrite + Unpin>(
     req_seq: i64,
     client: &JdwpClient,
     st: &mut JdwpBridgeState,
     dap_w: &mut DapWriter<W>,
+    cancel: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let result = hot_swap(client, st, dap_w).await;
+    let result = hot_swap(client, st, dap_w, cancel).await;
     let (Ok(msg) | Err(msg)) = &result;
     dap_w
         .send_event(
@@ -177,12 +186,16 @@ async fn hot_swap<W: AsyncWrite + Unpin>(
     client: &JdwpClient,
     st: &mut JdwpBridgeState,
     dap_w: &mut DapWriter<W>,
+    cancel: Arc<AtomicBool>,
 ) -> std::result::Result<String, String> {
+    if let Some(snapshot) = st.hot_swap_snapshot.take() {
+        st.hot_swap = snapshot.await.ok();
+    }
     let Some(hs) = st.hot_swap.take() else {
         return Err("this debug session cannot apply code changes".into());
     };
     let (hs, built) = tokio::task::spawn_blocking(move || {
-        let r = hs.rebuild_and_diff();
+        let r = hs.rebuild_and_diff(cancel);
         (hs, r)
     })
     .await
@@ -294,6 +307,202 @@ mod tests {
         assert_eq!(names, vec!["com/acme/Greeter"]);
         assert_eq!(changed[0].bytes, b"v2");
         assert_eq!(hashes.len(), 3);
+    }
+
+    /// A project with one `App.java` whose "javac" (a script) copies every `<Name>.bytes`
+    /// beside it to `<out>/<Name>.class`, or just sleeps when `slow`.
+    #[cfg(unix)]
+    fn fake_javac_project(tmp: &Path, slow: bool) -> (JavaRebuild, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let javac = tmp.join("bin/javac");
+        let body = if slow {
+            "exec sleep 20\n"
+        } else {
+            "while [ \"$1\" != -d ]; do shift; done\nfor f in \"$(dirname \"$0\")\"/*.bytes; do cp \"$f\" \"$2/$(basename \"$f\" .bytes).class\"; done\n"
+        };
+        write(&javac, format!("#!/bin/sh\n{body}").as_bytes());
+        std::fs::set_permissions(&javac, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write(&tmp.join("src/App.java"), b"class App {}");
+        let rebuild = JavaRebuild {
+            target_path: tmp.join("src/App.java"),
+            explicit_main: Some("App".into()),
+            include_tests: false,
+            project_roots: Vec::new(),
+            env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+            javac_bin: javac.to_string_lossy().into_owned(),
+            out_base: tmp.join("out"),
+        };
+        std::fs::create_dir_all(tmp.join("out/__standalone")).unwrap();
+        let cp = tmp.join("out/__standalone").to_string_lossy().into_owned();
+        (rebuild, cp)
+    }
+
+    /// A JVM stand-in: 8-byte ids, `LApp;` loaded as class 42 (nothing else), and each
+    /// RedefineClasses answered with the next code of `codes`; records the bytes it got.
+    async fn fake_jvm(mut codes: Vec<u16>) -> (u16, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rec = Arc::clone(&got);
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut hs = [0u8; 14];
+            sock.read_exact(&mut hs).await.unwrap();
+            sock.write_all(b"JDWP-Handshake").await.unwrap();
+            loop {
+                let mut hdr = [0u8; 11];
+                if sock.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                let mut body = vec![0u8; len - 11];
+                sock.read_exact(&mut body).await.unwrap();
+                let (code, data): (u16, Vec<u8>) = match (hdr[9], hdr[10]) {
+                    (1, 7) => (0, [8i32; 5].iter().flat_map(|n| n.to_be_bytes()).collect()),
+                    (1, 2) if &body[4..] == b"LApp;" => {
+                        let mut d = 1i32.to_be_bytes().to_vec();
+                        d.push(1);
+                        d.extend(42u64.to_be_bytes());
+                        d.extend(7i32.to_be_bytes());
+                        (0, d)
+                    }
+                    (1, 2) => (0, 0i32.to_be_bytes().to_vec()),
+                    (1, 18) => {
+                        rec.lock().unwrap().push(body[16..].to_vec());
+                        (codes.remove(0), Vec::new())
+                    }
+                    _ => (0, Vec::new()),
+                };
+                let mut reply = ((11 + data.len()) as u32).to_be_bytes().to_vec();
+                reply.extend_from_slice(&hdr[4..8]);
+                reply.push(0x80);
+                reply.extend(code.to_be_bytes());
+                reply.extend(data);
+                sock.write_all(&reply).await.unwrap();
+            }
+        });
+        (port, got)
+    }
+
+    fn bridge_state(hs: HotSwapState) -> JdwpBridgeState {
+        let spec = crate::dap::java_bridge::JavaJdwpBridgeSpec {
+            java_bin: String::new(),
+            jvm_flags: Vec::new(),
+            classpath: String::new(),
+            main_class: "App".into(),
+            args: Vec::new(),
+            cwd: String::new(),
+            env: BTreeMap::new(),
+            attach_port: None,
+            source_roots: Vec::new(),
+            source_map: HashMap::new(),
+            companion: None,
+            hot_swap: None,
+        };
+        let mut st = JdwpBridgeState::new(crate::types::IdeTargetSpec::local("/"), &spec);
+        // As at a Debug start: the snapshot is still being read when the first Apply comes.
+        st.hot_swap_snapshot = Some(tokio::spawn(async move { hs }));
+        st
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_change_is_offered_again_and_unloaded_classes_wait_for_first_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rebuild, cp) = fake_javac_project(tmp.path(), false);
+        let bytes = |name: &str, b: &[u8]| write(&tmp.path().join(format!("bin/{name}.bytes")), b);
+        // An edit: a new source length, so the javac stamp no longer matches.
+        let edit_source = |text: &str| write(&tmp.path().join("src/App.java"), text.as_bytes());
+        bytes("App", b"v1");
+        let r = rebuild.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::java_workspace::prepare_java_execution(
+                &r.target_path,
+                r.explicit_main.as_deref(),
+                false,
+                &[],
+                &r.env,
+                &r.javac_bin,
+                &r.out_base,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let mut st = bridge_state(HotSwapState::take(rebuild, &cp));
+        let (port, redefined) = fake_jvm(vec![63, 0]).await;
+        let (client, _events) = JdwpClient::connect(port).await.unwrap();
+        let mut dap_w = DapWriter::new(tokio::io::sink());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        bytes("App", b"v2");
+        edit_source("class App { }");
+        let refused = hot_swap(&client, &mut st, &mut dap_w, Arc::clone(&cancel)).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("it adds a method")),
+            "{refused:?}"
+        );
+        // The JVM kept v1, so the same change is still there to apply.
+        let applied = hot_swap(&client, &mut st, &mut dap_w, Arc::clone(&cancel)).await;
+        assert!(
+            applied
+                .as_ref()
+                .is_ok_and(|m| m.starts_with("reloaded 1 class(es): App.")),
+            "{applied:?}"
+        );
+        assert_eq!(
+            *redefined.lock().unwrap(),
+            vec![b"v2".to_vec(), b"v2".to_vec()]
+        );
+        let again = hot_swap(&client, &mut st, &mut dap_w, Arc::clone(&cancel)).await;
+        assert!(
+            again
+                .as_ref()
+                .is_ok_and(|m| m.starts_with("no code changes")),
+            "{again:?}"
+        );
+
+        bytes("Later", b"new");
+        edit_source("class App {  }");
+        let later = hot_swap(&client, &mut st, &mut dap_w, cancel).await;
+        assert!(
+            later
+                .as_ref()
+                .is_ok_and(|m| m.starts_with("1 changed class(es) are not loaded yet")),
+            "{later:?}"
+        );
+        assert_eq!(redefined.lock().unwrap().len(), 2);
+    }
+
+    /// Stop kills the bridge (its guard): a rebuild running for "Apply code changes" ends too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_ends_the_rebuild_of_apply_code_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rebuild, cp) = fake_javac_project(tmp.path(), true);
+        let mut st = bridge_state(HotSwapState::take(rebuild, &cp));
+        let (port, _) = fake_jvm(Vec::new()).await;
+        let (client, _events) = JdwpClient::connect(port).await.unwrap();
+        let mut dap_w = DapWriter::new(tokio::io::sink());
+        let guard = crate::dap::BridgeGuard::new();
+        let stop = Arc::clone(&guard);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            stop.kill_all();
+        });
+        let started = std::time::Instant::now();
+        let res = hot_swap(&client, &mut st, &mut dap_w, guard.killed_flag()).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the build outlived Stop"
+        );
+        assert!(
+            res.as_ref().is_err_and(|e| e.contains("cancelled")),
+            "{res:?}"
+        );
     }
 
     #[test]
