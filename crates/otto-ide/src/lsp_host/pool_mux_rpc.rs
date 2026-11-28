@@ -446,6 +446,12 @@ impl Mux {
                 "initializationOptions".into(),
                 default_gopls_settings(&self.go_build_tags),
             );
+        } else if norm_lang == servers::JENKINSFILE_LANG {
+            // The catalogue cache the daemon writes (otto_jenkins::catalog), never a client's path.
+            params.insert(
+                "initializationOptions".into(),
+                json!({ "catalogs": otto_jenkins::catalog::cache_root() }),
+            );
         } else if norm_lang == "python" && self.key.ssh.is_none() && self.owner_is_root {
             if let Some(py_path) = detect_local_python_path(&self.key.root) {
                 params.insert(

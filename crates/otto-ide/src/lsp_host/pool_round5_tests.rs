@@ -795,6 +795,31 @@ async fn python_initialize_advertises_workspace_configuration_with_the_venv() {
     );
 }
 
+/// The Jenkinsfile server reads its step catalogue from the daemon's cache folder only:
+/// a client's `catalogs` path is replaced, for a non-root owner too.
+#[tokio::test]
+async fn jenkinsfile_initialize_points_at_the_daemons_catalogue_cache() {
+    let (pool, rec) = recording_pool();
+    pool.record_owner_privilege("user1", false);
+    let key = PoolKey {
+        owner: "user1".into(),
+        lang: "jenkinsfile".into(),
+        root: "/tmp/jf".into(),
+        ssh: None,
+        go_build_tags: Vec::new(),
+    };
+    let mut a = pool.attach(key, "ottod", &[]).unwrap();
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}, "initializationOptions": {"catalogs": "/etc"}}});
+    assert!(a.send(init.to_string()).await);
+    recv_msg(&mut a).await;
+    let params = rec.init_params.lock().unwrap()[0].clone();
+    assert_eq!(
+        params["initializationOptions"],
+        json!({ "catalogs": otto_jenkins::catalog::cache_root() })
+    );
+    assert_ne!(params["initializationOptions"]["catalogs"], json!("/etc"));
+}
+
 #[tokio::test]
 async fn jdtls_initialize_never_writes_eclipse_metadata_into_the_repo() {
     let (pool, rec) = recording_pool();
