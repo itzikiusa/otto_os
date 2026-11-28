@@ -81,7 +81,11 @@
     {/if}
   </div>
 
-  {#if view.stages.source === 'none'}
+  {#if view.stages_error}
+    <div class="part-error" data-testid="jk-stages-error">
+      <LoadState variant="compact" what="the stages" error={view.stages_error} empty />
+    </div>
+  {:else if view.stages.source === 'none'}
     <p class="notice">This controller has neither Pipeline Graph View nor Stage View, so Otto shows the console only.</p>
   {:else if view.stages.stages.length > 0}
     <StageGraph stages={view.stages.stages} selected={stage?.id ?? null} onselect={pickStage} />
@@ -112,7 +116,11 @@
       {/key}
     {:else if tab === 'tests'}
       <div class="scroll" data-testid="jk-tests">
-        {#if !tests}
+        {#if view.tests_error}
+          <div class="part-error" data-testid="jk-tests-error">
+            <LoadState variant="compact" what="the test results" error={view.tests_error} empty />
+          </div>
+        {:else if !tests}
           <p class="none">This build recorded no test results.</p>
         {:else}
           <p class="sum">{tests.passed} passed · {tests.failed} failed · {tests.skipped} skipped</p>
@@ -193,6 +201,9 @@
     padding: 8px 16px;
     font-size: var(--fs-s);
     color: var(--text-dim);
+  }
+  .part-error {
+    padding: 4px 16px;
   }
   .tabs-row {
     padding-inline: 16px;

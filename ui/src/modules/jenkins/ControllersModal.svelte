@@ -60,8 +60,19 @@
   const looksPrivate = $derived(
     /^https?:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\])/i.test(url.trim()),
   );
+  const originOf = (u: string): string | null => {
+    try {
+      return new URL(u.trim()).origin;
+    } catch {
+      return null;
+    }
+  };
+  /** A stored token is sent only to the address it was saved for: a new one needs it pasted again. */
+  const needsToken = $derived(
+    editing !== null && editing !== 'new' && token.trim() === '' && originOf(url) !== null && originOf(url) !== originOf(editing.url),
+  );
   const canSave = $derived(
-    !busy && name.trim() !== '' && url.trim() !== '' && username.trim() !== '' && (editing !== 'new' || token.trim() !== ''),
+    !busy && name.trim() !== '' && url.trim() !== '' && username.trim() !== '' && (editing !== 'new' || token.trim() !== '') && !needsToken,
   );
 
   async function test(c: JenkinsController): Promise<void> {
@@ -182,6 +193,7 @@
         </ul>
       {/if}
     {:else}
+      <p class="hint" data-testid="jenkins-shared-note">Everyone with Jenkins access in this Otto can use this controller with this token: View can read, Edit can build.</p>
       <div class="field">
         <label for="jc-name">Name</label>
         <input id="jc-name" class="input" dir="auto" bind:value={name} placeholder="ci-prod" />
@@ -204,9 +216,13 @@
           type="password"
           autocomplete="off"
           bind:value={token}
-          placeholder={editing === 'new' ? 'Jenkins → your name → Security → API Token' : 'Leave empty to keep the stored token'}
+          placeholder={editing === 'new' || needsToken ? 'Jenkins → your name → Security → API Token' : 'Leave empty to keep the stored token'}
         />
-        <span class="hint">Kept in the macOS Keychain; Otto never shows it again.</span>
+        {#if needsToken}
+          <span class="hint danger" data-testid="jenkins-token-again">The address changed: paste the API token again. Otto sends a stored token only to the address it was saved for.</span>
+        {:else}
+          <span class="hint">Kept in the macOS Keychain; Otto never shows it again.</span>
+        {/if}
       </div>
       <div class="field">
         <span class="field-label" id="jc-env-label">Environment</span>

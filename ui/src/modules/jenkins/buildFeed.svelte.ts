@@ -17,6 +17,8 @@ export class BuildFeed {
   /** The log can still grow. */
   more = $state(true);
   loaded = $state(false);
+  /** The first read began at the log's tail: earlier lines were never read. */
+  truncated = $state(false);
   error = $state('');
   private offset = 0;
   private poller: Poller | null = null;
@@ -48,6 +50,7 @@ export class BuildFeed {
     try {
       const chunk = await jenkinsApi.log(this.controller, this.job, this.number, this.offset, signal);
       this.buf.dropped += chunk.dropped_lines;
+      if (chunk.truncated) this.truncated = true;
       appendLog(this.buf, chunk.text);
       this.offset = chunk.next_offset;
       this.more = chunk.more;

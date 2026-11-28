@@ -76,6 +76,7 @@
 
   const rows = $derived(stage ? stageText : feed ? (void feed.version, logRows(feed.buf)) : []);
   const dropped = $derived(stage ? stageDropped : (feed ? (void feed.version, feed.buf.dropped) : 0));
+  const headCut = $derived(!stage && !!feed?.truncated);
   const loading = $derived(stage ? stageLoading : !feed?.loaded);
   const error = $derived(stage ? stageError : (feed?.error ?? ''));
 
@@ -94,9 +95,9 @@
 </script>
 
 <div class="log" data-testid="jk-log">
-  {#if dropped > 0}
-    <p class="kept">
-      {dropped.toLocaleString()} earlier lines are not kept here.
+  {#if dropped > 0 || headCut}
+    <p class="kept" data-testid="jk-log-kept">
+      {headCut ? 'Earlier lines are not kept here.' : `${dropped.toLocaleString()} earlier lines are not kept here.`}
       <button type="button" class="btn link small" onclick={() => void openExternal(consoleUrl)}>Open the full log in Jenkins</button>
     </p>
   {/if}
