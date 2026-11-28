@@ -1,4 +1,4 @@
-// Open the Jenkins page on a build another module started (the IDE's
+// Open the CI page on a Jenkins build another module started (the IDE's
 // "Try on controller (Replay)…"): the console picks the request up — also
 // when the page is already mounted — selects the job and follows the queue
 // item until the build has a number, or opens the build right away.
@@ -17,10 +17,10 @@ class JenkinsOpen {
   pending = $state<JenkinsOpenRequest | null>(null);
 
   open(req: JenkinsOpenRequest): void {
-    rememberSelection('jenkins.controller', req.controller);
+    rememberSelection('ci.connection', req.controller);
     rememberSelection(`jenkins.job.${req.controller}`, req.job);
     this.pending = req;
-    router.go('jenkins');
+    router.go('ci');
   }
 
   /** The console of `controller` takes the request (once). */

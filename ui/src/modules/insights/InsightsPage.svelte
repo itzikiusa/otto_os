@@ -20,7 +20,7 @@
   import { onTabKey } from '../../lib/tabKeys';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
-  import type { MenuItem } from '../../lib/contextmenu.svelte';
+  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import type { InsightReport } from '../../lib/api/types';
   import { scheduleCopy } from './scheduleStatus';
   import { toasts } from '../../lib/toast.svelte';
@@ -340,6 +340,11 @@
     { value: 'month:2', label: '2 months ago' },
   ];
   const canRun = $derived(auth.isRoot);
+  const runLabel = $derived(RUN_OPTIONS.find((o) => o.value === s.runChoice)?.label ?? RUN_OPTIONS[0].label);
+  /** The period switcher: the header's menu button (redesign.md "HeaderChrome"). */
+  function pickPeriod(e: MouseEvent): void {
+    ctxMenu.show(e, RUN_OPTIONS.map((o) => ({ label: o.label, checked: o.value === s.runChoice, action: () => (s.runChoice = o.value) })));
+  }
   const pollElapsed = $derived(Math.max(0, Math.floor((now() - s.pollStartedAt) / 1000)));
   function runNow(choice = s.runChoice): Promise<void> {
     return s.runNow(canRun, choice);
@@ -462,9 +467,9 @@
           <Icon name="gear" size={14} />
         </button>
         {#if canRun && (s.reports.length > 0 || s.loading) && !viewport.navDrawer}
-          <select class="input run-period" bind:value={s.runChoice} disabled={s.loading || !!s.loadError || s.running || !!s.pollRunId} aria-label="Period to report on" title="Period to report on">
-            {#each RUN_OPTIONS as o (o.value)}<option value={o.value}>{o.label}</option>{/each}
-          </select>
+          <button type="button" class="btn small ghost run-period" aria-haspopup="menu" disabled={s.loading || !!s.loadError || s.running || !!s.pollRunId} aria-label="Period to report on: {runLabel}" title="Period to report on" onclick={pickPeriod}>
+            {runLabel}<Icon name="chevronDown" size={12} />
+          </button>
           <button class="btn small primary" disabled={s.loading || !!s.loadError || s.running || !!s.pollRunId} onclick={() => void runNow()}>
             <Icon name="play" size={12} />
             {s.running ? 'Starting…' : s.pollRunId ? 'Running…' : 'Run now'}
@@ -624,13 +629,6 @@
     height: 100%;
     min-height: 0;
   }
-  .run-period {
-    width: auto;
-    height: 22px;
-    padding-block: 0;
-    font-size: var(--fs-s);
-  }
-
   .banners {
     display: flex;
     flex-direction: column;
@@ -666,13 +664,6 @@
     gap: 2px;
     min-width: 0;
   }
-  @media (pointer: coarse), (max-width: 640px) {
-    .run-period {
-      min-height: var(--hit-min);
-      height: auto;
-    }
-  }
-
   .report-view {
     flex: 1;
     min-width: 0;

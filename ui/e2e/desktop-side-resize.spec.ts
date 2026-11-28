@@ -48,7 +48,11 @@ for (const route of ['threads', 'agents', 'git']) {
     await expect(page.locator('.center').first()).toBeVisible();
     await page.waitForLoadState('networkidle');
     await toPhone(page);
-    const pageHeaders = page.locator('.mcenter [data-testid=page-header]:visible');
+    // A pushed Agents session's pane header (‹ Sessions, PanePhoneRow) is that
+    // page's header row too: an earlier spec may leave a session to open.
+    const pageHeaders = page.locator(
+      '.mcenter [data-testid=page-header]:visible, .mcenter [data-testid=agents-back-to-list]:visible',
+    );
     const resized = { bar: await shellBar(page).count(), headers: await pageHeaders.count() };
     await page.reload();
     await expect(phoneNav(page)).toBeVisible();

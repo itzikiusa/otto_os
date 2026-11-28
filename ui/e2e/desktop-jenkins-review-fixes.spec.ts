@@ -131,7 +131,7 @@ test('a console over 32 MiB opens at its tail', async ({ page }) => {
     localStorage.setItem('otto.lastSelection.jenkins.controller', id);
     localStorage.setItem(`otto.lastSelection.jenkins.job.${id}`, job);
   }, [ctl, PROBE]);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await page.getByTestId(`jk-job-${PROBE}`).click();
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '1', { timeout: 30_000 });
   await expect(page.getByTestId('jk-log-kept')).toHaveText(/Earlier lines are not kept here\./, { timeout: 30_000 });
@@ -178,9 +178,10 @@ test('a secret-looking parameter is redacted on the page, for agents and in the 
     localStorage.setItem('otto.lastSelection.jenkins.controller', id);
     localStorage.setItem(`otto.lastSelection.jenkins.job.${id}`, 'team/app');
   }, ctl);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await page.getByTestId('jk-job-team/app').click();
-  await page.getByTestId('jk-build-pick').selectOption(String(n));
+  await page.getByTestId('jk-build-pick').click();
+  await page.getByRole('menuitemcheckbox', { name: new RegExp(`^#${n} ·`) }).click();
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', String(n), { timeout: 30_000 });
   await expect(page.getByTestId('jk-build')).toContainText('GREETING=');
   await expect(page.getByTestId('jk-build')).not.toContainText(SECRET);
@@ -196,14 +197,14 @@ test('moving a controller to another address asks for the token again', async ({
 
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.addInitScript((id) => localStorage.setItem('otto.lastSelection.jenkins.controller', id), ctl);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await expect(page.getByTestId('jk-build').or(page.getByText(/No builds/)).first()).toBeVisible({ timeout: 30_000 });
   await page.getByRole('button', { name: 'More actions' }).first().click();
-  await page.getByRole('menuitem', { name: /Controllers/ }).click();
+  await page.getByRole('menuitem', { name: /Connections/ }).click();
   const dlg = page.getByTestId('jenkins-controllers');
   await dlg.getByRole('button', { name: 'Edit sandbox review fixes' }).click();
   await expect(page.getByTestId('jenkins-shared-note')).toHaveText(
-    'Everyone with Jenkins access in this Otto can use this controller with this token: View can read, Edit can build.',
+    'Everyone with CI access in this Otto can use this controller with this token: View can read, Edit can build.',
   );
   await page.locator('#jc-url').fill(moved);
   await expect(page.getByTestId('jenkins-token-again')).toBeVisible();

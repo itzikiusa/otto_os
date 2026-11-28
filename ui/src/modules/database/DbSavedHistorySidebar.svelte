@@ -19,6 +19,12 @@
   }
   let { mode }: Props = $props();
 
+  const scopeLabel = $derived(dbSidebarState.historyAll ? 'All connections' : 'This connection');
+  /** Whose history: the pane's menu-button picker (redesign.md "HeaderChrome"), not a native select. */
+  function pickScope(e: MouseEvent): void {
+    ctxMenu.show(e, [false, true].map((all) => ({ label: all ? 'All connections' : 'This connection', checked: dbSidebarState.historyAll === all, action: () => (dbSidebarState.historyAll = all) })));
+  }
+
   let renamingId = $state<string | null>(null);
   let renameDraft = $state('');
 
@@ -79,19 +85,21 @@
 
 {#if mode === 'saved'}
   <div class="list-search">
-    <Icon name="search" size={12} />
-    <input
-      dir="ltr"
-      class="list-search-input"
-      placeholder="Filter saved queries…"
-      bind:value={dbSidebarState.savedSearch}
-      aria-label="Filter saved queries"
-    />
-    {#if dbSidebarState.savedSearch}
-      <button class="icon-btn" onclick={() => (dbSidebarState.savedSearch = '')} aria-label="Clear filter" title="Clear filter">
-        <Icon name="x" size={12} />
-      </button>
-    {/if}
+    <div class="side-search">
+      <Icon name="search" size={14} />
+      <input
+        dir="ltr"
+        class="list-search-input"
+        placeholder="Filter saved queries…"
+        bind:value={dbSidebarState.savedSearch}
+        aria-label="Filter saved queries"
+      />
+      {#if dbSidebarState.savedSearch}
+        <button class="icon-btn" onclick={() => (dbSidebarState.savedSearch = '')} aria-label="Clear filter" title="Clear filter">
+          <Icon name="x" size={12} />
+        </button>
+      {/if}
+    </div>
   </div>
   <LoadState
     what="saved queries"
@@ -150,28 +158,24 @@
   {/if}
 {:else}
   <div class="list-search">
-    <Icon name="search" size={12} />
-    <input
-      dir="ltr"
-      class="list-search-input"
-      placeholder="Filter history…"
-      bind:value={dbSidebarState.historySearch}
-      aria-label="Filter query history"
-    />
-    {#if dbSidebarState.historySearch}
-      <button class="icon-btn" onclick={() => (dbSidebarState.historySearch = '')} aria-label="Clear filter" title="Clear filter">
-        <Icon name="x" size={12} />
-      </button>
-    {/if}
-    <select
-      class="hist-scope"
-      bind:value={dbSidebarState.historyAll}
-      aria-label="Whose history"
-      title="This connection’s history, or every connection’s"
-    >
-      <option value={false}>This connection</option>
-      <option value={true}>All connections</option>
-    </select>
+    <div class="side-search">
+      <Icon name="search" size={14} />
+      <input
+        dir="ltr"
+        class="list-search-input"
+        placeholder="Filter history…"
+        bind:value={dbSidebarState.historySearch}
+        aria-label="Filter query history"
+      />
+      {#if dbSidebarState.historySearch}
+        <button class="icon-btn" onclick={() => (dbSidebarState.historySearch = '')} aria-label="Clear filter" title="Clear filter">
+          <Icon name="x" size={12} />
+        </button>
+      {/if}
+    </div>
+    <button type="button" class="btn small ghost hist-scope" aria-haspopup="menu" aria-label="Whose history: {scopeLabel}" title="This connection’s history, or every connection’s" onclick={pickScope}>
+      {scopeLabel}<Icon name="chevronDown" size={12} />
+    </button>
   </div>
   {#if dbSidebarState.historyAll}
     <HistoryAll search={dbSidebarState.historySearch} />
@@ -223,31 +227,15 @@
 {/if}
 
 <style>
+  /* The shared quiet field (app.css .side-search), and the history's scope picker beside it. */
   .list-search {
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 4px 6px 6px;
-    color: var(--text-dim);
-  }
-  .list-search-input {
-    flex: 1;
-    min-width: 0;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--text);
-    border-radius: var(--radius-s);
-    padding: 4px 6px;
-    font-size: var(--fs-s);
-  }
-  .list-search-input:focus {
-    outline: none;
-    border-color: var(--accent-text);
-    box-shadow: 0 0 0 3px var(--accent-soft-strong);
+    padding-block: 0 8px;
   }
   .hist-scope {
-    max-width: 45%;
-    font-size: var(--fs-xs);
+    flex: none;
   }
   .rename-input {
     flex: 1;

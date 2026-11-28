@@ -541,12 +541,12 @@
     color: var(--text);
     overflow-x: auto;
   }
+  /* Inside the editor's Detail pane, right under its tab strip: no line of its own. */
   .tp {
     display: flex;
     flex-direction: column;
     gap: 6px;
     padding: 10px 12px;
-    border-top: 1px solid var(--border);
   }
   .tp-head {
     display: flex;
@@ -555,11 +555,9 @@
     margin-bottom: 4px;
   }
   .tp-title {
-    font-size: var(--fs-xs);
+    font-size: var(--fs-s);
     font-weight: 600;
     color: var(--text-dim);
-    text-transform: uppercase;
-    letter-spacing: .06em;
     flex: 1;
   }
   .add-form {

@@ -1,7 +1,8 @@
 <script lang="ts">
-  // A section of a list pane (design.md §3): a 22 px small-caps head with a
-  // count that folds its rows (→ / ← too, through use:listNav). `open` is
-  // bindable; a page that remembers folds stores it itself.
+  // A section of a list pane (design.md §3; sidebars redesign "SideSection"):
+  // a 28 px sticky head, sentence case with its count, that folds its rows
+  // (→ / ← too, through use:listNav); the chevron shows on hover / focus and
+  // while folded. `open` is bindable; a page that remembers folds stores it itself.
   //
   //   <SideSection title="Needs you" count={needs.length} bind:open={needsOpen}>
   //     {#each needs as t (t.id)}<SideRow … />{/each}
@@ -34,6 +35,7 @@
     {:else}
       <h3 class="ssh-title">{title}</h3>
       {#if count !== null}<span class="ssh-count">{count}</span>{/if}
+      <span class="sph-grow"></span>
     {/if}
     {@render actions?.()}
   </div>

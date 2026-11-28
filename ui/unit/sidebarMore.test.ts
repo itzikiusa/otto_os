@@ -43,12 +43,24 @@ test('the phone bar: pinned, then most used, then the rest in sidebar order (not
   assert.deepEqual(ids(barOrder(mods, [], null)).slice(0, 4), ['agents', 'git', 'connections', 'threads']);
 });
 
-test('shown: favorites ∪ used ∪ badged ∪ active; no usage yet → the defaults', () => {
-  const none = shownModules({ favorites: ['vault'], used: null, badged: [], active: 'home' });
+test('shown: favorites ∪ used ∪ badged; no usage yet → the defaults', () => {
+  const none = shownModules({ favorites: ['vault'], used: null, badged: [] });
   assert.deepEqual([...none].sort(), [...DEFAULT_SHOWN, 'vault'].sort());
-  assert.deepEqual([...shownModules({ favorites: [], used: [], badged: [], active: 'git' })].sort(), [...DEFAULT_SHOWN].sort());
-  const used = shownModules({ favorites: ['vault'], used: ['agents', 'kubernetes'], badged: ['workflows'], active: 'aws' });
-  assert.deepEqual([...used].sort(), ['agents', 'aws', 'kubernetes', 'vault', 'workflows']);
+  assert.deepEqual([...shownModules({ favorites: [], used: [], badged: [] })].sort(), [...DEFAULT_SHOWN].sort());
+  const used = shownModules({ favorites: ['vault'], used: ['agents', 'kubernetes'], badged: ['workflows'] });
+  assert.deepEqual([...used].sort(), ['agents', 'kubernetes', 'vault', 'workflows']);
+});
+
+test('opening a module from More moves nothing: the page you are on is not "shown", so the split is the same', () => {
+  const sections = [
+    { group: 'work', modules: [{ id: 'home' }, { id: 'agents' }] },
+    { group: 'build', modules: [{ id: 'git' }, { id: 'vault' }, { id: 'ide' }] },
+  ];
+  const shown = shownModules({ favorites: [], used: ['home', 'agents', 'git'], badged: [] });
+  const ids = (r: { sections: { modules: { id: string }[] }[]; more: { id: string }[] }) => [r.sections.map((s) => s.modules.map((m) => m.id)), r.more.map((m) => m.id)];
+  // Before the click (on Home) and after it (on Vault, which lives under More): one split.
+  assert.deepEqual(ids(splitMore(sections, shown)), [[['home', 'agents'], ['git']], ['vault', 'ide']]);
+  assert.equal(shownModules({ favorites: [], used: ['home'], badged: [] }).has('vault'), false);
 });
 
 test('split: sections keep shown modules in order, emptied sections drop, the rest go to More in order', () => {

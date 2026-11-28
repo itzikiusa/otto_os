@@ -133,11 +133,12 @@
     }
   }
 
-  function onThreadChange(e: Event): void {
-    const id = Number((e.currentTarget as HTMLSelectElement).value);
+  /** The Frames pane's thread scope: a menu-button picker (redesign.md "HeaderChrome"), not a native select. */
+  function pickThread(e: MouseEvent): void {
+    const ctx = { id: dbg.active_thread_id, reason: isPaused ? dbg.stopped_reason : null };
     // The thread only: the daemon picks that thread's top frame (a frame id of
     // the current thread does not exist on another one).
-    if (Number.isFinite(id)) void selectDebugThread(id);
+    ctxMenu.show(e, dbg.threads.map((th) => ({ label: threadOptionLabel(th, ctx), checked: th.id === (dbg.active_thread_id ?? dbg.threads[0]?.id), action: () => void selectDebugThread(th.id) })), { filter: dbg.threads.length > 8, filterPlaceholder: 'Find a thread' });
   }
 
   function onAddWatch(e: SubmitEvent): void {
@@ -180,11 +181,10 @@
     <ListPane name="Frames" count={dbg.stack_frames.length}>
       {#snippet filterRow()}
         {#if dbg.threads.length > 1}
-          <select class="input dbg-thread-select" dir="ltr" aria-label="Active thread" title={activeThreadTitle(dbg.threads, { id: dbg.active_thread_id, reason: isPaused ? dbg.stopped_reason : null })} value={dbg.active_thread_id ?? dbg.threads[0]?.id} onchange={onThreadChange} data-testid="ide-debug-thread-select">
-            {#each dbg.threads as th (th.id)}
-              <option value={th.id}>{threadOptionLabel(th, { id: dbg.active_thread_id, reason: isPaused ? dbg.stopped_reason : null })}</option>
-            {/each}
-          </select>
+          {@const cur = dbg.threads.find((th) => th.id === (dbg.active_thread_id ?? dbg.threads[0]?.id)) ?? dbg.threads[0]}
+          <button type="button" class="btn small ghost dbg-thread-select" dir="ltr" aria-haspopup="menu" aria-label="Active thread: {cur.name}" title={activeThreadTitle(dbg.threads, { id: dbg.active_thread_id, reason: isPaused ? dbg.stopped_reason : null })} onclick={pickThread} data-testid="ide-debug-thread-select">
+            <span class="ellipsis">{threadOptionLabel(cur, { id: dbg.active_thread_id, reason: isPaused ? dbg.stopped_reason : null })}</span><Icon name="chevronDown" size={12} />
+          </button>
         {:else if dbg.threads.length === 1}
           <span class="dbg-thread-one mono dim" dir="ltr" title={threadOptionLabel(dbg.threads[0], { id: dbg.active_thread_id, reason: isPaused ? dbg.stopped_reason : null })}>{dbg.threads[0].name}</span>
         {/if}
@@ -341,7 +341,7 @@
   .dbg-col.is-fill { flex: 1; flex-shrink: 1; }
   .dbg-col.is-stacked { flex: 1 0 auto; inline-size: 100%; min-block-size: 50%; }
   .dbg-col :global(.side-list) { flex: 1; block-size: auto; }
-  .dbg-thread-select { block-size: 24px; inline-size: 100%; font-size: var(--fs-xs); }
+  .dbg-thread-select { max-inline-size: 100%; }
   .dbg-thread-one { display: block; font-size: var(--fs-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-inline: 8px; }
   .dbg-muted { margin: 0; padding: 12px 8px; font-size: var(--fs-s); color: var(--text-dim); }
   .dbg-target .side-row-main { cursor: default; }

@@ -147,8 +147,8 @@
 <section class="tpr" aria-label="Pull requests" data-testid="threads-prs-view">
   <header class="tpr-bar">
     <h2 class="tpr-title">Pull requests{repo ? ` · ${repo.name}` : ''}</h2>
-    <div class="tpr-search">
-      <Icon name="search" size={13} />
+    <div class="side-search tpr-search">
+      <Icon name="search" size={14} />
       <input
         type="search"
         dir="auto"
@@ -294,26 +294,7 @@
   .tpr-search {
     flex: 1;
     min-width: 180px;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding-inline: 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    color: var(--text-dim);
-  }
-  .tpr-search:focus-within {
-    border-color: var(--accent-line-strong);
-  }
-  .tpr-search input {
-    flex: 1;
-    min-width: 0;
-    block-size: 28px;
-    border: 0;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    outline: none;
+    inline-size: auto;
   }
   .tpr-body {
     flex: 1;

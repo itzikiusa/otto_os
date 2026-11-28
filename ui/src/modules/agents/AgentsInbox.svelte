@@ -519,6 +519,7 @@
             count={group.sessions.length}
             {expanded}
             sticky
+            folder
             testid={`agents-workspace-${group.key}`}
             ontoggle={isFiltering() ? undefined : () => toggleWorkspace(group.key)}
           >

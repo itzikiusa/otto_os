@@ -135,7 +135,9 @@ for (const scheme of ['light', 'dark'] as const) {
     await expect(page.getByTestId('restart-impact')).toContainText('Keeps running: 4 agent and shell sessions.');
     await expect(page.getByTestId('restart-impact')).toContainText('Ends: 2 connection terminals (prod-db, k8s exec).');
     await expect(page.getByTestId('update-primary')).toHaveText('Restart and end 2');
-    await expect(row).toHaveText(/Restart to update/);
+    // Staged: the row gives way to the footer's Restart button.
+    await expect(row).toHaveCount(0);
+    await expect(page.locator('.navigator [data-testid="update-restart"]')).toHaveAccessibleName('Restart to update to 0.5.4');
     await shot(page, `dialog-staged-${scheme}`);
     expect(impactCalls).toBe(1);
 
@@ -278,7 +280,9 @@ test('the restart step reads the daemon’s real count (restart-impact, not rout
   await shell(page, { state: { ...AVAILABLE, phase: 'staged' }, scheme: 'light' });
   const real = page.waitForResponse((r) => r.url().endsWith('/api/v1/system/restart-impact'));
   await page.goto('/#/agents');
-  await page.locator('.navigator [data-testid="update-row"]').click();
+  await expect(page.locator('.navigator [data-testid="update-restart"]')).toBeVisible({ timeout: 30_000 });
+  await expect.poll(async () => (await fx(page).calls('plugin:event|listen')).some((c) => c.args.event === 'otto://menu')).toBe(true);
+  await fx(page).menu('check-updates');
   const impact = (await (await real).json()) as { keeps: { count: number; label: string }[]; ends: { count: number; label: string }[] };
   const sessions = impact.keeps.find((k) => /session/.test(k.label));
   expect(sessions?.count, JSON.stringify(impact)).toBeGreaterThanOrEqual(1);
@@ -286,4 +290,77 @@ test('the restart step reads the daemon’s real count (restart-impact, not rout
   const ends = impact.ends.reduce((n, l) => n + l.count, 0);
   await expect(page.getByTestId('update-primary')).toHaveText(ends ? `Restart and end ${ends}` : 'Restart now');
   await shot(page, 'staged-real-impact-light');
+});
+
+// Background updates: the shell checks every 30 min and, with "Install updates
+// automatically", downloads on its own; here its events are faked.
+for (const scheme of ['light', 'dark'] as const) {
+  test(`background download → Restart by the account chip and in the Otto menu, one confirm naming what keeps running (${scheme})`, async ({ page }) => {
+    const IDLE = { phase: 'idle', current: '0.5.3', channel: 'release', auto_install: true, last_check: 1_795_600_000 };
+    await shell(page, { state: IDLE, scheme });
+    await page.route('**/api/v1/system/restart-impact', (r) => r.fulfill({ json: { keeps: [{ kind: 'sessions', label: 'agent and shell sessions', count: 4 }], ends: [] } }));
+    await page.goto('/#/agents');
+    await expect(page.locator('.navigator')).toBeVisible({ timeout: 30_000 });
+    await expect.poll(async () => (await fx(page).calls('plugin:event|listen')).some((c) => c.args.event === 'otto://menu')).toBe(true);
+    const row = page.locator('.navigator [data-testid="update-row"]');
+    const restart = page.locator('.navigator [data-testid="update-restart"]');
+
+    // A background check shows nothing; its download shows quietly.
+    await fx(page).emit({ ...IDLE, phase: 'checking' });
+    await expect(row).toHaveCount(0);
+    await expect(page.getByTestId('update-dialog')).toHaveCount(0);
+    await fx(page).emit({ ...AVAILABLE, auto_install: true, phase: 'downloading', received: 55_020_000 });
+    await expect(row).toHaveText(/Downloading… 42 %/);
+    await expect(restart).toHaveCount(0);
+    // The dialog shows the same download instead of starting a second one.
+    await fx(page).menu('check-updates');
+    await expect(page.getByTestId('update-primary')).toHaveText('Downloading… 42 %');
+    await expect(page.getByTestId('update-primary')).toBeDisabled();
+    await page.getByRole('button', { name: 'Later' }).click();
+    expect(await fx(page).calls('update_download')).toHaveLength(0);
+
+    // Ready: one small button in the footer row, beside the account chip.
+    await fx(page).emit({ ...AVAILABLE, auto_install: true, phase: 'staged' });
+    await expect(restart).toHaveAccessibleName('Restart to update to 0.5.4');
+    await expect(restart).toHaveAttribute('title', 'Restart to update to 0.5.4');
+    // Compact at the default 240 px: glyph + "Update", never cut; the
+    // account chip keeps its avatar and the start of its name beside it.
+    await expect(restart).toHaveText('Update');
+    expect(await restart.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await expect(page.getByTestId('nav-account').locator('.me-n')).toBeVisible();
+    await expect(row).toHaveCount(0);
+    const [chip, btn, help] = await Promise.all([page.getByTestId('nav-account').boundingBox(), restart.boundingBox(), page.locator('.nav-foot button[title="Help"]').boundingBox()]);
+    expect(Math.abs(chip!.y + chip!.height / 2 - (btn!.y + btn!.height / 2))).toBeLessThan(3);
+    expect(btn!.x).toBeGreaterThan(chip!.x);
+    expect(btn!.x + btn!.width).toBeLessThanOrEqual(help!.x);
+    await shot(page, `footer-ready-${scheme}`);
+    await page.locator('.navigator').screenshot({ path: test.info().outputPath(`update-navigator-ready-${scheme}.png`), animations: 'disabled' });
+
+    // Sessions run: one confirm says they keep running. Cancel restarts nothing.
+    await restart.click();
+    const confirm = page.getByRole('dialog', { name: 'Restart to update to 0.5.4?' });
+    await expect(confirm).toContainText('4 agent and shell sessions keep running; Otto restarts and picks up where it was.');
+    await shot(page, `footer-confirm-${scheme}`);
+    await confirm.getByRole('button', { name: 'Cancel' }).click();
+    expect(await fx(page).calls('update_restart')).toHaveLength(0);
+
+    // Otto ▸ Restart to Update to 0.5.4: the same confirm, then install + relaunch.
+    await fx(page).menu('restart-update');
+    await page.getByRole('dialog', { name: 'Restart to update to 0.5.4?' }).getByRole('button', { name: 'Restart now' }).click();
+    await expect.poll(async () => (await fx(page).calls('update_restart')).length).toBe(1);
+    await expect(restart).toHaveAccessibleName('Restarting…');
+    await expect(restart).toBeDisabled();
+  });
+}
+
+test('the collapsed Navigator shows the same Restart as one accent icon', async ({ page }) => {
+  await shell(page, { state: { ...AVAILABLE, auto_install: true, phase: 'staged' }, rail: true, scheme: 'dark' });
+  await page.route('**/api/v1/system/restart-impact', (r) => r.fulfill({ json: { keeps: [{ kind: 'sessions', label: 'agent and shell sessions', count: 2 }], ends: [] } }));
+  await page.goto('/#/agents');
+  const rail = page.locator('[data-testid="update-restart"][aria-label="Restart to update to 0.5.4"]');
+  await expect(rail).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByTestId('update-row')).toHaveCount(0);
+  await shot(page, 'rail-ready-dark');
+  await rail.click();
+  await expect(page.getByRole('dialog', { name: 'Restart to update to 0.5.4?' })).toContainText('2 agent and shell sessions keep running');
 });

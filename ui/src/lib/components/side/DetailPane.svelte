@@ -1,7 +1,7 @@
 <script lang="ts">
   // The ONE right-hand pane about the thing selected on this page (design.md
-  // §3 "Detail pane"; grown from DockedDrawer): a 36 px header — the title, or
-  // the pane's views as a segmented control (`views`), at most ONE action,
+  // §3 "Detail pane"; grown from DockedDrawer): a 44 px header — the title, or
+  // the pane's views as underline tabs (`views`, a Tabs), at most ONE action,
   // ⋯ when `menu` is given, Close — a scrolling body and an optional footer
   // (row navigation "‹ Previous · 3 of 50 · Next ›").
   //
@@ -161,14 +161,14 @@
 <span class="dp-anchor" bind:this={anchor} aria-hidden="true"></span>
 
 {#snippet head()}
-  <div class="dp-head" class:views={!!views}>
+  <div class="dp-head">
     {#if views}<div class="dp-views">{@render views()}</div>{:else}<h2 class="dp-title">{title}</h2>{/if}
     {@render action?.()}
     {#if menu}
-      <button type="button" class="icon-btn" aria-haspopup="menu" aria-label="{title} actions" title="More" onclick={openMenu}><Icon name="more" size={14} /></button>
+      <button type="button" class="icon-btn" aria-haspopup="menu" aria-label="{title} actions" title="More" onclick={openMenu}><Icon name="more" size={16} /></button>
     {/if}
     <button type="button" class="icon-btn" onclick={onclose} aria-label="Close {title}" title="Close {title}" aria-keyshortcuts="Escape" data-testid={testid ? `${testid}-close` : undefined}>
-      <Icon name="x" size={14} />
+      <Icon name="x" size={16} />
     </button>
   </div>
 {/snippet}
@@ -195,6 +195,8 @@
     flex: none;
     inline-size: 0;
   }
+  /* The third plane (redesign.md "DetailPane"): content-coloured, one hairline
+     on the edge it opens from. */
   .detail-pane {
     flex: none;
     display: flex;
@@ -202,7 +204,7 @@
     min-width: 0;
     min-height: 0;
     block-size: 100%;
-    background: var(--bg-sidebar);
+    background: var(--surface);
     border-inline-start: 1px solid var(--separator);
   }
   .detail-pane.sheet {
@@ -210,24 +212,27 @@
     inline-size: 100%;
     border: 0;
   }
+  /* 44 px: a 15/600 title, or the views as underline tabs whose 2 px accent
+     line sits on the header's hairline (an inset shadow, so the tab paints
+     over it); then ⋯ and Close as 28 px icon buttons. */
   .dp-head {
     flex: none;
     display: flex;
     align-items: center;
     gap: 2px;
-    block-size: 36px;
+    block-size: 44px;
     padding-inline: 16px 6px;
-    border-block-end: 1px solid var(--separator);
+    box-shadow: inset 0 -1px 0 var(--separator);
   }
-  .dp-head.views {
-    padding-inline-start: 8px;
-    gap: 4px;
+  .dp-head :global(.icon-btn) {
+    inline-size: 28px;
+    block-size: 28px;
   }
   .dp-title {
     flex: 1;
     min-width: 0;
     margin: 0;
-    font-size: var(--fs-m);
+    font-size: var(--fs-l);
     font-weight: 600;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -237,8 +242,34 @@
     flex: 1;
     min-width: 0;
     display: flex;
+    align-self: stretch;
+    align-items: center;
     overflow-x: auto;
     scrollbar-width: none;
+  }
+  .dp-views :global(.otabs) {
+    flex: 1;
+    align-self: stretch;
+    padding-inline: 0;
+    border: 0;
+  }
+  .dp-views :global(.otabs-list) {
+    gap: 14px;
+  }
+  /* Beats Tabs' own .small .otab (its padding and 11 px). */
+  .dp-head .dp-views :global(.otabs .otab) {
+    padding-block: 0;
+    padding-inline: 2px;
+    margin-block-end: 0;
+    font-size: var(--fs-m);
+    font-weight: 500;
+  }
+  .dp-head .dp-views :global(.otabs .otab.on) {
+    font-weight: 600;
+  }
+  .dp-head .dp-views :global(.otabs .otab-count) {
+    font-size: var(--fs-xs);
+    font-weight: 500;
   }
   .dp-body {
     flex: 1;
@@ -247,24 +278,44 @@
     display: flex;
     flex-direction: column;
   }
+  /* The key / value facts of the item: a 96 px dim key column, 12 px.
+     `<dl class="dp-kv"><dt>State</dt><dd>…</dd>…</dl>` inside the pane's
+     padded content (16 px in, like the rows' text edge). */
+  .dp-body :global(.dp-kv) {
+    display: grid;
+    grid-template-columns: 96px minmax(0, 1fr);
+    gap: 8px 12px;
+    margin: 0;
+    font-size: var(--fs-s);
+  }
+  .dp-body :global(.dp-kv dt) {
+    min-width: 0;
+    color: var(--text-dim);
+  }
+  .dp-body :global(.dp-kv dd) {
+    min-width: 0;
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
   .dp-foot {
     flex: none;
     display: flex;
     align-items: center;
     gap: 8px;
-    min-block-size: 36px;
+    min-block-size: 40px;
     padding-inline: 16px 8px;
     border-block-start: 1px solid var(--separator);
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
-  /* A phone sheet: the same 46 px row as the page header, finger-sized. */
+  /* A phone sheet: the 52 px phone header row, finger-sized controls. */
   @media (max-width: 640px) {
     .dp-head {
-      block-size: 46px;
+      block-size: 52px;
+      padding-inline-end: 4px;
     }
     .dp-head :global(.icon-btn) {
-      inline-size: 38px;
+      inline-size: 44px;
       block-size: 44px;
     }
   }

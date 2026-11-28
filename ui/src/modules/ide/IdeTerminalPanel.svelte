@@ -114,9 +114,14 @@
     void spawnTerminal(req.cwd);
   });
 
-  // Auto-open one shell per target when the user first visits Terminal.
+  // Auto-open one shell when the person opens Terminal, for the project showing then.
+  // Switching projects with the tab open starts nothing: that project's own shell
+  // shows, or the New terminal state (like every other dock tab).
+  let openedForKey: string | null = null;
   $effect(() => {
-    if (!ide.hasTarget || spawning || ide.pendingTerminalCwd) return;
+    if (!ide.hasTarget) return;
+    openedForKey ??= targetKey;
+    if (targetKey !== openedForKey || spawning || ide.pendingTerminalCwd) return;
     if (!isSshTarget && !ws.listSettled) return;
     if (targetTabs.length > 0 || autoAttemptedTargets.has(targetKey)) return;
     autoAttemptedTargets.add(targetKey);

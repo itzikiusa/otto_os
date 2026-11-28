@@ -44,7 +44,8 @@ export type Feature =
   | 'aws_rds'
   | 'kubernetes'
   | 'containers'
-  | 'jenkins';
+  /** CI (its one provider today: Jenkins); `jenkins` before 0.7.1-rc.2. */
+  | 'ci';
 
 /** Capability ladder (None < View < Edit < Admin). */
 export type Capability = 'none' | 'view' | 'edit' | 'admin';

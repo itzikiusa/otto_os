@@ -740,12 +740,9 @@
     inline-size: 38px;
     block-size: min(44px, var(--ph-h));
   }
-  .ph-views {
-    display: flex;
-    min-width: 0;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
+  /* A phone list page's views: their underline sits on the header's own hairline. */
+  .ph-views { display: flex; align-self: stretch; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .ph-views :global(.otabs) { border-block-end: 0; }
   .ph-row :global(.phone-back) {
     block-size: min(44px, var(--ph-h));
   }

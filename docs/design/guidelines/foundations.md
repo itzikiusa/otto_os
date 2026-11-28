@@ -77,7 +77,19 @@ Rules:
 | `--accent` | Indicators: the 3 px active-nav bar, active icon tint, progress fills | Text, or a fill under text |
 | `--accent-text` | Links, accent-coloured labels, `.chip.accent`, breadcrumb hover, focus outlines/input borders | Large fills |
 | `--accent-solid` + `--accent-contrast` | A filled primary button and its label (`.btn.primary`) | Anything that isn't the one primary action |
-| `--accent-soft` | Selected rows, the active nav item, "on" toggles (14% tint) | Large backgrounds, whole cards |
+| `--accent-soft` | "On" toggles, a selected card, accent chips (14% tint) | Side-surface selection (that is `--sel-fill`), large backgrounds, whole cards |
+
+**Sidebar surfaces** (0.7.1 redesign; dark and light values in `tokens.css`):
+
+| Token | Use for |
+|---|---|
+| `--sel-fill` + `--sel-edge` | The one selection pill: Navigator, Rail, list-pane and inbox rows, trees, the Side-panel strip. Always with weight 600 |
+| `--field-fill` | The quiet search field: a filled, borderless input (the shared searchRow shapes get it without module CSS) |
+| `--tint-<group>` | Navigator / Rail group icon tints — graphics only |
+| `--knock` | The mark knocked out of a `StatusGlyph` disc (✓ ✕ ! ? shield) |
+| `--run-track` | The running ring's track (its arc is `--status-working`) |
+| `--badge-needs-*` / `--badge-fail-*` / `--badge-solid-*` | Live Navigator / Rail / BottomNav badges and the Now block's count |
+| `--env-dev` / `--env-prod` | The workspace environment dot — always beside the word |
 
 **Semantic tones** (text-safe). The bare name is ≥ 4.5:1 on `--bg`, `--surface`,
 `--surface-2` and on its own `-soft` tint in every theme:
@@ -119,7 +131,7 @@ label in `--status-working`; use `--success`.
   background: var(--warning-soft);
   border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
 }
-.row.selected { background: var(--accent-soft); }
+.row.selected { background: var(--sel-fill); box-shadow: var(--sel-edge); font-weight: 600; }
 
 /* Don't: literal hex (scheme-specific, ignores themes) */
 .err-msg  { color: #ff5f57; }

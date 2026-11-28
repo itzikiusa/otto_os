@@ -8,6 +8,7 @@
   import Badge from '../../../lib/components/Badge.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
+  import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import ListPane from '../../../lib/components/side/ListPane.svelte';
@@ -46,6 +47,13 @@
   // A phone pushes: the list fills the tool window; a tapped commit is shown with "‹ Commits" in the page header.
   let phoneOpen = $state(false);
   let branchFilter = $state<string>('__all__');
+  const branchLabel = $derived(branchFilter === '__all__' ? 'All branches' : branchFilter === '__head__' ? 'HEAD (current)' : branchFilter);
+  /** The log's branch scope: the pane's menu-button picker (redesign.md "HeaderChrome"), not a native select. */
+  function pickBranch(e: MouseEvent): void {
+    const pick = (v: string, label: string) => ({ label, checked: branchFilter === v, action: () => (branchFilter = v) });
+    const items = [pick('__all__', 'All branches'), pick('__head__', 'HEAD (current)'), ...branches.map((br) => pick(br.name, br.name))];
+    ctxMenu.show(e, items, { filter: items.length > 8, filterPlaceholder: 'Find a branch' });
+  }
   let searchQuery = $state('');
   let branches = $state.raw<RefBranch[]>([]);
   let commits = $state.raw<CommitInfo[]>([]);
@@ -297,22 +305,12 @@
       <ListPane count={filteredCommits.length}>
         {#snippet searchRow()}<div class="gl-filters">
           {#if mode === 'log'}
-            <select
-              class="gl-branch-select"
-              dir="ltr"
-              aria-label="Filter commits by branch"
-              bind:value={branchFilter}
-              data-testid="ide-git-branch-filter"
-            >
-              <option value="__all__">All branches</option>
-              <option value="__head__">HEAD (current)</option>
-              {#each branches as br (br.remote ? `remote:${br.name}` : `local:${br.name}`)}
-                <option value={br.name}>{br.name}</option>
-              {/each}
-            </select>
+            <button type="button" class="btn small ghost gl-branch-select" dir="ltr" aria-haspopup="menu" aria-label="Filter commits by branch: {branchLabel}" title="Filter commits by branch" onclick={pickBranch} data-testid="ide-git-branch-filter">
+              <span class="ellipsis">{branchLabel}</span><Icon name="chevronDown" size={12} />
+            </button>
           {/if}
-          <div class="input-group gl-search">
-            <Icon name="search" size={12} />
+          <div class="side-search gl-search">
+            <Icon name="search" size={14} />
             <input
               type="search"
               dir="ltr"
@@ -411,8 +409,8 @@
   .gl-blame-wrap { flex: 1; min-block-size: 0; overflow: auto; }
   .gl-split { display: flex; flex: 1; min-block-size: 0; min-inline-size: 0; overflow: hidden; }
   .gl-filters { display: flex; align-items: center; gap: 6px; }
-  .gl-branch-select { max-inline-size: 136px; block-size: 24px; padding-inline: 6px; font-size: var(--fs-xs); color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); }
-  .gl-search { flex: 1; min-inline-size: 80px; block-size: 24px; font-size: var(--fs-xs); }
+  .gl-branch-select { flex: none; max-inline-size: 136px; }
+  .gl-search { flex: 1; min-inline-size: 80px; }
 
   .gl-right { display: flex; flex-direction: column; flex: 1; min-block-size: 0; min-inline-size: 0; overflow: hidden; }
   .gl-commit-head { display: flex; align-items: center; gap: 8px; block-size: 30px; min-block-size: 30px; padding-inline: 10px; border-block-end: 1px solid var(--border); background: var(--surface-2); flex-shrink: 0; min-inline-size: 0; }

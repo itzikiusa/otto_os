@@ -718,9 +718,7 @@
     background: var(--hover);
   }
   /* The one row look (app.css .side-row): selected = tint + bold name, focus = inset ring. */
-  .node.selected {
-    background: var(--accent-soft);
-  }
+  .node.selected { background: var(--sel-fill); box-shadow: var(--sel-edge); }
   .node.selected .nl-text { font-weight: 600; }
   .node:focus-visible {
     outline-offset: -2px;
@@ -883,9 +881,8 @@
     align-items: center;
     gap: 6px;
     padding: 4px 8px;
-    font-size: var(--fs-xs);
-    text-transform: uppercase;
-    letter-spacing: .06em;
+    font-size: var(--fs-s);
+    font-weight: 600;
     color: var(--text-dim);
   }
   .hit-scan {
@@ -906,7 +903,8 @@
     cursor: pointer;
   }
   .hit.selected {
-    background: var(--accent-soft);
+    background: var(--sel-fill);
+    box-shadow: var(--sel-edge);
     color: var(--text);
   }
   .hit:hover {

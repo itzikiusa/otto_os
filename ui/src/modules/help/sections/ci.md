@@ -1,14 +1,15 @@
 ---
-id: jenkins
-title: Jenkins
+id: ci
+title: CI (Jenkins)
 group: Infrastructure
-route: jenkins
+route: ci
 summary: Follow Jenkins builds — jobs, stage graph, live log, tests and artefacts — start, abort, rebuild and replay them, and write Jenkinsfiles with completion, lint and advice.
 ---
 
 ## What it's for
 
-The Jenkins page shows your Jenkins controllers' jobs and builds: the job
+The CI page shows your CI connections' jobs and builds — today the provider
+is Jenkins, so a connection is a Jenkins controller: the job
 tree, the queue and agents, and for a build its stage graph, live log, test
 results, artefacts and changes. You can start, abort, rebuild and replay
 builds, each confirmed first.
@@ -21,8 +22,9 @@ commit.
 
 ## Getting started
 
-1. Open **Jenkins** in the sidebar (Infrastructure group).
-2. Choose **Add controller** (needs Jenkins Admin in Otto). Enter a name, the
+1. Open **CI** in the sidebar (Infrastructure group).
+2. Choose **Add connection** (needs CI Admin in Otto). The provider is
+   Jenkins. Enter a name, the
    URL, the Jenkins username and an API token (in Jenkins: your name →
    Security → API Token). The token is kept in the macOS Keychain.
 3. Pick an environment: `dev`, `staging` or `prod` (prod gets the red
@@ -53,7 +55,7 @@ commit.
 - **Build** (**Build…** for a job with parameters) lists the values it sends
   before it sends them. **Abort** and **Rebuild** are in ⋯.
 - On a prod controller you type the job's full name to confirm.
-- They show only when your Otto role has Jenkins Edit and the controller's
+- They show only when your Otto role has CI Edit and the controller's
   Jenkins user may build the job.
 
 **Replay**

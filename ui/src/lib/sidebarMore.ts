@@ -32,9 +32,10 @@ export function barOrder<M extends { id: string }>(modules: readonly M[], favori
 }
 
 /** Which module ids stay in the sidebar: pinned ∪ (used, else the defaults)
- *  ∪ badged ∪ the page you are on. */
-export function shownModules(o: { favorites: readonly string[]; used: readonly string[] | null; badged: readonly string[]; active: string }): Set<string> {
-  return new Set([...o.favorites, ...(o.used && o.used.length > 0 ? o.used : DEFAULT_SHOWN), ...o.badged, o.active]);
+ *  ∪ badged. NOT the page you are on: a module opened from More stays in More
+ *  (shown selected there), so nothing moves under the pointer on a click. */
+export function shownModules(o: { favorites: readonly string[]; used: readonly string[] | null; badged: readonly string[] }): Set<string> {
+  return new Set([...o.favorites, ...(o.used && o.used.length > 0 ? o.used : DEFAULT_SHOWN), ...o.badged]);
 }
 
 /** Sections keep only the shown modules (an emptied section drops out); the

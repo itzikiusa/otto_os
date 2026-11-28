@@ -1,6 +1,7 @@
 <script lang="ts">
   // The quiet sidebar row above Help: "Update to 0.5.4" → "Downloading… 42 %"
-  // → "Restart to update" (or "Update failed and was undone · Details").
+  // (or "Update failed and was undone · Details"). A staged update is the
+  // footer's Restart button instead (UpdateRestart.svelte).
   // Desktop app + root + release build only (lib/stores/updates.svelte.ts);
   // nothing renders otherwise. `rail`: the collapsed rail's one icon with a dot.
   import Icon from '../lib/components/Icon.svelte';

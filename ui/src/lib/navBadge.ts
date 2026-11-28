@@ -42,3 +42,12 @@ export function navBadge(id: string): NavBadge | null {
   }
   return null;
 }
+
+/** Everything running right now that the badges count (agents, threads,
+ *  workflow runs that aren't paused or waiting) — the Now block's head. */
+export function runningCount(): number {
+  const runs = ws.activeWorkflowRuns.filter(
+    (r) => r.overview?.state !== 'paused' && !(r.overview ? RUN_NEEDS.has(r.overview.state) : r.waiting_approval),
+  ).length;
+  return ws.workingCount + ws.threadsWorkingCount + runs;
+}

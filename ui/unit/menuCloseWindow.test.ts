@@ -21,7 +21,7 @@ function menu(closedTab: boolean) {
     './embedGuest': { postToHost() {} },
     './keys': { dismissTopDialog() {}, modalKeyVerdict: () => 'run', keyContext: { terminalFocused: false }, pageClaimsAlias: () => false },
     './stores/sessionScope': { sessionVerbsApply: () => true },
-    './stores/updates.svelte': { updates: { openDialog: (check?: boolean) => calls.push(`updates:${!!check}`) } },
+    './stores/updates.svelte': { updates: { openDialog: (check?: boolean) => calls.push(`updates:${!!check}`), restartNow: async () => { calls.push('restartNow'); } } },
   });
   return { handleMenu, calls };
 }
@@ -42,6 +42,12 @@ test('Otto ▸ Check for Updates… opens the Update dialog (the shell runs the 
   const m = menu(true);
   m.handleMenu('check-updates');
   assert.deepEqual(m.calls, ['updates:false']);
+});
+
+test('Otto ▸ Restart to Update to … runs the footer’s restart (count, confirm once, install)', () => {
+  const m = menu(true);
+  m.handleMenu('restart-update');
+  assert.deepEqual(m.calls, ['restartNow']);
 });
 
 test('closePopoutWindow never closes the main window or a pane', () => {

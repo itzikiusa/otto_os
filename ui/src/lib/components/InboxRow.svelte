@@ -143,7 +143,7 @@
     display: flex;
     align-items: flex-start;
     min-width: 0;
-    border-radius: var(--radius-s);
+    border-radius: var(--radius-m);
     background: var(--tr-tint);
   }
   .tr-row.on-page {
@@ -155,10 +155,12 @@
   .tr-row.in-pane {
     --tr-tint: var(--accent-faint);
   }
-  /* The one selection look of every list (design.md §7.10): the accent
-     tint and a bold title; keyboard focus is an inset ring, no fill. */
+  /* The one selection look of every list (design.md §7.10, the sidebars
+     redesign): the raised --sel-fill pill with its edge and a bold title;
+     keyboard focus is an inset ring, no fill. */
   .tr-row.selected {
-    --tr-tint: var(--accent-soft);
+    --tr-tint: var(--sel-fill);
+    box-shadow: var(--sel-edge);
   }
   .tr-row.selected .tr-title {
     font-weight: 600;
@@ -184,7 +186,7 @@
     /* 8 px: with the pane's 8 px inset, text starts 16 px in, as everywhere. */
     padding-inline: var(--sp-4);
     border: 0;
-    border-radius: var(--radius-s);
+    border-radius: var(--radius-m);
     background: transparent;
     color: var(--text);
     font: inherit;

@@ -66,7 +66,7 @@ class IdeJenkins {
   }
 
   /** The Jenkins menu (the status strip's chip, the phone's editor ⋯): the project's controller,
-   *  Validate now, Refresh step catalogue, Open Jenkins. */
+   *  Validate now, Refresh step catalogue, Open CI. */
   async openMenu(anchor: HTMLElement, path: string): Promise<void> {
     await this.load();
     const list = this.controllers ?? [];
@@ -76,7 +76,7 @@ class IdeJenkins {
       { separator: true },
       { label: 'Validate now', icon: 'check', disabled: !this.controller || !isJenkinsfilePath(path), action: () => this.validateNow(path) },
       { label: 'Refresh step catalogue', icon: 'refresh', disabled: !this.controller || this.catalogBusy, action: () => void this.syncCatalog(true) },
-      { label: 'Open Jenkins', icon: 'pipeline', action: () => router.go('jenkins') },
+      { label: 'Open CI', icon: 'pipeline', action: () => router.go('ci') },
     ], { align: 'end' });
   }
 

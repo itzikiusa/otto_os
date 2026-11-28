@@ -650,10 +650,10 @@
   .tree-list.is-virtual .tree-row { block-size: var(--tree-row-h, 30px); box-sizing: border-box; }
   .tree-list.is-virtual .tree-item { min-block-size: 0; block-size: 100%; }
   .tree-item { gap: 6px; }
-  /* A project root is the section head: small caps, dim, its fold at the end. */
+  /* A project root is the section head (the side section look: 12/600 dim, sentence case), its fold at the end. */
   .tree-row.is-root:hover { background: none; }
   .tree-row.is-root .tree-item { color: var(--text-dim); }
-  .tree-name.is-root-name { flex: 0 1 auto; font-size: var(--fs-xs); font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; }
+  .tree-name.is-root-name { flex: 0 1 auto; font-size: var(--fs-s); font-weight: 600; }
   .tree-root-chevron { margin-inline-start: auto; }
   .tree-chevron { inline-size: 12px; display: inline-flex; align-items: center; justify-content: center; color: var(--text-dim); flex-shrink: 0; }
   .tree-kind { display: inline-flex; color: var(--text-dim); flex-shrink: 0; }

@@ -25,7 +25,7 @@ export async function tryOnController(path: string): Promise<void> {
     // status bar to pick one in) and keep the answer as the project's choice.
     const list = ideJenkins.controllers ?? [];
     if (list.length === 0) {
-      toasts.info('No Jenkins controller is connected', 'An admin connects one on the Jenkins page.');
+      toasts.info('No Jenkins controller is connected', 'An admin connects one on the CI page.');
       return;
     }
     const { value } = await confirmer.choose('Which Jenkins controller runs this project’s builds? Otto keeps the answer for this project.', {

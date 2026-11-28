@@ -1,13 +1,13 @@
 <script lang="ts">
-  import LazyMount from '../lib/components/LazyMount.svelte';
   import { rowMenu } from '../lib/rowMenu';
-  import { newScratchSession, workspaceMenuItems as wsMenu } from './workspaceActions';
-  import { RemovedWorkspacesChunk } from './lazyDialogs';
-  import { LS_WS_RECENT, activityText, parseRecent, switcherItems, workspaceActivity } from './workspaceSwitch';
-  import { lsGet } from '../lib/storage';
-  // Expanded 240px navigator: modules in foldable macOS source-list sections,
-  // workspaces section, user/settings at the bottom.
-  import { navBadge } from '../lib/navBadge';
+  import { newScratchSession } from './workspaceActions';
+  // Expanded 240px navigator: the workspace switcher and the pinned Now block
+  // on top, modules in foldable macOS source-list sections, then one footer
+  // row (account, Help, Customize, Settings).
+  import { navBadge, type NavBadge } from '../lib/navBadge';
+  import NavWorkspace from './NavWorkspace.svelte';
+  import NavNowSlot from './NavNowSlot.svelte';
+  import NavFoot from './NavFoot.svelte';
   import SidebarMore from './SidebarMore.svelte';
   import { navUsage } from '../lib/stores/navUsage.svelte';
   import Icon from '../lib/components/Icon.svelte';
@@ -15,7 +15,6 @@
   import { router } from '../lib/router.svelte';
   import { navPending } from '../lib/navPending.svelte';
   import { ui, RAIL_MIN, RAIL_MAX } from '../lib/stores/ui.svelte';
-  import UpdateRow from './UpdateRow.svelte';
   import { paneResizer, pxWide, RESIZE_TITLE } from '../lib/paneResizer';
   import { startMouseDrag } from '../lib/dragCursor';
   import { ws } from '../lib/stores/workspace.svelte';
@@ -24,14 +23,12 @@
   import { ctxMenu, type MenuItem } from '../lib/contextmenu.svelte';
   import { sidePane, splitMenuItems, navClick, SPLIT_HINT } from '../lib/stores/sidePane.svelte';
   import { viewport } from '../lib/stores/viewport.svelte';
-  import NavLightToggle from './NavLightToggle.svelte';
   import { listNav } from '../lib/components/side/listNav';
   import type { Snippet } from 'svelte';
 
   // `extras`: the phone drawer's rows the BottomNav "Menu" used to carry
   // (Commands, Machine) — drawn at the top of the footer (PhoneNavDrawer).
   let { extras }: { extras?: Snippet } = $props();
-  import type { WorkspaceWithRole } from '../lib/api/types';
   import { tick, untrack } from 'svelte';
   import {
     FAVORITES_ID,
@@ -67,53 +64,6 @@
     });
   }
 
-  // ── Workspace quick filter ──────────────────────────────────────────────────
-  // Name or root-path substring (case-insensitive). The box only appears once
-  // the list is long enough to need it (or while a query is still set, so a
-  // workspace removed mid-filter can't strand a hidden query).
-  const WS_FILTER_MIN = 5;
-  let wsQuery = $state('');
-  const wq = $derived(wsQuery.trim().toLowerCase());
-  const showWsFilter = $derived(ws.workspaces.length >= WS_FILTER_MIN || wsQuery !== '');
-  const fWorkspaces = $derived(
-    wq === ''
-      ? ws.workspaces
-      : ws.workspaces.filter((w) => w.name.toLowerCase().includes(wq) || w.root_path.toLowerCase().includes(wq)),
-  );
-  /** Esc clears the query (a second Esc leaves the box); Enter switches to the
-   *  first match and clears, so "type a few letters ⏎" is a workspace switcher. */
-  function wsFilterKey(e: KeyboardEvent): void {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      if (wsQuery) wsQuery = '';
-      else (e.currentTarget as HTMLInputElement).blur();
-    } else if (e.key === 'Enter' && wq !== '' && fWorkspaces.length > 0) {
-      e.preventDefault();
-      void ws.select(fWorkspaces[0].id);
-      wsQuery = '';
-    }
-  }
-
-  /** The current-workspace chip under Agents: a switcher menu (filterable once
-   *  the list is long, like the Workspaces section's quick filter). */
-  function openWsSwitcher(e: MouseEvent | KeyboardEvent): void {
-    const items = switcherItems(ws.workspaces, parseRecent(lsGet(LS_WS_RECENT)), wsActivity, ws.currentId, (id) => void ws.select(id));
-    if (items.length > 0) items.push({ separator: true });
-    items.push({ label: 'Add workspace…', icon: 'plus', pinned: true, action: () => (ui.newWorkspaceOpen = true) });
-    items.push({ label: 'Removed workspaces…', icon: 'archive', pinned: true, action: () => (removedOpen = true) });
-    ctxMenu.showAt(
-      e.currentTarget as HTMLElement,
-      items,
-      ws.workspaces.length >= WS_FILTER_MIN ? { filter: true, filterPlaceholder: 'Switch workspace…', maxVisible: 12 } : undefined,
-    );
-  }
-
-  // ── Workspace management: workspaceActions.ts; live counts per workspace row ──
-  const wsActivity = $derived(workspaceActivity([...ws.foregroundActive, ...ws.otherWsSessions], ws.statusMap, ws.needsYou));
-  let removedOpen = $state(false);
-  const workspaceMenuItems = (w: WorkspaceWithRole): MenuItem[] => wsMenu(w, () => (removedOpen = true));
-
   // ── Module list: `resolved` = full order (incl. hidden), `visible` drops hidden;
   // `navList` renders everything while editing (to re-show), else only visible.
   const pluginEntries = $derived(
@@ -142,13 +92,27 @@
     return activeId === id;
   }
   // What he uses stays; the rest folds under one More row (sidebarMore.ts) — never while customizing.
-  const split = $derived(ui.sidebarEditMode ? { sections, more: [] } : navUsage.split(sections, activeId));
-  // The section holding the current page — Favorites when it's favorited.
-  const activeGroup = $derived(
-    ui.sidebarFavorites.includes(activeId) && resolved.some((m) => m.id === activeId)
-      ? FAVORITES_ID
-      : (resolved.find((m) => m.id === activeId)?.group ?? null),
-  );
+  const split = $derived(ui.sidebarEditMode ? { sections, more: [] } : navUsage.split(sections));
+  // The section holding the current page (Favorites when favorited; none under More: unfolding it would shift More).
+  const activeGroup = $derived.by(() => {
+    if (split.more.some((m) => m.id === activeId)) return null;
+    if (ui.sidebarFavorites.includes(activeId) && resolved.some((m) => m.id === activeId)) return FAVORITES_ID;
+    return resolved.find((m) => m.id === activeId)?.group ?? null;
+  });
+
+  /** A folded section's head carries its rows' badges summed (needs you
+   *  outranks running), so nothing urgent hides behind a fold. */
+  function groupBadge(sec: SidebarSection): NavBadge | null {
+    let needs = 0;
+    let working = 0;
+    for (const m of sec.modules) {
+      const b = navBadge(m.id);
+      if (b?.tone === 'needs') needs += b.count;
+      else if (b) working += b.count;
+    }
+    if (needs > 0) return { count: needs, tone: 'needs', title: `${needs} waiting on you`, spoken: `, ${needs} waiting on you` };
+    return working > 0 ? { count: working, tone: 'working', title: `${working} running`, spoken: `, ${working} running` } : null;
+  }
 
   function isHidden(id: string): boolean {
     return ui.sidebarHidden.includes(id);
@@ -422,9 +386,6 @@
   ></div>
   {/if}
   <div class="nav-head" class:tauri-pad={false}>
-    <img class="nav-logo" src="/otto-mark-64.png" alt="" width="20" height="20" />
-    <span class="nav-title">Otto</span>
-    <span class="grow"></span>
     <!-- Desktop and tablet: Back / Forward here (the Rail has them too); a phone has none. -->
     {#if !viewport.navDrawer}
     <button
@@ -435,7 +396,7 @@
       aria-label="Go back"
       aria-keyshortcuts="Meta+Shift+ArrowLeft"
     >
-      <Icon name="chevronLeft" size={14} />
+      <Icon name="chevronLeft" size={16} />
     </button>
     <button
       class="icon-btn"
@@ -445,9 +406,10 @@
       aria-label="Go forward"
       aria-keyshortcuts="Meta+Shift+ArrowRight"
     >
-      <Icon name="chevronRight" size={14} />
+      <Icon name="chevronRight" size={16} />
     </button>
     {/if}
+    <span class="grow"></span>
     <!-- The one notification bell on desktop/tablet: same spot on every page,
          so no module has to reserve room for a floating one. It sits at the
          header's inline-end, next to the sidebar edge its panel opens beside,
@@ -461,9 +423,11 @@
       aria-label={viewport.navDrawer ? 'Close Navigator' : 'Collapse sidebar'}
       aria-keyshortcuts={viewport.navDrawer ? 'Escape' : 'Meta+1'}
     >
-      <Icon name={viewport.navDrawer ? 'x' : 'sidebar'} size={14} />
+      <Icon name={viewport.navDrawer ? 'x' : 'sidebar'} size={16} />
     </button>
   </div>
+  <NavWorkspace />
+  <NavNowSlot />
 
   <!-- ↑ / ↓ / Home / End walk the section heads and rows; → / ← open and
        fold a section (use:listNav, the one keyboard walk of every list). -->
@@ -523,9 +487,7 @@
             >
               <span class="group-label">{sec.group.label}</span>
               {#if fav}<span class="group-star" aria-hidden="true"><Icon name="star" size={12} /></span>{/if}
-              {#if !open && sec.modules.some((m) => m.id === 'agents') && ws.workingCount > 0}
-                <span class="count-chip working" title="Working sessions">{ws.workingCount}</span>
-              {/if}
+              {#if !open}{@render badge(groupBadge(sec))}{/if}
               {#if !pinned}
                 <span class="group-chev"><Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} /></span>
               {/if}
@@ -564,129 +526,12 @@
           {/if}
         </div>
       {/each}
-      <SidebarMore modules={split.more} row={simpleRow} />
-    </div>
-
-    <div class="nav-section">
-      <div class="nav-label-row">
-        <span class="nav-label">Workspaces</span>
-        <button
-          class="icon-btn add-ws"
-          onclick={() => (ui.newWorkspaceOpen = true)}
-          title="Add workspace"
-          aria-label="Add workspace"
-        >
-          <Icon name="plus" size={14} />
-        </button>
-      </div>
-      {#if showWsFilter}
-        <div class="nav-search ws-filter">
-          <Icon name="search" size={12} />
-          <input dir="ltr"
-            class="nav-search-input"
-            placeholder="Filter workspaces…"
-            aria-label="Filter workspaces"
-            data-testid="ws-filter"
-            bind:value={wsQuery}
-            onkeydown={wsFilterKey}
-          />
-          {#if wsQuery}
-            <button class="search-clear" onclick={() => (wsQuery = '')} aria-label="Clear workspace filter" title="Clear workspace filter">
-              <Icon name="x" size={12} />
-            </button>
-          {/if}
-        </div>
-      {/if}
-      {#if wq !== '' && fWorkspaces.length === 0}
-        <div class="nested-empty">No matching workspaces</div>
-      {/if}
-      {#each fWorkspaces as w (w.id)}
-        {@const act = wsActivity.get(w.id)}
-        <button use:rowMenu
-          class="nav-item"
-          class:active-ws={ws.currentId === w.id}
-          onclick={() => ws.select(w.id)}
-          oncontextmenu={(e) => ctxMenu.show(e, workspaceMenuItems(w))}
-          title={w.root_path}
-        >
-          <Icon name="folder" size={14} />
-          <span class="grow ellipsis">{w.name}</span>
-          {#if act}<span class="sr-only">{activityText(act)}</span>{/if}
-          {#if act?.needs}<span class="count-chip needs" aria-hidden="true" title={activityText(act)}>{act.needs}</span>{/if}
-          {#if act?.working}<span class="count-chip working" aria-hidden="true" title={activityText(act)}>{act.working}</span>{/if}
-          {#if ws.currentId === w.id}<Icon name="check" size={12} />{/if}
-        </button>
-      {/each}
+      <SidebarMore modules={split.more} row={simpleRow} active={activeId} />
     </div>
   </div>
 
-  <div class="nav-foot">
-    {@render extras?.()}
-    {#if ui.sidebarEditMode}
-      <!-- Customizing: a button row, not a nav row — "Done" drawn as the
-           selected page read as if it were one. -->
-      <div class="edit-foot">
-        <button class="btn small" onclick={() => ui.resetSidebar()} data-testid="sidebar-reset" title="Restore the default order, sections and visibility, and clear Favorites">
-          <Icon name="refresh" size={12} /> Reset to default
-        </button>
-        <span class="grow"></span>
-        <button
-          class="btn small primary"
-          onclick={() => ui.toggleSidebarEdit()}
-          title="Finish customizing the sidebar"
-          data-testid="sidebar-edit-toggle"
-        >
-          Done
-        </button>
-      </div>
-    {:else}
-      <button
-        class="nav-item subtle"
-        onclick={() => ui.toggleSidebarEdit()}
-        title="Show, hide and reorder sidebar items"
-        data-testid="sidebar-edit-toggle"
-      >
-        <Icon name="edit" size={14} />
-        <span class="grow">Customize sidebar</span>
-      </button>
-    {/if}
-    <UpdateRow />
-    <button
-      class="nav-item"
-      class:active={router.module === 'walkthroughs'}
-      aria-current={router.module === 'walkthroughs' ? 'page' : undefined}
-      onclick={() => router.go('walkthroughs')}
-      title="Help"
-    >
-      <Icon name="info" size={14} />
-      <span class="grow">Help</span>
-    </button>
-    <NavLightToggle />
-    <button
-      class="nav-item"
-      class:active={router.module === 'settings'}
-      aria-current={router.module === 'settings' ? 'page' : undefined}
-      onclick={() => router.go('settings/appearance')}
-      title="Settings"
-      aria-keyshortcuts="Meta+,"
-    >
-      <Icon name="gear" size={14} />
-      <span class="grow">Settings</span>
-    </button>
-    <div class="nav-user">
-      <span class="avatar">{(auth.me?.display_name ?? '?').slice(0, 1).toUpperCase()}</span>
-      <div class="grow" title={auth.me?.display_name}>
-        <div class="user-name ellipsis">{auth.me?.display_name}</div>
-        <div class="user-sub ellipsis">{auth.isRoot ? 'root' : auth.me?.username}</div>
-      </div>
-      <button class="icon-btn" onclick={() => auth.logout()} title="Sign out" aria-label="Sign out">
-        <Icon name="logout" size={14} />
-      </button>
-    </div>
-  </div>
+  <NavFoot {extras} />
 </nav>
-
-{#if removedOpen}<LazyMount lazy={RemovedWorkspacesChunk} what="removed workspaces" quiet onerror={() => (removedOpen = false)} props={{ onclose: () => (removedOpen = false) }} />{/if}
 
 <!-- The module the side-by-side pane shows: a quiet trailing glyph. -->
 {#snippet sideMark(id: string)}
@@ -699,7 +544,7 @@
 
 {#snippet simpleRow(m: SidebarModule)}
   <button use:rowMenu
-    class="nav-item"
+    class="nav-item t-{m.group}"
     class:active={isActive(m.id)}
     aria-current={isActive(m.id) ? 'page' : undefined}
     class:drop-before={dragOverId === m.id && dropSide === 'before'}
@@ -712,13 +557,10 @@
     oncontextmenu={(e) => moduleMenu(e, m)}
     {...favRowProps(m.id)}
   >
-    <Icon name={m.icon} size={14} />
-    <span class="grow">{m.label}</span>
+    <Icon name={m.icon} size={16} />
+    {@render label(m)}
     {@render sideMark(m.id)}
-    {#if navBadge(m.id)}
-      {@const b = navBadge(m.id)!}
-      <span class="sr-only">{b.spoken}</span><span class="count-chip {b.tone}" aria-hidden="true" title={b.title}>{b.count}</span>
-    {/if}
+    {@render badge(navBadge(m.id))}
   </button>
 {/snippet}
 
@@ -727,7 +569,7 @@
   <!-- Drag is the pointer path (presentation); the row’s ↑/↓ buttons and ⌥↑/⌥↓ reorder from the keyboard. -->
   <div use:rowMenu
     role="presentation"
-    class="edit-row"
+    class="edit-row t-{m.group}"
     class:hidden-row={isHidden(m.id)}
     class:dragging={dragId === m.id}
     class:drop-before={dragOverId === m.id && dropSide === 'before'}
@@ -750,7 +592,7 @@
     data-testid={`sidebar-edit-row-${m.id}`}
   >
     <span class="grip" title="Drag to reorder" aria-hidden="true"><Icon name="grip" size={14} /></span>
-    <Icon name={m.icon} size={14} />
+    <Icon name={m.icon} size={16} />
     <span class="grow ellipsis">{m.label}</span>
     <span class="edit-actions">
       <button
@@ -797,6 +639,28 @@
   </div>
 {/snippet}
 
+<!-- A live badge (lib/navBadge.ts): a needs-you pill, or a running ring +
+     count. The words are in the row's accessible name. -->
+{#snippet badge(b: NavBadge | null)}
+  {#if b}
+    <span class="sr-only">{b.spoken}</span>
+    {#if b.tone === 'needs'}
+      <span class="bd needs" aria-hidden="true" title={b.title}>{b.count}</span>
+    {:else}
+      <span class="bd run" aria-hidden="true" title={b.title}><span class="spinner nav-ring"></span>{b.count}</span>
+    {/if}
+  {/if}
+{/snippet}
+
+<!-- "IDE (Beta)" reads as "IDE" + a quiet outlined tag (same accessible name). -->
+{#snippet label(m: SidebarModule)}
+  {#if m.label.endsWith(' (Beta)')}
+    <span class="grow">{m.label.slice(0, -7)}<span class="sr-only"> (</span><span class="beta">Beta</span><span class="sr-only">)</span></span>
+  {:else}
+    <span class="grow">{m.label}</span>
+  {/if}
+{/snippet}
+
 {#snippet agentsBlock(m: SidebarModule)}
   <div
     class="nav-item-row agents-row"
@@ -805,7 +669,7 @@
     class:dragging={dragId === m.id}
   >
     <button use:rowMenu
-      class="nav-item"
+      class="nav-item t-{m.group}"
       class:active={router.module === 'agents' || router.module === ''}
       aria-current={router.module === 'agents' || router.module === '' ? 'page' : undefined}
       data-nav-id={m.id}
@@ -824,12 +688,10 @@
       ])}
       {...favRowProps(m.id)}
     >
-      <Icon name="terminal" size={14} />
+      <Icon name="terminal" size={16} />
       <span class="grow">Agents</span>
       {@render sideMark('agents')}
-      {#if ws.workingCount > 0}
-        <span class="count-chip working">{ws.workingCount}</span>
-      {/if}
+      {@render badge(navBadge('agents'))}
     </button>
   </div>
 {/snippet}
@@ -855,67 +717,39 @@
       transparent 100%
     );
   }
+  /* The title-bar row (the drag zone): ‹ › on the start side, the bell and
+     collapse on the end side. Its buttons centre 24 px down, where the
+     notification panel's caret can meet the bell (NotificationBell CARET_MIN). */
   .nav-head {
     display: flex;
     align-items: center;
     gap: 2px;
-    padding-block: 10px 6px;
-    padding-inline: 14px 10px;
-  }
-  .nav-head .nav-title {
-    margin-inline-start: 6px;
-  }
-  .nav-logo {
-    border-radius: var(--radius-s);
-    display: block;
     flex-shrink: 0;
+    block-size: 44px;
+    padding-block-start: 4px;
+    padding-inline: 10px 8px;
+  }
+  .nav-head > :global(.icon-btn) {
+    inline-size: 24px;
+    block-size: 24px;
   }
   .nav-head :global(.icon-btn:disabled) {
     opacity: var(--disabled-opacity);
     cursor: default;
   }
-  .nav-title {
-    font-size: var(--fs-m);
-    font-weight: 600;
-    letter-spacing: -0.01em;
-  }
+  /* A 24 px fade at the bottom edge says the list goes on (any opaque
+     colour works: a mask reads only alpha). */
   .nav-scroll {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
     contain: paint;
-    padding: 4px 8px;
+    padding-block: 2px 16px;
+    padding-inline: 8px;
+    mask-image: linear-gradient(to bottom, var(--bg) calc(100% - 24px), transparent);
   }
   /* Touch (see tokens.css): scrolled rows paint on an opaque layer, never see-through tiles. */
   @media (pointer: coarse) { .nav-scroll { background: var(--bg-sidebar); } }
-  .nav-section {
-    margin-bottom: 14px;
-  }
-  .nav-label {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: .06em;
-    color: var(--text-dim);
-    padding: 6px 8px 4px;
-  }
-  .nav-label-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding-inline-end: 4px;
-  }
-  .nav-label-row .nav-label {
-    flex: 1;
-  }
-  .add-ws {
-    width: 22px;
-    height: 22px;
-    color: var(--text-dim);
-  }
-  .add-ws:hover {
-    color: var(--text);
-  }
   .nav-item-row {
     display: flex;
     align-items: center;
@@ -927,22 +761,39 @@
     position: relative;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
     width: 100%;
     height: 28px;
     padding: 0 8px;
     border: none;
     background: transparent;
-    border-radius: var(--radius-s);
+    border-radius: var(--radius-m);
     color: var(--text);
     font-size: var(--fs-m);
+    font-weight: 500;
     cursor: pointer;
     text-align: start;
     transition: background var(--dur-fast) ease-out;
   }
   .nav-item:hover {
-    background: color-mix(in srgb, var(--text-dim) 12%, transparent);
+    background: var(--hover);
   }
+  .nav-item:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: -2px;
+  }
+  /* Module icons take their GROUP's tint (never one per module); a plugin
+     (no group tint) stays dim. */
+  .nav-item > :global(svg),
+  .edit-row > :global(svg) {
+    flex-shrink: 0;
+    color: var(--t, var(--text-dim));
+  }
+  .t-work { --t: var(--tint-work); }
+  .t-automate { --t: var(--tint-automate); }
+  .t-build { --t: var(--tint-build); }
+  .t-infra { --t: var(--tint-infra); }
+  .t-insight { --t: var(--tint-insight); }
   /* Module / group labels ellipsize in a narrow (resized) sidebar instead of
      running under the count chips and toggles beside them. */
   .nav-item > .grow {
@@ -953,12 +804,12 @@
   .nav-item > .count-chip {
     flex-shrink: 0;
   }
-  /* Selection = the theme accent as a TINT (never a solid fill: --text on a
-     solid --accent is unreadable in several themes) + a short accent bar at the
-     inline-start edge and an accent icon. The label stays --text, which clears
-     contrast on the tint in every theme × scheme. */
+  /* Selection = a raised neutral pill (--sel-fill + --sel-edge), a bold
+     label and a short accent bar inset at the inline-start edge — never
+     colour alone, and never the hover's fill. */
   .nav-item.active {
-    background: var(--accent-soft);
+    background: var(--sel-fill);
+    box-shadow: var(--sel-edge);
     color: var(--text);
     font-weight: 600;
   }
@@ -971,26 +822,55 @@
   .nav-item.active::before {
     content: '';
     position: absolute;
-    inset-inline-start: 0;
-    inset-block: 6px;
+    inset-inline-start: 3px;
+    inset-block: 7px;
     width: 3px;
-    border-radius: 0 2px 2px 0;
+    border-radius: 2px;
     background: var(--accent);
   }
-  :global([dir='rtl']) .nav-item.active::before {
-    border-radius: 2px 0 0 2px;
+  /* Live badges: a needs-you pill, or a running ring + a dim count. */
+  .bd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    min-inline-size: 18px;
+    block-size: 18px;
+    padding-inline: 4px;
+    border-radius: 999px;
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
   }
-  .nav-item.active > :global(svg) {
-    color: var(--accent-text);
+  .bd.needs {
+    background: var(--badge-needs-bg);
+    color: var(--badge-needs-text);
   }
-  /* Agents' row carries trailing toggles (select / sort / all-workspaces /
-     fold): tint the WHOLE row so the selection doesn't stop short of them. */
-  .nav-item-row:has(> .nav-item.active) {
-    background: var(--accent-soft);
+  .bd.run {
+    gap: 4px;
+    min-inline-size: 0;
+    padding-inline: 2px;
+    color: var(--text-dim);
+    font-weight: 500;
+  }
+  /* The running ring (also the Now block's head): the shared .spinner on the
+     working track; app.css makes it static under reduced motion. */
+  .navigator :global(.nav-ring) {
+    --spinner-size: 12px;
+    border-color: var(--run-track);
+    border-block-start-color: var(--status-working);
+    animation-duration: 1.1s;
+  }
+  .beta {
+    margin-inline-start: 6px;
+    padding-block: 1px;
+    padding-inline: 4px;
     border-radius: var(--radius-s);
-  }
-  .nav-item-row > .nav-item.active {
-    background: transparent;
+    box-shadow: inset 0 0 0 1px var(--border);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-weight: 600;
   }
   /* ── Sections (macOS source-list headers) ───────────────────────────── */
   .nav-group + .nav-group {
@@ -1086,8 +966,6 @@
     margin-inline-end: auto;
     font-size: var(--fs-xs);
     font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: .06em;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1115,9 +993,6 @@
   }
   .group-head:not(.pinned):hover {
     color: var(--text);
-  }
-  .nav-item.active-ws {
-    font-weight: 600;
   }
   /* ── Sidebar edit mode ──────────────────────────────────────────────── */
   .edit-hint {
@@ -1264,121 +1139,17 @@
   .row-action.danger:hover {
     color: var(--danger);
   }
-  .nav-item.subtle {
-    color: var(--text-dim);
-  }
-  .nav-search {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: 2px 4px 4px;
-    padding: 0 8px;
-    height: 26px;
-    border-radius: var(--radius-s);
-    background: color-mix(in srgb, var(--text-dim) 10%, transparent);
-    color: var(--text-dim);
-  }
-  /* The input drops its own outline, so the field it sits in shows focus. */
-  .nav-search:focus-within {
-    outline: 2px solid var(--accent-text);
-    outline-offset: -1px;
-  }
-  .nav-search-input {
-    flex: 1;
-    min-width: 0;
-    border: none;
-    background: transparent;
-    color: var(--text);
-    font-size: var(--fs-s);
-    outline: none;
-  }
-  .search-clear {
-    display: grid;
-    place-items: center;
-    width: 18px;
-    height: 18px;
-    border: none;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-    padding: 0;
-    flex-shrink: 0;
-  }
-  .search-clear:hover {
-    color: var(--text);
-  }
-  .nested-empty {
-    padding: 4px 10px 6px;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
   .ellipsis {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .count-chip {
-    min-width: 16px;
-    height: 15px;
-    padding: 0 4px;
-    border-radius: 999px;
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    display: grid;
-    place-items: center;
-  }
-  .count-chip.working {
-    background: var(--success-soft);
-    color: var(--success);
-  }
-  /* Needs you (the Assistant's approvals/questions): the one attention tone. */
-  .count-chip.needs {
-    background: var(--warning-soft);
-    color: var(--warning);
-  }
-  .nav-foot {
-    border-top: 1px solid var(--border);
-    padding: 6px 8px 8px;
-  }
-  .edit-foot {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 2px 4px 6px;
-  }
-  .nav-user {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 8px 2px;
-  }
-  .avatar {
-    width: 24px;
-    height: 24px;
-    border-radius: 50%;
-    background: var(--accent-soft-strong);
-    color: var(--accent-text);
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
-  }
-  .user-name {
-    font-size: var(--fs-s);
-    font-weight: 500;
-    line-height: 1.2;
-  }
-  .user-sub {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  /* Touch: every navigation row is a 40px target. */
+  /* Touch (the phone drawer): every navigation row is a 44px target. */
   @media (pointer: coarse), (max-width: 640px) {
     .nav-item {
       height: auto;
-      min-block-size: 40px;
+      min-block-size: 44px;
+      font-size: var(--fs-l);
     }
   }
 </style>

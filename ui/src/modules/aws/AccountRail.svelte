@@ -206,7 +206,5 @@
   /* A denied service stays navigable (so the AccessDenied is visible), greyed with the word. */
   .deny {
     font-size: var(--fs-xs);
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
   }
 </style>

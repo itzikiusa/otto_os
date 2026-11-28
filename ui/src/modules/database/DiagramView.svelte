@@ -15,6 +15,7 @@
   // caps how many it introspects. Engines without FK metadata (Redis/Mongo)
   // render table cards with a "no relationships" hint.
   import Icon from '../../lib/components/Icon.svelte';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { announceShown } from '../../lib/announce.svelte';
@@ -93,6 +94,12 @@
 
   function dbName(path: string): string {
     return databases.find((d) => d.path === path)?.name ?? '';
+  }
+
+  const schemaLabel = $derived(databases.find((d) => d.path === selectedDb)?.name || '(default)');
+  /** The schema: the pane's menu-button picker (redesign.md "HeaderChrome"), not a native select. */
+  function pickSchema(e: MouseEvent): void {
+    ctxMenu.show(e, databases.map((d) => ({ label: d.name || '(default)', checked: d.path === selectedDb, action: () => { if (d.path === selectedDb) return; selectedDb = d.path; void onDbChange(); } })), { filter: databases.length > 8, filterPlaceholder: 'Find a schema' });
   }
 
   async function onDbChange(): Promise<void> {
@@ -489,17 +496,12 @@
     bind:sheet={pickerSheet} minContent={360} footer={graph ? pickerFoot : undefined} testid="erd-picker">
     <div class="picker">
       <div class="picker-top">
-        <label class="lbl" for="erd-db">Schema</label>
-        <select id="erd-db" class="db-select" bind:value={selectedDb} onchange={onDbChange}>
-          {#each databases as d (d.path)}
-            <option value={d.path}>{d.name || '(default)'}</option>
-          {/each}
-        </select>
+        <button type="button" class="btn small ghost db-select" aria-haspopup="menu" aria-label="Schema: {schemaLabel}" title="Pick the schema" onclick={pickSchema}>{schemaLabel}<Icon name="chevronDown" size={12} /></button>
       </div>
 
       {#if graph}
         <div class="picker-tools">
-          <input dir="auto" aria-label="Filter tables" class="search" placeholder="Filter tables…" bind:value={tableSearch} />
+          <div class="side-search"><Icon name="search" size={14} /><input dir="auto" aria-label="Filter tables" placeholder="Filter tables…" bind:value={tableSearch} /></div>
           <div class="quick">
             <button class="link" onclick={showRelatedOnly} title="Show only tables with relationships">Related</button>
             <button class="link" onclick={showAll}>All</button>
@@ -540,26 +542,11 @@
   }
   .picker-top {
     display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding: 8px 10px;
-    border-bottom: 1px solid var(--border);
-  }
-  .lbl {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: .06em;
-    color: var(--text-dim);
+    padding: 8px 10px 0;
   }
   .db-select {
-    height: 26px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--bg);
-    color: var(--text);
-    font-size: var(--fs-s);
-    padding: 0 6px;
+    align-self: flex-start;
+    max-inline-size: 100%;
   }
   .picker-tools {
     display: flex;
@@ -567,15 +554,6 @@
     gap: 6px;
     padding: 8px 10px;
     border-bottom: 1px solid var(--border);
-  }
-  .search {
-    height: 26px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--bg);
-    color: var(--text);
-    font-size: var(--fs-s);
-    padding: 0 8px;
   }
   .quick {
     display: flex;

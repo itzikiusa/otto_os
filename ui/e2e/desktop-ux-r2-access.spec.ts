@@ -114,7 +114,7 @@ test('pointer drawer and nested workspace sheets unwind one layer at a time',asy
   await page.goto('/#/home');
   const trigger=page.getByRole('button',{name:'Open navigator',exact:true}); await trigger.click();
   const drawer=page.getByRole('dialog',{name:'Navigator',exact:true});
-  const add=drawer.getByRole('button',{name:'Add workspace',exact:true}); await add.click();
+  const add=drawer.getByTestId('nav-ws-switcher'); await add.click(); await page.getByRole('menuitem',{name:'Add workspace…'}).click();
   const sheet=page.getByRole('dialog',{name:'Add Workspace',exact:true}); await expect(sheet).toBeVisible();
   const browse=sheet.getByRole('button',{name:/Browse/}).first(); await browse.click();
   const picker=page.getByRole('dialog',{name:'Choose project directory'}); await expect(picker).toBeVisible();

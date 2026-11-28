@@ -259,6 +259,12 @@
     }
     await loadPaletteTables();
   }
+  const dbLabel = $derived(databases.find((d) => d.path === selectedDb)?.name || 'default');
+  /** The palette's database: the pane's menu-button picker (redesign.md "HeaderChrome"), not a native select. */
+  function pickDb(e: MouseEvent): void {
+    ctxMenu.show(e, databases.map((d) => ({ label: d.name || 'default', checked: d.path === selectedDb, action: () => { if (d.path === selectedDb) return; selectedDb = d.path; void loadPaletteTables(); } })), { filter: databases.length > 8, filterPlaceholder: 'Find a database' });
+  }
+
   async function loadPaletteTables(): Promise<void> {
     paletteLoading = true;
     paletteError = null;
@@ -1258,14 +1264,10 @@
       {/snippet}
       <div class="palette">
         {#if databases.length > 1 || (databases[0]?.name ?? '') !== ''}
-          <select class="input db-select" bind:value={selectedDb} onchange={loadPaletteTables} aria-label="Database">
-            {#each databases as d (d.path)}
-              <option value={d.path}>{d.name || 'default'}</option>
-            {/each}
-          </select>
+          <button type="button" class="btn small ghost db-select" aria-haspopup="menu" aria-label="Database: {dbLabel}" title="Pick the database" onclick={pickDb}>{dbLabel}<Icon name="chevronDown" size={12} /></button>
         {/if}
-        <div class="pal-search">
-          <Icon name="search" size={12} />
+        <div class="side-search">
+          <Icon name="search" size={14} />
           <input dir="ltr" class="pal-search-input" placeholder="Filter tables…" aria-label="Filter tables" bind:value={paletteSearch} spellcheck="false" />
         </div>
         <div class="pal-list">
@@ -1436,30 +1438,8 @@
     min-height: 0;
   }
   .db-select {
-    width: 100%;
-  }
-  .pal-search {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    height: 27px;
-    padding: 0 8px;
-    border-radius: var(--radius-s);
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--text-dim);
-  }
-  .pal-search:focus-within {
-    border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong)
-  }
-  .pal-search-input {
-    flex: 1;
-    min-width: 0;
-    border: none;
-    background: transparent;
-    color: var(--text);
-    font-size: var(--fs-s);
-    outline: none;
+    align-self: flex-start;
+    max-inline-size: 100%;
   }
   .pal-list {
     flex: 1;

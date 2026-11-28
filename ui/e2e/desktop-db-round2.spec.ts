@@ -181,7 +181,8 @@ test('History → All connections lists rows labelled with their connection', as
   );
   await openConn(page);
   await page.getByRole('tab', { name: 'History' }).click();
-  await page.getByLabel('Whose history').selectOption({ label: 'All connections' });
+  await page.getByRole('button', { name: /^Whose history/ }).click();
+  await page.getByRole('menuitemcheckbox', { name: 'All connections' }).click();
   const row = page.getByTestId('db-history-all-row').filter({ hasText: 'SELECT 42 AS answer' });
   await expect(row).toContainText(CONN);
   // The connection filter lists the connections that answered.

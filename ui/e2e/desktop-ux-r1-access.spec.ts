@@ -101,9 +101,11 @@ test('phone Navigator keeps its focus after the workspace sheet closes', async (
   await trigger.focus();
   await trigger.press('Enter');
   const drawer = page.getByRole('dialog', { name: 'Navigator', exact: true });
-  const add = drawer.getByRole('button', { name: 'Add workspace', exact: true });
+  // "Add workspace…" lives in the workspace switcher's menu.
+  const add = drawer.getByTestId('nav-ws-switcher');
   await add.focus();
   await add.press('Enter');
+  await page.getByRole('menuitem', { name: 'Add workspace…' }).press('Enter');
   const sheet = page.getByRole('dialog', { name: 'Add Workspace', exact: true });
   await expect(sheet).toBeVisible();
   await sheet.getByRole('button', { name: 'Close', exact: true }).focus();

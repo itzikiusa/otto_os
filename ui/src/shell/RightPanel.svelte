@@ -385,7 +385,6 @@
         ></div>
       {/if}
       <header class="rpanel-head">
-        {#if shownTab}<Icon name={shownTab.icon} size={13} />{/if}
         <h2 class="rpanel-title">{shownTab?.label ?? SIDE_PANEL}</h2>
         {#if !forceOpen}
           <button
@@ -394,7 +393,7 @@
             title={ui.rightWide ? 'Restore panel width' : 'Expand panel'}
             aria-label={ui.rightWide ? 'Restore panel width' : 'Expand panel'}
           >
-            <Icon name={ui.rightWide ? 'minimize' : 'maximize'} size={13} />
+            <Icon name={ui.rightWide ? 'minimize' : 'maximize'} size={16} />
           </button>
           <button
             class="icon-btn"
@@ -403,7 +402,7 @@
             aria-keyshortcuts="Meta+J"
             aria-label="Collapse panel"
           >
-            <Icon name="panel" size={13} />
+            <Icon name="panel" size={16} />
           </button>
         {/if}
       </header>
@@ -504,7 +503,7 @@
         aria-pressed={open && shown === t.id}
         aria-controls={open ? 'side-panel-content' : undefined}
       >
-        <Icon name={t.icon} size={14} />
+        <Icon name={t.icon} size={16} />
       </button>
     {/each}
   </div>
@@ -531,7 +530,7 @@
     height: 100%;
     display: flex;
     flex-direction: column;
-    border-inline-start: 1px solid var(--border);
+    border-inline-start: 1px solid var(--separator);
     background: var(--bg);
     flex-shrink: 0;
     min-width: 0;
@@ -572,23 +571,28 @@
       transparent 100%
     );
   }
-  /* One header for every tab: icon + title, then expand + collapse. Same
-     height as the rail's first slot so the two read as one component. */
+  /* One header for every tab (redesign.md "Side panel"): the tab's name 15/600,
+     then expand + collapse as 28 px icon buttons, on a hairline that lines up
+     with the page header's beside it (PageHeader: a 46 px row + 1 px line). */
   .rpanel-head {
+    flex: none;
     display: flex;
     align-items: center;
-    gap: 6px;
-    min-height: 37px;
-    padding-block: 6px;
-    padding-inline: 12px 8px;
-    border-bottom: 1px solid var(--border);
+    gap: 2px;
+    block-size: 47px;
+    padding-inline: 16px 6px;
+    border-block-end: 1px solid var(--separator);
     color: var(--text-dim);
+  }
+  .rpanel-head > :global(.icon-btn) {
+    inline-size: 28px;
+    block-size: 28px;
   }
   .rpanel-title {
     flex: 1;
     min-width: 0;
     margin: 0;
-    font-size: var(--fs-s);
+    font-size: var(--fs-l);
     font-weight: 600;
     color: var(--text);
     overflow: hidden;
@@ -603,7 +607,7 @@
     align-items: center;
     min-width: 0;
     padding: 4px 8px;
-    border-bottom: 1px solid var(--border);
+    border-block-end: 1px solid var(--separator);
   }
   .folder-btn,
   .folder-label {
@@ -668,14 +672,14 @@
     min-height: 0;
   }
   .rstrip {
-    width: 36px;
+    width: 40px;
     height: 100%;
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 4px;
-    padding-top: 6px;
-    border-inline-start: 1px solid var(--border);
+    padding-top: 8px;
+    border-inline-start: 1px solid var(--separator);
     background: var(--bg);
     flex-shrink: 0;
     overflow-x: hidden;
@@ -691,25 +695,21 @@
     flex-shrink: 0;
     position: relative;
   }
-  /* The shown tab: accent tint + a bar on the edge it opens toward. */
+  /* The shown tab: the raised selection pill (the Navigator's selection). */
   .strip-btn.active {
-    background: var(--accent-soft);
-    color: var(--accent-text);
+    background: var(--sel-fill);
+    box-shadow: var(--sel-edge);
+    color: var(--text);
   }
-  .strip-btn.active::before {
-    content: '';
-    position: absolute;
-    inset-block: 6px;
-    inset-inline-start: -4px;
-    width: 2px;
-    border-radius: 1px;
-    background: var(--accent-text);
+  .strip-btn:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: -2px;
   }
   .strip-sep {
-    width: 16px;
+    width: 20px;
     height: 1px;
     margin-block: 2px;
-    background: var(--border);
+    background: var(--separator);
     flex-shrink: 0;
   }
   .notes-wrap {

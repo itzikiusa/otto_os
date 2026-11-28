@@ -22,7 +22,6 @@ async function boot(page: Page, route: string): Promise<void> {
 }
 
 const drawer = (page: Page) => page.locator('.drawer[aria-label="Navigator"]');
-const title = (page: Page) => page.locator('.mtop-title');
 
 test('phone: drawer closed on load; top-bar title uses registry labels', async ({ page }) => {
   await boot(page, 'scheduled-tasks');
@@ -38,10 +37,12 @@ test('phone: drawer closed on load; top-bar title uses registry labels', async (
   await expect(page.getByTestId('page-header').first()).toBeVisible();
   await expect(page.locator('.mtopbar')).toHaveCount(0);
   await expect(page.getByTestId('page-header').first().getByRole('button', { name: 'Open navigator' })).toBeVisible();
-  // Agents has no PageHeader (its TabBar is the chrome): the shell bar titles it.
+  // Agents' phone list page draws its own PageHeader too (8d5334ab8): that
+  // header is its one row, titled with the registry label.
   await page.goto('/#/agents');
-  await expect(page.getByTestId('page-header')).toHaveCount(0);
-  await expect(title(page)).toBeVisible();
+  await expect(page.getByTestId('page-header').first()).toBeVisible();
+  await expect(page.getByTestId('page-header').first()).toContainText('Agents');
+  await expect(page.locator('.mtopbar')).toHaveCount(0);
 });
 
 test('phone: tapping a module in the drawer navigates and closes it', async ({ page }) => {

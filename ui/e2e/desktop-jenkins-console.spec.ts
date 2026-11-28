@@ -113,7 +113,7 @@ test.afterAll(async () => {
 test('opens on the newest failed build, at its failing stage, with tests', async ({ page }) => {
   const failed = await runApp({ FAIL_TESTS: 'true', GREETING: MARK });
   await page.addInitScript((id) => localStorage.setItem('otto.lastSelection.jenkins.controller', id), ids.builder);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   const build = page.getByTestId('jk-build');
   await expect(build).toHaveAttribute('data-number', String(failed), { timeout: 20_000 });
   await expect(build).toHaveAttribute('data-result', 'failed');
@@ -140,7 +140,7 @@ test('opens on the newest failed build, at its failing stage, with tests', async
 
 test('browses the folder and the multibranch project', async ({ page }) => {
   await page.addInitScript((id) => localStorage.setItem('otto.lastSelection.jenkins.controller', id), ids.builder);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await expect(page.getByTestId('jk-build')).toBeVisible({ timeout: 20_000 });
   await expect(page.getByTestId('jk-job-team/svc')).toBeVisible();
   await page.getByTestId('jk-job-team/svc').click();
@@ -162,7 +162,7 @@ test('a parameterized build streams its stages and log, then its artefact', asyn
     localStorage.setItem(`otto.lastSelection.jenkins.job.${id}`, 'team/app');
   }, ids.builder);
   await page.emulateMedia({ colorScheme: 'dark' });
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await page.getByTestId('jk-job-team/app').click();
   await page.getByTestId('jk-build-btn').click();
   const form = page.getByTestId('jk-params');
@@ -199,7 +199,7 @@ test('aborts a running build after the confirmation', async ({ page }) => {
   await page.addInitScript((id) => {
     localStorage.setItem('otto.lastSelection.jenkins.controller', id);
   }, ids.builder);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await page.getByTestId('jk-job-team/app').click();
   await page.getByTestId('jk-build-btn').click();
   await page.getByTestId('jk-params').locator('[data-param="SLEEP_SECONDS"]').fill('300');
@@ -218,9 +218,10 @@ test('aborts a running build after the confirmation', async ({ page }) => {
 
 test('rebuilds a build with the same parameters', async ({ page }) => {
   await page.addInitScript((id) => localStorage.setItem('otto.lastSelection.jenkins.controller', id), ids.builder);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await page.getByTestId('jk-job-team/app').click();
-  await page.getByTestId('jk-build-pick').selectOption(String(succeeded));
+  await page.getByTestId('jk-build-pick').click();
+  await page.getByRole('menuitemcheckbox', { name: new RegExp(`^#${succeeded} ·`) }).click();
   const build = page.getByTestId('jk-build');
   await expect(build).toHaveAttribute('data-number', String(succeeded));
   await page.getByRole('button', { name: 'More actions' }).click();
@@ -238,7 +239,7 @@ test('on a prod controller Build asks for the job name; a wrong name sends nothi
   expect((await ctx.patch(c, { data: { environment: 'prod' } })).ok()).toBeTruthy();
   try {
     await page.addInitScript((id) => localStorage.setItem('otto.lastSelection.jenkins.controller', id), ids.builder);
-    await openPage(page, 'jenkins');
+    await openPage(page, 'ci');
     await page.getByTestId('jk-job-team/app').click();
     const before = await page.getByTestId('jk-build').getAttribute('data-number');
     await page.getByTestId('jk-build-btn').click();
@@ -258,7 +259,7 @@ test('on a prod controller Build asks for the job name; a wrong name sends nothi
 
 test('a reader sees no Build, on a prod controller', async ({ page }) => {
   await page.addInitScript((id) => localStorage.setItem('otto.lastSelection.jenkins.controller', id), ids.reader);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await expect(page.getByTestId('jk-build')).toBeVisible({ timeout: 20_000 });
   await page.getByTestId('jk-job-team/app').click();
   await expect(page.getByTestId('jk-build')).toBeVisible();
@@ -277,7 +278,7 @@ test('a reader sees no Build, on a prod controller', async ({ page }) => {
 test('phone: the job list is the page, a job pushes its build', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.addInitScript((id) => localStorage.setItem('otto.lastSelection.jenkins.controller', id), ids.builder);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await expect(page.getByTestId('jk-job-team/app')).toBeVisible({ timeout: 20_000 });
   await shot(page, 'phone-light-jobs');
   await page.getByTestId('jk-job-team/app').click();

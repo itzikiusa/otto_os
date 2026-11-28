@@ -5,9 +5,9 @@
 // backoff on failures), stopping for good once Jenkins says the log is
 // complete or the last viewer releases it. Only the last LOG_KEEP lines are
 // kept.
-import { jenkinsApi } from '../../lib/api/jenkins';
-import { pollWhileVisible, type Poller } from '../../lib/poll';
-import { loadErrorText } from '../../lib/loadError';
+import { jenkinsApi } from '../../../lib/api/jenkins';
+import { pollWhileVisible, type Poller } from '../../../lib/poll';
+import { loadErrorText } from '../../../lib/loadError';
 import { appendLog, emptyLog, type LogBuf } from './jenkinsModel';
 
 export class BuildFeed {

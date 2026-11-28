@@ -6,6 +6,7 @@ import { api } from '../lib/api/client';
 import { mcpCpApi } from '../lib/api/mcp';
 import type { McpApproval, Session } from '../lib/api/types';
 import { latestOnly } from '../lib/latest';
+import { pollWhileVisible, type Poller } from '../lib/poll';
 import { loadErrorText } from '../lib/loadError';
 import { router } from '../lib/router.svelte';
 import { auth } from '../lib/stores/auth.svelte';
@@ -30,6 +31,7 @@ class TriageStore {
   decideErrors: Record<string, string> = $state({});
 
   private seq = latestOnly();
+  private approvalsPoll: Poller | null = null;
 
   items: TriageItem[] = $derived(
     buildTriageItems({
@@ -83,6 +85,28 @@ class TriageStore {
     } finally {
       if (t.current) this.loading = false;
     }
+  }
+
+  /** The Navigator's Now block: pending approvals only (sessions and their
+   *  needs-you flags arrive live). Skipped while the bar is open — its own
+   *  refresh owns the list then. A failed read keeps the last list. */
+  async refreshApprovals(signal?: AbortSignal): Promise<boolean> {
+    if (this.open || !auth.can('mcp', 'view')) return true;
+    try {
+      const appr = await api.get<McpApproval[]>('/mcp/approvals?status=pending', signal);
+      if (!this.open) this.approvals = appr ?? [];
+      return true;
+    } catch {
+      return false; // keep what we had; the poller backs off and retries
+    }
+  }
+
+  /** Start the Now block's approvals poll ONCE per app (the Navigator and
+   *  the Rail both ask; a remount or a route change never adds a read): one
+   *  read now, then every 60 s, paused while the window is hidden and run
+   *  when it shows again (lib/poll.ts). */
+  watchApprovals(): void {
+    this.approvalsPoll ??= pollWhileVisible((signal) => this.refreshApprovals(signal), { ms: 60_000 });
   }
 
   canDecide(a: McpApproval): boolean {

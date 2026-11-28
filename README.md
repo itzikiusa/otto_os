@@ -15,6 +15,46 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 ### What's new in 0.7.1
 
+#### 0.7.1-rc.2
+
+- **The sidebars have a new look.** The workspace switcher sits at the top of
+  the Navigator, in place of the Workspaces section at the bottom. Under it,
+  the **Now** block lists what needs you (MCP approvals, sessions and threads
+  that ask) and counts what is running; each row jumps there, and the block
+  stays away when nothing needs you and nothing runs. Icons are tinted by
+  group, one selection pill marks where you are, search fields are quiet
+  until you use them, rows lead with a status glyph, Detail panes use
+  underline tabs, and pickers replace native selects in pane headers. The
+  collapsed strip speaks the same language. Every module that uses the shared
+  side blocks takes the new look; the behaviour, widths and shortcuts are as
+  before.
+- **Switching IDE projects no longer opens a shell.** The Terminal tab starts
+  one shell for the project showing when you open it. Switching projects while
+  it is open shows that project's shell if it has one, or "No open terminal"
+  with **New terminal** — so no new session appears in Agents for every
+  project you click. Shells that were already made stay where they are.
+- **Restart to update.** The desktop app now checks for a new release every
+  30 minutes (it was every 6 hours). With *Install updates automatically* on
+  (Settings ▸ Updates, off by default) the update downloads in the
+  background; once it is ready an **Update** button sits by your account in
+  the sidebar footer and **Otto ▸ Restart to Update to** *version* appears in
+  the menu. Both ask once when sessions are running, then restart into the new
+  version. Check for Updates… shows a background download's progress instead
+  of starting a second one.
+- **A calmer More.** A module you open from the sidebar's **More** stays
+  there, selected — nothing jumps into its group under the pointer. A deep
+  link or ⌘K "Go to" opens More to show it.
+- **Workspaces read as folders in Sessions.** In Agents' session list each
+  workspace is a folder: a twisty that turns, its name in bold with a quiet
+  count, and its sessions one level in under a guide line. → and ← open and
+  fold it.
+- **Jenkins is now CI.** The page is called **CI**, with Jenkins as its first
+  provider: connections are listed by name with their provider, and the
+  access feature is *CI* (a role saved with *Jenkins* access keeps it). Old
+  `#/jenkins` links and saved pane widths carry over.
+
+#### 0.7.1-rc.1
+
 - **Refactorings and quick fixes from the language server.** ⌥⏎ lists the
   server's own actions under *Fixes*, *Refactor* and *Source*, and right-click
   ▸ **Refactor ▸** lists the refactorings it offers for the selection.

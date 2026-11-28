@@ -43,6 +43,12 @@ class NavUsage {
     }
   }
 
+  /** Landing on a module that lives under More (a click, a deep link, ⌘K
+   *  "Go to") opens More, so the page's row shows selected where it is. */
+  revealMore(): void {
+    if (!this.moreOpen) this.toggleMore();
+  }
+
   toggleMore(): void {
     this.moreOpen = !this.moreOpen;
     lsSet(MORE_KEY, this.moreOpen ? '1' : '0');
@@ -50,9 +56,9 @@ class NavUsage {
 
   /** `sections` without the modules that fold under More, and those modules.
    *  Reads reactive state — call it from a `$derived`. */
-  split(sections: readonly SidebarSection[], active: string): { sections: SidebarSection[]; more: SidebarModule[] } {
+  split(sections: readonly SidebarSection[]): { sections: SidebarSection[]; more: SidebarModule[] } {
     const badged = BADGED.filter((id) => navBadge(id) !== null);
-    return splitMore(sections, shownModules({ favorites: ui.sidebarFavorites, used: this.used, badged, active }));
+    return splitMore(sections, shownModules({ favorites: ui.sidebarFavorites, used: this.used, badged }));
   }
 }
 

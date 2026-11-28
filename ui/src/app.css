@@ -488,17 +488,23 @@ button.chip:focus-visible {
 
 /* ---------- Side surfaces (docs/design/guidelines/layout.md "Side surfaces") ----------
    The one look of every list pane, section and row (lib/components/side/:
-   ListPane, SideSection, SideRow). Trees and virtual lists that draw their own
-   rows use these classes too: .side-row (+ .selected / .two-line), the
+   ListPane, SideSection, SideRow; the sidebars redesign "Refined native").
+   Trees and virtual lists that draw their own rows use these classes too:
+   .side-row (+ .selected / .two-line / .tree / .disabled / .drag-over), the
    --side-depth indent, .side-row-main as the focusable row ([data-side-row]
-   for use:listNav). One text edge: 16 px in (8 px inset + 8 px padding). */
+   for use:listNav). One text edge: 16 px in (8 px inset + 8 px padding), an
+   8 pt rhythm, and spacing + type do the structuring, not borders. The list
+   plane is --bg: between the Navigator glass and the --surface content.
+   --side-bg is the plane a sticky section head paints (a pane on --surface
+   sets it). */
 .side-list {
+  --side-bg: var(--bg);
   display: flex;
   flex-direction: column;
   block-size: 100%;
   min-width: 0;
   min-height: 0;
-  background: var(--bg-sidebar);
+  background: var(--side-bg);
   border-inline-end: 1px solid var(--separator);
 }
 .side-pane-head {
@@ -506,7 +512,7 @@ button.chip:focus-visible {
   display: flex;
   align-items: center;
   gap: 2px;
-  block-size: 36px;
+  block-size: 44px;
   padding-inline: 16px 6px;
 }
 .side-pane-head.views,
@@ -517,7 +523,7 @@ button.chip:focus-visible {
 .sph-title {
   margin: 0;
   min-width: 0;
-  font-size: var(--fs-m);
+  font-size: var(--fs-l);
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -525,7 +531,7 @@ button.chip:focus-visible {
 }
 .sph-count {
   margin-inline-start: 6px;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-s);
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
 }
@@ -539,6 +545,39 @@ button.chip:focus-visible {
   overflow-x: auto;
   scrollbar-width: none;
 }
+/* Views as the header (Files | Structure, Tables | Saved): underline tabs whose
+   2 px accent line sits on the header's own hairline, which runs the pane's
+   full width — the strip drops its own short border (as the Detail pane). */
+.side-pane-head.views {
+  padding-inline-start: 16px;
+  box-shadow: inset 0 -1px 0 var(--separator);
+}
+.side-pane-head .sph-views {
+  align-self: stretch;
+}
+.side-pane-head .sph-views .otabs {
+  flex: 1;
+  align-self: stretch;
+  padding-inline: 0;
+  border: 0;
+}
+.side-pane-head .sph-views .otabs .otabs-list {
+  gap: 14px;
+}
+.side-pane-head .sph-views .otabs .otab {
+  padding-block: 0;
+  padding-inline: 2px;
+  margin-block-end: 0;
+  font-size: var(--fs-m);
+  font-weight: 500;
+}
+.side-pane-head .sph-views .otabs .otab.on {
+  font-weight: 600;
+}
+.side-pane-head .icon-btn {
+  inline-size: 28px;
+  block-size: 28px;
+}
 .side-pane-head .sph-primary {
   color: var(--text);
 }
@@ -548,26 +587,49 @@ button.chip:focus-visible {
   padding-block: 0 8px;
   padding-inline: 8px;
 }
-/* The ONE list-pane search field (design.md §7.15): a bordered box with the
-   search glyph, a bare input and at most one clear (plus an options) control.
-   Put it in ListPane's `searchRow` (or a tree's own search row). */
-.side-search {
+/* The ONE list-pane search field (design.md §7.15), the quiet field: a 30 px
+   filled box with no border, the search glyph, a bare input and at most one
+   clear (plus an options) control; the focus ring and halo arrive with use.
+   Put it in ListPane's `searchRow` (or a tree's own search row). Whatever
+   a page put in its search row — a bare .input, an .input-group, its own
+   wrapper around a search input — gets the same look. While the pane holds
+   focus an empty .side-search with no buttons of its own shows the ⌘F hint
+   (ListPane: ⌘F focuses it). */
+.side-search,
+.side-pane-search > :is(.input-group, .input, :has(> input[type='search'])) {
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
-  block-size: 28px;
-  padding-inline: 8px 2px;
-  border: 1px solid var(--control-border);
-  border-radius: var(--radius-s);
-  background: var(--surface);
+  inline-size: 100%;
+  block-size: 30px;
+  padding-inline: 8px 4px;
+  border: 0;
+  border-radius: var(--radius-m);
+  background: var(--field-fill);
   color: var(--text-dim);
+  box-shadow: none;
+  font-size: var(--fs-m);
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
 }
-.side-search:focus-within {
+.side-pane-search > .input {
+  padding-inline: 10px;
   color: var(--text);
-  border-color: var(--accent-text);
 }
-.side-search input {
+.side-search:focus-within,
+.side-pane-search > :is(.input-group, :has(> input[type='search'])):focus-within,
+.side-pane-search > .input:focus {
+  color: var(--text);
+  background: var(--surface);
+  outline: none;
+  box-shadow:
+    0 0 0 1px var(--accent-text),
+    0 0 0 4px var(--accent-soft);
+}
+.side-search input,
+.side-pane-search > :is(.input-group, :has(> input[type='search'])) input {
   flex: 1;
   min-width: 0;
   block-size: 100%;
@@ -579,18 +641,35 @@ button.chip:focus-visible {
   font-size: var(--fs-m);
   outline: none;
 }
-.side-search input::placeholder {
+.side-search input::placeholder,
+.side-pane-search > .input::placeholder {
   color: var(--text-dim);
 }
 /* One clear button: ours, not WebKit's as well. */
 .side-search input::-webkit-search-cancel-button {
   display: none;
 }
-/* Touch: finger-sized, with room for a 44 px clear button. */
-@media (pointer: coarse) {
-  .side-search {
-    block-size: 44px;
-    padding-inline-end: 0;
+.side-search .icon-btn {
+  inline-size: 22px;
+  block-size: 22px;
+}
+/* Over the empty input's end (no layout shift, clicks fall through to the
+   input), and only in a field with no buttons of its own. */
+.side-pane-search .side-search {
+  position: relative;
+}
+.side-list:focus-within .side-pane-search .side-search:not(:focus-within, :has(button)):has(input:placeholder-shown)::after {
+  content: '⌘F';
+  position: absolute;
+  inset-inline-end: 10px;
+  pointer-events: none;
+  font-size: var(--fs-xs);
+  color: var(--text-dim);
+}
+@media (prefers-reduced-motion: reduce) {
+  .side-search,
+  .side-pane-search > :is(.input-group, .input, :has(> input[type='search'])) {
+    transition: none;
   }
 }
 /* A phone list page: the header is the page's, so the first row needs its own top edge. */
@@ -598,6 +677,7 @@ button.chip:focus-visible {
 .side-pane-filters:first-child {
   padding-block-start: 8px;
 }
+/* The scroller: its bar recedes at rest and shows while the pane is pointed at or focused. */
 .side-pane-body {
   flex: 1;
   min-height: 0;
@@ -605,13 +685,24 @@ button.chip:focus-visible {
   padding-block: 0 8px;
   padding-inline: 8px;
 }
+.side-pane-body::-webkit-scrollbar {
+  inline-size: 8px;
+}
+.side-pane-body::-webkit-scrollbar-thumb {
+  background: transparent;
+  background-clip: content-box;
+}
+.side-pane-body:is(:hover, :focus-within)::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text-dim) 35%, transparent);
+  background-clip: content-box;
+}
 .side-pane-foot {
   flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
   min-block-size: 32px;
-  padding-inline: 8px;
+  padding-inline: 16px 8px;
   border-block-start: 1px solid var(--separator);
   font-size: var(--fs-xs);
   color: var(--text-dim);
@@ -622,14 +713,23 @@ button.chip:focus-visible {
   display: none;
 }
 .side-section + .side-section {
-  margin-block-start: 8px;
+  margin-block-start: 6px;
+}
+/* A section head is sticky inside the scroller, on the pane's own plane
+   (the Detail pane's is --surface). */
+.detail-pane {
+  --side-bg: var(--surface);
 }
 .side-section-head {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: var(--z-sticky);
   display: flex;
   align-items: center;
   gap: 6px;
-  block-size: 22px;
+  block-size: 28px;
   padding-inline: 8px 6px;
+  background: var(--side-bg, var(--bg));
   color: var(--text-dim);
 }
 .side-section-head .ssh-btn {
@@ -654,6 +754,7 @@ button.chip:focus-visible {
   outline-offset: -2px;
 }
 .side-section-head .ssh-btn > svg {
+  margin-inline-start: auto;
   opacity: 0;
 }
 .side-section-head.folded .ssh-btn > svg,
@@ -662,18 +763,16 @@ button.chip:focus-visible {
 }
 .ssh-title {
   margin: 0;
-  margin-inline-end: auto;
   min-width: 0;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-s);
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .ssh-count {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-s);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 .side-row {
@@ -681,14 +780,29 @@ button.chip:focus-visible {
   display: flex;
   align-items: center;
   min-width: 0;
-  border-radius: var(--radius-s);
+  border-radius: var(--radius-m);
   color: var(--text);
 }
 .side-row:hover {
   background: var(--hover);
 }
+/* Selected: the raised neutral pill (fill + edge) and a bold title — a state
+   that never rests on colour alone. */
 .side-row.selected {
+  background: var(--sel-fill);
+  box-shadow: var(--sel-edge);
+}
+.side-row.drag-over {
   background: var(--accent-soft);
+  box-shadow: inset 0 0 0 2px var(--accent-text);
+}
+.side-row.disabled,
+.side-row:has(> .side-row-main:disabled) {
+  opacity: var(--disabled-opacity);
+}
+.side-row.disabled:hover,
+.side-row:has(> .side-row-main:disabled):hover {
+  background: none;
 }
 .side-row-main {
   flex: 1;
@@ -698,9 +812,9 @@ button.chip:focus-visible {
   gap: 8px;
   min-block-size: 30px;
   padding-block: 0;
-  padding-inline: calc(8px + var(--side-depth, 0) * 12px) 6px;
+  padding-inline: calc(8px + var(--side-depth, 0) * 16px) 8px;
   border: 0;
-  border-radius: var(--radius-s);
+  border-radius: var(--radius-m);
   background: none;
   color: inherit;
   font: inherit;
@@ -708,28 +822,65 @@ button.chip:focus-visible {
   text-align: start;
   cursor: pointer;
 }
-.side-row.two-line .side-row-main {
-  min-block-size: 44px;
-  padding-block: 4px;
+.side-row-main:disabled {
+  cursor: default;
 }
-/* Keyboard focus: an inset ring, no fill (a scrolling list never clips it). */
+.side-row.two-line .side-row-main {
+  min-block-size: 48px;
+  padding-block: 6px;
+}
+/* Keyboard focus: an inset ring round the whole row (its ⋯ too), no fill —
+   a scrolling list never clips it; on a selected row it sits on the pill.
+   A row that is its own .side-row-main keeps the outline. */
 .side-row-main:focus-visible {
   outline-offset: -2px;
+}
+.side-row > .side-row-main:focus-visible {
+  outline: none;
+}
+.side-row:has(> .side-row-main:focus-visible) {
+  box-shadow: inset 0 0 0 2px var(--accent-text);
+}
+.side-row.selected:has(> .side-row-main:focus-visible) {
+  box-shadow:
+    inset 0 0 0 2px var(--accent-text),
+    var(--sel-edge);
 }
 .side-row-main > svg {
   flex: none;
   color: var(--text-dim);
 }
+.side-row.two-line .side-row-main > svg {
+  align-self: flex-start;
+  margin-block-start: 1px;
+}
 .side-row.selected .side-row-main > svg {
   color: var(--text);
 }
+/* Multi-select: an accent check box in the glyph's place. */
+.side-check {
+  flex: none;
+  display: grid;
+  place-items: center;
+  inline-size: 16px;
+  block-size: 16px;
+  border: 1.5px solid var(--control-border);
+  border-radius: var(--radius-s);
+  color: var(--accent-contrast);
+}
+.side-check.on {
+  border-color: var(--accent-solid);
+  background: var(--accent-solid);
+}
+/* Trees: 16 px a level, and the twisty in its own 16 px column at
+   4 + depth × 16, so a level's icons line up whether or not a row has one. */
 .side-twisty {
   position: absolute;
-  inset-inline-start: calc(var(--side-depth, 0) * 12px - 4px);
+  inset-inline-start: calc(4px + var(--side-depth, 0) * 16px);
   z-index: 1;
   display: grid;
   place-items: center;
-  inline-size: 12px;
+  inline-size: 16px;
   block-size: 100%;
   padding: 0;
   border: 0;
@@ -737,14 +888,19 @@ button.chip:focus-visible {
   color: var(--text-dim);
   cursor: pointer;
 }
+.side-twisty:hover {
+  color: var(--text);
+}
+.side-row.tree .side-row-main,
 .side-row:has(.side-twisty) .side-row-main {
-  padding-inline-start: calc(12px + var(--side-depth, 0) * 12px);
+  padding-inline-start: calc(20px + var(--side-depth, 0) * 16px);
 }
 .side-row-text {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
+  gap: 1px;
 }
 .side-row-title,
 .side-row-meta {
@@ -753,7 +909,7 @@ button.chip:focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.side-row.two-line .side-row-title {
+.side-row-title {
   font-weight: 500;
 }
 .side-row.selected .side-row-title {
@@ -772,31 +928,75 @@ button.chip:focus-visible {
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
 }
-.side-row-more {
-  display: none;
+.side-row.two-line .side-row-trailing {
+  align-self: flex-start;
+  margin-block-start: 1px;
+}
+/* Quick actions (≤ 2 icon buttons + ⋯; rows that draw their own markup put
+   the ⋯ straight in the row) take the trailing meta's place while the row is
+   pointed at, holds focus or is the selected one. At rest they fold to no
+   width and no opacity — still in the DOM and the accessibility tree, never
+   display: none — so a column of ⋯ never runs down the pane. */
+.side-row-acts,
+.side-row > .side-row-more {
+  display: inline-flex;
   flex: none;
+  align-items: center;
+  gap: 2px;
+  max-inline-size: 0;
+  overflow: hidden;
+  opacity: 0;
+}
+.side-row-acts .icon-btn {
+  inline-size: 24px;
+  block-size: 24px;
+}
+.side-row:is(:hover, :focus-within, .selected) > :is(.side-row-acts, .side-row-more) {
+  max-inline-size: none;
+  overflow: visible;
+  opacity: 1;
   margin-inline-end: 4px;
 }
-.side-row:is(:hover, :focus-within) .side-row-more {
-  display: inline-flex;
+.side-row:is(:hover, :focus-within, .selected):has(> .side-row-acts, > .side-row-more) .side-row-trailing {
+  display: none;
 }
-/* Touch: finger-sized rows; actions live in the long-press menu. */
+/* Touch (no hover): only the selected row shows them; the long-press menu
+   is unchanged. */
+@media (hover: none) {
+  .side-row:not(.selected) > :is(.side-row-acts, .side-row-more) {
+    max-inline-size: 0;
+    overflow: hidden;
+    opacity: 0;
+    margin-inline-end: 0;
+  }
+  .side-row:not(.selected):has(> .side-row-acts, > .side-row-more) .side-row-trailing {
+    display: inline-flex;
+  }
+}
+/* Touch: finger-sized rows and a larger type. */
 @media (pointer: coarse) {
   .side-row-main {
-    min-block-size: 40px;
+    min-block-size: 44px;
+    font-size: var(--fs-l);
   }
   .side-row.two-line .side-row-main {
-    min-block-size: 52px;
+    min-block-size: 56px;
+  }
+  .side-row-meta {
+    font-size: var(--fs-m);
   }
   .side-section-head {
-    block-size: 28px;
+    block-size: 32px;
   }
   .side-pane-head .icon-btn {
     inline-size: 36px;
     block-size: 36px;
   }
-  .side-row:is(:hover, :focus-within) .side-row-more {
-    display: none;
+  .side-search,
+  .side-pane-search > :is(.input-group, .input, :has(> input[type='search'])) {
+    block-size: 36px;
+    border-radius: var(--radius-l);
+    padding-inline-end: 0;
   }
 }
 

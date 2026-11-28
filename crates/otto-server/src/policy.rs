@@ -1241,7 +1241,7 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
     }
 
     // ---- Containers console (`/containers/*`); Jenkins (`/jenkins/*`, its crate's table)
-    let jenkins = || otto_jenkins::route_capability(p, get).map(|c| Require(Jenkins, c));
+    let jenkins = || otto_jenkins::route_capability(p, get).map(|c| Require(Ci, c));
     if let Some(d) = containers_policy(p, get).or_else(jenkins) {
         return d;
     }

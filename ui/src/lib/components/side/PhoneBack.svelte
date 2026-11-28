@@ -19,7 +19,7 @@
 </script>
 
 <button type="button" class="phone-back" aria-label="Back to {label}" title="Back to {label}" data-testid={testid} {onclick}>
-  <Icon name="chevronLeft" size={20} />
+  <Icon name="chevronLeft" size={24} />
   <span class="pb-label"><span class="pb-first">{cut < 0 ? label : label.slice(0, cut)}</span>{#if cut >= 0}<span class="pb-rest">{label.slice(cut)}</span>{/if}</span>
 </button>
 
@@ -27,18 +27,18 @@
   .phone-back {
     display: inline-flex;
     align-items: center;
-    gap: 2px;
+    gap: 0;
     /* auto: the chevron and the first word (pb-first) always show. */
     max-inline-size: 40vw;
     block-size: 44px;
     padding-block: 0;
-    padding-inline: 2px 8px;
+    padding-inline: 0 8px;
     border: 0;
     border-radius: var(--radius-s);
     background: transparent;
     color: var(--accent-text);
     font: inherit;
-    font-size: var(--fs-m);
+    font-size: var(--fs-l);
     font-weight: 500;
     cursor: pointer;
     /* The label gives way before the page title (design.md §7.11). */
@@ -62,5 +62,9 @@
   }
   .phone-back:hover {
     background: var(--hover);
+  }
+  .phone-back:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: -2px;
   }
 </style>

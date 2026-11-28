@@ -234,10 +234,12 @@
         <p class="dim hint">No sections yet. Open <button class="linkbtn" onclick={() => (tab = 'blocks')}>Blocks</button> to add one.</p>
       {/if}
     {:else}
-      <label class="search">
-        <Icon name="search" size={12} />
-        <input dir="ltr" class="input" placeholder="Filter blocks…" bind:value={query} aria-label="Filter blocks" data-testid="site-block-search" />
-      </label>
+      <div class="search">
+        <div class="side-search">
+          <Icon name="search" size={14} />
+          <input dir="ltr" placeholder="Filter blocks…" bind:value={query} aria-label="Filter blocks" data-testid="site-block-search" />
+        </div>
+      </div>
       {#if readonly}<p class="dim hint">Read-only — blocks can’t be added.</p>{/if}
       {#each groups as g (g.id)}
         <section class="group" aria-label={g.label}>
@@ -456,12 +458,7 @@
     gap: 6px;
     margin: 0 4px 6px;
     padding: 4px 0;
-    background: var(--surface);
-    color: var(--text-dim);
-  }
-  .search .input {
-    flex: 1;
-    min-width: 0;
+    background: var(--side-bg, var(--bg));
   }
   .group {
     margin-block-end: 10px;

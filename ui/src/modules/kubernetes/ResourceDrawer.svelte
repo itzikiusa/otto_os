@@ -375,7 +375,7 @@
               {/if}
             </div>
           {/if}
-          <dl class="facts">
+          <dl class="dp-kv">
             {#each facts as [k, v] (k)}
               <dt>{k}</dt>
               <dd class:mono={/ip|node|revision|repo|path|version|image/i.test(k)} title={v}>{v}</dd>
@@ -518,28 +518,9 @@
     gap: 6px;
     flex-wrap: wrap;
   }
-  .facts {
-    display: grid;
-    grid-template-columns: minmax(80px, auto) 1fr;
-    gap: 4px 14px;
-    margin: 0;
-    font-size: var(--fs-m);
-  }
-  .facts dt {
-    color: var(--text-dim);
-    text-transform: capitalize;
-  }
-  .facts dd {
-    margin: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
-  }
   .sec-title {
-    font-size: var(--fs-xs);
-    text-transform: uppercase;
-    letter-spacing: .06em;
+    font-size: var(--fs-s);
+    font-weight: 600;
     color: var(--text-dim);
     margin-bottom: 4px;
   }

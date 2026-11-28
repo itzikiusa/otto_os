@@ -105,12 +105,12 @@ export function jenkinsChip(o: {
 
 function lintChip(o: Parameters<typeof jenkinsChip>[0]): JenkinsChip {
   if (o.listError === 'forbidden') {
-    return { label: 'Jenkins: no access', tone: 'idle', title: 'Your Otto account has no Jenkins permission, so Jenkinsfiles are not validated on a controller.' };
+    return { label: 'Jenkins: no access', tone: 'idle', title: 'Your Otto account has no CI permission, so Jenkinsfiles are not validated on a controller.' };
   }
   if (o.listError) return { label: 'Jenkins: unavailable', tone: 'bad', title: `Couldn’t list Jenkins controllers: ${o.listError}` };
   if (!o.controllers) return { label: 'Jenkins…', tone: 'idle', title: 'Loading Jenkins controllers' };
   if (!o.controllers.length) {
-    return { label: 'Jenkins: no controller', tone: 'idle', title: 'No Jenkins controller is connected. Add one on the Jenkins page to validate Jenkinsfiles when you save.' };
+    return { label: 'Jenkins: no controller', tone: 'idle', title: 'No Jenkins controller is connected. Add one on the CI page to validate Jenkinsfiles when you save.' };
   }
   if (!o.controller) return { label: 'Jenkins: choose controller', tone: 'busy', title: 'Choose the controller that validates this project’s Jenkinsfiles' };
   const name = o.controller.name;

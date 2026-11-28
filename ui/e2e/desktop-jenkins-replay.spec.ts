@@ -171,7 +171,7 @@ test('IDE: Try on controller replays the unsaved Jenkinsfile on its job, after t
 test('Jenkins page ⋯ Replay… on a prod controller asks for the typed job name; a wrong one sends nothing', async ({ page }) => {
   await setEnvironment('builder', 'prod');
   await page.addInitScript((id) => localStorage.setItem('otto.lastSelection.jenkins.controller', id), ids.builder);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await page.getByTestId('jk-job-team/app').click();
   const build = page.getByTestId('jk-build');
   await expect(build).toHaveAttribute('data-result', /succeeded|failed/, { timeout: 30_000 });
@@ -210,7 +210,7 @@ test('the Rebuild-only user is told why in the Replay dialog', async ({ page }) 
   await setEnvironment('builder', 'dev');
   await addController('noreplay', 'otto-builder-noreplay', env!.OTTO_JS_NOREPLAY_TOKEN);
   await page.addInitScript((id) => localStorage.setItem('otto.lastSelection.jenkins.controller', id), ids.noreplay);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await page.getByTestId('jk-job-team/app').click();
   const build = page.getByTestId('jk-build');
   await expect(build).toHaveAttribute('data-result', /succeeded|failed/, { timeout: 30_000 });
@@ -230,7 +230,7 @@ test('the Rebuild-only user is told why in the Replay dialog', async ({ page }) 
 test('Diagnose with an agent: the stand-in agent gets the bounded, redacted context and its thread docks in the IDE', async ({ page }) => {
   const failed = await runApp({ FAIL_TESTS: 'true', GREETING: FAKE_SECRET });
   await page.addInitScript((id) => localStorage.setItem('otto.lastSelection.jenkins.controller', id), ids.builder);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   const build = page.getByTestId('jk-build');
   await expect(build).toHaveAttribute('data-number', String(failed), { timeout: 30_000 });
   await page.getByTestId('jk-diagnose-btn').click();
@@ -269,7 +269,7 @@ test('Diagnose with an agent: the stand-in agent gets the bounded, redacted cont
 test('phone: the Replay confirmation fits the screen', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.addInitScript((id) => localStorage.setItem('otto.lastSelection.jenkins.controller', id), ids.builder);
-  await openPage(page, 'jenkins');
+  await openPage(page, 'ci');
   await page.getByTestId('jk-job-team/app').click();
   const build = page.getByTestId('jk-build');
   await expect(build).toBeVisible({ timeout: 30_000 });

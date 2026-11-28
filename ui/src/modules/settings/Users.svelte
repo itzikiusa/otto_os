@@ -191,7 +191,7 @@
     mcp: 'MCP Control Plane', scheduled_tasks: 'Scheduled Tasks',
     browser: 'Browser',
     aws: 'AWS — accounts', aws_s3: 'AWS — S3', aws_sqs: 'AWS — SQS', aws_ec2: 'AWS — EC2',
-    aws_athena: 'AWS — Athena', aws_eks: 'AWS — EKS', aws_rds: 'AWS — RDS', kubernetes: 'Kubernetes', containers: 'Containers', jenkins: 'Jenkins',
+    aws_athena: 'AWS — Athena', aws_eks: 'AWS — EKS', aws_rds: 'AWS — RDS', kubernetes: 'Kubernetes', containers: 'Containers', ci: 'CI',
   };
   // Derived, never hand-listed: the grants PUT is a full replace, so a
   // `Feature` missing from a hand-kept list was wiped on the next save. The

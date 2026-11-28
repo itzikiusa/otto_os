@@ -1,8 +1,8 @@
 <script lang="ts">
   // A page's LEFT pane (design.md §3 "List pane", §7.3–§7.6):
   //
-  //   ┌ name  count ············ [＋] [⋯] ┐  36 px header: ONE primary, the rest under ⋯
-  //   │ search (optional, one row)         │   (⋯ starts with "Hide <name> ⌘B")
+  //   ┌ name  count ············ [＋] [⋯] ┐  44 px header: ONE primary, the rest under ⋯
+  //   │ search (optional, one row)         │   (⋯ starts with "Hide <name> ⌘B"); ⌘F in the pane focuses it
   //   │ filters: Tabs or chips (one row)   │
   //   │ body: SideSection / SideRow / own  │  ↑ ↓ Home End → ← Enter (use:listNav)
   //   └ footer (optional, one row)         ┘
@@ -71,9 +71,23 @@
     items.push(...extra);
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
   }
+
+  // ⌘F with focus in the pane jumps to its search row (the field's ⌘F hint).
+  function findKey(node: HTMLElement): { destroy: () => void } {
+    const onKey = (e: KeyboardEvent): void => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'f') return;
+      const input = node.querySelector<HTMLInputElement>('.side-pane-search input');
+      if (!input) return;
+      e.preventDefault();
+      input.focus();
+      input.select();
+    };
+    node.addEventListener('keydown', onKey);
+    return { destroy: () => node.removeEventListener('keydown', onKey) };
+  }
 </script>
 
-<svelte:element this={as} class="side-list" aria-label={label} data-testid={testid}>
+<svelte:element this={as} class="side-list" aria-label={label} data-testid={testid} use:findKey>
   {#if selection}
     <header class="side-pane-head selecting">{@render selection()}</header>
   {:else if ld?.phoneList || !head}
@@ -89,12 +103,12 @@
       {/if}
       {#if primary}
         <button type="button" class="icon-btn sph-primary" aria-label={primary.label} title={primary.label} data-testid={primary.testid} onclick={primary.onclick}>
-          <Icon name={primary.icon} size={14} />
+          <Icon name={primary.icon} size={16} />
         </button>
       {/if}
       {#if canHide || menu}
         <button type="button" class="icon-btn" aria-haspopup="menu" aria-label="{label} actions" title="More" data-testid={testid ? `${testid}-more` : undefined} onclick={openMenu}>
-          <Icon name="more" size={14} />
+          <Icon name="more" size={16} />
         </button>
       {/if}
     </header>

@@ -1,5 +1,5 @@
 <script lang="ts">
-  // Status bar: working agents · needs you · event stream · current branch ·
+  // Status bar: working agents · event stream · current branch ·
   // machine load · network listener · clock. While the events socket is down
   // the live counts are stale: the working dot stops pulsing and the stream
   // says "Reconnecting…" (patterns.md §1, "Stale is a state").
@@ -16,14 +16,9 @@
   import { daemonStatus } from '../modules/settings/daemonStatus.svelte';
   import { listenerIndicator } from '../modules/settings/daemonIndicators';
   import MachineChip from './MachineChip.svelte';
+  import { triage } from './triage.svelte';
 
   const live = $derived(events.state === 'connected');
-
-  /** "· N need you" → narrow the sidebar to the sessions waiting on the user. */
-  function showNeedsYou(): void {
-    ws.needsYouFilter = true;
-    if (router.module !== 'agents') router.go('agents');
-  }
 
   // Root-only daemon facts, read once and never polled (daemonStatus): the
   // secret store's mode, and what the network listener is BOUND to. The
@@ -58,21 +53,12 @@
       <span class="working-dot" class:on={ws.workingCount + agentRunsWorking.count > 0} class:stale={!live} aria-hidden="true"></span>
       {ws.workingCount + agentRunsWorking.count} working
     </button>
-    <!-- Persistent live region: the needs-you count appears/changes silently
-         otherwise. Only that count is announced (the working count churns). -->
+    <!-- What needs you shows once, in the Navigator's Now block (or the
+         collapsed strip): this persistent live region only announces that
+         same count (the working count churns). -->
     <span class="sr-only" role="status" aria-live="polite">
-      {ws.needsYouCount > 0 ? `${ws.needsYouCount} ${ws.needsYouCount === 1 ? 'session needs' : 'sessions need'} you` : ''}
+      {triage.items.length > 0 ? `${triage.items.length} ${triage.items.length === 1 ? 'needs' : 'need'} you` : ''}
     </span>
-    {#if ws.needsYouCount > 0}
-      <button
-        class="sb-item sb-btn needs-you"
-        onclick={showNeedsYou}
-        title="Show only the sessions waiting on you"
-        data-testid="statusbar-needs-you"
-      >
-        · {ws.needsYouCount} {ws.needsYouCount === 1 ? 'needs' : 'need'} you
-      </button>
-    {/if}
     {#if live}
       <span class="sb-item dim" title="Event stream: live">
         <span class="conn-dot connected" aria-hidden="true"></span>
@@ -221,10 +207,6 @@
     .sb-warn-text {
       display: none;
     }
-  }
-  .needs-you {
-    color: var(--warning);
-    font-weight: 600;
   }
   .conn-dot {
     width: 6px;

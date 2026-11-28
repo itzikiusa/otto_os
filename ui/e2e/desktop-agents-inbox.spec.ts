@@ -111,6 +111,13 @@ test('All workspaces groups sessions by default and remembers the view', async (
   await expect(fold).toHaveAttribute('aria-expanded', 'false');
   await expect(fold).toBeFocused();
   await expect(otherRow).toHaveCount(0);
+  // A workspace is a tree node: → unfolds it, ← folds it again.
+  await page.keyboard.press('ArrowRight');
+  await expect(fold).toHaveAttribute('aria-expanded', 'true');
+  await expect(another.getByTestId(`agents-row-${otherId}`)).toBeVisible();
+  await page.keyboard.press('ArrowLeft');
+  await expect(fold).toHaveAttribute('aria-expanded', 'false');
+  await expect(otherRow).toHaveCount(0);
 
   await groupBy('None');
   await expect(otherRow.locator('.tr-proj')).toHaveText('Another inbox workspace');

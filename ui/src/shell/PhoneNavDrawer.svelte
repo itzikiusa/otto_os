@@ -1,7 +1,8 @@
 <script lang="ts">
   // The ONE phone drawer (design.md §2, §7.1–§7.2), opened by the page
   // header's ☰ and by BottomNav's "Menu" tab, portrait or on its side: the
-  // Navigator (bell and Close at its top, modules, workspaces) with what the
+  // Navigator (bell and Close, the workspace switcher, the Now block, the
+  // modules, the footer row) with what the
   // old BottomNav "More" sheet carried at the top of its footer — Commands,
   // the Light / Full switch and the machine status — then Help, Settings and
   // the account. The whole drawer scrolls as one: a phone on its side has
@@ -25,7 +26,7 @@
             ui.openPalette('commands');
           }}
         >
-          <Icon name="command" size={14} />
+          <Icon name="command" size={16} />
           <span class="pnd-grow">Commands</span>
           <kbd>⌘K</kbd>
         </button>
@@ -39,7 +40,7 @@
               void lightMode.set(!lightMode.active);
             }}
           >
-            <Icon name={lightMode.active ? 'maximize' : 'minimize'} size={14} />
+            <Icon name={lightMode.active ? 'maximize' : 'minimize'} size={16} />
             <span class="pnd-grow">{lightMode.active ? 'Full app' : 'Light version'}</span>
           </button>
         {/if}
@@ -66,6 +67,7 @@
   .pnd :global(.nav-scroll) {
     flex: none;
     overflow: visible;
+    mask-image: none;
   }
   .pnd-extras {
     display: flex;
@@ -79,15 +81,15 @@
   .pnd-machine {
     display: flex;
     align-items: center;
-    gap: 8px;
-    min-block-size: 40px;
+    gap: 10px;
+    min-block-size: 44px;
     padding-inline: 8px;
     border: none;
     border-radius: var(--radius-s);
     background: transparent;
     color: var(--text);
     font: inherit;
-    font-size: var(--fs-m);
+    font-size: var(--fs-l);
     text-align: start;
     cursor: pointer;
   }

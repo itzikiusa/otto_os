@@ -172,7 +172,7 @@
     {#if open}
       {@const a = open}
       <div class="req">
-        <dl class="facts">
+        <dl class="dp-kv">
           <dt>Who asks</dt><dd dir="auto">{who(a)}</dd>
           <dt>What it will do</dt><dd dir="auto">{a.detail ?? a.title}</dd>
           {#if a.server_name}<dt>Server</dt><dd>{a.server_name}</dd>{/if}
@@ -221,7 +221,7 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 12px 16px;
+    padding: 14px 16px;
   }
   .appr {
     display: flex;
@@ -271,20 +271,6 @@
     cursor: pointer;
     text-decoration: underline;
     text-underline-offset: 2px;
-  }
-  .facts {
-    display: grid;
-    grid-template-columns: max-content minmax(0, 1fr);
-    gap: var(--sp-3) var(--sp-5);
-    margin: 0 0 var(--sp-5);
-    font-size: var(--fs-m);
-  }
-  .facts dt {
-    color: var(--text-dim);
-  }
-  .facts dd {
-    margin: 0;
-    overflow-wrap: anywhere;
   }
   .args {
     max-block-size: 220px;

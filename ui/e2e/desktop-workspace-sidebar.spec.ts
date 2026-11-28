@@ -56,7 +56,7 @@ test.describe('all-workspaces sidebar + workspace management', () => {
         if (sessionStorage.getItem('e2e_seeded')) return;
         sessionStorage.setItem('e2e_seeded', '1');
         localStorage.setItem('otto_rail_expanded', '1');
-        localStorage.setItem('otto_agents_fold_nav', '0'); // the Workspaces rows live in the expanded navigator
+        localStorage.setItem('otto_agents_fold_nav', '0'); // the workspace switcher lives in the expanded navigator
         localStorage.setItem('otto_workspace', a); // sit on workspace A
         localStorage.removeItem('otto_nav_all_ws'); // default = all workspaces ON
       },
@@ -76,10 +76,8 @@ test.describe('all-workspaces sidebar + workspace management', () => {
 
     // Clicking the foreign row switches the workspace and focuses the session.
     await row.click();
-    // Workspace B is now current (checkmark on its row) …
-    await expect(
-      nav.locator('.nav-item.active-ws', { hasText: WS_B }),
-    ).toBeVisible({ timeout: 15_000 });
+    // Workspace B is now current (the Navigator's switcher names it) …
+    await expect(nav.locator('.active-ws', { hasText: WS_B })).toBeVisible({ timeout: 15_000 });
     // … and the session is the active row.
     await expect(inbox.locator('[data-testid^="agents-row-"].selected', { hasText: SESS_B })).toBeVisible({ timeout: 15_000 });
 
@@ -109,26 +107,38 @@ test.describe('all-workspaces sidebar + workspace management', () => {
   });
 
   test('workspace context menu: rename and delete', async ({ page }) => {
-    const nav = page.locator('.navigator');
-    const bRow = nav.locator('.nav-item', { hasText: WS_B }).first();
-    await expect(bRow).toBeVisible({ timeout: 15_000 });
+    // Switch to B through the Navigator's switcher; its right-click menu
+    // manages the current workspace.
+    const sw = page.getByTestId('nav-ws-switcher');
+    await expect(sw).toBeVisible({ timeout: 15_000 });
+    const narrow = async (name: string) => {
+      await sw.click();
+      await page.locator('.ctx-item').first().waitFor();
+      const filter = page.getByPlaceholder('Switch workspace…');
+      if (await filter.isVisible()) await filter.fill(name);
+    };
+    await narrow(WS_B);
+    await page.locator('.ctx-item', { hasText: WS_B }).first().click();
+    await expect(sw).toContainText(WS_B, { timeout: 15_000 });
 
     // Rename via the context menu → prompt dialog.
-    await bRow.click({ button: 'right' });
+    await sw.click({ button: 'right' });
     await page.getByRole('menuitem', { name: 'Rename…' }).click();
     const input = page.locator('.cf-input');
     await expect(input).toBeVisible();
     await input.fill(`${WS_B} renamed`);
     await page.getByRole('button', { name: 'Rename' }).click();
-    await expect(nav.locator('.nav-item', { hasText: `${WS_B} renamed` })).toBeVisible();
+    await expect(sw).toContainText(`${WS_B} renamed`);
 
     // Remove (archive — the folder is untouched) via the context menu. B still
     // has its seeded session, so the dialog asks what happens to it
     // (workspaceActions.ts removeWorkspace): stop and archive it.
-    await nav.locator('.nav-item', { hasText: `${WS_B} renamed` }).first()
-      .click({ button: 'right' });
+    await sw.click({ button: 'right' });
     await page.getByRole('menuitem', { name: 'Remove workspace…' }).click();
     await page.getByRole('button', { name: 'Stop and archive its sessions' }).click();
-    await expect(nav.locator('.nav-item', { hasText: `${WS_B} renamed` })).toHaveCount(0);
+    await expect(sw).not.toContainText(`${WS_B} renamed`);
+    await narrow(`${WS_B} renamed`);
+    await expect(page.locator('.ctx-item', { hasText: `${WS_B} renamed` })).toHaveCount(0);
+    await page.keyboard.press('Escape');
   });
 });

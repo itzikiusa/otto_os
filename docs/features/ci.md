@@ -1,23 +1,30 @@
-# Jenkins
+# CI
+
+Providers: Jenkins (the only one today; the page shell and the provider
+registry are `ui/src/modules/ci/CiPage.svelte` and `providers.ts`).
 
 Design: `jenkins-devops.md` (§4 layer 1 for this page's authoring section).
 Controllers and the console are described in `docs/contracts/api.md`
 "Jenkins console".
 
-## The Jenkins page
+## The CI page
 
-Sidebar → Infrastructure → **Jenkins** (feature `jenkins`). With no
-controller the page offers **Add controller** (Admin). With one it opens on
+Sidebar → Infrastructure → **CI** (route `#/ci`; the 0.7.1-rc.1 route
+`#/jenkins` still lands here; feature `ci`, which reads an rc.1 grant
+stored as `jenkins`). With no connection the page says **No CI connection
+yet** and offers **Add connection** (Admin): its form shows **Provider
+Jenkins**, then the controller's fields. With one it opens on
 the controller's **most recent failed or running build** (else the job you
 had open, else the newest build).
 
-- **Header.** The page title **Jenkins**, then the controller (a switcher
-  menu when there are several), its environment
+- **Header.** The page title **CI**, then the connection (a switcher menu
+  when there are several, each with its provider, "Jenkins · prod", and
+  **Add connection…**), its environment
   badge (prod has the red line under the header), and one primary action,
   **Build** (**Build…** when the job has parameters). ⋯ holds Abort (a running
   build), Rebuild (Pipeline jobs), Scan repository now (a branch of a
   multibranch project; also on the multibranch row's menu), Open in Jenkins,
-  Copy link and Controllers….
+  Copy link and Connections….
 - **Jobs pane.** Folders, multibranch projects and their branches as a tree
   (two levels at once, deeper levels on expand and kept when the tree is
   read again), each job with its last build's status word (a branch job by
@@ -48,7 +55,7 @@ had open, else the newest build).
   default.
 - **Build, Abort, Rebuild** always confirm (Build lists the values it sends;
   on a **prod** controller you type the job's full name). They are shown only
-  when your Otto account has Jenkins Edit **and** the controller's Jenkins
+  when your Otto account has CI Edit **and** the controller's Jenkins
   user may build the job (Jenkins draws its Build link for it). Rebuild is
   Jenkins' own (`replay/rebuild`): the same script and parameters, passwords
   included. The API refuses all three for an agent session's credential.
@@ -69,11 +76,11 @@ Live check: `ui/e2e/desktop-jenkins-console.spec.ts` against the sandbox
 
 A controller and its API token belong to this Otto, not to the person who
 added it: **everyone with Jenkins access in this Otto can use this
-controller with this token** — Jenkins View can read every controller's
-jobs, logs and artefacts; Jenkins Edit can build, abort, rebuild and replay
+controller with this token** — CI View can read every controller's
+jobs, logs and artefacts; CI Edit can build, abort, rebuild and replay
 on any of them (a prod controller still asks for the typed job name). There
 is no per-controller grant yet, so give each controller a Jenkins user whose
-own permissions are what everyone here may do. The Add controller form says
+own permissions are what everyone here may do. The Add connection form says
 so.
 
 The token is sent only to the address it was saved for: editing a
@@ -81,7 +88,7 @@ controller's URL to another scheme, host or port asks for the token again.
 
 **Agents.** `otto.jenkins_build_log` being off only keeps that tool out of
 the agents' tool list; it is not a security boundary. An agent session's API
-token acts as its owner, so an owner with Jenkins View lets it call the read
+token acts as its owner, so an owner with CI View lets it call the read
 routes (`…/log`, `…/stage-log`, `…/artifact`, `…/diagnose`) directly, and
 `…/log` is the console as Jenkins wrote it. Build, Abort, Rebuild and Replay
 refuse an agent credential whatever it holds.
@@ -91,11 +98,11 @@ refuse an agent credential whatever it holds.
 Run an edited Jenkinsfile on the real controller without a commit (design §4 layer 3). Jenkins' own Replay runs it with the job's real agents, credentials and the parameters of the build it replays — so it can deploy, and Otto always shows what it is about to send first.
 
 - **From the IDE:** the editor ⋯ (the tab's menu) of a `Jenkinsfile` → **Try on controller (Replay)…**. The buffer is sent as it is, saved or not, to the project's controller (its saved choice, else the only one, else Otto asks which and keeps the answer for the project). Otto picks the build to replay against: the last build of the job whose last build checked out this repository's git remote (`git@host:a/b.git` and `https://host/a/b` count as the same); for a multibranch project, the job of the current branch. When none or several jobs match, it asks, saying why.
-- **From the Jenkins page:** ⋯ → **Replay #n…** on a Pipeline build: edit the script that build ran, then **Review…**.
+- **From the CI page:** ⋯ → **Replay #n…** on a Pipeline build: edit the script that build ran, then **Review…**.
 - **The confirmation** names the controller (with its prod badge), the job and base build, the Jenkins user it runs as and who sees the build; lists every step of the edited script that Otto's scan finds reaching outside — `kubectl apply` / `set image` / `rollout restart`, `helm upgrade` / `install` / `push`, `terraform` / `tofu apply`, `argocd app sync`, `aws ecs update-service`, `docker push`, `git push`, `npm publish`, Maven / Gradle deploy and publish (the verb may follow flags: `kubectl -n prod apply`, `terraform -chdir=infra apply`), `.push()`, `build job:` (a downstream job may deploy), credentials steps (`withCredentials`, `credentials()`, `sshagent`, `withAWS`, `withKubeConfig`, registries) and `input` — each with its stage and line; and the diff against the script the base build ran. The button is red when the script may deploy or the controller is prod; a **prod** controller then asks for the job's name, typed, like Build.
 - The controller's Declarative linter checks the edited script first; a script it refuses is never posted. Library scripts are replayed unchanged.
-- The replayed build then opens on the Jenkins page with its live log (its cause reads "Replayed #n"). If Otto cannot see it yet, it says the replay ran and links the job — it never shows an error that would invite a second replay. Every replay is audited as `jenkins.replay`.
-- A Jenkins user without **Run/Replay** (only Job/Build): the Replay dialog shows Jenkins' reason and nothing can be replayed; **Rebuild** stays. An Otto role without `jenkins:Edit` sees the IDE entry disabled, and the Jenkins page hides it like Build. An agent session's credential can never replay (403), whatever it sends.
+- The replayed build then opens on the CI page with its live log (its cause reads "Replayed #n"). If Otto cannot see it yet, it says the replay ran and links the job — it never shows an error that would invite a second replay. Every replay is audited as `jenkins.replay`.
+- A Jenkins user without **Run/Replay** (only Job/Build): the Replay dialog shows Jenkins' reason and nothing can be replayed; **Rebuild** stays. An Otto role without `ci:Edit` sees the IDE entry disabled, and the CI page hides it like Build. An agent session's credential can never replay (403), whatever it sends.
 - Deploy markers are a best-effort scan of the script's text (shell lines, step names); a deploy hidden in a library step or a script file the pipeline runs is not seen. The confirmation says so every time, and never that nothing deploys.
 
 ## Diagnose with an agent
@@ -120,7 +127,7 @@ the text the editor sends, the step catalogue the daemon cached and the
 project's shared-library files (`vars/`, `src/`); it holds no secrets, makes
 no network calls and runs no project code, so it needs no trust. The daemon
 serves it (like every local language server) to root Otto users only: a
-teammate with `jenkins:Edit` gets the controller's linter on save and
+teammate with `ci:Edit` gets the controller's linter on save and
 nothing below; the status chip's tooltip says so. It answers:
 
 - **Structure** (also through `POST /ide/lsp/symbols`): a Declarative file
@@ -222,7 +229,7 @@ happened:
 | … · local checks only | A Scripted Pipeline: the controller's linter checks Declarative pipelines only |
 | … · can't validate | The controller refused or did not answer; the reason is in the tooltip |
 | Jenkins: choose controller | Several controllers, none chosen for this project |
-| Jenkins: no controller | None connected: add one on the Jenkins page |
+| Jenkins: no controller | None connected: add one on the CI page |
 | Jenkins: no access | The Otto account has no Jenkins permission |
 
 Jenkins' compile check for Scripted pipelines

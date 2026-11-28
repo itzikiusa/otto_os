@@ -160,15 +160,25 @@ anywhere else.
   favorites the dragged module at that slot). Hidden modules stay reachable
   with ⌘K. "Reset to default" clears order, hiding, folds, favorites and
   section order.
-- **Active item:**
-  - the `--accent-soft` tint (accent at 14%)
-  - `--text` at weight 600
-  - a 3 px `--accent` bar on the inline-start edge
-  - an `--accent-text` icon
-
-  The 3 px bar marks app-level place, so it belongs to the Navigator, Rail
-  and BottomNav only; rows inside a page use the tint and the bold title
-  (§4.1). Never use a solid fill or a non-accent colour for selection.
+- **Active item** (0.7.1 redesign): ONE selection look everywhere — the
+  raised neutral pill (`--sel-fill` + the `--sel-edge` shadow), `--text` at
+  weight 600. The Navigator adds a short accent bar inset at the
+  inline-start edge; list-pane rows, the Rail and the Side-panel strip use
+  the pill and the bold title alone (§4.1). Selection never rests on colour
+  alone and never reuses the hover fill.
+- **Group tints:** a Navigator / Rail icon takes its group's `--tint-<group>`
+  (`work`, `automate`, `build`, `infra`, `insight`; aliases of `--cat-*`).
+  Tints are for the glyph only, never for a label or a fill.
+- **Top and bottom:** the workspace switcher is the Navigator's first row (it
+  replaced the Workspaces section); the footer is one row — the user chip,
+  then Help, Customize and Settings as icon buttons.
+- **The Now block** (`shell/NavNow.svelte`) sits under the switcher: up to
+  three things waiting on the person (MCP approvals, sessions and threads that
+  ask, from the Triage Bar's own list) plus what runs, "+N more" opening the
+  Triage Bar. It renders **nothing** while nothing needs the person and
+  nothing runs, and its fold is per device. That is the one place the app
+  says "N need you": don't add a second count (the status bar dropped its
+  own); the collapsed strip shows the same number.
 - **The active row stays visible.** The Navigator scrolls it into view on
   every route change.
 - **⌘K "Go to"** commands are generated from `availableModules()`, with the

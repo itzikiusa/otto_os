@@ -23,7 +23,7 @@ export const PAGES = [
   'insights',
   'kubernetes',
   'containers',
-  'jenkins',
+  'ci',
   'settings/plugins',
   'product',
   'settings',
