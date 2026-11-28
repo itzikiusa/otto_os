@@ -203,9 +203,10 @@ test.describe('Desktop IDE — Java HotSwap (Apply code changes)', () => {
         await expect(status).toContainText('Terminated', { timeout: 15_000 });
         const alive = (): boolean => { try { process.kill(buildPid, 0); return true; } catch { return false; } };
         await expect.poll(alive, { timeout: 10_000, message: 'the rebuild outlived Stop' }).toBe(false);
-        // The cancelled Apply answers with an error; after a Stop it is not toasted.
+        // The cancelled Apply answers with an error; after a Stop it is not toasted. The badge
+        // reads Applying code changes until that call has settled, so Terminated above means
+        // its catch has already chosen whether to toast.
         await swap;
-        await page.waitForTimeout(300);
         await expect(page.getByText('Couldn’t apply code changes')).toHaveCount(0);
         await shot(page, `hotswap-stopped-${scheme}.png`);
       } finally {
