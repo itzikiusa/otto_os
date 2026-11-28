@@ -9,7 +9,9 @@
 //! `pipeline`). The `/jenkins/*` router (`http.rs`) is generic over
 //! [`JenkinsCtx`]; otto-server implements it in `modules/ctx_impls.rs`.
 pub mod actions;
+pub mod assist;
 pub mod builds;
+pub mod catalog;
 pub mod client;
 pub mod console;
 pub mod controllers;

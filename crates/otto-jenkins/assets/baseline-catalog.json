@@ -1,0 +1,1759 @@
+{
+  "origin": {
+    "kind": "baseline",
+    "name": "Otto's Jenkins sandbox",
+    "jenkins": "2.580.3",
+    "plugins": [
+      "workflow-aggregator:608.v67378e9d3db_1",
+      "pipeline-model-definition:2.2293.v6e7193cec599",
+      "pipeline-graph-view:1053.v9df19e6ceed2",
+      "pipeline-stage-view:2.41",
+      "pipeline-groovy-lib:822.vc95f70dea_db_7",
+      "workflow-multibranch:842.v3a_b_59b_57b_e6e",
+      "git:5.11.0",
+      "credentials-binding:728.v902a_273b_8947",
+      "plain-credentials:199.v9f8e1f741799",
+      "configuration-as-code:2151.va_012b_08f3cc4",
+      "matrix-auth:3.3",
+      "junit:1458.1460.vd53b_087eeb_2c",
+      "ws-cleanup:0.49",
+      "timestamper:1.30",
+      "job-dsl:3752.vb_199526b_20c3"
+    ]
+  },
+  "fetched_at": 1795872772,
+  "checked_at": 1795872772,
+  "fingerprint": "993e34ec054cce64",
+  "steps": [
+    {
+      "name": "archive",
+      "title": "Archive artifacts",
+      "doc": "Archives build output artifacts for later use. As of Jenkins 2.x, this step is deprecated in favor of the more configurable `archiveArtifacts`.",
+      "params": [
+        {
+          "name": "includes",
+          "ty": "String",
+          "required": true,
+          "doc": "Include artifacts matching this [Ant style pattern](https://ant.apache.org/manual/dirtasks.html#patterns). Use a comma separated list to add more than one expression."
+        },
+        {
+          "name": "excludes",
+          "ty": "String",
+          "doc": "Exclude artifacts matching this [Ant-style pattern](https://ant.apache.org/manual/dirtasks.html#patterns)."
+        }
+      ],
+      "node": true,
+      "advanced": true
+    },
+    {
+      "name": "archiveArtifacts",
+      "title": "Archive the artifacts",
+      "doc": "Archives the build artifacts (for example, distribution zip files or jar files) so that they can be downloaded later. Archived files will be accessible from the Jenkins webpage.\n\nNormally, Jenkins keeps artifacts for a build as long as a build log itself is kept, but if you don't need old artifacts and would rather save disk space, you can do so.\n\nNote that the Maven job type automatically archives any produced Maven artifacts. Any artifacts configured here will be archived on top of that. Automatic artifact archiving can be disabled under the advanced Maven options.\n\nThe [ Pipeline Snippet Generator ](https://www.jenkins.io/redirect/pipeline-snippet-generator) generates this example when all arguments are set to true (some arguments by default are true):\n```\narchiveArtifacts artifacts: '**/*.txt',\n                   allowEmptyArchive: true,\n                   fingerprint: true,\n                   onlyIfSuccessful: true\n\n\n```",
+      "params": [
+        {
+          "name": "artifacts",
+          "ty": "String",
+          "required": true,
+          "doc": "You can use wildcards like 'module/dist/**/*.zip'. See [ the includes attribute of Ant fileset ](https://ant.apache.org/manual/Types/fileset.html) for the exact format -- except that `\",\"` ( _comma_ ) is the only supported separator. The base directory is the workspace . You can only archive files that are located in your workspace."
+        },
+        {
+          "name": "allowEmptyArchive",
+          "ty": "boolean",
+          "doc": "Normally, a build fails if archiving returns zero artifacts. This option allows the archiving process to return nothing without failing the build. Instead, the build will simply throw a warning."
+        },
+        {
+          "name": "caseSensitive",
+          "ty": "boolean",
+          "doc": "Artifact archiver uses Ant `org.apache.tools.ant.DirectoryScanner` which by default is case sensitive. For instance, if the job produces *.hpi files, pattern \"**/*.HPI\" will fail to find them."
+        },
+        {
+          "name": "defaultExcludes",
+          "ty": "boolean"
+        },
+        {
+          "name": "excludes",
+          "ty": "String",
+          "doc": "Optionally specify the 'excludes' pattern, such as \"foo/bar/**/*\". Use \",\" to set a list of patterns. A file that matches this mask will not be archived even if it matches the mask specified in 'files to archive' section."
+        },
+        {
+          "name": "fingerprint",
+          "ty": "boolean"
+        },
+        {
+          "name": "followSymlinks",
+          "ty": "boolean",
+          "doc": "By disabling this option all symbolic links found in the workspace will be ignored."
+        },
+        {
+          "name": "onlyIfSuccessful",
+          "ty": "boolean"
+        }
+      ]
+    },
+    {
+      "name": "bat",
+      "title": "Windows Batch Script",
+      "params": [
+        {
+          "name": "script",
+          "ty": "String",
+          "required": true,
+          "doc": "Executes a Batch script. Multiple lines allowed. When using the `returnStdout` flag, you probably wish to prefix this with `@`, lest the command itself be included in the output."
+        },
+        {
+          "name": "encoding",
+          "ty": "String",
+          "doc": "Encoding of process output. In the case of `returnStdout`, applies to the return value of this step; otherwise, or always for standard error, controls how text is copied to the build log. If unspecified, uses the system default encoding of the node on which the step is run. If there is any expectation that process output might include non-ASCII characters, it is best to specify the encoding explic…"
+        },
+        {
+          "name": "label",
+          "ty": "String",
+          "doc": "Label to be displayed in the pipeline step view and blue ocean details for the step instead of the step type. So the view is more meaningful and domain specific instead of technical."
+        },
+        {
+          "name": "returnStatus",
+          "ty": "boolean",
+          "doc": "Normally, a script which exits with a nonzero status code will cause the step to fail with an exception. If this option is checked, the return value of the step will instead be the status code. You may then compare it to zero, for example."
+        },
+        {
+          "name": "returnStdout",
+          "ty": "boolean",
+          "doc": "If checked, standard output from the task is returned as the step value as a `String`, rather than being printed to the build log. (Standard error, if any, will still be printed to the log.) You will often want to call `.trim()` on the result to strip off a trailing newline."
+        }
+      ],
+      "node": true
+    },
+    {
+      "name": "build",
+      "title": "Build a job",
+      "doc": "Trigger a new build for a given job.\n\nUse the [Pipeline Snippet Generator](https://www.jenkins.io/redirect/pipeline-snippet-generator) to generate a sample pipeline script for the build step.",
+      "params": [
+        {
+          "name": "job",
+          "ty": "String",
+          "required": true,
+          "doc": "Name of a downstream job to build. May be another Pipeline job, but more commonly a freestyle or other project. Use a simple name if the job is in the same folder as this upstream Pipeline job; otherwise can use relative paths like `../sister-folder/downstream` or absolute paths like `/top-level-folder/nested-folder/downstream`."
+        },
+        {
+          "name": "parameters",
+          "ty": "List",
+          "doc": "A list of parameters to pass to the downstream job. When passing secrets to downstream jobs, prefer credentials parameters over password parameters. See [the documentation](https://plugins.jenkins.io/pipeline-build-step/) for details."
+        },
+        {
+          "name": "propagate",
+          "ty": "boolean",
+          "doc": "If enabled (default state), then the result of this step is that of the downstream build (e.g., success, unstable, failure, not built, or aborted). If disabled, then this step succeeds even if the downstream build is unstable, failed, etc.; use the `result` property of the return value as needed."
+        },
+        {
+          "name": "quietPeriod",
+          "ty": "int",
+          "doc": "Optional alternate quiet period (in seconds) before building. If unset, defaults to the quiet period defined by the downstream project (or finally to the system-wide default quiet period)."
+        },
+        {
+          "name": "wait",
+          "ty": "boolean",
+          "doc": "If true, the pipeline will wait for the result of the build step before jumping to the next step. Defaults to true."
+        },
+        {
+          "name": "waitForStart",
+          "ty": "boolean",
+          "doc": "If true, the pipeline will wait for the downstream build to start before jumping to the next step. Defaults to false. Overrides the value of `wait`."
+        }
+      ]
+    },
+    {
+      "name": "catchError",
+      "title": "Catch error and set build result to failure",
+      "doc": "If the body throws an exception, mark the build as a failure, but nonetheless continue to execute the Pipeline from the statement following the `catchError` step. The behavior of the step when an exception is thrown can be configured to print a message, set a build result other than failure, change the stage result, or ignore certain kinds of exceptions that are used to interrupt the build.\n\nThis step is most useful when used in Declarative Pipeline or with the options to set the stage result or ignore build interruptions. Otherwise, consider using plain `try`-`catch`(-`finally`) blocks. It is also useful when using certain post-build actions (notifiers) originally defined for freestyle projects which pay attention to the result of the ongoing build.\n\n```\n\nnode {\n    catchError {\n        sh 'might fail'\n    }\n    step([$class: 'Mailer', recipients: 'admin@somewhere'])\n}\n\n```\n\nIf the shell step fails, the Pipeline build’s status will be set to failed, so that the subsequent mail step will see that this build is failed. In the case of the mail sender, this means that it will send mail. (It may also send mail if this build _succeeded_ but previous ones failed, and so on.) Even in that case, this step can be replaced by the following idiom:\n\n```\n\nnode {\n    try {\n        sh 'might fail'\n    } catch (err) {\n        echo \"Caught: ${err}\"\n        currentBuild.result = 'FAILURE'\n    }\n    step([$class: 'Mailer', recipients: 'admin@somewhere'])\n}\n\n```\n\nFor other cases, plain `try`-`catch`(-`finally`) blocks may be used:\n\n```\n\nnode {\n    sh './set-up.sh'\n    try {\n        sh 'might fail'\n        echo 'Succeeded!'\n    } catch (err) {\n        echo \"Failed: ${err}\"\n    } finally {\n        sh './tear-down.sh'\n    }\n    echo 'Printed whether above succeeded or failed.'\n}\n// …and the pipeline as a whole succeeds\n\n```\n\nSee [this document](https://github.com/jenkinsci/workflow-basic-steps-plugin/blob/master/CORE-STEPS.md#interacting-with-build-status) for background.",
+      "params": [
+        {
+          "name": "buildResult",
+          "ty": "String",
+          "doc": "If an error is caught, the overall build result will be set to this value. Note that the build result can only get worse, so you cannot change the result to `SUCCESS` if the current result is `UNSTABLE` or worse. Use `SUCCESS` or `null` to keep the build result from being set when an error is caught."
+        },
+        {
+          "name": "catchInterruptions",
+          "ty": "boolean",
+          "doc": "If true, certain types of exceptions that are used to interrupt the flow of execution for Pipelines will be caught and handled by the step. If false, those types of exceptions will be caught and immediately rethrown. Examples of these types of exceptions include those thrown when a build is manually aborted through the UI and those thrown by the `timeout` step. Defaults to true."
+        },
+        {
+          "name": "message",
+          "ty": "String",
+          "doc": "A message that will be logged to the console if an error is caught. If the stage result is specified, the message will also be associated with that result and may be shown in visualizations."
+        },
+        {
+          "name": "stageResult",
+          "ty": "String",
+          "doc": "If an error is caught, the stage result will be set to this value. If a message was specified, the message will be associated with this result. Use `SUCCESS` or `null` to keep the stage result from being set when an error is caught."
+        }
+      ],
+      "block": true
+    },
+    {
+      "name": "checkout",
+      "title": "Check out from version control",
+      "params": [
+        {
+          "name": "scm",
+          "ty": "List",
+          "required": true
+        },
+        {
+          "name": "changelog",
+          "ty": "boolean",
+          "doc": "Enable or Disable 'Include in changelog':"
+        },
+        {
+          "name": "poll",
+          "ty": "boolean",
+          "doc": "Enable or Disable 'Include in polling'"
+        }
+      ],
+      "node": true
+    },
+    {
+      "name": "cleanWs",
+      "title": "Delete workspace when build is done",
+      "params": [
+        {
+          "name": "cleanWhenAborted",
+          "ty": "boolean"
+        },
+        {
+          "name": "cleanWhenFailure",
+          "ty": "boolean"
+        },
+        {
+          "name": "cleanWhenNotBuilt",
+          "ty": "boolean"
+        },
+        {
+          "name": "cleanWhenSuccess",
+          "ty": "boolean"
+        },
+        {
+          "name": "cleanWhenUnstable",
+          "ty": "boolean"
+        },
+        {
+          "name": "cleanupMatrixParent",
+          "ty": "boolean"
+        },
+        {
+          "name": "deleteDirs",
+          "ty": "boolean"
+        },
+        {
+          "name": "disableDeferredWipeout",
+          "ty": "boolean"
+        },
+        {
+          "name": "externalDelete",
+          "ty": "String"
+        },
+        {
+          "name": "notFailBuild",
+          "ty": "boolean"
+        },
+        {
+          "name": "patterns",
+          "ty": "List"
+        },
+        {
+          "name": "skipWhenFailed",
+          "ty": "boolean"
+        }
+      ]
+    },
+    {
+      "name": "deleteDir",
+      "title": "Recursively delete the current directory from the workspace",
+      "doc": "Recursively deletes the current directory and its contents. Symbolic links and junctions will not be followed but will be removed. To delete a specific directory of a workspace wrap the `deleteDir` step in a `dir` step.",
+      "node": true
+    },
+    {
+      "name": "dir",
+      "title": "Change current directory",
+      "doc": "Change current directory. Any step inside the `dir` block will use this directory as current and any relative path will use it as base path.",
+      "params": [
+        {
+          "name": "path",
+          "ty": "String",
+          "required": true,
+          "doc": "The relative path of the directory in the workspace to use as a new working directory."
+        }
+      ],
+      "block": true,
+      "node": true
+    },
+    {
+      "name": "echo",
+      "title": "Print Message",
+      "params": [
+        {
+          "name": "message",
+          "ty": "String",
+          "required": true,
+          "doc": "The message to write to the console output."
+        }
+      ]
+    },
+    {
+      "name": "envVarsForTool",
+      "title": "Fetches the environment variables for a given tool in a list of 'FOO=bar' strings suitable for the withEnv step.",
+      "params": [
+        {
+          "name": "toolId",
+          "ty": "String",
+          "required": true
+        },
+        {
+          "name": "toolVersion",
+          "ty": "String",
+          "required": true
+        }
+      ],
+      "advanced": true
+    },
+    {
+      "name": "error",
+      "title": "Error signal",
+      "doc": "Signals an error. Useful if you want to conditionally abort some part of your program. You can also just `throw new Exception()`, but this step will avoid printing a stack trace.",
+      "params": [
+        {
+          "name": "message",
+          "ty": "String",
+          "required": true,
+          "doc": "The message that will be logged to the console when an error is caught."
+        }
+      ]
+    },
+    {
+      "name": "fileExists",
+      "title": "Verify if file exists in workspace",
+      "doc": "Checks if the given file exists on the current node. Returns `true | false`. This step must be run inside a `node` context:\n\n```\n\n# Scripted Syntax\nnode {\n    if (fileExists('src/main/resources/index.html')) {\n        echo \"File src/main/resources/index.html found!\"\n    }\n}\n\n```\n\nWith the Declarative Syntax, it must be run in a stage with a defined agent (e.g. different than `agent none`):\n\n```\n\n# Declarative Syntax\nstage ('Check for existence of index.html') {\n    agent any # Could be a top-level directive or a stage level directive\n    steps {\n        script {\n            if (fileExists('src/main/resources/index.html')) {\n                echo \"File src/main/resources/index.html found!\"\n            }\n        }\n    }\n}\n\n```",
+      "params": [
+        {
+          "name": "file",
+          "ty": "String",
+          "required": true,
+          "doc": "Path to a file or a directory to verify its existence."
+        }
+      ],
+      "node": true
+    },
+    {
+      "name": "fingerprint",
+      "title": "Record fingerprints of files to track usage",
+      "doc": "Jenkins can record the 'fingerprint' of files (most often jar files) to keep track of where/when those files are produced and used. When you have inter-dependent projects on Jenkins, this allows you to quickly find out answers to questions like:\n\n-  I have `foo.jar` on my HDD but which build number of FOO did it come from?\n-  My BAR project depends on `foo.jar` from the FOO project.\n-\n\n-  Which build of `foo.jar` is used in BAR #51?\n-  Which build of BAR contains my bug fix to `foo.jar` #32?\n\nTo use this feature, all of the involved projects (not just the project in which a file is produced, but also the projects in which the file is used) need to use this and record fingerprints.\n\nSee [this document](https://www.jenkins.io/redirect/fingerprint) for more details.",
+      "params": [
+        {
+          "name": "targets",
+          "ty": "String",
+          "required": true,
+          "doc": "Can use wildcards like `module/dist/**/*.zip` (see the [ @includes of Ant fileset ](https://ant.apache.org/manual/Types/fileset.html) for the exact format). The base directory is the workspace ."
+        },
+        {
+          "name": "caseSensitive",
+          "ty": "boolean",
+          "doc": "Fingerprinter uses Ant `org.apache.tools.ant.DirectoryScanner` which by default is case sensitive. For instance, if the job produces *.hpi files, pattern \"**/*.HPI\" will fail to find them."
+        },
+        {
+          "name": "defaultExcludes",
+          "ty": "boolean"
+        },
+        {
+          "name": "excludes",
+          "ty": "String",
+          "doc": "Optionally specify the 'excludes' pattern, such as \"foo/bar/**/*\". Use \",\" to set a list of patterns. A file that matches this mask will not be fingerprinted even if it matches the mask specified in 'files to fingerprint' section."
+        }
+      ]
+    },
+    {
+      "name": "getContext",
+      "title": "Get contextual object from internal APIs",
+      "doc": "Obtains a contextual object as in `StepContext.get`; cf. `withContext`. Takes a single `type` argument. Example:\n\n```\ngetContext hudson.FilePath\n```\n\nFor use from trusted code, such as global libraries, which can manipulate internal Jenkins APIs.",
+      "params": [
+        {
+          "name": "type",
+          "ty": "Object",
+          "required": true
+        }
+      ],
+      "advanced": true
+    },
+    {
+      "name": "git",
+      "title": "Git",
+      "doc": "The `git` step performs a clone from the specified repository into a Pipeline workspace.\n\nUse the [Pipeline Syntax Snippet Generator](https://www.jenkins.io/redirect/pipeline-snippet-generator) to generate a sample pipeline script for the git step. More advanced checkout operations require the [`checkout` step with the `scmGit` parameter](https://www.jenkins.io/doc/pipeline/steps/params/scmgit/) rather than the `git` step. Examples of the `git` step include:\n\n- Git step with defaults\n- Git step with https and a specific branch\n- Git step with ssh and a private key credential\n- Git step with https and changelog disabled\n- Git step with git protocol and polling disabled\n\nSee the argument descriptions for more details.\n\nThe `git` step is a simplified shorthand for a subset of the more powerful [`checkout` step with the `scmGit` parameter](https://www.jenkins.io/doc/pipeline/steps/params/scmgit/):\n```\n\ncheckout scmGit(branches: [[name: 'main']],\n    userRemoteConfigs: [[url: 'https://git-server/user/repository.git']])\n\n```\n\n**NOTE:** The [`checkout` step with the scmGit parameter](https://www.jenkins.io/doc/pipeline/steps/params/scmgit/) is the **preferred SCM checkout method**. It provides significantly more functionality than the `git` step.\n\nUse the [Pipeline Syntax Snippet Generator](https://www.jenkins.io/redirect/pipeline-snippet-generator) to generate a sample pipeline script for the checkout step.\n\nThe [`checkout` step with the scmGit parameter](https://www.jenkins.io/doc/pipeline/steps/params/scmgit/) can be used in many cases where the `git` step cannot be used. Refer to the [git plugin documentation](https://plugins.jenkins.io/git/#plugin-content-extensions) for detailed descriptions of options available to the [`scmGit` parameter of the `checkout` step](https://www.jenkins.io/doc/pipeline/steps/params/scmgit/). For example, the `git` step does **not** support:\n\n- SHA-1 checkout\n- Tag checkout\n- Submodule checkout\n- Sparse checkout\n- Large file checkout (LFS)\n- Reference repositories\n- Branch merges\n- Repository tagging\n- Custom refspecs\n- Timeout configuration\n- Changelog calculation against a non-default reference\n- Stale branch pruning\n\n**Example: Git step with defaults**\n\nCheckout from the git plugin source repository using https protocol, no credentials, and the master branch.\n\nThe [Pipeline Syntax Snippet Generator](https://www.jenkins.io/redirect/pipeline-snippet-generator) generates this example:\n```\n\ngit 'https://github.com/jenkinsci/git-plugin.git'\n\n```\n\n**Example: Git step with https and a specific branch**\n\nCheckout from the Jenkins source repository using https protocol, no credentials, and a specific branch (stable-2.492). Note that this must be a local branch name like 'master' or 'develop'.\n\n**Branch names that are not supported by the `git` step**\n\n-  Remote branch names like 'origin/master' and 'origin/develop' are **not supported** as the branch argument\n- SHA-1 hashes are **not supported** as the branch argument\n- Tag n…",
+      "params": [
+        {
+          "name": "url",
+          "ty": "String",
+          "required": true,
+          "doc": "URL of the repository to be checked out in the workspace. Required parameter."
+        },
+        {
+          "name": "branch",
+          "ty": "String",
+          "doc": "Branch to be checked out in the workspace. Default is '`master`'."
+        },
+        {
+          "name": "changelog",
+          "ty": "boolean",
+          "doc": "Compute changelog for this job. Default is '`true`'."
+        },
+        {
+          "name": "credentialsId",
+          "ty": "String",
+          "doc": "Identifier of the credential used to access the remote git repository. Default is '<empty>'."
+        },
+        {
+          "name": "poll",
+          "ty": "boolean",
+          "doc": "Poll remote repository for changes. Default is '`true`'."
+        }
+      ],
+      "node": true
+    },
+    {
+      "name": "hideFromView",
+      "title": "Hide from View",
+      "block": true
+    },
+    {
+      "name": "input",
+      "title": "Wait for interactive input",
+      "doc": "This step pauses Pipeline execution and allows the user to interact and control the flow of the build. Only a basic \"proceed\" or \"abort\" option is provided in the stage view.\n\nYou can optionally request information back, hence the name of the step. The parameter entry screen can be accessed via a link at the bottom of the build console log or via link in the sidebar for a build.",
+      "params": [
+        {
+          "name": "message",
+          "ty": "String",
+          "required": true,
+          "doc": "This parameter gives a prompt which will be shown to a human:\n```\n    Ready to go?\n    Proceed or Abort"
+        },
+        {
+          "name": "cancel",
+          "ty": "String",
+          "doc": "You can customize the text for the \"abort\" button to better match the context."
+        },
+        {
+          "name": "id",
+          "ty": "String",
+          "doc": "Every `input` step has an unique identifier. It is used in the generated URL to proceed or abort."
+        },
+        {
+          "name": "ok",
+          "ty": "String",
+          "doc": "You can customize the text for the \"proceed\" button to better match the context."
+        },
+        {
+          "name": "parameters",
+          "ty": "List",
+          "doc": "Request that the submitter specify one or more parameter values when approving. If just one parameter is listed, its value will become the value of the `input` step. If multiple parameters are listed, the return value will be a map keyed by the parameter names. If parameters are not requested, the step returns nothing if approved."
+        },
+        {
+          "name": "submitter",
+          "ty": "String",
+          "doc": "User IDs and/or _external_ group names of person or people permitted to respond to the input, separated by ','. Spaces will be trimmed. This means that \"alice, bob, blah \" is the same as \"alice,bob,blah\"."
+        },
+        {
+          "name": "submitterParameter",
+          "ty": "String",
+          "doc": "If specified, this is the name of the return value that will contain the ID of the user that approves this input. The return value will be handled in a fashion similar to the `parameters` value."
+        }
+      ]
+    },
+    {
+      "name": "isUnix",
+      "title": "Checks if running on a Unix-like node",
+      "doc": "Returns true if enclosing `node` is running on a Unix-like system (such as Linux or Mac OS X), false if Windows."
+    },
+    {
+      "name": "jobDsl",
+      "title": "Process Job DSLs",
+      "params": [
+        {
+          "name": "additionalClasspath",
+          "ty": "String",
+          "doc": "Newline separated list of additional classpath entries for the Job DSL scripts. All entries must be relative to the workspace root, e.g. _build/classes/main_. Supports Ant-style patterns like _lib/*.jar_."
+        },
+        {
+          "name": "additionalParameters",
+          "ty": "Object"
+        },
+        {
+          "name": "failOnMissingPlugin",
+          "ty": "boolean",
+          "doc": "If checked, the build will be marked as failed if a plugin must be installed or updated to support all features used in the DSL scripts. If not checked, the build will be marked as unstable instead."
+        },
+        {
+          "name": "failOnSeedCollision",
+          "ty": "boolean",
+          "doc": "Fail build if generated item(s) have the same name as existing items already managed by another seed job. By default, this plugin will always regenerate all jobs and views, thus updating previously generated jobs and views even if managed by another seed job. Check this box if you wish to fail the job if a generated item name collision is detected."
+        },
+        {
+          "name": "ignoreExisting",
+          "ty": "boolean",
+          "doc": "Ignore previously generated jobs and views. By default, this plugin will always regenerate all jobs and views, thus updating previously generated jobs and views. Check this box if you wish to leave previous jobs and views as is."
+        },
+        {
+          "name": "ignoreMissingFiles",
+          "ty": "boolean",
+          "doc": "Ignore missing DSL scripts. If not checked, the build step will fail if a configured script is missing or if a wildcard does not match any files."
+        },
+        {
+          "name": "lookupStrategy",
+          "ty": "Object",
+          "doc": "Determines how relative job names in DSL scripts are interpreted. You will only see a difference when the seed job is located in a [folder](https://plugins.jenkins.io/cloudbees-folder/)."
+        },
+        {
+          "name": "removedConfigFilesAction",
+          "ty": "Object",
+          "doc": "Specifies what to do when previously generated config files are not referenced anymore."
+        },
+        {
+          "name": "removedJobAction",
+          "ty": "Object",
+          "doc": "Specifies what to do when a previously generated job is not referenced anymore."
+        },
+        {
+          "name": "removedViewAction",
+          "ty": "Object",
+          "doc": "Specifies what to do when a previously generated view is not referenced anymore."
+        },
+        {
+          "name": "sandbox",
+          "ty": "boolean",
+          "doc": "If checked, runs the DSL scripts in a sandbox with limited abilities. You will also need to configure this job to run with the identity of a particular user. If unchecked, and you are not a Jenkins administrator, you will need to wait for an administrator to approve the scripts."
+        },
+        {
+          "name": "scriptText",
+          "ty": "String",
+          "doc": "DSL Script, which is groovy code. Look at [documentation](https://github.com/jenkinsci/job-dsl-plugin) for details on the syntax."
+        },
+        {
+          "name": "targets",
+          "ty": "String",
+          "doc": "Newline separated list of DSL scripts, located in the Workspace. Can use wildcards like 'jobs/**/*.groovy'. See [the @includes of Ant fileset](http://ant.apache.org/manual/Types/fileset.html) for the exact format."
+        },
+        {
+          "name": "unstableOnDeprecation",
+          "ty": "boolean",
+          "doc": "If checked, marks the build as unstable when using deprecated features. If not checked, a warning will be printed to the build log only."
+        },
+        {
+          "name": "useScriptText",
+          "ty": "boolean"
+        }
+      ]
+    },
+    {
+      "name": "junit",
+      "title": "Archive JUnit-formatted test results",
+      "doc": "Jenkins understands the JUnit test report XML format (which is also used by TestNG). When this option is configured, Jenkins can provide useful information about test results, such as historical test result trends, a web UI for viewing test reports, tracking failures, and so on.\n\nTo use this feature, first set up your build to run tests, then specify the path to JUnit XML files in the [Ant glob syntax](http://ant.apache.org/manual/Types/fileset.html), such as `**/build/test-reports/*.xml`. Be sure not to include any non-report files into this pattern. You can specify multiple patterns of files separated by commas.",
+      "params": [
+        {
+          "name": "testResults",
+          "ty": "String",
+          "required": true
+        },
+        {
+          "name": "allowEmptyResults",
+          "ty": "boolean",
+          "doc": "If checked, the default behavior of failing a build on missing test result files or empty test results is changed to not affect the status of the build. Please note that this setting make it harder to spot misconfigured jobs or build failures where the test tool does not exit with an error code when not producing test report files."
+        },
+        {
+          "name": "archiveAttachments",
+          "ty": "boolean",
+          "doc": "Archives the files that tests attach with `TestReporter.publishFile` (JUnit 5.12 or later) to Open Test Reporting reports, so they can be opened from the page of each test. They are archived like build artifacts, under `test-attachments/`, so they are stored by the configured artifact manager (for example in cloud storage) and removed together with the build."
+        },
+        {
+          "name": "checksName",
+          "ty": "String",
+          "doc": "If provided, and publishing checks enabled, the plugin will use this name when publishing results to corresponding SCM hosting platforms. If not, a default including the current stage / branch names will be used."
+        },
+        {
+          "name": "healthScaleFactor",
+          "ty": "double",
+          "doc": "The amplification factor to apply to test failures when computing the test result contribution to the build health score."
+        },
+        {
+          "name": "keepLongStdio",
+          "ty": "boolean",
+          "doc": "If checked, any standard output or error from a test suite will be retained in the test results after the build completes. (This refers only to additional messages printed to console, not to a failure stack trace.) Such output is always kept if the test failed, but by default lengthy output from passing tests is truncated to save space. Check this option if you need to see every log message from e…"
+        },
+        {
+          "name": "keepProperties",
+          "ty": "boolean"
+        },
+        {
+          "name": "keepTestNames",
+          "ty": "boolean"
+        },
+        {
+          "name": "skipMarkingBuildUnstable",
+          "ty": "boolean",
+          "doc": "If this option is unchecked, then the plugin will mark the build as unstable when it finds at least 1 test failure. If this option is checked, then the build will still be successful even if there are test failures reported. The corresponding pipeline node (and stage) will still be marked as unstable in case of test failure, unless `skipMarkingStageUnstable` is also set."
+        },
+        {
+          "name": "skipMarkingStageUnstable",
+          "ty": "boolean",
+          "doc": "If this option is unchecked, then the plugin will mark the pipeline node (and stage) as unstable when it finds at least 1 test failure. If this option is checked, then the test failures will still be reported, but no warning is attached to the pipeline node, so neither the stage nor the build will be marked as unstable. This effectively implies `skipMarkingBuildUnstable` as well."
+        },
+        {
+          "name": "skipOldReports",
+          "ty": "boolean"
+        },
+        {
+          "name": "skipPublishingChecks",
+          "ty": "boolean",
+          "doc": "If this option is unchecked, then the plugin automatically publishes the test results to corresponding SCM hosting platforms. For example, if you are using this feature for a GitHub organization project, the warnings will be published to GitHub through the Checks API. If this operation slows down your build, or you don't want to publish the warnings to SCM platforms, you can use this option to dea…"
+        },
+        {
+          "name": "stdioRetention",
+          "ty": "String"
+        },
+        {
+          "name": "testDataPublishers",
+          "ty": "List"
+        }
+      ],
+      "node": true
+    },
+    {
+      "name": "library",
+      "title": "Load a library on the fly",
+      "doc": "Load a library dynamically rather than using `@Library` syntax. You may use global variables defined in the library thereafter:\n\n```\n\nlibrary 'mylib@master'\nusefulFunction()\n\n```\n\nYou may also load classes defined in the library by selecting their fully-qualified names like properties on the return value of this step, then call static methods or call constructors as if they were a method named `new`:\n\n```\n\ndef utils = library('mylib').com.mycorp.jenkins.Utils.new(this)\nutils.handyStuff()\n\n```",
+      "params": [
+        {
+          "name": "identifier",
+          "ty": "String",
+          "required": true,
+          "doc": "A library name to load. Should normally match that of a predefined library. You can append a version after `@`. You may instead define a library inline here."
+        },
+        {
+          "name": "changelog",
+          "ty": "boolean",
+          "doc": "Whether to include any changes in the library in the recent changes of jobs using the library. Defaults to including the changes."
+        },
+        {
+          "name": "retriever",
+          "ty": "List"
+        }
+      ]
+    },
+    {
+      "name": "libraryResource",
+      "title": "Load a resource file from a library",
+      "doc": "Reads a resource from a library and returns its content as a plain string.",
+      "params": [
+        {
+          "name": "resource",
+          "ty": "String",
+          "required": true,
+          "doc": "Relative (`/`-separated) path to a resource in a library's `/resources` folder."
+        },
+        {
+          "name": "encoding",
+          "ty": "String",
+          "doc": "The encoding to use when reading the resource. If left blank, the platform default encoding will be used. Binary files can be read into a Base64-encoded string by specifying \"Base64\" as the encoding."
+        }
+      ]
+    },
+    {
+      "name": "load",
+      "title": "Evaluate a Groovy source file into the Pipeline script",
+      "doc": "Takes a filename in the workspace and runs it as Groovy source text.\n\nThe loaded file can contain statements at top level or just load and run a closure. For example:\n\n```\n\n    def pipeline\n    node('agent') {\n        pipeline = load 'pipeline.groovy'\n        pipeline.functionA()\n    }\n    pipeline.functionB()\n\n```\n\nWhere `pipeline.groovy` defines functionA and functionB functions (among others) before ending with `return this;`",
+      "params": [
+        {
+          "name": "path",
+          "ty": "String",
+          "required": true,
+          "doc": "Current directory (`pwd()`) relative path to the Groovy file to load."
+        }
+      ],
+      "node": true
+    },
+    {
+      "name": "mail",
+      "title": "Mail",
+      "doc": "Simple step for sending email.",
+      "params": [
+        {
+          "name": "subject",
+          "ty": "String",
+          "required": true,
+          "doc": "Email subject line."
+        },
+        {
+          "name": "body",
+          "ty": "String",
+          "required": true,
+          "doc": "Email body."
+        },
+        {
+          "name": "bcc",
+          "ty": "String",
+          "doc": "BCC email address list. Comma separated list of email addresses."
+        },
+        {
+          "name": "cc",
+          "ty": "String",
+          "doc": "CC email address list. Comma separated list of email addresses."
+        },
+        {
+          "name": "charset",
+          "ty": "String",
+          "doc": "Email body character encoding. Defaults to `UTF-8`"
+        },
+        {
+          "name": "from",
+          "ty": "String",
+          "doc": "From email address. Defaults to the admin address globally configured for the Jenkins instance."
+        },
+        {
+          "name": "mimeType",
+          "ty": "String",
+          "doc": "Email body MIME type. Defaults to `text/plain`."
+        },
+        {
+          "name": "replyTo",
+          "ty": "String",
+          "doc": "Reply-To email address. Defaults to the admin address globally configured for the Jenkins instance."
+        },
+        {
+          "name": "to",
+          "ty": "String",
+          "doc": "To email address list. Comma separated list of email addresses."
+        }
+      ]
+    },
+    {
+      "name": "milestone",
+      "title": "The milestone step forces all builds to go through in order",
+      "doc": "By default, Pipeline builds can run concurrently.\n\nThe milestone step forces all builds to go through in order, so an older build will never be allowed pass a milestone (it is aborted) if a newer build already passed it.\n\nIn general this step grants:\n\n- Builds pass milestones in order (taking the build number as sorter field).\n- Older builds will not proceed (they are aborted) if a newer one already passed the milestone.\n- When a build passes a milestone, any older build that passed the previous milestone but not this one is aborted.\n- Once a build passes the milestone, it will never be aborted by a newer build that didn't pass the milestone yet.",
+      "params": [
+        {
+          "name": "ordinal",
+          "ty": "int",
+          "required": true,
+          "doc": "An optional ordinal for the milestone. It is autogenerated if not explicitly set."
+        },
+        {
+          "name": "label",
+          "ty": "String",
+          "doc": "A label for the milestone. It's shown in the build log metadata."
+        },
+        {
+          "name": "unsafe",
+          "ty": "boolean",
+          "doc": "An optional flag to allow unsafe execution of the milestone step. **Do not set unless you understand the risks.**"
+        }
+      ]
+    },
+    {
+      "name": "node",
+      "title": "Allocate node",
+      "doc": "Allocates an executor on a node (typically a build agent) and runs further code in the context of a workspace on that agent.",
+      "params": [
+        {
+          "name": "label",
+          "ty": "String",
+          "required": true,
+          "doc": "Computer name, label name, or any other label expression like `linux && 64bit` to restrict where this step builds. May be left blank, in which case any available executor is taken."
+        }
+      ],
+      "block": true
+    },
+    {
+      "name": "parallel",
+      "title": "Execute in parallel"
+    },
+    {
+      "name": "powershell",
+      "title": "Windows PowerShell Script",
+      "params": [
+        {
+          "name": "script",
+          "ty": "String",
+          "required": true,
+          "doc": "Executes a Windows PowerShell script (version 3 or later). Multiple lines allowed."
+        },
+        {
+          "name": "encoding",
+          "ty": "String",
+          "doc": "Encoding of process output. In the case of `returnStdout`, applies to the return value of this step; otherwise, or always for standard error, controls how text is copied to the build log. If unspecified, uses the system default encoding of the node on which the step is run. If there is any expectation that process output might include non-ASCII characters, it is best to specify the encoding explic…"
+        },
+        {
+          "name": "label",
+          "ty": "String",
+          "doc": "Label to be displayed in the pipeline step view and blue ocean details for the step instead of the step type. So the view is more meaningful and domain specific instead of technical."
+        },
+        {
+          "name": "returnStatus",
+          "ty": "boolean",
+          "doc": "Normally, a script which exits with a nonzero status code will cause the step to fail with an exception. If this option is checked, the return value of the step will instead be the status code. You may then compare it to zero, for example."
+        },
+        {
+          "name": "returnStdout",
+          "ty": "boolean",
+          "doc": "If checked, standard output from the task is returned as the step value as a `String`, rather than being printed to the build log. (Standard error, if any, will still be printed to the log.) You will often want to call `.trim()` on the result to strip off a trailing newline."
+        }
+      ],
+      "node": true
+    },
+    {
+      "name": "properties",
+      "title": "Set job properties",
+      "doc": "Updates the properties of the job which runs this step. Mainly useful from multibranch Pipelines, so that `Jenkinsfile` itself can encode what would otherwise be static job configuration. Existing properties set through the Jenkins UI for non-multibranch Pipelines will be preserved.",
+      "params": [
+        {
+          "name": "properties",
+          "ty": "List",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "publishChecks",
+      "title": "Publish customized checks to SCM platforms",
+      "params": [
+        {
+          "name": "actions",
+          "ty": "List"
+        },
+        {
+          "name": "annotations",
+          "ty": "List"
+        },
+        {
+          "name": "conclusion",
+          "ty": "Object",
+          "doc": "The conclusion of the check, can be \"ACTION_REQUIRED\", \"SKIPPED\", \"CANCELED\", \"TIME_OUT\", \"FAILURE\", \"NEUTRAL\", \"SUCCESS\" or \"NONE\". By default, \"SUCCESS\" will be used. When providing the conclusion other than \"NONE\", please make sure the status is \"COMPLETED\"."
+        },
+        {
+          "name": "detailsURL",
+          "ty": "String",
+          "doc": "The URL of the site where full details can be found. When providing this parameter, make sure it is http or https scheme."
+        },
+        {
+          "name": "name",
+          "ty": "String",
+          "doc": "Name or identifier of the check."
+        },
+        {
+          "name": "status",
+          "ty": "Object",
+          "doc": "The status of the check, can be \"QUEUED\", \"IN_PROGRESS\", or \"COMPLETED\". By default, \"COMPLETED\" will be used."
+        },
+        {
+          "name": "summary",
+          "ty": "String",
+          "doc": "The summary of the check run. This field supports Markdown."
+        },
+        {
+          "name": "text",
+          "ty": "String",
+          "doc": "The details of the check. This parameter supports Markdown."
+        },
+        {
+          "name": "title",
+          "ty": "String",
+          "doc": "The title of the check run."
+        }
+      ]
+    },
+    {
+      "name": "pwd",
+      "title": "Determine current directory",
+      "doc": "Returns the current directory path as a string.",
+      "params": [
+        {
+          "name": "tmp",
+          "ty": "boolean",
+          "doc": "If selected, return a temporary directory associated with the current directory path rather than the directory path itself. The return value is different for each current directory. No two directories share the same temporary directory. This is an appropriate place to put temporary files which should not clutter a source checkout; local repositories or caches; etc. Defaults to false."
+        }
+      ],
+      "node": true
+    },
+    {
+      "name": "pwsh",
+      "title": "PowerShell Core Script",
+      "params": [
+        {
+          "name": "script",
+          "ty": "String",
+          "required": true,
+          "doc": "Executes a PowerShell script. Multiple lines allowed. This plugin supports PowerShell Core 6+."
+        },
+        {
+          "name": "encoding",
+          "ty": "String",
+          "doc": "Encoding of process output. In the case of `returnStdout`, applies to the return value of this step; otherwise, or always for standard error, controls how text is copied to the build log. If unspecified, uses the system default encoding of the node on which the step is run. If there is any expectation that process output might include non-ASCII characters, it is best to specify the encoding explic…"
+        },
+        {
+          "name": "label",
+          "ty": "String",
+          "doc": "Label to be displayed in the pipeline step view and blue ocean details for the step instead of the step type. So the view is more meaningful and domain specific instead of technical."
+        },
+        {
+          "name": "returnStatus",
+          "ty": "boolean",
+          "doc": "Normally, a script which exits with a nonzero status code will cause the step to fail with an exception. If this option is checked, the return value of the step will instead be the status code. You may then compare it to zero, for example."
+        },
+        {
+          "name": "returnStdout",
+          "ty": "boolean",
+          "doc": "If checked, standard output from the task is returned as the step value as a `String`, rather than being printed to the build log. (Standard error, if any, will still be printed to the log.) You will often want to call `.trim()` on the result to strip off a trailing newline."
+        }
+      ],
+      "node": true
+    },
+    {
+      "name": "readFile",
+      "title": "Read file from workspace",
+      "doc": "Reads a file from a relative path (with root in current directory, usually workspace) and returns its content as a plain string.",
+      "params": [
+        {
+          "name": "file",
+          "ty": "String",
+          "required": true,
+          "doc": "Relative (`/`-separated) path to file within a workspace to read."
+        },
+        {
+          "name": "encoding",
+          "ty": "String",
+          "doc": "The encoding to use when reading the file. If left blank, the platform default encoding will be used. Binary files can be read into a Base64-encoded string by specifying \"Base64\" as the encoding."
+        }
+      ],
+      "node": true
+    },
+    {
+      "name": "readScmFile",
+      "title": "Read file from SCM",
+      "doc": "Loads a (text) file from an SCM repository and returns the contents. Unlike `readFile` this does not require a local checkout or even an agent. Unlike `readTrusted` this does not presume anything about where the Pipeline script came from and does not check whether a trusted user committed changes to the file.",
+      "params": [
+        {
+          "name": "scm",
+          "ty": "List",
+          "required": true,
+          "doc": "The source control system to use. You need only be concerned with repository location and authentication; any traits/behaviors may be omitted. The `id` if specified may also be omitted."
+        },
+        {
+          "name": "version",
+          "ty": "String",
+          "required": true,
+          "doc": "The version of files to load. Could be a branch or tag name, commit hash, etc., according to the SCM."
+        },
+        {
+          "name": "path",
+          "ty": "String",
+          "required": true,
+          "doc": "The relative path from the repository root, like `directory/file.yaml`."
+        }
+      ]
+    },
+    {
+      "name": "readTrusted",
+      "title": "Read trusted file from SCM",
+      "doc": "From a multibranch Pipeline project, reads a file from the associated SCM and returns its contents. Unlike the `readFile` step, no workspace is required. If the associated branch is not trusted, yet the file has been modified from its trusted version, an error is thrown. Thus this step is useful for loading scripts or other files which might otherwise be used to run malicious commands. Like `checkout scm`, as a convenience it may also be used from a standalone project configured with _Pipeline from SCM_, in which case there is no security aspect.",
+      "params": [
+        {
+          "name": "path",
+          "ty": "String",
+          "required": true,
+          "doc": "Relative (slash-separated) path to the file from the SCM root. Thus `readTrusted 'subdir/file'` is similar to `node {checkout scm; readFile 'subdir/file'}`."
+        }
+      ]
+    },
+    {
+      "name": "resolveScm",
+      "title": "Resolves an SCM from an SCM Source and a list of candidate target branch names",
+      "doc": "When you have a multi-branch pipeline that checks out other sibling repositories, you may want to check out the matching branch from that sibling repository (assuming it exists) but fall back to the main branch if there is no matching branch.\n\nThis step lets you create a branch in the primary repository and then when you need downstream / upstream changes in the sibling repository you can just create a matching branch and it will be resolved automatically. For example:\n```\n// checkout the main source\ndir('main'){\n    // this will checkout the source repository that is driving the multi-branch pipeline\n    checkout scm\n}\n// now checkout the tests\ndir('tests'){\n    // this will check if there is a branch with the same name as the current branch in\n    // https://example.com/example.git and use that for the checkout, but if there is no\n    // branch with the same name it will fall back to the master branch\n    checkout resolveScm(source: git('https://example.com/example.git'), targets: [BRANCH_NAME,'master']\n}\n// rest of pipeline\n\n```\n\nThe return value is the resolved SCM instance (or `null` if ignoring errors). Where the SCM implementation supports it, the SCM instance will be pinned to the current head revision of the resolved branch. This can be useful if, for example, you want to check out the resolved branch on multiple nodes because all the nodes will get the same revision.",
+      "params": [
+        {
+          "name": "source",
+          "ty": "List",
+          "required": true,
+          "doc": "The source repository from which to resolve the target branches."
+        },
+        {
+          "name": "targets",
+          "ty": "List",
+          "required": true,
+          "doc": "The branch names to try and resolve from the source, in order of preference."
+        },
+        {
+          "name": "ignoreErrors",
+          "ty": "boolean",
+          "doc": "When selected, the step will return `null` in the event that no matching branch can be resolved."
+        }
+      ]
+    },
+    {
+      "name": "retry",
+      "title": "Retry the body up to N times",
+      "doc": "Retry the block (up to N times) if any exception happens during its body execution. If an exception happens on the final attempt then it will lead to aborting the build (unless it is caught and processed somehow). User aborts of the build are _not_ caught.",
+      "params": [
+        {
+          "name": "count",
+          "ty": "int",
+          "required": true
+        },
+        {
+          "name": "conditions",
+          "ty": "List",
+          "doc": "Conditions under which the block should be retried. If none match, the block will fail. If there are no specified conditions, the block will always be retried except in case of user aborts."
+        }
+      ],
+      "block": true
+    },
+    {
+      "name": "script",
+      "title": "Run arbitrary Pipeline script",
+      "block": true
+    },
+    {
+      "name": "sh",
+      "title": "Shell Script",
+      "params": [
+        {
+          "name": "script",
+          "ty": "String",
+          "required": true,
+          "doc": "Runs a Bourne shell script, typically on a Unix node. Multiple lines are accepted."
+        },
+        {
+          "name": "encoding",
+          "ty": "String",
+          "doc": "Encoding of process output. In the case of `returnStdout`, applies to the return value of this step; otherwise, or always for standard error, controls how text is copied to the build log. If unspecified, uses the system default encoding of the node on which the step is run. If there is any expectation that process output might include non-ASCII characters, it is best to specify the encoding explic…"
+        },
+        {
+          "name": "label",
+          "ty": "String",
+          "doc": "Label to be displayed in the pipeline step view and blue ocean details for the step instead of the step type. So the view is more meaningful and domain specific instead of technical."
+        },
+        {
+          "name": "returnStatus",
+          "ty": "boolean",
+          "doc": "Normally, a script which exits with a nonzero status code will cause the step to fail with an exception. If this option is checked, the return value of the step will instead be the status code. You may then compare it to zero, for example."
+        },
+        {
+          "name": "returnStdout",
+          "ty": "boolean",
+          "doc": "If checked, standard output from the task is returned as the step value as a `String`, rather than being printed to the build log. (Standard error, if any, will still be printed to the log.) You will often want to call `.trim()` on the result to strip off a trailing newline."
+        }
+      ],
+      "node": true
+    },
+    {
+      "name": "sleep",
+      "title": "Sleep",
+      "doc": "Simply pauses the Pipeline build until the given amount of time has expired. Equivalent to (on Unix) `sh 'sleep …'`. May be used to pause one branch of `parallel` while another proceeds.",
+      "params": [
+        {
+          "name": "time",
+          "ty": "int",
+          "required": true,
+          "doc": "The length of time for which the step will sleep."
+        },
+        {
+          "name": "unit",
+          "ty": "Object",
+          "doc": "The unit for the time parameter. Defaults to 'SECONDS' if not specified."
+        }
+      ]
+    },
+    {
+      "name": "stage",
+      "title": "Stage",
+      "doc": "Creates a labeled block.",
+      "params": [
+        {
+          "name": "name",
+          "ty": "String",
+          "required": true
+        },
+        {
+          "name": "concurrency",
+          "ty": "int"
+        }
+      ],
+      "block": true
+    },
+    {
+      "name": "stash",
+      "title": "Stash some files to be used later in the build",
+      "doc": "Saves a set of files for later use on any node/workspace in the same Pipeline run. By default, stashed files are discarded at the end of a pipeline run. Other plugins may change this behavior to preserve stashes for longer. For example, Declarative Pipeline includes a `preserveStashes()` option to allow stashes from a run to be retained and used if that run is restarted.\n\nStashes from one Pipeline run are not available in other runs, other Pipelines, or other jobs. If you want to persist artifacts for use outside of a single run, consider using [ `archiveArtifacts`](https://jenkins.io/doc/pipeline/steps/core/#archiveartifacts-archive-the-artifacts) instead. **Note** that the `stash` and `unstash` steps are designed for use with small files. For large data transfers, use the External Workspace Manager plugin, or use an external repository manager such as Nexus or Artifactory. This is because stashed files are archived in a compressed TAR, and with large files this demands considerable resources on the controller, particularly CPU time. There's not a hard stash size limit, but between 5-100 MB you should probably consider alternatives. If you use the Artifact Manager on S3 plugin, or another plugin with a remote atifact manager, you can use this step without affecting controller performance since stashes will be sent directly to S3 from the agent (and similarly for `unstash`).",
+      "params": [
+        {
+          "name": "name",
+          "ty": "String",
+          "required": true,
+          "doc": "Name of a stash. Should be a simple identifier akin to a job name."
+        },
+        {
+          "name": "allowEmpty",
+          "ty": "boolean",
+          "doc": "Create stash even if no files are included. If `false` (default), an error is raised when the stash does not contain files."
+        },
+        {
+          "name": "excludes",
+          "ty": "String",
+          "doc": "Optional set of [Ant-style exclude patterns](https://ant.apache.org/manual/dirtasks.html#patterns)."
+        },
+        {
+          "name": "includes",
+          "ty": "String",
+          "doc": "Optional set of [Ant-style include patterns](https://ant.apache.org/manual/dirtasks.html#patterns)."
+        },
+        {
+          "name": "useDefaultExcludes",
+          "ty": "boolean",
+          "doc": "If selected, use the default excludes from Ant - see [here](http://ant.apache.org/manual/dirtasks.html#defaultexcludes) for the list. Defaults to true."
+        }
+      ],
+      "node": true
+    },
+    {
+      "name": "step",
+      "title": "General Build Step",
+      "doc": "This is a special step that allows to call builders or post-build actions (as in freestyle or similar projects), in general \"build steps\". Just select the build step to call from the dropdown list and configure it as needed.\n\nNote that only Pipeline-compatible steps will be shown in the list.",
+      "params": [
+        {
+          "name": "delegate",
+          "ty": "List",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "timeout",
+      "title": "Enforce time limit",
+      "doc": "Executes the code inside the block with a determined time out limit. If the time limit is reached, an exception (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException) is thrown, which leads to aborting the build (unless it is caught and processed somehow).",
+      "params": [
+        {
+          "name": "time",
+          "ty": "int",
+          "required": true,
+          "doc": "The length of time for which this step will wait before cancelling the nested block."
+        },
+        {
+          "name": "activity",
+          "ty": "boolean",
+          "doc": "Timeout after no activity in logs for this block instead of absolute duration. Defaults to false."
+        },
+        {
+          "name": "unit",
+          "ty": "Object",
+          "doc": "The unit of the time parameter. Defaults to 'MINUTES' if not specified."
+        }
+      ],
+      "block": true
+    },
+    {
+      "name": "timestamps",
+      "title": "Timestamps",
+      "block": true
+    },
+    {
+      "name": "tool",
+      "title": "Use a tool from a predefined Tool Installation",
+      "doc": "Binds a tool installation to a variable (the tool home directory is returned). Only tools already configured in `Configure System` are available here. If the original tool installer has the auto-provision feature, then the tool will be installed as required.",
+      "params": [
+        {
+          "name": "name",
+          "ty": "String",
+          "required": true,
+          "doc": "The name of the tool. The tool name must be pre-configured in Jenkins under _Manage Jenkins_ &rarr; _Global Tool Configuration_."
+        },
+        {
+          "name": "type",
+          "ty": "String",
+          "doc": "Select the type from the available [built-in tool providers](https://www.jenkins.io/doc/book/managing/tools/)."
+        }
+      ]
+    },
+    {
+      "name": "unarchive",
+      "title": "Copy archived artifacts into the workspace",
+      "params": [
+        {
+          "name": "mapping",
+          "ty": "Object"
+        }
+      ],
+      "node": true,
+      "advanced": true
+    },
+    {
+      "name": "unstable",
+      "title": "Set stage result to unstable",
+      "doc": "Prints a message to the log and sets the overall build result and the stage result to `UNSTABLE`. The message will also be associated with the stage result and may be shown in visualizations.",
+      "params": [
+        {
+          "name": "message",
+          "ty": "String",
+          "required": true,
+          "doc": "A message that will be logged to the console. The message will also be associated with the stage result and may be shown in visualizations."
+        }
+      ]
+    },
+    {
+      "name": "unstash",
+      "title": "Restore files previously stashed",
+      "doc": "Restores a set of files previously `stash`ed into the current workspace.",
+      "params": [
+        {
+          "name": "name",
+          "ty": "String",
+          "required": true,
+          "doc": "Name of a previously saved stash."
+        }
+      ],
+      "node": true
+    },
+    {
+      "name": "validateDeclarativePipeline",
+      "title": "Validate a file containing a Declarative Pipeline",
+      "doc": "Checks if the given file (as relative path to current directory) contains a valid Declarative Pipeline. Returns `true | false`.",
+      "params": [
+        {
+          "name": "path",
+          "ty": "String",
+          "required": true,
+          "doc": "Relative (`/`-separated) path to file within a workspace to validate as a Declarative Pipeline."
+        }
+      ],
+      "node": true
+    },
+    {
+      "name": "waitForBuild",
+      "title": "Wait for build to complete",
+      "doc": "Wait on a build to complete.\n\nUse the [Pipeline Snippet Generator](https://www.jenkins.io/redirect/pipeline-snippet-generator) to generate a sample pipeline script for the waitforBuild step.",
+      "params": [
+        {
+          "name": "runId",
+          "ty": "String",
+          "required": true,
+          "doc": "The externalizableId of the build to wait on."
+        },
+        {
+          "name": "propagate",
+          "ty": "boolean",
+          "doc": "If enabled, then the result of this step is that of the downstream build being waited on (e.g., success, unstable, failure, not built, or aborted). If disabled (default state), then this step succeeds even if the downstream build is unstable, failed, etc.; use the `result` property of the return value as needed."
+        },
+        {
+          "name": "propagateAbort",
+          "ty": "boolean"
+        }
+      ]
+    },
+    {
+      "name": "waitUntil",
+      "title": "Wait for condition",
+      "doc": "Runs its body repeatedly until it returns `true`. If it returns `false`, waits a while and tries again. (Subsequent failures will slow down the delay between attempts up to a maximum of 15 seconds.) There is no limit to the number of retries, but if the body throws an error that is thrown up immediately.",
+      "params": [
+        {
+          "name": "initialRecurrencePeriod",
+          "ty": "long",
+          "doc": "Sets the initial wait period, in milliseconds, between retries. Defaults to 250ms."
+        },
+        {
+          "name": "quiet",
+          "ty": "boolean",
+          "doc": "If true, the step does not log a message each time the condition is checked. Defaults to false."
+        }
+      ],
+      "block": true
+    },
+    {
+      "name": "warnError",
+      "title": "Catch error and set build and stage result to unstable",
+      "doc": "Executes its body, and if an exception is thrown, sets the overall build result and the stage result to `UNSTABLE`, prints a specified message and the thrown exception to the build log, and associates the stage result with the message so that it can be displayed by visualizations.\n\nEquivalent to `catchError(message: message, buildResult: 'UNSTABLE', stageResult: 'UNSTABLE')`.",
+      "params": [
+        {
+          "name": "message",
+          "ty": "String",
+          "required": true,
+          "doc": "A message that will be logged to the console if an error is caught. The message will also be associated with the stage result and may be shown in visualizations."
+        },
+        {
+          "name": "catchInterruptions",
+          "ty": "boolean",
+          "doc": "If true, certain types of exceptions that are used to interrupt the flow of execution for Pipelines will be caught and handled by the step. If false, those types of exceptions will be caught and immediately rethrown. Examples of these types of exceptions include those thrown when a build is manually aborted through the UI and those thrown by the `timeout` step. Defaults to true."
+        }
+      ],
+      "block": true
+    },
+    {
+      "name": "withChecks",
+      "title": "Inject checks properties into its closure",
+      "params": [
+        {
+          "name": "name",
+          "ty": "String",
+          "required": true
+        },
+        {
+          "name": "detailsURL",
+          "ty": "String",
+          "doc": "Override the default Jenkins build URL."
+        },
+        {
+          "name": "includeStage",
+          "ty": "boolean",
+          "doc": "Appends the stage name to the check, this can be useful when you have multiple types of tests in different stages"
+        }
+      ],
+      "block": true
+    },
+    {
+      "name": "withContext",
+      "title": "Use contextual object from internal APIs within a block",
+      "doc": "Wraps a block in a contextual object as in `BodyInvoker.withContext`; cf. `getContext`. Takes a single `context` argument plus a block. Example:\n\n```\nwithContext(new MyConsoleLogFilter()) {\n    sh 'process'\n}\n```\n\nAutomatically merges its argument with contextual objects in the case of `ConsoleLogFilter`, `LauncherDecorator`, and `EnvironmentExpander`.\n\nFor use from trusted code, such as global libraries, which can manipulate internal Jenkins APIs.\n\n**Do not** attempt to pass objects defined in Groovy; only Java-defined objects are supported. Really you should avoid using this and `getContext` and just define a `Step` in a plugin instead.",
+      "params": [
+        {
+          "name": "context",
+          "ty": "Object",
+          "required": true
+        }
+      ],
+      "block": true,
+      "advanced": true
+    },
+    {
+      "name": "withCredentials",
+      "title": "Bind credentials to variables",
+      "doc": "Allows various kinds of credentials (secrets) to be used in idiosyncratic ways. (Some steps explicitly ask for credentials of a particular kind, usually as a `credentialsId` parameter, in which case this step is unnecessary.) Each binding will define an environment variable active within the scope of the step. You can then use them directly from any other steps that expect environment variables to be set:\n\n```\nnode {\n  withCredentials([usernameColonPassword(credentialsId: 'mylogin', variable: 'USERPASS')]) {\n    sh '''\n      set +x\n      curl -u \"$USERPASS\" https://private.server/ > output\n    '''\n  }\n}\n```\n\nAs another example (use _Snippet Generator_ to see all options):\n\n```\nnode {\n  withCredentials([string(credentialsId: 'mytoken', variable: 'TOKEN')]) {\n    sh '''\n      set +x\n      curl -H \"Token: $TOKEN\" https://some.api/\n    '''\n  }\n}\n```\n\nNote the use of _single_ quotes to define the `script` (implicit parameter to `sh`) in Groovy above. You want the secret to be expanded by the shell as an environment variable. The following idiom is potentially less secure, as the secret is interpolated by Groovy and so (for example) typical operating system process listings will accidentally disclose it:\n\n```\nnode {\n  withCredentials([string(credentialsId: 'mytoken', variable: 'TOKEN')]) {\n    sh /* WRONG! */ \"\"\"\n      set +x\n      curl -H 'Token: $TOKEN' https://some.api/\n    \"\"\"\n  }\n}\n```\n\nAt least on Linux, environment variables can be obtained by other processes running in the same account, so you should not run a job which uses secrets on the same node as a job controlled by untrusted parties. In any event, you should always prefer expansion as environment variables to inclusion in the command, since Jenkins visualizations such as Blue Ocean will _attempt_ to detect step parameters containing secrets and refuse to display them.\n\nThe secret(s) will be masked (`****`) in case they are printed to the build log. This prevents you from _accidentally_ disclosing passwords and the like via the log. (Bourne shell `set +x`, or Windows batch `@echo off`, blocks secrets from being displayed in echoed commands; but build tools in debug mode might dump all environment variables to standard output/error, or poorly designed network clients might display authentication, etc.) The masking could of course be trivially circumvented; anyone permitted to configure a job or define Pipeline steps is assumed to be trusted to use any credentials in scope however they like.\n\nBeware that certain tools mangle secrets when displaying them. As one example, Bash (as opposed to Ubuntu’s plainer Dash) does so with text containing `'` in echo mode:\n\n```\n$ export PASS=foo\"'\"bar\n$ env|fgrep PASS\nPASS=foo'bar\n$ sh -xc 'echo $PASS'\n+ echo foo'bar\nfoo'bar\n$ bash -xc 'echo $PASS'\n+ echo 'foo'\\''bar'\nfoo'bar\n\n```\n\nMangled secrets can only be detected on a best-effort basis. By default, Jenkins will attempt to mask mangled secrets as they would appear in output of Bourne shell, Bash, Al…",
+      "params": [
+        {
+          "name": "bindings",
+          "ty": "List",
+          "required": true
+        }
+      ],
+      "block": true
+    },
+    {
+      "name": "withEnv",
+      "title": "Set environment variables",
+      "doc": "Sets one or more environment variables within a block. The names of environment variables are case-insensitive but case-preserving, that is, setting `Foo` will change the value of `FOO` if it already exists. Environment variables are available to any external processes spawned within that scope. For example:\n\n```\n\nnode {\n  withEnv(['MYTOOL_HOME=/usr/local/mytool']) {\n    sh '$MYTOOL_HOME/bin/start'\n  }\n}\n\n```\n\n(Note that here we are using single quotes in Groovy, so the variable expansion is being done by the Bourne shell, not Jenkins.)\n\nSee the documentation for the `env` singleton for more information on environment variables.",
+      "params": [
+        {
+          "name": "overrides",
+          "ty": "List",
+          "required": true,
+          "doc": "A list of environment variables to set, each in the form `VARIABLE=value` or `VARIABLE=` to unset variables otherwise defined. You may also use the syntax `PATH+WHATEVER=/something` to prepend `/something` to `$PATH`."
+        }
+      ],
+      "block": true
+    },
+    {
+      "name": "withOpenTestReporting",
+      "title": "Record JUnit test results streamed over Open Test Reporting",
+      "doc": "Records test results that [JUnit Platform](https://docs.junit.org/current/advanced-topics/junit-platform-reporting.html#open-test-reporting) streams while the enclosed steps run, using the [Open Test Reporting](https://github.com/ota4j-team/open-test-reporting) format.\n\nThe step listens on a socket on the loopback interface of the agent. Test JVMs started by the enclosed steps connect to it and send events as tests start and finish, so:\n\n- results can be followed live from the _Live Test Results_ link of the build while tests run;\n- no report files need to be written or located;\n- if a test JVM crashes or is killed, the results received so far are kept and the tests that were running are reported as failures.\n\nWhen the block ends, whether or not it succeeded, the results are recorded just like the `junit` step would, and the step returns the same summary.\n\n```\n\nwithOpenTestReporting {\n    sh 'mvn -B test'\n}\n\n```\n\nRequirements: JUnit Platform 6.1 or later, with `org.junit.platform:junit-platform-reporting` on the test runtime classpath, and tests running in the same network namespace as the agent process, so that they can reach its loopback interface. Being on the same machine is not enough when they run in a separate container. With the default settings, the JUnit configuration parameters `junit.platform.reporting.open.xml.enabled=true` and `junit.platform.reporting.open.xml.socket=_port_` are added to the `JAVA_TOOL_OPTIONS` environment variable so that no change to the build is needed. The port is also available in the `JUNIT_OTR_SOCKET_PORT` environment variable.\n\nOpen Test Reporting files (`open-test-report.xml`) can also be recorded with the `junit` step, without streaming.",
+      "params": [
+        {
+          "name": "allowEmptyResults",
+          "ty": "boolean",
+          "doc": "If checked, the default behavior of failing a build on missing test result files or empty test results is changed to not affect the status of the build. Please note that this setting make it harder to spot misconfigured jobs or build failures where the test tool does not exit with an error code when not producing test report files."
+        },
+        {
+          "name": "archiveAttachments",
+          "ty": "boolean",
+          "doc": "Archives the files that tests attach with `TestReporter.publishFile`, so they can be opened from the page of each test. Enabled by default. They are archived like build artifacts, under `test-attachments/`, so they are stored by the configured artifact manager (for example in cloud storage) and removed together with the build."
+        },
+        {
+          "name": "checksName",
+          "ty": "String",
+          "doc": "If provided, and publishing checks enabled, the plugin will use this name when publishing results to corresponding SCM hosting platforms. If not, a default including the current stage / branch names will be used."
+        },
+        {
+          "name": "healthScaleFactor",
+          "ty": "double",
+          "doc": "The amplification factor to apply to test failures when computing the test result contribution to the build health score."
+        },
+        {
+          "name": "javaToolOptions",
+          "ty": "boolean",
+          "doc": "Adds `-Djunit.platform.reporting.open.xml.enabled=true -Djunit.platform.reporting.open.xml.socket=_port_` to the `JAVA_TOOL_OPTIONS` environment variable of the enclosed steps, so that test JVMs stream their results without any change to the build. Every JVM started in the block sees the variable (and prints a `Picked up JAVA_TOOL_OPTIONS` message), but only JUnit Platform test runs act on it."
+        },
+        {
+          "name": "keepLongStdio",
+          "ty": "boolean",
+          "doc": "If checked, any standard output or error from a test suite will be retained in the test results after the build completes. (This refers only to additional messages printed to console, not to a failure stack trace.) Such output is always kept if the test failed, but by default lengthy output from passing tests is truncated to save space. Check this option if you need to see every log message from e…"
+        },
+        {
+          "name": "keepProperties",
+          "ty": "boolean"
+        },
+        {
+          "name": "keepTestNames",
+          "ty": "boolean"
+        },
+        {
+          "name": "liveUpdateInterval",
+          "ty": "int",
+          "doc": "How often, in seconds, the results shown under _Live Test Results_ are refreshed while the block runs. Use `0` to disable live results; results are still recorded when the block ends."
+        },
+        {
+          "name": "skipMarkingBuildUnstable",
+          "ty": "boolean",
+          "doc": "If this option is unchecked, then the plugin will mark the build as unstable when it finds at least 1 test failure. If this option is checked, then the build will still be successful even if there are test failures reported. The corresponding pipeline node (and stage) will still be marked as unstable in case of test failure, unless `skipMarkingStageUnstable` is also set."
+        },
+        {
+          "name": "skipMarkingStageUnstable",
+          "ty": "boolean",
+          "doc": "If this option is unchecked, then the plugin will mark the pipeline node (and stage) as unstable when it finds at least 1 test failure. If this option is checked, then the test failures will still be reported, but no warning is attached to the pipeline node, so neither the stage nor the build will be marked as unstable. This effectively implies `skipMarkingBuildUnstable` as well."
+        },
+        {
+          "name": "skipOldReports",
+          "ty": "boolean"
+        },
+        {
+          "name": "skipPublishingChecks",
+          "ty": "boolean",
+          "doc": "If this option is unchecked, then the plugin automatically publishes the test results to corresponding SCM hosting platforms. For example, if you are using this feature for a GitHub organization project, the warnings will be published to GitHub through the Checks API. If this operation slows down your build, or you don't want to publish the warnings to SCM platforms, you can use this option to dea…"
+        },
+        {
+          "name": "stdioRetention",
+          "ty": "String"
+        },
+        {
+          "name": "testDataPublishers",
+          "ty": "List"
+        }
+      ],
+      "block": true,
+      "node": true
+    },
+    {
+      "name": "wrap",
+      "title": "General Build Wrapper",
+      "doc": "This is a special step that allows to call build wrappers (also called \"Environment Configuration\" in freestyle or similar projects). Just select the wrapper to use from the dropdown list and configure it as needed. Everything inside the wrapper block is under its effect.\n\nNote that only Pipeline-compatible wrappers will be shown in the list.",
+      "params": [
+        {
+          "name": "delegate",
+          "ty": "Object",
+          "required": true
+        }
+      ],
+      "block": true
+    },
+    {
+      "name": "writeFile",
+      "title": "Write file to workspace",
+      "doc": "Write the given content to a named file in the current directory.",
+      "params": [
+        {
+          "name": "file",
+          "ty": "String",
+          "required": true,
+          "doc": "Relative path of a file within the workspace."
+        },
+        {
+          "name": "text",
+          "ty": "String",
+          "required": true,
+          "doc": "The data to write in the file."
+        },
+        {
+          "name": "encoding",
+          "ty": "String",
+          "doc": "The target encoding for the file. If left blank, the platform default encoding will be used. If the text is a Base64-encoded string, the decoded binary data can be written to the file by specifying \"Base64\" as the encoding."
+        }
+      ],
+      "node": true
+    },
+    {
+      "name": "ws",
+      "title": "Allocate workspace",
+      "doc": "Allocates a workspace. Note that a workspace is automatically allocated for you with the `node` step.",
+      "params": [
+        {
+          "name": "dir",
+          "ty": "String",
+          "required": true,
+          "doc": "A workspace is automatically allocated for you with the `node` step, or you can get an alternate workspace with this `ws` step, but by default the location is chosen automatically. (Something like `AGENT_ROOT/workspace/JOB_NAME@2`.)"
+        }
+      ],
+      "block": true
+    }
+  ],
+  "globals": [
+    {
+      "name": "pipeline",
+      "doc": "The `pipeline` step allows you to define your Pipelines in a more structured way. See [the wiki](https://github.com/jenkinsci/pipeline-model-definition-plugin/wiki/Getting-Started) for more information."
+    },
+    {
+      "name": "env",
+      "doc": "Environment variables are accessible from Groovy code as `env.VARNAME` or simply as `VARNAME`. You can write to such properties as well (only using the `env.` prefix):\n\n```\nenv.MYTOOL_VERSION = '1.33'\nnode {\n  sh '/usr/local/mytool-$MYTOOL_VERSION/bin/start'\n}\n```\n\nThese definitions will also be available via the REST API during the build or after its completion, and from upstream Pipeline builds using the `build` step.\n\nHowever any variables set this way are global to the Pipeline build. For variables with node-specific content (such as file paths), you should instead use the `withEnv` step, to bind the variable only within a `node` block.\n\nA set of environment variables are made available to all Jenkins projects, including Pipelines. The following is a general list of variable names that are available."
+    },
+    {
+      "name": "params",
+      "doc": "Exposes all parameters defined in the build as a read-only map with variously typed values. Example:\n```\nif (params.BOOLEAN_PARAM_NAME) {doSomething()}\n```\n\nor to supply a nontrivial default value:\n```\nif (params.getOrDefault('BOOLEAN_PARAM_NAME', true)) {doSomething()}\n```\n\nNote for multibranch (`Jenkinsfile`) usage: the `properties` step allows you to define job properties, but these take effect when the step is run, whereas build parameter definitions are generally consulted before the build begins. As a convenience, any parameters _currently_ defined in the job which have default values will also be listed in this map. That allows you to write, for example:\n```\nproperties([parameters([string(name: 'BRANCH', defaultValue: 'master')])])\ngit url: '…', branch: params.BRANCH\n\n```\n\nand be assured that the `master` branch will be checked out even in the initial build of a branch project, or if the previous build did not specify parameters or used a different parameter name."
+    },
+    {
+      "name": "currentBuild",
+      "doc": "The `currentBuild` variable, which is of type [RunWrapper](https://javadoc.jenkins.io/plugin/workflow-support/org/jenkinsci/plugins/workflow/support/steps/build/RunWrapper.html), may be used to refer to the currently running build. It has the following readable properties:\n\n- `buildCauses`: a JSON array of causes for the build\n- **EXPERIMENTAL - MAY CHANGE** `getBuildCauses(String causeClass)`: Takes a string representing the fully qualified `Cause` class and returns a `JSON array` of build causes filtered by that type for the current build, or an empty `JSON array` if no causes of the specified type apply to the current build`\n- `number`: build number (integer)\n- `result`: typically `SUCCESS`, `UNSTABLE`, or `FAILURE` (_may_ be null for an ongoing build)\n- `currentResult`: typically `SUCCESS`, `UNSTABLE`, or `FAILURE`. Will never be null.\n- `resultIsBetterOrEqualTo(String)`: Compares the current build result to the provided result string (`SUCCESS`, `UNSTABLE`, or `FAILURE`) and returns true if the current build result is better than or equal to the provided result.\n- `resultIsWorseOrEqualTo(String)`: Compares the current build result to the provided result string (`SUCCESS`, `UNSTABLE`, or `FAILURE`) and returns true if the current build result is worse than or equal to the provided result.\n- `displayName`: normally `#123` but sometimes set to, e.g., an SCM commit identifier.\n- `fullDisplayName`: normally `folder1 » folder2 » foo #123`.\n- `projectName`: Name of the project of this build, such as `foo`.\n- `fullProjectName`: Full name of the project of this build, including folders such as `folder1/folder2/foo`.\n- `description`: additional information about the build\n- `id`: normally `number` as a string\n- `externalizableId`: identifier for this build from combining `fullProjectName` and `number` as `fullProjectName#number`\n- `timeInMillis`: time since the epoch when the build was scheduled\n- `startTimeInMillis`: time since the epoch when the build started running…"
+    },
+    {
+      "name": "scm",
+      "doc": "Represents the SCM configuration in a multibranch project build. Use `checkout scm` to check out sources matching `Jenkinsfile`.\n\nYou may also use this in a standalone project configured with _Pipeline from SCM_, though in that case the checkout will just be of the latest revision in the branch, possibly newer than the revision from which the Pipeline was loaded.\n\nJenkins 2.580.3"
+    }
+  ],
+  "env_vars": [
+    {
+      "name": "BRANCH_NAME",
+      "doc": "For a multibranch project, this will be set to the name of the branch being built, for example in case you wish to deploy to production from `master` but not from feature branches; if corresponding to some kind of change request, the name is generally arbitrary (refer to `CHANGE_ID` and `CHANGE_TARGET`)."
+    },
+    {
+      "name": "BRANCH_IS_PRIMARY",
+      "doc": "For a multibranch project, if the SCM source reports that the branch being built is a primary branch, this will be set to `\"true\"`; else unset. Some SCM sources may report more than one branch as a primary branch while others may not supply this information."
+    },
+    {
+      "name": "CHANGE_ID",
+      "doc": "For a multibranch project corresponding to some kind of change request, this will be set to the change ID, such as a pull request number, if supported; else unset."
+    },
+    {
+      "name": "CHANGE_URL",
+      "doc": "For a multibranch project corresponding to some kind of change request, this will be set to the change URL, if supported; else unset."
+    },
+    {
+      "name": "CHANGE_TITLE",
+      "doc": "For a multibranch project corresponding to some kind of change request, this will be set to the title of the change, if supported; else unset."
+    },
+    {
+      "name": "CHANGE_AUTHOR",
+      "doc": "For a multibranch project corresponding to some kind of change request, this will be set to the username of the author of the proposed change, if supported; else unset."
+    },
+    {
+      "name": "CHANGE_AUTHOR_DISPLAY_NAME",
+      "doc": "For a multibranch project corresponding to some kind of change request, this will be set to the human name of the author, if supported; else unset."
+    },
+    {
+      "name": "CHANGE_AUTHOR_EMAIL",
+      "doc": "For a multibranch project corresponding to some kind of change request, this will be set to the email address of the author, if supported; else unset."
+    },
+    {
+      "name": "CHANGE_TARGET",
+      "doc": "For a multibranch project corresponding to some kind of change request, this will be set to the target or base branch to which the change could be merged, if supported; else unset."
+    },
+    {
+      "name": "CHANGE_BRANCH",
+      "doc": "For a multibranch project corresponding to some kind of change request, this will be set to the name of the actual head on the source control system which may or may not be different from `BRANCH_NAME`. For example in GitHub or Bitbucket this would have the name of the origin branch whereas `BRANCH_NAME` would be something like `PR-24`."
+    },
+    {
+      "name": "CHANGE_FORK",
+      "doc": "For a multibranch project corresponding to some kind of change request, this will be set to the name of the forked repo if the change originates from one; else unset."
+    },
+    {
+      "name": "TAG_NAME",
+      "doc": "For a multibranch project corresponding to some kind of tag, this will be set to the name of the tag being built, if supported; else unset."
+    },
+    {
+      "name": "TAG_TIMESTAMP",
+      "doc": "For a multibranch project corresponding to some kind of tag, this will be set to a timestamp of the tag in milliseconds since Unix epoch, if supported; else unset."
+    },
+    {
+      "name": "TAG_UNIXTIME",
+      "doc": "For a multibranch project corresponding to some kind of tag, this will be set to a timestamp of the tag in seconds since Unix epoch, if supported; else unset."
+    },
+    {
+      "name": "TAG_DATE",
+      "doc": "For a multibranch project corresponding to some kind of tag, this will be set to a timestamp in the format as defined by [java.util.Date#toString()](https://docs.oracle.com/javase/7/docs/api/java/util/Date.html#toString()) (e.g., Wed Jan 1 00:00:00 UTC 2020), if supported; else unset."
+    },
+    {
+      "name": "JOB_DISPLAY_URL",
+      "doc": "URL that will redirect to a Job in a preferred user interface"
+    },
+    {
+      "name": "RUN_DISPLAY_URL",
+      "doc": "URL that will redirect to a Build in a preferred user interface"
+    },
+    {
+      "name": "RUN_ARTIFACTS_DISPLAY_URL",
+      "doc": "URL that will redirect to Artifacts of a Build in a preferred user interface"
+    },
+    {
+      "name": "RUN_CHANGES_DISPLAY_URL",
+      "doc": "URL that will redirect to Changelog of a Build in a preferred user interface"
+    },
+    {
+      "name": "RUN_TESTS_DISPLAY_URL",
+      "doc": "URL that will redirect to Test Results of a Build in a preferred user interface"
+    },
+    {
+      "name": "CI",
+      "doc": "Statically set to the string \"true\" to indicate a \"continuous integration\" execution environment."
+    },
+    {
+      "name": "BUILD_NUMBER",
+      "doc": "The current build number, such as \"153\"."
+    },
+    {
+      "name": "BUILD_ID",
+      "doc": "The current build ID, identical to BUILD_NUMBER for builds created in 1.597+, but a YYYY-MM-DD_hh-mm-ss timestamp for older builds."
+    },
+    {
+      "name": "BUILD_DISPLAY_NAME",
+      "doc": "The display name of the current build, which is something like \"#153\" by default."
+    },
+    {
+      "name": "JOB_NAME",
+      "doc": "Name of the project of this build, such as \"foo\" or \"foo/bar\"."
+    },
+    {
+      "name": "JOB_BASE_NAME",
+      "doc": "Short Name of the project of this build stripping off folder paths, such as \"foo\" for \"bar/foo\"."
+    },
+    {
+      "name": "BUILD_TAG",
+      "doc": "String of \"jenkins-_${JOB_NAME}_-_${BUILD_NUMBER}_\". All forward slashes (\"/\") in the JOB_NAME are replaced with dashes (\"-\"). Convenient to put into a resource file, a jar file, etc for easier identification."
+    },
+    {
+      "name": "EXECUTOR_NUMBER",
+      "doc": "The unique number that identifies the current executor (among executors of the same machine) that’s carrying out this build. This is the number you see in the \"build executor status\", except that the number starts from 0, not 1."
+    },
+    {
+      "name": "NODE_NAME",
+      "doc": "Name of the agent if the build is on an agent, or \"built-in\" if run on the built-in node (or \"master\" until Jenkins 2.306)."
+    },
+    {
+      "name": "NODE_LABELS",
+      "doc": "Whitespace-separated list of labels that the node is assigned."
+    },
+    {
+      "name": "WORKSPACE",
+      "doc": "The absolute path of the directory assigned to the build as a workspace."
+    },
+    {
+      "name": "WORKSPACE_TMP",
+      "doc": "A temporary directory near the workspace that will not be browsable and will not interfere with SCM checkouts. May not initially exist, so be sure to create the directory as needed (e.g., `mkdir -p` on Linux). Not defined when the regular workspace is a drive root."
+    },
+    {
+      "name": "JENKINS_HOME",
+      "doc": "The absolute path of the directory assigned on the controller file system for Jenkins to store data."
+    },
+    {
+      "name": "JENKINS_URL",
+      "doc": "Full URL of Jenkins, like `http://server:port/jenkins/` (note: only available if _Jenkins URL_ set in system configuration)."
+    },
+    {
+      "name": "BUILD_URL",
+      "doc": "Full URL of this build, like `http://server:port/jenkins/job/foo/15/` (_Jenkins URL_ must be set)."
+    },
+    {
+      "name": "JOB_URL",
+      "doc": "Full URL of this job, like `http://server:port/jenkins/job/foo/` (_Jenkins URL_ must be set)."
+    }
+  ],
+  "directives": {
+    "options": [
+      "authorizationMatrix",
+      "buildDiscarder",
+      "catchError",
+      "checkoutToSubdirectory",
+      "disableConcurrentBuilds",
+      "disableRestartFromStage",
+      "disableResume",
+      "durabilityHint",
+      "hideFromView",
+      "overrideIndexTriggers",
+      "parallelsAlwaysFailFast",
+      "preserveStashes",
+      "quietPeriod",
+      "rateLimitBuilds",
+      "retry",
+      "script",
+      "skipDefaultCheckout",
+      "skipStagesAfterUnstable",
+      "timeout",
+      "timestamps",
+      "waitUntil",
+      "warnError",
+      "withChecks",
+      "withContext",
+      "withCredentials",
+      "withEnv",
+      "wrap",
+      "ws"
+    ],
+    "stage_options": [
+      "catchError",
+      "checkoutToSubdirectory",
+      "hideFromView",
+      "retry",
+      "script",
+      "skipDefaultCheckout",
+      "timeout",
+      "timestamps",
+      "waitUntil",
+      "warnError",
+      "withChecks",
+      "withContext",
+      "withCredentials",
+      "withEnv",
+      "wrap",
+      "ws"
+    ],
+    "agents": [
+      "any",
+      "label",
+      "none"
+    ],
+    "when": [
+      "allOf",
+      "anyOf",
+      "branch",
+      "buildingTag",
+      "changeRequest",
+      "changelog",
+      "changeset",
+      "environment",
+      "equals",
+      "expression",
+      "isRestartedRun",
+      "not",
+      "tag",
+      "triggeredBy"
+    ],
+    "post": [
+      "always",
+      "changed",
+      "fixed",
+      "regression",
+      "aborted",
+      "success",
+      "unsuccessful",
+      "unstable",
+      "failure",
+      "notBuilt",
+      "cleanup"
+    ],
+    "triggers": [
+      "upstream",
+      "cron",
+      "pollSCM"
+    ],
+    "parameters": [
+      "booleanParam",
+      "choice",
+      "credentials",
+      "file",
+      "text",
+      "password",
+      "run",
+      "string"
+    ],
+    "tools": [
+      "git",
+      "jdk",
+      "jgit",
+      "jgitapache",
+      "maven"
+    ]
+  }
+}

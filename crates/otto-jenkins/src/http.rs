@@ -95,6 +95,7 @@ pub fn api_router<S: JenkinsCtx>() -> Router<S> {
         .route("/jenkins/controllers/{id}/test", post(test_controller::<S>))
         .merge(crate::console::router::<S>())
         .merge(crate::reads::router::<S>())
+        .merge(crate::catalog::router::<S>())
         .merge(crate::registry::router::<S>())
 }
 

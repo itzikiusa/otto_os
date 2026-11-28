@@ -253,6 +253,7 @@ pub async fn delete<S: JenkinsCtx>(ctx: &S, id: &Id) -> Result<()> {
         .execute(&ctx.pool())
         .await
         .map_err(dberr("delete jenkins controller"))?;
+    crate::catalog::forget(id).await;
     Ok(())
 }
 

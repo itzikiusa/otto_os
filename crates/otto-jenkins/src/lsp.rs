@@ -10,7 +10,10 @@
 //! Today: full-text sync, `textDocument/documentSymbol` (the [`dsl::outline`])
 //! and `publishDiagnostics` for definite syntax errors ([`dsl::SyntaxError`],
 //! source `Jenkinsfile`), the advice rules' findings and their quick fixes
-//! ([`crate::rules`], `textDocument/codeAction`). The controller's linter runs from the editor on save
+//! ([`crate::rules`], `textDocument/codeAction`), and completion, hover and
+//! go-to-definition from the step catalogue and the project's shared library
+//! ([`crate::assist`]; the catalogue file is chosen by
+//! `workspace/didChangeConfiguration` `{ jenkins: { controller } }`). The controller's linter runs from the editor on save
 //! (`POST /jenkins/controllers/{id}/lint`), not here.
 
 use std::collections::HashMap;
@@ -33,6 +36,7 @@ pub fn run_stdio() -> i32 {
 /// Serve one client: 0 after `shutdown` + `exit`, 1 when the input ends first.
 pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> i32 {
     let mut docs: HashMap<String, Parsed> = HashMap::new();
+    let mut assist = crate::assist::Assist::default();
     let mut shut_down = false;
     while let Some(msg) = read_message(input) {
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
@@ -46,14 +50,20 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> i32 {
             .unwrap_or("")
             .to_string();
         let result = match method {
-            "initialize" => json!({
+            "initialize" => {
+                assist = crate::assist::Assist::new(params);
+                json!({
                 "capabilities": {
                     "textDocumentSync": { "openClose": true, "change": 1, "save": { "includeText": false } },
                     "documentSymbolProvider": true,
+                    "completionProvider": { "triggerCharacters": ["."] },
+                    "hoverProvider": true,
+                    "definitionProvider": true,
                     "codeActionProvider": { "codeActionKinds": ["quickfix"] },
                 },
                 "serverInfo": { "name": "otto-jenkinsfile", "version": env!("CARGO_PKG_VERSION") },
-            }),
+                })
+            }
             "shutdown" => {
                 shut_down = true;
                 Value::Null
@@ -110,6 +120,16 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> i32 {
                 )),
                 None => json!([]),
             },
+            "textDocument/completion" | "textDocument/hover" | "textDocument/definition" => {
+                match docs.get(&uri) {
+                    Some(p) => assist.answer(method, p, params),
+                    None => Value::Null,
+                }
+            }
+            "workspace/didChangeConfiguration" => {
+                assist.configure(params);
+                continue;
+            }
             "textDocument/documentSymbol" => match docs.get(&uri) {
                 Some(p) => Value::Array(dsl::outline(p).iter().map(|n| symbol(p, n)).collect()),
                 None => json!([]),
@@ -298,7 +318,7 @@ mod tests {
             // A ranged edit: Build → Test.
             frame(json!({ "jsonrpc": "2.0", "method": "textDocument/didChange", "params": { "textDocument": { "uri": uri, "version": 3 }, "contentChanges": [{ "range": { "start": { "line": 3, "character": 11 }, "end": { "line": 3, "character": 16 } }, "text": "Test" }] } })),
             frame(json!({ "jsonrpc": "2.0", "id": 2, "method": "textDocument/documentSymbol", "params": { "textDocument": { "uri": uri } } })),
-            frame(json!({ "jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": {} })),
+            frame(json!({ "jsonrpc": "2.0", "id": 3, "method": "textDocument/formatting", "params": {} })),
             frame(json!({ "jsonrpc": "2.0", "id": 4, "method": "shutdown" })),
             frame(json!({ "jsonrpc": "2.0", "method": "exit" })),
         ]
