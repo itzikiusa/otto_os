@@ -71,8 +71,8 @@
       </span>
       <span class="grow"></span>
       {#if ide.usages.length > 0}
-        <div class="input-group usg-search">
-          <Icon name="search" size={12} />
+        <div class="side-search usg-search">
+          <Icon name="search" size={14} />
           <input type="search" dir="ltr" aria-label="Filter usages" placeholder="Filter usages…" bind:value={usagesQuery} />
         </div>
       {/if}
@@ -154,7 +154,7 @@
   .usg-root { display: flex; flex-direction: column; block-size: 100%; min-block-size: 0; min-inline-size: 0; background: var(--surface); }
   .usg-bar { display: flex; align-items: center; gap: 8px; block-size: 32px; min-block-size: 32px; padding-inline: 10px; border-block-end: 1px solid var(--border); background: var(--surface); flex-shrink: 0; overflow: hidden; }
   .usg-summary { font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
-  .usg-search { block-size: 22px; inline-size: 180px; font-size: var(--fs-xs); }
+  .usg-search { flex: none; inline-size: 180px; }
   .usg-body { flex: 1; min-block-size: 0; display: flex; flex-direction: column; overflow: hidden; }
   .usg-split { flex: 1; min-block-size: 0; display: flex; overflow: hidden; }
   .usg-files { flex-shrink: 0; display: flex; flex-direction: column; min-block-size: 0; }
