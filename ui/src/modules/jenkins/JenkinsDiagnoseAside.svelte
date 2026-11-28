@@ -118,11 +118,12 @@
 {#snippet consentLead()}
   <div class="consent" data-testid="jk-diagnose-consent">
     <p>
-      The agent gets the failing stage’s log (its last 400 lines), the stage list, failed tests and the build’s parameters{file ? `, and ${file.path} at the build’s commit from ${repo?.name}` : ''} —
-      {redacted ? `${plural(redacted, 'secret')} redacted` : 'redacted by Otto'}. It answers with a draft for you to apply; it does not get a Jenkins credential and sends nothing to Jenkins.
+      The agent gets the failing stage’s log (its last 400 lines), the stage list, failed tests, the build’s parameters, causes and commit{file ? `, and ${file.path} at the build’s commit from ${repo?.name}` : ''}.
+      Otto redacts secrets in the build’s part{redacted ? ` (${plural(redacted, 'secret')} redacted)` : ''}{file ? `; ${file.path} is sent as committed` : ''}.
+      It answers with a draft for you to apply. It gets no Jenkins credential, and its Otto session cannot start, replay or abort builds.
     </p>
     {#if !file}
-      <p class="hint" data-testid="jk-diagnose-nofile"><Icon name="info" size={12} /> {repo ? 'The build’s commit has no Jenkinsfile in ' + repo.name + ' (fetch it?), so it is not included.' : 'No local clone of this job’s repository is registered in Otto, so the Jenkinsfile is not included. Add the repository in Git to include it.'}</p>
+      <p class="hint" data-testid="jk-diagnose-nofile"><Icon name="info" size={12} /> {repo ? 'Otto found no Jenkinsfile at the root of ' + repo.name + ' at the build’s commit (fetch it?), so it is not included.' : 'No local clone of this job’s repository is registered in Otto, so the Jenkinsfile is not included. Add the repository in Git to include it.'}</p>
     {/if}
     <details>
       <summary>Show what the agent receives</summary>
