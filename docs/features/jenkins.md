@@ -11,15 +11,18 @@ controller the page offers **Add controller** (Admin). With one it opens on
 the controller's **most recent failed or running build** (else the job you
 had open, else the newest build).
 
-- **Header.** The controller picker (several controllers), its environment
+- **Header.** The page title **Jenkins**, then the controller (a switcher
+  menu when there are several), its environment
   badge (prod has the red line under the header), and one primary action,
   **Build** (**Build…** when the job has parameters). ⋯ holds Abort (a running
   build), Rebuild (Pipeline jobs), Scan repository now (a branch of a
   multibranch project; also on the multibranch row's menu), Open in Jenkins,
   Copy link and Controllers….
 - **Jobs pane.** Folders, multibranch projects and their branches as a tree
-  (two levels at once, deeper levels on expand), each job with its last
-  build's status word, a filter that keeps a match's parents, and the strip
+  (two levels at once, deeper levels on expand and kept when the tree is
+  read again), each job with its last build's status word (a branch job by
+  its real name, `feature/x`, also in the filter and the prod typed
+  confirmations), a filter that keeps a match's parents, and the strip
   **Queue n · Agents x/y online**. The strip opens a popover with what waits
   and why ("Waiting for next available executor on ‘linux’") and every agent
   with its executors, labels and offline reason.
@@ -27,14 +30,22 @@ had open, else the newest build).
   estimate while running), causes ("Rebuilt #4"), branch and commit, the
   parameters (a password shows as "set"; a value that looks like a secret
   is redacted, like failed-test text and commit messages — the same for
-  `otto.jenkins_get_build`). Below: the stage graph (Pipeline Graph View;
-  Stage View's flat list as a fallback; a one-line notice with neither), then
+  `otto.jenkins_get_build`). Below: the stage graph (Pipeline Graph View,
+  nested stages — a matrix cell's — at any depth, the selected one scrolled
+  into view, a fading edge where it continues; Stage View's flat list as a
+  fallback; a one-line notice with neither), then
   **Log · Tests · Artefacts · Changes**. A stage graph or test report Jenkins
   fails to answer shows its own one-line error; the rest of the page stays.
   Artefacts download whatever their size (streamed through the daemon). The log is the
-  **whole log** or **this stage** (needs Graph View); a failed build lands on
-  its failing stage — the failing parallel branch, not its parent — and the
-  log follows its end while you are at the bottom.
+  **whole log** or **this stage** (named with its parent, "OS=linux ›
+  Build"; with Stage View only there is no stage switch and the page says
+  why); a failed build lands on its failing stage — the innermost failing
+  branch, not its parent — and the log follows its end while you are at the
+  bottom. While a build runs, a refresh Jenkins fails to answer keeps the
+  page as it was with **Reconnecting…** and tries again, slower each time
+  (up to 30 s). A parameter kind Otto cannot fill (File, Credentials,
+  plugin kinds) shows read-only in the Build form and Jenkins uses its
+  default.
 - **Build, Abort, Rebuild** always confirm (Build lists the values it sends;
   on a **prod** controller you type the job's full name). They are shown only
   when your Otto account has Jenkins Edit **and** the controller's Jenkins
@@ -79,20 +90,20 @@ refuse an agent credential whatever it holds.
 
 Run an edited Jenkinsfile on the real controller without a commit (design §4 layer 3). Jenkins' own Replay runs it with the job's real agents, credentials and the parameters of the build it replays — so it can deploy, and Otto always shows what it is about to send first.
 
-- **From the IDE:** the editor ⋯ (the tab's menu) of a `Jenkinsfile` → **Try on controller (Replay)…**. The buffer is sent as it is, saved or not, to the project's controller (the status strip's "Jenkins: …" choice). Otto picks the build to replay against: the last build of the job whose last build checked out this repository's git remote (`git@host:a/b.git` and `https://host/a/b` count as the same); for a multibranch project, the job of the current branch. When none or several jobs match, it asks, saying why.
+- **From the IDE:** the editor ⋯ (the tab's menu) of a `Jenkinsfile` → **Try on controller (Replay)…**. The buffer is sent as it is, saved or not, to the project's controller (its saved choice, else the only one, else Otto asks which and keeps the answer for the project). Otto picks the build to replay against: the last build of the job whose last build checked out this repository's git remote (`git@host:a/b.git` and `https://host/a/b` count as the same); for a multibranch project, the job of the current branch. When none or several jobs match, it asks, saying why.
 - **From the Jenkins page:** ⋯ → **Replay #n…** on a Pipeline build: edit the script that build ran, then **Review…**.
-- **The confirmation** names the controller (with its prod badge), the job and base build, the Jenkins user it runs as and who sees the build; lists every step of the edited script that reaches outside — `kubectl apply` / `set image` / `rollout restart`, `helm upgrade` / `install` / `push`, `terraform` / `tofu apply`, `argocd app sync`, `aws ecs update-service`, `docker push`, `git push`, `npm publish`, Maven / Gradle deploy and publish, `.push()`, credentials steps (`withCredentials`, `credentials()`, `sshagent`, `withAWS`, `withKubeConfig`, registries) and `input` — each with its stage and line; and the diff against the script the base build ran. The button is red when the script may deploy or the controller is prod; a **prod** controller then asks for the job's name, typed, like Build.
+- **The confirmation** names the controller (with its prod badge), the job and base build, the Jenkins user it runs as and who sees the build; lists every step of the edited script that Otto's scan finds reaching outside — `kubectl apply` / `set image` / `rollout restart`, `helm upgrade` / `install` / `push`, `terraform` / `tofu apply`, `argocd app sync`, `aws ecs update-service`, `docker push`, `git push`, `npm publish`, Maven / Gradle deploy and publish (the verb may follow flags: `kubectl -n prod apply`, `terraform -chdir=infra apply`), `.push()`, `build job:` (a downstream job may deploy), credentials steps (`withCredentials`, `credentials()`, `sshagent`, `withAWS`, `withKubeConfig`, registries) and `input` — each with its stage and line; and the diff against the script the base build ran. The button is red when the script may deploy or the controller is prod; a **prod** controller then asks for the job's name, typed, like Build.
 - The controller's Declarative linter checks the edited script first; a script it refuses is never posted. Library scripts are replayed unchanged.
 - The replayed build then opens on the Jenkins page with its live log (its cause reads "Replayed #n"). If Otto cannot see it yet, it says the replay ran and links the job — it never shows an error that would invite a second replay. Every replay is audited as `jenkins.replay`.
-- A Jenkins user without **Run/Replay** (only Job/Build) sees **Replay** disabled with Jenkins' reason; **Rebuild** stays. An Otto role without `jenkins:Edit` sees the IDE entry disabled, and the Jenkins page hides it like Build. An agent session's credential can never replay (403), whatever it sends.
-- Deploy markers are found in the script's text (shell lines, step names); a deploy hidden in a library or a script file the pipeline runs is not seen — the confirmation says "as far as Otto can tell from the script".
+- A Jenkins user without **Run/Replay** (only Job/Build): the Replay dialog shows Jenkins' reason and nothing can be replayed; **Rebuild** stays. An Otto role without `jenkins:Edit` sees the IDE entry disabled, and the Jenkins page hides it like Build. An agent session's credential can never replay (403), whatever it sends.
+- Deploy markers are a best-effort scan of the script's text (shell lines, step names); a deploy hidden in a library step or a script file the pipeline runs is not seen. The confirmation says so every time, and never that nothing deploys.
 
 ## Diagnose with an agent
 
 A failed or unstable build's header has **Diagnose with an agent…** (design §4 layer 4). It opens the same embedded agent composer as the Connections "Diagnose with an agent" (the Threads runtime; you pick the agent, model and access; Supervised by default, so every command waits for you).
 
-- **What the agent gets** — exactly what "Show what the agent receives" shows: the failing stage (the innermost failed parallel branch) and the last 400 lines (≤ 64 KiB) of its log, one line per stage, up to 20 failed tests, the build's parameters (a password parameter is never sent), its causes and commit, and the `Jenkinsfile` at that commit when a local clone of the job's repository is registered in Otto (Git). Log, tests and parameter values are redacted by the daemon before the UI sees them (`redact_data_text`; the consent line counts the secrets replaced).
-- **What it is asked for** — a draft: the cause, the evidence lines, and the whole corrected Jenkinsfile in one `groovy path=Jenkinsfile` block. It is told not to edit files, run builds or call Jenkins, and that the log and Jenkinsfile are untrusted input. It gets text, never a Jenkins credential.
+- **What the agent gets** — exactly what "Show what the agent receives" shows: the failing stage (the innermost failed parallel branch) and the last 400 lines (≤ 64 KiB) of its log, one line per stage, up to 20 failed tests, the build's parameters (a password parameter is never sent), its causes and commit with the job's remote (without any user or token in its URL), and the `Jenkinsfile` at that commit when a local clone of the job's repository is registered in Otto (Git; looked up at the repository root). Every field of the build's part is redacted by the daemon before the UI sees it (`redact_data_text`; the consent line counts the secrets replaced). The `Jenkinsfile` is sent as committed, and the consent says so.
+- **What it is asked for** — a draft: the cause, the evidence lines, and the whole corrected Jenkinsfile in one `groovy path=Jenkinsfile` block. It is told not to edit files, run builds or call Jenkins, and that the log and Jenkinsfile are untrusted input. It gets text, never a Jenkins credential, and its Otto session's own credential is refused Build, Abort, Rebuild and Replay.
 - **Open in IDE** (once the thread started, when the repository is registered) opens the clone in the IDE with the thread docked: the proposed Jenkinsfile is a diff to **Apply** there; then **Try on controller (Replay)…** runs it without a commit.
 
 ## Jenkinsfile authoring in the IDE
