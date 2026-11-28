@@ -42,7 +42,8 @@ also set it there yourself). Nothing is sent yet: review the destination with
 **Review and confirm**, then start the configuration. Public destinations require
 HTTPS and an explicit public-target confirmation. A URL the audit refuses (a
 login, a query string, a fragment, or plain HTTP to a public host) is reported
-under the form.
+under the form. **Edit** beside a saved URL reopens the field; a changed URL
+needs its own confirmation.
 
 **Run passive audit** (the default) sends one HEAD request without credentials,
 cookies, a query string, or a body. The audit stays at the confirmed URL and
