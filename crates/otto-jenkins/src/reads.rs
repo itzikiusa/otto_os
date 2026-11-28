@@ -22,7 +22,7 @@ use crate::http::ApiResult;
 use crate::jobs::{self, JobKind, JobNode};
 use crate::pipeline::{self, LintResult};
 use crate::steps::{self, Step};
-use crate::{builds, JenkinsCtx};
+use crate::{builds, catalog, JenkinsCtx};
 
 /// Lines a log slice carries at most (design §4 layer 7: 2,000).
 pub const MAX_LINES: usize = 2_000;
@@ -411,17 +411,19 @@ pub struct StepsResp {
 }
 
 /// GET …/steps?q=&limit= — steps and global variables the controller's
-/// plugins provide (its GDSL), searched by name and title (`limit` 1–100,
-/// default 20).
+/// plugins provide: the catalogue the editor completes from (cached, asked
+/// again after 6 h), searched by name and title (`limit` 1–100, default 20).
 async fn steps_route<S: JenkinsCtx>(
     State(ctx): State<S>,
     Path(id): Path<Id>,
     Query(q): Query<StepsQ>,
 ) -> ApiResult<Json<StepsResp>> {
-    let (ctl, c) = open(&ctx, &id).await?;
-    let all = steps::catalogue(&c, &format!("{}|{}", ctl.id, ctl.url))
-        .await
-        .map_err(Error::from)?;
+    let (meta, root) = catalog::ensure_for(&ctx, &id, false).await?;
+    // Never the bundled baseline: it is not what this controller has.
+    if let (true, Some(e)) = (meta.source != "controller", meta.error) {
+        return Err(Error::Upstream(e).into());
+    }
+    let all = steps::of_catalog(&catalog::load(Some(&root), Some(&id)));
     let (steps, total) = steps::search(
         &all,
         q.q.as_deref().unwrap_or(""),

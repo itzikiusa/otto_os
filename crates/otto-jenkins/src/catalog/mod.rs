@@ -38,8 +38,8 @@ use crate::client::{JResult, JenkinsClient};
 use crate::http::ApiResult;
 use crate::{controllers, pipeline, steps, JenkinsCtx};
 
-/// How long a fetched catalogue is used before the controller is asked again.
-pub const CHECK_EVERY: Duration = steps::CACHE_TTL;
+/// How long a fetched catalogue is used before the controller is asked again (design §6: ≤ every 6 h).
+pub const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 
 /// A step parameter.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -501,24 +501,25 @@ async fn catalog_route<S: JenkinsCtx>(
     AxPath(id): AxPath<Id>,
     Query(q): Query<CatalogQ>,
 ) -> ApiResult<Json<CatalogMeta>> {
-    let ctl = controllers::get(&ctx.pool(), &id).await?;
+    Ok(Json(
+        ensure_for(&ctx, &id, q.refresh.unwrap_or(false)).await?.0,
+    ))
+}
+
+/// [`ensure`] for controller `id`, and the cache root it wrote under.
+pub async fn ensure_for<S: JenkinsCtx>(
+    ctx: &S,
+    id: &Id,
+    refresh: bool,
+) -> otto_core::Result<(CatalogMeta, PathBuf)> {
+    let ctl = controllers::get(&ctx.pool(), id).await?;
     let root = cache_root().ok_or_else(|| Error::Internal("Otto has no data directory.".into()))?;
-    let client = controllers::client_for(&ctx, &ctl)
+    let client = controllers::client_for(ctx, &ctl)
         .await
         .map_err(|e| e.to_string());
     let now = chrono::Utc::now().timestamp();
-    Ok(Json(
-        ensure(
-            client,
-            &id,
-            &ctl.name,
-            &ctl.url,
-            &root,
-            q.refresh.unwrap_or(false),
-            now,
-        )
-        .await,
-    ))
+    let meta = ensure(client, id, &ctl.name, &ctl.url, &root, refresh, now).await;
+    Ok((meta, root))
 }
 
 #[cfg(test)]

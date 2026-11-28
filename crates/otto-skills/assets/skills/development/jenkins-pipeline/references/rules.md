@@ -5,14 +5,14 @@ checks a rule it reports it under the same ID.
 
 | ID | Finding | Do instead |
 |---|---|---|
-| JX001 | A credential variable in a double-quoted `sh` / `bat` / `powershell` string | Single quotes: `sh 'curl -u "$USER:$TOKEN" …'` — the shell expands it, Groovy never sees it. |
-| JX002 | `params.X` interpolated into a shell string | Single quotes and `$X` from the environment. |
-| JX003 | No `options { timeout(...) }` | `timeout(time: 1, unit: 'HOURS')` for the pipeline or each stage. |
+| JX001 | A credential variable in a double-quoted `sh` / `bat` / `powershell` / `pwsh` string | Single quotes, the shell reads it: `sh 'curl -u "$USER:$TOKEN" …'` (not inside the shell's own single quotes), `bat '… %TOKEN% …'`, `powershell '… $env:TOKEN …'`. |
+| JX002 | `params.X` interpolated into a shell string | Single quotes and `$X` from the environment (`bat`: `!X!` after `setlocal EnableDelayedExpansion`; `powershell`: `$env:X`) — unless `environment` / `withEnv` sets another `X`. |
+| JX003 | No `options { timeout(...) }` | `timeout(time: 1, unit: 'HOURS')` for the pipeline or each stage; with an `input`, on each stage that does not wait. |
 | JX004 | `agent any` / label `built-in` while the built-in node has executors | A label of a real agent; the built-in node should have 0 executors. |
 | JX005 | An image without a tag or tagged `latest` | Pin a version or a digest. |
 | JX006 | `JsonSlurper`, `XmlSlurper`, `readFile` parsing, `new URL(...).text`, `httpRequest` | `jq` / `curl` inside `sh` on the agent. |
 | JX007 | `Jenkins.instance` / `Jenkins.getInstance()` | Nothing: pipeline code must not reach into the controller. |
-| JX008 | Consecutive `sh` (or `echo`) steps | One `sh '''…'''`. |
+| JX008 | Consecutive `sh` (or `echo`) steps | One `sh '''…'''`, each script in its own `( … )` when it changes directory, exports, sets or exits. |
 | JX009 | No `buildDiscarder` | `buildDiscarder(logRotator(numToKeepStr: '30'))`. |
 | JX010 | A static agent without workspace cleanup | `post { cleanup { cleanWs() } }` (or `deleteDir()`). |
 | JX011 | A `vars/` file named after a built-in step | Another name. |

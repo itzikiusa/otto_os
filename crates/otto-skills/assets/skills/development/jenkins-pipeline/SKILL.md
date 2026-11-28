@@ -20,7 +20,7 @@ person.
 | `otto_jenkins_get_build` | One build (`number` from `last_build`): `result`, causes, parameters (password values are never shown), revision, changes, artifacts, `stages` and the failed tests. |
 | `otto_jenkins_build_log` | A bounded piece of the console, secrets redacted: the last `tail` lines (200 by default, at most 2000); `node` = one stage's log; `offset` = read forward from a previous `next_offset`. It is not listed until the person enables it under MCP → Otto server; if it is missing, ask them. |
 | `otto_jenkins_lint` | Validate a Declarative Jenkinsfile on the controller: `path` (relative to your folder) or `text`. |
-| `otto_jenkins_steps` | Which steps and globals this controller really has, with their parameters (`q`: `withCredentials`, `docker`, `junit`…). |
+| `otto_jenkins_steps` | Which steps and globals this controller really has (the catalogue Otto's editor completes from, metasteps such as `archiveArtifacts` and `cleanWs` included), with their parameters (`q`: `withCredentials`, `docker`, `junit`…). |
 
 ## Read a failing build: failing stage first
 
@@ -50,7 +50,8 @@ reason, the error is often in the stage before it or in `post`.
   answers "did not contain the 'pipeline' step". Say so instead of
   "fixing" it into Declarative.
 - Check every step and parameter you write with `otto_jenkins_steps`: a
-  step the controller lacks fails only at run time. `requires_node: true`
+  step the controller lacks fails only at run time. Shared-library steps
+  (`vars/<name>.groovy`) are not in that list: look for them in the library. `requires_node: true`
   steps (`sh`, `checkout`, `junit`…) need an `agent` / `node`.
 - Lint proves the syntax, not the behaviour. Only a build proves that; the
   person starts it (or replays the edit) in Otto's Jenkins page.
@@ -62,13 +63,20 @@ reports the rules it checks under the same IDs) and the shared-library layout. T
 most:
 
 - Credentials and `params` never go into a double-quoted (Groovy-
-  interpolated) `sh` string: use single quotes so the shell expands `$VAR`
-  (JX001, JX002).
+  interpolated) script: use a single-quoted one and let the shell read the
+  variable from the environment (JX001, JX002) — `sh`: `$VAR`, outside the
+  shell's own single quotes; `bat`: `%VAR%`, and for `params` `!VAR!` after
+  `setlocal EnableDelayedExpansion` (cmd expands `%VAR%` before it parses the
+  line); `powershell` / `pwsh`: `$env:VAR`. A Groovy variable (`def v`) is
+  not in the environment: pass it with `withEnv(["V=${v}"])`.
 - Every pipeline has `options { timeout(...) }` and
-  `buildDiscarder(logRotator(...))` (JX003, JX009).
+  `buildDiscarder(logRotator(...))` (JX003, JX009). A pipeline that waits
+  for `input` bounds the stages that do not wait instead: a pipeline-wide
+  timeout would abort a build waiting for approval.
 - Pin images to a version or digest, never `latest` (JX005).
 - Groovy is glue: the work goes in `sh`; merge consecutive `sh` steps
-  (JX008); no `JsonSlurper` / `readFile` parsing or HTTP from the controller
+  (JX008), keeping each script in its own `( … )` subshell when it changes
+  directory, exports, sets options or exits; no `JsonSlurper` / `readFile` parsing or HTTP from the controller
   (JX006).
 - Repeated stages belong in a shared-library step (`vars/<name>.groovy` with
   `def call(Map args)`), not copied between Jenkinsfiles.

@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use otto_jenkins::client::{job_path, JenkinsClient, Target};
-use otto_jenkins::{builds, reads, steps};
+use otto_jenkins::{builds, catalog, pipeline, reads, steps};
 
 const APP: &str = "team/app";
 
@@ -108,7 +108,14 @@ async fn a_log_slice_is_bounded_and_pages_to_the_whole_console() {
 #[tokio::test]
 async fn the_step_catalogue_is_the_controllers_own() {
     let Some(c) = reader().await else { return };
-    let all = steps::catalogue(&c, "sandbox").await.unwrap();
+    let all = steps::of_catalog(&catalog::fetch(&c, "sandbox", 0).await.unwrap());
+    // The editor's catalogue (what the agents now get) has the metasteps; the
+    // controller's GDSL alone (what otto.jenkins_steps listed before) has not.
+    let gdsl = steps::parse_gdsl(&pipeline::gdsl(&c).await.unwrap());
+    for meta in ["archiveArtifacts", "cleanWs"] {
+        assert!(all.iter().any(|s| s.name == meta), "{meta}");
+        assert!(!gdsl.iter().any(|s| s.name == meta), "{meta} in the GDSL");
+    }
     let sh = all.iter().find(|s| s.name == "sh").expect("sh");
     assert!(sh.requires_node && sh.doc == "Shell Script");
     assert!(

@@ -1,24 +1,18 @@
-//! The controller's step catalogue for agents (`otto.jenkins_steps`): its
-//! GDSL (`pipeline-syntax/gdsl`, settled live on the harness: one
-//! `method(name: …, params: […] | namedParams: [parameter(…), …], doc: …)`
-//! line per signature, the steps that need an agent after
-//! `//Steps that require a node context`, and a `property(name: …)` per
-//! global variable) parsed into steps with their signatures.
-//!
-//! Fetched at most every [`CACHE_TTL`] per controller (design §6: the
-//! catalogue is not refetched per call).
+//! The step catalogue as the agents' `otto.jenkins_steps` lists it: the same
+//! cached catalogue the Jenkinsfile language server completes from
+//! ([`crate::catalog`]: GDSL + the reference and globals pages, so metasteps
+//! such as `archiveArtifacts` and `cleanWs` too), flattened to one signature
+//! per step. Also the GDSL reader that catalogue uses (settled live on the
+//! harness: one `method(name: …, params: […] | namedParams: [parameter(…), …],
+//! doc: …)` line per signature, the steps that need an agent after
+//! `//Steps that require a node context`, and a `property(name: …)` per global
+//! variable).
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::client::{JResult, JenkinsClient};
-use crate::pipeline;
-
-/// How long a parsed catalogue is reused (design §6: ≤ every 6 h).
-pub const CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+use crate::catalog::Catalog;
 
 /// One step (or global variable) and every signature the controller lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -112,23 +106,45 @@ pub fn parse_gdsl(gdsl: &str) -> Vec<Step> {
     steps
 }
 
-type Cache = Mutex<HashMap<String, (Instant, Arc<Vec<Step>>)>>;
-static CACHE: LazyLock<Cache> = LazyLock::new(Default::default);
-
-/// The parsed catalogue of the controller at `key` (its id and URL), from
-/// the cache when younger than [`CACHE_TTL`].
-pub async fn catalogue(c: &JenkinsClient, key: &str) -> JResult<Arc<Vec<Step>>> {
-    if let Some((at, steps)) = CACHE.lock().unwrap().get(key) {
-        if at.elapsed() < CACHE_TTL {
-            return Ok(steps.clone());
+/// The catalogue's steps (`sh(script: String, label: String, …)`, required
+/// parameters first, `{ … }` for a block step) and global variables, by name.
+pub fn of_catalog(cat: &Catalog) -> Vec<Step> {
+    let mut out: Vec<Step> = cat
+        .steps
+        .iter()
+        .map(|s| {
+            let mut params: Vec<_> = s.params.iter().collect();
+            params.sort_by_key(|p| !p.required);
+            let params: Vec<String> = params
+                .iter()
+                .map(|p| match p.ty.as_str() {
+                    "" => p.name.clone(),
+                    ty => format!("{}: {ty}", p.name),
+                })
+                .collect();
+            let body = if s.block { " { … }" } else { "" };
+            Step {
+                name: s.name.clone(),
+                kind: "step",
+                doc: s.title.clone(),
+                requires_node: s.node,
+                signatures: vec![format!("{}({}){body}", s.name, params.join(", "))],
+            }
+        })
+        .collect();
+    for g in cat.globals.iter().filter(|g| g.name != "pipeline") {
+        if !out.iter().any(|s| s.name == g.name) {
+            out.push(Step {
+                name: g.name.clone(),
+                kind: "variable",
+                doc: String::new(),
+                requires_node: false,
+                signatures: Vec::new(),
+            });
         }
     }
-    let steps = Arc::new(parse_gdsl(&pipeline::gdsl(c).await?));
-    CACHE
-        .lock()
-        .unwrap()
-        .insert(key.to_string(), (Instant::now(), steps.clone()));
-    Ok(steps)
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
 }
 
 /// The steps matching `q` (case-insensitive, in the name or the title):
@@ -215,6 +231,39 @@ method(name: 'sh', type: 'Object', namedParams: [parameter(name: 'script', type:
         );
         assert_eq!(steps[2].signatures, ["isUnix()"]);
         assert_eq!((steps[1].kind, steps[1].signatures.len()), ("variable", 0));
+    }
+
+    /// J13: the agents' list is the editor's catalogue, metasteps included
+    /// (the GDSL alone has no archiveArtifacts or cleanWs).
+    #[test]
+    fn the_agents_steps_are_the_editors_catalogue() {
+        let all = of_catalog(crate::catalog::baseline());
+        let find = |n: &str| {
+            all.iter()
+                .find(|s| s.name == n)
+                .unwrap_or_else(|| panic!("{n}"))
+        };
+        assert_eq!(
+            find("archiveArtifacts").signatures[0].split(',').next(),
+            Some("archiveArtifacts(artifacts: String")
+        );
+        assert_eq!(find("cleanWs").doc, "Delete workspace when build is done");
+        let sh = find("sh");
+        assert!(sh.requires_node && sh.doc == "Shell Script", "{sh:?}");
+        assert!(
+            sh.signatures[0].starts_with("sh(script: String, ")
+                && sh.signatures[0].contains("returnStdout: boolean"),
+            "{sh:?}"
+        );
+        assert_eq!(
+            find("withCredentials").signatures,
+            ["withCredentials(bindings: List) { … }"]
+        );
+        assert_eq!(
+            (find("env").kind, find("currentBuild").kind),
+            ("variable", "variable")
+        );
+        assert!(!all.iter().any(|s| s.name == "pipeline"));
     }
 
     #[test]
