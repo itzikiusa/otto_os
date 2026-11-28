@@ -1,12 +1,13 @@
 // Which tool windows the IDE's bottom dock offers (I1-14). The everyday four — Terminal,
-// Problems, Git, Run — always show. Debug, Usages, DB Watch, Devices and the Python console
-// are "hidden until used": they appear while they hold something (a debug session, a usages
-// result, an armed watch), once they were opened this session (⌘K, ⋯, a shortcut, starting
-// a debug run), or when the person chose to show them from the dock's ⋯. An explicit hide
-// (`ideDockPrefs.hiddenDockTabs`) wins over everything except being the open tab.
+// Problems, Git, Run — always show. Debug, Usages, DB Watch, Devices, the Python console, SQL
+// results and Rust macro expansions are "hidden until used": they appear while they hold
+// something (a debug session, a usages result, an armed watch), once they were opened this
+// session (⌘K, ⋯, a shortcut, starting a debug run), or when the person chose to show them
+// from the dock's ⋯. An explicit hide (`ideDockPrefs.hiddenDockTabs`) wins over everything
+// except being the open tab.
 
-export const IDE_DOCK_ORDER = ['terminal', 'problems', 'git', 'run', 'console', 'devices', 'debug', 'usages', 'dbwatch'] as const;
-export const IDE_DOCK_ON_DEMAND: readonly string[] = ['console', 'devices', 'debug', 'usages', 'dbwatch'];
+export const IDE_DOCK_ORDER = ['terminal', 'problems', 'git', 'run', 'console', 'sql', 'devices', 'debug', 'usages', 'macro', 'dbwatch'] as const;
+export const IDE_DOCK_ON_DEMAND: readonly string[] = ['console', 'sql', 'devices', 'debug', 'usages', 'macro', 'dbwatch'];
 
 export interface IdeDockTabFacts {
   /** Explicitly hidden from the dock's ⋯ (the persisted preference). */
