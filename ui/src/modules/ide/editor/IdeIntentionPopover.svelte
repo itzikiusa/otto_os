@@ -424,7 +424,6 @@
         disabled={row.disabled}
         onmouseenter={() => (selectedIdx = idx)}
         onclick={() => row.run()}
-        title={row.label}
         data-testid="ide-intention-option"
       >
         <Icon name={row.kind === 'fix' ? 'bulb' : row.kind === 'dep' ? 'refresh' : row.kind === 'agent' ? 'sparkle' : row.kind === 'source' ? 'format' : 'edit'} size={13} />
@@ -467,7 +466,8 @@
   .ide-int-item.active, .ide-int-item:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent-text); }
   .ide-int-item.is-agent { color: var(--text-dim); }
   .ide-int-item:disabled { opacity: var(--disabled-opacity); cursor: default; }
-  .ide-int-label { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* A long title (ESLint: Disable prefer-const for the entire file) wraps rather than cut. */
+  .ide-int-label { flex: 1; min-inline-size: 0; overflow-wrap: anywhere; }
   .ide-int-hint { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-dim); flex-shrink: 0; }
   .ide-int-preview {
     display: flex; flex-direction: column; gap: var(--sp-1); padding: var(--sp-3);
