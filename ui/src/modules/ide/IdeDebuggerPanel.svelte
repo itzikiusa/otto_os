@@ -78,6 +78,7 @@
   // Debug All: the step line, loaded only for a run of several steps.
   const hasSteps = $derived((dbg?.steps?.length ?? 0) > 1);
   const canSkipStep = $derived(Boolean(isLive && dbg?.steps?.some((s) => s.state === 'pending')));
+  const hotSwapReady = $derived(dbg?.state === 'paused' || dbg?.state === 'running');
   const stepsView = $derived(hasSteps ? import('./debug/IdeDebugSteps.svelte') : null);
   // Memory / Disassembly (LLDB adapters that advertise readMemory / disassemble).
   const lowLevelOn = $derived(
@@ -240,6 +241,18 @@
       ...(dbg?.supports_read_memory || dbg?.supports_disassemble ? [{ separator: true as const }] : []),
       ...(dbg?.supports_read_memory ? [{ label: 'Memory view', icon: 'layers' as const, checked: lowLevel.view === 'memory', action: () => lowLevel.show('memory') }] : []),
       ...(dbg?.supports_disassemble ? [{ label: 'Disassembly view', icon: 'code' as const, checked: lowLevel.view === 'disassembly', action: () => lowLevel.show('disassembly') }] : []),
+      ...(dbg?.supports_hot_swap
+        ? [
+            { separator: true as const },
+            {
+              label: 'Apply code changes',
+              icon: 'zap' as const,
+              disabled: !hotSwapReady,
+              title: hotSwapReady ? 'Build and reload changed method bodies into the running program' : 'The program is not running',
+              action: () => void import('./debug/ideHotSwap').then((m) => m.applyCodeChanges(ide)),
+            },
+          ]
+        : []),
       ...(hasSteps
         ? [
             { separator: true },

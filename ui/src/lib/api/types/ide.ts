@@ -726,6 +726,8 @@ export interface IdeDebugSessionSnapshot {
   /** Next-step class of a start failure next to `error`. */
   error_kind?: 'adapter_missing' | 'toolchain_missing' | 'build_failed' | null;
   supports_set_variable?: boolean;
+  /** The adapter can apply code changes to the running program (`hot_swap`, Java). */
+  supports_hot_swap?: boolean;
   /** The adapter answers DAP `readMemory` / `disassemble` (lldb-dap, CodeLLDB). */
   supports_read_memory?: boolean;
   supports_disassemble?: boolean;
@@ -746,6 +748,8 @@ export type { IdeDebugAction, IdeDebugCommandReq, IdeDebugEvaluateReq, IdeDebugS
 import type { IdeDebugStep } from './ide-debug-steps';
 
 export interface IdeDebugSessionResp { session: IdeDebugSessionSnapshot; }
+/** `POST /ide/debug/sessions/{id}/command`: `notice` says what `hot_swap` reloaded. */
+export interface IdeDebugCommandResp { session: IdeDebugSessionSnapshot; notice?: string | null; }
 export interface IdeDebugSessionsResp { sessions: IdeDebugSessionSnapshot[]; }
 export interface IdeDebugVariablesResp { variables: IdeVariable[]; }
 export interface IdeDebugEvaluateResp { result: string; var_type?: string | null; variables_reference: number; memory_reference?: string | null; }

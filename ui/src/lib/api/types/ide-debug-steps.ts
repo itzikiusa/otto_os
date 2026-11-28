@@ -55,4 +55,6 @@ export type IdeDebugAction =
   | 'restart'
   | 'stop'
   /** Debug All: end the current step and start the next. */
-  | 'skip_step';
+  | 'skip_step'
+  /** Java: build again and reload changed method bodies (HotSwap). */
+  | 'hot_swap';
