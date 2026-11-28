@@ -686,7 +686,11 @@ button.chip:focus-visible {
 .side-section + .side-section {
   margin-block-start: 6px;
 }
-/* A section head is sticky inside the scroller, on the pane's own plane. */
+/* A section head is sticky inside the scroller, on the pane's own plane
+   (the Detail pane's is --surface). */
+.detail-pane {
+  --side-bg: var(--surface);
+}
 .side-section-head {
   position: sticky;
   inset-block-start: 0;
