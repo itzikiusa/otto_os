@@ -1,4 +1,4 @@
-import { RangeSet, type Compartment, type Extension } from '@codemirror/state';
+import { RangeSet, StateField, type Compartment, type Extension } from '@codemirror/state';
 import { EditorView, GutterMarker, gutter } from '@codemirror/view';
 
 /** A file's lines from a "Run with Coverage" report (1-based). */
@@ -27,13 +27,18 @@ class CoverageMarker extends GutterMarker {
 
 const MARKERS = { covered: new CoverageMarker('covered'), partial: new CoverageMarker('partial'), missed: new CoverageMarker('missed') };
 
-/** Green / yellow / red bars beside the line numbers; nothing without a report. */
+/** Green / yellow / red bars beside the line numbers; nothing without a report, and nothing
+ *  once the text is edited (the report's line numbers no longer fit). */
 export function coverageGutter(lines: CoverageLines | null): Extension {
   if (!lines) return [];
+  // One per report: a new report (or another file's) starts unedited.
+  const edited = StateField.define<boolean>({ create: () => false, update: (was, tr) => was || tr.docChanged });
   return [
+    edited,
     gutter({
       class: 'cm-coverage-gutter',
       markers: (editor) => {
+        if (editor.state.field(edited)) return RangeSet.empty;
         const max = editor.state.doc.lines;
         const ranges = (Object.keys(MARKERS) as CoverageState[]).flatMap((state) =>
           lines[state].filter((n) => n >= 1 && n <= max).map((n) => MARKERS[state].range(editor.state.doc.line(n).from)));
