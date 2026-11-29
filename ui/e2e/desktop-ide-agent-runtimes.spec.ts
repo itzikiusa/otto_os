@@ -724,8 +724,10 @@ test.describe('Desktop IDE — Agent Dock, Inline Edit, Multi-Language Debug & L
     );
     await page.getByTestId('ide-tab-terminal').click();
 
+    // The tab starts no shell; New terminal does.
     const termPanel = page.getByTestId('ide-terminal-panel');
-    await expect(termPanel).toBeVisible({ timeout: 15_000 });
+    await expect(termPanel).toContainText('No open terminal', { timeout: 15_000 });
+    await termPanel.getByRole('button', { name: 'New terminal' }).last().click();
     await expect(termPanel.getByRole('button', { name: 'Terminal 1' })).toBeVisible({ timeout: 15_000 });
 
     const createdSession = (await (await createSessionWait).json()) as { id: string };

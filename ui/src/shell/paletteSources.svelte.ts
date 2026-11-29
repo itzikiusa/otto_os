@@ -19,7 +19,7 @@ import { ui, isTauri } from '../lib/stores/ui.svelte';
 import { RIGHT_TABS, SIDE_PANEL } from '../lib/rightTabs';
 import { rightPanel } from '../lib/stores/rightPanel.svelte';
 import { isEmbedded, openPopout, currentRoute } from '../lib/desktop';
-import { ws } from '../lib/stores/workspace.svelte';
+import { hiddenFromAgents, ws } from '../lib/stores/workspace.svelte';
 import { git } from '../lib/stores/git.svelte';
 import { auth } from '../lib/stores/auth.svelte';
 import { toasts } from '../lib/toast.svelte';
@@ -282,7 +282,7 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
       const list = untrack(() => ws.sessions);
       const unreg = registry.register(
         'sessions',
-        list.filter((s) => !s.archived).map((s) => ({
+        list.filter((s) => !s.archived && !hiddenFromAgents(s)).map((s) => ({
           id: `session.${s.id}`,
           title: `Focus ${s.title}`,
           detail: 'Session',

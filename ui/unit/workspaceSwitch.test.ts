@@ -40,6 +40,10 @@ test('workspaceActivity: working and needs-you per workspace, each session once'
   assert.equal(activityText(act.get('w1')), '1 working · 1 needs you');
   assert.equal(activityText({ working: 0, needs: 2 }), '2 need you');
   assert.equal(activityText(undefined), undefined);
+  // An IDE terminal counts only once Show in Agents is on.
+  const ide = (show: boolean) => [{ id: 'i', workspace_id: 'w4', meta: { ide_terminal: true, show_in_agents: show } }];
+  assert.equal(workspaceActivity(ide(false), { i: 'working' }, {}).has('w4'), false);
+  assert.deepEqual(workspaceActivity(ide(true), { i: 'working' }, {}).get('w4'), { working: 1, needs: 0 });
 });
 
 test('switcherItems: recents, a divider, the rest; activity as the row hint; current checked', () => {

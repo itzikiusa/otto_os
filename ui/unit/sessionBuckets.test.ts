@@ -8,6 +8,7 @@ import {
   BACKGROUND_SOURCES,
   SCRATCH_ID,
   bucketSessions,
+  hiddenFromAgents,
   idChunks,
   inThreadsScope,
   isForeground,
@@ -88,6 +89,26 @@ test('bucketSessions: one pass reproduces every sidebar list', () => {
   assert.deepEqual(b.connection, [conn]);
   assert.deepEqual(b.telegram, [tgNew, tgOld], 'newest first');
   assert.deepEqual(b.slack, [sl]);
+});
+
+test('an IDE terminal stays out of every Agents bucket until Show in Agents', () => {
+  const ide = mk({ provider: 'shell', meta: { surface: 'ide', ide_terminal: true } });
+  const shown = mk({ provider: 'shell', meta: { surface: 'ide', ide_terminal: true, show_in_agents: true } });
+  const scratchIde = mk({ provider: 'shell', workspace_id: SCRATCH_ID, meta: { ide_terminal: true } });
+  const plainShell = mk({ provider: 'shell' });
+  assert.equal(hiddenFromAgents(ide), true);
+  assert.equal(hiddenFromAgents(scratchIde), true);
+  assert.equal(hiddenFromAgents(shown), false);
+  assert.equal(hiddenFromAgents(plainShell), false);
+  assert.equal(hiddenFromAgents(mk({ meta: { ide_terminal: true, show_in_agents: false } })), true);
+  const b = bucketSessions([ide, shown, scratchIde, plainShell]);
+  const ids = (xs: Session[]) => xs.map((s) => s.id);
+  // The store keeps every row; only the Agents lists leave the hidden ones out.
+  assert.deepEqual(ids(b.active), ids([ide, shown, scratchIde, plainShell]));
+  assert.deepEqual(ids(b.plainAgent), ids([shown, plainShell]));
+  assert.deepEqual(ids(b.agent), ids([shown, plainShell]));
+  assert.deepEqual(ids(b.foregroundActive), ids([shown, plainShell]));
+  assert.deepEqual(ids(b.scratch), []);
 });
 
 test('bucketSessions on 2,360 rows stays well under a frame', () => {

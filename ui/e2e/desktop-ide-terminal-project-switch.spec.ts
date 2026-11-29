@@ -3,19 +3,20 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiCtx, tempDir } from './seed';
 
-// Switching projects in the IDE starts no shell (owner, 0.7.1-rc.2: "every time
-// I switch project on IDE, a new shell is being opened in Agents"). Opening the
-// Terminal tab starts ONE shell for the project showing, and coming back to that
-// project shows the same shell again. While the Terminal tab stays open across a
-// switch, a project without a shell shows the calm "No open terminal" state with
-// its New terminal button, like every other dock tab (nothing runs on a switch).
+// The IDE never starts a shell on its own (owner, 0.7.1-rc.2: "I still see a
+// shell tab open up when I switch projects on IDE ... No shell tabs should be
+// opened at all!"). Not on a project switch, not when the Terminal tab is or
+// becomes visible, not on a reload or a return to the IDE with Terminal
+// remembered. Only New terminal starts one, in the project showing; that
+// project's shell is shown again when you come back to it.
 
 const names = ['term-alpha', 'term-beta', 'term-gamma'] as const;
 const roots: Record<string, string> = {};
 let wsAlpha = '';
+const wsIds: Record<string, string> = {};
 let fixtureDir = '';
 
-interface Row { id: string; cwd?: string | null; meta?: { ide_terminal?: boolean } | null }
+interface Row { id: string; cwd?: string | null; status?: string; meta?: { ide_terminal?: boolean; show_in_agents?: boolean } | null }
 
 /** Every IDE terminal shell in this spec's folders, in any workspace (other specs share the daemon). */
 async function ideShells(): Promise<Row[]> {
@@ -33,6 +34,9 @@ async function ideShells(): Promise<Row[]> {
   return out;
 }
 
+// One daemon state across both tests: the shell counts above are exact.
+test.describe.configure({ mode: 'serial' });
+
 test.beforeAll(async () => {
   fixtureDir = tempDir('otto-e2e-ide-term-');
   const { ctx, base: api } = await apiCtx();
@@ -42,7 +46,8 @@ test.beforeAll(async () => {
     writeFileSync(join(roots[n], `${n}.txt`), `${n}\n`);
     const r = await ctx.post(`${api}/api/v1/workspaces`, { data: { name: n, root_path: roots[n] } });
     expect(r.ok()).toBe(true);
-    if (n === 'term-alpha') wsAlpha = ((await r.json()) as { id: string }).id;
+    wsIds[n] = ((await r.json()) as { id: string }).id;
+    if (n === 'term-alpha') wsAlpha = wsIds[n];
   }
   await ctx.dispose();
 });
@@ -50,12 +55,13 @@ test.beforeAll(async () => {
 test.beforeEach(async ({ page }, info) => {
   test.skip(info.project.name !== 'desktop-browser', 'desktop IDE');
   await page.setViewportSize({ width: 1280, height: 800 });
+  // The owner's state: the dock open on a remembered Terminal tab.
   await page.addInitScript((wsId) => {
     if (sessionStorage.getItem('e2e-seeded')) return;
     sessionStorage.setItem('e2e-seeded', '1');
     localStorage.setItem('otto_workspace', wsId as string);
     localStorage.setItem('otto.ide.dockOpen', '1');
-    localStorage.setItem('otto.ide.dockTab', 'run');
+    localStorage.setItem('otto.ide.dockTab', 'terminal');
   }, wsAlpha);
 });
 
@@ -75,57 +81,149 @@ async function expectShellCount(n: number, why: string): Promise<Row[]> {
   await expect.poll(async () => (await ideShells()).length, { message: why, timeout: 5_000 }).toBe(n);
   await new Promise((r) => setTimeout(r, 1_500));
   const rows = await ideShells();
-  expect(rows.length, why).toBe(n);
+  expect(rows.length, `${why}: ${rows.map((s) => s.cwd).join(', ')}`).toBe(n);
   return rows;
 }
 
-test('switching projects starts no shell; the Terminal tab starts one per project and reuses it', async ({ page }) => {
-  test.setTimeout(120_000);
+async function expectNoTerminal(page: Page): Promise<void> {
+  await expect(termPanel(page)).toContainText('No open terminal', { timeout: 15_000 });
+  await expect(termPanel(page).getByRole('button', { name: 'New terminal' }).last()).toBeVisible();
+}
+
+async function leaveAndReturn(page: Page): Promise<void> {
+  await page.goto('/#/agents');
+  await expect(termPanel(page)).toHaveCount(0);
+  await page.goto('/#/ide');
+  await expect(termPanel(page)).toBeVisible({ timeout: 20_000 });
+}
+
+test('the IDE starts no shell on its own; New terminal starts one in the project showing and it is reused', async ({ page }) => {
+  test.setTimeout(150_000);
   await page.goto('/#/ide');
   await expect(switcher(page)).toContainText('term-alpha', { timeout: 20_000 });
-  const before = (await ideShells()).length;
-  expect(before).toBe(0);
 
-  // Terminal not showing: switching creates nothing.
-  for (const n of ['term-beta', 'term-gamma', 'term-alpha', 'term-beta', 'term-alpha']) await pick(page, n);
-  await expectShellCount(0, 'switching with the Run tab showing');
+  // Opening the IDE on a remembered Terminal tab starts nothing.
+  await expectNoTerminal(page);
+  await expectShellCount(0, 'IDE opened with Terminal remembered');
 
-  // The person opens Terminal on alpha: exactly one shell, in alpha.
-  await page.getByTestId('ide-tab-terminal').click();
-  await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible({ timeout: 15_000 });
-  const [alphaShell] = await expectShellCount(1, 'opening Terminal on alpha');
-  expect(alphaShell.cwd).toBe(roots['term-alpha']);
-
-  // Terminal stays open while switching: no shell for beta / gamma, a calm state instead.
-  for (const n of ['term-beta', 'term-gamma']) {
+  // Switching projects with Terminal open starts nothing.
+  for (const n of ['term-beta', 'term-gamma', 'term-alpha', 'term-beta', 'term-gamma']) {
     await pick(page, n);
-    await expect(termPanel(page)).toContainText('No open terminal');
-    await expect(termPanel(page).getByRole('button', { name: 'New terminal' }).first()).toBeVisible();
+    await expectNoTerminal(page);
   }
-  await expectShellCount(1, 'switching with the Terminal tab open');
+  await expectShellCount(0, 'switching projects with Terminal open');
 
-  // Back to alpha: its shell again, not a new one.
-  await pick(page, 'term-alpha');
-  await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible();
+  // Terminal becoming the open tab again starts nothing.
   await page.getByTestId('ide-tab-run').click();
   await page.getByTestId('ide-tab-terminal').click();
-  await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible();
-  expect((await expectShellCount(1, 'back on alpha')).map((s) => s.id)).toEqual([alphaShell.id]);
+  await expectNoTerminal(page);
+  await expectShellCount(0, 'opening the Terminal tab');
 
-  // Opening Terminal on beta starts beta's one shell; leaving and coming back reuses it.
+  // Leaving the IDE and coming back (the panel mounts on the last project) starts nothing.
+  await leaveAndReturn(page);
+  await expectNoTerminal(page);
+  await expectShellCount(0, 'returning to the IDE with Terminal remembered');
+
+  // A reload with Terminal remembered starts nothing.
+  await page.reload();
+  await expect(switcher(page)).toContainText(/term-/, { timeout: 20_000 });
+  await expectNoTerminal(page);
+  await expectShellCount(0, 'a reload with Terminal remembered');
+
+  // New terminal starts exactly one shell, in THAT project's folder.
   await pick(page, 'term-beta');
-  await page.getByTestId('ide-tab-run').click();
-  await page.getByTestId('ide-tab-terminal').click();
+  await termPanel(page).getByRole('button', { name: 'New terminal' }).last().click();
   await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible({ timeout: 15_000 });
-  const two = await expectShellCount(2, 'opening Terminal on beta');
-  expect(two.find((s) => s.id !== alphaShell.id)?.cwd).toBe(roots['term-beta']);
+  const [betaShell] = await expectShellCount(1, 'pressing New terminal on beta');
+  expect(betaShell.cwd).toBe(roots['term-beta']);
+
+  // Other projects stay without a shell; coming back to beta shows the same one.
+  for (const n of ['term-alpha', 'term-gamma']) {
+    await pick(page, n);
+    await expectNoTerminal(page);
+  }
+  await pick(page, 'term-beta');
+  await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible();
+  expect((await expectShellCount(1, 'back on beta')).map((s) => s.id)).toEqual([betaShell.id]);
+
+  // A reload and a return to the IDE re-show beta's shell and add none.
+  await page.reload();
+  await expect(switcher(page)).toContainText(/term-/, { timeout: 20_000 });
+  await pick(page, 'term-beta');
+  await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible({ timeout: 15_000 });
+  await leaveAndReturn(page);
   for (const n of ['term-alpha', 'term-gamma', 'term-beta']) await pick(page, n);
   await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible();
+  expect((await expectShellCount(1, 'after a reload, a return and more switching')).map((s) => s.id)).toEqual([betaShell.id]);
+});
 
-  // A reload with Terminal open adopts the shells it already has.
+// An IDE terminal stays out of Agents (owner, rc.3: "the terminal from the IDE
+// should be excluded from the Agents tab, unless the user manually does 'Show
+// in Agents'. By default it is false, always."). The daemon keeps listing it;
+// a shell started from Agents is not affected.
+test('an IDE terminal is hidden from Agents unless Show in Agents is on', async ({ page }) => {
+  test.setTimeout(150_000);
+  const { ctx, base } = await apiCtx();
+  const api = `${base}/api/v1`;
+  const session = async (id: string): Promise<Row> => (await (await ctx.get(`${api}/sessions/${id}`)).json()) as Row;
+  const busy = async (id: string): Promise<void> => {
+    expect((await ctx.post(`${api}/sessions/${id}/input`, { data: { text: 'while :; do echo $RANDOM; sleep 0.3; done\r' } })).ok()).toBe(true);
+    await expect.poll(async () => (await session(id)).status, { message: `${id} working`, timeout: 20_000 }).toBe('working');
+  };
+
+  // A shell the person starts in Agents.
+  const r = await ctx.post(`${api}/workspaces/${wsIds['term-gamma']}/sessions`, {
+    data: { kind: 'agent', provider: 'shell', title: 'Agents shell gamma', cwd: roots['term-gamma'] },
+  });
+  expect(r.ok()).toBe(true);
+  const agentsShell = (await r.json()) as Row;
+
+  await page.goto('/#/ide');
+  await expect(switcher(page)).toContainText('term-alpha', { timeout: 20_000 });
+  await pick(page, 'term-gamma');
+  await termPanel(page).getByRole('button', { name: 'New terminal' }).last().click();
+  const tab = termPanel(page).getByRole('button', { name: 'Terminal 1' });
+  await expect(tab).toBeVisible({ timeout: 15_000 });
+  await expect.poll(async () => (await ideShells()).filter((x) => x.cwd === roots['term-gamma']).length).toBe(1);
+  const ideShell = (await ideShells()).find((x) => x.cwd === roots['term-gamma'])!;
+  expect(ideShell.meta?.show_in_agents ?? false).toBe(false);
+  await busy(ideShell.id);
+  await busy(agentsShell.id);
+
+  const agentsList = (p: Page) => p.getByTestId('agents-list');
+  // The Navigator's Agents entry: its badge's words are in the row's name.
+  const badge = (p: Page) => p.locator('button[data-nav-id="agents"]:visible').first();
+  async function expectAgents(shown: boolean, why: string): Promise<void> {
+    await page.goto('/#/agents');
+    await expect(agentsList(page), why).toContainText('Agents shell gamma', { timeout: 20_000 });
+    if (shown) await expect(agentsList(page), why).toContainText('IDE · term-gamma');
+    else await expect(agentsList(page), why).not.toContainText('IDE · term-gamma');
+    await expect(badge(page), why).toContainText(new RegExp(`, ${shown ? 2 : 1} working`));
+  }
+  async function toggleShow(checked: boolean): Promise<void> {
+    await page.goto('/#/ide');
+    await expect(switcher(page)).toBeVisible({ timeout: 20_000 });
+    await pick(page, 'term-gamma');
+    await expect(badge(page)).toContainText(new RegExp(`, ${checked ? 2 : 1} working`));
+    await expect(tab).toBeVisible({ timeout: 20_000 });
+    await tab.click({ button: 'right' });
+    const item = page.getByRole('menuitemcheckbox', { name: 'Show in Agents' });
+    await expect(item).toHaveAttribute('aria-checked', String(checked));
+    await item.click();
+    await expect.poll(async () => (await session(ideShell.id)).meta?.show_in_agents === true).toBe(!checked);
+  }
+
+  // Default: the daemon has it, Agents and its badge do not.
+  await expectAgents(false, 'an IDE terminal by default');
+  // Show in Agents: it appears, and stays after a reload.
+  await toggleShow(false);
+  await expectAgents(true, 'after Show in Agents');
   await page.reload();
-  await expect(switcher(page)).toContainText(/term-(alpha|beta)/, { timeout: 20_000 });
-  await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible({ timeout: 15_000 });
-  for (const n of ['term-gamma', 'term-alpha', 'term-beta', 'term-gamma']) await pick(page, n);
-  await expectShellCount(2, 'after a reload and more switching');
+  await expect(agentsList(page)).toContainText('IDE · term-gamma', { timeout: 20_000 });
+  // Choosing it again hides it again.
+  await toggleShow(true);
+  await expectAgents(false, 'after Show in Agents is turned off');
+
+  for (const id of [ideShell.id, agentsShell.id]) await ctx.post(`${api}/sessions/${id}/input`, { data: { text: '\u0003' } });
+  await ctx.dispose();
 });

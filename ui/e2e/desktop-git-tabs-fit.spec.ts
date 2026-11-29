@@ -3,12 +3,14 @@ import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiCtx, seedWorkspace, tempDir } from './seed';
-import { openPage } from './helpers';
+import { expectFullyInViewport, openPage } from './helpers';
 
 // Git page repo tabs: the branch shows inline only while the strip has room
 // (measured, not a repo count); otherwise names only, the active tab keeping
 // its branch if that fits. The branch is always in the tab's accessible name
-// and tooltip. And Focus is a page-level view, not a repo sub-tab.
+// and tooltip. Tabs that don't fit the header go under a "+N" menu at the
+// strip's end — never the whole strip: the active repo is always a tab.
+// And Focus is a page-level view, not a repo sub-tab.
 
 let workspaceId = '';
 const repos: { id: string; name: string; branch: string }[] = [];
@@ -16,7 +18,7 @@ const repos: { id: string; name: string; branch: string }[] = [];
 test.beforeAll(async () => {
   const { ctx, base } = await apiCtx();
   workspaceId = await seedWorkspace(ctx, base);
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < 10; i++) {
     const dir = tempDir('otto-git-tabs-');
     const git = (...args: string[]) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim();
     const branch = `release/5.02.${40 + i}-long-branch-name`;
@@ -27,7 +29,8 @@ test.beforeAll(async () => {
     writeFileSync(join(dir, 'a.txt'), 'a\n');
     git('add', '.');
     git('commit', '-qm', 'init');
-    const name = `repo-${i}`;
+    // Real-world lengths (the owner's repos), not "repo-1".
+    const name = ['otto', 'platform_docs', 'bo_common_ui', 'go_utilities', 'go_casino_kit', 'koala-groove', 'claude_ade', 'go_tests_utils', 'pr_bo_migrations', 'wallet-gateway'][i];
     const r = await ctx.post(`${base}/api/v1/workspaces/${workspaceId}/repos`, { data: { path: dir, name } });
     expect(r.ok()).toBeTruthy();
     repos.push({ id: (await r.json()).id, name, branch });
@@ -49,7 +52,12 @@ test.beforeEach(async ({ page }, info) => {
 
 async function openTabs(page: Page, count: number): Promise<void> {
   const ids = repos.slice(0, count).map((r) => r.id);
-  await page.addInitScript((state) => localStorage.setItem('otto_git_open_tabs', state), JSON.stringify({ openRepoIds: ids, activeRepoId: ids[0], sub: {} }));
+  // Seeded once: a reload must read what the page itself stored.
+  await page.addInitScript((state) => {
+    if (sessionStorage.getItem('open-tabs-seeded')) return;
+    sessionStorage.setItem('open-tabs-seeded', '1');
+    localStorage.setItem('otto_git_open_tabs', state);
+  }, JSON.stringify({ openRepoIds: ids, activeRepoId: ids[0], sub: {} }));
   await openPage(page, 'git');
 }
 const tab = (page: Page, i: number) => page.getByRole('tab', { name: `${repos[i].name} — ${repos[i].branch}`, exact: true });
@@ -68,46 +76,94 @@ test('few repos: every tab shows its branch inline', async ({ page }) => {
   await expect(page.locator('.git-tablist')).toHaveAttribute('data-branches', 'all');
 });
 
-test('many repos: one "<repo> ▾" switcher names the active repo; a wider window brings the tabs and branches back', async ({ page }) => {
+const shownTabs = (page: Page) => page.locator('.git-tablist .git-tab:visible');
+const more = (page: Page) => page.getByTestId('git-tabs-overflow');
+
+test('ten repositories on a 2000 px window are ten tabs: close, +, switch, reload, close one', async ({ page }) => {
+  // The owner's window: rc.2 turned the whole strip into one "<repo> ▾" switcher here.
+  await page.setViewportSize({ width: 2000, height: 900 });
+  await openTabs(page, 10);
+  await expect(page.getByTestId('git-repo-switch')).toHaveCount(0);
+  await expect(page.locator('.git-tab.active .git-tab-name')).toHaveText(repos[0].name);
+  // Most are tabs (each with its close button); any that don't fit are "+N".
+  await page.waitForTimeout(300); // ui-guards: allow — the fit runs on the next frame
+  const n = await shownTabs(page).count();
+  expect(n, 'tabs shown on a 2000 px window').toBeGreaterThanOrEqual(8);
+  if (n < 10) await expect(more(page)).toHaveText(`+${10 - n}`);
+  else await expect(more(page)).toBeHidden();
+  const list = page.locator('.git-tablist');
+  for (let i = 0; i < n; i++) await expect(list.getByRole('button', { name: `Close ${repos[i].name}`, exact: true })).toBeVisible();
+  await expect(page.locator('.git-tab-new')).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath('git-tabs-2000.png') });
+  // Switch between them.
+  await tab(page, 3).click();
+  await expect(page.locator('.git-tab.active .git-tab-name')).toHaveText(repos[3].name);
+  await tab(page, 6).click();
+  await expect(page.locator('.git-tab.active .git-tab-name')).toHaveText(repos[6].name);
+  await page.waitForTimeout(300); // ui-guards: allow — the fit runs on the next frame
+  const n6 = await shownTabs(page).count();
+  // A reload brings the same tabs back, the active one still active.
+  await page.reload();
+  await expect(page.locator('.git-tab.active .git-tab-name')).toHaveText(repos[6].name);
+  await expect(shownTabs(page)).toHaveCount(n6);
+  // Closing one leaves nine open, and that sticks.
+  await list.getByRole('button', { name: `Close ${repos[2].name}`, exact: true }).click();
+  await expect.poll(async () => (await shownTabs(page).count()) + Number((await more(page).isVisible()) ? (await more(page).textContent())!.slice(1) : 0)).toBe(9);
+  await expect(list.getByText(repos[2].name, { exact: true })).toHaveCount(0);
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('otto_git_open_tabs') ?? '{}').openRepoIds as string[]);
+  expect(stored).toHaveLength(9);
+  expect(stored).not.toContain(repos[2].id);
+});
+
+test('a narrow header shows the tabs that fit and "+N" with the rest; the active repo is always a tab', async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 800 });
   await openTabs(page, 8);
-  const list = page.locator('.git-tablist');
-  // Eight names don't fit beside the verbs: the strip turns into the switcher (R2-001).
-  const sw = page.getByTestId('git-repo-switch');
-  await expect(sw).toBeVisible();
-  await expect(sw).toContainText(await page.locator('.git-tab.active .git-tab-name').textContent() ?? '');
-  // An ellipsized name is whole in the tooltip, with its branch (R3-005).
-  await expect(sw).toHaveAttribute('title', new RegExp(`^${reEscape(repos[0].name)} — ${reEscape(repos[0].branch)}`));
-  await page.screenshot({ path: test.info().outputPath('git-tabs-many.png') });
-  // Close tabs and widen the window until they fit: branches come back
-  // without a reload.
+  await expect(page.getByTestId('git-repo-switch')).toHaveCount(0);
+  await expect(more(page)).toBeVisible();
+  const n = await shownTabs(page).count();
+  expect(n).toBeGreaterThanOrEqual(1);
+  expect(n).toBeLessThan(8);
+  await expect(more(page)).toHaveText(`+${8 - n}`);
+  await expect(page.locator('.git-tab.active')).toBeVisible();
+  await expect(page.locator('.git-tab.active .git-tab-name')).toHaveText(repos[0].name);
+  await page.screenshot({ path: test.info().outputPath('git-tabs-overflow.png') });
+  // The menu lists exactly the hidden repos; picking the last makes it the active, visible tab.
+  await more(page).click();
+  const items = page.locator('.ctx-menu').getByRole('menuitem');
+  await expect(items).toHaveCount(8 - n);
+  await expect(items.last()).toContainText(repos[7].name);
+  await items.last().click();
+  await expect(page.locator('.git-tab.active .git-tab-name')).toHaveText(repos[7].name);
+  await expect(page.locator('.git-tab.active')).toBeVisible();
+  for (const t of [page.locator('.git-tab.active'), more(page), page.locator('.git-tab-new')]) await expectFullyInViewport(page, t, 'repo strip');
+  // A wider window brings every tab back; close tabs until the branches fit too.
   await page.setViewportSize({ width: 2200, height: 800 });
-  // The close button is the tab's sibling, not its child (axe
-  // nested-interactive), so it is found in the strip by its own name.
-  for (let i = 7; i >= 2; i--) await list.getByRole('button', { name: `Close ${repos[i].name}`, exact: true }).click();
+  await expect(shownTabs(page)).toHaveCount(8);
+  await expect(more(page)).toBeHidden();
+  const list = page.locator('.git-tablist');
+  for (let i = 6; i >= 2; i--) await list.getByRole('button', { name: `Close ${repos[i].name}`, exact: true }).click();
   await expect(list).toHaveAttribute('data-branches', 'all');
   await expect(tab(page, 1).locator('.git-tab-branch')).toBeVisible();
 });
 
-test('the compact switcher keeps keyboard focus across fit passes (R3-004)', async ({ page }) => {
+test('"+N" keeps keyboard focus across fit passes (R3-004)', async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 800 });
   await openTabs(page, 8);
-  const sw = page.getByTestId('git-repo-switch');
-  await expect(sw).toBeVisible();
-  await sw.focus();
-  await page.setViewportSize({ width: 1080, height: 800 }); // a resize re-runs the fit, still compact
+  await expect(more(page)).toBeVisible();
+  await more(page).focus();
+  await page.setViewportSize({ width: 1080, height: 800 }); // a resize re-runs the fit, still overflowing
   await page.waitForTimeout(300); // ui-guards: allow — the fit runs on the next frame
-  await expect(sw).toBeVisible();
-  await expect(sw).toBeFocused();
+  await expect(more(page)).toBeVisible();
+  await expect(more(page)).toBeFocused();
 });
 
-test('no open repo on a narrow header: no switcher (R3-005)', async ({ page }) => {
+test('no open repo on a narrow header: no "+N" (R3-005)', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('otto_right_open', '1'));
   await page.setViewportSize({ width: 1100, height: 800 });
   await openTabs(page, 0);
   await expect(page.locator('.git-tab-new')).toBeVisible();
   await page.waitForTimeout(300); // ui-guards: allow — proves an absence after the fit's frame
-  await expect(page.getByTestId('git-repo-switch')).toBeHidden();
+  await expect(more(page)).toBeHidden();
 });
 
 test('Focus is a page-level view, not a repo sub-tab', async ({ page }) => {
