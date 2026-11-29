@@ -25,7 +25,7 @@
   import { TopicSocket } from '../../lib/topicSocket';
   import type { McpApproval, Notice, Session, WorkspaceWithRole } from '../../lib/api/types';
   import { auth } from '../../lib/stores/auth.svelte';
-  import { isForeground, SCRATCH_WORKSPACE_ID, visibleOnThisDevice } from '../../lib/stores/workspace.svelte';
+  import { hiddenFromAgents, isForeground, SCRATCH_WORKSPACE_ID, visibleOnThisDevice } from '../../lib/stores/workspace.svelte';
   import {
     bar,
     onDesktopEvent,
@@ -146,7 +146,7 @@
     names.set(SCRATCH_WORKSPACE_ID, 'No workspace');
     return working
       .filter(visibleOnThisDevice)
-      .filter((s) => !s.archived && s.status === 'working' && isForeground(s))
+      .filter((s) => !s.archived && s.status === 'working' && isForeground(s) && !hiddenFromAgents(s))
       .map((s) => ({ session: s, workspace: names.get(s.workspace_id) ?? '' }));
   });
 

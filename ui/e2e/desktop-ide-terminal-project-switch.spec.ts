@@ -13,9 +13,10 @@ import { apiCtx, tempDir } from './seed';
 const names = ['term-alpha', 'term-beta', 'term-gamma'] as const;
 const roots: Record<string, string> = {};
 let wsAlpha = '';
+const wsIds: Record<string, string> = {};
 let fixtureDir = '';
 
-interface Row { id: string; cwd?: string | null; meta?: { ide_terminal?: boolean } | null }
+interface Row { id: string; cwd?: string | null; status?: string; meta?: { ide_terminal?: boolean; show_in_agents?: boolean } | null }
 
 /** Every IDE terminal shell in this spec's folders, in any workspace (other specs share the daemon). */
 async function ideShells(): Promise<Row[]> {
@@ -33,6 +34,9 @@ async function ideShells(): Promise<Row[]> {
   return out;
 }
 
+// One daemon state across both tests: the shell counts above are exact.
+test.describe.configure({ mode: 'serial' });
+
 test.beforeAll(async () => {
   fixtureDir = tempDir('otto-e2e-ide-term-');
   const { ctx, base: api } = await apiCtx();
@@ -42,7 +46,8 @@ test.beforeAll(async () => {
     writeFileSync(join(roots[n], `${n}.txt`), `${n}\n`);
     const r = await ctx.post(`${api}/api/v1/workspaces`, { data: { name: n, root_path: roots[n] } });
     expect(r.ok()).toBe(true);
-    if (n === 'term-alpha') wsAlpha = ((await r.json()) as { id: string }).id;
+    wsIds[n] = ((await r.json()) as { id: string }).id;
+    if (n === 'term-alpha') wsAlpha = wsIds[n];
   }
   await ctx.dispose();
 });
@@ -150,4 +155,75 @@ test('the IDE starts no shell on its own; New terminal starts one in the project
   for (const n of ['term-alpha', 'term-gamma', 'term-beta']) await pick(page, n);
   await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible();
   expect((await expectShellCount(1, 'after a reload, a return and more switching')).map((s) => s.id)).toEqual([betaShell.id]);
+});
+
+// An IDE terminal stays out of Agents (owner, rc.3: "the terminal from the IDE
+// should be excluded from the Agents tab, unless the user manually does 'Show
+// in Agents'. By default it is false, always."). The daemon keeps listing it;
+// a shell started from Agents is not affected.
+test('an IDE terminal is hidden from Agents unless Show in Agents is on', async ({ page }) => {
+  test.setTimeout(150_000);
+  const { ctx, base } = await apiCtx();
+  const api = `${base}/api/v1`;
+  const session = async (id: string): Promise<Row> => (await (await ctx.get(`${api}/sessions/${id}`)).json()) as Row;
+  const busy = async (id: string): Promise<void> => {
+    expect((await ctx.post(`${api}/sessions/${id}/input`, { data: { text: 'while :; do echo $RANDOM; sleep 0.3; done\r' } })).ok()).toBe(true);
+    await expect.poll(async () => (await session(id)).status, { message: `${id} working`, timeout: 20_000 }).toBe('working');
+  };
+
+  // A shell the person starts in Agents.
+  const r = await ctx.post(`${api}/workspaces/${wsIds['term-gamma']}/sessions`, {
+    data: { kind: 'agent', provider: 'shell', title: 'Agents shell gamma', cwd: roots['term-gamma'] },
+  });
+  expect(r.ok()).toBe(true);
+  const agentsShell = (await r.json()) as Row;
+
+  await page.goto('/#/ide');
+  await expect(switcher(page)).toContainText('term-alpha', { timeout: 20_000 });
+  await pick(page, 'term-gamma');
+  await termPanel(page).getByRole('button', { name: 'New terminal' }).last().click();
+  const tab = termPanel(page).getByRole('button', { name: 'Terminal 1' });
+  await expect(tab).toBeVisible({ timeout: 15_000 });
+  await expect.poll(async () => (await ideShells()).filter((x) => x.cwd === roots['term-gamma']).length).toBe(1);
+  const ideShell = (await ideShells()).find((x) => x.cwd === roots['term-gamma'])!;
+  expect(ideShell.meta?.show_in_agents ?? false).toBe(false);
+  await busy(ideShell.id);
+  await busy(agentsShell.id);
+
+  const agentsList = (p: Page) => p.getByTestId('agents-list');
+  // The Navigator's Agents entry: its badge's words are in the row's name.
+  const badge = (p: Page) => p.locator('button[data-nav-id="agents"]:visible').first();
+  async function expectAgents(shown: boolean, why: string): Promise<void> {
+    await page.goto('/#/agents');
+    await expect(agentsList(page), why).toContainText('Agents shell gamma', { timeout: 20_000 });
+    if (shown) await expect(agentsList(page), why).toContainText('IDE · term-gamma');
+    else await expect(agentsList(page), why).not.toContainText('IDE · term-gamma');
+    await expect(badge(page), why).toContainText(new RegExp(`, ${shown ? 2 : 1} working`));
+  }
+  async function toggleShow(checked: boolean): Promise<void> {
+    await page.goto('/#/ide');
+    await expect(switcher(page)).toBeVisible({ timeout: 20_000 });
+    await pick(page, 'term-gamma');
+    await expect(badge(page)).toContainText(new RegExp(`, ${checked ? 2 : 1} working`));
+    await expect(tab).toBeVisible({ timeout: 20_000 });
+    await tab.click({ button: 'right' });
+    const item = page.getByRole('menuitemcheckbox', { name: 'Show in Agents' });
+    await expect(item).toHaveAttribute('aria-checked', String(checked));
+    await item.click();
+    await expect.poll(async () => (await session(ideShell.id)).meta?.show_in_agents === true).toBe(!checked);
+  }
+
+  // Default: the daemon has it, Agents and its badge do not.
+  await expectAgents(false, 'an IDE terminal by default');
+  // Show in Agents: it appears, and stays after a reload.
+  await toggleShow(false);
+  await expectAgents(true, 'after Show in Agents');
+  await page.reload();
+  await expect(agentsList(page)).toContainText('IDE · term-gamma', { timeout: 20_000 });
+  // Choosing it again hides it again.
+  await toggleShow(true);
+  await expectAgents(false, 'after Show in Agents is turned off');
+
+  for (const id of [ideShell.id, agentsShell.id]) await ctx.post(`${api}/sessions/${id}/input`, { data: { text: '\u0003' } });
+  await ctx.dispose();
 });

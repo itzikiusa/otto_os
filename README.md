@@ -21,7 +21,9 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
   open the Terminal tab, reload or come back to the IDE. Terminal shows "No
   open terminal" until you press **New terminal**; that shell runs in the
   project showing, and it is there again when you come back to that project.
-  Shells made by earlier builds stay where they are.
+  IDE shells, those made by earlier builds included, stay out of Agents (its
+  list, badge and counts) unless you right-click the tab and choose **Show in
+  Agents**.
 
 #### 0.7.1-rc.2
 

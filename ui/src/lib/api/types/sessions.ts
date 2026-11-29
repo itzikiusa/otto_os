@@ -16,6 +16,10 @@ export interface McpSkippedServer {
 export type SessionMeta = Record<string, unknown> & {
   /** Set at each spawn; absent when every enabled server attached. */
   mcp_skipped?: McpSkippedServer[];
+  /** An IDE Terminal shell (stamped on create by the IDE). */
+  ide_terminal?: boolean;
+  /** Client-owned: list this IDE terminal in Agents (default: hidden). */
+  show_in_agents?: boolean;
 };
 
 export interface Session {

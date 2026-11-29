@@ -56,6 +56,15 @@ export function isThreadSurfaceSession(s: Session): boolean {
   return (s.meta as { surface?: unknown } | null)?.surface === 'threads';
 }
 
+/** An IDE Terminal shell (`meta.ide_terminal`, which every IDE shell has
+ *  carried since the first IDE build) stays out of every Agents list and
+ *  count unless the person chose "Show in Agents" on its tab
+ *  (`meta.show_in_agents`). The daemon and the IDE still see it. */
+export function hiddenFromAgents(s: { meta?: Session['meta'] }): boolean {
+  const m = s.meta as { ide_terminal?: unknown; show_in_agents?: unknown } | null;
+  return m?.ide_terminal === true && m.show_in_agents !== true;
+}
+
 /** A session index or list to resolve a delegating parent from. */
 export type SessionPool = ReadonlyMap<string, Session> | readonly Session[];
 
@@ -185,6 +194,7 @@ export function bucketSessions(sessions: readonly Session[], byId?: ReadonlyMap<
       if (fg && s.kind !== 'connection') b.threads.push(s);
       continue;
     }
+    if (hiddenFromAgents(s)) continue;
     if (fg) b.foregroundActive.push(s);
     if (s.kind === 'connection') {
       b.connection.push(s);

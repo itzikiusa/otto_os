@@ -43,7 +43,7 @@
   import { auth } from '../stores/auth.svelte';
   import { plugins } from '../stores/plugins.svelte';
   import { ui } from '../stores/ui.svelte';
-  import { isForeground, visibleOnThisDevice, ws } from '../stores/workspace.svelte';
+  import { hiddenFromAgents, isForeground, visibleOnThisDevice, ws } from '../stores/workspace.svelte';
   import { router } from '../router.svelte';
   import { keyContext } from '../keys';
   import { radioKey } from '../radioKey';
@@ -191,7 +191,7 @@
         ? [{ id: 'bar.load-failed', title: 'Couldn’t load sessions and repositories', group: 'Session', keywords: 'session repo focus open', disabled: true, run: () => {} }]
         : []),
       ...sessions
-        .filter((s) => !s.archived && isForeground(s) && visibleOnThisDevice(s))
+        .filter((s) => !s.archived && isForeground(s) && !hiddenFromAgents(s) && visibleOnThisDevice(s))
         .map((s) => ({
           id: `session.${s.id}`,
           title: `Focus ${s.title}`,

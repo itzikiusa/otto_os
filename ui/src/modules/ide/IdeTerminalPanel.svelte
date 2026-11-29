@@ -20,6 +20,7 @@
   import { api } from '../../lib/api/client';
   import type { Session } from '../../lib/api/types';
   import { confirmer } from '../../lib/confirm.svelte';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { SCRATCH_WORKSPACE_ID, ws } from '../../lib/stores/workspace.svelte';
   import { toastError } from '../../lib/toastError';
@@ -186,6 +187,20 @@
     }
   }
 
+  /** "Show in Agents" (off by default: an IDE shell stays out of Agents), saved on the session. */
+  function tabMenu(e: MouseEvent, tab: IdeTermTab): void {
+    if (tab.kind !== 'local') return;
+    e.preventDefault();
+    const shown = ws.getSession(tab.id)?.meta?.show_in_agents === true;
+    ctxMenu.show(e, [
+      {
+        label: 'Show in Agents',
+        checked: shown,
+        action: () => void ws.updateSessionMeta(tab.id, { show_in_agents: !shown }).catch((err) => toastError('Couldn’t change Show in Agents', err)),
+      },
+    ]);
+  }
+
   async function killTerminal(tab: IdeTermTab): Promise<void> {
     const status = ws.statusMap[tab.id];
     const isRunning = tab.kind === 'ssh' || status !== 'exited';
@@ -229,6 +244,7 @@
             aria-pressed={t.id === activeTab?.id}
             title={t.id === secondTab?.id ? `${t.cwd} (split pane)` : t.cwd}
             onclick={() => (savedActiveByTarget[targetKey] = t.id)}
+            oncontextmenu={(e) => tabMenu(e, t)}
           >
             <Icon name="terminal" size={12} />
             <span>{t.label}</span>

@@ -184,6 +184,11 @@ Every IDE subsystem operates over a unified `IdeTargetSpec`:
   which agent proposals were already applied. Kept for the 12 most recent projects
   (`otto.ide.projectMemory`); the agent draft and applied-proposal Undo stay in
   memory only, and a draft never carries into another project.
+- **Terminal.** The IDE never starts a shell on its own: **New terminal** (or
+  **Open in terminal**) starts one in the project showing. IDE shells
+  (`meta.ide_terminal`) stay out of Agents (its list, badge, counts, ⌘K)
+  unless you right-click the tab and turn on **Show in Agents**
+  (`meta.show_in_agents`, saved on the session).
 - **Runs and debug on a switch.** A run you leave keeps running and is *parked*
   with its project (sessionStorage, so a reload keeps it). Coming back re-attaches
   the Run panel — output, status and Stop. If it ends while you are elsewhere, one

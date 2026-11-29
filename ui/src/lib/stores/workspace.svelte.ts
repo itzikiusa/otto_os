@@ -17,7 +17,7 @@ import { isEmbedded } from '../desktop';
 import { SCRATCH_WORKSPACE_ID, sessionVerbsApply } from './sessionScope';
 import { runtimeFlagged } from './runtimeAttention.svelte';
 import { applyStatusPatches, canDropExited, patchSessionIn, staleStatusIds, type StatusPatch } from './sessionPatch';
-import { bucketSessions, idChunks, inThreadsScope, isForeground, isShownKind, isThreadSurfaceSession, sessionRoute, shownListQuery, visibleWorkingCount } from './sessionBuckets';
+import { bucketSessions, hiddenFromAgents, idChunks, inThreadsScope, isForeground, isShownKind, isThreadSurfaceSession, sessionRoute, shownListQuery, visibleWorkingCount } from './sessionBuckets';
 import { whenIdle } from '../lazy-component.svelte';
 import { toastError } from '../toastError';
 import { loadErrorText } from '../loadError';
@@ -55,7 +55,7 @@ export { SCRATCH_WORKSPACE_ID };
 
 // The background-source blacklist, `isForeground` and the one-pass sidebar
 // bucketing live in the rune-free `sessionBuckets.ts` (unit-tested there).
-export { isForeground, isThreadSurfaceSession };
+export { hiddenFromAgents, isForeground, isThreadSurfaceSession };
 
 /** Per-device session isolation (Settings → Appearance, opt-in): with it on, a
  *  FOREGROUND session is kept only on the device that started it
@@ -262,7 +262,7 @@ class WorkspaceStore {
 
   private mainOf(active: Session[], open: Set<Id>): Session[] {
     return active.filter(
-      (s) => (!inThreadsScope(s, this.sessionById) && isForeground(s) && (this.currentId === null || s.workspace_id !== SCRATCH_WORKSPACE_ID)) || open.has(s.id),
+      (s) => (!inThreadsScope(s, this.sessionById) && isForeground(s) && !hiddenFromAgents(s) && (this.currentId === null || s.workspace_id !== SCRATCH_WORKSPACE_ID)) || open.has(s.id),
     );
   }
 
@@ -303,7 +303,7 @@ class WorkspaceStore {
     const otherIds = new Set(this.workspaces.filter((w) => w.id !== this.currentId).map((w) => w.id));
     const pool = new Map(this.otherWsSessions.map((s) => [s.id, s] as const));
     return this.otherWsSessions.filter(
-      (s) => otherIds.has(s.workspace_id) && s.kind === 'agent' && isForeground(s) && !inThreadsScope(s, pool),
+      (s) => otherIds.has(s.workspace_id) && s.kind === 'agent' && isForeground(s) && !hiddenFromAgents(s) && !inThreadsScope(s, pool),
     );
   });
 
@@ -375,7 +375,7 @@ class WorkspaceStore {
    *  {@link ARCHIVED_PAGE} at a time, the first time the section opens
    *  ({@link loadArchived}); newest first. The main list never carries them. */
   archivedSessions: Session[] = $state.raw([]);
-  archivedAgentSessions: Session[] = $derived(this.archivedSessions.filter((s) => !isThreadSurfaceSession(s)));
+  archivedAgentSessions: Session[] = $derived(this.archivedSessions.filter((s) => !isThreadSurfaceSession(s) && !hiddenFromAgents(s)));
   /** At least one page was loaded for the current selection. */
   archivedLoaded = $state(false);
   archivedLoading = $state(false);

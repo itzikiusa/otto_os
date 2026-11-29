@@ -2,6 +2,7 @@
 // mapping for the global `⌘⇧A` Cross-Workspace Triage Bar (`TriageBar.svelte`).
 
 import type { McpApproval, Session, WorkspaceWithRole } from '../lib/api/types';
+import { hiddenFromAgents } from '../lib/stores/sessionBuckets.ts';
 
 export type TriageItemKind = 'approval' | 'session' | 'thread';
 
@@ -103,7 +104,7 @@ export function buildTriageItems(input: {
   const seenSessions = new Set<string>();
   const waitingRows: TriageItem[] = [];
   const considerSession = (s: Session) => {
-    if (seenSessions.has(s.id) || s.archived) return;
+    if (seenSessions.has(s.id) || s.archived || hiddenFromAgents(s)) return;
     if (input.needsYou[s.id] !== true) return;
     seenSessions.add(s.id);
     const thread = isThreadSession(s);

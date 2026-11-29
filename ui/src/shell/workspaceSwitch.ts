@@ -4,6 +4,7 @@
 
 import type { Id, Session } from '../lib/api/types';
 import type { MenuItem } from '../lib/contextmenu.svelte';
+import { hiddenFromAgents } from '../lib/stores/sessionBuckets.ts';
 
 /** App-wide (not per window): most recently selected workspace ids, newest first. */
 export const LS_WS_RECENT = 'otto_ws_recent';
@@ -41,14 +42,14 @@ export interface WsActivity {
 
 /** Working / needs-you counts per workspace. */
 export function workspaceActivity(
-  sessions: Iterable<Pick<Session, 'id' | 'workspace_id'>>,
+  sessions: Iterable<Pick<Session, 'id' | 'workspace_id'> & { meta?: Session['meta'] }>,
   status: Readonly<Record<Id, string>>,
   needsYou: Readonly<Record<Id, boolean>>,
 ): Map<Id, WsActivity> {
   const out = new Map<Id, WsActivity>();
   const seen = new Set<Id>();
   for (const s of sessions) {
-    if (seen.has(s.id)) continue;
+    if (seen.has(s.id) || hiddenFromAgents(s)) continue;
     seen.add(s.id);
     const working = status[s.id] === 'working';
     const needs = needsYou[s.id] === true;
