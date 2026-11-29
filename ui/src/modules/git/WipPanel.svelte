@@ -35,7 +35,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { cancelDraft, draftInFlight, draftText, liveDraftText, onDraftText, readComposer, startDraft, streamCommitDraft, watchComposer, writeComposer } from './commitComposer';
+  import { cancelDraft, draftInFlight, draftText, liveDraftText, onDraftText, readComposer, startDraft, streamCommitDraft, takePendingDraft, watchComposer, writeComposer } from './commitComposer';
   import { runPush } from './pushFlow';
 
   interface Props {
@@ -138,14 +138,14 @@
   /** Why the last draft failed, in one line (shown with Retry). */
   let draftError = $state<string | null>(null);
 
-  // The composer text outlives the panel (commitComposer.ts): restore this
-  // repo's summary / description, and follow a draft another panel showing
-  // the same repo is running (the last panel to close cancels it). Declared before the
+  // The composer outlives the panel (commitComposer.ts): restore this repo's
+  // summary / description, adopt a requested draft that finished while we
+  // were away, and resume the spinner on one still running. Declared before the
   // `wipRequest` effect so a "Commit with message…" prefill still wins.
   let composerRepo = '';
   /** False once unmounted: a draft landing after that must not reach the
    *  confirmer (its ask() supersedes — cancels — whatever dialog is open) or
-   *  toast. */
+   *  toast; the commitComposer parking slot delivers it to the next panel. */
   let alive = true;
   let draftTick: ReturnType<typeof setInterval> | null = null;
   onDestroy(() => { alive = false; if (draftTick !== null) { clearInterval(draftTick); draftTick = null; } });
@@ -158,7 +158,9 @@
       body = saved.body;
       draftedAt = saved.draftedAt;
       const stop = watchComposer(repo);
-      const mine = saved.agent || (!subject && !body); // the agent's (or empty) fields catch up on what streamed, and take its end without asking
+      const mine = saved.agent || (!subject && !body); // the agent's (or empty) fields catch up on what streamed while away, and take its end without asking
+      const parked = takePendingDraft(repo);
+      if (parked) { streamed = mine ? { s: subject, b: body } : null; void applyDraft(parked); }
       const running = draftInFlight(repo);
       if (running && !drafting) { streamed = mine ? split(liveDraftText(repo)) : null; if (streamed) ({ s: subject, b: body } = streamed); void followDraft(running, repo); }
       const unsink = onDraftText(repo, (t) => drafting && showStreamed(t));
@@ -686,6 +688,10 @@
   // timer — each draft is an agent turn that spends the person's tokens.
   /** Apply the next draft without the "Draft ready" toast (Stop keeps what arrived). */
   let quietDraft = false;
+  // Leaving every file out ends the draft: there is nothing left for it to describe.
+  $effect(() => {
+    if (drafting && inStaged.length === 0) untrack(stopDraft);
+  });
   let draftGen = 0;
   async function draftMessage(): Promise<void> {
     if (drafting || committing || inStaged.length === 0 || !draftable) return;

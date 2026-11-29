@@ -1,5 +1,6 @@
-// The WIP commit composer survives navigation (typed text per repo); an agent
-// draft runs only on request, and closing the last panel on its repo cancels it.
+// The WIP commit composer survives navigation: typed text per repo, and a
+// requested agent draft that lands while no panel shows the repo is parked,
+// not lost. It ends with Cancel or when the WIP ends (lib/wipEnd.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
@@ -7,14 +8,17 @@ import { loadSource } from './sourceHarness.ts';
 
 const git = (name: string) => new URL(`../src/modules/git/${name}`, import.meta.url);
 
-function composer(client: Record<string, unknown> = {}) {
+function composer(client: Record<string, unknown> = {}, wipEnd: ((id: string) => void)[] = []) {
   const store = new Map<string, string>();
   const sessionStorage = {
     getItem: (k: string) => store.get(k) ?? null,
     setItem: (k: string, v: string) => void store.set(k, v),
     removeItem: (k: string) => void store.delete(k),
   };
-  return loadSource(new URL('../src/modules/git/commitComposer.ts', import.meta.url), { '../../lib/api/client': client }, { sessionStorage });
+  return loadSource(new URL('../src/modules/git/commitComposer.ts', import.meta.url), {
+    '../../lib/api/client': client,
+    '../../lib/wipEnd': { onWipEnd: (fn: (id: string) => void) => wipEnd.push(fn) },
+  }, { sessionStorage });
 }
 
 test('typed text is kept per repo and cleared when emptied', () => {
@@ -29,37 +33,52 @@ test('typed text is kept per repo and cleared when emptied', () => {
 const tick = () => new Promise((r) => setTimeout(r, 5));
 const hang = (seen: AbortSignal[]) => (signal: AbortSignal) => (seen.push(signal), new Promise<never>(() => {}));
 
-test('closing the last panel on a repo cancels its running draft', async () => {
+test('a draft that lands with no panel watching is parked once', async () => {
   const c = composer();
-  const seen: AbortSignal[] = [];
-  const a = c.watchComposer('r1');
-  const b = c.watchComposer('r1');
-  c.startDraft('r1', hang(seen));
-  a();
+  const reply = { message: 'feat: y', from_staged: true, session_id: 's' };
+  const p = c.startDraft('r1', async () => reply);
+  assert.equal(c.draftInFlight('r1'), p, 'a remounted panel can resume it');
+  await p;
   await tick();
-  assert.equal(seen[0].aborted, false, 'another panel still shows the repo');
-  b();
-  await tick();
-  assert.equal(seen[0].aborted, true, 'the request aborts: the daemon stops the agent');
+  assert.equal(c.takePendingDraft('r1')?.message, 'feat: y');
+  assert.equal(c.takePendingDraft('r1'), null, 'handed out once');
   assert.equal(c.draftInFlight('r1'), null);
 });
 
-test('a remount in the same turn keeps the draft; another repo is untouched', async () => {
+test('a watched repo gets the reply directly (nothing parked)', async () => {
+  const c = composer();
+  const stop = c.watchComposer('r1');
+  await c.startDraft('r1', async () => ({ message: 'm', from_staged: false }));
+  await tick();
+  assert.equal(c.takePendingDraft('r1'), null);
+  stop();
+});
+
+test('closing every panel (a tab switch) keeps a requested draft running', async () => {
   const c = composer();
   const seen: AbortSignal[] = [];
-  const close = c.watchComposer('r1');
-  c.watchComposer('r2');
+  c.watchComposer('r1')();
   c.startDraft('r1', hang(seen));
-  c.startDraft('r2', hang(seen));
-  close();
-  const reopened = c.watchComposer('r1');
   await tick();
   assert.equal(seen[0].aborted, false);
-  assert.ok(c.draftInFlight('r1'), 'the remounted panel follows it');
-  reopened();
+  assert.ok(c.draftInFlight('r1'));
+});
+
+test('the end of the WIP (tab closed / commit / nothing left) cancels the running and the parked draft', async () => {
+  const ends: ((id: string) => void)[] = [];
+  const c = composer({}, ends);
+  assert.equal(ends.length, 1, 'the composer listens to onWipEnd');
+  const seen: AbortSignal[] = [];
+  c.startDraft('r1', hang(seen));
+  c.startDraft('r2', hang(seen));
+  ends[0]('r1');
+  assert.equal(seen[0].aborted, true, 'the request aborts: the daemon stops the agent');
+  assert.equal(seen[1].aborted, false, 'another repo is untouched');
+  assert.equal(c.draftInFlight('r1'), null);
+  await c.startDraft('r3', async () => ({ message: 'old', from_staged: true }));
   await tick();
-  assert.equal(seen[0].aborted, true);
-  assert.equal(seen[1].aborted, false, 'r2 still has its panel');
+  ends[0]('r3');
+  assert.equal(c.takePendingDraft('r3'), null, 'a parked reply for an ended WIP is dropped');
 });
 
 // The owner's rule (0.7.1-rc.4): a draft spends tokens, so it starts only from

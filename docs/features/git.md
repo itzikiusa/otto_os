@@ -434,7 +434,9 @@ History opens on it when the tree is dirty, with every change counted as
 included (the index is untouched until you leave a file out or commit) and the
 first file's diff open. The message is drafted by an agent **only when you press
 Draft with agent** — never on open, on a change to the included files, or on a
-reload (each draft spends tokens); closing the panel cancels a running one. One primary
+reload (each draft spends tokens). A requested draft keeps running while you are on
+another tab or page and lands when you return; Cancel, closing the repository's
+tab, committing, or leaving every file out ends it. One primary
 follows the checkout: **Commit and push** (Commit only beside it), then — on
 the new commit, which History selects — **Create pull request** or **Open pull
 request** (Push and Publish are the header's verbs). Hunk tools need the index
