@@ -1,9 +1,10 @@
 // The WIP commit composer's text and in-flight agent draft, kept OUTSIDE the
-// panel so they survive navigation: leaving the Git page (or picking a commit)
-// unmounts WipPanel, which used to throw away a typed summary/description and
-// — worse — the agent draft still running for it (its reply landed in a dead
-// component). Per repo, per window: sessionStorage for the text (a reload
-// keeps it, another window doesn't share it), module memory for the request.
+// panel: leaving the Git page (or picking a commit) unmounts WipPanel, which
+// used to throw away a typed summary/description. Per repo, per window:
+// sessionStorage for the text (a reload keeps it, another window doesn't share
+// it), module memory for the request. A draft runs only when the person asks,
+// and closing the last panel showing its repo cancels it — the agent never
+// keeps spending tokens on a message nobody is waiting for.
 //
 // Kept apart from the git store on purpose: this is composer state, not
 // repo/fetch state.
@@ -21,69 +22,46 @@ export interface ComposerText {
   agent?: boolean;
 }
 
-interface Stored extends ComposerText {
-  /** A draft that finished while no panel was showing this repo. */
-  pending?: DraftCommitMessageResp | null;
-}
-
 const EMPTY: ComposerText = { subject: '', body: '', draftedAt: null };
 const key = (repoId: string): string => `otto_commit_composer:${repoId}`;
 
-function read(repoId: string): Stored {
+/** The saved summary / description for `repoId` (empty when none). */
+export function readComposer(repoId: string): ComposerText {
   try {
     const raw = sessionStorage.getItem(key(repoId));
     if (!raw) return { ...EMPTY };
-    const v = JSON.parse(raw) as Partial<Stored>;
+    const v = JSON.parse(raw) as Partial<ComposerText>;
     return {
       subject: typeof v.subject === 'string' ? v.subject : '',
       body: typeof v.body === 'string' ? v.body : '',
       draftedAt: typeof v.draftedAt === 'number' ? v.draftedAt : null,
       agent: v.agent === true,
-      pending: v.pending && typeof v.pending.message === 'string' ? v.pending : null,
     };
   } catch {
     return { ...EMPTY };
   }
 }
 
-function write(repoId: string, s: Stored): void {
+/** Save what the composer shows now (empty text clears the entry). */
+export function writeComposer(repoId: string, s: ComposerText): void {
   try {
-    if (!s.subject && !s.body && !s.pending) sessionStorage.removeItem(key(repoId));
+    if (!s.subject && !s.body) sessionStorage.removeItem(key(repoId));
     else sessionStorage.setItem(key(repoId), JSON.stringify(s));
   } catch {
     /* blocked / over quota — the composer still works, it just won't persist */
   }
 }
 
-/** The saved summary / description for `repoId` (empty when none). */
-export function readComposer(repoId: string): ComposerText {
-  const { subject, body, draftedAt, agent } = read(repoId);
-  return { subject, body, draftedAt, agent };
-}
-
-/** Save what the composer shows now (empty text clears the entry). */
-export function writeComposer(repoId: string, text: ComposerText): void {
-  write(repoId, { ...text, pending: read(repoId).pending ?? null });
-}
-
-/** A draft that finished while the panel was away — handed out once. */
-export function takePendingDraft(repoId: string): DraftCommitMessageResp | null {
-  const s = read(repoId);
-  if (!s.pending) return null;
-  write(repoId, { ...s, pending: null });
-  return s.pending;
-}
 
 const inflight = new Map<string, Promise<DraftCommitMessageResp>>();
 // What a running draft has streamed so far, and the panels showing its repo:
-// a panel remounted (or opened) mid-stream follows it live, not the dead one.
+// a second panel on the same repo follows it live.
 const live = new Map<string, string>();
 const sinks = new Map<string, Set<(text: string) => void>>();
 const controllers = new Map<string, AbortController>();
 const watchers = new Map<string, number>();
 
-/** Start (or join) the agent draft for `repoId`. If no panel is watching the
- *  repo when it lands, the reply is parked for {@link takePendingDraft}. */
+/** Start (or join) the agent draft for `repoId` — on the person's request only. */
 export function startDraft(
   repoId: string,
   run: (signal: AbortSignal) => Promise<DraftCommitMessageResp>,
@@ -94,12 +72,7 @@ export function startDraft(
   controllers.set(repoId, ctl);
   const p = run(ctl.signal);
   inflight.set(repoId, p);
-  p.then(
-    (d) => {
-      if (!ctl.signal.aborted && !watchers.get(repoId)) write(repoId, { ...read(repoId), pending: d });
-    },
-    () => {},
-  ).finally(() => {
+  p.catch(() => {}).finally(() => {
     if (inflight.get(repoId) === p) { inflight.delete(repoId); live.delete(repoId); }
     if (controllers.get(repoId) === ctl) controllers.delete(repoId);
   });
@@ -152,13 +125,15 @@ export function onDraftText(repoId: string, fn: (text: string) => void): () => v
   };
 }
 
-/** The draft still running for `repoId`, if any (a remounted panel resumes
- *  its spinner on it). */
+/** The draft still running for `repoId`, if any (another panel on the repo
+ *  shows its spinner). */
 export function draftInFlight(repoId: string): Promise<DraftCommitMessageResp> | null {
   return inflight.get(repoId) ?? null;
 }
 
-/** A panel shows `repoId`: replies land in it, not the parking slot. */
+/** A panel shows `repoId`; the returned unwatch is its close. When the last
+ *  panel closes (and none reopens in the same turn — a remount), the running
+ *  draft is cancelled: its request aborts and the daemon stops the agent. */
 export function watchComposer(repoId: string): () => void {
   watchers.set(repoId, (watchers.get(repoId) ?? 0) + 1);
   let done = false;
@@ -166,7 +141,8 @@ export function watchComposer(repoId: string): () => void {
     if (done) return;
     done = true;
     const n = (watchers.get(repoId) ?? 1) - 1;
-    if (n <= 0) watchers.delete(repoId);
-    else watchers.set(repoId, n);
+    if (n > 0) return void watchers.set(repoId, n);
+    watchers.delete(repoId);
+    setTimeout(() => { if (!watchers.get(repoId)) cancelDraft(repoId); }, 0);
   };
 }

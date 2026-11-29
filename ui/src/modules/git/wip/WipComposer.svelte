@@ -1,6 +1,6 @@
 <script lang="ts">
-  // The commit card (split out of WipPanel.svelte): the message — drafted
-  // from the diff when the panel asks, edited here — and ONE primary that
+  // The commit card (split out of WipPanel.svelte): the message — typed, or
+  // drafted by an agent only when the person presses "Draft with agent" — and ONE primary that
   // commits and pushes when there is somewhere to push ("Commit only" is the
   // secondary). Amend / Sign live in ⋯ and show as chips only when on.
   // Rendering only — the panel owns the message state, the draft lifecycle
@@ -58,6 +58,16 @@
       : `${stagedCount} of ${totalCount} included`,
   );
   const verb = $derived(amend ? 'Amend' : 'Commit');
+  /** Why "Draft with agent" is off ('' when it can run). */
+  const draftOff = $derived(
+    stagedCount === 0
+      ? 'Include a file to draft a message'
+      : !draftable
+        ? 'New files aren’t in the diff yet — stage them to draft a message'
+        : committing
+          ? 'Committing…'
+          : '',
+  );
 
   async function moreMenu(e: MouseEvent): Promise<void> {
     const target = e.currentTarget as HTMLElement;
@@ -69,14 +79,6 @@
         checked: signOn,
         title: signCfg?.signing_key ? `Sign with ${signCfg.format ?? 'gpg'} key ${signCfg.signing_key}` : undefined,
         action: () => (signOn = !signOn),
-      },
-      { separator: true },
-      {
-        label: draftedAt ? 'Draft the message again' : 'Draft the message from the diff',
-        icon: 'sparkle',
-        disabled: drafting || committing || !draftable,
-        title: draftable ? undefined : 'Include a file first — drafting can’t see new files',
-        action: ondraft,
       },
     ], { align: 'end' });
   }
@@ -107,8 +109,8 @@
       <p class="wc-sub">
         {#if drafting}
           <span class="spinner" style="--spinner-size: 10px" aria-hidden="true"></span>
-          <span data-testid="commit-card-drafting">Drafting…{draftElapsed > 0 ? ` · ${draftElapsed}s` : ''}</span>
-          {#if onstopdraft}<button type="button" class="wc-link" onclick={onstopdraft}>Stop</button>{/if}
+          <span data-testid="commit-card-drafting">Agent drafting…{draftElapsed > 0 ? ` · ${draftElapsed}s` : ''}</span>
+          {#if onstopdraft}<button type="button" class="wc-link" onclick={onstopdraft} title="Stop the agent; keep what it wrote so far">Cancel</button>{/if}
           <span aria-hidden="true">·</span>
         {:else if draftedAt && (subject.trim() || body.trim())}
           <span title="Drafted by the agent from the diff — edit it before you commit">Drafted from the diff ·</span>
@@ -117,8 +119,11 @@
         {#if pushTo}<span>· pushes to <span class="mono" dir="ltr">{pushTo}</span></span>{/if}
         {#if amend}<span class="chip wc-chip">Amend</span>{/if}
         {#if signOn}<span class="chip wc-chip">Signed</span>{/if}
-        {#if !drafting && !draftError && !subject.trim() && !body.trim() && draftable}
-          <button type="button" class="wc-link draft-btn" onclick={ondraft} disabled={committing}><Icon name="sparkle" size={12} /> Draft from the diff</button>
+        {#if !drafting && !draftError}
+          <!-- The one way to get a drafted message: an agent turn, on request only. -->
+          <button type="button" class="wc-link draft-btn" data-testid="commit-card-draft" aria-disabled={draftOff ? 'true' : undefined}
+            title={draftOff || 'An agent writes a draft message from the included changes — you edit it before committing'}
+            onclick={() => { if (!draftOff) ondraft(); }}><Icon name="sparkle" size={12} /> Draft with agent</button>
         {/if}
       </p>
       {#if draftError && !drafting}
@@ -136,7 +141,7 @@
       ></textarea>
     </div>
     <div class="wc-actions">
-      <button type="button" class="icon-btn wc-more" aria-haspopup="menu" aria-label="Commit options" title="Amend, sign, draft the message" onclick={(e) => void moreMenu(e)}>
+      <button type="button" class="icon-btn wc-more" aria-haspopup="menu" aria-label="Commit options" title="Amend, sign" onclick={(e) => void moreMenu(e)}>
         <Icon name="more" size={16} />
       </button>
       {#if pushTo}
@@ -248,8 +253,12 @@
     font: inherit;
     cursor: pointer;
   }
-  .wc-link:hover:not(:disabled) {
+  .wc-link:hover:not([aria-disabled='true']) {
     text-decoration: underline;
+  }
+  .wc-link[aria-disabled='true'] {
+    color: var(--text-dim);
+    cursor: default;
   }
   .wc-actions {
     display: flex;

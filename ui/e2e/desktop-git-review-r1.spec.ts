@@ -8,7 +8,7 @@ import { seedCardRepo, stubForge } from './git-commit-card-fixture';
 
 // Git review round 1 (R1-013 · 015 · 016 · 031 · 045 · 067 · 030 · UX-G1):
 // deep links that open the repo they name, a commit draft that survives a
-// stop, a failure and a remount, bulk delete of a branch both locally and on
+// cancel and a failure (and is cancelled when its panel closes), bulk delete of a branch both locally and on
 // its remote, the stash count after the browser drops one, a rate limit in
 // words, Focus's empty copy, and repo tabs that never sit cut at the edge.
 
@@ -89,15 +89,16 @@ test('R1-015: Keep mine does not silence the next draft', async ({ page }) => {
   await page.goto('/#/git/' + a.id);
   const card = page.getByTestId('commit-card');
   const subject = card.locator('.subject-input');
-  // The quiet open-time draft is running; the person types; "Keep mine".
-  await expect(card.getByTestId('commit-card-drafting')).toBeVisible({ timeout: 30_000 });
+  // A requested draft is running; the person types; "Keep mine".
+  await card.getByRole('button', { name: 'Draft with agent' }).click({ timeout: 30_000 });
+  await expect(card.getByTestId('commit-card-drafting')).toBeVisible();
   await subject.fill('mine');
   release();
   await replaceAsk(page).getByRole('button', { name: 'Keep mine' }).click();
   await expect(subject).toHaveValue('mine');
-  // The next draft, by hand, still says it is ready.
+  // The next draft still says it is ready.
   await subject.fill('');
-  await card.getByRole('button', { name: 'Draft from the diff' }).click();
+  await card.getByRole('button', { name: 'Draft with agent' }).click();
   await expect(subject).toHaveValue('feat: second', { timeout: 10_000 });
   await expect(page.getByText('Draft ready')).toBeVisible();
 });
@@ -114,7 +115,8 @@ test('R1-015: a failed stream\'s own fragment is replaced on Retry, without aski
   await page.goto('/#/git/' + a.id);
   const card = page.getByTestId('commit-card');
   const subject = card.locator('.subject-input');
-  // The open-time draft wrote "feat: add" into the empty fields, then failed.
+  // The requested draft wrote "feat: add" into the empty fields, then failed.
+  await card.getByRole('button', { name: 'Draft with agent' }).click({ timeout: 30_000 });
   await expect(card.getByTestId('load-error')).toContainText('boom', { timeout: 30_000 });
   await expect(subject).toHaveValue('feat: add');
   await card.getByRole('button', { name: 'Retry' }).click();
@@ -127,65 +129,37 @@ async function slowDraftCard(page: Page, tag: string) {
   await stubForge(page, () => [], false);
   await openPage(page, 'git/' + a.id);
   const card = page.getByTestId('commit-card');
-  const subject = card.locator('.subject-input');
-  const body = card.locator('.body-input');
-  await expect(body).toHaveValue('- say hello world', { timeout: 20_000 });
-  return { card, subject, body };
+  await expect(card).toBeVisible({ timeout: 20_000 });
+  return { card, subject: card.locator('.subject-input'), body: card.locator('.body-input') };
 }
 
-test('R1-015: Stop while the draft streams under typed text asks nothing and keeps the text', async ({ page }) => {
+test('R1-015: Cancel while the draft streams under typed text asks nothing and keeps the text', async ({ page }) => {
   const { card, subject, body } = await slowDraftCard(page, 'r1-draft-stop');
-  // Stop while the draft streams under the person's own text.
+  // Cancel while the draft streams under the person's own text.
   await subject.fill('my own summary');
   await body.fill('');
-  await card.getByRole('button', { name: 'Commit options' }).click();
-  await page.getByRole('menuitem', { name: 'Draft the message again' }).click();
+  await card.getByRole('button', { name: 'Draft with agent' }).click();
   await page.waitForTimeout(2500); // ui-guards: allow — the first piece lands at ~1.5 s
-  await card.getByRole('button', { name: 'Stop' }).click();
+  await card.getByRole('button', { name: 'Cancel' }).click();
   await page.waitForTimeout(500); // ui-guards: allow — a confirm would open now
   await expect(replaceAsk(page)).toHaveCount(0);
   await expect(subject).toHaveValue('my own summary');
 });
 
-test('R1-045: Pull requests and back mid-stream: the draft keeps streaming into the fields', async ({ page }) => {
-  const { card, subject, body } = await slowDraftCard(page, 'r1-draft-remount');
-  await subject.fill('');
-  await body.fill('');
-  await card.getByRole('button', { name: 'Draft from the diff' }).click();
+test('R1-045: leaving the commit panel mid-stream cancels the draft; what arrived stays', async ({ page }) => {
+  const { card, subject } = await slowDraftCard(page, 'r1-draft-remount');
+  const aborted: string[] = [];
+  page.on('requestfailed', (r) => { if (r.url().includes('/draft-commit-message')) aborted.push(r.url()); });
+  await card.getByRole('button', { name: 'Draft with agent' }).click();
   await expect(subject).toHaveValue('feat(app): greet the world', { timeout: 10_000 });
   await page.locator('.git-views [role="tab"]', { hasText: 'Pull requests' }).click();
-  await page.locator('.git-views [role="tab"]', { hasText: 'History' }).click();
-  await expect(page.getByTestId('commit-card').locator('.body-input')).toHaveValue('- say hello world', { timeout: 15_000 });
-  await expect(replaceAsk(page)).toHaveCount(0);
-});
-
-test('R1-045: a piece that streams while on Pull requests is caught up on return, and the end lands without asking', async ({ page }) => {
-  const { card, subject, body } = await slowDraftCard(page, 'r1-draft-away');
-  await subject.fill('');
-  await body.fill('');
-  await card.getByRole('button', { name: 'Draft from the diff' }).click();
-  await expect(subject).toHaveValue('feat(app): greet the world', { timeout: 10_000 });
-  await page.locator('.git-views [role="tab"]', { hasText: 'Pull requests' }).click();
-  await page.waitForTimeout(2000); // ui-guards: allow — the body's first piece lands while away (1.5 s apart)
+  await expect.poll(() => aborted.length, { timeout: 5000 }).toBe(1);
+  await page.waitForTimeout(6000); // ui-guards: allow — the cancelled draft would have ended by now
   await page.locator('.git-views [role="tab"]', { hasText: 'History' }).click();
   const back = page.getByTestId('commit-card');
-  await expect(back.locator('.body-input')).toHaveValue(/^- say hello/, { timeout: 3000 });
-  await expect(back.locator('.body-input')).toHaveValue('- say hello world', { timeout: 15_000 });
-  await page.waitForTimeout(500); // ui-guards: allow — a confirm would open now
-  await expect(replaceAsk(page)).toHaveCount(0);
-});
-
-test('R1-045: a draft that finishes while on Pull requests lands on return without asking', async ({ page }) => {
-  const { card, subject, body } = await slowDraftCard(page, 'r1-draft-done-away');
-  await subject.fill('');
-  await body.fill('');
-  await card.getByRole('button', { name: 'Draft from the diff' }).click();
-  await expect(subject).toHaveValue('feat(app): greet the world', { timeout: 10_000 });
-  await page.locator('.git-views [role="tab"]', { hasText: 'Pull requests' }).click();
-  await page.waitForTimeout(6000); // ui-guards: allow — the rest streams and the draft ends while away
-  await page.locator('.git-views [role="tab"]', { hasText: 'History' }).click();
-  await expect(page.getByTestId('commit-card').locator('.body-input')).toHaveValue('- say hello world', { timeout: 10_000 });
-  await page.waitForTimeout(500); // ui-guards: allow — a confirm would open now
+  await expect(back.locator('.subject-input')).toHaveValue('feat(app): greet the world', { timeout: 10_000 });
+  await expect(back.locator('.body-input')).toHaveValue('');
+  await expect(back.getByTestId('commit-card-drafting')).toHaveCount(0);
   await expect(replaceAsk(page)).toHaveCount(0);
 });
 

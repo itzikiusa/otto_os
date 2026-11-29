@@ -431,8 +431,10 @@ repository path share the header's single **⋯** menu.
 
 The graph’s **WIP** panel is the working-tree view, backed by `git status`;
 History opens on it when the tree is dirty, with every change counted as
-included (the index is untouched until you leave a file out or commit), the
-message drafted from the diff and the first file's diff open. One primary
+included (the index is untouched until you leave a file out or commit) and the
+first file's diff open. The message is drafted by an agent **only when you press
+Draft with agent** — never on open, on a change to the included files, or on a
+reload (each draft spends tokens); closing the panel cancels a running one. One primary
 follows the checkout: **Commit and push** (Commit only beside it), then — on
 the new commit, which History selects — **Create pull request** or **Open pull
 request** (Push and Publish are the header's verbs). Hunk tools need the index
@@ -628,9 +630,9 @@ branch/commit context menu, which pre-fills the source branch).
      nothing is read from or written into the repository;
    - a 30 s limit: a CLI that has not answered by then fails with a clear error.
 
-   The commit card's **Draft from the diff** runs the same way and streams: the
+   The commit card's **Draft with agent** runs the same way and streams: the
    message appears in the fields as the model writes it (subject first), with
-   **Drafting… · Stop** beside it — Stop keeps what has arrived — and a failed
+   **Agent drafting… · Cancel** beside it — Cancel keeps what has arrived — and a failed
    draft says why in one line, with **Retry**.
 3. **Create.** On **Create Pull Request**, Otto:
    - **pushes the source branch first** (`POST /repos/{id}/push`,

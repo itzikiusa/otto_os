@@ -164,11 +164,11 @@ test('commitComposer.cancelDraft aborts signal, clears in-flight entry, and bloc
   assert.equal(capturedSignal?.aborted, true, 'AbortSignal aborted on Stop');
   assert.equal(c.draftInFlight('repo-1'), null, 'in-flight map cleared immediately');
 
-  // Even if the underlying promise later resolves, it must not park into sessionStorage.
+  // Even if the underlying promise later resolves, it writes nothing.
   resolveRun({ message: 'late draft', from_staged: true });
   await p;
   await new Promise((r) => setImmediate(r));
-  assert.equal(c.takePendingDraft('repo-1'), null);
+  assert.equal(c.readComposer('repo-1').subject, '');
 });
 
 // ── 8. Focus target on PR tab close & GitPage accounts fetch gating ──────────
