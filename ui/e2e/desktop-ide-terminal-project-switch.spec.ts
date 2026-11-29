@@ -3,12 +3,12 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiCtx, tempDir } from './seed';
 
-// Switching projects in the IDE starts no shell (owner, 0.7.1-rc.2: "every time
-// I switch project on IDE, a new shell is being opened in Agents"). Opening the
-// Terminal tab starts ONE shell for the project showing, and coming back to that
-// project shows the same shell again. While the Terminal tab stays open across a
-// switch, a project without a shell shows the calm "No open terminal" state with
-// its New terminal button, like every other dock tab (nothing runs on a switch).
+// The IDE never starts a shell on its own (owner, 0.7.1-rc.2: "I still see a
+// shell tab open up when I switch projects on IDE ... No shell tabs should be
+// opened at all!"). Not on a project switch, not when the Terminal tab is or
+// becomes visible, not on a reload or a return to the IDE with Terminal
+// remembered. Only New terminal starts one, in the project showing; that
+// project's shell is shown again when you come back to it.
 
 const names = ['term-alpha', 'term-beta', 'term-gamma'] as const;
 const roots: Record<string, string> = {};
@@ -50,12 +50,13 @@ test.beforeAll(async () => {
 test.beforeEach(async ({ page }, info) => {
   test.skip(info.project.name !== 'desktop-browser', 'desktop IDE');
   await page.setViewportSize({ width: 1280, height: 800 });
+  // The owner's state: the dock open on a remembered Terminal tab.
   await page.addInitScript((wsId) => {
     if (sessionStorage.getItem('e2e-seeded')) return;
     sessionStorage.setItem('e2e-seeded', '1');
     localStorage.setItem('otto_workspace', wsId as string);
     localStorage.setItem('otto.ide.dockOpen', '1');
-    localStorage.setItem('otto.ide.dockTab', 'run');
+    localStorage.setItem('otto.ide.dockTab', 'terminal');
   }, wsAlpha);
 });
 
@@ -75,57 +76,78 @@ async function expectShellCount(n: number, why: string): Promise<Row[]> {
   await expect.poll(async () => (await ideShells()).length, { message: why, timeout: 5_000 }).toBe(n);
   await new Promise((r) => setTimeout(r, 1_500));
   const rows = await ideShells();
-  expect(rows.length, why).toBe(n);
+  expect(rows.length, `${why}: ${rows.map((s) => s.cwd).join(', ')}`).toBe(n);
   return rows;
 }
 
-test('switching projects starts no shell; the Terminal tab starts one per project and reuses it', async ({ page }) => {
-  test.setTimeout(120_000);
+async function expectNoTerminal(page: Page): Promise<void> {
+  await expect(termPanel(page)).toContainText('No open terminal', { timeout: 15_000 });
+  await expect(termPanel(page).getByRole('button', { name: 'New terminal' }).last()).toBeVisible();
+}
+
+async function leaveAndReturn(page: Page): Promise<void> {
+  await page.goto('/#/agents');
+  await expect(termPanel(page)).toHaveCount(0);
+  await page.goto('/#/ide');
+  await expect(termPanel(page)).toBeVisible({ timeout: 20_000 });
+}
+
+test('the IDE starts no shell on its own; New terminal starts one in the project showing and it is reused', async ({ page }) => {
+  test.setTimeout(150_000);
   await page.goto('/#/ide');
   await expect(switcher(page)).toContainText('term-alpha', { timeout: 20_000 });
-  const before = (await ideShells()).length;
-  expect(before).toBe(0);
 
-  // Terminal not showing: switching creates nothing.
-  for (const n of ['term-beta', 'term-gamma', 'term-alpha', 'term-beta', 'term-alpha']) await pick(page, n);
-  await expectShellCount(0, 'switching with the Run tab showing');
+  // Opening the IDE on a remembered Terminal tab starts nothing.
+  await expectNoTerminal(page);
+  await expectShellCount(0, 'IDE opened with Terminal remembered');
 
-  // The person opens Terminal on alpha: exactly one shell, in alpha.
-  await page.getByTestId('ide-tab-terminal').click();
-  await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible({ timeout: 15_000 });
-  const [alphaShell] = await expectShellCount(1, 'opening Terminal on alpha');
-  expect(alphaShell.cwd).toBe(roots['term-alpha']);
-
-  // Terminal stays open while switching: no shell for beta / gamma, a calm state instead.
-  for (const n of ['term-beta', 'term-gamma']) {
+  // Switching projects with Terminal open starts nothing.
+  for (const n of ['term-beta', 'term-gamma', 'term-alpha', 'term-beta', 'term-gamma']) {
     await pick(page, n);
-    await expect(termPanel(page)).toContainText('No open terminal');
-    await expect(termPanel(page).getByRole('button', { name: 'New terminal' }).first()).toBeVisible();
+    await expectNoTerminal(page);
   }
-  await expectShellCount(1, 'switching with the Terminal tab open');
+  await expectShellCount(0, 'switching projects with Terminal open');
 
-  // Back to alpha: its shell again, not a new one.
-  await pick(page, 'term-alpha');
-  await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible();
+  // Terminal becoming the open tab again starts nothing.
   await page.getByTestId('ide-tab-run').click();
   await page.getByTestId('ide-tab-terminal').click();
-  await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible();
-  expect((await expectShellCount(1, 'back on alpha')).map((s) => s.id)).toEqual([alphaShell.id]);
+  await expectNoTerminal(page);
+  await expectShellCount(0, 'opening the Terminal tab');
 
-  // Opening Terminal on beta starts beta's one shell; leaving and coming back reuses it.
+  // Leaving the IDE and coming back (the panel mounts on the last project) starts nothing.
+  await leaveAndReturn(page);
+  await expectNoTerminal(page);
+  await expectShellCount(0, 'returning to the IDE with Terminal remembered');
+
+  // A reload with Terminal remembered starts nothing.
+  await page.reload();
+  await expect(switcher(page)).toContainText(/term-/, { timeout: 20_000 });
+  await expectNoTerminal(page);
+  await expectShellCount(0, 'a reload with Terminal remembered');
+
+  // New terminal starts exactly one shell, in THAT project's folder.
   await pick(page, 'term-beta');
-  await page.getByTestId('ide-tab-run').click();
-  await page.getByTestId('ide-tab-terminal').click();
+  await termPanel(page).getByRole('button', { name: 'New terminal' }).last().click();
   await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible({ timeout: 15_000 });
-  const two = await expectShellCount(2, 'opening Terminal on beta');
-  expect(two.find((s) => s.id !== alphaShell.id)?.cwd).toBe(roots['term-beta']);
+  const [betaShell] = await expectShellCount(1, 'pressing New terminal on beta');
+  expect(betaShell.cwd).toBe(roots['term-beta']);
+
+  // Other projects stay without a shell; coming back to beta shows the same one.
+  for (const n of ['term-alpha', 'term-gamma']) {
+    await pick(page, n);
+    await expectNoTerminal(page);
+  }
+  await pick(page, 'term-beta');
+  await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible();
+  expect((await expectShellCount(1, 'back on beta')).map((s) => s.id)).toEqual([betaShell.id]);
+
+  // A reload and a return to the IDE re-show beta's shell and add none.
+  await page.reload();
+  await expect(switcher(page)).toContainText(/term-/, { timeout: 20_000 });
+  await pick(page, 'term-beta');
+  await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible({ timeout: 15_000 });
+  await leaveAndReturn(page);
   for (const n of ['term-alpha', 'term-gamma', 'term-beta']) await pick(page, n);
   await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible();
-
-  // A reload with Terminal open adopts the shells it already has.
-  await page.reload();
-  await expect(switcher(page)).toContainText(/term-(alpha|beta)/, { timeout: 20_000 });
-  await expect(termPanel(page).getByRole('button', { name: 'Terminal 1' })).toBeVisible({ timeout: 15_000 });
-  for (const n of ['term-gamma', 'term-alpha', 'term-beta', 'term-gamma']) await pick(page, n);
-  await expectShellCount(2, 'after a reload and more switching');
+  expect((await expectShellCount(1, 'after a reload, a return and more switching')).map((s) => s.id)).toEqual([betaShell.id]);
 });

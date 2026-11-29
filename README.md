@@ -15,6 +15,14 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 ### What's new in 0.7.1
 
+#### 0.7.1-rc.3
+
+- **The IDE never opens a shell on its own.** Not when you switch projects,
+  open the Terminal tab, reload or come back to the IDE. Terminal shows "No
+  open terminal" until you press **New terminal**; that shell runs in the
+  project showing, and it is there again when you come back to that project.
+  Shells made by earlier builds stay where they are.
+
 #### 0.7.1-rc.2
 
 - **The sidebars have a new look.** The workspace switcher sits at the top of

@@ -1012,7 +1012,7 @@ test.describe('Desktop IDE — Auto-Save, Modal Lifecycle, Live DB Watch & 7-Pro
         await page.getByTestId('ide-tab-problems').click();
         await page.getByTestId('ide-tab-run').click();
       } else if (step === 6) {
-        // Visit Terminal dock (spawns real PTY shell in active project root)
+        // Visit Terminal dock (it starts no shell)
         await page.getByTestId('ide-tab-terminal').click();
         await sleep(500);
       } else if (step === 8) {

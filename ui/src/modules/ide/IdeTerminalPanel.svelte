@@ -6,7 +6,6 @@
   let savedActiveByTarget = $state<Record<string, string | null>>({});
   let savedSplit = $state(false);
   let handledTerminalSeq = 0;
-  const autoAttemptedTargets = new Set<string>();
 </script>
 
 <script lang="ts">
@@ -105,27 +104,12 @@
     if (!isSshTarget && !ws.listSettled) return;
     handledTerminalSeq = req.seq;
     ide.pendingTerminalCwd = null;
-    autoAttemptedTargets.add(targetKey);
     const existing = targetTabs.find((t) => t.cwd === req.cwd);
     if (existing) {
       savedActiveByTarget[targetKey] = existing.id;
       return;
     }
     void spawnTerminal(req.cwd);
-  });
-
-  // Auto-open one shell when the person opens Terminal, for the project showing then.
-  // Switching projects with the tab open starts nothing: that project's own shell
-  // shows, or the New terminal state (like every other dock tab).
-  let openedForKey: string | null = null;
-  $effect(() => {
-    if (!ide.hasTarget) return;
-    openedForKey ??= targetKey;
-    if (targetKey !== openedForKey || spawning || ide.pendingTerminalCwd) return;
-    if (!isSshTarget && !ws.listSettled) return;
-    if (targetTabs.length > 0 || autoAttemptedTargets.has(targetKey)) return;
-    autoAttemptedTargets.add(targetKey);
-    void spawnTerminal();
   });
 
   // Clear stale spawn error when switching to a different project/target.
