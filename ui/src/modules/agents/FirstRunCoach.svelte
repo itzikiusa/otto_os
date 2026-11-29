@@ -19,7 +19,7 @@
   import Badge from '../../lib/components/Badge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import FolderPicker from '../../lib/components/FolderPicker.svelte';
+  import FolderPicker from '../../lib/components/LazyFolderPicker.svelte';
   import { api } from '../../lib/api/client';
   import { checkFolder } from '../../lib/folderCheck';
   import { agentProviders as registryAgentProviders, providerReadiness } from '../../lib/providers';

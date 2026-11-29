@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import FolderPicker from './FolderPicker.svelte';
+  import FolderPicker from './LazyFolderPicker.svelte';
   interface Props {
     value?: string;
     start?: string;
