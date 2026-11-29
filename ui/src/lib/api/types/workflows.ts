@@ -253,11 +253,17 @@ export interface TimeBuckets {
   working_ms: number;
 }
 
+/** Who or what started a run: names, else the raw ids (kept in `*_id`); `thread_url` the
+ *  message's permalink; `name` a non-chat starter (scheduled task, agent, event kind). */
 export interface RunOrigin {
-  kind: 'chat' | 'manual' | 'schedule' | 'webhook' | 'event' | 'task' | 'mcp' | 'goal';
+  kind: 'chat' | 'manual' | 'schedule' | 'webhook' | 'event' | 'task' | 'scheduled_task' | 'mcp' | 'goal';
   channel_name?: string;
   user_name?: string;
   thread_url?: string;
+  source?: 'slack' | 'telegram';
+  user_id?: string;
+  channel_id?: string;
+  name?: string;
 }
 
 export interface RunSubject {
@@ -643,6 +649,7 @@ export interface RunListItem {
   /** What the run is about: the overview's subject, else derived from the
    *  input (a run from before overviews existed). */
   subject?: RunSubject;
+  origin?: RunOrigin;
 }
 
 /** A page of run history, newest first. */
@@ -668,6 +675,7 @@ export interface ActiveWorkflowRun {
   current_node_id?: string | null;
   current_step?: string | null;
   overview?: RunOverview;
+  origin?: RunOrigin;
 }
 
 // ---------------------------------------------------------------------------

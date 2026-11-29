@@ -936,6 +936,7 @@ impl Bridge {
                     &msg.chat,
                     msg.thread.as_deref(),
                     &msg.user,
+                    msg.user_name.as_deref(),
                     &msg.text,
                     &msg.attachments,
                 )

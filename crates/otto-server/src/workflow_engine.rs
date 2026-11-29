@@ -1058,6 +1058,9 @@ impl otto_workflows::WorkflowCtx for ServerCtx {
                 other => other.to_string(),
             })
     }
+    async fn origin_names(&self, input: &Value) -> otto_channels::slack_names::OriginNames {
+        crate::origin_names::for_input(self, input).await
+    }
 }
 
 /// Wait for a run-gate permit — keeping the run's FIFO place — unless the

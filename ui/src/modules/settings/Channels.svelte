@@ -699,9 +699,8 @@
           The secret callers must send. Set your own or Generate one — copy it now, it’s masked
           after save (stored only in the Keychain). Leave blank to keep the existing key.
         </span>
-      {:else if integrations.find((i) => i.channel === editChannel)?.has_bot_token}
-        <span class="hint">Leave blank to keep the existing token.</span>
-      {/if}
+      {:else if integrations.find((i) => i.channel === editChannel)?.has_bot_token}<span class="hint">Leave blank to keep the existing token.</span>{/if}
+      {#if editChannel === 'slack'}<span class="hint">Workflow runs show who started them by name with the bot scopes <code>users:read</code> and <code>channels:read</code> (<code>groups:read</code>, <code>im:read</code>, <code>mpim:read</code> for private channels and DMs).</span>{/if}
     </div>
 
     <!-- App token (Slack only) -->

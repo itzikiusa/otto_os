@@ -96,4 +96,13 @@ pub trait WorkflowCtx: Clone + Send + Sync + 'static {
         ws: &Workspace,
         input: &Value,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send;
+    /// The names of a chat run's origin (sender, conversation, the message's
+    /// permalink), resolved by the daemon through the receiving integration
+    /// and stored in the run's input when it is created. Default: none.
+    fn origin_names(
+        &self,
+        _input: &Value,
+    ) -> impl std::future::Future<Output = otto_channels::slack_names::OriginNames> + Send {
+        async { Default::default() }
+    }
 }

@@ -512,8 +512,10 @@ pub struct TimeBuckets {
     pub working_ms: u64,
 }
 
-/// Who or what started the run — names, not ids.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Who or what started the run — names, not ids. `user_name` /
+/// `channel_name` show the raw id while no name is known; the ids stay in
+/// `user_id` / `channel_id` for support.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Origin {
     /// `chat` | `manual` | `schedule` | `webhook` | `event` | `task` | `mcp` | `goal`.
     pub kind: String,
@@ -521,8 +523,69 @@ pub struct Origin {
     pub channel_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_name: Option<String>,
+    /// The triggering message in its chat (Slack's own permalink).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_url: Option<String>,
+    /// A chat run's network: `slack` | `telegram`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The chat user's id, or the Otto user who pressed Run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    /// What started a non-chat run, by name: the scheduled task, the agent,
+    /// the event kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Run-input keys holding the names resolved when a chat run is created
+/// (`origin_*` is reserved: no run source but the chat trigger sets them).
+pub const ORIGIN_USER_NAME: &str = "origin_user_name";
+pub const ORIGIN_CHANNEL_NAME: &str = "origin_channel_name";
+pub const ORIGIN_PERMALINK: &str = "origin_permalink";
+
+impl Origin {
+    /// The origin a run input records: its `trigger` and chat ids, the names
+    /// stored beside them (else the ids). No trigger but a starter
+    /// (`created_by`) is a person's run from Otto.
+    pub fn from_input(input: &Value, created_by: Option<&str>) -> Option<Origin> {
+        let get = |k: &str| {
+            input
+                .get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let Some(kind) = get("trigger") else {
+            return created_by.filter(|u| !u.is_empty()).map(|u| Origin {
+                kind: "manual".into(),
+                user_name: get(ORIGIN_USER_NAME),
+                user_id: Some(u.to_string()),
+                ..Default::default()
+            });
+        };
+        let user_id = get("user");
+        let channel_id = get("chat");
+        Some(Origin {
+            kind,
+            user_name: get(ORIGIN_USER_NAME)
+                .or_else(|| get("user_name"))
+                .or_else(|| user_id.clone()),
+            channel_name: get(ORIGIN_CHANNEL_NAME)
+                .or_else(|| get("channel_name"))
+                .or_else(|| channel_id.clone()),
+            thread_url: get(ORIGIN_PERMALINK).filter(|u| u.starts_with("https://")),
+            source: get("channel").filter(|c| c == "slack" || c == "telegram"),
+            name: get("task_name")
+                .or_else(|| get("agent_name"))
+                .or_else(|| get("event_kind")),
+            user_id,
+            channel_id,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1226,6 +1289,9 @@ pub struct ActiveWorkflowRun {
     /// The run's stored overview when fresh (see [`WorkflowRun::overview`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overview: Option<RunOverview>,
+    /// Who or what started it ([`Origin::from_input`], names filled on read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
 }
 
 /// One row of the run history (`GET /workspaces/{wid}/workflow-runs`): what a
@@ -1269,6 +1335,9 @@ pub struct RunListItem {
     /// input (a run from before overviews existed stores none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<Subject>,
+    /// Who or what started it ([`Origin::from_input`], names filled on read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
 }
 
 /// A page of [`RunListItem`]s, newest first; `next_cursor` is opaque and
@@ -1475,6 +1544,55 @@ pub struct ConvertTaskResp {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn origin_shows_stored_names_else_the_ids_and_keeps_the_ids() {
+        let ids = json!({"trigger": "chat", "channel": "slack", "user": "U03D6L7RH", "chat": "C0BJ0N7NFKR"});
+        let o = Origin::from_input(&ids, None).unwrap();
+        assert_eq!(
+            (
+                o.user_name.as_deref(),
+                o.channel_name.as_deref(),
+                o.source.as_deref()
+            ),
+            (Some("U03D6L7RH"), Some("C0BJ0N7NFKR"), Some("slack"))
+        );
+        let mut named = ids.clone();
+        named[ORIGIN_USER_NAME] = json!("Dana Levi");
+        named[ORIGIN_CHANNEL_NAME] = json!("#payments");
+        named[ORIGIN_PERMALINK] = json!("https://acme.slack.com/archives/C0BJ0N7NFKR/p1");
+        let o = Origin::from_input(&named, None).unwrap();
+        assert_eq!(
+            (
+                o.user_name.as_deref(),
+                o.channel_name.as_deref(),
+                o.user_id.as_deref(),
+                o.channel_id.as_deref()
+            ),
+            (
+                Some("Dana Levi"),
+                Some("#payments"),
+                Some("U03D6L7RH"),
+                Some("C0BJ0N7NFKR")
+            )
+        );
+        assert!(o.thread_url.is_some());
+        named[ORIGIN_PERMALINK] = json!("javascript:alert(1)");
+        assert_eq!(Origin::from_input(&named, None).unwrap().thread_url, None);
+        // A person's run from Otto; nothing recorded at all.
+        let manual = Origin::from_input(&json!({ORIGIN_USER_NAME: "Eli"}), Some("u1")).unwrap();
+        assert_eq!(
+            (manual.kind.as_str(), manual.user_name.as_deref()),
+            ("manual", Some("Eli"))
+        );
+        assert_eq!(Origin::from_input(&json!({}), None), None);
+        let task = Origin::from_input(
+            &json!({"trigger": "scheduled_task", "task_name": "Nightly"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(task.name.as_deref(), Some("Nightly"));
+    }
 
     /// A node that uses none of the run-view fields writes exactly the keys
     /// the previous build wrote, so its rows stay byte-for-byte as before.

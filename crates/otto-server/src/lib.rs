@@ -53,6 +53,7 @@ pub mod mockup_assist;
 pub mod model_catalog;
 pub mod modules;
 pub mod monitor;
+mod origin_names;
 pub use otto_agent_run::offload;
 // Personal agents: tool-layer permission policy + live activity (batch 2026-10-03).
 pub mod personal_agent_activity;

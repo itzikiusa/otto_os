@@ -35,6 +35,8 @@ pub trait WorkflowChatTrigger: Send + Sync {
     /// replies + skips normal session creation), else `None` (normal routing).
     /// `attachments` are the files the listener downloaded for this message
     /// ([`crate::adapter::Inbound::attachments`]) — the only files a run copies.
+    /// `user_name` is the sender's name when the event carries one
+    /// ([`crate::adapter::Inbound::user_name`]), stored as the run's origin.
     #[allow(clippy::too_many_arguments)]
     async fn try_start(
         &self,
@@ -43,6 +45,7 @@ pub trait WorkflowChatTrigger: Send + Sync {
         chat: &str,
         thread: Option<&str>,
         user: &str,
+        user_name: Option<&str>,
         text: &str,
         attachments: &[InboundAttachment],
     ) -> Option<WorkflowChatAck>;

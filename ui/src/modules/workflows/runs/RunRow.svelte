@@ -1,11 +1,13 @@
 <script lang="ts">
   // One run in the Runs inbox (ux.md §3): the shared InboxRow, words only (no
-  // ring, DR-020) — line 1 "{workflow} · {repository}" … the run's word (else
-  // the time), line 2 the PR or ticket, line 3 the engine's headline, who
-  // started it and where. Right-click / long-press: the row's menu.
+  // ring, DR-020) — line 1 "{workflow} · {repository} · {who started it}" …
+  // the run's word (else the time), line 2 the PR or ticket, line 3 the
+  // engine's headline. Right-click / long-press: the row's menu (with "Open
+  // in Slack" when the triggering message has a link).
   import InboxRow from '../../../lib/components/InboxRow.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
-  import { inboxFold, runContext, runLine3, runTitle, runWord, ago, type InboxRun } from './runWords';
+  import { openExternal } from '../../../lib/external';
+  import { inboxFold, originIds, originLink, runContext, runLine3, runTitle, runWord, ago, type InboxRun } from './runWords';
 
   interface Props {
     run: InboxRun;
@@ -25,7 +27,12 @@
 
   function openMenu(e: MouseEvent): void {
     e.preventDefault();
-    ctxMenu.show(e, [{ label: 'Open', icon: 'external', action: () => onopen(run) }, ...(menu?.(run) ?? [])]);
+    const link = originLink(run.origin);
+    ctxMenu.show(e, [
+      { label: 'Open', icon: 'external', action: () => onopen(run) },
+      ...(link ? [{ label: link.label, icon: 'external' as const, action: () => void openExternal(link.url) }] : []),
+      ...(menu?.(run) ?? []),
+    ]);
   }
 </script>
 
@@ -41,7 +48,7 @@
     onclick={() => onopen(run)}
     oncontextmenu={openMenu}
   >
-    {#snippet context()}<span class="ctx ellipsis" dir="auto">{runContext(run)}</span>{/snippet}
+    {#snippet context()}<span class="ctx ellipsis" dir="auto" title={originIds(run.origin) || undefined} data-testid="wf-run-row-context">{runContext(run)}</span>{/snippet}
     {#snippet line3()}<span class="ellipsis" dir="auto">{runLine3(run, now)}</span>{/snippet}
   </InboxRow>
 </div>

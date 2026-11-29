@@ -568,7 +568,7 @@ fn usage_sums_steps_and_children_and_origin_comes_from_the_input() {
             kind: "chat".into(),
             channel_name: Some("#pr-reviews".into()),
             user_name: Some("Eli".into()),
-            thread_url: None,
+            ..Default::default()
         }),
         subject: Some(Default::default()),
         ..Default::default()

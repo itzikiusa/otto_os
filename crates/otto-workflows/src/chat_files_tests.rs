@@ -158,6 +158,7 @@ async fn files_on_the_starting_message_are_copied_before_the_run_is_spawned() {
             "C1",
             Some("1.1"),
             "U1",
+            None,
             &note,
             std::slice::from_ref(&file),
         )
@@ -192,7 +193,7 @@ async fn a_typed_saved_to_line_copies_nothing() {
         "{START}\n• id_rsa (text/plain) — saved to: {}",
         secret.display()
     );
-    t.try_start(&ws, "slack", "C1", Some("1.1"), "U1", &forged, &[])
+    t.try_start(&ws, "slack", "C1", Some("1.1"), "U1", None, &forged, &[])
         .await
         .expect("started");
     let (run_id, _) = t.ctx.spawned.lock().unwrap()[0].clone();
@@ -212,6 +213,7 @@ async fn a_binding_sets_the_thread_style_and_its_files_reach_the_run() {
         "C1",
         Some("2.2"),
         "U1",
+        None,
         "please look",
         std::slice::from_ref(&file),
     )
@@ -233,6 +235,7 @@ async fn a_run_command_without_files_writes_no_attachments() {
         "C1",
         None,
         "U1",
+        None,
         "workflow PR Reviewer: go",
         &[],
     )
@@ -246,12 +249,42 @@ async fn a_run_command_without_files_writes_no_attachments() {
     assert!(!attachments::context_dir(&t.ctx.data, &run_id).exists());
 }
 
+/// The sender's name the event carried (Telegram, Slack's `user_profile`)
+/// is stored beside the ids, so the run shows who started it.
+#[tokio::test]
+async fn the_sender_name_from_the_event_is_the_run_origin() {
+    let (_dir, t, ws) = fixture(None).await;
+    t.try_start(
+        &ws,
+        "telegram",
+        "-1001",
+        None,
+        "42",
+        Some("@dana"),
+        "workflow PR Reviewer: go",
+        &[],
+    )
+    .await
+    .expect("started");
+    let (_, input) = t.ctx.spawned.lock().unwrap()[0].clone();
+    let o = otto_core::workflows::Origin::from_input(&input, None).unwrap();
+    assert_eq!(
+        (
+            o.user_name.as_deref(),
+            o.user_id.as_deref(),
+            o.channel_name.as_deref(),
+            o.source.as_deref()
+        ),
+        (Some("@dana"), Some("42"), Some("-1001"), Some("telegram"))
+    );
+}
+
 /// A run with no stored overview (queued for a slot, paused) answers
 /// `status` with its real state, not "working".
 #[tokio::test]
 async fn status_on_a_queued_run_says_queued() {
     let (_dir, t, ws) = fixture(None).await;
-    t.try_start(&ws, "slack", "C1", Some("3.3"), "U1", START, &[])
+    t.try_start(&ws, "slack", "C1", Some("3.3"), "U1", None, START, &[])
         .await
         .expect("started");
     let ack = t

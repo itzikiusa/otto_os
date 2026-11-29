@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  ago, attentionWord, childWord, deliverableWord, deliverablesInOrder, errorParts, fromHistory, inboxFolds, orbitTime, ordinal, retentionNote, runContext, runLine3, runTitle, runWord,
+  ago, attentionWord, childWord, deliverableWord, deliverablesInOrder, errorParts, fromHistory, inboxFolds, orbitTime, ordinal, originIds, originLabel, originLink, retentionNote, runContext, runLine3, runTitle, runWord,
   stepDuration, stepWord, subLine, summarizerWaitWord, waitingThreadLabel, type InboxRun,
 } from '../src/modules/workflows/runs/runWords.ts';
 import type { RunOverview, RunState } from '../src/lib/api/types';
@@ -131,6 +131,28 @@ test('a history row without an overview is titled from its own subject, never it
   assert.equal(runTitle(fromHistory({ ...item, subject: { repo: 'x' }, overview: ov('succeeded', { subject: { ticket: { key: 'WEB-1', url: 'u' } } }) })), 'WEB-1');
 });
 
+test('who started a run, one phrase: the name first, the ids only in the title', () => {
+  const slack = { kind: 'chat' as const, source: 'slack' as const, user_id: 'U03D6L7RH', channel_id: 'C0BJ0N7NFKR' };
+  const named = { ...slack, user_name: 'Dana Levi', channel_name: '#payments', thread_url: 'https://acme.slack.com/archives/C0BJ0N7NFKR/p1' };
+  assert.equal(originLabel(named), 'Dana Levi in #payments (Slack)');
+  assert.equal(originIds(named), 'Slack user U03D6L7RH · Slack channel C0BJ0N7NFKR');
+  assert.deepEqual(originLink(named), { label: 'Open in Slack', url: named.thread_url });
+  // While no name is known the id shows, as before; no message link, no link.
+  assert.equal(originLabel({ ...slack, user_name: 'U03D6L7RH', channel_name: 'C0BJ0N7NFKR' }), 'U03D6L7RH in C0BJ0N7NFKR (Slack)');
+  assert.equal(originLink(slack), null);
+  assert.equal(originLink({ ...slack, thread_url: 'javascript:alert(1)' }), null);
+  assert.equal(originLabel({ kind: 'chat', source: 'telegram', user_name: '@dana', channel_name: '-1001' }), '@dana in -1001 (Telegram)');
+  assert.equal(originLabel({ kind: 'manual', user_id: 'u1', user_name: 'Eli Cohen' }), 'by Eli Cohen');
+  assert.equal(originLabel({ kind: 'manual', user_id: 'u1' }), '', 'nothing while the name is unknown');
+  assert.equal(originLabel({ kind: 'schedule' }), 'scheduled');
+  assert.equal(originLabel({ kind: 'scheduled_task', name: 'Nightly' }), 'task Nightly');
+  assert.equal(originLabel(null), '');
+  // Line 1 of a Runs row ends with it.
+  const item = { id: 'r1', workflow_id: 'wf', workflow_name: 'PR Reviewer', status: 'error' as const, started_at: at(0), trigger: 'chat', repo: 'go_deposit', origin: named };
+  assert.equal(runContext(fromHistory(item)), 'PR Reviewer · go_deposit · Dana Levi in #payments (Slack)');
+  assert.equal(runContext(fromHistory({ ...item, origin: undefined })), 'PR Reviewer · go_deposit');
+});
+
 test('row titles and line 3 say what the run is about, in names', () => {
   const pr = ov('running', { headline: 'Multi-agent PR review — 9 of 12 reviewers done', typical_ms: 25 * 60_000, subject: { pr: { repo: 'accounts-service', number: 88, url: 'u', title: 'Refresh tokens' } }, origin: { kind: 'chat', user_name: 'Eli Cohen', channel_name: '#pr-reviews' } });
   assert.equal(runTitle(row('a', 'running', { overview: pr })), 'PR #88 · Refresh tokens');
@@ -138,7 +160,7 @@ test('row titles and line 3 say what the run is about, in names', () => {
   assert.equal(runTitle(row('a', 'running', { overview: ov('running', { subject: { ticket: { key: 'WEB-1', url: 'u' } } }) })), 'WEB-1');
   assert.equal(runTitle(row('a', 'running', { message: '\n fix the login page\nmore' })), 'fix the login page');
   assert.equal(runTitle(row('a', 'running')), 'PR Reviewer run');
-  assert.equal(runLine3(row('a', 'running', { overview: pr }), NOW), 'Multi-agent PR review — 9 of 12 reviewers done · usually ~25m · Eli in #pr-reviews');
+  assert.equal(runLine3(row('a', 'running', { overview: pr }), NOW), 'Multi-agent PR review — 9 of 12 reviewers done · usually ~25m', 'who started it is line 1');
   assert.equal(runLine3(row('a', 'queued', { overview: ov('queued', { headline: 'Queued — 2nd in line' }) }), NOW), '2nd in line');
   assert.equal(runLine3(row('a', 'succeeded', { finishedAt: at(10), overview: ov('succeeded', { headline: 'Passed — 86/100' }) }), ms(130)), 'Passed — 86/100 · 2h ago');
   assert.equal(runLine3(row('a', 'failed', { error: 'boom\nstack' }), NOW), 'Failed: boom');
