@@ -17,13 +17,22 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 #### 0.7.1-rc.3
 
-- **The IDE never opens a shell on its own.** Not when you switch projects,
-  open the Terminal tab, reload or come back to the IDE. Terminal shows "No
-  open terminal" until you press **New terminal**; that shell runs in the
+- **The IDE never opens a terminal by itself.** Not when you switch
+  projects, open the Terminal tab, reload or come back to the IDE. Terminal
+  shows "No open terminal" until you press **New terminal** or choose **Open
+  in terminal** in the Project tree or an editor tab; that shell runs in the
   project showing, and it is there again when you come back to that project.
-  IDE shells, those made by earlier builds included, stay out of Agents (its
-  list, badge and counts) unless you right-click the tab and choose **Show in
-  Agents**.
+- **IDE terminals stay out of Agents.** IDE shells, those made by earlier
+  builds included, are left out of Agents (its list, badge and counts) unless
+  you right-click the terminal tab and choose **Show in Agents**. Terminals on
+  SSH targets show as before for now.
+- **Show all in long menus.** A long menu such as the workspace switcher ends
+  its short list in **Show all N**, which opens the whole list in place;
+  typing still narrows it.
+- **A tab for every open repository.** The Git header keeps a tab for each
+  open repository, the active one always among them, and puts only the ones
+  that don't fit under **+N**, which lists them. A crowded header no longer
+  swaps all its tabs for one switcher.
 
 #### 0.7.1-rc.2
 
