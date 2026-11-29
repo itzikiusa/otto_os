@@ -60,16 +60,26 @@ const pushes = (gitDir: string): number => readFileSync(join(gitDir, 'pushes'), 
 const heads = (gitDir: string): string[] =>
   execFileSync('git', ['--git-dir', gitDir, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/']).toString().split('\n').filter(Boolean);
 
-function countDeletes(page: Page): { bulk: Request[]; single: Request[]; refs: () => number } {
+function countDeletes(page: Page, repoId: string): { bulk: Request[]; single: Request[]; refs: () => number; resyncs: () => number } {
   const bulk: Request[] = [];
   const single: Request[] = [];
   let refs = 0;
+  // What re-syncs an open graph with at most one quiet `/refs` read each: the
+  // repo watcher's change events and a finished fetch (the one on arrival).
+  let resyncs = 0;
+  page.on('websocket', (ws) => ws.on('framereceived', (f) => {
+    const p = String(f.payload);
+    if (p.includes('"repo_status_changed"') && p.includes(repoId)) resyncs++;
+  }));
+  page.on('requestfinished', (r) => {
+    if (r.method() === 'POST' && /\/repos\/[^/]+\/fetch(\?|$)/.test(r.url())) resyncs++;
+  });
   page.on('request', (r) => {
     if (r.method() === 'POST' && /\/repos\/[^/]+\/branches\/delete$/.test(r.url())) bulk.push(r);
     if (r.method() === 'POST' && /\/repos\/[^/]+\/branch\/delete$/.test(r.url())) single.push(r);
     if (r.method() === 'GET' && /\/repos\/[^/]+\/(refs|overview)(\?|$)/.test(r.url())) refs++;
   });
-  return { bulk, single, refs: () => refs };
+  return { bulk, single, refs: () => refs, resyncs: () => resyncs };
 }
 
 async function openHistory(page: Page, id: string): Promise<void> {
@@ -86,7 +96,7 @@ test.beforeEach(({}, info) => test.skip(info.project.name !== 'desktop-browser',
 
 test('LOCAL trash → Select merged → with their remote copies: one request, says what it does, per-branch results', async ({ page }) => {
   const s = await seed('bulkdel-a');
-  const n = countDeletes(page);
+  const n = countDeletes(page, s.id);
   await openHistory(page, s.id);
   // Hold the response so the in-flight state can be read.
   let release = (): void => {};
@@ -104,6 +114,7 @@ test('LOCAL trash → Select merged → with their remote copies: one request, s
   await page.getByRole('dialog').getByRole('button', { name: 'Delete 8 remote branches', exact: true }).click();
   await expect(dialog.getByRole('button', { name: 'Deleting 8 branches…' })).toBeVisible();
   const refsBefore = n.refs();
+  const resyncsBefore = n.resyncs();
   const t0 = Date.now();
   release();
   const results = dialog.getByRole('list', { name: 'Delete results' }).getByRole('listitem');
@@ -115,14 +126,17 @@ test('LOCAL trash → Select merged → with their remote copies: one request, s
   expect((n.bulk[0].postDataJSON() as { items: unknown[] }).items).toHaveLength(8);
   expect(heads(s.origin).sort()).toEqual(['main']);
   expect(heads(join(s.dir, '.git')).sort()).toEqual(['main', 'wip/unmerged']);
-  // The list updates once at the end (one refresh pass), not a refetch per branch.
+  // The list updates once at the end (one refresh pass), not a refetch per
+  // branch. The watcher also reports the delete's own ref writes, in as many
+  // bursts as they fall into its windows (two here, three on a slow runner),
+  // and each burst re-syncs with one `/refs` read: counted, not timed.
   await page.waitForLoadState('networkidle').catch(() => {});
-  expect(n.refs() - refsBefore).toBeLessThanOrEqual(3);
+  expect(n.refs() - refsBefore, 'one refresh pass beside the watcher\'s re-syncs').toBeLessThanOrEqual(1 + n.resyncs() - resyncsBefore);
 });
 
 test('REMOTE trash opens on Remote; branches on two remotes go in one request', async ({ page }) => {
   const s = await seed('bulkdel-b');
-  const n = countDeletes(page);
+  const n = countDeletes(page, s.id);
   await openHistory(page, s.id);
   await page.getByRole('button', { name: 'Delete several remote branches', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Delete branches' });
@@ -144,7 +158,7 @@ test('REMOTE trash opens on Remote; branches on two remotes go in one request', 
 
 test('a row\'s "Delete multiple branches…" with an unmerged branch: one request, the unmerged one forced after asking', async ({ page }) => {
   const s = await seed('bulkdel-c');
-  const n = countDeletes(page);
+  const n = countDeletes(page, s.id);
   await openHistory(page, s.id);
   await page.locator('.refs-panel').getByText('unmerged', { exact: true }).first().click({ button: 'right' });
   await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Delete multiple branches…' }).click();
