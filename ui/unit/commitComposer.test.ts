@@ -1,17 +1,24 @@
-// The WIP commit composer survives navigation: typed text per repo, and an
-// agent draft that lands while no panel shows the repo is parked, not lost.
+// The WIP commit composer survives navigation: typed text per repo, and a
+// requested agent draft that lands while no panel shows the repo is parked,
+// not lost. It ends with Cancel or when the WIP ends (lib/wipEnd.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { componentFunctions } from './componentFunctions.ts';
 import { loadSource } from './sourceHarness.ts';
 
-function composer(client: Record<string, unknown> = {}) {
+const git = (name: string) => new URL(`../src/modules/git/${name}`, import.meta.url);
+
+function composer(client: Record<string, unknown> = {}, wipEnd: ((id: string) => void)[] = []) {
   const store = new Map<string, string>();
   const sessionStorage = {
     getItem: (k: string) => store.get(k) ?? null,
     setItem: (k: string, v: string) => void store.set(k, v),
     removeItem: (k: string) => void store.delete(k),
   };
-  return loadSource(new URL('../src/modules/git/commitComposer.ts', import.meta.url), { '../../lib/api/client': client }, { sessionStorage });
+  return loadSource(new URL('../src/modules/git/commitComposer.ts', import.meta.url), {
+    '../../lib/api/client': client,
+    '../../lib/wipEnd': { onWipEnd: (fn: (id: string) => void) => wipEnd.push(fn) },
+  }, { sessionStorage });
 }
 
 test('typed text is kept per repo and cleared when emptied', () => {
@@ -23,13 +30,16 @@ test('typed text is kept per repo and cleared when emptied', () => {
   assert.equal(c.readComposer('r1').body, '');
 });
 
+const tick = () => new Promise((r) => setTimeout(r, 5));
+const hang = (seen: AbortSignal[]) => (signal: AbortSignal) => (seen.push(signal), new Promise<never>(() => {}));
+
 test('a draft that lands with no panel watching is parked once', async () => {
   const c = composer();
   const reply = { message: 'feat: y', from_staged: true, session_id: 's' };
   const p = c.startDraft('r1', async () => reply);
   assert.equal(c.draftInFlight('r1'), p, 'a remounted panel can resume it');
   await p;
-  await new Promise((r) => setImmediate(r));
+  await tick();
   assert.equal(c.takePendingDraft('r1')?.message, 'feat: y');
   assert.equal(c.takePendingDraft('r1'), null, 'handed out once');
   assert.equal(c.draftInFlight('r1'), null);
@@ -39,9 +49,54 @@ test('a watched repo gets the reply directly (nothing parked)', async () => {
   const c = composer();
   const stop = c.watchComposer('r1');
   await c.startDraft('r1', async () => ({ message: 'm', from_staged: false }));
-  await new Promise((r) => setImmediate(r));
+  await tick();
   assert.equal(c.takePendingDraft('r1'), null);
   stop();
+});
+
+test('closing every panel (a tab switch) keeps a requested draft running', async () => {
+  const c = composer();
+  const seen: AbortSignal[] = [];
+  c.watchComposer('r1')();
+  c.startDraft('r1', hang(seen));
+  await tick();
+  assert.equal(seen[0].aborted, false);
+  assert.ok(c.draftInFlight('r1'));
+});
+
+test('the end of the WIP (tab closed / commit / nothing left) cancels the running and the parked draft', async () => {
+  const ends: ((id: string) => void)[] = [];
+  const c = composer({}, ends);
+  assert.equal(ends.length, 1, 'the composer listens to onWipEnd');
+  const seen: AbortSignal[] = [];
+  c.startDraft('r1', hang(seen));
+  c.startDraft('r2', hang(seen));
+  ends[0]('r1');
+  assert.equal(seen[0].aborted, true, 'the request aborts: the daemon stops the agent');
+  assert.equal(seen[1].aborted, false, 'another repo is untouched');
+  assert.equal(c.draftInFlight('r1'), null);
+  await c.startDraft('r3', async () => ({ message: 'old', from_staged: true }));
+  await tick();
+  ends[0]('r3');
+  assert.equal(c.takePendingDraft('r3'), null, 'a parked reply for an ended WIP is dropped');
+});
+
+// The owner's rule (0.7.1-rc.4): a draft spends tokens, so it starts only from
+// the "Draft with agent" press — and never with nothing included to draft.
+test('WipPanel.draftMessage asks the agent once, and only with something included', async () => {
+  let started = 0;
+  const base = {
+    drafting: false, committing: false, repoId: 'r1', subject: '', body: '', streamed: null, draftable: true,
+    inStaged: [{ path: 'a.txt' }],
+    startDraft: () => (started++, new Promise(() => {})),
+    streamCommitDraft: () => {}, draftText: () => {}, followDraft: async () => {},
+  };
+  for (const off of [{ inStaged: [] }, { draftable: false }, { drafting: true }, { committing: true }]) {
+    await componentFunctions(git('WipPanel.svelte'), ['draftMessage'], { ...base, ...off }).draftMessage();
+  }
+  assert.equal(started, 0, 'nothing included / undraftable / busy sends nothing');
+  await componentFunctions(git('WipPanel.svelte'), ['draftMessage'], base).draftMessage();
+  assert.equal(started, 1);
 });
 
 // 0.5.1: the draft streams — the text so far after each piece, then the draft;

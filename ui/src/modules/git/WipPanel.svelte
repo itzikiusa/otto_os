@@ -1,8 +1,3 @@
-<script lang="ts" module>
-  /** Change sets the WIP panel already asked the drafting agent about. */
-  const autoDrafted = new Set<string>();
-</script>
-
 <script lang="ts">
   import { announce } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
@@ -58,15 +53,11 @@
     /** Open the first file's diff on mount (History on a desktop, wide
      *  enough to show it beside the list). */
     selectFirst?: boolean;
-    /** Ask the drafting agent for a message on mount when the card is empty
-     *  (History's WIP row / commit sheet). A failure stays quiet: the empty
-     *  message field has focus instead. */
-    autoDraft?: boolean;
     /** Every change counts as included while nothing is staged — without
      *  touching the index; the first uncheck (or the commit) writes it. */
     includeAll?: boolean;
   }
-  let { repoId, status, onstatus, oncommitted, onclose, onresolve, remote = false, selectFirst = false, autoDraft = false, includeAll = false }: Props = $props();
+  let { repoId, status, onstatus, oncommitted, onclose, onresolve, remote = false, selectFirst = false, includeAll = false }: Props = $props();
 
   // Conflicted files get their OWN section with resolve actions — they must
   // not sit in the stage/unstage trees, where the checkbox would `git add`
@@ -148,8 +139,8 @@
   let draftError = $state<string | null>(null);
 
   // The composer outlives the panel (commitComposer.ts): restore this repo's
-  // summary / description, adopt a draft that finished while we were away,
-  // and resume the spinner on one still running. Declared before the
+  // summary / description, adopt a requested draft that finished while we
+  // were away, and resume the spinner on one still running. Declared before the
   // `wipRequest` effect so a "Commit with message…" prefill still wins.
   let composerRepo = '';
   /** False once unmounted: a draft landing after that must not reach the
@@ -692,22 +683,18 @@
     });
   });
 
-  // Drafted on open, once per change set, quietly (a failure focuses the field).
+  // The agent drafts the message ONLY when the person asks ("Draft with
+  // agent"): never on open, on a change to the included files, or on a
+  // timer — each draft is an agent turn that spends the person's tokens.
+  /** Apply the next draft without the "Draft ready" toast (Stop keeps what arrived). */
   let quietDraft = false;
+  // Leaving every file out ends the draft: there is nothing left for it to describe.
   $effect(() => {
-    if (!autoDraft) return;
-    const key = `${repoId}:${status.changes.map((c) => c.path).join('\n')}`;
-    untrack(() => {
-      if (autoDrafted.has(key) || subject.trim() || body.trim() || drafting || inStaged.length === 0 || !draftable) return;
-      autoDrafted.add(key);
-      quietDraft = true;
-      void draftMessage();
-    });
+    if (drafting && inStaged.length === 0) untrack(stopDraft);
   });
-
   let draftGen = 0;
   async function draftMessage(): Promise<void> {
-    if (drafting || committing) return;
+    if (drafting || committing || inStaged.length === 0 || !draftable) return;
     const repo = repoId;
     if (streamed && subject === streamed.s && body === streamed.b) { subject = ''; body = ''; } // a failed stream's own text: Retry replaces it
     const into = !subject.trim() && !body.trim();
@@ -730,7 +717,7 @@
     drafting = false;
     // Stop keeps what has arrived in the fields; a preview under typed text goes.
     if (streamed && subject === streamed.s && body === streamed.b && draftPreview.trim()) { quietDraft = true; void applyDraft({ message: draftPreview, from_staged: true }); }
-    else { previewShown = false; toasts.info('Draft stopped'); }
+    else { previewShown = false; toasts.info('Draft canceled'); }
   }
   async function followDraft(p: Promise<DraftCommitMessageResp>, repo: string): Promise<void> {
     const gen = typeof draftGen === 'number' ? ++draftGen : 0;

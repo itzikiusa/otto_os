@@ -64,7 +64,8 @@ export function remoteSubject(repo: CardRepo): string {
 }
 
 /** A dirty repository opens on History with its WIP row selected: the commit
- *  card over every change, included, the message drafted. */
+ *  card over every change, included, the message empty until "Draft with
+ *  agent" is pressed — then drafted (the stubbed drafting agent). */
 export async function expectWipFirst(page: Page): Promise<void> {
   await expect(page.locator('.rv-tabs [role="tab"][aria-selected="true"]')).toHaveText('History', { timeout: 15_000 });
   const wip = page.locator('.wip-row');
@@ -79,14 +80,16 @@ export async function expectWipFirst(page: Page): Promise<void> {
   await expect(page.locator('[data-wp-section="staged"] .wp-sec-count')).toHaveCount(0);
   await expect(page.getByTestId('wip-section-lines')).toHaveText(/\+1\s*−1/);
   await expect(page.locator('.wp-totals')).toHaveCount(0);
-  // Drafted from the diff (the stubbed drafting agent), ready to send.
+  // Nothing drafts by itself; the person asks.
+  await expect(card.locator('.subject-input')).toHaveValue('');
+  await card.getByRole('button', { name: 'Draft with agent' }).click();
   await expect(card.locator('.subject-input')).toHaveValue('feat: ship the commit card', { timeout: 15_000 });
   await expect(card).toContainText('Drafted from the diff');
 }
 
-/** "Draft from the diff" against the daemon's real headless draft (the e2e
+/** "Draft with agent" against the daemon's real headless draft (the e2e
  *  `claude` is otto-fake-claude): the message streams into the fields with
- *  "Drafting… · Stop" beside it, Stop keeps what arrived, and the finished
+ *  "Agent drafting… · Cancel" beside it, Cancel keeps what arrived, and the finished
  *  draft commits and pushes. `fake-draft: slow` in the diff paces the
  *  stream (four pieces, 1.5 s apart). */
 export async function expectDraftStreams(page: Page, name: string): Promise<void> {
@@ -97,28 +100,26 @@ export async function expectDraftStreams(page: Page, name: string): Promise<void
   const subject = card.locator('.subject-input');
   const body = card.locator('.body-input');
   const drafting = card.getByTestId('commit-card-drafting');
-  // Opening drafts by itself (openPage waits that one out); drafting by hand
-  // after clearing the fields is the one watched here.
-  await expect(body).toHaveValue('- say hello world', { timeout: 20_000 });
   const again = async (): Promise<void> => {
     await subject.fill('');
     await body.fill('');
-    await card.getByRole('button', { name: 'Draft from the diff' }).click();
+    await card.getByRole('button', { name: 'Draft with agent' }).click();
   };
+  await expect(subject).toHaveValue('');
   await again();
-  // The subject arrives before the body, while "Drafting… · Stop" shows.
+  // The subject arrives before the body, while "Agent drafting… · Cancel" shows.
   await expect(subject).toHaveValue('feat(app): greet the world', { timeout: 10_000 });
   await expect(drafting).toBeVisible();
   await expect(body).toHaveValue('');
   await expect(body).toHaveValue('- say hello world', { timeout: 10_000 });
   await expect(drafting).toHaveCount(0);
   await expect(card.locator('.wc-commit')).toBeEnabled();
-  // Stopped mid-stream: what arrived stays.
+  // Cancelled mid-stream: what arrived stays.
   await again();
   await expect(subject).toHaveValue('feat(app): greet the world', { timeout: 10_000 });
-  await card.getByRole('button', { name: 'Stop' }).click();
+  await card.getByRole('button', { name: 'Cancel' }).click();
   await expect(drafting).toHaveCount(0);
-  await page.waitForTimeout(4000); // ui-guards: allow — proves nothing more streams in after Stop
+  await page.waitForTimeout(4000); // ui-guards: allow — proves nothing more streams in after Cancel
   await expect(subject).toHaveValue('feat(app): greet the world');
   await expect(body).toHaveValue('');
   await expect(card).toContainText('Drafted from the diff');
@@ -126,15 +127,20 @@ export async function expectDraftStreams(page: Page, name: string): Promise<void
   await expect.poll(() => remoteSubject(repo), { timeout: 20_000 }).toBe('feat(app): greet the world');
 }
 
-/** A draft that fails says why in one line, with Retry — never an idle card. */
+/** A requested draft that fails says why in one line, with Retry — and no
+ *  error (or Retry) shows before the person asks. */
 export async function expectDraftFailureSaysWhy(page: Page, name: string): Promise<void> {
   const repo = await seedCardRepo(name, 'hello world\nfake-draft: fail\n');
   await stubForge(page, () => [], false);
   await openPage(page, `git/${repo.id}`);
   const card = page.getByTestId('commit-card');
   const why = card.getByTestId('load-error');
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  await expect(why).toHaveCount(0);
+  await expect(card.getByRole('button', { name: 'Retry' })).toHaveCount(0);
+  await card.getByRole('button', { name: 'Draft with agent' }).click();
   await expect(why).toContainText(/Couldn’t draft the message\. .*Not logged in/, { timeout: 20_000 });
-  await expect(card.getByRole('button', { name: 'Draft from the diff' })).toHaveCount(0);
+  await expect(card.getByRole('button', { name: 'Draft with agent' })).toHaveCount(0);
   await card.getByRole('button', { name: 'Retry' }).click();
   await expect(why).toContainText('Not logged in', { timeout: 20_000 });
   await expect(card.getByTestId('commit-card-drafting')).toHaveCount(0);

@@ -776,6 +776,27 @@ fn same_thread_run(thread: Option<&str>, run_thread: Option<&str>, same_workflow
     thread.is_some() && same_workflow && run_thread == thread
 }
 
+/// Store an origin's resolved names beside its ids in the run input; a name
+/// the event already carried wins.
+fn with_origin_names(mut input: Value, names: otto_channels::slack_names::OriginNames) -> Value {
+    use otto_core::workflows::{ORIGIN_CHANNEL_NAME, ORIGIN_PERMALINK, ORIGIN_USER_NAME};
+    if let Some(map) = input.as_object_mut() {
+        for (k, v) in [
+            (ORIGIN_USER_NAME, names.user_name),
+            (ORIGIN_CHANNEL_NAME, names.channel_name),
+            (ORIGIN_PERMALINK, names.permalink),
+        ] {
+            if let Some(v) = v.filter(|_| map.get(k).and_then(Value::as_str).is_none()) {
+                map.insert(k.into(), json!(v));
+            }
+        }
+        // No name known: leave no `null` in the input the steps and the
+        // channel summary show (`retain` keeps the key order).
+        map.retain(|k, v| !(k == ORIGIN_USER_NAME && v.is_null()));
+    }
+    input
+}
+
 /// otto-server's implementation of the channel workflow trigger.
 pub struct WorkflowChatTriggerImpl<C: WorkflowCtx> {
     pub ctx: C,
@@ -866,6 +887,8 @@ impl<C: WorkflowCtx> WorkflowChatTriggerImpl<C> {
             wf.id,
             wf.workspace_id
         );
+        let names = self.ctx.origin_names(&input).await;
+        let input = with_origin_names(input, names);
         // Read BEFORE the insert, so the new run doesn't count itself.
         let cap = max_parallel_runs();
         let outlook = slot_outlook_now(repo, cap, None).await;
@@ -1000,10 +1023,14 @@ impl<C: WorkflowCtx> WorkflowChatTrigger for WorkflowChatTriggerImpl<C> {
         chat: &str,
         thread: Option<&str>,
         user: &str,
+        user_name: Option<&str>,
         text: &str,
         attachments: &[InboundAttachment],
     ) -> Option<WorkflowChatAck> {
         let repo = WorkflowsRepo::new(self.ctx.pool().clone());
+        // The sender's name when the event carries it (Telegram, Slack's
+        // `user_profile`): the run's origin, no lookup needed.
+        let user_name = user_name.map(str::trim).filter(|n| !n.is_empty());
 
         // (1) Legacy structured `Action: Workflow` command.
         if let Some(cmd) = parse_workflow_command(text) {
@@ -1037,6 +1064,7 @@ impl<C: WorkflowCtx> WorkflowChatTrigger for WorkflowChatTriggerImpl<C> {
                 "chat": chat,
                 "thread": thread,
                 "user": user,
+                "origin_user_name": user_name,
                 // The workflow's real name, not what was typed (they differ
                 // after a normalised match) — `status` replies read it.
                 "name": wf.name,
@@ -1097,6 +1125,7 @@ impl<C: WorkflowCtx> WorkflowChatTrigger for WorkflowChatTriggerImpl<C> {
                         "chat": chat,
                         "thread": thread,
                         "user": user,
+                        "origin_user_name": user_name,
                         "prompt": prompt,
                         "msg": prompt,
                         "raw": text,
@@ -1231,6 +1260,7 @@ impl<C: WorkflowCtx> WorkflowChatTrigger for WorkflowChatTriggerImpl<C> {
             "chat": chat,
             "thread": thread,
             "user": user,
+            "origin_user_name": user_name,
             "prompt": stripped,
             "msg": stripped,
             "raw": text,

@@ -10,6 +10,7 @@ import type {
   Deliverable,
   NodeRunState,
   RunListItem,
+  RunOrigin,
   RunOverview,
   RunState,
   RunSubject,
@@ -141,6 +142,8 @@ export interface InboxRun {
   overview: RunOverview | null;
   /** A history row's own subject, for a row without an overview. */
   subject?: RunSubject | null;
+  /** Who or what started it. */
+  origin?: RunOrigin | null;
   state: RunState;
   /** The first line of the ask (history rows). */
   message: string | null;
@@ -155,6 +158,7 @@ export function fromActive(r: ActiveWorkflowRun): InboxRun {
   return {
     id: r.run_id, workflowId: r.workflow_id, workflowName: r.workflow_name, status: r.status,
     startedAt: r.started_at, finishedAt: null, durationMs: null, overview: r.overview ?? null,
+    origin: r.origin ?? r.overview?.origin ?? null,
     state: r.overview?.state ?? fallbackState(r.status, r.waiting_approval),
     message: null, repo: null, branch: null, pr: null, currentStep: r.current_step ?? null, error: null,
   };
@@ -164,7 +168,7 @@ export function fromHistory(r: RunListItem): InboxRun {
   return {
     id: r.id, workflowId: r.workflow_id, workflowName: r.workflow_name, status: r.status,
     startedAt: r.started_at, finishedAt: r.finished_at ?? null, durationMs: r.duration_ms ?? null,
-    overview: r.overview ?? null, subject: r.subject ?? null, state: r.overview?.state ?? fallbackState(r.status),
+    overview: r.overview ?? null, subject: r.subject ?? null, origin: r.origin ?? r.overview?.origin ?? null, state: r.overview?.state ?? fallbackState(r.status),
     message: r.message ?? null, repo: r.repo ?? null, branch: r.branch ?? null, pr: r.pr ?? null,
     currentStep: r.current_step ?? null, error: r.error ?? null,
   };
@@ -199,11 +203,45 @@ export function runTitle(r: Pick<InboxRun, 'overview' | 'subject' | 'message' | 
   return first?.trim() || `${r.workflowName} run`;
 }
 
-/** Line 1 of a row: "{workflow} · {repository or ticket}". */
-export function runContext(r: Pick<InboxRun, 'overview' | 'subject' | 'workflowName' | 'repo'>): string {
+/** Line 1 of a row: "{workflow} · {repository or ticket} · {who started it}". */
+export function runContext(r: Pick<InboxRun, 'overview' | 'subject' | 'workflowName' | 'repo' | 'origin'>): string {
   const s = r.overview?.subject ?? r.subject;
   const where = s?.pr?.repo ?? s?.repo ?? s?.ticket?.key ?? r.repo;
-  return where ? `${r.workflowName} · ${where}` : r.workflowName;
+  return [r.workflowName, where, originLabel(r.origin ?? r.overview?.origin)].filter(Boolean).join(' · ');
+}
+
+const NETWORK: Record<string, string> = { slack: 'Slack', telegram: 'Telegram' };
+
+/** Who or what started a run, one phrase — the run header and the Runs rows
+ *  say it alike: "Dana Levi in #payments (Slack)", "by Eli", "scheduled".
+ *  A name the daemon doesn't know yet shows as its id; '' when unknown. */
+export function originLabel(o: RunOrigin | null | undefined): string {
+  if (!o) return '';
+  switch (o.kind) {
+    case 'chat': {
+      const who = [o.user_name, o.channel_name].filter(Boolean).join(' in ');
+      return who && o.source ? `${who} (${NETWORK[o.source] ?? o.source})` : who;
+    }
+    case 'manual': return o.user_name ? `by ${o.user_name}` : '';
+    case 'schedule': return 'scheduled';
+    case 'scheduled_task': return o.name ? `task ${o.name}` : 'scheduled task';
+    case 'event': return o.name ? `on ${o.name}` : 'on an event';
+    case 'webhook': return o.name ?? 'webhook';
+    case 'goal': return 'goal loop';
+    default: return o.name ?? '';
+  }
+}
+
+/** The raw ids behind {@link originLabel}, for support (a title, a copy). */
+export function originIds(o: RunOrigin | null | undefined): string {
+  const net = o?.source ? `${NETWORK[o.source] ?? o.source} ` : '';
+  return [o?.user_id && `${net}user ${o.user_id}`, o?.channel_id && `${net}channel ${o.channel_id}`].filter(Boolean).join(' · ');
+}
+
+/** "Open in Slack" for a run whose triggering message has a link. */
+export function originLink(o: RunOrigin | null | undefined): { label: string; url: string } | null {
+  if (!o?.thread_url || !/^https:\/\//.test(o.thread_url)) return null;
+  return { label: `Open in ${NETWORK[o.source ?? ''] ?? 'chat'}`, url: o.thread_url };
 }
 
 /** "3m ago", "just now". */
@@ -225,17 +263,14 @@ export function headline(r: Pick<InboxRun, 'overview' | 'state' | 'currentStep' 
 }
 
 /** Line 3 of a row: the headline without the prefix the word already says,
- *  "usually ~{typical}" while running, who started it and where, and how long
- *  ago a finished run ended. */
+ *  "usually ~{typical}" while running, and how long ago a finished run ended
+ *  (who started it is line 1's). */
 export function runLine3(r: InboxRun, now: number): string {
   const head = headline(r).replace(/^(Needs you|Queued) — /, '');
   const parts = [head.charAt(0).toUpperCase() + head.slice(1)];
   const ov = r.overview;
   const live = r.state === 'running' || r.state === 'waiting';
   if (live && ov?.typical_ms) parts.push(`usually ~${elapsed(ov.typical_ms)}`);
-  const o = ov?.origin;
-  if (o?.user_name && o.channel_name) parts.push(`${o.user_name.split(' ')[0]} in ${o.channel_name}`);
-  else if (o?.user_name || o?.channel_name) parts.push((o.user_name ?? o.channel_name)!);
   const waitSince = ov?.attention[0]?.since;
   if (r.state === 'needs_you' && waitSince) parts.push(ago(now - t(waitSince)));
   else if (inboxFold(r.state) === 'recent' && r.finishedAt) parts.push(ago(now - t(r.finishedAt)));

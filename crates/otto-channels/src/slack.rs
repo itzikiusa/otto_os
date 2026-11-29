@@ -2043,6 +2043,7 @@ mod tests {
             _chat: &str,
             _thread: Option<&str>,
             _user: &str,
+            _user_name: Option<&str>,
             text: &str,
             _attachments: &[crate::adapter::InboundAttachment],
         ) -> Option<crate::workflow_trigger::WorkflowChatAck> {

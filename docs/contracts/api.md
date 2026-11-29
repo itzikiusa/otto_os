@@ -2951,7 +2951,7 @@ resumes are bounded by the resume cap above. Backed by migration
 
 **Running list.** `GET /workspaces/{wid}/workflow-runs/active` returns
 `RunListItem = {id, workflow_id, workflow_name, status, started_at, finished_at?,
-duration_ms?, trigger, message?, repo?, branch?, pr?, current_step?, error?, subject?}` — one
+duration_ms?, trigger, message?, repo?, branch?, pr?, current_step?, error?, subject?, origin?}` — one
 run-history row with no node/input bodies: `trigger` is the run input's
 `trigger` (`chat`, `schedule`, `event`, `webhook`…) or `manual` when none was
 recorded; `message` the input's `msg` (else `prompt`, ≤ 160 chars); `repo` the
@@ -2959,11 +2959,12 @@ last path segment of the input's working directory (else of its first declared
 repo); `branch` the input's `pr_branch` (else `base`); `pr` the input's `pr` as
 given; `subject` what the run is about (the overview's, else derived from the input
 as below — every row from before overviews existed); `current_step` the running step's name (running runs only); `error` the
-run error (≤ 240 chars).
+run error (≤ 240 chars); `origin` who or what started it (the Run view's `origin`,
+names filled on read — present on every row, with or without an overview).
 
 `ActiveWorkflowRun = {run_id, workflow_id, workspace_id, workflow_name, status,
 started_at, nodes_total, nodes_done, waiting_approval, current_node_id?,
-current_step?}` for every in-flight run
+current_step?, origin?}` for every in-flight run
 (`pending`/`running`) in the workspace — a lightweight join (run × workflow name)
 with step progress precomputed, so the "Running" sidebar list + the Workflows nav
 count refresh on each `workflow_run_updated` WS event without per-run fetches.
@@ -3009,7 +3010,17 @@ as before, so the previous build reads every row. New enums end in a catch-all
   status an older engine left on its steps); `AttentionRef` = `Attention` + `{node_id, name}` (flat);
   `queue = {position, ahead, cap, lane?}`; `failed_step = {node_id, name, error, error_class?}`;
   `time = {queued_ms, waiting_ms, with_you_ms, working_ms}`; `origin = {kind:
-  chat|manual|schedule|webhook|event|task|mcp|goal, channel_name?, user_name?, thread_url?}`;
+  chat|manual|schedule|webhook|event|scheduled_task|task|mcp|goal, channel_name?, user_name?,
+  thread_url?, source?, user_id?, channel_id?, name?}` (= `Origin::from_input`: `user_name` /
+  `channel_name` are the names stored in the run input — `origin_user_name` / `origin_channel_name`
+  — else the raw ids, kept in `user_id` / `channel_id`; `source` `slack` | `telegram`;
+  `thread_url` the triggering message's `https://` permalink (`origin_permalink`); `name` a
+  non-chat starter: the input's `task_name`, `agent_name` or `event_kind`; no trigger but a
+  starter is `manual` with `user_id` = `created_by`). `GET /workflow-runs/{id}`,
+  `GET /workspaces/{wid}/workflow-runs` and `…/workflow-runs/active` fill a name an older run
+  lacks on read: Slack ids through the daemon's Slack bot (`users.info`, `conversations.info`,
+  `chat.getPermalink` — run page only; cached 1 h, a failure 10 min, one request per id, ≤ 3 s per
+  response; a missing scope or error keeps the id and is logged once), a person's Otto display name;
   `subject = {pr?: {repo, number, url, title?}, ticket?: {key, url, title?}, repo?, branch?}`
   (recorded at admission, else derived from the input: `pr` from `prs[0]` or `pr` — a
   number, `#15`, `repo#15` or a PR URL; `ticket` the issue key in `jira_ticket`; `branch`
@@ -4259,8 +4270,16 @@ every inbound Slack/Telegram/webhook message *before* normal session routing. Re
    preferred over an unpinned one when both match); `mention_only` (default false) requires the
    inbound text to @-mention someone (an `@word`; Slack mentions arrive decoded as `@name`, the
    leading bot mention already stripped; an e-mail address does not count). The run input is
-   `{trigger:"chat", origin_workspace_id, channel, chat, thread, user, prompt, msg, raw}` where
-   `prompt`/`msg` are the mention-stripped message text and `raw` is the original.
+   `{trigger:"chat", origin_workspace_id, channel, chat, thread, user, origin_user_name?,
+   origin_channel_name?, origin_permalink?, prompt, msg, raw}` where
+   `prompt`/`msg` are the mention-stripped message text and `raw` is the original. The
+   `origin_*` names are stored when the run is created: the sender's name when the event carries
+   it (Telegram's sender, Slack's `user_profile`), else — Slack only, through the workspace's bot,
+   ≤ 3 s — `users.info` (scope `users:read`), `conversations.info` (`channels:read`;
+   `groups:read` / `im:read` / `mpim:read` for private channels and DMs; "#name", a DM the
+   other person, a group DM its members) and `chat.getPermalink` of `thread`. Telegram chats
+   keep their id and get no message link. A manual run stores the starter's display name as
+   `origin_user_name`.
 
 **Name matching (1 and 2):** `find_by_name`'s exact case-insensitive match first, then
 `chat_resolve::normalize_name` on both sides over `WorkflowsRepo::list_names` — Unicode dashes →

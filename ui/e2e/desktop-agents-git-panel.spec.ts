@@ -96,6 +96,8 @@ test('a dirty session folder: the Git tab is Changes + the commit card; Commit a
   await expectFullyInViewport(page, card, 'commit card');
   await expect(card.getByTestId('commit-card-included')).toHaveText('all files included');
   await expect(page.locator('[data-wp-section="staged"] .wp-sec-count')).toHaveCount(0);
+  await expect(card.locator('.subject-input')).toHaveValue('');
+  await card.getByRole('button', { name: 'Draft with agent' }).click();
   await expect(card.locator('.subject-input')).toHaveValue('feat: ship the commit card', { timeout: 15_000 });
   await expect(card.locator('.btn.primary')).toHaveCount(1);
   // Pulling (and pushing) without leaving Agents: visible beside the card, plain buttons.

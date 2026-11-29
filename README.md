@@ -15,6 +15,26 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 ### What's new in 0.7.1
 
+#### 0.7.1-rc.4
+
+- **Git tabs stay put.** After you switch repositories or close one, the
+  Git header's tabs settle at once instead of flickering between two layouts
+  until you click a tab; the order never changes on its own.
+- **The commit message is drafted only when you ask.** Nothing drafts on its
+  own any more: press **Draft with agent** under the message field and an
+  agent writes a draft from the included changes for you to edit. A draft you
+  asked for keeps going while you look at another tab and lands when you come
+  back; **Cancel**, closing the repository's tab or committing ends it.
+- **Workflow runs say who started them.** A run started from Slack shows the
+  person and the channel by name, such as "Dana Levi in #payments (Slack)",
+  with **Open in Slack** — on the run's header and on every row of the Runs
+  list. Names need the bot's read permissions; Settings → Channels says which,
+  and without them the ids show as before. Telegram runs show the sender, and
+  manual runs say who pressed Start.
+- **Self-improvement respects its switch.** Learning from answered story
+  questions and from approved test cases now runs only when the workspace's
+  self-improvement switch is on, like every other self-improvement pass.
+
 #### 0.7.1-rc.3
 
 - **The IDE never opens a terminal by itself.** Not when you switch

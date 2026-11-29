@@ -10,7 +10,7 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   // The issue picker loads when opened (it is SessionView's too, also lazy there).
   const AttachIssueView = lazyComponent(() => import('../agents/AttachIssue.svelte')); // ui-guards: allow — the one issue picker
-  import FolderPicker from '../../lib/components/FolderPicker.svelte';
+  import FolderPicker from '../../lib/components/LazyFolderPicker.svelte';
   import type { AttachedIssue } from '../../lib/api/types';
   import { allProviders, defaultAgentProvider } from '../../lib/providers';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';

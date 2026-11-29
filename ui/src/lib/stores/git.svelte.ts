@@ -5,6 +5,7 @@
 import { api } from '../api/client';
 import { isBroadNonProjectRootClient } from '../fileUri';
 import { latestOnly } from '../latest';
+import { wipEnded } from '../wipEnd';
 import { loadErrorText } from '../loadError';
 import { mergeTouched, touches, type TouchedPaths } from '../gitLivePaths';
 import {
@@ -103,15 +104,13 @@ class GitStore {
   // and the auto-fetch loop all read/write THIS map, so one fetch updates every
   // view. `null` is an in-flight / load-attempted marker.
   statusById: Record<string, RepoStatusResp | null> = $state.raw({});
-  /** Per-repo status-load failure (human text); cleared on the next success. A
-   *  stale `statusById` entry stays in place alongside it. */
+  /** Per-repo status-load failure (human text), cleared on the next success; a stale `statusById` entry stays. */
   statusErrorById: Record<string, string> = $state({});
 
   // ── Auto-fetch: background `git fetch` for OPEN tabs (pauses when hidden) ──
   autoFetchEnabled = $state(INITIAL_AUTO_FETCH.enabled);
   autoFetchIntervalSec = $state(INITIAL_AUTO_FETCH.intervalSec);
-  /** Per-repo ref-refresh signal, bumped after every fetch/commit/checkout/pull
-   *  so GraphView and IDE Git Log re-read `/refs` even when HEAD is unchanged. */
+  /** Ref-refresh signal per repo, bumped after fetch/commit/checkout/pull: graphs re-read `/refs` even on an unchanged HEAD. */
   refsRev: Record<string, number> = $state({});
 
   /** A mutation moved refs or history: every open graph of `repoId` re-syncs. */
@@ -233,6 +232,7 @@ class GitStore {
   closeRepoTab(repoId: string): void {
     const idx = this.openRepoIds.indexOf(repoId);
     if (idx === -1) return;
+    wipEnded(repoId);
     this.openRepoIds = this.openRepoIds.filter((id) => id !== repoId);
     const { [repoId]: _drop, ...rest } = this.subTab;
     this.subTab = rest;
@@ -415,22 +415,21 @@ class GitStore {
   setStatus(repoId: string, s: RepoStatusResp): boolean {
     const prev = this.statusById[repoId];
     if (prev && statusEq(prev, s)) return false;
+    if (!s.changes.some((c) => c.staged || c.kind !== 'untracked')) wipEnded(repoId);
     this.statusById = { ...this.statusById, [repoId]: s };
     if (this.primary?.id === repoId) this.primaryStatus = s;
     return true;
   }
 
-  /** The status a fetch returned moments ago (it ran `git status` right after
-   *  the fetch), so a caller doesn't spawn a second walk for the same state. */
+  /** The status a fetch returned moments ago (`git status` right after it): no second walk for the same state. */
   private freshFetchStatus(repoId: string): RepoStatusResp | null {
     const at = this.lastFetchAt[repoId];
     const s = this.statusById[repoId];
     return s && at != null && Date.now() - at < FETCH_STATUS_REUSE_MS ? s : null;
   }
 
-  /** In-flight status reads per repo. RepoView's mount, `ensureStatus` and a
-   *  live refresh used to overlap into 2–3 identical GETs (and each one a full
-   *  `git status` walk on the daemon). */
+  /** In-flight status reads per repo: RepoView's mount, `ensureStatus` and a live refresh used to
+   *  overlap into 2–3 identical GETs (each a full `git status` walk on the daemon). */
   private statusFlights = new Map<string, { p: Promise<void>; at: number; next?: Promise<void> }>();
 
   /** Fetch local status for a repo and store it (`force` bypasses client/server memo caches). */
@@ -759,6 +758,7 @@ class GitStore {
     };
     if (opts.sign !== undefined) body.sign = opts.sign;
     const r = await api.post<{ sha: string }>(`/repos/${repoId}/commit`, body);
+    wipEnded(repoId);
     const status = await gitApi.status(repoId);
     this.setStatus(repoId, status);
     this.bumpRefs(repoId);

@@ -1,7 +1,7 @@
 <script lang="ts">
   // GitKraken-style top-level repo tab strip for the Git page. Each tab is one
   // OPEN repo (name + a status dot + a close ✕, and its current branch when
-  // the strip has room — see `fitBranches`; the branch is always in the
+  // the strip has room — see `fitTabs`; the branch is always in the
   // tab's tooltip and accessible name). Click to
   // activate, middle-click to close, drag to reorder (mirrors shell/TabBar).
   // The tabs that do not fit the header go under a "+N" menu at the strip's
@@ -35,7 +35,6 @@
   let hiddenIds = $state<string[]>([]);
   /** So tight that even the active tab needs Focus's word: Focus is its icon. */
   let focusIcon = $state(false);
-  let focusLabelW = 0;
   let stripEl = $state<HTMLDivElement | null>(null);
 
   const selectedId = $derived(focus ? null : git.activeRepoId);
@@ -187,26 +186,27 @@
   }
 
   // ── Which tabs show, and their branch chips ──────────────────────────────
-  // Measured, not counted: every tab at its natural width first. When the
-  // names (the others down to ~120 px) don't fit beside the header's labelled
-  // verbs, the active tab and then the others in strip order take the room
-  // left beside the "+N" button, the rest go under it. Then the shown tabs
-  // keep every branch, only the active one's, or none (repoTabFit.ts).
-  // Re-measured when the strip or its header resizes, and when the tabs,
-  // their branches or the active tab change.
+  // One computation per real change (the open tabs, their names / branches /
+  // dirty words, the active tab, the header row's width, the verbs' text),
+  // from widths that do not depend on what the last pass showed: in one
+  // synchronous "measure" layout every tab is shown at its natural width,
+  // Focus has its word, "+N" is gone and the verbs have their labels (state
+  // words aside). The set is then derived arithmetically — the active tab,
+  // then the others in strip order while they fit beside a fixed-width "+N"
+  // — so the same inputs always give the same set, and nothing this pass
+  // writes (hidden tabs, Focus as an icon, the verbs giving way to icons) is
+  // read back by the next one. Only the row and the verbs' text are observed,
+  // never the strip itself.
   const GAP = 2;
-  /** What the header's title, labelled verbs, view icons and ⋯ need: the tabs
-   *  take the rest of the row. */
+  /** What the header's title, labelled verbs, view icons and ⋯ need at most:
+   *  the tabs take the rest of the row. */
   const TOOLBAR_W = 660;
-  /** Room kept for the "+N" button while some tabs are under it. */
-  const OVERFLOW_W = 40;
   /** A tab other than the active one can shrink to about this (ellipsis). */
   const TAB_SHRUNK = 120;
   /** A tab's CSS min-width (.git-tab). */
   const MIN_TAB = 64;
-  let moreEl = $state<HTMLButtonElement | null>(null);
-  /** What the header row's other parts (title, the actions at their natural
-   *  width, ⋯, padding and gaps) take now — never the room the tabs hold. */
+  /** What the header row's title, labelled verbs, ⋯, padding and gaps take
+   *  (read inside the measure layout). */
   function othersWidth(row: HTMLElement): number {
     const rs = getComputedStyle(row);
     const kids = Array.from(row.children as HTMLCollectionOf<HTMLElement>).filter((k) => k.offsetWidth > 0 || k.classList.contains('ph-tabs-inline'));
@@ -220,128 +220,114 @@
       // The wrap grows into free room: add up what it holds (the actions'
       // content and ⋯) instead of its own width.
       const ws = getComputedStyle(k);
-      w += parseFloat(ws.paddingInlineStart) + parseFloat(ws.paddingInlineEnd);
       const parts = Array.from(k.children as HTMLCollectionOf<HTMLElement>).filter((c) => c.offsetWidth > 0);
-      w += (parseFloat(ws.columnGap) || 0) * Math.max(0, parts.length - 1);
-      // The repo's state words yield to whole tabs (GitToolbar's data-want),
-      // so they don't count; the verbs count with their labels even while
-      // they show as icons, so the tabs never keep the room the labels need.
-      const words = k.querySelector<HTMLElement>('.git-state');
-      const labels = Array.from(k.querySelectorAll<HTMLElement>('.ph-actions .sr-only')).reduce((s, l) => s + l.scrollWidth + 4, 0);
-      for (const c of parts) w += c.classList.contains('ph-actions') ? c.scrollWidth - (words?.offsetWidth ?? 0) + labels : c.offsetWidth;
+      w += parseFloat(ws.paddingInlineStart) + parseFloat(ws.paddingInlineEnd) + (parseFloat(ws.columnGap) || 0) * Math.max(0, parts.length - 1);
+      for (const c of parts) w += c.classList.contains('ph-actions') ? c.scrollWidth : c.offsetWidth;
     }
     return w;
   }
-  function fitBranches(): void {
+  function fitTabs(): void {
     const el = listEl;
-    if (!el) return;
-    // Natural widths, the hidden tabs shown too (CSS), branches and tabs at full size.
+    const strip = stripEl;
+    if (!el || !strip) return;
+    const row = strip.closest('.ph-tabs-inline')?.parentElement ?? null;
+    const acts = row?.querySelector<HTMLElement>(':scope > .ph-actions-wrap > .ph-actions') ?? null;
+    // ── Measure (synchronous: set, read, restore — no frame sees it). ──
     el.style.maxWidth = '';
     el.setAttribute('data-branches', 'measure');
+    strip.setAttribute('data-fit', 'measure');
+    acts?.setAttribute('data-git-fit', 'measure');
     const tabs = Array.from(el.querySelectorAll<HTMLElement>('.git-tab'));
+    const ids = tabs.map((t) => t.querySelector<HTMLElement>('[data-repo-id]')?.dataset.repoId ?? '');
     const measures = tabs.map((t) => {
       const chip = t.querySelector<HTMLElement>('.git-tab-branch');
       return { full: t.getBoundingClientRect().width + GAP, branch: chip ? chip.getBoundingClientRect().width + 6 : 0 };
     });
-    const active = tabs.findIndex((t) => t.classList.contains('active'));
-    const shrunk = measures.map((m, i) => (i === active ? m.full - m.branch : Math.min(m.full - m.branch, TAB_SHRUNK)));
-    // Focus (with its word), + (and the focus-ring room around them); never the "+N" button itself.
-    const word = stripEl?.querySelector<HTMLElement>('.git-focus-word');
-    if (word && !focusIcon) focusLabelW = word.offsetWidth + 4 + 9;
-    let chrome = (stripEl ? stripEl.scrollWidth - el.clientWidth : 0) - (moreEl?.offsetWidth ? moreEl.offsetWidth + GAP : 0) + 8 + (focusIcon ? focusLabelW : 0);
-    const row = stripEl?.closest('.ph-tabs-inline')?.parentElement;
-    // The tabs take what the rest of the row leaves, and leave the labelled
-    // verbs at least TOOLBAR_W (they give way to icons only below that).
-    let room = row ? row.clientWidth - Math.min(TOOLBAR_W, othersWidth(row)) - chrome : Infinity;
-    // The active tab never goes under "+N": when even it alone is too wide it
-    // ellipsizes, its name kept to ~80 px (the verbs give way first).
+    const active = untrack(() => (selectedId ? ids.indexOf(selectedId) : -1));
     const keep = active >= 0 ? active : 0;
     const keepName = tabs[keep]?.querySelector<HTMLElement>('.git-tab-name')?.scrollWidth ?? 0;
+    const word = strip.querySelector<HTMLElement>('.git-focus-word');
+    const wordW = word ? word.offsetWidth + 4 + 9 : 0; // the word, its gap, the separator
+    // "+N" has one fixed width (CSS); Focus with its word, + (and the
+    // focus-ring room around them).
+    const moreW = strip.querySelector<HTMLElement>('.git-tab-more')?.offsetWidth ?? 0;
+    const chrome = strip.scrollWidth - el.clientWidth - (moreW ? moreW + GAP : 0) + 8;
+    const others = row ? othersWidth(row) : 0;
+    const rowW = row?.clientWidth ?? 0;
+    acts?.removeAttribute('data-git-fit');
+    strip.removeAttribute('data-fit');
+    // ── Derive (pure arithmetic from the measures above). ──
+    const shrunk = measures.map((m, i) => (i === active ? m.full - m.branch : Math.min(m.full - m.branch, TAB_SHRUNK)));
+    // The active tab never goes under "+N": when even it alone is too wide it
+    // ellipsizes, its name kept to ~80 px (the verbs give way first).
     const activeMin = tabs.length ? Math.min(shrunk[keep], shrunk[keep] - keepName + Math.min(keepName, 80)) : 0;
-    // Decided from the labelled strip, so the word never flips back and forth.
-    const icon = tabs.length > 0 && room < activeMin + (tabs.length > 1 ? OVERFLOW_W : 0);
-    if (icon !== focusIcon) {
-      focusIcon = icon;
-      flushSync();
-    }
-    if (icon) {
-      chrome -= focusLabelW;
-      room += focusLabelW;
-    }
+    let room = row ? rowW - Math.min(TOOLBAR_W, others) - chrome : Infinity;
+    const more = tabs.length > 1 ? moreW + GAP : 0;
+    const icon = tabs.length > 0 && room < activeMin + more;
+    if (icon) room += wordW;
     const shown = tabs.map(() => true);
     let tabsRoom = room;
     if (shrunk.reduce((a, b) => a + b, 0) > room) {
-      // The "+N" button as it is now (its count's width), else an estimate.
-      if (tabs.length > 1) tabsRoom = room - (moreEl?.offsetWidth ? moreEl.offsetWidth + GAP : OVERFLOW_W);
+      tabsRoom = room - more;
       let used = shrunk[keep];
       shown.fill(false);
       shown[keep] = true;
-      for (let i = 0; i < tabs.length; i++) {
+      for (let i = 0; i < tabs.length && used < tabsRoom; i++) {
         if (i === keep) continue;
         // Whole (down to ~120 px), or the last one ellipsized into what is left.
         if (used + shrunk[i] <= tabsRoom || used + MIN_TAB <= tabsRoom) {
           shown[i] = true;
           used += shrunk[i];
         }
-        if (used >= tabsRoom) break;
       }
     }
-    const ids = tabs.map((t) => t.querySelector<HTMLElement>('[data-repo-id]')?.dataset.repoId ?? '');
     const off = ids.filter((_, i) => !shown[i]);
-    if (off.join() !== hiddenIds.join()) {
+    const vis = measures.filter((_, i) => shown[i]);
+    const visFull = vis.reduce((a, m) => a + m.full, 0);
+    const branches = visFull <= tabsRoom + 0.5 ? 'all' : branchMode(vis, tabsRoom, shown[active] ? shown.slice(0, active).filter(Boolean).length : -1);
+    // ── Apply (writes only). ──
+    if (off.join() !== hiddenIds.join() || icon !== focusIcon) {
       hiddenIds = off;
+      focusIcon = icon;
       flushSync();
     }
-    // The shown tabs shrink (ellipsis) into their room, whole with every
-    // branch when that fits, else fewer branches.
     el.style.setProperty('--git-active-min', `${Math.ceil(activeMin)}px`);
-    if (Number.isFinite(tabsRoom)) el.style.maxWidth = `${Math.floor(Math.max(activeMin, tabsRoom))}px`;
-    el.setAttribute('data-branches', 'fit');
-    const vis = measures.filter((_, i) => shown[i]);
-    const overflowing = el.scrollWidth > el.clientWidth + 0.5;
-    el.setAttribute('data-branches', overflowing ? branchMode(vis, el.clientWidth + GAP, shown[active] ? shown.slice(0, active).filter(Boolean).length : -1) : 'all');
-    if (!stripEl) return;
+    el.style.maxWidth = Number.isFinite(tabsRoom) ? `${Math.floor(Math.max(activeMin, tabsRoom))}px` : '';
+    el.setAttribute('data-branches', branches);
     // The room the strip needs (GitToolbar's verbs give way before the tabs
     // go below it) and, before the repo's state words may stay, the shown
     // tabs whole with their branches.
-    const base = chrome + (off.length ? OVERFLOW_W : 0);
-    stripEl.dataset.floor = String(Math.round(base + Math.max(activeMin, Math.min(tabsRoom, shrunk.reduce((s, w, i) => s + (shown[i] ? w : 0), 0)))));
-    stripEl.dataset.want = String(Math.round(base + vis.reduce((s, m) => s + m.full, 0)));
+    const base = chrome - (icon ? wordW : 0) + (off.length ? more : 0);
+    strip.dataset.floor = String(Math.round(base + Math.max(activeMin, Math.min(tabsRoom, shrunk.reduce((a, w, i) => a + (shown[i] ? w : 0), 0)))));
+    strip.dataset.want = String(Math.round(base + visFull));
   }
   let fitFrame = 0;
   function scheduleFit(): void {
     if (fitFrame) return;
     fitFrame = requestAnimationFrame(() => {
       fitFrame = 0;
-      fitBranches();
+      fitTabs();
     });
   }
   $effect(() => {
     const el = listEl;
     if (!el) return;
-    const ro = new ResizeObserver(scheduleFit);
-    ro.observe(el);
-    // The row is content-sized, so its own size never says "there is room
-    // again": watch what bounds it too — the header row and its siblings (the
-    // actions shrinking frees room) and the header's style, where PageHeader
-    // writes the tab cap (--ph-tabs-max).
-    const header = el.closest('header');
-    const row = el.closest('.ph-tabs-inline')?.parentElement ?? el.parentElement;
-    if (row) {
-      ro.observe(row);
-      for (const child of Array.from(row.children)) ro.observe(child);
-    }
-    // The tabs take what the actions leave: their labels and words coming and
-    // going never resize the (growing) wrap, so watch the verbs themselves.
+    // Inputs only: the header row's width (the page, not the strip), and the
+    // verbs' text (counts, Push / Publish, "Fetching…") — not their classes,
+    // so the verbs giving way to icons never re-runs the fit.
+    const row = el.closest('.ph-tabs-inline')?.parentElement;
     const acts = row?.querySelector(':scope > .ph-actions-wrap > .ph-actions');
-    const watchActs = (): void => acts?.querySelectorAll(':scope > *, button').forEach((b) => ro.observe(b));
-    watchActs();
-    const mo = new MutationObserver(() => {
-      watchActs();
-      scheduleFit();
+    let lastW = -1;
+    const ro = new ResizeObserver(() => {
+      const w = row?.clientWidth ?? 0;
+      if (w !== lastW) {
+        lastW = w;
+        scheduleFit();
+      }
     });
-    if (header) mo.observe(header, { attributes: true, attributeFilter: ['style'] });
-    if (acts) mo.observe(acts, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+    if (row) ro.observe(row);
+    const mo = new MutationObserver(scheduleFit);
+    if (acts) mo.observe(acts, { childList: true, subtree: true, characterData: true });
     scheduleFit();
     return () => {
       ro.disconnect();
@@ -351,7 +337,7 @@
     };
   });
   $effect(() => {
-    void openRepos.map((r) => `${r.name}:${branchOf(r.id)}`).join();
+    void openRepos.map((r) => `${r.id}:${r.name}:${branchOf(r.id)}:${isDirty(r.id)}`).join();
     void selectedId;
     untrack(scheduleFit);
   });
@@ -381,7 +367,7 @@
     >
       <Icon name="zap" size={13} /><span class="git-focus-word" class:sr-only={focusIcon}>Focus</span>
     </button>
-    {#if !focusIcon}<span class="git-focus-sep" aria-hidden="true"></span>{/if}
+    <span class="git-focus-sep" class:none={focusIcon} aria-hidden="true"></span>
   {/if}
   <!-- The tablist must contain ONLY role="tab" children (ARIA
        aria-required-children), and it is the only part that scrolls: the
@@ -452,7 +438,7 @@
   {/each}
   </div>
   <!-- Kept mounted (CSS hides it at 0): a fit pass must not drop its keyboard focus. -->
-  <button type="button" class="git-tab-more" class:none={hiddenRepos.length === 0} aria-haspopup="menu" aria-label="{hiddenRepos.length} more open {hiddenRepos.length === 1 ? 'repository' : 'repositories'}" title={hiddenRepos.map((r) => repoTabLabel(r.name, branchOf(r.id))).join('\n')} data-testid="git-tabs-overflow" bind:this={moreEl} onclick={openOverflow}>
+  <button type="button" class="git-tab-more" class:none={hiddenRepos.length === 0} aria-haspopup="menu" aria-label="{hiddenRepos.length} more open {hiddenRepos.length === 1 ? 'repository' : 'repositories'}" title={hiddenRepos.map((r) => repoTabLabel(r.name, branchOf(r.id))).join('\n')} data-testid="git-tabs-overflow" onclick={openOverflow}>
     +{hiddenRepos.length}
   </button>
   <button class="git-tab-new" title="Open a repository" aria-label="Open a repository" onclick={openPicker}>
@@ -491,7 +477,7 @@
     /* Natural widths on desktop (a fixed cap truncated identities even when
        the header had hundreds of unused pixels); a row too narrow shrinks
        the others with an ellipsis, never the active one — below ~120 px
-       the tabs that don't fit go under the "+N" menu (fitBranches). */
+       the tabs that don't fit go under the "+N" menu (fitTabs). */
     flex-shrink: 1;
     min-width: 64px;
     max-width: none;
@@ -530,14 +516,14 @@
     border-radius: var(--radius-s);
   }
   .git-tab.active {
-    /* Shrinks only when it alone is wider than the row's room (fitBranches). */
+    /* Shrinks only when it alone is wider than the row's room (fitTabs). */
     flex-shrink: 1;
     min-width: var(--git-active-min, 64px);
     background: var(--surface-2);
     border-color: var(--border);
     color: var(--text);
   }
-  /* Under the "+N" menu (fitBranches); shown again while it measures. */
+  /* Under the "+N" menu (fitTabs); shown again while it measures. */
   .git-tab.off {
     display: none;
   }
@@ -547,9 +533,13 @@
   .git-tab-more {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     flex-shrink: 0;
+    /* One width whatever the count: the fit reserves exactly this. */
+    min-inline-size: 36px;
+    max-inline-size: 36px;
     padding-block: 4px;
-    padding-inline: 6px;
+    padding-inline: 0;
     border: 1px solid transparent;
     border-radius: var(--radius-s);
     background: transparent;
@@ -561,7 +551,39 @@
     white-space: nowrap;
     cursor: pointer;
   }
-  .git-tab-more.none {
+  .git-tab-more.none,
+  .git-focus-sep.none {
+    display: none;
+  }
+  /* fitTabs()'s measure layout (one synchronous read, never painted): the
+     strip at its fullest — every tab, Focus with its word and the
+     separator, "+N" at its fixed width — and the verbs with their labels,
+     the repo's state words aside (they yield to the tabs). */
+  .git-tabs:global([data-fit='measure']) .git-tab-more.none {
+    display: inline-flex;
+  }
+  .git-tabs:global([data-fit='measure']) .git-focus-sep.none {
+    display: block;
+  }
+  .git-tabs:global([data-fit='measure']) .git-focus-word {
+    position: static;
+    width: auto;
+    height: auto;
+    margin: 0;
+    overflow: visible;
+    clip: auto;
+    clip-path: none;
+  }
+  :global(.ph-actions[data-git-fit='measure'] .vlbl.sr-only) {
+    position: static;
+    width: auto;
+    height: auto;
+    margin: 0;
+    overflow: visible;
+    clip: auto;
+    clip-path: none;
+  }
+  :global(.ph-actions[data-git-fit='measure'] :is(.git-state, .git-autofetch-paused)) {
     display: none;
   }
   .git-tab-more:hover {
@@ -618,7 +640,7 @@
   .git-tab.active .git-tab-branch {
     color: var(--accent-text);
   }
-  /* fitBranches(): the row would overflow — name-only tabs (the active one
+  /* fitTabs(): the row would overflow — name-only tabs (the active one
      keeps its branch when that alone fits). */
   .git-tablist:global([data-branches='measure']) .git-tab,
   .git-tablist:global([data-branches='fit']) .git-tab {

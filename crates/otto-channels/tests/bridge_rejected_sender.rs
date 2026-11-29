@@ -35,6 +35,7 @@ impl WorkflowChatTrigger for Trigger {
         _chat: &str,
         _thread: Option<&str>,
         _user: &str,
+        _user_name: Option<&str>,
         _text: &str,
         _attachments: &[otto_channels::adapter::InboundAttachment],
     ) -> Option<WorkflowChatAck> {

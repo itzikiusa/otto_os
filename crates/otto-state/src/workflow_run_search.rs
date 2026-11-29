@@ -13,7 +13,7 @@
 use crate::convert::{dberr, ts};
 use crate::DbPool;
 use otto_core::workflows::{
-    NodeStatus, RunListItem, RunListPage, RunStatus, Subject, SubjectPr, SubjectTicket,
+    NodeStatus, Origin, RunListItem, RunListPage, RunStatus, Subject, SubjectPr, SubjectTicket,
     WorkflowGraph,
 };
 use otto_core::{Error, Id, Result};
@@ -94,7 +94,7 @@ pub async fn search_runs(pool: &DbPool, s: &RunSearch) -> Result<RunListPage> {
     let cursor = s.cursor.as_deref().map(parse_cursor).transpose()?;
     let mut sql = String::from(
         "SELECT r.id, r.workflow_id, w.name AS workflow_name, r.status, r.started_at,
-                r.finished_at, r.error, r.input_json, r.overview_json, r.rev,
+                r.finished_at, r.error, r.input_json, r.overview_json, r.rev, r.created_by,
                 COALESCE(r.progress_json, r.nodes_json) AS nodes_json, w.graph_json
          FROM (SELECT * FROM workflow_runs WHERE workspace_id = ?",
     );
@@ -252,6 +252,7 @@ fn row_to_item(r: &sqlx::sqlite::SqliteRow) -> Result<RunListItem> {
             .and_then(|o| o.subject.clone())
             .or_else(|| subject_from_input(&input)),
         overview,
+        origin: Origin::from_input(&input, r.get::<Option<String>, _>("created_by").as_deref()),
     })
 }
 

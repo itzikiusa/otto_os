@@ -558,8 +558,9 @@ pub async fn save_plan<C: ProductStudioHost>(
 }
 
 /// `POST /product/testcase-runs/{rid}/approve` — approve all testcases in the
-/// run and trigger a background self-improvement pass on the `story-test-cases`
-/// skill using the PO's review outcomes as the learning signal.
+/// run and, when the workspace's self-improvement is on, trigger a background
+/// pass on the `story-test-cases` skill using the PO's review outcomes as the
+/// learning signal.
 ///
 /// Mounted by the host (it needs the `ImprovementEngine` via
 /// [`ProductStudioHost::improve_engine`]); [`crate::router`] does not register
@@ -608,20 +609,7 @@ pub async fn approve_testcase_run<C: ProductStudioHost>(
     // Spawn background self-improvement — don't block the response.
     let engine = Arc::clone(ctx.improve_engine());
     let ws_id = story.workspace_id.clone();
-    tokio::spawn(async move {
-        if let Err(e) = engine
-            .run_for_narrative(
-                &ws_id,
-                "test-cases",
-                &narrative,
-                &["story-test-cases".to_string()],
-                otto_core::domain::ImprovementTrigger::Manual,
-            )
-            .await
-        {
-            tracing::warn!("test-case skill improvement failed: {e}");
-        }
-    });
+    tokio::spawn(async move { improve_from_approved_tests(&engine, &ws_id, &narrative).await });
 
     // Return the (now-approved) run row.
     let updated = ctx
@@ -776,9 +764,44 @@ pub async fn stop_analysis_agent<C: ProductStudioHost>(
     Ok(StatusCode::ACCEPTED)
 }
 
+/// The test-case approval's self-improvement pass on `story-test-cases`.
+async fn improve_from_approved_tests(
+    engine: &otto_improve::ImprovementEngine,
+    ws_id: &Id,
+    narrative: &str,
+) {
+    if !crate::run::self_improvement_on(engine, ws_id).await {
+        return;
+    }
+    if let Err(e) = engine
+        .run_for_narrative(
+            ws_id,
+            "test-cases",
+            narrative,
+            &["story-test-cases".to_string()],
+            otto_core::domain::ImprovementTrigger::Manual,
+        )
+        .await
+    {
+        tracing::warn!("test-case skill improvement failed: {e}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// rc.4: approving test cases learns only when the workspace's
+    /// self-improvement switch is on, like every other automatic entry point.
+    #[tokio::test]
+    async fn approved_tests_improve_only_with_self_improvement_on() {
+        for (enabled, runs) in [(false, 0), (true, 1)] {
+            let (engine, ws, calls, _dir) = crate::run::test_engine(enabled).await;
+            improve_from_approved_tests(&engine, &ws, "PO approved 3 cases").await;
+            let n = calls.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(n.min(1), runs, "enabled={enabled}: agent turns {n}");
+        }
+    }
 
     fn agents(v: serde_json::Value) -> Vec<crate::types::AnalyzeAgentReq> {
         serde_json::from_value(v).unwrap()

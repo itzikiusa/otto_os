@@ -1,14 +1,18 @@
 // The WIP commit composer's text and in-flight agent draft, kept OUTSIDE the
 // panel so they survive navigation: leaving the Git page (or picking a commit)
 // unmounts WipPanel, which used to throw away a typed summary/description and
-// — worse — the agent draft still running for it (its reply landed in a dead
+// — worse — the agent draft the person asked for (its reply landed in a dead
 // component). Per repo, per window: sessionStorage for the text (a reload
 // keeps it, another window doesn't share it), module memory for the request.
+// A draft starts only on the person's press, and ends with Cancel or when its
+// purpose does: the repo's tab closes, a commit lands, or nothing is left to
+// draft (lib/wipEnd.ts) — a tab switch never throws it away.
 //
 // Kept apart from the git store on purpose: this is composer state, not
 // repo/fetch state.
 
 import { postNdjsonStream } from '../../lib/api/client';
+import { onWipEnd } from '../../lib/wipEnd';
 import type { DraftCommitMessageResp, DraftCommitStreamLine } from '../../lib/api/types';
 
 export interface ComposerText {
@@ -55,6 +59,7 @@ function write(repoId: string, s: Stored): void {
   }
 }
 
+
 /** The saved summary / description for `repoId` (empty when none). */
 export function readComposer(repoId: string): ComposerText {
   const { subject, body, draftedAt, agent } = read(repoId);
@@ -82,8 +87,9 @@ const sinks = new Map<string, Set<(text: string) => void>>();
 const controllers = new Map<string, AbortController>();
 const watchers = new Map<string, number>();
 
-/** Start (or join) the agent draft for `repoId`. If no panel is watching the
- *  repo when it lands, the reply is parked for {@link takePendingDraft}. */
+/** Start (or join) the agent draft for `repoId` — on the person's press only.
+ *  If no panel is watching the repo when it lands, the reply is parked for
+ *  {@link takePendingDraft}. */
 export function startDraft(
   repoId: string,
   run: (signal: AbortSignal) => Promise<DraftCommitMessageResp>,
@@ -126,13 +132,18 @@ export async function streamCommitDraft(
   return done;
 }
 
-/** Abort and forget any in-flight agent draft for `repoId`. */
+/** Abort and forget the agent draft for `repoId` — running or parked. */
 export function cancelDraft(repoId: string): void {
   controllers.get(repoId)?.abort();
   controllers.delete(repoId);
   inflight.delete(repoId);
   live.delete(repoId);
+  const s = read(repoId);
+  if (s.pending) write(repoId, { ...s, pending: null });
 }
+// Its tab closed, a commit landed, or nothing is left to draft: the message
+// it was writing has no purpose any more.
+onWipEnd(cancelDraft);
 
 /** The running draft for `repoId` streamed `text` so far: every panel showing it hears. */
 export function draftText(repoId: string, text: string): void {

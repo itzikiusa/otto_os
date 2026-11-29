@@ -6,7 +6,7 @@
   import ModelPicker from '../../lib/components/ModelPicker.svelte';
   import AccountPicker from '../../lib/components/AccountPicker.svelte';
   import NetworkProfilePicker from '../connections/NetworkProfilePicker.svelte';
-  import FolderPicker from '../../lib/components/FolderPicker.svelte';
+  import FolderPicker from '../../lib/components/LazyFolderPicker.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import ContextPreview from './ContextPreview.svelte';

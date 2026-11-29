@@ -78,10 +78,10 @@
 
 <div class="detail-panel">
   {#if wipSelected}
-    <!-- Every change counts as included, the message drafts itself, the first
+    <!-- Every change counts as included (the message is drafted only on request), the first
          file's diff opens beside the list (an inline pane). The pane's Close
          closes it. -->
-    <WipPanel {repoId} {status} {onstatus} {oncommitted} {onresolve} remote={!!repo?.remote_url} selectFirst={!compact} autoDraft includeAll />
+    <WipPanel {repoId} {status} {onstatus} {oncommitted} {onresolve} remote={!!repo?.remote_url} selectFirst={!compact} includeAll />
   {:else if selectedSha === null}
     <div class="detail-empty">
       <span class="detail-empty-label">COMMIT</span>

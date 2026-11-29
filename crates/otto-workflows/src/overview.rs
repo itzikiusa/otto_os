@@ -188,7 +188,7 @@ pub fn run_overview(
         time: time_buckets(run, end),
         origin: prev
             .and_then(|o| o.origin.clone())
-            .or_else(|| origin_from_input(&run.input)),
+            .or_else(|| Origin::from_input(&run.input, run.created_by.as_deref())),
         subject: prev
             .and_then(|o| o.subject.clone())
             .or_else(|| otto_state::workflow_run_search::subject_from_input(&run.input)),
@@ -551,24 +551,6 @@ pub fn time_buckets(run: &WorkflowRun, end: DateTime<Utc>) -> TimeBuckets {
         *bucket += (b - a) as u64;
     }
     t
-}
-
-/// The origin when admission recorded none: the trigger kind and the ids the
-/// input carries (the engine replaces them with names from the directory).
-pub fn origin_from_input(input: &Value) -> Option<Origin> {
-    let get = |k: &str| {
-        input
-            .get(k)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
-    Some(Origin {
-        kind: get("trigger")?,
-        channel_name: get("channel_name").or_else(|| get("chat")),
-        user_name: get("user_name").or_else(|| get("user")),
-        thread_url: None,
-    })
 }
 
 fn add_usage(sum: &mut TurnTokenUsage, u: &TurnTokenUsage) {

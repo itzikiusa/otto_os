@@ -75,7 +75,7 @@
   // session's cwd in an agent session, a workspace folder anywhere else.
   import Icon from '../lib/components/Icon.svelte';
   import Skeleton from '../lib/components/Skeleton.svelte';
-  import FolderPicker from '../lib/components/FolderPicker.svelte';
+  import FolderPicker from '../lib/components/LazyFolderPicker.svelte';
   import { ui } from '../lib/stores/ui.svelte';
   import { SIDE_PANEL, railClick } from '../lib/rightTabs';
   import { rightPanel, LS_PICKS } from '../lib/stores/rightPanel.svelte';

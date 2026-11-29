@@ -1,6 +1,6 @@
 <script lang="ts">
   // Commit over the thread (Thread details' git row): Git's commit card
-  // (CommitCard — every change included, the message drafted, one primary
+  // (CommitCard — every change included, the message drafted on request, one primary
   // that commits and pushes) in a sheet. A commit closes the sheet and the
   // card's row moves on to Push / Create PR.
   import type { Repo } from '../../lib/api/types';

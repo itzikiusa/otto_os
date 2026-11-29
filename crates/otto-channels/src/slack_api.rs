@@ -351,7 +351,7 @@ impl SlackApi {
         unreachable!("the loop returns on its second attempt")
     }
 
-    async fn call(&self, method: &str, params: &[(&str, String)]) -> SlackResult<Value> {
+    pub(crate) async fn call(&self, method: &str, params: &[(&str, String)]) -> SlackResult<Value> {
         self.call_raw(method, params).await.map(|(v, _)| v)
     }
 

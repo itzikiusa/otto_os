@@ -10,7 +10,7 @@ import * as latest from '../src/lib/latest.ts';
 
 const status = (branch: string, ahead = 0) => ({ branch, upstream: `origin/${branch}`, ahead, behind: 0, changes: [] });
 
-function fixture(fail = false) {
+function fixture(fail = false, extra: Record<string, unknown> = {}) {
   const calls: { method: string; url: string; body: unknown }[] = [];
   const reply = (url: string) => {
     if (fail) return Promise.reject(new Error('boom'));
@@ -30,6 +30,7 @@ function fixture(fail = false) {
     '../loadError': { loadErrorText: (e: unknown) => String(e) },
     '../gitLivePaths': livePaths,
     '../latest': latest,
+    ...extra,
   };
   const { git } = loadSource(new URL('../src/lib/stores/git.svelte.ts', import.meta.url), imports, {
     document: { hidden: false, hasFocus: () => true, addEventListener() {}, removeEventListener() {} }, setTimeout, clearTimeout,
@@ -73,4 +74,22 @@ test('refs() is one loader that reports a failure instead of throwing', async ()
   const bad = await fixture(true).git.refs('r1');
   assert.equal(bad.refs, null);
   assert.match(String(bad.error), /boom/);
+});
+
+// 0.7.1-rc.4: a requested commit-message draft survives tab switches, and ends
+// only when its purpose does — the repo's tab closes, a commit lands, or nothing
+// is left to commit. The store says so; the commit composer cancels the draft.
+test('onWipEnd fires on tab close, on commit and when nothing is left to commit', async () => {
+  const ended: string[] = [];
+  const { git } = fixture(false, { '../wipEnd': { wipEnded: (id: string) => ended.push(id) } });
+  const change = (kind: string, staged = false) => ({ path: 'a', kind, staged, unstaged: !staged });
+  git.setStatus('r1', { ...status('main'), changes: [change('modified')] });
+  git.setStatus('r1', { ...status('main'), changes: [change('modified'), change('untracked')] });
+  assert.deepEqual(ended, [], 'work left: the draft goes on');
+  git.setStatus('r1', { ...status('main'), changes: [change('untracked')] });
+  assert.deepEqual(ended, ['r1'], 'only new files left: nothing to draft from');
+  git.openRepoIds = ['r2'];
+  git.closeRepoTab('r2');
+  await git.commit('r3', { message: 'm' });
+  assert.deepEqual(ended, ['r1', 'r2', 'r3', 'r3'], 'tab closed; commit landed (and its clean status)');
 });

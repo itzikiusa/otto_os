@@ -66,7 +66,8 @@ export interface ChatOrigin {
  *  routing: dropped when its inputs are reused, so Run again posts to this
  *  page unless the person picks the thread. */
 const START_ONLY = new Set([
-  'trigger', 'origin_workspace_id', 'channel', 'chat', 'thread', 'user', 'name', 'raw',
+  'trigger', 'origin_workspace_id', 'origin_user_name', 'origin_channel_name', 'origin_permalink',
+  'channel', 'chat', 'thread', 'user', 'name', 'raw',
   'result_channel', 'result_chat', 'result_thread', 'result_webhook', 'attachments', 'chat_updates',
 ]);
 

@@ -10,7 +10,7 @@
   import { runOrigin } from '../runRoute';
   import RunOrbit from './RunOrbit.svelte';
   import StateCards from './StateCards.svelte';
-  import { ago, clockTime, headline, orbitTime, subLine } from './runWords';
+  import { ago, clockTime, headline, orbitTime, originIds, originLabel, originLink, subLine } from './runWords';
   import { isHttpUrl } from '../../../lib/browserDeepLink';
   /** An outside link only when it is http(s): these come from integrations and step outputs. */
   const web = (u: string | null | undefined): u is string => !!u && isHttpUrl(u);
@@ -46,6 +46,8 @@
   const time = $derived(orbitTime(runState, span, live && ov?.typical_ms ? elapsed(ov.typical_ms) : undefined));
   const chat = $derived(runOrigin(run.input));
   const origin = $derived(ov?.origin);
+  const originText = $derived(originLabel(origin));
+  const originUrl = $derived(originLink(origin));
   const subject = $derived(ov?.subject);
   /** A run from before Workflows moved to threads: no phases, no threads. */
   const older = $derived(!live && !ov && run.nodes.every((n) => !n.phases?.length && !n.thread));
@@ -62,8 +64,8 @@
 <StateCards {run} {runState} {sync} {nodeName} {onopenstep} {criteria} />
 
 <p class="facts">
-  {#if origin?.user_name || origin?.channel_name}
-    <span class="fact"><Icon name="user" size={13} /><strong>{origin.user_name ?? ''}</strong>{#if origin.channel_name}{origin.user_name ? ' in ' : ''}{#if web(origin.thread_url)}<a href={origin.thread_url} target="_blank" rel="noreferrer noopener">{origin.channel_name}</a>{:else}{origin.channel_name}{/if}{/if}{#if chat}<span class="dim"> ({chat.source})</span>{/if}</span>
+  {#if originText}
+    <span class="fact" title={originIds(origin) || undefined} data-testid="wf-run-origin"><Icon name="user" size={13} /><span dir="auto">{originText}</span>{#if originUrl && web(originUrl.url)}<span class="dim">·</span><a href={originUrl.url} target="_blank" rel="noreferrer noopener" data-testid="wf-run-origin-link">{originUrl.label}</a>{/if}</span>
   {:else if chat}
     <span class="fact"><Icon name="comment" size={13} />Started from {chat.source}</span>
   {/if}
@@ -128,9 +130,6 @@
   .fact a {
     color: var(--accent-text);
     text-decoration: none;
-  }
-  .fact strong {
-    font-weight: 500;
   }
   .dim {
     color: var(--text-dim);

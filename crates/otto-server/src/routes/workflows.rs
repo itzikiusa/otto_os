@@ -619,7 +619,17 @@ pub async fn run_workflow(
     workflow_engine::ensure_run_location_as(&ctx, &ws, &raw_input, allow_host_folder)
         .await
         .map_err(ApiError)?;
-    let input = seed_review_mode(raw_input, req.review_mode.as_deref()).map_err(ApiError)?;
+    let mut input = seed_review_mode(raw_input, req.review_mode.as_deref()).map_err(ApiError)?;
+    // Who pressed Run, by name — the run's origin ("by Dana Levi").
+    if let Some(map) = input
+        .as_object_mut()
+        .filter(|_| !user.display_name.trim().is_empty())
+    {
+        map.insert(
+            otto_core::workflows::ORIGIN_USER_NAME.into(),
+            Value::String(user.display_name.clone()),
+        );
+    }
     let run = repo(&ctx)
         .create_run(&wf.id, &wf.workspace_id, &input, Some(&user.id))
         .await
@@ -940,9 +950,13 @@ pub async fn search_runs(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<otto_core::workflows::RunListPage>> {
     crate::auth::require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
-    let s = q.search(wid, None);
-    let page = otto_state::workflow_run_search::search_runs(&ctx.pool, &s).await;
-    Ok(Json(page.map_err(ApiError)?))
+    let s = q.search(wid.clone(), None);
+    let mut page = otto_state::workflow_run_search::search_runs(&ctx.pool, &s)
+        .await
+        .map_err(ApiError)?;
+    let origins = page.items.iter_mut().filter_map(|i| i.origin.as_mut());
+    crate::origin_names::fill(&ctx, &wid, origins.map(|o| (o, None)).collect()).await;
+    Ok(Json(page))
 }
 /// `GET /workflows/{id}/runs?summary=true` — legacy default keeps full rows.
 pub async fn list_runs(
@@ -1032,6 +1046,17 @@ pub async fn get_run(
     if run.overview.is_none() {
         run.overview = recompute_overview(&ctx, &run).await;
     }
+    // The origin from the input (ids, stored names), names filled on read
+    // for a run from before they were stored.
+    let mut origin =
+        otto_core::workflows::Origin::from_input(&run.input, run.created_by.as_deref());
+    if let Some(o) = origin.as_mut() {
+        let ts = run.input.get("thread").and_then(Value::as_str);
+        crate::origin_names::fill(&ctx, &run.workspace_id, vec![(o, ts)]).await;
+    }
+    if let Some(ov) = run.overview.as_mut() {
+        ov.origin = origin;
+    }
     Ok(Json(with_context_dir(&ctx, run).await))
 }
 
@@ -1044,9 +1069,10 @@ pub async fn list_active_runs(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<ActiveWorkflowRun>>> {
     crate::auth::require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
-    Ok(Json(
-        repo(&ctx).list_active_runs(&wid).await.map_err(ApiError)?,
-    ))
+    let mut runs = repo(&ctx).list_active_runs(&wid).await.map_err(ApiError)?;
+    let origins = runs.iter_mut().filter_map(|r| r.origin.as_mut());
+    crate::origin_names::fill(&ctx, &wid, origins.map(|o| (o, None)).collect()).await;
+    Ok(Json(runs))
 }
 
 /// `GET /workspaces/{wid}/workflow-runs/queue` — the parallel-run cap and the

@@ -209,6 +209,15 @@ fn row_to_active_run(r: &sqlx::sqlite::SqliteRow) -> Result<ActiveWorkflowRun> {
                 .as_deref(),
             r.try_get("rev").unwrap_or(0),
         ),
+        origin: r
+            .try_get::<Option<String>, _>("input_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|input: serde_json::Value| {
+                let by: Option<String> = r.try_get("created_by").ok().flatten();
+                otto_core::workflows::Origin::from_input(&input, by.as_deref())
+            }),
     })
 }
 
@@ -1067,7 +1076,7 @@ impl WorkflowsRepo {
         let sql = format!(
             "SELECT r.id AS run_id, r.workflow_id, r.workspace_id, r.status,
                     r.started_at, COALESCE(r.progress_json, r.nodes_json) AS nodes_json,
-                    r.waiting_approval, r.overview_json, r.rev,
+                    r.waiting_approval, r.overview_json, r.rev, r.input_json, r.created_by,
                     w.name AS workflow_name, w.graph_json
              FROM (SELECT * FROM workflow_runs
                    WHERE workspace_id = ?1 AND status IN ('pending','running')
