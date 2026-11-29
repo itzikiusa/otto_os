@@ -39,6 +39,9 @@ mod scratch;
 mod tests_gen;
 
 pub use analysis::run_analysis;
+pub(crate) use narrative::self_improvement_on;
+#[cfg(test)]
+pub(crate) use narrative::test_engine;
 pub use narrative::{
     build_improve_narrative_from_clarifications, build_improve_narrative_from_tests,
 };

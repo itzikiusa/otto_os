@@ -173,3 +173,84 @@ pub fn build_improve_narrative_from_clarifications(
 
     s
 }
+
+/// The workspace's `self_improvement.enabled` switch (off by default) — the
+/// same check every other automatic self-improvement entry point makes
+/// (scheduler, live evolver, channel and review learning). The story watcher's
+/// answered-questions pass and the test-case approval pass run only when it is
+/// on: off means no run, no agent session, no tokens.
+pub(crate) async fn self_improvement_on(
+    engine: &otto_improve::ImprovementEngine,
+    ws_id: &otto_core::Id,
+) -> bool {
+    match engine.workspaces.get(ws_id).await {
+        Ok(ws) => otto_improve::config::effective_config(&ws.settings).enabled,
+        Err(e) => {
+            tracing::warn!("self-improvement: workspace {ws_id}: {e}");
+            false
+        }
+    }
+}
+
+/// An [`otto_improve::ImprovementEngine`] over a temp database whose workspace
+/// has self-improvement `enabled` (or not), and a count of the agent turns its
+/// producer was asked for.
+#[cfg(test)]
+pub(crate) async fn test_engine(
+    enabled: bool,
+) -> (
+    otto_improve::ImprovementEngine,
+    otto_core::Id,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tempfile::TempDir,
+) {
+    use otto_improve::proposal::ImprovementProposal;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct Counting(Arc<AtomicUsize>);
+    impl otto_improve::ProposalProducer for Counting {
+        fn produce<'a>(
+            &'a self,
+            _prompt: &'a str,
+            _cwd: &'a str,
+            _provider: &'a str,
+        ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<ImprovementProposal>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(ImprovementProposal {
+                    run_summary: "s".into(),
+                    edits: vec![],
+                })
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = otto_state::open(&dir.path().join("t.db")).await.unwrap();
+    let workspaces = otto_state::WorkspacesRepo::new(pool.clone());
+    let uid = otto_state::UsersRepo::new(pool.clone())
+        .create("root", "pw", "root", true)
+        .await
+        .unwrap()
+        .id;
+    let ws = workspaces
+        .create("t", dir.path().to_str().unwrap(), &uid)
+        .await
+        .unwrap();
+    let settings = serde_json::json!({ "self_improvement": { "enabled": enabled } });
+    workspaces
+        .update(&ws.id, None, None, Some(&settings), None)
+        .await
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let engine = otto_improve::ImprovementEngine {
+        improvements: otto_state::ImprovementsRepo::new(pool.clone()),
+        sessions: otto_state::SessionsRepo::new(pool.clone()),
+        workspaces,
+        producer: Arc::new(Counting(calls.clone())),
+        events: tokio::sync::broadcast::channel(16).0,
+        library_root: dir.path().join("library"),
+    };
+    (engine, ws.id, calls, dir)
+}

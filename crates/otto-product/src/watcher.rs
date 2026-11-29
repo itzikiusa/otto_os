@@ -415,7 +415,7 @@ async fn poll_story(
     // nothing at all when no question was answered. The answers are
     // third-party text read unattended, so the run is untrusted: its edits
     // always queue for a person (`run_for_untrusted_narrative`), and the
-    // narrative fences them as data.
+    // narrative fences them as data. Only with the workspace's self-improvement on.
     if !answers.is_empty() {
         let all_questions = product_repo
             .list_questions(&story_id)
@@ -428,22 +428,7 @@ async fn poll_story(
         if !newly_answered.is_empty() {
             let narrative =
                 build_improve_narrative_from_clarifications(&story, &newly_answered, &[]);
-            let target_skills = vec![
-                "story-clarifying-questions".to_string(),
-                "po-story-overview".to_string(),
-            ];
-            if let Err(e) = improve
-                .run_for_untrusted_narrative(
-                    &story.workspace_id,
-                    "story-comments",
-                    &narrative,
-                    &target_skills,
-                    ImprovementTrigger::Scheduled,
-                )
-                .await
-            {
-                warn!("story watcher: run_for_untrusted_narrative {story_id}: {e}");
-            }
+            improve_from_answers(&improve, &story.workspace_id, &story_id, &narrative).await;
         }
     }
 
@@ -510,6 +495,34 @@ fn parse_reconcile(raw: &str) -> otto_core::Result<ReconcileResult> {
         return Err(bad());
     }
     Ok(result)
+}
+
+/// Step 7's self-improvement pass over the questions a comment batch answered.
+async fn improve_from_answers(
+    improve: &ImprovementEngine,
+    ws_id: &Id,
+    story_id: &Id,
+    narrative: &str,
+) {
+    if !crate::run::self_improvement_on(improve, ws_id).await {
+        return;
+    }
+    let target_skills = vec![
+        "story-clarifying-questions".to_string(),
+        "po-story-overview".to_string(),
+    ];
+    if let Err(e) = improve
+        .run_for_untrusted_narrative(
+            ws_id,
+            "story-comments",
+            narrative,
+            &target_skills,
+            ImprovementTrigger::Scheduled,
+        )
+        .await
+    {
+        warn!("story watcher: run_for_untrusted_narrative {story_id}: {e}");
+    }
 }
 
 #[cfg(test)]
@@ -613,6 +626,18 @@ mod tests {
             created_by: dummy,
             created_at: now,
             updated_at: now,
+        }
+    }
+
+    /// rc.4: the answered-questions pass honours the workspace's
+    /// self-improvement switch like every other automatic entry point.
+    #[tokio::test]
+    async fn answered_questions_improve_only_with_self_improvement_on() {
+        for (enabled, runs) in [(false, 0), (true, 1)] {
+            let (engine, ws, calls, _dir) = crate::run::test_engine(enabled).await;
+            improve_from_answers(&engine, &ws, &otto_core::new_id(), "Q: a? A: b").await;
+            let n = calls.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(n.min(1), runs, "enabled={enabled}: agent turns {n}");
         }
     }
 
