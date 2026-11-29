@@ -91,10 +91,10 @@ test('+ stays fully visible when many repo tabs are open', async ({ page }) => {
   await expect.poll(() => page.locator('.git-tab').count(), { timeout: 10_000 }).toBeGreaterThanOrEqual(8);
   // The tab row really is crowded — it scrolls, or its tabs have shrunk to
   // ellipsized names (otherwise this proves nothing)…
-  // (or the strip turned into the "<repo> ▾" switcher, R2-001)…
+  // (or the tabs that don't fit went under "+N")…
   const overflows = await page
     .locator('.git-tablist')
-    .evaluate((el) => !!el.closest('.git-tabs.compact') || el.scrollWidth > el.clientWidth + 1 || Array.from(el.querySelectorAll('.git-tab-name')).some((n) => n.scrollWidth > n.clientWidth + 1));
+    .evaluate((el) => !!el.querySelector('.git-tab.off') || el.scrollWidth > el.clientWidth + 1 || Array.from(el.querySelectorAll('.git-tab-name')).some((n) => n.scrollWidth > n.clientWidth + 1));
   expect(overflows).toBe(true);
   // …yet + sits wholly inside the header's inline-tabs slot.
   const within = await page.locator('.git-tab-new').evaluate((btn) => {
@@ -109,7 +109,8 @@ test('+ stays fully visible when many repo tabs are open', async ({ page }) => {
   // the row, ellipsizing repo names beside an empty half-row. Its trailing
   // edge must reach close to where the header's own actions begin (the Git
   // header now carries branch / Pull / Publish), or the row's end without any.
-  const gap = await page.locator('.git-tab-new').evaluate((btn) => {
+  // (polled: the strip settles a frame after the last tab's branch loads)
+  await expect.poll(() => page.locator('.git-tab-new').evaluate((btn) => {
     const row = btn.closest('.ph-row') as HTMLElement;
     const actions = Array.from(row.querySelectorAll<HTMLElement>('.ph-actions > *, .ph-more'))
       .map((el) => el.getBoundingClientRect())
@@ -118,6 +119,5 @@ test('+ stays fully visible when many repo tabs are open', async ({ page }) => {
       ? Math.min(...actions.map((r) => r.left))
       : row.getBoundingClientRect().right;
     return end - btn.getBoundingClientRect().right;
-  });
-  expect(gap).toBeLessThan(80);
+  })).toBeLessThan(80);
 });

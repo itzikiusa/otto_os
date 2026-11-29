@@ -239,7 +239,7 @@
       {/snippet}
       {#snippet tabs()}
         {#if !viewport.isPhone}
-          <GitTabs embedded focus={focusView} ontogglefocus={() => setFocus(!focusView)} onswitch={phoneRepoMenu} onopen={openRepo} onadd={(mode) => { addMode = mode; addOpen = true; }} />
+          <GitTabs embedded focus={focusView} ontogglefocus={() => setFocus(!focusView)} onopen={openRepo} onadd={(mode) => { addMode = mode; addOpen = true; }} />
         {/if}
       {/snippet}
       {#snippet actions()}
