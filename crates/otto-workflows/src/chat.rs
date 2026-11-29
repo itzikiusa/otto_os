@@ -790,6 +790,9 @@ fn with_origin_names(mut input: Value, names: otto_channels::slack_names::Origin
                 map.insert(k.into(), json!(v));
             }
         }
+        // No name known: leave no `null` in the input the steps and the
+        // channel summary show (`retain` keeps the key order).
+        map.retain(|k, v| !(k == ORIGIN_USER_NAME && v.is_null()));
     }
     input
 }
