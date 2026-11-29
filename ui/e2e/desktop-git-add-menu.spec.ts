@@ -58,11 +58,11 @@ test('add-repo picker stays inside the viewport and every entry is reachable', a
   // The pinned "add" actions at the top must be visible…
   await expect(menu.getByRole('menuitem', { name: 'Clone a repository…' })).toBeVisible();
 
-  // …the repo list is capped (12 rows + the 3 pinned actions) with a "+N more"
-  // hint instead of a window-height scroll…
+  // …the repo list is capped (12 rows + a "Show all N" row + the 3 pinned
+  // actions) instead of a window-height scroll…
   const rows = menu.getByRole('menuitem');
-  await expect(rows).toHaveCount(12 + 3);
-  await expect(menu.locator('.ctx-more')).toContainText('more');
+  await expect(rows).toHaveCount(12 + 1 + 3);
+  await expect(menu.locator('.ctx-more')).toContainText('Show all');
 
   // …and the LAST repo (hidden by the cap) is reachable via the search input
   // and actually works: narrowing to it and clicking opens that repo as a tab.

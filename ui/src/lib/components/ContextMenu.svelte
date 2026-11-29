@@ -140,6 +140,7 @@
     }
     void ctxMenu.seq; // re-run for a menu re-opened in the same tick
     ready = false;
+    showAll = false; // every open starts capped
     openSubIndex = -1;
     subAnchorRect = null;
     subReady = false;
@@ -165,7 +166,10 @@
       root?.focus({ preventScroll: true });
       return;
     }
-    els[(i + els.length) % els.length].focus({ preventScroll: true });
+    const el = els[(i + els.length) % els.length];
+    el.focus({ preventScroll: true });
+    // A long (expanded) list scrolls inside the menu: keep the focused row in view.
+    el.scrollIntoView({ block: 'nearest' });
   }
   function focusSubAt(i: number): void {
     focusAt(i, subEl);
@@ -298,6 +302,10 @@
 
   function clickItem(item: MenuItem, index?: number, rowEl?: HTMLElement | null): void {
     if (item.disabled) return;
+    if (index !== undefined && index === view.moreAt) {
+      void expand(index);
+      return;
+    }
     if (hasChildren(item) && index !== undefined && rowEl) {
       openSubmenuAt(index, rowEl, true);
       return;
@@ -311,13 +319,16 @@
   // ── Filterable mode ────────────────────────────────────────────────────────
   // Order-preserving view: pinned items + separators always show; other items
   // must match the query, and at most `maxVisible` of them render at once (the
-  // rest collapse into a "+N more" hint until the query narrows the list).
+  // rest collapse into a "Show all N" row, in place of the first hidden one,
+  // until the query narrows the list or the row expands it for this opening).
+  let showAll = $state(false);
   const view = $derived.by(() => {
     const items = ctxMenu.items;
-    if (!ctxMenu.filter) return { items: tidy(items), hidden: 0 };
+    if (!ctxMenu.filter) return { items: tidy(items), hidden: 0, moreAt: -1 };
     const q = ctxMenu.query.trim().toLowerCase();
-    const cap = ctxMenu.maxVisible > 0 ? ctxMenu.maxVisible : Infinity;
+    const cap = ctxMenu.maxVisible > 0 && !showAll ? ctxMenu.maxVisible : Infinity;
     const out: typeof items = [];
+    let more: MenuItem | null = null;
     let shown = 0;
     let hidden = 0;
     for (const it of items) {
@@ -330,11 +341,25 @@
         out.push(it);
         shown++;
       } else {
+        if (!more) out.push((more = { hint: 'type to narrow' }));
         hidden++;
       }
     }
-    return { items: tidy(out), hidden };
+    if (more) more.label = `Show all ${shown + hidden}`;
+    const tidied = tidy(out);
+    return { items: tidied, hidden, moreAt: more ? tidied.indexOf(more) : -1 };
   });
+
+  /** "Show all N": lift the cap in place, re-clamp the taller menu, and put
+   *  focus on the first row that was hidden (it takes the row's index). */
+  async function expand(index: number): Promise<void> {
+    showAll = true;
+    await tick();
+    place();
+    const row = menuEl?.querySelector<HTMLButtonElement>(`.ctx-item[data-ctx-idx="${index}"]`);
+    row?.focus({ preventScroll: true });
+    row?.scrollIntoView({ block: 'nearest' });
+  }
 
   const activeSubItems = $derived.by((): MenuItem[] => {
     if (openSubIndex < 0 || openSubIndex >= view.items.length) return [];
@@ -376,6 +401,7 @@
     bind:this={menuEl}
     class="ctx-menu glass-raised"
     class:ctx-ready={ready}
+    class:ctx-filterable={ctxMenu.filter}
     style="left:{cx}px;top:{cy}px;max-height:{maxH}px"
     role="menu"
     aria-label="Context menu"
@@ -408,6 +434,7 @@
           class:danger={item.danger}
           class:disabled={item.disabled}
           class:has-open-sub={openSubIndex === i}
+          class:ctx-more={i === view.moreAt}
           data-ctx-idx={i}
           aria-disabled={item.disabled ? 'true' : undefined}
           aria-haspopup={itemHasSub ? 'menu' : undefined}
@@ -449,9 +476,6 @@
         </button>
       {/if}
     {/each}
-    {#if view.hidden > 0}
-      <div class="ctx-more">+{view.hidden} more — type to narrow</div>
-    {/if}
   </div>
 
   {#if activeSubItems.length > 0}
@@ -692,10 +716,12 @@
   .ctx-search:focus-within {
     box-shadow: inset 0 -2px 0 var(--accent-text);
   }
-  .ctx-more {
-    padding: 4px 8px;
-    font-size: var(--fs-xs);
+  /* "Show all N" — a quiet row: dim, the same height as its neighbours. */
+  .ctx-item.ctx-more {
     color: var(--text-dim);
-    text-align: center;
+  }
+  /* Rows scrolled into view clear the sticky search row. */
+  .ctx-menu.ctx-filterable {
+    scroll-padding-block-start: 40px;
   }
 </style>
