@@ -2129,6 +2129,7 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /ui/
+            /docs/contracts/
 
       - name: Install Node
         uses: actions/setup-node@v7.1.0
