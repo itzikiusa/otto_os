@@ -5,27 +5,17 @@ name: DB & Kafka driver suites
 # Brokers REST surface (crates/otto-brokers/tests/kafka_e2e.rs). They are
 # #[ignore]d + env-gated in the everyday run because they need real servers;
 # here the seeded dev stacks (dev/dbviewer, dev/brokers — the same compose
-# files the suites document) provide them. Compose rather than `services:`
-# because the seeds are mounted from the checkout, which `services:` start
-# before.
+# files the suites document) provide them.
 #
-# resource_access.rs's native-credential cases run against their own
-# disposable MySQL + PostgreSQL fixture, seeded below (root/postgres and an
-# `otto_reader` login, all with the fixture-only password; a readable `shop`
-# with `orders(1, 42)` and an unreadable `hidden.secrets`). It is separate from
-# dev/dbviewer so those seeds never grow fixture-only users or schemas.
-#
-# On PRs only when the drivers (or their seeds) change; nightly + on demand
-# otherwise.
+# Split into two parallel ARM64 jobs (`db-drivers` and `kafka-drivers`) so
+# `otto-brokers` never compiles mongodb/sqlparser/klickhouse or starts 6 DB
+# containers, and `otto-dbviewer` never compiles librdkafka via CMake.
 
 on:
   pull_request:
     paths:
       - 'crates/otto-dbviewer/**'
       - 'crates/otto-brokers/**'
-      # Drivers reach their servers through these: SSH tunnels (otto-ssh),
-      # the governed-query / connection rows (otto-state) and the shared
-      # domain types (otto-core). A break there must not wait for nightly.
       - 'crates/otto-ssh/**'
       - 'crates/otto-state/**'
       - 'crates/otto-core/**'
@@ -67,19 +57,16 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
-  drivers:
-    name: DB + Kafka drivers (live servers)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+  db-drivers:
+    name: DB Explorer drivers (live servers)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     permissions:
       contents: read
       actions: write
-    env:
-      NEXTEST_VERSION: 0.9.150
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          # Blobless sparse checkout: skips ~240 MB of videos / screenshots.
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
@@ -88,15 +75,10 @@ jobs:
             !/docs/reviews/
             !/docs/testing/room-games/
 
-      # Start the servers first: they seed while the workspace compiles.
-      - name: Start the seeded DB stack + Redpanda
-        run: |
-          docker compose -f dev/dbviewer/docker-compose.yml up -d
-          docker compose -f dev/brokers/docker-compose.yml up -d
+      # Start the servers first: they seed while otto-dbviewer compiles.
+      - name: Start the seeded DB stack
+        run: docker compose -f dev/dbviewer/docker-compose.yml up -d
 
-      # The resource_access.rs fixture (see the header). Loopback-only ports,
-      # fixture-only password; the init scripts run before the TCP listener
-      # opens, so a reader query over TCP succeeding means the seed is done.
       - name: Start the resource-access fixture (MySQL + PostgreSQL)
         run: |
           fixture="$RUNNER_TEMP/resource-fixture"
@@ -109,8 +91,6 @@ jobs:
           CREATE TABLE hidden.secrets (id INT PRIMARY KEY, secret VARCHAR(64));
           INSERT INTO hidden.secrets VALUES (1, 'fixture-only');
           CREATE USER 'otto_reader'@'%' IDENTIFIED BY 'otto_fixture_only';
-          -- SHOW VIEW: native_access refuses a query credential that can't
-          -- inspect definer-view privileges.
           GRANT SELECT, SHOW VIEW ON shop.* TO 'otto_reader'@'%';
           SQL
           cat > "$fixture/pg/seed.sql" <<'SQL'
@@ -122,8 +102,6 @@ jobs:
           INSERT INTO hidden.secrets VALUES (1, 'fixture-only');
           CREATE ROLE otto_reader LOGIN PASSWORD 'otto_fixture_only';
           REVOKE ALL ON SCHEMA public FROM PUBLIC;
-          -- PUBLIC holds TEMP on every new database by default, and the
-          -- postgres driver refuses a native role with TEMP or CREATE authority.
           REVOKE CREATE, TEMPORARY ON DATABASE resourcefixture FROM PUBLIC;
           GRANT USAGE ON SCHEMA shop TO otto_reader;
           GRANT SELECT ON shop.orders TO otto_reader;
@@ -140,12 +118,23 @@ jobs:
 
       - name: Enable fast lld linker
         run: |
-          if command -v ld.lld >/dev/null 2>&1; then
-            sudo ln -sf "$(command -v ld.lld)" /usr/bin/ld
-            sudo ln -sf "$(command -v ld.lld)" /usr/bin/x86_64-linux-gnu-ld
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
           fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+          [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
+          ld --version | head -n 1 | grep -qi lld
 
-      - name: Restore cargo + driver targets
+      # Reuse ci.yml's crates-data cache on PRs and main!
+      - name: Restore cargo + dbviewer targets
         id: cargo-cache
         uses: actions/cache/restore@v6.1.0
         with:
@@ -158,61 +147,140 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-db-drivers-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-brokers/**', 'crates/otto-ssh/**', 'crates/otto-state/**', 'crates/otto-core/**', 'crates/otto-netguard/**', 'vendor/**') }}
+          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-db-drivers-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-db-drivers-v2-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-pr-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-v3-
 
       - name: Restore cached source mtimes
         run: python3 scripts/ci-cargo-cache.py restore
 
-      - name: Install librdkafka build deps
-        run: |
-          if ! dpkg -s cmake libcurl4-openssl-dev pkg-config libssl-dev >/dev/null 2>&1 || ! cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1; then
-            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-            sudo python3 scripts/ci-apt-install.py cmake libcurl4-openssl-dev pkg-config libssl-dev
-          fi
-
       - name: Install nextest
-        run: |
-          archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
-          tool_dir="$RUNNER_TEMP/otto-test-tools"
-          curl --fail --location --silent --show-error --retry 3 \
-            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz" \
-            --output "$archive"
-          printf '%s  %s\n' 'b0959bc64232974224cf9fb22c915845398c0e8668fa7831eb5b43fb1eef781f' "$archive" | sha256sum --check
-          mkdir -p "$tool_dir"
-          tar -xzf "$archive" -C "$tool_dir" cargo-nextest
-          echo "$tool_dir" >> "$GITHUB_PATH"
+        uses: taiki-e/install-action@v2.88.1
+        with:
+          tool: cargo-nextest@0.9.150
 
-      # Mongo shell fallback spawns a host binary; the server container's
-      # mongosh is not on the test runner PATH. Pin the locally verified shell.
+      - name: Cache mongosh
+        id: mongosh-cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/otto-tools/mongosh/2.5.9
+          key: mongosh-${{ runner.os }}-${{ runner.arch }}-2.5.9
+
       - name: Install mongosh
         run: |
-          archive="$RUNNER_TEMP/mongosh-2.5.9-linux-x64.tgz"
-          tool_dir="$RUNNER_TEMP/otto-test-tools"
-          curl --fail --location --silent --show-error --retry 3 \
-            'https://downloads.mongodb.com/compass/mongosh-2.5.9-linux-x64.tgz' \
-            --output "$archive"
-          printf '%s  %s\n' '0644b6ac0b99dd52f46bdc4085aae19bb6d51226ef346c51418321769e76363e' "$archive" | sha256sum --check
-          mkdir -p "$tool_dir"
-          tar -xzf "$archive" -C "$tool_dir"
-          shell_dir="$tool_dir/mongosh-2.5.9-linux-x64/bin"
+          shell_dir="$HOME/.cache/otto-tools/mongosh/2.5.9/bin"
+          if [ ! -x "$shell_dir/mongosh" ]; then
+            archive="$RUNNER_TEMP/mongosh-2.5.9-linux-arm64.tgz"
+            curl --fail --location --silent --show-error --retry 3 \
+              'https://downloads.mongodb.com/compass/mongosh-2.5.9-linux-arm64.tgz' \
+              --output "$archive"
+            printf '%s  %s\n' '01d6cb109e59769edfa5b44c93cc69bced8f39c216c3d4d1df471ecbc3f2d356' "$archive" | sha256sum --check
+            mkdir -p "$RUNNER_TEMP/msh" "$HOME/.cache/otto-tools/mongosh/2.5.9"
+            tar -xzf "$archive" -C "$RUNNER_TEMP/msh"
+            cp -R "$RUNNER_TEMP/msh/mongosh-2.5.9-linux-arm64/." "$HOME/.cache/otto-tools/mongosh/2.5.9/"
+            rm -rf "$RUNNER_TEMP/msh" "$archive"
+          fi
           echo "$shell_dir" >> "$GITHUB_PATH"
           "$shell_dir/mongosh" --version
 
-      - name: Build the driver test binaries
-        run: cargo nextest run -p otto-dbviewer -p otto-brokers --profile ci --no-run
+      - name: Build otto-dbviewer test binaries
+        run: cargo nextest run -p otto-dbviewer --profile ci --no-run
 
-      # Saved by main pushes / the nightly only (see ci.yml: PR saves evicted
-      # main's caches at the 10 GB repo cap).
-      - name: Prepare cargo cache manifest
-        if: github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true'
-        run: python3 scripts/ci-cargo-cache.py prepare-save
+      - name: Wait for healthy DB servers
+        run: |
+          for _ in $(seq 1 60); do
+            unhealthy=$(docker ps --filter name=otto- --format '{{.Names}} {{.Status}}' \
+              | grep -v 'redis-seed' | grep -vc '(healthy)' || true)
+            [ "$unhealthy" = "0" ] && break
+            sleep 3
+          done
+          docker ps --format '{{.Names}}  {{.Status}}'
+          for _ in $(seq 1 60); do
+            docker exec rafix-mysql mysql -h127.0.0.1 -uotto_reader -potto_fixture_only \
+              -e 'SELECT total FROM shop.orders' >/dev/null 2>&1 \
+            && docker exec -e PGPASSWORD=otto_fixture_only rafix-pg psql -h 127.0.0.1 \
+              -U otto_reader -d resourcefixture -c 'SELECT total FROM shop.orders' >/dev/null 2>&1 \
+            && { fixture_ready=1; break; }
+            sleep 3
+          done
+          if [ "${fixture_ready:-0}" != "1" ]; then
+            echo "::error::resource-access fixture never became ready"
+            docker logs --tail 80 rafix-mysql
+            docker logs --tail 80 rafix-pg
+            exit 1
+          fi
+          if [ "$unhealthy" != "0" ]; then
+            echo "::error::DB stack never became healthy"
+            docker compose -f dev/dbviewer/docker-compose.yml logs --tail 80
+            exit 1
+          fi
 
-      - name: Save cargo cache
-        if: github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6.1.0
+      - name: DB Explorer driver suites (ignored live-server tests)
+        env:
+          OTTO_DBV_E2E: '1'
+          OTTO_DBV_PARITY: '1'
+          OTTO_CLICKHOUSE_PARITY_HTTP_PORT: '18123'
+          OTTO_CLICKHOUSE_PARITY_NATIVE_PORT: '19000'
+          OTTO_REDIS_PARITY_PORT: '16379'
+          OTTO_REDIS_PARITY_PASSWORD: 'ottoredis'
+          OTTO_RESOURCE_MYSQL_PORT: '23306'
+          OTTO_RESOURCE_PG_PORT: '25432'
+        run: >-
+          cargo nextest run -p otto-dbviewer --profile ci
+          --run-ignored only --no-fail-fast
+
+      - name: Server logs
+        if: failure()
+        run: |
+          docker compose -f dev/dbviewer/docker-compose.yml logs --tail 200
+          docker logs --tail 200 rafix-mysql || true
+          docker logs --tail 200 rafix-pg || true
+
+  kafka-drivers:
+    name: Kafka broker suite (live Redpanda)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/marketing/
+            !/docs/reviews/
+            !/docs/testing/room-games/
+
+      - name: Start Redpanda
+        run: docker compose -f dev/brokers/docker-compose.yml up -d
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Enable fast lld linker
+        run: |
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
+          fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+          [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
+          ld --version | head -n 1 | grep -qi lld
+
+      # Reuse ci.yml's crates-dev cache (which already compiles otto-brokers)!
+      - name: Restore cargo + broker targets
+        id: cargo-cache
+        uses: actions/cache/restore@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -223,67 +291,53 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-db-drivers-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-brokers/**', 'crates/otto-ssh/**', 'crates/otto-state/**', 'crates/otto-core/**', 'crates/otto-netguard/**', 'vendor/**') }}
+          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          restore-keys: |
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-pr-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-v3-
 
-      - name: Prune superseded DB-driver caches
-        if: github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Restore cached source mtimes
+        run: python3 scripts/ci-cargo-cache.py restore
+
+      - name: Ensure librdkafka build deps
         run: |
-          python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-db-drivers-v2-" --keep 1
-          python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-db-drivers-v1-" --keep 0
+          if ! dpkg -s cmake libcurl4-openssl-dev pkg-config libssl-dev >/dev/null 2>&1 || ! cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py cmake libcurl4-openssl-dev pkg-config libssl-dev
+          fi
 
-      # Every service has a compose healthcheck; the seed scripts run before
-      # the server reports healthy. redis-seed is a one-shot that exits.
-      - name: Wait for healthy servers
+      - name: Install nextest
+        uses: taiki-e/install-action@v2.88.1
+        with:
+          tool: cargo-nextest@0.9.150
+
+      - name: Build otto-brokers test binaries
+        run: cargo nextest run -p otto-brokers --profile ci --no-run
+
+      - name: Wait for healthy Redpanda
         run: |
           for _ in $(seq 1 60); do
             unhealthy=$(docker ps --filter name=otto- --format '{{.Names}} {{.Status}}' \
-              | grep -v 'redis-seed' | grep -vc '(healthy)' || true)
+              | grep -vc '(healthy)' || true)
             [ "$unhealthy" = "0" ] && break
-            sleep 5
+            sleep 3
           done
           docker ps --format '{{.Names}}  {{.Status}}'
-          for _ in $(seq 1 60); do
-            docker exec rafix-mysql mysql -h127.0.0.1 -uotto_reader -potto_fixture_only \
-              -e 'SELECT total FROM shop.orders' >/dev/null 2>&1 \
-            && docker exec -e PGPASSWORD=otto_fixture_only rafix-pg psql -h 127.0.0.1 \
-              -U otto_reader -d resourcefixture -c 'SELECT total FROM shop.orders' >/dev/null 2>&1 \
-            && { fixture_ready=1; break; }
-            sleep 5
-          done
-          if [ "${fixture_ready:-0}" != "1" ]; then
-            echo "::error::resource-access fixture never became ready"
-            docker logs --tail 80 rafix-mysql
-            docker logs --tail 80 rafix-pg
-            exit 1
-          fi
           if [ "$unhealthy" != "0" ]; then
-            echo "::error::DB/Kafka stack never became healthy"
-            docker compose -f dev/dbviewer/docker-compose.yml logs --tail 80
+            echo "::error::Redpanda never became healthy"
             docker compose -f dev/brokers/docker-compose.yml logs --tail 80
             exit 1
           fi
 
-      - name: Driver suites (ignored live-server tests)
+      - name: Kafka broker suite (ignored live-server tests)
         env:
-          OTTO_DBV_E2E: '1'
-          OTTO_DBV_PARITY: '1'
-          OTTO_CLICKHOUSE_PARITY_HTTP_PORT: '18123'
-          OTTO_CLICKHOUSE_PARITY_NATIVE_PORT: '19000'
-          OTTO_REDIS_PARITY_PORT: '16379'
-          OTTO_REDIS_PARITY_PASSWORD: 'ottoredis'
           OTTO_BROKERS_E2E: '1'
-          OTTO_RESOURCE_MYSQL_PORT: '23306'
-          OTTO_RESOURCE_PG_PORT: '25432'
         run: >-
-          cargo nextest run -p otto-dbviewer -p otto-brokers --profile ci
+          cargo nextest run -p otto-brokers --profile ci
           --run-ignored only --no-fail-fast
 
       - name: Server logs
         if: failure()
-        run: |
-          docker compose -f dev/dbviewer/docker-compose.yml logs --tail 200
-          docker compose -f dev/brokers/docker-compose.yml logs --tail 200
-          docker logs --tail 200 rafix-mysql || true
-          docker logs --tail 200 rafix-pg || true
+        run: docker compose -f dev/brokers/docker-compose.yml logs --tail 200

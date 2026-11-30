@@ -341,12 +341,13 @@ test('Settings → time off persists through Save', async (t) => {
   const { ctx, page, dialogs } = await openUi({ width: 1280, scheme: 'light' });
   try {
     await page.evaluate(() => (TP.app.goTab ? TP.app.goTab('settings') : document.querySelector('[data-tab="settings"]').click()));
-    const add = await page.waitForSelector('[data-off-add]', { timeout: 10000 });
-    const pid = await add.getAttribute('data-off-add');
-    const row = await add.evaluateHandle((b) => b.closest('tr'));
-    await (await row.$('.off-from')).fill('2026-06-08');
-    await (await row.$('.off-to')).fill('2026-06-12');
-    await add.click();
+    const addBtn = page.locator('[data-off-add]').first();
+    await addBtn.waitFor({ state: 'visible', timeout: 10000 });
+    const pid = await addBtn.getAttribute('data-off-add');
+    const row = page.locator(`tr:has([data-off-add="${pid}"])`).first();
+    await row.locator('.off-from').fill('2026-06-08');
+    await row.locator('.off-to').fill('2026-06-12');
+    await page.locator(`[data-off-add="${pid}"]`).click();
     await page.waitForSelector(`[data-chips="${pid}"] .badge`, { timeout: 3000 });
     await page.click('#save-config');
     const until = Date.now() + 8000;

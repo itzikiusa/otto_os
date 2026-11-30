@@ -1116,6 +1116,10 @@ jobs:
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
+            target/debug/ottod
+            target/debug/otto-fake-claude
+            target/debug/otto-fake-codex
+            target/debug/otto-fake-agent
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
@@ -1875,10 +1879,8 @@ jobs:
           if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
             timeout --kill-after=10s 10m npx playwright install ${{ matrix.browser }}
           fi
-          if [ "${{ matrix.browser }}" = "webkit" ]; then
-            timeout --kill-after=10s 5m npx playwright install-deps webkit
-          elif ! node -e "import('@playwright/test').then(async m => { const b = await m.chromium.launch(); await b.close(); })" >/dev/null 2>&1; then
-            timeout --kill-after=10s 5m npx playwright install-deps chromium
+          if ! node -e "import('@playwright/test').then(async m => { const b = await m['${{ matrix.browser }}'].launch(); await b.close(); })" >/dev/null 2>&1; then
+            timeout --kill-after=10s 5m npx playwright install-deps ${{ matrix.browser }}
           fi
 
       - name: E2E smoke shard
