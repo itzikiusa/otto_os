@@ -299,7 +299,7 @@ def main(argv: list[str]) -> int:
     print(f"rust_crates_packages={' '.join(scope['rust_crates_packages'])}")
     print(f"rust_crates_args={scope['rust_crates_args']}")
     print(f"rust_has_crates={'true' if scope['rust_has_crates'] else 'false'}")
-    for b in ("core", "agents", "data", "dev", "fast", "heavy"):
+    for b in ("core", "agents", "product", "data", "dev", "fast", "heavy"):
         print(f"rust_crates_{b}_packages={' '.join(scope[f'rust_crates_{b}_packages'])}")
         print(f"rust_crates_{b}_args={scope[f'rust_crates_{b}_args']}")
         print(f"rust_has_crates_{b}={'true' if scope[f'rust_has_crates_{b}'] else 'false'}")
