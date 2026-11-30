@@ -1251,6 +1251,12 @@ fn ui_dir_inside_source(source: &str, c_base: &std::path::Path) -> bool {
 /// Blocks external scripts, external network/image exfiltration, `<object>`,
 /// `<base>` hijacking, and third-party framing while keeping local plugin
 /// bundles, inline bootstrap scripts, and `blob:` report downloads working.
+///
+/// `frame-ancestors` must name the Tauri shell: the packaged app's page is
+/// `tauri://localhost` (`http://tauri.localhost` on some WebKit builds), not
+/// the daemon origin, so `'self'` alone made every plugin page render blank in
+/// the desktop app. No `X-Frame-Options` for the same reason — SAMEORIGIN
+/// can't list the shell, and `frame-ancestors` supersedes it anyway.
 const PLUGIN_UI_CSP: &str = "default-src 'self'; \
     script-src 'self' 'unsafe-inline'; \
     style-src 'self' 'unsafe-inline'; \
@@ -1260,7 +1266,7 @@ const PLUGIN_UI_CSP: &str = "default-src 'self'; \
     object-src 'none'; \
     base-uri 'self'; \
     form-action 'self'; \
-    frame-ancestors 'self'";
+    frame-ancestors 'self' tauri://localhost http://tauri.localhost";
 
 async fn asset(State(ctx): State<ServerCtx>, AxPath(p): AxPath<AssetPath>) -> Response {
     let rec = match ctx.plugins.repo().get(&p.slug).await {
@@ -1293,7 +1299,6 @@ async fn asset(State(ctx): State<ServerCtx>, AxPath(p): AxPath<AssetPath>) -> Re
                 .header("content-type", ct)
                 .header("content-security-policy", PLUGIN_UI_CSP)
                 .header("x-content-type-options", "nosniff")
-                .header("x-frame-options", "SAMEORIGIN")
                 .header("referrer-policy", "no-referrer")
                 .body(Body::from(bytes))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -2136,7 +2141,10 @@ mod proxy_timeout_tests {
         assert!(!plugin_allows_capability(&rec, "repos"));
         assert!(!plugin_allows_capability(&rec, "jira:credentials"));
 
-        assert!(PLUGIN_UI_CSP.contains("frame-ancestors 'self'"));
+        // The desktop shell (tauri://localhost) frames plugin pages from the
+        // daemon origin: without it every plugin renders blank in the app.
+        assert!(PLUGIN_UI_CSP
+            .contains("frame-ancestors 'self' tauri://localhost http://tauri.localhost"));
         assert!(PLUGIN_UI_CSP.contains("object-src 'none'"));
     }
 
