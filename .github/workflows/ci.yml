@@ -1199,7 +1199,7 @@ jobs:
         run: |
           mkdir -p target/tmp
           # shellcheck disable=SC2086
-          cargo nextest run $ARGS --lib --bins --profile ci --no-fail-fast --no-tests=pass
+          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass
 
       - name: Build & archive data crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -1352,7 +1352,7 @@ jobs:
         run: |
           mkdir -p target/tmp
           # shellcheck disable=SC2086
-          cargo nextest run $ARGS --lib --bins --profile ci --no-fail-fast --no-tests=pass
+          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass
 
       - name: Build & archive dev crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -1517,7 +1517,7 @@ jobs:
         run: |
           cargo nextest run \
             -p otto-server --lib \
-            --profile ci --test-threads 6 --no-fail-fast --no-tests=pass --retries 1
+            --profile ci --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive otto-server lib unit tests (full CI)
         id: build-full
