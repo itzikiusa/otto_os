@@ -180,11 +180,21 @@ jobs:
 
       - name: Enable fast lld linker
         run: |
-          if command -v ld.lld >/dev/null 2>&1; then
-            sudo ln -sf "$(command -v ld.lld)" /usr/bin/ld
-            [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/aarch64-linux-gnu-ld
-            [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/x86_64-linux-gnu-ld
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
           fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+          [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
+          [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
+          ld --version | head -n 1 | grep -qi lld
 
       - name: Restore cargo + workspace metadata
         id: cargo-cache
@@ -244,11 +254,21 @@ jobs:
 
       - name: Enable fast lld linker
         run: |
-          if command -v ld.lld >/dev/null 2>&1; then
-            sudo ln -sf "$(command -v ld.lld)" /usr/bin/ld
-            [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/aarch64-linux-gnu-ld
-            [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/x86_64-linux-gnu-ld
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
           fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+          [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
+          [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
+          ld --version | head -n 1 | grep -qi lld
 
       - name: Restore cargo + workspace metadata
         id: cargo-cache
@@ -323,11 +343,21 @@ jobs:
 
       - name: Enable fast lld linker
         run: |
-          if command -v ld.lld >/dev/null 2>&1; then
-            sudo ln -sf "$(command -v ld.lld)" /usr/bin/ld
-            [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/aarch64-linux-gnu-ld
-            [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/x86_64-linux-gnu-ld
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
           fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+          [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
+          [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
+          ld --version | head -n 1 | grep -qi lld
 
       - name: Restore cargo + workspace metadata
         id: cargo-cache
@@ -426,11 +456,21 @@ jobs:
 
       - name: Enable fast lld linker
         run: |
-          if command -v ld.lld >/dev/null 2>&1; then
-            sudo ln -sf "$(command -v ld.lld)" /usr/bin/ld
-            [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/aarch64-linux-gnu-ld
-            [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/x86_64-linux-gnu-ld
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
           fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+          [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
+          [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
+          ld --version | head -n 1 | grep -qi lld
 
       - name: Restore cargo + workspace targets
         id: cargo-cache
@@ -524,11 +564,21 @@ jobs:
 
       - name: Enable fast lld linker
         run: |
-          if command -v ld.lld >/dev/null 2>&1; then
-            sudo ln -sf "$(command -v ld.lld)" /usr/bin/ld
-            [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/aarch64-linux-gnu-ld
-            [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/x86_64-linux-gnu-ld
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
           fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+          [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
+          [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
+          ld --version | head -n 1 | grep -qi lld
 
       - name: Restore cargo + core crate targets
         id: cargo-cache
@@ -644,11 +694,21 @@ jobs:
 
       - name: Enable fast lld linker
         run: |
-          if command -v ld.lld >/dev/null 2>&1; then
-            sudo ln -sf "$(command -v ld.lld)" /usr/bin/ld
-            [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/aarch64-linux-gnu-ld
-            [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/x86_64-linux-gnu-ld
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
           fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+          [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
+          [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
+          ld --version | head -n 1 | grep -qi lld
 
       - name: Restore cargo + agent crate targets
         id: cargo-cache
@@ -764,11 +824,21 @@ jobs:
 
       - name: Enable fast lld linker
         run: |
-          if command -v ld.lld >/dev/null 2>&1; then
-            sudo ln -sf "$(command -v ld.lld)" /usr/bin/ld
-            [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/aarch64-linux-gnu-ld
-            [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/x86_64-linux-gnu-ld
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
           fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+          [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
+          [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
+          ld --version | head -n 1 | grep -qi lld
 
       - name: Restore cargo + data crate targets
         id: cargo-cache
@@ -884,11 +954,21 @@ jobs:
 
       - name: Enable fast lld linker
         run: |
-          if command -v ld.lld >/dev/null 2>&1; then
-            sudo ln -sf "$(command -v ld.lld)" /usr/bin/ld
-            [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/aarch64-linux-gnu-ld
-            [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/x86_64-linux-gnu-ld
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
           fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+          [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
+          [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
+          ld --version | head -n 1 | grep -qi lld
 
       - name: Restore cargo + dev crate targets
         id: cargo-cache
@@ -1008,11 +1088,21 @@ jobs:
 
       - name: Enable fast lld linker
         run: |
-          if command -v ld.lld >/dev/null 2>&1; then
-            sudo ln -sf "$(command -v ld.lld)" /usr/bin/ld
-            [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/aarch64-linux-gnu-ld
-            [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/x86_64-linux-gnu-ld
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
           fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+          [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
+          [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
+          ld --version | head -n 1 | grep -qi lld
 
       - name: Restore cargo + server targets
         id: cargo-cache
@@ -1090,11 +1180,21 @@ jobs:
 
       - name: Enable fast lld linker
         run: |
-          if command -v ld.lld >/dev/null 2>&1; then
-            sudo ln -sf "$(command -v ld.lld)" /usr/bin/ld
-            [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/aarch64-linux-gnu-ld
-            [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$(command -v ld.lld)" /usr/bin/x86_64-linux-gnu-ld
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
           fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+          [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
+          [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
+          ld --version | head -n 1 | grep -qi lld
 
       - name: Restore cargo + server targets
         id: cargo-cache
@@ -1384,7 +1484,7 @@ jobs:
             -E 'package(otto-usage) & binary(e2e)'
 
   rust-test-crates-dev:
-    name: Rust · IDE, API & broker tests (${{ matrix.shard }}/2)
+    name: Rust · IDE, API & broker tests (${{ matrix.shard }}/4)
     needs: [changes, build-crates-dev]
     if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_has_crates_dev == 'true'
     runs-on: ubuntu-24.04-arm
@@ -1392,7 +1492,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1415,14 +1515,14 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
 
-      - name: cargo nextest (dev ${{ matrix.shard }}/2)
+      - name: cargo nextest (dev ${{ matrix.shard }}/4)
         run: |
           mkdir -p target/tmp
           cargo nextest run \
             --archive-file "$RUNNER_TEMP/nextest-crates-dev.tar.zst" \
             --workspace-remap . \
             --profile ci --no-fail-fast --no-tests=pass \
-            --partition count:${{ matrix.shard }}/2
+            --partition count:${{ matrix.shard }}/4
 
   rust-test-server-unit:
     name: Rust · otto-server unit tests (${{ matrix.shard }}/2)
