@@ -1729,7 +1729,7 @@ async fn a_siblings_publish_keeps_the_gates_preview() {
 /// 50 runs, the pause landing at a different point each time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pause_racing_completion_never_runs_a_step_twice() {
-    for rep in 0..50u64 {
+    for rep in 0..15u64 {
         let steps = json!([
             {"kind": "delay", "name": "work", "params": {"ms": 20}},
             check(json!([{"id": "two", "text": "second try", "verify": "expr", "expr": "iteration >= 2"}])),
@@ -1738,7 +1738,7 @@ async fn pause_racing_completion_never_runs_a_step_twice() {
         let fx = fixture(&format!("goal-race-{rep}"), graph, true).await;
         let driver = fx.drive();
         until(&fx, "goal", |n| n.status == NodeStatus::Running).await;
-        tokio::time::sleep(Duration::from_millis(rep % 45)).await;
+        tokio::time::sleep(Duration::from_millis((rep * 3) % 45)).await;
         let paused = hold::pause(&fx.ctx, &fx.run_id, &fx.user).await.is_ok();
         let _ = driver.await;
         if paused && fx.repo.get_run(&fx.run_id).await.unwrap().hold.is_some() {

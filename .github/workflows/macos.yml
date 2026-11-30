@@ -287,11 +287,12 @@ jobs:
           --profile ci
 
       - name: Prepare cargo cache manifest
+        id: prep-cache
         if: steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         run: python3 scripts/ci-cargo-cache.py prepare-save
 
       - name: Save cargo cache
-        if: steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: steps.prep-cache.outputs.dirty == 'true'
         uses: actions/cache/save@v6.1.0
         with:
           path: |
@@ -307,7 +308,7 @@ jobs:
           key: cargo-full-${{ runner.os }}-daemon-${{ github.event_name == 'pull_request' && 'pr-v2' || 'v2' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prune superseded macOS daemon caches
-        if: steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: steps.prep-cache.outputs.dirty == 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}

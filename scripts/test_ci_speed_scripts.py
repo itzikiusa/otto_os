@@ -112,6 +112,7 @@ class AffectedCratesTests(unittest.TestCase):
         buckets = [
             set(s["rust_crates_core_packages"]),
             set(s["rust_crates_agents_packages"]),
+            set(s["rust_crates_product_packages"]),
             set(s["rust_crates_data_packages"]),
             set(s["rust_crates_dev_packages"]),
         ]

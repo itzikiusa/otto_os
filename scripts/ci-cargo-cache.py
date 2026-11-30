@@ -41,12 +41,34 @@ STABLE_MTIME = 1577836800  # 2020-01-01T00:00:00Z — older than any CI artifact
 STABLE_MTIME_NS = STABLE_MTIME * 1_000_000_000
 MAX_ARTIFACT_AGE_SECS = 7 * 24 * 3600
 MANIFEST_REL = Path("target") / ".ci-source-hashes.json"
+FP_SNAP_REL = Path("target") / ".ci-fp-snap.json"
 WORKSPACE_DEP_RE = re.compile(
     r"^(?P<prefix>(?:lib)?otto_[a-z0-9_]+|it|snips)-(?P<hash>[0-9a-f]{16})(?P<ext>(?:\.[a-z0-9]+)?)$"
 )
 # Keep at most 2 hashes per workspace `(prefix, ext)` (e.g. lib + test harness)
 # so iterative PR commits never accumulate gigabytes of superseded rlibs/bins.
 MAX_WORKSPACE_HASHES_PER_ARTIFACT = 2
+
+
+def _fingerprint_snapshot(root: Path) -> dict[str, int]:
+    """Return `{name: mtime_ns}` for entries directly under `target/debug/.fingerprint`."""
+    fp_dir = root / "target" / "debug" / ".fingerprint"
+    if not fp_dir.is_dir():
+        return {}
+    out: dict[str, int] = {}
+    for entry in fp_dir.iterdir():
+        try:
+            out[entry.name] = entry.stat().st_mtime_ns
+        except OSError:
+            pass
+    return out
+
+
+def _write_github_output(key: str, value: str) -> None:
+    gh_out = os.environ.get("GITHUB_OUTPUT")
+    if gh_out:
+        with open(gh_out, "a", encoding="utf-8") as f:
+            f.write(f"{key}={value}\n")
 
 
 def tracked_files(root: Path) -> list[str]:
@@ -169,6 +191,13 @@ def cmd_restore(root: Path) -> int:
             os.utime(full, ns=(now_ns, now_ns))
             changed_dirs += 1
 
+    # Snapshot pre-build fingerprint dir so `prepare-save` can detect when Cargo
+    # compiled zero crates and skip redundant cache upload/pruning.
+    fp_snap_path = root / FP_SNAP_REL
+    fp_snap_path.write_text(
+        json.dumps(_fingerprint_snapshot(root), sort_keys=True),
+        encoding="utf-8",
+    )
     print(
         f"ci-cargo-cache: restored mtimes ({unchanged_files} unchanged files, "
         f"{changed_files} changed; {unchanged_dirs} unchanged dirs, {changed_dirs} changed)"
@@ -176,7 +205,7 @@ def cmd_restore(root: Path) -> int:
     return 0
 
 
-def _prune_duplicate_workspace_deps(deps_dir: Path) -> int:
+def _prune_duplicate_workspace_deps(deps_dir: Path, max_hashes: int = MAX_WORKSPACE_HASHES_PER_ARTIFACT) -> int:
     """Drop superseded workspace crate hashes (`otto_*`, `it`, `snips`) in `deps/`."""
     if not deps_dir.is_dir():
         return 0
@@ -202,10 +231,10 @@ def _prune_duplicate_workspace_deps(deps_dir: Path) -> int:
 
     removed = 0
     for bucket in groups.values():
-        if len(bucket) <= MAX_WORKSPACE_HASHES_PER_ARTIFACT:
+        if len(bucket) <= max_hashes:
             continue
         ranked = sorted(bucket.items(), key=lambda kv: kv[1][0], reverse=True)
-        for _hash, (_mtime, paths) in ranked[MAX_WORKSPACE_HASHES_PER_ARTIFACT:]:
+        for _hash, (_mtime, paths) in ranked[max_hashes:]:
             for p in paths:
                 try:
                     p.unlink(missing_ok=True)
@@ -215,16 +244,57 @@ def _prune_duplicate_workspace_deps(deps_dir: Path) -> int:
     return removed
 
 
-def prune_profile_dir(profile_dir: Path, cutoff: float) -> int:
+def _prune_incremental_dir(inc_dir: Path, keep_prefixes: tuple[str, ...]) -> int:
+    """Remove all incremental dirs except newest 1 session per matching crate prefix."""
+    if not inc_dir.exists():
+        return 0
+    if not keep_prefixes:
+        shutil.rmtree(inc_dir, ignore_errors=True)
+        return 1
+    removed = 0
+    for crate_dir in list(inc_dir.iterdir()):
+        if not any(crate_dir.name.startswith(f"{p}-") for p in keep_prefixes):
+            if crate_dir.is_dir() and not crate_dir.is_symlink():
+                shutil.rmtree(crate_dir, ignore_errors=True)
+            else:
+                crate_dir.unlink(missing_ok=True)
+            removed += 1
+            continue
+        if not crate_dir.is_dir():
+            continue
+        # Keep only the single newest `s-*` session dir + its `.lock` file.
+        sessions: list[tuple[float, Path]] = []
+        for child in crate_dir.iterdir():
+            if child.is_dir() and child.name.startswith("s-"):
+                try:
+                    sessions.append((child.stat().st_mtime, child))
+                except OSError:
+                    pass
+        sessions.sort(key=lambda kv: kv[0], reverse=True)
+        keep_session = sessions[0][1].name if sessions else None
+        keep_lock = f"{keep_session.rsplit('-', 1)[0]}.lock" if keep_session else None
+        for child in list(crate_dir.iterdir()):
+            if child.name in (keep_session, keep_lock):
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                child.unlink(missing_ok=True)
+            removed += 1
+    return removed
+
+
+def prune_profile_dir(
+    profile_dir: Path,
+    cutoff: float,
+    keep_incremental: tuple[str, ...] = (),
+    max_workspace_hashes: int = MAX_WORKSPACE_HASHES_PER_ARTIFACT,
+) -> int:
     removed = 0
     if not profile_dir.is_dir():
         return 0
-    for transient in ("incremental",):
-        p = profile_dir / transient
-        if p.exists():
-            shutil.rmtree(p, ignore_errors=True)
-            removed += 1
-    removed += _prune_duplicate_workspace_deps(profile_dir / "deps")
+    removed += _prune_incremental_dir(profile_dir / "incremental", keep_incremental)
+    removed += _prune_duplicate_workspace_deps(profile_dir / "deps", max_workspace_hashes)
     for sub in ("deps", ".fingerprint", "build"):
         subdir = profile_dir / sub
         if not subdir.is_dir():
@@ -242,9 +312,28 @@ def prune_profile_dir(profile_dir: Path, cutoff: float) -> int:
     return removed
 
 
-def cmd_prepare_save(root: Path) -> int:
+def cmd_prepare_save(
+    root: Path,
+    keep_incremental: tuple[str, ...] = (),
+    max_workspace_hashes: int = MAX_WORKSPACE_HASHES_PER_ARTIFACT,
+) -> int:
     target = root / "target"
     target.mkdir(parents=True, exist_ok=True)
+    fp_snap_path = root / FP_SNAP_REL
+    manifest_path = root / MANIFEST_REL
+    if fp_snap_path.is_file() and manifest_path.is_file():
+        try:
+            before_fp = json.loads(fp_snap_path.read_text(encoding="utf-8"))
+            after_fp = _fingerprint_snapshot(root)
+            if before_fp and before_fp == after_fp:
+                fp_snap_path.unlink(missing_ok=True)
+                _write_github_output("dirty", "false")
+                print("ci-cargo-cache: target fingerprints unchanged (dirty=false); skipping cache save")
+                return 0
+        except (OSError, json.JSONDecodeError):
+            pass
+    fp_snap_path.unlink(missing_ok=True)
+    _write_github_output("dirty", "true")
     cur_files, cur_dirs = snapshot(root)
     files_v2 = {
         rel: [digest, (root / rel).stat().st_mtime_ns]
@@ -255,7 +344,6 @@ def cmd_prepare_save(root: Path) -> int:
         for d, digest in cur_dirs.items()
         if (root / d).is_dir()
     }
-    manifest_path = root / MANIFEST_REL
     manifest_path.write_text(
         json.dumps({"version": 2, "files": files_v2, "dirs": dirs_v2}, sort_keys=True),
         encoding="utf-8",
@@ -263,7 +351,12 @@ def cmd_prepare_save(root: Path) -> int:
     cutoff = time.time() - MAX_ARTIFACT_AGE_SECS
     removed = 0
     for profile in ("debug", "release"):
-        removed += prune_profile_dir(target / profile, cutoff)
+        removed += prune_profile_dir(
+            target / profile,
+            cutoff,
+            keep_incremental=keep_incremental if profile == "debug" else (),
+            max_workspace_hashes=max_workspace_hashes,
+        )
     print(
         f"ci-cargo-cache: saved manifest ({len(files_v2)} files, {len(dirs_v2)} dirs), "
         f"pruned {removed} transient/stale target entries"
@@ -273,12 +366,27 @@ def cmd_prepare_save(root: Path) -> int:
 
 def main(argv: list[str]) -> int:
     if len(argv) < 1 or argv[0] not in ("restore", "prepare-save"):
-        print("usage: ci-cargo-cache.py <restore|prepare-save> [repo_root]", file=sys.stderr)
+        print("usage: ci-cargo-cache.py <restore|prepare-save> [repo_root] [--keep-incremental CRATE] [--max-workspace-hashes N]", file=sys.stderr)
         return 2
-    root = Path(argv[1]).resolve() if len(argv) > 1 else Path.cwd().resolve()
-    if argv[0] == "restore":
+    cmd = argv[0]
+    keep_inc: list[str] = []
+    max_hashes = MAX_WORKSPACE_HASHES_PER_ARTIFACT
+    pos: list[str] = []
+    i = 1
+    while i < len(argv):
+        if argv[i] == "--keep-incremental" and i + 1 < len(argv):
+            keep_inc.append(argv[i + 1])
+            i += 2
+        elif argv[i] == "--max-workspace-hashes" and i + 1 < len(argv):
+            max_hashes = max(1, int(argv[i + 1]))
+            i += 2
+        else:
+            pos.append(argv[i])
+            i += 1
+    root = Path(pos[0]).resolve() if pos else Path.cwd().resolve()
+    if cmd == "restore":
         return cmd_restore(root)
-    return cmd_prepare_save(root)
+    return cmd_prepare_save(root, keep_incremental=tuple(keep_inc), max_workspace_hashes=max_hashes)
 
 
 if __name__ == "__main__":

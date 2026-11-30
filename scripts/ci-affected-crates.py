@@ -83,6 +83,8 @@ CRATES_AGENTS = frozenset({
     "otto-channels",
     "otto-mcp",
     "otto-review",
+})
+CRATES_PRODUCT = frozenset({
     "otto-product",
     "otto-design",
     "otto-design-assist",
@@ -149,9 +151,10 @@ def _bucket_outputs(crates_pkgs: list[str]) -> dict[str, Any]:
     data = [p for p in crates_pkgs if p in CRATES_DATA]
     dev = [p for p in crates_pkgs if p in CRATES_DEV]
     agents = [p for p in crates_pkgs if p in CRATES_AGENTS]
-    assigned = CRATES_DATA | CRATES_DEV | CRATES_AGENTS
+    product = [p for p in crates_pkgs if p in CRATES_PRODUCT]
+    assigned = CRATES_DATA | CRATES_DEV | CRATES_AGENTS | CRATES_PRODUCT
     core = [p for p in crates_pkgs if p not in assigned]
-    fast = core + agents
+    fast = core + agents + product
     heavy = data + dev
     return {
         "rust_crates_core_packages": core,
@@ -160,6 +163,9 @@ def _bucket_outputs(crates_pkgs: list[str]) -> dict[str, Any]:
         "rust_crates_agents_packages": agents,
         "rust_crates_agents_args": " ".join(f"-p {p}" for p in agents),
         "rust_has_crates_agents": bool(agents),
+        "rust_crates_product_packages": product,
+        "rust_crates_product_args": " ".join(f"-p {p}" for p in product),
+        "rust_has_crates_product": bool(product),
         "rust_crates_data_packages": data,
         "rust_crates_data_args": " ".join(f"-p {p}" for p in data),
         "rust_has_crates_data": bool(data),

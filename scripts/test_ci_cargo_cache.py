@@ -127,6 +127,62 @@ class CiCargoCacheTests(unittest.TestCase):
             self.assertTrue(h3.exists())
             self.assertTrue(ext.exists())
 
+    def test_prepare_save_detects_clean_fingerprints_and_skips_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            fp = root / "target" / "debug" / ".fingerprint" / "otto-core-111"
+            fp.mkdir(parents=True)
+            self.assertEqual(ci_cargo_cache.cmd_prepare_save(root), 0)
+            self.assertEqual(ci_cargo_cache.cmd_restore(root), 0)
+
+            gh_out = root / "gh_out.txt"
+            old_env = os.environ.get("GITHUB_OUTPUT")
+            os.environ["GITHUB_OUTPUT"] = str(gh_out)
+            try:
+                self.assertEqual(ci_cargo_cache.cmd_prepare_save(root), 0)
+                self.assertIn("dirty=false", gh_out.read_text())
+
+                # Now simulate Cargo compiling a new crate fingerprint.
+                self.assertEqual(ci_cargo_cache.cmd_restore(root), 0)
+                (root / "target" / "debug" / ".fingerprint" / "otto-server-222").mkdir()
+                gh_out.write_text("")
+                self.assertEqual(ci_cargo_cache.cmd_prepare_save(root), 0)
+                self.assertIn("dirty=true", gh_out.read_text())
+            finally:
+                if old_env is None:
+                    os.environ.pop("GITHUB_OUTPUT", None)
+                else:
+                    os.environ["GITHUB_OUTPUT"] = old_env
+
+    def test_keep_incremental_prunes_other_crates_and_old_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            inc = root / "target" / "debug" / "incremental"
+            other = inc / "otto_core-aaa" / "s-old-1"
+            s_old = inc / "otto_server-bbb" / "s-001-aaa-hash1"
+            s_new = inc / "otto_server-bbb" / "s-002-bbb-hash2"
+            for d in (other, s_old, s_new):
+                d.mkdir(parents=True)
+            lock_old = inc / "otto_server-bbb" / "s-001-aaa.lock"
+            lock_new = inc / "otto_server-bbb" / "s-002-bbb.lock"
+            lock_old.write_text("")
+            lock_new.write_text("")
+            now = time.time()
+            os.utime(s_old, (now - 60, now - 60))
+            os.utime(s_new, (now, now))
+
+            self.assertEqual(
+                ci_cargo_cache.cmd_prepare_save(root, keep_incremental=("otto_server",)),
+                0,
+            )
+            self.assertFalse((inc / "otto_core-aaa").exists())
+            self.assertFalse(s_old.exists())
+            self.assertFalse(lock_old.exists())
+            self.assertTrue(s_new.exists())
+            self.assertTrue(lock_new.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

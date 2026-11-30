@@ -354,7 +354,7 @@ fn a_redis_value_under_a_secret_key_is_masked() {
 #[tokio::test]
 async fn rapid_stepping_coalesces_into_ordered_checkpoints() {
     let fake = Arc::new(Fake {
-        latency: Duration::from_millis(500),
+        latency: Duration::from_millis(50),
         ..Fake::default()
     });
     for t in ["a", "b", "c"] {
@@ -388,7 +388,7 @@ async fn rapid_stepping_coalesces_into_ordered_checkpoints() {
             ended: false,
         });
         fake.set("a", &["id"], (0..stop).map(|i| vec![json!(i)]).collect());
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     tx.send_replace(DapStopSignal {
         stop_seq: 20,

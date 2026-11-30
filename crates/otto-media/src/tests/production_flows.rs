@@ -46,7 +46,7 @@ if [ \"$PROMPT\" = --help ] || [ \"$STAGE\" = --help ]; then echo '$HELP'; exit 
 if [ \"$STAGE\" = concept-server ]; then echo \"start server\" >> \"$LOG\"; trap 'echo \"server stopped\" >> \"$LOG\"; exit 0' TERM\n\
 printf '{\"ready\": true, \"url\": \"http://127.0.0.1:%s\"}\n' \"$3\"; while :; do sleep 0.1; done; fi\n\
 if [ \"$STAGE $PROMPT\" = \"generate --prompt\" ]; then P=\"$3\"; while [ $# -gt 0 ]; do case \"$1\" in --output) O=\"$2\"; shift;; --concept-server) U=\" $2\"; shift;; --kind) K=\" kind=$2\"; shift;; --body) echo \"body concept $P $2\" >> \"$LOG\"; shift;; esac; shift; done\n\
-echo \"start concept $P$U$K\" >> \"$LOG\"; sleep 0.3; printf '\\211PNG %s' \"$P\" > \"$O\"; echo \"end concept $P\" >> \"$LOG\"; exit 0; fi\n\
+echo \"start concept $P$U$K\" >> \"$LOG\"; sleep 0.04; printf '\\211PNG %s' \"$P\" > \"$O\"; echo \"end concept $P\" >> \"$LOG\"; exit 0; fi\n\
 if [ \"$STAGE\" = library ]; then echo \"library $3 $5 $9\" >> \"$LOG\"; n=0; while [ -f \"$LOG.hold-library\" ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done; case \"$3\" in *library*|Ranger*|\"Key. An old\"*)\n\
 printf 'glTF\\002\\000\\000\\000\\014\\000\\000\\000' > \"$7\"; printf '%s' \"$3\" >> \"$7\";\n\
 echo '{\"source\": \"library\", \"id\": \"fantasy-props-megakit/chest-wood\", \"licence\": \"CC0\"}' > \"$7.manifest.json\"; exit 0;; esac\n\
@@ -64,15 +64,15 @@ case \"$STAGE $PROMPT\" in \"rig \"*fox*) echo '{\"error\": \"bone_names failed 
 case \"$STAGE $PROMPT\" in \"rig \"*stiff*) if [ ! -f \"$LOG.stiff\" ]; then touch \"$LOG.stiff\"; sleep 20; fi;; esac\n\
 case \"$PROMPT\" in *slow*) n=0; while [ $n -lt 400 ] && [ ! -f \"$LOG.release-slow\" ]; do sleep 0.05; n=$((n+1)); done;; esac\n\
 if [ \"$STAGE\" = generate ]; then prev=; for arg in \"$@\"; do if [ \"$prev\" = --body ]; then echo \"body generate $PROMPT $arg\" >> \"$LOG\"; fi; prev=\"$arg\"; done; mkdir -p \"$WORK\"; if [ -n \"$IMAGE\" ]; then echo \"picture $PROMPT $(tail -c +6 \"$IMAGE\")\" >> \"$LOG\"\n\
-else step concept 2 0.2; printf '\\211PNG fake' > \"$WORK/concept.png\"; fi; step matte 15 0.2\n\
-case \"$PROMPT\" in *queued*) /bin/sh -c 'sleep 1; :' \"$WORK/tools/heavy.sh\" \"$WORK/\";; esac\n\
-printf '[3/6] shape SLAT flow\n      [flow] [##########..........]  4/8   11.7s  ~12s left\n' > \"$WORK/generate.log\"; step generate 20 0.2\n\
-case \" $* \" in *\" --skip-gameready \"*) ;; *) echo \"cpu $STAGE $PROMPT\" >> \"$LOG\"; step gameready 90 0.8;; esac; rm -rf \"$WORK\"\n\
+else step concept 2 0.03; printf '\\211PNG fake' > \"$WORK/concept.png\"; fi; step matte 15 0.03\n\
+case \"$PROMPT\" in *queued*) /bin/sh -c 'sleep 0.2; :' \"$WORK/tools/heavy.sh\" \"$WORK/\";; esac\n\
+printf '[3/6] shape SLAT flow\n      [flow] [##########..........]  4/8   11.7s  ~12s left\n' > \"$WORK/generate.log\"; step generate 20 0.12\n\
+case \" $* \" in *\" --skip-gameready \"*) ;; *) echo \"cpu $STAGE $PROMPT\" >> \"$LOG\"; step gameready 90 0.50;; esac; rm -rf \"$WORK\"\n\
 case \" $* \" in *\" --skip-gameready --kind character \"*) mkdir -p \"$OUT.finish/raw.svviews\"; echo '{}' > \"$OUT.finish/raw.svviews/transforms.json\"\n\
 printf '{\"finish\": {\"kind\": \"character\", \"inputs\": \"%s.finish\"}}' \"$(basename \"$OUT\")\" > \"$OUT.manifest.json\"; echo \"draft character $PROMPT\" >> \"$LOG\";; esac\n\
 elif [ \"$STAGE\" = gameready ] && [ -f \"$MESH.finish/raw.svviews/transforms.json\" ]; then\n\
-grep -q \"$(basename \"$MESH\").finish\" \"$MESH.manifest.json\" && echo \"finish character $PROMPT\" >> \"$LOG\"; rm -rf \"$MESH.finish\"; sleep 0.8\n\
-elif [ \"$STAGE\" = rig ]; then sleep 0.4; elif [ \"$STAGE\" = gameready ]; then sleep 0.8; else sleep 0.1; fi\n\
+grep -q \"$(basename \"$MESH\").finish\" \"$MESH.manifest.json\" && echo \"finish character $PROMPT\" >> \"$LOG\"; rm -rf \"$MESH.finish\"; sleep 0.12\n\
+elif [ \"$STAGE\" = rig ]; then sleep 0.06; elif [ \"$STAGE\" = gameready ]; then sleep 0.12; else sleep 0.02; fi\n\
 if [ \"$STAGE\" = rig ]; then echo '{\"body_plan\": \"biped\", \"legs\": 2, \"body\": {\"forward\":[0,0,1]}}' > \"$OUT.manifest.json\"; fi\n\
 if [ -n \"$MESH\" ]; then cp \"$MESH\" \"$OUT\"; else printf 'glTF\\002\\000\\000\\000\\014\\000\\000\\000' > \"$OUT\"; printf '%s' \"$PROMPT\" >> \"$OUT\"; fi\n\
 if [ \"$STAGE\" = animate ]; then echo '{\"rig\": {\"gameready\": {\"a\": {\"b\": {\"c\": {\"d\": {\"e\": {\"f\": 1}}}}}}}}' > \"$OUT.manifest.json\"; fi\n\
