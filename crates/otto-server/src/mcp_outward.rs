@@ -978,7 +978,7 @@ impl Drop for TestHeadlessWaitGuard {
 }
 
 /// Override the headless approval hold duration for the lifetime of the
-/// returned guard (test-util only; never compiled in release builds).
+/// returned RAII guard (test-util only; never compiled in release builds).
 #[cfg(feature = "test-util")]
 pub fn override_headless_wait_for_test(ms: u64) -> TestHeadlessWaitGuard {
     let prev = TEST_HEADLESS_WAIT_MS.swap(ms, std::sync::atomic::Ordering::Relaxed);

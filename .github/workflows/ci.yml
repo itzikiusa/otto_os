@@ -589,7 +589,7 @@ jobs:
           cargo nextest run -p ottod --profile ci --no-fail-fast
 
   build-crates-core:
-    name: Build test archive · core crates
+    name: Rust · core crates
     needs: changes
     if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_has_crates_core == 'true'
     runs-on: ubuntu-latest
@@ -732,7 +732,7 @@ jobs:
           fi
 
   build-crates-agents:
-    name: Build test archive · agent & product crates
+    name: Rust · agent & product crates
     needs: changes
     if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_has_crates_agents == 'true'
     runs-on: ubuntu-latest
@@ -875,7 +875,7 @@ jobs:
           fi
 
   build-crates-data:
-    name: Build test archive · data crates
+    name: Rust · data crates
     needs: changes
     if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_has_crates_data == 'true'
     runs-on: ubuntu-latest
@@ -1018,7 +1018,7 @@ jobs:
           fi
 
   build-crates-dev:
-    name: Build test archive · IDE, API & broker crates
+    name: Rust · IDE, API & broker crates
     needs: changes
     if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_has_crates_dev == 'true'
     runs-on: ubuntu-latest
@@ -1168,7 +1168,7 @@ jobs:
           fi
 
   build-server-unit:
-    name: Build test archive · otto-server unit tests
+    name: Rust · otto-server unit tests
     needs: changes
     if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_has_otto_server == 'true'
     runs-on: ubuntu-latest
