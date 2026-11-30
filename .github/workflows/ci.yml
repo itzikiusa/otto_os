@@ -10,8 +10,8 @@ name: CI
 #   2. Test pyramid:
 #        - Everyday PRs (`full_ci=false`): fast unit/lint/typecheck/build gate
 #          (`--lib --bins` clippy + nextest unit tests across all affected crates
-#          and `otto-server`, plus full UI checks & unit tests, `cargo deny`,
-#          guards) — target < 3 min total wall-clock.
+#          and `otto-server`, plus full UI typecheck, build & unit tests, `cargo deny`,
+#          guards) — target ~1 min total wall-clock.
 #        - `push: main`, `workflow_dispatch`, or PRs labeled `full-ci`
 #          (`full_ci=true`): also runs `--all-targets` clippy, doctests,
 #          integration tests (`otto-server::it`, `otto-ide::it`, `ottod`),
@@ -363,10 +363,24 @@ jobs:
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /*
-            !/marketing/
-            !/docs/reviews/
-            !/docs/testing/room-games/
+            /Cargo.toml
+            /Cargo.lock
+            /deny.toml
+            /.cargo/
+            /.config/
+            /rust-toolchain*
+            /crates/
+            /vendor/
+            /scripts/
+            /docs/contracts/
+            /ui/src/modules/workflows/triggerForm.ts
+            /ui/src/lib/sidebar.ts
+            /ui/src/lib/sidePane.ts
+            /ui/src/lib/uiCommands/
+            /ui/src/lib/telemetryRuntime.ts
+            /examples/ide-plugins/
+            /dev/jenkins-sandbox/
+            /.github/workflows/macos.yml
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@1.99.1
