@@ -201,8 +201,12 @@ debug = false
 opt-level = 2
 [profile.dev.package.argon2]
 opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2
 [profile.dev.package.ring]
 opt-level = 2
+[profile.dev.package.serde]
+opt-level = 1
 [profile.dev.package.serde_json]
 opt-level = 1
 

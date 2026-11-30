@@ -529,15 +529,15 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
 
-      # Run ottod's own unit/integration/doc tests right here after uploading the
+      # Run ottod's own unit/integration tests right here after uploading the
       # daemon artifact so E2E starts immediately and build-server-it compiles
       # ONLY otto-server's integration binaries (no multi-package --test clash).
-      - name: cargo nextest & doctests (ottod)
+      # ottod is a binary-only crate (no lib target), so there are no doctests.
+      - name: cargo nextest (ottod)
         if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_has_server_tests == 'true'
         run: |
           mkdir -p target/tmp
           cargo nextest run -p ottod --features otto-server/test-util --profile ci --no-fail-fast
-          cargo test -p ottod --doc --features otto-server/test-util
 
   build-crates-core:
     name: Build test archive · core crates
