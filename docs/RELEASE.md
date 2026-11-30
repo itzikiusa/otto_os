@@ -23,7 +23,7 @@ commit, and nothing reads or writes a cache.
 2. **build** (no secrets in this job: it runs the npm and cargo build).
    - The tag must equal the version in the root `Cargo.toml`,
      `apps/desktop/src-tauri/Cargo.toml` and `tauri.conf.json`.
-   - `README.md` must have a `### What's new in <X.Y.Z>` section. A candidate
+   - `CHANGELOG.md` must have a `### What's new in <X.Y.Z>` section. A candidate
      `X.Y.Z-rc.N` also needs its own `#### X.Y.Z-rc.N` part inside it, newest
      first: its release text and the update dialog show only that part (a
      final `X.Y.Z` shows the whole section). A missing part fails the build.
@@ -158,7 +158,7 @@ in his password manager. They never go into the repository.
 
 ### Releasing a version (one step)
 
-1. Bump the version and add `### What's new in <version>` to `README.md` in the
+1. Bump the version and add `### What's new in <version>` to `CHANGELOG.md` in the
    release PR, as usual (§0) — for a candidate, a `#### <version>` part at the
    top of that section with only what it adds. Merge it.
 2. Tag the merged commit and push the tag:

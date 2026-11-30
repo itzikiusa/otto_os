@@ -1,4 +1,4 @@
-"""release-manifest.py: version gate, README notes, latest.json (no network, no signing)."""
+"""release-manifest.py: version gate, CHANGELOG notes, latest.json (no network, no signing)."""
 import json
 from pathlib import Path
 import re
@@ -10,7 +10,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "packaging/release-manifest.py"
 
-README = """# Otto
+CHANGELOG = """# Changelog
 
 ### What's new in 0.5.4
 
@@ -42,7 +42,7 @@ class ReleaseManifest(unittest.TestCase):
         (root / "Cargo.toml").write_text(f'[workspace]\nmembers = []\n\n[workspace.package]\nversion = "{version}"\n')
         (root / "apps/desktop/src-tauri/Cargo.toml").write_text(f'[package]\nname = "otto-desktop"\nversion = "{desktop or version}"\n')
         (root / "apps/desktop/src-tauri/tauri.conf.json").write_text(json.dumps({"version": conf or version}))
-        (root / "README.md").write_text(README)
+        (root / "CHANGELOG.md").write_text(CHANGELOG)
 
     def test_version_gate_accepts_matching_tag_and_prints_version(self):
         with tempfile.TemporaryDirectory() as d:
