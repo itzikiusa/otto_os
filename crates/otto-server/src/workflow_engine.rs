@@ -116,7 +116,10 @@ const LOG_PERSIST_EVERY: Duration = Duration::from_millis(250);
 /// at once; this only covers a status flip that bypassed `request_cancel`.
 const CANCEL_SAFETY_TICKS: u32 = 15;
 /// A running node's cancel-poll tick (see [`CancelWatch`]).
+#[cfg(not(test))]
 const CANCEL_POLL: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const CANCEL_POLL: Duration = Duration::from_millis(80);
 
 /// What a running node's [`CancelWatch`] woke for.
 #[derive(Debug, PartialEq, Eq)]
