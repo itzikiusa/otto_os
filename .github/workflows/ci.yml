@@ -40,6 +40,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Match rust-toolchain.toml's pinned channel without triggering an on-the-fly
+  # `rustfmt`+`clippy` download (~6s) on non-lint Rust jobs that intentionally
+  # omit those components from dtolnay/rust-toolchain. Lint jobs install both
+  # components explicitly.
+  RUSTUP_TOOLCHAIN: '1.99.1'
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
