@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use otto_connections::{ConnectionsService, Spawner};
 use otto_core::api::{
@@ -34,6 +33,7 @@ use serde_json::Value;
 
 use crate::auth::{CurrentAuthContext, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{delete, get, patch, post, FastRouter};
 use crate::state::ServerCtx;
 use otto_core::cancel::{CancelGuard, CancelRegistryExt};
 // The review engine's pure core lives in otto-review. The four items other
@@ -78,7 +78,7 @@ pub(crate) use self::skill_staging::{stage_skill_packages_at, StagedSkillPackage
 /// Routes: POST /workspaces/{id}/orchestrate, .../orchestrate/execute, and the
 /// dedicated AI-free .../broadcast.
 pub fn orchestrator_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/workspaces/{id}/orchestrate", post(orchestrate))
         .route(
             "/workspaces/{id}/orchestrate/execute",
@@ -115,6 +115,7 @@ pub fn orchestrator_routes() -> Router<ServerCtx> {
             "/product/stories/{sid}/design/{aid}/blender-script",
             get(crate::design_blender::blender_script),
         )
+        .into_router()
 }
 
 async fn orchestrate(
@@ -381,7 +382,9 @@ pub(crate) use review_launch::run_review_for_branch;
 
 /// Routes: POST /workspaces/{id}/providers/update
 pub fn provider_routes() -> Router<ServerCtx> {
-    Router::new().route("/workspaces/{id}/providers/update", post(update_providers))
+    FastRouter::new()
+        .route("/workspaces/{id}/providers/update", post(update_providers))
+        .into_router()
 }
 
 async fn update_providers(
@@ -501,7 +504,9 @@ async fn browser_proxy_ticket(
 
 /// Authed API route that mints proxy tickets (mounted under `/api/v1`).
 pub fn browser_proxy_ticket_routes() -> Router<ServerCtx> {
-    Router::new().route("/browser/proxy-ticket", post(browser_proxy_ticket))
+    FastRouter::new()
+        .route("/browser/proxy-ticket", post(browser_proxy_ticket))
+        .into_router()
 }
 
 /// Body of `POST /connections/{id}/db/explain-with-agent`. The UI sends the
@@ -525,7 +530,7 @@ struct DbExplainReq {
 /// plus the file-backed **DB Assistant** turns (the connection-scoped half — the
 /// `q`-tool query route is a PUBLIC route in `routes/mod.rs`, assist-key authed).
 pub fn db_explorer_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route(
             "/connections/{id}/db/explain-with-agent",
             post(db_explain_with_agent),
@@ -540,8 +545,9 @@ pub fn db_explorer_routes() -> Router<ServerCtx> {
         )
         .route(
             "/connections/{id}/db/assist/{aid}",
-            axum::routing::delete(crate::db_assist::close),
+            delete(crate::db_assist::close),
         )
+        .into_router()
 }
 
 async fn db_explain_with_agent(
@@ -743,10 +749,12 @@ async fn inject_session(
 
 /// Routes for the inject-session endpoint.
 pub fn inject_session_routes() -> Router<ServerCtx> {
-    Router::new().route(
-        "/workspaces/{id}/product/stories/{sid}/inject-session",
-        post(inject_session),
-    )
+    FastRouter::new()
+        .route(
+            "/workspaces/{id}/product/stories/{sid}/inject-session",
+            post(inject_session),
+        )
+        .into_router()
 }
 
 // ---------------------------------------------------------------------------
@@ -821,10 +829,12 @@ async fn attach_product_story(
 
 /// Routes for the attach-product-story endpoint.
 pub fn attach_product_routes() -> Router<ServerCtx> {
-    Router::new().route(
-        "/sessions/{session_id}/attach-product",
-        post(attach_product_story),
-    )
+    FastRouter::new()
+        .route(
+            "/sessions/{session_id}/attach-product",
+            post(attach_product_story),
+        )
+        .into_router()
 }
 
 /// All module routers: `(api_extras, root_extras)` for [`crate::build_router`].

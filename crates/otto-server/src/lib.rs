@@ -34,6 +34,7 @@ pub mod design_scene3d;
 pub mod error;
 pub mod eval_lab_routes;
 pub mod eval_score;
+pub mod fast_routing;
 pub mod feature_guard;
 pub mod finding_agent;
 pub mod finding_context;
@@ -108,10 +109,11 @@ pub mod ws_events;
 pub mod ws_fanout;
 
 use axum::http::{header, HeaderValue, Method};
-use axum::routing::get;
 use axum::Router;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
+
+use crate::fast_routing::{get, FastRouter};
 
 pub use auth::{require_ws_role, CurrentUser};
 pub use error::{ApiError, ApiResult};
@@ -187,7 +189,7 @@ pub fn build_router_with_assets(
     let host_guard_state = host_guard::HostGuardState::new(ctx.pool.clone());
     let telemetry_ctx = ctx.telemetry.clone();
 
-    let mut app = Router::new()
+    let mut app = FastRouter::new()
         .route("/ws/events", get(ws_events::events_ws))
         .merge(rooms::ws_routes())
         .with_state(ctx)

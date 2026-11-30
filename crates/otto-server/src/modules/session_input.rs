@@ -263,10 +263,11 @@ pub(crate) fn delay_session_input(
 /// Routes: POST /sessions/{id}/input, POST /sessions/{id}/message,
 /// GET /sessions/{id}/wait
 pub fn session_input_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/sessions/{id}/input", post(send_input))
         .route("/sessions/{id}/message", post(session_message))
         .route("/sessions/{id}/wait", get(wait_session))
+        .into_router()
 }
 
 /// Longest a `/sessions/{id}/wait` call may block. Kept under the 30 s the

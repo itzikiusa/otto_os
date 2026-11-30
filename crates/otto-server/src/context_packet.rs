@@ -25,7 +25,6 @@
 //! or is a workspace admin (`require_session_owner_or_admin`).
 
 use axum::extract::{Path, State};
-use axum::routing::post;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,6 +35,7 @@ use otto_core::{Error, Id};
 
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{post, FastRouter};
 use crate::state::ServerCtx;
 
 // ---------------------------------------------------------------------------
@@ -206,7 +206,7 @@ async fn send(
 /// Routes for the context-packet endpoints. Merged into the protected API
 /// router via `module_routers` in `crates/otto-server/src/modules.rs`.
 pub fn context_packet_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route(
             "/workspaces/{wid}/agents/{sid}/context-packet/preview",
             post(preview),
@@ -215,4 +215,5 @@ pub fn context_packet_routes() -> Router<ServerCtx> {
             "/workspaces/{wid}/agents/{sid}/context-packet/send",
             post(send),
         )
+        .into_router()
 }

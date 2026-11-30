@@ -4,9 +4,10 @@
 use crate::{
     auth::{require_root, CurrentUser},
     error::{ApiError, ApiResult},
+    fast_routing::{post, FastRouter},
     state::ServerCtx,
 };
-use axum::{extract::State, routing::post, Json, Router};
+use axum::{extract::State, Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -663,7 +664,7 @@ pub struct RestoreRequest {
 }
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/state/git/status", post(repo_status))
         .route("/state/git/preview", post(preview))
         .route("/state/git/export", post(export))
@@ -671,6 +672,7 @@ pub fn routes() -> Router<ServerCtx> {
         .route("/state/git/sync", post(sync))
         .route("/state/git/restore/preview", post(restore_preview))
         .route("/state/git/restore", post(restore))
+        .into_router()
 }
 async fn build(ctx: &ServerCtx) -> ApiResult<Snapshot> {
     let archive = crate::state_archive::build_snapshot(

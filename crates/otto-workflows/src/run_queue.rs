@@ -293,8 +293,8 @@ const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(10);
 /// (redacted, bounded by [`ANNOUNCE_TIMEOUT`], failures logged at debug). The
 /// engine calls this right after a parked run gets its permit, BEFORE its
 /// first step, so the thread reads "Started" ahead of any step progress.
-pub async fn announce_dequeued<C: WorkflowCtx>(
-    ctx: &C,
+pub async fn announce_dequeued(
+    ctx: &dyn WorkflowCtx,
     workflow: &Workflow,
     run_id: &str,
     input: &Value,

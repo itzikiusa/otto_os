@@ -20,7 +20,6 @@
 use std::time::Duration;
 
 use axum::extract::{Path, State};
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 
@@ -33,11 +32,12 @@ use otto_state::FindingPatch;
 
 use crate::auth::{require_ws_role, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, post, FastRouter};
 use crate::finding_agent;
 use crate::state::ServerCtx;
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/findings/{id}", get(get_finding))
         .route("/findings/{id}/accept", post(accept))
         .route("/findings/{id}/waive", post(waive))
@@ -52,6 +52,7 @@ pub fn routes() -> Router<ServerCtx> {
         // E2E-only seed (handler 404s unless OTTO_E2E; policy-exempt).
         .route("/workspaces/{ws}/__e2e/review", post(e2e_seed_review))
         .route("/workspaces/{ws}/__e2e/findings", post(e2e_seed))
+        .into_router()
 }
 
 /// The provider used for agent-backed finding actions. Resolves through the

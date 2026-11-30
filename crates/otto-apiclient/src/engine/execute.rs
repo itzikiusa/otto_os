@@ -8,8 +8,8 @@ use super::*;
 /// unsafe method, `confirm_new_host` for a new or unbound host), then send,
 /// scrub every resolved secret and record history. The caller has checked
 /// the Editor role (`POST …/requests/{id}/execute`).
-pub async fn run_saved<C: ApiClientCtx>(
-    ctx: &C,
+pub async fn run_saved(
+    ctx: &dyn ApiClientCtx,
     wid: &Id,
     id: &Id,
     user: &User,
@@ -367,8 +367,8 @@ pub async fn run_saved<C: ApiClientCtx>(
 /// `headers` carries the caller attribution (`x-otto-agent`, session id) that
 /// history and the agent secret-scrubbing rules read; `auth` is the request's
 /// credential (an automation passes [`AuthContext::automation`]).
-pub async fn execute_service<C: ApiClientCtx>(
-    ctx: &C,
+pub async fn execute_service(
+    ctx: &dyn ApiClientCtx,
     wid: &Id,
     user: &User,
     auth: &AuthContext,

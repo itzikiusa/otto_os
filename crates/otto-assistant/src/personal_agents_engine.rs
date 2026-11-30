@@ -69,7 +69,7 @@ pub const MAX_ATTEMPTS: u32 = 3;
 /// Keep at most this many runs per agent; older runs (+ report files) are pruned.
 const KEEP_RUNS: i64 = 100;
 
-pub fn repo<C: AssistantCtx>(ctx: &C) -> PersonalAgentsRepo {
+pub fn repo(ctx: &dyn AssistantCtx) -> PersonalAgentsRepo {
     PersonalAgentsRepo::new(ctx.pool().clone())
 }
 
@@ -122,7 +122,7 @@ fn run_semaphore() -> &'static Arc<Semaphore> {
     })
 }
 
-fn emit<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent, run_id: &str, status: &str) {
+fn emit(ctx: &dyn AssistantCtx, agent: &PersonalAgent, run_id: &str, status: &str) {
     let _ = ctx.events().send(Event::PersonalAgentRunUpdated {
         workspace_id: agent.workspace_id.clone(),
         agent_id: agent.id.clone(),
@@ -134,7 +134,7 @@ fn emit<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent, run_id: &str, status: &
 /// Announce that an agent (`what` = "agent" | "schedules" | "deleted" |
 /// "delegations") changed, from whichever path changed it — the Personal
 /// Agents page refetches it (`personal_agent_changed`).
-pub fn emit_changed<C: AssistantCtx>(ctx: &C, workspace_id: &str, agent_id: &str, what: &str) {
+pub fn emit_changed(ctx: &dyn AssistantCtx, workspace_id: &str, agent_id: &str, what: &str) {
     let _ = ctx.events().send(Event::PersonalAgentChanged {
         workspace_id: workspace_id.to_string(),
         agent_id: agent_id.to_string(),
@@ -349,7 +349,7 @@ this file at the start of every run and updates it before finishing.\n"
 /// `<data_dir>/personal/<agent_id>` — the default persona workspace. Agent ids
 /// are daemon-generated ULIDs, but re-validate before the join so a hostile id
 /// fails closed instead of escaping the data dir.
-pub fn default_agent_dir<C: AssistantCtx>(ctx: &C, agent_id: &str) -> std::path::PathBuf {
+pub fn default_agent_dir(ctx: &dyn AssistantCtx, agent_id: &str) -> std::path::PathBuf {
     let id = otto_core::paths::safe_component(agent_id).unwrap_or("invalid");
     ctx.data_dir().join("personal").join(id)
 }
@@ -394,8 +394,8 @@ fn reject_linked_directory(dir: &std::path::Path) -> Result<()> {
 }
 
 /// Resolve without provisioning: read-only document endpoints never seed files.
-pub fn agent_directory<C: AssistantCtx>(
-    ctx: &C,
+pub fn agent_directory(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
 ) -> Result<std::path::PathBuf> {
     let dir = validate_agent_cwd(&agent.cwd)?.unwrap_or_else(|| default_agent_dir(ctx, &agent.id));
@@ -418,8 +418,8 @@ This context is maintained by the user; do not prune or rewrite it when updating
 /// Resolve + provision the agent's working directory: create it (and
 /// `memory/notes.md`, seeded once), then materialize `soul_md` into the cwd's
 /// CLAUDE.md/AGENTS.md (the swarm `provision` mechanism). Returns the cwd.
-pub async fn ensure_agent_workspace<C: AssistantCtx>(
-    ctx: &C,
+pub async fn ensure_agent_workspace(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
 ) -> Result<String> {
     // A custom slug (`claudework`) carries its CLI family's persona bundle —
@@ -562,7 +562,7 @@ pub fn render_identity(agent: &PersonalAgent) -> String {
 
 /// Its owner's OTHER enabled agents in the workspace, `(name, first line of
 /// persona)` — what the primary assistant routes to (never another member's).
-async fn specialists_of<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent) -> Vec<(String, String)> {
+async fn specialists_of(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Vec<(String, String)> {
     repo(ctx)
         .list_by_workspace(&agent.workspace_id)
         .await
@@ -601,7 +601,7 @@ pub struct RoomBrief {
 
 /// The rooms `agent` belongs to, with the other members' names. Best-effort:
 /// a read failure yields no rooms (the run must not fail over it).
-async fn agent_room_briefs<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent) -> Vec<RoomBrief> {
+async fn agent_room_briefs(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Vec<RoomBrief> {
     let rooms_repo = AgentRoomsRepo::new(ctx.pool().clone());
     let rooms = match rooms_repo.list_for_agent(&agent.id).await {
         Ok(r) if !r.is_empty() => r,
@@ -692,8 +692,8 @@ pub fn render_rooms(rooms: &[RoomBrief]) -> String {
 /// run row, executes a fresh session, writes + delivers the report, and (for
 /// `trigger == "schedule"`) advances the fired schedule's cursor. Returns the
 /// run id; the run row carries the outcome (`ok`/`error`).
-pub async fn run_agent<C: AssistantCtx>(
-    ctx: &C,
+pub async fn run_agent(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     schedule: Option<&PersonalAgentSchedule>,
     trigger: &str,
@@ -753,8 +753,8 @@ pub fn cancel_run(run_id: &str) -> bool {
 /// agent turn used to run inside the HTTP request, so the caller's timeout or
 /// a dropped request orphaned the run in `running`). 409 while a run of the
 /// agent is already in progress.
-pub async fn spawn_agent_run<C: AssistantCtx>(
-    ctx: &C,
+pub async fn spawn_agent_run(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     schedule: Option<&PersonalAgentSchedule>,
     trigger: &str,
@@ -778,7 +778,7 @@ pub async fn spawn_agent_run<C: AssistantCtx>(
     let (run, cancel) = open_agent_run(ctx, agent, schedule, trigger, &plan).await?;
     emit(ctx, agent, &run.id, "running");
     let (ctx2, agent2, schedule2, run_id, trigger2) = (
-        ctx.clone(),
+        ctx.clone_arc(),
         agent.clone(),
         schedule.cloned(),
         run.id.clone(),
@@ -787,7 +787,7 @@ pub async fn spawn_agent_run<C: AssistantCtx>(
     tokio::spawn(async move {
         let _guard = guard;
         let _ = complete_agent_run(
-            &ctx2,
+            ctx2.as_ref(),
             &agent2,
             schedule2.as_ref(),
             &run_id,
@@ -805,8 +805,8 @@ pub async fn spawn_agent_run<C: AssistantCtx>(
 /// `running` row at once — the Otto Assistant's delegation primitive
 /// (`assistant_delegate`: "Asked *Daily Recap*…"). Same 409-while-busy rule
 /// as [`spawn_agent_run`]; recorded as a `manual` run (no schedule cursor).
-pub async fn spawn_directive_run<C: AssistantCtx>(
-    ctx: &C,
+pub async fn spawn_directive_run(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     directive: &str,
 ) -> Result<PersonalAgentRun> {
@@ -831,7 +831,7 @@ pub async fn spawn_directive_run<C: AssistantCtx>(
     let (run, cancel) = open_agent_run(ctx, agent, None, "manual", &RunPlan::directed()).await?;
     emit(ctx, agent, &run.id, "running");
     let (ctx2, agent2, run_id, directive2) = (
-        ctx.clone(),
+        ctx.clone_arc(),
         agent.clone(),
         run.id.clone(),
         directive.to_string(),
@@ -839,7 +839,7 @@ pub async fn spawn_directive_run<C: AssistantCtx>(
     tokio::spawn(async move {
         let _guard = guard;
         let _ = complete_agent_run(
-            &ctx2,
+            ctx2.as_ref(),
             &agent2,
             None,
             &run_id,
@@ -858,8 +858,8 @@ pub async fn spawn_directive_run<C: AssistantCtx>(
 /// only (never delivered), capped at the agent's `max_minutes`. Same
 /// one-run-per-agent rule; the goal's `last_run_at` is stamped at start so the
 /// round-robin moves on even if the run fails.
-pub async fn spawn_proactive_run<C: AssistantCtx>(
-    ctx: &C,
+pub async fn spawn_proactive_run(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     goal_id: &str,
 ) -> Result<PersonalAgentRun> {
@@ -874,8 +874,8 @@ pub async fn spawn_proactive_run<C: AssistantCtx>(
 /// the row is marked so it does not spend the daily budget. A session means
 /// the turn may have started: the stamp stays and the run is not replayed.
 /// Manual "Work on it now" passes no supervisor and does not take this path.
-pub(crate) async fn launch_proactive<C: AssistantCtx>(
-    ctx: &C,
+pub(crate) async fn launch_proactive(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     goal_id: &str,
     supervisor: Option<&CancelSignal>,
@@ -907,7 +907,7 @@ pub(crate) async fn launch_proactive<C: AssistantCtx>(
     }
     let plan = RunPlan::proactive(goal.clone(), cfg.proactive.max_minutes);
     let (run, cancel) = open_agent_run(ctx, agent, None, "proactive", &plan).await?;
-    let (ctx2, agent2, run_id) = (ctx.clone(), agent.clone(), run.id.clone());
+    let (ctx2, agent2, run_id) = (ctx.clone_arc(), agent.clone(), run.id.clone());
     let directive = proactive_directive(&goal.text);
     if supervisor_stopped(supervisor) {
         // No session has been opened. Restore the pre-admit stamp only while
@@ -952,7 +952,7 @@ pub(crate) async fn launch_proactive<C: AssistantCtx>(
     tokio::spawn(async move {
         let _guard = guard;
         let _ = complete_agent_run(
-            &ctx2,
+            ctx2.as_ref(),
             &agent2,
             None,
             &run_id,
@@ -972,8 +972,8 @@ pub(crate) async fn launch_proactive<C: AssistantCtx>(
 /// so a `once` schedule stays unfired and a recurring schedule stays due for
 /// the same occurrence. No session is started and the occurrence is not replayed
 /// from this path.
-pub(crate) async fn run_agent_after_supervisor<C: AssistantCtx>(
-    ctx: &C,
+pub(crate) async fn run_agent_after_supervisor(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     schedule: &PersonalAgentSchedule,
     supervisor: &CancelSignal,
@@ -1013,8 +1013,8 @@ fn supervisor_stopped(supervisor: Option<&CancelSignal>) -> bool {
 }
 
 /// Open the run row (`running`). The caller announces it after any supervisor check.
-async fn open_agent_run<C: AssistantCtx>(
-    ctx: &C,
+async fn open_agent_run(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     schedule: Option<&PersonalAgentSchedule>,
     trigger: &str,
@@ -1039,8 +1039,8 @@ async fn open_agent_run<C: AssistantCtx>(
 /// Execute an opened run to completion and settle it (+ the schedule cursor
 /// for a scheduled run). Returns the run id.
 #[allow(clippy::too_many_arguments)] // cancellation registration precedes publishing the running row
-async fn complete_agent_run<C: AssistantCtx>(
-    ctx: &C,
+async fn complete_agent_run(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     schedule: Option<&PersonalAgentSchedule>,
     run_id: &str,
@@ -1127,7 +1127,7 @@ async fn complete_agent_run<C: AssistantCtx>(
             let rel = report_rel(&agent.id, now);
             let abs = ctx.data_dir().join("personal").join(&rel);
             let (report_path, report_rel_opt, report_error) =
-                saved_report(C::write_report(&abs, &out.report).await, &abs, rel);
+                saved_report(ctx.write_report(&abs, &out.report).await, &abs, rel);
             if let Some(e) = &report_error {
                 warn!(agent = %agent.id, "personal agent: {e}");
             }
@@ -1142,7 +1142,7 @@ async fn complete_agent_run<C: AssistantCtx>(
 
             // Notify only on meaningful change (always on for personal agents —
             // the report also always lands on the agent page regardless).
-            let hash = destination_report_hash(&destination, &C::report_hash(&out.report));
+            let hash = destination_report_hash(&destination, &ctx.report_hash(&out.report));
             let unchanged = repo
                 .last_ok_report_hash(&agent.id, &run_id)
                 .await
@@ -1150,7 +1150,7 @@ async fn complete_agent_run<C: AssistantCtx>(
                 .flatten()
                 .is_some_and(|prev| {
                     content_hash_for_destination(&destination, &prev)
-                        .is_some_and(|hash| C::report_hash_matches(hash, &out.report))
+                        .is_some_and(|hash| ctx.report_hash_matches(hash, &out.report))
                 });
             // Proactive findings go to the agent's feed only — never outward.
             let (delivered, derr, skipped) = if unchanged || plan.mode == "proactive" {
@@ -1225,13 +1225,13 @@ async fn complete_agent_run<C: AssistantCtx>(
 /// Notification-center notice for an unattended agent run (review 08 · N1):
 /// once per failure streak (a failed run or a failed delivery); a clean run
 /// ends the streak. Clicking it opens the agent's Runs tab.
-async fn agent_notice<C: AssistantCtx>(
-    ctx: &C,
+async fn agent_notice(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     error: Option<&str>,
     delivery_error: Option<&str>,
 ) {
-    let key = C::run_streak_key("personal_agent", &agent.id);
+    let key = ctx.run_streak_key("personal_agent", &agent.id);
     let (title, body) = match (error, delivery_error) {
         (Some(e), _) => (format!("{}’s run failed", agent.name), e.to_string()),
         (None, Some(d)) => (
@@ -1239,7 +1239,7 @@ async fn agent_notice<C: AssistantCtx>(
             d.to_string(),
         ),
         (None, None) => {
-            C::clear_run_streak(&key);
+            ctx.clear_run_streak(&key);
             return;
         }
     };
@@ -1313,8 +1313,8 @@ fn served_for(schedule: &PersonalAgentSchedule, now: DateTime<Utc>) -> DateTime<
 /// Advance the fired schedule's cursor on completion — only for scheduled
 /// triggers, and only that schedule's (per-schedule cursor), anchored to
 /// `served` (the scheduled occurrence time) rather than completion time.
-async fn advance_cursor<C: AssistantCtx>(
-    ctx: &C,
+async fn advance_cursor(
+    ctx: &dyn AssistantCtx,
     schedule: Option<&PersonalAgentSchedule>,
     trigger: &str,
     served: DateTime<Utc>,
@@ -1323,7 +1323,12 @@ async fn advance_cursor<C: AssistantCtx>(
         return;
     }
     let Some(s) = schedule else { return };
-    let next = C::cadence_next_run(&s.schedule, served, &s.timezone).map(|d| d.to_rfc3339());
+    let next = otto_core::cadence::next_run(
+        &s.schedule,
+        served,
+        otto_core::cadence::task_tz(&s.timezone),
+    )
+    .map(|d| d.to_rfc3339());
     settle_cursor_with_retry(&repo(ctx), s, &served.to_rfc3339(), next.as_deref()).await;
 }
 
@@ -1399,8 +1404,8 @@ struct ExecOutcome {
 /// headless stub (no real CLI). Otherwise every run is a **fresh, real,
 /// openable session** of the agent's pinned provider, retried up to
 /// [`MAX_ATTEMPTS`] times, capturing the Markdown report the agent writes.
-async fn execute_agent<C: AssistantCtx>(
-    ctx: &C,
+async fn execute_agent(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     run_id: &str,
     directive: &str,
@@ -1428,7 +1433,7 @@ async fn execute_agent<C: AssistantCtx>(
             .orchestrator()
             .run_agent(&prompt, &cwd, model, RUN_NO_PROGRESS)
             .await?;
-        let summary = C::extract_summary(&report);
+        let summary = ctx.extract_summary(&report);
         return Ok(ExecOutcome {
             report,
             summary,
@@ -1453,7 +1458,7 @@ async fn execute_agent<C: AssistantCtx>(
                 .orchestrator()
                 .run_agent_background("personal_agent", &prompt, &cwd, model, RUN_NO_PROGRESS)
                 .await?;
-            let summary = C::extract_summary(&report);
+            let summary = ctx.extract_summary(&report);
             return Ok(ExecOutcome {
                 report,
                 summary,
@@ -1483,7 +1488,7 @@ async fn execute_agent<C: AssistantCtx>(
     if report.trim().is_empty() {
         return Err(Error::Internal("agent produced an empty report".into()));
     }
-    let summary = C::extract_summary(&report);
+    let summary = ctx.extract_summary(&report);
     Ok(ExecOutcome {
         report,
         summary,
@@ -1496,7 +1501,7 @@ async fn execute_agent<C: AssistantCtx>(
 /// every run, so normally one or two are past it).
 const PRUNE_SCAN: i64 = 50;
 
-async fn prune<C: AssistantCtx>(ctx: &C, agent_id: &str) {
+async fn prune(ctx: &dyn AssistantCtx, agent_id: &str) {
     let repo = repo(ctx);
     // Read BEFORE the rows go: the run row is all that ties a run to the
     // Threads thread it opened.

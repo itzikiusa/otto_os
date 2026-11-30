@@ -7,7 +7,7 @@ use otto_review::triage;
 
 /// Routes under /api/v1 for PR review agents (PR + local).
 pub fn pr_review_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route(
             "/repos/{id}/prs/{number}/review",
             post(start_review).get(get_review),
@@ -61,6 +61,7 @@ pub fn pr_review_routes() -> Router<ServerCtx> {
         // PR-keyed twin of the row above: the merge modal asks by (repo, PR)
         // and gets the same numbers whether or not a review run exists.
         .route("/repos/{id}/prs/{number}/readiness", get(get_pr_readiness))
+        .into_router()
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,7 +1214,7 @@ pub(crate) async fn delete_repo_review_config(
 /// Routes for PR review agent configuration (global config, named presets,
 /// and the per-repo binding).
 pub fn review_config_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route(
             "/settings/pr-review",
             get(get_review_config).put(put_review_config),
@@ -1228,6 +1229,7 @@ pub fn review_config_routes() -> Router<ServerCtx> {
                 .put(put_repo_review_config)
                 .delete(delete_repo_review_config),
         )
+        .into_router()
 }
 
 // ---------------------------------------------------------------------------

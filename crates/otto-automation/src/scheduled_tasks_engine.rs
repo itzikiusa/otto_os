@@ -281,7 +281,7 @@ pub fn in_flight() -> &'static InFlightSet {
     SET.get_or_init(InFlightSet::default)
 }
 
-fn emit(ctx: &impl AutomationCtx, task: &ScheduledTask, run_id: &str, status: &str) {
+fn emit(ctx: &dyn AutomationCtx, task: &ScheduledTask, run_id: &str, status: &str) {
     let _ = ctx.events().send(Event::ScheduledTaskRunUpdated {
         workspace_id: task.workspace_id.clone(),
         task_id: task.id.clone(),
@@ -294,7 +294,7 @@ fn emit(ctx: &impl AutomationCtx, task: &ScheduledTask, run_id: &str, status: &s
 /// report, and (for `trigger == "schedule"`) advances the cursor. Returns the run
 /// id; the run row carries the outcome (`ok`/`error`) so a manual caller can poll.
 pub async fn run_task(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
     trigger: &str,
 ) -> Result<String> {
@@ -312,7 +312,7 @@ pub async fn run_task(
 /// This path does not start the agent, shell, or workflow hand-off, and it
 /// does not replay one.
 pub async fn run_task_after_supervisor(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
     supervisor: &otto_core::cancel_signal::CancelSignal,
 ) -> Result<String> {
@@ -362,7 +362,7 @@ fn served_for(task: &ScheduledTask, now: DateTime<Utc>) -> DateTime<Utc> {
 /// Refuses (409) while another run of the task — manual or scheduled — is
 /// still in flight.
 pub async fn spawn_run(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
     trigger: &str,
 ) -> Result<ScheduledTaskRun> {
@@ -388,7 +388,7 @@ pub async fn spawn_run(
     // for a row that said running (S3-12).
     let cancel = run_cancels().register(&run.id);
     let (ctx2, task2, run_id, trigger2) = (
-        ctx.clone(),
+        ctx.clone_arc(),
         task.clone(),
         run.id.clone(),
         trigger.to_string(),
@@ -396,7 +396,7 @@ pub async fn spawn_run(
     tokio::spawn(async move {
         // Held until the run settles, so the scheduler skips this task meanwhile.
         let _guard = guard;
-        let _ = complete_run(&ctx2, &task2, &run_id, &trigger2, cancel).await;
+        let _ = complete_run(ctx2.as_ref(), &task2, &run_id, &trigger2, cancel).await;
     });
     Ok(run)
 }
@@ -407,7 +407,7 @@ pub async fn spawn_run(
 /// including disable-enable and retime-away-back transitions.
 #[doc(hidden)] // otto-server admission tests drive the boundary directly
 pub async fn open_run(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
     trigger: &str,
 ) -> Result<ScheduledTaskRun> {
@@ -419,7 +419,7 @@ pub async fn open_run(
 /// Execute an opened run to completion and settle its row (+ the cursor for
 /// a scheduled run). Returns the run id.
 async fn complete_run(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
     run_id: &str,
     trigger: &str,
@@ -444,7 +444,7 @@ async fn complete_run(
 /// workflow waiter ([`resume_workflow_handoff`]) settles through the same
 /// report / delivery / cursor path as a live run.
 async fn complete_run_with(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
     run_id: &str,
     trigger: &str,
@@ -700,7 +700,7 @@ pub async fn settle_schedule(
 /// first failed run (or failed delivery) of a streak notices once; a clean run
 /// ends the streak. Clicking it opens the task's runs.
 async fn task_notice(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
     run_id: &str,
     error: Option<&str>,
@@ -732,7 +732,7 @@ async fn task_notice(
 /// A user stopped the run: kill the agent session it drove and cancel the
 /// workflow run it handed off to (both recorded on the run row as they
 /// started). The execution future itself was already dropped by the caller.
-async fn stop_run(ctx: &impl AutomationCtx, run_id: &str) -> ExecFailure {
+async fn stop_run(ctx: &dyn AutomationCtx, run_id: &str) -> ExecFailure {
     let row = match ctx.scheduled_tasks().cancel_handoff(run_id).await {
         Ok(row) => Some(row),
         Err(error) => {
@@ -829,7 +829,7 @@ fn failure_finish(
 /// Dispatch a task by kind/provider: a handed-off workflow, a shell command, or
 /// (the default) an agent run.
 async fn execute(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
     run_id: &str,
     cancel: otto_core::cancel_signal::CancelSignal,
@@ -844,7 +844,7 @@ async fn execute(
 }
 
 /// Build the wrapped + skill-composed prompt for an agent run.
-fn build_prompt(ctx: &impl AutomationCtx, task: &ScheduledTask) -> String {
+fn build_prompt(ctx: &dyn AutomationCtx, task: &ScheduledTask) -> String {
     let wrapped = wrap_prompt(&task.name, &task.prompt);
     match task.skill.as_deref().filter(|s| !s.is_empty()) {
         Some(skill) => ctx.compose_skill_prompt(skill, &wrapped),
@@ -855,7 +855,7 @@ fn build_prompt(ctx: &impl AutomationCtx, task: &ScheduledTask) -> String {
 /// `<data_dir>/scheduled/<task_id>` — the per-task working area. Task ids are
 /// daemon-generated ULIDs, but re-validate before the join so a hostile id
 /// fails closed to a never-existing name instead of escaping the data dir.
-fn task_data_dir(ctx: &impl AutomationCtx, task_id: &str) -> std::path::PathBuf {
+fn task_data_dir(ctx: &dyn AutomationCtx, task_id: &str) -> std::path::PathBuf {
     let id = otto_core::paths::safe_component(task_id).unwrap_or("invalid");
     ctx.data_dir().join("scheduled").join(id)
 }
@@ -865,7 +865,7 @@ fn task_data_dir(ctx: &impl AutomationCtx, task_id: &str) -> std::path::PathBuf 
 /// task's provider (claude/codex/agy/custom), retried up to `1 + max_retries`
 /// times, capturing the Markdown report the agent writes to a file.
 async fn execute_agent(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
     run_id: &str,
     cancel: otto_core::cancel_signal::CancelSignal,
@@ -951,7 +951,7 @@ async fn execute_agent(
             max_attempts,
             &RETRY_BACKOFF,
             Some(&recovery_cancel),
-            |_attempt| {
+            Box::new(|_attempt| {
                 let captured = captured_sid.clone();
                 let attempts = attempts.clone();
                 let ws = ws.clone();
@@ -959,14 +959,14 @@ async fn execute_agent(
                 let cwd = cwd.clone();
                 let augmented = augmented.clone();
                 let out_path = out_path.clone();
-                async move {
+                crate::box_fut(async move {
                     attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     run_one_agent_session(
                         ctx, &ws, &owner, task, run_id, &cwd, &augmented, &out_path, &captured,
                     )
                     .await
-                }
-            },
+                })
+            }),
         )
         .await;
     // The watcher already read the report into `outcome`; the scratch file
@@ -1028,7 +1028,7 @@ async fn execute_agent(
 /// prompt, and watch for the report file. Mirrors the PR-review agent path.
 #[allow(clippy::too_many_arguments)]
 async fn run_one_agent_session(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     ws: &otto_core::domain::Workspace,
     owner: &str,
     task: &ScheduledTask,
@@ -1090,14 +1090,14 @@ async fn run_one_agent_session(
         STUCK_IDLE,
         scheduled_report_transcript_ok(),
         None,
-        |_st| async {},
+        Box::new(|_st| crate::box_fut(async {})),
     )
     .await
 }
 
 /// Run a `provider == "shell"` task: execute the prompt as a shell command in the
 /// resolved cwd, capturing stdout/stderr + exit code as the Markdown report.
-async fn execute_shell(ctx: &impl AutomationCtx, task: &ScheduledTask) -> ExecResult {
+async fn execute_shell(ctx: &dyn AutomationCtx, task: &ScheduledTask) -> ExecResult {
     let _permit = acquire_run_permit().await?;
     let cwd = resolve_cwd(ctx, task, &_permit).await?;
     // The `process_sandbox` setting covers `shell` by default: a scheduled
@@ -1335,7 +1335,7 @@ fn kill_process_group(_pid: Option<u32>) {}
 /// Hand off to a workflow: launch a [`WorkflowRun`], wait (bounded) for it to
 /// reach a terminal state, and summarise the node statuses as the report.
 async fn execute_workflow(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
     sched_run_id: &str,
 ) -> ExecResult {
@@ -1450,12 +1450,12 @@ fn claim_workflow_handoff(
 /// boot recovery resumed the workflow itself. Spawns and returns at once (boot
 /// must not block); the run settles through the normal completion path —
 /// report, delivery, cursor — and a Stop still cancels the workflow.
-pub fn resume_workflow_handoff(ctx: &impl AutomationCtx, run: ScheduledTaskRun) {
+pub fn resume_workflow_handoff(ctx: &dyn AutomationCtx, run: ScheduledTaskRun) {
     let Some((wf_run_id, guard, cancel)) = claim_workflow_handoff(in_flight(), run_cancels(), &run)
     else {
         return;
     };
-    let ctx = ctx.clone();
+    let ctx = ctx.clone_arc();
     tokio::spawn(async move {
         let _guard = guard;
         let repo = ctx.scheduled_tasks();
@@ -1487,7 +1487,7 @@ pub fn resume_workflow_handoff(ctx: &impl AutomationCtx, run: ScheduledTaskRun) 
         };
         info!(run = %run.id, workflow_run = %wf_run_id, "scheduled task: re-attached workflow hand-off after restart");
         let wait = wait_workflow_outcome(&wf_repo, ctx.events(), &name, wf_run_id);
-        let _ = complete_run_with(&ctx, &task, &run.id, &run.trigger, cancel, wait).await;
+        let _ = complete_run_with(ctx.as_ref(), &task, &run.id, &run.trigger, cancel, wait).await;
     });
 }
 
@@ -1580,7 +1580,7 @@ async fn wait_workflow_outcome(
 /// a security boundary — a coding agent can read/write anywhere the daemon user
 /// can; the worktree isolates the *git working tree*, not the filesystem.
 async fn resolve_cwd(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
     _permit: &RunPermit,
 ) -> Result<String> {
@@ -1642,7 +1642,7 @@ fn plan_cwd(sandbox: &str, base_dir_present: bool) -> CwdPlan {
 /// worktree path, or `None` if `repo_path` isn't a git repo / the add failed (the
 /// caller then falls back to running in `repo_path` directly).
 async fn make_worktree(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
     repo_path: &str,
 ) -> Option<String> {
@@ -1769,7 +1769,7 @@ fn workflow_report(name: &str, run: &otto_core::workflows::WorkflowRun) -> Strin
     body
 }
 
-async fn prune(ctx: &impl AutomationCtx, task_id: &str) {
+async fn prune(ctx: &dyn AutomationCtx, task_id: &str) {
     if let Ok(old) = ctx.scheduled_tasks().prune_runs(task_id, KEEP_RUNS).await {
         for p in old {
             let _ = tokio::fs::remove_file(&p).await;
@@ -1784,7 +1784,7 @@ async fn prune(ctx: &impl AutomationCtx, task_id: &str) {
 /// Deliver the report to the task's destination via the shared helper.
 /// Returns `(delivered, error?)`.
 async fn deliver(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
     summary: &str,
     report: &str,

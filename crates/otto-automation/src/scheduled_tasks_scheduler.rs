@@ -31,6 +31,7 @@
 //! hand-off (`workflow_run_id` set) is reattached, not reaped, and is not
 //! replayed from here.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -48,6 +49,10 @@ const SCAN: Duration = Duration::from_secs(60);
 /// Start the supervisor. Returns its cancel signal; `cancel()` stops the loop at once
 /// (mirrors the swarm / workflow-trigger / cli-update schedulers).
 pub fn start(ctx: impl AutomationCtx) -> CancelSignal {
+    start_erased(Arc::new(ctx))
+}
+
+fn start_erased(ctx: Arc<dyn AutomationCtx>) -> CancelSignal {
     let cancel = CancelSignal::new();
     tokio::spawn(supervise(ctx, cancel.clone()));
     cancel
@@ -63,7 +68,7 @@ pub fn start(ctx: impl AutomationCtx) -> CancelSignal {
 /// survives the restart, so its waiter is re-attached (in the background —
 /// this stays a pair of DB statements on the boot path) and the run records
 /// the workflow's real outcome (S3-303).
-pub async fn reap_interrupted(ctx: &impl AutomationCtx) {
+pub async fn reap_interrupted(ctx: &dyn AutomationCtx) {
     match ctx.scheduled_tasks().reap_running().await {
         Ok(n) if n > 0 => info!("scheduled tasks: reaped {n} interrupted run(s) on startup"),
         Ok(_) => {}
@@ -79,12 +84,12 @@ pub async fn reap_interrupted(ctx: &impl AutomationCtx) {
     }
 }
 
-async fn supervise(ctx: impl AutomationCtx, cancel: CancelSignal) {
+async fn supervise(ctx: Arc<dyn AutomationCtx>, cancel: CancelSignal) {
     loop {
         if cancel.is_cancelled() {
             return;
         }
-        if let Err(e) = tick(&ctx, &cancel).await {
+        if let Err(e) = tick(ctx.as_ref(), &cancel).await {
             warn!("scheduled tasks scheduler tick: {e}");
         }
         // One timer per scan; cancel() wakes it (no 500 ms polling slices).
@@ -99,7 +104,7 @@ fn launch_after_await(cancel: &CancelSignal) -> bool {
     crate::cancel_signal::supervisor_may_launch(cancel)
 }
 
-async fn tick(ctx: &impl AutomationCtx, cancel: &CancelSignal) -> otto_core::Result<()> {
+async fn tick(ctx: &dyn AutomationCtx, cancel: &CancelSignal) -> otto_core::Result<()> {
     if let Err(e) = ctx.security_scan_tick().await {
         warn!("project security scheduler tick: {e}");
     }
@@ -142,12 +147,12 @@ async fn tick(ctx: &impl AutomationCtx, cancel: &CancelSignal) -> otto_core::Res
         }
 
         debug!(task = %task.id, "scheduled tasks: firing due task");
-        let ctx2 = ctx.clone();
+        let ctx2 = ctx.clone_arc();
         let supervisor = cancel.clone();
         tokio::spawn(async move {
             // The guard clears the in-flight entry on drop — including on panic.
             let _guard = guard;
-            let _ = run_task_after_supervisor(&ctx2, &task, &supervisor).await;
+            let _ = run_task_after_supervisor(ctx2.as_ref(), &task, &supervisor).await;
         });
     }
     Ok(())

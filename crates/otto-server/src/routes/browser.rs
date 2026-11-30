@@ -20,7 +20,6 @@
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -35,10 +34,11 @@ use otto_state::{BrowserAnnotation, BrowserTab, NewBrowserAnnotation, NewBrowser
 use crate::auth::{require_ws_role, CurrentUser};
 use crate::browser_login_throttle;
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, patch, post, FastRouter};
 use crate::state::ServerCtx;
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route(
             "/workspaces/{wid}/browser/tabs",
             get(list_tabs).post(create_tab),
@@ -71,6 +71,7 @@ pub fn routes() -> Router<ServerCtx> {
         )
         .route("/browser/credentials/{id}/reveal", post(reveal_credential))
         .route("/workspaces/{wid}/browser/login", post(login_credential))
+        .into_router()
 }
 
 // ---------------------------------------------------------------------------

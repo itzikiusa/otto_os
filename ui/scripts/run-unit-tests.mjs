@@ -10,7 +10,7 @@
 // `npm run test:unit -- unit/foo.test.ts` continues to work unchanged.
 
 import { spawn } from 'node:child_process';
-import { readdirSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,8 +18,9 @@ import { fileURLToPath } from 'node:url';
 const UI_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const EXTRA_ARGS = process.argv.slice(2);
 
-/** Files that mutate `globalThis` / `Date.now` at top-level import time and
- *  therefore need default per-file process isolation. Keep minimal. */
+/** Files that mutate shared globals / module singletons and need per-file
+ *  process isolation. Any file referencing `globalThis`, reassigning
+ *  `Date.now`, or touching `process.env` is also isolated automatically below. */
 const ISOLATED_FILES = new Set([
   'unit/relClock.test.ts',
   'unit/ideRustClippySetting.test.ts',
@@ -27,11 +28,19 @@ const ISOLATED_FILES = new Set([
   'unit/mdSingleParse.test.ts',
 ]);
 
+const AUTO_ISOLATE_RE = /\bglobalThis\b|\bDate\.now\s*=|\bprocess\.env\b/;
+
 /** Timer-heavy file (~5 s wall, <1 s CPU) run in its own concurrent slot so it
  *  overlaps with the batched workers instead of extending a worker's tail. */
 const DEDICATED_FILES = new Set([
   'unit/uiCommandsIde.test.ts',
 ]);
+
+function needsIsolation(relFile) {
+  if (ISOLATED_FILES.has(relFile)) return true;
+  const src = readFileSync(join(UI_ROOT, relFile), 'utf8');
+  return AUTO_ISOLATE_RE.test(src);
+}
 
 function discoverTests(relDir) {
   const absDir = join(UI_ROOT, relDir);
@@ -113,12 +122,13 @@ async function runAll() {
   const pure = [];
 
   for (const file of allFiles) {
-    if (ISOLATED_FILES.has(file)) isolated.push(file);
+    if (needsIsolation(file)) isolated.push(file);
     else if (DEDICATED_FILES.has(file)) dedicated.push(file);
     else pure.push(file);
   }
 
-  const workerCount = Math.max(1, Math.min(availableParallelism(), 6, pure.length || 1));
+  const maxWorkers = Number(process.env.OTTO_UNIT_WORKERS) || availableParallelism();
+  const workerCount = Math.max(1, Math.min(maxWorkers, 6, pure.length || 1));
   const batches = Array.from({ length: workerCount }, () => []);
   pure.forEach((file, idx) => batches[idx % workerCount].push(file));
 

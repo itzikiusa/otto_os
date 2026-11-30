@@ -50,8 +50,8 @@ fn contains_review(kind: &str, params: &Value) -> bool {
 /// The caller has already authorized access to `previous` (workspace Editor
 /// for HTTP; an exact origin-workspace/channel/chat/thread match for chat).
 /// Atomic idle admission avoids duplicate re-reviews from repeated clicks.
-pub async fn start<C: WorkflowCtx>(
-    ctx: &C,
+pub async fn start(
+    ctx: &dyn WorkflowCtx,
     previous: &WorkflowRun,
     started_by: Option<&Id>,
     from_chat: bool,

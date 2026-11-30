@@ -262,8 +262,8 @@ pub fn check_note_by(is_person: bool, sets_note: bool) -> Result<()> {
 /// from its row). Otherwise a person approves an edit of an already-outward
 /// routine or task, the call replays bound to the agent's session, and the
 /// route refuses it (F15).
-pub async fn governed_call_is_person_only<C: AssistantCtx>(
-    ctx: &C,
+pub async fn governed_call_is_person_only(
+    ctx: &dyn AssistantCtx,
     bare: &str,
     args: &Value,
 ) -> bool {
@@ -320,9 +320,9 @@ fn planned_schedules(req: &CreateReq, tpl: Option<&Value>) -> Vec<ScheduleIn> {
     }
 }
 
-/// Validate a schedule against the cadence rules (`C::cadence_validate`).
-fn check_schedule<C: AssistantCtx>(s: &ScheduleIn) -> Result<()> {
-    C::cadence_validate(&s.schedule)?;
+/// Validate a schedule against the cadence rules (`otto_core::cadence::validate`).
+fn check_schedule(s: &ScheduleIn) -> Result<()> {
+    otto_core::cadence::validate(&s.schedule)?;
     check_timezone(s.timezone.as_deref().unwrap_or(""))?;
     check_permission(s.permission.as_deref())
 }
@@ -333,7 +333,15 @@ pub async fn add_schedule<C: AssistantCtx>(
     agent_id: &str,
     s: ScheduleIn,
 ) -> Result<PersonalAgentSchedule> {
-    check_schedule::<C>(&s)?;
+    add_schedule_inner(repo, agent_id, s).await
+}
+
+pub(crate) async fn add_schedule_inner(
+    repo: &PersonalAgentsRepo,
+    agent_id: &str,
+    s: ScheduleIn,
+) -> Result<PersonalAgentSchedule> {
+    check_schedule(&s)?;
     let timezone = s
         .timezone
         .filter(|t| !t.trim().is_empty())
@@ -351,7 +359,7 @@ pub async fn add_schedule<C: AssistantCtx>(
             s.permission.as_deref().unwrap_or("directed"),
         )
         .await?;
-    refresh_next_run::<C>(repo, &schedule).await;
+    refresh_next_run_inner(repo, &schedule).await;
     repo.get_schedule(&schedule.id).await
 }
 
@@ -360,7 +368,16 @@ pub async fn refresh_next_run<C: AssistantCtx>(
     repo: &PersonalAgentsRepo,
     s: &PersonalAgentSchedule,
 ) {
-    let next = C::cadence_next_run(&s.schedule, Utc::now(), &s.timezone).map(|d| d.to_rfc3339());
+    refresh_next_run_inner(repo, s).await
+}
+
+pub(crate) async fn refresh_next_run_inner(repo: &PersonalAgentsRepo, s: &PersonalAgentSchedule) {
+    let next = otto_core::cadence::next_run(
+        &s.schedule,
+        Utc::now(),
+        otto_core::cadence::task_tz(&s.timezone),
+    )
+    .map(|d| d.to_rfc3339());
     let _ = repo
         .set_schedule_runtime(&s.id, None, next.as_deref())
         .await;
@@ -473,8 +490,8 @@ pub async fn check_update(
 /// then "main agent". Everything is validated BEFORE the agent row exists, so
 /// a bad cadence never leaves a half-made agent. Returns the agent with its
 /// `schedules` (and `primary`) added.
-pub async fn create<C: AssistantCtx>(
-    ctx: &C,
+pub async fn create(
+    ctx: &dyn AssistantCtx,
     ws: &str,
     owner: &str,
     req: CreateReq,
@@ -518,7 +535,7 @@ pub async fn create<C: AssistantCtx>(
     }
     let schedules = planned_schedules(&req, tpl.as_ref());
     for s in &schedules {
-        check_schedule::<C>(s)?;
+        check_schedule(s)?;
     }
     let repo = pa_engine::repo(ctx);
     check_name_free(&repo, ws, Some(owner), &name, None).await?;
@@ -542,7 +559,7 @@ pub async fn create<C: AssistantCtx>(
         .await?;
     let mut made = Vec::new();
     for s in schedules {
-        made.push(add_schedule::<C>(&repo, &agent.id, s).await?);
+        made.push(add_schedule_inner(&repo, &agent.id, s).await?);
     }
     // A template may make its agent the main agent (`main-agent`); an
     // explicit `primary` wins.

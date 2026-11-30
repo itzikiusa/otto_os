@@ -43,7 +43,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, Query, State};
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use otto_core::domain::{User, Workspace, WorkspaceRole};
 use otto_core::{Error, Id};
@@ -53,6 +52,7 @@ use tracing::warn;
 
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, post, FastRouter};
 use crate::state::ServerCtx;
 
 mod authors;
@@ -572,7 +572,7 @@ fn finish_run(reg: &RunRegistry, run_id: &str, state: &str, error: Option<String
 // ---------------------------------------------------------------------------
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route(
             "/workspaces/{ws}/vault/vaults/{id}/docs-agents/run",
             post(start_run),
@@ -616,6 +616,7 @@ pub fn routes() -> Router<ServerCtx> {
             "/vault/docs-agents/runs/{run_id}/review/rounds/{iteration}/revision/retry",
             post(retry_revision),
         )
+        .into_router()
 }
 
 // ---------------------------------------------------------------------------

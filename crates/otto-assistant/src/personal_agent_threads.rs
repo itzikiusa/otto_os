@@ -53,7 +53,7 @@ pub fn thread_provider(provider: &str) -> Option<RuntimeProvider> {
 }
 
 /// `<agent dir>/<run>.report.md` — where a run's agent writes its report.
-pub fn report_path<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent, run_id: &str) -> PathBuf {
+pub fn report_path(ctx: &dyn AssistantCtx, agent: &PersonalAgent, run_id: &str) -> PathBuf {
     let run_name = otto_core::paths::safe_component(run_id).unwrap_or("invalid");
     pa_engine::default_agent_dir(ctx, &agent.id).join(format!("{run_name}.report.md"))
 }
@@ -90,8 +90,8 @@ fn model_of(agent: &PersonalAgent) -> Option<String> {
 /// Run a personal agent's fresh visible session: a Threads thread for a
 /// runtime provider, else a terminal session. `Err` only for setup failures
 /// before the session (e.g. the workspace is gone).
-pub async fn run_agent_session<C: AssistantCtx>(
-    ctx: &C,
+pub async fn run_agent_session(
+    ctx: &dyn AssistantCtx,
     run: AgentSessionRun<'_>,
 ) -> Result<AgentSessionOutcome> {
     match thread_provider(&run.agent.provider) {
@@ -109,8 +109,8 @@ fn failed(session_id: Option<String>, reason: String) -> AgentSessionOutcome {
     }
 }
 
-async fn run_thread<C: AssistantCtx>(
-    ctx: &C,
+async fn run_thread(
+    ctx: &dyn AssistantCtx,
     run: AgentSessionRun<'_>,
     provider: RuntimeProvider,
 ) -> Result<AgentSessionOutcome> {
@@ -128,7 +128,7 @@ async fn run_thread<C: AssistantCtx>(
         let _ = tokio::fs::create_dir_all(p).await;
     }
     let _ = std::fs::remove_file(&out_path);
-    let augmented = C::augment_report_prompt(prompt, &out_path.to_string_lossy());
+    let augmented = ctx.augment_report_prompt(prompt, &out_path.to_string_lossy());
     let req = CreateRuntimeSessionReq {
         title_auto: false,
         provider: Some(provider),
@@ -147,7 +147,7 @@ async fn run_thread<C: AssistantCtx>(
     // Creation finishes even if the run future is canceled: it publishes the
     // thread id on the run row, then closes the thread when Stop won first.
     let (ctx2, owner2, ws2, run2, stopped) = (
-        ctx.clone(),
+        ctx.clone_arc(),
         owner.to_string(),
         agent.workspace_id.clone(),
         run_id.to_string(),
@@ -156,7 +156,10 @@ async fn run_thread<C: AssistantCtx>(
     let creation = tokio::spawn(async move {
         let rt = ctx2.agent_runtime();
         let s = rt.create(&owner2, &ws2, req).await?;
-        if let Err(e) = pa_engine::repo(&ctx2).set_run_session(&run2, &s.id).await {
+        if let Err(e) = pa_engine::repo(ctx2.as_ref())
+            .set_run_session(&run2, &s.id)
+            .await
+        {
             let _ = rt.close(&s.id).await;
             return Err(e);
         }
@@ -198,8 +201,8 @@ async fn run_thread<C: AssistantCtx>(
 /// its last answer. `Err(reason)` when the agent could not start, the run was
 /// stopped, it ended with nothing to report, or it made no progress for
 /// [`RUN_NO_PROGRESS`] (background work it started is not "no progress").
-async fn drive_turn<C: AssistantCtx>(
-    ctx: &C,
+async fn drive_turn(
+    ctx: &dyn AssistantCtx,
     id: &Id,
     prompt: &str,
     out_path: &std::path::Path,
@@ -245,7 +248,7 @@ fn report(
 
 /// Stop a run's session (Stop / the proactive budget): close its thread, or
 /// kill its terminal session.
-pub async fn stop_run_session<C: AssistantCtx>(ctx: &C, sid: &str) -> Result<()> {
+pub async fn stop_run_session(ctx: &dyn AssistantCtx, sid: &str) -> Result<()> {
     let id: Id = sid.to_string();
     match ctx.agent_runtime().get(&id).await {
         Ok(t) if t.status == RuntimeSessionStatus::Closed => Ok(()),
@@ -269,8 +272,8 @@ pub struct ChatThread {
 /// `Ok(None)` = the agent's provider is not a thread provider, or the
 /// workspace needs what threads cannot do yet (the caller opens a terminal
 /// chat). The caller serialises per agent.
-pub async fn chat_thread<C: AssistantCtx>(
-    ctx: &C,
+pub async fn chat_thread(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     user_id: &str,
 ) -> Result<Option<ChatThread>> {
@@ -388,7 +391,7 @@ pub async fn chat_thread<C: AssistantCtx>(
 }
 
 /// Close `agent`'s pinned chat (Reset): its thread, or its terminal session.
-pub async fn close_chat<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent) {
+pub async fn close_chat(ctx: &dyn AssistantCtx, agent: &PersonalAgent) {
     if let Some(sid) = agent.chat_session_id.as_deref().filter(|s| !s.is_empty()) {
         let _ = stop_run_session(ctx, sid).await;
     }

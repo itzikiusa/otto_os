@@ -65,6 +65,7 @@ NON_RUST_PREFIXES = (
 )
 
 CLICKHOUSE_CRATES = frozenset({"otto-usage", "otto-server"})
+SERVER_CRATES = frozenset({"otto-server", "ottod"})
 
 
 def _collect_dep_names(table: dict[str, Any], known: set[str]) -> set[str]:
@@ -116,22 +117,61 @@ def load_workspace_graph(root: Path = ROOT) -> tuple[dict[str, str], dict[str, s
     return dirs, rdeps
 
 
+def _split_outputs(
+    rust_all: bool,
+    pkgs_sorted: list[str],
+    all_crate_names: list[str],
+) -> dict[str, Any]:
+    if rust_all:
+        crates_pkgs = [p for p in all_crate_names if p not in SERVER_CRATES]
+        server_pkgs = [p for p in all_crate_names if p in SERVER_CRATES]
+        return {
+            "rust_all": True,
+            "rust_packages": [],
+            "rust_cargo_args": "--workspace",
+            "rust_crates_packages": crates_pkgs,
+            "rust_crates_args": "--workspace --exclude otto-server --exclude ottod",
+            "rust_has_crates": True,
+            "rust_server_packages": server_pkgs,
+            "rust_server_args": " ".join(f"-p {p}" for p in server_pkgs) or "-p otto-server -p ottod",
+            "rust_has_server_tests": True,
+            "rust_has_clickhouse": True,
+            "rust_has_usage_ch": True,
+            "rust_has_server_ch": True,
+            "rust_has_otto_pty": True,
+            "rust_has_otto_server": True,
+        }
+    crates_pkgs = [p for p in pkgs_sorted if p not in SERVER_CRATES]
+    server_pkgs = [p for p in pkgs_sorted if p in SERVER_CRATES]
+    closure = set(pkgs_sorted)
+    return {
+        "rust_all": False,
+        "rust_packages": pkgs_sorted,
+        "rust_cargo_args": " ".join(f"-p {p}" for p in pkgs_sorted),
+        "rust_crates_packages": crates_pkgs,
+        "rust_crates_args": " ".join(f"-p {p}" for p in crates_pkgs),
+        "rust_has_crates": bool(crates_pkgs),
+        "rust_server_packages": server_pkgs,
+        "rust_server_args": " ".join(f"-p {p}" for p in server_pkgs),
+        "rust_has_server_tests": bool(server_pkgs),
+        "rust_has_clickhouse": bool(closure & CLICKHOUSE_CRATES),
+        "rust_has_usage_ch": "otto-usage" in closure,
+        "rust_has_server_ch": "otto-server" in closure,
+        "rust_has_otto_pty": "otto-pty" in closure,
+        "rust_has_otto_server": "otto-server" in closure,
+    }
+
+
 def compute_scope(
     changed_paths: list[str],
     dirs: dict[str, str],
     rdeps: dict[str, set[str]],
     force_all: bool = False,
 ) -> dict[str, Any]:
+    all_names = sorted(dirs)
     paths = [p.strip() for p in changed_paths if p.strip()]
     if force_all or not paths or any(p.startswith(FULL_WORKSPACE_PREFIXES) for p in paths):
-        return {
-            "rust_all": True,
-            "rust_packages": [],
-            "rust_cargo_args": "--workspace",
-            "rust_has_clickhouse": True,
-            "rust_has_otto_pty": True,
-            "rust_has_otto_server": True,
-        }
+        return _split_outputs(True, [], all_names)
 
     seeds: set[str] = set()
     for p in paths:
@@ -158,24 +198,10 @@ def compute_scope(
             continue
 
         # Unknown path outside known non-Rust prefixes: fail open to full workspace.
-        return {
-            "rust_all": True,
-            "rust_packages": [],
-            "rust_cargo_args": "--workspace",
-            "rust_has_clickhouse": True,
-            "rust_has_otto_pty": True,
-            "rust_has_otto_server": True,
-        }
+        return _split_outputs(True, [], all_names)
 
     if not seeds:
-        return {
-            "rust_all": True,
-            "rust_packages": [],
-            "rust_cargo_args": "--workspace",
-            "rust_has_clickhouse": True,
-            "rust_has_otto_pty": True,
-            "rust_has_otto_server": True,
-        }
+        return _split_outputs(True, [], all_names)
 
     closure: set[str] = set(seeds)
     todo = sorted(seeds)
@@ -188,40 +214,29 @@ def compute_scope(
 
     # If the closure already covers almost the whole workspace (>= 80%), just use --workspace.
     if len(closure) >= max(1, int(len(dirs) * 0.8)):
-        return {
-            "rust_all": True,
-            "rust_packages": [],
-            "rust_cargo_args": "--workspace",
-            "rust_has_clickhouse": True,
-            "rust_has_otto_pty": True,
-            "rust_has_otto_server": True,
-        }
+        return _split_outputs(True, [], all_names)
 
-    pkgs_sorted = sorted(closure)
-    cargo_args = " ".join(f"-p {p}" for p in pkgs_sorted)
-    return {
-        "rust_all": False,
-        "rust_packages": pkgs_sorted,
-        "rust_cargo_args": cargo_args,
-        "rust_has_clickhouse": bool(closure & CLICKHOUSE_CRATES),
-        "rust_has_otto_pty": "otto-pty" in closure,
-        "rust_has_otto_server": "otto-server" in closure,
-    }
+    return _split_outputs(False, sorted(closure), all_names)
 
 
 def main(argv: list[str]) -> int:
     force_all = "--all" in argv
     paths = [] if force_all else sys.stdin.read().splitlines()
-    if force_all:
-        scope = compute_scope([], {}, {}, force_all=True)
-    else:
-        dirs, rdeps = load_workspace_graph()
-        scope = compute_scope(paths, dirs, rdeps, force_all=False)
+    dirs, rdeps = load_workspace_graph()
+    scope = compute_scope(paths, dirs, rdeps, force_all=force_all)
 
     print(f"rust_all={'true' if scope['rust_all'] else 'false'}")
     print(f"rust_packages={' '.join(scope['rust_packages'])}")
     print(f"rust_cargo_args={scope['rust_cargo_args']}")
+    print(f"rust_crates_packages={' '.join(scope['rust_crates_packages'])}")
+    print(f"rust_crates_args={scope['rust_crates_args']}")
+    print(f"rust_has_crates={'true' if scope['rust_has_crates'] else 'false'}")
+    print(f"rust_server_packages={' '.join(scope['rust_server_packages'])}")
+    print(f"rust_server_args={scope['rust_server_args']}")
+    print(f"rust_has_server_tests={'true' if scope['rust_has_server_tests'] else 'false'}")
     print(f"rust_has_clickhouse={'true' if scope['rust_has_clickhouse'] else 'false'}")
+    print(f"rust_has_usage_ch={'true' if scope['rust_has_usage_ch'] else 'false'}")
+    print(f"rust_has_server_ch={'true' if scope['rust_has_server_ch'] else 'false'}")
     print(f"rust_has_otto_pty={'true' if scope['rust_has_otto_pty'] else 'false'}")
     print(f"rust_has_otto_server={'true' if scope['rust_has_otto_server'] else 'false'}")
     return 0

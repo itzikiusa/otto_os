@@ -14,10 +14,14 @@
 //! returned handle also aborts the run in progress.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
+
+type BoxedFut = Pin<Box<dyn Future<Output = ()> + Send>>;
+type BoxedLoop = Box<dyn Fn() -> BoxedFut + Send + 'static>;
 
 /// Delay before the first restart.
 pub const BACKOFF_START: Duration = Duration::from_secs(1);
@@ -48,7 +52,8 @@ where
     F: Fn(S) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    tokio::spawn(supervise(name, state, run, backoff))
+    let factory: BoxedLoop = Box::new(move || -> BoxedFut { Box::pin(run(state.clone())) });
+    tokio::spawn(supervise(name, factory, backoff))
 }
 
 /// Aborts the run in progress when the supervisor itself is dropped/aborted.
@@ -60,16 +65,11 @@ impl Drop for Child {
     }
 }
 
-async fn supervise<S, F, Fut>(name: &'static str, state: S, run: F, delay: fn(u32) -> Duration)
-where
-    S: Clone + Send + 'static,
-    F: Fn(S) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
-{
+async fn supervise(name: &'static str, run: BoxedLoop, delay: fn(u32) -> Duration) {
     let mut consecutive = 0u32;
     loop {
         let started = tokio::time::Instant::now();
-        let mut child = Child(tokio::spawn(run(state.clone())));
+        let mut child = Child(tokio::spawn(run()));
         let err = match (&mut child.0).await {
             Ok(()) => return,
             Err(e) if e.is_cancelled() => return,
@@ -121,14 +121,17 @@ mod tests {
     async fn a_panicking_loop_is_restarted_and_counted() {
         let runs = Arc::new(AtomicU32::new(0));
         let before = restarts();
+        let runs_loop = Arc::clone(&runs);
         let sup = tokio::spawn(supervise(
             "test-panics-twice",
-            Arc::clone(&runs),
-            |runs: Arc<AtomicU32>| async move {
-                if runs.fetch_add(1, Ordering::SeqCst) < 2 {
-                    panic!("boom");
-                }
-            },
+            Box::new(move || -> BoxedFut {
+                let runs = Arc::clone(&runs_loop);
+                Box::pin(async move {
+                    if runs.fetch_add(1, Ordering::SeqCst) < 2 {
+                        panic!("boom");
+                    }
+                })
+            }),
             fast,
         ));
         tokio::time::timeout(Duration::from_secs(5), sup)
@@ -142,12 +145,15 @@ mod tests {
     #[tokio::test]
     async fn a_loop_that_returns_is_not_restarted() {
         let runs = Arc::new(AtomicU32::new(0));
+        let runs_loop = Arc::clone(&runs);
         let sup = tokio::spawn(supervise(
             "test-returns",
-            Arc::clone(&runs),
-            |runs: Arc<AtomicU32>| async move {
-                runs.fetch_add(1, Ordering::SeqCst);
-            },
+            Box::new(move || -> BoxedFut {
+                let runs = Arc::clone(&runs_loop);
+                Box::pin(async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                })
+            }),
             fast,
         ));
         tokio::time::timeout(Duration::from_secs(5), sup)

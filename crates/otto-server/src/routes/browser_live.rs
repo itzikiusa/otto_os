@@ -27,7 +27,6 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -50,11 +49,12 @@ use otto_state::{AuditRepo, BrowserTab, GrantsRepo, NewApproval, NewAuditEntry, 
 
 use crate::auth::{require_ws_role, CurrentUser};
 use crate::error::ApiError;
+use crate::fast_routing::{get, post, put, FastRouter};
 use crate::state::ServerCtx;
 
 /// `/api/v1` routes (bearer-authenticated, feature-guarded).
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/browser/live/status", get(status))
         .route("/browser/live/settings", put(put_settings))
         .route("/browser/live/install", post(install))
@@ -67,11 +67,12 @@ pub fn routes() -> Router<ServerCtx> {
         .route("/browser/tabs/{id}/live/control", post(control_live))
         .route("/browser/tabs/{id}/live/screenshot", post(screenshot_live))
         .route("/browser/tabs/{id}/live/emulate", post(emulate_live))
+        .into_router()
 }
 
 /// Root-mounted viewer WebSocket (self-authenticating).
 pub fn ws_router(ctx: ServerCtx) -> Router {
-    Router::new()
+    FastRouter::new()
         .route("/ws/browser/{tab_id}/live", get(live_ws))
         .with_state(ctx)
 }

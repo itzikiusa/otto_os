@@ -1018,6 +1018,9 @@ fn clear_skip_markers(ctx: &ServerCtx, run_id: &str) {
 /// subsystem that already live there (event triggers) reach the server
 /// through these handles only.
 impl otto_workflows::WorkflowCtx for ServerCtx {
+    fn clone_arc(&self) -> std::sync::Arc<dyn otto_workflows::WorkflowCtx> {
+        std::sync::Arc::new(self.clone())
+    }
     fn pool(&self) -> &otto_state::DbPool {
         &self.pool
     }
@@ -1046,20 +1049,25 @@ impl otto_workflows::WorkflowCtx for ServerCtx {
             s.insert(skip_marker_key(run_id, node_id));
         }
     }
-    async fn check_run_location(
-        &self,
-        ws: &Workspace,
-        input: &Value,
-    ) -> std::result::Result<(), String> {
-        ensure_run_location(self, ws, input)
-            .await
-            .map_err(|e| match e {
-                otto_core::Error::Invalid(m) => m,
-                other => other.to_string(),
-            })
+    fn check_run_location<'a>(
+        &'a self,
+        ws: &'a Workspace,
+        input: &'a Value,
+    ) -> otto_workflows::BoxFut<'a, std::result::Result<(), String>> {
+        Box::pin(async move {
+            ensure_run_location(self, ws, input)
+                .await
+                .map_err(|e| match e {
+                    otto_core::Error::Invalid(m) => m,
+                    other => other.to_string(),
+                })
+        })
     }
-    async fn origin_names(&self, input: &Value) -> otto_channels::slack_names::OriginNames {
-        crate::origin_names::for_input(self, input).await
+    fn origin_names<'a>(
+        &'a self,
+        input: &'a Value,
+    ) -> otto_workflows::BoxFut<'a, otto_channels::slack_names::OriginNames> {
+        Box::pin(crate::origin_names::for_input(self, input))
     }
 }
 

@@ -81,9 +81,9 @@ pub trait ChatSink: Send + Sync {
 }
 
 /// The daemon's [`ChatSink`]: the structured runtime behind `ctx`.
-pub struct RuntimeSink<'c, C: AssistantCtx>(pub &'c C);
+pub struct RuntimeSink<'c>(pub &'c dyn AssistantCtx);
 
-impl<C: AssistantCtx> ChatSink for RuntimeSink<'_, C> {
+impl ChatSink for RuntimeSink<'_> {
     fn status<'a>(&'a self, id: &'a Id) -> BoxFut<'a, Result<RuntimeSessionStatus>> {
         Box::pin(async move { self.0.agent_runtime().get(id).await.map(|s| s.status) })
     }
@@ -304,7 +304,7 @@ pub fn run_post(run: &PersonalAgentRun, label: &str, report: Option<&str>) -> Po
 /// The owner's chat thread with `agent` (reopened or created when needed),
 /// or `None` when the agent has no owner or no Threads chat (a terminal
 /// provider). Serialised with the chat route.
-pub async fn owner_chat<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent) -> Result<Option<Id>> {
+pub async fn owner_chat(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Result<Option<Id>> {
     let Some(owner) = agent.created_by.as_deref().filter(|o| !o.is_empty()) else {
         return Ok(None);
     };
@@ -321,14 +321,14 @@ pub async fn owner_chat<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent) -> Resu
 
 /// Post a finished run's result into its agent's chat — in the background,
 /// best-effort (a run never fails over its chat post).
-pub fn post_run_result<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent, run_id: &str) {
+pub fn post_run_result(ctx: &dyn AssistantCtx, agent: &PersonalAgent, run_id: &str) {
     // The offline E2E stub has no real agent CLI to answer a chat turn.
     if otto_core::e2e::isolated() {
         return;
     }
-    let (ctx, agent, run_id) = (ctx.clone(), agent.clone(), run_id.to_string());
+    let (ctx, agent, run_id) = (ctx.clone_arc(), agent.clone(), run_id.to_string());
     tokio::spawn(async move {
-        let repo = crate::personal_agents_engine::repo(&ctx);
+        let repo = crate::personal_agents_engine::repo(ctx.as_ref());
         let Ok(run) = repo.get_run(&run_id).await else {
             return;
         };
@@ -349,7 +349,7 @@ pub fn post_run_result<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent, run_id: 
             Some(p) => tokio::fs::read_to_string(p).await.ok(),
             None => None,
         };
-        let chat = match owner_chat(&ctx, &agent).await {
+        let chat = match owner_chat(ctx.as_ref(), &agent).await {
             Ok(Some(c)) => c,
             Ok(None) => return,
             Err(e) => {
@@ -358,7 +358,7 @@ pub fn post_run_result<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent, run_id: 
             }
         };
         if let Err(e) = deliver(
-            &RuntimeSink(&ctx),
+            &RuntimeSink(ctx.as_ref()),
             &chat,
             &run_post(&run, &label, report.as_deref()),
             BUSY_WAIT,

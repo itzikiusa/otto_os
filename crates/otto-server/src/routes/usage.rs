@@ -406,8 +406,8 @@ pub async fn metrics(
 
 /// The read-only usage routes (`protected_routes` is at its size limit).
 pub fn read_routes() -> axum::Router<ServerCtx> {
-    use axum::routing::{get, post, put};
-    axum::Router::new()
+    use crate::fast_routing::{get, post, put, FastRouter};
+    FastRouter::new()
         .route("/usage/status", get(status))
         .route("/usage/summary", get(summary))
         .route("/usage/by-kind", get(by_kind))
@@ -416,6 +416,7 @@ pub fn read_routes() -> axum::Router<ServerCtx> {
         .route("/usage/limits", get(limits))
         .route("/usage/limits/claude-check", put(limits_claude_check))
         .route("/usage/limits/claude-check/run", post(limits_claude_run))
+        .into_router()
 }
 
 fn active_limit_providers(

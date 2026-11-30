@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path as AxPath, Query as AxQuery, State};
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use otto_core::api::{
     CreateSessionReq, EvalTarget, ImplDiffResp, LibrarySkill, PromoteSkillReq, RateIterationReq,
@@ -34,6 +33,7 @@ use otto_state::{NewNotice, SkillEvalsRepo};
 
 use crate::auth::{require_root, require_ws_role, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, post, FastRouter};
 use crate::state::ServerCtx;
 
 /// Per-run cancellation flags, keyed by eval id. A running eval checks its flag
@@ -3254,7 +3254,7 @@ async fn resolve_repo_for_cwd(ctx: &ServerCtx, ws_id: &str, cwd: &str) -> Option
 
 /// Routes under /api/v1 for the Skills Evaluator.
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route(
             "/workspaces/{id}/skill-evaluations",
             post(start_eval).get(list_evals),
@@ -3288,6 +3288,7 @@ pub fn routes() -> Router<ServerCtx> {
             post(retry_validation),
         )
         .route("/settings/skill-eval", get(get_config).put(put_config))
+        .into_router()
 }
 
 #[cfg(test)]

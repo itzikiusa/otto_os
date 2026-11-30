@@ -22,7 +22,6 @@ use axum::body::Body;
 use axum::extract::{Path as AxPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
@@ -33,6 +32,7 @@ use otto_state::{NewPlugin, PluginRecord, PluginsRepo};
 
 use crate::auth::{require_root, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{any, delete, get, post, FastRouter};
 use crate::state::ServerCtx;
 
 // ===========================================================================
@@ -670,7 +670,7 @@ fn free_port() -> Option<u16> {
 /// API routes (mounted under `/api/v1`, behind auth + feature-guard):
 /// public list, the slug-gated reverse proxy, and the admin management surface.
 pub fn api_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/plugins", get(list_enabled))
         .route("/plugins/{slug}/restart", post(restart_plugin))
         .route("/plugins/{slug}/logs", get(plugin_logs))
@@ -681,12 +681,13 @@ pub fn api_routes() -> Router<ServerCtx> {
         .route("/plugin-admin/{slug}/enable", post(enable))
         .route("/plugin-admin/{slug}/disable", post(disable))
         .route("/plugin-admin/{slug}", delete(remove))
+        .into_router()
 }
 
 /// Scoped host API (merged into the PUBLIC routes — sidecar-token auth, NOT user
 /// auth). Each handler validates the `OTTO_PLUGIN_TOKEN` bearer.
 pub fn host_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/plugin-host/repos", get(host_repos))
         .route("/plugin-host/jira/accounts", get(host_jira_accounts))
         .route("/plugin-host/jira/credentials", get(host_jira_credentials))
@@ -699,11 +700,12 @@ pub fn host_routes() -> Router<ServerCtx> {
             get(host_prs),
         )
         .route("/plugin-host/repos/{id}/prs/{number}/diff", get(host_prs))
+        .into_router()
 }
 
 /// Root-mounted iframe asset server: `/plugins/{slug}/ui/{*path}` (public static).
 pub fn asset_router(ctx: ServerCtx) -> Router {
-    Router::new()
+    FastRouter::new()
         .route("/plugins/{slug}/ui", get(asset))
         // The iframe loads `…/ui/` (trailing slash, so relative asset URLs
         // resolve under it). `{*path}` does not match an empty tail in axum,

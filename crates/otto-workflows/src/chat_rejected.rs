@@ -70,8 +70,8 @@ async fn named_workflow(repo: &WorkflowsRepo, workspace_id: &str, text: &str) ->
 
 /// Record a dropped message from a not-admitted sender against the trigger(s)
 /// it was meant for. Best-effort; never replies.
-pub async fn note<C: WorkflowCtx>(
-    ctx: &C,
+pub async fn note(
+    ctx: &dyn WorkflowCtx,
     workspace_id: &str,
     channel: &str,
     chat: &str,
@@ -151,8 +151,8 @@ fn without_thread(spec: &Value) -> Value {
 
 /// The once-a-day System notice (one row per trigger, refreshed in place via
 /// its source key). Says who and where — never the message text.
-async fn notify<C: WorkflowCtx>(
-    ctx: &C,
+async fn notify(
+    ctx: &dyn WorkflowCtx,
     workspace_id: &str,
     channel: &str,
     user: &str,
@@ -273,6 +273,9 @@ mod tests {
     }
 
     impl WorkflowCtx for Ctx {
+        fn clone_arc(&self) -> std::sync::Arc<dyn WorkflowCtx> {
+            std::sync::Arc::new(self.clone())
+        }
         fn pool(&self) -> &otto_state::DbPool {
             &self.pool
         }
@@ -304,12 +307,12 @@ mod tests {
             panic!("a dropped sender must never start a run");
         }
         fn request_skip_current(&self, _run_id: &str, _node_id: &str) {}
-        async fn check_run_location(
-            &self,
-            _ws: &otto_core::domain::Workspace,
-            _input: &Value,
-        ) -> Result<(), String> {
-            Ok(())
+        fn check_run_location<'a>(
+            &'a self,
+            _ws: &'a otto_core::domain::Workspace,
+            _input: &'a Value,
+        ) -> crate::BoxFut<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
         }
     }
 

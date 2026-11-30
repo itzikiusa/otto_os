@@ -7,8 +7,8 @@ use super::*;
 ///
 /// `confirm_allowed` is `false` for a managed agent credential, which can
 /// never confirm a new-host secret send (`request.confirm_new_host`).
-pub async fn prepare_stream<C: ApiClientCtx>(
-    ctx: &C,
+pub async fn prepare_stream(
+    ctx: &dyn ApiClientCtx,
     wid: &Id,
     request: &ExecuteApiReq,
     actor: &Id,

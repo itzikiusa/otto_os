@@ -3,12 +3,12 @@
 use crate::{
     auth::{require_root, CurrentUser},
     error::{ApiError, ApiResult},
+    fast_routing::{get, post, FastRouter},
     state::ServerCtx,
 };
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue},
-    routing::{get, post},
     Json, Router,
 };
 use otto_connections::conn_export::{self, ExportFormat, ExportResult};
@@ -16,9 +16,10 @@ use otto_core::{Error, Id};
 use serde::{Deserialize, Serialize};
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/state/connections/export/formats", get(export_formats))
         .route("/state/connections/export", post(export_connections))
+        .into_router()
 }
 
 #[derive(Deserialize)]

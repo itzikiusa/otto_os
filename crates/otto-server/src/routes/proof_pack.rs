@@ -10,7 +10,6 @@
 //! (GET=View, POST=Edit).
 
 use axum::extract::{Path, State};
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 
@@ -23,16 +22,18 @@ use otto_state::memory::{NewMemory, Scope};
 
 use crate::auth::{require_ws_role, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, post, FastRouter};
 use crate::routes::findings::actor_label;
 use crate::state::ServerCtx;
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/reviews/{review_id}/proof-pack", get(get_proof_pack))
         .route(
             "/reviews/{review_id}/proof-pack/export",
             post(export_proof_pack),
         )
+        .into_router()
 }
 
 /// Resolve a review's workspace id (for the role check) via its repo.

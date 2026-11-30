@@ -238,10 +238,11 @@ debug = false
 # invalidates the whole release cache — the FIRST deploy after this commit
 # rebuilds everything (slower once), subsequent ones are faster.
 [profile.release]
-# opt-level = 2 cuts LLVM release codegen time and peak RAM significantly on
-# 7 GiB macOS CI runners (avoiding swap thrashing) while keeping daemon runtime
-# performance virtually identical; hot terminal-emulation crates stay at -O3.
-opt-level = 2
+# opt-level = 1 cuts 100% cold LLVM release codegen CPU and peak RAM roughly in
+# half on 3-vCPU / 7 GiB macOS release runners (eliminating swap thrashing)
+# while keeping daemon runtime snappy; CPU-hot terminal, crypto, compression,
+# SQLite, JSON, regex, and async runtime crates stay at -O2/-O3 below.
+opt-level = 1
 lto = false
 # Keep the symbol table (a few MB): ottod's panic hook force-captures a
 # backtrace, and a fully stripped binary symbolizes every frame to a bare
@@ -252,6 +253,30 @@ strip = "debuginfo"
 opt-level = 3
 [profile.release.package.vt100]
 opt-level = 3
+[profile.release.package.libsqlite3-sys]
+opt-level = 2
+[profile.release.package.argon2]
+opt-level = 2
+[profile.release.package.ring]
+opt-level = 2
+[profile.release.package.aws-lc-sys]
+opt-level = 2
+[profile.release.package.aws-lc-rs]
+opt-level = 2
+[profile.release.package.zstd-sys]
+opt-level = 2
+[profile.release.package.libz-sys]
+opt-level = 2
+[profile.release.package.flate2]
+opt-level = 2
+[profile.release.package.serde_json]
+opt-level = 2
+[profile.release.package.tokio]
+opt-level = 2
+[profile.release.package.sqlx-sqlite]
+opt-level = 2
+[profile.release.package.regex-automata]
+opt-level = 2
 
 # Vendored vt100 fork (upstream 0.18.1): reflow-on-resize, full-width
 # reflowable scrollback replay, compact shared scrollback rows + runtime cap.

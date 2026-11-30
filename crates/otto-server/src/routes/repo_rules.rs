@@ -10,7 +10,6 @@
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 
@@ -19,14 +18,16 @@ use otto_core::finding::RepoRule;
 
 use crate::auth::{require_ws_role, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{delete, get, post, FastRouter};
 use crate::finding_context::apply_repo_rules_to_context;
 use crate::state::ServerCtx;
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/workspaces/{ws}/repo-rules", get(list))
         .route("/repo-rules/{id}/toggle", post(toggle))
         .route("/repo-rules/{id}", delete(remove))
+        .into_router()
 }
 
 /// `GET /workspaces/{ws}/repo-rules` — all repo rules for the workspace.

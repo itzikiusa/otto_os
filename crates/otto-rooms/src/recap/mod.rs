@@ -112,7 +112,7 @@ impl Drop for Capture {
     }
 }
 /// The recap archive store under `<data dir>/room-recaps`, opened once.
-pub async fn store<C: RoomsCtx>(ctx: &C) -> Result<Arc<Store>> {
+pub async fn store(ctx: &dyn RoomsCtx) -> Result<Arc<Store>> {
     let root = ctx.data_dir().join("room-recaps");
     ctx.rooms()
         .recaps
@@ -125,7 +125,7 @@ pub async fn store<C: RoomsCtx>(ctx: &C) -> Result<Arc<Store>> {
         .cloned()
 }
 /// The caller's own archive (`owner` must match), else not found.
-pub async fn get_archive<C: RoomsCtx>(ctx: &C, id: &str, owner: &str) -> Result<Arc<Archive>> {
+pub async fn get_archive(ctx: &dyn RoomsCtx, id: &str, owner: &str) -> Result<Arc<Archive>> {
     let store = store(ctx).await?;
     let id = id.to_owned();
     let owner = owner.to_owned();

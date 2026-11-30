@@ -74,9 +74,23 @@ class AffectedCratesTests(unittest.TestCase):
         self.assertFalse(s["rust_all"])
         self.assertEqual(s["rust_packages"], ["otto-git", "otto-server", "ottod"])
         self.assertEqual(s["rust_cargo_args"], "-p otto-git -p otto-server -p ottod")
+        self.assertEqual(s["rust_crates_args"], "-p otto-git")
+        self.assertTrue(s["rust_has_crates"])
+        self.assertEqual(s["rust_server_args"], "-p otto-server -p ottod")
+        self.assertTrue(s["rust_has_server_tests"])
         self.assertTrue(s["rust_has_clickhouse"])
+        self.assertFalse(s["rust_has_usage_ch"])
+        self.assertTrue(s["rust_has_server_ch"])
         self.assertFalse(s["rust_has_otto_pty"])
         self.assertTrue(s["rust_has_otto_server"])
+
+    def test_server_only_change_skips_crates_builder(self) -> None:
+        s = affected.compute_scope(["crates/otto-server/src/lib.rs"], self.dirs, self.rdeps)
+        self.assertFalse(s["rust_all"])
+        self.assertFalse(s["rust_has_crates"])
+        self.assertEqual(s["rust_crates_args"], "")
+        self.assertTrue(s["rust_has_server_tests"])
+        self.assertEqual(s["rust_server_args"], "-p otto-server -p ottod")
 
     def test_core_crate_falls_back_to_all(self) -> None:
         s = affected.compute_scope(["crates/otto-core/src/lib.rs"], self.dirs, self.rdeps)

@@ -29,6 +29,7 @@
 //! `session_id`. A run that already has a session keeps the stamp and is not
 //! replayed. Other in-flight agents are left alone.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -46,18 +47,22 @@ const SCAN: Duration = Duration::from_secs(60);
 /// Start the supervisor. Returns its cancel signal; `cancel()` stops the loop at once
 /// (mirrors the scheduled-tasks / swarm / cli-update schedulers).
 pub fn start<C: AssistantCtx>(ctx: C) -> CancelSignal {
+    start_erased(Arc::new(ctx))
+}
+
+fn start_erased(ctx: Arc<dyn AssistantCtx>) -> CancelSignal {
     let cancel = CancelSignal::new();
     tokio::spawn(supervise(ctx, cancel.clone()));
     cancel
 }
 
-async fn supervise<C: AssistantCtx>(ctx: C, cancel: CancelSignal) {
+async fn supervise(ctx: Arc<dyn AssistantCtx>, cancel: CancelSignal) {
     let repo = PersonalAgentsRepo::new(ctx.pool().clone());
     loop {
         if cancel.is_cancelled() {
             return;
         }
-        if let Err(e) = tick(&ctx, &repo, &cancel).await {
+        if let Err(e) = tick(ctx.as_ref(), &repo, &cancel).await {
             warn!("personal agents scheduler tick: {e}");
         }
         // One timer per scan; cancel() wakes it (no 500 ms polling slices).
@@ -72,8 +77,8 @@ fn launch_after_await(cancel: &CancelSignal) -> bool {
     otto_core::cancel_signal::supervisor_may_launch(cancel)
 }
 
-async fn tick<C: AssistantCtx>(
-    ctx: &C,
+async fn tick(
+    ctx: &dyn AssistantCtx,
     repo: &PersonalAgentsRepo,
     cancel: &CancelSignal,
 ) -> otto_core::Result<()> {
@@ -93,15 +98,15 @@ async fn tick<C: AssistantCtx>(
         // occurrence is retried next tick rather than lost (the engine
         // advances it only on completion).
         // Never before the arm instant (created / resumed / re-timed).
-        let last = C::cadence_effective_cursor(
+        let last = otto_core::cadence::effective_cursor(
             &schedule.schedule,
             schedule.last_run_at.as_deref().and_then(parse_ts),
             schedule.armed_at.as_deref().and_then(parse_ts),
         );
-        let tz = schedule.timezone.as_str();
+        let tz = otto_core::cadence::task_tz(schedule.timezone.as_str());
         // The creation time anchors a never-run cron (first-fire catch-up).
         let created = parse_ts(&schedule.created_at);
-        if !C::cadence_is_due_since(&schedule.schedule, last, created, now, tz) {
+        if !otto_core::cadence::is_due_since(&schedule.schedule, last, created, now, tz) {
             continue;
         }
         let Some(guard) = in_flight().claim(&agent.id) else {
@@ -115,12 +120,12 @@ async fn tick<C: AssistantCtx>(
         }
 
         info!(agent = %agent.id, schedule = %schedule.id, "personal agents: firing due schedule");
-        let ctx2 = ctx.clone();
+        let ctx2 = ctx.clone_arc();
         let supervisor = cancel.clone();
         tokio::spawn(async move {
             // The guard clears the in-flight entry on drop — including on panic.
             let _guard = guard;
-            let _ = run_agent_after_supervisor(&ctx2, &agent, &schedule, &supervisor).await;
+            let _ = run_agent_after_supervisor(ctx2.as_ref(), &agent, &schedule, &supervisor).await;
         });
     }
     proactive_tick(ctx, repo, now, cancel).await;
@@ -143,8 +148,8 @@ fn fixed_times_first<A>(due: &mut [(otto_state::PersonalAgentSchedule, A)]) {
 /// goals round-robin, at most `runs_per_day` runs in any rolling 24 h, spaced
 /// evenly (24 h / runs_per_day apart). A busy agent is skipped (its scheduled
 /// and directed work comes first); the next tick tries again.
-async fn proactive_tick<C: AssistantCtx>(
-    ctx: &C,
+async fn proactive_tick(
+    ctx: &dyn AssistantCtx,
     repo: &PersonalAgentsRepo,
     now: DateTime<Utc>,
     cancel: &CancelSignal,

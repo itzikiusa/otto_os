@@ -3,11 +3,11 @@ use crate::{
     auth::{BearerToken, CurrentAuthContext},
     database_changes as service,
     error::ApiResult,
+    fast_routing::{get, post, FastRouter},
     state::ServerCtx,
 };
 use axum::{
     extract::{Path, Query, State},
-    routing::{get, post},
     Extension, Json, Router,
 };
 use otto_core::{Error, Id};
@@ -20,7 +20,7 @@ use otto_state::{
 use serde::{Deserialize, Serialize};
 
 pub fn api_router() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/database-changes", get(list).post(create))
         .route("/database-changes/{id}", get(detail).put(revise))
         .route("/database-changes/{id}/executors", get(executors))
@@ -31,6 +31,7 @@ pub fn api_router() -> Router<ServerCtx> {
         .route("/database-changes/{id}/execute", post(execute))
         .route("/database-changes/{id}/cancel", post(cancel))
         .route("/database-changes/{id}/reconcile", post(reconcile))
+        .into_router()
 }
 #[derive(Deserialize)]
 struct ListQuery {

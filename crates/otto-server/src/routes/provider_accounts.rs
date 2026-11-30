@@ -2,11 +2,11 @@
 use crate::{
     auth::{require_ws_role, CurrentAuthContext, CurrentUser},
     error::{ApiError, ApiResult},
+    fast_routing::{get, post, FastRouter},
     state::ServerCtx,
 };
 use axum::{
     extract::{Path, State},
-    routing::{get, post},
     Json, Router,
 };
 use otto_core::api::CreateSessionReq;
@@ -16,10 +16,11 @@ use otto_core::{Error, Id};
 use otto_state::provider_accounts::ProviderAccountsRepo;
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/auth/provider-accounts", get(list).post(create))
         .route("/auth/provider-accounts/{id}/login", post(login))
         .route("/auth/provider-accounts/{id}/status", get(status))
+        .into_router()
 }
 
 async fn list(

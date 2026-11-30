@@ -18,4 +18,4 @@ pub mod scheduled_tasks_engine;
 pub mod scheduled_tasks_scheduler;
 pub mod verify_command;
 
-pub use ctx::AutomationCtx;
+pub use ctx::{box_fut, AttemptFn, AutomationCtx, BoxFut, WatchStatusFn};

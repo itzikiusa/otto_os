@@ -97,7 +97,7 @@ pub(crate) fn http_client(wid: &Id, allow_local: bool) -> Result<reqwest::Client
 /// flipping it is an ADMIN action (workspace settings PATCH). Scope: only the
 /// API client's user-initiated requests — the rest of the daemon's outbound
 /// paths keep the full guard.
-pub async fn workspace_allows_local<C: ApiClientCtx>(ctx: &C, wid: &Id) -> bool {
+pub async fn workspace_allows_local(ctx: &dyn ApiClientCtx, wid: &Id) -> bool {
     ctx.workspace_settings(wid)
         .await
         .and_then(|settings| settings.get("api_client")?.get("allow_local")?.as_bool())

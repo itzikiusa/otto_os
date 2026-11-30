@@ -26,6 +26,9 @@ struct Ctx {
 }
 
 impl WorkflowCtx for Ctx {
+    fn clone_arc(&self) -> Arc<dyn WorkflowCtx> {
+        Arc::new(self.clone())
+    }
     fn pool(&self) -> &otto_state::DbPool {
         &self.pool
     }
@@ -55,12 +58,12 @@ impl WorkflowCtx for Ctx {
         self.spawned.lock().unwrap().push((run_id, input));
     }
     fn request_skip_current(&self, _run_id: &str, _node_id: &str) {}
-    async fn check_run_location(
-        &self,
-        _ws: &otto_core::domain::Workspace,
-        _input: &Value,
-    ) -> Result<(), String> {
-        Ok(())
+    fn check_run_location<'a>(
+        &'a self,
+        _ws: &'a otto_core::domain::Workspace,
+        _input: &'a Value,
+    ) -> crate::BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
     }
 }
 

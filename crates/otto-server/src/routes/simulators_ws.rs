@@ -12,7 +12,6 @@ use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
 use axum::Router;
 use otto_core::domain::{Capability, Feature};
 use otto_core::Error;
@@ -23,11 +22,12 @@ use otto_simulators::ws::{
 use otto_state::GrantsRepo;
 
 use crate::error::ApiError;
+use crate::fast_routing::{get, FastRouter};
 use crate::state::ServerCtx;
 
 /// Root-mounted simulator WebSocket routes (self-authenticating).
 pub fn ws_router(ctx: ServerCtx) -> Router {
-    Router::new()
+    FastRouter::new()
         .route("/ws/simulators/{id}/stream", get(stream_ws))
         .route("/ws/simulators/{id}/logs", get(logs_ws))
         .with_state(ctx)

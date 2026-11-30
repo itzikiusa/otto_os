@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 
 use axum::extract::{Path as AxPath, Query as AxQuery, State};
-use axum::routing::{get, post};
 use axum::{Json, Router};
 
 use otto_core::api::{
@@ -20,6 +19,7 @@ use otto_state::GoldenTaskInput;
 
 use crate::auth::{require_ws_role, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, post, FastRouter};
 use crate::skill_eval::launch_eval;
 use crate::state::ServerCtx;
 
@@ -436,7 +436,7 @@ async fn cancel_matrix(
 
 /// Routes under /api/v1 for the eval lab (golden tasks + matrices).
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route(
             "/workspaces/{id}/golden-tasks",
             get(list_golden).post(create_golden),
@@ -452,6 +452,7 @@ pub fn routes() -> Router<ServerCtx> {
         )
         .route("/eval-matrices/{id}", get(get_matrix))
         .route("/eval-matrices/{id}/cancel", post(cancel_matrix))
+        .into_router()
 }
 
 #[cfg(test)]

@@ -22,12 +22,15 @@ pub async fn health() -> Json<Value> {
 /// `GET /api/v1/machine/status` — load, the background-agent queue and free
 /// disk, for the status-bar chip and Settings ▸ Daemon (any signed-in user).
 pub fn machine_routes() -> axum::Router<ServerCtx> {
-    axum::Router::new().route(
-        "/machine/status",
-        axum::routing::get(|State(ctx): State<ServerCtx>| async move {
-            Json(ctx.manager.machine_status().await)
-        }),
-    )
+    use crate::fast_routing::{get, FastRouter};
+    FastRouter::new()
+        .route(
+            "/machine/status",
+            get(|State(ctx): State<ServerCtx>| async move {
+                Json(ctx.manager.machine_status().await)
+            }),
+        )
+        .into_router()
 }
 
 /// `GET /api/v1/system/restart-impact` (root) — what a daemon restart keeps

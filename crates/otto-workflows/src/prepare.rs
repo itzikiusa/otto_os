@@ -58,8 +58,8 @@ pub fn extract_jira_key(params: &Value, input: &Value) -> Option<String> {
 /// caller tries each until one knows the key, instead of failing on whichever
 /// came first); else the daemon's accounts (single-user / admin-configured
 /// setups). `Err` carries a human-readable reason.
-pub async fn resolve_jira_accounts<C: WorkflowCtx>(
-    ctx: &C,
+pub async fn resolve_jira_accounts(
+    ctx: &dyn WorkflowCtx,
     run_user: &Id,
     account_id: Option<&str>,
 ) -> std::result::Result<Vec<otto_core::domain::IssueAccount>, String> {

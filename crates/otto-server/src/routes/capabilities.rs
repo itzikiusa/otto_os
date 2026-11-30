@@ -22,7 +22,6 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
-use axum::routing::get;
 use axum::Json;
 use axum::Router;
 use otto_core::redact::redact_json;
@@ -35,6 +34,7 @@ use tokio::sync::Mutex;
 
 use crate::auth::{require_root, CurrentUser};
 use crate::error::ApiResult;
+use crate::fast_routing::{get, FastRouter};
 use crate::state::ServerCtx;
 
 // ---------------------------------------------------------------------------
@@ -724,9 +724,10 @@ pub async fn get_support_bundle(
 
 /// Capability + support-bundle routes: mounted as api_extras in `module_routers`.
 pub fn capabilities_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/capabilities", get(get_capabilities))
         .route("/support-bundle", get(get_support_bundle))
+        .into_router()
 }
 
 #[cfg(test)]

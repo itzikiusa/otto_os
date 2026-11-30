@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -185,11 +186,20 @@ def main(argv: list[str]) -> int:
             print("::error::cargo nextest list failed (tests do not build) — fix the build first")
             return 1
     orphaned = []
-    for profile, d in disjuncts:
-        n = list_matches(d, extra_args or None, archive_file=ns.archive_file)
-        print(f"{n:5d}  [{profile}] {d}")
-        if n == 0:
-            orphaned.append((profile, d))
+    # Run listing calls in parallel: each invocation only runs `--list` on
+    # already-built binaries (or reads the archive), so 4 workers cut wall time
+    # ~3-4x without triggering rebuilds.
+    max_workers = 1 if ns.archive_file else min(4, max(1, len(disjuncts)))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [
+            (profile, d, pool.submit(list_matches, d, extra_args or None, ns.archive_file))
+            for profile, d in disjuncts
+        ]
+        for profile, d, fut in futures:
+            n = fut.result()
+            print(f"{n:5d}  [{profile}] {d}")
+            if n == 0:
+                orphaned.append((profile, d))
     for profile, d in orphaned:
         print(
             f"::error file=.config/nextest.toml::override filter in profile "

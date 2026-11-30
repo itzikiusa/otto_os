@@ -1,9 +1,9 @@
 //! Root-only machine diagnostics; telemetry never contains arbitrary UI text.
+use crate::fast_routing::{get, post, FastRouter};
 use crate::{auth::require_root, ApiError, ApiResult, CurrentUser, ServerCtx};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    routing::{get, post},
     Json, Router,
 };
 use otto_core::Error;
@@ -30,7 +30,7 @@ fn upstream(e: impl std::fmt::Display) -> ApiError {
 
 /// The root-only `/telemetry/*` routes (merged into `protected_routes`).
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/telemetry/config", get(config).put(put_config))
         .route("/telemetry/status", get(status))
         .route("/telemetry/overview", get(overview))
@@ -42,8 +42,9 @@ pub fn routes() -> Router<ServerCtx> {
         .route("/telemetry/profile", get(latest_profile).post(profile))
         .route(
             "/telemetry/ingest",
-            post(ingest).layer(axum::extract::DefaultBodyLimit::max(131_072)),
+            post(ingest).layer_body_limit(axum::extract::DefaultBodyLimit::max(131_072)),
         )
+        .into_router()
 }
 
 pub async fn config(

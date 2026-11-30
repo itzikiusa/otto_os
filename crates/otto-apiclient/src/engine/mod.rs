@@ -78,10 +78,13 @@ const EXECUTE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What the engine needs from the daemon. `otto-server` implements it for
 /// server context (`routes/api_client/ctx.rs`); tests can implement it over a
-/// bare pool. `Clone + 'static` because history retention runs off the
+/// bare pool. Type-erased via `&dyn ApiClientCtx` so the engine compiles once
+/// inside this crate; [`Self::clone_arc`] lets history retention run off the
 /// response path on a spawned task.
 #[async_trait::async_trait]
-pub trait ApiClientCtx: Clone + Send + Sync + 'static {
+pub trait ApiClientCtx: Send + Sync + 'static {
+    /// Clone this context behind an `Arc<dyn ApiClientCtx>` for spawned tasks.
+    fn clone_arc(&self) -> Arc<dyn ApiClientCtx>;
     /// The API-client tables.
     fn repo(&self) -> ApiClientRepo;
     /// The Keychain-backed secret store (request / environment blobs).
@@ -103,6 +106,45 @@ pub trait ApiClientCtx: Clone + Send + Sync + 'static {
     /// debug request rides on it). Hosts without an IDE: none.
     fn live_debug_session(&self, _user: &User, _debug_id: &str) -> bool {
         false
+    }
+}
+
+#[async_trait::async_trait]
+impl ApiClientCtx for Arc<dyn ApiClientCtx> {
+    fn clone_arc(&self) -> Arc<dyn ApiClientCtx> {
+        Arc::clone(self)
+    }
+
+    fn repo(&self) -> ApiClientRepo {
+        (**self).repo()
+    }
+
+    fn secrets(&self) -> &Arc<dyn SecretStore> {
+        (**self).secrets()
+    }
+
+    async fn workspace_settings(&self, wid: &Id) -> Option<Value> {
+        (**self).workspace_settings(wid).await
+    }
+
+    async fn require_editor(&self, user: &User, wid: &Id) -> otto_core::Result<()> {
+        (**self).require_editor(user, wid).await
+    }
+
+    async fn tunnel_connection(&self, conn_id: &Id, actor: &Id) -> Result<Connection, String> {
+        (**self).tunnel_connection(conn_id, actor).await
+    }
+
+    fn broadcast(&self, event: Event) {
+        (**self).broadcast(event)
+    }
+
+    fn park_body(&self, wid: &Id, user: &Id, content_type: Option<String>, raw: Vec<u8>) -> Id {
+        (**self).park_body(wid, user, content_type, raw)
+    }
+
+    fn live_debug_session(&self, user: &User, debug_id: &str) -> bool {
+        (**self).live_debug_session(user, debug_id)
     }
 }
 

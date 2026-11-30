@@ -27,7 +27,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path as AxPath, State};
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use otto_core::api::{CreateSessionReq, StartSkillReviewReq};
 use otto_core::domain::{
@@ -40,6 +39,7 @@ use tempfile::TempDir;
 
 use crate::auth::{require_ws_role, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, post, FastRouter};
 use crate::skill_eval::signal_cancel;
 use crate::state::ServerCtx;
 use otto_agent_run::fanout;
@@ -214,7 +214,7 @@ fn stage_target(ctx: &ServerCtx, skill_name: &str, source: &str) -> Result<Stage
 // ---------------------------------------------------------------------------
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route(
             "/workspaces/{id}/skill-reviews",
             post(start_review).get(list_reviews),
@@ -226,6 +226,7 @@ pub fn routes() -> Router<ServerCtx> {
             post(retry_agent),
         )
         .route("/skill-reviews/{id}/apply", post(apply_fixes))
+        .into_router()
 }
 
 async fn start_review(

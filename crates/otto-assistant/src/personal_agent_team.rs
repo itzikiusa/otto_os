@@ -24,6 +24,7 @@
 //! settles what a previous life left open). Delegation is non-blocking: the
 //! lead briefs the specialist, ends its turn, and is resumed by the report.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use otto_core::agent_runtime::{OpenPeerReq, RuntimeSession, RuntimeSessionStatus};
@@ -115,8 +116,8 @@ pub fn render_member_section(lead: &str) -> String {
 /// Threads thread (`meta.personal_agent`) the caller owns (`is_root`
 /// exempt). The thread itself when it is one. The room / team tools'
 /// identity — an agent can only act as itself.
-pub async fn session_agent<C: AssistantCtx>(
-    ctx: &C,
+pub async fn session_agent(
+    ctx: &dyn AssistantCtx,
     user_id: &str,
     is_root: bool,
     session_id: &str,
@@ -149,7 +150,7 @@ pub async fn session_agent<C: AssistantCtx>(
 }
 
 /// Refuse unless `lead` is its workspace's main agent.
-async fn require_lead<C: AssistantCtx>(ctx: &C, lead: &PersonalAgent) -> Result<()> {
+async fn require_lead(ctx: &dyn AssistantCtx, lead: &PersonalAgent) -> Result<()> {
     if pa_engine::repo(ctx).autonomy(&lead.id).await?.primary {
         Ok(())
     } else {
@@ -175,7 +176,7 @@ fn member_json(a: &PersonalAgent) -> Value {
 
 /// `otto.personal_agent_list`: the lead and its owner's other agents of its
 /// workspace.
-pub async fn team<C: AssistantCtx>(ctx: &C, lead: &PersonalAgent) -> Result<Value> {
+pub async fn team(ctx: &dyn AssistantCtx, lead: &PersonalAgent) -> Result<Value> {
     let agents = team_of(ctx, lead).await?;
     let primary = pa_engine::repo(ctx).autonomy(&lead.id).await?.primary;
     Ok(json!({
@@ -206,8 +207,8 @@ pub struct NewMember {
 /// Create a personal agent on the lead's behalf: owned by `owner` (the
 /// person whose session called), enabled, delivering nowhere, attributed to
 /// the lead. Its name must be new in the workspace.
-pub async fn create_member<C: AssistantCtx>(
-    ctx: &C,
+pub async fn create_member(
+    ctx: &dyn AssistantCtx,
     lead: &PersonalAgent,
     owner: &str,
     req: NewMember,
@@ -271,7 +272,7 @@ pub fn same_owner(a: &PersonalAgent, b: &PersonalAgent) -> bool {
 }
 
 /// `lead`'s team in its workspace: its owner's other agents.
-async fn team_of<C: AssistantCtx>(ctx: &C, lead: &PersonalAgent) -> Result<Vec<PersonalAgent>> {
+async fn team_of(ctx: &dyn AssistantCtx, lead: &PersonalAgent) -> Result<Vec<PersonalAgent>> {
     Ok(pa_engine::repo(ctx)
         .list_by_workspace(&lead.workspace_id)
         .await?
@@ -282,8 +283,8 @@ async fn team_of<C: AssistantCtx>(ctx: &C, lead: &PersonalAgent) -> Result<Vec<P
 
 /// The agent `reference` names in `lead`'s team: its id, else its name
 /// (case-insensitive). Never the lead itself.
-async fn find_member<C: AssistantCtx>(
-    ctx: &C,
+async fn find_member(
+    ctx: &dyn AssistantCtx,
     lead: &PersonalAgent,
     reference: &str,
 ) -> Result<PersonalAgent> {
@@ -338,8 +339,8 @@ pub fn delegation_prompt(lead: &str, task: &str) -> String {
 /// `otto.personal_agent_delegate`: open `reference` as a linked thread of
 /// the lead's chat thread `lead_thread`, send it `task`, and relay its
 /// report back to the lead when its turn ends. Returns the new thread.
-pub async fn delegate<C: AssistantCtx>(
-    ctx: &C,
+pub async fn delegate(
+    ctx: &dyn AssistantCtx,
     lead: &PersonalAgent,
     lead_thread: &RuntimeSession,
     reference: &str,
@@ -421,7 +422,7 @@ pub async fn delegate<C: AssistantCtx>(
     }
     pa_engine::emit_changed(ctx, &lead.workspace_id, &lead.id, "delegations");
     spawn_report_back(
-        ctx.clone(),
+        ctx.clone_arc(),
         lead.clone(),
         lead_thread.id.clone(),
         thread.id.clone(),
@@ -644,7 +645,7 @@ pub fn report_post(
 }
 
 /// Wait for `peer`'s delegated turn and turn it into an [`Outcome`].
-async fn await_outcome<C: AssistantCtx>(ctx: &C, peer: &Id) -> Outcome {
+async fn await_outcome(ctx: &dyn AssistantCtx, peer: &Id) -> Outcome {
     let rt = ctx.agent_runtime();
     let started = Instant::now();
     loop {
@@ -669,8 +670,8 @@ async fn await_outcome<C: AssistantCtx>(ctx: &C, peer: &Id) -> Outcome {
 /// Settle delegation `peer` with `outcome` and post it into the lead's chat
 /// (reopened if it was closed). The row stays owed if the post fails, so the
 /// next boot tries again.
-pub async fn settle_and_report<C: AssistantCtx>(
-    ctx: &C,
+pub async fn settle_and_report(
+    ctx: &dyn AssistantCtx,
     lead: &PersonalAgent,
     lead_thread: &Id,
     peer: &Id,
@@ -701,8 +702,8 @@ pub async fn settle_and_report<C: AssistantCtx>(
 /// failure, a stop or a timeout — into `lead`'s chat. Never silent: every
 /// path ends with a message there (or, when the chat cannot be reached, an
 /// owed row the next boot delivers).
-fn spawn_report_back<C: AssistantCtx>(
-    ctx: C,
+fn spawn_report_back(
+    ctx: Arc<dyn AssistantCtx>,
     lead: PersonalAgent,
     lead_thread: Id,
     peer: Id,
@@ -710,11 +711,12 @@ fn spawn_report_back<C: AssistantCtx>(
     slot: Option<InFlightGuard>,
 ) {
     tokio::spawn(async move {
-        let outcome = await_outcome(&ctx, &peer).await;
+        let outcome = await_outcome(ctx.as_ref(), &peer).await;
         // The member's turn is over (or Otto stopped waiting): its run slot
         // is free again — also on a panic, the guard drops with the task.
         drop(slot);
-        if let Err(e) = settle_and_report(&ctx, &lead, &lead_thread, &peer, &member, outcome).await
+        if let Err(e) =
+            settle_and_report(ctx.as_ref(), &lead, &lead_thread, &peer, &member, outcome).await
         {
             warn!(%peer, lead = %lead_thread, "relaying a delegated outcome failed (kept owed): {e}");
         }
@@ -727,8 +729,8 @@ fn spawn_report_back<C: AssistantCtx>(
 /// interrupted; an unheld running one settles `interrupted`; a settled one
 /// that never reached the lead's chat is delivered now. Returns how many it
 /// handled.
-pub async fn recover_delegations<C: AssistantCtx>(
-    ctx: &C,
+pub async fn recover_delegations(
+    ctx: &dyn AssistantCtx,
     held_threads: &std::collections::HashSet<Id>,
 ) -> Result<usize> {
     let repo = DelegationsRepo::new(ctx.pool().clone());
@@ -742,7 +744,7 @@ pub async fn recover_delegations<C: AssistantCtx>(
         if d.status == "running" && held_threads.contains(&d.id) {
             let slot = pa_engine::claim_idle(&d.member_agent_id);
             spawn_report_back(
-                ctx.clone(),
+                ctx.clone_arc(),
                 lead,
                 d.lead_thread_id,
                 d.id,
@@ -757,11 +759,11 @@ pub async fn recover_delegations<C: AssistantCtx>(
             "stopped" => Outcome::Stopped(d.summary.clone()),
             _ => Outcome::Failed(d.summary.clone()),
         };
-        let ctx2 = ctx.clone();
+        let ctx2 = ctx.clone_arc();
         tokio::spawn(async move {
             let (lt, peer) = (d.lead_thread_id.clone(), d.id.clone());
             if let Err(e) =
-                settle_and_report(&ctx2, &lead, &lt, &peer, &d.member_name, outcome).await
+                settle_and_report(ctx2.as_ref(), &lead, &lt, &peer, &d.member_name, outcome).await
             {
                 warn!(%peer, "delivering an owed delegation outcome failed: {e}");
             }
@@ -789,8 +791,8 @@ pub fn is_reaped_pa_run_thread(meta: Option<&serde_json::Value>, reaped_run_ids:
 
 /// Close adopted runtime threads belonging to the exact personal-agent runs
 /// reaped at boot.
-pub async fn close_reaped_run_threads<C: AssistantCtx>(
-    ctx: &C,
+pub async fn close_reaped_run_threads(
+    ctx: &dyn AssistantCtx,
     held_threads: &std::collections::HashSet<Id>,
     reaped_run_ids: &[Id],
 ) {

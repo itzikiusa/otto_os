@@ -7,7 +7,6 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use otto_core::api::{
     CreateGoalLoopReq, GoalSpec, GoalStartResp, ResumeReq, SteerReq, VerifyCriterionReq,
@@ -20,11 +19,12 @@ use serde_json::{json, Value};
 
 use crate::auth::{require_human, require_ws_role, CurrentAuthContext, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, post, FastRouter};
 use crate::state::ServerCtx;
 use crate::workflow_engine::hold;
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/workspaces/{wid}/goals", get(list).post(start))
         .route("/workspaces/{wid}/goals/from-loop", post(from_loop))
         .route("/goal-loops/{id}/continue", post(continue_loop))
@@ -39,6 +39,7 @@ pub fn routes() -> Router<ServerCtx> {
         .route("/goal-loops/{id}", get(loop_detail).delete(delete_loop))
         .route("/goal-loops/{id}/iterations/{idx}", get(loop_iteration))
         .route("/goal-loops/{id}/diff", get(loop_diff))
+        .into_router()
 }
 
 fn repo(ctx: &ServerCtx) -> WorkflowsRepo {

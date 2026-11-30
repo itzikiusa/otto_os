@@ -8,8 +8,8 @@ use otto_core::{api::*, domain::Session, Error, Result};
 /// Open a room on the owner's live local session: create the registry entry,
 /// take the manager's room authority (pinned to this process), start the
 /// maintenance worker.
-pub async fn open<C: RoomsCtx>(
-    ctx: &C,
+pub async fn open(
+    ctx: &dyn RoomsCtx,
     session: &Session,
     actor: &str,
     name: &str,
@@ -58,11 +58,11 @@ pub async fn open<C: RoomsCtx>(
         "create",
     )
     .await;
-    authority::maintain(ctx.clone(), room);
+    authority::maintain_erased(ctx.clone_arc(), room);
     Ok(credentials)
 }
 /// The owner's live rooms, each as the host sees it.
-pub async fn list<C: RoomsCtx>(ctx: &C, owner: &str) -> Result<Vec<RoomSnapshot>> {
+pub async fn list(ctx: &dyn RoomsCtx, owner: &str) -> Result<Vec<RoomSnapshot>> {
     let mut result = vec![];
     for shared in ctx.rooms().all().await {
         let mut room = shared.lock().await;
@@ -73,7 +73,7 @@ pub async fn list<C: RoomsCtx>(ctx: &C, owner: &str) -> Result<Vec<RoomSnapshot>
     }
     Ok(result)
 }
-pub async fn end<C: RoomsCtx>(ctx: &C, id: &str, owner: &str) -> Result<()> {
+pub async fn end(ctx: &dyn RoomsCtx, id: &str, owner: &str) -> Result<()> {
     let shared = ctx.rooms().get(id).await?;
     let mut room = shared.lock().await;
     if room.owner != owner {
@@ -87,8 +87,8 @@ pub async fn end<C: RoomsCtx>(ctx: &C, id: &str, owner: &str) -> Result<()> {
     authority::audit(ctx, id, Some(owner), None, "end").await;
     Ok(())
 }
-pub async fn invite<C: RoomsCtx>(
-    ctx: &C,
+pub async fn invite(
+    ctx: &dyn RoomsCtx,
     id: &str,
     owner: &str,
     actor: &str,
@@ -111,7 +111,7 @@ pub async fn invite<C: RoomsCtx>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Authority, RoomAudit, RoomRegistry};
+    use crate::{Authority, BoxFut, RoomAudit, RoomRegistry};
     use otto_core::domain::{SessionKind, SessionStatus};
     use otto_core::secrets::SecretStore;
     use std::path::Path;
@@ -139,6 +139,9 @@ mod tests {
     }
 
     impl RoomsCtx for SyncFailCtx {
+        fn clone_arc(&self) -> Arc<dyn RoomsCtx> {
+            Arc::new(self.clone())
+        }
         fn rooms(&self) -> &RoomRegistry {
             &self.rooms
         }
@@ -151,34 +154,58 @@ mod tests {
         fn secrets(&self) -> &Arc<dyn SecretStore> {
             &self.secrets
         }
-        async fn setting(&self, _: &str) -> Result<Option<serde_json::Value>> {
-            Ok(None)
+        fn setting<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<serde_json::Value>>> {
+            Box::pin(async { Ok(None) })
         }
-        async fn put_setting(&self, _: &str, _: &serde_json::Value) -> Result<()> {
-            Ok(())
+        fn put_setting<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a serde_json::Value,
+        ) -> BoxFut<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
         }
-        async fn audit(&self, _: RoomAudit) {}
+        fn audit(&self, _: RoomAudit) -> BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
         fn live_handle(&self, _: &str) -> Option<Arc<otto_pty::PtyHandle>> {
             Some(self.handle.clone())
         }
-        async fn begin_authority(&self, _: &str, _: &str, _: &str, _: &str) -> Result<()> {
-            Ok(())
+        fn begin_authority<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFut<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
         }
-        async fn authority(&self, _: &str) -> Option<Authority> {
+        fn authority<'a>(&'a self, _: &'a str) -> BoxFut<'a, Option<Authority>> {
             // Return None so `sync_authority` fails with Unauthorized.
-            None
+            Box::pin(async { None })
         }
-        async fn set_driver(&self, _: &str, _: &str, _: Option<&str>) -> Result<u64> {
-            Ok(1)
+        fn set_driver<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: Option<&'a str>,
+        ) -> BoxFut<'a, Result<u64>> {
+            Box::pin(async { Ok(1) })
         }
-        async fn fence_connection(&self, _: &str, _: &str, _: &str) -> Result<u64> {
-            Ok(1)
+        fn fence_connection<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFut<'a, Result<u64>> {
+            Box::pin(async { Ok(1) })
         }
-        async fn end_authority(&self, session: &str, room: &str) {
-            self.ended
-                .lock()
-                .unwrap()
-                .push((session.to_string(), room.to_string()));
+        fn end_authority<'a>(&'a self, session: &'a str, room: &'a str) -> BoxFut<'a, ()> {
+            Box::pin(async move {
+                self.ended
+                    .lock()
+                    .unwrap()
+                    .push((session.to_string(), room.to_string()));
+            })
         }
     }
 
