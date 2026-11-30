@@ -216,9 +216,11 @@ jobs:
             target/debug/deps
             target/debug/ottod
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-daemon-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-full-${{ runner.os }}-daemon-${{ github.event_name == 'pull_request' && 'pr-v2' || 'v2' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
+            cargo-full-${{ runner.os }}-daemon-pr-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
             cargo-full-${{ runner.os }}-daemon-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-daemon-pr-v2-
             cargo-full-${{ runner.os }}-daemon-v2-
 
       - name: Restore cached source mtimes
@@ -239,7 +241,7 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           if [ "$EVENT" = pull_request ]; then
-            echo "MAC_SCOPE=-p otto-keychain -p otto-pty -p otto-sandbox -p otto-sessions -p otto-ssh --lib --bins --test holder --test ring_allocation --test seatbelt_exec --test agent_messaging --test broadcast_e2e --test folder_trust_overcome --test isolation --test persist_restart --test terminal_latency" >> "$GITHUB_ENV"
+            echo "MAC_SCOPE=-p otto-keychain -p otto-pty -p otto-sandbox -p otto-sessions -p otto-ssh --lib --bins" >> "$GITHUB_ENV"
           else
             echo "MAC_SCOPE=-p otto-agent-protocol -p otto-apiclient -p otto-automation -p otto-browser -p otto-containers -p otto-ide -p otto-keychain -p otto-media -p otto-pty -p otto-rooms -p otto-sandbox -p otto-security -p otto-server -p otto-sessions -p otto-ssh -p otto-telemetry-collector -p ottod --features otto-server/test-util --lib --bins --test holder --test ring_allocation --test seatbelt_exec --test agent_messaging --test broadcast_e2e --test folder_trust_overcome --test isolation --test persist_restart --test terminal_latency --test lightpanda --test lightpanda_login --test snips --test profile_lock" >> "$GITHUB_ENV"
           fi
@@ -284,14 +286,12 @@ jobs:
           $MAC_SCOPE
           --profile ci
 
-      # Saved by main pushes / the nightly only (PR saves evicted main's
-      # caches at the 10 GB repo cap; see ci.yml).
       - name: Prepare cargo cache manifest
-        if: github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         run: python3 scripts/ci-cargo-cache.py prepare-save
 
       - name: Save cargo cache
-        if: github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/cache/save@v6.1.0
         with:
           path: |
@@ -304,15 +304,20 @@ jobs:
             target/debug/deps
             target/debug/ottod
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-daemon-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-full-${{ runner.os }}-daemon-${{ github.event_name == 'pull_request' && 'pr-v2' || 'v2' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prune superseded macOS daemon caches
-        if: github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-daemon-v2-" --keep 1
-          python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-daemon-v1-" --keep 0
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-daemon-pr-v2-" --keep 1
+          else
+            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-daemon-v2-" --keep 1
+            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-daemon-v1-" --keep 0
+          fi
 
       - name: cargo nextest
         if: needs.changes.outputs.mac_tests == 'true'

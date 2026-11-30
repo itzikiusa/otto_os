@@ -798,18 +798,31 @@ fn metadata_from(headers: &[KV]) -> tonic::metadata::MetadataMap {
     md
 }
 
+const REFLECTION_DEADLINE: Duration = Duration::from_secs(20);
+
 /// Build a descriptor pool by querying the server's reflection service.
 async fn reflect_pool(
     url: &str,
     headers: &[KV],
     allow_local: bool,
 ) -> Result<DescriptorPool, Error> {
-    tokio::time::timeout(
-        Duration::from_secs(20),
-        reflect_pool_inner(url, headers, allow_local),
-    )
-    .await
-    .map_err(|_| upstream("reflection timed out after 20s"))?
+    reflect_pool_with_deadline(url, headers, allow_local, REFLECTION_DEADLINE).await
+}
+
+async fn reflect_pool_with_deadline(
+    url: &str,
+    headers: &[KV],
+    allow_local: bool,
+    deadline: Duration,
+) -> Result<DescriptorPool, Error> {
+    tokio::time::timeout(deadline, reflect_pool_inner(url, headers, allow_local))
+        .await
+        .map_err(|_| {
+            upstream(format!(
+                "reflection timed out after {}s",
+                deadline.as_secs()
+            ))
+        })?
 }
 
 /// Bound the cumulative response, including duplicate/irrelevant messages:
@@ -1175,9 +1188,13 @@ mod tests {
 
     #[tokio::test]
     async fn reflection_deadline_covers_a_server_that_never_finishes() {
+        assert_eq!(REFLECTION_DEADLINE, Duration::from_secs(20));
         let (url, server) = reflection_peer(None, 0).await;
-        let result =
-            tokio::time::timeout(Duration::from_secs(22), reflect_pool(&url, &[], true)).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            reflect_pool_with_deadline(&url, &[], true, Duration::from_millis(50)),
+        )
+        .await;
         server.abort();
         forget_channel(&url, true);
         let error = result

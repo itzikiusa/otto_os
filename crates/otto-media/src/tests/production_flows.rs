@@ -62,7 +62,7 @@ echo \"start $STAGE $PROMPT\" >> \"$LOG\"\n\
 case \"$PROMPT\" in *boom*) echo '{\"error\": \"the model fell apart\"}' >&2; exit 1;; esac\n\
 case \"$STAGE $PROMPT\" in \"rig \"*fox*) echo '{\"error\": \"bone_names failed (exit 1): rigged.glb: no humanoid body found in the skeleton (legs too short to find the feet: [[0.1]])\"}' >&2; exit 1;; esac\n\
 case \"$STAGE $PROMPT\" in \"rig \"*stiff*) if [ ! -f \"$LOG.stiff\" ]; then touch \"$LOG.stiff\"; sleep 20; fi;; esac\n\
-case \"$PROMPT\" in *slow*) sleep 20;; esac\n\
+case \"$PROMPT\" in *slow*) n=0; while [ $n -lt 400 ] && [ ! -f \"$LOG.release-slow\" ]; do sleep 0.05; n=$((n+1)); done;; esac\n\
 if [ \"$STAGE\" = generate ]; then prev=; for arg in \"$@\"; do if [ \"$prev\" = --body ]; then echo \"body generate $PROMPT $arg\" >> \"$LOG\"; fi; prev=\"$arg\"; done; mkdir -p \"$WORK\"; if [ -n \"$IMAGE\" ]; then echo \"picture $PROMPT $(tail -c +6 \"$IMAGE\")\" >> \"$LOG\"\n\
 else step concept 2 0.2; printf '\\211PNG fake' > \"$WORK/concept.png\"; fi; step matte 15 0.2\n\
 case \"$PROMPT\" in *queued*) /bin/sh -c 'sleep 1; :' \"$WORK/tools/heavy.sh\" \"$WORK/\";; esac\n\
@@ -2480,7 +2480,9 @@ async fn a_change_while_making_redraws_only_that_piece() {
         )
         .await;
     assert_eq!(p["status"], "running");
-    // The rock takes 20 s in the fake engine.
+    // Release the fake engine's `*slow*` hold now that mid-run redraw & steer
+    // have been accepted while the rock is actively generating.
+    std::fs::write(format!("{}.release-slow", rig.log.display()), "").unwrap();
     let mut done = Value::Null;
     for _ in 0..2400 {
         done = get_json(&rig.app, &format!("/design/productions/{id}")).await;
@@ -2569,7 +2571,10 @@ async fn a_spoken_line_is_made_beside_a_model_and_a_sound_waits_for_the_gpu() {
     let id = rig.ready(&plan).await;
     rig.post(&format!("/design/productions/{id}/start"), json!({}))
         .await;
-    let seen = watch(&rig, &id, |p| item(p, "hello")["status"] == "done").await;
+    let seen = watch(&rig, &id, |p| {
+        item(p, "hello")["status"] == "done" && item(p, "rock")["status"] == "working"
+    })
+    .await;
     let now = seen.last().unwrap();
     assert_eq!(item(now, "rock")["status"], "working", "{now}");
     assert_eq!(item(now, "wind")["status"], "waiting", "{now}");

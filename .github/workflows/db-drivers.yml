@@ -16,14 +16,9 @@ on:
     paths:
       - 'crates/otto-dbviewer/**'
       - 'crates/otto-brokers/**'
-      - 'crates/otto-ssh/**'
-      - 'crates/otto-state/**'
-      - 'crates/otto-core/**'
-      - 'crates/otto-netguard/**'
       - 'vendor/klickhouse/**'
       - 'dev/dbviewer/**'
       - 'dev/brokers/**'
-      - 'Cargo.lock'
       - '.github/workflows/db-drivers.yml'
   push:
     branches: [main]
@@ -60,7 +55,7 @@ env:
 jobs:
   db-drivers:
     name: DB Explorer drivers (live servers)
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
@@ -76,11 +71,9 @@ jobs:
             !/docs/reviews/
             !/docs/testing/room-games/
 
-      # Start the servers first: they seed while otto-dbviewer compiles.
-      - name: Start the seeded DB stack
-        run: docker compose -f dev/dbviewer/docker-compose.yml up -d
-
-      - name: Start the resource-access fixture (MySQL + PostgreSQL)
+      # Start the servers in the background so Docker pulls/seeding overlap with
+      # Rust toolchain setup, cache restore, and compilation.
+      - name: Start the seeded DB stack & resource-access fixture (background)
         run: |
           fixture="$RUNNER_TEMP/resource-fixture"
           mkdir -p "$fixture/mysql" "$fixture/pg"
@@ -107,12 +100,16 @@ jobs:
           GRANT USAGE ON SCHEMA shop TO otto_reader;
           GRANT SELECT ON shop.orders TO otto_reader;
           SQL
-          docker run -d --name rafix-mysql -p 127.0.0.1:23306:3306 \
-            -e MYSQL_ROOT_PASSWORD=otto_fixture_only \
-            -v "$fixture/mysql:/docker-entrypoint-initdb.d:ro" mysql:9.7
-          docker run -d --name rafix-pg -p 127.0.0.1:25432:5432 \
-            -e POSTGRES_PASSWORD=otto_fixture_only -e POSTGRES_DB=resourcefixture \
-            -v "$fixture/pg:/docker-entrypoint-initdb.d:ro" postgres:17
+          (
+            docker compose -f dev/dbviewer/docker-compose.yml up -d
+            docker run -d --name rafix-mysql -p 127.0.0.1:23306:3306 \
+              -e MYSQL_ROOT_PASSWORD=otto_fixture_only \
+              -v "$fixture/mysql:/docker-entrypoint-initdb.d:ro" mysql:9.7
+            docker run -d --name rafix-pg -p 127.0.0.1:25432:5432 \
+              -e POSTGRES_PASSWORD=otto_fixture_only -e POSTGRES_DB=resourcefixture \
+              -v "$fixture/pg:/docker-entrypoint-initdb.d:ro" postgres:17
+          ) > "$RUNNER_TEMP/db-stack-start.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/db-stack-start.pid"
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@1.99.1
@@ -174,14 +171,14 @@ jobs:
         run: |
           shell_dir="$HOME/.cache/otto-tools/mongosh/2.5.9/bin"
           if [ ! -x "$shell_dir/mongosh" ]; then
-            archive="$RUNNER_TEMP/mongosh-2.5.9-linux-arm64.tgz"
+            archive="$RUNNER_TEMP/mongosh-2.5.9-linux-x64.tgz"
             curl --fail --location --silent --show-error --retry 3 \
-              'https://downloads.mongodb.com/compass/mongosh-2.5.9-linux-arm64.tgz' \
+              'https://downloads.mongodb.com/compass/mongosh-2.5.9-linux-x64.tgz' \
               --output "$archive"
-            printf '%s  %s\n' '01d6cb109e59769edfa5b44c93cc69bced8f39c216c3d4d1df471ecbc3f2d356' "$archive" | sha256sum --check
+            printf '%s  %s\n' '0644b6ac0b99dd52f46bdc4085aae19bb6d51226ef346c51418321769e76363e' "$archive" | sha256sum --check
             mkdir -p "$RUNNER_TEMP/msh" "$HOME/.cache/otto-tools/mongosh/2.5.9"
             tar -xzf "$archive" -C "$RUNNER_TEMP/msh"
-            cp -R "$RUNNER_TEMP/msh/mongosh-2.5.9-linux-arm64/." "$HOME/.cache/otto-tools/mongosh/2.5.9/"
+            cp -R "$RUNNER_TEMP/msh/mongosh-2.5.9-linux-x64/." "$HOME/.cache/otto-tools/mongosh/2.5.9/"
             rm -rf "$RUNNER_TEMP/msh" "$archive"
           fi
           echo "$shell_dir" >> "$GITHUB_PATH"
@@ -192,6 +189,11 @@ jobs:
 
       - name: Wait for healthy DB servers
         run: |
+          if [ -f "$RUNNER_TEMP/db-stack-start.pid" ]; then
+            pid="$(cat "$RUNNER_TEMP/db-stack-start.pid")"
+            while kill -0 "$pid" 2>/dev/null; do sleep 1; done
+            cat "$RUNNER_TEMP/db-stack-start.log"
+          fi
           for _ in $(seq 1 60); do
             unhealthy=$(docker ps --filter name=otto- --format '{{.Names}} {{.Status}}' \
               | grep -v 'redis-seed' | grep -vc '(healthy)' || true)
@@ -242,7 +244,7 @@ jobs:
 
   kafka-drivers:
     name: Kafka broker suite (live Redpanda)
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
