@@ -35,7 +35,7 @@ const SCAN: Duration = Duration::from_secs(60);
 /// stops the loop at once (mirrors the swarm/insights/cli-update pattern).
 pub fn start(ctx: ServerCtx) -> CancelSignal {
     let cancel = CancelSignal::new();
-    tokio::spawn(supervise(ctx, cancel.clone()));
+    otto_core::supervise::spawn_boxed(supervise(ctx, cancel.clone()));
     cancel
 }
 

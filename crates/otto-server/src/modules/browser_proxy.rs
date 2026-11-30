@@ -322,7 +322,7 @@ mod proxy_cap_tests {
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        otto_core::supervise::spawn_boxed(async move { axum::serve(listener, app).await.unwrap() });
         let get = |p: &str| reqwest::get(format!("http://{addr}{p}"));
         assert!(super::read_capped(get("/big").await.unwrap(), 1024)
             .await

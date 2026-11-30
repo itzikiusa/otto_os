@@ -231,7 +231,7 @@ pub(crate) fn delay_session_input(
     let ctx = ctx.clone();
     let user_id = user.id.clone();
     let session_id = session_id.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         tokio::time::sleep(delay).await;
         let result: Result<()> = async {
             let auth = ctx.authenticator.authenticate(&token).await?;
@@ -349,7 +349,7 @@ pub(crate) async fn open_agent_session(
         Some(prompt) => {
             let manager = ctx.manager.clone();
             let sid = session.id.clone();
-            tokio::spawn(async move {
+            otto_core::supervise::spawn_boxed(async move {
                 if otto_sessions::submit::submit_prompt(&manager, &sid, &prompt).await {
                     manager.record_user_message(&sid, &prompt).await;
                 } else {

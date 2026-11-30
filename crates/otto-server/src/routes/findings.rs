@@ -618,7 +618,7 @@ fn regression_prompt(f: &Finding) -> String {
 /// Background watcher: when the fix agent's worktree HEAD advances, stamp
 /// `linked_commit` + transition `accepted → fixed` (respecting the approval gate).
 fn spawn_fix_watcher(ctx: ServerCtx, finding_id: String, worktree: String, base_head: String) {
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let dir = std::path::PathBuf::from(&worktree);
         let mut waited = 0u64;
         loop {
@@ -680,7 +680,7 @@ fn spawn_regression_watcher(
     before: std::collections::HashSet<String>,
 ) {
     let before = std::sync::Arc::new(before);
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let dir = std::path::PathBuf::from(&worktree);
         let mut waited = 0u64;
         loop {

@@ -66,6 +66,34 @@ NON_RUST_PREFIXES = (
 
 CLICKHOUSE_CRATES = frozenset({"otto-usage", "otto-server"})
 SERVER_CRATES = frozenset({"otto-server", "ottod"})
+# Disjoint buckets for non-server workspace crates so 100% cold CI splits
+# compilation across 4 parallel builders and isolates the 6 heaviest crates
+# (mongodb/sqlparser/klickhouse in `data`; boa_engine/tonic/rdkafka/ide in
+# `dev`) from the ~43 lightweight crates (`core` + `agents`). Any newly added
+# workspace crate automatically lands in `core` so nothing is ever skipped.
+CRATES_DATA = frozenset({"otto-dbviewer", "otto-connections", "otto-usage"})
+CRATES_DEV = frozenset({"otto-ide", "otto-apiclient", "otto-brokers"})
+CRATES_AGENTS = frozenset({
+    "otto-sessions",
+    "otto-agent-run",
+    "otto-agent-protocol",
+    "otto-orchestrator",
+    "otto-git",
+    "otto-issues",
+    "otto-channels",
+    "otto-mcp",
+    "otto-review",
+    "otto-product",
+    "otto-design",
+    "otto-design-assist",
+    "otto-canvas",
+    "otto-media",
+    "otto-vault",
+    "otto-workflows",
+    "otto-rooms",
+    "otto-assistant",
+    "otto-automation",
+})
 
 
 def _collect_dep_names(table: dict[str, Any], known: set[str]) -> set[str]:
@@ -117,6 +145,36 @@ def load_workspace_graph(root: Path = ROOT) -> tuple[dict[str, str], dict[str, s
     return dirs, rdeps
 
 
+def _bucket_outputs(crates_pkgs: list[str]) -> dict[str, Any]:
+    data = [p for p in crates_pkgs if p in CRATES_DATA]
+    dev = [p for p in crates_pkgs if p in CRATES_DEV]
+    agents = [p for p in crates_pkgs if p in CRATES_AGENTS]
+    assigned = CRATES_DATA | CRATES_DEV | CRATES_AGENTS
+    core = [p for p in crates_pkgs if p not in assigned]
+    fast = core + agents
+    heavy = data + dev
+    return {
+        "rust_crates_core_packages": core,
+        "rust_crates_core_args": " ".join(f"-p {p}" for p in core),
+        "rust_has_crates_core": bool(core),
+        "rust_crates_agents_packages": agents,
+        "rust_crates_agents_args": " ".join(f"-p {p}" for p in agents),
+        "rust_has_crates_agents": bool(agents),
+        "rust_crates_data_packages": data,
+        "rust_crates_data_args": " ".join(f"-p {p}" for p in data),
+        "rust_has_crates_data": bool(data),
+        "rust_crates_dev_packages": dev,
+        "rust_crates_dev_args": " ".join(f"-p {p}" for p in dev),
+        "rust_has_crates_dev": bool(dev),
+        "rust_crates_fast_packages": fast,
+        "rust_crates_fast_args": " ".join(f"-p {p}" for p in fast),
+        "rust_has_crates_fast": bool(fast),
+        "rust_crates_heavy_packages": heavy,
+        "rust_crates_heavy_args": " ".join(f"-p {p}" for p in heavy),
+        "rust_has_crates_heavy": bool(heavy),
+    }
+
+
 def _split_outputs(
     rust_all: bool,
     pkgs_sorted: list[str],
@@ -125,7 +183,7 @@ def _split_outputs(
     if rust_all:
         crates_pkgs = [p for p in all_crate_names if p not in SERVER_CRATES]
         server_pkgs = [p for p in all_crate_names if p in SERVER_CRATES]
-        return {
+        out = {
             "rust_all": True,
             "rust_packages": [],
             "rust_cargo_args": "--workspace",
@@ -141,10 +199,12 @@ def _split_outputs(
             "rust_has_otto_pty": True,
             "rust_has_otto_server": True,
         }
+        out.update(_bucket_outputs(crates_pkgs))
+        return out
     crates_pkgs = [p for p in pkgs_sorted if p not in SERVER_CRATES]
     server_pkgs = [p for p in pkgs_sorted if p in SERVER_CRATES]
     closure = set(pkgs_sorted)
-    return {
+    out = {
         "rust_all": False,
         "rust_packages": pkgs_sorted,
         "rust_cargo_args": " ".join(f"-p {p}" for p in pkgs_sorted),
@@ -160,6 +220,8 @@ def _split_outputs(
         "rust_has_otto_pty": "otto-pty" in closure,
         "rust_has_otto_server": "otto-server" in closure,
     }
+    out.update(_bucket_outputs(crates_pkgs))
+    return out
 
 
 def compute_scope(
@@ -231,6 +293,10 @@ def main(argv: list[str]) -> int:
     print(f"rust_crates_packages={' '.join(scope['rust_crates_packages'])}")
     print(f"rust_crates_args={scope['rust_crates_args']}")
     print(f"rust_has_crates={'true' if scope['rust_has_crates'] else 'false'}")
+    for b in ("core", "agents", "data", "dev", "fast", "heavy"):
+        print(f"rust_crates_{b}_packages={' '.join(scope[f'rust_crates_{b}_packages'])}")
+        print(f"rust_crates_{b}_args={scope[f'rust_crates_{b}_args']}")
+        print(f"rust_has_crates_{b}={'true' if scope[f'rust_has_crates_{b}'] else 'false'}")
     print(f"rust_server_packages={' '.join(scope['rust_server_packages'])}")
     print(f"rust_server_args={scope['rust_server_args']}")
     print(f"rust_has_server_tests={'true' if scope['rust_has_server_tests'] else 'false'}")

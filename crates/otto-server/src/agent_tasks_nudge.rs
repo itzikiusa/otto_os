@@ -176,7 +176,7 @@ fn tick_after(pending: bool) -> Duration {
 /// Start the sweep loop. Returns the task handle (kept alive by the daemon).
 pub fn spawn(ctx: ServerCtx) -> tokio::task::JoinHandle<()> {
     let mut rx = ctx.events.subscribe();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         // A deadline, not a per-iteration sleep: unrelated bus traffic must
         // not keep pushing the tick out. Start fast so boot-time leftovers
         // are swept promptly.

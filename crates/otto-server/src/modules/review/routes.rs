@@ -415,7 +415,7 @@ pub(crate) async fn start_review(
     let review_user = user.clone();
     // Notify subscribers that a review is now running.
     announce(&ctx, &ws_id, &review_id, ReviewStatus::Running);
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let result = run_pr_review_inner(
             &ctx_bg,
             &review_user,
@@ -574,7 +574,7 @@ pub(crate) fn queue_review_learning(ctx: &ServerCtx, workspace_id: &Id, comment:
     let engine = Arc::clone(&ctx.improve_engine);
     let wid = workspace_id.clone();
     let comment = comment.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let disposition = comment.state.as_str();
         let narrative = format!(
             "User disposition: {disposition}. Source: /api/v1/reviews/{}; comment ID: {}.\n\
@@ -811,7 +811,7 @@ pub(crate) async fn start_local_review(
         let ws_id_local = repo.workspace_id.clone();
         // Notify that the review started (running) and will complete immediately.
         announce(&ctx, &ws_id_local, &rid, ReviewStatus::Running);
-        tokio::spawn(async move {
+        otto_core::supervise::spawn_boxed(async move {
             // Seed an empty agent list and mark done immediately.
             let _ = transition(&ctx_note, &ws_id_local, &rid, ReviewStatus::Done, None).await;
         });
@@ -835,7 +835,7 @@ pub(crate) async fn start_local_review(
             dest: body.base.clone(),
             checked_out: true,
         });
-        tokio::spawn(async move {
+        otto_core::supervise::spawn_boxed(async move {
             // Local/working-tree review: no PR, so pr_number = 0 (the fingerprint
             // accommodates pr 0).
             run_review(

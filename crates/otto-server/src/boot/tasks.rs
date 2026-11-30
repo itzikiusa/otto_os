@@ -47,7 +47,7 @@ impl Background {
         self,
         signal: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
+        otto_core::supervise::spawn_boxed(async move {
             signal.await;
             drop(self);
         })
@@ -171,7 +171,7 @@ fn spawn_ide_shutdown_watcher(ctx: &ServerCtx, bg: &mut Background) {
 /// for it. Single-flight with the lazy path, so a racing request just waits.
 fn spawn_memory_fts_warmup(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
     let memory = ctx.memory.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let t = std::time::Instant::now();
         let ok = memory.warm_fts().await;
         tracing::debug!(
@@ -824,7 +824,7 @@ fn start_usage_tracking(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
     // outcome once the bring-up has actually resolved.
     let usage = Arc::clone(&ctx.usage);
     usage.spawn_health_notices(ctx.pool.clone(), ctx.events.clone());
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         if usage.wait_ready(Duration::from_secs(120)).await {
             tracing::info!("usage tracking started (embedded clickhouse)");
             usage.warm_sidebar_session_totals().await;

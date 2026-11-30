@@ -789,6 +789,16 @@ if [[ "$need_ci" == 1 ]]; then ( cd ui && npm ci ); fi
 # Build order matters: step 1 must have written ui/dist before this compiles.
 echo "==> 2/7  Daemon (release ottod) + sidecar"
 TRIPLE="$(rustc -vV | sed -n 's/host: //p')"
+# Link Homebrew's static openssl@3 archives into librdkafka so the bundled
+# ottod stays 100% self-contained without spending 2+ min building OpenSSL 3.x
+# from C source.
+if [[ -z "${OPENSSL_DIR:-}" ]] && command -v brew >/dev/null 2>&1; then
+    _openssl_dir="$(brew --prefix openssl@3 2>/dev/null || true)"
+    if [[ -n "$_openssl_dir" && -f "$_openssl_dir/lib/libssl.a" ]]; then
+        export OPENSSL_STATIC=1
+        export OPENSSL_DIR="$_openssl_dir"
+    fi
+fi
 if [[ "${EMBED_UI:-1}" == "0" ]]; then
     echo "    (EMBED_UI=0 — daemon will NOT serve the SPA; remote/mobile access disabled)"
     cargo build --release -p ottod

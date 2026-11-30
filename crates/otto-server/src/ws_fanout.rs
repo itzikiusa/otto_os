@@ -116,7 +116,7 @@ pub fn subscribe(bus: &broadcast::Sender<Event>) -> broadcast::Receiver<FanItem>
         return h.tx.subscribe();
     }
     let (tx, rx) = broadcast::channel(FANOUT_CAPACITY);
-    tokio::spawn(pump(bus.subscribe(), tx.clone()));
+    otto_core::supervise::spawn_boxed(pump(bus.subscribe(), tx.clone()));
     hubs.push(Hub {
         bus: bus.downgrade(),
         tx,

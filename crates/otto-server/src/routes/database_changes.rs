@@ -281,7 +281,7 @@ async fn execute(
     )
     .await?;
     let current = repo.get(&id).await?;
-    tokio::spawn(service::run_claimed(ctx, old, auth, token));
+    otto_core::supervise::spawn_boxed(service::run_claimed(ctx, old, auth, token));
     Ok(Json(current))
 }
 async fn cancel(

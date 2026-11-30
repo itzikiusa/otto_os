@@ -26,6 +26,18 @@ const ISOLATED_FILES = new Set([
   'unit/ideRustClippySetting.test.ts',
   'unit/k8sWorkspaceKeys.test.ts',
   'unit/mdSingleParse.test.ts',
+  'unit/cm-langs-go-fold.test.ts',
+]);
+
+/** Wall-clock performance / budget tests: run sequentially AFTER the parallel
+ *  batches finish so CPU contention on 4-core CI runners never causes false
+ *  budget misses (adds <1 s total). */
+const PERF_FILES = new Set([
+  'unit/cm-lang-perf.test.ts',
+  'unit/shellPerf.test.ts',
+  'unit/k8sResourcesPerf.test.ts',
+  'unit/gitRefBudget.test.ts',
+  'unit/dbResultBudget.test.ts',
 ]);
 
 const AUTO_ISOLATE_RE = /\bglobalThis\b|\bDate\.now\s*=|\bprocess\.env\b/;
@@ -119,10 +131,12 @@ async function runAll() {
   const allFiles = discoverTests('unit').sort();
   const isolated = [];
   const dedicated = [];
+  const perf = [];
   const pure = [];
 
   for (const file of allFiles) {
-    if (needsIsolation(file)) isolated.push(file);
+    if (PERF_FILES.has(file)) perf.push(file);
+    else if (needsIsolation(file)) isolated.push(file);
     else if (DEDICATED_FILES.has(file)) dedicated.push(file);
     else pure.push(file);
   }
@@ -142,11 +156,16 @@ async function runAll() {
     jobs.push(runWorker(file, ['--test-isolation=none', file]));
   }
   if (isolated.length > 0) {
-    const conc = Math.max(1, Math.min(isolated.length, workerCount));
+    const conc = Math.max(1, Math.min(isolated.length, Math.max(1, Math.floor(workerCount / 2))));
     jobs.push(runWorker(`isolated (${isolated.length} files)`, [`--test-concurrency=${conc}`, ...isolated]));
   }
 
   const results = await Promise.all(jobs);
+  // Run wall-clock perf tests alone after parallel batches finish so they get
+  // uncontended CPU even on 4-core CI runners.
+  if (perf.length > 0) {
+    results.push(await runWorker(`perf (${perf.length} files)`, ['--test-concurrency=1', ...perf]));
+  }
   const totals = { tests: 0, suites: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0 };
   let ok = true;
 

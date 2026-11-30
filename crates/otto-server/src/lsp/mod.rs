@@ -79,7 +79,7 @@ async fn install_servers(
     let manager = Arc::clone(&ctx.manager);
     let session_id = session.id.clone();
     let ide_plugins = ctx.ide.plugins.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let _ = &ide_plugins;
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         if let Err(e) = manager

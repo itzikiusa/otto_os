@@ -309,7 +309,7 @@ pub(super) async fn retry_target(
     // consumes the retry flag. Same interrupt-then-kill dance as cancel.
     // (Skipped for an errored slot — its session already died.)
     if let Some(sid) = sid.filter(|_| needs_kill) {
-        tokio::spawn(terminate_session(ctx.manager.clone(), Id::from(sid)));
+        otto_core::supervise::spawn_boxed(terminate_session(ctx.manager.clone(), Id::from(sid)));
     }
     Ok(axum::http::StatusCode::ACCEPTED)
 }

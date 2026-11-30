@@ -190,10 +190,10 @@ apache-avro = "0.22.0"
 # file:line is lost. `CARGO_PROFILE_DEV_DEBUG=true cargo …` brings it back
 # for a one-off debugging session.
 #
-# Most external crates (~720: boa_engine, tonic, protox, mongodb, klickhouse,
-# reqwest, icu_*, …) stay at opt-level 0 so uncached builds skip LLVM
-# optimization passes; only the hot C/crypto/DB/async crates hammered by tests
-# are optimized explicitly below.
+# Most external crates (~730: boa_engine, tonic, protox, mongodb, klickhouse,
+# reqwest, aws-lc-sys, icu_*, …) stay at opt-level 0 so uncached builds skip
+# LLVM optimization passes; only the three crates that would otherwise fail
+# timeouts or bottleneck tests (SQLite, Argon2, ring TLS) are optimized below.
 [profile.dev.package."*"]
 debug = false
 
@@ -201,32 +201,8 @@ debug = false
 opt-level = 2
 [profile.dev.package.argon2]
 opt-level = 2
-[profile.dev.package.password-hash]
-opt-level = 2
-[profile.dev.package.sha2]
-opt-level = 2
-[profile.dev.package.sha1]
-opt-level = 2
 [profile.dev.package.ring]
 opt-level = 2
-[profile.dev.package.aws-lc-sys]
-opt-level = 2
-[profile.dev.package.aws-lc-rs]
-opt-level = 2
-[profile.dev.package.zstd-sys]
-opt-level = 2
-[profile.dev.package.libz-sys]
-opt-level = 2
-[profile.dev.package.sqlx-core]
-opt-level = 1
-[profile.dev.package.sqlx-sqlite]
-opt-level = 1
-[profile.dev.package.serde]
-opt-level = 1
-[profile.dev.package.serde_json]
-opt-level = 1
-[profile.dev.package.tokio]
-opt-level = 1
 
 [profile.dev]
 debug = false
@@ -234,15 +210,16 @@ debug = false
 # Build speed over the last few % of runtime/binary size: this app is built +
 # deployed locally many times a day, and thin-LTO's cross-module phase capped
 # the final ottod compile at ~2-3 cores (observed 5+ min alone). No LTO keeps
-# all 16 codegen units compiling in parallel. NOTE: changing this profile
-# invalidates the whole release cache — the FIRST deploy after this commit
-# rebuilds everything (slower once), subsequent ones are faster.
+# all codegen units compiling in parallel.
+#
+# Workspace HTTP/JSON/CLI-spawning glue crates and heavy rarely-hot deps
+# (mongodb, boa_engine, sqlparser, aws-lc-sys) stay at opt-level = 0 so 100%
+# cold release builds skip ~1,200 CPU-seconds of LLVM optimization passes (and
+# stay under ~2 GiB peak RSS on 3-vCPU / 7 GiB macOS release runners), while
+# every genuinely CPU-hot runtime crate (terminal emulator, SQLite, crypto,
+# compression, JSON, regex, async runtime) stays at -O2/-O3 below.
 [profile.release]
-# opt-level = 1 cuts 100% cold LLVM release codegen CPU and peak RAM roughly in
-# half on 3-vCPU / 7 GiB macOS release runners (eliminating swap thrashing)
-# while keeping daemon runtime snappy; CPU-hot terminal, crypto, compression,
-# SQLite, JSON, regex, and async runtime crates stay at -O2/-O3 below.
-opt-level = 1
+opt-level = 0
 lto = false
 # Keep the symbol table (a few MB): ottod's panic hook force-captures a
 # backtrace, and a fully stripped binary symbolizes every frame to a bare
@@ -258,10 +235,6 @@ opt-level = 2
 [profile.release.package.argon2]
 opt-level = 2
 [profile.release.package.ring]
-opt-level = 2
-[profile.release.package.aws-lc-sys]
-opt-level = 2
-[profile.release.package.aws-lc-rs]
 opt-level = 2
 [profile.release.package.zstd-sys]
 opt-level = 2

@@ -139,6 +139,7 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--print", action="store_true")
     ap.add_argument("--packages", nargs="+")
+    ap.add_argument("--features", action="append", default=[])
     ap.add_argument("--cargo-arg", action="append", default=[])
     ap.add_argument("--archive-file", default=None)
     ns, _ = ap.parse_known_args(argv)
@@ -154,6 +155,9 @@ def main(argv: list[str]) -> int:
         return 0
 
     extra_args: list[str] = []
+    feature_args: list[str] = []
+    for feat in ns.features:
+        feature_args.extend(["--features", feat])
     if ns.packages:
         wanted = set(ns.packages)
         disjuncts = [
@@ -168,9 +172,10 @@ def main(argv: list[str]) -> int:
         # run` step and reuses its compiled binaries without recompiling.
         for pkg in ns.packages:
             extra_args.extend(["-p", pkg])
+        extra_args.extend(feature_args)
         extra_args.extend(ns.cargo_arg)
-    elif ns.cargo_arg:
-        extra_args.extend(["--workspace", *ns.cargo_arg])
+    elif feature_args or ns.cargo_arg:
+        extra_args.extend(["--workspace", *feature_args, *ns.cargo_arg])
 
     if not ns.archive_file:
         # Build/list the target scope ONCE up front: when the tests don't compile

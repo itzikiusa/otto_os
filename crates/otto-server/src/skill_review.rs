@@ -281,7 +281,7 @@ async fn start_review(
     let skill_name = req.skill_name.clone();
     let source_s = source.to_string();
     let cancel = ctx.skill_review_cancels.register(&review_id);
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         run_review(
             ctx_bg,
             review_id,
@@ -445,7 +445,7 @@ async fn retry_agent(
         )));
     }
     emit(&ctx, &ws.id, &id, "running");
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let staged = match stage_target(&ctx_bg, &skill_name, &source) {
             Ok(s) => s,
             Err(error) => {
@@ -603,7 +603,7 @@ async fn apply_fixes(
     let ctx_bg = ctx.clone();
     let review_id = id.clone();
     otto_sessions::trust::ensure_trusted(&provider, &dir.to_string_lossy());
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         run_fix_agent(
             &ctx_bg,
             &ws,

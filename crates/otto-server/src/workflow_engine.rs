@@ -841,7 +841,7 @@ fn spawn_recovery_delivery(
 ) {
     let (ctx, wf, nodes, input) = (ctx.clone(), wf.clone(), nodes.to_vec(), input.clone());
     let run_id = run_id.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         deliver_run_result(&ctx, &wf, &run_id, &nodes, status, &input, None).await;
     });
 }
@@ -1131,7 +1131,7 @@ pub fn spawn_run(
     // Registered BEFORE the task starts, so a retry request can never slip in
     // between "spawned" and "driver alive".
     let driver = DriverGuard::register(&run_id);
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let _driver = driver;
         {
             let scope_json = serde_json::to_string(&scope).unwrap_or_else(|_| "{}".into());
@@ -1385,7 +1385,7 @@ pub static ORPHANED_RUNS_SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// — can never finish, and blocks its workflow's triggers (S3-07).
 pub fn start_orphan_run_sweep(ctx: &ServerCtx) {
     let ctx = ctx.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let mut suspects = HashSet::new();
         loop {
             tokio::time::sleep(ORPHAN_SWEEP).await;

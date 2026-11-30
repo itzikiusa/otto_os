@@ -165,7 +165,7 @@ async fn fail_orphaned_reviews(ctx: &ServerCtx, adopted: &otto_agent_protocol::A
     for id in settled.resume_held {
         // Registered before the task runs: a resumed workflow step sees it live.
         let live = ctx.review_cancels.register(&id);
-        tokio::spawn(crate::modules::review::resume_held_review(
+        otto_core::supervise::spawn_boxed(crate::modules::review::resume_held_review(
             ctx.clone(),
             id,
             live,
@@ -232,7 +232,7 @@ where
     F: FnOnce(PathBuf) + Send + 'static,
 {
     let ctx = ctx.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let t = std::time::Instant::now();
         // Spawn enabled runtime plugins (sidecar processes Otto supervises
         // + proxies). Best-effort: per-plugin spawn failures are logged

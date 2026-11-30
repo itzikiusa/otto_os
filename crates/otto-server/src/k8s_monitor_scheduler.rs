@@ -71,7 +71,7 @@ pub fn reconcile(running: &HashMap<String, String>, enabled: &[(String, String)]
 
 pub fn start(ctx: ServerCtx) -> CancelSignal {
     let cancel = CancelSignal::new();
-    tokio::spawn(supervise(ctx, cancel.clone()));
+    otto_core::supervise::spawn_boxed(supervise(ctx, cancel.clone()));
     cancel
 }
 

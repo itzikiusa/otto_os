@@ -759,7 +759,7 @@ pub async fn create_task(
     // Deliver immediately when the session is already idle.
     let cx = ctx.clone();
     let sid = session.id.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         crate::agent_tasks_nudge::sweep_session(&cx, &sid).await;
     });
     // Re-arm the fast safety tick in case delivery has to defer.

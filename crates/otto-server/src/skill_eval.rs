@@ -2237,7 +2237,7 @@ pub(crate) async fn launch_eval(
     let ctx_bg = ctx.clone();
     let eval_id = eval.id.clone();
     let cancel = ctx.skill_eval_cancels.register(&eval_id);
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         run_skill_eval(ctx_bg, eval_id, ws, run_user, req, cancel).await;
     });
 
@@ -3175,7 +3175,7 @@ async fn retry_validation(
     let iter_num = it.iter;
     let provider = agent.provider.clone();
     let base = agent.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let cancel = Arc::clone(&retry.flag);
         let mut pass_scores: Vec<f64> = Vec::new();
         let mut union: Vec<EvalFinding> = Vec::new();

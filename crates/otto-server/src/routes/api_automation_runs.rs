@@ -169,7 +169,7 @@ pub async fn start(
         .lock()
         .unwrap()
         .insert(run.id.clone(), LiveRun { cancel, progress });
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let rows = if options.dataset.is_empty() {
             vec![serde_json::Map::new()]
         } else {

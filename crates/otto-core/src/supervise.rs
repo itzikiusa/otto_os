@@ -44,6 +44,24 @@ pub fn backoff(consecutive: u32) -> Duration {
     BACKOFF_START.saturating_mul(1 << shift).min(BACKOFF_MAX)
 }
 
+/// Spawn a unit-returning future through a single erased `tokio::spawn`
+/// monomorphization (`Pin<Box<dyn Future<Output = ()> + Send>>`).
+///
+/// Calling `tokio::spawn(async move { ... })` directly instantiates dozens of
+/// `tokio::runtime::task::Harness<F, S>` symbols per call site; routing through
+/// `spawn_boxed` compiles `Harness` once in `otto-core` instead of per call site.
+pub fn spawn_boxed<Fut>(fut: Fut) -> JoinHandle<()>
+where
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    spawn_erased(Box::pin(fut))
+}
+
+#[inline(never)]
+fn spawn_erased(fut: BoxedFut) -> JoinHandle<()> {
+    tokio::spawn(fut)
+}
+
 /// Spawn `run(state.clone())` as a supervised loop named `name`. `state` is
 /// what the loop owns (handles, repos); each restart gets a fresh clone.
 pub fn spawn<S, F, Fut>(name: &'static str, state: S, run: F) -> JoinHandle<()>

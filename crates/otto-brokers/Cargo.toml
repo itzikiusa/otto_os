@@ -32,9 +32,11 @@ rustls-pki-types = "1.15.1"
 webpki-roots = "1.0.11"
 futures-util = { workspace = true }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# Shipped macOS .dmg must be self-contained without Homebrew OpenSSL dylibs.
-rdkafka = { workspace = true, features = ["ssl-vendored"] }
+[features]
+# Opt-in fallback to build OpenSSL 3.x from C source (~2-4 min on macOS).
+# Default macOS builds link Homebrew's static lib{ssl,crypto}.a via
+# OPENSSL_STATIC=1 OPENSSL_DIR=$(brew --prefix openssl@3) (zero runtime dylibs).
+ssl-vendored = ["rdkafka/ssl-vendored"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

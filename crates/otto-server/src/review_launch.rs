@@ -189,7 +189,7 @@ async fn start_review_for_branch(
             dest,
             checked_out: true,
         });
-        tokio::spawn(async move {
+        otto_core::supervise::spawn_boxed(async move {
             run_review(
                 ctx_bg,
                 rid,

@@ -497,7 +497,7 @@ impl otto_dbviewer::DbViewerCtx for ServerCtx {
         let environment = conn.environment.as_str().to_string();
         // Keep a bounded statement preview (audit detail, not a query log).
         let preview: String = statement.chars().take(512).collect();
-        tokio::spawn(async move {
+        otto_core::supervise::spawn_boxed(async move {
             ctx.audit(otto_state::NewAuditEntry {
                 user_id: Some(user_id),
                 action: "db.write_confirmed".into(),
@@ -966,7 +966,7 @@ impl Spawner for PtySpawner {
                 let session_id = session.id.clone();
                 let user_id = user_id.clone();
                 let pool = self.pool.clone();
-                tokio::spawn(async move {
+                otto_core::supervise::spawn_boxed(async move {
                     tokio::time::sleep(Duration::from_millis(1500)).await;
                     let result: Result<()> = async {
                         let current = manager.get(&session_id).await?;

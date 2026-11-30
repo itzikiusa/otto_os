@@ -207,7 +207,7 @@ pub async fn callback(
     // The exchange owns its lifetime: closing the browser tab must not cancel
     // credential persistence or leave a one-use flow stuck in "exchanging".
     let (done, wait) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let result = if q.error.is_some() {
             Err("Authorization was declined by the provider.".into())
         } else if let Some(code) = q.code {

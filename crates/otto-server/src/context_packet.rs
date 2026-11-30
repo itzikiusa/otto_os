@@ -174,7 +174,7 @@ async fn send(
     let manager = Arc::clone(&ctx.manager);
     let sid = session_id.clone();
     let payload_bytes = format!("{packet_text}\n").into_bytes();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         // Short settle so the agent's prompt is ready before the packet arrives
         // (mirrors the 2-second delay used by `attach_product_story`).
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;

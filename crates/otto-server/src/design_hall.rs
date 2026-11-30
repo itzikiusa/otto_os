@@ -39,7 +39,7 @@ pub fn validate_content(format: &str, bytes: &[u8]) -> Result<()> {
 /// the daily retention pass (opt-in: off unless `OTTO_DESIGN_AUTO_PRUNE=1`).
 pub fn spawn_startup_import(ctx: &ServerCtx) {
     let svc = service(ctx);
-    tokio::spawn(otto_design::import::startup(svc));
+    otto_core::supervise::spawn_boxed(otto_design::import::startup(svc));
     otto_design::retention::spawn_scheduler(service(ctx));
 }
 

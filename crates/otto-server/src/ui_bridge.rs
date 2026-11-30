@@ -1366,7 +1366,7 @@ async fn self_post(
 /// Session removed → its pending commands end. Spawned once at boot.
 pub fn spawn_session_watch(ctx: ServerCtx) {
     let mut rx = ctx.events.subscribe();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         loop {
             match rx.recv().await {
                 Ok(Event::SessionRemoved { session_id, .. }) => ctx.ui_bridge.cancel_session(

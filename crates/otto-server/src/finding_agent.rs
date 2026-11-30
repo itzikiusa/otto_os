@@ -365,7 +365,7 @@ pub async fn spawn_session(
     // fix/verify/regression agent sat idle with no prompt.
     let manager = ctx.manager.clone();
     let sid_for_task = sid.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         if !otto_sessions::submit::submit_prompt(&manager, &sid_for_task, &prompt).await {
             tracing::warn!(
                 "finding agent: session {sid_for_task} never drew its TUI; prompt not sent"

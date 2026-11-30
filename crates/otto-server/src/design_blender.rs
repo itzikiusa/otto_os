@@ -411,7 +411,7 @@ pub async fn blender_render(
     let ctx2 = ctx.clone();
     let user_id = user.id.clone();
     let jid = job_id.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let _admission = admission;
         job_update(&ctx2.design_jobs, &jid, |j| j.status = "running".into());
         let result = run_render(&bin, &script, &out_dir).await;

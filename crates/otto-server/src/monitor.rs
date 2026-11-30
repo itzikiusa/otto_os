@@ -61,7 +61,7 @@ impl CredentialMonitor {
     /// Spawn the monitor loop: an immediate sweep, then one every
     /// [`MONITOR_INTERVAL`]. The task runs for the life of the process.
     pub fn spawn(self) {
-        tokio::spawn(async move {
+        otto_core::supervise::spawn_boxed(async move {
             let mut interval = tokio::time::interval(MONITOR_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -429,7 +429,7 @@ fn issue_provider_label(a: &IssueAccount) -> &'static str {
 /// starts working the moment ClickHouse is installed (no restart needed).
 pub fn spawn_usage_recorder(ctx: ServerCtx) {
     let mut rx = ctx.events.subscribe();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let mut providers: HashMap<Id, String> = HashMap::new();
         loop {
             match rx.recv().await {
@@ -496,7 +496,7 @@ pub fn spawn_usage_recorder(ctx: ServerCtx) {
 /// the process CPU % is measured over the tick interval (a fresh sampler per
 /// tick saw a single refresh and reported ~0).
 pub fn spawn_metrics_sampler(ctx: ServerCtx) {
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         // A quick first sample so the dashboard has a data point seconds after
         // open, then sample on the configured cadence (re-read each loop so a
         // settings change takes effect within one interval).
@@ -536,7 +536,7 @@ pub fn spawn_metrics_sampler(ctx: ServerCtx) {
 /// fire on transitions into idle/exited (not every poll tick).
 pub fn spawn_session_event_listener(ctx: ServerCtx) {
     let mut rx = ctx.events.subscribe();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let mut last: HashMap<Id, SessionStatus> = HashMap::new();
         loop {
             match rx.recv().await {
@@ -636,7 +636,7 @@ async fn handle_session_transition(
         SessionStatus::Idle if was_active => {
             let ctx = ctx.clone();
             let id = session_id.clone();
-            tokio::spawn(async move {
+            otto_core::supervise::spawn_boxed(async move {
                 let confirm = idle_confirm(&ctx).await;
                 let first_wait = confirm.min(PROMPT_CONFIRM);
                 tokio::time::sleep(first_wait).await;
@@ -909,7 +909,7 @@ impl OutputScanner for AuthScanner {
         let notifications = self.notifications.clone();
         let session_id = session_id.clone();
         let provider = provider.to_string();
-        tokio::spawn(async move {
+        otto_core::supervise::spawn_boxed(async move {
             let display = match provider.as_str() {
                 "claude" => "Claude",
                 "codex" => "Codex",
@@ -966,7 +966,7 @@ impl OutputScanner for AuthScanner {
 /// restart is harmless.
 pub fn spawn_budget_sampler(ctx: ServerCtx) {
     let mut rx = ctx.events.subscribe();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         // De-duplicator: emits Exceeded once per crossing, Recovered once on
         // drop-back. Implemented in otto-usage::BudgetDedup (unit-tested there).
         let mut dedup = otto_usage::BudgetDedup::new();

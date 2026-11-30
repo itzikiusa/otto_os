@@ -130,16 +130,34 @@ jobs:
         with:
           node-version: 26.13.0
 
-      # otto-brokers compiles librdkafka from source via CMake.
-      - name: Ensure cmake
-        run: command -v cmake || brew install cmake
+      # otto-brokers compiles librdkafka via CMake and links Homebrew's static
+      # OpenSSL 3 archives (lib{ssl,crypto}.a) instead of building OpenSSL 3.x
+      # from C source (~3-4 min saved on 3-vCPU macOS, zero runtime dylibs).
+      - name: Ensure cmake & static openssl@3
+        run: |
+          command -v cmake || brew install cmake
+          openssl_dir="$(brew --prefix openssl@3 2>/dev/null || true)"
+          if [ -z "$openssl_dir" ] || [ ! -f "$openssl_dir/lib/libssl.a" ]; then
+            brew install openssl@3
+            openssl_dir="$(brew --prefix openssl@3)"
+          fi
+          {
+            echo "OPENSSL_STATIC=1"
+            echo "OPENSSL_DIR=$openssl_dir"
+          } >> "$GITHUB_ENV"
 
       # Same order as packaging/deploy.sh: ui/dist first (embed-ui bakes it in).
       - name: Build UI
         run: cd ui && npm ci && npm run build
 
       - name: Build ottod (release, embed-ui)
-        run: cargo build --release -p ottod --features embed-ui
+        run: |
+          cargo build --release -p ottod --features embed-ui
+          otool -L target/release/ottod
+          if otool -L target/release/ottod | grep -qE '/opt/homebrew|/usr/local'; then
+            echo "::error::ottod dynamically links a Homebrew/local library; shipped .dmg must be self-contained"
+            exit 1
+          fi
 
       - name: Stage sidecar (target-triple name)
         run: |

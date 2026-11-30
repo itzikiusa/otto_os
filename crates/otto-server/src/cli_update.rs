@@ -251,7 +251,7 @@ impl CliUpdateScheduler {
         let ctx = self.ctx.clone();
         let running = Arc::clone(running);
         info!("cli_auto_update: scheduled run is due");
-        tokio::spawn(async move {
+        otto_core::supervise::spawn_boxed(async move {
             run(&ctx, &cfg).await;
             running.store(false, Ordering::Relaxed);
         });
@@ -567,7 +567,7 @@ async fn reload_agent_sessions(ctx: &ServerCtx, providers: &HashSet<String>) -> 
     tally.deferred = deferred.len() as u32;
     if !deferred.is_empty() {
         let manager = ctx.manager.clone();
-        tokio::spawn(reload_when_idle(manager, deferred));
+        otto_core::supervise::spawn_boxed(reload_when_idle(manager, deferred));
     }
     tally
 }

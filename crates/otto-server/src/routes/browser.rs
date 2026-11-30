@@ -301,7 +301,7 @@ impl EngineSlot {
             return;
         }
         let slot = this.clone();
-        tokio::spawn(async move {
+        otto_core::supervise::spawn_boxed(async move {
             loop {
                 tokio::time::sleep(ENGINE_IDLE_CHECK).await;
                 if slot

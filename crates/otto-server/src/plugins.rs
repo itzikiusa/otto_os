@@ -237,7 +237,7 @@ fn spawn_log_pump<R>(pipe: R, logs: LogBuffers, slug: String, stream: &'static s
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         use tokio::io::{AsyncBufReadExt, BufReader};
         let mut lines = BufReader::new(pipe).lines();
         while let Ok(Some(line)) = lines.next_line().await {

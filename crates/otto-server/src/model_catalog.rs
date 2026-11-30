@@ -141,7 +141,7 @@ pub async fn refresh_all(ctx: &ServerCtx) {
 
 /// Hourly background refresher, started with the daemon.
 pub fn spawn_refresher(ctx: ServerCtx) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
         loop {
             refresh_all(&ctx).await;

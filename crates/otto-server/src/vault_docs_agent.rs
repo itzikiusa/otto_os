@@ -481,7 +481,7 @@ fn spawn_persister(
 ) -> PersistTx {
     let (tx, mut rx) =
         tokio::sync::mpsc::unbounded_channel::<Option<tokio::sync::oneshot::Sender<()>>>();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         while let Some(first) = rx.recv().await {
             // Coalesce everything queued behind this signal; keep every ack.
             let mut acks: Vec<tokio::sync::oneshot::Sender<()>> = Vec::new();
@@ -797,7 +797,7 @@ async fn start_run(
             .collect()
     };
 
-    tokio::spawn(run_docs(
+    otto_core::supervise::spawn_boxed(run_docs(
         ctx.clone(),
         ws,
         user,
@@ -1111,7 +1111,7 @@ async fn cancel_run(
     // orphan — then the kill after a short grace.
     for sid in session_ids {
         let manager = ctx.manager.clone();
-        tokio::spawn(async move {
+        otto_core::supervise::spawn_boxed(async move {
             let _ = manager.input(&sid, b"\x03").await;
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             let _ = manager.input(&sid, b"\x03").await;
@@ -1248,7 +1248,7 @@ pub async fn recover_interrupted(ctx: ServerCtx) -> otto_core::Result<()> {
     // A rescan walks the whole vault: off boot's critical path (it is awaited
     // before the listener serves), so a large vault never delays startup.
     if !rescan.is_empty() {
-        tokio::spawn(async move {
+        otto_core::supervise::spawn_boxed(async move {
             for vault_id in rescan {
                 let _ = ctx.vault.scan(vault_id).await;
             }

@@ -106,6 +106,26 @@ class AffectedCratesTests(unittest.TestCase):
         self.assertFalse(s["rust_all"])
         self.assertEqual(s["rust_packages"], ["otto-mcp", "otto-server", "ottod"])
 
+    def test_all_buckets_partition_workspace_disjointly(self) -> None:
+        dirs, rdeps = affected.load_workspace_graph()
+        s = affected.compute_scope([], dirs, rdeps, force_all=True)
+        buckets = [
+            set(s["rust_crates_core_packages"]),
+            set(s["rust_crates_agents_packages"]),
+            set(s["rust_crates_data_packages"]),
+            set(s["rust_crates_dev_packages"]),
+        ]
+        # Disjoint and exact cover of every non-server workspace crate.
+        self.assertEqual(sum(len(b) for b in buckets), len(s["rust_crates_packages"]))
+        self.assertEqual(set().union(*buckets), set(s["rust_crates_packages"]))
+        # Heavy crates never leak into fast buckets.
+        self.assertNotIn("otto-dbviewer", s["rust_crates_fast_packages"])
+        self.assertNotIn("otto-brokers", s["rust_crates_fast_packages"])
+        self.assertNotIn("otto-apiclient", s["rust_crates_fast_packages"])
+        self.assertIn("otto-dbviewer", s["rust_crates_data_packages"])
+        self.assertIn("otto-brokers", s["rust_crates_dev_packages"])
+        self.assertIn("otto-ide", s["rust_crates_dev_packages"])
+
 
 if __name__ == "__main__":
     unittest.main()
