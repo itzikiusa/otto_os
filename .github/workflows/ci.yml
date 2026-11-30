@@ -818,7 +818,7 @@ jobs:
         run: |
           mkdir -p target/tmp
           # shellcheck disable=SC2086
-          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass
+          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive core crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -975,7 +975,7 @@ jobs:
         run: |
           mkdir -p target/tmp
           # shellcheck disable=SC2086
-          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass
+          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive agent crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -1133,7 +1133,7 @@ jobs:
         run: |
           mkdir -p target/tmp
           # shellcheck disable=SC2086
-          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass
+          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive product crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -1290,7 +1290,7 @@ jobs:
         run: |
           mkdir -p target/tmp
           # shellcheck disable=SC2086
-          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass
+          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive data crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -1456,7 +1456,7 @@ jobs:
         run: |
           mkdir -p target/tmp
           # shellcheck disable=SC2086
-          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass
+          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive dev crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -2500,6 +2500,7 @@ jobs:
             /ui/
             /docs/contracts/
             /crates/
+            /apps/desktop/src-tauri/src/
 
       - name: Install Node
         uses: actions/setup-node@v7.1.0

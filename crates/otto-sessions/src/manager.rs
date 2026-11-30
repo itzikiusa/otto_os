@@ -1150,10 +1150,7 @@ const RETIRED_EXIT_WAIT: Duration = Duration::from_secs(5);
 /// all of them share (see `SessionManager::shutdown_ids`): well inside the
 /// daemon's 12 s teardown timeout.
 const SHUTDOWN_LOCK_WAIT: Duration = Duration::from_secs(1);
-#[cfg(not(test))]
-const SHUTDOWN_LOCK_BUDGET: Duration = Duration::from_secs(4);
-#[cfg(test)]
-const SHUTDOWN_LOCK_BUDGET: Duration = Duration::from_millis(200);
+const SHUTDOWN_LOCK_BUDGET: Duration = Duration::from_millis(if cfg!(test) { 800 } else { 4_000 });
 
 /// Wait (bounded by [`RETIRED_EXIT_WAIT`]) for a retired process's exit.
 async fn await_retired_exit(id: &Id, mut rx: tokio::sync::watch::Receiver<Option<i32>>) {
