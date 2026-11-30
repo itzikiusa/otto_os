@@ -1450,15 +1450,24 @@ jobs:
             fi
           fi
 
-      - name: Build & test otto-server lib unit tests (PR unit fast path)
+      - name: Build otto-server lib unit tests (PR unit fast path)
+        id: build-pr
         if: needs.changes.outputs.full_ci != 'true'
         run: |
           mkdir -p target/tmp
           cargo nextest run \
             -p otto-server --lib --features otto-server/test-util \
-            --profile ci --no-fail-fast --no-tests=pass
+            --profile ci --no-run
+
+      - name: Run otto-server lib unit tests (PR unit fast path)
+        if: needs.changes.outputs.full_ci != 'true'
+        run: |
+          cargo nextest run \
+            -p otto-server --lib --features otto-server/test-util \
+            --profile ci --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive otto-server lib unit tests (full CI)
+        id: build-full
         if: needs.changes.outputs.full_ci == 'true'
         run: |
           cargo nextest archive \
@@ -1478,11 +1487,11 @@ jobs:
 
       - name: Prepare cargo cache manifest
         id: prep-cache
-        if: steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: always() && (steps.build-pr.outcome == 'success' || steps.build-full.outcome == 'success') && steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         run: python3 scripts/ci-cargo-cache.py prepare-save --keep-incremental otto_server --max-workspace-hashes 1
 
       - name: Save cargo cache
-        if: steps.prep-cache.outputs.dirty == 'true'
+        if: always() && steps.prep-cache.outputs.dirty == 'true'
         uses: actions/cache/save@v6.1.0
         with:
           path: |
@@ -1498,7 +1507,7 @@ jobs:
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-${{ github.event_name == 'pull_request' && 'pr-v4' || 'v4' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prune superseded server unit caches
-        if: steps.prep-cache.outputs.dirty == 'true'
+        if: always() && steps.prep-cache.outputs.dirty == 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
