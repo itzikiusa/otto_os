@@ -143,9 +143,12 @@ class CiCargoCacheTests(unittest.TestCase):
                 self.assertEqual(ci_cargo_cache.cmd_prepare_save(root), 0)
                 self.assertIn("dirty=false", gh_out.read_text())
 
-                # Now simulate Cargo compiling a new crate fingerprint.
+                # Now simulate Cargo rebuilding an existing crate hash in-place.
                 self.assertEqual(ci_cargo_cache.cmd_restore(root), 0)
-                (root / "target" / "debug" / ".fingerprint" / "otto-server-222").mkdir()
+                ts = fp / "invoked.timestamp"
+                ts.write_text("1")
+                future_ns = time.time_ns() + 5_000_000_000
+                os.utime(ts, ns=(future_ns, future_ns))
                 gh_out.write_text("")
                 self.assertEqual(ci_cargo_cache.cmd_prepare_save(root), 0)
                 self.assertIn("dirty=true", gh_out.read_text())

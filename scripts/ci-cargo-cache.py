@@ -51,14 +51,28 @@ MAX_WORKSPACE_HASHES_PER_ARTIFACT = 2
 
 
 def _fingerprint_snapshot(root: Path) -> dict[str, int]:
-    """Return `{name: mtime_ns}` for entries directly under `target/debug/.fingerprint`."""
+    """Return `{name: max_mtime_ns}` for each entry under `target/debug/.fingerprint`.
+
+    Checking direct children inside each fingerprint directory catches in-place
+    rebuilds of an existing crate hash (where Cargo rewrites `invoked.timestamp`
+    without changing the parent directory mtime).
+    """
     fp_dir = root / "target" / "debug" / ".fingerprint"
     if not fp_dir.is_dir():
         return {}
     out: dict[str, int] = {}
     for entry in fp_dir.iterdir():
         try:
-            out[entry.name] = entry.stat().st_mtime_ns
+            best = entry.stat().st_mtime_ns
+            if entry.is_dir():
+                for child in entry.iterdir():
+                    try:
+                        mt = child.stat().st_mtime_ns
+                        if mt > best:
+                            best = mt
+                    except OSError:
+                        pass
+            out[entry.name] = best
         except OSError:
             pass
     return out
