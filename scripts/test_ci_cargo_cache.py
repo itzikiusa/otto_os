@@ -105,6 +105,28 @@ class CiCargoCacheTests(unittest.TestCase):
             self.assertTrue(fresh_dep.exists())
             self.assertFalse(old_dep.exists())
 
+    def test_prepare_save_prunes_superseded_workspace_hashes_keeping_newest_two(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            deps = root / "target" / "debug" / "deps"
+            deps.mkdir(parents=True)
+            now = time.time()
+            h1 = deps / "libotto_server-0000000000000001.rlib"
+            h2 = deps / "libotto_server-0000000000000002.rlib"
+            h3 = deps / "libotto_server-0000000000000003.rlib"
+            for i, p in enumerate((h1, h2, h3)):
+                p.write_text(f"rlib-{i}")
+                os.utime(p, (now - 100 + i * 10, now - 100 + i * 10))
+            ext = deps / "libtokio-0000000000000001.rlib"
+            ext.write_text("ext")
+
+            self.assertEqual(ci_cargo_cache.cmd_prepare_save(root), 0)
+            self.assertFalse(h1.exists())
+            self.assertTrue(h2.exists())
+            self.assertTrue(h3.exists())
+            self.assertTrue(ext.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,9 @@ path = "tests/it.rs"
 [dependencies]
 otto-core.workspace = true
 sqlx.workspace = true
+# Same version sqlx-sqlite already pins: used only by `db::template` to restore
+# a pre-migrated schema image into empty in-memory test DBs via sqlite3_backup.
+libsqlite3-sys = { version = "0.39.1", default-features = false }
 serde.workspace = true
 # raw_value: node detail finds its node without building every node's Value.
 serde_json = { workspace = true, features = ["raw_value"] }

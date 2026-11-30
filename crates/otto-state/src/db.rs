@@ -12,6 +12,7 @@ use otto_core::{Error, Result};
 use crate::DbPool;
 
 mod pre13;
+pub(crate) mod template;
 
 /// Writer connections. Two, not one: a deferred read-only transaction or a
 /// long statement on one never stalls every other write in-process, while at
@@ -28,6 +29,8 @@ pub async fn open(path: &Path) -> Result<DbPool> {
         std::fs::create_dir_all(parent)
             .map_err(|e| Error::Internal(format!("create data dir: {e}")))?;
     }
+
+    template::seed_fresh_if_configured(path).await;
 
     let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
         .map_err(|e| Error::Internal(format!("sqlite options: {e}")))?
@@ -517,7 +520,9 @@ async fn snapshot_before_migrations(
 }
 
 /// In-memory pool with all migrations applied — for tests only. A single
-/// connection keeps the `sqlite::memory:` schema alive for the pool's lifetime.
+/// connection keeps the `sqlite::memory:` schema alive for the pool's lifetime;
+/// [`crate::migrator`] deserializes the pre-migrated schema snapshot directly
+/// into memory instead of re-executing every migration from scratch.
 pub async fn test_pool() -> DbPool {
     let opts = SqliteConnectOptions::from_str("sqlite::memory:")
         .expect("sqlite memory options")

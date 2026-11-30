@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,12 @@ STABLE_MTIME = 1577836800  # 2020-01-01T00:00:00Z — older than any CI artifact
 STABLE_MTIME_NS = STABLE_MTIME * 1_000_000_000
 MAX_ARTIFACT_AGE_SECS = 7 * 24 * 3600
 MANIFEST_REL = Path("target") / ".ci-source-hashes.json"
+WORKSPACE_DEP_RE = re.compile(
+    r"^(?P<prefix>(?:lib)?otto_[a-z0-9_]+|it|snips)-(?P<hash>[0-9a-f]{16})(?P<ext>(?:\.[a-z0-9]+)?)$"
+)
+# Keep at most 2 hashes per workspace `(prefix, ext)` (e.g. lib + test harness)
+# so iterative PR commits never accumulate gigabytes of superseded rlibs/bins.
+MAX_WORKSPACE_HASHES_PER_ARTIFACT = 2
 
 
 def tracked_files(root: Path) -> list[str]:
@@ -169,6 +176,45 @@ def cmd_restore(root: Path) -> int:
     return 0
 
 
+def _prune_duplicate_workspace_deps(deps_dir: Path) -> int:
+    """Drop superseded workspace crate hashes (`otto_*`, `it`, `snips`) in `deps/`."""
+    if not deps_dir.is_dir():
+        return 0
+    groups: dict[tuple[str, str], dict[str, tuple[float, list[Path]]]] = {}
+    for item in deps_dir.iterdir():
+        m = WORKSPACE_DEP_RE.match(item.name)
+        if not m or item.is_dir():
+            continue
+        try:
+            mtime = item.stat().st_mtime
+        except OSError:
+            continue
+        key = (m.group("prefix"), m.group("ext"))
+        h = m.group("hash")
+        bucket = groups.setdefault(key, {})
+        prev = bucket.get(h)
+        if prev is None:
+            bucket[h] = (mtime, [item])
+        else:
+            prev[1].append(item)
+            if mtime > prev[0]:
+                bucket[h] = (mtime, prev[1])
+
+    removed = 0
+    for bucket in groups.values():
+        if len(bucket) <= MAX_WORKSPACE_HASHES_PER_ARTIFACT:
+            continue
+        ranked = sorted(bucket.items(), key=lambda kv: kv[1][0], reverse=True)
+        for _hash, (_mtime, paths) in ranked[MAX_WORKSPACE_HASHES_PER_ARTIFACT:]:
+            for p in paths:
+                try:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+    return removed
+
+
 def prune_profile_dir(profile_dir: Path, cutoff: float) -> int:
     removed = 0
     if not profile_dir.is_dir():
@@ -178,6 +224,7 @@ def prune_profile_dir(profile_dir: Path, cutoff: float) -> int:
         if p.exists():
             shutil.rmtree(p, ignore_errors=True)
             removed += 1
+    removed += _prune_duplicate_workspace_deps(profile_dir / "deps")
     for sub in ("deps", ".fingerprint", "build"):
         subdir = profile_dir / sub
         if not subdir.is_dir():

@@ -5138,6 +5138,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "hex",
+ "libsqlite3-sys",
  "otto-core",
  "otto-telemetry",
  "regex",

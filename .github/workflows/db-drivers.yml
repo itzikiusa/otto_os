@@ -55,6 +55,7 @@ env:
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
+  OTTO_DB_TEMPLATE_DIR: /tmp/otto-db-tpl
 
 jobs:
   db-drivers:

@@ -102,7 +102,7 @@ pub use browser_credentials::{
 pub use connection_sections::ConnectionSectionsRepo;
 pub use connections::{ConnectionsRepo, NewConnection};
 pub use db::open;
-pub use migrations::migrator;
+pub use migrations::{migrator, OttoMigrator};
 pub use slack_as_me_defaults::{SlackAsMeDefaults, SlackAsMeDefaultsRepo};
 // Re-exported so daemon-side background tasks can name the pool type without
 // taking a direct sqlx dependency.
