@@ -2714,13 +2714,10 @@ jobs:
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /ui/
-            /docs/contracts/
-            /examples/plugins/team-performance/
-            /packaging/
-            /scripts/
-            /crates/otto-skills/assets/skills/insights/insights/scripts/
-            /.github/workflows/
+            /*
+            !/marketing/
+            !/docs/reviews/
+            !/docs/testing/room-games/
 
       - name: Install Node
         uses: actions/setup-node@v7.1.0
