@@ -42,10 +42,11 @@ const PERF_FILES = new Set([
 
 const AUTO_ISOLATE_RE = /\bglobalThis\b|\bDate\.now\s*=|\bprocess\.env\b/;
 
-/** Timer-heavy file (~5 s wall, <1 s CPU) run in its own concurrent slot so it
- *  overlaps with the batched workers instead of extending a worker's tail. */
+/** Timer/fixture-heavy files run in their own concurrent slots so they overlap
+ *  with the batched workers instead of extending a single worker's tail. */
 const DEDICATED_FILES = new Set([
   'unit/uiCommandsIde.test.ts',
+  'unit/apiClientOwnership.test.ts',
 ]);
 
 function needsIsolation(relFile) {

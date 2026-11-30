@@ -13,9 +13,8 @@
 //! ctx.base_url = format!("http://{addr}");
 //! ```
 //!
-//! Compiled for this crate's unit tests and, through the `test-util` feature
-//! (enabled by the crate's self dev-dependency), for `tests/*.rs`. Never part
-//! of a release build.
+//! Compiled for this crate's unit tests, debug builds (`tests/*.rs`), and the
+//! explicit `test-util` feature. Never part of a release build.
 
 use std::collections::HashMap;
 use std::path::PathBuf;

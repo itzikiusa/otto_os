@@ -382,7 +382,7 @@ impl PluginManager {
             &p.health
         };
         let url = format!("http://127.0.0.1:{port}{health}");
-        for _ in 0..READY_POLLS {
+        for attempt in 0..READY_POLLS {
             if let Some(status) = child
                 .try_wait()
                 .map_err(|e| format!("check plugin process: {e}"))?
@@ -402,6 +402,7 @@ impl PluginManager {
                 .map(|r| r.status().is_success())
                 .unwrap_or(false)
             {
+                tracing::debug!(plugin = %p.slug, attempt, "plugin sidecar passed readiness probe");
                 break;
             }
             tokio::time::sleep(READY_POLL_DELAY).await;
