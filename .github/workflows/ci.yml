@@ -982,14 +982,14 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
 
-      - name: Build & test agent crates (PR unit fast path)
+      - name: Build & test agent crates (PR unit fast path · shard 1/2)
         if: needs.changes.outputs.full_ci != 'true'
         env:
           ARGS: ${{ needs.changes.outputs.rust_crates_agents_args }}
         run: |
           mkdir -p target/tmp
           # shellcheck disable=SC2086
-          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass --retries 1
+          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --partition hash:1/2 --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive agent crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -1056,6 +1056,92 @@ jobs:
           else
             python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-v3-" --keep 1
           fi
+
+  build-crates-agents-s2:
+    name: Rust · agent crates (2/2)
+    needs: changes
+    if: needs.changes.outputs.full_ci != 'true' && needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_has_crates_agents == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Cargo.toml
+            /Cargo.lock
+            /deny.toml
+            /.cargo/
+            /.config/
+            /rust-toolchain*
+            /crates/
+            /vendor/
+            /scripts/
+            /docs/contracts/
+            /ui/src/modules/workflows/triggerForm.ts
+            /ui/src/lib/sidebar.ts
+            /ui/src/lib/sidePane.ts
+            /ui/src/lib/uiCommands/
+            /ui/src/lib/telemetryRuntime.ts
+            /examples/ide-plugins/
+            /dev/jenkins-sandbox/
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Enable fast lld linker
+        run: |
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
+          fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+          [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
+          [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
+          ld --version | head -n 1 | grep -qi lld
+
+      - name: Restore cargo + agent crate targets
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/.ci-source-hashes.json
+          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          restore-keys: |
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-pr-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-v3-
+
+      - name: Restore cached source mtimes
+        run: python3 scripts/ci-cargo-cache.py restore
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2.88.1
+        with:
+          tool: cargo-nextest@0.9.150
+
+      - name: Build & test agent crates (PR unit fast path · shard 2/2)
+        env:
+          ARGS: ${{ needs.changes.outputs.rust_crates_agents_args }}
+        run: |
+          mkdir -p target/tmp
+          # shellcheck disable=SC2086
+          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --partition hash:2/2 --no-fail-fast --no-tests=pass --retries 1
 
   build-crates-product:
     name: Rust · product crates
@@ -1140,14 +1226,14 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
 
-      - name: Build & test product crates (PR unit fast path)
+      - name: Build & test product crates (PR unit fast path · shard 1/2)
         if: needs.changes.outputs.full_ci != 'true'
         env:
           ARGS: ${{ needs.changes.outputs.rust_crates_product_args }}
         run: |
           mkdir -p target/tmp
           # shellcheck disable=SC2086
-          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass --retries 1
+          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --partition hash:1/2 --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive product crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -1214,6 +1300,92 @@ jobs:
           else
             python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-v3-" --keep 1
           fi
+
+  build-crates-product-s2:
+    name: Rust · product crates (2/2)
+    needs: changes
+    if: needs.changes.outputs.full_ci != 'true' && needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_has_crates_product == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Cargo.toml
+            /Cargo.lock
+            /deny.toml
+            /.cargo/
+            /.config/
+            /rust-toolchain*
+            /crates/
+            /vendor/
+            /scripts/
+            /docs/contracts/
+            /ui/src/modules/workflows/triggerForm.ts
+            /ui/src/lib/sidebar.ts
+            /ui/src/lib/sidePane.ts
+            /ui/src/lib/uiCommands/
+            /ui/src/lib/telemetryRuntime.ts
+            /examples/ide-plugins/
+            /dev/jenkins-sandbox/
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Enable fast lld linker
+        run: |
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
+          fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+          [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
+          [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
+          ld --version | head -n 1 | grep -qi lld
+
+      - name: Restore cargo + product crate targets
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/.ci-source-hashes.json
+          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          restore-keys: |
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-pr-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-v3-
+
+      - name: Restore cached source mtimes
+        run: python3 scripts/ci-cargo-cache.py restore
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2.88.1
+        with:
+          tool: cargo-nextest@0.9.150
+
+      - name: Build & test product crates (PR unit fast path · shard 2/2)
+        env:
+          ARGS: ${{ needs.changes.outputs.rust_crates_product_args }}
+        run: |
+          mkdir -p target/tmp
+          # shellcheck disable=SC2086
+          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --partition hash:2/2 --no-fail-fast --no-tests=pass --retries 1
 
   build-crates-data:
     name: Rust · data crates
@@ -1643,12 +1815,12 @@ jobs:
             -p otto-server --lib \
             --profile ci --no-run
 
-      - name: Run otto-server lib unit tests (PR unit fast path)
+      - name: Run otto-server lib unit tests (PR unit fast path · shard 1/2)
         if: needs.changes.outputs.full_ci != 'true'
         run: |
           cargo nextest run \
             -p otto-server --lib \
-            --profile ci --no-fail-fast --no-tests=pass --retries 1
+            --profile ci --partition hash:1/2 --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive otto-server lib unit tests (full CI)
         id: build-full
@@ -1703,6 +1875,103 @@ jobs:
             python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-v4-" --keep 1
             python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-v3-" --keep 0
           fi
+
+  build-server-unit-s2:
+    name: Rust · otto-server unit tests (2/2)
+    needs: changes
+    if: needs.changes.outputs.full_ci != 'true' && needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_has_otto_server == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '1'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Cargo.toml
+            /Cargo.lock
+            /deny.toml
+            /.cargo/
+            /.config/
+            /rust-toolchain*
+            /crates/
+            /vendor/
+            /scripts/
+            /docs/contracts/
+            /ui/src/modules/workflows/triggerForm.ts
+            /ui/src/lib/sidebar.ts
+            /ui/src/lib/sidePane.ts
+            /ui/src/lib/uiCommands/
+            /ui/src/lib/telemetryRuntime.ts
+            /examples/ide-plugins/
+            /dev/jenkins-sandbox/
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Enable fast lld linker
+        run: |
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
+          fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+          [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
+          [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
+          ld --version | head -n 1 | grep -qi lld
+
+      - name: Restore cargo + server unit targets
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/debug/incremental
+            target/.ci-source-hashes.json
+          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-pr-v4-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          restore-keys: |
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-pr-v4-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-v4-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-pr-v4-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-v4-
+
+      - name: Restore cached source mtimes
+        run: python3 scripts/ci-cargo-cache.py restore
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2.88.1
+        with:
+          tool: cargo-nextest@0.9.150
+
+      - name: Ensure librdkafka build deps
+        run: |
+          if [ ! -d target/debug/incremental ] || [ -z "$(ls target/debug/build/rdkafka-sys-*/out/lib*/librdkafka.a 2>/dev/null)" ]; then
+            if ! dpkg -s cmake libcurl4-openssl-dev pkg-config libssl-dev >/dev/null 2>&1 || ! cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1; then
+              sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+              sudo python3 scripts/ci-apt-install.py cmake libcurl4-openssl-dev pkg-config libssl-dev
+            fi
+          fi
+
+      - name: Run otto-server lib unit tests (PR unit fast path · shard 2/2)
+        run: |
+          mkdir -p target/tmp
+          cargo nextest run \
+            -p otto-server --lib \
+            --profile ci --partition hash:2/2 --no-fail-fast --no-tests=pass --retries 1
 
   build-server-it:
     name: Build test archive · otto-server IT
@@ -2821,30 +3090,8 @@ jobs:
           OTTO_PERF_BUDGET_SCALE: '3'
         run: node scripts/perf/daemon-budget.mjs target/debug/ottod
 
-  audit:
-    name: cargo audit (advisory)
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          filter: blob:none
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /Cargo.lock
-
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@v2.88.1
-        with:
-          tool: cargo-audit@0.22.2
-
-      - name: cargo audit
-        run: cargo audit --ignore RUSTSEC-2023-0071
-
   deny:
-    name: cargo deny (duplicates)
+    name: cargo deny · cargo audit
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -2854,21 +3101,26 @@ jobs:
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /*
-            !/marketing/
-            !/docs/reviews/
-            !/docs/testing/room-games/
+            /Cargo.toml
+            /Cargo.lock
+            /deny.toml
+            /crates/
+            /vendor/
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@1.99.1
 
-      - name: Install cargo-deny
+      - name: Install cargo-deny & cargo-audit
         uses: taiki-e/install-action@v2.88.1
         with:
-          tool: cargo-deny
+          tool: cargo-deny, cargo-audit@0.22.2
 
       - name: cargo deny check bans
         run: cargo deny check bans
+
+      - name: cargo audit (advisory)
+        continue-on-error: true
+        run: cargo audit --ignore RUSTSEC-2023-0071
 
   fix-has-test:
     name: UI fix carries a test (advisory)
