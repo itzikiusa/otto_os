@@ -5,6 +5,8 @@
 //! name or uuid; GitLab username, or a current reviewer's name). Outward:
 //! the forge notifies the people added, so the UI confirms who first.
 
+use std::sync::Arc;
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::put;
@@ -29,8 +31,8 @@ pub struct EditPrReviewersReq {
 }
 
 /// Routes owned by this module.
-pub fn router<S: GitCtx>() -> Router<S> {
-    Router::new().route("/repos/{id}/prs/{number}/reviewers", put(edit::<S>))
+pub fn router() -> Router<Arc<dyn GitCtx>> {
+    Router::new().route("/repos/{id}/prs/{number}/reviewers", put(edit))
 }
 
 /// Trimmed, de-duplicated (case-insensitively) names; 400 for an empty
@@ -66,8 +68,8 @@ pub(crate) fn normalize(req: EditPrReviewersReq) -> Result<(Vec<String>, Vec<Str
     Ok((add, remove))
 }
 
-async fn edit<S: GitCtx>(
-    State(s): State<S>,
+async fn edit(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
     Json(req): Json<EditPrReviewersReq>,

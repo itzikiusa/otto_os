@@ -27,8 +27,8 @@ use super::java_diag::analyze_java_diagnostics;
 use super::{build_formatter_env, resolve_language};
 
 /// `POST /ide/lsp/diagnostics` — Stateless multi-language diagnostics + concrete `IdeQuickFix` edits.
-pub async fn diagnostics<S: IdeCtx>(
-    ctx: &S,
+pub async fn diagnostics(
+    ctx: &dyn IdeCtx,
     user: &User,
     req: IdeDiagnosticsReq,
 ) -> Result<IdeDiagnosticsResp> {

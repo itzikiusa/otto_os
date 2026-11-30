@@ -10,6 +10,8 @@
 //! `GET /jenkins/controllers/{id}/diagnose?job=&number=` (View). Nothing
 //! here writes to Jenkins; the agent session gets text, not a credential.
 
+use std::sync::Arc;
+
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -33,8 +35,8 @@ const DIAGNOSE_LOG_BYTES: usize = 64 * 1024;
 /// Failed test cases listed.
 const DIAGNOSE_TESTS: usize = 20;
 
-pub fn router<S: JenkinsCtx>() -> Router<S> {
-    Router::new().route("/jenkins/controllers/{id}/diagnose", get(diagnose::<S>))
+pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
+    Router::new().route("/jenkins/controllers/{id}/diagnose", get(diagnose))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -280,13 +282,13 @@ struct DiagnoseQ {
     number: u64,
 }
 
-async fn diagnose<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn diagnose(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
     Query(q): Query<DiagnoseQ>,
 ) -> ApiResult<Json<DiagnoseContext>> {
     let ctl = controllers::get(&ctx.pool(), &id).await?;
-    let c = controllers::client_for(&ctx, &ctl).await?;
+    let c = controllers::client_for(ctx.as_ref(), &ctl).await?;
     Ok(Json(diagnose_context(&c, &q.job, q.number).await?))
 }
 

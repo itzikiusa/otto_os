@@ -6,7 +6,7 @@
 //! no crumbs or cookies, same-origin redirects only, capped bodies). The
 //! REST calls the console and the editor need are free functions over a
 //! client, grouped by area (`jobs`, `builds`, `nodes`, `actions`,
-//! `pipeline`). The `/jenkins/*` router (`http.rs`) is generic over
+//! `pipeline`). The `/jenkins/*` router (`http.rs`) is backed by
 //! [`JenkinsCtx`]; otto-server implements it in `modules/ctx_impls.rs`.
 pub mod actions;
 pub mod assist;
@@ -41,12 +41,12 @@ pub use controllers::{
 pub use http::route_capability;
 
 /// Server-side context required by the Jenkins routes.
-pub trait JenkinsCtx: Clone + Send + Sync + 'static {
+pub trait JenkinsCtx: Send + Sync + 'static {
     fn pool(&self) -> DbPool;
     fn secrets(&self) -> &Arc<dyn SecretStore>;
 }
 
 /// All `/jenkins/*` routes (handler-relative templates; nested under `/api/v1`).
-pub fn api_router<S: JenkinsCtx>() -> Router<S> {
-    http::api_router::<S>()
+pub fn api_router(ctx: Arc<dyn JenkinsCtx>) -> Router {
+    http::api_router(ctx)
 }

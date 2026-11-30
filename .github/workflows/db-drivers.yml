@@ -71,6 +71,9 @@ jobs:
     name: DB + Kafka drivers (live servers)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write
     env:
       NEXTEST_VERSION: 0.9.150
     steps:
@@ -155,10 +158,10 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-db-drivers-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-brokers/**', 'crates/otto-ssh/**', 'crates/otto-state/**', 'crates/otto-core/**', 'crates/otto-netguard/**', 'vendor/**') }}
+          key: cargo-full-${{ runner.os }}-db-drivers-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-brokers/**', 'crates/otto-ssh/**', 'crates/otto-state/**', 'crates/otto-core/**', 'crates/otto-netguard/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-db-drivers-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-db-drivers-v1-
+            cargo-full-${{ runner.os }}-db-drivers-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-db-drivers-v2-
 
       - name: Restore cached source mtimes
         run: python3 scripts/ci-cargo-cache.py restore
@@ -220,7 +223,15 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-db-drivers-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-brokers/**', 'crates/otto-ssh/**', 'crates/otto-state/**', 'crates/otto-core/**', 'crates/otto-netguard/**', 'vendor/**') }}
+          key: cargo-full-${{ runner.os }}-db-drivers-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-brokers/**', 'crates/otto-ssh/**', 'crates/otto-state/**', 'crates/otto-core/**', 'crates/otto-netguard/**', 'vendor/**') }}
+
+      - name: Prune superseded DB-driver caches
+        if: github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-db-drivers-v2-" --keep 1
+          python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-db-drivers-v1-" --keep 0
 
       # Every service has a compose healthcheck; the seed scripts run before
       # the server reports healthy. redis-seed is a one-shot that exits.

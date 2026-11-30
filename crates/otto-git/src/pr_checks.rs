@@ -3,6 +3,8 @@
 //! The PR header already shows the aggregate (`CiStatus`); the merge modal
 //! needs the rows behind it, so this endpoint returns both from one round trip.
 
+use std::sync::Arc;
+
 use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
@@ -24,12 +26,12 @@ pub struct PrChecksResp {
 }
 
 /// Routes owned by this module.
-pub fn router<S: GitCtx>() -> Router<S> {
-    Router::new().route("/repos/{id}/prs/{number}/checks", get(pr_checks::<S>))
+pub fn router() -> Router<Arc<dyn GitCtx>> {
+    Router::new().route("/repos/{id}/prs/{number}/checks", get(pr_checks))
 }
 
-async fn pr_checks<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_checks(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
 ) -> ApiResult<Json<PrChecksResp>> {

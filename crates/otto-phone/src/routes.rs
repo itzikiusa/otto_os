@@ -18,6 +18,8 @@
 //! `phone.device.{paired,rename,revoke,revoke_all,unpair}`. Codes, secrets and
 //! tokens are never written to the audit log or tracing.
 
+use std::sync::Arc;
+
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -80,31 +82,30 @@ impl IntoResponse for PhoneErr {
 type PResult<T> = Result<T, PhoneErr>;
 
 /// Owner routes: `/phone/status`, `/phone/serve`, pairings, devices, device/me.
-pub fn protected_router<S: PhoneCtx>() -> Router<S> {
+pub fn protected_router(ctx: Arc<dyn PhoneCtx>) -> Router {
     Router::new()
-        .route("/phone/status", get(status::<S>))
-        .route("/phone/serve", post(serve::<S>))
-        .route("/phone/pairings", post(create_pairing::<S>))
-        .route("/phone/pairings/{id}", get(get_pairing::<S>))
-        .route("/phone/pairings/{id}/approve", post(approve::<S>))
-        .route("/phone/pairings/{id}/deny", post(deny::<S>))
-        .route("/phone/devices", get(list_devices::<S>))
+        .route("/phone/status", get(status))
+        .route("/phone/serve", post(serve))
+        .route("/phone/pairings", post(create_pairing))
+        .route("/phone/pairings/{id}", get(get_pairing))
+        .route("/phone/pairings/{id}/approve", post(approve))
+        .route("/phone/pairings/{id}/deny", post(deny))
+        .route("/phone/devices", get(list_devices))
         .route(
             "/phone/devices/{id}",
-            patch(rename_device::<S>).delete(revoke_device::<S>),
+            patch(rename_device).delete(revoke_device),
         )
-        .route("/phone/devices/revoke-all", post(revoke_all::<S>))
-        .route(
-            "/phone/device/me",
-            get(device_me::<S>).delete(unpair_me::<S>),
-        )
+        .route("/phone/devices/revoke-all", post(revoke_all))
+        .route("/phone/device/me", get(device_me).delete(unpair_me))
+        .with_state(ctx)
 }
 
 /// Phone-side public routes (no bearer): claim + poll.
-pub fn public_router<S: PhoneCtx>() -> Router<S> {
+pub fn public_router(ctx: Arc<dyn PhoneCtx>) -> Router {
     Router::new()
-        .route("/phone/pair/claim", post(claim::<S>))
-        .route("/phone/pair/poll", post(poll::<S>))
+        .route("/phone/pair/claim", post(claim))
+        .route("/phone/pair/poll", post(poll))
+        .with_state(ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -112,7 +113,7 @@ pub fn public_router<S: PhoneCtx>() -> Router<S> {
 // ---------------------------------------------------------------------------
 
 /// A person's own, non-phone, non-impersonated credential.
-fn require_owner<'a, S: PhoneCtx>(ctx: &S, auth: &'a AuthContext) -> PResult<&'a User> {
+fn require_owner<'a>(ctx: &dyn PhoneCtx, auth: &'a AuthContext) -> PResult<&'a User> {
     if auth.device_id.is_some() {
         return Err(Error::Forbidden(
             "a paired phone cannot manage Phone access — use Otto on your Mac".into(),
@@ -136,7 +137,7 @@ fn require_owner<'a, S: PhoneCtx>(ctx: &S, auth: &'a AuthContext) -> PResult<&'a
 }
 
 /// The owner rule, on this Mac (when the peer is known).
-fn require_on_mac<'a, S: PhoneCtx>(ctx: &S, auth: &'a AuthContext) -> PResult<&'a User> {
+fn require_on_mac<'a>(ctx: &dyn PhoneCtx, auth: &'a AuthContext) -> PResult<&'a User> {
     let user = require_owner(ctx, auth)?;
     if otto_core::auth::request_peer().is_some_and(|p| p.kind != PeerKind::Local) {
         return Err(Error::Forbidden(
@@ -188,11 +189,11 @@ fn entry(
 // Owner / on-the-Mac handlers
 // ---------------------------------------------------------------------------
 
-async fn status<S: PhoneCtx>(
-    State(ctx): State<S>,
+async fn status(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
     Extension(auth): Extension<AuthContext>,
 ) -> PResult<Json<PhoneAccessStatus>> {
-    let user = require_owner(&ctx, &auth)?;
+    let user = require_owner(ctx.as_ref(), &auth)?;
     let mut st = tailscale::status(ctx.tailscale().as_ref()).await;
     st.can_manage = root_authority(user) && on_mac();
     Ok(Json(st))
@@ -203,12 +204,12 @@ struct ServeReq {
     enabled: bool,
 }
 
-async fn serve<S: PhoneCtx>(
-    State(ctx): State<S>,
+async fn serve(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
     Extension(auth): Extension<AuthContext>,
     Json(req): Json<ServeReq>,
 ) -> PResult<Json<PhoneAccessStatus>> {
-    let user = require_on_mac(&ctx, &auth)?;
+    let user = require_on_mac(ctx.as_ref(), &auth)?;
     if !root_authority(user) {
         return Err(Error::Forbidden("turning Phone access on or off requires root".into()).into());
     }
@@ -255,12 +256,12 @@ struct CreatePairingReq {
     next: Option<String>,
 }
 
-async fn create_pairing<S: PhoneCtx>(
-    State(ctx): State<S>,
+async fn create_pairing(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
     Extension(auth): Extension<AuthContext>,
     body: Option<Json<CreatePairingReq>>,
 ) -> PResult<Json<PairingCreated>> {
-    let user = require_on_mac(&ctx, &auth)?;
+    let user = require_on_mac(ctx.as_ref(), &auth)?;
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let next = match req.next.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
         None => None,
@@ -295,24 +296,24 @@ async fn create_pairing<S: PhoneCtx>(
     }))
 }
 
-async fn get_pairing<S: PhoneCtx>(
-    State(ctx): State<S>,
+async fn get_pairing(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
 ) -> PResult<Json<PairingView>> {
-    let user = require_on_mac(&ctx, &auth)?;
+    let user = require_on_mac(ctx.as_ref(), &auth)?;
     Ok(Json(
         DevicesRepo::new(ctx.pool()).pairing(&user.id, &id).await?,
     ))
 }
 
-async fn decide<S: PhoneCtx>(
-    ctx: S,
+async fn decide(
+    ctx: Arc<dyn PhoneCtx>,
     auth: AuthContext,
     id: Id,
     approve: bool,
 ) -> PResult<Json<PairingView>> {
-    let user = require_on_mac(&ctx, &auth)?;
+    let user = require_on_mac(ctx.as_ref(), &auth)?;
     let view = DevicesRepo::new(ctx.pool())
         .decide(&user.id, &id, approve)
         .await?;
@@ -331,27 +332,27 @@ async fn decide<S: PhoneCtx>(
     Ok(Json(view))
 }
 
-async fn approve<S: PhoneCtx>(
-    State(ctx): State<S>,
+async fn approve(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
 ) -> PResult<Json<PairingView>> {
     decide(ctx, auth, id, true).await
 }
 
-async fn deny<S: PhoneCtx>(
-    State(ctx): State<S>,
+async fn deny(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
 ) -> PResult<Json<PairingView>> {
     decide(ctx, auth, id, false).await
 }
 
-async fn list_devices<S: PhoneCtx>(
-    State(ctx): State<S>,
+async fn list_devices(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
     Extension(auth): Extension<AuthContext>,
 ) -> PResult<Json<Vec<PhoneDevice>>> {
-    let user = require_owner(&ctx, &auth)?;
+    let user = require_owner(ctx.as_ref(), &auth)?;
     Ok(Json(
         DevicesRepo::new(ctx.pool()).list(&user.id, None).await?,
     ))
@@ -362,13 +363,13 @@ struct RenameReq {
     name: String,
 }
 
-async fn rename_device<S: PhoneCtx>(
-    State(ctx): State<S>,
+async fn rename_device(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
     Json(req): Json<RenameReq>,
 ) -> PResult<Json<PhoneDevice>> {
-    let user = require_owner(&ctx, &auth)?;
+    let user = require_owner(ctx.as_ref(), &auth)?;
     let d = DevicesRepo::new(ctx.pool())
         .rename(&user.id, &id, &req.name)
         .await?;
@@ -382,12 +383,12 @@ async fn rename_device<S: PhoneCtx>(
     Ok(Json(d))
 }
 
-async fn revoke_device<S: PhoneCtx>(
-    State(ctx): State<S>,
+async fn revoke_device(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
 ) -> PResult<StatusCode> {
-    let user = require_owner(&ctx, &auth)?;
+    let user = require_owner(ctx.as_ref(), &auth)?;
     if !DevicesRepo::new(ctx.pool()).revoke(&user.id, &id).await? {
         return Err(Error::NotFound("device not found".into()).into());
     }
@@ -401,11 +402,11 @@ async fn revoke_device<S: PhoneCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn revoke_all<S: PhoneCtx>(
-    State(ctx): State<S>,
+async fn revoke_all(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
     Extension(auth): Extension<AuthContext>,
 ) -> PResult<Json<serde_json::Value>> {
-    let user = require_owner(&ctx, &auth)?;
+    let user = require_owner(ctx.as_ref(), &auth)?;
     let n = DevicesRepo::new(ctx.pool()).revoke_all(&user.id).await?;
     ctx.audit(entry(
         Some(&user.id),
@@ -417,8 +418,8 @@ async fn revoke_all<S: PhoneCtx>(
     Ok(Json(json!({ "revoked": n })))
 }
 
-async fn device_me<S: PhoneCtx>(
-    State(ctx): State<S>,
+async fn device_me(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
     Extension(auth): Extension<AuthContext>,
 ) -> PResult<Json<serde_json::Value>> {
     let device = match &auth.device_id {
@@ -432,8 +433,8 @@ async fn device_me<S: PhoneCtx>(
     Ok(Json(json!({ "device": device })))
 }
 
-async fn unpair_me<S: PhoneCtx>(
-    State(ctx): State<S>,
+async fn unpair_me(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
     Extension(auth): Extension<AuthContext>,
 ) -> PResult<StatusCode> {
     let id = auth
@@ -462,8 +463,8 @@ struct ClaimReq {
     code: String,
 }
 
-async fn claim<S: PhoneCtx>(
-    State(ctx): State<S>,
+async fn claim(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
     headers: HeaderMap,
     Json(req): Json<ClaimReq>,
 ) -> PResult<Json<PairClaimResult>> {
@@ -519,8 +520,8 @@ struct PollReq {
     poll_secret: String,
 }
 
-async fn poll<S: PhoneCtx>(
-    State(ctx): State<S>,
+async fn poll(
+    State(ctx): State<Arc<dyn PhoneCtx>>,
     Json(req): Json<PollReq>,
 ) -> PResult<Json<PairPollResult>> {
     let peer = tailnet_peer()?;
@@ -576,7 +577,6 @@ mod tests {
     use http_body_util::BodyExt;
     use otto_core::auth::BoxFuture;
     use otto_state::DbPool;
-    use std::sync::Arc;
     use tower::ServiceExt;
 
     #[derive(Clone)]
@@ -621,10 +621,7 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
         let user = otto_core::domain::User {
             id: otto_core::new_id(),
             username: "owner".into(),
@@ -665,9 +662,8 @@ mod tests {
         uri: &str,
         body: serde_json::Value,
     ) -> (StatusCode, serde_json::Value) {
-        let app = protected_router::<Ctx>()
-            .merge(public_router::<Ctx>())
-            .with_state(ctx.clone());
+        let ctx: Arc<dyn PhoneCtx> = Arc::new(ctx.clone());
+        let app = protected_router(ctx.clone()).merge(public_router(ctx));
         let mut req = Request::builder()
             .method(method)
             .uri(uri)

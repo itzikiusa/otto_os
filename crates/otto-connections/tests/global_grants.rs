@@ -45,10 +45,7 @@ async fn mem_pool() -> DbPool {
         )
         .await
         .expect("in-memory pool");
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .expect("migrations");
+    otto_state::migrator().run(&pool).await.expect("migrations");
     pool.into()
 }
 
@@ -222,9 +219,8 @@ async fn call(
     uri: &str,
     body: serde_json::Value,
 ) -> StatusCode {
-    let app = otto_connections::api_router::<TestCtx>()
-        .layer(Extension(AuthUser(user.clone())))
-        .with_state(ctx.clone());
+    let app = otto_connections::api_router(Arc::new(ctx.clone()))
+        .layer(Extension(AuthUser(user.clone())));
     let req = Request::builder()
         .method(method)
         .uri(uri)

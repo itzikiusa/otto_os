@@ -72,7 +72,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
         run: |
-          for i in $(seq 1 60); do
+          for i in $(seq 1 360); do
             state=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow=ci.yml \
               --commit "$SHA" --branch main --event push --json status,conclusion \
               -q '.[0] | .status + " " + (.conclusion // "")' 2>/dev/null || true)
@@ -80,16 +80,18 @@ jobs:
             case "$state" in
               "completed success") exit 0 ;;
               completed*) echo "::error::CI concluded '${state#completed }' — not releasing"; exit 1 ;;
-              "") if [ "$i" -ge 5 ]; then echo "::error::no CI run found for $SHA"; exit 1; fi ;;
+              "") if [ "$i" -ge 15 ]; then echo "::error::no CI run found for $SHA"; exit 1; fi ;;
             esac
-            sleep 60
+            sleep 10
           done
           echo "::error::timed out waiting for CI on $SHA"
           exit 1
 
+  # Runs in parallel with ci-gate (zero secrets, publishes nothing); `sign`
+  # gates on BOTH `ci-gate` and `build`, so nothing is ever signed or released
+  # unless CI on main succeeded.
   build:
     name: Build Otto.app (arm64, unsigned)
-    needs: ci-gate
     runs-on: macos-latest # Apple Silicon
     timeout-minutes: 120
     permissions:
@@ -100,6 +102,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/marketing/
+            !/docs/reviews/
+            !/docs/testing/room-games/
 
       - name: Release config is not the TEST one
         run: python3 packaging/release-manifest.py check-release-config
@@ -161,7 +170,7 @@ jobs:
 
   sign:
     name: Sign and package
-    needs: build
+    needs: [ci-gate, build]
     runs-on: macos-latest
     timeout-minutes: 120 # two notary submissions; Apple took 33 and 31 min on 2026-11-26
     environment: release
@@ -173,6 +182,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/marketing/
+            !/docs/reviews/
+            !/docs/testing/room-games/
 
       - name: Release config is not the TEST one
         run: python3 packaging/release-manifest.py check-release-config

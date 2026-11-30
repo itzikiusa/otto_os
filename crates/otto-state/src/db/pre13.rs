@@ -160,7 +160,7 @@ mod tests {
     }
 
     async fn migrate_through(pool: &SqlitePool, version: i64) {
-        let embedded = sqlx::migrate!();
+        let embedded = crate::migrator();
         let migrations = embedded
             .iter()
             .filter(|m| m.version <= version)

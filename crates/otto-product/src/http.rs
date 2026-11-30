@@ -9,10 +9,10 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{get, patch, post, put};
 use axum::{Extension, Json, Router};
 use otto_core::api::Problem;
 use otto_core::auth::{AuthUser, RoleChecker};
@@ -38,7 +38,7 @@ use crate::types::{
 // ---------------------------------------------------------------------------
 
 /// Host-application context required by the product router.
-pub trait ProductCtx: Clone + Send + Sync + 'static {
+pub trait ProductCtx: Send + Sync + 'static {
     fn product(&self) -> &Arc<ProductService>;
     fn product_repo(&self) -> &ProductRepo;
     fn roles(&self) -> &Arc<dyn RoleChecker>;
@@ -79,6 +79,39 @@ pub trait ProductCtx: Clone + Send + Sync + 'static {
         _story_id: &'a Id,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async {})
+    }
+}
+
+impl ProductCtx for Arc<dyn ProductCtx> {
+    fn product(&self) -> &Arc<ProductService> {
+        (**self).product()
+    }
+    fn product_repo(&self) -> &ProductRepo {
+        (**self).product_repo()
+    }
+    fn roles(&self) -> &Arc<dyn RoleChecker> {
+        (**self).roles()
+    }
+    fn attachments_root(&self) -> Option<std::path::PathBuf> {
+        (**self).attachments_root()
+    }
+    fn mockup_scratch_root(&self) -> Option<std::path::PathBuf> {
+        (**self).mockup_scratch_root()
+    }
+    fn attachment_repo(&self) -> Option<&otto_state::ProductAttachmentRepo> {
+        (**self).attachment_repo()
+    }
+    fn workspace_root<'a>(
+        &'a self,
+        ws: &'a Id,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+        (**self).workspace_root(ws)
+    }
+    fn stop_story_agents<'a>(
+        &'a self,
+        story_id: &'a Id,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        (**self).stop_story_agents(story_id)
     }
 }
 
@@ -226,135 +259,237 @@ struct SectionQuery {
 // ---------------------------------------------------------------------------
 
 /// Build the product router. Paths are relative to the `/api/v1` mount point.
-pub fn router<S: ProductCtx>() -> Router<S> {
+pub fn router(ctx: Arc<dyn ProductCtx>) -> Router {
     Router::new()
         // ---- Collection routes (workspace-prefixed) ----
         // Stories
         .route(
             "/workspaces/{ws}/product/stories",
-            get(list_stories::<S>).post(import_story::<S>),
+            get(list_stories).post(import_story),
         )
         // Learnings
         .route(
             "/workspaces/{ws}/product/learnings",
-            get(list_learnings::<S>).post(create_learning::<S>),
+            get(list_learnings).post(create_learning),
         )
         // ---- Item routes (flat /product/<entity>/{id}) ----
         // Stories
         .route(
             "/product/stories/{sid}",
-            get(get_story::<S>)
-                .patch(patch_story::<S>)
-                .delete(delete_story::<S>),
+            get(get_story).patch(patch_story).delete(delete_story),
         )
-        .route("/product/stories/{sid}/refresh", post(refresh_story::<S>))
+        .route("/product/stories/{sid}/refresh", post(refresh_story))
         // Epic tree: file a `story` / `doc` child under an epic.
-        .route("/product/stories/{sid}/children", post(create_child::<S>))
+        .route("/product/stories/{sid}/children", post(create_child))
         // Versions (under-story collection + flat version item)
-        .route("/product/stories/{sid}/versions", get(list_versions::<S>))
-        .route("/product/versions/{vid}", get(get_version::<S>))
-        .route(
-            "/product/versions/{vid}/publish",
-            post(publish_version::<S>),
-        )
+        .route("/product/stories/{sid}/versions", get(list_versions))
+        .route("/product/versions/{vid}", get(get_version))
+        .route("/product/versions/{vid}/publish", post(publish_version))
         // Analyses (under-story collection + flat analysis item)
-        .route("/product/stories/{sid}/analyses", get(list_analyses::<S>))
-        .route("/product/analyses/{aid}", get(get_analysis::<S>))
+        .route("/product/stories/{sid}/analyses", get(list_analyses))
+        .route("/product/analyses/{aid}", get(get_analysis))
         // Questions (under-story collection + flat question item)
         .route(
             "/product/stories/{sid}/questions",
-            get(list_questions::<S>).post(create_question::<S>),
+            get(list_questions).post(create_question),
         )
         .route(
             "/product/stories/{sid}/questions/post",
-            post(post_questions::<S>),
+            post(post_questions),
         )
         .route(
             "/product/questions/{qid}",
-            patch(update_question::<S>).delete(delete_question::<S>),
+            patch(update_question).delete(delete_question),
         )
         // Notes (under-story collection + flat note item)
         .route(
             "/product/stories/{sid}/notes",
-            get(list_notes::<S>).post(create_note::<S>),
+            get(list_notes).post(create_note),
         )
         .route(
             "/product/notes/{nid}",
-            patch(update_note::<S>).delete(delete_note::<S>),
+            patch(update_note).delete(delete_note),
         )
         // Events
-        .route("/product/stories/{sid}/events", get(list_events::<S>))
+        .route("/product/stories/{sid}/events", get(list_events))
         // Testcases
-        .route(
-            "/product/stories/{sid}/testcases",
-            get(list_testcase_runs::<S>),
-        )
-        .route("/product/testcases/{tid}", patch(update_testcase::<S>))
+        .route("/product/stories/{sid}/testcases", get(list_testcase_runs))
+        .route("/product/testcases/{tid}", patch(update_testcase))
         // NOTE: /product/testcase-runs/{rid}/approve is registered in otto-server
         // (modules.rs) so it can trigger skill self-improvement. Registering it
         // here too would cause an axum duplicate-route panic at startup.
-        .route(
-            "/product/testcase-runs/{rid}/publish",
-            post(publish_tests::<S>),
-        )
+        .route("/product/testcase-runs/{rid}/publish", post(publish_tests))
         // Bulk-approve a selected subset of draft test cases within a run.
         .route(
             "/product/testcase-runs/{rid}/testcases/bulk-approve",
-            post(bulk_approve_testcases::<S>),
+            post(bulk_approve_testcases),
         )
         // Persist a new display ordering for the run's cases.
         .route(
             "/product/testcase-runs/{rid}/testcases/reorder",
-            post(reorder_testcases::<S>),
+            post(reorder_testcases),
         )
         // Inject bundle
-        .route("/product/stories/{sid}/inject", get(get_inject::<S>))
+        .route("/product/stories/{sid}/inject", get(get_inject))
         // Learnings (flat item)
         .route(
             "/product/learnings/{lid}",
-            patch(update_learning::<S>).delete(delete_learning::<S>),
+            patch(update_learning).delete(delete_learning),
         )
-        .route(
-            "/product/learnings/{lid}/accept",
-            post(accept_learning::<S>),
-        )
+        .route("/product/learnings/{lid}/accept", post(accept_learning))
         // Drafts
-        .route("/workspaces/{ws}/product/drafts", post(create_draft::<S>))
+        .route("/workspaces/{ws}/product/drafts", post(create_draft))
         // Draft body update
-        .route(
-            "/product/stories/{sid}/draft",
-            patch(update_draft_body::<S>),
-        )
+        .route("/product/stories/{sid}/draft", patch(update_draft_body))
         // Transcripts
         .route(
             "/product/stories/{sid}/transcripts",
-            get(list_transcripts::<S>).post(create_transcript::<S>),
+            get(list_transcripts).post(create_transcript),
         )
         .route(
             "/product/stories/{sid}/transcripts/search",
-            get(search_transcripts::<S>),
+            get(search_transcripts),
         )
         .route(
             "/product/transcripts/{trid}",
-            get(get_transcript::<S>).delete(delete_transcript::<S>),
+            get(get_transcript).delete(delete_transcript),
         )
         // Publish discovery
         .route(
             "/product/stories/{sid}/publish-as-rfc",
-            post(publish_as_rfc::<S>),
+            post(publish_as_rfc),
         )
         .route(
             "/product/stories/{sid}/publish-as-story",
-            post(publish_as_story::<S>),
+            post(publish_as_story),
         )
+        .with_state(ctx)
+}
+
+/// Build the story-studio router (analysis/rewrite/tests/plan launchers,
+/// linked canvases, refinement threads, discovery chats, attachments and
+/// annotations). Paths are relative to the `/api/v1` mount point.
+pub fn studio_router(ctx: Arc<dyn ProductStudioHost>) -> Router {
+    Router::new()
+        .route(
+            "/workspaces/{id}/product/stories/{sid}/analyze",
+            post(crate::analysis::analyze),
+        )
+        .route(
+            "/workspaces/{id}/product/lenses",
+            get(crate::analysis::product_lenses),
+        )
+        .route(
+            "/workspaces/{id}/product/stories/{sid}/rewrite",
+            post(crate::analysis::rewrite),
+        )
+        .route(
+            "/workspaces/{id}/product/stories/{sid}/testcases/generate",
+            post(crate::analysis::generate_tests),
+        )
+        .route(
+            "/workspaces/{id}/product/stories/{sid}/plan/generate",
+            post(crate::analysis::generate_plan),
+        )
+        .route(
+            "/workspaces/{id}/product/stories/{sid}/plan",
+            post(crate::analysis::save_plan),
+        )
+        .route(
+            "/product/stories/{sid}/linked-canvases",
+            get(list_linked_canvases),
+        )
+        .route(
+            "/product/stories/{sid}/refinement-threads",
+            post(crate::refine::create_thread).get(crate::refine::list_threads),
+        )
+        .route(
+            "/product/refinement-threads/{tid}",
+            get(crate::refine::get_thread),
+        )
+        .route(
+            "/product/refinement-threads/{tid}/messages",
+            post(crate::refine::send_message),
+        )
+        .route(
+            "/product/refinement-threads/{tid}/stop",
+            post(crate::refine::stop_turn),
+        )
+        .route(
+            "/product/refinement-threads/{tid}/apply",
+            post(crate::refine::apply_action),
+        )
+        .route(
+            "/product/refinement-threads/{tid}/archive",
+            post(crate::refine::archive_thread),
+        )
+        .route(
+            "/product/stories/{sid}/discovery-chats",
+            post(crate::chat::create_chat).get(crate::chat::list_chats),
+        )
+        .route("/product/discovery-chats/{cid}", get(crate::chat::get_chat))
+        .route(
+            "/product/discovery-chats/{cid}/messages",
+            post(crate::chat::send_message),
+        )
+        .route(
+            "/product/discovery-chats/{cid}/stop",
+            post(crate::chat::stop_turn),
+        )
+        .route(
+            "/product/discovery-chats/{cid}/archive",
+            post(crate::chat::archive_chat),
+        )
+        .route(
+            "/product/discovery-chats/{cid}/apply",
+            post(crate::chat::apply_action),
+        )
+        .route(
+            "/product/stories/{sid}/attachments",
+            post(crate::media::upload_attachment)
+                .layer(DefaultBodyLimit::max(40 * 1024 * 1024))
+                .get(crate::media::list_attachments),
+        )
+        .route(
+            "/product/attachments/{aid}",
+            get(crate::media::serve_attachment)
+                .patch(crate::media::patch_attachment)
+                .delete(crate::media::delete_attachment),
+        )
+        .route(
+            "/product/attachments/{aid}/content",
+            put(crate::media::put_attachment_content)
+                .layer(DefaultBodyLimit::max(40 * 1024 * 1024)),
+        )
+        .route(
+            "/product/attachments/{aid}/annotations",
+            get(crate::media::list_annotations).post(crate::media::create_annotation),
+        )
+        .route(
+            "/product/annotations/{id}",
+            patch(crate::media::patch_annotation).delete(crate::media::delete_annotation),
+        )
+        .route(
+            "/product/testcase-runs/{rid}/approve",
+            post(crate::analysis::approve_testcase_run),
+        )
+        .route(
+            "/product/analyses/{aid}/agents/{agent_id}/retry",
+            post(crate::analysis::retry_analysis_agent),
+        )
+        .route(
+            "/product/analyses/{aid}/agents/{agent_id}/stop",
+            post(crate::analysis::stop_analysis_agent),
+        )
+        .with_state(ctx)
 }
 
 // ---------------------------------------------------------------------------
 // Helper: resolve workspace from a story id, then role-check
 // ---------------------------------------------------------------------------
 
-async fn ws_from_story<S: ProductCtx>(
-    ctx: &S,
+async fn ws_from_story(
+    ctx: &dyn ProductCtx,
     user: &otto_core::domain::User,
     story_id: &Id,
     role: WorkspaceRole,
@@ -368,8 +503,8 @@ async fn ws_from_story<S: ProductCtx>(
 // Stories — collection (workspace-scoped)
 // ---------------------------------------------------------------------------
 
-async fn list_stories<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn list_stories(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsPath { ws }): Path<WsPath>,
 ) -> ApiResult<Response> {
@@ -379,8 +514,8 @@ async fn list_stories<S: ProductCtx>(
     Ok(Json(stories).into_response())
 }
 
-async fn import_story<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn import_story(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsPath { ws }): Path<WsPath>,
     Json(req): Json<crate::types::ImportStoryReq>,
@@ -398,8 +533,8 @@ async fn import_story<S: ProductCtx>(
 // Stories — item (flat)
 // ---------------------------------------------------------------------------
 
-async fn get_story<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn get_story(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
 ) -> ApiResult<Response> {
@@ -412,8 +547,8 @@ async fn get_story<S: ProductCtx>(
     Ok(Json(detail).into_response())
 }
 
-async fn patch_story<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn patch_story(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
     Json(req): Json<UpdateStoryReq>,
@@ -474,8 +609,8 @@ async fn patch_story<S: ProductCtx>(
     Ok(Json(updated).into_response())
 }
 
-async fn delete_story<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn delete_story(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
 ) -> ApiResult<StatusCode> {
@@ -515,8 +650,8 @@ async fn delete_story<S: ProductCtx>(
 }
 
 /// `POST /product/stories/{sid}/children` — Editor on the epic's workspace.
-async fn create_child<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn create_child(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
     Json(req): Json<CreateChildReq>,
@@ -538,8 +673,8 @@ async fn create_child<S: ProductCtx>(
     Ok(Json(detail).into_response())
 }
 
-async fn refresh_story<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn refresh_story(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
 ) -> ApiResult<Response> {
@@ -554,8 +689,8 @@ async fn refresh_story<S: ProductCtx>(
 // Versions
 // ---------------------------------------------------------------------------
 
-async fn list_versions<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn list_versions(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
 ) -> ApiResult<Response> {
@@ -564,8 +699,8 @@ async fn list_versions<S: ProductCtx>(
     Ok(Json(versions).into_response())
 }
 
-async fn get_version<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn get_version(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(VersionId { vid }): Path<VersionId>,
 ) -> ApiResult<Response> {
@@ -578,8 +713,8 @@ async fn get_version<S: ProductCtx>(
     Ok(Json(version).into_response())
 }
 
-async fn publish_version<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn publish_version(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(VersionId { vid }): Path<VersionId>,
 ) -> ApiResult<Response> {
@@ -602,8 +737,8 @@ async fn publish_version<S: ProductCtx>(
 // Analyses
 // ---------------------------------------------------------------------------
 
-async fn list_analyses<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn list_analyses(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
 ) -> ApiResult<Response> {
@@ -612,8 +747,8 @@ async fn list_analyses<S: ProductCtx>(
     Ok(Json(analyses).into_response())
 }
 
-async fn get_analysis<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn get_analysis(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(AnalysisId { aid }): Path<AnalysisId>,
 ) -> ApiResult<Response> {
@@ -632,8 +767,8 @@ async fn get_analysis<S: ProductCtx>(
 // Questions
 // ---------------------------------------------------------------------------
 
-async fn list_questions<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn list_questions(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
 ) -> ApiResult<Response> {
@@ -642,8 +777,8 @@ async fn list_questions<S: ProductCtx>(
     Ok(Json(questions).into_response())
 }
 
-async fn create_question<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn create_question(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
     Json(req): Json<NewQuestionReq>,
@@ -673,8 +808,8 @@ async fn create_question<S: ProductCtx>(
     Ok(Json(question).into_response())
 }
 
-async fn update_question<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn update_question(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(QuestionId { qid }): Path<QuestionId>,
     Json(req): Json<UpdateQuestionReq>,
@@ -702,8 +837,8 @@ async fn update_question<S: ProductCtx>(
     Ok(Json(updated).into_response())
 }
 
-async fn delete_question<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn delete_question(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(QuestionId { qid }): Path<QuestionId>,
 ) -> ApiResult<StatusCode> {
@@ -717,8 +852,8 @@ async fn delete_question<S: ProductCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn post_questions<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn post_questions(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
     Json(req): Json<PostQuestionsReq>,
@@ -747,8 +882,8 @@ async fn post_questions<S: ProductCtx>(
 // Notes
 // ---------------------------------------------------------------------------
 
-async fn list_notes<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn list_notes(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
 ) -> ApiResult<Response> {
@@ -757,8 +892,8 @@ async fn list_notes<S: ProductCtx>(
     Ok(Json(notes).into_response())
 }
 
-async fn create_note<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn create_note(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
     Json(req): Json<NewNoteReq>,
@@ -786,8 +921,8 @@ async fn create_note<S: ProductCtx>(
     Ok(Json(note).into_response())
 }
 
-async fn update_note<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn update_note(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(NoteId { nid }): Path<NoteId>,
     Json(req): Json<UpdateNoteReq>,
@@ -802,8 +937,8 @@ async fn update_note<S: ProductCtx>(
     Ok(Json(updated).into_response())
 }
 
-async fn delete_note<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn delete_note(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(NoteId { nid }): Path<NoteId>,
 ) -> ApiResult<StatusCode> {
@@ -821,8 +956,8 @@ async fn delete_note<S: ProductCtx>(
 // Events
 // ---------------------------------------------------------------------------
 
-async fn list_events<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn list_events(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
     Query(q): Query<SectionQuery>,
@@ -839,8 +974,8 @@ async fn list_events<S: ProductCtx>(
 // Learnings — collection (workspace-scoped)
 // ---------------------------------------------------------------------------
 
-async fn list_learnings<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn list_learnings(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsPath { ws }): Path<WsPath>,
     Query(q): Query<ActiveQuery>,
@@ -852,8 +987,8 @@ async fn list_learnings<S: ProductCtx>(
     Ok(Json(learnings).into_response())
 }
 
-async fn create_learning<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn create_learning(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsPath { ws }): Path<WsPath>,
     Json(req): Json<NewLearningReq>,
@@ -882,8 +1017,8 @@ async fn create_learning<S: ProductCtx>(
 // Learnings — item (flat)
 // ---------------------------------------------------------------------------
 
-async fn update_learning<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn update_learning(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(LearningId { lid }): Path<LearningId>,
     Json(req): Json<UpdateLearningReq>,
@@ -910,8 +1045,8 @@ async fn update_learning<S: ProductCtx>(
     Ok(Json(updated).into_response())
 }
 
-async fn delete_learning<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn delete_learning(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(LearningId { lid }): Path<LearningId>,
 ) -> ApiResult<StatusCode> {
@@ -923,8 +1058,8 @@ async fn delete_learning<S: ProductCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn accept_learning<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn accept_learning(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(LearningId { lid }): Path<LearningId>,
 ) -> ApiResult<Response> {
@@ -955,8 +1090,8 @@ async fn accept_learning<S: ProductCtx>(
 
 /// `GET /product/stories/{sid}/testcases` — returns a list of `ProductTestcaseRunDetail`
 /// (each run bundled with its cases).
-async fn list_testcase_runs<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn list_testcase_runs(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
 ) -> ApiResult<Response> {
@@ -975,8 +1110,8 @@ async fn list_testcase_runs<S: ProductCtx>(
     Ok(Json(details).into_response())
 }
 
-async fn update_testcase<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn update_testcase(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(TestcaseId { tid }): Path<TestcaseId>,
     Json(req): Json<UpdateTestcaseReq>,
@@ -1006,8 +1141,8 @@ async fn update_testcase<S: ProductCtx>(
     Ok(Json(updated).into_response())
 }
 
-async fn publish_tests<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn publish_tests(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(RunId { rid }): Path<RunId>,
     Json(req): Json<PublishTestsReq>,
@@ -1037,8 +1172,8 @@ async fn publish_tests<S: ProductCtx>(
 /// `POST /product/testcase-runs/{rid}/testcases/bulk-approve` — approve a
 /// caller-selected subset of draft test cases in a run.  Already-approved or
 /// rejected cases are left unchanged.  Returns the number of rows flipped.
-async fn bulk_approve_testcases<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn bulk_approve_testcases(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(RunId { rid }): Path<RunId>,
     Json(req): Json<BulkApproveTestcasesReq>,
@@ -1060,8 +1195,8 @@ async fn bulk_approve_testcases<S: ProductCtx>(
 /// display ordering for the run's test cases.  The request body supplies the
 /// full ordered list of ids; each id receives an `order_idx` equal to its
 /// zero-based position.  Ids not included are left at their current index.
-async fn reorder_testcases<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn reorder_testcases(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(RunId { rid }): Path<RunId>,
     Json(req): Json<ReorderTestcasesReq>,
@@ -1083,8 +1218,8 @@ async fn reorder_testcases<S: ProductCtx>(
 // Inject bundle
 // ---------------------------------------------------------------------------
 
-async fn get_inject<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn get_inject(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
 ) -> ApiResult<Response> {
@@ -1097,8 +1232,8 @@ async fn get_inject<S: ProductCtx>(
 // Drafts
 // ---------------------------------------------------------------------------
 
-async fn create_draft<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn create_draft(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsPath { ws }): Path<WsPath>,
     Json(req): Json<NewDraftReq>,
@@ -1111,8 +1246,8 @@ async fn create_draft<S: ProductCtx>(
     Ok(Json(detail).into_response())
 }
 
-async fn update_draft_body<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn update_draft_body(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
     Json(req): Json<UpdateDraftReq>,
@@ -1139,8 +1274,8 @@ struct TranscriptQuery {
     max_matches: Option<usize>,
 }
 
-async fn list_transcripts<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn list_transcripts(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
     Query(query): Query<TranscriptQuery>,
@@ -1157,8 +1292,8 @@ async fn list_transcripts<S: ProductCtx>(
     Ok(Json(ctx.product_repo().list_transcripts(&sid).await?).into_response())
 }
 
-async fn search_transcripts<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn search_transcripts(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
     Query(query): Query<TranscriptQuery>,
@@ -1177,8 +1312,8 @@ async fn search_transcripts<S: ProductCtx>(
     Ok(Json(page).into_response())
 }
 
-async fn get_transcript<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn get_transcript(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(TranscriptItemId { trid }): Path<TranscriptItemId>,
 ) -> ApiResult<Response> {
@@ -1187,8 +1322,8 @@ async fn get_transcript<S: ProductCtx>(
     Ok(Json(ctx.product_repo().get_transcript(&trid).await?).into_response())
 }
 
-async fn create_transcript<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn create_transcript(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
     Json(req): Json<NewTranscriptReq>,
@@ -1206,8 +1341,8 @@ async fn create_transcript<S: ProductCtx>(
     Ok(Json(transcript).into_response())
 }
 
-async fn delete_transcript<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn delete_transcript(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(TranscriptItemId { trid }): Path<TranscriptItemId>,
 ) -> ApiResult<StatusCode> {
@@ -1224,8 +1359,8 @@ async fn delete_transcript<S: ProductCtx>(
 // Publish discovery
 // ---------------------------------------------------------------------------
 
-async fn publish_as_rfc<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn publish_as_rfc(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
     Json(req): Json<PublishAsRfcReq>,
@@ -1239,8 +1374,8 @@ async fn publish_as_rfc<S: ProductCtx>(
     Ok(Json(detail).into_response())
 }
 
-async fn publish_as_story<S: ProductCtx>(
-    State(ctx): State<S>,
+async fn publish_as_story(
+    State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(StoryId { sid }): Path<StoryId>,
     Json(req): Json<PublishAsStoryReq>,
@@ -1260,9 +1395,9 @@ async fn publish_as_story<S: ProductCtx>(
 
 /// `GET /api/v1/product/stories/{sid}/linked-canvases` — list the Canvas scenes
 /// linked to a story (newest first). Requires Viewer on the story's workspace.
-pub async fn list_linked_canvases<C: ProductStudioHost>(
+pub async fn list_linked_canvases(
     Path(sid): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<otto_state::CanvasSceneSummary>>> {
     let story = ctx.product_repo().get_story(&sid).await.map_err(ApiError)?;
@@ -1315,10 +1450,7 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
         pool.into()
     }
 
@@ -1454,9 +1586,7 @@ mod tests {
 
     fn app(ctx: TestCtx, user_id: &Id) -> Router {
         let user = test_user(user_id);
-        router::<TestCtx>()
-            .with_state(ctx)
-            .layer(Extension(AuthUser(user)))
+        router(Arc::new(ctx)).layer(Extension(AuthUser(user)))
     }
 
     /// Build the app with an explicit (possibly non-root) user, so S4 credential
@@ -1471,9 +1601,7 @@ mod tests {
             disabled: false,
             created_at: Utc::now(),
         };
-        router::<TestCtx>()
-            .with_state(ctx)
-            .layer(Extension(AuthUser(user)))
+        router(Arc::new(ctx)).layer(Extension(AuthUser(user)))
     }
 
     /// Seed a user row with a specific id + username (distinct usernames avoid the

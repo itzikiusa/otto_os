@@ -17,6 +17,8 @@
 //!   request together with a SHA-256 fingerprint of the byte-exact file diff.
 //!   Both must match, or the call is a 409 with nothing applied.
 
+use std::sync::Arc;
+
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -612,8 +614,8 @@ pub struct StageHunkResp {
     pub backup_stash: Option<String>,
 }
 
-pub fn router<S: GitCtx>() -> Router<S> {
-    Router::new().route("/repos/{id}/stage-hunk", post(repo_stage_hunk::<S>))
+pub fn router() -> Router<Arc<dyn GitCtx>> {
+    Router::new().route("/repos/{id}/stage-hunk", post(repo_stage_hunk))
 }
 
 /// Request-shape validation, split out so it is testable without a `GitCtx`.
@@ -688,8 +690,8 @@ pub(crate) async fn run_hunk_op(git: &LocalGit, req: &StageHunkReq) -> Result<St
     })
 }
 
-async fn repo_stage_hunk<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_stage_hunk(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<StageHunkReq>,

@@ -32,7 +32,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
-use axum::Json;
+use axum::routing::post;
+use axum::{Json, Router};
 use otto_agent_run::assist::{
     run_assist_job, AssistClaim, AssistOutcome, AssistSlots, AssistState, AssistTarget,
 };
@@ -88,15 +89,26 @@ pub struct AssistResult {
 }
 
 // ---------------------------------------------------------------------------
-// Handlers
+// Router + Handlers
 // ---------------------------------------------------------------------------
+
+/// Build the canvas agent-assist router (`/canvas/scenes/{id}/assist`,
+/// `/canvas/scenes/{id}/assist/stop`, `/canvas/assist/preview`).
+/// Paths are relative to the `/api/v1` mount point.
+pub fn router(ctx: Arc<dyn CanvasAssistCtx>) -> Router {
+    Router::new()
+        .route("/canvas/scenes/{id}/assist", post(assist_scene))
+        .route("/canvas/scenes/{id}/assist/stop", post(stop_assist))
+        .route("/canvas/assist/preview", post(assist_preview))
+        .with_state(ctx)
+}
 
 /// `POST /canvas/scenes/{id}/assist` — edit the scene's backing file, commit the
 /// result to the scene, and broadcast it. Returns the new source so the UI can
 /// render immediately (it also gets the live `CanvasUpdated` events).
-pub async fn assist_scene<C: CanvasAssistCtx>(
+pub async fn assist_scene(
     Path(id): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<AssistReq>,
 ) -> ApiResult<Json<AssistResult>> {
@@ -106,8 +118,13 @@ pub async fn assist_scene<C: CanvasAssistCtx>(
         .await
         .map_err(ApiError)?
         .ok_or_else(|| ApiError(Error::NotFound(format!("canvas scene {id}"))))?;
-    crate::assist_ctx::require_ws_role(&ctx, &user, &scene.workspace_id, WorkspaceRole::Editor)
-        .await?;
+    crate::assist_ctx::require_ws_role(
+        ctx.as_ref(),
+        &user,
+        &scene.workspace_id,
+        WorkspaceRole::Editor,
+    )
+    .await?;
     let ws = ctx
         .workspaces()
         .get(&scene.workspace_id)
@@ -155,7 +172,7 @@ pub async fn assist_scene<C: CanvasAssistCtx>(
         ))
     })?;
     let target = SceneTurn {
-        ctx: &ctx,
+        ctx: ctx.as_ref(),
         scene: &scene,
         ws: &ws,
         user: &user,
@@ -188,8 +205,8 @@ pub async fn assist_scene<C: CanvasAssistCtx>(
 /// One scene's Ask AI turn, as the shared assist job sees it: the agent edits
 /// `file_path` (its view of the board), the reply's fenced block is the
 /// fallback source, and the commit is guarded by the pre-turn `updated_at`.
-struct SceneTurn<'a, C> {
-    ctx: &'a C,
+struct SceneTurn<'a> {
+    ctx: &'a dyn CanvasAssistCtx,
     scene: &'a otto_state::CanvasScene,
     ws: &'a Workspace,
     user: &'a User,
@@ -206,7 +223,7 @@ struct SceneTurn<'a, C> {
     keep: ExcalidrawKeep,
 }
 
-impl<C: CanvasAssistCtx> AssistTarget for SceneTurn<'_, C> {
+impl AssistTarget for SceneTurn<'_> {
     /// The source to commit and the note for the result.
     type Proposal = (String, String);
     type Applied = AssistResult;
@@ -456,8 +473,8 @@ async fn remember_session(
 /// Chat bridge / legacy empty-canvas hero). Runs a THROWAWAY session and parses
 /// its reply (no file to persist — there's no scene to own one). Gated upstream
 /// by the `Feature::Canvas` edit capability.
-pub async fn assist_preview<C: CanvasAssistCtx>(
-    State(ctx): State<C>,
+pub async fn assist_preview(
+    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<AssistReq>,
 ) -> ApiResult<Json<AssistResult>> {
@@ -467,7 +484,7 @@ pub async fn assist_preview<C: CanvasAssistCtx>(
         ))
     })?;
     crate::assist_ctx::require_ws_role(
-        &ctx,
+        ctx.as_ref(),
         &user,
         &Id::from(ws_id.clone()),
         WorkspaceRole::Editor,
@@ -564,9 +581,9 @@ fn request_stop(scene: &Id) -> bool {
 /// turn commits NOTHING — the board, its backing file and every viewer are
 /// restored to the pre-turn document instead of a half-written diagram.
 /// `{ stopping: false }` when no turn is running.
-pub async fn stop_assist<C: CanvasAssistCtx>(
+pub async fn stop_assist(
     Path(id): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Value>> {
     let scene = ctx
@@ -575,8 +592,13 @@ pub async fn stop_assist<C: CanvasAssistCtx>(
         .await
         .map_err(ApiError)?
         .ok_or_else(|| ApiError(Error::NotFound(format!("canvas scene {id}"))))?;
-    crate::assist_ctx::require_ws_role(&ctx, &user, &scene.workspace_id, WorkspaceRole::Editor)
-        .await?;
+    crate::assist_ctx::require_ws_role(
+        ctx.as_ref(),
+        &user,
+        &scene.workspace_id,
+        WorkspaceRole::Editor,
+    )
+    .await?;
     Ok(Json(
         serde_json::json!({ "stopping": request_stop(&scene.id) }),
     ))
@@ -584,13 +606,13 @@ pub async fn stop_assist<C: CanvasAssistCtx>(
 
 /// Throwaway-preview teardown (S4-11): kill the session (once `on_ready` saw
 /// it) and remove the scratch dir — on success, error, or a dropped request.
-struct PreviewCleanup<C: CanvasAssistCtx> {
-    ctx: C,
+struct PreviewCleanup {
+    ctx: Arc<dyn CanvasAssistCtx>,
     dir: std::path::PathBuf,
     sid: Arc<std::sync::Mutex<Option<Id>>>,
 }
 
-impl<C: CanvasAssistCtx> Drop for PreviewCleanup<C> {
+impl Drop for PreviewCleanup {
     // The recursive delete leaves the async workers when dropped on one (S9-305).
     #[allow(clippy::disallowed_methods)] // sync fallback outside a runtime, or inside spawn_blocking
     fn drop(&mut self) {
@@ -606,7 +628,7 @@ impl<C: CanvasAssistCtx> Drop for PreviewCleanup<C> {
             }
         }
         if let Some(sid) = self.sid.lock().unwrap().take() {
-            let ctx = self.ctx.clone();
+            let ctx = Arc::clone(&self.ctx);
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
                     let _ = ctx.sessions().kill_session(&sid).await;

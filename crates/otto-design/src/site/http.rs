@@ -17,6 +17,7 @@
 //! targets (claude.ai artifact, git hosting) are not built.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -134,26 +135,20 @@ pub struct SiteLocalResp {
 }
 
 /// The Site Studio routes, relative to the `/api/v1` mount point.
-pub fn routes<S: DesignCtx>() -> Router<S> {
+pub fn routes() -> Router<Arc<dyn DesignCtx>> {
     Router::new()
-        .route("/design/artifacts/{id}/export", post(export_route::<S>))
-        .route("/design/artifacts/{id}/preview", get(preview_home::<S>))
-        .route(
-            "/design/artifacts/{id}/preview/{page}",
-            get(preview_page::<S>),
-        )
-        .route(
-            "/design/artifacts/{id}/publishes",
-            get(publishes_route::<S>),
-        )
+        .route("/design/artifacts/{id}/export", post(export_route))
+        .route("/design/artifacts/{id}/preview", get(preview_home))
+        .route("/design/artifacts/{id}/preview/{page}", get(preview_page))
+        .route("/design/artifacts/{id}/publishes", get(publishes_route))
 }
 
 // ---------------------------------------------------------------------------
 // Loading
 // ---------------------------------------------------------------------------
 
-async fn load_site<S: DesignCtx>(
-    ctx: &S,
+async fn load_site(
+    ctx: &Arc<dyn DesignCtx>,
     svc: &DesignService,
     user: &User,
     id: &str,
@@ -192,8 +187,8 @@ async fn site_version(
 }
 
 /// A referenced artifact the caller may view (else `None`: rendered as missing).
-async fn viewable<S: DesignCtx>(
-    ctx: &S,
+async fn viewable(
+    ctx: &Arc<dyn DesignCtx>,
     svc: &DesignService,
     user: &User,
     id: &str,
@@ -355,8 +350,8 @@ fn place(
 /// The brand kit that themes the site: the project's kit, else the
 /// document's `brand` reference, else a `uses_tokens` link — at its approved
 /// version (else head); a publish re-render uses the pinned version.
-async fn resolve_brand<S: DesignCtx>(
-    ctx: &S,
+async fn resolve_brand(
+    ctx: &Arc<dyn DesignCtx>,
     svc: &DesignService,
     user: &User,
     site: &DesignArtifact,
@@ -441,8 +436,8 @@ async fn resolve_brand<S: DesignCtx>(
 /// Resolve the brand kit + every rendered reference of `doc` (a site
 /// version) into a [`Resolved`], placing images per `mode`.
 #[allow(clippy::too_many_arguments)]
-async fn resolve<S: DesignCtx>(
-    ctx: &S,
+async fn resolve(
+    ctx: &Arc<dyn DesignCtx>,
     svc: &DesignService,
     user: &User,
     site: &DesignArtifact,
@@ -637,8 +632,8 @@ fn q_safe(s: &str) -> String {
 // Handlers
 // ---------------------------------------------------------------------------
 
-async fn export_route<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn export_route(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Json(req): Json<SiteExportReq>,
@@ -750,8 +745,8 @@ async fn export_route<S: DesignCtx>(
     .into_response())
 }
 
-async fn preview_home<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn preview_home(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Query(q): Query<PreviewQuery>,
@@ -759,8 +754,8 @@ async fn preview_home<S: DesignCtx>(
     preview(&ctx, &user, &id, None, q).await
 }
 
-async fn preview_page<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn preview_page(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(PagePath { id, page }): Path<PagePath>,
     Query(q): Query<PreviewQuery>,
@@ -768,8 +763,8 @@ async fn preview_page<S: DesignCtx>(
     preview(&ctx, &user, &id, Some(page), q).await
 }
 
-async fn preview<S: DesignCtx>(
-    ctx: &S,
+async fn preview(
+    ctx: &Arc<dyn DesignCtx>,
     user: &User,
     id: &str,
     page: Option<String>,
@@ -847,8 +842,8 @@ async fn preview<S: DesignCtx>(
         .map_err(|e| SiteErr(Error::Internal(format!("build response: {e}"))))
 }
 
-async fn publishes_route<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn publishes_route(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
 ) -> SiteResult<Response> {
@@ -862,8 +857,6 @@ async fn publishes_route<S: DesignCtx>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use axum::http::{Method, Request};
     use http_body_util::BodyExt;
     use otto_core::auth::{BoxFuture, RoleChecker};
@@ -924,9 +917,7 @@ mod tests {
             disabled: false,
             created_at: chrono::Utc::now(),
         };
-        crate::http::router::<TestCtx>()
-            .with_state(ctx)
-            .layer(Extension(AuthUser(user)))
+        crate::http::router(Arc::new(ctx)).layer(Extension(AuthUser(user)))
     }
 
     async fn call(

@@ -25,7 +25,7 @@ pub mod html;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::extract::{Path as AxPath, Query, State};
@@ -485,8 +485,8 @@ pub fn baseline() -> &'static Catalog {
     &BASELINE
 }
 
-pub fn router<S: JenkinsCtx>() -> Router<S> {
-    Router::new().route("/jenkins/controllers/{id}/catalog", get(catalog_route::<S>))
+pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
+    Router::new().route("/jenkins/controllers/{id}/catalog", get(catalog_route))
 }
 
 #[derive(Deserialize)]
@@ -496,19 +496,21 @@ struct CatalogQ {
 
 /// GET /jenkins/controllers/{id}/catalog?refresh= — jenkins:View. Caches the
 /// controller's catalogue for the Jenkinsfile language server ([`ensure`]).
-async fn catalog_route<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn catalog_route(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     AxPath(id): AxPath<Id>,
     Query(q): Query<CatalogQ>,
 ) -> ApiResult<Json<CatalogMeta>> {
     Ok(Json(
-        ensure_for(&ctx, &id, q.refresh.unwrap_or(false)).await?.0,
+        ensure_for(ctx.as_ref(), &id, q.refresh.unwrap_or(false))
+            .await?
+            .0,
     ))
 }
 
 /// [`ensure`] for controller `id`, and the cache root it wrote under.
-pub async fn ensure_for<S: JenkinsCtx>(
-    ctx: &S,
+pub async fn ensure_for(
+    ctx: &dyn JenkinsCtx,
     id: &Id,
     refresh: bool,
 ) -> otto_core::Result<(CatalogMeta, PathBuf)> {

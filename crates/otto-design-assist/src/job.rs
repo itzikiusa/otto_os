@@ -13,8 +13,8 @@ use otto_agent_run::assist::{
 };
 
 /// Everything one spawned turn owns.
-pub(crate) struct TurnJob<C> {
-    pub(crate) ctx: C,
+pub(crate) struct TurnJob {
+    pub(crate) ctx: Arc<dyn DesignAssistCtx>,
     pub(crate) ws: Workspace,
     pub(crate) user: User,
     pub(crate) artifact: DesignArtifact,
@@ -44,8 +44,8 @@ pub(crate) struct TurnJob<C> {
 
 /// One [`TurnJob`] as the shared assist job sees it, plus what the run
 /// derives (title, done marker) and the parse step's report.
-struct DesignTurn<'a, C> {
-    job: &'a TurnJob<C>,
+struct DesignTurn<'a> {
+    job: &'a TurnJob,
     title: String,
     dir_str: String,
     done_path: PathBuf,
@@ -78,7 +78,7 @@ async fn done_marker(dir: &FsPath) -> (PathBuf, String) {
     (path, line)
 }
 
-impl<C: DesignAssistCtx> AssistTarget for DesignTurn<'_, C> {
+impl AssistTarget for DesignTurn<'_> {
     type Proposal = Proposal;
     type Applied = Outcome;
 
@@ -453,11 +453,8 @@ impl<C: DesignAssistCtx> AssistTarget for DesignTurn<'_, C> {
 /// Run one turn to completion under the artifact's `claim` and return its
 /// final state (also stored in the registry and broadcast as
 /// `design_assist_updated`).
-pub(crate) async fn run_job<C: DesignAssistCtx>(
-    mut job: TurnJob<C>,
-    claim: &AssistClaim,
-) -> DesignAssistTurn {
-    let ctx = job.ctx.clone();
+pub(crate) async fn run_job(mut job: TurnJob, claim: &AssistClaim) -> DesignAssistTurn {
+    let ctx = Arc::clone(&job.ctx);
     let aid = job.artifact.id.clone();
     let tid = job.turn_id.clone();
     let ready_tx = job.ready_tx.take();
@@ -578,7 +575,7 @@ impl Outcome {
 
 /// Restore the current published head after a failed, invalid, or critique
 /// turn. A user's save during the turn must win over the captured base.
-async fn restore_current_head<C: DesignAssistCtx>(job: &TurnJob<C>) {
+async fn restore_current_head(job: &TurnJob) {
     if job.branch != Branch::Main {
         return;
     }

@@ -13,6 +13,7 @@
 //! parameters are recorded as "set".
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -59,27 +60,24 @@ impl From<JenkinsError> for ApiErr {
     }
 }
 
-pub fn router<S: JenkinsCtx>() -> Router<S> {
+pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
     Router::new()
-        .route("/jenkins/controllers/{id}/jobs", get(job_tree::<S>))
-        .route("/jenkins/controllers/{id}/status", get(status::<S>))
-        .route(
-            "/jenkins/controllers/{id}/queue/{item}",
-            get(queue_item::<S>),
-        )
-        .route("/jenkins/controllers/{id}/job", get(job_view::<S>))
+        .route("/jenkins/controllers/{id}/jobs", get(job_tree))
+        .route("/jenkins/controllers/{id}/status", get(status))
+        .route("/jenkins/controllers/{id}/queue/{item}", get(queue_item))
+        .route("/jenkins/controllers/{id}/job", get(job_view))
         .route(
             "/jenkins/controllers/{id}/build",
-            get(build_view::<S>).post(build::<S>),
+            get(build_view).post(build),
         )
-        .route("/jenkins/controllers/{id}/log", get(log::<S>))
-        .route("/jenkins/controllers/{id}/stage-log", get(stage_log::<S>))
-        .route("/jenkins/controllers/{id}/artifact", get(artifact::<S>))
-        .route("/jenkins/controllers/{id}/abort", post(abort::<S>))
-        .route("/jenkins/controllers/{id}/rebuild", post(rebuild::<S>))
+        .route("/jenkins/controllers/{id}/log", get(log))
+        .route("/jenkins/controllers/{id}/stage-log", get(stage_log))
+        .route("/jenkins/controllers/{id}/artifact", get(artifact))
+        .route("/jenkins/controllers/{id}/abort", post(abort))
+        .route("/jenkins/controllers/{id}/rebuild", post(rebuild))
 }
 
-async fn open<S: JenkinsCtx>(ctx: &S, id: &Id) -> ApiResult<(JenkinsController, JenkinsClient)> {
+async fn open(ctx: &dyn JenkinsCtx, id: &Id) -> ApiResult<(JenkinsController, JenkinsClient)> {
     let c = controllers::get(&ctx.pool(), id).await?;
     let client = controllers::client_for(ctx, &c).await?;
     Ok((c, client))
@@ -158,12 +156,12 @@ struct ArtifactQ {
 
 /// GET …/jobs?folder=&depth= — the tree under `folder` (root when absent),
 /// `depth` levels (1–4, default 2) in one request.
-async fn job_tree<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn job_tree(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
     Query(q): Query<TreeQ>,
 ) -> ApiResult<Json<Vec<JobNode>>> {
-    let (_, c) = open(&ctx, &id).await?;
+    let (_, c) = open(ctx.as_ref(), &id).await?;
     let folder = q.folder.as_deref().filter(|f| !f.is_empty());
     Ok(Json(
         jobs::job_tree(&c, folder, q.depth.unwrap_or(DEFAULT_TREE_DEPTH)).await?,
@@ -177,11 +175,11 @@ pub struct JenkinsStatus {
     pub agents: Agents,
 }
 
-async fn status<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn status(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<JenkinsStatus>> {
-    let (_, c) = open(&ctx, &id).await?;
+    let (_, c) = open(ctx.as_ref(), &id).await?;
     let (queue, agents) = tokio::join!(nodes::queue(&c), nodes::agents(&c));
     Ok(Json(JenkinsStatus {
         queue: queue?,
@@ -190,11 +188,11 @@ async fn status<S: JenkinsCtx>(
 }
 
 /// GET …/queue/{item} — a triggered build's queue item (until it has a number).
-async fn queue_item<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn queue_item(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path((id, item)): Path<(Id, u64)>,
 ) -> ApiResult<Json<QueueState>> {
-    let (_, c) = open(&ctx, &id).await?;
+    let (_, c) = open(ctx.as_ref(), &id).await?;
     Ok(Json(nodes::queue_item(&c, item).await?))
 }
 
@@ -207,12 +205,12 @@ pub struct JobView {
     pub can_build: bool,
 }
 
-async fn job_view<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn job_view(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
     Query(q): Query<JobQ>,
 ) -> ApiResult<Json<JobView>> {
-    let (_, c) = open(&ctx, &id).await?;
+    let (_, c) = open(ctx.as_ref(), &id).await?;
     let (builds, parameters, can_build) = tokio::join!(
         builds::list_builds(&c, &q.job, BUILDS_LISTED),
         jobs::parameters(&c, &q.job),
@@ -258,12 +256,12 @@ fn redact_view(detail: &mut BuildDetail, tests: &mut Option<TestSummary>) {
     }
 }
 
-async fn build_view<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn build_view(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
     Query(q): Query<BuildQ>,
 ) -> ApiResult<Json<BuildView>> {
-    let (_, c) = open(&ctx, &id).await?;
+    let (_, c) = open(ctx.as_ref(), &id).await?;
     let (detail, stages, tests) = tokio::join!(
         builds::build_detail(&c, &q.job, q.number),
         builds::stages(&c, &q.job, q.number),
@@ -306,12 +304,12 @@ pub struct LogView {
     pub truncated: bool,
 }
 
-async fn log<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn log(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
     Query(q): Query<LogQ>,
 ) -> ApiResult<Json<LogView>> {
-    let (_, c) = open(&ctx, &id).await?;
+    let (_, c) = open(ctx.as_ref(), &id).await?;
     // The first read asks the size and reads only the tail: a log of any
     // length opens, without reading megabytes for 2,000 lines.
     let mut start = q.start;
@@ -345,12 +343,12 @@ pub struct StageLog {
     pub dropped_lines: usize,
 }
 
-async fn stage_log<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn stage_log(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
     Query(q): Query<StageLogQ>,
 ) -> ApiResult<Json<StageLog>> {
-    let (_, c) = open(&ctx, &id).await?;
+    let (_, c) = open(ctx.as_ref(), &id).await?;
     let text = builds::stage_log(&c, &q.job, q.number, &q.node).await?;
     let (kept, dropped_lines) = keep_tail(&text, MAX_LOG_LINES);
     Ok(Json(StageLog {
@@ -376,12 +374,12 @@ fn download_name(path: &str) -> String {
         .collect()
 }
 
-async fn artifact<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn artifact(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
     Query(q): Query<ArtifactQ>,
 ) -> ApiResult<Response> {
-    let (_, c) = open(&ctx, &id).await?;
+    let (_, c) = open(ctx.as_ref(), &id).await?;
     let resp = builds::download_artifact(&c, &q.job, q.number, &q.path).await?;
     let len = resp.content_length();
     let mut out = (
@@ -420,13 +418,13 @@ pub struct RunReq {
     pub confirm_name: Option<String>,
 }
 
-async fn build<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn build(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<BuildReq>,
 ) -> ApiResult<Json<Triggered>> {
-    let (ctl, c) = open(&ctx, &id).await?;
+    let (ctl, c) = open(ctx.as_ref(), &id).await?;
     check_confirm(&ctl, &req.job, "build", req.confirm_name.as_deref())?;
     let kinds: BTreeMap<String, String> = jobs::parameters(&c, &req.job)
         .await
@@ -436,7 +434,7 @@ async fn build<S: JenkinsCtx>(
     let params: Vec<(String, String)> = req.parameters.clone().into_iter().collect();
     let t = actions::trigger(&c, &req.job, &params).await?;
     audit(
-        &ctx,
+        ctx.as_ref(),
         &user,
         "build",
         &id,
@@ -467,17 +465,17 @@ fn audited_parameters(
         .collect()
 }
 
-async fn abort<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn abort(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<RunReq>,
 ) -> ApiResult<axum::http::StatusCode> {
-    let (ctl, c) = open(&ctx, &id).await?;
+    let (ctl, c) = open(ctx.as_ref(), &id).await?;
     check_confirm(&ctl, &req.job, "abort", req.confirm_name.as_deref())?;
     actions::abort(&c, &req.job, req.number).await?;
     audit(
-        &ctx,
+        ctx.as_ref(),
         &user,
         "abort",
         &id,
@@ -487,17 +485,17 @@ async fn abort<S: JenkinsCtx>(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-async fn rebuild<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn rebuild(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<RunReq>,
 ) -> ApiResult<axum::http::StatusCode> {
-    let (ctl, c) = open(&ctx, &id).await?;
+    let (ctl, c) = open(ctx.as_ref(), &id).await?;
     check_confirm(&ctl, &req.job, "rebuild", req.confirm_name.as_deref())?;
     actions::rebuild(&c, &req.job, req.number).await?;
     audit(
-        &ctx,
+        ctx.as_ref(),
         &user,
         "rebuild",
         &id,

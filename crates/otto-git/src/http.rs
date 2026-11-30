@@ -35,7 +35,7 @@ use crate::providers::{detect, make_provider, GitProvider, RemoteRef, RemoteRepo
 /// Dependencies the git router needs from the host application state.
 /// otto-server implements this on its `AppState`.
 #[async_trait::async_trait]
-pub trait GitCtx: Clone + Send + Sync + 'static {
+pub trait GitCtx: Send + Sync + 'static {
     fn store(&self) -> &GitStore;
     /// Needed to resolve a workspace's `root_path` as the clone destination.
     fn workspaces(&self) -> &WorkspacesRepo;
@@ -63,6 +63,34 @@ pub trait GitCtx: Clone + Send + Sync + 'static {
     fn worktree_files_changed(&self, _paths: Vec<PathBuf>) {}
 }
 
+#[async_trait::async_trait]
+impl GitCtx for Arc<dyn GitCtx> {
+    fn store(&self) -> &GitStore {
+        (**self).store()
+    }
+    fn workspaces(&self) -> &WorkspacesRepo {
+        (**self).workspaces()
+    }
+    fn secrets(&self) -> &Arc<dyn SecretStore> {
+        (**self).secrets()
+    }
+    fn roles(&self) -> &Arc<dyn RoleChecker> {
+        (**self).roles()
+    }
+    fn events(&self) -> &tokio::sync::broadcast::Sender<Event> {
+        (**self).events()
+    }
+    async fn cleanup_base_branch(&self, repo_id: &Id) -> Option<String> {
+        (**self).cleanup_base_branch(repo_id).await
+    }
+    async fn set_cleanup_base_branch(&self, repo_id: &Id, base: Option<String>) -> Result<()> {
+        (**self).set_cleanup_base_branch(repo_id, base).await
+    }
+    fn worktree_files_changed(&self, paths: Vec<PathBuf>) {
+        (**self).worktree_files_changed(paths)
+    }
+}
+
 /// Read-only PR routes (list, detail, commits, diff) — the subset a host (the
 /// plugin host) re-serves under its own prefix via [`serve_pr_read`].
 pub const PR_READ_PATHS: [&str; 4] = [
@@ -73,20 +101,20 @@ pub const PR_READ_PATHS: [&str; 4] = [
 ];
 
 /// The [`PR_READ_PATHS`] router — same handlers (and caller checks) as [`router`].
-pub fn pr_read_router<S: GitCtx>() -> Router<S> {
+pub fn pr_read_router() -> Router<Arc<dyn GitCtx>> {
     Router::new()
-        .route(PR_READ_PATHS[0], get(pr_list::<S>))
-        .route(PR_READ_PATHS[1], get(pr_detail::<S>))
-        .route(PR_READ_PATHS[2], get(pr_commits::<S>))
-        .route(PR_READ_PATHS[3], get(pr_diff::<S>))
+        .route(PR_READ_PATHS[0], get(pr_list))
+        .route(PR_READ_PATHS[1], get(pr_detail))
+        .route(PR_READ_PATHS[2], get(pr_commits))
+        .route(PR_READ_PATHS[3], get(pr_diff))
 }
 
 /// Serve one read-only PR request as `user` (the host's lookup: `Ok(None)` →
 /// 409, not onboarded) for a host re-exposing [`pr_read_router`] under
 /// `prefix`. Strips the prefix, the caller's bearer and the outer match's
 /// extensions (axum would otherwise hand `Path` both routes' params).
-pub async fn serve_pr_read<S: GitCtx>(
-    state: S,
+pub async fn serve_pr_read(
+    state: Arc<dyn GitCtx>,
     user: Result<Option<otto_core::domain::User>>,
     prefix: &str,
     req: axum::extract::Request,
@@ -109,9 +137,7 @@ pub async fn serve_pr_read<S: GitCtx>(
     parts.uri = uri;
     parts.headers.remove(axum::http::header::AUTHORIZATION);
     parts.extensions = Default::default();
-    let app = pr_read_router::<S>()
-        .with_state(state)
-        .layer(Extension(user));
+    let app = pr_read_router().with_state(state).layer(Extension(user));
     match app
         .oneshot(axum::extract::Request::from_parts(parts, body))
         .await
@@ -122,156 +148,136 @@ pub async fn serve_pr_read<S: GitCtx>(
 }
 
 /// Build the git router. Paths are relative to the `/api/v1` mount point.
-pub fn router<S: GitCtx>() -> Router<S> {
+pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
     Router::new()
         // accounts (#31–33)
-        .route(
-            "/git/accounts",
-            get(list_accounts::<S>).post(create_account::<S>),
-        )
+        .route("/git/accounts", get(list_accounts).post(create_account))
         .route(
             "/git/accounts/{id}",
-            patch(update_account::<S>).delete(delete_account::<S>),
+            patch(update_account).delete(delete_account),
         )
-        .route("/git/accounts/{id}/remote-repos", get(remote_repos::<S>))
+        .route("/git/accounts/{id}/remote-repos", get(remote_repos))
         // connection test: stored-token (id) + draft-form variants
-        .route("/git/accounts/{id}/test", post(test_account::<S>))
-        .route("/git/accounts/test", post(test_account_draft::<S>))
+        .route("/git/accounts/{id}/test", post(test_account))
+        .route("/git/accounts/test", post(test_account_draft))
         // global repo list (workspace-independent Git page)
-        .route("/git/repos", get(list_all_repos::<S>))
+        .route("/git/repos", get(list_all_repos))
         // repos (#34–36)
-        .route(
-            "/workspaces/{id}/repos",
-            get(list_repos::<S>).post(add_repo::<S>),
-        )
-        .route("/workspaces/{id}/repos/detect", post(detect_repo::<S>))
-        .route(
-            "/repos/{id}",
-            patch(update_repo::<S>).delete(delete_repo::<S>),
-        )
+        .route("/workspaces/{id}/repos", get(list_repos).post(add_repo))
+        .route("/workspaces/{id}/repos/detect", post(detect_repo))
+        .route("/repos/{id}", patch(update_repo).delete(delete_repo))
         // local ops (#37–47)
-        .route("/repos/{id}/status", get(repo_status::<S>))
-        .route("/repos/{id}/overview", get(repo_overview::<S>))
-        .route("/repos/{id}/file", get(file_routes::repo_file::<S>))
-        .route("/repos/{id}/branches", get(repo_branches::<S>))
-        .route("/repos/{id}/refs", get(repo_refs::<S>))
+        .route("/repos/{id}/status", get(repo_status))
+        .route("/repos/{id}/overview", get(repo_overview))
+        .route("/repos/{id}/file", get(file_routes::repo_file))
+        .route("/repos/{id}/branches", get(repo_branches))
+        .route("/repos/{id}/refs", get(repo_refs))
         .route(
             "/repos/{id}/cleanup-base",
-            get(repo_cleanup_base::<S>).put(repo_set_cleanup_base::<S>),
+            get(repo_cleanup_base).put(repo_set_cleanup_base),
         )
-        .route("/repos/{id}/log", get(repo_log::<S>))
-        .route("/repos/{id}/stashes", get(repo_stashes::<S>))
-        .route("/repos/{id}/head/remotes", get(repo_head_remotes::<S>))
+        .route("/repos/{id}/log", get(repo_log))
+        .route("/repos/{id}/stashes", get(repo_stashes))
+        .route("/repos/{id}/head/remotes", get(repo_head_remotes))
         .route(
             "/repos/{id}/worktrees",
-            get(repo_worktrees::<S>).post(gitops_routes::repo_worktree_create::<S>),
+            get(repo_worktrees).post(gitops_routes::repo_worktree_create),
         )
         .route(
             "/repos/{id}/worktrees/setup",
-            post(gitops_routes::repo_worktree_setup::<S>),
+            post(gitops_routes::repo_worktree_setup),
         )
         .route(
             "/repos/{id}/worktrees/remove",
-            post(gitops_routes::repo_worktree_remove::<S>),
+            post(gitops_routes::repo_worktree_remove),
         )
         .route(
             "/repos/{id}/worktrees/status",
-            get(gitops_routes::repo_worktree_status::<S>),
+            get(gitops_routes::repo_worktree_status),
         )
         .route(
             "/repos/{id}/stashes/{sha}",
-            get(gitops_routes::repo_stash_detail::<S>),
+            get(gitops_routes::repo_stash_detail),
         )
         .route(
             "/repos/{id}/branches/delete",
-            post(gitops_routes::repo_branches_delete::<S>),
+            post(gitops_routes::repo_branches_delete),
         )
-        .route(
-            "/repos/{id}/worktrees/prune",
-            post(repo_worktree_prune::<S>),
-        )
-        .route("/repos/{id}/submodules", get(repo_submodules::<S>))
-        .route(
-            "/repos/{id}/submodules/update",
-            post(repo_submodule_update::<S>),
-        )
-        .route("/repos/{id}/fetch", post(repo_fetch::<S>))
-        .route("/repos/{id}/diff", get(repo_diff::<S>))
-        .route("/repos/{id}/stage", post(repo_stage::<S>))
-        .route("/repos/{id}/unstage", post(repo_unstage::<S>))
-        .route("/repos/{id}/discard", post(repo_discard::<S>))
-        .route("/repos/{id}/commit", post(repo_commit::<S>))
-        .route("/repos/{id}/push", post(repo_push::<S>))
-        .route("/repos/{id}/push/preflight", post(repo_push_preflight::<S>))
-        .route("/repos/{id}/push-target", get(repo_push_target::<S>))
-        .route("/repos/{id}/pull", post(repo_pull::<S>))
-        .route("/repos/{id}/checkout", post(repo_checkout::<S>))
+        .route("/repos/{id}/worktrees/prune", post(repo_worktree_prune))
+        .route("/repos/{id}/submodules", get(repo_submodules))
+        .route("/repos/{id}/submodules/update", post(repo_submodule_update))
+        .route("/repos/{id}/fetch", post(repo_fetch))
+        .route("/repos/{id}/diff", get(repo_diff))
+        .route("/repos/{id}/stage", post(repo_stage))
+        .route("/repos/{id}/unstage", post(repo_unstage))
+        .route("/repos/{id}/discard", post(repo_discard))
+        .route("/repos/{id}/commit", post(repo_commit))
+        .route("/repos/{id}/push", post(repo_push))
+        .route("/repos/{id}/push/preflight", post(repo_push_preflight))
+        .route("/repos/{id}/push-target", get(repo_push_target))
+        .route("/repos/{id}/pull", post(repo_pull))
+        .route("/repos/{id}/checkout", post(repo_checkout))
         // graph context-menu ops (commit / branch / tag)
-        .route("/repos/{id}/cherry-pick", post(repo_cherry_pick::<S>))
-        .route("/repos/{id}/revert", post(repo_revert::<S>))
-        .route("/repos/{id}/branch", post(repo_branch_create::<S>))
-        .route("/repos/{id}/branch/rename", post(repo_branch_rename::<S>))
-        .route("/repos/{id}/branch/delete", post(repo_branch_delete::<S>))
-        .route("/repos/{id}/tag", post(repo_tag_create::<S>))
-        .route("/repos/{id}/tag/push", post(repo_tag_push::<S>))
-        .route("/repos/{id}/tag/delete", post(repo_tag_delete::<S>))
+        .route("/repos/{id}/cherry-pick", post(repo_cherry_pick))
+        .route("/repos/{id}/revert", post(repo_revert))
+        .route("/repos/{id}/branch", post(repo_branch_create))
+        .route("/repos/{id}/branch/rename", post(repo_branch_rename))
+        .route("/repos/{id}/branch/delete", post(repo_branch_delete))
+        .route("/repos/{id}/tag", post(repo_tag_create))
+        .route("/repos/{id}/tag/push", post(repo_tag_push))
+        .route("/repos/{id}/tag/delete", post(repo_tag_delete))
         .route(
             "/repos/{id}/api-collections/pull",
-            post(repo_collections_pull::<S>),
+            post(repo_collections_pull),
         )
         .route(
             "/repos/{id}/api-collections/push",
-            post(repo_collections_push::<S>),
+            post(repo_collections_push),
         )
-        .route("/repos/{id}/stash", post(repo_stash::<S>))
+        .route("/repos/{id}/stash", post(repo_stash))
         // local merge + conflict resolution (#4)
-        .route("/repos/{id}/merge", post(repo_merge::<S>))
-        .route("/repos/{id}/merge/preview", post(repo_merge_preview::<S>))
-        .route("/repos/{id}/merge/status", get(repo_merge_status::<S>))
-        .route("/repos/{id}/merge/abort", post(repo_merge_abort::<S>))
-        .route("/repos/{id}/merge/commit", post(repo_merge_commit::<S>))
-        .route("/repos/{id}/conflict", get(repo_conflict::<S>))
-        .route(
-            "/repos/{id}/conflict/resolve",
-            post(repo_conflict_resolve::<S>),
-        )
+        .route("/repos/{id}/merge", post(repo_merge))
+        .route("/repos/{id}/merge/preview", post(repo_merge_preview))
+        .route("/repos/{id}/merge/status", get(repo_merge_status))
+        .route("/repos/{id}/merge/abort", post(repo_merge_abort))
+        .route("/repos/{id}/merge/commit", post(repo_merge_commit))
+        .route("/repos/{id}/conflict", get(repo_conflict))
+        .route("/repos/{id}/conflict/resolve", post(repo_conflict_resolve))
         // PRs (#48–56)
-        .route("/repos/{id}/collaborators", get(repo_collaborators::<S>))
-        .route("/repos/{id}/prs", get(pr_list::<S>).post(pr_create::<S>))
-        .route(
-            "/repos/{id}/prs/{number}",
-            get(pr_detail::<S>).patch(pr_update::<S>),
-        )
-        .route("/repos/{id}/prs/{number}/diff", get(pr_diff::<S>))
-        .route("/repos/{id}/prs/{number}/comments", post(pr_comment::<S>))
+        .route("/repos/{id}/collaborators", get(repo_collaborators))
+        .route("/repos/{id}/prs", get(pr_list).post(pr_create))
+        .route("/repos/{id}/prs/{number}", get(pr_detail).patch(pr_update))
+        .route("/repos/{id}/prs/{number}/diff", get(pr_diff))
+        .route("/repos/{id}/prs/{number}/comments", post(pr_comment))
         .route(
             "/repos/{id}/prs/{number}/comments/{cid}",
-            patch(pr_comment_edit::<S>).delete(pr_comment_delete::<S>),
+            patch(pr_comment_edit).delete(pr_comment_delete),
         )
         .route(
             "/repos/{id}/prs/{number}/comments/{cid}/resolve",
-            post(pr_resolve_thread::<S>),
+            post(pr_resolve_thread),
         )
         .route(
             "/repos/{id}/prs/{number}/approve",
-            post(pr_approve::<S>).delete(pr_unapprove::<S>),
+            post(pr_approve).delete(pr_unapprove),
         )
-        .route("/repos/{id}/prs/{number}/merge", post(pr_merge::<S>))
-        .route("/repos/{id}/prs/{number}/decline", post(pr_decline::<S>))
+        .route("/repos/{id}/prs/{number}/merge", post(pr_merge))
+        .route("/repos/{id}/prs/{number}/decline", post(pr_decline))
         .route(
             "/repos/{id}/prs/{number}/request-changes",
-            post(pr_request_changes::<S>).delete(pr_withdraw_request_changes::<S>),
+            post(pr_request_changes).delete(pr_withdraw_request_changes),
         )
-        .route("/repos/{id}/prs/{number}/commits", get(pr_commits::<S>))
-        .merge(crate::patch::router::<S>())
-        .merge(crate::pr_checks::router::<S>())
-        .merge(crate::pr_reactions::router::<S>())
-        .merge(crate::pr_reviewers::router::<S>())
-        .merge(crate::pr_branch_update::router::<S>())
-        .merge(crate::history::router::<S>())
-        .merge(crate::ops::router::<S>())
-        .merge(crate::recovery::router::<S>())
+        .route("/repos/{id}/prs/{number}/commits", get(pr_commits))
+        .merge(crate::patch::router())
+        .merge(crate::pr_checks::router())
+        .merge(crate::pr_reactions::router())
+        .merge(crate::pr_reviewers::router())
+        .merge(crate::pr_branch_update::router())
+        .merge(crate::history::router())
+        .merge(crate::ops::router())
+        .merge(crate::recovery::router())
         .layer(axum::middleware::from_fn(invalidate_status_after_write))
+        .with_state(ctx)
 }
 
 /// Every non-GET under `/repos/{id}/…` (stage, commit, checkout, stash, PR
@@ -360,8 +366,8 @@ fn fill_forge(repo: &mut Repo) {
 }
 
 /// Load a repo, check the caller's workspace role, return a LocalGit handle.
-pub(crate) async fn repo_ctx<S: GitCtx>(
-    s: &S,
+pub(crate) async fn repo_ctx(
+    s: &dyn GitCtx,
     user: &AuthUser,
     repo_id: &Id,
     min: WorkspaceRole,
@@ -399,7 +405,7 @@ async fn secret(store: &Arc<dyn SecretStore>, key: &str) -> Result<Option<String
 
 /// Resolve the push/pull token for a repo's bound account (None when no
 /// account is bound — ssh remotes work through the user's agent).
-async fn account_token<S: GitCtx>(s: &S, account: &GitAccount) -> Result<String> {
+async fn account_token(s: &dyn GitCtx, account: &GitAccount) -> Result<String> {
     secret(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for git account {}", account.id)))
@@ -411,8 +417,8 @@ async fn account_token<S: GitCtx>(s: &S, account: &GitAccount) -> Result<String>
 /// PRs through user A's hosting token. Returns the bound account when the caller
 /// is authorized; `None` when no account is bound (ssh-via-agent remotes); and
 /// `Forbidden` when the caller is neither the owner nor root.
-async fn authorized_repo_account<S: GitCtx>(
-    s: &S,
+async fn authorized_repo_account(
+    s: &dyn GitCtx,
     user: &AuthUser,
     repo: &Repo,
 ) -> Result<Option<GitAccount>> {
@@ -427,8 +433,8 @@ async fn authorized_repo_account<S: GitCtx>(
 /// Resolve the push/pull token for a repo's bound account, enforcing the S4
 /// ownership guard. `None` when no account is bound (ssh remotes work through the
 /// user's agent); `Forbidden` when the caller does not own the bound account.
-pub(crate) async fn optional_token<S: GitCtx>(
-    s: &S,
+pub(crate) async fn optional_token(
+    s: &dyn GitCtx,
     user: &AuthUser,
     repo: &Repo,
 ) -> Result<Option<crate::transport::TransportCredential>> {
@@ -443,8 +449,8 @@ pub(crate) async fn optional_token<S: GitCtx>(
 
 /// Resolve provider client + remote ref for PR routes (400 when not bound).
 /// Enforces the S4 ownership guard: the caller must own the repo's bound account.
-pub async fn provider_ctx<S: GitCtx>(
-    s: &S,
+pub async fn provider_ctx(
+    s: &dyn GitCtx,
     user: &AuthUser,
     repo: &Repo,
 ) -> Result<(Arc<dyn GitProvider>, RemoteRef)> {
@@ -455,8 +461,8 @@ pub async fn provider_ctx<S: GitCtx>(
 /// [`provider_ctx`] plus the id of the git account whose credential the
 /// provider carries — for memo keys that must not serve one credential's
 /// fetch to another.
-async fn provider_ctx_with_account<S: GitCtx>(
-    s: &S,
+async fn provider_ctx_with_account(
+    s: &dyn GitCtx,
     user: &AuthUser,
     repo: &Repo,
 ) -> Result<(Arc<dyn GitProvider>, RemoteRef, Id)> {
@@ -478,8 +484,8 @@ async fn provider_ctx_with_account<S: GitCtx>(
 /// user route this does not adopt an account or perform caller authorization;
 /// it still refreshes the live origin so an old binding cannot target another
 /// forge's same-named project. The run engine owns authorization at admission.
-pub async fn bound_provider_ctx<S: GitCtx>(
-    s: &S,
+pub async fn bound_provider_ctx(
+    s: &dyn GitCtx,
     repo: &Repo,
 ) -> Result<(Arc<dyn GitProvider>, RemoteRef)> {
     let repo = refresh_remote(s, repo.clone()).await?;
@@ -492,8 +498,8 @@ pub async fn bound_provider_ctx<S: GitCtx>(
     Ok((provider, remote))
 }
 
-async fn provider_for_bound_account<S: GitCtx>(
-    s: &S,
+async fn provider_for_bound_account(
+    s: &dyn GitCtx,
     repo: &Repo,
     account: &GitAccount,
 ) -> Result<(Arc<dyn GitProvider>, RemoteRef, Id)> {
@@ -536,8 +542,8 @@ async fn provider_for_bound_account<S: GitCtx>(
 /// ever the caller's OWN credential, so it opens no path S4 didn't already
 /// allow. Ambiguity (two accounts on one provider, none owning the remote's
 /// namespace) is never guessed — the user picks via `PATCH /repos/{id}`.
-async fn adopt_account<S: GitCtx>(
-    s: &S,
+async fn adopt_account(
+    s: &dyn GitCtx,
     user: &AuthUser,
     repo: &Repo,
     kind: GitProviderKind,
@@ -587,7 +593,7 @@ async fn adopt_account<S: GitCtx>(
     Ok(account)
 }
 
-pub(crate) fn notice(s: &impl GitCtx, level: &str, title: &str, body: &str) {
+pub(crate) fn notice(s: &dyn GitCtx, level: &str, title: &str, body: &str) {
     let _ = s.events().send(Event::Notice {
         level: level.to_string(),
         title: title.to_string(),
@@ -692,8 +698,8 @@ pub(crate) async fn status_after_release(
 // Accounts (#31–33)
 // ---------------------------------------------------------------------------
 
-async fn list_accounts<S: GitCtx>(
-    State(s): State<S>,
+async fn list_accounts(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<GitAccount>>> {
     let accounts = s.store().list_accounts(&user.0.id).await?;
@@ -805,8 +811,8 @@ async fn check_api_base_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-async fn create_account<S: GitCtx>(
-    State(s): State<S>,
+async fn create_account(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Json(req): Json<CreateGitAccountReq>,
 ) -> ApiResult<Json<GitAccount>> {
@@ -844,8 +850,8 @@ async fn create_account<S: GitCtx>(
     }
 }
 
-async fn update_account<S: GitCtx>(
-    State(s): State<S>,
+async fn update_account(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<UpdateGitAccountReq>,
@@ -924,8 +930,8 @@ async fn update_account<S: GitCtx>(
     }
 }
 
-async fn delete_account<S: GitCtx>(
-    State(s): State<S>,
+async fn delete_account(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<StatusCode> {
@@ -966,8 +972,8 @@ fn test_resp(r: Result<crate::providers::TokenCheck>) -> GitAccountTestResp {
 /// provider's cheapest authenticated call. Owner-or-root only (S4: a member
 /// must not probe another user's token). The token itself never leaves the
 /// daemon.
-async fn test_account<S: GitCtx>(
-    State(s): State<S>,
+async fn test_account(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<GitAccountTestResp>> {
@@ -980,8 +986,8 @@ async fn test_account<S: GitCtx>(
 
 /// `POST /git/accounts/test` — verify a not-yet-saved account form. The draft
 /// token travels in the body exactly once and is neither persisted nor logged.
-async fn test_account_draft<S: GitCtx>(
-    State(s): State<S>,
+async fn test_account_draft(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Json(req): Json<TestGitAccountReq>,
 ) -> ApiResult<Json<GitAccountTestResp>> {
@@ -1042,8 +1048,8 @@ fn collaborators_key(repo: &Id, account: &Id) -> String {
 /// `GET /repos/{id}/collaborators?q=` — provider-backed reviewer typeahead.
 /// ws viewer + S4 (the call uses the bound account's token via provider_ctx).
 /// Provider errors surface as-is; the UI degrades to a free-text input.
-async fn repo_collaborators<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_collaborators(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<CollaboratorsQuery>,
@@ -1101,8 +1107,8 @@ struct RemoteReposQuery {
     q: Option<String>,
 }
 
-async fn remote_repos<S: GitCtx>(
-    State(s): State<S>,
+async fn remote_repos(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<RemoteReposQuery>,
@@ -1145,8 +1151,8 @@ async fn retain_on_disk(repos: &mut Vec<Repo>) {
     *repos = keep;
 }
 
-async fn list_all_repos<S: GitCtx>(
-    State(s): State<S>,
+async fn list_all_repos(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<Repo>>> {
     let mut all = s.store().list_all_repos().await?;
@@ -1170,8 +1176,8 @@ async fn list_all_repos<S: GitCtx>(
     ))
 }
 
-async fn list_repos<S: GitCtx>(
-    State(s): State<S>,
+async fn list_repos(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
 ) -> ApiResult<Json<Vec<Repo>>> {
@@ -1184,8 +1190,8 @@ async fn list_repos<S: GitCtx>(
     Ok(Json(repos))
 }
 
-async fn add_repo<S: GitCtx>(
-    State(s): State<S>,
+async fn add_repo(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
     Json(req): Json<AddRepoReq>,
@@ -1212,8 +1218,8 @@ struct DetectRepoReq {
 /// contains `path` and register it in the workspace (idempotent: a repo already
 /// registered at that root is returned as-is). Lets the UI surface git for the
 /// folder a session is running in without manual registration.
-async fn detect_repo<S: GitCtx>(
-    State(s): State<S>,
+async fn detect_repo(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
     Json(req): Json<DetectRepoReq>,
@@ -1240,8 +1246,8 @@ async fn detect_repo<S: GitCtx>(
     Ok(Json(repo))
 }
 
-async fn register_repo<S: GitCtx>(
-    s: &S,
+async fn register_repo(
+    s: &dyn GitCtx,
     user: &AuthUser,
     ws_id: &Id,
     path: &str,
@@ -1296,8 +1302,8 @@ async fn register_repo<S: GitCtx>(
         .await
 }
 
-async fn clone_into_workspace<S: GitCtx>(
-    s: &S,
+async fn clone_into_workspace(
+    s: &Arc<dyn GitCtx>,
     user: &AuthUser,
     ws_id: &Id,
     url: &str,
@@ -1446,8 +1452,8 @@ async fn clone_into_workspace<S: GitCtx>(
 
 /// Validate an explicit account id, or auto-match the caller's account for the
 /// detected provider by [`pick_account`]'s no-guess rule.
-async fn resolve_account<S: GitCtx>(
-    s: &S,
+async fn resolve_account(
+    s: &dyn GitCtx,
     user: &AuthUser,
     explicit: Option<&Id>,
     provider: Option<GitProviderKind>,
@@ -1571,8 +1577,8 @@ fn derive_repo_name(url: &str) -> Option<String> {
 /// is authoritative: an id binds, `null` unbinds. Registration is the only other
 /// place an account is resolved, so without this a repo added BEFORE its account
 /// existed (or one whose `origin` was added later) can never reach a provider.
-async fn update_repo<S: GitCtx>(
-    State(s): State<S>,
+async fn update_repo(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<UpdateRepoReq>,
@@ -1621,7 +1627,7 @@ async fn update_repo<S: GitCtx>(
 /// Re-detect the repo's `origin` from disk and persist it when it differs from
 /// the stored snapshot. Returns the (possibly updated) repo; a working tree that
 /// has gone missing is left untouched rather than having its remote wiped.
-pub(crate) async fn refresh_remote<S: GitCtx>(s: &S, repo: Repo) -> Result<Repo> {
+pub(crate) async fn refresh_remote(s: &dyn GitCtx, repo: Repo) -> Result<Repo> {
     if tokio::fs::metadata(&repo.path).await.is_err() {
         return Ok(repo);
     }
@@ -1652,8 +1658,8 @@ fn with_forge(mut repo: Repo) -> Repo {
     repo
 }
 
-async fn delete_repo<S: GitCtx>(
-    State(s): State<S>,
+async fn delete_repo(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<StatusCode> {
@@ -1672,8 +1678,8 @@ async fn delete_repo<S: GitCtx>(
 // Local ops (#37–47)
 // ---------------------------------------------------------------------------
 
-async fn repo_status<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_status(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<file_routes::StatusQuery>,
@@ -1694,8 +1700,8 @@ async fn repo_status<S: GitCtx>(
 /// the refs (as `/refs`), stashes, worktrees and submodules. Status is the
 /// one that must succeed; a list that fails comes back null (never [], which
 /// is "none") and the client reads it on its own route again.
-async fn repo_overview<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_overview(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<serde_json::Value>> {
@@ -1723,7 +1729,7 @@ async fn repo_overview<S: GitCtx>(
 /// Keep the repo's working-tree watcher armed (see `watch.rs`): the client
 /// asking for status/fetch is what marks a repo as "open". Arming runs off the
 /// request path, so it never delays the response.
-async fn watch_repo<S: GitCtx>(s: &S, repo: &Repo, git: &LocalGit) {
+async fn watch_repo(s: &dyn GitCtx, repo: &Repo, git: &LocalGit) {
     let root = PathBuf::from(&repo.path);
     if otto_core::paths::is_broad_non_project_root(&root) {
         return;
@@ -1738,8 +1744,8 @@ async fn watch_repo<S: GitCtx>(s: &S, repo: &Repo, git: &LocalGit) {
     git.seed_commit_graph();
 }
 
-async fn repo_branches<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_branches(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Vec<BranchInfo>>> {
@@ -1747,8 +1753,8 @@ async fn repo_branches<S: GitCtx>(
     Ok(Json(git.branches().await?))
 }
 
-async fn repo_refs<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_refs(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<RefsResp>> {
@@ -1761,8 +1767,8 @@ async fn repo_refs<S: GitCtx>(
 
 /// GET the repo's cleanup base branch: the stored override (or `None`) plus what
 /// it currently resolves to (override if valid, else detected default branch).
-async fn repo_cleanup_base<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_cleanup_base(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<CleanupBaseResp>> {
@@ -1778,8 +1784,8 @@ async fn repo_cleanup_base<S: GitCtx>(
 /// PUT the repo's cleanup base branch override. An empty/`None` value clears it
 /// so the repo follows its detected default branch again. Never deletes or moves
 /// any branch — this only picks which base the "merged" indicators compute against.
-async fn repo_set_cleanup_base<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_set_cleanup_base(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<SetCleanupBaseReq>,
@@ -1807,8 +1813,8 @@ struct FetchQuery {
     background: bool,
 }
 
-async fn repo_fetch<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_fetch(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<FetchQuery>,
@@ -1844,8 +1850,8 @@ struct LogQuery {
     until: Option<String>,
 }
 
-async fn repo_log<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_log(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<LogQuery>,
@@ -2036,8 +2042,8 @@ pub(crate) async fn immutable_diff_key(
     Some((resolved, key))
 }
 
-async fn repo_diff<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_diff(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<DiffQuery>,
@@ -2072,8 +2078,8 @@ async fn repo_diff<S: GitCtx>(
     Ok(json_body(diff_json(resp).await?, "off"))
 }
 
-async fn repo_stage<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_stage(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<StagePathsReq>,
@@ -2085,8 +2091,8 @@ async fn repo_stage<S: GitCtx>(
     status_after_release(&git, _g).await
 }
 
-async fn repo_unstage<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_unstage(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<StagePathsReq>,
@@ -2107,8 +2113,8 @@ struct DiscardReq {
     keep_staged: bool,
 }
 
-async fn repo_discard<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_discard(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<DiscardReq>,
@@ -2120,8 +2126,8 @@ async fn repo_discard<S: GitCtx>(
     status_after_release(&git, _g).await
 }
 
-async fn repo_commit<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_commit(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<CommitReq>,
@@ -2151,8 +2157,8 @@ struct PushReq {
     expected_target: Option<crate::push::PushTarget>,
 }
 
-async fn repo_push_target<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_push_target(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<crate::push::PushTarget>> {
@@ -2160,8 +2166,8 @@ async fn repo_push_target<S: GitCtx>(
     Ok(Json(git.push_target().await?))
 }
 
-async fn repo_push_preflight<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_push_preflight(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     body: Option<Json<crate::preflight::PushPreflightReq>>,
@@ -2171,8 +2177,8 @@ async fn repo_push_preflight<S: GitCtx>(
     Ok(Json(git.push_preflight(&req).await?))
 }
 
-async fn repo_push<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_push(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     body: Option<Json<PushReq>>,
@@ -2228,8 +2234,8 @@ struct PullReq {
     mode: Option<crate::ops::PullMode>,
 }
 
-async fn repo_pull<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_pull(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     body: Option<Json<PullReq>>,
@@ -2277,8 +2283,8 @@ async fn repo_pull<S: GitCtx>(
 /// `POST /repos/{id}/api-collections/pull` — pull the repo, then read every
 /// `collections/*.json` (Postman collection files) and return their contents
 /// for the API client to import.
-async fn repo_collections_pull<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_collections_pull(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<serde_json::Value>> {
@@ -2317,8 +2323,8 @@ struct PushCollectionsReq {
 /// `POST /repos/{id}/api-collections/push` — write the given Postman collection
 /// files into `collections/`, stage + commit, and push (optionally onto a new
 /// branch so the user can open a PR).
-async fn repo_collections_push<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_collections_push(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<PushCollectionsReq>,
@@ -2357,8 +2363,8 @@ async fn repo_collections_push<S: GitCtx>(
 /// merges: `auto_stash:true` only wraps the switch in stash -u → checkout →
 /// pop so a dirty tree isn't a dead end. A conflicting pop comes back as a
 /// normal 200 whose status carries `kind:"conflicted"` rows.
-async fn repo_checkout<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_checkout(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<CheckoutReq>,
@@ -2391,8 +2397,8 @@ struct CherryPickReq {
     sha: String,
 }
 
-async fn repo_cherry_pick<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_cherry_pick(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<CherryPickReq>,
@@ -2412,8 +2418,8 @@ struct RevertReq {
     sha: String,
 }
 
-async fn repo_revert<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_revert(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<RevertReq>,
@@ -2437,8 +2443,8 @@ struct CreateBranchReq {
     checkout: Option<bool>,
 }
 
-async fn repo_branch_create<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_branch_create(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<CreateBranchReq>,
@@ -2469,8 +2475,8 @@ struct RenameBranchReq {
     to: String,
 }
 
-async fn repo_branch_rename<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_branch_rename(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<RenameBranchReq>,
@@ -2508,8 +2514,8 @@ struct DeleteBranchReq {
     remote_name: Option<String>,
 }
 
-async fn repo_branch_delete<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_branch_delete(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<DeleteBranchReq>,
@@ -2599,8 +2605,8 @@ struct CreateTagReq {
     push: Option<bool>,
 }
 
-async fn repo_tag_create<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_tag_create(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<CreateTagReq>,
@@ -2636,8 +2642,8 @@ struct PushTagReq {
     name: String,
 }
 
-async fn repo_tag_push<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_tag_push(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<PushTagReq>,
@@ -2662,8 +2668,8 @@ struct DeleteTagReq {
     remote: Option<bool>,
 }
 
-async fn repo_tag_delete<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_tag_delete(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<DeleteTagReq>,
@@ -2684,8 +2690,8 @@ async fn repo_tag_delete<S: GitCtx>(
 }
 
 /// List stashes (read-only). Viewer role — no working-tree mutation.
-async fn repo_stashes<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_stashes(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Vec<StashInfo>>> {
@@ -2696,8 +2702,8 @@ async fn repo_stashes<S: GitCtx>(
 /// `GET /repos/{id}/head/remotes` → `{remotes: string[]}`: remote-tracking
 /// refs that already contain HEAD. Asked only when the user ticks "Amend" —
 /// a `--contains` walk is too costly for every status poll.
-async fn repo_head_remotes<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_head_remotes(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<serde_json::Value>> {
@@ -2706,8 +2712,8 @@ async fn repo_head_remotes<S: GitCtx>(
     Ok(Json(serde_json::json!({ "remotes": remotes })))
 }
 
-async fn repo_worktrees<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_worktrees(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Vec<WorktreeInfo>>> {
@@ -2715,8 +2721,8 @@ async fn repo_worktrees<S: GitCtx>(
     Ok(Json(git.worktree_list_detailed().await?))
 }
 
-async fn repo_worktree_prune<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_worktree_prune(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Vec<WorktreeInfo>>> {
@@ -2727,8 +2733,8 @@ async fn repo_worktree_prune<S: GitCtx>(
     Ok(Json(git.worktree_list_detailed().await?))
 }
 
-async fn repo_submodules<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_submodules(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Vec<SubmoduleInfo>>> {
@@ -2743,8 +2749,8 @@ struct SubmoduleUpdateReq {
     path: Option<String>,
 }
 
-async fn repo_submodule_update<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_submodule_update(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<SubmoduleUpdateReq>,
@@ -2775,8 +2781,8 @@ struct StashReq {
     sha: Option<String>,
 }
 
-async fn repo_stash<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_stash(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<StashReq>,
@@ -2820,8 +2826,8 @@ async fn repo_stash<S: GitCtx>(
 // Local merge + conflict resolution (#4)
 // ---------------------------------------------------------------------------
 
-async fn repo_merge<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_merge(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<MergeBranchReq>,
@@ -2836,8 +2842,8 @@ async fn repo_merge<S: GitCtx>(
 }
 
 /// `POST /repos/{id}/merge/preview` — dry-run merge conflict check (no mutation).
-async fn repo_merge_preview<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_merge_preview(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<MergePreviewReq>,
@@ -2846,8 +2852,8 @@ async fn repo_merge_preview<S: GitCtx>(
     Ok(Json(git.merge_preview(&req.source, &req.target).await?))
 }
 
-async fn repo_merge_status<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_merge_status(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<MergeConflictStatus>> {
@@ -2855,8 +2861,8 @@ async fn repo_merge_status<S: GitCtx>(
     Ok(Json(git.merge_status().await?))
 }
 
-async fn repo_merge_abort<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_merge_abort(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<RepoStatusResp>> {
@@ -2866,8 +2872,8 @@ async fn repo_merge_abort<S: GitCtx>(
     Ok(Json(git.merge_abort().await?))
 }
 
-async fn repo_merge_commit<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_merge_commit(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<MergeCommitReq>,
@@ -2883,8 +2889,8 @@ struct ConflictQuery {
     path: String,
 }
 
-async fn repo_conflict<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_conflict(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<ConflictQuery>,
@@ -2896,8 +2902,8 @@ async fn repo_conflict<S: GitCtx>(
     Ok(Json(git.conflict_file(&q.path).await?))
 }
 
-async fn repo_conflict_resolve<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_conflict_resolve(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<ResolveConflictReq>,
@@ -2931,8 +2937,8 @@ struct PrListQuery {
     fresh: bool,
 }
 
-async fn pr_list<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_list(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<PrListQuery>,
@@ -2970,8 +2976,8 @@ async fn pr_list<S: GitCtx>(
     }))
 }
 
-async fn pr_create<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_create(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<CreatePrReq>,
@@ -2986,8 +2992,8 @@ async fn pr_create<S: GitCtx>(
 /// `POST /repos/{id}/pr` route (provider resolution and create), without going
 /// through HTTP. Exposed so the workflow engine's `git_pr` node can open a PR
 /// once a review step has passed.
-pub async fn create_pr_for_repo<S: GitCtx>(
-    s: &S,
+pub async fn create_pr_for_repo(
+    s: &dyn GitCtx,
     user: &AuthUser,
     repo: &Repo,
     req: &CreatePrReq,
@@ -3004,8 +3010,8 @@ struct PrDetailQuery {
     fresh: bool,
 }
 
-async fn pr_detail<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_detail(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
     Query(q): Query<PrDetailQuery>,
@@ -3018,8 +3024,8 @@ async fn pr_detail<S: GitCtx>(
     Ok(Json(provider.get_pr(&remote, number).await?))
 }
 
-async fn pr_update<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_update(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
     Json(req): Json<UpdatePrReq>,
@@ -3051,8 +3057,8 @@ struct PrDiffQuery {
     ignore_whitespace: bool,
 }
 
-async fn pr_diff<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_diff(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
     Query(q): Query<PrDiffQuery>,
@@ -3220,8 +3226,8 @@ async fn pr_diff<S: GitCtx>(
     Ok(json_body(body.into(), cache))
 }
 
-async fn pr_comment<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_comment(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
     Json(req): Json<NewPrCommentReq>,
@@ -3236,8 +3242,8 @@ async fn pr_comment<S: GitCtx>(
 
 /// Replace the text of comment `{cid}` (a `PrComment.id`). The forge refuses
 /// an edit of someone else's comment; `PrComment.can_edit` tells the UI first.
-async fn pr_comment_edit<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_comment_edit(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number, cid)): Path<(Id, u64, String)>,
     Json(req): Json<EditPrCommentReq>,
@@ -3255,8 +3261,8 @@ async fn pr_comment_edit<S: GitCtx>(
 }
 
 /// Delete comment `{cid}` (a `PrComment.id`).
-async fn pr_comment_delete<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_comment_delete(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number, cid)): Path<(Id, u64, String)>,
 ) -> ApiResult<StatusCode> {
@@ -3268,8 +3274,8 @@ async fn pr_comment_delete<S: GitCtx>(
 
 /// Resolve (`{"resolved":true}`) or reopen (`false`) a review thread. `{cid}`
 /// is the provider thread id surfaced as `PrComment.thread_id`.
-async fn pr_resolve_thread<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_resolve_thread(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number, cid)): Path<(Id, u64, String)>,
     Json(req): Json<ResolvePrThreadReq>,
@@ -3282,8 +3288,8 @@ async fn pr_resolve_thread<S: GitCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn pr_approve<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_approve(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
 ) -> ApiResult<StatusCode> {
@@ -3294,8 +3300,8 @@ async fn pr_approve<S: GitCtx>(
 }
 
 /// Withdraw the caller's approval (`DELETE …/approve`).
-async fn pr_unapprove<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_unapprove(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
 ) -> ApiResult<StatusCode> {
@@ -3306,8 +3312,8 @@ async fn pr_unapprove<S: GitCtx>(
 }
 
 /// Withdraw the caller's change request (`DELETE …/request-changes`).
-async fn pr_withdraw_request_changes<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_withdraw_request_changes(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
 ) -> ApiResult<StatusCode> {
@@ -3317,8 +3323,8 @@ async fn pr_withdraw_request_changes<S: GitCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn pr_merge<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_merge(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
     Json(req): Json<MergePrReq>,
@@ -3339,8 +3345,8 @@ async fn pr_merge<S: GitCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn pr_decline<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_decline(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
 ) -> ApiResult<StatusCode> {
@@ -3350,8 +3356,8 @@ async fn pr_decline<S: GitCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn pr_request_changes<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_request_changes(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
     Json(req): Json<RequestChangesReq>,
@@ -3364,8 +3370,8 @@ async fn pr_request_changes<S: GitCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn pr_commits<S: GitCtx>(
-    State(s): State<S>,
+async fn pr_commits(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
 ) -> ApiResult<Json<Vec<PrCommit>>> {

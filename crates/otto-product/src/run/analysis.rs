@@ -6,7 +6,7 @@
 //! row, and what a finished analysis persists.
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use otto_agent_run::fanout::{self, Slot, SlotState};
@@ -70,8 +70,8 @@ pub(super) fn findings_json(findings: &Findings) -> String {
 /// when it fails (or is stopped), the lenses' own findings are merged instead.
 /// Deleting the story stops the run before the summarizer and writes nothing.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_analysis<C: ProductRunHost>(
-    ctx: C,
+pub async fn run_analysis(
+    ctx: Arc<dyn ProductRunHost>,
     ws: otto_core::domain::Workspace,
     user_id: otto_core::Id,
     story_id: otto_core::Id,
@@ -203,8 +203,8 @@ pub async fn run_analysis<C: ProductRunHost>(
 
 /// What every lens (and the summarizer) session of one analysis shares.
 #[derive(Clone)]
-struct LensTurn<C> {
-    ctx: C,
+struct LensTurn {
+    ctx: Arc<dyn ProductRunHost>,
     ws: otto_core::domain::Workspace,
     user_id: Id,
     story_id: Id,
@@ -212,7 +212,7 @@ struct LensTurn<C> {
     context_path: String,
 }
 
-impl<C: ProductRunHost> LensTurn<C> {
+impl LensTurn {
     /// One lens as a reviewer slot: create its agent row (status=running),
     /// run the lens prompt as a real session honoring the spec's provider and
     /// model, and persist its findings — or its failure, with a notice for a
@@ -339,8 +339,8 @@ impl<C: ProductRunHost> LensTurn<C> {
 
 /// The summarizer slot: its agent row (opened when the runner starts the
 /// slot, held through the final writes like a lens's) and its session.
-struct SummarizerTurn<C> {
-    lens: LensTurn<C>,
+struct SummarizerTurn {
+    lens: LensTurn,
     provider: String,
     story_title: String,
     cwd: String,
@@ -350,7 +350,7 @@ struct SummarizerTurn<C> {
     reply: Mutex<Option<String>>,
 }
 
-impl<C: ProductRunHost> SummarizerTurn<C> {
+impl SummarizerTurn {
     fn row_id(&self) -> Option<Id> {
         let row = self.row.lock().unwrap_or_else(|e| e.into_inner());
         row.as_ref().map(|(id, _)| id.clone())
@@ -492,8 +492,8 @@ fn merge_lens_findings(done: &[(usize, LensDone)]) -> SummaryFindings {
 /// Persist a finished analysis: new questions (deduped against the story's
 /// existing ones), suggested learnings (inactive until reviewed), the final
 /// status + summary, the story stage, and the timeline event.
-async fn persist_analysis<C: ProductRunHost>(
-    ctx: &C,
+async fn persist_analysis(
+    ctx: &dyn ProductRunHost,
     ws_id: &Id,
     story: &otto_state::ProductStory,
     analysis_id: &Id,
@@ -561,8 +561,8 @@ async fn persist_analysis<C: ProductRunHost>(
 
 /// Create the consolidated questions the story does not already have (case-
 /// and whitespace-insensitive); returns how many were created.
-async fn create_questions<C: ProductRunHost>(
-    ctx: &C,
+async fn create_questions(
+    ctx: &dyn ProductRunHost,
     story: &otto_state::ProductStory,
     analysis_id: &Id,
     summary: &SummaryFindings,
@@ -600,8 +600,8 @@ async fn create_questions<C: ProductRunHost>(
 
 /// Suggested learnings become INACTIVE product learnings: a human reviews
 /// them before any agent uses them.
-async fn create_suggested_learnings<C: ProductRunHost>(
-    ctx: &C,
+async fn create_suggested_learnings(
+    ctx: &dyn ProductRunHost,
     story: &otto_state::ProductStory,
     summary: &SummaryFindings,
 ) {

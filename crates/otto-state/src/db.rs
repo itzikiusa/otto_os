@@ -63,26 +63,26 @@ pub async fn open(path: &Path) -> Result<DbPool> {
 
     restrict_db_file_mode(path);
 
-    let mut migrator = sqlx::migrate!();
     // Applied versions this binary doesn't know are a NEWER build's additive
-    // migrations (they are append-only): a rollback to the previous app — or
-    // a manual `ottod.prev` restore — must boot against that schema instead
-    // of exiting with sqlx's `VersionMissing` and crash-looping under
-    // KeepAlive. Checksums of the versions it DOES know are still validated.
-    migrator.set_ignore_missing(true);
+    // migrations (they are append-only): `open_migrator()` enables
+    // `ignore_missing` so a rollback to the previous app — or a manual
+    // `ottod.prev` restore — must boot against that schema instead of exiting
+    // with sqlx's `VersionMissing` and crash-looping under KeepAlive. Checksums
+    // of the versions it DOES know are still validated.
+    let migrator = crate::migrations::open_migrator();
     // A schema migration is the one boot step that rewrites the user's whole
     // database irreversibly, and a deploy that rolls back to the previous app
     // can't un-apply it. Snapshot first — only when something is pending, so
     // an ordinary restart never pays the copy — and BEFORE the renumber
     // repairs below, so the copy is a true "before" image.
-    snapshot_before_migrations(&pool, path, &migrator).await;
+    snapshot_before_migrations(&pool, path, migrator).await;
 
     // Must run BEFORE the migrator runs — repairs DBs bricked by the vault-docs
     // migration renumber before sqlx validates recorded checksums by version.
     repair_renumbered_vault_migrations(&pool).await?;
     repair_renumbered_migrations(&pool, RENUMBERED).await?;
 
-    warn_unknown_applied_versions(&pool, &migrator).await;
+    warn_unknown_applied_versions(&pool, migrator).await;
     pre13::prepare(&pool).await.inspect_err(|error| {
         tracing::error!(%error, "pre13 preservation failed; migrations not started to protect improvement edit history");
     })?;
@@ -530,7 +530,7 @@ pub async fn test_pool() -> DbPool {
         .connect_with(opts)
         .await
         .expect("open in-memory sqlite");
-    sqlx::migrate!().run(&pool).await.expect("run migrations");
+    crate::migrator().run(&pool).await.expect("run migrations");
     DbPool::from(pool)
 }
 

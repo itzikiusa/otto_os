@@ -36,7 +36,7 @@ use crate::tracker::{RawQuery, Tracker};
 const LINEAR_WEB: &str = "https://linear.app";
 
 /// Dependencies the issues router needs from the host application state.
-pub trait IssuesCtx: Clone + Send + Sync + 'static {
+pub trait IssuesCtx: Send + Sync + 'static {
     fn issues(&self) -> &IssuesRepo;
     fn secrets(&self) -> &Arc<dyn SecretStore>;
 }
@@ -97,8 +97,8 @@ fn authorize_account(account: &IssueAccount, user: &AuthUser) -> Result<(), Erro
 /// Returns the account only when the caller owns it (or is root). Every read /
 /// use handler must obtain accounts through this helper so the ownership check
 /// can never be forgotten.
-async fn load_authorized_account<S: IssuesCtx>(
-    s: &S,
+async fn load_authorized_account(
+    s: &dyn IssuesCtx,
     id: &Id,
     user: &AuthUser,
 ) -> Result<IssueAccount, Error> {
@@ -112,85 +112,74 @@ async fn load_authorized_account<S: IssuesCtx>(
 // ---------------------------------------------------------------------------
 
 /// Build the issues router. Paths are relative to the `/api/v1` mount point.
-pub fn router<S: IssuesCtx>() -> Router<S> {
+pub fn router(ctx: Arc<dyn IssuesCtx>) -> Router {
     Router::new()
-        .route(
-            "/issue/accounts",
-            get(list_accounts::<S>).post(create_account::<S>),
-        )
+        .route("/issue/accounts", get(list_accounts).post(create_account))
         .route(
             "/issue/accounts/{id}",
-            patch(update_account::<S>).delete(delete_account::<S>),
+            patch(update_account).delete(delete_account),
         )
-        .route("/issue/projects", get(list_projects::<S>))
-        .route("/issue/search", get(search_issues::<S>))
-        .route("/issue/my-work", get(my_work::<S>))
-        .route("/issue/confluence/spaces", get(list_spaces_cf::<S>))
-        .route("/issue/confluence/search", get(search_pages_cf::<S>))
+        .route("/issue/projects", get(list_projects))
+        .route("/issue/search", get(search_issues))
+        .route("/issue/my-work", get(my_work))
+        .route("/issue/confluence/spaces", get(list_spaces_cf))
+        .route("/issue/confluence/search", get(search_pages_cf))
         // Page read/write. Static `confluence` outranks the `/issue/{account_id}/{key}`
         // patterns below, exactly as the two routes above already rely on.
-        .route("/issue/confluence/pages", post(create_page_cf::<S>))
+        .route("/issue/confluence/pages", post(create_page_cf))
         .route(
             "/issue/confluence/pages/{page_id}",
-            get(get_page_cf::<S>).put(update_page_cf::<S>),
+            get(get_page_cf).put(update_page_cf),
         )
         .route(
             "/issue/confluence/pages/{page_id}/comments",
-            get(list_page_comments_cf::<S>).post(add_page_comment_cf::<S>),
+            get(list_page_comments_cf).post(add_page_comment_cf),
         )
-        .route("/issue/{account_id}/{key}", get(get_issue::<S>))
+        .route("/issue/{account_id}/{key}", get(get_issue))
         // Static `issues` outranks `{key}` (no tracker key is a bare word).
-        .route("/issue/{account_id}/issues", post(create_issue::<S>))
-        .route("/issue/{account_id}/issues/{key}", patch(update_issue::<S>))
+        .route("/issue/{account_id}/issues", post(create_issue))
+        .route("/issue/{account_id}/issues/{key}", patch(update_issue))
         // Extended issue view + write operations
-        .route("/issue/{account_id}/{key}/full", get(get_issue_full::<S>))
-        .route(
-            "/issue/{account_id}/{key}/devstatus",
-            get(get_devstatus::<S>),
-        )
+        .route("/issue/{account_id}/{key}/full", get(get_issue_full))
+        .route("/issue/{account_id}/{key}/devstatus", get(get_devstatus))
         .route(
             "/issue/{account_id}/{key}/transitions",
-            get(list_transitions::<S>).post(do_transition::<S>),
+            get(list_transitions).post(do_transition),
         )
-        .route(
-            "/issue/{account_id}/{key}/assignable",
-            get(list_assignable::<S>),
-        )
-        .route("/issue/{account_id}/{key}/assignee", put(assign_issue::<S>))
+        .route("/issue/{account_id}/{key}/assignable", get(list_assignable))
+        .route("/issue/{account_id}/{key}/assignee", put(assign_issue))
         .route(
             "/issue/{account_id}/{key}/attachment/{attachment_id}",
-            get(get_attachment::<S>),
+            get(get_attachment),
         )
         .route(
             "/issue/{account_id}/{project_key}/issue-types",
-            get(list_issue_types_handler::<S>),
+            get(list_issue_types_handler),
         )
-        .route("/issue/{account_id}/{key}/comment", post(add_comment::<S>))
-        .route(
-            "/issue/{account_id}/{key}/editmeta",
-            get(list_editmeta::<S>),
-        )
-        .route("/issue/{account_id}/{key}/fields", put(update_fields::<S>))
+        .route("/issue/{account_id}/{key}/comment", post(add_comment))
+        .route("/issue/{account_id}/{key}/editmeta", get(list_editmeta))
+        .route("/issue/{account_id}/{key}/fields", put(update_fields))
         .route(
             "/issue/{account_id}/{key}/description",
-            put(update_description::<S>),
+            put(update_description),
         )
+        .with_state(ctx)
 }
 
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
 
-async fn list_accounts<S: IssuesCtx>(
-    State(s): State<S>,
+async fn list_accounts(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<IssueAccount>>> {
     let accounts = s.issues().list_accounts(&user.0.id).await?;
     Ok(Json(accounts))
 }
 
-async fn create_account<S: IssuesCtx>(
-    State(s): State<S>,
+async fn create_account(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Json(mut req): Json<CreateIssueAccountReq>,
 ) -> ApiResult<Json<IssueAccount>> {
@@ -241,13 +230,13 @@ async fn create_account<S: IssuesCtx>(
     }
 }
 
-async fn update_account<S: IssuesCtx>(
-    State(s): State<S>,
+async fn update_account(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<UpdateIssueAccountReq>,
 ) -> ApiResult<Json<IssueAccount>> {
-    let account = load_authorized_account(&s, &id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &id, &user).await?;
 
     // Merge: absent field keeps current value; present field overwrites.
     let label = req.label.as_deref().unwrap_or(&account.label);
@@ -319,12 +308,12 @@ fn require_token_for_host_change(
     Ok(())
 }
 
-async fn delete_account<S: IssuesCtx>(
-    State(s): State<S>,
+async fn delete_account(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<StatusCode> {
-    let account = load_authorized_account(&s, &id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &id, &user).await?;
     let _ = otto_core::secrets::delete_async(s.secrets(), &account.token_ref).await;
     s.issues().delete_account(&id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -348,8 +337,8 @@ fn listing<T: serde::Serialize>(items: Vec<T>, truncated: bool, meta: bool) -> s
     }
 }
 
-async fn list_projects<S: IssuesCtx>(
-    State(s): State<S>,
+async fn list_projects(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
@@ -357,7 +346,7 @@ async fn list_projects<S: IssuesCtx>(
         .get("account_id")
         .ok_or_else(|| Error::Invalid("account_id query param required".into()))?
         .clone();
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -366,8 +355,8 @@ async fn list_projects<S: IssuesCtx>(
     Ok(Json(listing(projects, truncated, wants_meta(&params))))
 }
 
-async fn search_issues<S: IssuesCtx>(
-    State(s): State<S>,
+async fn search_issues(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<Vec<IssueSummary>>> {
@@ -398,7 +387,7 @@ async fn search_issues<S: IssuesCtx>(
         .or_else(|| raw("filter").map(RawQuery::LinearFilter))
         .or_else(|| raw("query").map(RawQuery::Native));
     let limit = limit_param(&params, 25);
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -424,8 +413,8 @@ fn limit_param(params: &HashMap<String, String>, default: u32) -> u32 {
 
 /// The caller's open assigned issues for the Focus view. `account_id` picks
 /// which Jira identity to ask; "mine" is Jira's `currentUser()` for it.
-async fn my_work<S: IssuesCtx>(
-    State(s): State<S>,
+async fn my_work(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<Vec<MyWorkIssue>>> {
@@ -433,7 +422,7 @@ async fn my_work<S: IssuesCtx>(
         .get("account_id")
         .ok_or_else(|| Error::Invalid("account_id query param required".into()))?
         .clone();
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -442,12 +431,12 @@ async fn my_work<S: IssuesCtx>(
     Ok(Json(results))
 }
 
-async fn get_issue<S: IssuesCtx>(
-    State(s): State<S>,
+async fn get_issue(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, key)): Path<(Id, String)>,
 ) -> ApiResult<Json<IssueDetail>> {
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -456,8 +445,8 @@ async fn get_issue<S: IssuesCtx>(
     Ok(Json(detail))
 }
 
-async fn list_spaces_cf<S: IssuesCtx>(
-    State(s): State<S>,
+async fn list_spaces_cf(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
@@ -465,7 +454,7 @@ async fn list_spaces_cf<S: IssuesCtx>(
         .get("account_id")
         .ok_or_else(|| Error::Invalid("account_id query param required".into()))?
         .clone();
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -474,8 +463,8 @@ async fn list_spaces_cf<S: IssuesCtx>(
     Ok(Json(listing(spaces, truncated, wants_meta(&params))))
 }
 
-async fn search_pages_cf<S: IssuesCtx>(
-    State(s): State<S>,
+async fn search_pages_cf(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<Vec<ConfluencePageSummary>>> {
@@ -512,7 +501,7 @@ async fn search_pages_cf<S: IssuesCtx>(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let limit = limit_param(&params, 25);
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -532,8 +521,8 @@ async fn search_pages_cf<S: IssuesCtx>(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Resolve the caller's authorized Confluence client from an `account_id` query param.
-async fn confluence_client_for<S: IssuesCtx>(
-    s: &S,
+async fn confluence_client_for(
+    s: &dyn IssuesCtx,
     params: &HashMap<String, String>,
     user: &AuthUser,
 ) -> Result<ConfluenceClient, Error> {
@@ -586,20 +575,20 @@ async fn page_resp(p: crate::confluence::ConfluencePage) -> ConfluencePageResp {
 }
 
 /// `GET /issue/confluence/pages/{page_id}?account_id=`
-async fn get_page_cf<S: IssuesCtx>(
-    State(s): State<S>,
+async fn get_page_cf(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(page_id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<ConfluencePageResp>> {
-    let client = confluence_client_for(&s, &params, &user).await?;
+    let client = confluence_client_for(s.as_ref(), &params, &user).await?;
     Ok(Json(page_resp(client.get_page(&page_id).await?).await))
 }
 
 /// `POST /issue/confluence/pages?account_id=` — the created page plus its
 /// read-back `verification`.
-async fn create_page_cf<S: IssuesCtx>(
-    State(s): State<S>,
+async fn create_page_cf(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Query(params): Query<HashMap<String, String>>,
     Json(req): Json<CreateConfluencePageReq>,
@@ -610,7 +599,7 @@ async fn create_page_cf<S: IssuesCtx>(
     if req.title.trim().is_empty() {
         return Err(Error::Invalid("title must not be empty".into()).into());
     }
-    let client = confluence_client_for(&s, &params, &user).await?;
+    let client = confluence_client_for(s.as_ref(), &params, &user).await?;
     let storage = resolve_body(
         req.body_md.as_deref(),
         req.body_html.as_deref(),
@@ -650,14 +639,14 @@ async fn create_page_cf<S: IssuesCtx>(
 /// read the page, so a caller that passes `base_version` (the version it read)
 /// gets 409 when the page has moved on; Confluence's own 409 on a racing write
 /// is surfaced the same way (see `ConfluenceClient::update_page`).
-async fn update_page_cf<S: IssuesCtx>(
-    State(s): State<S>,
+async fn update_page_cf(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(page_id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
     Json(req): Json<UpdateConfluencePageReq>,
 ) -> ApiResult<Json<PageWriteResp>> {
-    let client = confluence_client_for(&s, &params, &user).await?;
+    let client = confluence_client_for(s.as_ref(), &params, &user).await?;
     let current = client.get_page(&page_id).await?;
     if let Some(base) = req.base_version {
         if base != current.version {
@@ -704,27 +693,27 @@ async fn update_page_cf<S: IssuesCtx>(
 }
 
 /// `GET /issue/confluence/pages/{page_id}/comments?account_id=`
-async fn list_page_comments_cf<S: IssuesCtx>(
-    State(s): State<S>,
+async fn list_page_comments_cf(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(page_id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<Vec<PageComment>>> {
-    let client = confluence_client_for(&s, &params, &user).await?;
+    let client = confluence_client_for(s.as_ref(), &params, &user).await?;
     Ok(Json(client.list_comments(&page_id).await?))
 }
 
 /// `POST /issue/confluence/pages/{page_id}/comments?account_id=` — the new
 /// comment plus its read-back `verification`.
-async fn add_page_comment_cf<S: IssuesCtx>(
-    State(s): State<S>,
+async fn add_page_comment_cf(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(page_id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
     Json(req): Json<AddConfluenceCommentReq>,
 ) -> ApiResult<Json<CommentWriteResp>> {
     let storage = resolve_body(req.body_md.as_deref(), req.body_html.as_deref(), "comment")?;
-    let client = confluence_client_for(&s, &params, &user).await?;
+    let client = confluence_client_for(s.as_ref(), &params, &user).await?;
     let comment = client.add_comment(&page_id, &storage).await?;
     let verification = client.verify_comment(&comment.id, &page_id, &storage).await;
     Ok(Json(CommentWriteResp {
@@ -741,12 +730,12 @@ async fn add_page_comment_cf<S: IssuesCtx>(
 ///
 /// Returns a fully-expanded [`IssueFull`] containing description, comments,
 /// changelog, attachments, links, and all non-empty fields with display labels.
-async fn get_issue_full<S: IssuesCtx>(
-    State(s): State<S>,
+async fn get_issue_full(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, key)): Path<(Id, String)>,
 ) -> ApiResult<Json<IssueFull>> {
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -763,13 +752,13 @@ async fn get_issue_full<S: IssuesCtx>(
 /// a missing dev tool. The dev-status API keys on the numeric issue id; when the
 /// optional `issueId` query param is present it is used directly, skipping the
 /// lightweight id-resolution round-trip.
-async fn get_devstatus<S: IssuesCtx>(
-    State(s): State<S>,
+async fn get_devstatus(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, key)): Path<(Id, String)>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<DevStatus>> {
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -785,12 +774,12 @@ async fn get_devstatus<S: IssuesCtx>(
 /// `GET /issue/{account_id}/{key}/transitions`
 ///
 /// Returns the list of status transitions available for the issue.
-async fn list_transitions<S: IssuesCtx>(
-    State(s): State<S>,
+async fn list_transitions(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, key)): Path<(Id, String)>,
 ) -> ApiResult<Json<Vec<JiraTransition>>> {
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -803,8 +792,8 @@ async fn list_transitions<S: IssuesCtx>(
 ///
 /// Body: `{"transition_id": "21"}` — move the issue to the target status.
 /// Returns `204 No Content` on success.
-async fn do_transition<S: IssuesCtx>(
-    State(s): State<S>,
+async fn do_transition(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, key)): Path<(Id, String)>,
     Json(body): Json<serde_json::Value>,
@@ -814,7 +803,7 @@ async fn do_transition<S: IssuesCtx>(
         .and_then(|v| v.as_str())
         .ok_or_else(|| Error::Invalid("transition_id is required".into()))?
         .to_string();
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -826,12 +815,12 @@ async fn do_transition<S: IssuesCtx>(
 /// `GET /issue/{account_id}/{key}/assignable`
 ///
 /// Returns users that can be assigned to the issue.
-async fn list_assignable<S: IssuesCtx>(
-    State(s): State<S>,
+async fn list_assignable(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, key)): Path<(Id, String)>,
 ) -> ApiResult<Json<Vec<JiraUser>>> {
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -846,8 +835,8 @@ async fn list_assignable<S: IssuesCtx>(
 /// `"-1"` or `"none"` unassigns (sent to Jira as `accountId: null`; Jira's own
 /// `"-1"` would assign the project's default assignee).
 /// Returns `204 No Content` on success.
-async fn assign_issue<S: IssuesCtx>(
-    State(s): State<S>,
+async fn assign_issue(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, key)): Path<(Id, String)>,
     Json(body): Json<serde_json::Value>,
@@ -862,7 +851,7 @@ async fn assign_issue<S: IssuesCtx>(
             .into())
         }
     };
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -941,12 +930,12 @@ fn verify_attachment_belongs_to_issue(
 /// correct `Content-Type` header from the upstream response so the browser can
 /// render safe images / PDFs directly while sandboxing active types (HTML, SVG,
 /// XML, JS, …) as downloadable attachments.
-async fn get_attachment<S: IssuesCtx>(
-    State(s): State<S>,
+async fn get_attachment(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, key, attachment_id)): Path<(Id, String, String)>,
 ) -> ApiResult<Response> {
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -965,12 +954,12 @@ async fn get_attachment<S: IssuesCtx>(
 /// `GET /issue/{account_id}/{project_key}/issue-types`
 ///
 /// Returns the non-subtask issue types for a Jira project (e.g. "Story", "Task", "Bug").
-async fn list_issue_types_handler<S: IssuesCtx>(
-    State(s): State<S>,
+async fn list_issue_types_handler(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, project_key)): Path<(Id, String)>,
 ) -> ApiResult<Json<Vec<String>>> {
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -985,8 +974,8 @@ async fn list_issue_types_handler<S: IssuesCtx>(
 /// listing every problem and the valid values), created with the Markdown
 /// description as validated ADF, then read back — the response's
 /// `verification` reports each comparison. Linear: the four core fields only.
-async fn create_issue<S: IssuesCtx>(
-    State(s): State<S>,
+async fn create_issue(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(account_id): Path<Id>,
     Json(req): Json<CreateIssueReq>,
@@ -997,7 +986,7 @@ async fn create_issue<S: IssuesCtx>(
             problems_error(req.project_key.trim(), req.issue_type.trim(), &problems).into(),
         );
     }
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -1010,8 +999,8 @@ async fn create_issue<S: IssuesCtx>(
 /// Body: [`UpdateIssueReq`] — edit summary / description (Markdown → ADF) /
 /// labels (replace, or `add_labels` / `remove_labels`) / priority / assignee /
 /// parent / epic in one call. Jira only. Returns [`UpdateIssueResp`].
-async fn update_issue<S: IssuesCtx>(
-    State(s): State<S>,
+async fn update_issue(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, key)): Path<(Id, String)>,
     Json(req): Json<UpdateIssueReq>,
@@ -1020,7 +1009,7 @@ async fn update_issue<S: IssuesCtx>(
     if !problems.is_empty() {
         return Err(update_problems_error(key.trim(), &problems).into());
     }
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -1032,8 +1021,8 @@ async fn update_issue<S: IssuesCtx>(
 ///
 /// Body: `{"body": "Comment text"}` — post a comment on the issue.
 /// Returns a [`CommentRef`] containing the new comment's `id` and optional URL.
-async fn add_comment<S: IssuesCtx>(
-    State(s): State<S>,
+async fn add_comment(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, key)): Path<(Id, String)>,
     Json(body): Json<serde_json::Value>,
@@ -1043,7 +1032,7 @@ async fn add_comment<S: IssuesCtx>(
         .and_then(|v| v.as_str())
         .ok_or_else(|| Error::Invalid("body is required".into()))?
         .to_string();
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -1057,12 +1046,12 @@ async fn add_comment<S: IssuesCtx>(
 /// Returns the fields the caller may edit on the issue (the generic
 /// editmeta-driven field editor). Fields with dedicated UI controls
 /// (status / assignee / summary / description) are filtered out upstream.
-async fn list_editmeta<S: IssuesCtx>(
-    State(s): State<S>,
+async fn list_editmeta(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, key)): Path<(Id, String)>,
 ) -> ApiResult<Json<Vec<EditableField>>> {
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -1077,8 +1066,8 @@ async fn list_editmeta<S: IssuesCtx>(
 /// editable fields in Jira's native shape (e.g. number, `{"id":"…"}`, `["a","b"]`).
 /// Re-fetches and returns the updated [`IssueFull`] so the UI can swap state in
 /// one round-trip.
-async fn update_fields<S: IssuesCtx>(
-    State(s): State<S>,
+async fn update_fields(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, key)): Path<(Id, String)>,
     Json(body): Json<serde_json::Value>,
@@ -1090,7 +1079,7 @@ async fn update_fields<S: IssuesCtx>(
     if !fields.is_object() {
         return Err(Error::Invalid("fields must be an object".into()).into());
     }
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
@@ -1109,8 +1098,8 @@ async fn update_fields<S: IssuesCtx>(
 /// can swap state in one round-trip. A dedicated route (rather than the generic
 /// `/fields` path) is required because `description` must be ADF-wrapped — the
 /// generic `update_fields` sends values verbatim and would reject a raw string.
-async fn update_description<S: IssuesCtx>(
-    State(s): State<S>,
+async fn update_description(
+    State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, key)): Path<(Id, String)>,
     Json(body): Json<serde_json::Value>,
@@ -1121,7 +1110,7 @@ async fn update_description<S: IssuesCtx>(
         .and_then(|v| v.as_str())
         .ok_or_else(|| Error::Invalid("body_md is required".into()))?
         .to_string();
-    let account = load_authorized_account(&s, &account_id, &user).await?;
+    let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;

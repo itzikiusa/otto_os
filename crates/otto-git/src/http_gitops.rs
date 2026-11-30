@@ -2,6 +2,8 @@
 //! delete (engine: [`crate::gitops`]). A child of `http` so it shares the
 //! repo context, locks and token helpers.
 
+use std::sync::Arc;
+
 use axum::extract::{Path, Query, State};
 use axum::{Extension, Json};
 use otto_core::api::{
@@ -31,8 +33,8 @@ pub(super) struct WorktreeRemoveReq {
 
 /// `POST /repos/{id}/worktrees/remove` — see [`crate::LocalGit::worktree_remove_safe`].
 /// Never deletes the branch. Returns the refreshed list.
-pub(super) async fn repo_worktree_remove<S: GitCtx>(
-    State(s): State<S>,
+pub(super) async fn repo_worktree_remove(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<WorktreeRemoveReq>,
@@ -70,8 +72,8 @@ pub(super) struct WorktreeCreated {
 /// `POST /repos/{id}/worktrees` — new branch + new worktree beside the repo
 /// (see [`crate::LocalGit::worktree_create`]), given what the main
 /// checkout's `.worktreeinclude` names. Returns the new worktree.
-pub(super) async fn repo_worktree_create<S: GitCtx>(
-    State(s): State<S>,
+pub(super) async fn repo_worktree_create(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<WorktreeCreateReq>,
@@ -104,7 +106,7 @@ async fn main_checkout(git: &crate::LocalGit) -> std::path::PathBuf {
 
 /// The worktree setup command (`(name, command)`) of the repository whose
 /// main checkout is `main`, if set.
-async fn setup_of<S: GitCtx>(s: &S, main: &std::path::Path) -> Option<(String, String)> {
+async fn setup_of(s: &dyn GitCtx, main: &std::path::Path) -> Option<(String, String)> {
     let all = otto_state::SettingsRepo::new(s.store().pool().clone())
         .get(SETUP_KEY)
         .await
@@ -130,8 +132,8 @@ pub(super) struct WorktreeSetupReq {
 /// Streams NDJSON: `{"line": …}` with its latest output line while it runs
 /// (at most every second), then `{"result": SetupResult}` (or `{"error": …}`).
 /// It runs to its end even when the caller goes away.
-pub(super) async fn repo_worktree_setup<S: GitCtx>(
-    State(s): State<S>,
+pub(super) async fn repo_worktree_setup(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<WorktreeSetupReq>,
@@ -188,8 +190,8 @@ pub(super) struct WorktreeStatusQuery {
 
 /// `GET /repos/{id}/worktrees/status?path=` — one worktree, freshly inspected
 /// (generous status budget, submodules included) with its removal `risks`.
-pub(super) async fn repo_worktree_status<S: GitCtx>(
-    State(s): State<S>,
+pub(super) async fn repo_worktree_status(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<WorktreeStatusQuery>,
@@ -204,8 +206,8 @@ pub(super) async fn repo_worktree_status<S: GitCtx>(
 }
 
 /// `GET /repos/{id}/stashes/{sha}` — the stash's files and patch.
-pub(super) async fn repo_stash_detail<S: GitCtx>(
-    State(s): State<S>,
+pub(super) async fn repo_stash_detail(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, sha)): Path<(Id, String)>,
 ) -> ApiResult<Json<StashDetail>> {
@@ -237,8 +239,8 @@ fn protected_names(current: &str, default: Option<&str>) -> Vec<String> {
 /// branches (and `main` / `master`) are refused. A local branch git won't
 /// drop with `-d` (unmerged) comes back `needs_force`; its remote copy is
 /// then left alone.
-pub(super) async fn repo_branches_delete<S: GitCtx>(
-    State(s): State<S>,
+pub(super) async fn repo_branches_delete(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<BranchesDeleteReq>,

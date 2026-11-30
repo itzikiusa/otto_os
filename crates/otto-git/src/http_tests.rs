@@ -74,6 +74,10 @@ struct TestCtx {
     events: tokio::sync::broadcast::Sender<otto_core::event::Event>,
 }
 
+fn dyn_ctx(ctx: &TestCtx) -> Arc<dyn GitCtx> {
+    Arc::new(ctx.clone())
+}
+
 impl GitCtx for TestCtx {
     fn store(&self) -> &GitStore {
         &self.store
@@ -101,10 +105,7 @@ async fn mem_pool() -> DbPool {
         .connect_with(opts)
         .await
         .unwrap();
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     pool.into()
 }
 
@@ -211,7 +212,7 @@ async fn worktree_unknown_force_route_preserves_checkout_and_registration() {
         .await
         .unwrap();
     let error = repo_worktree_remove(
-        State(ctx),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path(repo.id),
         Json(WorktreeRemoveReq {
@@ -697,7 +698,7 @@ async fn collaborators_cache_hit_still_enforces_s4() {
 
     // Owner: served from the cache (no provider call in a unit test).
     let ok = repo_collaborators(
-        State(ctx.clone()),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&owner, false)),
         Path(repo.id.clone()),
         Query(CollaboratorsQuery { q: None }),
@@ -706,7 +707,7 @@ async fn collaborators_cache_hit_still_enforces_s4() {
     assert!(ok.is_ok());
     // Non-owner: refused even though the slot is warm.
     let denied = repo_collaborators(
-        State(ctx.clone()),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&other, false)),
         Path(repo.id.clone()),
         Query(CollaboratorsQuery { q: None }),
@@ -768,7 +769,7 @@ async fn patch_repo_binds_and_unbinds_the_account() {
     let chosen = seed_account(&ctx, &user, GitProviderKind::Github, "personal").await;
 
     let bound = update_repo(
-        State(ctx.clone()),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path(repo.id.clone()),
         Json(UpdateRepoReq {
@@ -781,7 +782,7 @@ async fn patch_repo_binds_and_unbinds_the_account() {
     assert_eq!(bound.git_account_id.as_ref(), Some(&chosen.id));
 
     let cleared = update_repo(
-        State(ctx.clone()),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path(repo.id.clone()),
         Json(UpdateRepoReq::default()),
@@ -801,7 +802,7 @@ async fn patch_repo_rejects_provider_mismatch() {
     let bb = seed_account(&ctx, &user, GitProviderKind::Bitbucket, "bb").await;
 
     let err = update_repo(
-        State(ctx.clone()),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path(repo.id.clone()),
         Json(UpdateRepoReq {
@@ -827,7 +828,7 @@ async fn patch_repo_refuses_a_foreign_account() {
     let theirs = seed_account(&ctx, &stranger, GitProviderKind::Github, "theirs").await;
 
     let err = update_repo(
-        State(ctx.clone()),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path(repo.id.clone()),
         Json(UpdateRepoReq {
@@ -994,7 +995,7 @@ async fn remote_edit_route_persists_origin_and_force_requires_a_target() {
         .unwrap();
     let app = crate::ops::router()
         .layer(Extension(auth(&user, false)))
-        .with_state(ctx.clone());
+        .with_state(dyn_ctx(&ctx));
     let request = axum::http::Request::builder()
         .method("POST")
         .uri(format!("/repos/{}/remotes", repo.id))
@@ -1011,7 +1012,7 @@ async fn remote_edit_route_persists_origin_and_force_requires_a_target() {
     );
     // No outbound call: an unbound force request must fail before Git runs.
     let error = repo_push(
-        State(ctx),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path(repo.id),
         Some(Json(PushReq {
@@ -1048,7 +1049,7 @@ async fn background_fetch_skips_while_a_push_holds_the_remote_leg() {
     let fetched = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         repo_fetch(
-            State(ctx),
+            State(dyn_ctx(&ctx)),
             Extension(auth(&user, false)),
             Path(repo.id.clone()),
             Query(FetchQuery { background: true }),
@@ -1081,9 +1082,13 @@ async fn overview_bundles_status_refs_and_side_lists() {
         })
         .await
         .unwrap();
-    let Json(body) = repo_overview(State(ctx), Extension(auth(&user, false)), Path(repo.id))
-        .await
-        .unwrap();
+    let Json(body) = repo_overview(
+        State(dyn_ctx(&ctx)),
+        Extension(auth(&user, false)),
+        Path(repo.id),
+    )
+    .await
+    .unwrap();
     assert!(
         body["status"]["changes"]
             .as_array()
@@ -1119,9 +1124,13 @@ async fn overview_says_null_for_a_side_list_it_could_not_read() {
         })
         .await
         .unwrap();
-    let Json(body) = repo_overview(State(ctx), Extension(auth(&user, false)), Path(repo.id))
-        .await
-        .unwrap();
+    let Json(body) = repo_overview(
+        State(dyn_ctx(&ctx)),
+        Extension(auth(&user, false)),
+        Path(repo.id),
+    )
+    .await
+    .unwrap();
     assert!(
         body["stashes"].is_null(),
         "a failed read is not \"no stashes\": {body}"
@@ -1146,7 +1155,7 @@ async fn patch_repo_picks_up_a_remote_added_after_registration() {
 
     // Binding is refused while the repo has nothing to talk to…
     let err = update_repo(
-        State(ctx.clone()),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path(repo.id.clone()),
         Json(UpdateRepoReq {
@@ -1171,7 +1180,7 @@ async fn patch_repo_picks_up_a_remote_added_after_registration() {
     assert!(ok, "git remote add failed");
 
     let bound = update_repo(
-        State(ctx.clone()),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path(repo.id.clone()),
         Json(UpdateRepoReq {
@@ -1235,7 +1244,7 @@ async fn checkout_handler_honours_auto_stash() {
         .unwrap();
 
     let st = repo_checkout(
-        State(ctx.clone()),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path(repo.id.clone()),
         Json(CheckoutReq {
@@ -1327,7 +1336,7 @@ async fn stage_is_not_blocked_by_a_slow_push() {
         .unwrap();
 
     let push = tokio::spawn(repo_push(
-        State(ctx.clone()),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path(repo.id.clone()),
         None,
@@ -1343,7 +1352,7 @@ async fn stage_is_not_blocked_by_a_slow_push() {
 
     let t0 = std::time::Instant::now();
     let st = repo_stage(
-        State(ctx.clone()),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path(repo.id.clone()),
         Json(StagePathsReq {
@@ -1417,7 +1426,7 @@ async fn diff_route_summary_per_file_and_memo() {
         let (ctx, user, id) = (ctx.clone(), user.clone(), repo.id.clone());
         async move {
             let resp = repo_diff(
-                State(ctx),
+                State(dyn_ctx(&ctx)),
                 Extension(auth(&user, false)),
                 Path(id),
                 Query(q),
@@ -1479,7 +1488,7 @@ async fn diff_route_summary_per_file_and_memo() {
 async fn checkout_update_route_is_gone() {
     use tower::ServiceExt;
     let (_pool, ctx, _user, _ws) = fixture().await;
-    let app = router::<TestCtx>().with_state(ctx);
+    let app = router(Arc::new(ctx));
     let req = axum::http::Request::builder()
         .method("POST")
         .uri("/repos/any/checkout-update")
@@ -1580,7 +1589,7 @@ async fn token_rotation_never_strands_the_row_on_a_deleted_secret() {
     .await
     .unwrap();
     let r = update_account(
-        State(ctx.clone()),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path(acct.id.clone()),
         Json(req()),
@@ -1603,7 +1612,7 @@ async fn token_rotation_never_strands_the_row_on_a_deleted_secret() {
         .await
         .unwrap();
     let Json(updated) = update_account(
-        State(ctx.clone()),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path(acct.id.clone()),
         Json(req()),
@@ -1784,7 +1793,7 @@ async fn bulk_branch_delete_reports_per_branch_outcomes() {
     };
     let call = |items: Vec<BranchDeleteItem>| {
         repo_branches_delete(
-            State(ctx.clone()),
+            State(dyn_ctx(&ctx)),
             Extension(auth(&user, false)),
             Path(repo.id.clone()),
             Json(BranchesDeleteReq { items }),
@@ -1990,7 +1999,7 @@ async fn pr_detail_fresh_query_bypasses_provider_get_cache() {
     };
 
     let Json(first) = pr_detail(
-        State(ctx.clone()),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path((repo.id.clone(), 101)),
         Query(PrDetailQuery { fresh: false }),
@@ -2002,7 +2011,7 @@ async fn pr_detail_fresh_query_bypasses_provider_get_cache() {
 
     // Cached read within TTL still returns the first response without hitting upstream.
     let Json(cached) = pr_detail(
-        State(ctx.clone()),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path((repo.id.clone(), 101)),
         Query(PrDetailQuery { fresh: false }),
@@ -2014,7 +2023,7 @@ async fn pr_detail_fresh_query_bypasses_provider_get_cache() {
 
     // Explicit `fresh=true` invalidates the repo GET cache and observes the approval immediately.
     let Json(refreshed) = pr_detail(
-        State(ctx),
+        State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path((repo.id, 101)),
         Query(PrDetailQuery { fresh: true }),
@@ -2099,7 +2108,7 @@ async fn pr_diff_reads_the_memo_lifetime_beside_the_diff() {
     for (number, summary) in [(102, None), (103, Some(true))] {
         let started = std::time::Instant::now();
         let resp = pr_diff(
-            State(ctx.clone()),
+            State(dyn_ctx(&ctx)),
             Extension(auth(&user, false)),
             Path((repo.id.clone(), number)),
             Query(PrDiffQuery {
@@ -2159,6 +2168,7 @@ fn clone_repo_name_validation_requires_single_safe_normal_segment() {
 #[tokio::test]
 async fn clone_into_workspace_rejects_unsafe_names_and_broad_destinations_before_mkdir() {
     let (_pool, ctx, user, ws) = fixture().await;
+    let ctx: Arc<dyn GitCtx> = Arc::new(ctx);
     let tmp = tempfile::tempdir().unwrap();
     let uncreated_base = tmp.path().join("should-not-be-created");
 

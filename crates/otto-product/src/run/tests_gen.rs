@@ -1,6 +1,7 @@
 //! Test-case generation: ONE agent (story-test-cases) drafts a test run. A
 //! single turn, so it does not fan out.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tracing::warn;
@@ -49,8 +50,8 @@ fn default_priority() -> String {
 /// Provider-honoring: runs via `run_lens_session` (not `orchestrator.run_agent`).
 /// Context is written to a temp file.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_generate_tests<C: ProductRunHost>(
-    ctx: C,
+pub async fn run_generate_tests(
+    ctx: Arc<dyn ProductRunHost>,
     ws: otto_core::domain::Workspace,
     user_id: otto_core::Id,
     story_id: otto_core::Id,

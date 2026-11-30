@@ -455,7 +455,7 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         NotificationsRepo::new(pool)
     }
 
@@ -513,7 +513,7 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         let r = NotificationsRepo::new(pool);
         let mut tasks = Vec::new();
         for i in 0..12 {

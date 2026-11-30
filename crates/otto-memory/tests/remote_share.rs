@@ -99,9 +99,8 @@ async fn team_shares_one_memory_across_instances() {
     // The real daemon mounts module routers under /api/v1; mirror that so the
     // remote client's paths resolve.
     let app: Router = Router::new()
-        .nest("/api/v1", otto_memory::router::<HostCtx>())
-        .layer(from_fn(auth_shim))
-        .with_state(host);
+        .nest("/api/v1", otto_memory::router(Arc::new(host)))
+        .layer(from_fn(auth_shim));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

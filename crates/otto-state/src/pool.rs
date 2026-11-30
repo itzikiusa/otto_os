@@ -33,7 +33,7 @@ use sqlx::error::BoxDynError;
 use sqlx::sqlite::{
     Sqlite, SqliteArguments, SqliteQueryResult, SqliteRow, SqliteStatement, SqliteTypeInfo,
 };
-use sqlx::{Describe, Either, Execute, Executor, SqlStr, SqlitePool, Transaction};
+use sqlx::{Either, Execute, Executor, SqlStr, SqlitePool, Transaction};
 
 /// The daemon's SQLite pools (see the module docs). Cheap to clone.
 #[derive(Clone)]
@@ -344,13 +344,6 @@ impl<'p> Executor<'p> for &'p DbPool {
         'p: 'e,
     {
         self.route(sql.as_str()).prepare_with(sql, parameters)
-    }
-
-    fn describe<'e>(self, sql: SqlStr) -> BoxFuture<'e, Result<Describe<Sqlite>, sqlx::Error>>
-    where
-        'p: 'e,
-    {
-        self.route(sql.as_str()).describe(sql)
     }
 }
 

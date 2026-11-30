@@ -149,8 +149,8 @@ pub async fn get(pool: &DbPool, id: &Id) -> Result<JenkinsController> {
 }
 
 /// Add a controller: validate, store the token in the Keychain, insert.
-pub async fn create<S: JenkinsCtx>(
-    ctx: &S,
+pub async fn create(
+    ctx: &dyn JenkinsCtx,
     actor: &Id,
     req: CreateControllerReq,
 ) -> Result<JenkinsController> {
@@ -192,8 +192,8 @@ pub async fn create<S: JenkinsCtx>(
 
 /// Edit a controller. A new token replaces the Keychain item; the URL rules
 /// are re-checked against the merged values.
-pub async fn update<S: JenkinsCtx>(
-    ctx: &S,
+pub async fn update(
+    ctx: &dyn JenkinsCtx,
     id: &Id,
     req: PatchControllerReq,
 ) -> Result<JenkinsController> {
@@ -260,7 +260,7 @@ fn origin(url: &str) -> Option<reqwest::Url> {
 }
 
 /// Remove a controller and its Keychain item.
-pub async fn delete<S: JenkinsCtx>(ctx: &S, id: &Id) -> Result<()> {
+pub async fn delete(ctx: &dyn JenkinsCtx, id: &Id) -> Result<()> {
     let cur = get(&ctx.pool(), id).await?;
     if let Some(sref) = &cur.secret_ref {
         otto_core::secrets::delete_async(ctx.secrets(), sref).await?;
@@ -282,8 +282,8 @@ static HTTP: LazyLock<Mutex<HashMap<Id, Versioned>>> = LazyLock::new(Mutex::defa
 type Versioned = (DateTime<Utc>, reqwest::Client);
 
 /// A ready client for `controller` with its Keychain token.
-pub async fn client_for<S: JenkinsCtx>(
-    ctx: &S,
+pub async fn client_for(
+    ctx: &dyn JenkinsCtx,
     controller: &JenkinsController,
 ) -> std::result::Result<JenkinsClient, JenkinsError> {
     let token = match &controller.secret_ref {
@@ -453,7 +453,7 @@ async fn probe_target(c: &JenkinsClient) -> Option<(String, Option<u64>)> {
 
 /// Connect as the controller's user and report the version, who it is and
 /// what it may do.
-pub async fn test<S: JenkinsCtx>(ctx: &S, controller: &JenkinsController) -> JenkinsTestResp {
+pub async fn test(ctx: &dyn JenkinsCtx, controller: &JenkinsController) -> JenkinsTestResp {
     let started = Instant::now();
     let c = match client_for(ctx, controller).await {
         Ok(c) => c,

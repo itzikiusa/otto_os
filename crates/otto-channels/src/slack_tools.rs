@@ -20,6 +20,7 @@
 //! call replays as the person).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -82,51 +83,39 @@ impl IntoResponse for ApiErr {
 type ApiResult<T> = Result<T, ApiErr>;
 
 /// Mount the Slack routes onto the channels router.
-pub(crate) fn routes<S: ChannelsCtx>(r: Router<S>) -> Router<S> {
+pub(crate) fn routes(r: Router<Arc<dyn ChannelsCtx>>) -> Router<Arc<dyn ChannelsCtx>> {
     let r = r
-        .route(
-            "/integrations/slack/me",
-            get(me_list::<S>).post(me_add::<S>),
-        )
+        .route("/integrations/slack/me", get(me_list).post(me_add))
         .route(
             "/integrations/slack/me/{team_id}",
-            put(me_replace::<S>).delete(me_remove::<S>),
+            put(me_replace).delete(me_remove),
         )
-        .route("/integrations/slack/me/{team_id}/test", post(me_test::<S>))
+        .route("/integrations/slack/me/{team_id}/test", post(me_test))
         .route(
             "/integrations/slack/as-me-default",
-            get(default_get_global::<S>).put(default_put_global::<S>),
+            get(default_get_global).put(default_put_global),
         )
         .route(
             "/workspaces/{id}/integrations/slack/as-me-default",
-            get(default_get_ws::<S>).put(default_put_ws::<S>),
+            get(default_get_ws).put(default_put_ws),
         )
-        .route("/workspaces/{id}/integrations/slack/teams", get(teams::<S>))
+        .route("/workspaces/{id}/integrations/slack/teams", get(teams))
         .route(
             "/workspaces/{id}/integrations/slack/conversations",
-            get(conversations::<S>),
+            get(conversations),
         )
         .route(
             "/workspaces/{id}/integrations/slack/messages",
-            get(read_messages::<S>).post(post_message::<S>),
+            get(read_messages).post(post_message),
         )
-        .route(
-            "/workspaces/{id}/integrations/slack/users",
-            get(find_users::<S>),
-        )
-        .route(
-            "/workspaces/{id}/integrations/slack/search",
-            get(search::<S>),
-        )
+        .route("/workspaces/{id}/integrations/slack/users", get(find_users))
+        .route("/workspaces/{id}/integrations/slack/search", get(search))
         .route(
             "/workspaces/{id}/integrations/slack/activity",
-            get(activity::<S>),
+            get(activity),
         )
-        .route(
-            "/workspaces/{id}/integrations/slack/reactions",
-            post(react::<S>),
-        )
-        .route("/workspaces/{id}/integrations/slack/mark", post(mark::<S>));
+        .route("/workspaces/{id}/integrations/slack/reactions", post(react))
+        .route("/workspaces/{id}/integrations/slack/mark", post(mark));
     crate::slack_as_me::routes(r)
 }
 
@@ -162,8 +151,8 @@ fn refuse_agent_as_me_write(auth: &AuthContext, as_user: bool, tool: &str) -> Re
 
 /// The Slack identity a call acts as: the workspace bot, or the caller's own
 /// token for the picked team (gated by the host's [`AsMe`] verdict).
-async fn identity<S: ChannelsCtx>(
-    s: &S,
+async fn identity(
+    s: &dyn ChannelsCtx,
     ws_id: &Id,
     user: &AuthUser,
     auth: &AuthContext,
@@ -200,8 +189,8 @@ async fn identity<S: ChannelsCtx>(
 
 /// The default team (workspace override, else global) if it is still
 /// connected and `scope` allows it; `None` keeps `pick`'s own rules.
-async fn default_team<S: ChannelsCtx>(
-    s: &S,
+async fn default_team(
+    s: &dyn ChannelsCtx,
     user: &Id,
     ws: Option<&Id>,
     teams: &[SlackMe],
@@ -264,8 +253,8 @@ pub struct TokenReq {
 }
 
 /// `GET /integrations/slack/me` — the caller's connected Slack workspaces.
-async fn me_list<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn me_list(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<SlackMeView>>> {
     let teams = store::list(s.secrets(), &user.0.id).await?;
@@ -274,8 +263,8 @@ async fn me_list<S: ChannelsCtx>(
 
 /// `POST /integrations/slack/me` — connect a team from a pasted token
 /// (409 when that team is already connected: replace it instead).
-async fn me_add<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn me_add(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Json(req): Json<TokenReq>,
@@ -287,8 +276,8 @@ async fn me_add<S: ChannelsCtx>(
 }
 
 /// `PUT /integrations/slack/me/{team_id}` — swap a connected team's token.
-async fn me_replace<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn me_replace(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(team_id): Path<String>,
@@ -309,8 +298,8 @@ async fn me_replace<S: ChannelsCtx>(
 }
 
 /// `DELETE /integrations/slack/me/{team_id}`.
-async fn me_remove<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn me_remove(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(team_id): Path<String>,
@@ -326,8 +315,8 @@ async fn me_remove<S: ChannelsCtx>(
 
 /// `POST /integrations/slack/me/{team_id}/test` — a live `auth.test` with the
 /// stored token: refreshes the team / user / scopes it shows.
-async fn me_test<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn me_test(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(team_id): Path<String>,
@@ -356,7 +345,7 @@ pub struct DefaultTeamReq {
 /// `{global, workspace, effective}` — team ids (`workspace` only on the
 /// workspace route). A stored default whose team is no longer connected
 /// reads as absent.
-async fn default_view<S: ChannelsCtx>(s: &S, user: &Id, ws: Option<&Id>) -> Result<Value, Error> {
+async fn default_view(s: &dyn ChannelsCtx, user: &Id, ws: Option<&Id>) -> Result<Value, Error> {
     let teams = store::list(s.secrets(), user).await?;
     let live = |t: Option<String>| t.filter(|t| teams.iter().any(|m| m.team_id == *t));
     let d = otto_state::SlackAsMeDefaultsRepo::new(s.integrations().pool())
@@ -378,8 +367,8 @@ async fn default_view<S: ChannelsCtx>(s: &S, user: &Id, ws: Option<&Id>) -> Resu
     Ok(out)
 }
 
-async fn set_default<S: ChannelsCtx>(
-    s: &S,
+async fn set_default(
+    s: &dyn ChannelsCtx,
     user: &Id,
     auth: &AuthContext,
     ws: Option<&Id>,
@@ -405,16 +394,16 @@ async fn set_default<S: ChannelsCtx>(
 }
 
 /// `GET /integrations/slack/as-me-default` — the caller's global default.
-async fn default_get_global<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn default_get_global(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
 ) -> ApiResult<Json<Value>> {
     Ok(Json(default_view(&s, &user.0.id, None).await?))
 }
 
 /// `PUT /integrations/slack/as-me-default` `{team_id|null}`.
-async fn default_put_global<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn default_put_global(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Json(req): Json<DefaultTeamReq>,
@@ -424,8 +413,8 @@ async fn default_put_global<S: ChannelsCtx>(
 }
 
 /// `GET /workspaces/{id}/integrations/slack/as-me-default`.
-async fn default_get_ws<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn default_get_ws(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
 ) -> ApiResult<Json<Value>> {
@@ -437,8 +426,8 @@ async fn default_get_ws<S: ChannelsCtx>(
 
 /// `PUT /workspaces/{id}/integrations/slack/as-me-default` `{team_id|null}` —
 /// your own override for this workspace (other members are unaffected).
-async fn default_put_ws<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn default_put_ws(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(ws_id): Path<Id>,
@@ -458,8 +447,8 @@ async fn default_put_ws<S: ChannelsCtx>(
 /// `GET /workspaces/{id}/integrations/slack/teams` — the Slack workspaces
 /// the caller may act in as themselves (`otto.slack_my_workspaces`), plus
 /// whether this workspace has a bot.
-async fn teams<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn teams(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(ws_id): Path<Id>,
@@ -490,8 +479,8 @@ async fn teams<S: ChannelsCtx>(
 }
 
 /// `GET …/slack/conversations?as=&team=&types=&q=&limit=`.
-async fn conversations<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn conversations(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(ws_id): Path<Id>,
@@ -510,8 +499,8 @@ async fn conversations<S: ChannelsCtx>(
 }
 
 /// `GET …/slack/messages?as=&team=&channel=&thread_ts=&oldest=&latest=&limit=&cursor=`.
-async fn read_messages<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn read_messages(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(ws_id): Path<Id>,
@@ -543,8 +532,8 @@ async fn read_messages<S: ChannelsCtx>(
 }
 
 /// `GET …/slack/users?as=&team=&q=` — find members by name / handle / id.
-async fn find_users<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn find_users(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(ws_id): Path<Id>,
@@ -581,8 +570,8 @@ async fn find_users<S: ChannelsCtx>(
 }
 
 /// `GET …/slack/search?team=&query=&count=&page=&sort=` — as the caller.
-async fn search<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn search(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(ws_id): Path<Id>,
@@ -615,8 +604,8 @@ async fn search<S: ChannelsCtx>(
 /// `GET …/slack/activity?team=&since=&limit=` — the caller's day digest:
 /// messages that mention them, and their DM / group-DM traffic, since
 /// `since` (default 24h).
-async fn activity<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn activity(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(ws_id): Path<Id>,
@@ -706,8 +695,8 @@ pub struct PostReq {
 
 /// `POST …/slack/messages` — post (or reply in a thread) as the bot or as
 /// the caller.
-async fn post_message<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn post_message(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(ws_id): Path<Id>,
@@ -750,8 +739,8 @@ pub struct ReactReq {
 }
 
 /// `POST …/slack/reactions` — add an emoji reaction.
-async fn react<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn react(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(ws_id): Path<Id>,
@@ -790,8 +779,8 @@ pub struct MarkReq {
 }
 
 /// `POST …/slack/mark` — move the caller's read cursor (as-user only).
-async fn mark<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn mark(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(ws_id): Path<Id>,

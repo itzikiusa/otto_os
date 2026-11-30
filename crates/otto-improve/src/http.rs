@@ -23,7 +23,7 @@ use serde::Deserialize;
 use crate::config::{effective_config, next_run, write_config};
 use crate::engine::{ImprovementEngine, RUN_LIST_LIMIT};
 
-pub trait ImproveCtx: Clone + Send + Sync + 'static {
+pub trait ImproveCtx: Send + Sync + 'static {
     fn engine(&self) -> &Arc<ImprovementEngine>;
     fn roles(&self) -> &Arc<dyn RoleChecker>;
     fn workspaces(&self) -> &WorkspacesRepo;
@@ -60,34 +60,32 @@ impl IntoResponse for ApiErr {
 }
 type ApiResult<T> = std::result::Result<T, ApiErr>;
 
-pub fn router<S: ImproveCtx>() -> Router<S> {
+pub fn router(ctx: Arc<dyn ImproveCtx>) -> Router {
     Router::new()
         .route(
             "/workspaces/{id}/self-improvement",
-            get(get_config::<S>).put(put_config::<S>),
+            get(get_config).put(put_config),
         )
         // Every workspace at once: a summary, and one on/off switch.
-        .route(
-            "/self-improvement",
-            get(summary::<S>).put(set_enabled_all::<S>),
-        )
-        .route("/workspaces/{id}/self-improvement/run", post(run_now::<S>))
-        .route("/workspaces/{id}/improvement/runs", get(list_runs::<S>))
-        .route("/improvement/runs/{run_id}", get(get_run::<S>))
-        .route("/workspaces/{id}/improvement/edits", get(list_edits::<S>))
+        .route("/self-improvement", get(summary).put(set_enabled_all))
+        .route("/workspaces/{id}/self-improvement/run", post(run_now))
+        .route("/workspaces/{id}/improvement/runs", get(list_runs))
+        .route("/improvement/runs/{run_id}", get(get_run))
+        .route("/workspaces/{id}/improvement/edits", get(list_edits))
         // Reject every pending suggestion the caller may decide on.
-        .route("/improvement/edits/reject", post(reject_all::<S>))
-        .route("/improvement/edits/{eid}/approve", post(approve::<S>))
-        .route("/improvement/edits/{eid}/reject", post(reject::<S>))
-        .route("/improvement/edits/{eid}/rollback", post(rollback::<S>))
+        .route("/improvement/edits/reject", post(reject_all))
+        .route("/improvement/edits/{eid}/approve", post(approve))
+        .route("/improvement/edits/{eid}/reject", post(reject))
+        .route("/improvement/edits/{eid}/rollback", post(rollback))
         // Trigger a live single-session evolve pass for the given session.
         // Only available when the session is live (waiting/idle); rejected if
         // already running an improvement pass or the session is archived/done.
-        .route("/sessions/{id}/evolve", post(evolve_session::<S>))
+        .route("/sessions/{id}/evolve", post(evolve_session))
+        .with_state(ctx)
 }
 
-async fn get_config<S: ImproveCtx>(
-    State(s): State<S>,
+async fn get_config(
+    State(s): State<Arc<dyn ImproveCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
 ) -> ApiResult<Json<SelfImprovementConfig>> {
@@ -98,8 +96,8 @@ async fn get_config<S: ImproveCtx>(
     Ok(Json(effective_config(&ws.settings)))
 }
 
-async fn put_config<S: ImproveCtx>(
-    State(s): State<S>,
+async fn put_config(
+    State(s): State<Arc<dyn ImproveCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
     Json(req): Json<UpdateSelfImprovementReq>,
@@ -141,8 +139,8 @@ async fn put_config<S: ImproveCtx>(
 
 /// The caller's unarchived workspaces (the scheduler's set) where they hold
 /// `min`, plus how many more they can see but not change.
-async fn workspaces_with<S: ImproveCtx>(
-    s: &S,
+async fn workspaces_with(
+    s: &dyn ImproveCtx,
     user: &AuthUser,
     min: WorkspaceRole,
 ) -> Result<(Vec<Workspace>, u32), ApiErr> {
@@ -169,11 +167,11 @@ async fn workspaces_with<S: ImproveCtx>(
     Ok((allowed, skipped))
 }
 
-async fn summary<S: ImproveCtx>(
-    State(s): State<S>,
+async fn summary(
+    State(s): State<Arc<dyn ImproveCtx>>,
     Extension(user): Extension<AuthUser>,
 ) -> ApiResult<Json<SelfImprovementSummary>> {
-    let (visible, _) = workspaces_with(&s, &user, WorkspaceRole::Viewer).await?;
+    let (visible, _) = workspaces_with(s.as_ref(), &user, WorkspaceRole::Viewer).await?;
     let pending = s.engine().improvements.pending_counts().await?;
     let mut out = SelfImprovementSummary {
         workspaces: visible.len() as u32,
@@ -191,12 +189,12 @@ async fn summary<S: ImproveCtx>(
 
 /// `PUT /self-improvement`: the per-workspace `enabled` switch (which also
 /// gates live evolve) flipped in every workspace the caller administers.
-async fn set_enabled_all<S: ImproveCtx>(
-    State(s): State<S>,
+async fn set_enabled_all(
+    State(s): State<Arc<dyn ImproveCtx>>,
     Extension(user): Extension<AuthUser>,
     Json(req): Json<SetSelfImprovementEnabledReq>,
 ) -> ApiResult<Json<BulkImprovementResp>> {
-    let (admin, skipped) = workspaces_with(&s, &user, WorkspaceRole::Admin).await?;
+    let (admin, skipped) = workspaces_with(s.as_ref(), &user, WorkspaceRole::Admin).await?;
     let mut changed = 0;
     for ws in admin {
         let flipped = s
@@ -224,11 +222,11 @@ async fn set_enabled_all<S: ImproveCtx>(
 
 /// `POST /improvement/edits/reject`: reject every pending suggestion in the
 /// workspaces where the caller may decide them. Applied edits are untouched.
-async fn reject_all<S: ImproveCtx>(
-    State(s): State<S>,
+async fn reject_all(
+    State(s): State<Arc<dyn ImproveCtx>>,
     Extension(user): Extension<AuthUser>,
 ) -> ApiResult<Json<BulkImprovementResp>> {
-    let (editable, skipped) = workspaces_with(&s, &user, WorkspaceRole::Editor).await?;
+    let (editable, skipped) = workspaces_with(s.as_ref(), &user, WorkspaceRole::Editor).await?;
     let mut out = BulkImprovementResp {
         skipped,
         ..Default::default()
@@ -247,8 +245,8 @@ async fn reject_all<S: ImproveCtx>(
     Ok(Json(out))
 }
 
-async fn run_now<S: ImproveCtx>(
-    State(s): State<S>,
+async fn run_now(
+    State(s): State<Arc<dyn ImproveCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
 ) -> ApiResult<Json<RunNowResp>> {
@@ -287,8 +285,8 @@ async fn run_now<S: ImproveCtx>(
     Ok(Json(RunNowResp { run_id }))
 }
 
-async fn list_runs<S: ImproveCtx>(
-    State(s): State<S>,
+async fn list_runs(
+    State(s): State<Arc<dyn ImproveCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
 ) -> ApiResult<Json<Vec<ImprovementRun>>> {
@@ -303,8 +301,8 @@ async fn list_runs<S: ImproveCtx>(
     ))
 }
 
-async fn get_run<S: ImproveCtx>(
-    State(s): State<S>,
+async fn get_run(
+    State(s): State<Arc<dyn ImproveCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(run_id): Path<Id>,
 ) -> ApiResult<Json<serde_json::Value>> {
@@ -321,8 +319,8 @@ struct EditQuery {
     status: Option<String>,
 }
 
-async fn list_edits<S: ImproveCtx>(
-    State(s): State<S>,
+async fn list_edits(
+    State(s): State<Arc<dyn ImproveCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
     Query(q): Query<EditQuery>,
@@ -343,7 +341,7 @@ async fn list_edits<S: ImproveCtx>(
     ))
 }
 
-async fn check_edit_ws<S: ImproveCtx>(s: &S, user: &AuthUser, edit_id: &Id) -> Result<(), ApiErr> {
+async fn check_edit_ws(s: &dyn ImproveCtx, user: &AuthUser, edit_id: &Id) -> Result<(), ApiErr> {
     let edit = s.engine().improvements.get_edit(edit_id).await?;
     s.roles()
         .check(&user.0, &edit.workspace_id, WorkspaceRole::Editor)
@@ -351,30 +349,30 @@ async fn check_edit_ws<S: ImproveCtx>(s: &S, user: &AuthUser, edit_id: &Id) -> R
     Ok(())
 }
 
-async fn approve<S: ImproveCtx>(
-    State(s): State<S>,
+async fn approve(
+    State(s): State<Arc<dyn ImproveCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(eid): Path<Id>,
 ) -> ApiResult<Json<ImprovementEdit>> {
-    check_edit_ws(&s, &user, &eid).await?;
+    check_edit_ws(s.as_ref(), &user, &eid).await?;
     Ok(Json(s.engine().approve_edit(&eid, &user.0.id).await?))
 }
 
-async fn reject<S: ImproveCtx>(
-    State(s): State<S>,
+async fn reject(
+    State(s): State<Arc<dyn ImproveCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(eid): Path<Id>,
 ) -> ApiResult<Json<ImprovementEdit>> {
-    check_edit_ws(&s, &user, &eid).await?;
+    check_edit_ws(s.as_ref(), &user, &eid).await?;
     Ok(Json(s.engine().reject_edit(&eid, &user.0.id).await?))
 }
 
-async fn rollback<S: ImproveCtx>(
-    State(s): State<S>,
+async fn rollback(
+    State(s): State<Arc<dyn ImproveCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(eid): Path<Id>,
 ) -> ApiResult<Json<ImprovementEdit>> {
-    check_edit_ws(&s, &user, &eid).await?;
+    check_edit_ws(s.as_ref(), &user, &eid).await?;
     Ok(Json(s.engine().rollback_edit(&eid, &user.0.id).await?))
 }
 
@@ -390,8 +388,8 @@ async fn rollback<S: ImproveCtx>(
 /// The evolve runs in the background (fire-and-forget); the run id is returned
 /// immediately so the caller can poll `GET /improvement/runs/{run_id}` for the
 /// result, or subscribe to the `improvement_updated` WS event.
-async fn evolve_session<S: ImproveCtx>(
-    State(s): State<S>,
+async fn evolve_session(
+    State(s): State<Arc<dyn ImproveCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(session_id): Path<Id>,
 ) -> ApiResult<Json<RunNowResp>> {
@@ -603,7 +601,8 @@ mod tests {
             ids.push(ws.id);
         }
         let bob = AuthUser(bob);
-        let Json(s) = summary(State(ctx.clone()), Extension(bob.clone()))
+        let ctx_dyn: Arc<dyn ImproveCtx> = Arc::new(ctx.clone());
+        let Json(s) = summary(State(ctx_dyn.clone()), Extension(bob.clone()))
             .await
             .ok()
             .unwrap();
@@ -613,7 +612,7 @@ mod tests {
             "d is not Bob's to see"
         );
 
-        let Json(r) = reject_all(State(ctx.clone()), Extension(bob.clone()))
+        let Json(r) = reject_all(State(ctx_dyn.clone()), Extension(bob.clone()))
             .await
             .ok()
             .unwrap();
@@ -641,7 +640,7 @@ mod tests {
 
         let off = SetSelfImprovementEnabledReq { enabled: false };
         let Json(r) = set_enabled_all(
-            State(ctx.clone()),
+            State(ctx_dyn.clone()),
             Extension(bob.clone()),
             Json(off.clone()),
         )
@@ -654,7 +653,7 @@ mod tests {
             assert_eq!(cfg.enabled, on);
         }
         // Already off: nothing to change.
-        let Json(r) = set_enabled_all(State(ctx.clone()), Extension(bob.clone()), Json(off))
+        let Json(r) = set_enabled_all(State(ctx_dyn.clone()), Extension(bob.clone()), Json(off))
             .await
             .ok()
             .unwrap();
@@ -664,7 +663,7 @@ mod tests {
         let root = AuthUser(root);
         let set = |enabled| {
             set_enabled_all(
-                State(ctx.clone()),
+                State(ctx_dyn.clone()),
                 Extension(root.clone()),
                 Json(SetSelfImprovementEnabledReq { enabled }),
             )

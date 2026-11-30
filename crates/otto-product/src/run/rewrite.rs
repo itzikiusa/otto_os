@@ -1,6 +1,7 @@
 //! The story rewrite: ONE writer agent (jira-story-writer / rfc-writer)
 //! suggests a new version. A single turn, so it does not fan out.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tracing::warn;
@@ -29,8 +30,8 @@ struct RewriteFindings {
 /// Provider-honoring: runs via `run_lens_session` (not `orchestrator.run_agent`),
 /// so claude / codex / agy are all honored.  Context is written to a temp file.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_rewrite<C: ProductRunHost>(
-    ctx: C,
+pub async fn run_rewrite(
+    ctx: Arc<dyn ProductRunHost>,
     ws: otto_core::domain::Workspace,
     user_id: otto_core::Id,
     story_id: otto_core::Id,

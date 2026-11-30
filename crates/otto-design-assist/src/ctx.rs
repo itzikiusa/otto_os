@@ -8,7 +8,6 @@
 //! extractor mirror otto-server's so the moved handlers answer byte-for-byte
 //! the same (401 when unauthenticated, 500s logged).
 
-use std::future::Future;
 use std::sync::Arc;
 
 use axum::extract::FromRequestParts;
@@ -16,7 +15,7 @@ use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use otto_core::auth::AuthUser;
+use otto_core::auth::{AuthUser, BoxFuture};
 use otto_core::domain::{User, Workspace, WorkspaceRole};
 use otto_core::event::Event;
 use otto_core::{Error, Id};
@@ -43,20 +42,20 @@ pub trait DesignAssistCtx: DesignCtx {
     fn memory(&self) -> &Arc<MemoryService>;
     /// Requested → workspace → global default agent; never fails (logs + falls
     /// back), tagged with `site` in the log.
-    fn resolve_provider_or_fallback(
-        &self,
-        ws: Option<&Workspace>,
-        requested: Option<&str>,
+    fn resolve_provider_or_fallback<'a>(
+        &'a self,
+        ws: Option<&'a Workspace>,
+        requested: Option<&'a str>,
         site: &'static str,
-    ) -> impl Future<Output = String> + Send;
+    ) -> BoxFuture<'a, String>;
     /// The host's session manager: runs the assist turns and is the resume
     /// authority (it reads the session's owner row).
     fn sessions(&self) -> &Arc<SessionManager>;
 }
 
 /// Require a workspace role (root short-circuits inside the checker).
-pub(crate) async fn require_ws_role<C: DesignCtx>(
-    ctx: &C,
+pub(crate) async fn require_ws_role(
+    ctx: &dyn DesignAssistCtx,
     user: &User,
     ws_id: &Id,
     min: WorkspaceRole,

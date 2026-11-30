@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 
 use crate::{store, ScanSummary, Schedule, ScheduleInput};
 
-#[derive(sqlx::FromRow)]
 struct ScheduledProject {
     project_id: String,
     user_id: String,
@@ -16,6 +15,19 @@ struct ScheduledProject {
     timezone: String,
     armed_at: String,
     last_slot: Option<String>,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for ScheduledProject {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> sqlx::Result<Self> {
+        Ok(Self {
+            project_id: sqlx::Row::try_get(row, "project_id")?,
+            user_id: sqlx::Row::try_get(row, "user_id")?,
+            cron: sqlx::Row::try_get(row, "cron")?,
+            timezone: sqlx::Row::try_get(row, "timezone")?,
+            armed_at: sqlx::Row::try_get(row, "armed_at")?,
+            last_slot: sqlx::Row::try_get(row, "last_slot")?,
+        })
+    }
 }
 
 impl ScheduledProject {
@@ -98,12 +110,23 @@ pub async fn get(pool: &DbPool, project: &str) -> Result<Option<Schedule>> {
 
 /// The exact saved schedule row a scheduled active grant binds to, with the
 /// person it runs as (the project owner, else whoever saved it).
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleRow {
     pub cron: String,
     pub timezone: String,
     pub armed_at: String,
     pub run_as: String,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for ScheduleRow {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> sqlx::Result<Self> {
+        Ok(Self {
+            cron: sqlx::Row::try_get(row, "cron")?,
+            timezone: sqlx::Row::try_get(row, "timezone")?,
+            armed_at: sqlx::Row::try_get(row, "armed_at")?,
+            run_as: sqlx::Row::try_get(row, "run_as")?,
+        })
+    }
 }
 
 pub async fn row(pool: &DbPool, project: &str) -> Result<Option<ScheduleRow>> {

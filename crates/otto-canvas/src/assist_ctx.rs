@@ -7,7 +7,6 @@
 //! extractor mirror otto-server's so the moved handlers answer byte-for-byte
 //! the same (401 when unauthenticated, 500s logged).
 
-use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,7 +16,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use otto_core::api::Problem;
-use otto_core::auth::AuthUser;
+use otto_core::auth::{AuthUser, BoxFuture};
 use otto_core::domain::{User, Workspace, WorkspaceRole};
 use otto_core::event::Event;
 use otto_core::{Error, Id};
@@ -39,11 +38,11 @@ pub trait CanvasAssistCtx: CanvasCtx {
     /// Otto's data dir (scene scratch dirs live under `<data>/canvas/<id>`).
     fn data_dir(&self) -> &Path;
     /// Workspace → global default agent when `requested` is empty.
-    fn resolve_provider(
-        &self,
-        ws: Option<&Workspace>,
-        requested: Option<&str>,
-    ) -> impl Future<Output = otto_core::Result<String>> + Send;
+    fn resolve_provider<'a>(
+        &'a self,
+        ws: Option<&'a Workspace>,
+        requested: Option<&'a str>,
+    ) -> BoxFuture<'a, otto_core::Result<String>>;
     /// Pre-trust `cwd` for `provider` so the PTY doesn't stall on a first-run
     /// trust prompt.
     fn ensure_trusted(&self, provider: &str, cwd: &str);
@@ -61,8 +60,8 @@ pub trait CanvasAssistCtx: CanvasCtx {
 }
 
 /// Require a workspace role (root short-circuits inside the checker).
-pub(crate) async fn require_ws_role<C: CanvasCtx>(
-    ctx: &C,
+pub(crate) async fn require_ws_role(
+    ctx: &dyn CanvasAssistCtx,
     user: &User,
     ws_id: &Id,
     min: WorkspaceRole,

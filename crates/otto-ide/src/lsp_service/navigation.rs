@@ -78,8 +78,8 @@ pub(super) fn read_confined_nav_file(
 }
 
 /// `POST /ide/lsp/definition` — Resolve local, multi-folder, and external read-only SDK definitions.
-pub async fn goto_definition<S: IdeCtx>(
-    ctx: &S,
+pub async fn goto_definition(
+    ctx: &dyn IdeCtx,
     user: &User,
     req: IdeReferencesReq,
 ) -> Result<IdeReferencesResp> {
@@ -88,8 +88,8 @@ pub async fn goto_definition<S: IdeCtx>(
 
 /// [`goto_definition`] that stops reading workspace candidates once it holds
 /// `max_locations` (hover shows only the first one).
-pub(super) async fn goto_definition_upto<S: IdeCtx>(
-    ctx: &S,
+pub(super) async fn goto_definition_upto(
+    ctx: &dyn IdeCtx,
     user: &User,
     mut req: IdeReferencesReq,
     max_locations: usize,
@@ -442,8 +442,8 @@ pub(super) async fn goto_definition_upto<S: IdeCtx>(
 }
 
 /// `POST /ide/lsp/implementation` — Concrete implementations of interfaces, traits, & base classes.
-pub async fn goto_implementation<S: IdeCtx>(
-    ctx: &S,
+pub async fn goto_implementation(
+    ctx: &dyn IdeCtx,
     user: &User,
     mut req: IdeReferencesReq,
 ) -> Result<IdeReferencesResp> {

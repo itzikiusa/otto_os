@@ -1,5 +1,7 @@
 //! Recovery history, reviewable interactive rebases and resumable bisects.
 
+use std::sync::Arc;
+
 use crate::{
     http::{repo_ctx, repo_lock, ApiResult, GitCtx},
     local::LocalGit,
@@ -421,21 +423,15 @@ fn default_limit() -> usize {
 struct PlanQuery {
     onto: String,
 }
-pub fn router<S: GitCtx>() -> Router<S> {
+pub fn router() -> Router<Arc<dyn GitCtx>> {
     Router::new()
-        .route("/repos/{id}/reflog", get(reflog::<S>))
-        .route(
-            "/repos/{id}/rebase/plan",
-            get(plan::<S>).post(start_plan::<S>),
-        )
-        .route("/repos/{id}/rebase/skip", post(skip::<S>))
-        .route(
-            "/repos/{id}/bisect",
-            get(bisect::<S>).post(mark_bisect::<S>),
-        )
+        .route("/repos/{id}/reflog", get(reflog))
+        .route("/repos/{id}/rebase/plan", get(plan).post(start_plan))
+        .route("/repos/{id}/rebase/skip", post(skip))
+        .route("/repos/{id}/bisect", get(bisect).post(mark_bisect))
 }
-async fn reflog<S: GitCtx>(
-    State(s): State<S>,
+async fn reflog(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<ReflogQuery>,
@@ -443,8 +439,8 @@ async fn reflog<S: GitCtx>(
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(git.recovery_log(q.limit, q.skip).await?))
 }
-async fn plan<S: GitCtx>(
-    State(s): State<S>,
+async fn plan(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<PlanQuery>,
@@ -452,8 +448,8 @@ async fn plan<S: GitCtx>(
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(git.interactive_plan(&q.onto).await?))
 }
-async fn start_plan<S: GitCtx>(
-    State(s): State<S>,
+async fn start_plan(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(plan): Json<InteractivePlan>,
@@ -471,8 +467,8 @@ async fn start_plan<S: GitCtx>(
     .map_err(|e| Error::Internal(e.to_string()))??;
     Ok(Json(result))
 }
-async fn skip<S: GitCtx>(
-    State(s): State<S>,
+async fn skip(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<RepoStatusResp>> {
@@ -487,16 +483,16 @@ async fn skip<S: GitCtx>(
     .map_err(|e| Error::Internal(e.to_string()))??;
     Ok(Json(result))
 }
-async fn bisect<S: GitCtx>(
-    State(s): State<S>,
+async fn bisect(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<BisectState>> {
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(git.bisect_state().await?))
 }
-async fn mark_bisect<S: GitCtx>(
-    State(s): State<S>,
+async fn mark_bisect(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<BisectRequest>,

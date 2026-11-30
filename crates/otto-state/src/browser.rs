@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::convert::{dberr, fmt};
 
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserTab {
     pub id: Id,
     pub workspace_id: Id,
@@ -21,12 +21,25 @@ pub struct BrowserTab {
     pub created_at: String,
 }
 
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for BrowserTab {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> sqlx::Result<Self> {
+        Ok(Self {
+            id: sqlx::Row::try_get(row, "id")?,
+            workspace_id: sqlx::Row::try_get(row, "workspace_id")?,
+            url: sqlx::Row::try_get(row, "url")?,
+            title: sqlx::Row::try_get(row, "title")?,
+            mode: sqlx::Row::try_get(row, "mode")?,
+            created_at: sqlx::Row::try_get(row, "created_at")?,
+        })
+    }
+}
+
 pub struct NewBrowserTab {
     pub workspace_id: Id,
     pub url: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserAnnotation {
     pub id: Id,
     pub workspace_id: Id,
@@ -38,6 +51,23 @@ pub struct BrowserAnnotation {
     pub comment: String,
     pub color: String,
     pub created_at: String,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for BrowserAnnotation {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> sqlx::Result<Self> {
+        Ok(Self {
+            id: sqlx::Row::try_get(row, "id")?,
+            workspace_id: sqlx::Row::try_get(row, "workspace_id")?,
+            tab_id: sqlx::Row::try_get(row, "tab_id")?,
+            url: sqlx::Row::try_get(row, "url")?,
+            selector: sqlx::Row::try_get(row, "selector")?,
+            excerpt: sqlx::Row::try_get(row, "excerpt")?,
+            text: sqlx::Row::try_get(row, "text")?,
+            comment: sqlx::Row::try_get(row, "comment")?,
+            color: sqlx::Row::try_get(row, "color")?,
+            created_at: sqlx::Row::try_get(row, "created_at")?,
+        })
+    }
 }
 
 pub struct NewBrowserAnnotation {
@@ -248,7 +278,7 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::migrate!().run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         pool.into()
     }
 

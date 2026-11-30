@@ -42,7 +42,7 @@ const THUMB_BODY_LIMIT: usize = crate::service::MAX_THUMB_BYTES + 64 * 1024;
 // ---------------------------------------------------------------------------
 
 /// Host-application context required by the design router.
-pub trait DesignCtx: Clone + Send + Sync + 'static {
+pub trait DesignCtx: Send + Sync + 'static {
     /// A (cheap) service handle bound to the host's pool, data dir and event bus.
     fn design(&self) -> DesignService;
     fn roles(&self) -> &Arc<dyn RoleChecker>;
@@ -223,80 +223,75 @@ struct SignalListQuery {
 // ---------------------------------------------------------------------------
 
 /// Build the design router. Paths are relative to the `/api/v1` mount point.
-pub fn router<S: DesignCtx>() -> Router<S> {
+pub fn router(ctx: Arc<dyn DesignCtx>) -> Router {
     Router::new()
-        .route(
-            "/design/projects",
-            get(list_projects::<S>).post(create_project::<S>),
-        )
+        .route("/design/projects", get(list_projects).post(create_project))
         .route(
             "/design/projects/{id}",
-            get(get_project::<S>)
-                .patch(update_project::<S>)
-                .delete(delete_project::<S>),
+            get(get_project)
+                .patch(update_project)
+                .delete(delete_project),
         )
         .route(
             "/design/artifacts",
-            get(list_artifacts::<S>)
-                .post(create_artifact::<S>)
+            get(list_artifacts)
+                .post(create_artifact)
                 .layer(DefaultBodyLimit::max(CONTENT_BODY_LIMIT)),
         )
         .route(
             "/design/artifacts/{id}",
-            get(get_artifact::<S>)
-                .patch(update_artifact::<S>)
-                .delete(delete_artifact::<S>)
+            get(get_artifact)
+                .patch(update_artifact)
+                .delete(delete_artifact)
                 .layer(DefaultBodyLimit::max(PATCH_BODY_LIMIT)),
         )
         .route(
             "/design/artifacts/{id}/content",
-            get(get_content::<S>)
-                .put(put_content::<S>)
+            get(get_content)
+                .put(put_content)
                 .layer(DefaultBodyLimit::max(CONTENT_BODY_LIMIT)),
         )
         .route(
             "/design/artifacts/{id}/thumbnail",
-            get(get_thumbnail::<S>)
-                .put(put_thumbnail::<S>)
+            get(get_thumbnail)
+                .put(put_thumbnail)
                 .layer(DefaultBodyLimit::max(THUMB_BODY_LIMIT)),
         )
         .route(
             "/design/artifacts/{id}/versions",
-            get(list_versions::<S>)
-                .post(commit_version::<S>)
+            get(list_versions)
+                .post(commit_version)
                 .layer(DefaultBodyLimit::max(CONTENT_BODY_LIMIT)),
         )
         .route(
             "/design/artifacts/{id}/versions/{v}/content",
-            get(version_content::<S>),
+            get(version_content),
         )
         .route(
             "/design/artifacts/{id}/versions/{v}/restore",
-            post(restore_version::<S>),
+            post(restore_version),
         )
-        .route("/design/artifacts/{id}/approve", post(approve::<S>))
-        .route("/design/artifacts/{id}/adopt", post(adopt::<S>))
+        .route("/design/artifacts/{id}/approve", post(approve))
+        .route("/design/artifacts/{id}/adopt", post(adopt))
         .route(
             "/design/artifacts/{id}/links",
-            get(list_links::<S>).post(create_link::<S>),
+            get(list_links).post(create_link),
         )
         .route(
             "/design/artifacts/{id}/links/{link_id}",
-            delete(delete_link::<S>),
+            delete(delete_link),
         )
-        .route("/design/links", get(bulk_links::<S>))
-        .route("/design/search", get(search::<S>))
-        .route(
-            "/design/signals",
-            get(list_signals::<S>).post(create_signal::<S>),
-        )
-        .route("/design/admin/import", post(run_import::<S>))
-        .route("/design/admin/prune", post(prune::<S>))
-        .route("/design/admin/storage", get(storage::<S>))
-        .route("/design/admin/auto-tidy", put(set_auto_tidy::<S>))
-        .merge(crate::brand::http::routes::<S>())
-        .merge(crate::comments::http::routes::<S>())
-        .merge(crate::site::http::routes::<S>())
+        .route("/design/links", get(bulk_links))
+        .route("/design/search", get(search))
+        .route("/design/signals", get(list_signals).post(create_signal))
+        .route("/design/admin/import", post(run_import))
+        .route("/design/admin/prune", post(prune))
+        .route("/design/admin/storage", get(storage))
+        .route("/design/admin/auto-tidy", put(set_auto_tidy))
+        .merge(crate::brand::http::routes())
+        .merge(crate::comments::http::routes())
+        .merge(crate::site::http::routes())
+        .with_state(ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -306,8 +301,8 @@ pub fn router<S: DesignCtx>() -> Router<S> {
 /// The workspaces the caller may see: `Some([ws])` when one is requested
 /// (checked), `None` for root (no filter), else every known workspace the
 /// caller is a viewer of.
-async fn visible<S: DesignCtx>(
-    ctx: &S,
+async fn visible(
+    ctx: &Arc<dyn DesignCtx>,
     svc: &DesignService,
     user: &User,
     requested: Option<&Id>,
@@ -333,8 +328,8 @@ async fn visible<S: DesignCtx>(
     Ok(Some(out))
 }
 
-async fn load_artifact<S: DesignCtx>(
-    ctx: &S,
+async fn load_artifact(
+    ctx: &Arc<dyn DesignCtx>,
     svc: &DesignService,
     user: &User,
     id: &str,
@@ -345,8 +340,8 @@ async fn load_artifact<S: DesignCtx>(
     Ok(a)
 }
 
-async fn load_project<S: DesignCtx>(
-    ctx: &S,
+async fn load_project(
+    ctx: &Arc<dyn DesignCtx>,
     svc: &DesignService,
     user: &User,
     id: &str,
@@ -470,8 +465,8 @@ fn content_response(
 // Projects
 // ---------------------------------------------------------------------------
 
-async fn list_projects<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn list_projects(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<ProjectListQuery>,
 ) -> ApiResult<Response> {
@@ -484,8 +479,8 @@ async fn list_projects<S: DesignCtx>(
     Ok(Json(projects).into_response())
 }
 
-async fn create_project<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn create_project(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<CreateProjectReq>,
 ) -> ApiResult<Response> {
@@ -529,8 +524,8 @@ async fn create_project<S: DesignCtx>(
     Ok((StatusCode::CREATED, Json(project)).into_response())
 }
 
-async fn get_project<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn get_project(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
 ) -> ApiResult<Response> {
@@ -558,8 +553,8 @@ async fn project_lock(
     crate::service::commit_lock(svc.root(), &format!("project:{id}")).await
 }
 
-async fn update_project<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn update_project(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Json(req): Json<UpdateProjectReq>,
@@ -610,8 +605,8 @@ async fn update_project<S: DesignCtx>(
 
 /// Archive (default) or, with `?hard=true` (workspace Admin), delete an EMPTY
 /// project. Artifacts are never deleted with their project.
-async fn delete_project<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn delete_project(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Query(q): Query<HardQuery>,
@@ -634,8 +629,8 @@ async fn delete_project<S: DesignCtx>(
 // Artifacts
 // ---------------------------------------------------------------------------
 
-async fn list_artifacts<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn list_artifacts(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<ArtifactQuery>,
 ) -> ApiResult<Response> {
@@ -654,8 +649,8 @@ async fn list_artifacts<S: DesignCtx>(
     Ok(resp)
 }
 
-async fn create_artifact<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn create_artifact(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<CreateArtifactReq>,
 ) -> ApiResult<Response> {
@@ -702,8 +697,8 @@ async fn create_artifact<S: DesignCtx>(
 
 /// Detail; `?content=true[&version=v3]` inlines the (text) source — what
 /// the `design_get` MCP tool reads.
-async fn get_artifact<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn get_artifact(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Query(q): Query<DetailQuery>,
@@ -717,8 +712,8 @@ async fn get_artifact<S: DesignCtx>(
     Ok(Json(detail).into_response())
 }
 
-async fn update_artifact<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn update_artifact(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Json(req): Json<UpdateArtifactReq>,
@@ -732,8 +727,8 @@ async fn update_artifact<S: DesignCtx>(
 /// Archive (default: status → `archived`, every version kept) or, with
 /// `?hard=true` (workspace Admin), delete the graph rows. Blobs are never
 /// deleted here (only the opt-in prune GC removes blobs).
-async fn delete_artifact<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn delete_artifact(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Query(q): Query<HardQuery>,
@@ -761,8 +756,8 @@ async fn delete_artifact<S: DesignCtx>(
 // Content + versions
 // ---------------------------------------------------------------------------
 
-async fn get_content<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn get_content(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     headers: axum::http::HeaderMap,
@@ -784,15 +779,15 @@ const CONTENT_OFF_RUNTIME_ABOVE: usize = 256 * 1024;
 
 /// Decode optional `content`/`content_b64` and run the host validator,
 /// offloading payloads above [`CONTENT_OFF_RUNTIME_ABOVE`] to the blocking pool.
-async fn decode_and_validate_opt<S: DesignCtx>(
-    ctx: &S,
+async fn decode_and_validate_opt(
+    ctx: &Arc<dyn DesignCtx>,
     format: &str,
     content: Option<String>,
     content_b64: Option<String>,
 ) -> otto_core::Result<Option<Vec<u8>>> {
     let raw_len =
         content.as_ref().map_or(0, String::len) + content_b64.as_ref().map_or(0, String::len);
-    let (ctx, format) = (ctx.clone(), format.to_string());
+    let (ctx, format) = (Arc::clone(ctx), format.to_string());
     let work = move || -> otto_core::Result<Option<Vec<u8>>> {
         let Some(bytes) = decode_content(content, content_b64)? else {
             return Ok(None);
@@ -809,13 +804,13 @@ async fn decode_and_validate_opt<S: DesignCtx>(
     }
 }
 
-async fn validate_content_off_runtime<S: DesignCtx>(
-    ctx: &S,
+async fn validate_content_off_runtime(
+    ctx: &Arc<dyn DesignCtx>,
     format: &str,
     bytes: Vec<u8>,
 ) -> otto_core::Result<Vec<u8>> {
     if bytes.len() > CONTENT_OFF_RUNTIME_ABOVE {
-        let (ctx, format) = (ctx.clone(), format.to_string());
+        let (ctx, format) = (Arc::clone(ctx), format.to_string());
         tokio::task::spawn_blocking(move || {
             ctx.validate_content(&format, &bytes)?;
             Ok(bytes)
@@ -831,8 +826,8 @@ async fn validate_content_off_runtime<S: DesignCtx>(
 /// `Json<ContentPutReq>` + `decode_content` + the host validator, off the
 /// runtime for big bodies. Same contract as axum's extractor: 415 without a
 /// JSON content type, 400 on a malformed body.
-async fn content_put_body<S: DesignCtx>(
-    ctx: &S,
+async fn content_put_body(
+    ctx: &Arc<dyn DesignCtx>,
     format: &str,
     headers: &axum::http::HeaderMap,
     body: axum::body::Bytes,
@@ -852,7 +847,7 @@ async fn content_put_body<S: DesignCtx>(
         )));
     }
     let big = body.len() > CONTENT_OFF_RUNTIME_ABOVE;
-    let (ctx, format) = (ctx.clone(), format.to_string());
+    let (ctx, format) = (Arc::clone(ctx), format.to_string());
     let work = move || -> otto_core::Result<(ContentPutReq, Vec<u8>)> {
         let mut req: ContentPutReq = serde_json::from_slice(&body)
             .map_err(|e| Error::Invalid(format!("invalid JSON body: {e}")))?;
@@ -871,8 +866,8 @@ async fn content_put_body<S: DesignCtx>(
     Ok(out?)
 }
 
-async fn put_content<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn put_content(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     headers: axum::http::HeaderMap,
@@ -916,8 +911,8 @@ struct ThumbQuery {
     v: Option<String>,
 }
 
-async fn get_thumbnail<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn get_thumbnail(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Query(q): Query<ThumbQuery>,
@@ -952,8 +947,8 @@ async fn get_thumbnail<S: DesignCtx>(
 /// Store the thumbnail the UI rendered: the raw PNG / WebP bytes as the body
 /// (any `Content-Type`; the bytes are sniffed). Editor-gated; never bumps
 /// `updated_at` (see `DesignService::set_thumbnail`).
-async fn put_thumbnail<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn put_thumbnail(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     body: axum::body::Bytes,
@@ -964,8 +959,8 @@ async fn put_thumbnail<S: DesignCtx>(
     Ok(Json(updated).into_response())
 }
 
-async fn list_versions<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn list_versions(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Query(q): Query<VersionListQuery>,
@@ -991,8 +986,8 @@ async fn list_versions<S: DesignCtx>(
 }
 
 /// Named commit: `content`/`content_b64` if sent, else the working copy.
-async fn commit_version<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn commit_version(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Json(req): Json<CommitReq>,
@@ -1022,8 +1017,8 @@ async fn commit_version<S: DesignCtx>(
     Ok((StatusCode::CREATED, Json(saved)).into_response())
 }
 
-async fn version_content<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn version_content(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(VersionPath { id, v }): Path<VersionPath>,
     headers: axum::http::HeaderMap,
@@ -1041,8 +1036,8 @@ async fn version_content<S: DesignCtx>(
 
 /// Restore an older version as a new `restore` head, server-side (the bytes
 /// never round-trip through the client). `base_version` guards like a PUT.
-async fn restore_version<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn restore_version(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(VersionPath { id, v }): Path<VersionPath>,
     Json(req): Json<RestoreReq>,
@@ -1063,8 +1058,8 @@ async fn restore_version<S: DesignCtx>(
     Ok(Json(saved).into_response())
 }
 
-async fn approve<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn approve(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Json(req): Json<ApproveReq>,
@@ -1080,8 +1075,8 @@ async fn approve<S: DesignCtx>(
 /// "Edit here": the Hall takes over a mirrored artifact (`meta.adopted`);
 /// the write routes stop answering 409 `mirrored` for it and a changed
 /// source lands as a side version from then on. Idempotent.
-async fn adopt<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn adopt(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
 ) -> ApiResult<Response> {
@@ -1095,8 +1090,8 @@ async fn adopt<S: DesignCtx>(
 // Links
 // ---------------------------------------------------------------------------
 
-async fn list_links<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn list_links(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Query(q): Query<LinksQuery>,
@@ -1157,8 +1152,8 @@ async fn list_links<S: DesignCtx>(
 /// design strip). Ids the caller can't view — or that don't exist — are
 /// skipped, never an error; `artifacts` holds the other ends the caller may
 /// view (not the requested ones).
-async fn bulk_links<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn bulk_links(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<BulkLinksQuery>,
 ) -> ApiResult<Response> {
@@ -1224,8 +1219,8 @@ async fn bulk_links<S: DesignCtx>(
 }
 
 /// Workspace-viewer check memoized per call.
-async fn can_view<S: DesignCtx>(
-    ctx: &S,
+async fn can_view(
+    ctx: &Arc<dyn DesignCtx>,
     user: &User,
     workspace_id: &Id,
     cache: &mut HashMap<Id, bool>,
@@ -1242,8 +1237,8 @@ async fn can_view<S: DesignCtx>(
     ok
 }
 
-async fn create_link<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn create_link(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Json(req): Json<CreateLinkReq>,
@@ -1259,8 +1254,8 @@ async fn create_link<S: DesignCtx>(
     Ok((StatusCode::CREATED, Json(link)).into_response())
 }
 
-async fn delete_link<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn delete_link(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(LinkPath { id, link_id }): Path<LinkPath>,
 ) -> ApiResult<Response> {
@@ -1274,8 +1269,8 @@ async fn delete_link<S: DesignCtx>(
 // Search (the References drawer)
 // ---------------------------------------------------------------------------
 
-async fn search<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn search(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<ArtifactQuery>,
 ) -> ApiResult<Response> {
@@ -1305,8 +1300,8 @@ async fn search<S: DesignCtx>(
 // Signals
 // ---------------------------------------------------------------------------
 
-async fn list_signals<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn list_signals(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<SignalListQuery>,
 ) -> ApiResult<Response> {
@@ -1332,8 +1327,8 @@ async fn list_signals<S: DesignCtx>(
     Ok(Json(signals).into_response())
 }
 
-async fn create_signal<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn create_signal(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<SignalReq>,
 ) -> ApiResult<Response> {
@@ -1348,8 +1343,8 @@ async fn create_signal<S: DesignCtx>(
 // ---------------------------------------------------------------------------
 
 /// Re-run the idempotent legacy import now (it also runs at startup).
-async fn run_import<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn run_import(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
 ) -> ApiResult<Response> {
     let svc = ctx.design();
@@ -1359,8 +1354,8 @@ async fn run_import<S: DesignCtx>(
 
 /// Opt-in retention: dry run unless `apply: true`. One artifact needs
 /// workspace Admin on it; the whole library needs root.
-async fn prune<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn prune(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<PruneReq>,
 ) -> ApiResult<Response> {
@@ -1389,8 +1384,8 @@ async fn prune<S: DesignCtx>(
 
 /// Storage gauge: blob files/bytes on disk, version rows/bytes, and the
 /// scheduled retention pass (Design:Admin via the policy table; root only).
-async fn storage<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn storage(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Response> {
     if !user.is_root {
@@ -1404,8 +1399,8 @@ async fn storage<S: DesignCtx>(
 /// Flip the Settings → Design Hall auto-tidy toggle (root only, like the
 /// gauge). Opt-in: nothing is deleted until a person turns it on. Returns the
 /// refreshed gauge.
-async fn set_auto_tidy<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn set_auto_tidy(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<AutoTidyReq>,
 ) -> ApiResult<Response> {
@@ -1485,9 +1480,7 @@ mod tests {
             disabled: false,
             created_at: chrono::Utc::now(),
         };
-        let r = router::<TestCtx>()
-            .with_state(ctx.clone())
-            .layer(Extension(AuthUser(user)));
+        let r = router(Arc::new(ctx.clone())).layer(Extension(AuthUser(user)));
         (r, ctx)
     }
 

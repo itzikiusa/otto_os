@@ -34,6 +34,8 @@ mod toolchains_env;
 #[path = "http/tree_watch.rs"]
 mod tree_watch;
 
+use std::sync::Arc;
+
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -142,248 +144,206 @@ impl IntoResponse for ApiErr {
 pub(crate) type ApiResult<T> = std::result::Result<T, ApiErr>;
 
 /// Protected `/ide/*` REST & SSE routes (nested under `/api/v1`).
-pub fn api_router<S: IdeCtx>() -> Router<S> {
+pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
     // A + A2 carry whole editor buffers (`content` on save, replace, gutter,
     // format, diagnostics, hover, definition, completion, code actions,
     // history snapshot): one bounded limit for the group.
     let buffer_routes = Router::new()
         // A. Target Filesystem, Search, Gutter, Completion & Extended LSP
-        .route("/ide/fs/tree", get(fs_tree::<S>))
-        .route(
-            "/ide/fs/file",
-            get(fs_read_file::<S>).put(fs_write_file::<S>),
-        )
-        .route("/ide/fs/git-base", get(fs_git_base::<S>))
-        .route("/ide/fs/mutate", post(fs_mutate::<S>))
-        .route("/ide/fs/watch", post(tree_watch::fs_watch::<S>))
-        .route("/ide/fs/complete", post(fs_complete::<S>))
-        .route("/ide/search", post(search_workspace::<S>))
-        .route("/ide/replace", post(replace_workspace::<S>))
-        .route("/ide/gutter", post(detect_gutter::<S>))
-        .route("/ide/lsp/status", get(lsp_status::<S>))
-        .route("/ide/lsp/symbols", post(lsp_symbols::<S>))
-        .route("/ide/lsp/definition", post(lsp_definition::<S>))
-        .route("/ide/lsp/implementation", post(lsp_implementation::<S>))
-        .route("/ide/lsp/references", post(lsp_references::<S>))
-        .route("/ide/lsp/rename", post(lsp_rename::<S>))
-        .route("/ide/lsp/format", post(lsp_format::<S>))
-        .route("/ide/lsp/code-actions", post(lsp_code_actions::<S>))
-        .route("/ide/lsp/diagnostics", post(lsp_diagnostics::<S>))
-        .route("/ide/lsp/hover", post(lsp_hover::<S>))
+        .route("/ide/fs/tree", get(fs_tree))
+        .route("/ide/fs/file", get(fs_read_file).put(fs_write_file))
+        .route("/ide/fs/git-base", get(fs_git_base))
+        .route("/ide/fs/mutate", post(fs_mutate))
+        .route("/ide/fs/watch", post(tree_watch::fs_watch))
+        .route("/ide/fs/complete", post(fs_complete))
+        .route("/ide/search", post(search_workspace))
+        .route("/ide/replace", post(replace_workspace))
+        .route("/ide/gutter", post(detect_gutter))
+        .route("/ide/lsp/status", get(lsp_status))
+        .route("/ide/lsp/symbols", post(lsp_symbols))
+        .route("/ide/lsp/definition", post(lsp_definition))
+        .route("/ide/lsp/implementation", post(lsp_implementation))
+        .route("/ide/lsp/references", post(lsp_references))
+        .route("/ide/lsp/rename", post(lsp_rename))
+        .route("/ide/lsp/format", post(lsp_format))
+        .route("/ide/lsp/code-actions", post(lsp_code_actions))
+        .route("/ide/lsp/diagnostics", post(lsp_diagnostics))
+        .route("/ide/lsp/hover", post(lsp_hover))
         // A2. Backend Local History & Deleted-File Recovery
-        .route("/ide/history/list", get(history_list::<S>))
-        .route("/ide/history/entry", get(history_entry::<S>))
-        .route("/ide/history/restore", post(history_restore::<S>))
-        .route("/ide/history/snapshot", post(history_snapshot::<S>))
+        .route("/ide/history/list", get(history_list))
+        .route("/ide/history/entry", get(history_entry))
+        .route("/ide/history/restore", post(history_restore))
+        .route("/ide/history/snapshot", post(history_snapshot))
         .layer(buffer_body());
-    buffer_routes.merge(
-        Router::new()
-            // B. OS/Arch Toolchains, Detected SDKs, Custom Local SDKs & SDK Downloader
-            .route("/ide/toolchains", get(list_toolchains::<S>))
-            .route("/ide/toolchains/install", post(install_toolchain::<S>))
-            .route(
-                "/ide/toolchains/local",
-                post(register_local_sdk::<S>).delete(delete_local_sdk::<S>),
-            )
-            .route("/ide/toolchains/jobs/{job_id}", get(get_toolchain_job::<S>))
-            .route(
-                "/ide/toolchains/python-venv",
-                post(toolchain_python_venv::<S>),
-            )
-            // C. Shell Env, Named Projects, Dependencies, Build Tools & Run Configs
-            .route("/ide/shell-env", get(get_shell_env::<S>))
-            .route("/ide/shell-env/reload", post(reload_shell_env::<S>))
-            .route(
-                "/ide/projects",
-                get(list_projects::<S>).post(upsert_project::<S>),
-            )
-            .route("/ide/projects/{id}", delete(delete_project::<S>))
-            .route(
-                "/ide/projects/{id}/security",
-                get(security::project::<S>).put(security::configure::<S>),
-            )
-            .route(
-                "/ide/projects/{id}/security/scans",
-                post(security::start::<S>),
-            )
-            .route(
-                "/ide/projects/{id}/security/scans/{scan_id}",
-                get(security::detail::<S>).delete(security::cancel::<S>),
-            )
-            .route(
-                "/ide/projects/{id}/security/manage",
-                post(security::manage::<S>).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
-            )
-            .route(
-                "/ide/projects/{id}/security/scans/{scan_id}/sarif",
-                get(security::export::<S>),
-            )
-            .route(
-                "/ide/projects/{id}/security/dast",
-                get(security_dast::config::<S>)
-                    .put(security_dast::confirm::<S>)
-                    .delete(security_dast::revoke::<S>),
-            )
-            .route(
-                "/ide/projects/{id}/security/dast/run",
-                post(security_dast::start::<S>),
-            )
-            .route(
-                "/ide/projects/{id}/security/dast/schedule",
-                put(security_active::allow::<S>).delete(security_active::revoke::<S>),
-            )
-            .route("/ide/projects/scan-repos", post(scan_repos::<S>))
-            .route(
-                "/ide/projects/folders",
-                post(add_project_folder::<S>).delete(remove_project_folder::<S>),
-            )
-            .route(
-                "/ide/projects/folders/bulk",
-                post(add_project_folders_bulk::<S>),
-            )
-            .route("/ide/deps/inspect", post(deps_inspect::<S>))
-            .route("/ide/deps/action", post(deps_action::<S>))
-            .route("/ide/build-tools/model", post(build_tools_model::<S>))
-            .route("/ide/spring/actuator", post(spring_actuator::<S>))
-            .route(
-                "/ide/spring/devtools-restart",
-                post(spring_devtools_restart::<S>),
-            )
-            .route(
-                "/ide/environments",
-                get(get_environments::<S>).put(put_environments::<S>),
-            )
-            .route(
-                "/ide/environments/python-venv",
-                post(create_python_venv::<S>),
-            )
-            .route(
-                "/ide/environments/bridge-test",
-                post(test_network_bridge::<S>),
-            )
-            .route(
-                "/ide/run-configs",
-                get(list_run_configs::<S>).post(upsert_run_config::<S>),
-            )
-            .route("/ide/run-configs/{id}", delete(delete_run_config::<S>))
-            .route("/ide/runs", post(start_run::<S>))
-            .route("/ide/runs/{run_id}", get(get_run::<S>))
-            .route("/ide/runs/{run_id}/events", get(stream_run_events::<S>))
-            .route("/ide/runs/{run_id}/stop", post(stop_run::<S>))
-            .route("/ide/runs/{run_id}/coverage", get(get_run_coverage::<S>))
-            .route("/ide/runs/{run_id}/history", get(get_run_history::<S>))
-            // C2. Jupyter / Python Notebooks
-            .route("/ide/notebooks/kernels", post(notebook_kernels::<S>))
-            .route("/ide/notebooks/execute", post(notebook_execute::<S>))
-            .route("/ide/notebooks/interrupt", post(notebook_interrupt::<S>))
-            .route("/ide/notebooks/restart", post(notebook_restart::<S>))
-            .route("/ide/notebooks/variables", post(notebook_variables::<S>))
-            .route("/ide/notebooks/shutdown", post(notebook_shutdown::<S>))
-            .route("/ide/notebooks/input", post(notebook_input::<S>))
-            .route("/ide/notebooks/stream", get(notebook_stream::<S>))
-            // D. Full DAP Debugger Engine
-            .route(
-                "/ide/debug/sessions",
-                get(list_debug_sessions::<S>).post(start_debug_session::<S>),
-            )
-            .route("/ide/debug/sessions/{id}", get(get_debug_session::<S>))
-            .route(
-                "/ide/debug/sessions/{id}/events",
-                get(stream_debug_events::<S>),
-            )
-            .route(
-                "/ide/debug/sessions/{id}/breakpoints",
-                put(set_debug_breakpoints::<S>),
-            )
-            .route("/ide/debug/sessions/{id}/command", post(debug_command::<S>))
-            .route(
-                "/ide/debug/sessions/{id}/variables",
-                post(debug_variables::<S>),
-            )
-            .route(
-                "/ide/debug/sessions/{id}/evaluate",
-                post(debug_evaluate::<S>),
-            )
-            .route(
-                "/ide/debug/sessions/{id}/set-variable",
-                post(debug_set_variable::<S>),
-            )
-            .route("/ide/debug/sessions/{id}/port", get(debug_port::<S>))
-            .route(
-                "/ide/debug/sessions/{id}/memory",
-                post(debug_read_memory::<S>),
-            )
-            .route(
-                "/ide/debug/sessions/{id}/disassemble",
-                post(debug_disassemble::<S>),
-            )
-            .route("/ide/debug/processes", get(debug_processes))
-            .route("/ide/debug/unity/instances", post(unity_instances::<S>))
-            // E. "Share with Friends" Host Routes
-            .route(
-                "/ide/collab/rooms",
-                get(list_collab_rooms::<S>).post(create_collab_room::<S>),
-            )
-            .route(
-                "/ide/collab/rooms/{room_id}/role",
-                post(set_collab_role::<S>),
-            )
-            .route(
-                "/ide/collab/rooms/{room_id}",
-                delete(close_collab_room::<S>),
-            )
-            // F. Runtime IDE Plugins
-            .route("/ide/plugins", get(list_plugins::<S>))
-            .route("/ide/plugins/install", post(install_plugin::<S>))
-            .route("/ide/plugins/{slug}/toggle", post(toggle_plugin::<S>))
-            .route("/ide/plugins/{slug}", delete(uninstall_plugin::<S>))
-            // G. Live Database Watch & Component-Test Watcher
-            .route("/ide/db-watch/detect", post(db_watch_detect::<S>))
-            .route("/ide/db-watch/objects", post(db_watch_objects::<S>))
-            .route(
-                "/ide/db-watch/watches",
-                post(db_watch_start::<S>).get(db_watch_list::<S>),
-            )
-            .route(
-                "/ide/db-watch/watches/{id}",
-                get(db_watch_read::<S>)
-                    .patch(db_watch_update::<S>)
-                    .delete(db_watch_delete::<S>),
-            )
-            .route(
-                "/ide/db-watch/watches/{id}/snapshot",
-                post(db_watch_snapshot_now::<S>),
-            ),
-    )
+    buffer_routes
+        .merge(
+            Router::new()
+                // B. OS/Arch Toolchains, Detected SDKs, Custom Local SDKs & SDK Downloader
+                .route("/ide/toolchains", get(list_toolchains))
+                .route("/ide/toolchains/install", post(install_toolchain))
+                .route(
+                    "/ide/toolchains/local",
+                    post(register_local_sdk).delete(delete_local_sdk),
+                )
+                .route("/ide/toolchains/jobs/{job_id}", get(get_toolchain_job))
+                .route("/ide/toolchains/python-venv", post(toolchain_python_venv))
+                // C. Shell Env, Named Projects, Dependencies, Build Tools & Run Configs
+                .route("/ide/shell-env", get(get_shell_env))
+                .route("/ide/shell-env/reload", post(reload_shell_env))
+                .route("/ide/projects", get(list_projects).post(upsert_project))
+                .route("/ide/projects/{id}", delete(delete_project))
+                .route(
+                    "/ide/projects/{id}/security",
+                    get(security::project).put(security::configure),
+                )
+                .route("/ide/projects/{id}/security/scans", post(security::start))
+                .route(
+                    "/ide/projects/{id}/security/scans/{scan_id}",
+                    get(security::detail).delete(security::cancel),
+                )
+                .route(
+                    "/ide/projects/{id}/security/manage",
+                    post(security::manage).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+                )
+                .route(
+                    "/ide/projects/{id}/security/scans/{scan_id}/sarif",
+                    get(security::export),
+                )
+                .route(
+                    "/ide/projects/{id}/security/dast",
+                    get(security_dast::config)
+                        .put(security_dast::confirm)
+                        .delete(security_dast::revoke),
+                )
+                .route(
+                    "/ide/projects/{id}/security/dast/run",
+                    post(security_dast::start),
+                )
+                .route(
+                    "/ide/projects/{id}/security/dast/schedule",
+                    put(security_active::allow).delete(security_active::revoke),
+                )
+                .route("/ide/projects/scan-repos", post(scan_repos))
+                .route(
+                    "/ide/projects/folders",
+                    post(add_project_folder).delete(remove_project_folder),
+                )
+                .route("/ide/projects/folders/bulk", post(add_project_folders_bulk))
+                .route("/ide/deps/inspect", post(deps_inspect))
+                .route("/ide/deps/action", post(deps_action))
+                .route("/ide/build-tools/model", post(build_tools_model))
+                .route("/ide/spring/actuator", post(spring_actuator))
+                .route(
+                    "/ide/spring/devtools-restart",
+                    post(spring_devtools_restart),
+                )
+                .route(
+                    "/ide/environments",
+                    get(get_environments).put(put_environments),
+                )
+                .route("/ide/environments/python-venv", post(create_python_venv))
+                .route("/ide/environments/bridge-test", post(test_network_bridge))
+                .route(
+                    "/ide/run-configs",
+                    get(list_run_configs).post(upsert_run_config),
+                )
+                .route("/ide/run-configs/{id}", delete(delete_run_config))
+                .route("/ide/runs", post(start_run))
+                .route("/ide/runs/{run_id}", get(get_run))
+                .route("/ide/runs/{run_id}/events", get(stream_run_events))
+                .route("/ide/runs/{run_id}/stop", post(stop_run))
+                .route("/ide/runs/{run_id}/coverage", get(get_run_coverage))
+                .route("/ide/runs/{run_id}/history", get(get_run_history))
+                // C2. Jupyter / Python Notebooks
+                .route("/ide/notebooks/kernels", post(notebook_kernels))
+                .route("/ide/notebooks/execute", post(notebook_execute))
+                .route("/ide/notebooks/interrupt", post(notebook_interrupt))
+                .route("/ide/notebooks/restart", post(notebook_restart))
+                .route("/ide/notebooks/variables", post(notebook_variables))
+                .route("/ide/notebooks/shutdown", post(notebook_shutdown))
+                .route("/ide/notebooks/input", post(notebook_input))
+                .route("/ide/notebooks/stream", get(notebook_stream))
+                // D. Full DAP Debugger Engine
+                .route(
+                    "/ide/debug/sessions",
+                    get(list_debug_sessions).post(start_debug_session),
+                )
+                .route("/ide/debug/sessions/{id}", get(get_debug_session))
+                .route("/ide/debug/sessions/{id}/events", get(stream_debug_events))
+                .route(
+                    "/ide/debug/sessions/{id}/breakpoints",
+                    put(set_debug_breakpoints),
+                )
+                .route("/ide/debug/sessions/{id}/command", post(debug_command))
+                .route("/ide/debug/sessions/{id}/variables", post(debug_variables))
+                .route("/ide/debug/sessions/{id}/evaluate", post(debug_evaluate))
+                .route(
+                    "/ide/debug/sessions/{id}/set-variable",
+                    post(debug_set_variable),
+                )
+                .route("/ide/debug/sessions/{id}/port", get(debug_port))
+                .route("/ide/debug/sessions/{id}/memory", post(debug_read_memory))
+                .route(
+                    "/ide/debug/sessions/{id}/disassemble",
+                    post(debug_disassemble),
+                )
+                .route("/ide/debug/processes", get(debug_processes))
+                .route("/ide/debug/unity/instances", post(unity_instances))
+                // E. "Share with Friends" Host Routes
+                .route(
+                    "/ide/collab/rooms",
+                    get(list_collab_rooms).post(create_collab_room),
+                )
+                .route("/ide/collab/rooms/{room_id}/role", post(set_collab_role))
+                .route("/ide/collab/rooms/{room_id}", delete(close_collab_room))
+                // F. Runtime IDE Plugins
+                .route("/ide/plugins", get(list_plugins))
+                .route("/ide/plugins/install", post(install_plugin))
+                .route("/ide/plugins/{slug}/toggle", post(toggle_plugin))
+                .route("/ide/plugins/{slug}", delete(uninstall_plugin))
+                // G. Live Database Watch & Component-Test Watcher
+                .route("/ide/db-watch/detect", post(db_watch_detect))
+                .route("/ide/db-watch/objects", post(db_watch_objects))
+                .route(
+                    "/ide/db-watch/watches",
+                    post(db_watch_start).get(db_watch_list),
+                )
+                .route(
+                    "/ide/db-watch/watches/{id}",
+                    get(db_watch_read)
+                        .patch(db_watch_update)
+                        .delete(db_watch_delete),
+                )
+                .route(
+                    "/ide/db-watch/watches/{id}/snapshot",
+                    post(db_watch_snapshot_now),
+                ),
+        )
+        .with_state(ctx)
 }
 
 /// Public capability-token `/ide/collab/guest/*` routes (nested under `/api/v1`).
-pub fn public_router<S: IdeCtx>() -> Router<S> {
+pub fn public_router(ctx: Arc<dyn IdeCtx>) -> Router {
     Router::new()
-        .route(
-            "/ide/collab/guest/{room_id}/join",
-            post(collab_guest_join::<S>),
-        )
-        .route(
-            "/ide/collab/guest/{room_id}/state",
-            get(collab_guest_state::<S>),
-        )
+        .route("/ide/collab/guest/{room_id}/join", post(collab_guest_join))
+        .route("/ide/collab/guest/{room_id}/state", get(collab_guest_state))
         .route(
             "/ide/collab/guest/{room_id}/events",
-            get(collab_guest_events::<S>),
+            get(collab_guest_events),
         )
         .route(
             "/ide/collab/guest/{room_id}/cursor",
-            post(collab_guest_cursor::<S>),
+            post(collab_guest_cursor),
         )
         .route(
             "/ide/collab/guest/{room_id}/edit",
-            post(collab_guest_edit::<S>).layer(buffer_body()),
+            post(collab_guest_edit).layer(buffer_body()),
         )
         .route(
             "/ide/collab/guest/{room_id}/debug-action",
-            post(collab_guest_debug_action::<S>),
+            post(collab_guest_debug_action),
         )
+        .with_state(ctx)
 }
 
 /// One `paths` folder of a tree read: its listing, or nothing when it failed (any error).
@@ -397,8 +357,8 @@ fn extra_listing(path: String, listing: Result<IdeFsTreeResp>) -> Option<IdeFsTr
 /// Most folders one tree read lists (`paths`); the UI sends at most this many per call.
 const MAX_TREE_PATHS: usize = 200;
 
-async fn fs_tree<S: IdeCtx>(
-    State(ctx): State<S>,
+async fn fs_tree(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<IdeFsTreeQuery>,
 ) -> ApiResult<Json<IdeFsTreeResp>> {
@@ -455,8 +415,8 @@ async fn fs_tree<S: IdeCtx>(
     .await
 }
 
-async fn fs_read_file<S: IdeCtx>(
-    State(ctx): State<S>,
+async fn fs_read_file(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<IdeFileQuery>,
 ) -> ApiResult<Json<IdeFileReadResp>> {
@@ -471,8 +431,8 @@ async fn fs_read_file<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-async fn fs_git_base<S: IdeCtx>(
-    State(ctx): State<S>,
+async fn fs_git_base(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<IdeGitBaseQuery>,
 ) -> ApiResult<Json<IdeGitBaseResp>> {
@@ -482,8 +442,8 @@ async fn fs_git_base<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-async fn fs_write_file<S: IdeCtx>(
-    State(ctx): State<S>,
+async fn fs_write_file(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeFileWriteReq>,
 ) -> ApiResult<Json<IdeFileWriteResp>> {
@@ -516,8 +476,8 @@ async fn fs_write_file<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-async fn fs_mutate<S: IdeCtx>(
-    State(ctx): State<S>,
+async fn fs_mutate(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeFsMutateReq>,
 ) -> ApiResult<Json<IdeFsMutateResp>> {
@@ -550,8 +510,8 @@ async fn fs_mutate<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-async fn search_workspace<S: IdeCtx>(
-    State(ctx): State<S>,
+async fn search_workspace(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeSearchReq>,
 ) -> ApiResult<Json<IdeSearchResp>> {
@@ -563,8 +523,8 @@ async fn search_workspace<S: IdeCtx>(
     .await
 }
 
-async fn replace_workspace<S: IdeCtx>(
-    State(ctx): State<S>,
+async fn replace_workspace(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeReplaceReq>,
 ) -> ApiResult<Json<IdeReplaceResp>> {
@@ -580,8 +540,8 @@ async fn replace_workspace<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-async fn detect_gutter<S: IdeCtx>(
-    State(ctx): State<S>,
+async fn detect_gutter(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeGutterReq>,
 ) -> ApiResult<Json<IdeGutterResp>> {

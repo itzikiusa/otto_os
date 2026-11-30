@@ -29,7 +29,6 @@
 //!
 //! Sounds and music: `/product/audio/*` in [`crate::audio::http`].
 
-use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -57,7 +56,7 @@ use crate::types::{
 /// Allow base64-encoded reference images (up to 12 MB raw ≈ 16 MB base64) + multi-modal controls.
 const JOB_BODY_LIMIT: usize = 24 * 1024 * 1024;
 
-pub trait MediaCtx: Clone + Send + Sync + 'static {
+pub trait MediaCtx: Send + Sync + 'static {
     fn media(&self) -> &Arc<MediaService>;
     fn design(&self) -> DesignService;
     fn roles(&self) -> &Arc<dyn RoleChecker>;
@@ -67,12 +66,35 @@ pub trait MediaCtx: Clone + Send + Sync + 'static {
     /// workspace default agent, the provider's default model, the model's
     /// default effort); a pick a session could not run is `Invalid` (the
     /// host: `productions::agent::agent_planner` on its sessions).
-    fn production_planner(
-        &self,
-        ws: &Workspace,
-        user: &User,
-        pick: &AgentPick,
-    ) -> impl Future<Output = otto_core::Result<Arc<dyn ProductionPlanner>>> + Send;
+    fn production_planner<'a>(
+        &'a self,
+        ws: &'a Workspace,
+        user: &'a User,
+        pick: &'a AgentPick,
+    ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<Arc<dyn ProductionPlanner>>>;
+}
+
+impl MediaCtx for Arc<dyn MediaCtx> {
+    fn media(&self) -> &Arc<MediaService> {
+        (**self).media()
+    }
+    fn design(&self) -> DesignService {
+        (**self).design()
+    }
+    fn roles(&self) -> &Arc<dyn RoleChecker> {
+        (**self).roles()
+    }
+    fn workspaces(&self) -> &WorkspacesRepo {
+        (**self).workspaces()
+    }
+    fn production_planner<'a>(
+        &'a self,
+        ws: &'a Workspace,
+        user: &'a User,
+        pick: &'a AgentPick,
+    ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<Arc<dyn ProductionPlanner>>> {
+        (**self).production_planner(ws, user, pick)
+    }
 }
 
 pub(crate) struct MediaErr(Error);
@@ -119,7 +141,7 @@ fn deny_if_agent(action: &str) -> Result<(), MediaErr> {
     Ok(())
 }
 
-async fn workspace_root_of<S: MediaCtx>(ctx: &S, workspace_id: &Id) -> ApiResult<PathBuf> {
+async fn workspace_root_of(ctx: &dyn MediaCtx, workspace_id: &Id) -> ApiResult<PathBuf> {
     let ws = ctx.workspaces().get(workspace_id).await?;
     if ws.root_path.trim().is_empty() {
         return Err(Error::Invalid(format!(
@@ -160,84 +182,73 @@ struct ClipsQuery {
     limit: Option<i64>,
 }
 
-pub fn api_router<S: MediaCtx>() -> Router<S> {
+pub fn api_router(ctx: Arc<dyn MediaCtx>) -> Router {
     Router::new()
         // ── 3D Providers & Presets ──────────────────────────────────────────
         .route(
             "/design/3d/providers",
-            get(list_3d_providers::<S>).post(create_3d_provider::<S>),
+            get(list_3d_providers).post(create_3d_provider),
         )
         .route(
             "/design/3d/providers/{id}",
-            patch(update_3d_provider::<S>).delete(delete_3d_provider::<S>),
+            patch(update_3d_provider).delete(delete_3d_provider),
         )
-        .route(
-            "/design/3d/providers/{id}/test",
-            post(test_3d_provider::<S>),
-        )
+        .route("/design/3d/providers/{id}/test", post(test_3d_provider))
         .route("/design/3d/presets", get(list_3d_presets))
         // ── 3D Jobs & Artifact Workspace Export ─────────────────────────────
         .route(
             "/design/3d/jobs",
-            get(list_3d_jobs::<S>)
-                .post(start_3d_job::<S>)
+            get(list_3d_jobs)
+                .post(start_3d_job)
                 .layer(DefaultBodyLimit::max(JOB_BODY_LIMIT)),
         )
-        .route("/design/3d/jobs/{id}", get(get_3d_job::<S>))
-        .route("/design/3d/jobs/{id}/cancel", post(cancel_3d_job::<S>))
+        .route("/design/3d/jobs/{id}", get(get_3d_job))
+        .route("/design/3d/jobs/{id}/cancel", post(cancel_3d_job))
         .route(
             "/design/3d/artifacts/{id}/export-workspace",
-            post(export_3d_artifact::<S>),
+            post(export_3d_artifact),
         )
         // ── TTS Providers, Voices, Synthesis & Clips ────────────────────────
         .route(
             "/product/tts/providers",
-            get(list_tts_providers::<S>).post(create_tts_provider::<S>),
+            get(list_tts_providers).post(create_tts_provider),
         )
         .route(
             "/product/tts/providers/{id}",
-            patch(update_tts_provider::<S>).delete(delete_tts_provider::<S>),
+            patch(update_tts_provider).delete(delete_tts_provider),
         )
-        .route(
-            "/product/tts/providers/{id}/test",
-            post(test_tts_provider::<S>),
-        )
-        .route(
-            "/product/tts/providers/{id}/voices",
-            get(list_tts_voices::<S>),
-        )
-        .route("/product/tts/synthesize", post(synthesize_tts::<S>))
-        .route("/product/tts/clips", get(list_tts_clips::<S>))
+        .route("/product/tts/providers/{id}/test", post(test_tts_provider))
+        .route("/product/tts/providers/{id}/voices", get(list_tts_voices))
+        .route("/product/tts/synthesize", post(synthesize_tts))
+        .route("/product/tts/clips", get(list_tts_clips))
         .route(
             "/product/tts/clips/{id}",
-            get(get_tts_clip::<S>).delete(delete_tts_clip::<S>),
+            get(get_tts_clip).delete(delete_tts_clip),
         )
-        .route(
-            "/product/tts/clips/{id}/audio",
-            get(serve_tts_clip_audio::<S>),
-        )
+        .route("/product/tts/clips/{id}/audio", get(serve_tts_clip_audio))
         .route(
             "/product/tts/clips/{id}/export-workspace",
-            post(export_tts_clip::<S>),
+            post(export_tts_clip),
         )
-        .merge(crate::productions::http::router::<S>())
-        .merge(crate::audio::http::router::<S>())
+        .merge(crate::productions::http::router())
+        .merge(crate::audio::http::router())
+        .with_state(ctx)
 }
 
 // ---------------------------------------------------------------------------
 // 3D Provider Handlers
 // ---------------------------------------------------------------------------
 
-async fn list_3d_providers<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn list_3d_providers(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
 ) -> ApiResult<Response> {
     let list = ctx.media().list_3d_providers().await?;
     Ok(Json(list).into_response())
 }
 
-async fn create_3d_provider<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn create_3d_provider(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
     Json(req): Json<CreateMedia3dProviderReq>,
 ) -> ApiResult<Response> {
@@ -246,8 +257,8 @@ async fn create_3d_provider<S: MediaCtx>(
     Ok((StatusCode::CREATED, Json(p)).into_response())
 }
 
-async fn update_3d_provider<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn update_3d_provider(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Json(req): Json<UpdateMedia3dProviderReq>,
@@ -257,8 +268,8 @@ async fn update_3d_provider<S: MediaCtx>(
     Ok(Json(p).into_response())
 }
 
-async fn delete_3d_provider<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn delete_3d_provider(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
 ) -> ApiResult<Response> {
@@ -267,8 +278,8 @@ async fn delete_3d_provider<S: MediaCtx>(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn test_3d_provider<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn test_3d_provider(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
 ) -> ApiResult<Response> {
@@ -285,8 +296,8 @@ async fn list_3d_presets(Extension(AuthUser(_user)): Extension<AuthUser>) -> Res
 // 3D Jobs & Workspace Export Handlers
 // ---------------------------------------------------------------------------
 
-async fn start_3d_job<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn start_3d_job(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<StartMedia3dJobReq>,
 ) -> ApiResult<Response> {
@@ -302,8 +313,8 @@ async fn start_3d_job<S: MediaCtx>(
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
 
-async fn list_3d_jobs<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn list_3d_jobs(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<JobsQuery>,
 ) -> ApiResult<Response> {
@@ -348,8 +359,8 @@ async fn list_3d_jobs<S: MediaCtx>(
     Ok(Json(visible).into_response())
 }
 
-async fn get_3d_job<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn get_3d_job(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
 ) -> ApiResult<Response> {
@@ -360,8 +371,8 @@ async fn get_3d_job<S: MediaCtx>(
     Ok(Json(job).into_response())
 }
 
-async fn cancel_3d_job<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn cancel_3d_job(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
 ) -> ApiResult<Response> {
@@ -373,8 +384,8 @@ async fn cancel_3d_job<S: MediaCtx>(
     Ok(Json(updated).into_response())
 }
 
-async fn export_3d_artifact<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn export_3d_artifact(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Json(req): Json<ExportWorkspaceReq>,
@@ -401,16 +412,16 @@ async fn export_3d_artifact<S: MediaCtx>(
 // TTS Provider, Voice, Synthesis & Clip Handlers
 // ---------------------------------------------------------------------------
 
-async fn list_tts_providers<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn list_tts_providers(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
 ) -> ApiResult<Response> {
     let list = ctx.media().list_tts_providers().await?;
     Ok(Json(list).into_response())
 }
 
-async fn create_tts_provider<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn create_tts_provider(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
     Json(req): Json<CreateTtsProviderReq>,
 ) -> ApiResult<Response> {
@@ -419,8 +430,8 @@ async fn create_tts_provider<S: MediaCtx>(
     Ok((StatusCode::CREATED, Json(p)).into_response())
 }
 
-async fn update_tts_provider<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn update_tts_provider(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Json(req): Json<UpdateTtsProviderReq>,
@@ -430,8 +441,8 @@ async fn update_tts_provider<S: MediaCtx>(
     Ok(Json(p).into_response())
 }
 
-async fn delete_tts_provider<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn delete_tts_provider(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
 ) -> ApiResult<Response> {
@@ -440,8 +451,8 @@ async fn delete_tts_provider<S: MediaCtx>(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn test_tts_provider<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn test_tts_provider(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
 ) -> ApiResult<Response> {
@@ -450,8 +461,8 @@ async fn test_tts_provider<S: MediaCtx>(
     Ok(Json(res).into_response())
 }
 
-async fn list_tts_voices<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn list_tts_voices(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
 ) -> ApiResult<Response> {
@@ -459,8 +470,8 @@ async fn list_tts_voices<S: MediaCtx>(
     Ok(Json(voices).into_response())
 }
 
-async fn synthesize_tts<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn synthesize_tts(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<SynthesizeTtsReq>,
 ) -> ApiResult<Response> {
@@ -471,8 +482,8 @@ async fn synthesize_tts<S: MediaCtx>(
     Ok((StatusCode::CREATED, Json(clip)).into_response())
 }
 
-async fn list_tts_clips<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn list_tts_clips(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<ClipsQuery>,
 ) -> ApiResult<Response> {
@@ -493,8 +504,8 @@ async fn list_tts_clips<S: MediaCtx>(
     Ok(Json(clips).into_response())
 }
 
-async fn get_tts_clip<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn get_tts_clip(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
 ) -> ApiResult<Response> {
@@ -505,8 +516,8 @@ async fn get_tts_clip<S: MediaCtx>(
     Ok(Json(rec.clip).into_response())
 }
 
-async fn serve_tts_clip_audio<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn serve_tts_clip_audio(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
 ) -> ApiResult<Response> {
@@ -525,8 +536,8 @@ async fn serve_tts_clip_audio<S: MediaCtx>(
     Ok(resp)
 }
 
-async fn delete_tts_clip<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn delete_tts_clip(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
 ) -> ApiResult<Response> {
@@ -538,8 +549,8 @@ async fn delete_tts_clip<S: MediaCtx>(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn export_tts_clip<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn export_tts_clip(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Json(req): Json<ExportWorkspaceReq>,

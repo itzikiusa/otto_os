@@ -99,8 +99,7 @@ async fn serve(slack_base: &str, uid: &str, as_me: AsMe, secrets: Arc<dyn Secret
         as_me,
     };
     let u = user(uid);
-    let app = crate::http::router::<Ctx>()
-        .with_state(ctx)
+    let app = crate::http::router(Arc::new(ctx))
         .layer(axum::Extension(AuthContext::automation(&u, "test")))
         .layer(axum::Extension(AuthUser(u)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

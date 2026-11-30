@@ -140,22 +140,20 @@ pub use workflow_trigger_scheduler::spawn_workflow_event_trigger_listener;
 /// - `/ws/events` is served here; unmatched non-API paths fall back to the
 ///   unembedded development placeholder. The daemon uses `build_router_with_assets`
 ///   to supply its SPA without making UI files server compilation inputs.
-pub fn build_router(
-    ctx: ServerCtx,
-    api_extras: Vec<Router<ServerCtx>>,
-    root_extras: Vec<Router>,
-) -> Router {
+pub fn build_router(ctx: ServerCtx, api_extras: Vec<Router>, root_extras: Vec<Router>) -> Router {
     build_router_with_assets(ctx, api_extras, root_extras, None)
 }
 
 /// Compose the same router and middleware with optional binary-owned UI assets.
 pub fn build_router_with_assets(
     ctx: ServerCtx,
-    api_extras: Vec<Router<ServerCtx>>,
+    api_extras: Vec<Router>,
     root_extras: Vec<Router>,
     assets: Option<spa::AssetLoader>,
 ) -> Router {
-    let mut protected = routes::protected_routes().merge(rooms::protected_routes());
+    let mut protected = routes::protected_routes()
+        .merge(rooms::protected_routes())
+        .with_state(ctx.clone());
     for extra in api_extras {
         protected = protected.merge(extra);
     }
@@ -182,18 +180,18 @@ pub fn build_router_with_assets(
             auth::auth_middleware,
         ));
 
-    let api = routes::public_routes()
-        .merge(rooms::public_routes())
+    let api = routes::public_routes(ctx.clone())
+        .merge(rooms::public_routes().with_state(ctx.clone()))
         .merge(protected);
     let events_tx = ctx.events.clone();
     let host_guard_state = host_guard::HostGuardState::new(ctx.pool.clone());
     let telemetry_ctx = ctx.telemetry.clone();
 
     let mut app = Router::new()
-        .nest("/api/v1", api)
         .route("/ws/events", get(ws_events::events_ws))
         .merge(rooms::ws_routes())
         .with_state(ctx)
+        .nest("/api/v1", api)
         .fallback(move |uri| spa::spa_fallback_with_assets(uri, assets));
 
     for extra in root_extras {

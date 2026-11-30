@@ -31,8 +31,8 @@ pub(super) struct NormalizedUpsertProject {
     pub(super) explicit_id: Option<String>,
 }
 
-pub(super) async fn legacy_project_authorized<S: IdeCtx>(
-    ctx: &S,
+pub(super) async fn legacy_project_authorized(
+    ctx: &dyn IdeCtx,
     user: &User,
     proj: &IdeNamedProject,
     write: bool,

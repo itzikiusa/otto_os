@@ -147,8 +147,8 @@ pub fn k9s_spec(
 }
 
 /// Spawn the exec PTY session.
-pub async fn exec<S: K8sCtx>(
-    ctx: &S,
+pub async fn exec(
+    ctx: &dyn K8sCtx,
     user: &User,
     cluster: &K8sCluster,
     req: &ExecReq,
@@ -180,8 +180,8 @@ pub async fn exec<S: K8sCtx>(
 }
 
 /// Spawn the k9s PTY session (400 `not installed` when k9s is missing).
-pub async fn k9s<S: K8sCtx>(
-    ctx: &S,
+pub async fn k9s(
+    ctx: &dyn K8sCtx,
     user: &User,
     cluster: &K8sCluster,
     req: &K9sReq,

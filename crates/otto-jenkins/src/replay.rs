@@ -17,6 +17,7 @@
 //!   audited as `jenkins.replay`; answers the replayed build's queue item or
 //!   number (Jenkins' `replay/run` answers only a redirect to the job).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
@@ -36,17 +37,11 @@ use crate::http::{audit, ApiResult};
 use crate::pipeline::{self, LintError};
 use crate::JenkinsCtx;
 
-pub fn router<S: JenkinsCtx>() -> Router<S> {
+pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
     Router::new()
-        .route(
-            "/jenkins/controllers/{id}/replay-targets",
-            get(targets::<S>),
-        )
-        .route(
-            "/jenkins/controllers/{id}/replay/preview",
-            post(preview::<S>),
-        )
-        .route("/jenkins/controllers/{id}/replay", post(run::<S>))
+        .route("/jenkins/controllers/{id}/replay-targets", get(targets))
+        .route("/jenkins/controllers/{id}/replay/preview", post(preview))
+        .route("/jenkins/controllers/{id}/replay", post(run))
 }
 
 // ---- which build ----
@@ -262,13 +257,13 @@ struct TargetsQ {
     branch: Option<String>,
 }
 
-async fn targets<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn targets(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
     Query(q): Query<TargetsQ>,
 ) -> ApiResult<Json<ReplayTargets>> {
     let ctl = controllers::get(&ctx.pool(), &id).await?;
-    let c = controllers::client_for(&ctx, &ctl).await?;
+    let c = controllers::client_for(ctx.as_ref(), &ctl).await?;
     let branch = q.branch.as_deref().filter(|b| !b.is_empty());
     Ok(Json(replay_targets(&c, q.remote.as_deref(), branch).await?))
 }
@@ -505,13 +500,13 @@ async fn lint_errors(c: &JenkinsClient, script: &str) -> JResult<Vec<LintError>>
     Ok(pipeline::lint(c, script).await?.errors)
 }
 
-async fn preview<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn preview(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
     Json(req): Json<PreviewReq>,
 ) -> ApiResult<Json<ReplayPreview>> {
     let ctl = controllers::get(&ctx.pool(), &id).await?;
-    let c = controllers::client_for(&ctx, &ctl).await?;
+    let c = controllers::client_for(ctx.as_ref(), &ctl).await?;
     let user = c.username().to_string();
     let form = match actions::replay_form(&c, &req.job, req.number).await {
         Ok(f) => f,
@@ -658,15 +653,15 @@ pub async fn follow_replayed(
     ReplayStarted::default()
 }
 
-async fn run<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn run(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<ReplayReq>,
 ) -> ApiResult<Json<ReplayStarted>> {
     let ctl = controllers::get(&ctx.pool(), &id).await?;
     check_confirm(&ctl, &req.job, "replay", req.confirm_name.as_deref())?;
-    let c = controllers::client_for(&ctx, &ctl).await?;
+    let c = controllers::client_for(ctx.as_ref(), &ctl).await?;
     let errors = lint_errors(&c, &req.script).await?;
     if let Some(e) = errors.first() {
         return Err(Error::Invalid(format!(
@@ -680,7 +675,7 @@ async fn run<S: JenkinsCtx>(
     let next = post_replay(&c, &req.job, req.number, &req.script).await?;
     // Jenkins replayed: the audit row comes first, whatever the reads after it do.
     audit(
-        &ctx,
+        ctx.as_ref(),
         &user,
         "replay",
         &id,

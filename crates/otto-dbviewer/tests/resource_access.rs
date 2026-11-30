@@ -45,10 +45,7 @@ impl Fixture {
                 .await
                 .unwrap(),
         );
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
         let users = UsersRepo::new(pool.clone());
         let root = users.create("root", "fixture", "Root", true).await.unwrap();
         let reader = users

@@ -799,7 +799,7 @@ async fn status_online_and_offline_and_background_header() {
         Some(tmp.path().join("home")),
         Some(mock.socket_path.clone()),
     );
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
 
     let (status, body) = send_json(app, Method::GET, "/containers/status", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -825,7 +825,7 @@ async fn status_online_and_offline_and_background_header() {
         Some(tmp.path().join("home")),
         Some(tmp.path().join("does-not-exist.sock")),
     );
-    let offline_app = api_router::<TestCtxWrapper>().with_state(offline_ctx);
+    let offline_app = api_router(Arc::new(offline_ctx));
     let (status, body) = send_json(offline_app, Method::GET, "/containers/status", None).await;
     assert_eq!(status, StatusCode::OK);
     let offline: ContainersStatusResp = serde_json::from_value(body).unwrap();
@@ -842,7 +842,7 @@ async fn list_containers_groups_compose_stacks_and_deduplicates_ports() {
         Some(tmp.path().join("home")),
         Some(mock.socket_path.clone()),
     );
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
 
     let (status, body) = send_json(app, Method::GET, "/containers", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -871,7 +871,7 @@ async fn inspect_masks_secrets_and_requires_secret_reveal_endpoint() {
         Some(tmp.path().join("home")),
         Some(mock.socket_path.clone()),
     );
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
 
     let (status, body) = send_json(
         app.clone(),
@@ -946,7 +946,7 @@ async fn run_pull_if_missing_and_lifecycle_mutations_omit_background_header() {
         Some(tmp.path().join("home")),
         Some(mock.socket_path.clone()),
     );
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
 
     let run_body = json!({
         "image": "alpine:3.20",
@@ -1076,7 +1076,7 @@ async fn stack_actions_report_partial_failures() {
         Some(tmp.path().join("home")),
         Some(mock.socket_path.clone()),
     );
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
 
     let (status, body) = send_json(
         app.clone(),
@@ -1104,7 +1104,7 @@ async fn logs_demux_and_tty_and_stats_computation() {
         Some(tmp.path().join("home")),
         Some(mock.socket_path.clone()),
     );
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
 
     // Multiplexed Docker log stream with timestamps.
     let (status, body) = send_json(
@@ -1182,9 +1182,7 @@ async fn exec_spawns_pty_with_docker_host_and_rejects_stopped_container() {
         Some(mock.socket_path.clone()),
     );
     let spawner_rec = ctx.spawner_rec.clone();
-    let app = api_router::<TestCtxWrapper>()
-        .layer(Extension(test_user()))
-        .with_state(ctx);
+    let app = api_router(Arc::new(ctx)).layer(Extension(test_user()));
 
     let human = RequestCredential {
         agent: false,
@@ -1253,7 +1251,7 @@ async fn images_volumes_networks_and_system_prune() {
         Some(tmp.path().join("home")),
         Some(mock.socket_path.clone()),
     );
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
 
     // Images list + pull + remove + prune
     let (s, b) = send_json(app.clone(), Method::GET, "/containers/images", None).await;
@@ -1421,7 +1419,7 @@ async fn context_discovery_and_persisted_selection() {
     .unwrap();
 
     let ctx = TestCtxWrapper::new(data.clone(), Some(home.clone()), None);
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
 
     let (s, b) = send_json(app.clone(), Method::GET, "/containers/contexts", None).await;
     assert_eq!(s, StatusCode::OK);
@@ -1526,7 +1524,7 @@ async fn inspect_image_returns_only_declared_ports_and_404_when_not_local() {
         Some(tmp.path().join("home")),
         Some(mock.socket_path.clone()),
     );
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
 
     // A namespaced, tagged reference travels as one encoded path segment.
     let (s, b) = send_json(
@@ -1562,7 +1560,7 @@ async fn error_mapping_covers_400_404_and_502() {
         Some(tmp.path().join("home")),
         Some(mock.socket_path.clone()),
     );
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
 
     // 404 from Docker daemon -> 404 Not Found
     let (s404, b404) = send_json(app.clone(), Method::GET, "/containers/missing", None).await;
@@ -1580,7 +1578,7 @@ async fn error_mapping_covers_400_404_and_502() {
         Some(tmp.path().join("home")),
         Some(tmp.path().join("absent.sock")),
     );
-    let dead_app = api_router::<TestCtxWrapper>().with_state(dead_ctx);
+    let dead_app = api_router(Arc::new(dead_ctx));
     let (s502, b502) = send_json(dead_app, Method::GET, "/containers", None).await;
     assert_eq!(s502, StatusCode::BAD_GATEWAY);
     assert_eq!(b502.get("code").and_then(|v| v.as_str()), Some("upstream"));
@@ -1598,7 +1596,7 @@ async fn runtime_not_installed_and_external_kiri_wake_stop() {
         Some(tmp.path().join("nonexistent-kiri")),
         Some(missing_sock),
     );
-    let app_missing = api_router::<TestCtxWrapper>().with_state(ctx_missing);
+    let app_missing = api_router(Arc::new(ctx_missing));
 
     let (s, b) = send_json(
         app_missing.clone(),
@@ -1637,7 +1635,7 @@ async fn runtime_not_installed_and_external_kiri_wake_stop() {
 
     let ctx_ext = TestCtxWrapper::new(data.clone(), Some(home), Some(mock.socket_path.clone()))
         .with_kiri(Some(fake_bin), Some(mock.socket_path.clone()));
-    let app_ext = api_router::<TestCtxWrapper>().with_state(ctx_ext);
+    let app_ext = api_router(Arc::new(ctx_ext));
 
     let (s, b) = send_json(app_ext.clone(), Method::GET, "/containers/runtime", None).await;
     assert_eq!(s, StatusCode::OK);
@@ -1710,7 +1708,7 @@ async fn runtime_managed_spawn_start_restart_stop_and_early_exit() {
 
     let ctx_fail = TestCtxWrapper::new(data.clone(), Some(home.clone()), None)
         .with_kiri(Some(fail_bin), Some(tmp.path().join("fail.sock")));
-    let app_fail = api_router::<TestCtxWrapper>().with_state(ctx_fail);
+    let app_fail = api_router(Arc::new(ctx_fail));
     let (s, b) = send_json(app_fail, Method::POST, "/containers/runtime/start", None).await;
     assert_eq!(s, StatusCode::BAD_GATEWAY);
     let msg = b.get("message").and_then(|v| v.as_str()).unwrap_or("");
@@ -1776,7 +1774,7 @@ while True:
 
     let ctx_ok = TestCtxWrapper::new(managed_data.clone(), Some(home), None)
         .with_kiri(Some(ok_bin), Some(ok_sock.clone()));
-    let app_ok = api_router::<TestCtxWrapper>().with_state(ctx_ok);
+    let app_ok = api_router(Arc::new(ctx_ok));
 
     // Start
     let (s, b) = send_json(
@@ -1830,7 +1828,7 @@ async fn pull_image_streams_beyond_8mib_and_catches_trailing_error() {
         Some(tmp.path().join("home")),
         Some(mock.socket_path.clone()),
     );
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
 
     // >8.5 MiB NDJSON progress stream ending with a trailing error returns 502, never false 200 OK.
     mock.state.lock().unwrap().large_pull_mode = Some(false);
@@ -1872,7 +1870,7 @@ async fn list_images_propagates_list_containers_failure() {
         Some(tmp.path().join("home")),
         Some(mock.socket_path.clone()),
     );
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
 
     let (status, _) = send_json(app, Method::GET, "/containers/images", None).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
@@ -1920,9 +1918,7 @@ async fn exec_rejects_unauthorized_workspace_role() {
         Some(mock.socket_path.clone()),
     )
     .with_role_allowed(false);
-    let app = api_router::<TestCtxWrapper>()
-        .layer(Extension(test_user()))
-        .with_state(ctx);
+    let app = api_router(Arc::new(ctx)).layer(Extension(test_user()));
     let human = RequestCredential {
         agent: false,
         root_withheld: false,
@@ -1955,7 +1951,7 @@ async fn select_context_with_colliding_name_activates_custom_socket() {
     let _custom_listener = UnixListener::bind(&custom_sock).unwrap();
 
     let ctx = TestCtxWrapper::new(data, Some(home), None);
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
 
     let (s, b) = send_json(
         app,
@@ -2082,7 +2078,7 @@ async fn input_validation_rejects_bad_ports_host_ip_workdir_nul_and_negative_sin
         Some(tmp.path().join("home")),
         Some(mock.socket_path.clone()),
     );
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
     let human = RequestCredential {
         agent: false,
         root_withheld: false,
@@ -2280,7 +2276,7 @@ async fn runtime_install_from_http_tarball_verifies_sha_sets_0755_and_updates_st
     let sock = tmp.path().join("kiri-inst.sock");
 
     let ctx = TestCtxWrapper::new(data.clone(), Some(home), None).with_kiri(None, Some(sock));
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
 
     // Initially not installed, can_install = true.
     let (s, b) = send_json(app.clone(), Method::GET, "/containers/runtime", None).await;
@@ -2410,7 +2406,7 @@ while True:
         .unwrap();
 
     let ctx = TestCtxWrapper::new(data.clone(), Some(home), None).with_kiri(None, Some(sock));
-    let app = api_router::<TestCtxWrapper>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
 
     let (s, b) = send_json(
         app.clone(),

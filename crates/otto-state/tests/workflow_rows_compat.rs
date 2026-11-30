@@ -5,8 +5,7 @@
 //! binary on the new schema). Values are compared as JSON: every field the
 //! old side holds must arrive unchanged; a field the new side adds is fine.
 
-#[path = "fixtures/workflow_types_0_6.rs"]
-mod old;
+use crate::workflow_types_0_6 as old;
 
 use chrono::{TimeZone, Utc};
 use otto_core::workflows::{NodeRunState, NodeStatus, RunScope, WorkflowCheckpoint, WorkflowGraph};

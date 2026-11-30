@@ -1,6 +1,8 @@
 //! HTTP handlers for OS/Arch Toolchains (`/ide/toolchains/*`), Cached Shell
 //! Environment (`/ide/shell-env*`), and Project Folder Attachment (`/ide/projects/folders`).
 
+use std::sync::Arc;
+
 use std::path::Path as FsPath;
 
 use axum::body::Bytes;
@@ -21,8 +23,8 @@ use crate::types::{
 };
 use crate::IdeCtx;
 
-pub(super) async fn list_toolchains<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn list_toolchains(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<IdeTargetQuery>,
 ) -> ApiResult<Json<IdeToolchainsResp>> {
@@ -55,8 +57,8 @@ pub(super) async fn list_toolchains<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-pub(super) async fn install_toolchain<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn install_toolchain(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeInstallToolchainReq>,
 ) -> ApiResult<Json<IdeInstallJobResp>> {
@@ -75,8 +77,8 @@ pub(super) async fn install_toolchain<S: IdeCtx>(
     Ok(Json(IdeInstallJobResp { job }))
 }
 
-pub(super) async fn register_local_sdk<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn register_local_sdk(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeRegisterLocalSdkReq>,
 ) -> ApiResult<Json<IdeRegisterLocalSdkResp>> {
@@ -95,8 +97,8 @@ pub(super) async fn register_local_sdk<S: IdeCtx>(
     Ok(Json(IdeRegisterLocalSdkResp { sdk }))
 }
 
-pub(super) async fn delete_local_sdk<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn delete_local_sdk(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<IdeDeleteLocalSdkQuery>,
 ) -> ApiResult<Json<IdeOkResp>> {
@@ -130,8 +132,8 @@ pub(super) async fn delete_local_sdk<S: IdeCtx>(
     Ok(Json(IdeOkResp { ok: true }))
 }
 
-pub(super) async fn get_toolchain_job<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn get_toolchain_job(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(job_id): Path<String>,
 ) -> ApiResult<Json<IdeInstallJobResp>> {
@@ -140,8 +142,8 @@ pub(super) async fn get_toolchain_job<S: IdeCtx>(
     Ok(Json(IdeInstallJobResp { job }))
 }
 
-pub(super) async fn toolchain_python_venv<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn toolchain_python_venv(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeToolchainPythonVenvReq>,
 ) -> ApiResult<Json<IdeToolchainPythonVenvResp>> {
@@ -250,8 +252,8 @@ fn ssh_shell_env_spec_from_parts(
     }
 }
 
-pub(super) async fn get_shell_env<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn get_shell_env(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<IdeShellEnvQuery>,
 ) -> ApiResult<Json<IdeShellEnvResp>> {
@@ -271,8 +273,8 @@ pub(super) async fn get_shell_env<S: IdeCtx>(
     Ok(Json(ctx.ide().environments.get_shell_env().await))
 }
 
-pub(super) async fn reload_shell_env<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn reload_shell_env(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<IdeShellEnvQuery>,
     body: Bytes,
@@ -312,8 +314,8 @@ pub(super) async fn reload_shell_env<S: IdeCtx>(
     Ok(Json(ctx.ide().environments.reload_shell_env().await))
 }
 
-pub(super) async fn add_project_folder<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn add_project_folder(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeProjectFolderReq>,
 ) -> ApiResult<Json<IdeEnvironmentResp>> {
@@ -336,8 +338,8 @@ pub(super) async fn add_project_folder<S: IdeCtx>(
     Ok(Json(IdeEnvironmentResp { env }))
 }
 
-pub(super) async fn remove_project_folder<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn remove_project_folder(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<IdeDeleteProjectFolderQuery>,
 ) -> ApiResult<Json<IdeEnvironmentResp>> {
@@ -356,8 +358,8 @@ pub(super) async fn remove_project_folder<S: IdeCtx>(
     Ok(Json(IdeEnvironmentResp { env }))
 }
 
-pub(super) async fn get_environments<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn get_environments(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<IdeTargetQuery>,
 ) -> ApiResult<Json<IdeEnvironmentsResp>> {
@@ -388,8 +390,8 @@ pub(super) async fn get_environments<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-pub(super) async fn put_environments<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn put_environments(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(raw_body): Json<serde_json::Value>,
 ) -> ApiResult<Json<IdeEnvironmentResp>> {
@@ -520,8 +522,8 @@ pub(super) async fn put_environments<S: IdeCtx>(
     Ok(Json(IdeEnvironmentResp { env }))
 }
 
-pub(super) async fn test_network_bridge<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn test_network_bridge(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeNetBridgeTestReq>,
 ) -> ApiResult<Json<IdeNetBridgeStatusResp>> {

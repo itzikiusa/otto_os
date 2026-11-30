@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use std::path::PathBuf;
 
 use axum::extract::{Path, State};
@@ -13,11 +15,7 @@ use super::ApiResult;
 use crate::types::IdeTargetSpec;
 use crate::IdeCtx;
 
-pub(super) async fn project_roots<S: IdeCtx>(
-    ctx: &S,
-    user: &User,
-    id: &str,
-) -> Result<Vec<PathBuf>> {
+pub(super) async fn project_roots(ctx: &dyn IdeCtx, user: &User, id: &str) -> Result<Vec<PathBuf>> {
     let project = ctx
         .ide()
         .projects
@@ -54,8 +52,8 @@ pub(super) async fn project_roots<S: IdeCtx>(
     Ok(roots)
 }
 
-pub(super) async fn project<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn project(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<ProjectScans>> {
@@ -63,8 +61,8 @@ pub(super) async fn project<S: IdeCtx>(
     Ok(Json(ctx.ide().security.project(&ctx.pool(), &id).await?))
 }
 
-pub(super) async fn configure<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn configure(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Json(settings): Json<ScanSettings>,
@@ -78,8 +76,8 @@ pub(super) async fn configure<S: IdeCtx>(
     ))
 }
 
-pub(super) async fn start<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn start(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> ApiResult<(StatusCode, Json<ScanSummary>)> {
@@ -87,13 +85,13 @@ pub(super) async fn start<S: IdeCtx>(
     Ok((StatusCode::ACCEPTED, Json(scan)))
 }
 
-async fn enqueue<S: IdeCtx>(ctx: &S, user: User, id: String) -> Result<ScanSummary> {
+async fn enqueue(ctx: &Arc<dyn IdeCtx>, user: User, id: String) -> Result<ScanSummary> {
     project_roots(ctx, &user, &id).await?;
     let service = ctx.ide().security.clone();
     let pool = ctx.pool();
     let job_project = id.clone();
-    let host = ctx.clone();
-    let load_host = ctx.clone();
+    let host = Arc::clone(ctx);
+    let load_host = Arc::clone(ctx);
     service
         .enqueue(
             pool,
@@ -109,15 +107,19 @@ async fn enqueue<S: IdeCtx>(ctx: &S, user: User, id: String) -> Result<ScanSumma
 
 /// Called by the existing scheduled-task supervisor. The scheduled user is
 /// re-authorized at each occurrence and again when the job leaves the queue.
-pub async fn scheduled_tick<S: IdeCtx>(ctx: &S) -> Result<()> {
+pub async fn scheduled_tick<S: IdeCtx + Clone>(ctx: &S) -> Result<()> {
+    scheduled_tick_dyn(Arc::new(ctx.clone())).await
+}
+
+async fn scheduled_tick_dyn(ctx: Arc<dyn IdeCtx>) -> Result<()> {
     otto_security::schedule::tick(&ctx.pool(), chrono::Utc::now(), |user, project| {
-        super::security_dast::enqueue_scheduled(ctx, user, project)
+        super::security_dast::enqueue_scheduled(&ctx, user, project)
     })
     .await
 }
 
-pub(super) async fn detail<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn detail(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, scan_id)): Path<(String, String)>,
 ) -> ApiResult<Json<ScanDetail>> {
@@ -135,8 +137,8 @@ pub(super) async fn detail<S: IdeCtx>(
     Ok(Json(scan))
 }
 
-pub(super) async fn cancel<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn cancel(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, scan_id)): Path<(String, String)>,
 ) -> ApiResult<Json<ScanSummary>> {
@@ -149,8 +151,8 @@ pub(super) async fn cancel<S: IdeCtx>(
     ))
 }
 
-pub(super) async fn manage<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn manage(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Json(command): Json<ManageScan>,
@@ -190,8 +192,8 @@ pub(super) async fn manage<S: IdeCtx>(
     Ok(Json(reply))
 }
 
-pub(super) async fn export<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn export(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, scan_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {

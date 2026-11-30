@@ -9,7 +9,7 @@ async fn pool() -> SqlitePool {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     pool
 }
 

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use std::path::PathBuf;
 
 use axum::body::Bytes;
@@ -22,8 +24,8 @@ pub(super) struct ProjectCandidate {
     pub(super) candidate: Candidate,
 }
 
-pub(super) async fn candidates<S: IdeCtx>(
-    ctx: &S,
+pub(super) async fn candidates(
+    ctx: &dyn IdeCtx,
     roots: &[PathBuf],
 ) -> Result<Vec<ProjectCandidate>> {
     let mut candidates = Vec::new();
@@ -54,8 +56,8 @@ pub(super) async fn candidates<S: IdeCtx>(
     Ok(candidates)
 }
 
-async fn eligible<S: IdeCtx>(
-    ctx: &S,
+async fn eligible(
+    ctx: &dyn IdeCtx,
     user: &User,
     project: &str,
     roots: &[PathBuf],
@@ -97,8 +99,8 @@ async fn eligible<S: IdeCtx>(
     Ok(Some((target, matched.root)))
 }
 
-pub(super) async fn config<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn config(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<ProjectPassive>> {
@@ -117,8 +119,8 @@ pub(super) async fn config<S: IdeCtx>(
     }))
 }
 
-pub(super) async fn confirm<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn confirm(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Json(request): Json<ConfirmTarget>,
@@ -134,8 +136,8 @@ pub(super) async fn confirm<S: IdeCtx>(
     ))
 }
 
-pub(super) async fn revoke<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn revoke(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
@@ -144,8 +146,8 @@ pub(super) async fn revoke<S: IdeCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn verify_dast_consent<S: IdeCtx>(
-    ctx: &S,
+async fn verify_dast_consent(
+    ctx: &dyn IdeCtx,
     user: &User,
     project: &str,
     request: &RunDastRequest,
@@ -170,8 +172,8 @@ async fn verify_dast_consent<S: IdeCtx>(
     Ok((target, root))
 }
 
-pub(super) async fn start<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn start(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     body: Bytes,
@@ -244,8 +246,8 @@ pub(super) async fn start<S: IdeCtx>(
 /// Scheduled scans run source checks, the passive HTTP header audit when the
 /// target opted in, and active Nuclei checks only under a person's grant that
 /// still matches live state ([`super::security_active::scheduled`]).
-pub(super) async fn enqueue_scheduled<S: IdeCtx>(
-    ctx: &S,
+pub(super) async fn enqueue_scheduled(
+    ctx: &Arc<dyn IdeCtx>,
     user: User,
     id: String,
 ) -> Result<ScanSummary> {
@@ -253,8 +255,8 @@ pub(super) async fn enqueue_scheduled<S: IdeCtx>(
     let expected = eligible(ctx, &user, &id, &roots, true).await?;
     let service = ctx.ide().security.clone();
     let worker = service.clone();
-    let load_ctx = ctx.clone();
-    let job_ctx = ctx.clone();
+    let load_ctx = Arc::clone(ctx);
+    let job_ctx = Arc::clone(ctx);
     let project = id.clone();
     service
         .enqueue_job(
@@ -453,7 +455,7 @@ pub(super) mod tests {
             roles: Arc::new(AllowRoles),
             data_dir,
         };
-        let app = crate::http::api_router::<TestSecurityCtx>().with_state(ctx.clone());
+        let app = crate::http::api_router(Arc::new(ctx.clone()));
         (tmp, ws, ctx, app, user)
     }
 

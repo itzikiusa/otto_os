@@ -359,25 +359,25 @@ impl otto_product::ProductRunHost for ServerCtx {
         &self.context_library
     }
     #[allow(clippy::too_many_arguments)]
-    fn run_agent_with_recovery(
-        &self,
-        ws: &otto_core::domain::Workspace,
-        user_id: &Id,
-        provider: &str,
-        model: Option<&str>,
+    fn run_agent_with_recovery<'a>(
+        &'a self,
+        ws: &'a otto_core::domain::Workspace,
+        user_id: &'a Id,
+        provider: &'a str,
+        model: Option<&'a str>,
         work: Option<serde_json::Value>,
-        cwd: &str,
-        prompt: &str,
-        out_path: &Path,
+        cwd: &'a str,
+        prompt: &'a str,
+        out_path: &'a Path,
         timeout: Duration,
-        agent_id: Option<&Id>,
-        appearance: &SessionAppearance,
-        on_session: Option<&(dyn Fn(&Id) + Send + Sync)>,
-    ) -> impl std::future::Future<Output = LensRunResult> + Send {
-        run_agent_with_recovery(
+        agent_id: Option<&'a Id>,
+        appearance: &'a SessionAppearance,
+        on_session: Option<&'a (dyn Fn(&Id) + Send + Sync)>,
+    ) -> otto_core::auth::BoxFuture<'a, LensRunResult> {
+        Box::pin(run_agent_with_recovery(
             self, ws, user_id, provider, model, work, cwd, prompt, out_path, timeout, agent_id,
             appearance, on_session,
-        )
+        ))
     }
 }
 
@@ -406,73 +406,85 @@ impl otto_product::ProductStudioHost for ServerCtx {
     fn improve_engine(&self) -> &Arc<otto_improve::ImprovementEngine> {
         &self.improve_engine
     }
-    async fn kill_session(&self, sid: &Id) -> otto_core::Result<()> {
-        self.manager.kill_session(sid).await
+    fn kill_session<'a>(
+        &'a self,
+        sid: &'a Id,
+    ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<()>> {
+        Box::pin(self.manager.kill_session(sid))
     }
-    fn resolve_provider(
-        &self,
-        ws: Option<&otto_core::domain::Workspace>,
-        requested: Option<&str>,
-    ) -> impl std::future::Future<Output = otto_core::Result<String>> + Send {
-        ServerCtx::resolve_provider(self, ws, requested)
+    fn resolve_provider<'a>(
+        &'a self,
+        ws: Option<&'a otto_core::domain::Workspace>,
+        requested: Option<&'a str>,
+    ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<String>> {
+        Box::pin(ServerCtx::resolve_provider(self, ws, requested))
     }
     fn session_stuck_idle(&self) -> Duration {
         crate::agent_session::STUCK_IDLE
     }
     #[allow(clippy::too_many_arguments)]
-    async fn run_session_turn(
-        &self,
-        ws: &otto_core::domain::Workspace,
-        user: &otto_core::domain::User,
-        existing: Option<&Id>,
-        title: &str,
-        cwd: &str,
-        provider: &str,
+    fn run_session_turn<'a>(
+        &'a self,
+        ws: &'a otto_core::domain::Workspace,
+        user: &'a otto_core::domain::User,
+        existing: Option<&'a Id>,
+        title: &'a str,
+        cwd: &'a str,
+        provider: &'a str,
         meta: serde_json::Value,
-        prompt: &str,
+        prompt: &'a str,
         stuck_after: Duration,
         cancel: otto_core::cancel_signal::CancelSignal,
-    ) -> otto_core::Result<(String, Id)> {
-        crate::agent_session::require_owned_resume(&self.pool, &ws.id, &user.id, existing).await?;
-        let story_id = meta
-            .get("story_id")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                otto_core::Error::Invalid("product studio turn has no story id".into())
-            })?;
-        let deleting = otto_product::story_lifecycle::cancellation(story_id);
-        let turn = crate::agent_session::run_session_turn_cancellable(
-            self,
-            ws,
-            user,
-            existing,
-            title,
-            cwd,
-            provider,
-            meta,
-            prompt,
-            stuck_after,
-            Some(cancel.share_flag()),
-            |_| {},
-        );
-        tokio::pin!(turn);
-        // Keep polling the same managed future so cancellation drains startup
-        // and SessionGuard cleanup; dropping it would detach cleanup work.
-        tokio::select! {
-            biased;
-            _ = deleting.cancelled() => {
-                cancel.cancel();
-                turn.await.map_err(|error| error.0)
+    ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<(String, Id)>> {
+        Box::pin(async move {
+            crate::agent_session::require_owned_resume(&self.pool, &ws.id, &user.id, existing)
+                .await?;
+            let story_id = meta
+                .get("story_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    otto_core::Error::Invalid("product studio turn has no story id".into())
+                })?;
+            let deleting = otto_product::story_lifecycle::cancellation(story_id);
+            let turn = crate::agent_session::run_session_turn_cancellable(
+                self,
+                ws,
+                user,
+                existing,
+                title,
+                cwd,
+                provider,
+                meta,
+                prompt,
+                stuck_after,
+                Some(cancel.share_flag()),
+                |_| {},
+            );
+            tokio::pin!(turn);
+            // Keep polling the same managed future so cancellation drains startup
+            // and SessionGuard cleanup; dropping it would detach cleanup work.
+            tokio::select! {
+                biased;
+                _ = deleting.cancelled() => {
+                    cancel.cancel();
+                    turn.await.map_err(|error| error.0)
+                }
+                result = &mut turn => result.map_err(|error| error.0),
             }
-            result = &mut turn => result.map_err(|error| error.0),
-        }
+        })
     }
-    async fn usage_budget(&self, workspace_id: &str, provider: &str) -> otto_product::BudgetGate {
-        let v = crate::budget::check_budget(self, workspace_id, provider).await;
-        otto_product::BudgetGate {
-            blocked: v.blocked,
-            reason: v.reason,
-        }
+    fn usage_budget<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        provider: &'a str,
+    ) -> otto_core::auth::BoxFuture<'a, otto_product::BudgetGate> {
+        Box::pin(async move {
+            let v = crate::budget::check_budget(self, workspace_id, provider).await;
+            otto_product::BudgetGate {
+                blocked: v.blocked,
+                reason: v.reason,
+            }
+        })
     }
 }
 

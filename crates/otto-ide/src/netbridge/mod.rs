@@ -286,9 +286,9 @@ impl NetBridgeManager {
 
     /// Authorize `cfg` against `user` without starting listeners (called when
     /// saving environment configs so unauthorized K8s/SSH IDs are rejected).
-    pub async fn authorize_config<S: IdeCtx>(
+    pub async fn authorize_config(
         &self,
-        ctx: &S,
+        ctx: &dyn IdeCtx,
         user: &User,
         cfg: &IdeNetworkBridgeConfig,
     ) -> Result<()> {
@@ -298,9 +298,9 @@ impl NetBridgeManager {
 
     /// Authorize `cfg` against `user` and enforce `confirm_prod_targets` when
     /// `cfg.enabled` targets a production Kubernetes cluster or SSH bastion.
-    pub async fn authorize_config_with_confirm<S: IdeCtx>(
+    pub async fn authorize_config_with_confirm(
         &self,
-        ctx: &S,
+        ctx: &dyn IdeCtx,
         user: &User,
         cfg: &IdeNetworkBridgeConfig,
         confirm_prod_targets: bool,
@@ -324,9 +324,9 @@ impl NetBridgeManager {
     }
 
     /// Acquire (or reuse a warm) [`NetBridgeLease`] for a local Run or Debug launch.
-    pub async fn acquire_for_launch<S: IdeCtx>(
+    pub async fn acquire_for_launch(
         &self,
-        ctx: &S,
+        ctx: &dyn IdeCtx,
         user: &User,
         target: &IdeTargetSpec,
         raw_cfg: &IdeNetworkBridgeConfig,
@@ -336,9 +336,9 @@ impl NetBridgeManager {
     }
 
     /// Acquire (or reuse a warm) [`NetBridgeLease`] with explicit `confirm_prod_targets`.
-    pub async fn acquire_for_launch_with_confirm<S: IdeCtx>(
+    pub async fn acquire_for_launch_with_confirm(
         &self,
-        ctx: &S,
+        ctx: &dyn IdeCtx,
         user: &User,
         target: &IdeTargetSpec,
         raw_cfg: &IdeNetworkBridgeConfig,
@@ -431,9 +431,9 @@ impl NetBridgeManager {
 
     /// Test connectivity & discover Kubernetes `Service` + `Ingress` endpoints
     /// for the "Test & Discover Services" button in the IDE UI.
-    pub async fn probe_status<S: IdeCtx>(
+    pub async fn probe_status(
         &self,
-        ctx: &S,
+        ctx: &dyn IdeCtx,
         user: &User,
         req: &IdeNetBridgeTestReq,
     ) -> Result<IdeNetBridgeStatusResp> {

@@ -74,7 +74,8 @@ use otto_core::domain::SCRATCH_WORKSPACE_ID;
 use crate::state::ServerCtx;
 
 /// Routes reachable without authentication.
-pub fn public_routes() -> Router<ServerCtx> {
+pub fn public_routes(ctx: ServerCtx) -> Router {
+    let shared = std::sync::Arc::new(ctx.clone());
     Router::new()
         .route("/health", get(meta::health))
         .route("/api-client/oauth2/callback", get(api_oauth::callback))
@@ -92,12 +93,6 @@ pub fn public_routes() -> Router<ServerCtx> {
         // OTTO_PLUGIN_TOKEN (validated in each handler) — NOT a user bearer, so it
         // lives in public_routes (outside the user auth chokepoint), like /ingest/*.
         .merge(crate::plugins::host_routes())
-        // Phone pairing claim + poll: the code / poll secret in the body is
-        // the credential; tailnet peers only (otto-phone routes.rs).
-        .merge(otto_phone::public_router::<ServerCtx>())
-        // IDE live collaborative editing guest capability-token endpoints
-        // (`/ide/collab/guest/*`; token verified per request inside handler).
-        .merge(otto_ide::public_router::<ServerCtx>())
         // Email-OTP share gate (mobile plan Task 7.3): redeem an emailed code for
         // a share token. PUBLIC by design — the share token in the body IS the
         // auth, so this must be reachable BEFORE the (still OTP-pending) scoped
@@ -130,6 +125,13 @@ pub fn public_routes() -> Router<ServerCtx> {
         // bearer chokepoint), like `/ingest/*`; the handler validates the key and
         // refuses writes. POLICY EXEMPTION: classified `Exempt` in policy.rs.
         .route("/db-assist/{aid}/query", post(crate::db_assist::query_tool))
+        .with_state(ctx)
+        // Phone pairing claim + poll: the code / poll secret in the body is
+        // the credential; tailnet peers only (otto-phone routes.rs).
+        .merge(otto_phone::public_router(shared.clone()))
+        // IDE live collaborative editing guest capability-token endpoints
+        // (`/ide/collab/guest/*`; token verified per request inside handler).
+        .merge(otto_ide::public_router(shared))
 }
 
 /// Routes that require a bearer token (the auth middleware is layered on top

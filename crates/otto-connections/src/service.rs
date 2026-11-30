@@ -1083,10 +1083,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
         let mut ids = Vec::new();
         for is_root in [1, 0] {
             let id = otto_core::new_id();

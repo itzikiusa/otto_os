@@ -333,7 +333,7 @@ pub async fn list(
 ) -> ApiResult<Json<Vec<ApiAutomationRun>>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
     Ok(Json(
-        ApiRunsRepo(ctx.pool)
+        ApiRunsRepo(ctx.pool.clone())
             .list(&wid, q.automation_id.as_deref(), q.before.as_deref())
             .await
             .map_err(db_error)?,
@@ -352,7 +352,7 @@ pub async fn get(
     Query(q): Query<GetQuery>,
 ) -> ApiResult<Json<ApiAutomationRun>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
-    let repo = ApiRunsRepo(ctx.pool);
+    let repo = ApiRunsRepo(ctx.pool.clone());
     let run = match q.after {
         Some(after) => repo.get_after(&wid, &id, after).await,
         None => repo.get(&wid, &id).await,
@@ -366,7 +366,7 @@ pub async fn cancel(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<ApiAutomationRun>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
-    let run = ApiRunsRepo(ctx.pool)
+    let run = ApiRunsRepo(ctx.pool.clone())
         .get(&wid, &id)
         .await
         .map_err(db_error)?;

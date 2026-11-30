@@ -101,15 +101,30 @@ def disjunct_packages(disjunct: str) -> set[str]:
     return set(re.findall(r"package\(([A-Za-z0-9_-]+)\)", disjunct))
 
 
-def list_matches(disjunct: str, extra_cargo_args: list[str] | None = None) -> int:
-    scope = extra_cargo_args if extra_cargo_args else ["--workspace"]
-    proc = subprocess.run(
-        [
+def list_matches(
+    disjunct: str,
+    extra_cargo_args: list[str] | None = None,
+    archive_file: str | None = None,
+) -> int:
+    if archive_file:
+        cmd = [
+            "cargo", "nextest", "list",
+            "--archive-file", archive_file,
+            "--workspace-remap", str(ROOT),
+            "--run-ignored", "all",
+            "--message-format", "json",
+            "-E", disjunct,
+        ]
+    else:
+        scope = extra_cargo_args if extra_cargo_args else ["--workspace"]
+        cmd = [
             "cargo", "nextest", "list", *scope,
             "--run-ignored", "all",
             "--message-format", "json",
             "-E", disjunct,
-        ],
+        ]
+    proc = subprocess.run(
+        cmd,
         cwd=ROOT,
         stdout=subprocess.PIPE,
         text=True,
@@ -124,6 +139,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--print", action="store_true")
     ap.add_argument("--packages", nargs="+")
     ap.add_argument("--cargo-arg", action="append", default=[])
+    ap.add_argument("--archive-file", default=None)
     ns, _ = ap.parse_known_args(argv)
 
     config = tomllib.loads(CONFIG.read_text())
@@ -155,21 +171,22 @@ def main(argv: list[str]) -> int:
     elif ns.cargo_arg:
         extra_args.extend(["--workspace", *ns.cargo_arg])
 
-    # Build/list the target scope ONCE up front: when the tests don't compile
-    # (the nextest step already failed on that), every per-disjunct
-    # `cargo nextest list` would retry the failed build — minutes of noise.
-    scope = extra_args if extra_args else ["--workspace"]
-    pre = subprocess.run(
-        ["cargo", "nextest", "list", *scope, "--message-format", "json"],
-        cwd=ROOT,
-        stdout=subprocess.DEVNULL,
-    )
-    if pre.returncode != 0:
-        print("::error::cargo nextest list failed (tests do not build) — fix the build first")
-        return 1
+    if not ns.archive_file:
+        # Build/list the target scope ONCE up front: when the tests don't compile
+        # (the nextest step already failed on that), every per-disjunct
+        # `cargo nextest list` would retry the failed build — minutes of noise.
+        scope = extra_args if extra_args else ["--workspace"]
+        pre = subprocess.run(
+            ["cargo", "nextest", "list", *scope, "--message-format", "json"],
+            cwd=ROOT,
+            stdout=subprocess.DEVNULL,
+        )
+        if pre.returncode != 0:
+            print("::error::cargo nextest list failed (tests do not build) — fix the build first")
+            return 1
     orphaned = []
     for profile, d in disjuncts:
-        n = list_matches(d, extra_args or None)
+        n = list_matches(d, extra_args or None, archive_file=ns.archive_file)
         print(f"{n:5d}  [{profile}] {d}")
         if n == 0:
             orphaned.append((profile, d))

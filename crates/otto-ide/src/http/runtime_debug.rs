@@ -1,5 +1,7 @@
 //! Run Configurations, Process Runner & DAP Debugger HTTP Handlers.
 
+use std::sync::Arc;
+
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::{Extension, Json};
@@ -23,8 +25,8 @@ use crate::types::{
 };
 use crate::IdeCtx;
 
-pub(super) async fn execute_create_python_venv<S: IdeCtx>(
-    ctx: &S,
+pub(super) async fn execute_create_python_venv(
+    ctx: &dyn IdeCtx,
     user: &User,
     mut req: IdeCreatePythonVenvReq,
 ) -> ApiResult<IdeCreatePythonVenvResp> {
@@ -68,16 +70,16 @@ pub(super) async fn execute_create_python_venv<S: IdeCtx>(
     Ok(resp)
 }
 
-pub(super) async fn create_python_venv<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn create_python_venv(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeCreatePythonVenvReq>,
 ) -> ApiResult<Json<IdeCreatePythonVenvResp>> {
     Ok(Json(execute_create_python_venv(&ctx, &user, req).await?))
 }
 
-pub(super) async fn list_run_configs<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn list_run_configs(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<IdeTargetQuery>,
 ) -> ApiResult<Json<IdeRunConfigsResp>> {
@@ -111,8 +113,8 @@ pub(super) async fn list_run_configs<S: IdeCtx>(
     }))
 }
 
-pub(super) async fn upsert_run_config<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn upsert_run_config(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(raw_body): Json<serde_json::Value>,
 ) -> ApiResult<Json<IdeRunConfigResp>> {
@@ -169,8 +171,8 @@ pub(super) async fn upsert_run_config<S: IdeCtx>(
     Ok(Json(IdeRunConfigResp { config }))
 }
 
-pub(super) async fn delete_run_config<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn delete_run_config(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Query(q): Query<IdeTargetQuery>,
@@ -210,8 +212,8 @@ pub(super) async fn delete_run_config<S: IdeCtx>(
     Ok(Json(IdeOkResp { ok: true }))
 }
 
-pub(super) async fn start_run<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn start_run(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(mut req): Json<IdeStartRunReq>,
 ) -> ApiResult<Json<IdeRunResp>> {
@@ -271,8 +273,8 @@ pub(super) struct GetRunQuery {
     pub tail_lines: Option<usize>,
 }
 
-pub(super) async fn get_run<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn get_run(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(run_id): Path<String>,
     Query(q): Query<GetRunQuery>,
@@ -284,8 +286,8 @@ pub(super) async fn get_run<S: IdeCtx>(
     Ok(Json(IdeRunResp { run }))
 }
 
-pub(super) async fn stream_run_events<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn stream_run_events(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(run_id): Path<String>,
 ) -> ApiResult<Response> {
@@ -300,8 +302,8 @@ pub(super) async fn stream_run_events<S: IdeCtx>(
     }))
 }
 
-pub(super) async fn stop_run<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn stop_run(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(run_id): Path<String>,
 ) -> ApiResult<Json<IdeRunResp>> {
@@ -313,8 +315,8 @@ pub(super) async fn stop_run<S: IdeCtx>(
     Ok(Json(IdeRunResp { run }))
 }
 
-pub(super) async fn start_debug_session<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn start_debug_session(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(mut req): Json<IdeStartDebugReq>,
 ) -> ApiResult<Json<IdeDebugSessionResp>> {
@@ -438,8 +440,8 @@ pub(super) async fn start_debug_session<S: IdeCtx>(
     Ok(Json(IdeDebugSessionResp { session }))
 }
 
-pub(super) async fn list_debug_sessions<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn list_debug_sessions(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<IdeDebugSessionsResp>> {
     let sessions = ctx.ide().dap.list_sessions_for_user(&user);
@@ -448,8 +450,8 @@ pub(super) async fn list_debug_sessions<S: IdeCtx>(
 
 /// `POST /ide/debug/unity/instances`: the Unity Editor that has the project open
 /// (read-only: one small file read and a PID check, never a connection).
-pub(super) async fn unity_instances<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn unity_instances(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<crate::types::IdeUnityInstancesReq>,
 ) -> ApiResult<Json<crate::types::IdeUnityInstancesResp>> {
@@ -477,8 +479,8 @@ pub(super) async fn unity_instances<S: IdeCtx>(
     Ok(Json(crate::types::IdeUnityInstancesResp { editors }))
 }
 
-pub(super) async fn get_debug_session<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn get_debug_session(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<IdeDebugSessionResp>> {
@@ -487,8 +489,8 @@ pub(super) async fn get_debug_session<S: IdeCtx>(
     Ok(Json(IdeDebugSessionResp { session }))
 }
 
-pub(super) async fn stream_debug_events<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn stream_debug_events(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
@@ -502,8 +504,8 @@ pub(super) async fn stream_debug_events<S: IdeCtx>(
     }))
 }
 
-pub(super) async fn set_debug_breakpoints<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn set_debug_breakpoints(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Json(req): Json<IdeSetBreakpointsReq>,
@@ -519,8 +521,8 @@ pub(super) async fn set_debug_breakpoints<S: IdeCtx>(
     Ok(Json(IdeDebugSessionResp { session }))
 }
 
-pub(super) async fn execute_debug_command_with_netbridge<S: IdeCtx>(
-    ctx: &S,
+pub(super) async fn execute_debug_command_with_netbridge(
+    ctx: &dyn IdeCtx,
     acting_user: &User,
     id: &str,
     req: IdeDebugCommandReq,
@@ -548,8 +550,8 @@ pub(super) async fn execute_debug_command_with_netbridge<S: IdeCtx>(
     Ok(session)
 }
 
-pub(super) async fn debug_command<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn debug_command(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Json(req): Json<IdeDebugCommandReq>,
@@ -575,8 +577,8 @@ pub(super) async fn debug_command<S: IdeCtx>(
     }))
 }
 
-pub(super) async fn debug_variables<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn debug_variables(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Json(req): Json<IdeDebugVariablesReq>,
@@ -592,8 +594,8 @@ pub(super) async fn debug_variables<S: IdeCtx>(
 
 /// Whether the debuggee listens on `port` yet (a TCP connect to loopback,
 /// nothing sent): an agent's start returns as soon as the app is up.
-pub(super) async fn debug_port<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn debug_port(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Query(q): Query<IdeDebugPortQuery>,
@@ -620,8 +622,8 @@ pub(super) async fn debug_port<S: IdeCtx>(
     Ok(Json(IdeDebugPortResp { open }))
 }
 
-pub(super) async fn debug_evaluate<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn debug_evaluate(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Json(req): Json<IdeDebugEvaluateReq>,
@@ -631,8 +633,8 @@ pub(super) async fn debug_evaluate<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-pub(super) async fn debug_set_variable<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn debug_set_variable(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Json(req): Json<IdeDebugSetVariableReq>,
@@ -642,8 +644,8 @@ pub(super) async fn debug_set_variable<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-pub(super) async fn debug_read_memory<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn debug_read_memory(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Json(req): Json<IdeDebugReadMemoryReq>,
@@ -652,8 +654,8 @@ pub(super) async fn debug_read_memory<S: IdeCtx>(
     Ok(Json(ctx.ide().dap.read_memory(&id, req).await?))
 }
 
-pub(super) async fn debug_disassemble<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn debug_disassemble(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Json(req): Json<IdeDebugDisassembleReq>,

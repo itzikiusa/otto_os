@@ -75,8 +75,8 @@ pub use text_scan::{
 };
 
 /// `POST /ide/lsp/symbols` — Hierarchical Document Structure outline.
-pub async fn document_symbols<S: IdeCtx>(
-    ctx: &S,
+pub async fn document_symbols(
+    ctx: &dyn IdeCtx,
     user: &User,
     req: IdeSymbolsReq,
 ) -> Result<IdeSymbolsResp> {
@@ -116,8 +116,8 @@ pub async fn document_symbols<S: IdeCtx>(
 }
 
 /// `POST /ide/lsp/references` — Word-boundary workspace identifier usages.
-pub async fn find_references<S: IdeCtx>(
-    ctx: &S,
+pub async fn find_references(
+    ctx: &dyn IdeCtx,
     user: &User,
     mut req: IdeReferencesReq,
 ) -> Result<IdeReferencesResp> {
@@ -196,8 +196,8 @@ pub async fn find_references<S: IdeCtx>(
 }
 
 /// `POST /ide/lsp/rename` — Multi-file preview (`apply: false`) & atomic write (`apply: true`).
-pub async fn rename_symbol<S: IdeCtx>(
-    ctx: &S,
+pub async fn rename_symbol(
+    ctx: &dyn IdeCtx,
     user: &User,
     mut req: IdeRenameReq,
 ) -> Result<IdeRenameResp> {
@@ -403,8 +403,8 @@ fn rename_preview(
 }
 
 /// `POST /ide/lsp/format` — Language CLI formatter with toolchain PATH + clean fallback.
-pub async fn format_document<S: IdeCtx>(
-    ctx: &S,
+pub async fn format_document(
+    ctx: &dyn IdeCtx,
     user: &User,
     req: IdeFormatReq,
 ) -> Result<IdeFormatResp> {
@@ -475,8 +475,8 @@ pub async fn format_document<S: IdeCtx>(
     })
 }
 
-pub(super) async fn build_formatter_env<S: IdeCtx>(
-    ctx: &S,
+pub(super) async fn build_formatter_env(
+    ctx: &dyn IdeCtx,
     user: &User,
     _resolved: &ResolvedTarget,
     target: &crate::types::IdeTargetSpec,
@@ -507,7 +507,7 @@ pub(super) async fn build_formatter_env<S: IdeCtx>(
         .unwrap_or_default()
 }
 
-pub(super) fn resolve_language<S: IdeCtx>(ctx: &S, path: &str, hint: Option<&str>) -> String {
+pub(super) fn resolve_language(ctx: &dyn IdeCtx, path: &str, hint: Option<&str>) -> String {
     if let Some(h) = hint
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "plaintext")
@@ -520,8 +520,8 @@ pub(super) fn resolve_language<S: IdeCtx>(ctx: &S, path: &str, hint: Option<&str
     detect_language(path).unwrap_or("plaintext").to_string()
 }
 
-pub(super) async fn collect_candidate_files<S: IdeCtx>(
-    ctx: &S,
+pub(super) async fn collect_candidate_files(
+    ctx: &dyn IdeCtx,
     resolved: &ResolvedTarget,
     target_spec: &crate::types::IdeTargetSpec,
     symbol: &str,

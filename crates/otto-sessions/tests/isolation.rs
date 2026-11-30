@@ -92,7 +92,7 @@ async fn mem_pool() -> DbPool {
         .connect_with(opts)
         .await
         .expect("connect in-memory sqlite");
-    sqlx::migrate!("../otto-state/migrations")
+    otto_state::migrator()
         .run(&pool)
         .await
         .expect("run migrations");
@@ -179,7 +179,7 @@ async fn app(pool: &DbPool) -> Router {
         roles: Arc::new(RbacRoleChecker::new(pool.clone())),
         workspaces: WorkspacesRepo::new(pool.clone()),
     };
-    api_router::<Ctx>().with_state(ctx)
+    api_router(Arc::new(ctx))
 }
 
 /// Issue a request as `caller` (AuthUser injected like the auth middleware) and
@@ -442,7 +442,7 @@ async fn ws_app(pool: &DbPool) -> Router {
         workspaces: WorkspacesRepo::new(pool.clone()),
     };
     let auth = Arc::new(RbacAuthenticator::new(pool.clone()));
-    ws_router(auth, ctx)
+    ws_router(auth, Arc::new(ctx))
 }
 
 /// Issue a real bearer token for `user_id` via `AuthRepo` so the WS handler
@@ -937,7 +937,7 @@ async fn resume_preserves_live_pty_and_checks_owner_and_resource() {
         roles: Arc::new(RbacRoleChecker::new(pool.clone())),
         workspaces,
     };
-    let app = api_router::<Ctx>().with_state(ctx);
+    let app = api_router(Arc::new(ctx));
     let uri = format!("/sessions/{}/resume", session.id);
     // All live statuses are non-destructive, including a stale exited row with
     // an authoritative live handle. Check the same Arc, not a reused PID.
@@ -1055,11 +1055,11 @@ async fn resume_starts_inactive_fixture_and_serializes_concurrent_opens() {
     let (events, _rx) = broadcast::channel(64);
     let manager = Arc::new(SessionManager::new(repo.clone(), events, providers));
     assert!(!manager.is_live(&session.id));
-    let app = api_router::<Ctx>().with_state(Ctx {
+    let app = api_router(Arc::new(Ctx {
         manager: manager.clone(),
         roles: Arc::new(RbacRoleChecker::new(pool.clone())),
         workspaces: WorkspacesRepo::new(pool.clone()),
-    });
+    }));
     let uri = format!("/sessions/{}/resume", session.id);
     let owner = user("alice", false);
     let (first, second) = tokio::join!(

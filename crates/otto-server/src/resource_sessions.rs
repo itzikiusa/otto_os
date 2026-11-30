@@ -276,10 +276,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
         pool
     }
 
@@ -419,10 +416,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
         let user = otto_state::UsersRepo::new(pool.clone())
             .create("reader", "hash", "Reader", false)
             .await

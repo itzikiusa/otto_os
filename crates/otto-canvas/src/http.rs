@@ -24,7 +24,7 @@ use serde::de::DeserializeOwned;
 // ---------------------------------------------------------------------------
 
 /// Host-application context required by the canvas router.
-pub trait CanvasCtx: Clone + Send + Sync + 'static {
+pub trait CanvasCtx: Send + Sync + 'static {
     fn canvas_repo(&self) -> &CanvasRepo;
     fn roles(&self) -> &Arc<dyn RoleChecker>;
 }
@@ -107,8 +107,8 @@ impl FilesQ {
     }
 }
 
-async fn scene_out<S: CanvasCtx>(
-    ctx: &S,
+async fn scene_out(
+    ctx: &dyn CanvasAssistCtx,
     scene: otto_state::CanvasScene,
     q: &FilesQ,
 ) -> ApiResult<otto_state::CanvasScene> {
@@ -125,33 +125,34 @@ async fn scene_out<S: CanvasCtx>(
 /// Build the canvas router. Paths are relative to the `/api/v1` mount point.
 /// The collection routes MUST use the literal `{ws}` placeholder so the server
 /// policy rule (`/workspaces/{ws}/canvas/`) matches in `policy_coverage`.
-pub fn router<S: CanvasAssistCtx>() -> Router<S> {
+pub fn router(ctx: Arc<dyn CanvasAssistCtx>) -> Router {
     Router::new()
         // Global list — Canvas is a workspace-independent tool, so you see your
         // scenes regardless of the active workspace. (Covered by the `/canvas/`
         // policy prefix; the per-ws route below is kept for creating scenes.)
-        .route("/canvas/scenes", get(list_scenes_global::<S>))
+        .route("/canvas/scenes", get(list_scenes_global))
         .route(
             "/workspaces/{ws}/canvas/scenes",
-            get(list_scenes::<S>)
-                .merge(post(create_scene::<S>).layer(DefaultBodyLimit::max(SCENE_BODY_LIMIT))),
+            get(list_scenes)
+                .merge(post(create_scene).layer(DefaultBodyLimit::max(SCENE_BODY_LIMIT))),
         )
         .route(
             "/canvas/scenes/{id}",
-            get(get_scene::<S>)
-                .merge(put(update_scene::<S>).layer(DefaultBodyLimit::max(SCENE_BODY_LIMIT)))
-                .delete(delete_scene::<S>),
+            get(get_scene)
+                .merge(put(update_scene).layer(DefaultBodyLimit::max(SCENE_BODY_LIMIT)))
+                .delete(delete_scene),
         )
         // Version history (C5): snapshots taken before agent commits, restores
         // and (throttled) user saves.
-        .route("/canvas/scenes/{id}/versions", get(list_versions::<S>))
+        .route("/canvas/scenes/{id}/versions", get(list_versions))
         .route(
             "/canvas/scenes/{id}/versions/{vid}/restore",
-            post(restore_version::<S>),
+            post(restore_version),
         )
         // Content-addressed Excalidraw images (R2): the live doc keeps
         // `otto-canvas-file:<sha>` refs; the editor fetches each file once.
-        .route("/canvas/files/{sha}", get(get_file::<S>))
+        .route("/canvas/files/{sha}", get(get_file))
+        .with_state(ctx)
 }
 
 /// Body cap for scene create/update (C1). An Excalidraw board inlines its
@@ -164,8 +165,8 @@ pub const SCENE_BODY_LIMIT: usize = 25 * 1024 * 1024;
 // Helper: resolve workspace from a scene id, then role-check
 // ---------------------------------------------------------------------------
 
-async fn ws_from_scene<S: CanvasCtx>(
-    ctx: &S,
+async fn ws_from_scene(
+    ctx: &dyn CanvasAssistCtx,
     user: &otto_core::domain::User,
     id: &Id,
     role: WorkspaceRole,
@@ -181,8 +182,8 @@ async fn ws_from_scene<S: CanvasCtx>(
 
 /// Role-check against a scene's workspace WITHOUT loading its document (PUT /
 /// DELETE only need the owner; SD-22).
-async fn check_scene_role<S: CanvasCtx>(
-    ctx: &S,
+async fn check_scene_role(
+    ctx: &dyn CanvasAssistCtx,
     user: &otto_core::domain::User,
     id: &Id,
     role: WorkspaceRole,
@@ -245,8 +246,8 @@ async fn json_body<T: DeserializeOwned + Send + 'static>(
 // Handlers — collection (workspace-scoped)
 // ---------------------------------------------------------------------------
 
-async fn list_scenes<S: CanvasCtx>(
-    State(ctx): State<S>,
+async fn list_scenes(
+    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsPath { ws }): Path<WsPath>,
 ) -> ApiResult<Response> {
@@ -259,8 +260,8 @@ async fn list_scenes<S: CanvasCtx>(
 /// workspace-independent tool; a teammate's board in a shared workspace is
 /// listed too, not only the caller's own). The `Feature::Canvas` capability is
 /// enforced upstream by the policy middleware.
-async fn list_scenes_global<S: CanvasCtx>(
-    State(ctx): State<S>,
+async fn list_scenes_global(
+    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Response> {
     let mut visible = Vec::new();
@@ -278,8 +279,8 @@ async fn list_scenes_global<S: CanvasCtx>(
     Ok(Json(scenes).into_response())
 }
 
-async fn create_scene<S: CanvasAssistCtx>(
-    State(ctx): State<S>,
+async fn create_scene(
+    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsPath { ws }): Path<WsPath>,
     Query(fq): Query<FilesQ>,
@@ -304,8 +305,8 @@ async fn create_scene<S: CanvasAssistCtx>(
             created_by: user.id,
         })
         .await?;
-    scene_changed(&ctx, &scene.id, None).await;
-    let scene = scene_out(&ctx, scene, &fq).await?;
+    scene_changed(ctx.as_ref(), &scene.id, None).await;
+    let scene = scene_out(ctx.as_ref(), scene, &fq).await?;
     Ok((StatusCode::CREATED, Json(scene)).into_response())
 }
 
@@ -313,19 +314,19 @@ async fn create_scene<S: CanvasAssistCtx>(
 // Handlers — item (flat; workspace resolved from row)
 // ---------------------------------------------------------------------------
 
-async fn get_scene<S: CanvasCtx>(
-    State(ctx): State<S>,
+async fn get_scene(
+    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(SceneIdPath { id }): Path<SceneIdPath>,
     Query(fq): Query<FilesQ>,
 ) -> ApiResult<Response> {
-    let scene = ws_from_scene(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
-    let scene = scene_out(&ctx, scene, &fq).await?;
+    let scene = ws_from_scene(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
+    let scene = scene_out(ctx.as_ref(), scene, &fq).await?;
     Ok(Json(scene).into_response())
 }
 
-async fn update_scene<S: CanvasAssistCtx>(
-    State(ctx): State<S>,
+async fn update_scene(
+    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(SceneIdPath { id }): Path<SceneIdPath>,
     Query(q): Query<UpdateSceneQ>,
@@ -333,7 +334,7 @@ async fn update_scene<S: CanvasAssistCtx>(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
-    check_scene_role(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    check_scene_role(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     let req: UpdateSceneReq = json_body(&headers, body).await?;
     let expect_updated_at = req
         .expect_updated_at
@@ -365,19 +366,19 @@ async fn update_scene<S: CanvasAssistCtx>(
     };
     if q.summary {
         let row = ctx.canvas_repo().update_summary(&id, patch).await?;
-        scene_changed(&ctx, &id, None).await;
+        scene_changed(ctx.as_ref(), &id, None).await;
         return Ok(Json(row).into_response());
     }
     let updated = ctx.canvas_repo().update(&id, patch).await?;
-    scene_changed(&ctx, &id, None).await;
-    let updated = scene_out(&ctx, updated, &fq).await?;
+    scene_changed(ctx.as_ref(), &id, None).await;
+    let updated = scene_out(ctx.as_ref(), updated, &fq).await?;
     Ok(Json(updated).into_response())
 }
 
 /// Tell Design Hall a scene changed, so its mirror follows now instead of at
 /// the next daemon start. Best-effort: nobody listening is fine. `workspace`
 /// is passed when the row is already gone (a delete).
-async fn scene_changed<S: CanvasAssistCtx>(ctx: &S, id: &Id, workspace: Option<Id>) {
+async fn scene_changed(ctx: &dyn CanvasAssistCtx, id: &Id, workspace: Option<Id>) {
     let workspace = match workspace {
         Some(w) => Some(w),
         None => ctx.canvas_repo().workspace_of(id).await.ok().flatten(),
@@ -401,15 +402,15 @@ fn snapshot_policy(origin: Option<&str>) -> (&'static str, Option<i64>) {
     }
 }
 
-async fn delete_scene<S: CanvasAssistCtx>(
-    State(ctx): State<S>,
+async fn delete_scene(
+    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(SceneIdPath { id }): Path<SceneIdPath>,
 ) -> ApiResult<Response> {
-    check_scene_role(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    check_scene_role(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     let workspace = ctx.canvas_repo().workspace_of(&id).await?;
     ctx.canvas_repo().delete(&id).await?;
-    scene_changed(&ctx, &id, workspace).await;
+    scene_changed(ctx.as_ref(), &id, workspace).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -417,25 +418,25 @@ async fn delete_scene<S: CanvasAssistCtx>(
 // Handlers — version history (C5)
 // ---------------------------------------------------------------------------
 
-async fn list_versions<S: CanvasCtx>(
-    State(ctx): State<S>,
+async fn list_versions(
+    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(SceneIdPath { id }): Path<SceneIdPath>,
 ) -> ApiResult<Response> {
-    check_scene_role(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    check_scene_role(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     let versions = ctx.canvas_repo().list_versions(&id).await?;
     Ok(Json(versions).into_response())
 }
 
 /// Restore a version: the current document is snapshotted first (origin
 /// `restore`), so a restore is itself undoable. Answers with the full scene.
-async fn restore_version<S: CanvasAssistCtx>(
-    State(ctx): State<S>,
+async fn restore_version(
+    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(VersionPath { id, vid }): Path<VersionPath>,
     Query(fq): Query<FilesQ>,
 ) -> ApiResult<Response> {
-    check_scene_role(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    check_scene_role(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     let doc = ctx
         .canvas_repo()
         .version_doc(&id, &vid)
@@ -454,8 +455,8 @@ async fn restore_version<S: CanvasAssistCtx>(
             },
         )
         .await?;
-    scene_changed(&ctx, &id, None).await;
-    let updated = scene_out(&ctx, updated, &fq).await?;
+    scene_changed(ctx.as_ref(), &id, None).await;
+    let updated = scene_out(ctx.as_ref(), updated, &fq).await?;
     Ok(Json(updated).into_response())
 }
 
@@ -464,8 +465,8 @@ async fn restore_version<S: CanvasAssistCtx>(
 /// construction (the path IS the content hash), so the webview caches it
 /// forever and a reopened board fetches nothing. Visible to anyone who can
 /// view a workspace holding a scene (live or in history) that references it.
-async fn get_file<S: CanvasCtx>(
-    State(ctx): State<S>,
+async fn get_file(
+    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(FilePath { sha }): Path<FilePath>,
     headers: HeaderMap,

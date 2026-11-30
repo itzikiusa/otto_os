@@ -3,6 +3,17 @@ name = "otto-k8s"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it.rs"
+
+# Installs a counting #[global_allocator]: kept in its own binary so other
+# tests' allocations cannot perturb the parse-peak measurement under `cargo test`.
+[[test]]
+name = "sweep_alloc"
+path = "tests/sweep_alloc.rs"
 
 [dependencies]
 otto-core = { workspace = true }

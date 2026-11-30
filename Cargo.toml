@@ -129,7 +129,7 @@ ignore = "0.4.34"
 tokio = { version = "1.54.1", features = ["full"] }
 axum = { version = "0.8.9", features = ["ws", "macros"] }
 tower-http = { version = "0.7.1", features = ["cors", "trace"] }
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate", "chrono", "json"] }
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "chrono", "json"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 chrono = { version = "0.4.45", features = ["serde"] }
@@ -238,11 +238,20 @@ debug = false
 # invalidates the whole release cache — the FIRST deploy after this commit
 # rebuilds everything (slower once), subsequent ones are faster.
 [profile.release]
+# opt-level = 2 cuts LLVM release codegen time and peak RAM significantly on
+# 7 GiB macOS CI runners (avoiding swap thrashing) while keeping daemon runtime
+# performance virtually identical; hot terminal-emulation crates stay at -O3.
+opt-level = 2
 lto = false
 # Keep the symbol table (a few MB): ottod's panic hook force-captures a
 # backtrace, and a fully stripped binary symbolizes every frame to a bare
 # address — useless without the ASLR slide. DWARF debuginfo still goes.
 strip = "debuginfo"
+
+[profile.release.package.otto-pty]
+opt-level = 3
+[profile.release.package.vt100]
+opt-level = 3
 
 # Vendored vt100 fork (upstream 0.18.1): reflow-on-resize, full-width
 # reflowable scrollback replay, compact shared scrollback rows + runtime cap.

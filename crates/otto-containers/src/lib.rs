@@ -46,7 +46,7 @@ pub use service::{ContainersConfig, ContainersService};
 pub use types::*;
 
 /// Server-side context required by the `/containers/*` routes.
-pub trait ContainersCtx: Clone + Send + Sync + 'static {
+pub trait ContainersCtx: Send + Sync + 'static {
     /// Instance-scoped containers service owning runtime processes, locks, and cache.
     fn containers(&self) -> &Arc<ContainersService>;
 
@@ -55,4 +55,16 @@ pub trait ContainersCtx: Clone + Send + Sync + 'static {
 
     /// Workspace role checker enforcing Editor access before spawning `exec` PTYs.
     fn roles(&self) -> &Arc<dyn RoleChecker>;
+}
+
+impl ContainersCtx for Arc<dyn ContainersCtx> {
+    fn containers(&self) -> &Arc<ContainersService> {
+        (**self).containers()
+    }
+    fn spawner(&self) -> &Arc<dyn Spawner> {
+        (**self).spawner()
+    }
+    fn roles(&self) -> &Arc<dyn RoleChecker> {
+        (**self).roles()
+    }
 }

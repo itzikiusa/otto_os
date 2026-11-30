@@ -7,7 +7,6 @@
 //! extractor mirror otto-server's so the moved handlers answer byte-for-byte
 //! the same (401 when unauthenticated, 500s logged).
 
-use std::future::Future;
 use std::sync::Arc;
 
 use axum::extract::FromRequestParts;
@@ -16,7 +15,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use otto_core::api::Problem;
-use otto_core::auth::AuthUser;
+use otto_core::auth::{AuthUser, BoxFuture};
 use otto_core::domain::{User, Workspace};
 use otto_core::event::Event;
 use otto_core::{Error, Id};
@@ -25,7 +24,7 @@ use otto_state::WorkspacesRepo;
 use tokio::sync::broadcast;
 
 /// What the insights engine needs from the host daemon.
-pub trait InsightsCtx: Clone + Send + Sync + 'static {
+pub trait InsightsCtx: Send + Sync + 'static {
     /// The skill Library — its root's parent is the Otto data dir (where the
     /// `insights/` tree lives); `skill_path` says whether the skill is installed.
     fn library(&self) -> &otto_context::Library;
@@ -33,14 +32,14 @@ pub trait InsightsCtx: Clone + Send + Sync + 'static {
     fn events(&self) -> &broadcast::Sender<Event>;
     fn workspaces(&self) -> &WorkspacesRepo;
     /// Workspace → global default agent when `requested` is empty.
-    fn resolve_provider(
-        &self,
-        ws: Option<&Workspace>,
-        requested: Option<&str>,
-    ) -> impl Future<Output = otto_core::Result<String>> + Send;
+    fn resolve_provider<'a>(
+        &'a self,
+        ws: Option<&'a Workspace>,
+        requested: Option<&'a str>,
+    ) -> BoxFuture<'a, otto_core::Result<String>>;
     /// Wait for the session's TUI to draw + settle, paste `prompt` and press
     /// Enter. `false` when the TUI never became ready (nothing was sent).
-    fn submit_prompt(&self, sid: &Id, prompt: &str) -> impl Future<Output = bool> + Send;
+    fn submit_prompt<'a>(&'a self, sid: &'a Id, prompt: &'a str) -> BoxFuture<'a, bool>;
 }
 
 /// Run synchronous std::fs work on the blocking pool, re-raising a panic on

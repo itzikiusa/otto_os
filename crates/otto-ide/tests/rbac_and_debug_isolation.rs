@@ -1,18 +1,15 @@
 //! End-to-end workspace viewer/editor RBAC, non-root debug session ownership
 //! isolation, and collaborative room debug-owner binding tests.
 
-mod common;
-mod rbac_netbridge;
-
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use axum::http::{Method, StatusCode};
-use axum::Router;
-use common::{
+use crate::common::{
     build_test_app, guest_get_json, non_root_user, public_router_for, router_as,
     router_as_with_write_roots, send_json, send_raw, urlencode, TestIdeCtx,
 };
+use axum::http::{Method, StatusCode};
+use axum::Router;
 use otto_core::Error;
 use otto_ide::dap::DapStartContext;
 use otto_ide::types::{IdeBreakpoint, IdeDebugLaunchSpec, IdeStartDebugReq, IdeTargetSpec};

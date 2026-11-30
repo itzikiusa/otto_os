@@ -608,10 +608,7 @@ mod terminal_input_access_tests {
                 .await
                 .unwrap(),
         );
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
         let users = otto_state::UsersRepo::new(pool.clone());
         let owner = users.create("owner", "hash", "Owner", false).await.unwrap();
         let outsider = users

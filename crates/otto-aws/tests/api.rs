@@ -137,10 +137,7 @@ async fn mem_pool() -> DbPool {
         )
         .await
         .expect("in-memory pool");
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .expect("migrations");
+    otto_state::migrator().run(&pool).await.expect("migrations");
     pool.into()
 }
 
@@ -295,9 +292,7 @@ async fn call(
     uri: &str,
     body: Option<serde_json::Value>,
 ) -> (StatusCode, serde_json::Value, axum::http::HeaderMap) {
-    let app = otto_aws::api_router::<TestCtx>()
-        .layer(Extension(AuthUser(user.clone())))
-        .with_state(ctx.clone());
+    let app = otto_aws::api_router(Arc::new(ctx.clone())).layer(Extension(AuthUser(user.clone())));
     let mut req = Request::builder().method(method).uri(uri);
     let body = match body {
         Some(b) => {
@@ -1431,9 +1426,7 @@ async fn put_raw(
     body: Body,
     len: Option<u64>,
 ) -> (StatusCode, serde_json::Value) {
-    let app = otto_aws::api_router::<TestCtx>()
-        .layer(Extension(AuthUser(user.clone())))
-        .with_state(ctx.clone());
+    let app = otto_aws::api_router(Arc::new(ctx.clone())).layer(Extension(AuthUser(user.clone())));
     let mut req = Request::builder()
         .method("PUT")
         .uri(uri)

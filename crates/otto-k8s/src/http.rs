@@ -110,62 +110,51 @@ pub struct MetricsQuery {
 }
 
 /// REST routes; the server nests this under `/api/v1` and supplies the state.
-pub fn api_router<S: K8sCtx>() -> Router<S> {
+pub fn api_router(ctx: Arc<dyn K8sCtx>) -> Router {
     Router::new()
-        .route("/k8s/status", get(status::<S>))
-        .route("/k8s/install", post(install_tool::<S>))
-        .route("/k8s/discover", get(discover::<S>))
-        .route(
-            "/k8s/clusters",
-            get(list_clusters::<S>).post(create_cluster::<S>),
-        )
-        .route("/k8s/clusters/import", post(import_cluster::<S>))
+        .route("/k8s/status", get(status))
+        .route("/k8s/install", post(install_tool))
+        .route("/k8s/discover", get(discover))
+        .route("/k8s/clusters", get(list_clusters).post(create_cluster))
+        .route("/k8s/clusters/import", post(import_cluster))
         .route(
             "/k8s/clusters/{id}",
-            get(get_cluster::<S>)
-                .patch(update_cluster::<S>)
-                .delete(delete_cluster::<S>),
+            get(get_cluster)
+                .patch(update_cluster)
+                .delete(delete_cluster),
         )
-        .route("/k8s/clusters/{id}/test", post(test_cluster::<S>))
-        .route("/k8s/clusters/{id}/capabilities", get(capabilities::<S>))
-        .route("/k8s/clusters/{id}/namespaces", get(namespaces::<S>))
-        .route("/k8s/clusters/{id}/nodes", get(nodes::<S>))
-        .route("/k8s/clusters/{id}/resources", get(list_resources::<S>))
-        .route("/k8s/clusters/{id}/resource", get(resource_detail::<S>))
+        .route("/k8s/clusters/{id}/test", post(test_cluster))
+        .route("/k8s/clusters/{id}/capabilities", get(capabilities))
+        .route("/k8s/clusters/{id}/namespaces", get(namespaces))
+        .route("/k8s/clusters/{id}/nodes", get(nodes))
+        .route("/k8s/clusters/{id}/resources", get(list_resources))
+        .route("/k8s/clusters/{id}/resource", get(resource_detail))
         .route(
             "/k8s/clusters/{id}/pods/{ns}/{name}/containers",
-            get(pod_containers::<S>),
+            get(pod_containers),
         )
-        .route(
-            "/k8s/clusters/{id}/pods/{ns}/{name}/logs",
-            get(pod_logs::<S>),
-        )
-        .route("/k8s/clusters/{id}/logs", get(selector_logs::<S>))
-        .route("/k8s/clusters/{id}/metrics", get(metrics::<S>))
-        .route("/k8s/clusters/{id}/exec", post(exec::<S>))
-        .route("/k8s/clusters/{id}/k9s", post(k9s::<S>))
-        .route("/k8s/clusters/{id}/actions", post(run_action::<S>))
-        .route("/k8s/clusters/{id}/pod-http", post(pod_http::<S>))
+        .route("/k8s/clusters/{id}/pods/{ns}/{name}/logs", get(pod_logs))
+        .route("/k8s/clusters/{id}/logs", get(selector_logs))
+        .route("/k8s/clusters/{id}/metrics", get(metrics))
+        .route("/k8s/clusters/{id}/exec", post(exec))
+        .route("/k8s/clusters/{id}/k9s", post(k9s))
+        .route("/k8s/clusters/{id}/actions", post(run_action))
+        .route("/k8s/clusters/{id}/pod-http", post(pod_http))
         .route(
             "/k8s/clusters/{id}/pod-actions",
-            get(list_pod_actions::<S>).put(save_pod_action::<S>),
+            get(list_pod_actions).put(save_pod_action),
         )
         .route(
             "/k8s/clusters/{id}/pod-actions/{action_id}",
-            axum::routing::delete(delete_pod_action::<S>),
+            axum::routing::delete(delete_pod_action),
         )
-        .merge(crate::monitor::http::routes::<S>())
-        .merge(crate::monitor::fleet::routes::<S>())
+        .merge(crate::monitor::http::routes())
+        .merge(crate::monitor::fleet::routes())
+        .with_state(ctx)
 }
 
 /// Best-effort audit row (failure is logged, never propagated).
-pub(crate) async fn audit<S: K8sCtx>(
-    ctx: &S,
-    user: &User,
-    action: &str,
-    target: &Id,
-    detail: Value,
-) {
+pub(crate) async fn audit(ctx: &dyn K8sCtx, user: &User, action: &str, target: &Id, detail: Value) {
     if let Err(e) = AuditRepo::new(ctx.pool())
         .insert(NewAuditEntry {
             user_id: Some(user.id.clone()),
@@ -184,7 +173,7 @@ pub(crate) async fn audit<S: K8sCtx>(
 // Plumbing
 // ---------------------------------------------------------------------------
 
-async fn status<S: K8sCtx>(State(ctx): State<S>) -> Json<K8sStatus> {
+async fn status(State(ctx): State<Arc<dyn K8sCtx>>) -> Json<K8sStatus> {
     let data_dir = ctx.data_dir();
     let (kubectl, k9s) = tokio::join!(
         install::tool_status(Tool::Kubectl, data_dir),
@@ -201,8 +190,8 @@ async fn status<S: K8sCtx>(State(ctx): State<S>) -> Json<K8sStatus> {
     })
 }
 
-async fn install_tool<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn install_tool(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<InstallReq>,
 ) -> (StatusCode, Json<InstallJob>) {
@@ -219,8 +208,8 @@ async fn install_tool<S: K8sCtx>(
     (StatusCode::ACCEPTED, Json(job))
 }
 
-async fn discover<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn discover(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Value>> {
     crate::access::require_setup_authority(&user)?;
@@ -242,8 +231,8 @@ fn redact_configuration(cluster: &mut otto_state::K8sCluster) {
     cluster.created_by = None;
 }
 
-async fn list_clusters<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn list_clusters(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<otto_state::K8sCluster>>> {
     let mut visible = Vec::new();
@@ -258,8 +247,8 @@ async fn list_clusters<S: K8sCtx>(
     Ok(Json(visible))
 }
 
-async fn create_cluster<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn create_cluster(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<UpsertK8sClusterReq>,
 ) -> ApiResult<(StatusCode, Json<otto_state::K8sCluster>)> {
@@ -267,8 +256,8 @@ async fn create_cluster<S: K8sCtx>(
     Ok((StatusCode::CREATED, Json(c)))
 }
 
-async fn import_cluster<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn import_cluster(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<ImportK8sClusterReq>,
 ) -> ApiResult<(StatusCode, Json<otto_state::K8sCluster>)> {
@@ -276,8 +265,8 @@ async fn import_cluster<S: K8sCtx>(
     Ok((StatusCode::CREATED, Json(c)))
 }
 
-async fn get_cluster<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn get_cluster(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<otto_state::K8sCluster>> {
@@ -289,8 +278,8 @@ async fn get_cluster<S: K8sCtx>(
     Ok(Json(cluster))
 }
 
-async fn update_cluster<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn update_cluster(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<PatchK8sClusterReq>,
@@ -299,8 +288,8 @@ async fn update_cluster<S: K8sCtx>(
     Ok(Json(Clusters::new(&ctx).update(&id, &user, req).await?))
 }
 
-async fn delete_cluster<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn delete_cluster(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<StatusCode> {
@@ -309,8 +298,8 @@ async fn delete_cluster<S: K8sCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn test_cluster<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn test_cluster(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<clusters::K8sTestResp>> {
@@ -329,8 +318,8 @@ async fn test_cluster<S: K8sCtx>(
     Ok(Json(result))
 }
 
-async fn capabilities<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn capabilities(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<RefreshQuery>,
@@ -347,8 +336,8 @@ async fn capabilities<S: K8sCtx>(
 // Reads
 // ---------------------------------------------------------------------------
 
-async fn namespaces<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn namespaces(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Value>> {
@@ -406,8 +395,8 @@ async fn namespaces<S: K8sCtx>(
     Ok(Json(json!({ "namespaces": ns, "partial": partial })))
 }
 
-async fn nodes<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn nodes(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Value>> {
@@ -422,8 +411,8 @@ async fn nodes<S: K8sCtx>(
     Ok(Json(json!({ "nodes": rows })))
 }
 
-async fn list_resources<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn list_resources(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<ResourcesQuery>,
@@ -516,8 +505,8 @@ async fn list_resources<S: K8sCtx>(
         .into_response())
 }
 
-async fn resource_detail<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn resource_detail(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<ResourceQuery>,
@@ -551,8 +540,8 @@ async fn resource_detail<S: K8sCtx>(
     ))
 }
 
-async fn pod_containers<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn pod_containers(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, ns, name)): Path<(Id, String, String)>,
 ) -> ApiResult<Json<Value>> {
@@ -571,8 +560,8 @@ async fn pod_containers<S: K8sCtx>(
     Ok(Json(json!({ "containers": containers })))
 }
 
-async fn pod_logs<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn pod_logs(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, ns, name)): Path<(Id, String, String)>,
     Query(q): Query<LogsQuery>,
@@ -598,8 +587,8 @@ async fn pod_logs<S: K8sCtx>(
 /// Workload-level logs: every pod matching `selector` in `ns`, each line
 /// prefixed `[pod/<pod>/<container>] `. Same one-shot / follow semantics as
 /// the per-pod route.
-async fn selector_logs<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn selector_logs(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<SelectorLogsQuery>,
@@ -627,8 +616,8 @@ async fn selector_logs<S: K8sCtx>(
     Ok((headers, Body::from(text)).into_response())
 }
 
-async fn metrics<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn metrics(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<MetricsQuery>,
@@ -644,8 +633,8 @@ async fn metrics<S: K8sCtx>(
 // Writes
 // ---------------------------------------------------------------------------
 
-async fn exec<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn exec(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<ExecReq>,
@@ -675,8 +664,8 @@ async fn exec<S: K8sCtx>(
     Ok((StatusCode::CREATED, Json(result?)))
 }
 
-async fn k9s<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn k9s(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<K9sReq>,
@@ -705,8 +694,8 @@ async fn k9s<S: K8sCtx>(
     Ok((StatusCode::CREATED, Json(result?)))
 }
 
-async fn run_action<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn run_action(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<K8sActionReq>,
@@ -767,8 +756,8 @@ fn pod_http_operation(mutating: bool, sensitive: bool) -> &'static str {
     }
 }
 
-async fn pod_http<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn pod_http(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<crate::pod_http::PodHttpReq>,
@@ -873,8 +862,8 @@ fn opt_trim(s: Option<String>) -> Option<String> {
     s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
-async fn list_pod_actions<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn list_pod_actions(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<PodActionsQuery>,
@@ -917,8 +906,8 @@ async fn list_pod_actions<S: K8sCtx>(
     Ok(Json(json!({ "actions": visible })))
 }
 
-async fn save_pod_action<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn save_pod_action(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<SavePodActionReq>,
@@ -999,8 +988,8 @@ async fn save_pod_action<S: K8sCtx>(
     Ok(Json(saved))
 }
 
-async fn delete_pod_action<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn delete_pod_action(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, action_id)): Path<(Id, String)>,
 ) -> ApiResult<StatusCode> {

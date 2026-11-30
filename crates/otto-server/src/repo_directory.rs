@@ -1049,10 +1049,7 @@ mod tests {
                 .await
                 .expect("in-memory sqlite"),
         );
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .expect("migrations");
+        otto_state::migrator().run(&pool).await.expect("migrations");
         for id in ["owner", "alice", "bob"] {
             sqlx::query(
                 "INSERT INTO users (id, username, password_hash, display_name, is_root, created_at)

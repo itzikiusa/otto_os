@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use axum::body::Body;
 use axum::http::{Method, Request};
 use http_body_util::BodyExt;
@@ -76,8 +74,8 @@ fn app_as(ctx: &TestCtx, uid: &str) -> Router {
         disabled: false,
         created_at: chrono::Utc::now(),
     };
-    routes::<TestCtx>()
-        .with_state(ctx.clone())
+    routes()
+        .with_state(Arc::new(ctx.clone()) as Arc<dyn DesignCtx>)
         .layer(Extension(AuthUser(user)))
 }
 

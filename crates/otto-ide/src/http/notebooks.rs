@@ -1,6 +1,8 @@
 //! HTTP handlers for notebook kernels (`/ide/notebooks/*`): Jupyter kernels
 //! plus the built-in Python fallback, streamed outputs (SSE), stdin and lifecycle.
 
+use std::sync::Arc;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -23,8 +25,8 @@ use crate::notebooks::{
 use crate::types::{IdeTargetKind, IdeTargetQuery, IdeTargetSpec};
 use crate::IdeCtx;
 
-async fn authorize_notebook_target<S: IdeCtx>(
-    ctx: &S,
+async fn authorize_notebook_target(
+    ctx: &dyn IdeCtx,
     user: &AuthUser,
     target: &IdeTargetSpec,
     write: bool,
@@ -45,7 +47,7 @@ fn require_notebook_exec_authority(user: &otto_core::domain::User) -> Result<()>
     super::require_root_user(user)
 }
 
-async fn list_kernels<S: IdeCtx>(ctx: &S, target: &IdeTargetSpec) -> Vec<DiscoveredKernel> {
+async fn list_kernels(ctx: &dyn IdeCtx, target: &IdeTargetSpec) -> Vec<DiscoveredKernel> {
     let proj_env = ctx
         .ide()
         .environments
@@ -65,8 +67,8 @@ async fn list_kernels<S: IdeCtx>(ctx: &S, target: &IdeTargetSpec) -> Vec<Discove
 /// from discovery (a client never supplies a command); without it, a matching
 /// `interpreter`, then the project's `VIRTUAL_ENV`, then the active kernel.
 /// A workspace kernelspec runs only once the person accepted it (`trust_kernel`).
-async fn resolve_kernel<S: IdeCtx>(
-    ctx: &S,
+async fn resolve_kernel(
+    ctx: &dyn IdeCtx,
     target: &IdeTargetSpec,
     kernel_id: Option<&str>,
     interpreter: Option<&str>,
@@ -154,12 +156,12 @@ fn notebook_cwd(notebook_path: &str, target: &IdeTargetSpec) -> String {
         .unwrap_or_else(|| target.root.clone())
 }
 
-fn runtime_dir<S: IdeCtx>(ctx: &S) -> PathBuf {
+fn runtime_dir(ctx: &dyn IdeCtx) -> PathBuf {
     ctx.data_dir().join("jupyter-runtime")
 }
 
-pub(super) async fn notebook_kernels<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn notebook_kernels(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(auth): Extension<AuthUser>,
     Json(req): Json<IdeNotebookKernelsReq>,
 ) -> ApiResult<Json<IdeNotebookKernelsResp>> {
@@ -187,8 +189,8 @@ pub(super) async fn notebook_kernels<S: IdeCtx>(
     }))
 }
 
-pub(super) async fn notebook_execute<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn notebook_execute(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(auth): Extension<AuthUser>,
     Json(req): Json<IdeNotebookExecuteReq>,
 ) -> ApiResult<Json<IdeNotebookExecuteResp>> {
@@ -229,8 +231,8 @@ pub(super) async fn notebook_execute<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-pub(super) async fn notebook_interrupt<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn notebook_interrupt(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(auth): Extension<AuthUser>,
     Json(req): Json<IdeNotebookSessionReq>,
 ) -> ApiResult<Json<IdeNotebookOkResp>> {
@@ -246,8 +248,8 @@ pub(super) async fn notebook_interrupt<S: IdeCtx>(
     }))
 }
 
-pub(super) async fn notebook_restart<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn notebook_restart(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(auth): Extension<AuthUser>,
     Json(req): Json<IdeNotebookSessionReq>,
 ) -> ApiResult<Json<IdeNotebookOkResp>> {
@@ -282,8 +284,8 @@ pub(super) async fn notebook_restart<S: IdeCtx>(
     }))
 }
 
-pub(super) async fn notebook_input<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn notebook_input(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(auth): Extension<AuthUser>,
     Json(req): Json<IdeNotebookInputReq>,
 ) -> ApiResult<Json<IdeNotebookOkResp>> {
@@ -316,8 +318,8 @@ pub(super) struct NotebookStreamQuery {
 
 /// `GET /ide/notebooks/stream`: the notebook's live kernel events (`status`,
 /// `output`, `clear_output`, `input_request`, `input_done`) as SSE.
-pub(super) async fn notebook_stream<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn notebook_stream(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(auth): Extension<AuthUser>,
     Query(q): Query<NotebookStreamQuery>,
 ) -> ApiResult<Response> {
@@ -337,8 +339,8 @@ pub(super) async fn notebook_stream<S: IdeCtx>(
     Ok(build_notebook_sse_response(initial, rx))
 }
 
-pub(super) async fn notebook_variables<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn notebook_variables(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(auth): Extension<AuthUser>,
     Json(req): Json<IdeNotebookSessionReq>,
 ) -> ApiResult<Json<IdeNotebookVariablesResp>> {
@@ -351,8 +353,8 @@ pub(super) async fn notebook_variables<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-pub(super) async fn notebook_shutdown<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn notebook_shutdown(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(auth): Extension<AuthUser>,
     Json(req): Json<IdeNotebookSessionReq>,
 ) -> ApiResult<Json<IdeNotebookOkResp>> {
@@ -370,7 +372,6 @@ pub(super) async fn notebook_shutdown<S: IdeCtx>(
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
 
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
@@ -480,7 +481,7 @@ mod tests {
             roles: Arc::new(AllowRoles),
             data_dir,
         };
-        let app = crate::http::api_router::<TestNotebookCtx>().with_state(ctx);
+        let app = crate::http::api_router(Arc::new(ctx));
         let non_root = AuthUser(make_user(false));
         let root_str = ws.to_string_lossy().into_owned();
 

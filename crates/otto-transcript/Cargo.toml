@@ -3,6 +3,11 @@ name = "otto-transcript"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it.rs"
 
 [dependencies]
 # `otto_core::e2e::isolated` + `paths::safe_component` (roots.rs).

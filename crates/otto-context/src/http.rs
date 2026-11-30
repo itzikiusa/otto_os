@@ -31,7 +31,7 @@ use crate::user_skills::KeptCopy;
 use crate::{config, materialize};
 
 /// Dependencies the context router needs from the host application state.
-pub trait ContextCtx: Clone + Send + Sync + 'static {
+pub trait ContextCtx: Send + Sync + 'static {
     fn library(&self) -> &Library;
     fn workspaces(&self) -> &WorkspacesRepo;
     fn roles(&self) -> &Arc<dyn RoleChecker>;
@@ -94,86 +94,75 @@ fn require_root(user: &AuthUser) -> Result<(), ApiErr> {
 // ---------------------------------------------------------------------------
 
 /// Build the context router. Paths are relative to the `/api/v1` mount point.
-pub fn router<C: ContextCtx>() -> Router<C> {
+pub fn router(ctx: Arc<dyn ContextCtx>) -> Router {
     Router::new()
         // Library: skills
-        .route(
-            "/library/skills",
-            get(list_skills::<C>).post(create_skill::<C>),
-        )
+        .route("/library/skills", get(list_skills).post(create_skill))
         // Multi-file skill editing (Skills Lab). Static `import` segment is
         // registered before the `{name}` param so it is never shadowed.
-        .route("/library/skills/import", post(import_skill::<C>))
-        .route("/library/skills/{name}/files", get(list_skill_files::<C>))
+        .route("/library/skills/import", post(import_skill))
+        .route("/library/skills/{name}/files", get(list_skill_files))
         .route(
             "/library/skills/{name}/file",
-            get(get_skill_file::<C>)
-                .put(put_skill_file::<C>)
-                .delete(delete_skill_file::<C>),
+            get(get_skill_file)
+                .put(put_skill_file)
+                .delete(delete_skill_file),
         )
         .route(
             "/library/skills/{name}",
-            get(get_skill::<C>)
-                .put(put_skill::<C>)
-                .delete(delete_skill::<C>),
+            get(get_skill).put(put_skill).delete(delete_skill),
         )
         // Provider-global skills (~/.claude, $CODEX_HOME, ~/.gemini for agy) — read-only.
-        .route("/library/provider-skills", get(list_provider_skills::<C>))
+        .route("/library/provider-skills", get(list_provider_skills))
         .route(
             "/library/provider-skills/{provider}/{name}/file",
-            get(get_provider_skill_file::<C>),
+            get(get_provider_skill_file),
         )
         .route(
             "/library/provider-skills/{provider}/{name}",
-            get(get_provider_skill::<C>),
+            get(get_provider_skill),
         )
         // Library: souls
-        .route("/library/souls", get(list_souls::<C>))
+        .route("/library/souls", get(list_souls))
         .route(
             "/library/souls/{name}",
-            get(get_soul::<C>)
-                .put(put_soul::<C>)
-                .delete(delete_soul::<C>),
+            get(get_soul).put(put_soul).delete(delete_soul),
         )
         // Library: context
-        .route("/library/context", get(list_context::<C>))
+        .route("/library/context", get(list_context))
         .route(
             "/library/context/{name}",
-            get(get_context::<C>)
-                .put(put_context::<C>)
-                .delete(delete_context::<C>),
+            get(get_context).put(put_context).delete(delete_context),
         )
         // Library: global default soul
         .route(
             "/library/default-soul",
-            get(get_default_soul::<C>).put(set_default_soul::<C>),
+            get(get_default_soul).put(set_default_soul),
         )
         // Per-workspace context config
         .route(
             "/workspaces/{id}/context",
-            get(get_ws_context::<C>).put(update_ws_context::<C>),
+            get(get_ws_context).put(update_ws_context),
         )
-        .route(
-            "/workspaces/{id}/context/materialize",
-            post(materialize_ws::<C>),
-        )
-        .route("/workspaces/{id}/context/preview", post(preview_ws::<C>))
+        .route("/workspaces/{id}/context/materialize", post(materialize_ws))
+        .route("/workspaces/{id}/context/preview", post(preview_ws))
+        .with_state(ctx)
 }
 
 // ---------------------------------------------------------------------------
 // Library: skills
 // ---------------------------------------------------------------------------
 
-async fn list_skills<C: ContextCtx>(
-    State(s): State<C>,
+async fn list_skills(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(_user): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<LibrarySkill>>> {
     let lib = s.library().clone();
     Ok(Json(off_runtime(move || lib.list_skills()).await?))
 }
 
-async fn get_skill<C: ContextCtx>(
-    State(s): State<C>,
+async fn get_skill(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(_user): Extension<AuthUser>,
     Path(name): Path<String>,
 ) -> ApiResult<Json<LibrarySkill>> {
@@ -185,8 +174,8 @@ async fn get_skill<C: ContextCtx>(
         .ok_or_else(|| Error::NotFound(format!("skill '{name}'")).into())
 }
 
-async fn put_skill<C: ContextCtx>(
-    State(s): State<C>,
+async fn put_skill(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(name): Path<String>,
     Json(req): Json<UpsertLibraryEntryReq>,
@@ -208,8 +197,8 @@ async fn put_skill<C: ContextCtx>(
     Ok(Json(entry))
 }
 
-async fn delete_skill<C: ContextCtx>(
-    State(s): State<C>,
+async fn delete_skill(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
@@ -292,8 +281,8 @@ struct ImportQuery {
     name: Option<String>,
 }
 
-async fn list_skill_files<C: ContextCtx>(
-    State(s): State<C>,
+async fn list_skill_files(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(_user): Extension<AuthUser>,
     Path(name): Path<String>,
 ) -> ApiResult<Json<Vec<SkillFileEntry>>> {
@@ -317,8 +306,8 @@ struct SkillFileWithHash {
     hash: String,
 }
 
-async fn get_skill_file<C: ContextCtx>(
-    State(s): State<C>,
+async fn get_skill_file(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(_user): Extension<AuthUser>,
     Path(name): Path<String>,
     Query(q): Query<FileQuery>,
@@ -380,8 +369,8 @@ fn refresh_provider_copies(lib: &Library, name: &str) -> Vec<KeptCopy> {
     }
 }
 
-async fn put_skill_file<C: ContextCtx>(
-    State(s): State<C>,
+async fn put_skill_file(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(name): Path<String>,
     Json(req): Json<WriteSkillFileBody>,
@@ -434,8 +423,8 @@ fn stale_file_response(current: Option<String>) -> Response {
     (StatusCode::CONFLICT, Json(body)).into_response()
 }
 
-async fn delete_skill_file<C: ContextCtx>(
-    State(s): State<C>,
+async fn delete_skill_file(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(name): Path<String>,
     Query(q): Query<FileQuery>,
@@ -451,8 +440,8 @@ async fn delete_skill_file<C: ContextCtx>(
     Ok(kept_reply(kept))
 }
 
-async fn create_skill<C: ContextCtx>(
-    State(s): State<C>,
+async fn create_skill(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Json(req): Json<CreateLibrarySkillReq>,
 ) -> ApiResult<Json<LibrarySkill>> {
@@ -475,8 +464,8 @@ async fn create_skill<C: ContextCtx>(
 
 /// Import a skill package from a raw zip request body. Optional `?name=` overrides
 /// the derived skill name.
-async fn import_skill<C: ContextCtx>(
-    State(s): State<C>,
+async fn import_skill(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Query(q): Query<ImportQuery>,
     body: Bytes,
@@ -504,15 +493,15 @@ async fn import_skill<C: ContextCtx>(
 // Provider-global skills (read-only view + review source)
 // ---------------------------------------------------------------------------
 
-async fn list_provider_skills<C: ContextCtx>(
-    State(_s): State<C>,
+async fn list_provider_skills(
+    State(_s): State<Arc<dyn ContextCtx>>,
     Extension(_user): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<ProviderSkillInfo>>> {
     Ok(Json(crate::provider_skills::list()))
 }
 
-async fn get_provider_skill<C: ContextCtx>(
-    State(_s): State<C>,
+async fn get_provider_skill(
+    State(_s): State<Arc<dyn ContextCtx>>,
     Extension(_user): Extension<AuthUser>,
     Path((provider, name)): Path<(String, String)>,
 ) -> ApiResult<Json<ProviderSkillContent>> {
@@ -521,8 +510,8 @@ async fn get_provider_skill<C: ContextCtx>(
         .ok_or_else(|| Error::NotFound(format!("provider skill '{provider}/{name}'")).into())
 }
 
-async fn get_provider_skill_file<C: ContextCtx>(
-    State(_s): State<C>,
+async fn get_provider_skill_file(
+    State(_s): State<Arc<dyn ContextCtx>>,
     Extension(_user): Extension<AuthUser>,
     Path((provider, name)): Path<(String, String)>,
     Query(q): Query<FileQuery>,
@@ -542,15 +531,15 @@ async fn get_provider_skill_file<C: ContextCtx>(
 // Library: souls
 // ---------------------------------------------------------------------------
 
-async fn list_souls<C: ContextCtx>(
-    State(s): State<C>,
+async fn list_souls(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(_user): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<LibrarySoul>>> {
     Ok(Json(s.library().list_souls()))
 }
 
-async fn get_soul<C: ContextCtx>(
-    State(s): State<C>,
+async fn get_soul(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(_user): Extension<AuthUser>,
     Path(name): Path<String>,
 ) -> ApiResult<Json<LibrarySoul>> {
@@ -560,8 +549,8 @@ async fn get_soul<C: ContextCtx>(
         .ok_or_else(|| Error::NotFound(format!("soul '{name}'")).into())
 }
 
-async fn put_soul<C: ContextCtx>(
-    State(s): State<C>,
+async fn put_soul(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(name): Path<String>,
     Json(req): Json<UpsertLibraryEntryReq>,
@@ -581,8 +570,8 @@ async fn put_soul<C: ContextCtx>(
     Ok(Json(entry))
 }
 
-async fn delete_soul<C: ContextCtx>(
-    State(s): State<C>,
+async fn delete_soul(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(name): Path<String>,
 ) -> ApiResult<StatusCode> {
@@ -597,15 +586,15 @@ async fn delete_soul<C: ContextCtx>(
 // Library: context
 // ---------------------------------------------------------------------------
 
-async fn list_context<C: ContextCtx>(
-    State(s): State<C>,
+async fn list_context(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(_user): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<LibraryContext>>> {
     Ok(Json(s.library().list_context()))
 }
 
-async fn get_context<C: ContextCtx>(
-    State(s): State<C>,
+async fn get_context(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(_user): Extension<AuthUser>,
     Path(name): Path<String>,
 ) -> ApiResult<Json<LibraryContext>> {
@@ -615,8 +604,8 @@ async fn get_context<C: ContextCtx>(
         .ok_or_else(|| Error::NotFound(format!("context '{name}'")).into())
 }
 
-async fn put_context<C: ContextCtx>(
-    State(s): State<C>,
+async fn put_context(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(name): Path<String>,
     Json(req): Json<UpsertLibraryEntryReq>,
@@ -636,8 +625,8 @@ async fn put_context<C: ContextCtx>(
     Ok(Json(entry))
 }
 
-async fn delete_context<C: ContextCtx>(
-    State(s): State<C>,
+async fn delete_context(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(name): Path<String>,
 ) -> ApiResult<StatusCode> {
@@ -652,8 +641,8 @@ async fn delete_context<C: ContextCtx>(
 // Library: global default soul
 // ---------------------------------------------------------------------------
 
-async fn get_default_soul<C: ContextCtx>(
-    State(s): State<C>,
+async fn get_default_soul(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(_user): Extension<AuthUser>,
 ) -> ApiResult<Json<GlobalSoulResp>> {
     Ok(Json(GlobalSoulResp {
@@ -661,8 +650,8 @@ async fn get_default_soul<C: ContextCtx>(
     }))
 }
 
-async fn set_default_soul<C: ContextCtx>(
-    State(s): State<C>,
+async fn set_default_soul(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Json(req): Json<GlobalSoulReq>,
 ) -> ApiResult<Json<GlobalSoulResp>> {
@@ -682,8 +671,8 @@ async fn set_default_soul<C: ContextCtx>(
 // Per-workspace context config
 // ---------------------------------------------------------------------------
 
-async fn get_ws_context<C: ContextCtx>(
-    State(s): State<C>,
+async fn get_ws_context(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
 ) -> ApiResult<Json<WorkspaceContextConfig>> {
@@ -694,8 +683,8 @@ async fn get_ws_context<C: ContextCtx>(
     Ok(Json(config::from_settings(&ws.settings)))
 }
 
-async fn update_ws_context<C: ContextCtx>(
-    State(s): State<C>,
+async fn update_ws_context(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
     Json(req): Json<UpdateWorkspaceContextReq>,
@@ -712,8 +701,8 @@ struct MaterializeQuery {
     provider: Option<String>,
 }
 
-async fn materialize_ws<C: ContextCtx>(
-    State(s): State<C>,
+async fn materialize_ws(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
     Query(q): Query<MaterializeQuery>,
@@ -776,8 +765,8 @@ async fn materialize_ws<C: ContextCtx>(
 /// selection (skills/soul/extra context/memory) so the UI can preview a choice
 /// before it is saved — the same inputs the spawn path uses. Viewer-gated: a
 /// preview reads but never writes.
-async fn preview_ws<C: ContextCtx>(
-    State(s): State<C>,
+async fn preview_ws(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
     Json(req): Json<ContextPreviewReq>,

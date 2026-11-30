@@ -177,7 +177,6 @@ fn parse_cursor(c: &str) -> ApiResult<(String, String)> {
 }
 
 /// The persisted part of one overview row.
-#[derive(sqlx::FromRow)]
 struct OverviewRow {
     id: String,
     created_at: String,
@@ -187,6 +186,22 @@ struct OverviewRow {
     provider: String,
     title: String,
     status: String,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for OverviewRow {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> std::result::Result<Self, sqlx::Error> {
+        use sqlx::Row;
+        Ok(Self {
+            id: row.try_get("id")?,
+            created_at: row.try_get("created_at")?,
+            workspace_id: row.try_get("workspace_id")?,
+            created_by: row.try_get("created_by")?,
+            kind: row.try_get("kind")?,
+            provider: row.try_get("provider")?,
+            title: row.try_get("title")?,
+            status: row.try_get("status")?,
+        })
+    }
 }
 
 /// One page of sessions, newest first by `(created_at, id)` — keyset-paged

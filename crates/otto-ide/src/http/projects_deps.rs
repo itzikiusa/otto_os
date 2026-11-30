@@ -2,6 +2,8 @@
 //! Dependency & Vulnerability Inspector (`/ide/deps/*`), and Maven/Gradle/Spring
 //! Build Tools Model (`POST /ide/build-tools/model`).
 
+use std::sync::Arc;
+
 use std::path::{Path as FsPath, PathBuf};
 
 use axum::extract::{Path, State};
@@ -24,8 +26,8 @@ use crate::IdeCtx;
 // Named Multi-Repo IDE Projects (`/ide/projects/*`)
 // ---------------------------------------------------------------------------
 
-pub(super) async fn list_projects<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn list_projects(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<IdeProjectsResp>> {
     let projects = ctx
@@ -36,8 +38,8 @@ pub(super) async fn list_projects<S: IdeCtx>(
     Ok(Json(IdeProjectsResp { projects }))
 }
 
-pub(super) async fn upsert_project<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn upsert_project(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeUpsertProjectReq>,
 ) -> ApiResult<Json<IdeUpsertProjectResp>> {
@@ -94,8 +96,8 @@ pub(super) async fn upsert_project<S: IdeCtx>(
     Ok(Json(IdeUpsertProjectResp { project }))
 }
 
-pub(super) async fn delete_project<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn delete_project(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<IdeOkResp>> {
@@ -107,8 +109,8 @@ pub(super) async fn delete_project<S: IdeCtx>(
     Ok(Json(IdeOkResp { ok: true }))
 }
 
-pub(super) async fn scan_repos<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn scan_repos(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeScanReposReq>,
 ) -> ApiResult<Json<IdeScanReposResp>> {
@@ -125,8 +127,8 @@ pub(super) async fn scan_repos<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-pub(super) async fn add_project_folders_bulk<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn add_project_folders_bulk(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeBulkFoldersReq>,
 ) -> ApiResult<Json<IdeBulkFoldersResp>> {
@@ -159,8 +161,8 @@ pub(super) async fn add_project_folders_bulk<S: IdeCtx>(
 // Dependency & Vulnerability Inspector (`/ide/deps/*`)
 // ---------------------------------------------------------------------------
 
-async fn resolve_manifest_target<S: IdeCtx>(
-    ctx: &S,
+async fn resolve_manifest_target(
+    ctx: &dyn IdeCtx,
     user: &User,
     target_opt: Option<IdeTargetSpec>,
     raw_path: &str,
@@ -235,8 +237,8 @@ async fn resolve_manifest_target<S: IdeCtx>(
     Ok((target, canon_root, canon_manifest, allowed_roots))
 }
 
-pub(super) async fn deps_inspect<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn deps_inspect(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeDepsInspectReq>,
 ) -> ApiResult<Json<IdeDepsInspectResp>> {
@@ -259,8 +261,8 @@ pub(super) async fn deps_inspect<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-pub(super) async fn deps_action<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn deps_action(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeDepsActionReq>,
 ) -> ApiResult<Json<IdeDepsActionResp>> {
@@ -318,8 +320,8 @@ pub(super) async fn deps_action<S: IdeCtx>(
 // Auto-Detected Maven / Gradle / Spring Boot Model (`POST /ide/build-tools/model`)
 // ---------------------------------------------------------------------------
 
-pub(super) async fn build_tools_model<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn build_tools_model(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(mut req): Json<IdeBuildToolsModelReq>,
 ) -> ApiResult<Json<IdeBuildToolsModelResp>> {

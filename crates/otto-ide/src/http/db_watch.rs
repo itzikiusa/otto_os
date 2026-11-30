@@ -26,8 +26,8 @@ use crate::target::ResolvedTarget;
 use crate::types::{IdeOkResp, IdeTargetKind, IdeTargetSpec};
 use crate::IdeCtx;
 
-pub(super) async fn db_watch_detect<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn db_watch_detect(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeDbWatchDetectReq>,
 ) -> ApiResult<Json<IdeDbWatchDetectResp>> {
@@ -144,9 +144,9 @@ pub(super) async fn db_watch_detect<S: IdeCtx>(
 // ── Watch engine routes ─────────────────────────────────────────────────────
 
 /// The daemon side of [`WatchHost`]: the read-only executor + the event bus.
-struct CtxHost<S>(S);
+struct CtxHost(Arc<dyn IdeCtx>);
 
-impl<S: IdeCtx> WatchHost for CtxHost<S> {
+impl WatchHost for CtxHost {
     fn exec<'a>(
         &'a self,
         user: &'a User,
@@ -162,12 +162,12 @@ impl<S: IdeCtx> WatchHost for CtxHost<S> {
     }
 }
 
-fn host<S: IdeCtx>(ctx: &S) -> Arc<dyn WatchHost> {
-    Arc::new(CtxHost(ctx.clone()))
+fn host(ctx: &Arc<dyn IdeCtx>) -> Arc<dyn WatchHost> {
+    Arc::new(CtxHost(Arc::clone(ctx)))
 }
 
 /// A watch reads only a LOCAL project root the caller may open.
-async fn authorize_root<S: IdeCtx>(ctx: &S, user: &User, root: &str) -> Result<()> {
+async fn authorize_root(ctx: &dyn IdeCtx, user: &User, root: &str) -> Result<()> {
     let spec = IdeTargetSpec::local(root);
     match ctx.ide().targets.resolve(ctx, user, &spec).await? {
         ResolvedTarget::Local { .. } => Ok(()),
@@ -179,8 +179,8 @@ async fn authorize_root<S: IdeCtx>(ctx: &S, user: &User, root: &str) -> Result<(
 
 /// Saved: one the caller can see. Ephemeral / auto: a person with root, and
 /// `auto` never picks a saved connection.
-async fn resolve_watch_target<S: IdeCtx>(
-    ctx: &S,
+async fn resolve_watch_target(
+    ctx: &dyn IdeCtx,
     user: &User,
     target: &IdeDbWatchTargetRef,
 ) -> Result<WatchTarget> {
@@ -297,8 +297,8 @@ fn check_contact(target: &WatchTarget, confirmed: bool) -> Result<()> {
     Ok(())
 }
 
-async fn list_objects<S: IdeCtx>(
-    ctx: &S,
+async fn list_objects(
+    ctx: &dyn IdeCtx,
     user: &User,
     target: &WatchTarget,
     database: Option<String>,
@@ -318,8 +318,8 @@ async fn list_objects<S: IdeCtx>(
     .await
 }
 
-pub(super) async fn db_watch_objects<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn db_watch_objects(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeDbWatchObjectsReq>,
 ) -> ApiResult<Json<IdeDbWatchObjectsResp>> {
@@ -343,8 +343,8 @@ pub(super) async fn db_watch_objects<S: IdeCtx>(
 }
 
 /// Bind `watch` to the caller's debug session or run.
-fn bind<S: IdeCtx>(
-    ctx: &S,
+fn bind(
+    ctx: &Arc<dyn IdeCtx>,
     user: &User,
     watch: &Arc<Watch>,
     bind: Option<IdeDbWatchBind>,
@@ -356,7 +356,7 @@ fn bind<S: IdeCtx>(
     let task = if let Some(id) = b.debug_session_id.clone() {
         ctx.ide().authorize_debug_session(user, &id)?;
         let stops = ctx.ide().dap.watch_stops(&id)?;
-        let c = ctx.clone();
+        let c = Arc::clone(ctx);
         bind_debug(watch, host(ctx), stops, move || {
             c.ide()
                 .dap
@@ -367,7 +367,7 @@ fn bind<S: IdeCtx>(
     } else {
         let id = b.run_id.clone().unwrap_or_default();
         let (initial, events) = ctx.ide().environments.subscribe_run_for_user(user, &id)?;
-        let (c, u) = (ctx.clone(), user.clone());
+        let (c, u) = (Arc::clone(ctx), user.clone());
         bind_run(watch, host(ctx), initial, events, move || {
             c.ide()
                 .environments
@@ -380,8 +380,8 @@ fn bind<S: IdeCtx>(
     Ok(())
 }
 
-pub(super) async fn db_watch_start<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn db_watch_start(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeDbWatchStartReq>,
 ) -> ApiResult<Json<IdeDbWatch>> {
@@ -402,8 +402,8 @@ pub(super) async fn db_watch_start<S: IdeCtx>(
     Ok(Json(watch.view()))
 }
 
-pub(super) async fn db_watch_list<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn db_watch_list(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<IdeDbWatchListQuery>,
 ) -> ApiResult<Json<IdeDbWatchListResp>> {
@@ -416,8 +416,8 @@ fn flag(v: &Option<String>) -> bool {
     matches!(v.as_deref(), Some("1" | "true"))
 }
 
-pub(super) async fn db_watch_read<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn db_watch_read(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Query(q): Query<IdeDbWatchReadQuery>,
@@ -427,8 +427,8 @@ pub(super) async fn db_watch_read<S: IdeCtx>(
     Ok(Json(watch.read(q.compare, flag(&q.rows), for_agent)))
 }
 
-pub(super) async fn db_watch_snapshot_now<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn db_watch_snapshot_now(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Json(req): Json<IdeDbWatchSnapshotNowReq>,
@@ -443,8 +443,8 @@ pub(super) async fn db_watch_snapshot_now<S: IdeCtx>(
     Ok(Json(watch.read(req.compare, false, for_agent)))
 }
 
-pub(super) async fn db_watch_update<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn db_watch_update(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Json(req): Json<IdeDbWatchUpdateReq>,
@@ -461,8 +461,8 @@ pub(super) async fn db_watch_update<S: IdeCtx>(
     Ok(Json(watch.view()))
 }
 
-pub(super) async fn db_watch_delete<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn db_watch_delete(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<IdeOkResp>> {

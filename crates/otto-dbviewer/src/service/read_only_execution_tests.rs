@@ -82,10 +82,7 @@ async fn fixture() -> (DbViewerService, Arc<Recorder>, Id, Id, Id) {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     let user = otto_state::UsersRepo::new(pool.clone())
         .create("ro-exec", "", "Read-only exec", true)
         .await

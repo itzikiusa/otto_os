@@ -8,7 +8,7 @@ async fn fixture() -> (WorkspacesRepo, String) {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     sqlx::query("INSERT INTO workspaces(id,name,root_path,settings_json,created_at) VALUES ('ws','Workspace','/tmp',?, '2026-01-01T00:00:00Z')")
         .bind(json!({"other":true,"context":{"extra_context_md":"existing","repo_rules_md":"rule"}}).to_string())
         .execute(&pool).await.unwrap();

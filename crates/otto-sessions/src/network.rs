@@ -402,10 +402,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
         let user = UsersRepo::new(pool.clone())
             .create("network-user", "hash", "Network User", false)
             .await

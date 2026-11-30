@@ -14,13 +14,25 @@ use crate::{Check, EngineRun, EngineVersion, Finding, ScanMetrics, ScanMode, Sev
 
 pub const CONFIG_KEY: &str = "OTTO_SECURITY_URL";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
     pub run_config_id: String,
     pub url: String,
     pub allow_public: bool,
     pub scheduled: bool,
     pub confirmed_at: String,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for Target {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> sqlx::Result<Self> {
+        Ok(Self {
+            run_config_id: sqlx::Row::try_get(row, "run_config_id")?,
+            url: sqlx::Row::try_get(row, "url")?,
+            allow_public: sqlx::Row::try_get(row, "allow_public")?,
+            scheduled: sqlx::Row::try_get(row, "scheduled")?,
+            confirmed_at: sqlx::Row::try_get(row, "confirmed_at")?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

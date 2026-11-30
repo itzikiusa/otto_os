@@ -440,10 +440,8 @@ async fn counting_app(fail: bool) -> (TempDir, Arc<std::sync::atomic::AtomicUsiz
         }),
         otto_browser::FallbackEngine::from_static("<title>fallback</title>"),
     );
-    let ctx = ServerCtx {
-        browser: Arc::new(BrowserEngineHandle::with_service(service)),
-        ..ctx
-    };
+    let mut ctx = ctx;
+    ctx.browser = Arc::new(BrowserEngineHandle::with_service(service));
     (tmp, calls, browser_router(ctx))
 }
 
@@ -2369,10 +2367,9 @@ fn with_scripted_login(ctx: &ServerCtx, logged_in: bool) -> ServerCtx {
         Arc::new(ScriptedLoginEngine { logged_in }),
         otto_browser::FallbackEngine::new(),
     );
-    ServerCtx {
-        browser: Arc::new(BrowserEngineHandle::with_service(service)),
-        ..ctx.clone()
-    }
+    let mut out = ctx.clone();
+    out.browser = Arc::new(BrowserEngineHandle::with_service(service));
+    out
 }
 
 /// Captures everything written through it into a shared buffer — used to

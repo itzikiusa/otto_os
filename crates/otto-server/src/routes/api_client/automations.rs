@@ -102,7 +102,7 @@ pub async fn run_automation(
     if let Some(mut progress) = crate::routes::api_automation_runs::subscribe(&run.id) {
         while progress.changed().await.is_ok() {}
     }
-    let reports = otto_state::api_runs::ApiRunsRepo(ctx.pool);
+    let reports = otto_state::api_runs::ApiRunsRepo(ctx.pool.clone());
     loop {
         let report = reports
             .get(&wid, &run.id)

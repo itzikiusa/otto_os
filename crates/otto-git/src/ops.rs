@@ -5,6 +5,8 @@
 //! git config instead of a silent `--no-rebase`), which remotes exist, and
 //! whether a commit is signed.
 
+use std::sync::Arc;
+
 use crate::transport::TransportCredential;
 use std::collections::HashMap;
 
@@ -431,8 +433,8 @@ struct RebaseReq {
     auto_stash: bool,
 }
 
-async fn repo_rebase<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_rebase(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<RebaseReq>,
@@ -451,8 +453,8 @@ struct RebasePreviewQuery {
     onto: String,
 }
 
-async fn repo_rebase_preview<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_rebase_preview(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<RebasePreviewQuery>,
@@ -461,8 +463,8 @@ async fn repo_rebase_preview<S: GitCtx>(
     Ok(Json(git.rebase_preview(&q.onto).await?))
 }
 
-async fn repo_pull_mode<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_pull_mode(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<serde_json::Value>> {
@@ -472,8 +474,8 @@ async fn repo_pull_mode<S: GitCtx>(
     ))
 }
 
-async fn repo_remotes<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_remotes(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Vec<RemoteInfo>>> {
@@ -489,8 +491,8 @@ struct RemoteOpReq {
     url: Option<String>,
 }
 
-async fn repo_remote_op<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_remote_op(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<RemoteOpReq>,
@@ -509,8 +511,8 @@ async fn repo_remote_op<S: GitCtx>(
     Ok(Json(remotes))
 }
 
-async fn repo_commit_config<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_commit_config(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<CommitConfig>> {
@@ -519,16 +521,16 @@ async fn repo_commit_config<S: GitCtx>(
 }
 
 /// Routes owned by this module (merged into `crate::http::router`).
-pub fn router<S: GitCtx>() -> Router<S> {
+pub fn router() -> Router<Arc<dyn GitCtx>> {
     Router::new()
-        .route("/repos/{id}/rebase", post(repo_rebase::<S>))
-        .route("/repos/{id}/rebase-preview", get(repo_rebase_preview::<S>))
-        .route("/repos/{id}/pull-mode", get(repo_pull_mode::<S>))
+        .route("/repos/{id}/rebase", post(repo_rebase))
+        .route("/repos/{id}/rebase-preview", get(repo_rebase_preview))
+        .route("/repos/{id}/pull-mode", get(repo_pull_mode))
         .route(
             "/repos/{id}/remotes",
-            get(repo_remotes::<S>).post(repo_remote_op::<S>),
+            get(repo_remotes).post(repo_remote_op),
         )
-        .route("/repos/{id}/commit-config", get(repo_commit_config::<S>))
+        .route("/repos/{id}/commit-config", get(repo_commit_config))
 }
 
 impl LocalGit {

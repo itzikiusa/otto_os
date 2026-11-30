@@ -1,6 +1,7 @@
 //! Axum REST router for `/containers/*` (nested under `/api/v1` by `otto-server`).
 
 use std::path::Path;
+use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
@@ -119,62 +120,59 @@ pub struct LogsQuery {
 }
 
 /// Build the `/containers/*` router; `otto-server` nests this under `/api/v1`.
-pub fn api_router<S: ContainersCtx>() -> Router<S> {
+pub fn api_router(ctx: Arc<dyn ContainersCtx>) -> Router {
     Router::new()
-        .route("/containers/status", get(status::<S>))
-        .route("/containers/runtime", get(get_runtime::<S>))
-        .route("/containers/runtime/install", post(install_runtime::<S>))
-        .route("/containers/runtime/start", post(start_runtime::<S>))
-        .route("/containers/runtime/stop", post(stop_runtime::<S>))
-        .route("/containers/runtime/restart", post(restart_runtime::<S>))
-        .route("/containers/contexts", get(list_contexts::<S>))
-        .route("/containers/contexts/select", post(select_context::<S>))
-        .route("/containers", get(list_containers::<S>))
-        .route("/containers/run", post(run_container::<S>))
+        .route("/containers/status", get(status))
+        .route("/containers/runtime", get(get_runtime))
+        .route("/containers/runtime/install", post(install_runtime))
+        .route("/containers/runtime/start", post(start_runtime))
+        .route("/containers/runtime/stop", post(stop_runtime))
+        .route("/containers/runtime/restart", post(restart_runtime))
+        .route("/containers/contexts", get(list_contexts))
+        .route("/containers/contexts/select", post(select_context))
+        .route("/containers", get(list_containers))
+        .route("/containers/run", post(run_container))
         .route(
             "/containers/{id}",
-            get(inspect_container::<S>).delete(remove_container::<S>),
+            get(inspect_container).delete(remove_container),
         )
         .route(
             "/containers/{id}/secrets/reveal",
-            post(reveal_container_secrets::<S>),
+            post(reveal_container_secrets),
         )
-        .route("/containers/{id}/start", post(start_container::<S>))
-        .route("/containers/{id}/stop", post(stop_container::<S>))
-        .route("/containers/{id}/restart", post(restart_container::<S>))
-        .route("/containers/{id}/pause", post(pause_container::<S>))
-        .route("/containers/{id}/unpause", post(unpause_container::<S>))
-        .route("/containers/{id}/kill", post(kill_container::<S>))
-        .route("/containers/{id}/logs", get(container_logs::<S>))
-        .route("/containers/{id}/stats", get(container_stats::<S>))
-        .route("/containers/{id}/exec", post(exec_container::<S>))
-        .route("/containers/stacks/{project}/start", post(start_stack::<S>))
-        .route("/containers/stacks/{project}/stop", post(stop_stack::<S>))
-        .route(
-            "/containers/stacks/{project}/restart",
-            post(restart_stack::<S>),
-        )
-        .route("/containers/images", get(list_images::<S>))
-        .route("/containers/images/pull", post(pull_image::<S>))
-        .route("/containers/images/prune", post(prune_images::<S>))
+        .route("/containers/{id}/start", post(start_container))
+        .route("/containers/{id}/stop", post(stop_container))
+        .route("/containers/{id}/restart", post(restart_container))
+        .route("/containers/{id}/pause", post(pause_container))
+        .route("/containers/{id}/unpause", post(unpause_container))
+        .route("/containers/{id}/kill", post(kill_container))
+        .route("/containers/{id}/logs", get(container_logs))
+        .route("/containers/{id}/stats", get(container_stats))
+        .route("/containers/{id}/exec", post(exec_container))
+        .route("/containers/stacks/{project}/start", post(start_stack))
+        .route("/containers/stacks/{project}/stop", post(stop_stack))
+        .route("/containers/stacks/{project}/restart", post(restart_stack))
+        .route("/containers/images", get(list_images))
+        .route("/containers/images/pull", post(pull_image))
+        .route("/containers/images/prune", post(prune_images))
         .route(
             "/containers/images/{id}",
-            get(inspect_image::<S>).delete(remove_image::<S>),
+            get(inspect_image).delete(remove_image),
         )
-        .route("/containers/volumes", get(list_volumes::<S>))
-        .route("/containers/volumes/prune", post(prune_volumes::<S>))
-        .route("/containers/volumes/{name}", delete(remove_volume::<S>))
-        .route("/containers/networks", get(list_networks::<S>))
-        .route("/containers/networks/prune", post(prune_networks::<S>))
-        .route("/containers/networks/{id}", delete(remove_network::<S>))
-        .route("/containers/system/prune", post(system_prune::<S>))
+        .route("/containers/volumes", get(list_volumes))
+        .route("/containers/volumes/prune", post(prune_volumes))
+        .route("/containers/volumes/{name}", delete(remove_volume))
+        .route("/containers/networks", get(list_networks))
+        .route("/containers/networks/prune", post(prune_networks))
+        .route("/containers/networks/{id}", delete(remove_network))
+        .route("/containers/system/prune", post(system_prune))
+        .with_state(ctx)
 }
 
 /// Run a Docker client operation against the cached active endpoint, evicting
 /// the discovery cache if an upstream connectivity error occurs.
-async fn with_client<S, T, F, Fut>(ctx: &S, op: F) -> ApiResult<Json<T>>
+async fn with_client<T, F, Fut>(ctx: &dyn ContainersCtx, op: F) -> ApiResult<Json<T>>
 where
-    S: ContainersCtx,
     F: FnOnce(DockerClient) -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
@@ -190,7 +188,7 @@ where
     }
 }
 
-async fn status<S: ContainersCtx>(State(ctx): State<S>) -> Json<ContainersStatusResp> {
+async fn status(State(ctx): State<Arc<dyn ContainersCtx>>) -> Json<ContainersStatusResp> {
     let ep = ctx.containers().active_endpoint().await;
     let cli = ctx.containers().locate_docker_cli().await;
     let client = DockerClient::new(ep.socket_path);
@@ -201,57 +199,57 @@ async fn status<S: ContainersCtx>(State(ctx): State<S>) -> Json<ContainersStatus
     Json(resp)
 }
 
-async fn get_runtime<S: ContainersCtx>(State(ctx): State<S>) -> Json<RuntimeStatusResp> {
+async fn get_runtime(State(ctx): State<Arc<dyn ContainersCtx>>) -> Json<RuntimeStatusResp> {
     Json(ctx.containers().runtime_status(None).await)
 }
 
-async fn install_runtime<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn install_runtime(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     body: Option<Json<InstallRuntimeReq>>,
 ) -> ApiResult<Json<RuntimeStatusResp>> {
     let req = body.map(|Json(r)| r).unwrap_or_default();
     Ok(Json(ctx.containers().install_runtime(&req).await?))
 }
 
-async fn start_runtime<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn start_runtime(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
 ) -> ApiResult<Json<RuntimeStatusResp>> {
     Ok(Json(ctx.containers().start_runtime().await?))
 }
 
-async fn stop_runtime<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn stop_runtime(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
 ) -> ApiResult<Json<RuntimeStatusResp>> {
     Ok(Json(ctx.containers().stop_runtime().await?))
 }
 
-async fn restart_runtime<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn restart_runtime(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
 ) -> ApiResult<Json<RuntimeStatusResp>> {
     Ok(Json(ctx.containers().restart_runtime().await?))
 }
 
-async fn list_contexts<S: ContainersCtx>(State(ctx): State<S>) -> Json<ContainersContextsResp> {
+async fn list_contexts(State(ctx): State<Arc<dyn ContainersCtx>>) -> Json<ContainersContextsResp> {
     Json(ctx.containers().discover_contexts(false).await)
 }
 
-async fn select_context<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn select_context(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     Json(req): Json<SelectContextReq>,
 ) -> ApiResult<Json<ContainersContextsResp>> {
     Ok(Json(ctx.containers().select_context(&req).await?))
 }
 
-async fn list_containers<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn list_containers(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     Query(q): Query<ListContainersQuery>,
 ) -> ApiResult<Json<ContainersListResp>> {
     let all = q.all.unwrap_or(true);
     with_client(&ctx, |c| async move { c.list_containers(all).await }).await
 }
 
-async fn run_container<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn run_container(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     Json(req): Json<RunContainerReq>,
 ) -> ApiResult<Json<RunContainerResp>> {
     // Reject non-human agent credentials: bind-mounting host paths into a new
@@ -266,8 +264,8 @@ async fn run_container<S: ContainersCtx>(
     with_client(&ctx, |c| async move { c.run_container(&req).await }).await
 }
 
-async fn inspect_container<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn inspect_container(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<InspectQuery>,
 ) -> ApiResult<Json<ContainerDetail>> {
@@ -285,8 +283,8 @@ async fn inspect_container<S: ContainersCtx>(
     .await
 }
 
-async fn reveal_container_secrets<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn reveal_container_secrets(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<ContainerDetail>> {
     if otto_core::auth::request_is_agent() {
@@ -303,8 +301,8 @@ async fn reveal_container_secrets<S: ContainersCtx>(
     .await
 }
 
-async fn remove_container<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn remove_container(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<RemoveContainerQuery>,
 ) -> ApiResult<Json<ContainerActionResp>> {
@@ -316,8 +314,8 @@ async fn remove_container<S: ContainersCtx>(
     .await
 }
 
-async fn start_container<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn start_container(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<ContainerActionResp>> {
     with_client(&ctx, |c| async move {
@@ -326,8 +324,8 @@ async fn start_container<S: ContainersCtx>(
     .await
 }
 
-async fn stop_container<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn stop_container(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<StopQuery>,
 ) -> ApiResult<Json<ContainerActionResp>> {
@@ -338,8 +336,8 @@ async fn stop_container<S: ContainersCtx>(
     .await
 }
 
-async fn restart_container<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn restart_container(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<StopQuery>,
 ) -> ApiResult<Json<ContainerActionResp>> {
@@ -350,8 +348,8 @@ async fn restart_container<S: ContainersCtx>(
     .await
 }
 
-async fn pause_container<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn pause_container(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<ContainerActionResp>> {
     with_client(&ctx, |c| async move {
@@ -360,8 +358,8 @@ async fn pause_container<S: ContainersCtx>(
     .await
 }
 
-async fn unpause_container<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn unpause_container(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<ContainerActionResp>> {
     with_client(&ctx, |c| async move {
@@ -370,8 +368,8 @@ async fn unpause_container<S: ContainersCtx>(
     .await
 }
 
-async fn kill_container<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn kill_container(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<KillQuery>,
 ) -> ApiResult<Json<ContainerActionResp>> {
@@ -395,8 +393,8 @@ async fn kill_container<S: ContainersCtx>(
     .await
 }
 
-async fn container_logs<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn container_logs(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<LogsQuery>,
 ) -> ApiResult<Json<ContainerLogsResp>> {
@@ -409,8 +407,8 @@ async fn container_logs<S: ContainersCtx>(
     .await
 }
 
-async fn container_stats<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn container_stats(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<ContainerStatsResp>> {
     with_client(&ctx, |c| async move { c.container_stats(&id).await }).await
@@ -485,8 +483,8 @@ pub fn exec_spec(
     })
 }
 
-async fn exec_container<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn exec_container(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<ContainerExecReq>,
@@ -548,8 +546,8 @@ async fn exec_container<S: ContainersCtx>(
     Ok(Json(session))
 }
 
-async fn start_stack<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn start_stack(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(project): AxumPath<String>,
 ) -> ApiResult<Json<StackActionResp>> {
     with_client(
@@ -559,8 +557,8 @@ async fn start_stack<S: ContainersCtx>(
     .await
 }
 
-async fn stop_stack<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn stop_stack(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(project): AxumPath<String>,
 ) -> ApiResult<Json<StackActionResp>> {
     with_client(
@@ -570,8 +568,8 @@ async fn stop_stack<S: ContainersCtx>(
     .await
 }
 
-async fn restart_stack<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn restart_stack(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(project): AxumPath<String>,
 ) -> ApiResult<Json<StackActionResp>> {
     with_client(&ctx, |c| async move {
@@ -580,26 +578,26 @@ async fn restart_stack<S: ContainersCtx>(
     .await
 }
 
-async fn list_images<S: ContainersCtx>(State(ctx): State<S>) -> ApiResult<Json<ImagesListResp>> {
+async fn list_images(State(ctx): State<Arc<dyn ContainersCtx>>) -> ApiResult<Json<ImagesListResp>> {
     with_client(&ctx, |c| async move { c.list_images().await }).await
 }
 
-async fn inspect_image<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn inspect_image(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<ImageInspectResp>> {
     with_client(&ctx, |c| async move { c.inspect_image(&id).await }).await
 }
 
-async fn pull_image<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn pull_image(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     Json(req): Json<PullImageReq>,
 ) -> ApiResult<Json<PullImageResp>> {
     with_client(&ctx, |c| async move { c.pull_image(&req).await }).await
 }
 
-async fn remove_image<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn remove_image(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ForceQuery>,
 ) -> ApiResult<Json<ContainerActionResp>> {
@@ -607,20 +605,22 @@ async fn remove_image<S: ContainersCtx>(
     with_client(&ctx, |c| async move { c.remove_image(&id, force).await }).await
 }
 
-async fn prune_images<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn prune_images(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     Query(q): Query<PruneImagesQuery>,
 ) -> ApiResult<Json<PruneResp>> {
     let dangling_only = q.dangling_only.unwrap_or(true);
     with_client(&ctx, |c| async move { c.prune_images(dangling_only).await }).await
 }
 
-async fn list_volumes<S: ContainersCtx>(State(ctx): State<S>) -> ApiResult<Json<VolumesListResp>> {
+async fn list_volumes(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
+) -> ApiResult<Json<VolumesListResp>> {
     with_client(&ctx, |c| async move { c.list_volumes().await }).await
 }
 
-async fn remove_volume<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn remove_volume(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(name): AxumPath<String>,
     Query(q): Query<ForceQuery>,
 ) -> ApiResult<Json<ContainerActionResp>> {
@@ -628,29 +628,29 @@ async fn remove_volume<S: ContainersCtx>(
     with_client(&ctx, |c| async move { c.remove_volume(&name, force).await }).await
 }
 
-async fn prune_volumes<S: ContainersCtx>(State(ctx): State<S>) -> ApiResult<Json<PruneResp>> {
+async fn prune_volumes(State(ctx): State<Arc<dyn ContainersCtx>>) -> ApiResult<Json<PruneResp>> {
     with_client(&ctx, |c| async move { c.prune_volumes().await }).await
 }
 
-async fn list_networks<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn list_networks(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
 ) -> ApiResult<Json<NetworksListResp>> {
     with_client(&ctx, |c| async move { c.list_networks().await }).await
 }
 
-async fn remove_network<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn remove_network(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<ContainerActionResp>> {
     with_client(&ctx, |c| async move { c.remove_network(&id).await }).await
 }
 
-async fn prune_networks<S: ContainersCtx>(State(ctx): State<S>) -> ApiResult<Json<PruneResp>> {
+async fn prune_networks(State(ctx): State<Arc<dyn ContainersCtx>>) -> ApiResult<Json<PruneResp>> {
     with_client(&ctx, |c| async move { c.prune_networks().await }).await
 }
 
-async fn system_prune<S: ContainersCtx>(
-    State(ctx): State<S>,
+async fn system_prune(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
     body: Option<Json<SystemPruneReq>>,
 ) -> ApiResult<Json<SystemPruneResp>> {
     let req = body.map(|Json(r)| r).unwrap_or_default();

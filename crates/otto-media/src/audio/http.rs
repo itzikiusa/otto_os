@@ -2,6 +2,8 @@
 //! Product feature gates from the path, then the job's workspace role (Viewer
 //! reads, Editor writes).
 
+use std::sync::Arc;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -24,23 +26,23 @@ struct ListQuery {
     limit: Option<i64>,
 }
 
-pub fn router<S: MediaCtx>() -> Router<S> {
+pub fn router() -> Router<Arc<dyn MediaCtx>> {
     Router::new()
-        .route("/product/audio/engine", get(engine::<S>))
-        .route("/product/audio/jobs", get(list::<S>).post(start::<S>))
-        .route("/product/audio/jobs/{id}", get(get_one::<S>))
-        .route("/product/audio/jobs/{id}/cancel", post(cancel::<S>))
+        .route("/product/audio/engine", get(engine))
+        .route("/product/audio/jobs", get(list).post(start))
+        .route("/product/audio/jobs/{id}", get(get_one))
+        .route("/product/audio/jobs/{id}/cancel", post(cancel))
 }
 
-async fn engine<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn engine(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
 ) -> Response {
     Json(ctx.media().audio_engine().await).into_response()
 }
 
-async fn start<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn start(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<StartAudioJobReq>,
 ) -> ApiResult<Response> {
@@ -51,8 +53,8 @@ async fn start<S: MediaCtx>(
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
 
-async fn list<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn list(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Response> {
@@ -67,8 +69,8 @@ async fn list<S: MediaCtx>(
     Ok(Json(jobs).into_response())
 }
 
-async fn get_one<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn get_one(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
@@ -79,8 +81,8 @@ async fn get_one<S: MediaCtx>(
     Ok(Json(job).into_response())
 }
 
-async fn cancel<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn cancel(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {

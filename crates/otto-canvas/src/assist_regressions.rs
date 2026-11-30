@@ -45,10 +45,7 @@ async fn scene_fixture() -> (
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     let repo = otto_state::CanvasRepo::new(pool.clone());
     let scene = repo
         .create(otto_state::NewScene {

@@ -48,19 +48,19 @@ fn cycle_key(status: Option<&K8sMonitorStatusRow>) -> String {
         .unwrap_or_default()
 }
 
-pub fn routes<S: K8sCtx>() -> Router<S> {
+pub fn routes() -> Router<Arc<dyn K8sCtx>> {
     Router::new()
-        .route("/k8s/monitor/overview", get(overview::<S>))
+        .route("/k8s/monitor/overview", get(overview))
         .route(
             "/k8s/clusters/{id}/monitor",
-            get(get_monitor::<S>).put(put_monitor::<S>),
+            get(get_monitor).put(put_monitor),
         )
-        .route("/k8s/clusters/{id}/monitor/test", post(test_probes::<S>))
-        .route("/k8s/clusters/{id}/monitor/run", post(run_now::<S>))
-        .route("/k8s/clusters/{id}/monitor/workloads", get(workloads::<S>))
-        .route("/k8s/clusters/{id}/monitor/series", get(series::<S>))
-        .route("/k8s/clusters/{id}/monitor/events", get(events::<S>))
-        .route("/k8s/clusters/{id}/monitor/health", get(health_digest::<S>))
+        .route("/k8s/clusters/{id}/monitor/test", post(test_probes))
+        .route("/k8s/clusters/{id}/monitor/run", post(run_now))
+        .route("/k8s/clusters/{id}/monitor/workloads", get(workloads))
+        .route("/k8s/clusters/{id}/monitor/series", get(series))
+        .route("/k8s/clusters/{id}/monitor/events", get(events))
+        .route("/k8s/clusters/{id}/monitor/health", get(health_digest))
 }
 
 #[derive(Serialize)]
@@ -77,8 +77,8 @@ fn presets_out() -> Vec<PresetOut> {
         .collect()
 }
 
-async fn load<S: K8sCtx>(
-    ctx: &S,
+async fn load(
+    ctx: &dyn K8sCtx,
     id: &Id,
 ) -> ApiResult<(K8sCluster, MonitorConfig, Option<K8sMonitorStatusRow>)> {
     let cluster = Clusters::new(ctx).get(id).await?;
@@ -254,8 +254,8 @@ fn monitor_resp(cfg: &MonitorConfig, status: Option<&K8sMonitorStatusRow>) -> Va
     json!({ "config": cfg, "status": status, "presets": presets_out() })
 }
 
-async fn get_monitor<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn get_monitor(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Value>> {
@@ -264,8 +264,8 @@ async fn get_monitor<S: K8sCtx>(
     Ok(Json(monitor_resp(&cfg, status.as_ref())))
 }
 
-async fn put_monitor<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn put_monitor(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(cfg): Json<MonitorConfig>,
@@ -311,8 +311,8 @@ pub struct TestReq {
 }
 
 /// `POST /k8s/clusters/{id}/monitor/test` — one pod, every probe, parsed.
-async fn test_probes<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn test_probes(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     body: Option<Json<TestReq>>,
@@ -433,8 +433,8 @@ async fn test_probes<S: K8sCtx>(
 }
 
 /// `POST /k8s/clusters/{id}/monitor/run` — one cycle inline.
-async fn run_now<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn run_now(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<K8sMonitorStatusRow>> {
@@ -550,8 +550,8 @@ fn pods_json(snap: &Snapshot) -> Value {
 }
 
 /// `GET /k8s/monitor/overview?window=` — one row per registered cluster.
-async fn overview<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn overview(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<WindowQuery>,
 ) -> ApiResult<Json<Vec<Value>>> {
@@ -702,8 +702,8 @@ async fn overview_row(
 }
 
 /// `GET /k8s/clusters/{id}/monitor/workloads?window=&ns=`.
-async fn workloads<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn workloads(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<WindowQuery>,
@@ -818,8 +818,8 @@ pub struct SeriesQuery {
 }
 
 /// `GET /k8s/clusters/{id}/monitor/series?metric=&workload=&pod=&window=&step=`.
-async fn series<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn series(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<SeriesQuery>,
@@ -881,8 +881,8 @@ pub struct EventsQuery {
 }
 
 /// `GET /k8s/clusters/{id}/monitor/events?window=&class=&workload=&limit=`.
-async fn events<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn events(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<EventsQuery>,
@@ -924,8 +924,8 @@ async fn events<S: K8sCtx>(
 }
 
 /// `GET /k8s/clusters/{id}/monitor/health?window=` — the `k8s_health` payload.
-async fn health_digest<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn health_digest(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<WindowQuery>,

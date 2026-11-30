@@ -121,9 +121,9 @@ impl ProjectStore {
 
     /// List Named Projects visible to `user`, including legacy migrated rows
     /// (`owner_user_id == ""`) whose roots are authorized via `ctx.authorize_local_target`.
-    pub async fn list_for_user_with_ctx<S: IdeCtx>(
+    pub async fn list_for_user_with_ctx(
         &self,
-        ctx: &S,
+        ctx: &dyn IdeCtx,
         user: &User,
     ) -> Result<Vec<IdeNamedProject>> {
         let pool = ctx.pool();
@@ -250,9 +250,9 @@ impl ProjectStore {
         self.upsert_for_user_inner(pool, user, req, true).await
     }
 
-    pub async fn upsert_for_user_with_ctx<S: IdeCtx>(
+    pub async fn upsert_for_user_with_ctx(
         &self,
-        ctx: &S,
+        ctx: &dyn IdeCtx,
         user: &User,
         req: IdeUpsertProjectReq,
     ) -> Result<IdeNamedProject> {
@@ -394,9 +394,9 @@ impl ProjectStore {
         self.execute_delete(pool, target_id).await
     }
 
-    pub async fn delete_for_user_with_ctx<S: IdeCtx>(
+    pub async fn delete_for_user_with_ctx(
         &self,
-        ctx: &S,
+        ctx: &dyn IdeCtx,
         user: &User,
         id: &str,
     ) -> Result<bool> {

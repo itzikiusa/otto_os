@@ -12,8 +12,8 @@ use super::navigation_imports::{
 };
 use super::symbols_data::{detect_csv_delimiter, split_delimited_row};
 
-pub(super) async fn try_path_or_ref_navigation<S: IdeCtx>(
-    ctx: &S,
+pub(super) async fn try_path_or_ref_navigation(
+    ctx: &dyn IdeCtx,
     resolved: &ResolvedTarget,
     origin_path: &str,
     lang: &str,

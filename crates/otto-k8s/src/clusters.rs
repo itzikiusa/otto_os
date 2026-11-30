@@ -14,13 +14,17 @@
 //!   can authenticate.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use otto_core::domain::{Environment, User};
 use otto_core::event::Event;
+use otto_core::secrets::SecretStore;
 use otto_core::{new_id, Error, Id, Result};
-use otto_state::{K8sCluster, K8sClusterPatch, K8sClusterSource, K8sClustersRepo, NewK8sCluster};
+use otto_state::{
+    DbPool, K8sCluster, K8sClusterPatch, K8sClusterSource, K8sClustersRepo, NewK8sCluster,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::Row;
@@ -154,18 +158,26 @@ pub fn kubectl_program(data_dir: &Path) -> String {
 /// (see [`crate::eks_token`]) — no `aws eks get-token` process and no
 /// Keychain read per call; otherwise the AWS env is injected and, when the
 /// plugin can be run once here, a new overlay is minted for the next calls.
-pub async fn kubectl_for<S: K8sCtx>(ctx: &S, cluster: &K8sCluster) -> Result<Kubectl> {
+pub async fn kubectl_for(ctx: &dyn K8sCtx, cluster: &K8sCluster) -> Result<Kubectl> {
     let program = kubectl_program(ctx.data_dir());
     if let Some(path) = crate::eks_token::cached(cluster) {
         // KS-2: a cached token can outlive the credentials that minted it (SSO
         // re-login, rotated keys). On "Unauthorized" the runner drops it and
         // retries once with a handle built from scratch (fresh mint).
-        let (ctx2, cluster2) = (ctx.clone(), cluster.clone());
-        let reauth = crate::cli::Reauth(std::sync::Arc::new(move || {
-            let (ctx, cluster) = (ctx2.clone(), cluster2.clone());
+        let data_dir = ctx.data_dir().to_path_buf();
+        let pool = ctx.pool();
+        let secrets = Arc::clone(ctx.secrets());
+        let cluster2 = cluster.clone();
+        let reauth = crate::cli::Reauth(Arc::new(move || {
+            let (data_dir, pool, secrets, cluster) = (
+                data_dir.clone(),
+                pool.clone(),
+                Arc::clone(&secrets),
+                cluster2.clone(),
+            );
             let fut: crate::BoxFut<'static, Result<Kubectl>> = Box::pin(async move {
-                crate::eks_token::forget(cluster.id.as_str(), ctx.data_dir());
-                kubectl_fresh(&ctx, &cluster).await
+                crate::eks_token::forget(cluster.id.as_str(), &data_dir);
+                kubectl_fresh_parts(&data_dir, &pool, &secrets, &cluster).await
             });
             fut
         }));
@@ -173,19 +185,22 @@ pub async fn kubectl_for<S: K8sCtx>(ctx: &S, cluster: &K8sCluster) -> Result<Kub
             Kubectl::new(program, &with_kubeconfig(cluster, &path), vec![]).with_reauth(reauth),
         );
     }
-    kubectl_fresh(ctx, cluster).await
+    kubectl_fresh_parts(ctx.data_dir(), &ctx.pool(), ctx.secrets(), cluster).await
 }
 
 /// [`kubectl_for`] without the cached-overlay shortcut: inject the AWS env and
 /// mint (or skip) an overlay now.
-async fn kubectl_fresh<S: K8sCtx>(ctx: &S, cluster: &K8sCluster) -> Result<Kubectl> {
-    let program = kubectl_program(ctx.data_dir());
-    let env = aws_env_for(ctx, cluster).await?;
+async fn kubectl_fresh_parts(
+    data_dir: &Path,
+    pool: &DbPool,
+    secrets: &Arc<dyn SecretStore>,
+    cluster: &K8sCluster,
+) -> Result<Kubectl> {
+    let program = kubectl_program(data_dir);
+    let env = aws_env_for_parts(pool, secrets, cluster).await?;
     // `Err`: the context's credential plugin is not allow-listed (S11-303) —
     // no kubectl runs for this cluster at all.
-    if let Some(path) =
-        crate::eks_token::overlay_for(&program, cluster, &env, ctx.data_dir()).await?
-    {
+    if let Some(path) = crate::eks_token::overlay_for(&program, cluster, &env, data_dir).await? {
         return Ok(Kubectl::new(program, &with_kubeconfig(cluster, &path), env));
     }
     Ok(Kubectl::new(program, cluster, env))
@@ -289,8 +304,13 @@ fn with_kubeconfig(cluster: &K8sCluster, path: &Path) -> K8sCluster {
 /// source or when the linked account is gone (FK set NULL). Spawns apply it
 /// through [`otto_core::aws_env::apply_aws_env`], which first removes
 /// [`otto_core::aws_env::AWS_ENV_REMOVE`] from the inherited environment.
-pub async fn aws_env_for<S: K8sCtx>(
-    ctx: &S,
+pub async fn aws_env_for(ctx: &dyn K8sCtx, cluster: &K8sCluster) -> Result<Vec<(String, String)>> {
+    aws_env_for_parts(&ctx.pool(), ctx.secrets(), cluster).await
+}
+
+async fn aws_env_for_parts(
+    pool: &DbPool,
+    secrets: &Arc<dyn SecretStore>,
     cluster: &K8sCluster,
 ) -> Result<Vec<(String, String)>> {
     if cluster.source != K8sClusterSource::Eks {
@@ -303,7 +323,7 @@ pub async fn aws_env_for<S: K8sCtx>(
         "SELECT auth_mode, profile, region, params_json, secret_ref FROM aws_accounts WHERE id = ?",
     )
     .bind(account_id)
-    .fetch_optional(&ctx.pool())
+    .fetch_optional(pool)
     .await
     .map_err(|e| Error::Internal(format!("aws account lookup: {e}")))?;
     let Some(row) = row else {
@@ -316,7 +336,7 @@ pub async fn aws_env_for<S: K8sCtx>(
         serde_json::from_str(&row.get::<String, _>("params_json")).unwrap_or(Value::Null);
     let secret_ref: Option<String> = row.get("secret_ref");
     let secret = match &secret_ref {
-        Some(r) => otto_core::secrets::get_async(ctx.secrets(), r).await?,
+        Some(r) => otto_core::secrets::get_async(secrets, r).await?,
         None => None,
     };
     Ok(aws_env_from_row(
@@ -367,15 +387,15 @@ pub fn aws_env_from_row(
 }
 
 /// The registry service — thin wrapper over the repo + kubectl.
-pub struct Clusters<S: K8sCtx> {
-    ctx: S,
+pub struct Clusters<'a> {
+    ctx: &'a dyn K8sCtx,
     repo: K8sClustersRepo,
 }
 
-impl<S: K8sCtx> Clusters<S> {
-    pub fn new(ctx: &S) -> Self {
+impl<'a> Clusters<'a> {
+    pub fn new(ctx: &'a dyn K8sCtx) -> Self {
         Self {
-            ctx: ctx.clone(),
+            ctx,
             repo: K8sClustersRepo::new(ctx.pool()),
         }
     }
@@ -726,7 +746,7 @@ impl<S: K8sCtx> Clusters<S> {
 
     /// `POST /k8s/clusters/{id}/test` — `kubectl version -o json --request-timeout=8s`.
     pub async fn test(&self, cluster: &K8sCluster) -> Result<K8sTestResp> {
-        let k = kubectl_for(&self.ctx, cluster).await?;
+        let k = kubectl_for(self.ctx, cluster).await?;
         let mut argv = k.argv_stream(["version", "-o", "json", "--request-timeout=8s"]);
         argv.retain(|a| a != "--request-timeout"); // (base_stream has none; explicit for clarity)
         let out = cli::run_raw(&k.program, &argv, &k.env, Duration::from_secs(15), None).await?;
@@ -775,7 +795,7 @@ impl<S: K8sCtx> Clusters<S> {
                 return Ok(cached);
             }
         }
-        let k = kubectl_for(&self.ctx, cluster).await?;
+        let k = kubectl_for(self.ctx, cluster).await?;
         let caps = probe_capabilities(&k).await?;
         self.repo
             .set_capabilities(

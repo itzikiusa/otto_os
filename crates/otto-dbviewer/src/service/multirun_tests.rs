@@ -129,10 +129,7 @@ async fn fixture() -> Fx {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     let user = otto_state::UsersRepo::new(pool.clone())
         .create("fixture", "", "Fixture", true)
         .await

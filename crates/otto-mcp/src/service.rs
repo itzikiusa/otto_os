@@ -1680,10 +1680,7 @@ mod batch_tests {
                 .connect("sqlite::memory:")
                 .await
                 .unwrap();
-            sqlx::migrate!("../otto-state/migrations")
-                .run(&p)
-                .await
-                .unwrap();
+            otto_state::migrator().run(&p).await.unwrap();
             p.into()
         };
         let now = chrono::Utc::now().to_rfc3339();

@@ -2397,7 +2397,6 @@ fn money_to_string(cents: i64) -> String {
 
 // --- Introspection row structs ----------------------------------------------
 
-#[derive(sqlx::FromRow)]
 struct PgColumnRow {
     name: String,
     data_type: String,
@@ -2405,7 +2404,17 @@ struct PgColumnRow {
     col_default: Option<String>,
 }
 
-#[derive(sqlx::FromRow)]
+impl<'r> sqlx::FromRow<'r, PgRow> for PgColumnRow {
+    fn from_row(row: &'r PgRow) -> std::result::Result<Self, sqlx::Error> {
+        Ok(Self {
+            name: row.try_get("name")?,
+            data_type: row.try_get("data_type")?,
+            nullable: row.try_get("nullable")?,
+            col_default: row.try_get("col_default")?,
+        })
+    }
+}
+
 struct PgIndexRow {
     name: String,
     is_unique: bool,
@@ -2416,7 +2425,19 @@ struct PgIndexRow {
     ord: Option<i32>,
 }
 
-#[derive(sqlx::FromRow)]
+impl<'r> sqlx::FromRow<'r, PgRow> for PgIndexRow {
+    fn from_row(row: &'r PgRow) -> std::result::Result<Self, sqlx::Error> {
+        Ok(Self {
+            name: row.try_get("name")?,
+            is_unique: row.try_get("is_unique")?,
+            method: row.try_get("method")?,
+            def: row.try_get("def")?,
+            col: row.try_get("col")?,
+            ord: row.try_get("ord")?,
+        })
+    }
+}
+
 struct PgFkRow {
     name: String,
     col: String,
@@ -2425,6 +2446,19 @@ struct PgFkRow {
     ref_col: String,
     #[allow(dead_code)]
     ord: Option<i32>,
+}
+
+impl<'r> sqlx::FromRow<'r, PgRow> for PgFkRow {
+    fn from_row(row: &'r PgRow) -> std::result::Result<Self, sqlx::Error> {
+        Ok(Self {
+            name: row.try_get("name")?,
+            col: row.try_get("col")?,
+            ref_schema: row.try_get("ref_schema")?,
+            ref_table: row.try_get("ref_table")?,
+            ref_col: row.try_get("ref_col")?,
+            ord: row.try_get("ord")?,
+        })
+    }
 }
 
 // --- Completion data --------------------------------------------------------

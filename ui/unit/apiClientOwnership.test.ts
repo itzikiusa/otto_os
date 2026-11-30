@@ -1,10 +1,7 @@
-import {test} from 'node:test';
+import {test, describe} from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
-import {runInNewContext} from 'node:vm';
 import {randomUUID} from 'node:crypto';
-import ts from 'typescript';
-import { deferred } from './sourceHarness.ts';
+import { deferred, transpileFileCached } from './sourceHarness.ts';
 import { apiClientParts } from './apiClientParts.ts';
 import { strictRequire } from './strictRequire.ts';
 import * as loadError from '../src/lib/loadError.ts';
@@ -45,10 +42,11 @@ function setup(overrides: Record<string, unknown> = {}, runScript?: (...args: an
     ]),
   };
   parts.load(context);
-  runInNewContext(ts.transpileModule(readFileSync(new URL('../src/lib/stores/apiClient.svelte.ts',import.meta.url),'utf8'),
-    {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,context);
+  transpileFileCached(new URL('../src/lib/stores/apiClient.svelte.ts', import.meta.url)).runInNewContext(context);
   return {v: context.exports.apiClient, ws, notices, extras: context.exports.draftToExtras};
 }
+
+describe('apiClientOwnership', { concurrency: 6 }, () => {
 
 test('save completion belongs to the initiating tab, never the newly active tab', async () => {
   let resolve!: (v: unknown) => void;
@@ -748,4 +746,5 @@ test('deleted automation request does not offer an unrelated same-URL request as
   await v.loadHistoryIntoDraft({id:'h',method:'POST',url:'https://example.test',request:{source:'automation_run',request_id:'deleted'},response:{}});
   assert.equal(v.draft.historyReplay.requestId,undefined);
   assert.ok(v.replayIssue());
+});
 });

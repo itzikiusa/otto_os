@@ -1,5 +1,7 @@
 //! A finished test run's coverage report and its configuration's test history.
 
+use std::sync::Arc;
+
 use axum::extract::{Path, State};
 use axum::{Extension, Json};
 use otto_core::auth::AuthUser;
@@ -8,8 +10,8 @@ use super::ApiResult;
 use crate::types::{IdeCoverageResp, IdeTestHistoryResp};
 use crate::IdeCtx;
 
-pub(super) async fn get_run_coverage<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn get_run_coverage(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(run_id): Path<String>,
 ) -> ApiResult<Json<IdeCoverageResp>> {
@@ -18,8 +20,8 @@ pub(super) async fn get_run_coverage<S: IdeCtx>(
     ))
 }
 
-pub(super) async fn get_run_history<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn get_run_history(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(run_id): Path<String>,
 ) -> ApiResult<Json<IdeTestHistoryResp>> {

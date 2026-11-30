@@ -177,9 +177,12 @@ jobs:
   daemon:
     name: Daemon crates (macOS)
     needs: changes
-    if: needs.changes.outputs.daemon == 'true'
+    if: needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_tests == 'true')
     runs-on: macos-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -212,10 +215,10 @@ jobs:
             target/debug/deps
             target/debug/ottod
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-daemon-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-full-${{ runner.os }}-daemon-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-daemon-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-daemon-v1-
+            cargo-full-${{ runner.os }}-daemon-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-daemon-v2-
 
       - name: Restore cached source mtimes
         run: python3 scripts/ci-cargo-cache.py restore
@@ -289,7 +292,15 @@ jobs:
             target/debug/deps
             target/debug/ottod
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-daemon-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-full-${{ runner.os }}-daemon-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+
+      - name: Prune superseded macOS daemon caches
+        if: github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-daemon-v2-" --keep 1
+          python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-daemon-v1-" --keep 0
 
       - name: cargo nextest
         if: needs.changes.outputs.mac_tests == 'true'

@@ -13,7 +13,7 @@ async fn fixture() -> DbPool {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     sqlx::query("INSERT INTO users(id,username,password_hash,display_name,created_at) VALUES ('user','user','x','User','2026-01-01T00:00:00Z')").execute(&pool).await.unwrap();
     for ws in ["one", "two"] {
         sqlx::query("INSERT INTO workspaces(id,name,root_path,created_at) VALUES (?,?,'/tmp','2026-01-01T00:00:00Z')").bind(ws).bind(ws).execute(&pool).await.unwrap();
@@ -177,10 +177,7 @@ async fn migration_preserves_legacy_project_and_backfills_swarm_membership() {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    for migration in sqlx::migrate!("./migrations")
-        .iter()
-        .filter(|m| m.version < 134)
-    {
+    for migration in otto_state::migrator().iter().filter(|m| m.version < 134) {
         sqlx::raw_sql(migration.sql.clone())
             .execute(&pool)
             .await

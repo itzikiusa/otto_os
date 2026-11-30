@@ -693,7 +693,7 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::migrate!().run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         let repo = ImprovementsRepo::new(pool);
         let ws: Id = "w1".into();
         let done = repo

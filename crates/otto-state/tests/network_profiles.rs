@@ -8,7 +8,7 @@ async fn fixture() -> otto_state::DbPool {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     sqlx::query("INSERT INTO users(id,username,password_hash,created_at) VALUES ('user','user','x','2026-01-01T00:00:00Z')").execute(&pool).await.unwrap();
     for id in ["one", "two"] {
         sqlx::query("INSERT INTO workspaces(id,name,root_path,created_at) VALUES (?,?,'/tmp','2026-01-01T00:00:00Z')").bind(id).bind(id).execute(&pool).await.unwrap();

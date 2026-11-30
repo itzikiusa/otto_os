@@ -163,9 +163,7 @@ async fn app() -> App {
             Ok::<Response, std::convert::Infallible>(next.run(req).await)
         }
     };
-    let router: Router = otto_issues::router::<Ctx>()
-        .layer(middleware::from_fn(auth))
-        .with_state(ctx);
+    let router: Router = otto_issues::router(Arc::new(ctx)).layer(middleware::from_fn(auth));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

@@ -2156,7 +2156,7 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::migrate!().run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         pool.into()
     }
 
@@ -3374,7 +3374,7 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::migrate!().run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         let repo = WorkflowsRepo::new(DbPool::from(pool));
         let wf = repo
             .create(

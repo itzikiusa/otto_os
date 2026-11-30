@@ -22,8 +22,8 @@ use super::code_actions_lang::{
 use super::{extract_identifier_at, rename_identifier_in_text, resolve_language};
 
 /// `POST /ide/lsp/code-actions` — Context-aware Quick Fixes & Refactorings with concrete `edits`.
-pub async fn code_actions<S: IdeCtx>(
-    ctx: &S,
+pub async fn code_actions(
+    ctx: &dyn IdeCtx,
     user: &User,
     req: IdeCodeActionsReq,
 ) -> Result<IdeCodeActionsResp> {

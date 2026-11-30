@@ -33,10 +33,7 @@ async fn mem_pool() -> DbPool {
         .connect_with(opts)
         .await
         .expect("in-memory pool");
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .expect("migrations");
+    otto_state::migrator().run(&pool).await.expect("migrations");
     pool.into()
 }
 
@@ -579,9 +576,8 @@ async fn import_reconciliation_create_update_skip_preserves_secret_and_reports_i
         )
         .await
         .unwrap();
-    let router = otto_connections::api_router::<TestCtx>()
-        .layer(Extension(otto_core::auth::AuthUser(root)))
-        .with_state(ctx.clone());
+    let router = otto_connections::api_router(Arc::new(ctx.clone()))
+        .layer(Extension(otto_core::auth::AuthUser(root)));
     let body = serde_json::json!({"connections":[
         {"name":"updated", "kind":"mysql", "params":{"host":"after"}, "action":"update", "target_id":saved.id},
         {"name":"new", "kind":"mysql", "params":{"host":"new"}, "action":"create"},

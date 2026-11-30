@@ -1,6 +1,6 @@
 // Persisted PR "Viewed" marks (modules/git/diff-viewed-store.ts): a mark
 // survives a reload while the file is unchanged and drops once it changes.
-import { test, beforeEach } from 'node:test';
+import { test, describe, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
 class MemStorage {
@@ -12,7 +12,6 @@ class MemStorage {
   removeItem(k: string): void { this.#m.delete(k); }
   clear(): void { this.#m.clear(); }
 }
-(globalThis as { localStorage?: unknown }).localStorage = new MemStorage();
 
 const { loadViewed, saveViewed, staleViewed, viewSig } = await import('../src/modules/git/diff-viewed-store.ts');
 
@@ -27,7 +26,19 @@ const withHunks = (file: F, ...texts: string[]): F => ({
 });
 const store = () => (globalThis as unknown as { localStorage: MemStorage }).localStorage;
 
-beforeEach(() => (globalThis as unknown as { localStorage: MemStorage }).localStorage.clear());
+describe('diffViewedStore', () => {
+  let prevLocalStorage: unknown;
+  let hadLocalStorage = false;
+  before(() => {
+    hadLocalStorage = 'localStorage' in globalThis;
+    prevLocalStorage = (globalThis as { localStorage?: unknown }).localStorage;
+    (globalThis as { localStorage?: unknown }).localStorage = new MemStorage();
+  });
+  after(() => {
+    if (hadLocalStorage) (globalThis as { localStorage?: unknown }).localStorage = prevLocalStorage;
+    else delete (globalThis as { localStorage?: unknown }).localStorage;
+  });
+  beforeEach(() => store().clear());
 
 test('marks persist for unchanged files and drop for changed ones', () => {
   const files = [f('a.ts', 1, 2), f('b.ts', 3, 0, 'added')];
@@ -90,4 +101,5 @@ test('re-saving from a summary view keeps a hashed mark hashed', () => {
   assert.match(before ?? '', /modified:1:0#[0-9a-f]{8}/);
   saveViewed('r#1', [a], new Set(['a.ts']));
   assert.equal(store().getItem('otto_viewed:r#1'), before);
+});
 });

@@ -1446,7 +1446,7 @@ async fn host_prs(State(ctx): State<ServerCtx>, req: Request) -> Response {
     let root = otto_state::UsersRepo::new(ctx.pool.clone())
         .active_root()
         .await;
-    otto_git::serve_pr_read(ctx, root, "/plugin-host", req).await
+    otto_git::serve_pr_read(std::sync::Arc::new(ctx), root, "/plugin-host", req).await
 }
 
 #[derive(Serialize)]
@@ -1663,10 +1663,7 @@ mod proxy_timeout_tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
         let repo = PluginsRepo::new(pool);
         let tmp = tempfile::tempdir().unwrap();
         let manager = PluginManager::new(
@@ -1714,10 +1711,7 @@ mod proxy_timeout_tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
         let repo = PluginsRepo::new(pool);
         let tmp = tempfile::tempdir().unwrap();
         let manager = PluginManager::new(
@@ -1785,10 +1779,7 @@ mod proxy_timeout_tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let manager = PluginManager::new(
             PluginsRepo::new(pool),

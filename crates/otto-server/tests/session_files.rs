@@ -68,7 +68,7 @@ async fn boot() -> Daemon {
         .connect_with(opts)
         .await
         .expect("connect sqlite");
-    sqlx::migrate!("../otto-state/migrations")
+    otto_state::migrator()
         .run(&raw)
         .await
         .expect("run migrations");

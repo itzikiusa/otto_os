@@ -2,6 +2,8 @@
 //! PERSON stops an agent's background work (the thread's owner or an admin,
 //! like the turn's interrupt). Outcomes: `crate::runtime::task_stop`.
 
+use std::sync::Arc;
+
 use axum::extract::{Path, State};
 use axum::{Extension, Json};
 use otto_core::auth::{AuthContext, AuthUser};
@@ -12,8 +14,8 @@ use crate::runtime::{TaskStopAllResp, TaskStopResp};
 use crate::RuntimeCtx;
 
 /// 404 unknown task, 409 already ended / thread closed.
-pub(super) async fn stop_one<S: RuntimeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn stop_one(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path((id, task_id)): Path<(Id, String)>,
@@ -24,8 +26,8 @@ pub(super) async fn stop_one<S: RuntimeCtx>(
 }
 
 /// Every running background task; each row says how, or why not.
-pub(super) async fn stop_all<S: RuntimeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn stop_all(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,

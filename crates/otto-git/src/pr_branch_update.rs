@@ -19,6 +19,8 @@
 //! - `git reset --keep`: uncommitted changes stay, and a change the move would
 //!   overwrite makes git refuse with nothing moved (409 with git's words).
 
+use std::sync::Arc;
+
 use axum::extract::{Path, State};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
@@ -53,8 +55,8 @@ pub struct UpdateToUpstreamResp {
 }
 
 /// Routes owned by this module.
-pub fn router<S: GitCtx>() -> Router<S> {
-    Router::new().route("/repos/{id}/branch/update-to-upstream", post(update::<S>))
+pub fn router() -> Router<Arc<dyn GitCtx>> {
+    Router::new().route("/repos/{id}/branch/update-to-upstream", post(update))
 }
 
 /// The backup branch for `branch` at `tip`, made on `day` (`YYYYMMDD`):
@@ -231,8 +233,8 @@ async fn keep_what_moved(git: &LocalGit, branch: &str, day: &str, tip: &str) -> 
     }
 }
 
-async fn update<S: GitCtx>(
-    State(s): State<S>,
+async fn update(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<UpdateToUpstreamReq>,

@@ -4,12 +4,12 @@
 //! (`POST /ide/deps/inspect`, `POST /ide/deps/action`), and multi-repo Java workspace
 //! precedence over `~/.m2` JARs.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 
+use crate::common::{build_test_app, send_json};
 use axum::http::{Method, StatusCode};
-use common::{build_test_app, send_json};
 use otto_ide::environments::EnvironmentManager;
 use otto_ide::lsp_host::pool::{LspPool, PoolKey};
 use serde_json::{json, Value};

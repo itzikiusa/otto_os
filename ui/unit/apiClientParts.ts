@@ -2,10 +2,8 @@
 // (arch-6-03). Harnesses that run the store in a `node:vm` context load each
 // part into the SAME sandbox (same `require` map, same rune shims), so the
 // store's forwarded calls run the real part, not a stub.
-import { readFileSync } from 'node:fs';
-import { runInNewContext } from 'node:vm';
-import ts from 'typescript';
 import * as id from '../src/lib/id.ts';
+import { transpileFileCached } from './sourceHarness.ts';
 
 /** Import specifier (without extension) → source file. `model` first: the
  *  other parts read its helpers. */
@@ -31,9 +29,7 @@ export function apiClientParts() {
     /** Run every part in `context`'s sandbox; call before running the store. */
     load(context: Record<string, unknown>): void {
       for (const k of names) {
-        const src = readFileSync(new URL(PARTS[k], import.meta.url), 'utf8');
-        const js = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
-        runInNewContext(js, { ...context, exports: exports[k] });
+        transpileFileCached(new URL(PARTS[k], import.meta.url)).runInNewContext({ ...context, exports: exports[k] });
       }
     },
   };

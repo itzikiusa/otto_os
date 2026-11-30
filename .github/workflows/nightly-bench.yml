@@ -53,6 +53,14 @@ jobs:
       OTTO_BENCH_P95_MS: ${{ github.event.inputs.p95_ms || '1500' }}
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/marketing/
+            !/docs/reviews/
+            !/docs/testing/room-games/
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@1.99.1
@@ -97,6 +105,14 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/marketing/
+            !/docs/reviews/
+            !/docs/testing/room-games/
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@1.99.1
@@ -162,6 +178,14 @@ jobs:
       OTTO_STATUS_BUDGET_MS: "5000"
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/marketing/
+            !/docs/reviews/
+            !/docs/testing/room-games/
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@1.99.1
@@ -196,6 +220,14 @@ jobs:
       OTTO_BENCH_WRITE_MS: ${{ github.event.inputs.write_ms || '15' }}
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/marketing/
+            !/docs/reviews/
+            !/docs/testing/room-games/
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@1.99.1

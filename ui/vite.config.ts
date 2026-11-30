@@ -103,6 +103,20 @@ function excalidrawFonts(): Plugin {
         createReadStream(file).pipe(res)
       })
     },
+    configurePreviewServer(server) {
+      const distFonts = join(outDir, 'assets/excalidraw/fonts')
+      server.middlewares.use((req, res, next) => {
+        const url = (req.url ?? '').split('?')[0]
+        if (!url.startsWith(EXCALIDRAW_FONTS_URL)) return next()
+        const rel = normalize(decodeURIComponent(url.slice(EXCALIDRAW_FONTS_URL.length)))
+        const file = join(distFonts, rel)
+        if (!file.startsWith(distFonts + sep) || !existsSync(file) || !statSync(file).isFile()) {
+          res.statusCode = 404
+          return res.end()
+        }
+        return next()
+      })
+    },
     writeBundle() {
       if (!existsSync(EXCALIDRAW_FONTS)) {
         this.error('@excalidraw/excalidraw fonts not found — the local-font copy needs re-evaluating for this package version.')

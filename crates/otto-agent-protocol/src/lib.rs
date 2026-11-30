@@ -70,16 +70,28 @@ pub use runtime::{
 
 /// The daemon surface the `/runtime-sessions` router runs against
 /// (otto-server's impl: `modules/ctx_impls.rs`).
-pub trait RuntimeCtx: Clone + Send + Sync + 'static {
+pub trait RuntimeCtx: Send + Sync + 'static {
     fn agent_runtime(&self) -> &AgentRuntime;
     fn roles(&self) -> &Arc<dyn RoleChecker>;
     /// A person's own credential (not an agent session's, MCP or share token).
     fn is_human(&self, auth: &AuthContext) -> bool;
 }
 
+impl RuntimeCtx for Arc<dyn RuntimeCtx> {
+    fn agent_runtime(&self) -> &AgentRuntime {
+        (**self).agent_runtime()
+    }
+    fn roles(&self) -> &Arc<dyn RoleChecker> {
+        (**self).roles()
+    }
+    fn is_human(&self, auth: &AuthContext) -> bool {
+        (**self).is_human(auth)
+    }
+}
+
 /// All `/runtime-sessions` routes (handler-relative; nested under `/api/v1`).
-pub fn api_router<S: RuntimeCtx>() -> Router<S> {
-    http::api_router::<S>()
+pub fn api_router(ctx: Arc<dyn RuntimeCtx>) -> Router {
+    http::api_router(ctx)
 }
 
 /// The production driver set — the providers T3 Code drives over a

@@ -29,7 +29,7 @@ use otto_sessions::SessionManager;
 use otto_state::DbPool;
 use tokio::sync::broadcast;
 
-use crate::state::ServerCtx;
+use crate::state::{ServerCtx, ServerCtxInner};
 
 /// The environment-specific inputs of a [`ServerCtx`] (see the module doc).
 pub struct CtxParts {
@@ -116,7 +116,7 @@ impl ServerCtx {
             Some(events.clone()),
         ));
         let scratches_home = crate::routes::scratches::default_home();
-        ServerCtx {
+        ServerCtx::new(ServerCtxInner {
             scratches_home,
             authenticator: Arc::new(authenticator),
             roles: Arc::new(otto_rbac::RbacRoleChecker::new(pool.clone())),
@@ -209,6 +209,6 @@ impl ServerCtx {
             secrets,
             events,
             pool,
-        }
+        })
     }
 }

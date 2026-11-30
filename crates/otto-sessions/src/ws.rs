@@ -98,9 +98,9 @@ const INPUT_SLOW: Duration = Duration::from_millis(20);
 const REVIVE_POLL: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
-struct WsState<S> {
+struct WsState {
     auth: Arc<dyn TokenAuthenticator>,
-    ctx: S,
+    ctx: Arc<dyn SessionsCtx>,
 }
 
 fn user_input_default() -> bool {
@@ -781,16 +781,16 @@ fn token_from_subprotocol(headers: &HeaderMap) -> Option<String> {
 /// lookup, and owner-or-admin check all run BEFORE axum attempts the WS
 /// upgrade, so a forbidden caller receives a plain 403 JSON response without
 /// the connection ever being promoted to WebSocket.
-pub fn ws_router<S: SessionsCtx>(authenticator: Arc<dyn TokenAuthenticator>, ctx: S) -> Router {
+pub fn ws_router(authenticator: Arc<dyn TokenAuthenticator>, ctx: Arc<dyn SessionsCtx>) -> Router {
     let state = WsState {
         auth: authenticator,
         ctx,
     };
     Router::new()
-        .route("/ws/term/{session_id}", get(term_ws::<S>))
+        .route("/ws/term/{session_id}", get(term_ws))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            ws_auth_gate::<S>,
+            ws_auth_gate,
         ))
         .with_state(state)
 }
@@ -831,8 +831,8 @@ fn problem(status: StatusCode, e: &Error) -> Response {
 /// valid one always passes. A failed auth records a failure against the
 /// tunnel-aware client IP and, once that IP is locked, is answered 429 instead
 /// of 401. Store errors (`Internal`) are 503 and never counted.
-async fn ws_auth_gate<S: SessionsCtx>(
-    State(st): State<WsState<S>>,
+async fn ws_auth_gate(
+    State(st): State<WsState>,
     Path(session_id): Path<Id>,
     mut req: Request,
     next: Next,
@@ -1018,9 +1018,9 @@ struct LiveTerminalAuth {
     auth: Arc<dyn TokenAuthenticator>,
 }
 impl LiveTerminalAuth {
-    async fn check<S: SessionsCtx>(
+    async fn check(
         &self,
-        ctx: &S,
+        ctx: &dyn SessionsCtx,
         session: &otto_core::domain::Session,
     ) -> otto_core::Result<bool> {
         let auth = self.auth.authenticate(&self.token).await?;
@@ -1051,10 +1051,10 @@ impl LiveTerminalAuth {
     }
 }
 
-async fn term_ws<S: SessionsCtx>(
+async fn term_ws(
     ws: WebSocketUpgrade,
     Path(session_id): Path<Id>,
-    State(st): State<WsState<S>>,
+    State(st): State<WsState>,
     axum::Extension(live_auth): axum::Extension<LiveTerminalAuth>,
     axum::Extension(CanInput(can_input)): axum::Extension<CanInput>,
     Query(attach): Query<AttachQuery>,
@@ -1149,8 +1149,8 @@ async fn next_exit(rx: &mut Option<watch::Receiver<Option<i32>>>) -> i32 {
 /// `Ok(true)` = swapped, `Ok(false)` = nothing newer is live, `Err(())` = the
 /// socket is gone.
 #[allow(clippy::too_many_arguments)]
-async fn revive_viewer<S: SessionsCtx>(
-    ctx: &S,
+async fn revive_viewer(
+    ctx: &dyn SessionsCtx,
     session_id: &Id,
     socket: &mut WebSocket,
     handle: &mut Option<Arc<PtyHandle>>,
@@ -1222,8 +1222,8 @@ async fn next_can_input(rx: &mut watch::Receiver<bool>) -> Option<bool> {
 /// moment the socket goes away (`can_tx.closed()`), so a detached session never
 /// leaves a timer — or a DB query — behind.
 #[cfg(test)]
-async fn reauth_loop<S: SessionsCtx>(
-    ctx: S,
+async fn reauth_loop(
+    ctx: Arc<dyn SessionsCtx>,
     session_id: Id,
     live_auth: LiveTerminalAuth,
     can_tx: watch::Sender<bool>,
@@ -1248,8 +1248,8 @@ static SHARED_REAUTH: LazyLock<dashmap::DashMap<ReauthKey, (u64, watch::Sender<b
 /// verdict (`true` = may input); each socket narrows its own capability
 /// with it, so sharing never widens what any one socket may do. The channel
 /// closing still means "revoked: evict".
-fn shared_reauth<S: SessionsCtx>(
-    ctx: &S,
+fn shared_reauth(
+    ctx: &Arc<dyn SessionsCtx>,
     session_id: &Id,
     live_auth: LiveTerminalAuth,
     period: Duration,
@@ -1295,8 +1295,8 @@ fn unregister_reauth(
         || !SHARED_REAUTH.get(key).is_some_and(|e| e.0 == *generation)
 }
 
-async fn reauth_loop_shared<S: SessionsCtx>(
-    ctx: S,
+async fn reauth_loop_shared(
+    ctx: Arc<dyn SessionsCtx>,
     session_id: Id,
     live_auth: LiveTerminalAuth,
     can_tx: watch::Sender<bool>,
@@ -1329,7 +1329,7 @@ async fn reauth_loop_shared<S: SessionsCtx>(
             }
         };
         let get_ms = started.elapsed().as_millis() as u64;
-        let verdict = live_auth.check(&ctx, &current).await;
+        let verdict = live_auth.check(ctx.as_ref(), &current).await;
         let elapsed = started.elapsed();
         if elapsed > REAUTH_SLOW {
             tracing::warn!(
@@ -1634,8 +1634,8 @@ where
 }
 
 /// [`spawn_input_queue`] wired to the session manager for one connection.
-fn spawn_input_writer<S: SessionsCtx>(
-    ctx: S,
+fn spawn_input_writer(
+    ctx: Arc<dyn SessionsCtx>,
     session_id: Id,
     user: Id,
     scoped: bool,
@@ -1682,9 +1682,9 @@ fn spawn_input_writer<S: SessionsCtx>(
 /// [`serve_terminal`] owns the `select!` loop; each client control frame is
 /// handled by one method here. Every method answers `Err(())` when the socket
 /// must close (a failed send) and `Ok(())` to keep the loop running.
-struct TerminalConn<S: SessionsCtx> {
+struct TerminalConn {
     socket: WebSocket,
-    ctx: S,
+    ctx: Arc<dyn SessionsCtx>,
     session_id: Id,
     /// This connection's id for the size-authority policy.
     conn_id: u64,
@@ -1718,7 +1718,7 @@ struct TerminalConn<S: SessionsCtx> {
     deferred: DeferredInput,
 }
 
-impl<S: SessionsCtx> TerminalConn<S> {
+impl TerminalConn {
     /// Output held for credit is already in the snapshot just sent.
     fn superseded(&mut self) {
         if let Some(c) = self.credit.as_mut() {
@@ -1734,7 +1734,7 @@ impl<S: SessionsCtx> TerminalConn<S> {
     /// a fresh process (held credit output is superseded by its snapshot).
     async fn revive(&mut self) -> std::result::Result<bool, ()> {
         let revived = revive_viewer(
-            &self.ctx,
+            self.ctx.as_ref(),
             &self.session_id,
             &mut self.socket,
             &mut self.handle,
@@ -2085,9 +2085,9 @@ impl<S: SessionsCtx> TerminalConn<S> {
     }
 }
 
-async fn serve_terminal<S: SessionsCtx>(
+async fn serve_terminal(
     mut socket: WebSocket,
-    ctx: S,
+    ctx: Arc<dyn SessionsCtx>,
     session_id: Id,
     initial_status: otto_core::domain::SessionStatus,
     mut can_input: bool,
@@ -2115,7 +2115,7 @@ async fn serve_terminal<S: SessionsCtx>(
     let Ok(current) = ctx.manager().get(&session_id).await else {
         return;
     };
-    match live_auth.check(&ctx, &current).await {
+    match live_auth.check(ctx.as_ref(), &current).await {
         Ok(allowed) => can_input &= allowed,
         Err(_) => return,
     }
@@ -2470,7 +2470,7 @@ mod tests {
             .connect_with(opts)
             .await
             .expect("connect in-memory sqlite");
-        sqlx::migrate!("../otto-state/migrations")
+        otto_state::migrator()
             .run(&pool)
             .await
             .expect("run migrations");
@@ -2526,7 +2526,7 @@ mod tests {
     /// echoing the gate-set [`CanInput`] flag into a response header. This lets
     /// the test read the exact capability decision pre-upgrade (without a real
     /// WS upgrade).
-    fn probe_app(state: WsState<Ctx>) -> Router {
+    fn probe_app(state: WsState) -> Router {
         async fn probe(
             axum::Extension(CanInput(can_input)): axum::Extension<CanInput>,
         ) -> Response {
@@ -2541,12 +2541,12 @@ mod tests {
             .route("/ws/term/{session_id}", get(probe))
             .route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
-                ws_auth_gate::<Ctx>,
+                ws_auth_gate,
             ))
             .with_state(state)
     }
 
-    async fn build(pool: &SqlitePool) -> WsState<Ctx> {
+    async fn build(pool: &SqlitePool) -> WsState {
         let repo = SessionsRepo::new(pool.clone());
         let (events, _rx) = broadcast::channel(64);
         let providers = ProviderRegistry::new(None);
@@ -2558,7 +2558,7 @@ mod tests {
         };
         WsState {
             auth: Arc::new(RbacAuthenticator::new(pool.clone())),
-            ctx,
+            ctx: Arc::new(ctx),
         }
     }
 

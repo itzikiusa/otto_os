@@ -378,7 +378,7 @@ pub fn parse_event_hints(list: &Value, since: Option<DateTime<Utc>>) -> Vec<Even
 }
 
 /// Otto's own `k8s.action.*` audit rows on this cluster in the last 5 min.
-async fn action_hints<S: K8sCtx>(ctx: &S, cluster_id: &Id, now: DateTime<Utc>) -> Vec<ActionHint> {
+async fn action_hints(ctx: &dyn K8sCtx, cluster_id: &Id, now: DateTime<Utc>) -> Vec<ActionHint> {
     let q = AuditLogQuery {
         from: Some(now - chrono::Duration::minutes(5)),
         to: None,
@@ -563,8 +563,8 @@ async fn scrape_pod(
 ///
 /// A one-off cycle: the `kubectl proxy` gateway / port-forwards it may start
 /// die with it. The per-cluster loop uses [`run_cycle_with`] to keep them.
-pub async fn run_cycle<S: K8sCtx>(
-    ctx: &S,
+pub async fn run_cycle(
+    ctx: &dyn K8sCtx,
     cluster: &K8sCluster,
     cfg: &MonitorConfig,
     prev: &Snapshot,
@@ -757,8 +757,8 @@ fn drop_rejected_gateway(slot: &mut Option<KubeProxy>, rejected: bool) {
 /// proxy` gateway (probe scrapes, events and metrics are pooled HTTP requests
 /// instead of processes — r3-08-02), the cached transport decision and the
 /// long-lived port-forwards (perf K1).
-pub async fn run_cycle_with<S: K8sCtx>(
-    ctx: &S,
+pub async fn run_cycle_with(
+    ctx: &dyn K8sCtx,
     cluster: &K8sCluster,
     cfg: &MonitorConfig,
     prev: &Snapshot,
@@ -1169,6 +1169,10 @@ pub async fn run_cycle_with<S: K8sCtx>(
 /// The per-cluster loop. Returns when cancelled, when the config is removed
 /// or disabled, or when the cluster row is gone.
 pub async fn run_loop<S: K8sCtx>(ctx: S, cluster_id: Id, cancel: Arc<AtomicBool>) {
+    run_loop_inner(&ctx, cluster_id, cancel).await;
+}
+
+async fn run_loop_inner(ctx: &dyn K8sCtx, cluster_id: Id, cancel: Arc<AtomicBool>) {
     let repo = K8sMonitorRepo::new(ctx.pool());
     let Some(sink) = ctx.monitor_sink() else {
         tracing::warn!(cluster = %cluster_id, "k8s monitor: no sink; loop not started");
@@ -1198,7 +1202,7 @@ pub async fn run_loop<S: K8sCtx>(ctx: S, cluster_id: Id, cancel: Arc<AtomicBool>
             return;
         }
         let cfg = probes::from_row(&row);
-        let cluster = match Clusters::new(&ctx).get(&cluster_id).await {
+        let cluster = match Clusters::new(ctx).get(&cluster_id).await {
             Ok(c) => c,
             Err(_) => return,
         };
@@ -1261,7 +1265,7 @@ pub async fn run_loop<S: K8sCtx>(ctx: S, cluster_id: Id, cancel: Arc<AtomicBool>
             .map(|t| t.with_timezone(&Utc));
 
         let out = run_cycle_with(
-            &ctx,
+            ctx,
             &cluster,
             &cfg,
             prev,

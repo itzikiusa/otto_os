@@ -4,6 +4,8 @@
 //! comment's reactions afterwards. GitHub reactions / GitLab award emoji;
 //! Bitbucket Cloud has none (409).
 
+use std::sync::Arc;
+
 use axum::extract::{Path, State};
 use axum::routing::put;
 use axum::{Extension, Json, Router};
@@ -15,10 +17,10 @@ use otto_core::{Error, Id};
 use crate::http::{provider_ctx, repo_ctx, ApiResult, GitCtx};
 
 /// Routes owned by this module.
-pub fn router<S: GitCtx>() -> Router<S> {
+pub fn router() -> Router<Arc<dyn GitCtx>> {
     Router::new().route(
         "/repos/{id}/prs/{number}/comments/{cid}/reactions/{key}",
-        put(react::<S>).delete(unreact::<S>),
+        put(react).delete(unreact),
     )
 }
 
@@ -32,8 +34,8 @@ pub(crate) fn reaction_key(key: &str) -> Result<ReactionKey, Error> {
     })
 }
 
-async fn set<S: GitCtx>(
-    s: S,
+async fn set(
+    s: Arc<dyn GitCtx>,
     user: AuthUser,
     (id, number, cid, key): (Id, u64, String, String),
     on: bool,
@@ -48,16 +50,16 @@ async fn set<S: GitCtx>(
     ))
 }
 
-async fn react<S: GitCtx>(
-    State(s): State<S>,
+async fn react(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(p): Path<(Id, u64, String, String)>,
 ) -> ApiResult<Json<Vec<PrReaction>>> {
     set(s, user, p, true).await
 }
 
-async fn unreact<S: GitCtx>(
-    State(s): State<S>,
+async fn unreact(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(p): Path<(Id, u64, String, String)>,
 ) -> ApiResult<Json<Vec<PrReaction>>> {

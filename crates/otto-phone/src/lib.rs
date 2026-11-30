@@ -3,7 +3,7 @@
 //!
 //! * [`tailscale`] — detect Tailscale and turn `tailscale serve` on/off for
 //!   Otto (never Funnel), behind the [`tailscale::TailscaleCli`] trait.
-//! * [`routes`] — the `/phone/*` REST surface, generic over [`PhoneCtx`]; the
+//! * [`routes`] — the `/phone/*` REST surface, backed by [`PhoneCtx`]; the
 //!   storage is `otto_rbac::devices` (pairings + device tokens).
 //! * [`policy`] — the feature-guard hooks: `/phone/*` exemption and the
 //!   device-token narrowing ([`policy::device_gate`]).
@@ -40,7 +40,7 @@ pub async fn restart_impact(pool: &DbPool) -> Vec<otto_core::restart::ImpactItem
 pub use routes::{protected_router, public_router};
 
 /// What the host (otto-server) hands the Phone access routes.
-pub trait PhoneCtx: Clone + Send + Sync + 'static {
+pub trait PhoneCtx: Send + Sync + 'static {
     fn pool(&self) -> DbPool;
     /// The Tailscale CLI (the real one in production, a fake in tests).
     fn tailscale(&self) -> Arc<dyn tailscale::TailscaleCli> {

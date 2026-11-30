@@ -2,7 +2,7 @@
 //!
 //! Layers: [`types`] (domain + DTOs) → [`decode`] / [`schema_registry`] /
 //! [`metrics`] (rendering) → [`kafka`] (rdkafka driver) → `service` (façade +
-//! client pool) → `http` (`api_router::<S: BrokersCtx>()`).
+//! client pool) → `http` (`api_router(Arc<dyn BrokersCtx>)`).
 
 pub mod decode;
 mod group_lag_cache;

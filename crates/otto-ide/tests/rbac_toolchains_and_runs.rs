@@ -2,14 +2,14 @@
 //! run/debug/project isolation, managed toolchain install + job poll + delete
 //! over HTTP, run-stop and run-config-delete routes, and collab host/guest guards.
 
-mod common;
-
 use std::time::{Duration, Instant};
 
+use crate::common::{
+    build_test_app, non_root_user, public_router_for, router_as, send_json, urlencode,
+};
 use axum::http::{Method, StatusCode};
 use axum::routing::get;
 use axum::Router;
-use common::{build_test_app, non_root_user, public_router_for, router_as, send_json, urlencode};
 use otto_ide::toolchains_catalog::{CatalogSdkEntry, TargetPlatform};
 use otto_ide::types::IdeEcosystemKind;
 use serde_json::json;

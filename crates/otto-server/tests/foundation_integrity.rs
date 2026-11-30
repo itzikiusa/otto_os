@@ -43,10 +43,7 @@ async fn pool() -> DbPool {
         )
         .await
         .unwrap();
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     pool.into()
 }
 

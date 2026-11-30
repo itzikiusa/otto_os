@@ -1,6 +1,8 @@
 //! The project environment an IDE terminal starts with (the session manager's
 //! [`TerminalEnvSource`], wired at daemon boot).
 
+use std::sync::Arc;
+
 use otto_core::auth::BoxFuture;
 use otto_core::hooks::TerminalEnvSource;
 
@@ -8,14 +10,14 @@ use crate::types::IdeTargetSpec;
 use crate::IdeCtx;
 
 /// The same merged env a Run gets, for a root the session owner may open.
-pub struct IdeTerminalEnv<S>(pub S);
+pub struct IdeTerminalEnv(pub Arc<dyn IdeCtx>);
 
 /// The source the daemon hands its session manager.
-pub fn source<S: IdeCtx>(ctx: S) -> std::sync::Arc<dyn TerminalEnvSource> {
-    std::sync::Arc::new(IdeTerminalEnv(ctx))
+pub fn source<S: IdeCtx>(ctx: S) -> Arc<dyn TerminalEnvSource> {
+    Arc::new(IdeTerminalEnv(Arc::new(ctx)))
 }
 
-impl<S: IdeCtx> TerminalEnvSource for IdeTerminalEnv<S> {
+impl TerminalEnvSource for IdeTerminalEnv {
     fn ide_terminal_env<'a>(
         &'a self,
         user_id: &'a str,

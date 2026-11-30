@@ -8,6 +8,8 @@
 //! additionally requires `kubernetes:Admin` (checked here via
 //! `GrantsRepo::check_global`). Mutations write audit rows.
 
+use std::sync::Arc;
+
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -62,153 +64,136 @@ impl IntoResponse for ApiErr {
 type ApiResult<T> = std::result::Result<T, ApiErr>;
 
 /// REST routes; the server nests this under `/api/v1` and supplies the state.
-pub fn api_router<S: AwsCtx>() -> Router<S> {
+pub fn api_router(ctx: Arc<dyn AwsCtx>) -> Router {
     Router::new()
         // --- plumbing ---
-        .route("/aws/status", get(status::<S>))
-        .route("/aws/install", post(install_cli::<S>))
-        .route("/aws/discover", get(discover_profiles::<S>))
-        .route("/aws/regions", get(regions::<S>))
+        .route("/aws/status", get(status))
+        .route("/aws/install", post(install_cli))
+        .route("/aws/discover", get(discover_profiles))
+        .route("/aws/regions", get(regions))
         // --- accounts ---
-        .route(
-            "/aws/accounts",
-            get(list_accounts::<S>).post(create_account::<S>),
-        )
+        .route("/aws/accounts", get(list_accounts).post(create_account))
         .route(
             "/aws/accounts/{id}",
-            get(get_account::<S>)
-                .patch(update_account::<S>)
-                .delete(delete_account::<S>),
+            get(get_account)
+                .patch(update_account)
+                .delete(delete_account),
         )
-        .route("/aws/accounts/{id}/test", post(test_account::<S>))
-        .route("/aws/accounts/{id}/permissions", get(permissions::<S>))
-        .route("/aws/accounts/{id}/login", post(login::<S>))
+        .route("/aws/accounts/{id}/test", post(test_account))
+        .route("/aws/accounts/{id}/permissions", get(permissions))
+        .route("/aws/accounts/{id}/login", post(login))
         // --- S3 (View) ---
-        .route("/aws/accounts/{id}/s3/buckets", get(s3_buckets::<S>))
+        .route("/aws/accounts/{id}/s3/buckets", get(s3_buckets))
         .route(
             "/aws/accounts/{id}/s3/buckets/{bucket}/objects",
-            get(s3_objects::<S>),
+            get(s3_objects),
         )
         .route(
             "/aws/accounts/{id}/s3/buckets/{bucket}/object",
-            get(s3_head::<S>).put(s3_upload::<S>).delete(s3_delete::<S>),
+            get(s3_head).put(s3_upload).delete(s3_delete),
         )
         .route(
             "/aws/accounts/{id}/s3/buckets/{bucket}/presign",
-            post(s3_presign::<S>),
+            post(s3_presign),
         )
         .route(
             "/aws/accounts/{id}/s3/buckets/{bucket}/preview",
-            get(s3_preview::<S>),
+            get(s3_preview),
         )
         .route(
             "/aws/accounts/{id}/s3/buckets/{bucket}/download",
-            get(s3_download::<S>),
+            get(s3_download),
         )
         .route(
             "/aws/accounts/{id}/s3/buckets/{bucket}/download-to",
-            post(s3_download_to::<S>),
+            post(s3_download_to),
         )
         .route(
             "/aws/accounts/{id}/s3/download-jobs/{job}",
-            get(s3_download_job::<S>),
+            get(s3_download_job),
         )
         .route(
             "/aws/accounts/{id}/s3/download-jobs/{job}/cancel",
-            post(s3_download_cancel::<S>),
+            post(s3_download_cancel),
         )
         // --- SQS ---
-        .route("/aws/accounts/{id}/sqs/queues", get(sqs_queues::<S>))
+        .route("/aws/accounts/{id}/sqs/queues", get(sqs_queues))
         .route(
             "/aws/accounts/{id}/sqs/queues/attributes",
-            get(sqs_attributes::<S>),
+            get(sqs_attributes),
         )
-        .route("/aws/accounts/{id}/sqs/queues/peek", post(sqs_peek::<S>))
-        .route("/aws/accounts/{id}/sqs/queues/send", post(sqs_send::<S>))
+        .route("/aws/accounts/{id}/sqs/queues/peek", post(sqs_peek))
+        .route("/aws/accounts/{id}/sqs/queues/send", post(sqs_send))
         .route(
             "/aws/accounts/{id}/sqs/queues/delete-message",
-            post(sqs_delete_message::<S>),
+            post(sqs_delete_message),
         )
-        .route("/aws/accounts/{id}/sqs/queues/purge", post(sqs_purge::<S>))
-        .route(
-            "/aws/accounts/{id}/sqs/queues/redrive",
-            post(sqs_redrive::<S>),
-        )
+        .route("/aws/accounts/{id}/sqs/queues/purge", post(sqs_purge))
+        .route("/aws/accounts/{id}/sqs/queues/redrive", post(sqs_redrive))
         // --- EC2 ---
-        .route("/aws/accounts/{id}/ec2/instances", get(ec2_instances::<S>))
+        .route("/aws/accounts/{id}/ec2/instances", get(ec2_instances))
         .route(
             "/aws/accounts/{id}/ec2/instances/{instance_id}",
-            get(ec2_instance::<S>),
+            get(ec2_instance),
         )
         .route(
             "/aws/accounts/{id}/ec2/instances/{instance_id}/start",
-            post(ec2_start::<S>),
+            post(ec2_start),
         )
         .route(
             "/aws/accounts/{id}/ec2/instances/{instance_id}/stop",
-            post(ec2_stop::<S>),
+            post(ec2_stop),
         )
         .route(
             "/aws/accounts/{id}/ec2/instances/{instance_id}/reboot",
-            post(ec2_reboot::<S>),
+            post(ec2_reboot),
         )
         // --- Athena ---
         .route(
             "/aws/accounts/{id}/athena/workgroups",
-            get(athena_workgroups::<S>),
+            get(athena_workgroups),
         )
-        .route(
-            "/aws/accounts/{id}/athena/databases",
-            get(athena_databases::<S>),
-        )
-        .route("/aws/accounts/{id}/athena/tables", get(athena_tables::<S>))
-        .route(
-            "/aws/accounts/{id}/athena/history",
-            get(athena_history::<S>),
-        )
-        .route("/aws/accounts/{id}/athena/query", post(athena_query::<S>))
-        .route(
-            "/aws/accounts/{id}/athena/query/{qid}",
-            get(athena_status::<S>),
-        )
+        .route("/aws/accounts/{id}/athena/databases", get(athena_databases))
+        .route("/aws/accounts/{id}/athena/tables", get(athena_tables))
+        .route("/aws/accounts/{id}/athena/history", get(athena_history))
+        .route("/aws/accounts/{id}/athena/query", post(athena_query))
+        .route("/aws/accounts/{id}/athena/query/{qid}", get(athena_status))
         .route(
             "/aws/accounts/{id}/athena/query/{qid}/cancel",
-            post(athena_cancel::<S>),
+            post(athena_cancel),
         )
         // --- EKS ---
-        .route("/aws/accounts/{id}/eks/clusters", get(eks_clusters::<S>))
-        .route(
-            "/aws/accounts/{id}/eks/clusters/{name}",
-            get(eks_cluster::<S>),
-        )
+        .route("/aws/accounts/{id}/eks/clusters", get(eks_clusters))
+        .route("/aws/accounts/{id}/eks/clusters/{name}", get(eks_cluster))
         .route(
             "/aws/accounts/{id}/eks/clusters/{name}/import-kubeconfig",
-            post(eks_import_kubeconfig::<S>),
+            post(eks_import_kubeconfig),
         )
         // --- RDS (View) ---
-        .route("/aws/accounts/{id}/rds/instances", get(rds_instances::<S>))
+        .route("/aws/accounts/{id}/rds/instances", get(rds_instances))
         .route(
             "/aws/accounts/{id}/rds/instances/{identifier}",
-            get(rds_instance::<S>),
+            get(rds_instance),
         )
         // --- CloudWatch metrics (View) ---
-        .route("/aws/accounts/{id}/metrics", get(cloudwatch_metrics::<S>))
+        .route("/aws/accounts/{id}/metrics", get(cloudwatch_metrics))
         // --- CloudWatch Logs (View; Insights start/stop are read-only POSTs) ---
-        .route("/aws/accounts/{id}/logs/groups", get(logs_groups::<S>))
-        .route("/aws/accounts/{id}/logs/streams", get(logs_streams::<S>))
-        .route("/aws/accounts/{id}/logs/events", get(logs_events::<S>))
+        .route("/aws/accounts/{id}/logs/groups", get(logs_groups))
+        .route("/aws/accounts/{id}/logs/streams", get(logs_streams))
+        .route("/aws/accounts/{id}/logs/events", get(logs_events))
         .route(
             "/aws/accounts/{id}/logs/insights",
-            post(logs_insights_start::<S>),
+            post(logs_insights_start),
         )
         .route(
             "/aws/accounts/{id}/logs/insights/{qid}",
-            get(logs_insights_results::<S>),
+            get(logs_insights_results),
         )
         .route(
             "/aws/accounts/{id}/logs/insights/{qid}/stop",
-            post(logs_insights_stop::<S>),
+            post(logs_insights_stop),
         )
+        .with_state(ctx)
 }
 
 /// One row of an "All regions" list: the per-region DTO plus its region.
@@ -241,8 +226,8 @@ fn attach_session(index: &crate::creds::SsoIndex, account: &mut AwsAccount) {
 }
 
 /// Best-effort audit row (failure is logged, never propagated).
-async fn audit<S: AwsCtx>(
-    ctx: &S,
+async fn audit(
+    ctx: &dyn AwsCtx,
     user: &Id,
     action: &str,
     target: String,
@@ -266,8 +251,8 @@ async fn audit<S: AwsCtx>(
 /// console does: a refused (e.g. an agent's confirm) or failed mutation
 /// attempt is as interesting as a successful one. `detail` gains `ok` and,
 /// on failure, `error`.
-async fn audit_outcome<S: AwsCtx, T>(
-    ctx: &S,
+async fn audit_outcome<T>(
+    ctx: &dyn AwsCtx,
     user: &Id,
     action: &str,
     target: String,
@@ -286,19 +271,19 @@ async fn audit_outcome<S: AwsCtx, T>(
 // ---------------------------------------------------------------------------
 
 /// GET /aws/status — Aws:View
-async fn status<S: AwsCtx>(State(ctx): State<S>) -> Json<AwsStatus> {
+async fn status(State(ctx): State<Arc<dyn AwsCtx>>) -> Json<AwsStatus> {
     Json(install::status(ctx.data_dir()).await)
 }
 
 /// POST /aws/install — Aws:Admin. Idempotent while a job is running.
-async fn install_cli<S: AwsCtx>(State(ctx): State<S>) -> (StatusCode, Json<InstallJob>) {
+async fn install_cli(State(ctx): State<Arc<dyn AwsCtx>>) -> (StatusCode, Json<InstallJob>) {
     let job = install::installer().start(ctx.data_dir().to_path_buf(), ctx.events().clone());
     (StatusCode::ACCEPTED, Json(job))
 }
 
 /// GET /aws/discover — Aws:View. Names + metadata only, never key values.
-async fn discover_profiles<S: AwsCtx>(
-    State(_ctx): State<S>,
+async fn discover_profiles(
+    State(_ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<DiscoverResp>> {
     crate::access::require_setup_authority(&user)?;
@@ -355,7 +340,7 @@ pub const REGIONS: &[(&str, &str)] = &[
 ];
 
 /// GET /aws/regions — Aws:View
-async fn regions<S: AwsCtx>(State(_ctx): State<S>) -> Json<RegionsResp> {
+async fn regions(State(_ctx): State<Arc<dyn AwsCtx>>) -> Json<RegionsResp> {
     Json(RegionsResp {
         regions: REGIONS
             .iter()
@@ -369,8 +354,8 @@ async fn regions<S: AwsCtx>(State(_ctx): State<S>) -> Json<RegionsResp> {
 // ---------------------------------------------------------------------------
 
 /// GET /aws/accounts — Aws:View
-async fn list_accounts<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn list_accounts(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<AwsAccount>>> {
     let mut visible = Vec::new();
@@ -389,8 +374,8 @@ async fn list_accounts<S: AwsCtx>(
 }
 
 /// POST /aws/accounts — Aws:Admin
-async fn create_account<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn create_account(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<UpsertAwsAccountReq>,
 ) -> ApiResult<(StatusCode, Json<AwsAccount>)> {
@@ -399,8 +384,8 @@ async fn create_account<S: AwsCtx>(
 }
 
 /// GET /aws/accounts/{id} — Aws:View
-async fn get_account<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn get_account(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<AwsAccount>> {
@@ -414,8 +399,8 @@ async fn get_account<S: AwsCtx>(
 }
 
 /// PATCH /aws/accounts/{id} — Aws:Admin
-async fn update_account<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn update_account(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<UpsertAwsAccountReq>,
@@ -427,8 +412,8 @@ async fn update_account<S: AwsCtx>(
 }
 
 /// DELETE /aws/accounts/{id} — Aws:Admin → 204
-async fn delete_account<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn delete_account(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<StatusCode> {
@@ -438,8 +423,8 @@ async fn delete_account<S: AwsCtx>(
 }
 
 /// POST /aws/accounts/{id}/test — Aws:View
-async fn test_account<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn test_account(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<AwsTestResp>> {
@@ -463,8 +448,8 @@ struct RefreshQuery {
 }
 
 /// GET /aws/accounts/{id}/permissions?refresh= — Aws:View
-async fn permissions<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn permissions(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<RefreshQuery>,
@@ -478,8 +463,8 @@ async fn permissions<S: AwsCtx>(
 }
 
 /// POST /aws/accounts/{id}/login — Aws:Edit → Session (`aws sso login` PTY)
-async fn login<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn login(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<LoginReq>,
@@ -502,8 +487,8 @@ struct RegionQ {
 }
 
 /// GET /aws/accounts/{id}/s3/buckets — AwsS3:View
-async fn s3_buckets<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn s3_buckets(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<RegionQ>,
@@ -523,8 +508,8 @@ async fn s3_buckets<S: AwsCtx>(
 }
 
 /// GET /aws/accounts/{id}/s3/buckets/{bucket}/objects?prefix=&token=&max= — AwsS3:View
-async fn s3_objects<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn s3_objects(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, bucket)): Path<(Id, String)>,
     Query(q): Query<s3::ObjectsQuery>,
@@ -536,8 +521,8 @@ async fn s3_objects<S: AwsCtx>(
 }
 
 /// GET /aws/accounts/{id}/s3/buckets/{bucket}/object?key= — AwsS3:View
-async fn s3_head<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn s3_head(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, bucket)): Path<(Id, String)>,
     Query(q): Query<s3::KeyQuery>,
@@ -551,8 +536,8 @@ async fn s3_head<S: AwsCtx>(
 }
 
 /// GET /aws/accounts/{id}/s3/buckets/{bucket}/preview?key=&max_bytes= — AwsS3:View
-async fn s3_preview<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn s3_preview(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, bucket)): Path<(Id, String)>,
     Query(q): Query<s3::KeyQuery>,
@@ -586,8 +571,8 @@ fn attachment_name(key: &str) -> String {
 
 /// GET /aws/accounts/{id}/s3/buckets/{bucket}/download?key= — AwsS3:View.
 /// Streams `aws s3 cp s3://… -`; the child dies with the response body.
-async fn s3_download<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn s3_download(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, bucket)): Path<(Id, String)>,
     Query(q): Query<s3::KeyQuery>,
@@ -642,8 +627,8 @@ async fn s3_download<S: AwsCtx>(
 /// (`s3_write`, audited). A body with a Content-Length (≤ 5 GiB) streams into
 /// `aws s3 cp - …` with no temp copy; a chunked body is spooled to an
 /// Otto-owned temp file first. An existing key is a 409 unless `overwrite=true`.
-async fn s3_upload<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn s3_upload(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, bucket)): Path<(Id, String)>,
     Query(q): Query<s3::UploadQuery>,
@@ -784,8 +769,8 @@ async fn spool_and_upload(
 
 /// DELETE /aws/accounts/{id}/s3/buckets/{bucket}/object?key=&confirm= — AwsS3:Edit
 /// (`s3_delete`, audited). Prod accounts require `confirm` == the key.
-async fn s3_delete<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn s3_delete(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, bucket)): Path<(Id, String)>,
     Query(q): Query<s3::DeleteQuery>,
@@ -813,8 +798,8 @@ async fn s3_delete<S: AwsCtx>(
 /// POST /aws/accounts/{id}/s3/buckets/{bucket}/presign — AwsS3:View
 /// (`s3_read`: the link grants exactly the read the caller already has;
 /// audited because it hands that read to whoever holds the URL).
-async fn s3_presign<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn s3_presign(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, bucket)): Path<(Id, String)>,
     Query(rq): Query<RegionQ>,
@@ -838,8 +823,8 @@ async fn s3_presign<S: AwsCtx>(
 /// POST /aws/accounts/{id}/s3/buckets/{bucket}/download-to — AwsS3:View.
 /// Large objects: the daemon writes `aws s3 cp` output straight to a file in
 /// `local_dir` (never overwriting); poll the returned job for progress.
-async fn s3_download_to<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn s3_download_to(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, bucket)): Path<(Id, String)>,
     Json(req): Json<crate::s3_download::DownloadToReq>,
@@ -854,8 +839,8 @@ async fn s3_download_to<S: AwsCtx>(
 }
 
 /// GET /aws/accounts/{id}/s3/download-jobs/{job} — AwsS3:View.
-async fn s3_download_job<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn s3_download_job(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, job)): Path<(Id, String)>,
 ) -> ApiResult<Json<crate::s3_download::DownloadJob>> {
@@ -865,8 +850,8 @@ async fn s3_download_job<S: AwsCtx>(
 }
 
 /// POST /aws/accounts/{id}/s3/download-jobs/{job}/cancel — AwsS3:View.
-async fn s3_download_cancel<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn s3_download_cancel(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, job)): Path<(Id, String)>,
 ) -> ApiResult<Json<crate::s3_download::DownloadJob>> {
@@ -880,8 +865,8 @@ async fn s3_download_cancel<S: AwsCtx>(
 // ---------------------------------------------------------------------------
 
 /// GET /aws/accounts/{id}/sqs/queues?prefix= — AwsSqs:View
-async fn sqs_queues<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn sqs_queues(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<sqs::QueuesQuery>,
@@ -893,8 +878,8 @@ async fn sqs_queues<S: AwsCtx>(
 }
 
 /// GET /aws/accounts/{id}/sqs/queues/attributes?url= — AwsSqs:View
-async fn sqs_attributes<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn sqs_attributes(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<sqs::UrlQuery>,
@@ -915,8 +900,8 @@ async fn sqs_attributes<S: AwsCtx>(
 /// For an Enforced account the feature guard lowers the tier to View and the
 /// per-resource grant decides, exactly as for `sqs_send` — no extra global
 /// check here, or a `sqs_receive` grant alone could never peek (S6-303).
-async fn sqs_peek<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn sqs_peek(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(rq): Query<sqs::RegionQuery>,
@@ -929,8 +914,8 @@ async fn sqs_peek<S: AwsCtx>(
 }
 
 /// POST /aws/accounts/{id}/sqs/queues/send — AwsSqs:Edit (audited)
-async fn sqs_send<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn sqs_send(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(rq): Query<sqs::RegionQuery>,
@@ -954,8 +939,8 @@ async fn sqs_send<S: AwsCtx>(
 }
 
 /// POST /aws/accounts/{id}/sqs/queues/delete-message — AwsSqs:Edit → 204
-async fn sqs_delete_message<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn sqs_delete_message(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(rq): Query<sqs::RegionQuery>,
@@ -979,8 +964,8 @@ async fn sqs_delete_message<S: AwsCtx>(
 }
 
 /// POST /aws/accounts/{id}/sqs/queues/purge — AwsSqs:Edit (typed confirm) → 204
-async fn sqs_purge<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn sqs_purge(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(rq): Query<sqs::RegionQuery>,
@@ -1004,8 +989,8 @@ async fn sqs_purge<S: AwsCtx>(
 }
 
 /// POST /aws/accounts/{id}/sqs/queues/redrive — AwsSqs:Edit
-async fn sqs_redrive<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn sqs_redrive(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(rq): Query<sqs::RegionQuery>,
@@ -1033,8 +1018,8 @@ async fn sqs_redrive<S: AwsCtx>(
 // ---------------------------------------------------------------------------
 
 /// GET /aws/accounts/{id}/ec2/instances?region=&state=&q= — AwsEc2:View
-async fn ec2_instances<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn ec2_instances(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<ec2::InstancesQuery>,
@@ -1098,8 +1083,8 @@ struct AllRegionsClusters<T> {
 }
 
 /// GET /aws/accounts/{id}/ec2/instances/{instance_id}?region= — AwsEc2:View
-async fn ec2_instance<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn ec2_instance(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, instance_id)): Path<(Id, String)>,
     Query(q): Query<ec2::RegionQuery>,
@@ -1112,8 +1097,8 @@ async fn ec2_instance<S: AwsCtx>(
     ))
 }
 
-async fn ec2_power<S: AwsCtx>(
-    ctx: &S,
+async fn ec2_power(
+    ctx: &dyn AwsCtx,
     user: &Id,
     id: &Id,
     instance_id: &str,
@@ -1147,8 +1132,8 @@ async fn ec2_power<S: AwsCtx>(
 }
 
 /// POST /aws/accounts/{id}/ec2/instances/{instance_id}/start?region= — AwsEc2:Edit
-async fn ec2_start<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn ec2_start(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, instance_id)): Path<(Id, String)>,
     Query(q): Query<ec2::RegionQuery>,
@@ -1168,8 +1153,8 @@ async fn ec2_start<S: AwsCtx>(
 }
 
 /// POST /aws/accounts/{id}/ec2/instances/{instance_id}/stop?region= — AwsEc2:Edit (typed confirm)
-async fn ec2_stop<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn ec2_stop(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, instance_id)): Path<(Id, String)>,
     Query(q): Query<ec2::RegionQuery>,
@@ -1189,8 +1174,8 @@ async fn ec2_stop<S: AwsCtx>(
 }
 
 /// POST /aws/accounts/{id}/ec2/instances/{instance_id}/reboot?region= — AwsEc2:Edit (typed confirm)
-async fn ec2_reboot<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn ec2_reboot(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, instance_id)): Path<(Id, String)>,
     Query(q): Query<ec2::RegionQuery>,
@@ -1214,8 +1199,8 @@ async fn ec2_reboot<S: AwsCtx>(
 // ---------------------------------------------------------------------------
 
 /// GET /aws/accounts/{id}/athena/workgroups — AwsAthena:View
-async fn athena_workgroups<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn athena_workgroups(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<athena::RegionQuery>,
@@ -1229,8 +1214,8 @@ async fn athena_workgroups<S: AwsCtx>(
 }
 
 /// GET /aws/accounts/{id}/athena/databases?catalog= — AwsAthena:View
-async fn athena_databases<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn athena_databases(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<athena::CatalogQuery>,
@@ -1242,8 +1227,8 @@ async fn athena_databases<S: AwsCtx>(
 }
 
 /// GET /aws/accounts/{id}/athena/tables?database=&catalog= — AwsAthena:View
-async fn athena_tables<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn athena_tables(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<athena::CatalogQuery>,
@@ -1255,8 +1240,8 @@ async fn athena_tables<S: AwsCtx>(
 }
 
 /// GET /aws/accounts/{id}/athena/history?workgroup=&max= — AwsAthena:View
-async fn athena_history<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn athena_history(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<athena::HistoryQuery>,
@@ -1268,8 +1253,8 @@ async fn athena_history<S: AwsCtx>(
 }
 
 /// POST /aws/accounts/{id}/athena/query — AwsAthena:Edit (audited)
-async fn athena_query<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn athena_query(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(rq): Query<athena::RegionQuery>,
@@ -1296,8 +1281,8 @@ async fn athena_query<S: AwsCtx>(
 }
 
 /// GET /aws/accounts/{id}/athena/query/{qid}?token=&max= — AwsAthena:View
-async fn athena_status<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn athena_status(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, qid)): Path<(Id, String)>,
     Query(q): Query<athena::StatusQuery>,
@@ -1309,8 +1294,8 @@ async fn athena_status<S: AwsCtx>(
 }
 
 /// POST /aws/accounts/{id}/athena/query/{qid}/cancel — AwsAthena:View → 204
-async fn athena_cancel<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn athena_cancel(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, qid)): Path<(Id, String)>,
     Query(q): Query<athena::RegionQuery>,
@@ -1327,8 +1312,8 @@ async fn athena_cancel<S: AwsCtx>(
 // ---------------------------------------------------------------------------
 
 /// GET /aws/accounts/{id}/eks/clusters?region= — AwsEks:View
-async fn eks_clusters<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn eks_clusters(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<eks::RegionQuery>,
@@ -1366,8 +1351,8 @@ async fn eks_clusters<S: AwsCtx>(
 }
 
 /// GET /aws/accounts/{id}/eks/clusters/{name}?region= — AwsEks:View
-async fn eks_cluster<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn eks_cluster(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, name)): Path<(Id, String)>,
     Query(q): Query<eks::RegionQuery>,
@@ -1382,8 +1367,8 @@ async fn eks_cluster<S: AwsCtx>(
 
 /// POST /aws/accounts/{id}/eks/clusters/{name}/import-kubeconfig?region= —
 /// AwsEks:Edit **and** Kubernetes:Admin (creates a cluster row) → K8sCluster (201)
-async fn eks_import_kubeconfig<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn eks_import_kubeconfig(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, name)): Path<(Id, String)>,
     Query(q): Query<eks::RegionQuery>,
@@ -1426,8 +1411,8 @@ async fn eks_import_kubeconfig<S: AwsCtx>(
 // ---------------------------------------------------------------------------
 
 /// GET /aws/accounts/{id}/rds/instances?region=&q= — AwsRds:View
-async fn rds_instances<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn rds_instances(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<rds::InstancesQuery>,
@@ -1461,8 +1446,8 @@ async fn rds_instances<S: AwsCtx>(
 }
 
 /// GET /aws/accounts/{id}/rds/instances/{identifier}?region= — AwsRds:View
-async fn rds_instance<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn rds_instance(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, identifier)): Path<(Id, String)>,
     Query(q): Query<rds::RegionQuery>,
@@ -1483,8 +1468,8 @@ async fn rds_instance<S: AwsCtx>(
 /// — Aws:View (policy) **and** View on the namespace's service key
 /// (`aws_sqs` / `aws_ec2` / `aws_rds`, checked here: the path alone cannot
 /// tell which service the metrics belong to).
-async fn cloudwatch_metrics<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn cloudwatch_metrics(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<metrics::MetricsQuery>,
@@ -1511,8 +1496,8 @@ async fn cloudwatch_metrics<S: AwsCtx>(
 // ---------------------------------------------------------------------------
 
 /// GET /aws/accounts/{id}/logs/groups?prefix=&token=&max=&region=
-async fn logs_groups<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn logs_groups(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<logs::GroupsQuery>,
@@ -1524,8 +1509,8 @@ async fn logs_groups<S: AwsCtx>(
 }
 
 /// GET /aws/accounts/{id}/logs/streams?group=&prefix=&token=&max=&region=
-async fn logs_streams<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn logs_streams(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<logs::StreamsQuery>,
@@ -1537,8 +1522,8 @@ async fn logs_streams<S: AwsCtx>(
 }
 
 /// GET /aws/accounts/{id}/logs/events?group=&streams=&pattern=&start=&end=&token=&max=&region=
-async fn logs_events<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn logs_events(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<logs::EventsQuery>,
@@ -1550,8 +1535,8 @@ async fn logs_events<S: AwsCtx>(
 }
 
 /// POST /aws/accounts/{id}/logs/insights?region= — start a Logs Insights query.
-async fn logs_insights_start<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn logs_insights_start(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(rq): Query<logs::RegionQuery>,
@@ -1566,8 +1551,8 @@ async fn logs_insights_start<S: AwsCtx>(
 }
 
 /// GET /aws/accounts/{id}/logs/insights/{qid}?region=
-async fn logs_insights_results<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn logs_insights_results(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, qid)): Path<(Id, String)>,
     Query(rq): Query<logs::RegionQuery>,
@@ -1581,8 +1566,8 @@ async fn logs_insights_results<S: AwsCtx>(
 }
 
 /// POST /aws/accounts/{id}/logs/insights/{qid}/stop?region= → 204
-async fn logs_insights_stop<S: AwsCtx>(
-    State(ctx): State<S>,
+async fn logs_insights_stop(
+    State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, qid)): Path<(Id, String)>,
     Query(rq): Query<logs::RegionQuery>,

@@ -1,6 +1,8 @@
 //! Clean blob reader (`GET /repos/{id}/file`) and status query helpers.
 //! Split out of `http.rs` to stay under the per-file LOC ratchet.
 
+use std::sync::Arc;
+
 use std::path::{Component, Path as FsPath};
 use std::process::Stdio;
 use std::time::Duration;
@@ -350,8 +352,8 @@ async fn read_blob_once(
 }
 
 /// `GET /repos/{id}/file?path=<repo_rel_path>&rev=<optional, default HEAD>`
-pub(crate) async fn repo_file<S: GitCtx>(
-    State(s): State<S>,
+pub(crate) async fn repo_file(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<RepoFileQuery>,

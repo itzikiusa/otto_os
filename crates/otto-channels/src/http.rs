@@ -23,7 +23,7 @@ use crate::slack::SlackAdapter;
 use crate::telegram::TelegramAdapter;
 
 /// Dependencies the channels router needs from the host application state.
-pub trait ChannelsCtx: Clone + Send + Sync + 'static {
+pub trait ChannelsCtx: Send + Sync + 'static {
     fn integrations(&self) -> &IntegrationsRepo;
     fn secrets(&self) -> &Arc<dyn SecretStore>;
     fn roles(&self) -> &Arc<dyn RoleChecker>;
@@ -44,6 +44,30 @@ pub trait ChannelsCtx: Clone + Send + Sync + 'static {
     /// The Slack Web API root (tests point it at a loopback mock).
     fn slack_api_base(&self) -> String {
         crate::slack_api::SLACK_API.to_string()
+    }
+}
+
+impl ChannelsCtx for Arc<dyn ChannelsCtx> {
+    fn integrations(&self) -> &IntegrationsRepo {
+        (**self).integrations()
+    }
+    fn secrets(&self) -> &Arc<dyn SecretStore> {
+        (**self).secrets()
+    }
+    fn roles(&self) -> &Arc<dyn RoleChecker> {
+        (**self).roles()
+    }
+    fn workspaces(&self) -> &WorkspacesRepo {
+        (**self).workspaces()
+    }
+    fn slack_as_me<'a>(
+        &'a self,
+        auth: &'a otto_core::auth::AuthContext,
+    ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<crate::slack_user_tokens::AsMe>> {
+        (**self).slack_as_me(auth)
+    }
+    fn slack_api_base(&self) -> String {
+        (**self).slack_api_base()
     }
 }
 
@@ -87,30 +111,30 @@ type ApiResult<T> = std::result::Result<T, ApiErr>;
 // ---------------------------------------------------------------------------
 
 /// Build the channels router. Paths are relative to the `/api/v1` mount point.
-pub fn router<S: ChannelsCtx>() -> Router<S> {
+pub fn router(ctx: Arc<dyn ChannelsCtx>) -> Router {
     let r = Router::new()
-        .route("/workspaces/{id}/integrations", get(list_integrations::<S>))
+        .route("/workspaces/{id}/integrations", get(list_integrations))
         .route(
             "/workspaces/{id}/integrations/status",
-            get(integration_status::<S>),
+            get(integration_status),
         )
         .route(
             "/workspaces/{id}/integrations/{channel}",
-            put(upsert_integration::<S>).delete(delete_integration::<S>),
+            put(upsert_integration).delete(delete_integration),
         )
         .route(
             "/workspaces/{id}/integrations/{channel}/test",
-            post(test_integration::<S>),
+            post(test_integration),
         )
         .route(
             "/workspaces/{id}/integrations/seed-from-loom",
-            post(seed_from_loom::<S>),
+            post(seed_from_loom),
         )
         .route(
             "/workspaces/{id}/integrations/slack/directory",
-            get(slack_directory::<S>),
+            get(slack_directory),
         );
-    crate::slack_tools::routes(r)
+    crate::slack_tools::routes(r).with_state(ctx)
 }
 
 /// Response body for a test-message call.
@@ -125,8 +149,8 @@ pub struct TestMessageResp {
 // Handlers
 // ---------------------------------------------------------------------------
 
-async fn list_integrations<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn list_integrations(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
 ) -> ApiResult<Json<Vec<Integration>>> {
@@ -141,8 +165,8 @@ async fn list_integrations<S: ChannelsCtx>(
 /// enabled Slack / Telegram listener (connecting, connected, reconnecting with
 /// the last error, waiting for a token, …). In-memory; an integration that is
 /// disabled (or a webhook, which has no listener) has no entry.
-async fn integration_status<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn integration_status(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
 ) -> ApiResult<Json<Vec<crate::health::ListenerStatus>>> {
@@ -157,8 +181,8 @@ async fn integration_status<S: ChannelsCtx>(
 /// the settings card can show names next to ids. Editor-gated like the rest
 /// of the card's configuration; never errors on a Slack-side failure — each
 /// part carries its own `*_error` and the UI falls back to bare ids.
-async fn slack_directory<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn slack_directory(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
     Query(params): Query<HashMap<String, String>>,
@@ -200,8 +224,8 @@ fn require_owner_for_bridge(user: &otto_core::domain::User) -> Result<(), Error>
     }
 }
 
-async fn upsert_integration<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn upsert_integration(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((ws_id, channel_str)): Path<(Id, String)>,
     Json(req): Json<UpsertIntegrationReq>,
@@ -326,8 +350,8 @@ fn workspace_listening_with(
 /// land in a random workspace (wrong repos/cwd, wrong `allowed_users`) and a
 /// thread could alternate between two agents; two Telegram pollers on one bot
 /// fight over `getUpdates` (409s) the same way.
-async fn ensure_listener_token_unique<S: ChannelsCtx>(
-    s: &S,
+async fn ensure_listener_token_unique(
+    s: &dyn ChannelsCtx,
     ws_id: &Id,
     channel: Channel,
     token: &str,
@@ -377,8 +401,8 @@ async fn ensure_listener_token_unique<S: ChannelsCtx>(
     )))
 }
 
-async fn delete_integration<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn delete_integration(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((ws_id, channel_str)): Path<(Id, String)>,
 ) -> ApiResult<StatusCode> {
@@ -405,8 +429,8 @@ async fn delete_integration<S: ChannelsCtx>(
 /// Sends "Otto is connected ✅" to the integration's configured default chat.
 /// Returns `{ ok: true }` on success or `{ ok: false, error: "…" }` on failure.
 /// Editor role required (same as upsert).
-async fn test_integration<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn test_integration(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((ws_id, channel_str)): Path<(Id, String)>,
 ) -> ApiResult<Json<TestMessageResp>> {
@@ -512,8 +536,8 @@ async fn test_integration<S: ChannelsCtx>(
     }
 }
 
-async fn seed_from_loom<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn seed_from_loom(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
 ) -> ApiResult<Json<Vec<Integration>>> {
@@ -700,7 +724,7 @@ mod tests {
 
         // Non-owner Editor must be rejected with Forbidden, leaving row + secret intact.
         let res = delete_integration(
-            State(ctx.clone()),
+            State(Arc::new(ctx.clone()) as Arc<dyn ChannelsCtx>),
             Extension(AuthUser(editor)),
             Path((ws.id.clone(), "slack".to_string())),
         )
@@ -719,7 +743,7 @@ mod tests {
 
         // Owner is allowed and removes both the row and keychain secret.
         let status = delete_integration(
-            State(ctx),
+            State(Arc::new(ctx) as Arc<dyn ChannelsCtx>),
             Extension(AuthUser(owner)),
             Path((ws.id.clone(), "slack".to_string())),
         )
