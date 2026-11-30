@@ -186,6 +186,46 @@ class CiCargoCacheTests(unittest.TestCase):
             self.assertTrue(s_new.exists())
             self.assertTrue(lock_new.exists())
 
+    def test_keep_incremental_keeps_only_newest_hash_dir_and_prunes_rlibs_and_bins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            inc = root / "target" / "debug" / "incremental"
+            old_hash = inc / "otto_server-oldhash" / "s-001"
+            new_hash = inc / "otto_server-newhash" / "s-002"
+            old_hash.mkdir(parents=True)
+            new_hash.mkdir(parents=True)
+            now = time.time()
+            os.utime(old_hash, (now - 120, now - 120))
+            os.utime(old_hash.parent, (now - 120, now - 120))
+            os.utime(new_hash, (now, now))
+            os.utime(new_hash.parent, (now, now))
+
+            deps = root / "target" / "debug" / "deps"
+            deps.mkdir(parents=True)
+            srv_rlib = deps / "libotto_server-0000000000000001.rlib"
+            srv_bin = deps / "otto_server-0000000000000001"
+            media_bin = deps / "otto_media-0000000000000002"
+            media_rlib = deps / "libotto_media-0000000000000002.rlib"
+            for f in (srv_rlib, srv_bin, media_bin, media_rlib):
+                f.write_text("x")
+
+            self.assertEqual(
+                ci_cargo_cache.cmd_prepare_save(
+                    root,
+                    keep_incremental=("otto_server",),
+                    drop_rlibs=("otto_server",),
+                    keep_bins=frozenset({"otto_server"}),
+                ),
+                0,
+            )
+            self.assertFalse(old_hash.parent.exists())
+            self.assertTrue(new_hash.exists())
+            self.assertFalse(srv_rlib.exists())
+            self.assertTrue(srv_bin.exists())
+            self.assertFalse(media_bin.exists())
+            self.assertTrue(media_rlib.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

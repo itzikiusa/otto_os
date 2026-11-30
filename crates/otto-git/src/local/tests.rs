@@ -2858,7 +2858,7 @@ fn shim(tmp: &Path, name: &str, body: &str) -> PathBuf {
 /// spawns git in parallel, and a tight budget occasionally SIGTERMed the
 /// shim's process group before `sh` had even recorded its pids — a flake
 /// that looks exactly like a broken group kill.
-const SHIM_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+const SHIM_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_200);
 
 /// Read the pids a shim recorded, with a message that names the real cause
 /// if it never got that far.

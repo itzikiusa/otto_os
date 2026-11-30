@@ -996,14 +996,14 @@ mod tests {
             dir.path(),
             "fake_forge.sh",
             "#!/bin/sh\nset -e\nSTAGE=\"$1\"\nMESH=\"$2\"\nOUT=\"$3\"\n\
-             progress() { echo \"$1\" >&2; sleep 1; }\n\
+             progress() { echo \"$1\" >&2; sleep 0.15; }\n\
              if [ \"$STAGE\" = rig ]; then\n\
                echo '{\"stage\":\"rig\",\"pct\":5,\"message\":\"fitting a skeleton\"}' >&2\n\
                echo 'Traceback (most recent call last): boom' >&2\n\
                echo '{\"error\": \"SkinTokens weights are missing\"}' >&2\n\
                exit 1\n\
              fi\n\
-             sleep 1\n\
+             sleep 0.15\n\
              progress '{\"stage\":\"gameready\",\"pct\":30,\"message\":\"Baking ORM maps\"}'\n\
              echo 'Blender 5.2.2 starting' >&2\n\
              progress '{\"stage\":\"gameready\",\"pct\":60,\"message\":\"Building LODs\"}'\n\

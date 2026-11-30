@@ -321,7 +321,7 @@ async fn pause_holds_the_run_and_resume_continues_it() {
     let graph = WorkflowGraph {
         nodes: vec![
             node("start", "log", json!({})),
-            node("d", "delay", json!({"ms": 4000})),
+            node("d", "delay", json!({"ms": 500})),
             node("after", "log", json!({})),
         ],
         edges: vec![edge("start", "d"), edge("d", "after")],
@@ -1074,7 +1074,7 @@ async fn a_skipped_thread_step_closes_its_thread() {
         nodes: vec![
             node("start", "log", json!({})),
             agent("a"),
-            node("b", "delay", json!({"ms": 3000})),
+            node("b", "delay", json!({"ms": 400})),
         ],
         edges: vec![edge("start", "a"), edge("a", "b")],
     };
@@ -1209,7 +1209,7 @@ async fn a_siblings_publish_keeps_the_approval_wait() {
         nodes: vec![
             node("start", "log", json!({})),
             node("gate", "human_approval", json!({})),
-            node("d", "delay", json!({"ms": 1500})),
+            node("d", "delay", json!({"ms": 400})),
         ],
         edges: vec![edge("start", "gate"), edge("start", "d")],
     };

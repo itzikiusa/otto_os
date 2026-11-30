@@ -84,7 +84,7 @@ pub mod skill_review;
 pub mod spa;
 pub mod state;
 pub mod telemetry;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(any(test, debug_assertions, feature = "test-util"))]
 pub mod test_support;
 pub mod transcript;
 pub mod transcript_cache;

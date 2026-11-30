@@ -38,7 +38,10 @@ const META_TIMEOUT: Duration = Duration::from_secs(15);
 const WATERMARK_TIMEOUT: Duration = Duration::from_secs(8);
 /// Includes both batched requests and all fallback waves, not per partition.
 const WATERMARK_BUDGET: Duration = Duration::from_secs(16);
+#[cfg(not(test))]
 const GROUP_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const GROUP_TIMEOUT: Duration = Duration::from_millis(500);
 /// Maximum raw messages scanned when a key or value filter is active (prevents
 /// infinite loops on sparse matches; the caller's `limit` still caps *matching*
 /// results).

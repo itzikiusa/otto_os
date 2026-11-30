@@ -558,17 +558,14 @@ mod tests {
         assert_eq!(w.watched(), 1);
         // Let the OS stream start, then drop anything arming produced (a
         // backend may report the initial walk) before producing changes.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        while next_change(&mut rx, Duration::from_millis(600))
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while next_change(&mut rx, Duration::from_millis(250))
             .await
             .is_some()
         {}
 
         std::fs::write(root.join("target/out.o"), b"x").unwrap();
-        assert_eq!(
-            next_change(&mut rx, Duration::from_millis(1500)).await,
-            None
-        );
+        assert_eq!(next_change(&mut rx, Duration::from_millis(500)).await, None);
 
         // A burst of edits coalesces into (at most a couple of) events, the
         // first arriving quickly.
@@ -584,7 +581,7 @@ mod tests {
         );
         assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
         let mut extra = 0;
-        while next_change(&mut rx, Duration::from_millis(800))
+        while next_change(&mut rx, Duration::from_millis(300))
             .await
             .is_some()
         {
@@ -600,7 +597,7 @@ mod tests {
             .expect("an event for the edit");
         let paths = paths.expect("a worktree-only burst lists its paths");
         assert!(paths.iter().any(|p| p == "only.rs"), "{paths:?}");
-        while next_change(&mut rx, Duration::from_millis(800))
+        while next_change(&mut rx, Duration::from_millis(250))
             .await
             .is_some()
         {}

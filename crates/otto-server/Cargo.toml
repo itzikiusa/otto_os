@@ -118,8 +118,11 @@ sha2.workspace = true
 otto-keychain.workspace = true
 
 [dev-dependencies]
-# Self dev-dependency: turns on `test-util` for tests/*.rs.
-otto-server = { path = ".", features = ["test-util"] }
+# Turn on sibling test-util fixtures for unit & integration tests without a
+# self dev-dependency (which forced `cargo test -p otto-server --lib` to compile
+# otto-server twice — both libotto_server.rlib and the --lib test harness).
+otto-channels = { workspace = true, features = ["test-util"] }
+otto-agent-protocol = { workspace = true, features = ["test-util"] }
 otto-simulators = { path = "../otto-simulators", features = ["test-util"] }
 # RBAC guard integration tests drive a minimal router via tower's oneshot and
 # read the response body. Pinned to the versions axum 0.8 already resolves.

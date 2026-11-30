@@ -1307,13 +1307,18 @@ async fn stage_is_not_blocked_by_a_slow_push() {
     );
     sh(&dir, &["remote", "add", "origin", remote.to_str().unwrap()]);
     sh(&dir, &["push", "-q", "-u", "origin", "main"]);
-    // From now on every push parks in the remote for ~3 s, after
+    // From now on every push parks in the remote until released, after
     // leaving a marker so the test knows the push is in flight.
     let marker = dir.with_extension("pushing");
+    let release = dir.with_extension("release");
     let hook = remote.join("hooks/pre-receive");
     std::fs::write(
         &hook,
-        format!("#!/bin/sh\ntouch '{}'\nsleep 3\n", marker.display()),
+        format!(
+            "#!/bin/sh\ntouch '{}'\nfor _ in $(seq 1 100); do [ -f '{}' ] && exit 0; sleep 0.05; done\n",
+            marker.display(),
+            release.display(),
+        ),
     )
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -1373,11 +1378,13 @@ async fn stage_is_not_blocked_by_a_slow_push() {
     );
     assert!(st.changes.iter().any(|c| c.path == "c.txt" && c.staged));
 
+    std::fs::write(&release, b"go").unwrap();
     let after = push.await.unwrap().unwrap().0;
     assert_eq!(after.ahead, 0, "the push landed");
     let _ = tokio::fs::remove_dir_all(&dir).await;
     let _ = tokio::fs::remove_dir_all(&remote).await;
     let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_file(&release);
 }
 
 /// `/diff` end to end through the handler: summary, the cache (hit on

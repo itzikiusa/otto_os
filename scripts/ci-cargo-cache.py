@@ -259,23 +259,43 @@ def _prune_duplicate_workspace_deps(deps_dir: Path, max_hashes: int = MAX_WORKSP
 
 
 def _prune_incremental_dir(inc_dir: Path, keep_prefixes: tuple[str, ...]) -> int:
-    """Remove all incremental dirs except newest 1 session per matching crate prefix."""
+    """Remove all incremental dirs except newest 1 hash dir & newest 1 session per prefix."""
     if not inc_dir.exists():
         return 0
     if not keep_prefixes:
         shutil.rmtree(inc_dir, ignore_errors=True)
         return 1
     removed = 0
+    matched: dict[str, list[tuple[int, Path]]] = {}
     for crate_dir in list(inc_dir.iterdir()):
-        if not any(crate_dir.name.startswith(f"{p}-") for p in keep_prefixes):
+        prefix = next((p for p in keep_prefixes if crate_dir.name.startswith(f"{p}-")), None)
+        if prefix is None or not crate_dir.is_dir():
             if crate_dir.is_dir() and not crate_dir.is_symlink():
                 shutil.rmtree(crate_dir, ignore_errors=True)
             else:
                 crate_dir.unlink(missing_ok=True)
             removed += 1
             continue
-        if not crate_dir.is_dir():
-            continue
+        best_mt = 0
+        try:
+            best_mt = crate_dir.stat().st_mtime_ns
+            for child in crate_dir.iterdir():
+                try:
+                    mt = child.stat().st_mtime_ns
+                    if mt > best_mt:
+                        best_mt = mt
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        matched.setdefault(prefix, []).append((best_mt, crate_dir))
+
+    for dirs in matched.values():
+        dirs.sort(key=lambda kv: kv[0], reverse=True)
+        for _mt, stale_dir in dirs[1:]:
+            shutil.rmtree(stale_dir, ignore_errors=True)
+            removed += 1
+        crate_dir = dirs[0][1]
         # Keep only the single newest `s-*` session dir + its `.lock` file.
         sessions: list[tuple[float, Path]] = []
         for child in crate_dir.iterdir():
@@ -298,16 +318,58 @@ def _prune_incremental_dir(inc_dir: Path, keep_prefixes: tuple[str, ...]) -> int
     return removed
 
 
+def _prune_dropped_rlibs(deps_dir: Path, drop_rlibs: tuple[str, ...]) -> int:
+    """Drop stale workspace `.rlib`/`.rmeta`/`.d` files for crates that only need a test bin."""
+    if not drop_rlibs or not deps_dir.is_dir():
+        return 0
+    prefixes = tuple(f"lib{p.replace('-', '_')}-" for p in drop_rlibs)
+    removed = 0
+    for item in list(deps_dir.iterdir()):
+        if not item.is_file():
+            continue
+        if any(item.name.startswith(pref) for pref in prefixes):
+            try:
+                item.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _prune_non_bucket_test_bins(deps_dir: Path, keep_bins: frozenset[str]) -> int:
+    """Drop extensionless workspace test binaries not belonging to this cache bucket."""
+    if not keep_bins or not deps_dir.is_dir():
+        return 0
+    removed = 0
+    for item in list(deps_dir.iterdir()):
+        if not item.is_file():
+            continue
+        m = WORKSPACE_DEP_RE.match(item.name)
+        if not m or m.group("ext") != "" or m.group("prefix").startswith("lib"):
+            continue
+        if m.group("prefix") not in keep_bins:
+            try:
+                item.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def prune_profile_dir(
     profile_dir: Path,
     cutoff: float,
     keep_incremental: tuple[str, ...] = (),
     max_workspace_hashes: int = MAX_WORKSPACE_HASHES_PER_ARTIFACT,
+    drop_rlibs: tuple[str, ...] = (),
+    keep_bins: frozenset[str] = frozenset(),
 ) -> int:
     removed = 0
     if not profile_dir.is_dir():
         return 0
     removed += _prune_incremental_dir(profile_dir / "incremental", keep_incremental)
+    removed += _prune_dropped_rlibs(profile_dir / "deps", drop_rlibs)
+    removed += _prune_non_bucket_test_bins(profile_dir / "deps", keep_bins)
     removed += _prune_duplicate_workspace_deps(profile_dir / "deps", max_workspace_hashes)
     for sub in ("deps", ".fingerprint", "build"):
         subdir = profile_dir / sub
@@ -330,6 +392,8 @@ def cmd_prepare_save(
     root: Path,
     keep_incremental: tuple[str, ...] = (),
     max_workspace_hashes: int = MAX_WORKSPACE_HASHES_PER_ARTIFACT,
+    drop_rlibs: tuple[str, ...] = (),
+    keep_bins: frozenset[str] = frozenset(),
 ) -> int:
     target = root / "target"
     target.mkdir(parents=True, exist_ok=True)
@@ -370,6 +434,8 @@ def cmd_prepare_save(
             cutoff,
             keep_incremental=keep_incremental if profile == "debug" else (),
             max_workspace_hashes=max_workspace_hashes,
+            drop_rlibs=drop_rlibs if profile == "debug" else (),
+            keep_bins=keep_bins if profile == "debug" else frozenset(),
         )
     print(
         f"ci-cargo-cache: saved manifest ({len(files_v2)} files, {len(dirs_v2)} dirs), "
@@ -380,10 +446,16 @@ def cmd_prepare_save(
 
 def main(argv: list[str]) -> int:
     if len(argv) < 1 or argv[0] not in ("restore", "prepare-save"):
-        print("usage: ci-cargo-cache.py <restore|prepare-save> [repo_root] [--keep-incremental CRATE] [--max-workspace-hashes N]", file=sys.stderr)
+        print(
+            "usage: ci-cargo-cache.py <restore|prepare-save> [repo_root] "
+            "[--keep-incremental CRATE] [--max-workspace-hashes N] [--drop-rlib CRATE] [--keep-bins CSV]",
+            file=sys.stderr,
+        )
         return 2
     cmd = argv[0]
     keep_inc: list[str] = []
+    drop_rlibs: list[str] = []
+    keep_bins: set[str] = set()
     max_hashes = MAX_WORKSPACE_HASHES_PER_ARTIFACT
     pos: list[str] = []
     i = 1
@@ -394,13 +466,27 @@ def main(argv: list[str]) -> int:
         elif argv[i] == "--max-workspace-hashes" and i + 1 < len(argv):
             max_hashes = max(1, int(argv[i + 1]))
             i += 2
+        elif argv[i] == "--drop-rlib" and i + 1 < len(argv):
+            drop_rlibs.append(argv[i + 1])
+            i += 2
+        elif argv[i] == "--keep-bins" and i + 1 < len(argv):
+            for tok in re.split(r"[,\s]+", argv[i + 1].strip()):
+                if tok:
+                    keep_bins.add(tok.replace("-", "_"))
+            i += 2
         else:
             pos.append(argv[i])
             i += 1
     root = Path(pos[0]).resolve() if pos else Path.cwd().resolve()
     if cmd == "restore":
         return cmd_restore(root)
-    return cmd_prepare_save(root, keep_incremental=tuple(keep_inc), max_workspace_hashes=max_hashes)
+    return cmd_prepare_save(
+        root,
+        keep_incremental=tuple(keep_inc),
+        max_workspace_hashes=max_hashes,
+        drop_rlibs=tuple(drop_rlibs),
+        keep_bins=frozenset(keep_bins),
+    )
 
 
 if __name__ == "__main__":

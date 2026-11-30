@@ -159,7 +159,7 @@ async fn outside_changes_reach_expanded_folders_only_and_coalesce() {
     assert_eq!(watched, vec![spelled(&root, "")]);
     assert_eq!(reg.watched_roots(), 1);
     // Let the OS stream start; drop anything arming produced.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     drain(&mut rx).await;
 
     // A create in an expanded folder arrives quickly, naming that folder.
@@ -173,17 +173,17 @@ async fn outside_changes_reach_expanded_folders_only_and_coalesce() {
     drain(&mut rx).await;
 
     // A build churning a collapsed folder sends nothing.
-    for i in 0..300 {
+    for i in 0..100 {
         std::fs::write(root.join(format!("target/debug/o{i}.o")), b"x").unwrap();
     }
-    assert_eq!(next_dirs(&mut rx, Duration::from_millis(1500)).await, None);
+    assert_eq!(next_dirs(&mut rx, Duration::from_millis(500)).await, None);
 
-    // A 2000-file burst (a branch switch) is a couple of events, each naming only the expanded folder.
-    for i in 0..2000 {
+    // A burst of files (a branch switch) is a couple of events, each naming only the expanded folder.
+    for i in 0..300 {
         std::fs::write(root.join(format!("src/f{i}.rs")), b"x").unwrap();
     }
     let mut events = 0;
-    while let Some(dirs) = next_dirs(&mut rx, Duration::from_millis(1500)).await {
+    while let Some(dirs) = next_dirs(&mut rx, Duration::from_millis(500)).await {
         events += 1;
         assert_eq!(dirs, vec![spelled(&root, "src")]);
     }

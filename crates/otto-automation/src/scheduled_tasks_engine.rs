@@ -640,7 +640,8 @@ pub(crate) async fn settle_with_retry(
                     "scheduled task: settle schedule attempt {} failed: {e}",
                     attempt + 1
                 );
-                tokio::time::sleep(Duration::from_millis(200 * (attempt + 1))).await;
+                tokio::time::sleep(Duration::from_millis(SETTLE_RETRY_UNIT_MS * (attempt + 1)))
+                    .await;
             }
         }
     }
@@ -660,7 +661,11 @@ pub(crate) async fn settle_with_retry(
 #[cfg(not(test))]
 const SETTLE_HOLD: Duration = Duration::from_secs(60);
 #[cfg(test)]
-const SETTLE_HOLD: Duration = Duration::from_secs(2);
+const SETTLE_HOLD: Duration = Duration::from_millis(250);
+#[cfg(not(test))]
+const SETTLE_RETRY_UNIT_MS: u64 = 200;
+#[cfg(test)]
+const SETTLE_RETRY_UNIT_MS: u64 = 20;
 
 /// A manual run's status write. It moves no cursor, so a failure only
 /// leaves a stale badge — logged, not retried.
@@ -1848,7 +1853,7 @@ mod tests {
         let served: DateTime<Utc> = "2099-10-05T10:02:00Z".parse().unwrap();
         let (r, t) = (repo.clone(), task.clone());
         let handle = tokio::spawn(async move { settle_with_retry(&r, &t, "ok", served).await });
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(35)).await;
         assert_eq!(
             cursor(&repo, &task.id).await,
             None,
@@ -1858,7 +1863,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             cursor(&repo, &task.id).await,
             Some(served),
@@ -1875,8 +1880,8 @@ mod tests {
         let served: DateTime<Utc> = "2099-10-05T10:02:00Z".parse().unwrap();
         let (r, t) = (repo.clone(), task.clone());
         let handle = tokio::spawn(async move { settle_with_retry(&r, &t, "error", served).await });
-        // Past the fifth attempt (2.0 s), inside the hold (3–5 s).
-        tokio::time::sleep(Duration::from_millis(3_500)).await;
+        // Past the fifth attempt (~300 ms), inside the hold (~300–550 ms).
+        tokio::time::sleep(Duration::from_millis(380)).await;
         assert_eq!(
             cursor(&repo, &task.id).await,
             None,

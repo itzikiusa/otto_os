@@ -367,13 +367,22 @@ impl PluginManager {
         }
 
         // Best-effort readiness wait (don't fail the spawn if slow).
+        #[cfg(not(test))]
+        const READY_POLLS: usize = 20;
+        #[cfg(test)]
+        const READY_POLLS: usize = 8;
+        #[cfg(not(test))]
+        const READY_POLL_DELAY: Duration = Duration::from_millis(150);
+        #[cfg(test)]
+        const READY_POLL_DELAY: Duration = Duration::from_millis(30);
+
         let health = if p.health.is_empty() {
             "/health"
         } else {
             &p.health
         };
         let url = format!("http://127.0.0.1:{port}{health}");
-        for _ in 0..20 {
+        for _ in 0..READY_POLLS {
             if let Some(status) = child
                 .try_wait()
                 .map_err(|e| format!("check plugin process: {e}"))?
@@ -395,7 +404,7 @@ impl PluginManager {
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(READY_POLL_DELAY).await;
         }
         if let Some(status) = child
             .try_wait()

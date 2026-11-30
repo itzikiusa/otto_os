@@ -292,6 +292,8 @@ jobs:
     if: needs.changes.outputs.rust == 'true' && (needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '1'
     permissions:
       contents: read
       actions: write
@@ -349,21 +351,23 @@ jobs:
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-            target/debug/examples
+            target/debug/incremental
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-${{ github.event_name == 'pull_request' && 'pr-v4' || 'v4' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-pr-v3-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-pr-v4-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-v4-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-pr-v4-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-v4-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-pr-v4-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-v4-
 
       - name: Restore cached source mtimes
         run: python3 scripts/ci-cargo-cache.py restore
 
       - name: Ensure librdkafka build deps
         run: |
-          if [ -z "$(ls target/debug/build/rdkafka-sys-*/out/lib*/librdkafka.a 2>/dev/null)" ]; then
+          if [ ! -d target/debug/incremental ] || [ -z "$(ls target/debug/build/rdkafka-sys-*/out/lib*/librdkafka.a 2>/dev/null)" ]; then
             if ! dpkg -s cmake libcurl4-openssl-dev pkg-config libssl-dev >/dev/null 2>&1 || ! cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1; then
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
               sudo python3 scripts/ci-apt-install.py cmake libcurl4-openssl-dev pkg-config libssl-dev
@@ -391,7 +395,7 @@ jobs:
       - name: Prepare cargo cache manifest
         id: prep-cache
         if: steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save
+        run: python3 scripts/ci-cargo-cache.py prepare-save --keep-incremental otto_server --max-workspace-hashes 1 --keep-bins "none"
 
       - name: Save cargo cache
         if: steps.prep-cache.outputs.dirty == 'true'
@@ -405,9 +409,9 @@ jobs:
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-            target/debug/examples
+            target/debug/incremental
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-${{ github.event_name == 'pull_request' && 'pr-v4' || 'v4' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prune superseded lint caches
         if: steps.prep-cache.outputs.dirty == 'true'
@@ -416,9 +420,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-pr-v3-" --keep 1
+            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-pr-v4-" --keep 1
+            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-pr-v3-" --keep 0
           else
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-v3-" --keep 1
+            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-v4-" --keep 1
+            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-v3-" --keep 0
           fi
 
   build-daemon:
@@ -896,7 +902,7 @@ jobs:
       - name: Prepare cargo cache manifest
         id: prep-cache
         if: steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save
+        run: python3 scripts/ci-cargo-cache.py prepare-save --max-workspace-hashes 1 --keep-bins "otto-sessions,otto-agent-run,otto-agent-protocol,otto-orchestrator,otto-git,otto-issues,otto-channels,otto-mcp,otto-review,otto-fake-agent,otto-fake-claude,otto-fake-codex"
 
       - name: Save cargo cache
         if: steps.prep-cache.outputs.dirty == 'true'
@@ -1041,7 +1047,7 @@ jobs:
       - name: Prepare cargo cache manifest
         id: prep-cache
         if: steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save
+        run: python3 scripts/ci-cargo-cache.py prepare-save --max-workspace-hashes 1 --keep-bins "otto-product,otto-design,otto-design-assist,otto-canvas,otto-media,otto-vault,otto-workflows,otto-rooms,otto-assistant,otto-automation"
 
       - name: Save cargo cache
         if: steps.prep-cache.outputs.dirty == 'true'
@@ -1456,14 +1462,14 @@ jobs:
         run: |
           mkdir -p target/tmp
           cargo nextest run \
-            -p otto-server --lib --features otto-server/test-util \
+            -p otto-server --lib \
             --profile ci --no-run
 
       - name: Run otto-server lib unit tests (PR unit fast path)
         if: needs.changes.outputs.full_ci != 'true'
         run: |
           cargo nextest run \
-            -p otto-server --lib --features otto-server/test-util \
+            -p otto-server --lib \
             --profile ci --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive otto-server lib unit tests (full CI)
@@ -1471,7 +1477,7 @@ jobs:
         if: needs.changes.outputs.full_ci == 'true'
         run: |
           cargo nextest archive \
-            -p otto-server --lib --features otto-server/test-util \
+            -p otto-server --lib \
             --profile ci \
             --archive-file "$RUNNER_TEMP/nextest-server-unit.tar.zst"
 
@@ -1488,7 +1494,7 @@ jobs:
       - name: Prepare cargo cache manifest
         id: prep-cache
         if: always() && (steps.build-pr.outcome == 'success' || steps.build-full.outcome == 'success') && steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save --keep-incremental otto_server --max-workspace-hashes 1
+        run: python3 scripts/ci-cargo-cache.py prepare-save --keep-incremental otto_server --max-workspace-hashes 1 --drop-rlib otto_server --keep-bins otto-server
 
       - name: Save cargo cache
         if: always() && steps.prep-cache.outputs.dirty == 'true'
@@ -2122,10 +2128,7 @@ jobs:
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /*
-            !/marketing/
-            !/docs/reviews/
-            !/docs/testing/room-games/
+            /ui/
 
       - name: Install Node
         uses: actions/setup-node@v7.1.0
@@ -2139,12 +2142,22 @@ jobs:
 
       - name: Typecheck & production build (parallel)
         run: |
-          npm run check &
-          pid_check=$!
+          node scripts/ui-guards.mjs &
+          pid_guards=$!
+          npx svelte-check --tsgo --tsconfig ./tsconfig.app.json --fail-on-warnings &
+          pid_svelte=$!
+          (node node_modules/@typescript/native/bin/tsc -p tsconfig.node.json \
+            && node node_modules/@typescript/native/bin/tsc -p tsconfig.e2e.json \
+            && node node_modules/@typescript/native/bin/tsc -p tsconfig.unit.json) &
+          pid_tsc=$!
           (npm run build && node scripts/bundle-budget.mjs) &
           pid_build=$!
-          wait "$pid_check"
-          wait "$pid_build"
+          rc=0
+          wait "$pid_guards" || rc=1
+          wait "$pid_svelte" || rc=1
+          wait "$pid_tsc" || rc=1
+          wait "$pid_build" || rc=1
+          exit "$rc"
 
   ui:
     name: UI · unit tests
@@ -2191,10 +2204,8 @@ jobs:
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /*
-            !/marketing/
-            !/docs/reviews/
-            !/docs/testing/room-games/
+            /examples/plugins/team-performance/
+            /ui/
 
       - name: Install Node
         uses: actions/setup-node@v7.1.0

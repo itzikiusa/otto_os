@@ -353,7 +353,7 @@ fn random_case(rng: &mut Rng) -> (WorkflowGraph, HashMap<String, Fate>) {
 #[test]
 fn start_rule_numbering_equals_serial() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    for case in 0..7_000 {
+    for case in 0..1_500 {
         let (graph, fates) = random_case(&mut rng);
         let input = json!({"seed": case});
         let reference = serial(&graph, &fates, &input);

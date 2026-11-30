@@ -270,7 +270,7 @@ mod tests {
         // The claude binary does not exist: the turn fails (or is cut off
         // here), but only after it was admitted.
         let run = orch.run_plugin_agent("claude", "hi", None, &PluginAgentScope::Untrusted);
-        let _ = tokio::time::timeout(Duration::from_secs(20), run).await;
+        let _ = tokio::time::timeout(Duration::from_millis(300), run).await;
         assert_eq!(*seen.lock().unwrap(), ["plugin".to_string()]);
     }
 

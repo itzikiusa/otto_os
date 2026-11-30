@@ -174,17 +174,24 @@ async fn timeout_kills_the_group_and_a_background_child_cannot_hold_the_step() {
     assert!(out["reply"].as_str().unwrap().contains("started"));
 
     let late = f.ctx_dir().join("late");
+    let at = otto_workflows::script_run::ScriptRun {
+        files: &f.files,
+        run_id: "r1",
+        run_cwd: f.dir.path().to_str().unwrap(),
+        step_base: "01-script",
+    };
     let t0 = std::time::Instant::now();
-    let err = f
-        .run(
-            script(json!({"command": format!("(sleep 11; touch '{}') & sleep 60", late.display()), "timeout_s": 10})),
-            json!({}),
-        )
-        .await
-        .expect_err("times out");
-    assert!(err.to_string().contains("timed out after 10 s"), "{err}");
-    assert!(t0.elapsed() < Duration::from_secs(14), "{:?}", t0.elapsed());
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let err = otto_workflows::script_run::run_with_min_timeout(
+        &super::Host(&f.ctx),
+        &at,
+        &json!({"command": format!("(sleep 2; touch '{}') & sleep 60", late.display()), "timeout_s": 1}),
+        1,
+    )
+    .await
+    .expect_err("times out");
+    assert!(err.contains("timed out after 1 s"), "{err}");
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
     assert!(!late.exists(), "a child of the timed-out command survived");
 }
 

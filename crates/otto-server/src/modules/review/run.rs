@@ -878,7 +878,7 @@ pub(crate) async fn run_pr_review_inner(
     result
 }
 
-#[cfg(all(test, feature = "test-util"))]
+#[cfg(test)]
 #[path = "thread_review_tests.rs"]
 mod thread_review_tests;
 
