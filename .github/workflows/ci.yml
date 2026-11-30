@@ -266,9 +266,9 @@ jobs:
           fi
 
   rust-lint-server:
-    name: Rust lint · data, dev & server (clippy)
+    name: Rust lint · data, dev & server · deny · pty
     needs: changes
-    if: needs.changes.outputs.rust == 'true' && (needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true')
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -306,6 +306,22 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Install cargo-deny & cargo-audit
+        uses: taiki-e/install-action@v2.88.1
+        with:
+          tool: cargo-deny, cargo-audit@0.22.2
+
+      - name: cargo deny & advisory cargo audit (parallel)
+        run: |
+          cargo deny check bans &
+          p_deny=$!
+          (cargo audit --ignore RUSTSEC-2023-0071 || echo "::warning::cargo audit reported advisories (advisory)") &
+          p_audit=$!
+          wait "$p_deny"
+          deny_rc=$?
+          wait "$p_audit" || true
+          exit "$deny_rc"
+
       - name: Guards (when fast crate lint is skipped)
         if: needs.changes.outputs.rust_has_crates_fast != 'true'
         run: |
@@ -315,6 +331,7 @@ jobs:
           cargo fmt --all --check
 
       - name: Enable fast lld linker
+        if: needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true'
         run: |
           lld_bin="$(command -v ld.lld || true)"
           if [ -z "$lld_bin" ]; then
@@ -334,6 +351,7 @@ jobs:
 
       - name: Restore cargo + workspace metadata
         id: cargo-cache
+        if: needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true'
         uses: actions/cache/restore@v6.1.0
         with:
           path: |
@@ -356,9 +374,11 @@ jobs:
             cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
 
       - name: Restore cached source mtimes
+        if: needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true'
         run: python3 scripts/ci-cargo-cache.py restore
 
       - name: Ensure librdkafka build deps
+        if: needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true'
         run: |
           if [ ! -d target/debug/incremental ] || [ -z "$(ls target/debug/build/rdkafka-sys-*/out/lib*/librdkafka.a 2>/dev/null)" ]; then
             if ! dpkg -s cmake libcurl4-openssl-dev pkg-config libssl-dev >/dev/null 2>&1 || ! cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1; then
@@ -368,6 +388,7 @@ jobs:
           fi
 
       - name: cargo clippy (data, dev & server)
+        if: needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true'
         env:
           RUST_CRATES_HEAVY_ARGS: ${{ needs.changes.outputs.rust_crates_heavy_args }}
           RUST_SERVER_ARGS: ${{ needs.changes.outputs.rust_server_args }}
@@ -387,7 +408,7 @@ jobs:
 
       - name: Prepare cargo cache manifest
         id: prep-cache
-        if: steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: (needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true') && steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         run: python3 scripts/ci-cargo-cache.py prepare-save --keep-incremental otto_server --max-workspace-hashes 1 --keep-bins "none"
 
       - name: Save cargo cache
@@ -421,6 +442,60 @@ jobs:
             python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-v4-" --keep 0
             python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-v3-" --keep 0
           fi
+
+      - name: Restore otto-pty release cache
+        id: pty-cache
+        if: needs.changes.outputs.rust_has_otto_pty == 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/release/.fingerprint
+            target/release/build
+            target/release/deps
+            target/.ci-source-hashes.json
+          key: cargo-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/otto-pty/Cargo.toml', 'vendor/vt100/Cargo.toml') }}-${{ hashFiles('crates/otto-pty/**', 'vendor/vt100/**') }}
+          restore-keys: |
+            cargo-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/otto-pty/Cargo.toml', 'vendor/vt100/Cargo.toml') }}-
+            cargo-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-
+
+      - name: Restore cached source mtimes (otto-pty)
+        if: needs.changes.outputs.rust_has_otto_pty == 'true'
+        run: python3 scripts/ci-cargo-cache.py restore
+
+      - name: Terminal emulator budgets (otto-pty, release)
+        if: needs.changes.outputs.rust_has_otto_pty == 'true'
+        env:
+          CARGO_INCREMENTAL: '0'
+          OTTO_PERF: '1'
+          OTTO_PERF_BUDGET_SCALE: '3'
+        run: cargo test -p otto-pty --release --lib perf_budgets -- --nocapture
+
+      - name: Prepare otto-pty cache manifest
+        id: prep-pty-cache
+        if: needs.changes.outputs.rust_has_otto_pty == 'true' && steps.pty-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        run: python3 scripts/ci-cargo-cache.py prepare-save
+
+      - name: Save otto-pty release cache
+        if: steps.prep-pty-cache.outputs.dirty == 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/release/.fingerprint
+            target/release/build
+            target/release/deps
+            target/.ci-source-hashes.json
+          key: cargo-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/otto-pty/Cargo.toml', 'vendor/vt100/Cargo.toml') }}-${{ hashFiles('crates/otto-pty/**', 'vendor/vt100/**') }}
+
+      - name: Prune superseded otto-pty caches
+        if: steps.prep-pty-cache.outputs.dirty == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-prune-caches.py --prefix "cargo-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-" --keep 1
 
   build-daemon:
     name: Build test daemon (ottod + fakes)
@@ -2577,48 +2652,6 @@ jobs:
             --profile ci --no-fail-fast --no-tests=pass \
             -E '(package(otto-server) & binary(it) & test(/^k8s_monitor_clickhouse::/)) | (package(otto-server) & binary(it) & test(/^k8s_backfill_budget::/)) | (package(otto-server) & binary(it) & test(/^runtime_lag::/))'
 
-  scripts-guards:
-    name: Scripts & repo guards
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          filter: blob:none
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /*
-            !/marketing/
-            !/docs/reviews/
-            !/docs/testing/room-games/
-
-      - name: Test repo guard scripts & packaging (parallel)
-        run: |
-          python3 -B -m unittest discover -s packaging/tests -p 'test_*.py' &
-          p1=$!
-          python3 -B -m unittest discover -s scripts -p 'test_ci_route.py' &
-          p2=$!
-          (
-            python3 -B -m unittest discover -s crates/otto-skills/assets/skills/insights/insights/scripts -p test_collect_window.py
-            python3 -B -m unittest discover -s scripts -p 'test_check_nextest_filters.py'
-            python3 -B -m unittest discover -s scripts -p 'test_macos_ci_crates.py'
-            python3 -B -m unittest discover -s scripts -p 'test_loc_ratchet.py'
-            python3 -B -m unittest discover -s scripts -p 'test_ci_apt_install.py'
-            python3 -B -m unittest discover -s scripts -p 'test_ci_cargo_cache.py'
-            python3 -B -m unittest discover -s scripts -p 'test_ci_speed_scripts.py'
-            python3 -B -m unittest discover -s scripts -p 'test_repo_guards.py'
-            python3 -B -m unittest discover -s scripts -p 'test_scrub_workflow_export.py'
-            python3 scripts/repo-guards.py --ui
-          ) &
-          p3=$!
-          rc=0
-          wait "$p1" || rc=1
-          wait "$p2" || rc=1
-          wait "$p3" || rc=1
-          exit "$rc"
-
   ui-check:
     name: UI · typecheck (guards · svelte-check · tsc)
     needs: changes
@@ -2670,14 +2703,11 @@ jobs:
           exit "$rc"
 
   ui-build:
-    name: UI · production build & budget
+    name: UI · build · scripts & guards
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: ui
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -2687,6 +2717,10 @@ jobs:
             /ui/
             /docs/contracts/
             /examples/plugins/team-performance/
+            /packaging/
+            /scripts/
+            /crates/otto-skills/assets/skills/insights/insights/scripts/
+            /.github/workflows/
 
       - name: Install Node
         uses: actions/setup-node@v7.1.0
@@ -2702,21 +2736,50 @@ jobs:
 
       - name: npm ci
         if: steps.nm-cache.outputs.cache-hit != 'true'
+        working-directory: ui
         run: npm ci
 
-      - name: Production build & bundle budget
-        run: npm run build && node scripts/bundle-budget.mjs
-
-      - name: Team Performance unit regressions (PR fast path)
-        if: needs.changes.outputs.full_ci != 'true' && needs.changes.outputs.plugin == 'true'
-        working-directory: examples/plugins/team-performance
+      - name: Production build, scripts & guards (parallel)
+        env:
+          FULL_CI: ${{ needs.changes.outputs.full_ci }}
+          RUN_PLUGIN: ${{ needs.changes.outputs.plugin }}
         run: |
-          tests=()
-          for f in test/*.test.js; do
-            case "$f" in *.e2e.test.js) continue;; esac
-            tests+=("$f")
-          done
-          node --test "${tests[@]}"
+          (cd ui && npm run build && node scripts/bundle-budget.mjs) &
+          p_build=$!
+          python3 -B -m unittest discover -s packaging/tests -p 'test_*.py' &
+          p_pkg=$!
+          python3 -B -m unittest discover -s scripts -p 'test_ci_route.py' &
+          p_route=$!
+          (
+            python3 -B -m unittest discover -s crates/otto-skills/assets/skills/insights/insights/scripts -p test_collect_window.py
+            python3 -B -m unittest discover -s scripts -p 'test_check_nextest_filters.py'
+            python3 -B -m unittest discover -s scripts -p 'test_macos_ci_crates.py'
+            python3 -B -m unittest discover -s scripts -p 'test_loc_ratchet.py'
+            python3 -B -m unittest discover -s scripts -p 'test_ci_apt_install.py'
+            python3 -B -m unittest discover -s scripts -p 'test_ci_cargo_cache.py'
+            python3 -B -m unittest discover -s scripts -p 'test_ci_speed_scripts.py'
+            python3 -B -m unittest discover -s scripts -p 'test_repo_guards.py'
+            python3 -B -m unittest discover -s scripts -p 'test_scrub_workflow_export.py'
+            python3 scripts/repo-guards.py --ui
+            if [ "$FULL_CI" != "true" ] && [ "$RUN_PLUGIN" = "true" ]; then
+              (
+                cd examples/plugins/team-performance
+                tests=()
+                for f in test/*.test.js; do
+                  case "$f" in *.e2e.test.js) continue;; esac
+                  tests+=("$f")
+                done
+                node --test "${tests[@]}"
+              )
+            fi
+          ) &
+          p_guards=$!
+          rc=0
+          wait "$p_build" || rc=1
+          wait "$p_pkg" || rc=1
+          wait "$p_route" || rc=1
+          wait "$p_guards" || rc=1
+          exit "$rc"
 
   ui:
     name: UI · unit tests
@@ -3048,103 +3111,6 @@ jobs:
         env:
           OTTO_PERF_BUDGET_SCALE: '3'
         run: node scripts/perf/daemon-budget.mjs target/debug/ottod
-
-  deny:
-    name: cargo deny · audit · pty budget
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      actions: write
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          filter: blob:none
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /Cargo.toml
-            /Cargo.lock
-            /deny.toml
-            /.cargo/
-            /.config/
-            /rust-toolchain*
-            /crates/
-            /vendor/
-            /scripts/
-
-      - name: Install stable toolchain
-        uses: dtolnay/rust-toolchain@1.99.1
-
-      - name: Install cargo-deny & cargo-audit
-        uses: taiki-e/install-action@v2.88.1
-        with:
-          tool: cargo-deny, cargo-audit@0.22.2
-
-      - name: cargo deny & advisory cargo audit (parallel)
-        run: |
-          cargo deny check bans &
-          p_deny=$!
-          (cargo audit --ignore RUSTSEC-2023-0071 || echo "::warning::cargo audit reported advisories (advisory)") &
-          p_audit=$!
-          wait "$p_deny"
-          deny_rc=$?
-          wait "$p_audit" || true
-          exit "$deny_rc"
-
-      - name: Restore otto-pty release cache
-        id: pty-cache
-        if: needs.changes.outputs.rust_has_otto_pty == 'true'
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            target/release/.fingerprint
-            target/release/build
-            target/release/deps
-            target/.ci-source-hashes.json
-          key: cargo-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/otto-pty/Cargo.toml', 'vendor/vt100/Cargo.toml') }}-${{ hashFiles('crates/otto-pty/**', 'vendor/vt100/**') }}
-          restore-keys: |
-            cargo-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/otto-pty/Cargo.toml', 'vendor/vt100/Cargo.toml') }}-
-            cargo-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-
-
-      - name: Restore cached source mtimes
-        if: needs.changes.outputs.rust_has_otto_pty == 'true'
-        run: python3 scripts/ci-cargo-cache.py restore
-
-      - name: Terminal emulator budgets (otto-pty, release)
-        if: needs.changes.outputs.rust_has_otto_pty == 'true'
-        env:
-          OTTO_PERF: '1'
-          OTTO_PERF_BUDGET_SCALE: '3'
-        run: cargo test -p otto-pty --release --lib perf_budgets -- --nocapture
-
-      - name: Prepare otto-pty cache manifest
-        id: prep-pty-cache
-        if: needs.changes.outputs.rust_has_otto_pty == 'true' && steps.pty-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save
-
-      - name: Save otto-pty release cache
-        if: steps.prep-pty-cache.outputs.dirty == 'true'
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            target/release/.fingerprint
-            target/release/build
-            target/release/deps
-            target/.ci-source-hashes.json
-          key: cargo-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/otto-pty/Cargo.toml', 'vendor/vt100/Cargo.toml') }}-${{ hashFiles('crates/otto-pty/**', 'vendor/vt100/**') }}
-
-      - name: Prune superseded otto-pty caches
-        if: steps.prep-pty-cache.outputs.dirty == 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci-prune-caches.py --prefix "cargo-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-" --keep 1
 
   fix-has-test:
     name: UI fix carries a test (advisory)
