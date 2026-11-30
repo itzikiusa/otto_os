@@ -64,15 +64,16 @@ case \"$STAGE $PROMPT\" in \"rig \"*fox*) echo '{\"error\": \"bone_names failed 
 case \"$STAGE $PROMPT\" in \"rig \"*stiff*) if [ ! -f \"$LOG.stiff\" ]; then touch \"$LOG.stiff\"; sleep 20; fi;; esac\n\
 case \"$PROMPT\" in *slow*) n=0; while [ $n -lt 400 ] && [ ! -f \"$LOG.release-slow\" ]; do sleep 0.05; n=$((n+1)); done;; esac\n\
 if [ \"$STAGE\" = generate ]; then prev=; for arg in \"$@\"; do if [ \"$prev\" = --body ]; then echo \"body generate $PROMPT $arg\" >> \"$LOG\"; fi; prev=\"$arg\"; done; mkdir -p \"$WORK\"; if [ -n \"$IMAGE\" ]; then echo \"picture $PROMPT $(tail -c +6 \"$IMAGE\")\" >> \"$LOG\"\n\
-else step concept 2 0.03; printf '\\211PNG fake' > \"$WORK/concept.png\"; fi; step matte 15 0.03\n\
+else step concept 2 0.01; printf '\\211PNG fake' > \"$WORK/concept.png\"; fi; step matte 15 0.01\n\
 case \"$PROMPT\" in *queued*) /bin/sh -c 'sleep 0.2; :' \"$WORK/tools/heavy.sh\" \"$WORK/\";; esac\n\
-printf '[3/6] shape SLAT flow\n      [flow] [##########..........]  4/8   11.7s  ~12s left\n' > \"$WORK/generate.log\"; step generate 20 0.12\n\
-case \" $* \" in *\" --skip-gameready \"*) ;; *) echo \"cpu $STAGE $PROMPT\" >> \"$LOG\"; step gameready 90 0.50;; esac; rm -rf \"$WORK\"\n\
+GEN_T=0.01; GR_T=0.02; if [ -f \"$LOG.overlap-slow\" ]; then GEN_T=0.12; GR_T=0.50; fi\n\
+printf '[3/6] shape SLAT flow\n      [flow] [##########..........]  4/8   11.7s  ~12s left\n' > \"$WORK/generate.log\"; step generate 20 \"$GEN_T\"\n\
+case \" $* \" in *\" --skip-gameready \"*) ;; *) echo \"cpu $STAGE $PROMPT\" >> \"$LOG\"; step gameready 90 \"$GR_T\";; esac; rm -rf \"$WORK\"\n\
 case \" $* \" in *\" --skip-gameready --kind character \"*) mkdir -p \"$OUT.finish/raw.svviews\"; echo '{}' > \"$OUT.finish/raw.svviews/transforms.json\"\n\
 printf '{\"finish\": {\"kind\": \"character\", \"inputs\": \"%s.finish\"}}' \"$(basename \"$OUT\")\" > \"$OUT.manifest.json\"; echo \"draft character $PROMPT\" >> \"$LOG\";; esac\n\
 elif [ \"$STAGE\" = gameready ] && [ -f \"$MESH.finish/raw.svviews/transforms.json\" ]; then\n\
-grep -q \"$(basename \"$MESH\").finish\" \"$MESH.manifest.json\" && echo \"finish character $PROMPT\" >> \"$LOG\"; rm -rf \"$MESH.finish\"; sleep 0.12\n\
-elif [ \"$STAGE\" = rig ]; then sleep 0.06; elif [ \"$STAGE\" = gameready ]; then sleep 0.12; else sleep 0.02; fi\n\
+grep -q \"$(basename \"$MESH\").finish\" \"$MESH.manifest.json\" && echo \"finish character $PROMPT\" >> \"$LOG\"; rm -rf \"$MESH.finish\"; sleep 0.01\n\
+elif [ \"$STAGE\" = rig ]; then sleep 0.01; elif [ \"$STAGE\" = gameready ]; then sleep 0.01; else sleep 0.01; fi\n\
 if [ \"$STAGE\" = rig ]; then echo '{\"body_plan\": \"biped\", \"legs\": 2, \"body\": {\"forward\":[0,0,1]}}' > \"$OUT.manifest.json\"; fi\n\
 if [ -n \"$MESH\" ]; then cp \"$MESH\" \"$OUT\"; else printf 'glTF\\002\\000\\000\\000\\014\\000\\000\\000' > \"$OUT\"; printf '%s' \"$PROMPT\" >> \"$OUT\"; fi\n\
 if [ \"$STAGE\" = animate ]; then echo '{\"rig\": {\"gameready\": {\"a\": {\"b\": {\"c\": {\"d\": {\"e\": {\"f\": 1}}}}}}}}' > \"$OUT.manifest.json\"; fi\n\
@@ -263,6 +264,7 @@ async fn a_plan_that_fails_validation_is_retried_once_then_fails_plainly() {
 #[tokio::test]
 async fn models_overlap_one_gpu_step_at_a_time_and_skeletons_come_last() {
     let rig = Rig::new().await;
+    std::fs::write(format!("{}.overlap-slow", rig.log.display()), b"1").unwrap();
     let plan = json!({
         "title": "Sword", "summary": "A man and his sword.", "notes": [],
         "items": [
@@ -2186,6 +2188,7 @@ exec "$(dirname "$0")/forge-test-backend" "$@"
 #[tokio::test]
 async fn pictures_come_first_then_shapes_one_gpu_job_at_a_time() {
     let rig = Rig::with_help(&format!("{FAST_HELP} --body")).await;
+    std::fs::write(format!("{}.overlap-slow", rig.log.display()), b"1").unwrap();
     let root = rig.log.parent().unwrap().to_path_buf();
     let plan = json!({
         "title": "Camp", "summary": "A man, a crate and a lamp.", "notes": [],

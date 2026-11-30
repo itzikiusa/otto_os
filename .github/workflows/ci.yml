@@ -140,6 +140,9 @@ jobs:
     if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_has_otto_pty == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -154,11 +157,55 @@ jobs:
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@1.99.1
 
+      - name: Restore otto-pty release cache
+        id: pty-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/release/.fingerprint
+            target/release/build
+            target/release/deps
+            target/.ci-source-hashes.json
+          key: cargo-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/otto-pty/Cargo.toml', 'vendor/vt100/Cargo.toml') }}-${{ hashFiles('crates/otto-pty/**', 'vendor/vt100/**') }}
+          restore-keys: |
+            cargo-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/otto-pty/Cargo.toml', 'vendor/vt100/Cargo.toml') }}-
+            cargo-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-
+
+      - name: Restore cached source mtimes
+        run: python3 scripts/ci-cargo-cache.py restore
+
       - name: Terminal emulator budgets (otto-pty, release)
         env:
           OTTO_PERF: '1'
           OTTO_PERF_BUDGET_SCALE: '3'
         run: cargo test -p otto-pty --release --lib perf_budgets -- --nocapture
+
+      - name: Prepare otto-pty cache manifest
+        id: prep-cache
+        if: steps.pty-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        run: python3 scripts/ci-cargo-cache.py prepare-save
+
+      - name: Save otto-pty release cache
+        if: steps.prep-cache.outputs.dirty == 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/release/.fingerprint
+            target/release/build
+            target/release/deps
+            target/.ci-source-hashes.json
+          key: cargo-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/otto-pty/Cargo.toml', 'vendor/vt100/Cargo.toml') }}-${{ hashFiles('crates/otto-pty/**', 'vendor/vt100/**') }}
+
+      - name: Prune superseded otto-pty caches
+        if: steps.prep-cache.outputs.dirty == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-prune-caches.py --prefix "cargo-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-" --keep 1
 
   rust-lint-crates-fast:
     name: Rust lint · core, agent & product crates (fmt · clippy · guards)
@@ -719,7 +766,7 @@ jobs:
         run: |
           mkdir -p target/tmp
           # shellcheck disable=SC2086
-          cargo nextest run $ARGS --lib --bins --profile ci --no-fail-fast --no-tests=pass
+          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass
 
       - name: Build & archive core crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -863,7 +910,7 @@ jobs:
         run: |
           mkdir -p target/tmp
           # shellcheck disable=SC2086
-          cargo nextest run $ARGS --lib --bins --profile ci --no-fail-fast --no-tests=pass
+          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass
 
       - name: Build & archive agent crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -902,7 +949,7 @@ jobs:
       - name: Prepare cargo cache manifest
         id: prep-cache
         if: steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save --max-workspace-hashes 1 --keep-bins "otto-sessions,otto-agent-run,otto-agent-protocol,otto-orchestrator,otto-git,otto-issues,otto-channels,otto-mcp,otto-review,otto-fake-agent,otto-fake-claude,otto-fake-codex"
+        run: python3 scripts/ci-cargo-cache.py prepare-save --keep-bins "otto-sessions,otto-agent-run,otto-agent-protocol,otto-orchestrator,otto-git,otto-issues,otto-channels,otto-mcp,otto-review,otto-fake-agent,otto-fake-claude,otto-fake-codex"
 
       - name: Save cargo cache
         if: steps.prep-cache.outputs.dirty == 'true'
@@ -1008,7 +1055,7 @@ jobs:
         run: |
           mkdir -p target/tmp
           # shellcheck disable=SC2086
-          cargo nextest run $ARGS --lib --bins --profile ci --no-fail-fast --no-tests=pass
+          cargo nextest run $ARGS --lib --bins --profile ci --test-threads 6 --no-fail-fast --no-tests=pass
 
       - name: Build & archive product crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -1047,7 +1094,7 @@ jobs:
       - name: Prepare cargo cache manifest
         id: prep-cache
         if: steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save --max-workspace-hashes 1 --keep-bins "otto-product,otto-design,otto-design-assist,otto-canvas,otto-media,otto-vault,otto-workflows,otto-rooms,otto-assistant,otto-automation"
+        run: python3 scripts/ci-cargo-cache.py prepare-save --keep-bins "otto-product,otto-design,otto-design-assist,otto-canvas,otto-media,otto-vault,otto-workflows,otto-rooms,otto-assistant,otto-automation"
 
       - name: Save cargo cache
         if: steps.prep-cache.outputs.dirty == 'true'
@@ -1470,7 +1517,7 @@ jobs:
         run: |
           cargo nextest run \
             -p otto-server --lib \
-            --profile ci --no-fail-fast --no-tests=pass --retries 1
+            --profile ci --test-threads 6 --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive otto-server lib unit tests (full CI)
         id: build-full
@@ -2114,7 +2161,7 @@ jobs:
         run: python3 scripts/repo-guards.py --ui
 
   ui-check:
-    name: UI (svelte-check · tsc · build)
+    name: UI · typecheck (guards · svelte-check · tsc)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -2141,7 +2188,7 @@ jobs:
       - name: npm ci
         run: npm ci
 
-      - name: Typecheck & production build (parallel)
+      - name: Typecheck & UI guards (parallel)
         run: |
           node scripts/ui-guards.mjs &
           pid_guards=$!
@@ -2151,14 +2198,42 @@ jobs:
             && node node_modules/@typescript/native/bin/tsc -p tsconfig.e2e.json \
             && node node_modules/@typescript/native/bin/tsc -p tsconfig.unit.json) &
           pid_tsc=$!
-          (npm run build && node scripts/bundle-budget.mjs) &
-          pid_build=$!
           rc=0
           wait "$pid_guards" || rc=1
           wait "$pid_svelte" || rc=1
           wait "$pid_tsc" || rc=1
-          wait "$pid_build" || rc=1
           exit "$rc"
+
+  ui-build:
+    name: UI · production build & budget
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /ui/
+            /docs/contracts/
+
+      - name: Install Node
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26.13.0
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: npm ci
+        run: npm ci
+
+      - name: Production build & bundle budget
+        run: npm run build && node scripts/bundle-budget.mjs
 
   ui:
     name: UI · unit tests
