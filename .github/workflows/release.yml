@@ -12,7 +12,7 @@ name: Release
 #            temporary keychain, have Apple notarize the app and the DMG, then
 #            packaging/release-artifacts.sh writes the updater archive + its
 #            minisign signature, the DMG + sha256, latest.json and the notes
-#            (README "### What's new in <version>")
+#            (CHANGELOG.md "### What's new in <version>")
 #   publish  the only job with a write token, and no secrets and no checkout:
 #            creates the draft from the sign job's files
 #

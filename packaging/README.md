@@ -13,7 +13,7 @@ are the real, chained steps; the full gated checklist lives in
 | `prune-target.sh` | Preview older hashed dependency artifacts under `target/*/deps/`; `--apply` opts into eviction. Deploy step 5 invokes it only with `PRUNE=1`. |
 | `dmg.sh` | Package a signed `Otto.app` into a `.dmg`. |
 | `release-artifacts.sh` | CI's release packaging: sign, verify each binary, updater archive + signature, DMG, `latest.json` (`.github/workflows/release.yml`). |
-| `release-manifest.py` | Release metadata for it: tag vs version files, README notes, `latest.json`, the accepted-certificate requirement. |
+| `release-manifest.py` | Release metadata for it: tag vs version files, CHANGELOG notes, `latest.json`, the accepted-certificate requirement. |
 | `publish-walkthroughs.sh` | Re-encode `marketing/videos/out/*.mp4` to 720p and upload them (`--clobber`) to the rolling `walkthroughs` GitHub release the in-app Walkthroughs page streams from. Not part of the DMG. |
 | `com.otto.daemon.plist` | `launchd` user-agent template for the daemon (port `7700`). |
 
