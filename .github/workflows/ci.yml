@@ -248,15 +248,11 @@ jobs:
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-            target/debug/examples
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-clippy-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-v3-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-clippy-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-clippy-${{ runner.os }}-${{ runner.arch }}-v1-
 
       - name: Restore cached source mtimes
         if: needs.changes.outputs.full_ci == 'true' || steps.clippy-ok.outputs.cache-hit != 'true'
@@ -290,43 +286,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-prune-caches.py --prefix "clippy-ok-${{ runner.os }}-${{ runner.arch }}-fast-pr-v1-" --keep 1
 
-      - name: Prepare cargo cache manifest
-        id: prep-cache
-        if: (needs.changes.outputs.full_ci == 'true' || steps.clippy-ok.outputs.cache-hit != 'true') && steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save
-
-      - name: Save cargo cache
-        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: |
-            target/debug/.fingerprint
-            target/debug/build
-            target/debug/deps
-            target/debug/examples
-            target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
-
-      - name: Prune superseded fast lint caches
-        if: steps.prep-cache.outputs.dirty == 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-pr-v3-" --keep 1
-          else
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-v3-" --keep 1
-          fi
-
   rust-lint-server:
     name: Rust lint · data, dev & server · deny · pty
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      CARGO_INCREMENTAL: '1'
     permissions:
       contents: read
       actions: write
@@ -484,15 +449,11 @@ jobs:
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-            target/debug/incremental
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-${{ github.event_name == 'pull_request' && 'pr-v5' || 'v5' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-clippy-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-${{ github.event_name == 'pull_request' && 'pr-v5' || 'v5' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-${{ github.event_name == 'pull_request' && 'pr-v5' || 'v5' }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-v5-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-clippy-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-clippy-${{ runner.os }}-${{ runner.arch }}-v1-
 
       - name: Restore cached source mtimes
         if: (needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true') && (needs.changes.outputs.full_ci == 'true' || steps.clippy-ok.outputs.cache-hit != 'true')
@@ -501,7 +462,7 @@ jobs:
       - name: Ensure librdkafka build deps
         if: (needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true') && (needs.changes.outputs.full_ci == 'true' || steps.clippy-ok.outputs.cache-hit != 'true')
         run: |
-          if [ ! -d target/debug/incremental ] || [ -z "$(ls target/debug/build/rdkafka-sys-*/out/lib*/librdkafka.a 2>/dev/null)" ]; then
+          if [ -z "$(ls target/debug/build/rdkafka-sys-*/out/lib*/librdkafka.a 2>/dev/null)" ]; then
             if ! dpkg -s cmake libcurl4-openssl-dev pkg-config libssl-dev >/dev/null 2>&1 || ! cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1; then
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
               sudo python3 scripts/ci-apt-install.py cmake libcurl4-openssl-dev pkg-config libssl-dev
@@ -545,7 +506,7 @@ jobs:
       - name: Prepare cargo cache manifest
         id: prep-cache
         if: (needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true') && (needs.changes.outputs.full_ci == 'true' || steps.clippy-ok.outputs.cache-hit != 'true') && steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save --keep-incremental otto_server --max-workspace-hashes 1 --keep-bins "none"
+        run: python3 scripts/ci-cargo-cache.py prepare-save
 
       - name: Save cargo cache
         if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
@@ -555,25 +516,15 @@ jobs:
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-            target/debug/incremental
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-${{ github.event_name == 'pull_request' && 'pr-v5' || 'v5' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-clippy-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prune superseded lint caches
         if: steps.prep-cache.outputs.dirty == 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-pr-v5-" --keep 1
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-pr-v4-" --keep 0
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-pr-v3-" --keep 0
-          else
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-v5-" --keep 1
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-v4-" --keep 0
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-v3-" --keep 0
-          fi
+        run: python3 scripts/ci-prune-caches.py --prefix "cargo-clippy-${{ runner.os }}-${{ runner.arch }}-v1-" --keep 1
 
       - name: Restore otto-pty release cache
         id: pty-cache
@@ -726,13 +677,10 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-v3-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-
 
       - name: Restore cached source mtimes
         run: python3 scripts/ci-cargo-cache.py restore
@@ -764,34 +712,6 @@ jobs:
           compression-level: 1
           retention-days: 1
           if-no-files-found: error
-
-      - name: Prepare cargo cache manifest
-        id: prep-cache
-        if: steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save
-
-      - name: Save cargo cache
-        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: |
-            target/debug/.fingerprint
-            target/debug/build
-            target/debug/deps
-            target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
-
-      - name: Prune superseded daemon caches
-        if: steps.prep-cache.outputs.dirty == 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-pr-v3-" --keep 1
-          else
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-v3-" --keep 1
-          fi
 
   rust-test-ottod:
     name: Rust · ottod tests
@@ -864,11 +784,10 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-v3-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-
 
       - name: Restore cached source mtimes
         run: python3 scripts/ci-cargo-cache.py restore
@@ -978,11 +897,10 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-core-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-core-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-core-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-core-v3-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-
 
       - name: Restore cached source mtimes
         if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
@@ -1063,34 +981,6 @@ jobs:
         with:
           path: target/ci-nextest-core.tar.zst
           key: nextest-pr-${{ runner.os }}-${{ runner.arch }}-core-v1-${{ needs.changes.outputs.rust_crates_core_hash }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
-
-      - name: Prepare cargo cache manifest
-        id: prep-cache
-        if: (needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true') && steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save
-
-      - name: Save cargo cache
-        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: |
-            target/debug/.fingerprint
-            target/debug/build
-            target/debug/deps
-            target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-core-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
-
-      - name: Prune superseded core crate caches
-        if: steps.prep-cache.outputs.dirty == 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-core-pr-v3-" --keep 1
-          else
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-core-v3-" --keep 1
-          fi
 
   build-crates-agents:
     name: Rust · agent crates
@@ -1178,11 +1068,10 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-v3-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-
 
       - name: Restore cached source mtimes
         if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
@@ -1263,34 +1152,6 @@ jobs:
         with:
           path: target/ci-nextest-agents.tar.zst
           key: nextest-pr-${{ runner.os }}-${{ runner.arch }}-agents-v1-${{ needs.changes.outputs.rust_crates_agents_hash }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
-
-      - name: Prepare cargo cache manifest
-        id: prep-cache
-        if: (needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true') && steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save --keep-bins "otto-sessions,otto-agent-run,otto-agent-protocol,otto-orchestrator,otto-git,otto-issues,otto-channels,otto-mcp,otto-review,otto-fake-agent,otto-fake-claude,otto-fake-codex"
-
-      - name: Save cargo cache
-        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: |
-            target/debug/.fingerprint
-            target/debug/build
-            target/debug/deps
-            target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
-
-      - name: Prune superseded agent crate caches
-        if: steps.prep-cache.outputs.dirty == 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-pr-v3-" --keep 1
-          else
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-v3-" --keep 1
-          fi
 
   build-crates-agents-s2:
     name: Rust · agent crates (2/2)
@@ -1373,11 +1234,10 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-v3-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-
 
       - name: Restore cached source mtimes
         if: steps.nx-cache.outputs.cache-hit != 'true'
@@ -1489,12 +1349,10 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-v3-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-
 
       - name: Restore cached source mtimes
         if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
@@ -1575,34 +1433,6 @@ jobs:
         with:
           path: target/ci-nextest-product.tar.zst
           key: nextest-pr-${{ runner.os }}-${{ runner.arch }}-product-v1-${{ needs.changes.outputs.rust_crates_product_hash }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
-
-      - name: Prepare cargo cache manifest
-        id: prep-cache
-        if: (needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true') && steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save --keep-bins "otto-product,otto-design,otto-design-assist,otto-canvas,otto-media,otto-vault,otto-workflows,otto-rooms,otto-assistant,otto-automation"
-
-      - name: Save cargo cache
-        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: |
-            target/debug/.fingerprint
-            target/debug/build
-            target/debug/deps
-            target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
-
-      - name: Prune superseded product crate caches
-        if: steps.prep-cache.outputs.dirty == 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-pr-v3-" --keep 1
-          else
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-v3-" --keep 1
-          fi
 
   build-crates-product-s2:
     name: Rust · product crates (2/2)
@@ -1685,11 +1515,10 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-v3-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-
 
       - name: Restore cached source mtimes
         if: steps.nx-cache.outputs.cache-hit != 'true'
@@ -1801,11 +1630,10 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-v3-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-
 
       - name: Restore cached source mtimes
         if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
@@ -1886,34 +1714,6 @@ jobs:
         with:
           path: target/ci-nextest-data.tar.zst
           key: nextest-pr-${{ runner.os }}-${{ runner.arch }}-data-v1-${{ needs.changes.outputs.rust_crates_data_hash }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
-
-      - name: Prepare cargo cache manifest
-        id: prep-cache
-        if: (needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true') && steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save
-
-      - name: Save cargo cache
-        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: |
-            target/debug/.fingerprint
-            target/debug/build
-            target/debug/deps
-            target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
-
-      - name: Prune superseded data crate caches
-        if: steps.prep-cache.outputs.dirty == 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-pr-v3-" --keep 1
-          else
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-v3-" --keep 1
-          fi
 
   build-crates-dev:
     name: Rust · IDE, API & broker crates
@@ -2001,11 +1801,10 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-v3-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-
 
       - name: Restore cached source mtimes
         if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
@@ -2097,42 +1896,12 @@ jobs:
           path: target/ci-nextest-dev.tar.zst
           key: nextest-pr-${{ runner.os }}-${{ runner.arch }}-dev-v1-${{ needs.changes.outputs.rust_crates_dev_hash }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
-      - name: Prepare cargo cache manifest
-        id: prep-cache
-        if: (needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true') && steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save
-
-      - name: Save cargo cache
-        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: |
-            target/debug/.fingerprint
-            target/debug/build
-            target/debug/deps
-            target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
-
-      - name: Prune superseded dev crate caches
-        if: steps.prep-cache.outputs.dirty == 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-pr-v3-" --keep 1
-          else
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-v3-" --keep 1
-          fi
-
   build-server-unit:
     name: Rust · otto-server unit tests
     needs: changes
     if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_has_otto_server == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      CARGO_INCREMENTAL: '1'
     permissions:
       contents: read
       actions: write
@@ -2212,15 +1981,11 @@ jobs:
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-            target/debug/incremental
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-${{ github.event_name == 'pull_request' && 'pr-v4' || 'v4' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-${{ github.event_name == 'pull_request' && 'pr-v4' || 'v4' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-${{ github.event_name == 'pull_request' && 'pr-v4' || 'v4' }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-v4-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-
 
       - name: Restore cached source mtimes
         if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
@@ -2234,7 +1999,7 @@ jobs:
       - name: Ensure librdkafka build deps
         if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
         run: |
-          if [ ! -d target/debug/incremental ] || [ -z "$(ls target/debug/build/rdkafka-sys-*/out/lib*/librdkafka.a 2>/dev/null)" ]; then
+          if [ -z "$(ls target/debug/build/rdkafka-sys-*/out/lib*/librdkafka.a 2>/dev/null)" ]; then
             if ! dpkg -s cmake libcurl4-openssl-dev pkg-config libssl-dev >/dev/null 2>&1 || ! cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1; then
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
               sudo python3 scripts/ci-apt-install.py cmake libcurl4-openssl-dev pkg-config libssl-dev
@@ -2299,45 +2064,12 @@ jobs:
           path: target/ci-nextest-server-unit.tar.zst
           key: nextest-pr-${{ runner.os }}-${{ runner.arch }}-server-unit-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
-      - name: Prepare cargo cache manifest
-        id: prep-cache
-        if: always() && (steps.build-pr.outcome == 'success' || steps.build-full.outcome == 'success') && steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: python3 scripts/ci-cargo-cache.py prepare-save --keep-incremental otto_server --max-workspace-hashes 1 --drop-rlib otto_server --keep-bins otto-server
-
-      - name: Save cargo cache
-        if: github.event_name != 'pull_request' && (always() && steps.prep-cache.outputs.dirty == 'true')
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: |
-            target/debug/.fingerprint
-            target/debug/build
-            target/debug/deps
-            target/debug/incremental
-            target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-${{ github.event_name == 'pull_request' && 'pr-v4' || 'v4' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
-
-      - name: Prune superseded server unit caches
-        if: always() && steps.prep-cache.outputs.dirty == 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-pr-v4-" --keep 1
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-pr-v3-" --keep 0
-          else
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-v4-" --keep 1
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-v3-" --keep 0
-          fi
-
   build-server-unit-s2:
     name: Rust · otto-server unit tests (2/2)
     needs: changes
     if: needs.changes.outputs.full_ci != 'true' && needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_has_otto_server == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      CARGO_INCREMENTAL: '1'
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -2412,13 +2144,11 @@ jobs:
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-            target/debug/incremental
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-pr-v4-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-${{ github.event_name == 'pull_request' && 'pr-v4' || 'v4' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-${{ github.event_name == 'pull_request' && 'pr-v4' || 'v4' }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-v4-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-
 
       - name: Restore cached source mtimes
         if: steps.nx-cache.outputs.cache-hit != 'true'
@@ -2432,7 +2162,7 @@ jobs:
       - name: Ensure librdkafka build deps
         if: steps.nx-cache.outputs.cache-hit != 'true'
         run: |
-          if [ ! -d target/debug/incremental ] || [ -z "$(ls target/debug/build/rdkafka-sys-*/out/lib*/librdkafka.a 2>/dev/null)" ]; then
+          if [ -z "$(ls target/debug/build/rdkafka-sys-*/out/lib*/librdkafka.a 2>/dev/null)" ]; then
             if ! dpkg -s cmake libcurl4-openssl-dev pkg-config libssl-dev >/dev/null 2>&1 || ! cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1; then
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
               sudo python3 scripts/ci-apt-install.py cmake libcurl4-openssl-dev pkg-config libssl-dev
@@ -2529,16 +2259,11 @@ jobs:
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-            target/debug/ottod
-            target/debug/otto-fake-claude
-            target/debug/otto-fake-codex
-            target/debug/otto-fake-agent
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-v3-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-
 
       - name: Restore cached source mtimes
         run: python3 scripts/ci-cargo-cache.py restore
@@ -2597,24 +2322,15 @@ jobs:
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-            target/debug/ottod
-            target/debug/otto-fake-claude
-            target/debug/otto-fake-codex
-            target/debug/otto-fake-agent
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prune superseded server build caches
         if: steps.prep-cache.outputs.dirty == 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-pr-v3-" --keep 1
-          else
-            python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-v3-" --keep 1
-          fi
+        run: python3 scripts/ci-prune-caches.py --prefix "cargo-shared-${{ runner.os }}-${{ runner.arch }}-v1-" --keep 1
 
   rust-test-crates-core:
     name: Rust · core crate tests (${{ matrix.shard }}/2)
