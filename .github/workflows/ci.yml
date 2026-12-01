@@ -3613,7 +3613,10 @@ jobs:
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            /ui/package.json
             /ui/scripts/
+            /ui/e2e/gate-specs.ts
+            /ui/e2e/advisory-red-baseline.json
 
       - name: Install Node
         uses: actions/setup-node@v7.1.0
