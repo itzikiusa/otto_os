@@ -58,6 +58,21 @@ const PREVIEW_STRING_BYTES: isize = 1_048_575;
 #[derive(Default)]
 pub struct RedisDriver {
     clients: ResourceCache<BoundedConnection>,
+    /// Per-`cache_key` Redis server version captured by `schema_root` / `test`.
+    server_versions: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+
+impl RedisDriver {
+    fn record_version(&self, cfg: &ResolvedConfig, version: &str) {
+        let v = version.trim();
+        if v.is_empty() {
+            return;
+        }
+        self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cfg.cache_key(), v.to_string());
+    }
 }
 
 #[async_trait]
@@ -119,6 +134,10 @@ impl Driver for RedisDriver {
             Err(_) => None,
         };
 
+        if let Some(ref v) = server_version {
+            self.record_version(cfg, v);
+        }
+
         Ok(TestResult {
             ok: true,
             latency_ms: Some(started.elapsed().as_millis() as u64),
@@ -127,13 +146,42 @@ impl Driver for RedisDriver {
         })
     }
 
+    fn cached_server_version(&self, cfg: &ResolvedConfig) -> Option<String> {
+        self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cfg.cache_key())
+            .cloned()
+    }
+
     async fn schema_root(&self, cfg: &ResolvedConfig) -> Result<Vec<SchemaNode>> {
         let mut conn = self.connect(cfg, default_db(cfg)).await?;
-        let info: String = redis::cmd("INFO")
-            .arg("keyspace")
-            .query_async(&mut conn)
-            .await
-            .map_err(types::upstream)?;
+        let info: String = if self.cached_server_version(cfg).is_none() {
+            // Cold open: pipeline INFO keyspace + INFO server in a single RTT
+            // so GET /db/schema can emit X-Otto-Server-Version without a second
+            // round-trip; fall back cleanly to INFO keyspace alone if restricted.
+            let mut pipe = redis::pipe();
+            pipe.cmd("INFO").arg("keyspace").cmd("INFO").arg("server");
+            match pipe.query_async::<(String, String)>(&mut conn).await {
+                Ok((ks, srv)) => {
+                    if let Some(ver) = info_field(&srv, "redis_version") {
+                        self.record_version(cfg, &ver);
+                    }
+                    ks
+                }
+                Err(_) => redis::cmd("INFO")
+                    .arg("keyspace")
+                    .query_async(&mut conn)
+                    .await
+                    .map_err(types::upstream)?,
+            }
+        } else {
+            redis::cmd("INFO")
+                .arg("keyspace")
+                .query_async(&mut conn)
+                .await
+                .map_err(types::upstream)?
+        };
 
         // Lines look like `db0:keys=11,expires=0,avg_ttl=0`.
         let mut nodes = Vec::new();
@@ -513,6 +561,10 @@ impl Driver for RedisDriver {
     async fn close(&self, cache_key: &str) {
         let prefix = format!("{cache_key}|");
         self.clients.remove_where(|k| k.starts_with(&prefix));
+        self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(cache_key);
     }
 
     /// Drop connection managers unused for `idle` (DB-09). Dropping the

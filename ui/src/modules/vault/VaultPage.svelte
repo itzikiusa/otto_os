@@ -13,6 +13,8 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+  import { keyContext } from '../../lib/keys';
+  import { rowMenu } from '../../lib/rowMenu';
   import { lsGet } from '../../lib/storage';
   import PageBody from '../../lib/components/PageBody.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
@@ -37,7 +39,7 @@
   import Switcher from './Switcher.svelte';
   import TagsPanel from './TagsPanel.svelte';
   import { vault } from './vault.svelte';
-  import { shouldIgnoreVaultShortcut } from './vaultShortcuts';
+  import { handleVaultChord, openVaultTabMenu } from './vaultTabMenu';
   import { consumeVaultDeepLink } from './ottoRefs';
   import { registerVaultPort } from '../../lib/uiCommands/vaultPort';
   import PathField from '../../lib/components/PathField.svelte';
@@ -150,11 +152,13 @@
   }
 
   function onKeydown(e: KeyboardEvent): void {
-    if ((!e.metaKey && !e.ctrlKey) || shouldIgnoreVaultShortcut(e)) return;
-    const key = e.key.toLowerCase();
-    if (key === 'o') { e.preventDefault(); vault.switcherOpen = true; }
-    else if (key === 'n' && vault.current) { e.preventDefault(); openNewNote(''); }
+    if (!e.defaultPrevented) handleVaultChord(e, vault, () => openNewNote(''));
   }
+  $effect(() => {
+    const claim = (e: KeyboardEvent) => handleVaultChord(e, vault, () => openNewNote(''));
+    keyContext.pageChords = claim;
+    return () => { if (keyContext.pageChords === claim) keyContext.pageChords = null; };
+  });
 
   // ⌘K: the page's verbs (the same ones the toolbar and ⌘O / ⌘N offer).
   $effect(() => {
@@ -456,9 +460,10 @@
                 : (t.path.split('/').pop() ?? t.path)}
               <div
                 class="vtab"
-                class:active={i === vault.activeTab &&
-                  (vault.centerMode === 'note' || vault.centerMode === 'file')}
+                class:active={i === vault.activeTab && (vault.centerMode === 'note' || vault.centerMode === 'file')}
                 role="presentation"
+                use:rowMenu
+                oncontextmenu={(e) => openVaultTabMenu(e, i, t, vault)}
               >
                 <button
                   class="vtab-main"
@@ -812,23 +817,10 @@
     background: var(--hover);
     color: var(--text);
   }
-  .detail-view {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-  }
-  .center-empty {
-    overflow-y: auto;
-  }
-  .vs-inline {
-    margin-inline-start: 6px;
-    vertical-align: middle;
-  }
-  .vs-warn {
-    margin-inline-start: 6px;
-    color: var(--warning);
-  }
+  .detail-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .center-empty { overflow-y: auto; }
+  .vs-inline { margin-inline-start: 6px; vertical-align: middle; }
+  .vs-warn { margin-inline-start: 6px; color: var(--warning); }
   .vault-statusbar {
     display: flex;
     /* A phone wraps whole items onto a second row ("0 backlinks" never

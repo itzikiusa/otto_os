@@ -224,7 +224,7 @@
     {:else if tab === 'runs'}
       <!-- No workspace selected yet. -->
     {:else}
-      <WorkflowList {workflows} {loading} {error} onretry={() => void load()} onopen={(wf) => router.go(`workflows/${wf.id}`)} menu={workflowMenu} onnew={viewport.isPhone ? undefined : () => (creating = true)} />
+      <WorkflowList {workflows} {loading} {error} onretry={() => void load()} onopen={(wf) => router.go(`workflows/${wf.id}`)} onrun={(wf) => startRun(wf)} menu={workflowMenu} onnew={viewport.isPhone ? undefined : () => (creating = true)} />
     {/if}
   </PageBody>
 {:else if route.view === 'run'}

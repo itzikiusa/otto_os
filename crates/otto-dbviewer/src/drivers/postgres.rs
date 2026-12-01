@@ -63,6 +63,21 @@ const INLINE_DECODE_CELLS: usize = 16 * 1024;
 pub struct PostgresDriver {
     pools: ResourceCache<sqlx::PgPool>,
     completions: crate::complete::CompletionCache,
+    /// Per-`cache_key` server version captured by `schema_root` / `test`.
+    server_versions: std::sync::Mutex<HashMap<String, String>>,
+}
+
+impl PostgresDriver {
+    fn record_version(&self, cfg: &ResolvedConfig, version: &str) {
+        let v = version.trim();
+        if v.is_empty() {
+            return;
+        }
+        self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cfg.cache_key(), v.to_string());
+    }
 }
 
 #[async_trait]
@@ -122,12 +137,21 @@ impl Driver for PostgresDriver {
                 });
             }
         };
+        self.record_version(cfg, &version);
         Ok(TestResult {
             ok: true,
             latency_ms: Some(started.elapsed().as_millis() as u64),
             message: "ok".into(),
             server_version: Some(version),
         })
+    }
+
+    fn cached_server_version(&self, cfg: &ResolvedConfig) -> Option<String> {
+        self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cfg.cache_key())
+            .cloned()
     }
 
     async fn native_grants(
@@ -216,16 +240,22 @@ impl Driver for PostgresDriver {
     async fn schema_root(&self, cfg: &ResolvedConfig) -> Result<Vec<SchemaNode>> {
         let pool = self.pool(cfg).await?;
         // Unprepared simple query: 0 parameters, so 1 RTT instead of
-        // Parse + Bind + Execute. Skip system schemas (`pg_*`,
-        // `information_schema`) and show `public` first.
+        // Parse + Bind + Execute. Piggyback version() so GET /db/schema returns
+        // X-Otto-Server-Version without a second round-trip. Skip system schemas
+        // (`pg_*`, `information_schema`) and show `public` first.
         let rows = sqlx::raw_sql(
-            "SELECT nspname FROM pg_catalog.pg_namespace \
+            "SELECT nspname, version() FROM pg_catalog.pg_namespace \
              WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' \
              ORDER BY (nspname <> 'public'), nspname",
         )
         .fetch_all(&pool)
         .await
         .map_err(types::upstream)?;
+        if let Some(first) = rows.first() {
+            if let Ok(ver) = first.try_get::<String, _>(1) {
+                self.record_version(cfg, &ver);
+            }
+        }
         rows.into_iter()
             .map(|row| {
                 let name: String = row.try_get(0).map_err(types::upstream)?;
@@ -544,6 +574,10 @@ impl Driver for PostgresDriver {
             pool.close().await;
         }
         self.completions.invalidate(cache_key);
+        self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(cache_key);
     }
 
     /// Drop cached pools nobody acquired for `idle`. Only the cache's handle is

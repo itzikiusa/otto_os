@@ -10,95 +10,40 @@ import type { TrailEvent } from '../../lib/api/types';
 import { threadsChrome } from './threadsChrome.svelte';
 import { offerUndo } from './threadUndo';
 import { threadMeta } from './threadMeta.svelte';
+import type {
+  McpDbActivity,
+  OpenFileTab,
+  PeerTimelineItem,
+  PersistedThreadsPrefs,
+  ProjectScript,
+  ThreadsInspectorTab,
+  ThreadsLayoutMode,
+  WorkspaceFileTabs,
+} from './threadsStoreTypes';
 
-export type ThreadsLayoutMode = 'single' | 'split' | 'grid';
-export type ThreadsInspectorTab = 'files' | 'changes' | 'pr' | 'side' | 'connections' | 'browser' | 'subagent';
+export type {
+  McpDbActivity,
+  OpenFileTab,
+  PeerTimelineItem,
+  ProjectScript,
+  ThreadsInspectorTab,
+  ThreadsLayoutMode,
+  WorkspaceFileTabs,
+};
 
-export interface OpenFileTab {
-  path: string;
-  line?: number | null;
-  pinned?: boolean;
-}
-
-export interface WorkspaceFileTabs {
-  tabs: OpenFileTab[];
-  activeFilePath: string | null;
-}
-
-export interface PeerTimelineItem {
-  id: string;
-  ts: string;
-  kind: 'message' | 'broadcast';
-  fromSessionId: string | null;
-  fromTitle: string;
-  toSessionId: string | null;
-  toTitle: string;
-  summary: string;
-}
-
-/** A user-defined project script (T3-style "Add project script"): a shell
- *  command saved per project folder. UI-only — persisted in localStorage with
- *  the rest of the Threads prefs; running one opens a plain-shell thread. */
-export interface ProjectScript {
-  name: string;
-  command: string;
-}
-
-export interface McpDbActivity {
-  activity_id: string;
-  connection_id?: string | null;
-  session_id?: string | null;
-  session_title?: string | null;
-  tool: string;
-  sql: string;
-  status: string;
-  row_count?: number | null;
-  duration_ms?: number | null;
-  columns?: string[];
-  rows_preview?: unknown[][];
-  error?: string | null;
-  ts: string;
-}
-
-interface PersistedThreadsPrefs {
-  /** Legacy: this browser's pins / History before they moved onto the threads (`threadMeta`). */
-  pinnedIds?: string[];
-  settledIds?: string[];
-  paneIds?: string[];
-  focusedSessionId?: string | null;
-  layoutMode?: ThreadsLayoutMode;
-  sidebarOpen?: boolean;
-  /** Legacy (pre-redesign, defaulted open) — read no more. */
-  inspectorOpen?: boolean;
-  /** Right panel open (defaults closed: the stage's floating card covers arrival). */
-  rightOpen?: boolean;
-  /** Collapse Otto's navigator to its rail while Threads is open (default on). */
-  collapseNav?: boolean;
-  inspectorTab?: ThreadsInspectorTab;
-  openFilesByWorkspace?: Record<string, WorkspaceFileTabs>;
-  extraProjects?: string[];
-  pinnedProjects?: string[];
-  lastProject?: string | null;
-  scriptsByProject?: Record<string, ProjectScript[]>;
-  /** The sidebar shows per-project folders instead of one inbox list. */
-  groupByProject?: boolean;
-}
-
-const STORAGE_KEY = 'otto_threads_v1';
+const THREADS_STORAGE_KEY = 'otto_threads_v1';
 const MAX_PANES = 4;
 const MAX_MCP_ACTIVITIES = 60;
 const MAX_PEER_EVENTS = 80;
-
-function readPrefs(): PersistedThreadsPrefs {
+const clampSplitRatio = (pct: number): number => Math.max(25, Math.min(75, Math.round(pct)));
+function readThreadsPrefs(): PersistedThreadsPrefs {
   if (typeof localStorage === 'undefined') return {};
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(THREADS_STORAGE_KEY);
     if (!raw) return {};
     const parsed: unknown = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? (parsed as PersistedThreadsPrefs) : {};
-  } catch {
-    return {};
-  }
+  } catch { return {}; }
 }
 
 class ThreadsStore {
@@ -148,6 +93,12 @@ class ThreadsStore {
   scriptsByProject = $state<Record<string, ProjectScript[]>>({});
   /** The sidebar's "Group by project" (filter menu): folders per project instead of one inbox. */
   groupByProject = $state(false);
+  /** Persisted sidebar search, fold states, and Split divider ratio. */
+  sidebarSearch = $state('');
+  historyExpanded = $state(false);
+  workingExpanded = $state(true);
+  foldedFamilies = $state<Record<string, boolean>>({});
+  splitRatio = $state(50);
   /** Projects pinned to the top of the sidebar (T3 0.1.6 "pin favorite projects"). */
   pinnedProjects = $state<string[]>([]);
   /** Folder of the last thread started here — the next draft opens on it. */
@@ -169,7 +120,7 @@ class ThreadsStore {
   private seededTrailWs: string | null = null;
 
   constructor() {
-    const p = readPrefs();
+    const p = readThreadsPrefs();
     if (Array.isArray(p.pinnedIds)) this.legacyPins = p.pinnedIds.filter((x): x is string => typeof x === 'string');
     if (Array.isArray(p.settledIds)) this.legacyHistory = p.settledIds.filter((x): x is string => typeof x === 'string');
     if (Array.isArray(p.paneIds)) {
@@ -205,8 +156,25 @@ class ThreadsStore {
     if (p.scriptsByProject && typeof p.scriptsByProject === 'object') {
       this.scriptsByProject = p.scriptsByProject;
     }
+    if (typeof p.sidebarSearch === 'string') this.sidebarSearch = p.sidebarSearch;
+    if (typeof p.historyExpanded === 'boolean') this.historyExpanded = p.historyExpanded;
+    if (typeof p.workingExpanded === 'boolean') this.workingExpanded = p.workingExpanded;
+    if (p.foldedFamilies && typeof p.foldedFamilies === 'object') {
+      const clean: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(p.foldedFamilies)) if (typeof v === 'boolean') clean[k] = v;
+      this.foldedFamilies = clean;
+    }
+    if (typeof p.splitRatio === 'number' && Number.isFinite(p.splitRatio)) {
+      this.splitRatio = clampSplitRatio(p.splitRatio);
+    }
     ws.activeThreadId = this.focusedSessionId;
   }
+
+  setSidebarSearch(q: string): void { this.sidebarSearch = q; this.save(); }
+  setHistoryExpanded(on: boolean): void { this.historyExpanded = on; this.save(); }
+  setWorkingExpanded(on: boolean): void { this.workingExpanded = on; this.save(); }
+  setFoldedFamily(id: string, folded: boolean): void { this.foldedFamilies = { ...this.foldedFamilies, [id]: folded }; this.save(); }
+  setSplitRatio(pct: number): void { this.splitRatio = clampSplitRatio(pct); this.save(); }
 
   save(): void {
     ws.activeThreadId = this.newDraftMode ? null : this.focusedSessionId;
@@ -227,8 +195,13 @@ class ThreadsStore {
         pinnedProjects: this.pinnedProjects,
         lastProject: this.lastProject,
         groupByProject: this.groupByProject,
+        sidebarSearch: this.sidebarSearch,
+        historyExpanded: this.historyExpanded,
+        workingExpanded: this.workingExpanded,
+        foldedFamilies: this.foldedFamilies,
+        splitRatio: this.splitRatio,
       };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      localStorage.setItem(THREADS_STORAGE_KEY, JSON.stringify(payload));
     } catch {
       /* ignore quota / private mode */
     }

@@ -10,6 +10,8 @@
   import { api } from '../../lib/api/client';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { router } from '../../lib/router.svelte';
+  import { keyContext } from '../../lib/keys';
+  import { ui } from '../../lib/stores/ui.svelte';
   import { git } from '../../lib/stores/git.svelte';
   import GitTabs from './GitTabs.svelte';
   import { focusPath, parseGitRoute } from './gitRoute';
@@ -38,6 +40,7 @@
   const activeStatus = $derived(activeRepo ? (git.statusById[activeRepo.id] ?? null) : null);
   let repoView = $state<{ moreMenuItems: () => MenuItem[]; selectTab: (id: string) => void; viewState: () => { tab: string; resolving: boolean; conflictFiles: number } } | undefined>();
   let toolbar = $state<{ menuItems: () => MenuItem[] } | undefined>();
+  let gitTabs = $state<{ openAddPicker: () => void } | undefined>();
   // The ONE view switch (RepoView owns the views): the page's sections as the
   // shared underline tabs, one row under the header (design.md §7.14); while
   // conflicts are resolved, a "Resolve conflicts" tab is the current one.
@@ -211,6 +214,64 @@
     if (router.parts[0] === 'git' && router.parts.length > 1) router.go('git');
   }
 
+  function cycleRepoTab(dir: 1 | -1): void {
+    const ids = git.openRepoIds;
+    if (ids.length === 0) return;
+    const idx = git.activeRepoId ? ids.indexOf(git.activeRepoId) : -1;
+    const next = ids[(idx + dir + ids.length) % ids.length];
+    if (next) openRepo(next);
+  }
+
+  // Git page-scoped tab chords: ⌘W (active PR tab on prs, else active repo tab),
+  // ⌃Tab / ⌃⇧Tab / ⌘[ / ⌘] (cycle repo tabs), ⌃1–9 (jump to repo tab N), ⌘T (repo picker).
+  $effect(() => {
+    const claim = (e: KeyboardEvent): boolean => {
+      if (router.module !== 'git' || ui.overlayOpen) return false;
+      if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') {
+        e.preventDefault();
+        cycleRepoTab(e.shiftKey ? -1 : 1);
+        return true;
+      }
+      if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.key >= '1' && e.key <= '9') {
+        e.preventDefault();
+        const target = git.openRepoIds[Number(e.key) - 1];
+        if (target) openRepo(target);
+        return true;
+      }
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return false;
+      const k = e.key.toLowerCase();
+      if (k === 'w') {
+        if (!activeRepo || focusView) return false;
+        e.preventDefault();
+        if (git.subTabFor(activeRepo.id) === 'prs') {
+          const prTabs = prWorkspace.tabs(activeRepo.id);
+          if (prTabs.active !== null) {
+            prWorkspace.close(activeRepo.id, prTabs.active);
+            return true;
+          }
+        }
+        git.closeRepoTab(activeRepo.id);
+        return true;
+      }
+      if (k === 't') {
+        e.preventDefault();
+        if (gitTabs) gitTabs.openAddPicker();
+        else { addMode = 'register'; addOpen = true; }
+        return true;
+      }
+      if (e.key === '[' || e.key === ']') {
+        e.preventDefault();
+        cycleRepoTab(e.key === '[' ? -1 : 1);
+        return true;
+      }
+      return false;
+    };
+    keyContext.pageChords = claim;
+    return () => {
+      if (keyContext.pageChords === claim) keyContext.pageChords = null;
+    };
+  });
+
 </script>
 
   <div class="gitpage">
@@ -239,7 +300,7 @@
       {/snippet}
       {#snippet tabs()}
         {#if !viewport.isPhone}
-          <GitTabs embedded focus={focusView} ontogglefocus={() => setFocus(!focusView)} onopen={openRepo} onadd={(mode) => { addMode = mode; addOpen = true; }} />
+          <GitTabs bind:this={gitTabs} embedded focus={focusView} ontogglefocus={() => setFocus(!focusView)} onopen={openRepo} onadd={(mode) => { addMode = mode; addOpen = true; }} />
         {/if}
       {/snippet}
       {#snippet actions()}

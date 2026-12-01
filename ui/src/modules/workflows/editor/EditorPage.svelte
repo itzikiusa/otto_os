@@ -12,7 +12,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { api } from '../../../lib/api/client';
   import { listWorkflowVersions, patchWorkflow, restoreWorkflowVersion } from '../../../lib/api/workflows';
-  import type { NodeTypeSpec, Workflow, WorkflowGraph, WorkflowNode, WorkflowTrigger, WorkflowValidationIssue, WorkflowVersionSummary } from '../../../lib/api/types';
+  import type { NodeTypeSpec, Workflow, WorkflowEdge, WorkflowGraph, WorkflowNode, WorkflowTrigger, WorkflowValidationIssue, WorkflowVersionSummary } from '../../../lib/api/types';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { guardUnsaved } from '../../../lib/leaveGuard';
@@ -25,6 +25,7 @@
   import { toastError } from '../../../lib/toastError';
   import { nextEdgeId } from '../canvasGeometry';
   import TriggersPanel from '../TriggersPanel.svelte';
+  import EdgeInspector from '../inspector/EdgeInspector.svelte';
   import StepInspector from '../inspector/StepInspector.svelte';
   import { InspectorOptions } from '../inspector/options.svelte';
   import { withParam } from '../inspector/util';
@@ -36,6 +37,7 @@
   import { deleteWorkflow, duplicateWorkflow, renameWorkflow } from '../list/workflowActions';
   import { autoLayout } from './autoLayout';
   import EditorCanvas from './EditorCanvas.svelte';
+  import { duplicateStepNode, GraphHistory } from './graphHistory';
   import PhoneOutline from './PhoneOutline.svelte';
   import { continueClashes, issueBlocks, missingSkills, stepProvider, wireAfter } from './stepRules';
   import { plural } from '../../../lib/plural';
@@ -57,12 +59,13 @@
   let selectedId = $state<string | null>(null);
   let selectedEdgeId = $state<string | null>(null);
   let issues = $state<WorkflowValidationIssue[]>([]);
-  let blockers = $state<string[]>([]);
+  let blockers = $state<{ text: string; nodeId: string | null }[]>([]);
   let showProblems = $state(false);
   let panel = $state<'instructions' | 'triggers' | 'versions' | null>(null);
   let starting = $state(false);
   let saving = $state(false);
   let instructions = $state('');
+  const history = new GraphHistory(50);
   /** "Open the prompt in a larger editor": one text param of the selected step. */
   let zoom = $state<{ field: string; label: string } | null>(null);
   const pickers = new InspectorOptions();
@@ -104,42 +107,72 @@
     dirty = false;
     issues = [];
     blockers = [];
+    history.reset();
   }
   $effect(() => {
     void workflowId;
     untrack(() => void load());
   });
-  $effect(() => guardUnsaved(() => dirty || (!!wf && instructions !== (wf.instructions ?? '')), { what: wf ? `“${wf.name}”` : 'this workflow' }));
+  const instructionsDirty = $derived(!!wf && instructions !== (wf.instructions ?? ''));
+  const hasUnsaved = $derived(dirty || instructionsDirty);
+  $effect(() => guardUnsaved(() => hasUnsaved, { what: wf ? `“${wf.name}”` : 'this workflow' }));
 
   const selected = $derived(selectedId ? graph.nodes.find((n) => n.id === selectedId) ?? null : null);
+  const selectedEdge = $derived(selectedEdgeId ? graph.edges.find((e) => e.id === selectedEdgeId) ?? null : null);
   const zoomText = $derived(zoom && selected ? String((selected.params as Record<string, unknown> | null)?.[zoom.field] ?? '') : '');
   const invalid = $derived(Object.fromEntries(issues.filter((i) => i.node_id).map((i) => [i.node_id!, i.message])));
-  const problems = $derived([...blockers.map((text) => ({ text, warning: false })), ...issues.map((i) => ({ text: i.message, warning: i.class === 'warning' }))]);
+  const problems = $derived([
+    ...blockers.map((b) => ({ text: b.text, nodeId: b.nodeId, warning: false })),
+    ...issues.map((i) => ({ text: i.message, nodeId: i.node_id ?? null, warning: i.class === 'warning' })),
+  ]);
   const onlyWarnings = $derived(problems.every((p) => p.warning));
 
   function edit(mutate: (n: WorkflowNode) => void): void {
     if (!selected) return;
+    history.push($state.snapshot(graph), { coalesceKey: `node:${selected.id}` });
     mutate(selected);
+    dirty = true;
+  }
+  function editEdge(mutate: (e: WorkflowEdge) => void): void {
+    if (!selectedEdge) return;
+    history.push($state.snapshot(graph), { coalesceKey: `edge:${selectedEdge.id}` });
+    mutate(selectedEdge);
     dirty = true;
   }
   function connect(source: string, target: string): void {
     if (source === target || graph.edges.some((e) => e.source === source && e.target === target)) return;
+    history.push($state.snapshot(graph));
     graph.edges = [...graph.edges, { id: nextEdgeId(graph.edges, source, target), source, target }];
     dirty = true;
   }
   function deleteNode(id: string): void {
+    history.push($state.snapshot(graph));
     graph.nodes = graph.nodes.filter((n) => n.id !== id);
     graph.edges = graph.edges.filter((e) => e.source !== id && e.target !== id);
     if (selectedId === id) selectedId = null;
     dirty = true;
   }
+  function duplicateNode(id: string): void {
+    const snap = $state.snapshot(graph);
+    const res = duplicateStepNode(snap, id);
+    if (!res) return;
+    history.push(snap);
+    graph = res.graph;
+    selectedId = res.newNodeId;
+    selectedEdgeId = null;
+    panel = null;
+    inspectorOpen = true;
+    dirty = true;
+  }
   function deleteEdge(id: string): void {
+    history.push($state.snapshot(graph));
     graph.edges = graph.edges.filter((e) => e.id !== id);
     if (selectedEdgeId === id) selectedEdgeId = null;
     dirty = true;
   }
   /** "+ Step": after the selected step (else the last one), wired in. */
   function addStep(t: NodeTypeSpec): void {
+    history.push($state.snapshot(graph));
     const id = `${t.kind}-${Math.random().toString(36).slice(2, 7)}`;
     const layers = autoLayout(graph).layers;
     const after = selectedId ?? layers.at(-1)?.at(-1) ?? null;
@@ -154,20 +187,41 @@
     selectedEdgeId = null;
     dirty = true;
   }
+  function restoreGraphSnapshot(next: WorkflowGraph | null): void {
+    if (!next) return;
+    graph = next;
+    if (selectedId && !next.nodes.some((n) => n.id === selectedId)) selectedId = null;
+    if (selectedEdgeId && !next.edges.some((e) => e.id === selectedEdgeId)) selectedEdgeId = null;
+    dirty = true;
+  }
+  function undoGraph(): void {
+    restoreGraphSnapshot(history.undo($state.snapshot(graph)));
+  }
+  function redoGraph(): void {
+    restoreGraphSnapshot(history.redo($state.snapshot(graph)));
+  }
+  function focusProblem(nodeId: string): void {
+    selectedId = nodeId;
+    selectedEdgeId = null;
+    panel = null;
+    inspectorOpen = true;
+  }
   function stepMenu(e: MouseEvent): void {
     const items: MenuItem[] = types.filter((t) => t.kind !== 'manual_trigger').map((t) => ({ label: t.label, hint: t.category, title: t.description, action: () => addStep(t) }));
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { filter: true, filterPlaceholder: 'Find a step…' });
   }
 
   /** What blocks a save on this side: continuers that clash, skills not installed. */
-  function localBlockers(): string[] {
-    const out = continueClashes(graph);
+  function localBlockers(): { text: string; nodeId: string | null }[] {
+    const out: { text: string; nodeId: string | null }[] = continueClashes(graph).map((text) => ({ text, nodeId: null }));
     for (const n of graph.nodes) {
       const skills = Array.isArray((n.params as { skills?: unknown } | null)?.skills) ? ((n.params as { skills: string[] }).skills) : [];
       if (!skills.length) continue;
       const p = stepProvider(n, defaultProvider);
       const rows = pickers.skills.rows(p);
-      for (const s of missingSkills(skills, rows ? new Set(rows.map((r) => r.name)) : null)) out.push(`${n.name || n.id}: ${s} isn’t installed for ${p}.`);
+      for (const s of missingSkills(skills, rows ? new Set(rows.map((r) => r.name)) : null)) {
+        out.push({ text: `${n.name || n.id}: ${s} isn’t installed for ${p}.`, nodeId: n.id });
+      }
     }
     return out;
   }
@@ -191,7 +245,8 @@
         return false;
       }
       const submitted = $state.snapshot(graph);
-      const ok = await workflowsUi.saveGraph(id, submitted, wf.version, (w) => { wf = w; }, apply);
+      const submittedInstructions = instructionsDirty ? instructions : undefined;
+      const ok = await workflowsUi.saveGraph(id, submitted, wf.version, (w) => { wf = w; }, apply, submittedInstructions);
       if (ok && JSON.stringify($state.snapshot(graph)) === JSON.stringify(submitted)) dirty = false;
       if (ok) toasts.success('Saved');
       return ok;
@@ -202,10 +257,26 @@
       saving = false;
     }
   }
+  function isEditableTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    const tag = target.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+  }
   function onKey(e: KeyboardEvent): void {
-    if ((e.metaKey || e.ctrlKey) && e.key === 's') {
+    if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+    const key = e.key.toLowerCase();
+    if (key === 's') {
       e.preventDefault();
       void save();
+      return;
+    }
+    if (isEditableTarget(e.target)) return;
+    if (key === 'z' && !e.shiftKey) {
+      e.preventDefault();
+      undoGraph();
+    } else if ((key === 'z' && e.shiftKey) || (key === 'y' && !e.metaKey)) {
+      e.preventDefault();
+      redoGraph();
     }
   }
 
@@ -294,9 +365,17 @@
     panel = null;
     dirty = false;
   }
-  const inspectorTitle = $derived(panel ? PANELS.find((p) => p.id === panel)!.label : selected ? selected.name || selected.kind : (wf?.name ?? 'Workflow'));
+  const inspectorTitle = $derived(
+    panel
+      ? PANELS.find((p) => p.id === panel)!.label
+      : selected
+        ? selected.name || selected.kind
+        : selectedEdge
+          ? 'Connection'
+          : (wf?.name ?? 'Workflow'),
+  );
   async function doneSheet(): Promise<void> {
-    if (!dirty || (await save())) {
+    if (!hasUnsaved || (await save())) {
       phoneBefore = null;
       selectedId = null;
     }
@@ -311,7 +390,7 @@
       <button type="button" class="icon-btn" aria-label="Back to workflows" title="Back to workflows" onclick={() => router.go('workflows/all')}><Icon name="chevronLeft" size={16} /></button>
     {/if}
   {/snippet}
-  {#snippet badge()}{#if dirty}<span class="ed-chip">Unsaved</span>{/if}{/snippet}
+  {#snippet badge()}{#if hasUnsaved}<span class="ed-chip">Unsaved</span>{/if}{/snippet}
   {#snippet actions()}
     {#if !phone}
       <button type="button" class="icon-btn" aria-pressed={inspectorOpen} aria-label={inspectorOpen ? 'Hide inspector' : 'Show inspector'} title="{inspectorOpen ? 'Hide' : 'Show'} inspector (⌥⌘B)" onclick={() => (inspectorOpen = !inspectorOpen)}><Icon name="info" size={14} /></button>
@@ -334,12 +413,25 @@
             <div class="ed-problems" class:warn={onlyWarnings} data-testid="wf-editor-problems">
               <Icon name="warning" size={12} />{plural(problems.length, onlyWarnings ? 'warning' : 'problem')} ·
               <button type="button" class="ed-link" aria-expanded={showProblems} onclick={() => (showProblems = !showProblems)}>{showProblems ? 'Hide' : 'Show'}</button>
-              {#if showProblems}<ul>{#each problems as p, i (i)}<li class:warn={p.warning}>{p.warning ? 'Warning: ' : ''}{p.text}</li>{/each}</ul>{/if}
+              {#if showProblems}
+                <ul>
+                  {#each problems as p, i (i)}
+                    <li class:warn={p.warning}>
+                      {#if p.nodeId}
+                        <button type="button" class="ed-prob-btn" onclick={() => focusProblem(p.nodeId!)}>{p.warning ? 'Warning: ' : ''}{p.text}</button>
+                      {:else}
+                        {p.warning ? 'Warning: ' : ''}{p.text}
+                      {/if}
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
             </div>
           {/if}
           <EditorCanvas {graph} {selectedId} {selectedEdgeId} {invalid} {triggers} {defaultProvider}
-            onselect={(id) => { selectedId = id; if (id) { panel = null; inspectorOpen = true; } }} onedgeselect={(id) => (selectedEdgeId = id)}
-            onconnect={connect} ondeletenode={deleteNode} ondeleteedge={deleteEdge} />
+            onselect={(id) => { selectedId = id; if (id) { panel = null; inspectorOpen = true; } }}
+            onedgeselect={(id) => { selectedEdgeId = id; if (id) { panel = null; inspectorOpen = true; } }}
+            onconnect={connect} ondeletenode={deleteNode} onduplicatenode={duplicateNode} ondeleteedge={deleteEdge} />
         </div>
       {/if}
       <DetailPane
@@ -352,7 +444,7 @@
         testid={phone && selectedId ? 'wf-step-sheet' : 'wf-inspector'}
       >
         {#snippet views()}
-          <Tabs label="Inspector" tabs={[{ id: 'main', label: selected ? 'Step' : 'Workflow' }, ...PANELS]} value={panel ?? 'main'} onchange={(id) => (id === 'main' ? (panel = null) : showPanel(id))} idBase="wf-insp" />
+          <Tabs label="Inspector" tabs={[{ id: 'main', label: selected ? 'Step' : selectedEdge ? 'Connection' : 'Workflow' }, ...PANELS]} value={panel ?? 'main'} onchange={(id) => (id === 'main' ? (panel = null) : showPanel(id))} idBase="wf-insp" />
         {/snippet}
         {#snippet action()}
           {#if phone && selectedId}
@@ -382,6 +474,10 @@
             {#key selected.id}
               <StepInspector node={selected} {graph} {types} wsId={wf.workspace_id} {pickers} {defaultProvider} workflowName={wf.name} onedit={edit} onzoom={(field, label) => (zoom = { field, label })} />
             {/key}
+          {:else if selectedEdge}
+            {#key selectedEdge.id}
+              <EdgeInspector edge={selectedEdge} {graph} onedit={editEdge} ondelete={deleteEdge} />
+            {/key}
           {:else}
             <h2 class="ed-h">{wf.name}</h2>
             {#if wf.description}<p class="ed-desc">{wf.description}</p>{/if}
@@ -403,7 +499,7 @@
 {/if}
 
 {#if starting && wf}
-  <StartRunModal workflow={{ ...wf, graph }} beforeRun={async () => !dirty || (await save())} onclose={() => (starting = false)} />
+  <StartRunModal workflow={{ ...wf, graph }} beforeRun={async () => !hasUnsaved || (await save())} onclose={() => (starting = false)} />
 {/if}
 
 <style>
@@ -461,6 +557,19 @@
     font: inherit;
     text-decoration: underline;
     cursor: pointer;
+  }
+  .ed-prob-btn {
+    border: none;
+    background: none;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    text-decoration: underline;
+    cursor: pointer;
+  }
+  .ed-prob-btn:hover {
+    color: var(--accent-text);
   }
   .ed-chip {
     padding: 1px 8px;

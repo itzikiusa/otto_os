@@ -49,10 +49,13 @@ export const keyContext: {
   openFind: (() => void) | null;
   /** The in-app floating bar has focus: ⌃1–⌃4 switch ITS spaces. */
   barFocused: boolean;
-  /** A mounted page may claim ⌘-chords before the global map sees them (the
-   *  API client's ⌘T new request tab / ⌘D duplicate). Return true when handled;
-   *  the page clears it on unmount. */
+  /** A mounted page may claim ⌘-chords (and ⌃Tab / ⌃1–9) before the global map
+   *  sees them (the API client's ⌘T / ⌘D, Threads' / Git's tab chords). Return
+   *  true when handled; the page clears it on unmount. */
   pageChords: ((e: KeyboardEvent) => boolean) | null;
+  /** Page-level ⌘F handler (e.g. Git's GraphSearchBar), consulted by `routeFind`
+   *  before falling back to `FindInPage`. Return true when handled. */
+  pageFind: (() => boolean) | null;
   /** ⌘B / ⌥⌘B: the page's list pane / Detail pane toggle, when it has one
    *  (lib/components/side/pageNav.svelte.ts sets these). */
   listPaneToggle: () => (() => void) | null;
@@ -62,6 +65,7 @@ export const keyContext: {
   openFind: null,
   barFocused: false,
   pageChords: null,
+  pageFind: null,
   listPaneToggle: () => null,
   detailPaneToggle: () => null,
 };
@@ -167,6 +171,7 @@ export function routeFind(fallback: () => void): void {
       return;
     }
   }
+  if (keyContext.pageFind?.()) return;
   fallback();
 }
 
@@ -298,6 +303,7 @@ export function installKeyMap(dispatch: KeyDispatcher): () => void {
 
     // ⌃Tab cycling (ctrl specifically, also when meta absent; shift = previous).
     if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') {
+      if (!term && keyContext.pageChords?.(e)) return;
       e.preventDefault();
       dispatch(e.shiftKey ? 'prevTab' : 'nextTab', e);
       return;
@@ -329,6 +335,7 @@ export function installKeyMap(dispatch: KeyDispatcher): () => void {
     if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.key >= '1' && e.key <= '9') {
       // Inside the floating bar ⌃1–⌃4 pick a space (the bar's own handler).
       if (keyContext.barFocused && e.key <= '4') return;
+      if (!term && keyContext.pageChords?.(e)) return;
       e.preventDefault();
       dispatch('jumpSession', e, Number(e.key));
       return;
@@ -565,6 +572,7 @@ export const KEYMAP: ShortcutGroup[] = [
       { keys: '⌘U / ⌘⇧U', label: 'Update all installed agent CLIs (asks first; not in a text field)' },
       { keys: '⌘⇧S', label: 'Take a snip: capture a screen region and annotate it' },
       { keys: '⌘⇧B', label: 'Broadcast a message to your sessions' },
+      { keys: '⌘⇧A', label: 'Open the cross-workspace triage bar (approvals and waiting sessions)' },
     ],
   },
   {
@@ -590,6 +598,7 @@ export const KEYMAP: ShortcutGroup[] = [
       { keys: '⌃⇥ / ⌃⇧⇥', label: 'Next / previous tab' },
       { keys: '⌘] / ⌘[', label: 'Next / previous session (not in a code editor)' },
       { keys: '⌃1…⌃9', label: 'Jump to session tab 1–9' },
+      { keys: '⌥⌘N', label: 'Jump to the next session that needs you' },
       { keys: '← / →', label: 'Move between tabs when a tab has focus (Home / End for the first / last)' },
       { keys: '⌥⇧← / ⌥⇧→', label: 'Move the focused tab left / right (also in the tab\'s right-click menu)' },
       { keys: '⌫', label: 'Close the focused tab' },

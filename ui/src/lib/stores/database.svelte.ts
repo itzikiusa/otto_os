@@ -807,6 +807,7 @@ export class DatabaseStore {
 
   // ── Schema tree + object search + builder catalog (./database/schemaTree.svelte.ts)
   refreshSchema(): Promise<void> { return this.tree.refreshSchema(); }
+  refreshNode(node: SchemaNode): Promise<void> { return this.tree.refreshNode(node); }
   isExpanded(nodeId: string): boolean { return this.tree.isExpanded(nodeId); }
   childrenOf(nodeId: string): SchemaNode[] | undefined { return this.tree.childrenOf(nodeId); }
   isLoadingNode(nodeId: string): boolean { return this.tree.isLoadingNode(nodeId); }

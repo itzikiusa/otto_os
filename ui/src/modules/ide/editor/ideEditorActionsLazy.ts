@@ -44,6 +44,8 @@ export function openIdeTabContextMenu(
 ): void {
   const tabDirty = tab.dirty ?? (tab.content !== tab.savedContent);
   const pinned = isIdeTabPinned(tab);
+  const tabIdx = ide.tabs.findIndex((t) => t.path === tab.path);
+  const hasTabsToRight = tabIdx >= 0 && tabIdx < ide.tabs.length - 1;
   const items: MenuItem[] = [
     {
       label: 'Save',
@@ -59,6 +61,7 @@ export function openIdeTabContextMenu(
     { separator: true },
     { label: 'Close', icon: 'x', disabled: pinned, action: () => void ide.closeTab(tab.path) },
     { label: 'Close others', disabled: ide.tabs.length <= 1, action: () => ide.closeOtherTabs(tab.path) },
+    { label: 'Close to the right', disabled: !hasTabsToRight, action: () => ide.closeTabsToRight(tab.path) },
     { label: 'Close unmodified', action: () => void closeUnmodifiedIdeTabs() },
     { label: 'Close all', action: () => void closeAllIdeTabs() },
     { separator: true },

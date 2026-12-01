@@ -39,6 +39,9 @@ export interface GraphSelectionHost {
   /** Focus the commit row for `sha` (null: the WIP row) once it renders. */
   focusRow(sha: string | null): void;
   isHeadCommit(c: CommitInfo): boolean;
+  /** Optional restored selection from GraphSnapshot. */
+  initialSelection?: { selectedSha?: string | null; wipSelected?: boolean };
+  onselectionchange?: (state: { selectedSha: string | null; wipSelected: boolean }) => void;
 }
 
 export type GraphSelection = ReturnType<typeof createGraphSelection>;
@@ -118,15 +121,25 @@ export function createGraphSelection(h: GraphSelectionHost) {
     else selectHead();
   }
 
-  // Landing: History opens on the work, so the detail pane is never an empty
-  // "select a commit": the WIP row with uncommitted changes, else the
-  // checked-out commit — only where the pane sits beside the graph, so a
-  // sheet never covers a tablet's page on arrival. A phone lands on its
-  // Branches list, or on a dirty tree's WIP sheet (the commit card first).
-  // Once per mount; a branch deep link or a reveal request then moves it.
+  // Restore selection from GraphSnapshot when remounting a cached repo, else land on work.
   let landed = false;
   $effect(() => {
     if (landed) return;
+    const init = h.initialSelection;
+    if (init && (init.wipSelected || init.selectedSha)) {
+      if (init.wipSelected) {
+        landed = true;
+        if (h.status.changes.length > 0) untrack(() => openWip());
+        return;
+      }
+      if (init.selectedSha) {
+        if (h.commitsLoading && !h.bySha.has(init.selectedSha)) return;
+        landed = true;
+        const c = h.bySha.get(init.selectedSha);
+        if (c) untrack(() => selectCommit(c));
+        return;
+      }
+    }
     const dirty = h.status.changes.length > 0;
     if (!dirty && (h.commitsLoading || h.commits.length === 0)) return;
     landed = true;
@@ -136,6 +149,10 @@ export function createGraphSelection(h: GraphSelectionHost) {
       if (dirty && (!h.compact || h.phone)) openWip();
       else if (!h.compact) selectHead();
     }));
+  });
+
+  $effect(() => {
+    h.onselectionchange?.({ selectedSha, wipSelected });
   });
 
   /** Select a commit (opens the detail, lights its spine). `deferDiff` holds the
@@ -295,21 +312,16 @@ export function createGraphSelection(h: GraphSelectionHost) {
     }
   }
 
-  // A panel with no prop path to the graph (blame gutter, file history) asks it
-  // to select a commit through `gitBridge`. `nonce` makes re-selecting the same
-  // sha re-fire; a sha outside this repo's loaded history is a no-op with a
-  // note, never a jump into the wrong repo's graph.
+  // A panel with no prop path to the graph (search bar, blame gutter, file
+  // history) asks it to select a commit through `gitBridge`. `revealSha` pages
+  // in older commits via `loadUntil(sha)` when they lie past the first 200.
   let focusSeen = 0;
   $effect(() => {
     const req = gitBridge.focus;
     if (!req || req.nonce === focusSeen) return;
     focusSeen = req.nonce;
     if (req.repoId !== h.repoId) return;
-    if (untrack(() => h.has(req.sha))) {
-      void revealSha(req.sha, req.sha.slice(0, 8));
-    } else {
-      toasts.info('Commit not in loaded history', req.sha.slice(0, 8));
-    }
+    void revealSha(req.sha, req.sha.slice(0, 8));
   });
 
   /** Branch row SINGLE-click: JUMP to the branch's tip in the graph — scroll it

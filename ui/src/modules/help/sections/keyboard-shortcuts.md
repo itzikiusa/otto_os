@@ -51,6 +51,7 @@ You can also press `?` anywhere outside a text field to open the shortcut sheet 
 | `⌘U` / `⌘⇧U` | Update all installed agent CLIs (asks first; not in a text field) |
 | `⌘⇧S` | Take a snip: capture a screen region and annotate it |
 | `⌘⇧B` | Broadcast a message to your sessions |
+| `⌘⇧A` | Open the cross-workspace triage bar (approvals and waiting sessions) |
 
 **Command bar**
 
@@ -76,6 +77,7 @@ You can also press `?` anywhere outside a text field to open the shortcut sheet 
 | `⌃⇥` / `⌃⇧⇥` | Next / previous tab |
 | `⌘]` / `⌘[` | Next / previous session (not in a code editor) |
 | `⌃1` – `⌃9` | Jump to session tab 1–9 |
+| `⌥⌘N` | Jump to the next session that needs you |
 | `←` / `→` | Move between tabs when a tab has focus (`Home` / `End` for the first / last) |
 | `⌥⇧←` / `⌥⇧→` | Move the focused tab left / right (also in the tab's right-click menu) |
 | `⌫` | Close the focused tab |

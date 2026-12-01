@@ -19,6 +19,8 @@
   import { ui } from '../../lib/stores/ui.svelte';
   import { ide, ideBasename, type IdeSearchItem } from './ideStore.svelte';
   import { pushIdeNavLocation } from './editor/ideEditorStoreBridge.svelte';
+  import { highlightMatchSegments } from './search/ideFindInPathModel';
+  import { ideFindInPath } from './search/ideFindInPathState.svelte';
   import { quickOpenRequest } from './search/ideQuickOpen.svelte';
   import {
     dropTextHitsShownAsSymbols,
@@ -51,13 +53,13 @@
 
   let tab = $state<QuickOpenTab>('all');
   let query = $state('');
-  let replacement = $state('');
-  let caseSensitive = $state(false);
-  let wholeWord = $state(false);
-  let regex = $state(false);
-  let fileGlob = $state('');
-  let scopeMode = $state<'project' | 'folder' | 'custom'>('project');
-  let customScopePath = $state('');
+  let replacement = $state(ideFindInPath.replacement);
+  let caseSensitive = $state(ideFindInPath.caseSensitive);
+  let wholeWord = $state(ideFindInPath.wholeWord);
+  let regex = $state(ideFindInPath.regex);
+  let fileGlob = $state(ideFindInPath.fileGlob);
+  let scopeMode = $state<'project' | 'folder' | 'custom'>(ideFindInPath.scopeMode);
+  let customScopePath = $state(ideFindInPath.customScopePath);
   let replaceOpen = $state(false);
   let replaceMode = $state<'preview' | 'apply' | null>(null);
   let selectedIdx = $state(0);
@@ -71,12 +73,41 @@
   let syncedReplaceMode = false;
   let syncedSeq = -1;
 
+  function loadFindInPathState(): void {
+    query = ideFindInPath.query;
+    replacement = ideFindInPath.replacement;
+    caseSensitive = ideFindInPath.caseSensitive;
+    wholeWord = ideFindInPath.wholeWord;
+    regex = ideFindInPath.regex;
+    fileGlob = ideFindInPath.fileGlob;
+    scopeMode = ideFindInPath.scopeMode;
+    customScopePath = ideFindInPath.customScopePath;
+    if (ideFindInPath.results.length > 0 && ideFindInPath.query) {
+      ide.searchResults = [...ideFindInPath.results];
+      ide.searchTruncated = ideFindInPath.truncated;
+    }
+  }
+
+  function persistFindInPathState(): void {
+    if (tab !== 'text') return;
+    ideFindInPath.query = query;
+    ideFindInPath.replacement = replacement;
+    ideFindInPath.caseSensitive = caseSensitive;
+    ideFindInPath.wholeWord = wholeWord;
+    ideFindInPath.regex = regex;
+    ideFindInPath.fileGlob = fileGlob;
+    ideFindInPath.scopeMode = scopeMode;
+    ideFindInPath.customScopePath = customScopePath;
+  }
+
   function hasActiveQuery(t: QuickOpenTab, q: string): boolean {
     return t === 'text' ? q.length > 0 : q.trim().length > 0;
   }
 
+  const focusedFilePath = $derived(ide.focusedPath ?? ide.activePath);
+
   const activeDirPath = $derived.by((): string => {
-    const p = ide.activePath;
+    const p = focusedFilePath;
     if (!p) return ide.target.root;
     const idx = p.lastIndexOf('/');
     return idx > 0 ? p.slice(0, idx) : ide.target.root;
@@ -91,6 +122,7 @@
   // A preview only describes the query, replacement and options it ran with.
   $effect(() => {
     void [query, replacement, caseSensitive, wholeWord, regex, fileGlob, effectiveScopePath];
+    persistFindInPathState();
     ide.replacePreview = null;
   });
 
@@ -114,17 +146,23 @@
         replaceOpen = nextReplace;
         syncedInitTab = nextInitTab;
         syncedReplaceMode = nextReplace;
-        // A request's starting query (`:` for Go to Line, '' for ⌘P / ⌘E) is taken once.
-        if (!wasOpen || seq !== syncedSeq) {
+        if (nextInitTab === 'text') {
+          if (ide.searchScopePath) ideFindInPath.applyScopeOverride(ide.searchScopePath);
+          loadFindInPathState();
+          syncedSeq = seq;
+        } else if (!wasOpen || seq !== syncedSeq) {
+          // A request's starting query (`:` for Go to Line, '' for ⌘P / ⌘E) is taken once.
           query = quickOpenRequest.query;
           quickOpenRequest.query = '';
           syncedSeq = seq;
         }
-        if (ide.searchScopePath) {
-          customScopePath = ide.searchScopePath;
-          scopeMode = 'custom';
-        } else if (!wasOpen) {
-          scopeMode = 'project';
+        if (nextInitTab !== 'text') {
+          if (ide.searchScopePath) {
+            customScopePath = ide.searchScopePath;
+            scopeMode = 'custom';
+          } else if (!wasOpen) {
+            scopeMode = 'project';
+          }
         }
         selectedIdx = 0;
         showAllRows = false;
@@ -132,8 +170,12 @@
         if (hasActiveQuery(tab, query) && tab !== 'actions') triggerSearch(0);
         queueMicrotask(() => {
           inputEl?.focus();
-          const end = inputEl?.value.length ?? 0;
-          inputEl?.setSelectionRange(end, end);
+          if (nextInitTab === 'text' && query.length > 0) {
+            inputEl?.select();
+          } else {
+            const end = inputEl?.value.length ?? 0;
+            inputEl?.setSelectionRange(end, end);
+          }
         });
       });
     }
@@ -163,7 +205,7 @@
       return out;
     }
     if (parsed.lineOnly) {
-      if (ide.activePath) out.push({ kind: 'line', line: parsed.line, col: parsed.col });
+      if (focusedFilePath) out.push({ kind: 'line', line: parsed.line, col: parsed.col });
       return out;
     }
     if ((tab === 'all' || tab === 'files') && !query.trim()) {
@@ -208,11 +250,19 @@
   function close(): void {
     if (ide.replaceLoading) return;
     if (debounceTimer) clearTimeout(debounceTimer);
+    persistFindInPathState();
     cancelWorkspaceSearch();
     ide.searchLoading = false;
     ide.searchReplaceMode = false;
     ide.searchScopePath = null;
     ide.searchEverywhereOpen = false;
+  }
+
+  function openInDock(): void {
+    persistFindInPathState();
+    ideFindInPath.recordResults(ide.searchResults, ide.searchTruncated);
+    close();
+    ide.openBottomTab('find');
   }
 
   function triggerSearch(delayMs = 120): void {
@@ -222,10 +272,17 @@
       cancelWorkspaceSearch();
       ide.searchLoading = false;
       ide.searchResults = [];
+      if (tab === 'text') ideFindInPath.recordResults([], false);
       return;
     }
     const mode = tab === 'all' ? 'all' : tab;
-    const run = () => void ide.searchWorkspace(effectiveQ, mode, buildSearchOpts());
+    const run = () => {
+      void ide.searchWorkspace(effectiveQ, mode, buildSearchOpts()).then(() => {
+        if (mode === 'text' && tab === 'text') {
+          ideFindInPath.recordResults(ide.searchResults, ide.searchTruncated);
+        }
+      });
+    };
     if (delayMs <= 0) run();
     else debounceTimer = setTimeout(run, delayMs);
   }
@@ -237,26 +294,27 @@
     triggerSearch(120);
   }
 
-  function activateRow(row: NavRow | undefined): void {
+  function activateRow(row: NavRow | undefined, opts: { inSplit?: boolean } = {}): void {
     if (!row) return;
     if (row.kind === 'line' && row.line === null) return;
+    const targetPath = focusedFilePath;
     close();
     if (row.kind === 'action') {
       if (!row.action.disabled?.(actionCtx)) row.action.run(actionCtx);
       return;
     }
-    if (ide.activePath) pushIdeNavLocation(ide.activePath, ide.cursorInfo.line, ide.cursorInfo.col);
+    if (targetPath) pushIdeNavLocation(targetPath, ide.cursorInfo.line, ide.cursorInfo.col);
     if (row.kind === 'line') {
-      if (ide.activePath && row.line) ide.jumpTo(ide.activePath, row.line, row.col ?? 1);
+      if (targetPath && row.line) ide.jumpTo(targetPath, row.line, row.col ?? 1);
       return;
     }
     if (row.kind === 'recent') {
-      void ide.openFile(row.path, { preview: false });
+      void ide.openFile(row.path, { preview: false, inSplit: opts.inSplit });
       return;
     }
     const jumpLn = parsed.line ?? row.item.line ?? undefined;
     const jumpCol = parsed.col ?? row.item.column ?? undefined;
-    void ide.openFile(row.item.path, { line: jumpLn, col: jumpCol, preview: false });
+    void ide.openFile(row.item.path, { line: jumpLn, col: jumpCol, preview: false, inSplit: opts.inSplit });
   }
 
   function scrollSelectedIntoView(): void {
@@ -280,7 +338,7 @@
       }
     } else if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      activateRow(visibleRows[selectedIdx]);
+      activateRow(visibleRows[selectedIdx], { inSplit: e.metaKey || e.ctrlKey || e.altKey });
     }
   }
 
@@ -363,10 +421,15 @@
       tabs={SEARCH_TABS}
       value={tab}
       onchange={(id) => {
+        persistFindInPathState();
         tab = id;
         selectedIdx = 0;
         showAllRows = false;
-        if (id !== 'text') replaceOpen = false;
+        if (id === 'text') {
+          loadFindInPathState();
+        } else {
+          replaceOpen = false;
+        }
         triggerSearch(0);
       }}
     />
@@ -396,6 +459,7 @@
           <button type="button" class="btn small ghost se-opt" aria-label="Whole word" title="Match whole word" aria-pressed={wholeWord} onclick={() => { wholeWord = !wholeWord; triggerSearch(0); }} data-testid="ide-se-word-btn">W</button>
           <button type="button" class="btn small ghost se-opt" aria-label="Regular expression" title="Use regular expression" aria-pressed={regex} onclick={() => { regex = !regex; triggerSearch(0); }} data-testid="ide-se-regex-btn">.*</button>
           <button type="button" class="btn small ghost" aria-pressed={replaceOpen} onclick={() => (replaceOpen = !replaceOpen)} data-testid="ide-se-replace-toggle">Replace…</button>
+          <button type="button" class="btn small ghost" disabled={query.length === 0} onclick={openInDock} title="Pin results in the bottom Find dock" data-testid="ide-se-open-dock">Open in Dock</button>
         </div>
       {/if}
     </div>
@@ -499,7 +563,7 @@
               tabindex="-1"
               aria-selected={idx === selectedIdx}
               onmouseenter={() => (selectedIdx = idx)}
-              onclick={() => activateRow(row)}
+              onclick={(e) => activateRow(row, { inSplit: e.metaKey || e.ctrlKey || e.altKey })}
               data-testid="ide-qo-row"
               data-kind={row.kind}
             >
@@ -520,12 +584,18 @@
                 <Icon name="step" size={13} />
                 <span class="se-hit-body" dir="ltr">
                   <span class="se-main">{row.line ? `Go to line ${row.line}${row.col ? `, column ${row.col}` : ''}` : 'Type a line number, or line:column'}</span>
-                  <span class="se-sub">{ide.activePath ? ide.relativePath(ide.activePath) : ''}</span>
+                  <span class="se-sub">{focusedFilePath ? ide.relativePath(focusedFilePath) : ''}</span>
                 </span>
               {:else}
+                {@const mainText = row.item.kind === 'file' ? ideBasename(row.item.path) : row.item.preview}
+                {@const hlQuery = tab === 'text' ? query : parsed.cleanQuery}
                 <Icon name={row.item.kind === 'file' ? 'file' : row.item.kind === 'symbol' ? 'function' : 'search'} size={13} />
                 <span class="se-hit-body" dir="ltr">
-                  <span class="se-main mono">{row.item.kind === 'file' ? ideBasename(row.item.path) : row.item.preview}</span>
+                  <span class="se-main mono">
+                    {#each highlightMatchSegments(mainText, hlQuery, { caseSensitive: tab === 'text' && caseSensitive, regex: tab === 'text' && regex, wholeWord: tab === 'text' && wholeWord }) as seg, si (si)}
+                      {#if seg.hit}<mark class="se-hl">{seg.text}</mark>{:else}{seg.text}{/if}
+                    {/each}
+                  </span>
                   <span class="se-sub">{ide.relativePath(row.item.path)}{row.item.line ? `:${row.item.line}` : ''}</span>
                 </span>
                 <Badge variant="outline" tone={row.item.kind === 'symbol' ? 'info' : 'neutral'} label={row.item.symbol_kind || row.item.kind} />
@@ -618,6 +688,7 @@
   .se-hit-inline { flex-direction: row; align-items: baseline; gap: var(--sp-3); }
   .se-name { flex-shrink: 0; max-inline-size: 70%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .se-main { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .se-hl { background: var(--warning-soft); color: var(--text); border-radius: var(--radius-s); padding-inline: 1px; }
   .se-sub { min-inline-size: 0; font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .se-kbd { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-dim); padding: var(--sp-1) var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-s); white-space: nowrap; }
 </style>

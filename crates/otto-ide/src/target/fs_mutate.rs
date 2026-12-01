@@ -54,7 +54,7 @@ pub(super) async fn mutate_local_fs_in_roots(
     let active_history = if history_opts.enabled { history } else { None };
     let retention_days = history_opts.retention_days;
 
-    match op {
+    let res: Result<IdeFsMutateResp> = match op {
         IdeFsMutateOp::Mkdir => {
             let (dir, _) = resolve_local_prospective_in_roots(
                 root,
@@ -261,7 +261,14 @@ pub(super) async fn mutate_local_fs_in_roots(
                 path: dst.to_string_lossy().into_owned(),
             })
         }
+    };
+    if res.is_ok() {
+        super::invalidate_file_index_cache(root);
+        for extra in additional_roots {
+            super::invalidate_file_index_cache(extra);
+        }
     }
+    res
 }
 
 /// Infer an idiomatic `package <name>\n` header when creating a new `.go` file

@@ -31,7 +31,8 @@
   import { ideCoverage } from './store/ideCoverage.svelte';
   import { isPythonFile, openPythonConsole } from './console/ideConsoleOpen';
   import { ideEditorDebugProps } from './editor/ideEditorDebugBridge';
-  import { computeSplitRatioFromKey } from './editor/ideEditorHelpers';
+  import { computeSplitRatioFromKey, fastIdeDocKind } from './editor/ideEditorHelpers';
+  import { resolvePaneJump } from './store/ideTabOrder';
   import { needsGitBaseRead, settledGitBaseDigest } from './editor/ideGitBaseDigest';
   import { subscribeIdeBufferEvictions, subscribeIdeFileSaved } from './store/ideBufferPerf';
   import IdeTabBar from './editor/IdeTabBar.svelte';
@@ -48,17 +49,8 @@
   let langAnalyzerMod = $state<typeof import('./editor/ideLangAnalyzer') | null>(null);
   let gutterHunksMod = $state<typeof import('./git/ideGutterHunks') | null>(null);
   let liveGit = $state<typeof IdeGitSingleton | null>(null);
-  function fastDocKind(filePath: string, language?: string): string {
-    const clean = filePath.split('?')[0].toLowerCase();
-    const base = clean.slice(clean.lastIndexOf('/') + 1);
-    const dot = base.lastIndexOf('.');
-    const ext = dot >= 0 ? base.slice(dot + 1) : '';
-    if (ext === 'ipynb' || language === 'notebook') return 'notebook';
-    if (ext === 'csv' || ext === 'tsv' || language === 'csv' || language === 'tsv') return 'csv';
-    if (ext === 'jsonl' || ext === 'ndjson' || language === 'jsonl') return 'jsonl';
-    if (ext === 'json' || ext === 'jsonc' || language === 'json') return 'json';
-    return langAnalyzerMod ? langAnalyzerMod.detectIdeDocKind(filePath, language) : 'other';
-  }
+  const fastDocKind = (filePath: string, language?: string): string =>
+    fastIdeDocKind(filePath, language, langAnalyzerMod?.detectIdeDocKind);
 
   // The subbar only renders with an open tab, whose editor already waits on the
   // histReady chunks above; warm it now so it lands in the same window. Until
@@ -82,14 +74,8 @@
   const IdeTouchDebugBarLazy = lazyComponent(() => import('./editor/IdeTouchDebugBar.svelte'));
 
   const SPLIT_RATIO_KEY = 'otto.ide.splitRatio.v1';
-  function readSavedSplitRatio(): number {
-    const v = Number(lsGet(SPLIT_RATIO_KEY) ?? '');
-    return Number.isFinite(v) && v >= 0.2 && v <= 0.8 ? v : 0.5;
-  }
-  function persistSplitRatio(next: number): void {
-    splitRatio = next;
-    lsSet(SPLIT_RATIO_KEY, next.toFixed(3));
-  }
+  const readSavedSplitRatio = (): number => { const v = Number(lsGet(SPLIT_RATIO_KEY) ?? ''); return Number.isFinite(v) && v >= 0.2 && v <= 0.8 ? v : 0.5; };
+  const persistSplitRatio = (next: number): void => { splitRatio = next; lsSet(SPLIT_RATIO_KEY, next.toFixed(3)); };
 
   type ExtendedEditorRef = IdeEditorHandle & {
     insertText?: (text: string) => void;
@@ -271,14 +257,9 @@
   });
 
   onDestroy(() => {
-    cancelSplitDrag?.();
-    cancelSplitDrag = null;
+    cancelSplitDrag?.(); cancelSplitDrag = null;
     for (const ctl of gitBaseCtlByPath.values()) ctl.abort();
-    gitBaseCtlByPath.clear();
-    flushAutoLocalHistorySnapshot();
-    unsubEvict();
-    unsubSaved();
-    disposeAllPooledLsp();
+    gitBaseCtlByPath.clear(); flushAutoLocalHistorySnapshot(); unsubEvict(); unsubSaved(); disposeAllPooledLsp();
   });
 
   const projectFolders = $derived(getIdeProjectFolders());
@@ -288,18 +269,18 @@
   const effectiveManifestMode = $derived(ide.activeTab ? (manifestModeByPath[ide.activeTab.path] ?? 'text') : 'text');
   const activeFileMeta = $derived(ide.activeTab ? classifyIdeFile(ide.activeTab, ide.target.root, projectFolders.slice(1)) : { external: false, sdkLabel: null });
   const effectiveViewMode = $derived.by((): 'table' | 'notebook' | 'text' => {
-    const t = ide.activeTab;
-    const layout = t ? idePreviewMode.layoutFor(t.path) : 'none';
-    if (layout === 'table') return 'table';
-    if (layout === 'notebook') return 'notebook';
-    return 'text';
+    const layout = ide.activeTab ? idePreviewMode.layoutFor(ide.activeTab.path) : 'none';
+    return layout === 'table' || layout === 'notebook' ? layout : 'text';
   });
-  const effectiveSymbols = $derived.by((): IdeSymbolNode[] => {
-    const t = ide.activeTab;
+  function symbolsForTab(t: IdeOpenTab | null): IdeSymbolNode[] {
     if (!t) return [];
-    if (ide.activeSymbols.length > 0) return ide.activeSymbols;
+    const lsp = ide.symbolsByPath[t.path];
+    if (lsp && lsp.length > 0) return lsp;
     return langAnalyzerMod ? langAnalyzerMod.extractInstantSymbols(t.path, t.language, t.content) : [];
-  });
+  }
+  const effectiveSymbols = $derived(symbolsForTab(ide.activeTab));
+  const focusedEditorRef = $derived(ide.focusedPane === 'split' && stagedSplitTab ? splitEditorRef : primaryEditorRef);
+  const focusedSymbols = $derived(ide.focusedPane === 'split' && stagedSplitTab ? symbolsForTab(stagedSplitTab) : effectiveSymbols);
   const activeJsonPath = $derived(
     activeDocKind === 'json' && ide.activeTab && langAnalyzerMod
       ? langAnalyzerMod.computeJsonPathAt(ide.activeTab.content, ide.cursorInfo.line, ide.cursorInfo.col)
@@ -377,17 +358,21 @@
     });
   }
 
-  function jumpAdjacentSymbol(delta: -1 | 1): void {
+  function jumpAdjacentSymbol(delta: -1 | 1, pane: 'primary' | 'split' = ide.focusedPane): void {
+    const isSplit = pane === 'split' && Boolean(stagedSplitTab);
+    const syms = isSplit ? symbolsForTab(stagedSplitTab) : effectiveSymbols;
+    const ref = isSplit ? splitEditorRef : primaryEditorRef;
+    const path = isSplit ? stagedSplitTab?.path : ide.activePath;
     const flat: IdeSymbolNode[] = [];
     const walk = (nodes: IdeSymbolNode[]) => { for (const n of nodes) { flat.push(n); if (n.children?.length) walk(n.children); } };
-    walk(effectiveSymbols);
-    if (!flat.length) return;
+    walk(syms);
+    if (!flat.length || !path) return;
     flat.sort((a, b) => a.line - b.line);
     const cur = ide.cursorInfo.line;
     const target = delta > 0 ? (flat.find((s) => s.line > cur) ?? flat[0]) : ([...flat].reverse().find((s) => s.line < cur) ?? flat[flat.length - 1]);
-    if (target && ide.activePath) {
-      pushIdeNavLocation(ide.activePath, cur, ide.cursorInfo.col);
-      primaryEditorRef?.goToLine(target.line, (target as IdeOutlineNode).column || 1);
+    if (target) {
+      pushIdeNavLocation(path, cur, ide.cursorInfo.col);
+      ref?.goToLine(target.line, (target as IdeOutlineNode).column || 1);
     }
   }
 
@@ -482,7 +467,7 @@
     {#if idePreviewMode.kindOf(activeTab.path) === 'markdown' && idePreviewMode.layoutFor(activeTab.path) !== 'only' && !activeTab.readOnly}<LazyMount lazy={IdeMarkdownBarLazy} what="the Markdown toolbar" variant="compact" />{/if}
 
     <div class="ide-panes" class:split-down={ide.splitDirection === 'down'} bind:this={panesEl}>
-      <div class="ide-pane {idePreviewMode.paneClass(stagedPrimaryTab?.path === activeTab.path ? stagedPrimaryTab : null)}" style:flex={ide.splitTab ? `0 0 calc(${(splitRatio * 100).toFixed(1)}% - 3px)` : '1 1 0%'}>
+      <div class="ide-pane {idePreviewMode.paneClass(stagedPrimaryTab?.path === activeTab.path ? stagedPrimaryTab : null)}" style:flex={ide.splitTab ? `0 0 calc(${(splitRatio * 100).toFixed(1)}% - 3px)` : '1 1 0%'} onfocusin={() => ide.setFocusedPane('primary')}>
         {#if activeTab.error || !stagedPrimaryTab}
           <LoadState what={activeTab.name} variant="panel" loading={activeTab.loading} error={activeTab.error} empty={!stagedPrimaryTab} onretry={() => void ide.openFile(activeTab.path)} />
         {:else if activeIsManifest && effectiveManifestMode === 'analyzer' && stagedPrimaryTab.path === activeTab.path}
@@ -542,9 +527,9 @@
             peerCursors={ide.peerCursors.filter((p) => p.path === pTab.path)}
             keymapPreset={ide.keymapPreset} onSave={() => void saveWithOptionalFormat(pTab.path)} onConsoleAction={isPythonFile(pTab.path) ? (sel) => openPythonConsole(sel.text) : null}
             fontLigatures={prefs.fontLigatures}
-            jumpToLine={ide.jumpRequest?.path === pTab.path ? { line: ide.jumpRequest.line, column: ide.jumpRequest.col, seq: ide.jumpRequest.seq } : null}
+            jumpToLine={resolvePaneJump(ide.jumpRequest, pTab.path, stagedSplitTab?.path ?? null, 'primary', ide.focusedPane)}
             onchange={(val) => { ide.updateBuffer(pTab.path, val); }}
-            onCursorChange={(info) => ide.updateCursor(pTab.path, { line: info.line, col: info.column, cursors: info.cursorCount, selections: info.selections })}
+            onCursorChange={(info) => { ide.setFocusedPane('primary'); ide.updateCursor(pTab.path, { line: info.line, col: info.column, cursors: info.cursorCount, selections: info.selections }); }}
             onDefinitionJump={(t) => void performIdeDive('definition', pTab.path, t, pTab.content)}
             onImplementationJump={(t) => void performIdeDive('implementation', pTab.path, t, pTab.content)}
             onFindUsages={(ctx) => void ide.findReferences(pTab.path, ctx.line, ctx.column, ctx.symbol)}
@@ -609,7 +594,7 @@
           data-testid="ide-editor-split-resizer"
         ></div>
 
-        <div class="ide-pane split-secondary" data-testid="ide-split-pane">
+        <div class="ide-pane split-secondary" class:pane-focused={ide.focusedPane === 'split'} data-testid="ide-split-pane" onfocusin={() => ide.setFocusedPane('split')}>
           <div class="split-head" dir="ltr">
             <span class="split-title">{ide.relativePath(splitTab.path)}</span>
             <button type="button" class="icon-btn" aria-label="Close split pane" title="Close split pane" onclick={() => ide.closeSplit()}><Icon name="x" size={12} /></button>
@@ -636,14 +621,19 @@
                 peerCursors={ide.peerCursors.filter((p) => p.path === sTab.path)}
                 keymapPreset={ide.keymapPreset} onSave={() => void saveWithOptionalFormat(sTab.path)} onConsoleAction={isPythonFile(sTab.path) ? (sel) => openPythonConsole(sel.text) : null}
                 fontLigatures={prefs.fontLigatures}
+                jumpToLine={resolvePaneJump(ide.jumpRequest, sTab.path, stagedPrimaryTab?.path ?? null, 'split', ide.focusedPane)}
                 onchange={(val) => { ide.updateBuffer(sTab.path, val); }}
-                onCursorChange={(info) => ide.updateCursor(sTab.path, { line: info.line, col: info.column, cursors: info.cursorCount, selections: info.selections })}
+                onCursorChange={(info) => { ide.setFocusedPane('split'); ide.updateCursor(sTab.path, { line: info.line, col: info.column, cursors: info.cursorCount, selections: info.selections }); }}
                 onDefinitionJump={(t) => void performIdeDive('definition', sTab.path, t, sTab.content)}
                 onImplementationJump={(t) => void performIdeDive('implementation', sTab.path, t, sTab.content)}
                 onFindUsages={(ctx) => void ide.findReferences(sTab.path, ctx.line, ctx.column, ctx.symbol)}
+                onFileStructure={() => { ide.setFocusedPane('split'); structureOpen = true; }}
+                onJumpSymbol={(delta) => jumpAdjacentSymbol(delta, 'split')}
                 onNavigateBack={() => void navigateIdeBack()}
                 onNavigateForward={() => void navigateIdeForward()}
                 onToggleBlame={() => toggleBlameFor(sTab.path)}
+                onPasteFromHistory={() => { ide.setFocusedPane('split'); clipboardModalOpen = true; }}
+                onOpenLocalHistory={() => { flushAutoLocalHistorySnapshot(sTab.path); window.dispatchEvent(new CustomEvent('otto:ide-open-compare', { detail: { mode: 'local-history', path: sTab.path } })); }}
                 onQuickFix={(ctx) => openIntentionPopoverAt(sTab.path, ctx.line, ctx.column, { x: ctx.clientX, y: ctx.clientY, symbol: ctx.symbol, refactor: ctx.refactor })}
                 onRenameSymbol={(ctx) => void ide.openRenameModal(sTab.path, ctx.line, ctx.column, ctx.symbol, ctx.newName)}
                 onFormat={() => void ide.formatActiveFile(sTab.path)}
@@ -709,8 +699,8 @@
   <LazyMount
     lazy={IdeClipboardHistoryModalLazy} what="clipboard history" quiet onerror={() => (clipboardModalOpen = false)}
     props={{
-      filePath: ide.activePath ?? '', readOnly: Boolean(!ide.activeTab || ide.activeTab.readOnly || !ide.canEditCollab),
-      onpaste: (txt: string) => { primaryEditorRef?.insertText?.(txt); }, onclose: () => (clipboardModalOpen = false),
+      filePath: ide.focusedPath ?? '', readOnly: Boolean(!ide.focusedTab || ide.focusedTab.readOnly || !ide.canEditCollab),
+      onpaste: (txt: string) => { focusedEditorRef?.insertText?.(txt); }, onclose: () => (clipboardModalOpen = false),
     }}
   />
 {/if}
@@ -750,11 +740,12 @@
   <LazyMount
     lazy={IdeFileStructureModalLazy} what="file structure" quiet onerror={() => (structureOpen = false)}
     props={{
-      open: structureOpen, fileName: ide.activeTab?.name ?? '', symbols: effectiveSymbols, currentLine: ide.cursorInfo.line,
+      open: structureOpen, fileName: ide.focusedTab?.name ?? '', symbols: focusedSymbols, currentLine: ide.cursorInfo.line,
       onjump: (line: number, col: number) => {
-        if (ide.activePath) pushIdeNavLocation(ide.activePath, ide.cursorInfo.line, ide.cursorInfo.col);
-        if ((effectiveViewMode === 'table' || effectiveViewMode === 'notebook') && ide.activePath) idePreviewMode.set(ide.activePath, 'source');
-        requestAnimationFrame(() => primaryEditorRef?.goToLine(line, col));
+        const target = ide.focusedPath;
+        if (target) pushIdeNavLocation(target, ide.cursorInfo.line, ide.cursorInfo.col);
+        if (ide.focusedPane !== 'split' && (effectiveViewMode === 'table' || effectiveViewMode === 'notebook') && target) idePreviewMode.set(target, 'source');
+        requestAnimationFrame(() => focusedEditorRef?.goToLine(line, col));
       },
       onclose: () => (structureOpen = false),
     }}
@@ -783,6 +774,7 @@
     block-size: 28px; flex-shrink: 0; background: var(--surface); border-block-end: 1px solid var(--border);
     font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-dim);
   }
+  .split-secondary.pane-focused .split-head { color: var(--text); box-shadow: inset 0 -2px 0 var(--accent-solid); }
   .split-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .split-body { flex: 1; min-block-size: 0; display: flex; flex-direction: column; }
   .ide-manifest-tabs {

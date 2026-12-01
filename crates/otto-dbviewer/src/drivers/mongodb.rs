@@ -60,6 +60,21 @@ pub struct MongoDriver {
     /// instead of each pulling its own ~2 MB `$sample` (DB-05).
     samples:
         crate::complete::SingleFlight<SampleKey, std::result::Result<CollectionSample, String>>,
+    /// Per-`cache_key` server version captured by `test`.
+    server_versions: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+
+impl MongoDriver {
+    fn record_version(&self, cfg: &ResolvedConfig, version: &str) {
+        let v = version.trim();
+        if v.is_empty() {
+            return;
+        }
+        self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cfg.cache_key(), v.to_string());
+    }
 }
 
 /// Key of a shared collection sample: `(cache_key, db, collection)`.
@@ -140,6 +155,9 @@ impl Driver for MongoDriver {
                     .await
                     .ok()
                     .and_then(|d| d.get_str("version").ok().map(str::to_string));
+                if let Some(ref v) = version {
+                    self.record_version(cfg, v);
+                }
                 Ok(TestResult {
                     ok: true,
                     latency_ms: Some(latency),
@@ -154,6 +172,14 @@ impl Driver for MongoDriver {
                 server_version: None,
             }),
         }
+    }
+
+    fn cached_server_version(&self, cfg: &ResolvedConfig) -> Option<String> {
+        self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cfg.cache_key())
+            .cloned()
     }
 
     async fn schema_root(&self, cfg: &ResolvedConfig) -> Result<Vec<SchemaNode>> {
@@ -736,6 +762,10 @@ impl Driver for MongoDriver {
         }
         self.completions.invalidate(cache_key);
         self.samples.invalidate_where(|(k, _, _)| k == cache_key);
+        self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(cache_key);
     }
 
     /// Drop clients unused for `idle` (DB-09). Only the cache's reference is

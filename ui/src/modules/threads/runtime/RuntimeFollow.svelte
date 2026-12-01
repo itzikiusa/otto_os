@@ -10,8 +10,10 @@
   import { untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { didScrollUpByUser, END_BAND, followAfterScroll, followPillText, unreadSince } from './follow';
+  import { runtimeViews } from './runtimeView.svelte';
 
   interface Props {
+    sessionId?: string;
     scroller: HTMLDivElement | null;
     /** The projection's last applied sequence: any change is new activity. */
     seq: number | undefined;
@@ -25,7 +27,7 @@
     /** Something waits on the person (attentionDock.ts `attentionPillText`). */
     needs?: string | null;
   }
-  let { scroller, seq, messageIds, firstRow = null, holdFrom = $bindable(null), needs = null }: Props = $props();
+  let { sessionId, scroller, seq, messageIds, firstRow = null, holdFrom = $bindable(null), needs = null }: Props = $props();
 
   /** Pinned to the end. Only the reader's own scroll lets go (follow.ts). */
   let atBottom = $state(true);
@@ -67,13 +69,20 @@
 
   $effect(() => {
     const el = scroller;
+    const sid = sessionId;
     if (!el) return;
-    el.dataset.atBottom = untrack(() => (atBottom ? '1' : '0'));
-    // If the thread already had rows rendered on mount (cached/shared projection),
-    // start on the newest line right away instead of flashing at scrollTop = 0.
-    if (untrack(() => atBottom) && el.scrollHeight > el.clientHeight) {
+    const saved = sid ? untrack(() => runtimeViews.getSavedScroll(sid)) : null;
+    if (saved !== null && el.scrollHeight > el.clientHeight) {
+      el.scrollTop = Math.min(saved, Math.max(0, el.scrollHeight - el.clientHeight));
+      const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+      atBottom = gap < END_BAND;
+      farUp = gap > el.clientHeight;
+    } else if (untrack(() => atBottom) && el.scrollHeight > el.clientHeight) {
+      // If the thread already had rows rendered on mount (cached/shared projection),
+      // start on the newest line right away instead of flashing at scrollTop = 0.
       el.scrollTop = el.scrollHeight;
     }
+    el.dataset.atBottom = untrack(() => (atBottom ? '1' : '0'));
     // The reader's input; a scroll within this window of it is theirs
     // (iOS momentum keeps scrolling after the finger lifts).
     let gestureAt = -Infinity;
@@ -92,6 +101,7 @@
       atBottom = followAfterScroll(atBottom, gap, performance.now() - gestureAt < 600, up);
       farUp = gap > el.clientHeight;
       if (gap < END_BAND) unseen = 0;
+      if (sid) runtimeViews.saveScroll(sid, el.scrollTop);
     };
     // Observe both `.rt-scroll` (viewport height changes when `.rt-dock` banners
     // mount/unmount) and `.rt-stream` (all streaming rows, images, and folds
@@ -119,6 +129,7 @@
     el.addEventListener('pointerdown', gesture, opts);
     el.addEventListener('keydown', keys);
     return () => {
+      if (sid) runtimeViews.saveScroll(sid, el.scrollTop);
       grown.disconnect();
       el.removeEventListener('scroll', onScroll);
       el.removeEventListener('wheel', gesture);

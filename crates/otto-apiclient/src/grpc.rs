@@ -332,19 +332,36 @@ pub struct GrpcInvokeReq {
     pub body: String,
     #[serde(default)]
     pub headers: Vec<KV>,
+    /// Optional per-request deadline in milliseconds (`0` or `None` uses
+    /// [`GRPC_CALL_TIMEOUT`]; clamped to [`GRPC_CALL_TIMEOUT_MAX`]).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
-/// Budget for one gRPC call (unary answer, or the whole server stream).
+/// Default budget for one gRPC call (unary answer, or the whole server stream).
 const GRPC_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Upper ceiling on caller-supplied `timeout_ms` (5 minutes).
+const GRPC_CALL_TIMEOUT_MAX: Duration = Duration::from_secs(300);
 /// Server-stream caps: messages kept, and their serialized JSON size.
 const GRPC_STREAM_MAX_MSGS: usize = 1000;
 const GRPC_STREAM_MAX_BYTES: usize = 5 * 1024 * 1024;
 
-fn deadline_status() -> Status {
-    Status::deadline_exceeded(format!(
-        "no response within {}s",
-        GRPC_CALL_TIMEOUT.as_secs()
-    ))
+pub fn effective_grpc_timeout(timeout_ms: Option<u64>) -> Duration {
+    timeout_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| Duration::from_millis(ms).min(GRPC_CALL_TIMEOUT_MAX))
+        .unwrap_or(GRPC_CALL_TIMEOUT)
+}
+
+fn deadline_status(timeout: Duration) -> Status {
+    let label = if timeout.as_millis() < 1000 {
+        format!("{}ms", timeout.as_millis())
+    } else if timeout.as_millis().is_multiple_of(1000) {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{:.1}s", timeout.as_secs_f64())
+    };
+    Status::deadline_exceeded(format!("no response within {label}"))
 }
 
 /// Bounded accumulator for server-streamed messages.
@@ -429,7 +446,8 @@ fn find_method(pool: &DescriptorPool, path: &str) -> Option<MethodDescriptor> {
 /// server on localhost is a first-class API-client use case) — honoured by
 /// reflection AND invoke alike.
 pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse, Error> {
-    let deadline = tokio::time::Instant::now() + GRPC_CALL_TIMEOUT;
+    let timeout = effective_grpc_timeout(req.timeout_ms);
+    let deadline = tokio::time::Instant::now() + timeout;
     // Descriptors come from the uploaded .proto, or from server reflection when
     // none was provided.
     let pool = tokio::time::timeout_at(deadline, async {
@@ -440,7 +458,7 @@ pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse
         }
     })
     .await
-    .map_err(|_| upstream(deadline_status().to_string()))??;
+    .map_err(|_| upstream(deadline_status(timeout).to_string()))??;
     let method = find_method(&pool, &req.method)
         .ok_or_else(|| invalid(format!("method not found: {}", req.method)))?;
     if method.is_client_streaming() {
@@ -471,7 +489,7 @@ pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse
     // from the channel cache (the reflection above dialled it already).
     let channel = tokio::time::timeout_at(deadline, cached_channel(&req.url, allow_local))
         .await
-        .map_err(|_| upstream(deadline_status().to_string()))??;
+        .map_err(|_| upstream(deadline_status(timeout).to_string()))??;
     trace.push(TraceStep {
         label: "Connected".into(),
         detail: req.url.clone(),
@@ -482,7 +500,7 @@ pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse
     let mut client = tonic::client::Grpc::new(channel);
     if let Err(e) = tokio::time::timeout_at(deadline, client.ready())
         .await
-        .map_err(|_| upstream(deadline_status().to_string()))?
+        .map_err(|_| upstream(deadline_status(timeout).to_string()))?
     {
         forget_channel(&req.url, allow_local);
         return Err(upstream(format!("not ready: {e}")));
@@ -491,6 +509,8 @@ pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse
     let path = PathAndQuery::from_str(&req.method)
         .map_err(|e| invalid(format!("bad method path: {e}")))?;
     let mut request = tonic::Request::new(request_msg);
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    request.set_timeout(remaining.max(Duration::from_millis(1)));
     for h in &req.headers {
         if h.key.trim().is_empty() || h.key.starts_with(':') {
             continue;
@@ -509,16 +529,16 @@ pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse
     let call_started = Instant::now();
 
     // Unary → one message; server-streaming → a JSON array of messages. The
-    // whole call is bounded by GRPC_CALL_TIMEOUT: a unary call that never
-    // answers fails DEADLINE_EXCEEDED; a long-lived (watch-style) stream is
-    // cut there — or at the message / byte cap — and returns what arrived,
-    // flagged `truncated`.
+    // whole call is bounded by `timeout` (`req.timeout_ms` or GRPC_CALL_TIMEOUT):
+    // a unary call that never answers fails DEADLINE_EXCEEDED; a long-lived
+    // (watch-style) stream is cut there — or at the message / byte cap — and
+    // returns what arrived, flagged `truncated`.
     let outcome: Result<(Vec<Value>, String, bool), Status> = if server_streaming {
         let sent =
             match tokio::time::timeout_at(deadline, client.server_streaming(request, path, codec))
                 .await
             {
-                Err(_) => Err(deadline_status()),
+                Err(_) => Err(deadline_status(timeout)),
                 Ok(sent) => sent,
             };
         match sent {
@@ -560,7 +580,7 @@ pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse
     } else {
         let sent = match tokio::time::timeout_at(deadline, client.unary(request, path, codec)).await
         {
-            Err(_) => Err(deadline_status()),
+            Err(_) => Err(deadline_status(timeout)),
             Ok(sent) => sent,
         };
         match sent {
@@ -643,6 +663,79 @@ pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse
                 content_type: Some("application/grpc+json".into()),
                 trace,
             })
+        }
+    }
+}
+
+/// Invoke a gRPC method and record the invocation in the workspace's API
+/// history via [`crate::engine::ApiClientCtx`] (best-effort, with secret
+/// scrubbing matching REST `execute_service`). Kept alongside [`invoke`] so
+/// existing callers stay backward-compatible.
+pub async fn invoke_and_record(
+    ctx: &dyn crate::engine::ApiClientCtx,
+    wid: &otto_core::Id,
+    http_headers: &http::HeaderMap,
+    req: GrpcInvokeReq,
+    allow_local: bool,
+    secrets: &[String],
+) -> Result<ApiResponse, Error> {
+    let url = crate::secrets::scrub_str(&req.url, secrets);
+    let method_path = req.method.clone();
+    let masked_headers = crate::secrets::mask_kv_rows(&json!(req.headers));
+    let request_snapshot = json!({
+        "transport": "grpc",
+        "method": "GRPC",
+        "grpc_method": method_path,
+        "url": url,
+        "headers": masked_headers,
+        "body": crate::secrets::scrub_str(&req.body, secrets),
+        "timeout_ms": req.timeout_ms,
+    });
+    let (source, session_id) = crate::engine::caller_source(http_headers);
+    let repo = ctx.repo();
+    match invoke(req, allow_local).await {
+        Ok(resp) => {
+            let mut stored_resp = serde_json::to_value(&resp).unwrap_or(Value::Null);
+            crate::secrets::scrub_response_json(&mut stored_resp, secrets);
+            crate::engine::record_history(
+                ctx,
+                &repo,
+                otto_state::NewApiHistory {
+                    workspace_id: wid.clone(),
+                    method: "GRPC".into(),
+                    url: format!("{url}{method_path}"),
+                    status: Some(resp.status as i64),
+                    duration_ms: Some(resp.duration_ms),
+                    request: request_snapshot,
+                    response: stored_resp,
+                },
+                &source,
+                session_id,
+                None,
+            )
+            .await;
+            Ok(resp)
+        }
+        Err(err) => {
+            let err_text = crate::secrets::scrub_str(&err.to_string(), secrets);
+            crate::engine::record_history(
+                ctx,
+                &repo,
+                otto_state::NewApiHistory {
+                    workspace_id: wid.clone(),
+                    method: "GRPC".into(),
+                    url: format!("{url}{method_path}"),
+                    status: None,
+                    duration_ms: None,
+                    request: request_snapshot,
+                    response: json!({ "error": err_text }),
+                },
+                &source,
+                session_id,
+                None,
+            )
+            .await;
+            Err(err)
         }
     }
 }
@@ -1410,5 +1503,49 @@ mod tests {
         );
         forget_channel(&url, true);
         server.abort();
+    }
+
+    #[test]
+    fn effective_grpc_timeout_respects_bounds_and_default() {
+        assert_eq!(effective_grpc_timeout(None), GRPC_CALL_TIMEOUT);
+        assert_eq!(effective_grpc_timeout(Some(0)), GRPC_CALL_TIMEOUT);
+        assert_eq!(
+            effective_grpc_timeout(Some(250)),
+            Duration::from_millis(250)
+        );
+        assert_eq!(effective_grpc_timeout(Some(999_999)), GRPC_CALL_TIMEOUT_MAX);
+    }
+
+    #[tokio::test]
+    async fn invoke_respects_custom_timeout_ms_on_stalled_server() {
+        let (url, server) = reflection_peer(None, 0).await;
+        let started = Instant::now();
+        let resp = invoke(
+            GrpcInvokeReq {
+                url: url.clone(),
+                proto: SAMPLE.to_string(),
+                method: "/demo.Greeter/SayHello".into(),
+                body: r#"{"name":"otto","count":1}"#.into(),
+                headers: vec![],
+                timeout_ms: Some(150),
+            },
+            true,
+        )
+        .await
+        .expect("gRPC deadline exceeded returns ApiResponse with status 500");
+        server.abort();
+        forget_channel(&url, true);
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "invoke must stop near timeout_ms=150ms, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(resp.status, 500);
+        assert!(
+            resp.body.contains("DeadlineExceeded"),
+            "expected DeadlineExceeded body, got {}",
+            resp.body
+        );
     }
 }

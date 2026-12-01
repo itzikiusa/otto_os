@@ -90,8 +90,9 @@ test('in RTL ⌥⇧→ moves the tab toward the start of the strip', async () =>
 
 test('the tab menu offers Move left/right with the shortcut hints (structure)', () => {
   const s = src('git/GitTabs.svelte');
-  assert.match(s, /label: 'Move left', hint: '⌥⇧←'/);
-  assert.match(s, /label: 'Move right', hint: '⌥⇧→'/);
+  const menuSrc = `${s}\n${src('git/repoTabFit.ts')}`;
+  assert.match(menuSrc, /label: 'Move left', hint: '⌥⇧←'/);
+  assert.match(menuSrc, /label: 'Move right', hint: '⌥⇧→'/);
   assert.match(s, /oncontextmenu=\{\(e\) => tabMenu\(e, r\.id\)\}/);
 });
 

@@ -1,10 +1,5 @@
 <script lang="ts">
-  // One pull request in the PR workspace (GitHub, Bitbucket, GitLab — every
-  // action through the provider-neutral /repos/{id}/prs/* routes): the status
-  // in words with the ONE primary that follows it (Fix checks / Review /
-  // Merge), then two views — Conversation (a reading column + one details
-  // card) | Files. Paints from the SWR cache; re-read every couple of minutes,
-  // but a change only raises an "Updated" pill, never swaps content.
+  // One pull request in the PR workspace (provider-neutral /repos/{id}/prs/* routes).
   import { onDestroy, untrack, type Snippet } from 'svelte';
   import { onTabKey } from '../../lib/tabKeys';
   import { api, isAbortError } from '../../lib/api/client';
@@ -61,13 +56,9 @@
   interface Props {
     repoId: string;
     number: number;
-    /** Fresher PR data for the list pane (title/state/updated/head). */
     onloaded?: (pr: PrSummary) => void;
-    /** The view on show (the workspace shows its Files tree only beside Files). */
     onview?: (tab: PrTabId) => void;
-    /** Controls at the header's start (the workspace's pane toggles while it has no tab strip). */
     lead?: Snippet;
-    /** The details card, handed to the workspace's Detail pane (null on unmount). */
     ondetails?: (card: Snippet | null) => void;
   }
   let { repoId, number, onloaded, onview, lead, ondetails }: Props = $props();
@@ -76,24 +67,17 @@
   onDestroy(() => { disposed = true; });
 
   type Tab = PrTabId;
-  // The conversation (a reading column), its commits (the timeline) and its
-  // files, always in the strip; the AI review opens from the details card.
   const TABS: { id: Tab; label: string }[] = [
-    { id: 'summary', label: 'Conversation' },
-    { id: 'timeline', label: 'Commits' },
-    { id: 'code', label: 'Files' },
-    { id: 'review', label: 'AI review' },
+    { id: 'summary', label: 'Conversation' }, { id: 'timeline', label: 'Commits' },
+    { id: 'code', label: 'Files' }, { id: 'review', label: 'AI review' },
   ];
   const tabKey = (): string => `otto_pr_tab_${repoId}_${number}`;
   function savedTab(): Tab {
     try {
       const s = localStorage.getItem(tabKey());
-      // 'files' / 'commits' are the pre-redesign tab ids.
       if (s === 'files' || s === 'commits') return 'code';
       return TABS.some((t) => t.id === s) ? (s as Tab) : 'summary';
-    } catch {
-      return 'summary';
-    }
+    } catch { return 'summary'; }
   }
   let activeTab: Tab = $state(untrack(savedTab));
   $effect(() => onview?.(activeTab));
@@ -163,19 +147,31 @@
   // ── Loading ──────────────────────────────────────────────────────────────
   const reviewReconciler = createReviewReconciler();
   onDestroy(() => reviewReconciler.clear());
+  let diffFor = '';
+  let commitsFor = '';
   $effect(() => {
     const rid = repoId;
     const num = number;
     untrack(() => {
       reviewReconciler.resetFor(rid, num);
-      const hit = prDetailCache.get(prKey(rid, num));
+      diffFor = ''; commitsFor = ''; diff = null; diffHead = ''; diffAsked = ''; commits = null;
+      const key = prKey(rid, num);
+      const hit = prDetailCache.get(key);
       if (hit) pr = hit.value;
-      const ch = prCommitsCache.get(prKey(rid, num));
-      if (ch?.fresh) commits = ch.value;
-      void load(rid, num, !!hit);
-      void loadDiff(rid, num);
-      if (!ch?.fresh) void loadCommits(rid, num);
+      const ch = prCommitsCache.get(key);
+      if (ch?.fresh) { commits = ch.value; commitsFor = key; }
+      if (hit?.fresh) {
+        loading = false; prError = null;
+        notePrHead(rid, num, hit.value.head_sha ?? '');
+        onloaded?.(forRow(hit.value));
+      } else void load(rid, num, !!hit);
     });
+  });
+  // Defer diff/commits fetches until the user opens the Code / Timeline tab.
+  $effect(() => {
+    const rid = repoId; const num = number; const tab = activeTab; const key = prKey(rid, num);
+    if (tab === 'code' && diffFor !== key) { diffFor = key; untrack(() => void loadDiff(rid, num)); }
+    if (tab === 'timeline' && commitsFor !== key) { commitsFor = key; untrack(() => void loadCommits(rid, num)); }
   });
 
   async function load(rid: string, num: number, quiet = false, fresh = false): Promise<void> {

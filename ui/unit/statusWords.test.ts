@@ -7,7 +7,7 @@ test('every word has exactly one tone; Working and the calm words have none', ()
   for (const w of ['Approval', 'Question', 'Needs you', 'Limited', 'Needs sign-in']) assert.equal(wordTone(w), 'warning', w);
   for (const w of ['Failed', 'Can’t connect']) assert.equal(wordTone(w), 'danger', w);
   for (const w of ['Done', 'Connected']) assert.equal(wordTone(w), 'success', w);
-  for (const w of ['Working', 'Working 18s', 'Idle', 'Stopped', 'Not checked', null, '']) assert.equal(wordTone(w), '', String(w));
+  for (const w of ['Working', 'Working 18s', 'Idle', 'Stopped', 'Reachable', 'Not checked', null, '']) assert.equal(wordTone(w), '', String(w));
 });
 
 test('a session row always says a word: needs you, failed, limited, working, done, idle, stopped', () => {
@@ -31,9 +31,10 @@ test('the Threads sidebar word stays null for a calm row (it shows the time)', (
   assert.equal(statusWord('needs', { kinds: ['question', 'mcp_elicitation'] }), 'Question');
 });
 
-test('resources: Connected, Can’t connect, Needs sign-in, anything else Not checked', () => {
+test('resources: Connected, Reachable, Can’t connect, Needs sign-in, anything else Not checked', () => {
   assert.deepEqual(resourceWord('connected'), { word: 'Connected', tone: 'success' });
   assert.deepEqual(resourceWord('OK'), { word: 'Connected', tone: 'success' });
+  assert.deepEqual(resourceWord('reachable'), { word: 'Reachable', tone: '' });
   assert.deepEqual(resourceWord('unreachable'), { word: 'Can’t connect', tone: 'danger' });
   assert.deepEqual(resourceWord('unauthorized'), { word: 'Needs sign-in', tone: 'warning' });
   for (const raw of ['unknown', '', null, undefined, 'weird']) assert.deepEqual(resourceWord(raw), { word: 'Not checked', tone: '' });

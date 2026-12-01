@@ -28,6 +28,7 @@ use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 
 pub mod diagnose;
+mod mux;
 pub mod sftp;
 pub use diagnose::{diagnose as diagnose_ssh_stderr, diagnose_terminal_output, SshDiagnosis};
 pub use sftp::{SftpEntry, SftpParams, SftpSession};
@@ -124,7 +125,7 @@ pub fn valid_identity_file(path: &str) -> bool {
 
 impl SshTunnelConfig {
     /// The ProxyJump chain, when one is set (blank counts as unset).
-    fn jump(&self) -> Option<&str> {
+    pub(crate) fn jump(&self) -> Option<&str> {
         self.proxy_jump.as_deref().filter(|j| !j.trim().is_empty())
     }
 
@@ -164,11 +165,18 @@ impl SshTunnelConfig {
     }
 }
 
-/// A live SSH port-forward. The `ssh` child is killed on drop, tearing down the
-/// tunnel. The `child` is behind a `Mutex` so a shared, cached tunnel (held as
-/// `Arc<SshTunnel>`) can be liveness-probed via `&self`.
+enum TunnelBackend {
+    /// Standalone `ssh -N -L` or `ssh -N -D` child process.
+    Standalone(Mutex<Child>),
+    /// Local `-L` forward multiplexed over a shared private bastion ControlMaster.
+    Multiplexed(mux::MuxForward),
+}
+
+/// A live SSH port-forward. Dropping tears down the tunnel: either killing the
+/// standalone `ssh` child or cancelling the `-L` forward on its shared bastion
+/// ControlMaster. Safe to share behind `Arc<SshTunnel>` and probe via `&self`.
 pub struct SshTunnel {
-    child: Mutex<Child>,
+    backend: TunnelBackend,
     local_port: u16,
     /// Last line ssh wrote to stderr, kept by the drain task so a tunnel that
     /// dies mid-use still has a diagnostic to report. Empty until ssh says
@@ -184,16 +192,18 @@ impl SshTunnel {
         self.local_port
     }
 
-    /// Whether the underlying `ssh` child is still running (the forward is
-    /// usable). `try_wait()` returning `Ok(None)` means the process hasn't
-    /// exited yet — the tunnel is alive. Anything else (it exited, or the probe
-    /// failed) is treated as not-alive so the caller re-opens a fresh tunnel.
+    /// Whether the underlying tunnel is still usable: for a standalone forward
+    /// the `ssh` child hasn't exited; for a multiplexed forward its bastion
+    /// ControlMaster is still alive and its control socket is present.
     pub fn is_alive(&self) -> bool {
-        match self.child.lock() {
-            Ok(mut child) => matches!(child.try_wait(), Ok(None)),
-            // A poisoned lock means a prior holder panicked; treat as dead so we
-            // re-open rather than reuse an unknown-state tunnel.
-            Err(_) => false,
+        match &self.backend {
+            TunnelBackend::Standalone(child) => match child.lock() {
+                Ok(mut child) => matches!(child.try_wait(), Ok(None)),
+                // A poisoned lock means a prior holder panicked; treat as dead so we
+                // re-open rather than reuse an unknown-state tunnel.
+                Err(_) => false,
+            },
+            TunnelBackend::Multiplexed(fwd) => fwd.is_alive(),
         }
     }
 
@@ -209,10 +219,12 @@ impl SshTunnel {
     }
 
     /// Open a local port-forward (`ssh -L`) from an ephemeral local port to
-    /// `remote_host:remote_port` through the SSH server in `cfg`. Returns once
-    /// the local port accepts a TCP connection (or errors after ~12s). A lost
-    /// bind race on the reserved port (another process grabbed it between
-    /// reserve and ssh's bind) is retried on a fresh port.
+    /// `remote_host:remote_port` through the SSH server in `cfg`.
+    ///
+    /// First attempts to attach `-L` to Otto's private bastion-scoped
+    /// ControlMaster pool (`-O forward`, ~10–30 ms on a warm bastion). If the
+    /// bastion refuses multiplexing or control startup fails, falls back
+    /// transparently to a standalone `ssh -N -L` process.
     pub async fn open(
         cfg: &SshTunnelConfig,
         remote_host: &str,
@@ -224,10 +236,44 @@ impl SshTunnel {
                 "ssh tunnel remote host '{remote_host}' is not a valid hostname or IP address"
             )));
         }
-        let launch = Self::launch_with_retry(|local_port| {
-            local_forward_args(cfg, local_port, remote_host, remote_port)
-        });
+        let launch =
+            Self::open_local_via_pool(mux::MuxPool::global(), cfg, remote_host, remote_port, "ssh");
         otto_telemetry::context::measure_result("ssh.tunnel.open", launch).await
+    }
+
+    async fn open_local_via_pool(
+        pool: &mux::MuxPool,
+        cfg: &SshTunnelConfig,
+        remote_host: &str,
+        remote_port: u16,
+        program: &str,
+    ) -> Result<SshTunnel> {
+        match pool.open_local(cfg, remote_host, remote_port).await {
+            Ok((fwd, local_port)) => {
+                let last_stderr = fwd.last_stderr();
+                return Ok(SshTunnel {
+                    backend: TunnelBackend::Multiplexed(fwd),
+                    local_port,
+                    last_stderr,
+                });
+            }
+            Err(err) => {
+                // If the master itself timed out (unreachable/hung bastion),
+                // don't burn another 12 s on a second doomed handshake.
+                if err.to_string().contains("did not become ready") {
+                    return Err(err);
+                }
+                tracing::debug!(
+                    target: "otto_ssh",
+                    host = %cfg.host,
+                    "bastion ControlMaster unavailable ({err}); falling back to standalone ssh -L"
+                );
+            }
+        }
+        Self::launch_program_with_retry(program, |local_port| {
+            local_forward_args(cfg, local_port, remote_host, remote_port)
+        })
+        .await
     }
 
     /// Open a dynamic SOCKS5 forward (`ssh -D`) on an ephemeral local port
@@ -244,11 +290,18 @@ impl SshTunnel {
     /// bind race for the reserved port — the one failure mode where trying
     /// again genuinely helps. Auth/network errors surface on the first attempt.
     async fn launch_with_retry(build_args: impl Fn(u16) -> Vec<String>) -> Result<SshTunnel> {
+        Self::launch_program_with_retry("ssh", build_args).await
+    }
+
+    async fn launch_program_with_retry(
+        program: &str,
+        build_args: impl Fn(u16) -> Vec<String>,
+    ) -> Result<SshTunnel> {
         const ATTEMPTS: usize = 3;
         let mut last_err = None;
         for _ in 0..ATTEMPTS {
             let local_port = free_local_port().await?;
-            match Self::launch(build_args(local_port), local_port).await {
+            match Self::launch_program(program, build_args(local_port), local_port).await {
                 Ok(t) => return Ok(t),
                 Err(e) => {
                     let msg = e.to_string().to_ascii_lowercase();
@@ -277,8 +330,12 @@ impl SshTunnel {
     /// `ExitOnForwardFailure`), so once the line arrives the listener is ssh's
     /// and already accepting connections — waking immediately via [`StderrTap`]
     /// avoids both a polling delay and a redundant dummy TCP connect.
-    async fn launch(args: Vec<String>, local_port: u16) -> Result<SshTunnel> {
-        let mut cmd = Command::new("ssh");
+    async fn launch_program(
+        program: &str,
+        args: Vec<String>,
+        local_port: u16,
+    ) -> Result<SshTunnel> {
+        let mut cmd = Command::new(program);
         cmd.args(&args);
         Self::launch_command(cmd, local_port, Duration::from_secs(12)).await
     }
@@ -327,7 +384,7 @@ impl SshTunnel {
                 return Err(tap.exit_error(&format!("exited early ({status})")).await);
             }
             return Ok(SshTunnel {
-                child: Mutex::new(child),
+                backend: TunnelBackend::Standalone(Mutex::new(child)),
                 local_port,
                 last_stderr: tap.last,
             });
@@ -360,13 +417,20 @@ fn is_forward_ready_line(line: &str, port: u16) -> bool {
     ))
 }
 
+/// True for ssh's debug1 line announcing a ControlMaster has entered its
+/// multiplexed session loop after binding its control socket.
+fn is_master_ready_line(line: &str) -> bool {
+    line.contains("Entering interactive session.")
+        || line.contains("setting up multiplex master socket")
+}
+
 /// ssh's stderr, read line by line from spawn on. Keeps the non-debug text for
 /// the early-exit diagnosis (bounded), the last non-debug line for a death
 /// report, and signals `ready_rx` immediately on the forward's readiness line.
-struct StderrTap {
+pub(crate) struct StderrTap {
     ready_rx: tokio::sync::watch::Receiver<bool>,
     text: std::sync::Arc<Mutex<String>>,
-    last: std::sync::Arc<Mutex<String>>,
+    pub(crate) last: std::sync::Arc<Mutex<String>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -376,6 +440,17 @@ const STDERR_KEEP: usize = 16 * 1024;
 
 impl StderrTap {
     fn spawn(err: Option<tokio::process::ChildStderr>, port: u16) -> StderrTap {
+        Self::spawn_matching(err, move |line| is_forward_ready_line(line, port))
+    }
+
+    pub(crate) fn spawn_master(err: Option<tokio::process::ChildStderr>) -> StderrTap {
+        Self::spawn_matching(err, is_master_ready_line)
+    }
+
+    fn spawn_matching(
+        err: Option<tokio::process::ChildStderr>,
+        is_ready: impl Fn(&str) -> bool + Send + 'static,
+    ) -> StderrTap {
         let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
         let text = std::sync::Arc::new(Mutex::new(String::new()));
         let last = std::sync::Arc::new(Mutex::new(String::new()));
@@ -389,7 +464,7 @@ impl StderrTap {
                     if line.is_empty() {
                         continue;
                     }
-                    if is_forward_ready_line(&line, port) {
+                    if is_ready(&line) {
                         ready_tx.send_replace(true);
                     }
                     if line.starts_with("debug") {
@@ -422,9 +497,9 @@ impl StderrTap {
         *self.ready_rx.borrow()
     }
 
-    /// Wait until ssh emits the forward-ready line (`true`) or stderr closes
+    /// Wait until ssh emits the readiness line (`true`) or stderr closes
     /// before it ever does (`false`).
-    async fn wait_ready(&mut self) -> bool {
+    pub(crate) async fn wait_ready(&mut self) -> bool {
         self.ready_rx.wait_for(|&r| r).await.is_ok()
     }
 
@@ -433,7 +508,7 @@ impl StderrTap {
     /// ([`diagnose::diagnose`]), else `fallback`. Waiting for stderr's end is
     /// bounded — a grandchild (ProxyCommand) can keep the pipe open after ssh
     /// itself is gone.
-    async fn exit_error(&mut self, fallback: &str) -> Error {
+    pub(crate) async fn exit_error(&mut self, fallback: &str) -> Error {
         if let Some(task) = self.task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         }
@@ -450,9 +525,12 @@ impl StderrTap {
 impl Drop for SshTunnel {
     fn drop(&mut self) {
         // `&mut self` gives us exclusive access; `get_mut` avoids needing to
-        // handle lock poisoning here.
-        if let Ok(child) = self.child.get_mut() {
-            let _ = child.start_kill();
+        // handle lock poisoning here. For `Multiplexed`, `MuxForward`'s own
+        // `Drop` sends `-O cancel -L ...` and decrements the master refcount.
+        if let TunnelBackend::Standalone(child) = &mut self.backend {
+            if let Ok(child) = child.get_mut() {
+                let _ = child.start_kill();
+            }
         }
     }
 }
@@ -556,7 +634,7 @@ fn local_forward_args(
 /// bracketed (`[fd00::5]`), or its colons are read as field separators and the
 /// forward points at the wrong host/port. Already-bracketed and non-IPv6 hosts
 /// pass through unchanged.
-fn forward_host(host: &str) -> String {
+pub(crate) fn forward_host(host: &str) -> String {
     if host.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{host}]")
     } else {
@@ -576,7 +654,7 @@ fn socks_forward_args(cfg: &SshTunnelConfig, local_port: u16) -> Vec<String> {
 
 /// `user@host`, or a bare `host` when no user is set so ssh's own resolution
 /// (`~/.ssh/config` `User`, else the local login name) applies.
-fn ssh_target(cfg: &SshTunnelConfig) -> String {
+pub(crate) fn ssh_target(cfg: &SshTunnelConfig) -> String {
     if cfg.user.is_empty() {
         cfg.host.clone()
     } else {
@@ -887,5 +965,245 @@ mod tests {
             .err()
             .expect("invalid remote_host must fail");
         assert!(matches!(err, Error::Invalid(_)));
+    }
+
+    #[test]
+    fn bastion_key_and_mux_socket_path_respect_sun_path_limit_and_permissions() {
+        let c1 = cfg();
+        let mut c2 = cfg();
+        c2.proxy_jump = Some("jump.example.com".into());
+        let k1 = mux::BastionKey::from_config(&c1);
+        let k2 = mux::BastionKey::from_config(&c2);
+        assert_ne!(k1, k2);
+        assert_ne!(k1.short_hash(), k2.short_hash());
+        assert_eq!(k1.short_hash().len(), 16);
+
+        let dir = mux::ensure_mux_dir(None).expect("create mux dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "mux dir must be 0700");
+        }
+        let sample_sock = dir.join(format!("{}-9999.s", k1.short_hash()));
+        assert!(
+            sample_sock.as_os_str().len() < 104,
+            "socket path {} must stay under macOS 104-byte sun_path limit",
+            sample_sock.display()
+        );
+
+        let margs = mux::master_args(&c1, &sample_sock);
+        assert!(margs.iter().any(|a| a == "-M"));
+        assert!(margs.iter().any(|a| a == "-N"));
+        assert!(margs.iter().any(|a| a == "ControlPersist=no"));
+        let s_idx = margs.iter().position(|a| a == "-S").unwrap();
+        assert_eq!(margs[s_idx + 1], sample_sock.to_string_lossy());
+    }
+
+    /// Write a mock executable `ssh` script in a unique temp dir for deterministic
+    /// ControlMaster pool tests (no network, no real ssh).
+    fn write_mock_ssh(dir: &std::path::Path, script: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("mock-ssh.sh");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn mux_pool_shares_single_flight_master_reuses_forwards_and_reaps_cleanly() {
+        let base = std::env::temp_dir().join(format!(
+            "omux-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let log_path = base.join("events.log");
+        let sock_dir = base.join("s");
+        let script = format!(
+            r#"#!/bin/sh
+LOG="{}"
+IS_MASTER=0
+CTL_OP=""
+SOCK=""
+FWD=""
+PREV=""
+for arg in "$@"; do
+  if [ "$arg" = "-M" ]; then IS_MASTER=1; fi
+  if [ "$PREV" = "-O" ]; then CTL_OP="$arg"; fi
+  if [ "$PREV" = "-S" ]; then SOCK="$arg"; fi
+  if [ "$PREV" = "-L" ]; then FWD="$arg"; fi
+  PREV="$arg"
+done
+if [ "$IS_MASTER" = "1" ]; then
+  echo "MASTER_START $SOCK" >> "$LOG"
+  sleep 0.03
+  touch "$SOCK"
+  echo "debug1: Entering interactive session." >&2
+  exec sleep 30
+fi
+if [ "$CTL_OP" = "forward" ]; then
+  echo "FORWARD $SOCK $FWD" >> "$LOG"
+  [ -e "$SOCK" ] || exit 255
+  exit 0
+fi
+if [ "$CTL_OP" = "cancel" ]; then
+  echo "CANCEL $SOCK $FWD" >> "$LOG"
+  exit 0
+fi
+if [ "$CTL_OP" = "exit" ]; then
+  echo "EXIT $SOCK" >> "$LOG"
+  rm -f "$SOCK"
+  exit 0
+fi
+exit 255
+"#,
+            log_path.display()
+        );
+        let mock_ssh = write_mock_ssh(&base, &script);
+        let pool = mux::MuxPool::for_tests(
+            mock_ssh.clone(),
+            sock_dir,
+            Duration::from_millis(40),
+            Duration::from_secs(5),
+        );
+        let c = cfg();
+
+        // 4 concurrent opens on the same bastion must share ONE master (single-flight).
+        let mut tasks = Vec::new();
+        for i in 0..4u16 {
+            let pool = std::sync::Arc::clone(&pool);
+            let c = c.clone();
+            let prog = mock_ssh.to_string_lossy().into_owned();
+            tasks.push(tokio::spawn(async move {
+                SshTunnel::open_local_via_pool(&pool, &c, "db.internal", 3306 + i, &prog)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut tunnels = Vec::new();
+        for t in tasks {
+            let tun = t.await.unwrap();
+            assert!(tun.is_alive());
+            tunnels.push(tun);
+        }
+
+        // Sequential 5th open reuses the warm master.
+        let t5 = SshTunnel::open_local_via_pool(
+            &pool,
+            &c,
+            "db2.internal",
+            5432,
+            &mock_ssh.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        assert!(t5.is_alive());
+        tunnels.push(t5);
+
+        let log_now = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            log_now
+                .lines()
+                .filter(|l| l.starts_with("MASTER_START "))
+                .count(),
+            1,
+            "all 5 tunnels must share 1 bastion master: {log_now}"
+        );
+        assert_eq!(
+            log_now
+                .lines()
+                .filter(|l| l.starts_with("FORWARD "))
+                .count(),
+            5,
+            "each tunnel attaches via -O forward: {log_now}"
+        );
+
+        // Dropping all tunnels sends -O cancel for every forward.
+        drop(tunnels);
+        for _ in 0..40 {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if log.lines().filter(|l| l.starts_with("CANCEL ")).count() == 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let log_after_drop = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            log_after_drop
+                .lines()
+                .filter(|l| l.starts_with("CANCEL "))
+                .count(),
+            5,
+            "dropping each multiplexed tunnel must run -O cancel: {log_after_drop}"
+        );
+
+        // Once idle past idle_ttl, reap_idle shuts down the master with -O exit.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let reaped = pool.reap_idle().await;
+        assert_eq!(reaped, 1);
+        let log_final = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            log_final.lines().filter(|l| l.starts_with("EXIT ")).count(),
+            1,
+            "idle master must be cleanly shut down with -O exit: {log_final}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn mux_failure_falls_back_gracefully_to_standalone_local_forward() {
+        let base = std::env::temp_dir().join(format!(
+            "omux-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let sock_dir = base.join("s");
+        // Mock ssh that refuses -M (restrictive bastion) but succeeds on standalone -L.
+        let script = r#"#!/bin/sh
+PREV=""
+LOCAL_PORT=""
+for arg in "$@"; do
+  if [ "$arg" = "-M" ]; then
+    echo "ControlMaster disabled on this host" >&2
+    exit 255
+  fi
+  if [ "$PREV" = "-L" ]; then
+    # 127.0.0.1:<local>:<remote>:<port>
+    LOCAL_PORT=$(echo "$arg" | cut -d: -f2)
+  fi
+  PREV="$arg"
+done
+echo "debug1: Local forwarding listening on 127.0.0.1 port ${LOCAL_PORT}." >&2
+exec sleep 30
+"#;
+        let mock_ssh = write_mock_ssh(&base, script);
+        let pool = mux::MuxPool::for_tests(
+            mock_ssh.clone(),
+            sock_dir,
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+        );
+        let tunnel = SshTunnel::open_local_via_pool(
+            &pool,
+            &cfg(),
+            "db.internal",
+            3306,
+            &mock_ssh.to_string_lossy(),
+        )
+        .await
+        .expect("mux rejection must transparently fall back to standalone ssh -N -L");
+        assert!(tunnel.is_alive());
+        assert!(matches!(tunnel.backend, TunnelBackend::Standalone(_)));
+        drop(tunnel);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

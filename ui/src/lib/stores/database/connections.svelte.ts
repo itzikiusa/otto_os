@@ -287,6 +287,7 @@ export class DbConnectionsStore {
     // Selecting a DB tab always returns focus to the DB workbench pane, even when
     // the same connection was already selected behind a Kafka/SSH pane.
     this.db.activePane = null;
+    connectionList.stampOpened(id);
     if (id === this.db.selectedConnId) return;
     this.ensureKeepAlive();
     this.captureSnapshot();
@@ -353,7 +354,8 @@ export class DbConnectionsStore {
     }
 
     if (this.db.openConnIds.length === 0) {
-      // Nothing left open — clear the active working set.
+      // Nothing left open — stop keep-alive and clear the active working set.
+      this.stopKeepAlive();
       this.db.selectedConnId = null;
       this.db.capabilities = null;
       this.db.connView = null;
@@ -540,6 +542,7 @@ export class DbConnectionsStore {
   }
 
   private keepAlivePoller: Poller | null = null;
+  private keepAliveInFlight = false;
 
   /** Start the 4-minute keep-alive when enabled (paused while the app is
    *  hidden — pollWhileVisible runs one tick on return). Idempotent. */
@@ -562,28 +565,40 @@ export class DbConnectionsStore {
    *  two of them held both of the window's background slots, so every poll
    *  behind them waited. */
   async keepAliveTick(): Promise<void> {
-    if (!this.keepAlive || this.db.openConnIds.length === 0) return;
+    if (!this.keepAlive || this.keepAliveInFlight || this.db.openConnIds.length === 0) return;
     // Nobody here for half an hour: stop pinging (it ran every 4 min all
     // night). The next query re-dials; the tab shows the last known state.
     if (idleMs() > 30 * 60_000) return;
     const ids = this.db.openConnIds.filter((id) => this.db.connStatus.get(id)?.phase === 'ready');
-    await mapLimit(ids, 2, async (id) => {
-      const epoch = this.db.epochs.of(id);
-      try {
-        const res = await api.long.post<DbTestResult>(`${this.db.connBase(id)}/test`, {});
-        if (!this.db.epochs.live(id, epoch)) return;
-        if (!res.ok) {
-          this.setConnStatus(id, { phase: 'error', error: res.message || 'Connection lost' });
-        } else if (res.latency_ms != null) {
-          this.mergeConnStatus(id, { latencyMs: res.latency_ms });
+    if (ids.length === 0) return;
+    this.keepAliveInFlight = true;
+    try {
+      await mapLimit(ids, 2, async (id) => {
+        const epoch = this.db.epochs.of(id);
+        // Re-check liveness right before pinging — a tab may have closed or
+        // transitioned out of ready while waiting behind earlier pings.
+        if (!this.db.epochs.live(id, epoch) || this.db.connStatus.get(id)?.phase !== 'ready') return;
+        try {
+          const res = await api.long.post<DbTestResult>(`${this.db.connBase(id)}/test`, {});
+          if (!this.db.epochs.live(id, epoch)) return;
+          if (!res.ok) {
+            this.setConnStatus(id, { phase: 'error', error: res.message || 'Connection lost' });
+          } else if (res.latency_ms != null || res.server_version) {
+            this.mergeConnStatus(id, {
+              ...(res.latency_ms != null ? { latencyMs: res.latency_ms } : {}),
+              ...(res.server_version ? { serverVersion: res.server_version } : {}),
+            });
+          }
+        } catch (e) {
+          if (!this.db.epochs.live(id, epoch)) return;
+          // Daemon unreachable is the events client's banner, not a red dot on
+          // every connection; only a real API answer marks the connection.
+          if (e instanceof ApiError) this.setConnStatus(id, { phase: 'error', error: loadErrorText(e) });
         }
-      } catch (e) {
-        if (!this.db.epochs.live(id, epoch)) return;
-        // Daemon unreachable is the events client's banner, not a red dot on
-        // every connection; only a real API answer marks the connection.
-        if (e instanceof ApiError) this.setConnStatus(id, { phase: 'error', error: loadErrorText(e) });
-      }
-    });
+      });
+    } finally {
+      this.keepAliveInFlight = false;
+    }
   }
 
   /**
@@ -698,9 +713,6 @@ export class DbConnectionsStore {
     // page (reload / app restart) while the server kept executing it detached —
     // re-attach and recover the result instead of silently dropping it.
     this.db.runs.reattachPendingTabs();
-    // Best-effort health probe for the tab-strip chip (server version + latency).
-    // Fire-and-forget so it never blocks the first render; only when connected.
-    if (this.db.connStatus.get(id)?.phase === 'ready') void this.probeHealth(id);
   }
 
   private async loadCapabilities(id: Id): Promise<void> {
@@ -735,30 +747,6 @@ export class DbConnectionsStore {
   }
 
   /**
-   * Best-effort health probe for the tab-strip chip: pings `db/test` for the
-   * server version + latency and merges them into the connection's liveness
-   * WITHOUT touching `phase` (that's owned by the schema load). Silent on
-   * failure — the chip just shows what it has (the phase already reflects errors).
-   */
-  private async probeHealth(id: Id): Promise<void> {
-    const epoch = this.db.epochs.of(id);
-    try {
-      const started =
-        typeof performance !== 'undefined' ? performance.now() : Date.now();
-      const res = await api.post<DbTestResult>(`${this.db.connBase(id)}/test`, {});
-      // Closed mid-probe: the merge would resurrect the deleted status entry.
-      if (!res.ok || !this.db.epochs.live(id, epoch)) return;
-      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      this.mergeConnStatus(id, {
-        serverVersion: res.server_version ?? undefined,
-        latencyMs: res.latency_ms ?? Math.round(now - started),
-      });
-    } catch {
-      /* health chip is best-effort */
-    }
-  }
-
-  /**
    * Re-attempt a connection after a failure (or to re-probe): re-run capabilities
    * + schema only — NOT a full `loadConnectionFresh` — so the user's open query
    * tabs/editor are preserved. `loadSchemaRoot` flips connStatus connecting →
@@ -784,8 +772,21 @@ export class DbConnectionsStore {
     try {
       this.db.testResult = await api.post<DbTestResult>(`${this.db.connBase(id)}/test`, {});
       if (this.db.testResult.ok) {
+        if (this.db.connStatus.get(id)?.phase === 'ready') {
+          this.mergeConnStatus(id, {
+            ...(this.db.testResult.server_version ? { serverVersion: this.db.testResult.server_version } : {}),
+            ...(this.db.testResult.latency_ms != null ? { latencyMs: this.db.testResult.latency_ms } : {}),
+          });
+        } else {
+          connectionList.recordCheck(id, {
+            ok: true,
+            latencyMs: this.db.testResult.latency_ms ?? null,
+            serverVersion: this.db.testResult.server_version ?? null,
+          });
+        }
         toasts.success('Connection OK', this.db.testResult.message || `${this.db.testResult.latency_ms ?? '?'} ms`);
       } else {
+        connectionList.recordCheck(id, { ok: false, message: this.db.testResult.message });
         toasts.error('Couldn’t connect', this.db.testResult.message);
       }
     } catch (e) {

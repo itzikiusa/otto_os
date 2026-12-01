@@ -1,0 +1,92 @@
+// Tab context menu and page-level shortcut chords (`keyContext.pageChords`)
+// extracted from VaultPage.svelte so VaultPage stays under its file-loc baseline.
+import { copyWithToast } from '../../lib/clipboard';
+import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+import type { VaultTab } from './vault.svelte';
+import { shouldIgnoreVaultShortcut } from './vaultShortcuts';
+
+export interface VaultPageChordHost {
+  current: { id: number } | null;
+  switcherOpen: boolean;
+  leftMode: 'files' | 'search' | 'tags';
+  activeTab: number;
+  tabs: readonly VaultTab[];
+  canGoBack: boolean;
+  canGoForward: boolean;
+  searchFocusSeq: number;
+  navigateBack: () => Promise<void>;
+  navigateForward: () => Promise<void>;
+  closeTab: (i: number) => Promise<void>;
+  closeOtherTabs: (i: number) => Promise<void>;
+  closeTabsToRight: (i: number) => Promise<void>;
+  closeAllTabs: () => Promise<void>;
+  revealInTree: (path: string) => Promise<void>;
+}
+
+/** Right-click context menu on Vault `.vtab` rows (consistent with IDE/Database/API/Git). */
+export function openVaultTabMenu(
+  e: MouseEvent,
+  index: number,
+  tab: VaultTab,
+  host: VaultPageChordHost,
+): void {
+  e.preventDefault();
+  const hasOthers = host.tabs.length > 1;
+  const hasRight = index >= 0 && index < host.tabs.length - 1;
+  const items: MenuItem[] = [
+    { label: 'Close', icon: 'x', hint: '⌘W', action: () => void host.closeTab(index) },
+    { label: 'Close others', disabled: !hasOthers, action: () => void host.closeOtherTabs(index) },
+    { label: 'Close to the right', disabled: !hasRight, action: () => void host.closeTabsToRight(index) },
+    { label: 'Close all', action: () => void host.closeAllTabs() },
+    { separator: true },
+    { label: 'Copy path', icon: 'copy', action: () => void copyWithToast(tab.path, 'path') },
+    { label: 'Reveal in files', icon: 'folder', action: () => void host.revealInTree(tab.path) },
+  ];
+  ctxMenu.show(e, items);
+}
+
+/** Claim Vault's ⌘ chords through `keyContext.pageChords` before global shell/Agents
+ *  bindings (`⌘[` / `⌘]` back/forward, `⌘W` close tab, `⌘⇧F` search, `⌘O` switcher, `⌘N` new note). */
+export function handleVaultChord(
+  e: KeyboardEvent,
+  host: VaultPageChordHost,
+  onNewNote: () => void,
+): boolean {
+  if ((!e.metaKey && !e.ctrlKey) || e.altKey || shouldIgnoreVaultShortcut(e)) return false;
+  const key = e.key.toLowerCase();
+  if (!e.shiftKey && (key === '[' || e.code === 'BracketLeft')) {
+    e.preventDefault();
+    if (host.canGoBack) void host.navigateBack();
+    return true;
+  }
+  if (!e.shiftKey && (key === ']' || e.code === 'BracketRight')) {
+    e.preventDefault();
+    if (host.canGoForward) void host.navigateForward();
+    return true;
+  }
+  if (!e.shiftKey && key === 'w') {
+    if (host.activeTab >= 0 && host.tabs.length > 0) {
+      e.preventDefault();
+      void host.closeTab(host.activeTab);
+      return true;
+    }
+    return false;
+  }
+  if (e.shiftKey && key === 'f' && host.current) {
+    e.preventDefault();
+    host.leftMode = 'search';
+    host.searchFocusSeq += 1;
+    return true;
+  }
+  if (!e.shiftKey && key === 'o' && host.current) {
+    e.preventDefault();
+    host.switcherOpen = true;
+    return true;
+  }
+  if (!e.shiftKey && key === 'n' && host.current) {
+    e.preventDefault();
+    onNewNote();
+    return true;
+  }
+  return false;
+}

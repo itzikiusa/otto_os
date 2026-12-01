@@ -10,7 +10,8 @@
   // row window and lane layout (graphViewport), the selection and reveal
   // (graphSelection), the actions (graphActions), the menus (graphMenus) and
   // the ref popover (refPopoverState). This file wires them and renders rows.
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
+  import { graphCache } from './graph-cache';
   import { rowMenu } from '../../lib/rowMenu';
   import { plural } from '../../lib/plural';
   import type { RepoStatusResp } from '../../lib/api/types';
@@ -92,6 +93,7 @@
     normPath(repoPath || git.allRepos.find((r) => r.id === repoId)?.path || ''),
   );
 
+  const cachedUi = untrack(() => graphCache.peek(repoId));
   const data = createGraphData({
     get repoId() { return repoId; },
     onstatus: (s) => onstatus(s),
@@ -112,6 +114,8 @@
     get hasMore() { return data.hasMore; },
     loadMore: () => void data.loadMore(),
     flushResync: () => data.flushResync(),
+    initialScrollTop: cachedUi?.scrollTop,
+    onscrolltop: (scrollTop) => graphCache.patchUi(repoId, { scrollTop }),
   });
   const sel = createGraphSelection({
     get repoId() { return repoId; },
@@ -135,6 +139,8 @@
     scrollToCommit: (sha) => vp.scrollToCommit(sha),
     focusRow: (sha) => void vp.focusRow(sha),
     isHeadCommit: (c) => index.isHeadCommit(c),
+    initialSelection: cachedUi ? { selectedSha: cachedUi.selectedSha, wipSelected: cachedUi.wipSelected } : undefined,
+    onselectionchange: (s) => graphCache.patchUi(repoId, s),
   });
 
   // ── Actions and context menus (graph/graphActions, graph/graphMenus) ──────
@@ -278,22 +284,12 @@
 >
   {#snippet list()}
     <RefSidebar {repoId}
-      refs={data.refs}
-      refsLoading={data.refsLoading}
-      refsError={data.refsError}
-      onretry={() => data.loadRefs(repoId)}
-      {status}
-      stashes={data.stashes}
-      worktrees={data.worktrees}
-      submodules={data.submodules}
-      {currentRepoPath}
-      {checkoutBusy}
-      {openWtBusy}
-      {index}
-      {actions}
-      {menus}
-      selection={sel}
-      {onmergerequest}
+      refs={data.refs} refsLoading={data.refsLoading} refsError={data.refsError}
+      onretry={() => data.loadRefs(repoId)} {status} stashes={data.stashes}
+      worktrees={data.worktrees} submodules={data.submodules} {currentRepoPath}
+      {checkoutBusy} {openWtBusy} {index} {actions} {menus} selection={sel} {onmergerequest}
+      initialState={cachedUi?.sidebarState}
+      onstatechange={(sidebarState) => graphCache.patchUi(repoId, { sidebarState })}
     />
   {/snippet}
 

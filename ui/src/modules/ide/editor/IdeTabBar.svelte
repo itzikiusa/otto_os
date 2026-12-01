@@ -24,6 +24,7 @@
   import { followIdeCompactLayout } from './ideEditorChrome.svelte';
   import { ideRevealDelta } from './ideCrumbs';
   import { ideLayout } from '../shell/ideLayout.svelte';
+  import { ideKeymapPresetOf, ideShortcutLabel } from '../shell/ideShortcuts';
   import { ideDiskChange } from '../store/ideDiskChange.svelte';
   import { idePhoneChrome } from './idePhoneChrome.svelte';
   import IdePreviewModeToggle from './IdePreviewModeToggle.svelte';
@@ -39,6 +40,43 @@
 
   let { onsave }: Props = $props();
   let stripEl = $state<HTMLDivElement | null>(null);
+  let dragPath = $state<string | null>(null);
+  let dropTargetPath = $state<string | null>(null);
+
+  const keymapPreset = $derived(ideKeymapPresetOf(ide.keymapPreset));
+  const backTooltip = $derived.by(() => {
+    const k = ideShortcutLabel('navigateBack', keymapPreset);
+    return k ? `Back (${k})` : 'Back';
+  });
+  const forwardTooltip = $derived.by(() => {
+    const k = ideShortcutLabel('navigateForward', keymapPreset);
+    return k ? `Forward (${k})` : 'Forward';
+  });
+
+  function onTabDragStart(e: DragEvent, path: string): void {
+    dragPath = path;
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', path);
+    }
+  }
+  function onTabDragOver(e: DragEvent, path: string): void {
+    if (!dragPath || dragPath === path) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    dropTargetPath = path;
+  }
+  function onTabDrop(e: DragEvent, path: string): void {
+    e.preventDefault();
+    const from = dragPath || e.dataTransfer?.getData('text/plain') || null;
+    if (from && from !== path) ide.reorderTab(from, path);
+    dragPath = null;
+    dropTargetPath = null;
+  }
+  function onTabDragEnd(): void {
+    dragPath = null;
+    dropTargetPath = null;
+  }
 
   // Opening a file (or the 16th) must not leave its tab off-screen. Scroll only the strip,
   // never its overflow-hidden ancestors (scrollIntoView would nudge those too).
@@ -102,7 +140,7 @@
       type="button"
       class="icon-btn"
       aria-label="Navigate back"
-      title="Back (⌘[)"
+      title={backTooltip}
       disabled={!canIdeNavigateBack()}
       onclick={() => void navigateIdeBack()}
       data-testid="ide-nav-back"
@@ -113,7 +151,7 @@
       type="button"
       class="icon-btn"
       aria-label="Navigate forward"
-      title="Forward (⌘])"
+      title={forwardTooltip}
       disabled={!canIdeNavigateForward()}
       onclick={() => void navigateIdeForward()}
       data-testid="ide-nav-forward"
@@ -132,6 +170,14 @@
         class="ide-tab"
         class:active={isActive}
         class:preview={tab.preview}
+        class:dragging={dragPath === tab.path}
+        class:drop-target={dropTargetPath === tab.path}
+        draggable="true"
+        ondragstart={(e) => onTabDragStart(e, tab.path)}
+        ondragover={(e) => onTabDragOver(e, tab.path)}
+        ondragleave={() => { if (dropTargetPath === tab.path) dropTargetPath = null; }}
+        ondrop={(e) => onTabDrop(e, tab.path)}
+        ondragend={onTabDragEnd}
         oncontextmenu={(e) => openTabMenu(e, tab)}
         onauxclick={(e) => {
           if (e.button === 1 && !isPinned) {
@@ -245,6 +291,8 @@
     border-inline-end: 1px solid var(--border); background: var(--surface); flex-shrink: 0; max-inline-size: 240px;
   }
   .ide-tab.active { background: var(--bg); box-shadow: inset 0 -2px 0 var(--accent-solid); }
+  .ide-tab.dragging { opacity: var(--disabled-opacity); }
+  .ide-tab.drop-target { box-shadow: inset 2px 0 0 var(--accent-solid); }
   .ide-tab.preview .ide-tab-label { font-style: italic; }
   .ide-tab-btn {
     display: inline-flex; align-items: center; gap: var(--sp-2); block-size: 100%; padding-inline: 10px var(--sp-2);

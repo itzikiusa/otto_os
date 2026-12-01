@@ -118,8 +118,11 @@ interface WindowCommand {
   when?: (e: KeyboardEvent) => boolean;
 }
 
-const pos = (): { path: string; line: number; col: number } | null =>
-  ide.activePath ? { path: ide.activePath, line: ide.cursorInfo.line, col: ide.cursorInfo.col } : null;
+const focusedPath = (): string | null => ide.focusedPath ?? ide.activePath;
+const pos = (): { path: string; line: number; col: number } | null => {
+  const path = focusedPath();
+  return path ? { path, line: ide.cursorInfo.line, col: ide.cursorInfo.col } : null;
+};
 
 /** How each window-scope row of `IDE_SHORTCUTS` runs. A row without an entry here
  *  fails `unit/ideActionsShortcuts.test.ts`. */
@@ -135,7 +138,7 @@ export const WINDOW_COMMANDS: Record<IdeShortcutId, WindowCommand | undefined> =
   replaceInPath: { overSearch: true, window: true, run: () => ide.openSearchEverywhere('text', { replace: true }) },
   navigateBack: { run: () => (ide.canNavigateBack ? void ide.navigateBack() : false) },
   navigateForward: { run: () => (ide.canNavigateForward ? void ide.navigateForward() : false) },
-  switchHeaderSource: { file: true, noTerm: true, run: () => void ide.switchHeaderSource() },
+  switchHeaderSource: { file: true, noTerm: true, run: () => void ide.switchHeaderSource(focusedPath() ?? undefined) },
   fileStructure: undefined,
   goToDefinition: undefined,
   findUsages: { file: true, run: () => { const p = pos(); if (p) void ide.findReferences(p.path, p.line, p.col); } },
@@ -146,17 +149,30 @@ export const WINDOW_COMMANDS: Record<IdeShortcutId, WindowCommand | undefined> =
   extractConstant: undefined,
   extractFunction: undefined,
   inline: undefined,
-  reformat: { window: true, noTerm: true, run: () => void ide.formatActiveFile() },
+  reformat: { window: true, noTerm: true, run: () => void ide.formatActiveFile(focusedPath() ?? undefined) },
   optimizeImports: { window: true, noTerm: true, run: () => void ide.organizeImportsActiveFile() },
   toggleComment: undefined,
   duplicateLine: undefined,
   deleteLine: undefined,
   splitSelection: undefined,
   pasteHistory: undefined,
-  save: { run: () => void ide.saveFile() },
+  save: { run: () => void ide.saveFile(focusedPath() ?? undefined) },
   saveAll: { run: () => void ide.saveAll() },
-  closeTab: { file: true, run: () => { if (ide.activePath && !ide.activeTab?.pinned) void ide.closeTab(ide.activePath); } },
+  closeTab: {
+    file: true,
+    run: () => {
+      if (ide.focusedPane === 'split' && ide.splitPath) {
+        ide.closeSplit();
+        return;
+      }
+      if (ide.activePath && !ide.activeTab?.pinned) void ide.closeTab(ide.activePath);
+    },
+  },
   reopenTab: { run: () => void ide.reopenClosedTab() },
+  nextTab: { noTerm: true, run: () => ide.cycleTab(1) },
+  prevTab: { noTerm: true, run: () => ide.cycleTab(-1) },
+  toggleSplitFocus: { noTerm: true, run: () => ide.toggleFocusedPane() },
+  closeSplit: { noTerm: true, run: () => ide.closeSplit() },
   toggleExplorer: { run: (c) => (c.toggleExplorer ? c.toggleExplorer() : false) },
   toggleDock: { run: () => ide.toggleBottomDock() },
   runPanel: { run: () => ide.openBottomTab('run') },
@@ -175,7 +191,7 @@ export const WINDOW_COMMANDS: Record<IdeShortcutId, WindowCommand | undefined> =
   debug: { noTerm: true, run: () => void ide.startDebug() },
   stop: { window: true, run: () => void ide.stopActiveExecution() },
   restartDebug: { session: true, run: () => void ide.restartDebug() },
-  toggleBreakpoint: { window: true, file: true, run: () => { if (ide.activePath) ide.toggleBreakpoint(ide.activePath, ide.cursorInfo.line); } },
+  toggleBreakpoint: { window: true, file: true, run: () => { const p = focusedPath(); if (p) ide.toggleBreakpoint(p, ide.cursorInfo.line); } },
   resume: { session: true, window: true, run: () => void ide.debugCommand('continue') },
   stepOver: { session: true, run: () => void ide.stepOver() },
   stepInto: { session: true, run: () => void ide.stepInto() },
@@ -205,7 +221,7 @@ function dispatchIdeShortcut(ctx: ShellKeyCtx, phase: 'chord' | 'window', overla
     if (phase === 'chord' ? !cmdChord : cmdChord && !cmd.window) continue;
     if (overlayOpen && !(cmd.overSearch && ide.searchEverywhereOpen) && !(chord.meta && chord.ctrl)) continue;
     if (cmd.session && !hasActiveDebugSession()) continue;
-    if (cmd.file && !ide.activePath) continue;
+    if (cmd.file && !focusedPath()) continue;
     if (cmd.noTerm && term) continue;
     if (isBareChord(chord) && inTextField(e.target)) continue;
     if (cmd.when && !cmd.when(e)) continue;

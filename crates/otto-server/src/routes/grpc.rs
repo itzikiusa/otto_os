@@ -58,9 +58,10 @@ pub async fn invoke(
         agent,
     )
     .await?;
-    let mut response = grpc::invoke(req.request, allow_local)
-        .await
-        .map_err(|e| scrub_error(e, &secrets))?;
+    let mut response =
+        grpc::invoke_and_record(&ctx, &wid, &headers, req.request, allow_local, &secrets)
+            .await
+            .map_err(|e| scrub_error(e, &secrets))?;
     if agent {
         otto_apiclient::secrets::scrub_secrets(&mut response, &secrets);
     }

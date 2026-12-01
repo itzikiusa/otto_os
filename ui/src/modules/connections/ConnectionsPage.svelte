@@ -42,7 +42,7 @@
   import type { ConnectionPrefill } from './ConnectionForm.svelte';
   import type { BrokerCluster, Connection, ConnectionKind, ConnectionSection, DbTestResult, TestConnectionResp } from '../../lib/api/types';
   import {
-    KIND_LABEL, KIND_ORDER, fromCluster, fromConnection, groupItems, liveRowWord, matches, rowWord, sectionPath,
+    KIND_LABEL, KIND_ORDER, fromCluster, fromConnection, groupItems, liveRowWord, matches, sectionPath,
     type ListItem,
   } from './connectionRows';
   import OpenSessionsStrip, { type OpenSessionItem } from './OpenSessionsStrip.svelte';
@@ -135,7 +135,7 @@
   function isConnectedItem(item: ListItem): boolean {
     if (openKafkaSet.has(item.id) || liveSshSet.has(item.id)) return true;
     if (openDbSet.has(item.id) && workbenchOpenState.connStatus.get(item.id)?.phase !== 'error') return true;
-    return rowWord(connectionList.checks[item.id], now, (at) => rel(at)).word === 'Connected';
+    return false;
   }
 
   async function closeDbHome(id: string): Promise<void> {

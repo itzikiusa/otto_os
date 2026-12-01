@@ -21,8 +21,11 @@
   import { startThreadFeeds, threadFeeds } from './threadFeeds.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
+  import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
+  import { sessionVerbsApply } from '../../lib/stores/sessionScope';
+  import { registry } from '../../lib/commands.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
+  import { nextNeedsYouSession } from './agentsInbox';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { pageKeyOf } from '../../shell/pages.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -131,6 +134,36 @@
   const preserveCoachDraft = $derived(
     showCoach && ws.currentId === null && !tiled && ws.panes.length === 0,
   );
+
+  // ⌥⌘N: jump to the next session that needs attention across the inbox scope.
+  function openNextNeedsYou(): boolean {
+    const pool = [...ws.plainAgentSessions, ...ws.scratchSessions, ...(ws.multiWorkspaceScope ? ws.otherAgentSessions : [])];
+    const target = nextNeedsYouSession(pool, ws.activeSessionId, (id) => ws.needsYou[id] === true);
+    if (!target) return false;
+    if (target.workspace_id !== ws.currentId && target.workspace_id !== SCRATCH_WORKSPACE_ID) {
+      void ws.openInWorkspace(target.workspace_id, target.id);
+    } else {
+      ws.navigateToSession(target.id);
+    }
+    return true;
+  }
+  $effect(() =>
+    registry.register('agents-nav', [
+      { id: 'agents.next-needs-you', title: 'Next session that needs you', group: 'Sessions', shortcut: '⌥⌘N', keywords: 'waiting approval attention prompt', run: () => void openNextNeedsYou() },
+    ]),
+  );
+  onMount(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (!sessionVerbsApply(router.module) || ui.overlayOpen) return;
+      if (!(e.metaKey || e.ctrlKey) || !e.altKey || e.shiftKey || e.code !== 'KeyN') return;
+      const el = document.activeElement as HTMLElement | null;
+      if (el?.closest?.('.cm-editor')) return;
+      e.preventDefault();
+      openNextNeedsYou();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
 
   // Never open onto a "pick one" void when there are sessions: once per
   // workspace, if its restored layout has no panes, open the most recently

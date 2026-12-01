@@ -2227,6 +2227,29 @@ impl VaultEngine {
             .as_ref()
             .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
         let ql = q.trim().to_lowercase();
+        if ql.is_empty() {
+            let mut recent: Vec<&crate::index::IndexRecord> = ix
+                .records
+                .values()
+                .filter(|r| r.kind == "note" && !r.reserved)
+                .collect();
+            recent.sort_by(|a, b| {
+                b.mtime_ns
+                    .cmp(&a.mtime_ns)
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            recent.truncate(50);
+            let out = recent
+                .into_iter()
+                .map(|record| SwitchHit {
+                    path: record.path.clone(),
+                    title: record.title.clone().unwrap_or_default(),
+                    alias: None,
+                    score: 0.0,
+                })
+                .collect();
+            return Ok(out);
+        }
         let mut out: Vec<SwitchHit> = Vec::new();
         for record in ix
             .records
@@ -2238,18 +2261,6 @@ impl VaultEngine {
                 record.title.as_ref().unwrap(),
                 &record.aliases,
             );
-            if ql.is_empty() {
-                out.push(SwitchHit {
-                    path: path.clone(),
-                    title: title.clone(),
-                    alias: None,
-                    score: 0.0,
-                });
-                if out.len() >= 50 {
-                    break;
-                }
-                continue;
-            }
             // Candidates were lower-cased at index time; index 0 = title,
             // 1 = path, 2.. = aliases (no per-keystroke clones, F8).
             let mut best: Option<(f32, usize)> = None;
@@ -2269,14 +2280,12 @@ impl VaultEngine {
                 });
             }
         }
-        if !ql.is_empty() {
-            out.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            out.truncate(50);
-        }
+        out.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        out.truncate(50);
         Ok(out)
     }
 

@@ -31,6 +31,13 @@ pub trait Driver: Send + Sync {
     /// server version.
     async fn test(&self, cfg: &ResolvedConfig) -> Result<TestResult>;
 
+    /// Cached server version string captured for `cfg`'s connection key (e.g.
+    /// piggybacked on `schema_root` or recorded by `test`). Pure memory lookup —
+    /// never performs network I/O.
+    fn cached_server_version(&self, _cfg: &ResolvedConfig) -> Option<String> {
+        None
+    }
+
     /// Inspect the actual native credential ceiling. Unsupported engines fail
     /// closed for governed arbitrary scripts; no caller-supplied assertion is used.
     async fn native_grants(

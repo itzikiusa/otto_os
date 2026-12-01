@@ -1,51 +1,32 @@
 import { refreshVisibleTree } from './treeRefresh';
 import { appendBacklinks, toBacklinkPage } from './backlinkPaging';
+import {
+  ancestorFoldersOf, buildDirAgentPrefill, buildGroupAgentPrefill, buildReviewFixBundlePrefill,
+  buildReviewFixNotePrompt, closeOtherVaultTabs, closeRightVaultTabs, parseVaultViewMode,
+  pushNavHistory, recordRecentPath, stepNavBack, stepNavForward, type VaultNoteViewMode,
+} from './vaultNavigation';
 // Vault module store — the docs home. One class instance holds the vault
-// list + selection, the lazy file tree, the open note (edit/read), panels,
+// list + selection, the lazy file tree, the open note (edit/split/read), panels,
 // and status polling (only while the page is visible).
 
 import {
-  createVault,
-  createVaultFolder,
-  deleteVault,
-  deleteVaultNote,
-  listDocsRuns,
-  listVaults,
-  okfIndexes,
-  okfValidate,
-  patchVault,
-  renameVaultPath,
-  rescanVault,
-  vaultBacklinks,
-  vaultDir,
-  vaultNote,
-  vaultSearch,
-  vaultStatus,
-  vaultSwitcher,
-  vaultTags,
-  writeVaultNote,
+  assetPath, createVault, createVaultFolder, deleteVault, deleteVaultNote, listDocsRuns,
+  listVaults, okfIndexes, okfValidate, patchVault, renameVaultPath, rescanVault,
+  vaultBacklinks, vaultDir, vaultNote, vaultSearch, vaultStatus, vaultSwitcher, vaultTags, writeVaultNote,
 } from '../../lib/api/vault';
-import { ApiError } from '../../lib/api/client';
+import { ApiError, authedBlobUrl } from '../../lib/api/client';
 import type {
-  OkfReport,
-  Vault,
-  VaultBacklink,
-  VaultDirEntry,
-  VaultDocsRun,
-  VaultNote,
-  VaultSearchHit,
-  VaultStatus,
-  VaultSwitchHit,
-  VaultTagCount,
+  OkfReport, Vault, VaultBacklink, VaultDirEntry, VaultDocsRun, VaultNote,
+  VaultSearchHit, VaultStatus, VaultSwitchHit, VaultTagCount,
 } from '../../lib/api/types';
-import { authedBlobUrl } from '../../lib/api/client';
-import { assetPath } from '../../lib/api/vault';
 import { ws } from '../../lib/stores/workspace.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { loadErrorText } from '../../lib/loadError';
 import { confirmer } from '../../lib/confirm.svelte';
 import { lsGet, lsSet } from '../../lib/storage';
 import { pollWhileVisible, type Poller } from '../../lib/poll';
+
+export type { VaultNoteViewMode };
 
 export type LeftMode = 'files' | 'search' | 'tags';
 export type CenterMode = 'note' | 'graph' | 'empty' | 'docs-agents' | 'file' | 'trash' | 'history';
@@ -87,6 +68,7 @@ export function vaultConflictKind(e: unknown): 'disk' | 'busy' | null {
 const LAST_VAULT_KEY = 'otto_vault_last';
 const VIEW_MODE_KEY = 'otto_vault_view';
 const TABS_KEY = 'otto_vault_tabs';
+const RECENTS_KEY = 'otto_vault_recents';
 
 class VaultStore {
   vaults = $state<Vault[]>([]);
@@ -113,6 +95,18 @@ class VaultStore {
   notePath = $state<string | null>(null);
   noteOpenError = $state<{ path: string; message: string; opts: { edit?: boolean; newTab?: boolean } } | null>(null);
   editing = $state(false);
+  viewMode = $state<VaultNoteViewMode>('read');
+  backStack = $state<string[]>([]);
+  forwardStack = $state<string[]>([]);
+  recentPaths = $state<string[]>([]);
+  pendingMatch = $state<{ path: string; text: string; seq: number } | null>(null);
+  revealRequest = $state<{ path: string; seq: number } | null>(null);
+  searchFocusSeq = $state(0);
+  private matchSeq = 0;
+  private revealSeq = 0;
+  private searchAbort: AbortController | null = null;
+  get canGoBack(): boolean { return this.backStack.length > 0; }
+  get canGoForward(): boolean { return this.forwardStack.length > 0; }
   draft = $state('');
   dirty = $state(false);
   saving = $state(false);
@@ -327,11 +321,20 @@ class VaultStore {
     this.docsAgentsDir = '';
     this.tabs = [];
     this.activeTab = -1;
+    this.backStack = [];
+    this.forwardStack = [];
+    this.pendingMatch = null;
+    this.recentPaths = [];
     this.clearFileView();
     this.centerMode = 'empty';
     if (!v) return;
     lsSet(LAST_VAULT_KEY, String(v.id));
-    this.editing = lsGet(`${VIEW_MODE_KEY}:${v.id}`) === 'edit';
+    this.viewMode = parseVaultViewMode(lsGet(`${VIEW_MODE_KEY}:${v.id}`));
+    this.editing = this.viewMode !== 'read';
+    try {
+      const saved = JSON.parse(lsGet(`${RECENTS_KEY}:${v.id}`) ?? '[]');
+      if (Array.isArray(saved)) this.recentPaths = saved.filter((x): x is string => typeof x === 'string');
+    } catch { /* ignore corrupt recents */ }
     await Promise.all([this.loadRoot(), this.refreshStatus(), this.refreshDocsRuns()]);
     void this.loadTags();
     await this.restoreView();
@@ -591,13 +594,62 @@ class VaultStore {
     if (current()) this.roots = roots;
   }
 
+  async revealInTree(path: string): Promise<void> {
+    if (!this.current || !path) return;
+    this.leftMode = 'files';
+    const id = this.current.id, wsId = this.wsId;
+    const dirs = ancestorFoldersOf(path);
+    let level = this.roots;
+    for (const dirPath of dirs) {
+      const node = level.find((n) => n.entry.kind === 'dir' && n.entry.path === dirPath);
+      if (!node) break;
+      node.open = true;
+      if (!node.loaded) {
+        try {
+          const listing = await vaultDir(wsId, id, dirPath);
+          if (this.current?.id !== id) return;
+          node.children = listing.entries.map((entry) => ({ entry, depth: node.depth + 1, open: false, loaded: false, loading: false, children: [] }));
+          node.loaded = true;
+        } catch { break; }
+      }
+      level = node.children;
+    }
+    this.roots = [...this.roots];
+    this.revealRequest = { path, seq: ++this.revealSeq };
+  }
+
   // -- note open / edit / save -----------------------------------------------------
 
-  async open(path: string, opts: { edit?: boolean; newTab?: boolean } = {}): Promise<void> {
+  async open(path: string, opts: { edit?: boolean; newTab?: boolean; matchText?: string; fromHistory?: boolean } = {}): Promise<void> {
     if (!this.current) return;
+    const prevPath = this.notePath;
     if (!(await this.openNoteInPlace(path, opts))) return;
+    if (!opts.fromHistory && prevPath && prevPath !== path) {
+      const nav = pushNavHistory(this.backStack, prevPath, path);
+      this.backStack = nav.backStack;
+      this.forwardStack = nav.forwardStack;
+    }
+    this.recentPaths = recordRecentPath(this.recentPaths, path);
+    lsSet(`${RECENTS_KEY}:${this.current.id}`, JSON.stringify(this.recentPaths));
+    if (opts.matchText?.trim()) this.pendingMatch = { path, text: opts.matchText.trim(), seq: ++this.matchSeq };
     this.claimTab({ kind: 'note', path }, opts.newTab);
     this.persistView();
+  }
+
+  async navigateBack(): Promise<void> {
+    const step = stepNavBack(this.backStack, this.forwardStack, this.notePath);
+    if (!step) return;
+    this.backStack = step.backStack;
+    this.forwardStack = step.forwardStack;
+    await this.open(step.target, { fromHistory: true });
+  }
+
+  async navigateForward(): Promise<void> {
+    const step = stepNavForward(this.backStack, this.forwardStack, this.notePath);
+    if (!step) return;
+    this.backStack = step.backStack;
+    this.forwardStack = step.forwardStack;
+    await this.open(step.target, { fromHistory: true });
   }
 
   /** Open / Rename / Trash / tab switches all pass through here. A refusal
@@ -770,6 +822,29 @@ class VaultStore {
     this.persistView();
   }
 
+  async closeOtherTabs(i: number): Promise<void> {
+    if (!this.tabs[i]) return;
+    if (i !== this.activeTab && !(await this.canLeaveNote())) return;
+    const next = closeOtherVaultTabs(this.tabs, i);
+    this.tabs = next.tabs; this.activeTab = next.activeTab;
+    await this.activateTab(0);
+  }
+  async closeTabsToRight(i: number): Promise<void> {
+    const next = closeRightVaultTabs(this.tabs, i, this.activeTab);
+    if (next.tabs.length === this.tabs.length) return;
+    if (next.closedActive && !(await this.canLeaveNote())) return;
+    this.tabs = next.tabs; this.activeTab = next.activeTab;
+    if (next.closedActive && this.activeTab >= 0) await this.activateTab(this.activeTab);
+    else this.persistView();
+  }
+  async closeAllTabs(): Promise<void> {
+    if (this.tabs.length === 0 || !(await this.canLeaveNote())) return;
+    this.tabs = []; this.activeTab = -1; ++this.noteLoadSeq;
+    this.noteOpenError = null; this.note = null; this.notePath = null; this.clearFileView();
+    if (this.centerMode === 'note' || this.centerMode === 'file') this.centerMode = 'empty';
+    this.persistView();
+  }
+
   private viewKey(): string {
     return `${TABS_KEY}:${this.current?.id ?? 0}`;
   }
@@ -916,11 +991,14 @@ class VaultStore {
     }
   }
 
+  setViewMode(mode: VaultNoteViewMode): void {
+    this.viewMode = mode;
+    this.editing = mode !== 'read';
+    if (this.current) lsSet(`${VIEW_MODE_KEY}:${this.current.id}`, mode);
+  }
+
   setView(edit: boolean): void {
-    this.editing = edit;
-    if (this.current) {
-      lsSet(`${VIEW_MODE_KEY}:${this.current.id}`, edit ? 'edit' : 'read');
-    }
+    this.setViewMode(edit ? (this.viewMode === 'split' ? 'split' : 'edit') : 'read');
   }
 
   /** An agent's proposed text is staged in the editor awaiting the user's
@@ -1157,130 +1235,50 @@ class VaultStore {
     this.persistView();
   }
 
-  /** "Review + fix docs" on a bundle folder → docs-agent form prefilled with a
-   *  review-and-repair prompt scoped to that folder. */
   reviewFixBundle(dir: string): void {
-    this.docsAgentsPrefill = {
-      prompt:
-        `REVIEW AND FIX the existing documentation bundle \`${dir}/\` in this vault — ` +
-        `repair in place, do NOT rewrite it from scratch.\n\n` +
-        `1. Read the bundle's index.md, coverage.md and overview.md; locate the source ` +
-        `repository from overview.md's frontmatter (repo:/commit:).\n` +
-        `2. Verify the docs against the CURRENT code: every claim, citation (file:line), ` +
-        `example, link, table, diagram and OpenAPI operation.\n` +
-        `3. FIX in place: wrong or stale claims; placeholder/meta examples (replace with ` +
-        `REAL bodies from the code — actual field names, plausible values); missing ` +
-        `flow-note sections (trigger, numbered steps naming each store as engine + ` +
-        `table/collection, request/response examples, failure/retry, one diagram); broken ` +
-        `mermaid/d2 fences; dangling links (forward links into not-yet-scanned dependency ` +
-        `bundles are FINE — leave those); coverage rows that no longer match reality.\n` +
-        `4. Run the OKF validator and the staged audit script; resolve every finding.\n\n` +
-        `Finish with a one-line summary of what was fixed.`,
-      skills: ['vault-repo-docs'],
-    };
+    this.docsAgentsPrefill = buildReviewFixBundlePrefill(dir);
     this.openDocsAgents(dir);
   }
 
-  /** "Send to agent…" on a folder — free-form instruction scoped to the dir
-   *  (e.g. "split the flows into groups with proper indexing"). An empty
-   *  instruction leaves the scaffold open-ended: the docs-agent form's prompt
-   *  box is where the user writes it (window.prompt doesn't exist in the
-   *  desktop webview, so the form IS the input). */
   sendDirToAgent(dir: string, instruction: string): void {
-    const inst = instruction.trim()
-      ? `Instruction:\n${instruction.trim()}`
-      : `Instruction:\n(write what to do with this folder here, then press Run)`;
-    this.docsAgentsPrefill = {
-      prompt:
-        `Work on the folder \`${dir}/\` of this vault. Read its index and notes first; ` +
-        `keep every note's content source-backed (never drop citations, examples or ` +
-        `diagrams while reorganizing), and keep all links — inbound and outbound — ` +
-        `resolving when you move or rename notes (update index.md files accordingly).\n\n` +
-        `${inst}\n\n` +
-        `Finish with a one-line summary of what changed.`,
-      skills: [],
-    };
+    this.docsAgentsPrefill = buildDirAgentPrefill(dir, instruction);
     this.openDocsAgents(dir);
   }
 
-  /** Multi-select → one agent request over the group (canned review+fix or a
-   *  free-form instruction). Auto-runs: the group bar's button IS the send.
-   *  `agent` (the bar's provider/model picker) selects who runs it. */
-  sendGroupToAgent(
-    paths: string[],
-    instruction: string | null,
-    agent?: { provider: string; model?: string },
-  ): void {
-    const list = paths.map((p) => `- \`${p}\``).join('\n');
-    const task = instruction
-      ? `Instruction:\n${instruction}`
-      : `REVIEW AND FIX each of these notes in place, treating them as ONE coherent set: ` +
-        `verify every claim, citation (file:line), example and link against the CURRENT ` +
-        `source code; replace placeholder/meta examples with REAL bodies from the code; ` +
-        `fill missing required sections; fix broken mermaid/d2 fences; align terminology ` +
-        `and cross-links BETWEEN these notes.`;
-    this.docsAgentsPrefill = {
-      prompt:
-        `Work on this specific GROUP of notes in the vault — these and ONLY these:\n` +
-        `${list}\n\n${task}\n\n` +
-        `Finish with a one-line summary per note changed.`,
-      skills: ['vault-repo-docs'],
-      autorun: true,
-      agents: agent ? [agent] : undefined,
-    };
+  sendGroupToAgent(paths: string[], instruction: string | null, agent?: { provider: string; model?: string }): void {
+    this.docsAgentsPrefill = buildGroupAgentPrefill(paths, instruction, agent);
     this.openDocsAgents();
   }
 
-  /** "Review + fix" on a single note → open it and auto-send a refine turn. */
   reviewFixNote(path: string): void {
-    this.pendingRefine = {
-      path,
-      prompt:
-        `Review this note against the source repository it documents, then FIX it in place: ` +
-        `verify every claim, citation (file:line), example and link against the CURRENT code ` +
-        `and correct anything wrong or stale; replace placeholder/meta examples with REAL ` +
-        `bodies lifted from the code (actual field names, plausible values); fill missing ` +
-        `required sections (flow notes: trigger, numbered steps naming each store as engine + ` +
-        `table/collection, request/response examples, failure/retry, one diagram); verify ` +
-        `every mermaid/d2 fence parses and fix or simplify broken ones; keep it dense. ` +
-        `Reply with a one-line summary of what you fixed.`,
-    };
+    this.pendingRefine = { path, prompt: buildReviewFixNotePrompt() };
     void this.open(path);
   }
 
   // -- search / tags / switcher ---------------------------------------------------------
 
-  async runSearch(): Promise<void> {
+  async runSearch(externalSignal?: AbortSignal): Promise<void> {
     if (!this.current) return;
+    this.searchAbort?.abort();
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.searchAbort = ac;
+    const aborted = () => Boolean(ac?.signal.aborted || externalSignal?.aborted);
     const q = this.searchQuery.trim();
     if (!q) {
-      this.searchSeq++;
-      this.searching = false;
-      this.searchError = null;
-      this.searchHits = [];
-      this.searchedQuery = '';
+      this.searchSeq++; this.searching = false; this.searchError = null; this.searchHits = []; this.searchedQuery = '';
       return;
     }
-    // Newest query + same vault only: hits from vault A (or an older query)
-    // landing in vault B's list 404 when clicked.
     const id = this.current.id, seq = ++this.searchSeq;
-    const current = () => this.current?.id === id && this.searchSeq === seq;
+    const current = () => !aborted() && this.current?.id === id && this.searchSeq === seq;
     this.searching = true;
     this.searchError = null;
     try {
       const hits = await vaultSearch(this.wsId, id, { query: q, limit: 50 });
-      if (current()) {
-        this.searchHits = hits;
-        this.searchedQuery = q;
-      }
+      if (current()) { this.searchHits = hits; this.searchedQuery = q; }
     } catch (e) {
-      if (current()) {
-        this.searchError = msg(e);
-        this.searchHits = [];
-        this.searchedQuery = '';
-      }
+      if (current()) { this.searchError = msg(e); this.searchHits = []; this.searchedQuery = ''; }
     } finally {
-      if (current()) this.searching = false;
+      if (this.current?.id === id && this.searchSeq === seq) this.searching = false;
     }
   }
 
@@ -1307,9 +1305,10 @@ class VaultStore {
     }
   }
 
-  async switcherQuery(q: string): Promise<VaultSwitchHit[]> {
-    if (!this.current) return [];
-    return vaultSwitcher(this.wsId, this.current.id, q);
+  async switcherQuery(q: string, signal?: AbortSignal): Promise<VaultSwitchHit[]> {
+    if (!this.current || signal?.aborted) return [];
+    const hits = await vaultSwitcher(this.wsId, this.current.id, q);
+    return signal?.aborted ? [] : hits;
   }
 
   // -- OKF ---------------------------------------------------------------------------

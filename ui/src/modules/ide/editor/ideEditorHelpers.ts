@@ -56,3 +56,20 @@ export function computeSplitRatioFromKey(
   if (key === 'ArrowRight') return clampRatio(ratio + (opts.rtl ? -step : step));
   return null;
 }
+
+/** Fast extension-based document kind check before the lazy language analyzer loads. */
+export function fastIdeDocKind(
+  filePath: string,
+  language?: string,
+  fallback?: (p: string, l?: string) => string,
+): string {
+  const clean = filePath.split('?')[0].toLowerCase();
+  const base = clean.slice(clean.lastIndexOf('/') + 1);
+  const dot = base.lastIndexOf('.');
+  const ext = dot >= 0 ? base.slice(dot + 1) : '';
+  if (ext === 'ipynb' || language === 'notebook') return 'notebook';
+  if (ext === 'csv' || ext === 'tsv' || language === 'csv' || language === 'tsv') return 'csv';
+  if (ext === 'jsonl' || ext === 'ndjson' || language === 'jsonl') return 'jsonl';
+  if (ext === 'json' || ext === 'jsonc' || language === 'json') return 'json';
+  return fallback ? fallback(filePath, language) : 'other';
+}

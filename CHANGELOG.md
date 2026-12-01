@@ -7,6 +7,55 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.7.1
 
+#### 0.7.1-rc.7
+
+- **Consistent URL & Params in API Client, plus Postman-class tab & folder actions.**
+  Enabled query parameters now always show as `?key=value` in the URL bar (and
+  typing or pasting query parameters in the URL bar syncs immediately into
+  Params while preserving disabled rows). Request tabs gain **Close**, **Close
+  others**, **Close to the right**, **Close all**, **Duplicate**, **Copy as
+  cURL**, middle-click close, and tab shortcuts; saved requests can be renamed,
+  duplicated, dragged, or moved between folders; WebSocket/SSE streams stay
+  alive across tab switches; `{{var}}` chips are clickable; Horizontal/Vertical
+  split is toggleable; response search works across all text formats with a
+  1 MB pretty-print ceiling; and concurrent SSH SOCKS tunnels share a
+  single-flight lease.
+- **Connections & Database status accuracy and OTel performance fixes.**
+  Green **Connected** (and connected-first sorting) now applies strictly to
+  connections that are open right now, while closed recently-checked items show
+  **Reachable** and `lastOpened` stamps persist across workbench opens. Opening
+  a 2nd+ database behind the same SSH bastion now multiplexes over a private
+  `ControlMaster`; automatic redundant `POST /db/test` probes on every open are
+  gone (server version piggybacks on `GET /db/schema` with 0 extra RTTs); SQL
+  autocomplete is bounded to 3 s so slow servers never stall typing; ClickHouse
+  metadata skips the extra `map_arrays` RTT; Schema search hits preview rows
+  consistently, offer inline **Search all schemas**, and per-node **Refresh**
+  no longer collapses sibling schemas; and edited saved queries show a dirty
+  dot with instant in-place `⌘S`.
+- **Agents, Threads & Git consistency and responsiveness.**
+  Closing (`×`) and Select-mode bulk actions now work on other-workspace
+  sessions in Agents; global tab/split chords no longer leak out of Agents into
+  Git or Threads; `TabBar` updates overflow on resize and Tiled zoom keeps
+  panes mounted. Threads caches the last 10 projections + scroll positions for
+  instant switching, coalesces mount fetches, adds bulk archive/close,
+  keyboard chords, and persistent Inspector tabs. Git fixes `⌘F` commit search
+  and jumping to commits older than 200, adds a branch/tag filter in
+  `RefSidebar`, bulk repo tab close + tab shortcuts, preserves graph
+  scroll/selection across switches, and eliminates `GitToolbar`'s synchronous
+  `flushSync` reflow loop.
+- **IDE (Beta), Vault & Workflows usability upgrades.**
+  IDE adds cached fuzzy Quick Open (`⌘P`) with per-kind `All` quotas,
+  persistent Find in Path (`⌘⇧F`) + **Open in Dock**, split-editor focus
+  tracking + `jumpToLine`, tab cycling (`⌃Tab`), drag-to-reorder, and **Close
+  to the right**. Vault adds Back/Forward history (`⌘[` / `⌘]`), tab menus &
+  shortcuts, debounced recent-first `⌘O`, live debounced search with
+  scroll-to-match, **Split Edit + Preview**, and clickable breadcrumbs / Reveal
+  in Tree. Workflows adds an **Edge Inspector** to configure `yes`/`no`
+  branches, Undo/Redo (`⌘Z` / `⌘⇧Z`), unified Save with Instructions, clickable
+  validation errors, instant step switching with per-run caching, live
+  `RunsInbox` filtering/pagination fixes, and an inline Run button on workflow
+  rows.
+
 #### 0.7.1-rc.6
 
 - **Connections tabs close like the IDE.** Right-clicking any open database,

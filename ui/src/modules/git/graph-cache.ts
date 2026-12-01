@@ -8,7 +8,22 @@
 // `$state.raw` on mount and writes the latest values back as they change.
 import type { CommitInfo, RefsResp, StashInfo, SubmoduleInfo, WorktreeInfo } from '../../lib/api/types';
 
-export interface GraphSnapshot {
+export interface GraphSidebarState {
+  localOpen: boolean;
+  remoteOpen: boolean;
+  tagsOpen: boolean;
+  collapsedFolders: string[];
+  filter: string;
+}
+
+export interface GraphUiState {
+  scrollTop?: number;
+  selectedSha?: string | null;
+  wipSelected?: boolean;
+  sidebarState?: GraphSidebarState;
+}
+
+export interface GraphSnapshot extends GraphUiState {
   refs: RefsResp;
   commits: CommitInfo[];
   stashes: StashInfo[];
@@ -27,6 +42,10 @@ export const MAX_COMMITS = 20_000;
 const snapshots = new Map<string, GraphSnapshot>();
 
 export const graphCache = {
+  /** Read without mutating LRU order (safe inside mount / UI restore). */
+  peek(repoId: string): GraphSnapshot | undefined {
+    return snapshots.get(repoId);
+  },
   get(repoId: string): GraphSnapshot | undefined {
     const s = snapshots.get(repoId);
     if (s) {
@@ -39,15 +58,29 @@ export const graphCache = {
     // Cap what a snapshot keeps: a user who paged a huge repo to 100k commits
     // must not pin ~20 MB per tab. A restored, truncated history just pages
     // back in from the cut (hasMore + skip cursor follow the cut).
+    const prev = snapshots.get(repoId);
     if (snap.commits.length > MAX_COMMITS) {
       snap = { ...snap, commits: snap.commits.slice(0, MAX_COMMITS), hasMore: true, skipCursor: MAX_COMMITS };
     }
+    const merged: GraphSnapshot = {
+      scrollTop: prev?.scrollTop,
+      selectedSha: prev?.selectedSha,
+      wipSelected: prev?.wipSelected,
+      sidebarState: prev?.sidebarState,
+      ...snap,
+    };
     snapshots.delete(repoId);
-    snapshots.set(repoId, snap);
+    snapshots.set(repoId, merged);
     while (snapshots.size > MAX_REPOS) {
       const oldest = snapshots.keys().next().value!;
       snapshots.delete(oldest);
     }
+  },
+  /** Update UI state fields (scrollTop, selection, sidebar folders/filter) on a cached snapshot. */
+  patchUi(repoId: string, patch: GraphUiState): void {
+    const cur = snapshots.get(repoId);
+    if (!cur) return;
+    Object.assign(cur, patch);
   },
   drop(repoId: string): void {
     snapshots.delete(repoId);

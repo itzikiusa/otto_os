@@ -41,76 +41,28 @@ import { inWatchedFamily, isEngineThread } from './childThreads';
 export { isEngineThread, isRuntimeProvider, RUNTIME_PROVIDERS };
 
 type QueuedAttachment = { name: string; mime: string; data_base64: string };
-
-/** `set_session_status` in otto-agent-protocol's runtime.rs. */
 const SESSION_STATUS: Record<ProviderSessionStatus, RuntimeSessionStatus> = {
-  starting: 'starting',
-  ready: 'idle',
-  running: 'working',
-  waiting: 'awaiting_permission',
-  stopped: 'dormant',
-  error: 'dormant',
+  starting: 'starting', ready: 'idle', running: 'working', waiting: 'awaiting_permission', stopped: 'dormant', error: 'dormant',
 };
-
-/** The server-owned meta keys a Threads row keeps: who a personal agent's
- *  thread belongs to, what started it (lib/personalAgentBadges.ts), and any
- *  configured custom provider slug (`provider_slug`). The rest stays on the
- *  runtime row — a row never inherits keys that would change how other session
- *  code treats it. */
 const ROW_META_KEYS = [
-  'source',
-  'provider_slug',
-  'personal_agent',
-  'personal_agent_name',
-  'personal_agent_chat',
-  'trigger',
-  'routine',
-  'agent_mode',
-  'run_id',
-  'read_only',
-  'delegated_by_agent',
-  'delegated_by_name',
-  // Derived turn times: "Working 4m" on a row after a reload, without a read.
-  'last_turn_started_at',
+  'source', 'provider_slug', 'personal_agent', 'personal_agent_name', 'personal_agent_chat',
+  'trigger', 'routine', 'agent_mode', 'run_id', 'read_only', 'delegated_by_agent', 'delegated_by_name', 'last_turn_started_at',
 ] as const;
-
 const threadSessionRowCache = new WeakMap<RuntimeSession, Session>();
 
-/** A runtime session as the Threads sidebar's row shape (never sent to the
- *  PTY session routes — `meta.runtime` marks it). */
 export function asThreadSession(r: RuntimeSession): Session {
   const cached = threadSessionRowCache.get(r);
   if (cached) return cached;
   const kept: Record<string, unknown> = {};
   for (const k of ROW_META_KEYS) if (r.meta && r.meta[k] !== undefined) kept[k] = r.meta[k];
   const mapped: Session = {
-    id: r.id,
-    workspace_id: r.workspace_id,
-    kind: 'agent',
-    provider: sessionProviderSlug(r),
-    title: r.title,
-    // Background work the agent started keeps the row alive between turns,
-    // but calm: `running` ("Background task running"), never the working
-    // pulse of a turn — the agent itself is idle.
-    // A turn waiting for an approval is still a turn in flight, never "Idle".
+    id: r.id, workspace_id: r.workspace_id, kind: 'agent', provider: sessionProviderSlug(r), title: r.title,
     status: r.status === 'working' || r.status === 'starting' || r.status === 'awaiting_permission' ? 'working' : r.status !== 'closed' && (r.background_tasks?.length ?? 0) > 0 ? 'running' : 'idle',
-    cwd: r.cwd,
-    provider_session_id: r.native_thread_id ?? null,
-    connection_id: null,
-    created_by: r.created_by,
-    created_at: r.created_at,
-    last_active_at: r.last_active_at,
-    archived: r.status === 'closed',
-    // `parent_session_id` nests a linked thread under its group's root in
-    // the sidebar (the delegated-worker rule, `delegatedParentId`).
+    cwd: r.cwd, provider_session_id: r.native_thread_id ?? null, connection_id: null,
+    created_by: r.created_by, created_at: r.created_at, last_active_at: r.last_active_at, archived: r.status === 'closed',
     meta: {
-      ...kept,
-      surface: 'threads',
-      runtime: 'structured',
+      ...kept, surface: 'threads', runtime: 'structured',
       ...(r.parent_id ? { parent_session_id: r.parent_id } : {}),
-      // The row's own attention (lib/status.ts `sessionState` reads these):
-      // a pending request is "needs you" after a reload too, and a failed /
-      // stopped last turn never reads idle.
       ...(r.status === 'awaiting_permission' ? { runtime_waiting: true } : {}),
       ...(r.last_turn_status ? { last_turn_status: r.last_turn_status } : {}),
       ...(r.last_error_class ? { last_error_class: r.last_error_class } : {}),
@@ -120,39 +72,34 @@ export function asThreadSession(r: RuntimeSession): Session {
   return mapped;
 }
 
-/** `RuntimeSession.last_turn_status` / `last_error_class` from a
- *  `turn.terminal` event (the daemon's own classes: `usage_limit`, `auth`,
- *  else `provider`). */
-export function turnOutcomeOf(
-  status: string,
-  failure?: { class?: string; message?: string } | null,
-): Pick<RuntimeSession, 'last_turn_status' | 'last_error_class'> {
+export function turnOutcomeOf(status: string, failure?: { class?: string; message?: string } | null): Pick<RuntimeSession, 'last_turn_status' | 'last_error_class'> {
   if (status === 'failed') {
     const cls = failure?.class ?? '';
     const msg = failure?.message ?? '';
-    const errorClass =
-      cls === 'usage_limit' || /usage limit|rate.?limit|quota|\b429\b|too many requests/i.test(msg)
-        ? 'usage_limit'
-        : cls === 'auth' || /not (?:logged|signed) in|\/login|unauthori[sz]ed|\b401\b|invalid api key/i.test(msg)
-          ? 'auth'
-          : 'provider';
+    const errorClass = cls === 'usage_limit' || /usage limit|rate.?limit|quota|\b429\b|too many requests/i.test(msg)
+      ? 'usage_limit' : cls === 'auth' || /not (?:logged|signed) in|\/login|unauthori[sz]ed|\b401\b|invalid api key/i.test(msg) ? 'auth' : 'provider';
     return { last_turn_status: 'failed', last_error_class: errorClass };
   }
   if (status === 'interrupted' || status === 'cancelled') return { last_turn_status: 'interrupted', last_error_class: null };
   return { last_turn_status: 'completed', last_error_class: null };
 }
 
-/** A re-read row from a daemon without `last_turn_status` (the field is
- *  missing, not null) keeps the outcome this tab saw live; a newer daemon's
- *  own value always wins. */
 export function keepOutcome(next: RuntimeSession, prev: RuntimeSession | undefined): RuntimeSession {
   if ('last_turn_status' in next || !prev?.last_turn_status) return next;
   return { ...next, last_turn_status: prev.last_turn_status, last_error_class: prev.last_error_class ?? null };
 }
 
-/** A Threads row backed by a runtime session (see `asThreadSession`). */
 export function isRuntimeThread(s: Session | null | undefined): boolean {
   return s?.meta?.runtime === 'structured';
+}
+
+function providerPatch(row: Pick<RuntimeSession, 'provider' | 'meta' | 'model'>, provider: RuntimeProvider, slug: string | undefined, model: string | null): Partial<Pick<RuntimeSession, 'provider' | 'meta' | 'model'>> {
+  const to = slug || provider;
+  if (row.provider === provider && sessionProviderSlug(row) === to) return {};
+  const meta: Record<string, unknown> = { ...(row.meta ?? {}) };
+  if (to !== provider) meta.provider_slug = to;
+  else delete meta.provider_slug;
+  return { provider, meta, model: model ?? undefined };
 }
 
 class RuntimeThreads {
@@ -177,6 +124,8 @@ class RuntimeThreads {
   private reading = new Map<string, Promise<RuntimeSession>>();
   private linking = new Map<string, Promise<void>>();
   private linkedAt = new Map<string, number>();
+  private loadAllInFlight: Promise<void> | null = null;
+  private loadedAllAt = 0;
   /** Original composer attachments keyed by `queued_id` so Edit preserves filenames even before server hydration. */
   private queuedAttachments = new Map<string, { name: string; mime: string; data_base64: string }[]>();
   /** The thread each cached `queued_id` belongs to (to release them per thread). */
@@ -216,19 +165,13 @@ class RuntimeThreads {
     return id ? (this.byId[id] ?? null) : null;
   }
 
-  /** Live (or, with `closed`, closed) user-facing sessions, newest activity first.
-   *  Engine threads (workflows / reviews) stay out of Threads' lists even when
-   *  loaded into `byId` for viewing. */
-  live(closed = false): RuntimeSession[] {
-    return Object.values(this.byId)
-      .filter((s) => !isEngineThread(s.meta) && (s.status === 'closed') === closed)
-      .sort((a, b) => b.last_active_at.localeCompare(a.last_active_at));
-  }
-
-  /** The live (or closed) sessions as Threads rows. */
-  rows(closed = false): Session[] {
-    return this.live(closed).map(asThreadSession);
-  }
+  /** Memoized live/closed user-facing sessions, newest activity first. */
+  private liveList = $derived(Object.values(this.byId).filter((s) => !isEngineThread(s.meta) && s.status !== 'closed').sort((a, b) => b.last_active_at.localeCompare(a.last_active_at)));
+  private closedList = $derived(Object.values(this.byId).filter((s) => !isEngineThread(s.meta) && s.status === 'closed').sort((a, b) => b.last_active_at.localeCompare(a.last_active_at)));
+  liveRows: Session[] = $derived(this.liveList.map(asThreadSession));
+  closedRows: Session[] = $derived(this.closedList.map(asThreadSession));
+  live(closed = false): RuntimeSession[] { return closed ? this.closedList : this.liveList; }
+  rows(closed = false): Session[] { return closed ? this.closedRows : this.liveRows; }
 
   /** (Re)load a workspace's sessions. `loaded` is set even on failure, so
    *  a failed list never holds Threads' pane bookkeeping back. */
@@ -261,21 +204,48 @@ class RuntimeThreads {
     }
   }
 
-  /** Add the caller's threads of EVERY workspace (`GET /runtime-sessions`):
-   *  a thread started on another device lives in whatever workspace that
-   *  device had open, and must still show here. Merges — the per-workspace
-   *  {@link load} stays the authority for its own workspace. */
-  async loadAll(): Promise<void> {
-    const rows = await api.get<RuntimeSession[]>('/runtime-sessions');
-    const next = { ...this.byId };
-    for (const r of rows) {
-      next[r.id] = keepOutcome(r, this.byId[r.id]);
-      this.emitSequence(r.id, r.last_sequence);
+  /** Load the caller's threads across every workspace (`GET /runtime-sessions`),
+   *  single-flight with an optional freshness TTL. Marks requested workspaces loaded. */
+  loadAll(opts?: { force?: boolean; ttlMs?: number; workspaces?: readonly (string | null | undefined)[] }): Promise<void> {
+    const wids = (opts?.workspaces ?? []).filter((w): w is string => !!w);
+    if (!opts?.force && opts?.ttlMs && this.loadedAllAt > 0 && Date.now() - this.loadedAllAt < opts.ttlMs) {
+      if (wids.some((w) => !this.loaded[w])) {
+        const nextLoaded = { ...this.loaded };
+        for (const w of wids) nextLoaded[w] = true;
+        this.loaded = nextLoaded;
+      }
+      return Promise.resolve();
     }
-    // Every thread of the caller: the waiting set becomes exactly the rows
-    // that wait (a thread deleted or answered elsewhere leaves it).
-    syncRuntimeWaiting(rows.filter((r) => r.status === 'awaiting_permission').map((r) => ({ id: r.id, title: r.title })));
-    this.byId = next;
+    if (this.loadAllInFlight) return this.loadAllInFlight;
+    const run = (async () => {
+      try {
+        const rows = await api.get<RuntimeSession[]>('/runtime-sessions');
+        const next = { ...this.byId };
+        const seenWs = new Set<string>(wids);
+        for (const r of rows) {
+          next[r.id] = keepOutcome(r, this.byId[r.id]);
+          seenWs.add(r.workspace_id);
+          this.emitSequence(r.id, r.last_sequence);
+        }
+        syncRuntimeWaiting(rows.filter((r) => r.status === 'awaiting_permission').map((r) => ({ id: r.id, title: r.title })));
+        this.byId = next;
+        this.loadedAllAt = Date.now();
+        if (seenWs.size > 0) {
+          const nextLoaded = { ...this.loaded };
+          for (const w of seenWs) { nextLoaded[w] = true; delete this.loadErrors[w]; }
+          this.loaded = nextLoaded;
+        }
+      } catch (error) {
+        if (wids.length > 0) {
+          const nextLoaded = { ...this.loaded };
+          for (const w of wids) { nextLoaded[w] = true; this.loadErrors[w] = loadErrorText(error); }
+          this.loaded = nextLoaded;
+        }
+        throw error;
+      }
+    })().finally(() => { if (this.loadAllInFlight === run) this.loadAllInFlight = null; });
+    this.loadAllInFlight = run;
+    return run;
   }
 
   /** Read one thread's row: an embed needs only its own, never the
@@ -391,7 +361,7 @@ class RuntimeThreads {
     const watched = [...new Set([...this.watchedGroups.keys(), ...this.embedded.keys()])];
     await Promise.allSettled([
       ...loaded.map((w) => this.load(w)),
-      this.loadAll(),
+      this.loadAll({ force: true }),
       ...watched.map((id) =>
         this.loadOne(id)
           .catch(() => undefined)
@@ -775,21 +745,3 @@ uiControl.addSource({
     threads.selectThread(id);
   },
 });
-
-
-/** The row change a `provider_session.updated` carrying `provider` makes:
- *  `{}` when the thread still runs there, else its new provider, account
- *  slug (`meta.provider_slug`, kept only for a named account) and model. */
-function providerPatch(
-  row: Pick<RuntimeSession, 'provider' | 'meta' | 'model'>,
-  provider: RuntimeProvider,
-  slug: string | undefined,
-  model: string | null,
-): Partial<Pick<RuntimeSession, 'provider' | 'meta' | 'model'>> {
-  const to = slug || provider;
-  if (row.provider === provider && sessionProviderSlug(row) === to) return {};
-  const meta: Record<string, unknown> = { ...(row.meta ?? {}) };
-  if (to !== provider) meta.provider_slug = to;
-  else delete meta.provider_slug;
-  return { provider, meta, model: model ?? undefined };
-}

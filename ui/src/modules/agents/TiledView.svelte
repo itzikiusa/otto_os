@@ -328,6 +328,7 @@
     if (!root) return;
     const obs = new IntersectionObserver(
       (entries) => {
+        if (ws.maximizedId) return; // keep live tiles mounted while a single tile is zoomed
         const next = new Set(visible);
         for (const e of entries) {
           const id = (e.target as HTMLElement).dataset.tileId;
@@ -414,22 +415,9 @@
       onaction={() => (ui.newSessionOpen = true)}
     />
   </div>
-{:else if maxed}
-  <div class="tiled single">
-    {#key maxed.id}
-      <SessionView
-        sessionId={maxed.id}
-        focused={true}
-        showClose={false}
-        showZoom={true}
-        onfocus={() => ws.openSession(maxed.id)}
-        onclosepane={() => {}}
-      />
-    {/key}
-  </div>
 {:else}
   <div class="tiled-wrap">
-  <div class="tiled" class:resizing bind:this={gridEl} style={gridStyle}>
+  <div class="tiled" class:resizing class:has-maxed={!!maxed} bind:this={gridEl} style={maxed ? undefined : gridStyle}>
     {#each tileRows as tiles, r (r)}
       {#if r > 0}
         <!-- Row divider: only these two rows move. 20px grab zone (6px into
@@ -445,7 +433,7 @@
           use:splitter={{ onkeydown: (e) => trackKeydown(e, null, rowPair(r)), onpointerdown: (e) => startDrag(e, null, rowPair(r)), ondblclick: resetTracks }}
         ></div>
       {/if}
-      <div class="trow" data-row={r} style="grid-row: {2 * r + 1}; {rowStyle(r)}">
+      <div class="trow" class:maxed-row={!!maxed && tiles.some((t) => t.id === maxed.id)} data-row={r} style={maxed ? undefined : `grid-row: ${2 * r + 1}; ${rowStyle(r)}`}>
         {#each tiles as s, c (s.id)}
           {#if c > 0}
             <!-- Column divider INSIDE the row: only these two tiles move. -->
@@ -465,11 +453,12 @@
           <div
             role="presentation"
             class="tile-slot"
+            class:maxed-tile={maxed?.id === s.id}
             class:drag-over={tileDragOverId === s.id}
             data-tile-id={s.id}
             data-col={c}
             data-row={r}
-            style="grid-column: {2 * c + 1};"
+            style={maxed ? undefined : `grid-column: ${2 * c + 1};`}
         use:observeTile={s.id}
         ondragover={(e) => onTileDragOver(e, s.id)}
         ondragleave={() => onTileDragLeave(s.id)}
@@ -477,14 +466,14 @@
         ondragend={onTileDragEnd}
       >
         {#if 'thread' in s}
-          <LazyMount lazy={ThreadPane} what="the thread" variant="panel" props={{ threadId: s.id, focused: ws.activeSessionId === s.id, showClose: false, showGrip: ordered.length > 1, dragKey: s.id, ondragpane: (phase: 'start' | 'end') => (tileDragId = phase === 'start' ? s.id : null), onfocus: () => ws.openSession(s.id), onclose: () => ws.closeTab(s.id) }} />
-        {:else if mountedIds.has(s.id)}
+          <LazyMount lazy={ThreadPane} what="the thread" variant="panel" props={{ threadId: s.id, focused: ws.activeSessionId === s.id || maxed?.id === s.id, showClose: false, showZoom: true, showGrip: !maxed && ordered.length > 1, dragKey: s.id, ondragpane: (phase: 'start' | 'end') => (tileDragId = phase === 'start' ? s.id : null), onfocus: () => ws.openSession(s.id), onclose: () => ws.closeTab(s.id) }} />
+        {:else if mountedIds.has(s.id) || maxed?.id === s.id}
           <SessionView
             sessionId={s.id}
-            focused={ws.activeSessionId === s.id}
+            focused={ws.activeSessionId === s.id || maxed?.id === s.id}
             showClose={false}
             showZoom={true}
-            showGrip={ordered.length > 1}
+            showGrip={!maxed && ordered.length > 1}
             scrollback={TILE_SCROLLBACK}
             resumeOnOpen={false}
             dragKey={s.id}
@@ -674,15 +663,27 @@
     opacity: 1;
     border-color: var(--accent);
   }
-  /* The maximized tile is mounted straight into `.agents-body` (a block, not
-     the `.tiled-wrap` flex column the grid lives in), so `.tiled`'s `flex: 1`
-     is inert here and the pane's `height: 100%` would resolve against an
-     auto-height parent → the terminal collapsed to 0px (header only, black
-     body). Size it explicitly. */
-  .tiled.single {
-    display: block;
-    height: 100%;
+  /* Zooming a tile keeps the grid mounted so live SessionViews never unmount/remount:
+     promote the zoomed tile to fill the container and hide siblings via CSS. */
+  .tiled.has-maxed {
+    display: flex;
+    flex-direction: column;
     overflow: hidden;
+  }
+  .tiled.has-maxed .trow.maxed-row {
+    display: flex;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+  .tiled.has-maxed .tile-slot.maxed-tile {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+  .tiled.has-maxed .trow:not(.maxed-row),
+  .tiled.has-maxed .tile-slot:not(.maxed-tile),
+  .tiled.has-maxed .tgut,
+  .tiled.has-maxed .tile-corner {
+    display: none;
   }
   .tiled-empty {
     height: 100%;

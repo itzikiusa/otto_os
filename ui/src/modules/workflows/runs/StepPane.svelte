@@ -43,6 +43,7 @@
     type StepItem,
   } from './stepOrder';
   import { paneTabs, phaseSegments, TAB_LABEL, type PaneTab } from './stepTabs';
+  import { detailFetchDelayMs, matchesNodeIdentity, nodeIdentity, StepDetailCache } from './stepDetailCache';
 
   interface Props {
     run: WorkflowRun;
@@ -97,17 +98,17 @@
   });
   const tab = $derived(picked && tabs.includes(picked) ? picked : tabs[0]);
 
-  // The full node (output, logs, digest): on demand, at most once a second.
-  // A live conversation reads directly from Threads (`runtimeViews`), so skip
-  // node-detail fetches unless the step errored or fell back to its digest.
+  // Full node detail (output, logs, digest): cached per run; 0 ms on step switch, 1 s throttle on same-step ticks.
+  const detailCache = new StepDetailCache();
   let detail = $state<NodeRunState | null>(null);
   let detailError = $state<string | null>(null);
   let retry = $state(0);
+  let lastRetry = 0;
   let lastFetch = 0;
+  let lastFetchedNodeId: string | null = null;
   const nodeId = $derived(node?.node_id ?? null);
   const nodeAttempts = $derived(node?.attempts ?? 0);
-  const nodeStartedAt = $derived(node?.started_at ?? null);
-  const detailVersion = $derived(node?.detail_version);
+  const nodeExec = $derived(nodeIdentity(node));
 
   // Tracks when the embedded thread reports itself gone/forbidden so the pane
   // releases its `.conv` viewport lock (allowing digest scroll) and fetches the
@@ -134,21 +135,27 @@
         (tab === 'criteria' && step?.kind === 'check')),
   );
   $effect(() => {
-    const id = nodeId;
-    const att = nodeAttempts;
-    const started = nodeStartedAt;
-    void detailVersion;
-    void retry;
-    if (!id || !needsBody) return;
-    // Another step's (or an earlier retry attempt's) error never shows while this one's body loads.
-    if (untrack(() => detail?.node_id !== id || detail?.attempts !== att || (detail?.started_at ?? null) !== started)) {
+    const rid = run.id;
+    const identity = nodeExec;
+    const retried = retry !== lastRetry;
+    lastRetry = retry;
+    if (!identity || !needsBody) return;
+    const cached = detailCache.get(rid, identity);
+    if (cached) {
+      detail = cached;
+      detailError = null;
+      if (!retried && detailCache.isFresh(rid, identity)) return;
+    } else if (untrack(() => !detail || !matchesNodeIdentity(detail, identity))) {
       detailError = null;
     }
     const ac = new AbortController();
+    const delay = retried ? 0 : detailFetchDelayMs(lastFetchedNodeId, identity.nodeId, lastFetch, Date.now());
     const t = setTimeout(() => {
       lastFetch = Date.now();
-      workflowNodeDetail(run.id, id, ac.signal).then(
+      lastFetchedNodeId = identity.nodeId;
+      workflowNodeDetail(rid, identity.nodeId, ac.signal).then(
         (r) => {
+          detailCache.set(rid, r.body, identity.detailVersion);
           detail = r.body;
           detailError = null;
         },
@@ -156,25 +163,13 @@
           if (!ac.signal.aborted) detailError = loadErrorText(e);
         },
       );
-    }, Math.max(0, lastFetch + 1000 - Date.now()));
+    }, delay);
     return () => {
       clearTimeout(t);
       ac.abort();
     };
   });
-  // Bind cached detail to the current execution identity (node, attempt, start
-  // timestamp, and associated thread) so a manual Retry (which resets attempts
-  // to 1) never flashes a previous attempt's body or thread.
-  const body = $derived(
-    detail &&
-      node &&
-      detail.node_id === node.node_id &&
-      detail.attempts === node.attempts &&
-      (detail.started_at ?? null) === (node.started_at ?? null) &&
-      (!detail.thread?.thread_id || !node.thread?.thread_id || detail.thread.thread_id === node.thread.thread_id)
-      ? detail
-      : null,
-  );
+  const body = $derived(detail && nodeExec && matchesNodeIdentity(detail, nodeExec) ? detail : null);
 
   const word = $derived(child ? childWord(child, now) : node ? stepWord(node, { now, run: runState, kind: step?.kind }) : null);
   const thread = $derived<StepThread | null>(

@@ -28,6 +28,8 @@
     focused: boolean;
     /** In a split: ✕ closes the pane (the thread keeps running); ⋯ › Close pane always. */
     showClose: boolean;
+    /** In tiled view: maximize / restore zoom button. */
+    showZoom?: boolean;
     onfocus: () => void;
     onclose: () => void;
     /** The title is the split / tiled drag handle, as on a terminal pane. */
@@ -35,7 +37,8 @@
     dragKey?: string;
     ondragpane?: (phase: 'start' | 'end') => void;
   }
-  let { threadId, focused, showClose, onfocus, onclose, showGrip = false, dragKey, ondragpane }: Props = $props();
+  let { threadId, focused, showClose, showZoom = false, onfocus, onclose, showGrip = false, dragKey, ondragpane }: Props = $props();
+  const maximized = $derived(ws.maximizedId === threadId);
 
   const View = lazyComponent(() => loadRuntimeThreadView());
   const row = $derived(runtimeThreads.get(threadId));
@@ -128,6 +131,16 @@
     >{s?.title ?? 'Thread'}</button>
     {#if where}<span class="tpane-where mono" dir="ltr" title={s?.cwd ?? where}>{where}</span>{/if}
     <span class="grow"></span>
+    {#if showZoom}
+      <button
+        type="button"
+        class="icon-btn tpane-zoom"
+        onmousedown={(e) => e.stopPropagation()}
+        onclick={() => ws.toggleMaximize(threadId)}
+        title={maximized ? 'Restore tiled view' : 'Zoom in on this thread'}
+        aria-label={maximized ? 'Restore tiled view' : 'Zoom in on this thread'}
+      ><Icon name={maximized ? 'minimize' : 'maximize'} size={13} /></button>
+    {/if}
     <button type="button" class="icon-btn tpane-more" title="More…" aria-label="More… — {s?.title ?? 'thread'}" aria-haspopup="menu" onclick={openMenu}><Icon name="more" size={13} /></button>
     {#if showClose}<button type="button" class="icon-btn tpane-close" title="Close pane (the thread keeps running)" aria-label="Close pane" onclick={onclose}><Icon name="x" size={12} /></button>{/if}
     <PanePhoneRow part="trail" head={headEl} />
@@ -234,6 +247,7 @@
     flex: 1 1 0;
     min-width: 0;
   }
+  .tpane-zoom,
   .tpane-more,
   .tpane-close {
     flex-shrink: 0;

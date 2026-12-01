@@ -1,0 +1,47 @@
+// Pure filtering and pagination-preserving merge helpers for RunsInbox.
+import { headline, runContext, runTitle, type InboxRun } from './runWords.ts';
+
+export interface InboxFilterState {
+  q: string;
+  onlyFailed: boolean;
+  workflowFilter: string | null;
+}
+
+/** Apply workflow, failed-only, and free-text query filters to any InboxRun
+ *  (both live active runs and finished recent runs). */
+export function matchesRunFilter(run: InboxRun, filter: InboxFilterState): boolean {
+  if (filter.workflowFilter && run.workflowId !== filter.workflowFilter) return false;
+  if (filter.onlyFailed && run.state !== 'failed' && run.status !== 'error') return false;
+  const q = filter.q.trim().toLowerCase();
+  if (!q) return true;
+  const fields = [
+    run.id,
+    run.workflowName,
+    runTitle(run),
+    runContext(run),
+    headline(run),
+    run.branch,
+    run.repo,
+    run.pr,
+    run.message,
+    run.currentStep,
+    run.error,
+  ];
+  return fields.some((f) => typeof f === 'string' && f.toLowerCase().includes(q));
+}
+
+/** Merge a newly fetched first page into existing paginated `recent` runs:
+ *  - When `preserveTail` is false (filter changed or manual reload), replaces `recent`.
+ *  - When `preserveTail` is true (background WS/poll refresh while user loaded extra
+ *    pages via "Show more"), updates/prepends incoming page 1 items and keeps older
+ *    paginated items beyond page 1 intact. */
+export function mergeRecentPage(
+  existing: readonly InboxRun[],
+  incoming: readonly InboxRun[],
+  preserveTail: boolean,
+): InboxRun[] {
+  if (!preserveTail || existing.length === 0) return [...incoming];
+  const incomingIds = new Set(incoming.map((r) => r.id));
+  const tail = existing.filter((r) => !incomingIds.has(r.id));
+  return [...incoming, ...tail];
+}

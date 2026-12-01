@@ -104,3 +104,14 @@ test('only an access change that can touch connections re-reads the list', () =>
   assert.equal(changesConnectionList({ type: 'resource_access_changed' }), true, 'a group/role/grant change');
   assert.equal(changesConnectionList({ type: 'resource_access_changed', kind: 'mcp_server', resource_id: 'm1' }), false);
 });
+
+test('stampOpened records last_opened_at even before rows load and survives a refresh with null server timestamp', async () => {
+  const { connectionList, calls } = store();
+  connectionList.stampOpened('a');
+  const p = connectionList.refresh();
+  calls[0].response.resolve([{ ...conn('a'), last_opened_at: null }, { ...conn('b'), last_opened_at: null }]);
+  calls[1].response.resolve([]);
+  await p;
+  assert.ok(connectionList.rows.find((r: { id: string; last_opened_at?: string | null }) => r.id === 'a')?.last_opened_at, 'stamped before load survives refresh');
+  assert.equal(connectionList.rows.find((r: { id: string; last_opened_at?: string | null }) => r.id === 'b')?.last_opened_at, null);
+});

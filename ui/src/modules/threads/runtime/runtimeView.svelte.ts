@@ -36,6 +36,9 @@ import { runtimeDrafts } from '../../../lib/stores/runtimeDrafts.svelte';
 export const TAIL_TURNS = 40;
 export const MOBILE_TAIL_TURNS = 12;
 export const TAIL_MAX_LINES = 10_000;
+/** Number of closed/background thread projections retained in LRU memory so
+ *  switching threads or modules renders instantaneously and catches up incrementally. */
+export const MAX_CACHED_PROJECTIONS = 10;
 
 function defaultTailTurns(): number {
   if (typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 0 && window.innerWidth < 768) {
@@ -163,9 +166,38 @@ export class RuntimeViews {
   itemError = $state<Record<string, string>>({});
 
   private views = new Map<string, View>();
+  /** LRU cache of recently closed views: retains projection + scrollTop while
+   *  timers/pollers are stopped; oldest entries beyond MAX_CACHED_PROJECTIONS are evicted. */
+  private parked = new Map<string, { projection: RuntimeProjection; scrollTop: number | null }>();
+  private scrollTops = new Map<string, number>();
   private inFlightItems = new Map<string, Promise<TurnItem | null>>();
   private stopLive: (() => void) | null = null;
   private activeProbe: ((id: string) => boolean) | null = null;
+
+  /** Record the latest scroll offset of a thread's timeline for instant restore. */
+  saveScroll(id: string, top: number): void {
+    const clamped = Math.max(0, Math.round(top));
+    this.scrollTops.set(id, clamped);
+    const cached = this.parked.get(id);
+    if (cached) cached.scrollTop = clamped;
+  }
+
+  /** Saved scroll offset for `id`, or null if never recorded / evicted. */
+  getSavedScroll(id: string): number | null {
+    return this.parked.get(id)?.scrollTop ?? this.scrollTops.get(id) ?? null;
+  }
+
+  /** Number of parked projections currently held in the LRU cache (tests/diagnostics). */
+  get parkedCount(): number {
+    return this.parked.size;
+  }
+
+  /** Drop a projection from the LRU cache (e.g. when a thread is deleted). */
+  evict(id: string): void {
+    this.parked.delete(id);
+    this.scrollTops.delete(id);
+    if (!this.views.has(id)) delete this.projections[id];
+  }
 
   /** Optional hook from runtimeThreads so active/background-waiting sessions
    *  get 4 s liveness catch-up without introducing a module cycle. */
@@ -194,11 +226,16 @@ export class RuntimeViews {
     const view = this.views.get(id);
     if (view) view.refs++;
     else {
+      const cached = this.parked.get(id);
+      if (cached) {
+        this.parked.delete(id);
+        if (!this.projections[id]) this.projections[id] = cached.projection;
+      }
       this.views.set(id, {
         refs: 1,
         held: null,
         dirty: false,
-        knownSequence: 0,
+        knownSequence: cached ? cached.projection.lastSequence : (this.projections[id]?.lastSequence ?? 0),
         lastLiveAt: Date.now(),
         lastWsEventAt: 0,
         lastLiveFlushAt: 0,
@@ -226,7 +263,24 @@ export class RuntimeViews {
       if (v.liveFlushTimer) clearTimeout(v.liveFlushTimer);
       v.pendingLive.length = 0;
       this.views.delete(id);
-      delete this.projections[id];
+      const proj = this.projections[id];
+      if (proj && !runtimeThreads.removed(id) && !this.unavailable[id]) {
+        this.parked.delete(id);
+        this.parked.set(id, { projection: proj, scrollTop: this.scrollTops.get(id) ?? null });
+        while (this.parked.size > MAX_CACHED_PROJECTIONS) {
+          const oldest = this.parked.keys().next().value;
+          if (!oldest) break;
+          this.parked.delete(oldest);
+          if (!this.views.has(oldest)) {
+            delete this.projections[oldest];
+            this.scrollTops.delete(oldest);
+          }
+        }
+      } else {
+        this.parked.delete(id);
+        this.scrollTops.delete(id);
+        delete this.projections[id];
+      }
       if (this.loadError[id]) {
         const { [id]: _err, ...errs } = this.loadError;
         this.loadError = errs;

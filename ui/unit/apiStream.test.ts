@@ -5,7 +5,7 @@ import {runInNewContext} from 'node:vm';
 import ts from 'typescript';
 function setup(extra:Record<string,unknown>={}) {
   const sockets: any[]=[];
-  class Socket {onopen:any;onmessage:any;onclose:any;onerror:any;sent:string[]=[];url:string;constructor(url:string){this.url=url;sockets.push(this);}send(s:string){this.sent.push(s);}close(){}}
+  class Socket {onopen:any;onmessage:any;onclose:any;onerror:any;sent:string[]=[];closed=false;url:string;constructor(url:string){this.url=url;sockets.push(this);}send(s:string){this.sent.push(s);}close(){this.closed=true;}}
   const context:any={exports:{} as any,$state:Object.assign((v:any)=>v,{raw:(v:any)=>v}),URL,WebSocket:Socket,require:()=>({baseUrl:()=> 'http://localhost:7700',getToken:()=> 'token'}),...extra};
   runInNewContext(ts.transpileModule(readFileSync(new URL('../src/lib/stores/apiStream.svelte.ts',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,context);
   return {v:context.exports.apiStream,sockets};
@@ -18,20 +18,60 @@ test('late callbacks from a replaced socket cannot mutate current stream',()=>{
   sockets[1].onopen();assert.match(sockets[1].url,/workspace_id=B/);
   assert.equal(JSON.parse(sockets[1].sent[0]).request.url,req.url);
 });
-test('switching request tabs closes the previous relay and clears its console',()=>{
+test('switching request tabs keeps background stream alive while isolating active tab console and send',()=>{
   const {v,sockets}=setup();
   v.connect('A','websocket',{url:'https://a.test',method:'GET',headers:[]},'tab-a');
   sockets[0].onopen();
   sockets[0].onmessage({data:JSON.stringify({type:'open',detail:'A'})});
   sockets[0].onmessage({data:JSON.stringify({type:'message',data:'only A'})});
   v.retainOwner('A','tab-b');
+  // Active tab-b has its own empty console and cannot send to tab-a.
   assert.equal(v.active,false);
   assert.equal(v.items.length,0);
   const before=sockets[0].sent.length;
   v.send('must not reach A');
   assert.equal(sockets[0].sent.length,before);
-  sockets[0].onmessage({data:JSON.stringify({type:'message',data:'late A'})});
+  // Background tab-a stays connected and still buffers arriving messages.
+  assert.equal(sockets[0].closed,false);
+  assert.equal(v.isActiveTab('tab-a'),true);
+  sockets[0].onmessage({data:JSON.stringify({type:'message',data:'while away'})});
   assert.equal(v.items.length,0);
+  // Switching back to tab-a restores its live connection and full log.
+  v.retainOwner('A','tab-a');
+  assert.equal(v.active,true);
+  assert.equal(v.items.length,3);
+  assert.equal(v.items.at(-1).data,'while away');
+});
+test('closing a tab or switching workspaces tears down only the affected streams',()=>{
+  const {v,sockets}=setup();
+  const req={url:'https://a.test',method:'GET',headers:[]};
+  v.connect('A','sse',req,'tab-1');
+  sockets[0].onmessage({data:JSON.stringify({type:'open',detail:'1'})});
+  v.connect('A','sse',req,'tab-2');
+  sockets[1].onmessage({data:JSON.stringify({type:'open',detail:'2'})});
+  // Closing tab-1 via reconcileTabs drops tab-1 and leaves tab-2 open.
+  v.reconcileTabs('A',['tab-2'],'tab-2');
+  assert.equal(sockets[0].closed,true);
+  assert.equal(v.statusFor('tab-1'),'idle');
+  assert.equal(sockets[1].closed,false);
+  assert.equal(v.statusFor('tab-2'),'open');
+  // Switching workspace tears down remaining streams from workspace A.
+  v.retainOwner('B','tab-3');
+  assert.equal(sockets[1].closed,true);
+  assert.equal(v.openCount,0);
+});
+test('concurrent open streams are bounded to 4 and evict the oldest open stream',()=>{
+  const {v,sockets}=setup();
+  const req={url:'https://s.test',method:'GET',headers:[]};
+  for (let i=1;i<=5;i++) {
+    v.connect('A','sse',req,`tab-${i}`);
+    sockets[i-1].onmessage({data:JSON.stringify({type:'open',detail:String(i)})});
+  }
+  assert.equal(v.openCount,4);
+  assert.equal(sockets[0].closed,true);
+  assert.equal(v.statusFor('tab-1'),'closed');
+  assert.equal(v.statusFor('tab-2'),'open');
+  assert.equal(v.statusFor('tab-5'),'open');
 });
 test('stream console retains a bounded tail and counts discarded messages',()=>{
  const {v,sockets}=setup();v.connect('A','sse',{url:'https://example.test',method:'GET',headers:[]});

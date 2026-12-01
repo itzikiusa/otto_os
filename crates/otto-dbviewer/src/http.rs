@@ -547,6 +547,30 @@ async fn capabilities(
     Ok(Json(ctx.db().capabilities(&id, &user.id).await?).into_response())
 }
 
+/// Response header emitted on `GET /connections/{id}/db/schema` whenever the
+/// driver knows the connected server's version string (captured inline during
+/// `schema_root` or an earlier `test`). Lets the UI skip a separate `POST /db/test`.
+pub const SERVER_VERSION_HEADER: &str = "x-otto-server-version";
+
+fn sanitize_header_value(raw: &str) -> Option<header::HeaderValue> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c == '\r' || c == '\n' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    header::HeaderValue::from_str(trimmed).ok()
+}
+
 async fn schema_root(
     State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
@@ -580,8 +604,8 @@ async fn schema_root(
     } else {
         None
     };
-    match ctx.db().schema_root(&id, &user.id).await {
-        Ok(nodes) => {
+    match ctx.db().schema_root_with_version(&id, &user.id).await {
+        Ok((nodes, server_version)) => {
             if let Some((aid, started)) = activity_id {
                 let rows_preview: Vec<Vec<Value>> = nodes
                     .iter()
@@ -611,7 +635,12 @@ async fn schema_root(
                 )
                 .await;
             }
-            Ok(Json(nodes).into_response())
+            let mut resp = Json(nodes).into_response();
+            if let Some(val) = server_version.as_deref().and_then(sanitize_header_value) {
+                resp.headers_mut()
+                    .insert(header::HeaderName::from_static(SERVER_VERSION_HEADER), val);
+            }
+            Ok(resp)
         }
         Err(e) => {
             if let Some((aid, started)) = activity_id {

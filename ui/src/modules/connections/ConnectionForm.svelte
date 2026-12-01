@@ -513,7 +513,7 @@
           placeholder={kind === 'ssh' ? '22' : kind === 'redis' ? '6379' : kind === 'clickhouse' ? '8123' : kind === 'postgres' ? '5432' : '3306'}
         />
         {#if kind === 'clickhouse'}
-          <span class="hint">Use the HTTP interface — 8123 (plain, the default when empty) or 8443 (TLS). The native ports 9000 / 9440 aren’t supported.</span>
+          <span class="hint">HTTP: 8123 (plain, default when empty) or 8443 (TLS). Native TCP: 9000 (plain) or 9440 (TLS) — protocol is detected from the port.</span>
         {/if}
       </div>
       <div class="field grow">

@@ -1,6 +1,29 @@
 //! Authorized completion snapshots, selected Mongo fields, and cache refresh.
 use super::*;
 
+/// Upper bound on how long a single `/db/completion` HTTP request waits for
+/// metadata introspection. A detached background task keeps warming the schema
+/// cache even if this deadline fires, while the caller immediately receives
+/// partial (keyword-only) or empty suggestions instead of blocking typing for
+/// tens of seconds on a slow remote database.
+pub(crate) const COMPLETION_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Wait for `handle` up to `budget`; on timeout return `fallback` without
+/// cancelling the detached background task so its single-flight schema build
+/// finishes warming the cache for the next keystroke.
+async fn await_completion_bounded<T>(
+    handle: tokio::task::JoinHandle<Result<T>>,
+    budget: Duration,
+    fallback: impl FnOnce() -> T,
+) -> Result<T> {
+    match tokio::time::timeout(budget, handle).await {
+        Ok(joined) => {
+            joined.map_err(|e| Error::Internal(format!("completion task failed: {e}")))?
+        }
+        Err(_) => Ok(fallback()),
+    }
+}
+
 impl DbViewerService {
     pub async fn completion(
         &self,
@@ -8,17 +31,47 @@ impl DbViewerService {
         user_id: &Id,
         ctx: &CompletionContext,
     ) -> Result<CompletionResponse> {
+        self.completion_with_timeout(conn_id, user_id, ctx, COMPLETION_TIMEOUT)
+            .await
+    }
+
+    pub(crate) async fn completion_with_timeout(
+        &self,
+        conn_id: &Id,
+        user_id: &Id,
+        ctx: &CompletionContext,
+        budget: Duration,
+    ) -> Result<CompletionResponse> {
+        let deadline = tokio::time::Instant::now() + budget;
         let child = crate::access::child(ctx.database.as_deref().or(ctx.node.as_deref()));
-        // One request per word typed: reuse a recent Keychain read.
-        let r = self
-            .resolve_with(
+        // One request per word typed: reuse a recent Keychain read, bounded by
+        // the same completion budget so a slow tunnel/resolve never hangs typing.
+        let r = match tokio::time::timeout_at(
+            deadline,
+            self.resolve_with(
                 conn_id,
                 user_id,
                 child.as_deref(),
                 "db_browse",
                 SecretRead::CompletionCached,
-            )
-            .await?;
+            ),
+        )
+        .await
+        {
+            Ok(res) => res?,
+            Err(_) => return Ok(CompletionResponse::default()),
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let mut resp = CompletionResponse {
+                items: r
+                    .driver
+                    .assemble_completion(&crate::complete::SchemaSnapshot::default(), ctx),
+                ..Default::default()
+            };
+            crate::complete::finalize(&mut resp, &ctx.prefix);
+            return Ok(resp);
+        }
         if self.is_enforced(conn_id).await? {
             let schema = child.ok_or_else(|| {
                 Error::Forbidden(
@@ -38,7 +91,7 @@ impl DbViewerService {
                 .then(|| metadata::mongo_completion_collection(ctx))
                 .flatten();
             let config_key = r.config.cache_key();
-            let snap = tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 let scope = format!("{uid}\0{schema}");
                 let snapshot = svc
                     .enforced_completions
@@ -53,14 +106,14 @@ impl DbViewerService {
                 // that shared snapshot; cache just the selected collection's
                 // nested fields separately, under its resolved credential scope.
                 let Some(collection) = collection else {
-                    return snapshot;
+                    return Ok(snapshot);
                 };
                 let Some(object) = snapshot
                     .objects
                     .iter()
                     .find(|object| object.name == collection)
                 else {
-                    return snapshot;
+                    return Ok(snapshot);
                 };
                 let fields_scope = format!("{uid}\0{config_key}\0{schema}");
                 let fields = svc
@@ -77,7 +130,7 @@ impl DbViewerService {
                     .await;
                 // A field slot only needs this collection. Do not clone/cache
                 // every other collection's columns for every word typed.
-                Arc::new(crate::complete::SchemaSnapshot {
+                Ok(Arc::new(crate::complete::SchemaSnapshot {
                     databases: snapshot.databases.clone(),
                     objects: vec![crate::complete::ObjectSnap {
                         name: object.name.clone(),
@@ -85,10 +138,12 @@ impl DbViewerService {
                         fields: (*fields).clone(),
                     }],
                     routines: Vec::new(),
-                })
+                }))
+            });
+            let snap = await_completion_bounded(handle, remaining, || {
+                Arc::new(crate::complete::SchemaSnapshot::default())
             })
-            .await
-            .map_err(|e| Error::Internal(format!("completion task failed: {e}")))?;
+            .await?;
             let mut resp = CompletionResponse {
                 items: r.driver.assemble_completion(&snap, ctx),
                 ..Default::default()
@@ -105,13 +160,19 @@ impl DbViewerService {
         // A spawned task finishes (and caches) the build even when nobody waits
         // for the answer; later requests wait on its single-flight gate.
         let prefix = ctx.prefix.clone();
-        let ctx = ctx.clone();
-        let mut resp =
-            tokio::spawn(
-                async move { r.with_lifecycle(r.driver.completion(&r.config, &ctx)).await },
-            )
-            .await
-            .map_err(|e| Error::Internal(format!("completion task failed: {e}")))??;
+        let fallback_driver = Arc::clone(&r.driver);
+        let fallback_ctx = ctx.clone();
+        let task_ctx = ctx.clone();
+        let handle = tokio::spawn(async move {
+            r.with_lifecycle(r.driver.completion(&r.config, &task_ctx))
+                .await
+        });
+        let mut resp = await_completion_bounded(handle, remaining, || CompletionResponse {
+            items: fallback_driver
+                .assemble_completion(&crate::complete::SchemaSnapshot::default(), &fallback_ctx),
+            ..Default::default()
+        })
+        .await?;
         // Bound what one keystroke ships: only items that can match the typed
         // word, at most MAX_COMPLETION_ITEMS of them (`truncated` past that).
         crate::complete::finalize(&mut resp, &prefix);
@@ -131,5 +192,35 @@ impl DbViewerService {
         self.enforced_completions.invalidate(conn_id.as_str());
         self.graphs.invalidate_prefix(&format!("{conn_id}\0"));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn completion_timeout_returns_fallback_without_cancelling_cache_warmup() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&finished);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            done.store(true, Ordering::SeqCst);
+            Ok::<String, Error>("full-schema".into())
+        });
+
+        let started = Instant::now();
+        let value = await_completion_bounded(handle, Duration::from_millis(20), || {
+            "partial-fallback".to_string()
+        })
+        .await
+        .expect("timeout returns fallback Ok");
+        assert_eq!(value, "partial-fallback");
+        assert!(started.elapsed() < Duration::from_millis(75));
+
+        // Detached warmup task must still finish warming the cache.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(finished.load(Ordering::SeqCst));
     }
 }

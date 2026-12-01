@@ -12,7 +12,8 @@
   //   row:    the phone's second row of finger-sized verbs.
   //   sync:   Pull + Push beside a commit card (Agents' Git tab, Threads).
   // The verbs are also ⌘K commands (group "Git", header copy only).
-  import { flushSync, untrack } from 'svelte';
+  import { untrack } from 'svelte';
+  import { computeSqueezeLevel } from './toolbarFit';
   import { git } from '../../lib/stores/git.svelte';
   import { api } from '../../lib/api/client';
   import type { PullMode, PullModeResp, RemoteInfo, RepoStatusResp, StashInfo } from '../../lib/api/types';
@@ -330,41 +331,47 @@
   // label (the icon stays, the word is its name and title).
   // Measured against the header's actions wrap on
   // every resize and whenever a label or count changes.
-  const SQUEEZE = ['state', 'stash', 'pop', 'fetch', 'pull', 'push'];
+  const SQUEEZE = ['state', 'stash', 'pop', 'fetch', 'pull', 'push'] as const;
   let squeeze = $state(0);
-  const iconOnly = (v: string): boolean => SQUEEZE.indexOf(v) !== -1 && SQUEEZE.indexOf(v) < squeeze;
+  const iconOnly = (v: string): boolean => SQUEEZE.indexOf(v as (typeof SQUEEZE)[number]) !== -1 && SQUEEZE.indexOf(v as (typeof SQUEEZE)[number]) < squeeze;
   let fetchEl = $state<HTMLButtonElement>();
+  /** Cached natural widths (px) saved by squeezing each step — updated whenever
+   *  that item is visible so fit() computes the target squeeze in one read pass
+   *  with zero flushSync() forced reflows. */
+  const naturalStepW: Record<string, number> = {};
   function fit(): void {
     const wrap = fetchEl?.closest<HTMLElement>('.ph-actions-wrap');
     const row = wrap?.parentElement;
     if (!wrap || !row) return;
-    // What the repo tabs can still give up (PageHeader shrinks them to their
-    // floor before anything scrolls).
     const tabs = row.querySelector<HTMLElement>(':scope > .ph-tabs-inline');
-    // …and never below the room the repo strip says it needs (GitTabs'
-    // data-floor): below it give goes negative and the verbs give way.
-    // The state words (level 0) also yield to whole tabs with their branches (data-want).
     const strip = tabs?.querySelector<HTMLElement>('[data-floor]');
     const floor = Number(strip?.dataset.floor ?? 0);
     const want = Math.max(floor, Number(strip?.dataset.want ?? 0));
-    const give = (): number => (tabs ? tabs.offsetWidth - Math.max(row.clientWidth * tabsMin, squeeze === 0 ? want : floor) : 0);
-    // Room to spare is the actions' auto start margin (scrollWidth never reads below clientWidth).
     const actions = wrap.querySelector<HTMLElement>(':scope > .ph-actions');
-    const fits = (): boolean => wrap.scrollWidth - wrap.clientWidth - (actions ? parseFloat(getComputedStyle(actions).marginInlineStart) || 0 : 0) <= give() + 4;
-    const set = (n: number): void => {
-      squeeze = n;
-      flushSync();
-    };
-    // From the level it is at (each step is a forced layout): up while the row
-    // overflows, else down while the wider labels still fit.
-    if (!fits()) {
-      while (squeeze < SQUEEZE.length && !fits()) set(squeeze + 1);
-      return;
+    const margin = actions ? parseFloat(getComputedStyle(actions).marginInlineStart) || 0 : 0;
+    const giveWant = tabs ? tabs.offsetWidth - Math.max(row.clientWidth * tabsMin, want) : 0;
+    const giveFloor = tabs ? tabs.offsetWidth - Math.max(row.clientWidth * tabsMin, floor) : 0;
+    // Update cached natural widths for steps currently visible (idx >= squeeze).
+    if (actions) {
+      if (squeeze === 0) {
+        const stEl = actions.querySelector<HTMLElement>('.git-state');
+        const afEl = actions.querySelector<HTMLElement>('.git-autofetch-paused');
+        naturalStepW.state = (stEl?.offsetWidth ? stEl.offsetWidth + 6 : 0) + (afEl?.offsetWidth ? afEl.offsetWidth + 6 : 0);
+      }
+      for (let i = Math.max(1, squeeze); i < SQUEEZE.length; i++) {
+        const v = SQUEEZE[i];
+        const lbl = actions.querySelector<HTMLElement>(`[data-verb="${v}"] .vlbl`);
+        if (lbl && lbl.offsetWidth > 0) naturalStepW[v] = lbl.offsetWidth + 4;
+      }
     }
-    while (squeeze > 0) {
-      set(squeeze - 1);
-      if (!fits()) return set(squeeze + 1);
-    }
+    const stepSavings = SQUEEZE.map((v) =>
+      naturalStepW[v] ?? (v === 'state' ? (words ? Math.min(200, words.length * 7 + 8) : 0) + (!git.autoFetchEnabled ? 120 : 0) : 44),
+    );
+    const currentUsed = wrap.scrollWidth - margin;
+    let hiddenW = 0;
+    for (let i = 0; i < squeeze; i++) hiddenW += stepSavings[i];
+    const next = computeSqueezeLevel(currentUsed + hiddenW, wrap.clientWidth + giveWant, wrap.clientWidth + giveFloor, stepSavings);
+    if (next !== squeeze) squeeze = next;
   }
   $effect(() => {
     if (!header || !fetchEl) return;
@@ -402,6 +409,7 @@
   {#if variant !== 'sync'}
     <button
       bind:this={fetchEl}
+      data-verb="fetch"
       class="btn small ghost tbtn"
       class:icon-only={iconOnly('fetch')}
       data-keep
@@ -414,6 +422,7 @@
   <!-- Pull: the repo's configured mode; the caret picks another one once. -->
   <span class="split" data-keep>
     <button
+      data-verb="pull"
       class="btn small ghost tbtn"
       class:icon-only={iconOnly('pull')}
       disabled={busy !== '' || !!syncWhy}
@@ -434,6 +443,7 @@
 
   {#if push}
   <button
+    data-verb="push"
     class="btn small tbtn"
     class:ghost={!pushPrimary}
     class:primary={pushPrimary}
@@ -452,6 +462,7 @@
 
   {#if variant !== 'sync'}
     <button
+      data-verb="stash"
       class="btn small ghost tbtn"
       class:icon-only={iconOnly('stash')}
       data-keep
@@ -463,6 +474,7 @@
     <!-- Pop: the newest stash; the caret lists every stash (pop / apply / drop). -->
     <span class="split" data-keep>
       <button
+        data-verb="pop"
         class="btn small ghost tbtn"
         class:icon-only={iconOnly('pop')}
         disabled={busy !== '' || nothingToPop}

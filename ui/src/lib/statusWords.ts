@@ -3,8 +3,8 @@
 // so a row never shows a bare dot or colour alone.
 //   Thread / session rows: Approval · Question (or Needs you) · Failed ·
 //     Limited · Working 18s · Done · Idle · Stopped.
-//   Resources (connections, accounts, clusters): Connected · Can’t connect ·
-//     Needs sign-in · Not checked.
+//   Resources (connections, accounts, clusters): Connected · Reachable ·
+//     Can’t connect · Needs sign-in · Not checked.
 // Each word carries one tone (the semantic tokens --warning / --danger /
 // --success; '' is the calm --text-dim). Pure, import-free (unit/statusWords.test.ts).
 
@@ -122,13 +122,14 @@ export function sessionWord(
 }
 
 /** A resource's health as its page knows it. */
-export type ResourceState = 'connected' | 'error' | 'auth' | 'unknown';
+export type ResourceState = 'connected' | 'reachable' | 'error' | 'auth' | 'unknown';
 
 const RESOURCE_ALIASES: Record<string, ResourceState> = {
   connected: 'connected',
   ok: 'connected',
   up: 'connected',
   healthy: 'connected',
+  reachable: 'reachable',
   error: 'error',
   failed: 'error',
   down: 'error',
@@ -141,13 +142,14 @@ const RESOURCE_ALIASES: Record<string, ResourceState> = {
 
 const RESOURCE_WORD: Record<ResourceState, string> = {
   connected: 'Connected',
+  reachable: 'Reachable',
   error: 'Can’t connect',
   auth: 'Needs sign-in',
   unknown: 'Not checked',
 };
 
-/** Connected · Can’t connect · Needs sign-in · Not checked (anything this
- *  vocabulary does not know — never "Unknown"). */
+/** Connected · Reachable · Can’t connect · Needs sign-in · Not checked
+ *  (anything this vocabulary does not know — never "Unknown"). */
 export function resourceWord(raw: string | null | undefined): StatusWord {
   const state = RESOURCE_ALIASES[(raw ?? '').trim().toLowerCase()] ?? 'unknown';
   const word = RESOURCE_WORD[state];

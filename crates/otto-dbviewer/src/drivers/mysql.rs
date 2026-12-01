@@ -62,6 +62,21 @@ pub struct MysqlDriver {
     pools: ResourceCache<sqlx::MySqlPool>,
     /// Per-connection schema snapshot cache backing smart completion.
     completions: crate::complete::CompletionCache,
+    /// Per-`cache_key` server version captured by `schema_root` / `test`.
+    server_versions: std::sync::Mutex<HashMap<String, String>>,
+}
+
+impl MysqlDriver {
+    fn record_version(&self, cfg: &ResolvedConfig, version: &str) {
+        let v = version.trim();
+        if v.is_empty() {
+            return;
+        }
+        self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cfg.cache_key(), v.to_string());
+    }
 }
 
 #[async_trait]
@@ -123,12 +138,21 @@ impl Driver for MysqlDriver {
             }
         };
         let latency = started.elapsed().as_millis() as u64;
+        self.record_version(cfg, &version);
         Ok(TestResult {
             ok: true,
             latency_ms: Some(latency),
             message: "ok".into(),
             server_version: Some(version),
         })
+    }
+
+    fn cached_server_version(&self, cfg: &ResolvedConfig) -> Option<String> {
+        self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cfg.cache_key())
+            .cloned()
     }
 
     async fn native_grants(
@@ -214,17 +238,24 @@ impl Driver for MysqlDriver {
     async fn schema_root(&self, cfg: &ResolvedConfig) -> Result<Vec<SchemaNode>> {
         let pool = self.pool(cfg).await?;
         // Unprepared text query (COM_QUERY): 0 parameters, so 1 RTT instead of
-        // COM_STMT_PREPARE + COM_STMT_EXECUTE. System schemas last, still included.
+        // COM_STMT_PREPARE + COM_STMT_EXECUTE. Piggyback VERSION() so GET /db/schema
+        // returns X-Otto-Server-Version without a second round-trip. System schemas
+        // last, still included.
         let rows = sqlx::raw_sql(
             // information_schema text columns come back as VARBINARY in MySQL 8;
             // CAST to CHAR so sqlx decodes them as String.
-            "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata \
+            "SELECT CAST(schema_name AS CHAR), CAST(VERSION() AS CHAR) FROM information_schema.schemata \
              ORDER BY schema_name IN ('mysql','information_schema','performance_schema','sys'), \
                       schema_name",
         )
         .fetch_all(&pool)
         .await
         .map_err(types::upstream)?;
+        if let Some(first) = rows.first() {
+            if let Ok(ver) = first.try_get::<String, _>(1) {
+                self.record_version(cfg, &ver);
+            }
+        }
         rows.into_iter()
             .map(|row| {
                 let name: String = row.try_get(0).map_err(types::upstream)?;
@@ -585,6 +616,10 @@ impl Driver for MysqlDriver {
             pool.close().await;
         }
         self.completions.invalidate(cache_key);
+        self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(cache_key);
     }
 
     /// Drop cached pools nobody acquired for `idle`. Only the cache's handle is

@@ -1,4 +1,4 @@
-import type { Session } from '../../lib/api/types';
+import type { Repo, Session } from '../../lib/api/types';
 import type { InboxClass } from '../../lib/statusWords';
 
 export const SESSION_GROUPING_LABELS = { workspace: 'Workspace', status: 'Status', none: 'None' } as const;
@@ -98,4 +98,51 @@ export function matchesQuery(s: Session, q: string, extra: readonly (string | nu
   const n = q.trim().toLowerCase();
   if (!n) return true;
   return [s.title, s.provider, s.cwd, ...extra].some((v) => (v ?? '').toLowerCase().includes(n));
+}
+
+/** Build a normalized path → repo map once so per-row branch lookup avoids
+ *  scanning `repos` for every session row. */
+export function buildRepoPathMap(repos: readonly Repo[], fallback: readonly Repo[] = []): Map<string, Repo> {
+  const map = new Map<string, Repo>();
+  for (const r of repos) {
+    const p = r.path.replace(/\/+$/, '');
+    if (p && !map.has(p)) map.set(p, r);
+  }
+  for (const r of fallback) {
+    const p = r.path.replace(/\/+$/, '');
+    if (p && !map.has(p)) map.set(p, r);
+  }
+  return map;
+}
+
+/** Match a session's `cwd` (or any ancestor directory) against a prebuilt
+ *  normalized path → repo map. */
+export function findRepoByPath(cwd: string | null | undefined, map: ReadonlyMap<string, Repo>): Repo | null {
+  if (!cwd || map.size === 0) return null;
+  let p = cwd.replace(/\/+$/, '');
+  while (p) {
+    const hit = map.get(p);
+    if (hit) return hit;
+    const slash = p.lastIndexOf('/');
+    if (slash <= 0) break;
+    p = p.slice(0, slash);
+  }
+  return null;
+}
+
+/** Pick the next session that needs attention after `activeId` (wrapping around),
+ *  never returning `activeId` itself when another session needs attention. */
+export function nextNeedsYouSession(
+  sessions: readonly Session[],
+  activeId: string | null,
+  isNeedsYou: (id: string) => boolean,
+): Session | null {
+  const flagged = sessions.filter((s) => !s.archived && isNeedsYou(s.id));
+  if (flagged.length === 0) return null;
+  const idx = activeId ? flagged.findIndex((s) => s.id === activeId) : -1;
+  if (idx >= 0) {
+    if (flagged.length === 1) return null;
+    return flagged[(idx + 1) % flagged.length];
+  }
+  return flagged[0];
 }

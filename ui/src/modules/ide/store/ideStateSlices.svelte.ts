@@ -5,6 +5,7 @@
 // Keeps atomic `reset()` / `leave()` / `joinFailed()` transitions in one place so state never tears.
 
 import { loadBuildToolPrefsLocal } from '../shell/ideProjectHelpers';
+import { closeRightTabPartition } from './ideTabOrder';
 import type {
   IdeBreakpoint,
   IdeCollabRoom,
@@ -547,6 +548,25 @@ export function toggledExpansion(expanded: Record<string, boolean>, dir: string,
   const next = { ...expanded, [dir]: open };
   if (!open) for (const d of Object.keys(next)) if (d.startsWith(`${dir}/`)) delete next[d];
   return next;
+}
+
+export function performCloseTabsToRight(
+  host: IdeTreeTabsHost,
+  bufPerf: IdeBufferPerfController,
+  evictClosed: (paths: string[]) => void,
+  anchorPath: string,
+): void {
+  bufPerf.flushAll(host as never);
+  const { kept, closing } = closeRightTabPartition(host.tabs, anchorPath, (t) => bufPerf.isTabDirty(t));
+  if (closing.length === 0) return;
+  host.tabs = kept;
+  evictClosed(closing);
+  if (host.splitPath && !host.tabs.some((t) => t.path === host.splitPath)) host.closeSplit();
+  if (host.activePath && !host.tabs.some((t) => t.path === host.activePath)) {
+    host.activePath = host.tabs.some((t) => t.path === anchorPath) ? anchorPath : (host.tabs[0]?.path ?? null);
+  }
+  saveWorkspaceOpenTabs(host);
+  host.syncWorkspacePort();
 }
 
 export function performCloseTabBatch(

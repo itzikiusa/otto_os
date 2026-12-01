@@ -11,15 +11,14 @@
   import Icon from '../../lib/components/Icon.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
-  import VirtualList from '../../lib/components/VirtualList.svelte';
   import ContextPacketDialog from '../../lib/components/ContextPacketDialog.svelte';
   import StatusChip from './StatusChip.svelte';
   import JsonTree from './JsonTree.svelte';
   import ResponseDiffView from './ResponseDiffView.svelte';
+  import StreamConsole from './StreamConsole.svelte';
   import { snapshotFromResponse } from './responseDiff';
   import { looksBinary, mimeOf } from './responseKind';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
-  import { apiStream } from '../../lib/stores/apiStream.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -30,6 +29,16 @@
   import { parseSetCookies } from '../../lib/api/apiVars';
   import { authedBlobUrl } from '../../lib/api/client';
   import { reindentJson } from '../../lib/jsonReindent';
+  import {
+    base64ToBlob,
+    evalJsonPath,
+    extForContentType,
+    filterTextMatches,
+    isJsonPathQuery,
+    isJsonResponse,
+    PRETTY_SIZE_LIMIT,
+    respExt,
+  } from './responseSearch';
 
   interface Props {
     compact?: boolean;
@@ -48,27 +57,11 @@
     return Number.isNaN(d.getTime()) ? at : d.toLocaleString();
   }
 
-  // ── Pretty-print: memoized + size-gated ────────────────────────────────────
-  // Bodies over 256 KB are shown raw (re-parsing would block the main thread).
-  const PRETTY_SIZE_LIMIT = 256 * 1024;
-  const STREAM_RING_MAX = 500;
+  // ── Pretty-print: memoized + 1 MB auto ceiling (+ on-demand large format) ──
+  let manualFormatted = $state.raw<{ body: string; parsed: unknown; pretty: string } | null>(null);
+  let formattingLarge = $state(false);
 
-  function isJson(ct: string | null, body: string): boolean {
-    if (ct && /\bjson\b/i.test(ct)) return true;
-    const t = body.trim();
-    return (t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'));
-  }
-  function respExt(ct: string | null, body: string): string {
-    const c = (ct ?? '').toLowerCase();
-    const t = body.trim();
-    if (c.includes('json') || t.startsWith('{') || t.startsWith('[')) return 'json';
-    if (c.includes('html')) return 'html';
-    if (c.includes('xml')) return 'xml';
-    if (c.includes('javascript')) return 'js';
-    if (c.includes('css')) return 'css';
-    return 'txt';
-  }
-  const isJsonResp = $derived(!!resp && isJson(resp.content_type, resp.body));
+  const isJsonResp = $derived(!!resp && isJsonResponse(resp.content_type, resp.body));
   const isHtml = $derived(!!resp && /html/i.test(resp.content_type ?? ''));
   const isImage = $derived(!!resp?.content_type && /^image\//i.test(resp.content_type));
   // Bytes the text editor can't show: binary payloads, and images too big for
@@ -78,6 +71,9 @@
   );
   const respPath = $derived(resp ? `response.${respExt(resp.content_type, resp.body)}` : 'response.txt');
   const respLang = $derived(resp ? respExt(resp.content_type, resp.body) : '');
+  const isLargeUnformattedJson = $derived(
+    !!resp && isJsonResp && !resp.too_large && resp.body.length > PRETTY_SIZE_LIMIT && manualFormatted?.body !== resp.body,
+  );
 
   // Memoize the parsed JSON so filters / the tree don't re-parse each time.
   let _parsedCache: { body: string; parsed: unknown } | null = null;
@@ -88,20 +84,28 @@
     }
     return _parsedCache?.parsed;
   }
-  const parsed = $derived(resp && isJsonResp && resp.body.length <= PRETTY_SIZE_LIMIT ? getCachedParsed(resp.body) : undefined);
+  const parsed = $derived.by(() => {
+    if (!resp || !isJsonResp) return undefined;
+    if (resp.body.length <= PRETTY_SIZE_LIMIT) return getCachedParsed(resp.body);
+    return manualFormatted?.body === resp.body ? manualFormatted.parsed : undefined;
+  });
 
-  function evalJsonPath(root: unknown, path: string): unknown {
-    let p = path.trim();
-    if (p === '' || p === '$') return root;
-    p = p.replace(/^\$\.?/, '');
-    const tokens = p.match(/[^.[\]'"]+/g) ?? [];
-    let cur: unknown = root;
-    for (const t of tokens) {
-      if (cur == null || typeof cur !== 'object') return undefined;
-      const key = /^\d+$/.test(t) ? Number(t) : t;
-      cur = (cur as Record<string | number, unknown>)[key];
-    }
-    return cur;
+  function formatLargeJson(): void {
+    if (!resp || formattingLarge) return;
+    const targetBody = resp.body;
+    formattingLarge = true;
+    // Yield one macrotask so the "Formatting…" label paints before heavy work.
+    setTimeout(() => {
+      try {
+        const nextParsed = JSON.parse(targetBody);
+        const nextPretty = reindentJson(targetBody);
+        if (resp?.body === targetBody) manualFormatted = { body: targetBody, parsed: nextParsed, pretty: nextPretty };
+      } catch {
+        toasts.error('Couldn’t format JSON', 'The response isn’t valid JSON.');
+      } finally {
+        formattingLarge = false;
+      }
+    }, 0);
   }
 
   type BodyView = 'pretty' | 'raw' | 'tree' | 'preview';
@@ -122,20 +126,30 @@
 
   const prettyBody = $derived.by(() => {
     if (!resp) return '';
+    if (manualFormatted?.body === resp.body) return manualFormatted.pretty;
     if (resp.body.length > PRETTY_SIZE_LIMIT) return resp.body;
     // Valid JSON: re-indent the text, so big ints and `1.10` read as sent.
     return parsed !== undefined ? reindentJson(resp.body) : resp.body;
   });
-  const displayBody = $derived.by(() => {
-    if (!resp) return '';
+  const searchResult = $derived.by(() => {
+    if (!resp) return { output: '', badge: '' };
     const base = bodyView === 'raw' ? resp.body : prettyBody;
     const f = filterDebounced.trim();
-    if (bodyView === 'pretty' && f && parsed !== undefined) {
+    if (!f || bodyView === 'tree') return { output: base, badge: '' };
+    if (bodyView === 'pretty' && parsed !== undefined && isJsonPathQuery(f)) {
       const result = evalJsonPath(parsed, f);
-      return result === undefined ? `// Nothing at ${f}` : JSON.stringify(result, null, 2);
+      return {
+        output: result === undefined ? `// Nothing at ${f}` : JSON.stringify(result, null, 2),
+        badge: result === undefined ? 'No match' : 'JSONPath',
+      };
     }
-    return base;
+    const hit = filterTextMatches(base, f);
+    return {
+      output: hit.output,
+      badge: hit.matchCount === 0 ? 'No matches' : plural(hit.matchCount, 'match', 'matches'),
+    };
   });
+  const displayBody = $derived(searchResult.output);
 
   // The text editor exists whenever the body is showable as text; it is only
   // VISIBLE on the Body tab in Pretty/Raw (see the template).
@@ -150,27 +164,14 @@
   );
 
   // Soft-wrap whenever the shown text may be one huge line (raw / minified /
-  // over the pretty limit / not JSON): an unwrapped multi-hundred-KB line makes
-  // every layout pass measure it. Pretty-printed JSON reads better unwrapped.
-  // `.by` (a closure): a bare `$derived(expr)` is type-checked where `bodyView`
-  // is still narrowed to its `'pretty'` initializer.
+  // unformatted large JSON / not JSON). Pretty-printed JSON reads better unwrapped.
   const respWrap = $derived.by(
-    () => !!resp && (respLang !== 'json' || bodyView === 'raw' || parsed === undefined || resp.body.length > PRETTY_SIZE_LIMIT),
+    () => !!resp && (respLang !== 'json' || bodyView === 'raw' || parsed === undefined || isLargeUnformattedJson),
   );
 
   // ── Streams ─────────────────────────────────────────────────────────────────
-  const streamItems = $derived(
-    apiStream.items.length > STREAM_RING_MAX ? apiStream.items.slice(apiStream.items.length - STREAM_RING_MAX) : apiStream.items,
-  );
   const streamKind = $derived(apiClient.draft.kind);
   const isStream = $derived(streamKind === 'sse' || streamKind === 'websocket');
-  let wsSend = $state('');
-  function sendWs(): void {
-    if (!wsSend.trim()) return;
-    apiStream.send(wsSend);
-    wsSend = '';
-  }
-  const STREAM_STATUS: Record<string, string> = { idle: 'Not connected', connecting: 'Connecting…', open: 'Connected', closed: 'Disconnected', error: 'Connection error' };
 
   // ── Tabs + Response Diffing ─────────────────────────────────────────────────
   type Tab = 'body' | 'headers' | 'cookies' | 'trace' | 'tests' | 'diff';
@@ -220,25 +221,11 @@
   const previewUrl = $derived(resp && isImage && resp.body_base64 ? `data:${resp.content_type};base64,${resp.body_base64}` : '');
 
   // ── Actions ─────────────────────────────────────────────────────────────────
-  function extForCt(ct: string | null): string {
-    if (!ct) return 'bin';
-    const c = ct.toLowerCase();
-    for (const [needle, ext] of [['json', 'json'], ['html', 'html'], ['xml', 'xml'], ['png', 'png'], ['jpeg', 'jpg'], ['jpg', 'jpg'], ['gif', 'gif'], ['webp', 'webp'], ['svg', 'svg'], ['pdf', 'pdf'], ['csv', 'csv'], ['javascript', 'js'], ['zip', 'zip'], ['octet-stream', 'bin'], ['text/', 'txt']] as const) {
-      if (c.includes(needle)) return ext;
-    }
-    return 'bin';
-  }
   function fileName(): string {
     const cd = resp?.headers.find((h) => h.key.toLowerCase() === 'content-disposition')?.value ?? '';
     const m = /filename\*?=(?:UTF-8'')?["']?([^"';\n]+)/i.exec(cd);
     if (m) { try { return decodeURIComponent(m[1].trim()); } catch { return m[1].trim(); } }
-    return `response.${extForCt(resp?.content_type ?? null)}`;
-  }
-  function base64ToBlob(b64: string, ct: string): Blob {
-    const bin = atob(b64);
-    const arr = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-    return new Blob([arr], { type: ct || 'application/octet-stream' });
+    return `response.${extForContentType(resp?.content_type ?? null)}`;
   }
   async function saveToDisk(): Promise<void> {
     if (!resp) return;
@@ -340,47 +327,7 @@
 
 <div class="viewer" class:compact>
   {#if isStream}
-    <div class="stream-console">
-      <div class="head">
-        <span class="chip" class:ok={apiStream.status === 'open'} class:bad={apiStream.status === 'error'}>{STREAM_STATUS[apiStream.status] ?? apiStream.status}</span>
-        <span class="meta">{plural(apiStream.items.length, 'message')}{apiStream.dropped ? ` · ${apiStream.dropped} older discarded` : ''}</span>
-        <span class="grow"></span>
-        <button class="btn small ghost" onclick={() => apiStream.clear()} disabled={apiStream.items.length === 0}>Clear</button>
-      </div>
-      <div class="stream-log mono">
-        {#if apiStream.items.length === 0}
-          <p class="empty-line">{streamKind === 'sse' ? 'Connect to start receiving server-sent events.' : 'Connect, then send and receive WebSocket messages here.'}</p>
-        {:else}
-          {#if apiStream.items.length > STREAM_RING_MAX}
-            <div class="ring-note">Showing the last {STREAM_RING_MAX} of {apiStream.items.length} messages.</div>
-          {/if}
-          <VirtualList
-            items={streamItems}
-            estimateHeight={28}
-            class="stream-vlist"
-            findText={(it) => `${it.kind === 'event' ? it.event || 'event' : it.kind === 'message' ? (it.dir === 'out' ? 'Sent' : 'Received') : it.kind}\n${it.data}`}
-          >
-            {#snippet row(it)}
-              <div class="stream-item {it.kind} {it.dir ?? ''}">
-                <span class="si-tag">
-                  {#if it.kind === 'event'}{it.event || 'event'}
-                  {:else if it.kind === 'message'}{it.dir === 'out' ? 'Sent' : 'Received'}
-                  {:else}{it.kind}{/if}
-                </span>
-                <span class="si-data">{it.data}</span>
-              </div>
-            {/snippet}
-          </VirtualList>
-        {/if}
-      </div>
-      {#if streamKind === 'websocket'}
-        <div class="ws-send">
-          <input dir="ltr" class="input mono grow" aria-label="Message to send" placeholder={apiStream.status === 'open' ? '{"type":"ping"}' : 'Connect first'}
-            bind:value={wsSend} disabled={apiStream.status !== 'open'} onkeydown={(e) => { if (e.key === 'Enter') sendWs(); }} />
-          <button class="btn small" onclick={sendWs} disabled={apiStream.status !== 'open' || !wsSend.trim()}>Send message</button>
-        </div>
-      {/if}
-    </div>
+    <StreamConsole streamKind={streamKind as 'sse' | 'websocket'} />
   {:else if failure}
     {#if fromHistory}{@render historyBanner(fromHistory)}{/if}
     <div class="failure" use:announceShown={{ text: `${failureTitle}. ${failure}`, assertive: true }}>
@@ -487,16 +434,26 @@
               <span>Showing the first 512 KB of {formatBytes(resp.size_bytes)}. Download the response from ⋯ to get all of it.</span>
             </div>
           {/if}
-          {#if parsed !== undefined && (bodyView === 'pretty' || bodyView === 'tree')}
+          {#if isLargeUnformattedJson}
+            <div class="notice large-json">
+              <Icon name="info" size={14} />
+              <span class="grow">Large JSON ({formatBytes(resp.body.length)}) — shown raw to stay responsive.</span>
+              <button type="button" class="btn small" onclick={formatLargeJson} disabled={formattingLarge}>
+                {formattingLarge ? 'Formatting…' : 'Format large JSON'}
+              </button>
+            </div>
+          {/if}
+          {#if bodyView !== 'preview'}
             <label class="filter">
               <Icon name="search" size={12} />
               <input dir="ltr"
                 class="mono"
-                placeholder={bodyView === 'tree' ? 'Find a key or value…' : '$.data[0].id'}
-                aria-label={bodyView === 'tree' ? 'Find in the response' : 'JSONPath filter'}
+                placeholder={bodyView === 'tree' ? 'Find a key or value…' : bodyView === 'pretty' && parsed !== undefined ? 'Search text or JSONPath ($.data[0].id)…' : 'Search response text…'}
+                aria-label={bodyView === 'tree' ? 'Find in the response' : bodyView === 'pretty' && parsed !== undefined ? 'Search response text or JSONPath' : 'Search response text'}
                 bind:value={filter}
                 spellcheck="false"
               />
+              {#if searchResult.badge}<span class="filter-badge">{searchResult.badge}</span>{/if}
               {#if filter}<button class="icon-btn clear" onclick={() => (filter = '')} aria-label="Clear" title="Clear"><Icon name="x" size={12} /></button>{/if}
             </label>
           {/if}
@@ -733,6 +690,15 @@
     color: var(--text);
     outline: none;
   }
+  .filter-badge {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .large-json {
+    align-items: center;
+  }
   .clear {
     width: 20px;
     height: 20px;
@@ -889,18 +855,4 @@
   .test-err { color: var(--danger); }
   .console-log { margin: 0; background: var(--surface-2); border-radius: var(--radius-s); padding: 8px; max-height: 160px; overflow: auto; white-space: pre-wrap; user-select: text; }
   code { font-family: var(--font-mono); }
-  .stream-console { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-  .stream-log { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; gap: 2px; padding: 4px 0; }
-  :global(.stream-vlist) { flex: 1; min-height: 0; height: 100%; }
-  .ring-note { font-size: var(--fs-xs); color: var(--text-dim); padding: 2px 8px 4px; flex-shrink: 0; }
-  .stream-item { display: flex; gap: 8px; padding: 4px 8px; border-radius: var(--radius-s); align-items: baseline; }
-  .stream-item.event { background: var(--surface-2); }
-  .stream-item.message.out { background: var(--accent-soft); }
-  .stream-item.message.in { background: var(--surface-2); }
-  .stream-item.error { background: var(--danger-soft); }
-  .stream-item.open, .stream-item.closed { color: var(--text-dim); font-style: italic; }
-  .si-tag { flex: 0 0 auto; min-width: 64px; font-weight: 600; font-size: var(--fs-xs); color: var(--text-dim); }
-  .stream-item.error .si-tag { color: var(--danger); }
-  .si-data { flex: 1; white-space: pre-wrap; word-break: break-word; user-select: text; color: var(--text); }
-  .ws-send { display: flex; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
 </style>
