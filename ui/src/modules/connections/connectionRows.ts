@@ -7,6 +7,7 @@ import type { BrokerCluster, Connection, ConnectionSection, Id } from '../../lib
 import type { ConnCheck } from '../../lib/stores/connectionList.svelte';
 import { resourceWord, type StatusWord } from '../../lib/statusWords.ts';
 import { KIND_LABEL } from '../../lib/database/kindLabel.ts';
+import { fuzzyMatch } from '../../lib/commandSearch.ts';
 
 export { KIND_LABEL };
 
@@ -159,14 +160,186 @@ export interface ListFilter {
   section: Id | null;
 }
 
-export function matches(item: ListItem, f: ListFilter, sections: readonly ConnectionSection[]): boolean {
-  if (f.kind !== 'all' && item.kind !== f.kind) return false;
-  if (f.section !== null) {
-    if (f.section === '' ? !!item.sectionId && sections.some((s) => s.id === item.sectionId) : !inSection(item.sectionId, f.section, sections)) return false;
+const SEP_RE = /[\s\-_/.,:|→]+/;
+const BOUNDARY_CHARS = ' -_/.,:|→';
+
+function normalizeSeps(s: string): string {
+  return s.trim().toLowerCase().split(SEP_RE).filter(Boolean).join(' ');
+}
+
+function envAliases(env: Connection['environment']): string {
+  if (env === 'prod') return 'prod production';
+  if (env === 'staging') return 'staging stg';
+  if (env === 'dev') return 'dev development';
+  return '';
+}
+
+function isBoundary(text: string, idx: number): boolean {
+  if (idx <= 0) return true;
+  if (BOUNDARY_CHARS.includes(text[idx - 1])) return true;
+  // CamelCase boundary (e.g. `ClickHouse` -> `H`).
+  const prev = text[idx - 1];
+  const cur = text[idx];
+  return prev >= 'a' && prev <= 'z' && cur >= 'A' && cur <= 'Z';
+}
+
+function boundarySubstr(text: string, lower: string, tok: string): number {
+  let pos = lower.indexOf(tok);
+  while (pos !== -1) {
+    if (isBoundary(text, pos)) return pos;
+    pos = lower.indexOf(tok, pos + 1);
   }
-  const q = f.q.trim().toLowerCase();
-  if (!q) return true;
-  return [item.name, item.kind, KIND_LABEL[item.kind], item.host, sectionPath(sections, item.sectionId)].some((s) => s.toLowerCase().includes(q));
+  return -1;
+}
+
+/** Match short acronym/initial queries (e.g. `ch` → `ClickHouse`, `ap` → `ams - prod`). */
+function initialsMatch(text: string, tok: string): number | null {
+  if (tok.length < 2) return null;
+  const starts: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    if (!BOUNDARY_CHARS.includes(text[i]) && isBoundary(text, i)) starts.push(i);
+  }
+  if (starts.length < tok.length) return null;
+  let si = 0;
+  let first = -1;
+  let last = -1;
+  for (let ti = 0; ti < tok.length; ti++) {
+    const ch = tok[ti];
+    let hit = -1;
+    while (si < starts.length) {
+      const idx = starts[si++];
+      if (text[idx].toLowerCase() === ch) { hit = idx; break; }
+    }
+    if (hit < 0) return null;
+    if (first < 0) first = hit;
+    last = hit;
+  }
+  return 64 - (last - first) * 0.25;
+}
+
+function scoreTokenInField(text: string, tok: string): { score: number; pos: number } | null {
+  if (!text) return null;
+  const lower = text.toLowerCase();
+  if (lower === tok) return { score: 120, pos: 0 };
+  if (lower.startsWith(tok)) return { score: 100 - Math.min(20, (lower.length - tok.length) * 0.25), pos: 0 };
+  const wb = boundarySubstr(text, lower, tok);
+  if (wb >= 0) return { score: 86 - Math.min(18, wb * 0.15) - Math.min(10, (lower.length - tok.length) * 0.1), pos: wb };
+  const sub = lower.indexOf(tok);
+  if (sub >= 0) return { score: 70 - Math.min(18, sub * 0.15) - Math.min(10, (lower.length - tok.length) * 0.1), pos: sub };
+
+  const init = initialsMatch(text, tok);
+  if (init !== null) return { score: init, pos: 0 };
+
+  // Compact fuzzy subsequence for 3+ char tokens (e.g. `prd` → `prod`, `amsprd` → `ams - prod`).
+  if (tok.length >= 3) {
+    const fm = fuzzyMatch(tok, text);
+    if (fm && fm.indices.length === tok.length) {
+      const first = fm.indices[0];
+      const last = fm.indices[fm.indices.length - 1];
+      const span = last - first + 1;
+      const maxSpan = tok.length * 3 + 4;
+      let hasRunOrBoundary = isBoundary(text, first);
+      for (let i = 1; i < fm.indices.length && !hasRunOrBoundary; i++) {
+        if (fm.indices[i] === fm.indices[i - 1] + 1 || isBoundary(text, fm.indices[i])) hasRunOrBoundary = true;
+      }
+      if (span <= maxSpan && hasRunOrBoundary) {
+        return { score: 30 + Math.max(0, fm.score), pos: first };
+      }
+    }
+  }
+  return null;
+}
+
+/** Score how closely `item` matches `f`. Returns `null` when excluded by kind,
+ *  section, or query; `0` when the query is empty; and a positive relevance
+ *  score (higher = closer) when `f.q` is non-empty. */
+export function scoreMatch(item: ListItem, f: ListFilter, sections: readonly ConnectionSection[]): number | null {
+  if (f.kind !== 'all' && item.kind !== f.kind) return null;
+  if (f.section !== null) {
+    if (f.section === '' ? !!item.sectionId && sections.some((s) => s.id === item.sectionId) : !inSection(item.sectionId, f.section, sections)) return null;
+  }
+  const raw = f.q.trim().toLowerCase();
+  if (!raw) return 0;
+
+  const tokens = raw.split(SEP_RE).filter(Boolean);
+  const queryTokens = tokens.length > 0 ? tokens : [raw];
+
+  const fields: { key: 'name' | 'section' | 'host' | 'env' | 'kind'; text: string; weight: number }[] = [
+    { key: 'name', text: item.name, weight: 1.0 },
+    { key: 'section', text: sectionPath(sections, item.sectionId), weight: 0.78 },
+    { key: 'host', text: item.host, weight: 0.72 },
+    { key: 'env', text: envAliases(item.environment), weight: 0.65 },
+    { key: 'kind', text: `${item.kind} ${KIND_LABEL[item.kind]}`, weight: 0.6 },
+  ];
+
+  let total = 0;
+  let allInName = true;
+  const namePositions: number[] = [];
+
+  for (const tok of queryTokens) {
+    let best = -1;
+    let nameHitPos = -1;
+    for (const field of fields) {
+      const hit = scoreTokenInField(field.text, tok);
+      if (!hit) continue;
+      const weighted = hit.score * field.weight;
+      if (weighted > best) best = weighted;
+      if (field.key === 'name') nameHitPos = hit.pos;
+    }
+    if (best < 0) return null;
+    total += best;
+    if (nameHitPos >= 0) namePositions.push(nameHitPos);
+    else allInName = false;
+  }
+
+  // Whole-query closeness bonuses on `name`.
+  const nameLower = item.name.toLowerCase();
+  const normName = normalizeSeps(item.name);
+  const normQuery = normalizeSeps(raw);
+  if (nameLower === raw) total += 80;
+  else if (normQuery && normName === normQuery) total += 65;
+  else if (normQuery && normName.startsWith(normQuery)) total += 35;
+
+  if (allInName) {
+    total += 30;
+    if (namePositions.length > 1) {
+      let inOrder = true;
+      for (let i = 1; i < namePositions.length; i++) {
+        if (namePositions[i] < namePositions[i - 1]) { inOrder = false; break; }
+      }
+      if (inOrder) total += 15;
+    }
+  }
+  total += Math.max(0, 10 - item.name.length * 0.15);
+  return total;
+}
+
+export function matches(item: ListItem, f: ListFilter, sections: readonly ConnectionSection[]): boolean {
+  return scoreMatch(item, f, sections) !== null;
+}
+
+/** Filter and rank connections by fuzzy closeness (closest match first, then
+ *  connected-first on ties, then alphabetical). */
+export function rankItems(
+  items: readonly ListItem[],
+  f: ListFilter,
+  sections: readonly ConnectionSection[],
+  isConnected?: (item: ListItem) => boolean,
+): ListItem[] {
+  const scored: { item: ListItem; score: number }[] = [];
+  for (const item of items) {
+    const score = scoreMatch(item, f, sections);
+    if (score !== null) scored.push({ item, score });
+  }
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (isConnected) {
+      const connDiff = (isConnected(a.item) ? 0 : 1) - (isConnected(b.item) ? 0 : 1);
+      if (connDiff !== 0) return connDiff;
+    }
+    return byName(a.item, b.item);
+  });
+  return scored.map((x) => x.item);
 }
 
 /** Whether `id` is `target` or nested under it. */

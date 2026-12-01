@@ -42,7 +42,7 @@
   import type { ConnectionPrefill } from './ConnectionForm.svelte';
   import type { BrokerCluster, Connection, ConnectionKind, ConnectionSection, DbTestResult, TestConnectionResp } from '../../lib/api/types';
   import {
-    KIND_LABEL, KIND_ORDER, fromCluster, fromConnection, groupItems, liveRowWord, matches, sectionPath,
+    KIND_LABEL, KIND_ORDER, fromCluster, fromConnection, groupItems, liveRowWord, rankItems, sectionPath,
     type ListItem,
   } from './connectionRows';
   import OpenSessionsStrip, { type OpenSessionItem } from './OpenSessionsStrip.svelte';
@@ -203,9 +203,25 @@
     ...brokers.clusters.map(fromCluster),
   ]);
   const presentKinds = $derived(KIND_ORDER.filter((k) => allItems.some((i) => i.kind === k)));
-  const narrowed = $derived(!!q.trim() || kind !== 'all' || section !== null);
-  const shown = $derived(allItems.filter((i) => matches(i, { q, kind, section }, connectionList.sections)));
-  const groups = $derived(groupItems(shown, connectionList.sections, narrowed, isConnectedItem));
+  const hasQuery = $derived(q.trim().length > 0);
+  const narrowed = $derived(hasQuery || kind !== 'all' || section !== null);
+  const shown = $derived(rankItems(allItems, { q, kind, section }, connectionList.sections, isConnectedItem));
+  // When searching, show one flat list ordered strictly by closest fuzzy match
+  // so the best hit is always #1 instead of buried inside a later section fold.
+  const groups = $derived(
+    hasQuery
+      ? [{ key: 'search', label: null, items: shown, section: null }]
+      : groupItems(shown, connectionList.sections, narrowed, isConnectedItem),
+  );
+  function onSearchKeydown(e: KeyboardEvent): void {
+    if (e.key === 'Enter' && hasQuery && shown.length > 0) {
+      e.preventDefault();
+      open(shown[0]);
+    } else if (e.key === 'Escape' && q) {
+      e.preventDefault();
+      q = '';
+    }
+  }
   // Kafka clusters are rows too: not "No connections yet" while they load or failed to.
   const isEmpty = $derived(connectionList.loaded && !connectionList.error && !brokers.loading && !brokers.loadError && allItems.length === 0 && connectionList.sections.length === 0);
 
@@ -513,7 +529,7 @@
     {#if !isEmpty}
       <div class="conn-search" role="search">
         <Icon name="search" size={14} />
-        <input class="conn-search-input" type="search" bind:value={q} placeholder="Search connections" aria-label="Search connections" spellcheck="false" dir="auto" />
+        <input class="conn-search-input" type="search" bind:value={q} onkeydown={onSearchKeydown} placeholder="Search connections" aria-label="Search connections" spellcheck="false" dir="auto" />
         <button class="btn small ghost" aria-haspopup="menu" onclick={filterMenu} data-testid="conn-filter">
           <Icon name="filter" size={12} /> Filter
         </button>
@@ -594,6 +610,7 @@
     {@const ls = liveStateOf(item)}
     {@const w = testing[item.id] ? null : liveRowWord(ls.live, ls.latencyMs, connectionList.checks[item.id], now, (at) => rel(at))}
     {@const env = envWord(item)}
+    {@const secLabel = hasQuery ? sectionPath(connectionList.sections, item.sectionId) : ''}
     <div class="conn-row" data-connection-id={item.id}>
       <InboxRow
         twoLine
@@ -609,7 +626,7 @@
         {#snippet line3()}
           <Icon name={engineGlyph(item.kind)} size={12} />
           <span class="conn-meta ellipsis" dir="auto">
-            {KIND_LABEL[item.kind]}{item.host ? ` · ${item.host}` : ''}{env ? ' · ' : ''}<span class:prod={item.environment === 'prod'}>{env}</span> · {w?.reason ?? (item.lastOpened ? `opened ${rel(item.lastOpened)}` : 'never opened')}
+            {KIND_LABEL[item.kind]}{item.host ? ` · ${item.host}` : ''}{secLabel ? ` · ${secLabel}` : ''}{env ? ' · ' : ''}<span class:prod={item.environment === 'prod'}>{env}</span> · {w?.reason ?? (item.lastOpened ? `opened ${rel(item.lastOpened)}` : 'never opened')}
           </span>
           {#if w?.latency}<span class="conn-latency">{w.latency}</span>{/if}
         {/snippet}

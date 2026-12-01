@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  groupItems, hostOf, liveRowWord, matches, rowWord, sectionPath, shortReason, fromConnection, fromCluster, CHECK_FRESH_MS,
+  groupItems, hostOf, liveRowWord, matches, rankItems, rowWord, scoreMatch, sectionPath, shortReason, fromConnection, fromCluster, CHECK_FRESH_MS,
 } from '../src/modules/connections/connectionRows.ts';
 import type { BrokerCluster, Connection, ConnectionSection } from '../src/lib/api/types';
 
@@ -132,4 +132,39 @@ test('liveRowWord prefers live open workbench state over missing/stale check', (
   assert.equal(closedChecked.word, 'Reachable');
   assert.equal(closedChecked.tone, '');
   assert.equal(closedChecked.latency, '22 ms');
+});
+
+test('fuzzy search matches across punctuation/separators, abbreviations, and fields ordered by closest match', () => {
+  const secs = [sec('ams', 'AMS'), sec('ams-p', 'PROD', 'ams'), sec('mga', 'MGA')];
+  const items = [
+    fromConnection(conn({ id: 'exact', name: 'ams - prod', environment: 'prod', section_id: 'ams-p' })),
+    fromConnection(conn({ id: 'long', name: 'ams - prod - analytics - replica', environment: 'prod', section_id: 'ams-p' })),
+    fromConnection(conn({ id: 'rev', name: 'prod - ams', environment: 'prod', section_id: 'ams-p' })),
+    fromConnection(conn({ id: 'env', name: 'ams-orders', environment: 'prod', section_id: 'ams' })),
+    fromConnection(conn({ id: 'sec-only', name: 'billing-db', environment: 'dev', section_id: 'ams-p' })),
+    fromConnection(conn({ id: 'wrong', name: 'mga - prod', environment: 'prod', section_id: 'mga' })),
+    fromConnection(conn({ id: 'wrong2', name: 'ams - stg', environment: 'staging', section_id: 'ams' })),
+    fromConnection(conn({ id: 'ch', name: 'telemetry', kind: 'clickhouse', params: { host: 'ch-eu-1.internal', port: 8123 } })),
+  ];
+
+  // "ams prod" finds "ams - prod" first, then longer prefix, reversed order, name+env, section-only; excludes non-matches.
+  const ranked = rankItems(items, { q: 'ams prod', kind: 'all', section: null }, secs);
+  assert.deepEqual(
+    ranked.map((i) => i.id),
+    ['exact', 'long', 'rev', 'env', 'sec-only'],
+  );
+
+  // Single-token fuzzy subsequence ("amsprd") also finds "ams - prod" ahead of longer names.
+  const sub = rankItems(items, { q: 'amsprd', kind: 'all', section: null }, secs);
+  assert.equal(sub[0].id, 'exact');
+  assert.ok(!sub.some((i) => i.id === 'wrong' || i.id === 'wrong2'));
+
+  // Acronym / initials ("ch") matches ClickHouse without polluting unrelated rows.
+  const chHits = rankItems(items, { q: 'ch', kind: 'all', section: null }, secs);
+  assert.deepEqual(chHits.map((i) => i.id), ['ch']);
+
+  // Typing "ams - prod" scores exact raw match higher than "ams - prod - analytics - replica".
+  const sExact = scoreMatch(items[0], { q: 'ams - prod', kind: 'all', section: null }, secs)!;
+  const sLong = scoreMatch(items[1], { q: 'ams - prod', kind: 'all', section: null }, secs)!;
+  assert.ok(sExact > sLong);
 });
