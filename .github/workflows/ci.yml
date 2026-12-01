@@ -556,9 +556,10 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-core-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-core-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-core-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-core-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-core-${{ runner.os }}-${{ runner.arch }}-v3-
             cargo-core-${{ runner.os }}-${{ runner.arch }}-v2-
 
       - name: Restore cached source mtimes
@@ -568,13 +569,13 @@ jobs:
         run: |
           cargo nextest archive \
             --workspace \
-            --exclude otto-server --exclude ottod --exclude otto-agent-protocol --exclude otto-usage \
+            --exclude otto-server --exclude ottod --exclude otto-usage \
             --exclude otto-ide --exclude otto-k8s --exclude otto-dbviewer --exclude otto-apiclient --exclude otto-brokers --exclude otto-connections \
             --profile ci \
             --archive-file "$RUNNER_TEMP/nextest-crates-core.tar.zst"
           python3 scripts/check-nextest-filters.py \
             --archive-file "$RUNNER_TEMP/nextest-crates-core.tar.zst" \
-            --packages otto-telemetry-collector otto-automation otto-state otto-keychain otto-design otto-pty otto-sessions otto-sandbox otto-agent-run
+            --packages otto-telemetry-collector otto-automation otto-state otto-keychain otto-design otto-pty otto-sessions otto-sandbox otto-agent-run otto-agent-protocol
 
       - name: Upload nextest core crates archive
         uses: actions/upload-artifact@v7.0.2
@@ -598,14 +599,14 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-core-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-core-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prune superseded core crates caches (main only)
         if: needs.changes.outputs.no_cache != 'true' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci-prune-caches.py --prefix "cargo-core-${{ runner.os }}-${{ runner.arch }}-v2-" --keep 1
+        run: python3 scripts/ci-prune-caches.py --prefix "cargo-core-${{ runner.os }}-${{ runner.arch }}-v3-" --keep 1
 
   rust-build-server-unit:
     name: Rust · build server unit tests
@@ -824,9 +825,10 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-server-it-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-server-it-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-server-it-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-server-it-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-server-it-${{ runner.os }}-${{ runner.arch }}-v3-
             cargo-server-it-${{ runner.os }}-${{ runner.arch }}-v2-
 
       - name: Restore cached source mtimes
@@ -845,7 +847,7 @@ jobs:
             fi
           fi
 
-      - name: Build & archive otto-server integration tests (it + snips)
+      - name: Build & archive otto-server integration tests (it + snips) & run ottod tests
         run: |
           cargo nextest archive \
             -p otto-server --test it --test snips \
@@ -854,6 +856,8 @@ jobs:
           python3 scripts/check-nextest-filters.py \
             --archive-file "$RUNNER_TEMP/nextest-server-it.tar.zst" \
             --packages otto-server
+          mkdir -p target/tmp
+          cargo nextest run -p ottod --profile ci --no-fail-fast
 
       - name: Upload nextest server-it archive
         uses: actions/upload-artifact@v7.0.2
@@ -877,17 +881,17 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-server-it-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-server-it-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prune superseded server-it caches (main only)
         if: needs.changes.outputs.no_cache != 'true' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci-prune-caches.py --prefix "cargo-server-it-${{ runner.os }}-${{ runner.arch }}-v2-" --keep 1
+        run: python3 scripts/ci-prune-caches.py --prefix "cargo-server-it-${{ runner.os }}-${{ runner.arch }}-v3-" --keep 1
 
   rust-build-daemon:
-    name: Rust · build daemon, protocol & usage
+    name: Rust · build daemon binaries
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -937,11 +941,6 @@ jobs:
           fi
           sudo ln -sf "$lld_bin" /usr/bin/ld
 
-      - name: Install nextest
-        uses: taiki-e/install-action@v2.88.1
-        with:
-          tool: cargo-nextest@0.9.150
-
       - name: Cache Cargo registry & git checkouts
         if: needs.changes.outputs.no_cache != 'true'
         uses: actions/cache@v6.1.0
@@ -965,9 +964,10 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-daemon-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-daemon-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-daemon-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-daemon-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-daemon-${{ runner.os }}-${{ runner.arch }}-v3-
             cargo-daemon-${{ runner.os }}-${{ runner.arch }}-v2-
 
       - name: Restore cached source mtimes
@@ -986,36 +986,19 @@ jobs:
             fi
           fi
 
-      - name: Build & archive daemon + protocol (single Cargo pass)
+      - name: Build daemon & fake CLI binaries
         run: |
-          # Always build via nextest archive (even on UI-only PRs) so Cargo uses
-          # the exact same feature unification as `cargo-daemon-*-v2` and hits
-          # the warm cache in ~55s instead of recompiling under `--bins`.
-          cargo nextest archive \
-            -p ottod -p otto-agent-protocol \
-            --profile ci \
-            --archive-file "$RUNNER_TEMP/nextest-daemon.tar.zst"
-          if [ "${{ needs.changes.outputs.rust }}" = "true" ]; then
-            python3 scripts/check-nextest-filters.py \
-              --archive-file "$RUNNER_TEMP/nextest-daemon.tar.zst" \
-              --packages ottod otto-agent-protocol
-          fi
+          # Binary-only pass (no test harnesses, no dev-dependencies, no nextest
+          # archive compression) so E2E smoke starts as early as possible on cold
+          # builds. `otto-agent-protocol` tests run in `crates-core` and `ottod`
+          # tests run in `server-it`.
+          cargo build -p ottod -p otto-agent-protocol --bins
           for bin in ottod otto-fake-claude otto-fake-codex otto-fake-agent; do
             if [ ! -x "target/debug/$bin" ]; then
-              echo "::error::Expected target/debug/$bin to be built by nextest archive"
+              echo "::error::Expected target/debug/$bin to be built"
               exit 1
             fi
           done
-
-      - name: Upload nextest daemon archive
-        if: needs.changes.outputs.rust == 'true'
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: nextest-daemon
-          path: ${{ runner.temp }}/nextest-daemon.tar.zst
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
 
       - name: Upload test daemon binaries
         uses: actions/upload-artifact@v7.0.2
@@ -1043,14 +1026,14 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-daemon-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-daemon-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prune superseded daemon caches (main only)
         if: needs.changes.outputs.no_cache != 'true' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci-prune-caches.py --prefix "cargo-daemon-${{ runner.os }}-${{ runner.arch }}-v2-" --keep 1
+        run: python3 scripts/ci-prune-caches.py --prefix "cargo-daemon-${{ runner.os }}-${{ runner.arch }}-v3-" --keep 1
 
   rust-test-crates-heavy:
     name: Rust · infra, IDE & usage tests (${{ matrix.label }})
@@ -1364,68 +1347,30 @@ jobs:
             -E '(package(otto-server) & binary(it) & test(/^k8s_monitor_clickhouse::/)) | (package(otto-server) & binary(it) & test(/^k8s_backfill_budget::/)) | (package(otto-server) & binary(it) & test(/^runtime_lag::/))'
 
   rust-test-daemon:
-    name: Rust · daemon & protocol tests (${{ matrix.label }})
+    name: Rust · daemon perf budget
     needs: [changes, rust-build-daemon]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - kind: protocol
-            label: '1/2 protocol & ottod'
-          - kind: budget
-            label: '2/2 daemon perf budget'
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /Cargo.toml
-            /Cargo.lock
-            /.config/
-            /crates/
-            /vendor/
             /scripts/
-            /docs/contracts/
-
-      - name: Download nextest daemon archive
-        if: matrix.kind == 'protocol'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/ci-download-artifact.py --name nextest-daemon --path "${{ runner.temp }}"
-
-      - name: Install nextest
-        if: matrix.kind == 'protocol'
-        uses: taiki-e/install-action@v2.88.1
-        with:
-          tool: cargo-nextest@0.9.150
-
-      - name: Run protocol & ottod tests
-        if: matrix.kind == 'protocol'
-        run: |
-          mkdir -p target/tmp
-          cargo-nextest nextest run \
-            --archive-file "$RUNNER_TEMP/nextest-daemon.tar.zst" \
-            --workspace-remap . \
-            --profile ci --no-fail-fast --no-tests=pass
 
       - name: Download test daemon for perf budget
-        if: matrix.kind == 'budget'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/ci-download-artifact.py --name ottod-debug --path target/debug
 
       - name: Install Node for daemon perf budget
-        if: matrix.kind == 'budget'
         uses: actions/setup-node@v7.1.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Daemon perf budget
-        if: matrix.kind == 'budget'
         env:
           OTTO_PERF_BUDGET_SCALE: '3'
         run: |
@@ -1447,32 +1392,48 @@ jobs:
         include:
           - project: desktop-browser
             shard: 1
-            total: 5
+            total: 8
             slot: 1
           - project: desktop-browser
             shard: 2
-            total: 5
+            total: 8
             slot: 2
           - project: desktop-browser
             shard: 3
-            total: 5
+            total: 8
             slot: 3
           - project: desktop-browser
             shard: 4
-            total: 5
+            total: 8
             slot: 4
           - project: desktop-browser
             shard: 5
-            total: 5
+            total: 8
             slot: 5
+          - project: desktop-browser
+            shard: 6
+            total: 8
+            slot: 6
+          - project: desktop-browser
+            shard: 7
+            total: 8
+            slot: 7
+          - project: desktop-browser
+            shard: 8
+            total: 8
+            slot: 8
           - project: iphone-portrait
             shard: 1
-            total: 2
-            slot: 6
+            total: 3
+            slot: 9
           - project: iphone-portrait
             shard: 2
-            total: 2
-            slot: 7
+            total: 3
+            slot: 10
+          - project: iphone-portrait
+            shard: 3
+            total: 3
+            slot: 11
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1480,6 +1441,8 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /*
+            !/apps/
+            !/vendor/
             !/marketing/
             !/docs/reviews/
             !/docs/testing/room-games/
@@ -1569,8 +1532,8 @@ jobs:
         run: |
           shopt -s globstar nullglob
           files=(../shard-results/**/\.results-*.json)
-          if [ "${#files[@]}" -lt 7 ]; then
-            echo "::error::Expected 7 E2E gate shard JSON reports, found ${#files[@]}"
+          if [ "${#files[@]}" -lt 11 ]; then
+            echo "::error::Expected 11 E2E gate shard JSON reports, found ${#files[@]}"
             exit 1
           fi
           node scripts/e2e-flaky-check.mjs --gate --summary "${files[@]}"
