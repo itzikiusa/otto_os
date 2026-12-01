@@ -435,12 +435,35 @@ class DeployLock(unittest.TestCase):
                 subprocess.run(["rm", "-rf", str(self.lock)])
             self.write_lock(f"{dead.pid} Thu Jan  1 00:00:00 2026\n")
             (self.root / "functions.sh").write_text(functions_script())
-            body = 'source "$FN"\nLOCK_DIR="$T/deploy.lock"\nlock_acquire && echo ACQUIRED && sleep 1'
+            # Hold the lock long enough (5s) that the loser always sees a live
+            # winner even under heavy CI CPU load, then release once both finish.
+            go_file = self.root / "go"
+            if go_file.exists():
+                go_file.unlink()
+            body = (
+                'source "$FN"\n'
+                'LOCK_DIR="$T/deploy.lock"\n'
+                'while [[ ! -f "$T/go" ]]; do sleep 0.01; done\n'
+                'if lock_acquire; then echo ACQUIRED; sleep 5; fi'
+            )
             env = {**os.environ, "FN": str(self.root / "functions.sh"), "T": str(self.root)}
             procs = [subprocess.Popen(["/bin/bash", "-c", body], env=env, stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, text=True) for _ in range(2)]
-            outs = [p.communicate()[0] for p in procs]
-            self.assertLessEqual(sum("ACQUIRED" in o for o in outs), 1, outs)
+            go_file.write_text("1")
+            outs = []
+            # Wait briefly for the non-winner to exit quickly, then stop the sleeping winner.
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if any(p.poll() is not None for p in procs):
+                    break
+                time.sleep(0.05)
+            time.sleep(0.2)
+            for p in procs:
+                if p.poll() is None:
+                    p.terminate()
+            for p in procs:
+                outs.append(p.communicate(timeout=5)[0])
+            self.assertEqual(sum("ACQUIRED" in o for o in outs), 1, outs)
 
     def test_release_only_removes_our_own_lock(self):
         result = self.acquire(body='lock_acquire && lock_release && [[ ! -d "$LOCK_DIR" ]] && echo RELEASED')
