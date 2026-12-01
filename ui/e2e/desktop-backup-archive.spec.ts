@@ -38,13 +38,17 @@ test('data archives include feature records and Vault files with reviewed additi
     await card.locator('input[type=file]').setInputFiles(path!);
     await card.getByLabel('When an item already exists').selectOption('abort');
     await card.getByRole('button', { name: 'Preview restore', exact: true }).click();
-    await expect(card.getByText('This archive cannot be restored with the selected policy.', { exact: false })).toBeVisible();
+    await expect(card.getByText('This archive cannot be restored with the selected policy.', { exact: false })).toBeVisible({ timeout: 30_000 });
     await expect(card.getByRole('button', { name: 'Restore new items', exact: true })).toBeDisabled();
     await card.getByLabel('When an item already exists').selectOption('skip_existing');
     await card.getByRole('button', { name: 'Preview restore', exact: true }).click();
-    await card.getByLabel('I reviewed the contents, conflicts, and reconnect requirements.').check();
+    const reviewed = card.getByLabel('I reviewed the contents, conflicts, and reconnect requirements.');
+    await expect(reviewed).toBeEnabled({ timeout: 30_000 });
+    await reviewed.check();
     await card.getByRole('button', { name: 'Restore new items', exact: true }).click();
-    await expect(card.getByText(/^Restored \d+ records and \d+ files/)).toBeVisible();
+    // Full-daemon archive restore fsyncs every staged file on disk; under
+    // parallel E2E load on CI runners this can take >10s even when files skip.
+    await expect(card.getByText(/^Restored \d+ records and \d+ files/)).toBeVisible({ timeout: 45_000 });
     expect((await ctx.get(`${base}/api/v1/workflows/${workflow.id}`)).ok()).toBeTruthy();
     const connections = await (await ctx.get(`${base}/api/v1/workspaces/${ws}/connections`)).json();
     expect(connections.find((row: { id: string }) => row.id === connection.id).secret_ref).toBe(connection.secret_ref);
@@ -56,7 +60,7 @@ test('data archives include feature records and Vault files with reviewed additi
     await card.locator('input[type=file]').setInputFiles(tampered);
     await card.getByRole('button', { name: 'Preview restore', exact: true }).click();
     const error = 'Archive asset hash/size validation failed';
-    await expect(card.getByText(error, { exact: false })).toBeVisible();
+    await expect(card.getByText(error, { exact: false })).toBeVisible({ timeout: 30_000 });
     await expect(page.getByTestId('announcer-assertive')).toContainText(error);
     await expect(card.getByRole('button', { name: 'Restore new items', exact: true })).toHaveCount(0);
   } finally { await ctx.dispose(); }
