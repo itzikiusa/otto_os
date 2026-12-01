@@ -47,6 +47,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  RUSTUP_TOOLCHAIN: '1.99.1'
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
@@ -66,10 +67,15 @@ jobs:
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /*
-            !/marketing/
-            !/docs/reviews/
-            !/docs/testing/room-games/
+            /Cargo.toml
+            /Cargo.lock
+            /.cargo/
+            /.config/
+            /rust-toolchain*
+            /crates/
+            /vendor/
+            /scripts/
+            /dev/dbviewer/
 
       # Start the servers in the background so Docker pulls/seeding overlap with
       # Rust toolchain setup, cache restore, and compilation.
@@ -111,10 +117,19 @@ jobs:
           ) > "$RUNNER_TEMP/db-stack-start.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/db-stack-start.pid"
 
+      - name: Restore prebuilt dbviewer test archive
+        id: nx-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: target/ci-nextest-dbviewer.tar.zst
+          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-dbviewer-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**', 'vendor/klickhouse/**', 'vendor/sqlx-mysql/**', 'vendor/mongodb/**') }}
+
       - name: Install stable toolchain
+        if: steps.nx-cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@1.99.1
 
       - name: Enable fast lld linker
+        if: steps.nx-cache.outputs.cache-hit != 'true'
         run: |
           lld_bin="$(command -v ld.lld || true)"
           if [ -z "$lld_bin" ]; then
@@ -131,9 +146,10 @@ jobs:
           [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      # Reuse ci.yml's crates-data cache on PRs and main!
+      # Reuse ci.yml's crates-data cache on archive miss!
       - name: Restore cargo + dbviewer targets
         id: cargo-cache
+        if: steps.nx-cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v6.1.0
         with:
           path: |
@@ -153,6 +169,7 @@ jobs:
             cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-v3-
 
       - name: Restore cached source mtimes
+        if: steps.nx-cache.outputs.cache-hit != 'true'
         run: python3 scripts/ci-cargo-cache.py restore
 
       - name: Install nextest
@@ -184,8 +201,25 @@ jobs:
           echo "$shell_dir" >> "$GITHUB_PATH"
           "$shell_dir/mongosh" --version
 
-      - name: Build otto-dbviewer test binaries
-        run: cargo nextest run -p otto-dbviewer --profile ci --no-run
+      - name: Build & archive otto-dbviewer test binaries
+        if: steps.nx-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p target
+          cargo nextest archive -p otto-dbviewer --profile ci --archive-file target/ci-nextest-dbviewer.tar.zst
+
+      - name: Save dbviewer test archive
+        if: steps.nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: target/ci-nextest-dbviewer.tar.zst
+          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-dbviewer-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**', 'vendor/klickhouse/**', 'vendor/sqlx-mysql/**', 'vendor/mongodb/**') }}
+
+      - name: Prune superseded dbviewer archives
+        if: steps.nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-prune-caches.py --prefix "nextest-e2e-${{ runner.os }}-${{ runner.arch }}-dbviewer-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-" --keep 1
 
       - name: Wait for healthy DB servers
         run: |
@@ -198,7 +232,7 @@ jobs:
             unhealthy=$(docker ps --filter name=otto- --format '{{.Names}} {{.Status}}' \
               | grep -v 'redis-seed' | grep -vc '(healthy)' || true)
             [ "$unhealthy" = "0" ] && break
-            sleep 3
+            sleep 2
           done
           docker ps --format '{{.Names}}  {{.Status}}'
           for _ in $(seq 1 60); do
@@ -207,7 +241,7 @@ jobs:
             && docker exec -e PGPASSWORD=otto_fixture_only rafix-pg psql -h 127.0.0.1 \
               -U otto_reader -d resourcefixture -c 'SELECT total FROM shop.orders' >/dev/null 2>&1 \
             && { fixture_ready=1; break; }
-            sleep 3
+            sleep 2
           done
           if [ "${fixture_ready:-0}" != "1" ]; then
             echo "::error::resource-access fixture never became ready"
@@ -232,7 +266,10 @@ jobs:
           OTTO_RESOURCE_MYSQL_PORT: '23306'
           OTTO_RESOURCE_PG_PORT: '25432'
         run: >-
-          cargo nextest run -p otto-dbviewer --profile ci
+          cargo-nextest nextest run
+          --archive-file target/ci-nextest-dbviewer.tar.zst
+          --workspace-remap .
+          --profile ci --test-threads 6
           --run-ignored only --no-fail-fast
 
       - name: Server logs
@@ -246,24 +283,41 @@ jobs:
     name: Kafka broker suite (live Redpanda)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /*
-            !/marketing/
-            !/docs/reviews/
-            !/docs/testing/room-games/
+            /Cargo.toml
+            /Cargo.lock
+            /.cargo/
+            /.config/
+            /rust-toolchain*
+            /crates/
+            /vendor/
+            /scripts/
+            /dev/brokers/
 
       - name: Start Redpanda
         run: docker compose -f dev/brokers/docker-compose.yml up -d
 
+      - name: Restore prebuilt broker test archive
+        id: nx-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: target/ci-nextest-brokers.tar.zst
+          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-brokers-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-brokers/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**') }}
+
       - name: Install stable toolchain
+        if: steps.nx-cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@1.99.1
 
       - name: Enable fast lld linker
+        if: steps.nx-cache.outputs.cache-hit != 'true'
         run: |
           lld_bin="$(command -v ld.lld || true)"
           if [ -z "$lld_bin" ]; then
@@ -280,9 +334,10 @@ jobs:
           [ -e /usr/bin/aarch64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/aarch64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      # Reuse ci.yml's crates-dev cache (which already compiles otto-brokers)!
+      # Reuse ci.yml's crates-dev cache on archive miss!
       - name: Restore cargo + broker targets
         id: cargo-cache
+        if: steps.nx-cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v6.1.0
         with:
           path: |
@@ -302,13 +357,17 @@ jobs:
             cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-v3-
 
       - name: Restore cached source mtimes
+        if: steps.nx-cache.outputs.cache-hit != 'true'
         run: python3 scripts/ci-cargo-cache.py restore
 
       - name: Ensure librdkafka build deps
+        if: steps.nx-cache.outputs.cache-hit != 'true'
         run: |
-          if ! dpkg -s cmake libcurl4-openssl-dev pkg-config libssl-dev >/dev/null 2>&1 || ! cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1; then
-            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-            sudo python3 scripts/ci-apt-install.py cmake libcurl4-openssl-dev pkg-config libssl-dev
+          if [ -z "$(ls target/debug/build/rdkafka-sys-*/out/lib*/librdkafka.a 2>/dev/null)" ]; then
+            if ! dpkg -s cmake libcurl4-openssl-dev pkg-config libssl-dev >/dev/null 2>&1 || ! cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1; then
+              sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+              sudo python3 scripts/ci-apt-install.py cmake libcurl4-openssl-dev pkg-config libssl-dev
+            fi
           fi
 
       - name: Install nextest
@@ -316,8 +375,25 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
 
-      - name: Build otto-brokers test binaries
-        run: cargo nextest run -p otto-brokers --profile ci --no-run
+      - name: Build & archive otto-brokers test binaries
+        if: steps.nx-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p target
+          cargo nextest archive -p otto-brokers --profile ci --archive-file target/ci-nextest-brokers.tar.zst
+
+      - name: Save broker test archive
+        if: steps.nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: target/ci-nextest-brokers.tar.zst
+          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-brokers-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-brokers/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**') }}
+
+      - name: Prune superseded broker archives
+        if: steps.nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-prune-caches.py --prefix "nextest-e2e-${{ runner.os }}-${{ runner.arch }}-brokers-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-" --keep 1
 
       - name: Wait for healthy Redpanda
         run: |
@@ -325,7 +401,7 @@ jobs:
             unhealthy=$(docker ps --filter name=otto- --format '{{.Names}} {{.Status}}' \
               | grep -vc '(healthy)' || true)
             [ "$unhealthy" = "0" ] && break
-            sleep 3
+            sleep 2
           done
           docker ps --format '{{.Names}}  {{.Status}}'
           if [ "$unhealthy" != "0" ]; then
@@ -338,7 +414,10 @@ jobs:
         env:
           OTTO_BROKERS_E2E: '1'
         run: >-
-          cargo nextest run -p otto-brokers --profile ci
+          cargo-nextest nextest run
+          --archive-file target/ci-nextest-brokers.tar.zst
+          --workspace-remap .
+          --profile ci
           --run-ignored only --no-fail-fast
 
       - name: Server logs

@@ -19,6 +19,7 @@ Reads changed repo-relative paths on stdin (or `--all`) and prints
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 import tomllib
@@ -300,8 +301,11 @@ def main(argv: list[str]) -> int:
     print(f"rust_crates_args={scope['rust_crates_args']}")
     print(f"rust_has_crates={'true' if scope['rust_has_crates'] else 'false'}")
     for b in ("core", "agents", "product", "data", "dev", "fast", "heavy"):
-        print(f"rust_crates_{b}_packages={' '.join(scope[f'rust_crates_{b}_packages'])}")
+        pkgs_str = " ".join(scope[f"rust_crates_{b}_packages"])
+        pkgs_hash = hashlib.sha256(pkgs_str.encode("utf-8")).hexdigest()[:8]
+        print(f"rust_crates_{b}_packages={pkgs_str}")
         print(f"rust_crates_{b}_args={scope[f'rust_crates_{b}_args']}")
+        print(f"rust_crates_{b}_hash={pkgs_hash}")
         print(f"rust_has_crates_{b}={'true' if scope[f'rust_has_crates_{b}'] else 'false'}")
     print(f"rust_server_packages={' '.join(scope['rust_server_packages'])}")
     print(f"rust_server_args={scope['rust_server_args']}")

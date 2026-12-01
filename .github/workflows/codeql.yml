@@ -105,6 +105,26 @@ jobs:
       matrix: ${{ fromJson(needs.changes.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7.0.1
+        if: matrix.language == 'actions'
+        with:
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/
+
+      - uses: actions/checkout@v7.0.1
+        if: matrix.language == 'javascript-typescript'
+        with:
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /ui/
+            /.github/codeql/
+
+      - uses: actions/checkout@v7.0.1
+        if: matrix.language != 'actions' && matrix.language != 'javascript-typescript'
         with:
           persist-credentials: false
           # Blobless sparse checkout: skips ~240 MB of videos / screenshots
