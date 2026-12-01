@@ -143,6 +143,10 @@ test('Agents: a remembered route or saved pane of a deleted thread is dropped qu
   await expect(page.locator(`[data-pane-key][data-session="${kept2}"]`)).toBeVisible({ timeout: 10_000 });
   expect(await memory(page)).not.toContain(also);
   await ctx.delete(`${base}/api/v1/sessions/${kept2}`);
+  // Wait for the delete WebSocket event to close kept2's pane and settle the
+  // route on `#/agents` before navigating to the dead link (otherwise the late
+  // session_deleted handler can clobber `#/agents/${gone}` back to `#/agents`).
+  await expect(page.locator(`[data-pane-key][data-session="${kept2}"]`)).toHaveCount(0, { timeout: 10_000 });
   // Someone followed a link to it: say why.
   await page.goto(`/#/agents/${gone}`);
   await expect(page.getByText('Couldn’t open this session')).toBeVisible({ timeout: 10_000 });
