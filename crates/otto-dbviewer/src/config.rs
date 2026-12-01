@@ -248,10 +248,16 @@ mod tests {
     fn profile_json_cannot_supply_internal_execution_authority() {
         let c = conn(
             ConnectionKind::Postgres,
-            json!({"host":"h","__read_only_execution":false,"__access_scope":"fake"}),
+            json!({
+                "host": "h",
+                "__read_only_execution": false,
+                "__access_scope": "fake",
+                "__pool_owner": "fake"
+            }),
         );
         let parsed = parse(&c, None).unwrap();
         assert!(parsed.config.params.get("__read_only_execution").is_none());
         assert!(parsed.config.params.get("__access_scope").is_none());
+        assert!(parsed.config.params.get("__pool_owner").is_none());
     }
 }

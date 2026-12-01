@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { byRecent, groupAgentSessions, matchesQuery, sessionListStatus, type SessionListStatus } from '../src/modules/agents/agentsInbox.ts';
+import { byCreated, byRecent, groupAgentSessions, matchesQuery, sessionListStatus, type SessionListStatus } from '../src/modules/agents/agentsInbox.ts';
 import type { Session } from '../src/lib/api/types';
 import { SCRATCH_ID } from '../src/lib/stores/sessionBuckets.ts';
 import { componentFunctions } from './componentFunctions.ts';
 
 const s = (id: string, at = '2026-11-24T00:00:00Z', extra: Partial<Session> = {}): Session =>
-  ({ id, title: id, provider: 'claude', cwd: '/w/' + id, last_active_at: at, ...extra }) as unknown as Session;
+  ({ id, title: id, provider: 'claude', cwd: '/w/' + id, created_at: at, last_active_at: at, ...extra }) as unknown as Session;
 
 const inWorkspace = (workspace_id: string) => ({ workspace_id });
 const old = '2026-11-01T00:00:00Z';
@@ -34,23 +34,49 @@ test('an explicit manual or token sort keeps its input order within a status in 
   assert.deepEqual(group.sessions.map((x) => x.id), ['z', 'y', 'x']);
 });
 
-test('workspaces sort by newest session with the current workspace first', () => {
+test('workspace mode: stable alphabetical workspace order (no current-workspace hoisting) and stable created_at desc within each group', () => {
   const list = [
-    s('a-idle', old, inWorkspace('a')),
-    s('b-needs', old, inWorkspace('b')),
-    s('a-done', latest, inWorkspace('a')),
-    s('c-idle', recent, inWorkspace('c')),
-    s('a-needs', recent, inWorkspace('a')),
-    s('scratch', old, inWorkspace(SCRATCH_ID)),
+    s('a-old', latest, { workspace_id: 'ws-z', created_at: old }),
+    s('b-mid', old, { workspace_id: 'ws-a', created_at: recent }),
+    s('a-new', old, { workspace_id: 'ws-z', created_at: latest }),
+    s('a-mid', latest, { workspace_id: 'ws-z', created_at: recent }),
+    s('scratch', old, { workspace_id: SCRATCH_ID, created_at: old }),
   ];
-  const status: Record<string, SessionListStatus> = { 'a-done': 'done', 'a-needs': 'needs', 'b-needs': 'needs' };
-  const groups = groupAgentSessions(list, (x) => status[x.id] ?? 'idle', 'workspace', 'b');
-  assert.deepEqual(groups.map(({ kind, key, sessions }) => [kind, key, sessions.map((x) => x.id)]), [
-    ['workspace', 'b', ['b-needs']],
-    ['workspace', 'a', ['a-needs', 'a-idle', 'a-done']],
-    ['workspace', 'c', ['c-idle']],
+  const labels: Record<string, string> = { 'ws-a': 'Beta', 'ws-z': 'Alpha', [SCRATCH_ID]: 'No workspace' };
+  const labelOf = (id: string) => labels[id] ?? id;
+  const statusA: Record<string, SessionListStatus> = { 'a-old': 'needs', 'a-mid': 'working', 'a-new': 'idle', 'b-mid': 'done' };
+  const statusB: Record<string, SessionListStatus> = { 'a-old': 'idle', 'a-mid': 'done', 'a-new': 'needs', 'b-mid': 'working' };
+
+  const g1 = groupAgentSessions(list, (x) => statusA[x.id] ?? 'idle', 'workspace', 'ws-a', false, labelOf);
+  const g2 = groupAgentSessions(list, (x) => statusB[x.id] ?? 'idle', 'workspace', 'ws-z', false, labelOf);
+  const expected = [
+    ['workspace', 'ws-z', ['a-new', 'a-mid', 'a-old']],
+    ['workspace', 'ws-a', ['b-mid']],
     ['workspace', SCRATCH_ID, ['scratch']],
+  ];
+  assert.deepEqual(g1.map(({ kind, key, sessions }) => [kind, key, sessions.map((x) => x.id)]), expected);
+  assert.deepEqual(g2.map(({ kind, key, sessions }) => [kind, key, sessions.map((x) => x.id)]), expected, 'switching active workspace or status never reshuffles groups or rows');
+
+  // Falls back to workspace id when workspaceLabel is omitted, and tie-breaks equal labels by id.
+  const byId = groupAgentSessions(
+    [s('s1', old, { workspace_id: 'w2' }), s('s2', old, { workspace_id: 'w1' })],
+    () => 'idle', 'workspace', 'w2',
+  );
+  assert.deepEqual(byId.map((g) => g.key), ['w1', 'w2']);
+  const tie = groupAgentSessions(
+    [s('s1', old, { workspace_id: 'w2' }), s('s2', old, { workspace_id: 'w1' })],
+    () => 'idle', 'workspace', 'w2', false, () => 'Same',
+  );
+  assert.deepEqual(tie.map((g) => g.key), ['w1', 'w2']);
+});
+
+test('byCreated sorts newest created_at first and breaks ties by id regardless of last_active_at', () => {
+  const out = byCreated([
+    s('b', latest, { created_at: '2026-11-24T00:00:00Z' }),
+    s('a', old, { created_at: '2026-11-24T00:00:00Z' }),
+    s('newest', old, { created_at: '2026-11-25T00:00:00Z' }),
   ]);
+  assert.deepEqual(out.map((x) => x.id), ['newest', 'a', 'b']);
 });
 
 test('status groups span workspaces in priority order and omit empty groups', () => {

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  groupItems, hostOf, matches, rowWord, sectionPath, shortReason, fromConnection, fromCluster, CHECK_FRESH_MS,
+  groupItems, hostOf, liveRowWord, matches, rowWord, sectionPath, shortReason, fromConnection, fromCluster, CHECK_FRESH_MS,
 } from '../src/modules/connections/connectionRows.ts';
 import type { BrokerCluster, Connection, ConnectionSection } from '../src/lib/api/types';
 
@@ -67,4 +67,60 @@ test('groupItems: sections in tree order with their path, Ungrouped last; every 
   assert.deepEqual(groupItems(items, [], false).map((x) => x.label), [null], 'no sections: one heading-less group');
   const all = groupItems(items, secs, false).flatMap((x) => x.items.map((i) => i.id));
   assert.deepEqual([...all].sort(), ['1', '2', 'k']);
+});
+
+test('groupItems: connected items sort first within every group and groups with connected items sort first preserving tree order', () => {
+  const secs = [sec('a', 'A', null, 0), sec('a1', 'A1', 'a'), sec('b', 'B', null, 1), sec('c', 'C', null, 2)];
+  const items = [
+    fromConnection(conn({ id: 'a-off', name: 'alpha', section_id: 'a' })),
+    fromConnection(conn({ id: 'b-off', name: 'aardvark', section_id: 'b' })),
+    fromConnection(conn({ id: 'b-on2', name: 'zeta', section_id: 'b' })),
+    fromConnection(conn({ id: 'b-on1', name: 'beta', section_id: 'b' })),
+    fromConnection(conn({ id: 'a1-on', name: 'child-live', section_id: 'a1' })),
+    fromConnection(conn({ id: 'c-off', name: 'charlie', section_id: 'c' })),
+    fromConnection(conn({ id: 'u-on', name: 'ungrouped-live' })),
+    fromConnection(conn({ id: 'u-off', name: 'aa-ungrouped-off' })),
+  ];
+  const connected = new Set(['b-on1', 'b-on2', 'a1-on', 'u-on']);
+  const groups = groupItems(items, secs, false, (i) => connected.has(i.id));
+  assert.deepEqual(
+    groups.map((g) => g.label),
+    ['A / A1', 'B', 'Ungrouped', 'A', 'C'],
+    'groups with connected items come first in tree order (including Ungrouped), then non-connected groups in tree order',
+  );
+  assert.deepEqual(
+    groups.find((g) => g.label === 'B')!.items.map((i) => i.id),
+    ['b-on1', 'b-on2', 'b-off'],
+    'connected rows sort alphabetically before non-connected rows inside a group',
+  );
+  assert.deepEqual(
+    groups.find((g) => g.label === 'Ungrouped')!.items.map((i) => i.id),
+    ['u-on', 'u-off'],
+  );
+  // Plain list (no sections) also puts connected first.
+  const flat = groupItems(items, [], false, (i) => connected.has(i.id));
+  assert.deepEqual(
+    flat[0].items.slice(0, 4).map((i) => i.id),
+    ['b-on1', 'a1-on', 'u-on', 'b-on2'],
+  );
+});
+
+test('liveRowWord prefers live open workbench state over missing/stale check', () => {
+  const now = 10_000_000;
+  const liveDb = liveRowWord('connected', 18.6, undefined, now, ago);
+  assert.equal(liveDb.word, 'Connected');
+  assert.equal(liveDb.tone, 'success');
+  assert.equal(liveDb.latency, '19 ms');
+
+  const liveSsh = liveRowWord('connected', null, undefined, now, ago);
+  assert.equal(liveSsh.word, 'Connected');
+  assert.equal(liveSsh.tone, 'success');
+  assert.equal(liveSsh.latency, null);
+
+  const connecting = liveRowWord('connecting', null, undefined, now, ago);
+  assert.equal(connecting.word, 'Connecting…');
+  assert.equal(connecting.tone, '');
+
+  const fallback = liveRowWord(null, null, undefined, now, ago);
+  assert.equal(fallback.word, 'Not checked');
 });

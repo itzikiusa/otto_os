@@ -25,7 +25,7 @@ function fixture(get: (path: string) => Promise<unknown>) {
     '../router.svelte': { router: { mayChangeWorkspace: () => true } }, '../toast.svelte': { toasts: {} }, '../toastError': { toastError() {} },
     '../plural': { plural() {} }, '../confirm.svelte': { confirmer: {} },
     './ui.svelte': { ui: {}, clientId: () => 'test' }, '../win': { winKey: (k: string) => k },
-    './splitLayout.svelte': { layout: { panes, focusedIndex: 0, retain: (keep: (r: { kind: string; id: string }) => boolean) => retained.push(panes.filter((id) => keep({ kind: 'session', id }))), setFocusedSession() {} } },
+    './splitLayout.svelte': { layout: { panes, focusedIndex: 0, bindKey() {}, restore() {}, retain: (keep: (r: { kind: string; id: string }) => boolean) => retained.push(panes.filter((id) => keep({ kind: 'session', id }))), setFocusedSession() {} } },
     './splitLayout': { ...splitLayoutPure, LS_PANES: 'panes' },
     '../storage': { lsGet: () => null, lsSet() {} }, '../desktop': { isEmbedded: false },
     './runtimeAttention.svelte': { runtimeFlagged: () => 0 }, './sessionScope': sessionScope, './sessionPatch': sessionPatch, './sessionBuckets': sessionBuckets,
@@ -147,4 +147,31 @@ test('an answer that lands after the grouped view was turned off does not count 
   d.resolve([]);
   await read;
   assert.equal(ws.otherWsLoaded, false);
+});
+
+test('switching workspace with sessions already in memory re-partitions immediately without wiping to empty', async () => {
+  const { deferred } = await import('./sourceHarness.ts');
+  const nextOwn = deferred<unknown>();
+  const nextScratch = deferred<unknown>();
+  const { ws } = fixture(async (path) => {
+    if (path.startsWith('/workspaces/w2/sessions')) return nextOwn.promise;
+    if (path.startsWith('/workspaces/scratch/sessions')) return nextScratch.promise;
+    return [];
+  });
+  ws.workspaces = [{ id: 'w', settings: {} }, { id: 'w2', settings: {} }, { id: 'w3', settings: {} }];
+  ws.allWorkspaces = true;
+  ws.otherWsLoaded = true;
+  ws.sessions = [row('s-w1', 'w'), row('s-scratch', 'scratch')];
+  ws.otherWsSessions = [row('s-w2', 'w2'), row('s-w3', 'w3')];
+
+  const switching = ws.select('w2').catch(() => {});
+  // Synchronously — before the daemon responds — sessions are re-partitioned (zero empty flash).
+  assert.deepEqual(ws.sessions.map((s: { id: string }) => s.id), ['s-scratch', 's-w2']);
+  assert.deepEqual(ws.otherWsSessions.map((s: { id: string }) => s.id), ['s-w1', 's-w3']);
+  assert.equal(ws.otherWsLoaded, true, 'otherWsLoaded stays true when already hydrated');
+
+  nextOwn.resolve([row('s-w2', 'w2'), row('s-w2-new', 'w2')]);
+  nextScratch.resolve([row('s-scratch', 'scratch')]);
+  await switching;
+  assert.deepEqual([...ws.sessions.map((s: { id: string }) => s.id)], ['s-w2', 's-w2-new', 's-scratch']);
 });

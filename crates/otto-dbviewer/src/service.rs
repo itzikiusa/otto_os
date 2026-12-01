@@ -1514,17 +1514,24 @@ impl DbViewerService {
                 logical.environment.as_str(),
                 logical.read_only
             );
-            config
+            let map = config
                 .params
                 .as_object_mut()
-                .ok_or_else(|| Error::Invalid("connection params must be an object".into()))?
-                .insert("__access_scope".into(), Value::String(scope));
+                .ok_or_else(|| Error::Invalid("connection params must be an object".into()))?;
+            map.insert("__access_scope".into(), Value::String(scope));
+            // Stable pool-isolation identity included in `ResolvedConfig::cache_key()`
+            // while `__access_scope` (which varies per operation/child) is stripped.
+            // Keeps pools strictly isolated per (connection, user, credential profile,
+            // policy revision) without spinning up a new pool per operation.
+            map.insert(
+                "__pool_owner".into(),
+                Value::String(format!(
+                    "{conn_id}\0{user_id}\0{profile_id}\0{}",
+                    snap.policy.revision
+                )),
+            );
             if matches!(operation, "db_query" | "db_export") {
-                config
-                    .params
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("__read_only_execution".into(), Value::Bool(true));
+                map.insert("__read_only_execution".into(), Value::Bool(true));
             }
         }
         let tunnel = match parsed.ssh {
@@ -1583,7 +1590,7 @@ impl DbViewerService {
                 .lock()
                 .map_err(|_| Error::Internal("active-keys registry poisoned".into()))?;
             let owner = if config.params.get("__access_scope").is_some() {
-                format!("{conn_id}\0{user_id}\0{operation}\0{}", child.unwrap_or(""))
+                format!("{conn_id}\0{user_id}\0{profile_id}")
             } else {
                 conn_id.clone()
             };

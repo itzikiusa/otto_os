@@ -105,9 +105,12 @@ impl Driver for MysqlDriver {
                 });
             }
         };
-        let version: String = match sqlx::query_scalar("SELECT VERSION()")
+        // Unprepared text query (COM_QUERY): 0 parameters, so 1 RTT instead of
+        // COM_STMT_PREPARE + COM_STMT_EXECUTE.
+        let version: String = match sqlx::raw_sql("SELECT VERSION()")
             .fetch_one(&pool)
             .await
+            .and_then(|row| row.try_get(0))
         {
             Ok(v) => v,
             Err(e) => {
@@ -210,8 +213,9 @@ impl Driver for MysqlDriver {
 
     async fn schema_root(&self, cfg: &ResolvedConfig) -> Result<Vec<SchemaNode>> {
         let pool = self.pool(cfg).await?;
-        // System schemas last but still included.
-        let rows: Vec<(String,)> = sqlx::query_as(
+        // Unprepared text query (COM_QUERY): 0 parameters, so 1 RTT instead of
+        // COM_STMT_PREPARE + COM_STMT_EXECUTE. System schemas last, still included.
+        let rows = sqlx::raw_sql(
             // information_schema text columns come back as VARBINARY in MySQL 8;
             // CAST to CHAR so sqlx decodes them as String.
             "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata \
@@ -221,12 +225,12 @@ impl Driver for MysqlDriver {
         .fetch_all(&pool)
         .await
         .map_err(types::upstream)?;
-        Ok(rows
-            .into_iter()
-            .map(|(name,)| {
-                SchemaNode::new(format!("db:{name}"), name, NodeKind::Database).expandable()
+        rows.into_iter()
+            .map(|row| {
+                let name: String = row.try_get(0).map_err(types::upstream)?;
+                Ok(SchemaNode::new(format!("db:{name}"), name, NodeKind::Database).expandable())
             })
-            .collect())
+            .collect()
     }
 
     async fn schema_children(
@@ -349,19 +353,26 @@ impl Driver for MysqlDriver {
             )
             .expandable(),
         ];
-        // Best-effort routine counts; on error (e.g. no privilege on
-        // information_schema.routines) we simply omit the routine folders rather
-        // than failing the whole database expand.
+        // Best-effort routine + trigger counts in parallel; on error (e.g. no
+        // privilege on information_schema.routines) we simply omit those folders
+        // rather than failing the whole database expand.
         if let Ok(pool) = self.pool(cfg).await {
-            let counts: Vec<(String, i64)> = sqlx::query_as(
+            let routines_q = sqlx::query_as::<_, (String, i64)>(
                 "SELECT CAST(routine_type AS CHAR), COUNT(*) \
                  FROM information_schema.routines WHERE routine_schema = ? \
                  GROUP BY routine_type",
             )
             .bind(&db)
-            .fetch_all(&pool)
-            .await
-            .unwrap_or_default();
+            .fetch_all(&pool);
+            // Triggers live in information_schema.triggers (a different catalog
+            // table); show the folder only when the database has any.
+            let triggers_q = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema = ?",
+            )
+            .bind(&db)
+            .fetch_one(&pool);
+            let (counts, trig_count) = tokio::join!(routines_q, triggers_q);
+            let counts = counts.unwrap_or_default();
             let count_of = |t: &str| {
                 counts
                     .iter()
@@ -390,16 +401,7 @@ impl Driver for MysqlDriver {
                     .expandable(),
                 );
             }
-            // Triggers live in information_schema.triggers (a different catalog
-            // table); show the folder only when the database has any.
-            let trig_count: Option<i64> = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema = ?",
-            )
-            .bind(&db)
-            .fetch_one(&pool)
-            .await
-            .ok();
-            if let Some(n) = trig_count.filter(|&n| n > 0) {
+            if let Some(n) = trig_count.ok().filter(|&n| n > 0) {
                 folders.push(
                     SchemaNode::new(
                         parent.child("folder", "triggers").to_id(),
@@ -1813,6 +1815,9 @@ async fn build_pool(cfg: &ResolvedConfig) -> Result<sqlx::MySqlPool> {
     // Align the session time zone (default UTC) so TIMESTAMP values and NOW()
     // render in the user's configured zone — "see values as actually treated".
     let tz = mysql_session_tz(cfg);
+    let setup_mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+        ConnectSetupMode::Combined as u8,
+    ));
     MySqlPoolOptions::new()
         .max_connections(POOL_MAX_CONNECTIONS)
         .idle_timeout(POOL_IDLE_TIMEOUT)
@@ -1828,23 +1833,98 @@ async fn build_pool(cfg: &ResolvedConfig) -> Result<sqlx::MySqlPool> {
         })
         .after_connect(move |conn, _meta| {
             let setup = connect_setup_sql(&tz);
-            let fallback = connect_setup_fallback_sql(&tz);
+            let [tz_stmt, stats_stmt] = connect_setup_fallback_sql(&tz);
+            let setup_mode = std::sync::Arc::clone(&setup_mode);
             Box::pin(async move {
                 // ONE round trip, unprepared (COM_QUERY): both settings in a
-                // single statement. Best-effort: ignore errors so a bad zone
-                // never breaks the session — on failure retry the variables
-                // one by one (a server lacking the stats var, or one whose tz
-                // tables aren't loaded, must still get the other setting).
-                if sqlx::raw_sql(sqlx::AssertSqlSafe(setup.as_str()))
-                    .execute(&mut *conn)
-                    .await
-                    .is_err()
-                {
-                    for stmt in fallback {
-                        let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(stmt.as_str()))
+                // single statement (with `/*!80000 ... */` so MySQL < 8.0
+                // ignores the stats variable in 1 RTT). On MariaDB (10/11 >=
+                // 8.0, lacks `information_schema_stats_expiry`) or servers
+                // without tz tables, specialize the pool mode from the MySQL
+                // error number so we don't retry the unsupported variable or
+                // pay multiple RTTs on connections 2..N.
+                match ConnectSetupMode::load(&setup_mode) {
+                    ConnectSetupMode::Combined => {
+                        if let Err(err) = sqlx::raw_sql(sqlx::AssertSqlSafe(setup.as_str()))
+                            .execute(&mut *conn)
+                            .await
+                        {
+                            match mysql_error_number(&err) {
+                                Some(ER_UNKNOWN_SYSTEM_VARIABLE) => {
+                                    match sqlx::raw_sql(sqlx::AssertSqlSafe(tz_stmt.as_str()))
+                                        .execute(&mut *conn)
+                                        .await
+                                    {
+                                        Ok(_) => {
+                                            ConnectSetupMode::TimeZoneOnly.store(&setup_mode);
+                                        }
+                                        Err(e) if e.as_database_error().is_some() => {
+                                            ConnectSetupMode::None.store(&setup_mode);
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                                Some(ER_UNKNOWN_TIME_ZONE) => {
+                                    match sqlx::raw_sql(sqlx::AssertSqlSafe(stats_stmt.as_str()))
+                                        .execute(&mut *conn)
+                                        .await
+                                    {
+                                        Ok(_) => {
+                                            ConnectSetupMode::StatsExpiryOnly.store(&setup_mode);
+                                        }
+                                        Err(e) if e.as_database_error().is_some() => {
+                                            ConnectSetupMode::None.store(&setup_mode);
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                                Some(_) => {
+                                    let tz_ok =
+                                        sqlx::raw_sql(sqlx::AssertSqlSafe(tz_stmt.as_str()))
+                                            .execute(&mut *conn)
+                                            .await
+                                            .is_ok();
+                                    let stats_ok =
+                                        sqlx::raw_sql(sqlx::AssertSqlSafe(stats_stmt.as_str()))
+                                            .execute(&mut *conn)
+                                            .await
+                                            .is_ok();
+                                    match (tz_ok, stats_ok) {
+                                        (true, false) => {
+                                            ConnectSetupMode::TimeZoneOnly.store(&setup_mode);
+                                        }
+                                        (false, true) => {
+                                            ConnectSetupMode::StatsExpiryOnly.store(&setup_mode);
+                                        }
+                                        (false, false) => {
+                                            ConnectSetupMode::None.store(&setup_mode);
+                                        }
+                                        (true, true) => {}
+                                    }
+                                }
+                                None => {
+                                    // Transient / non-SQL error: keep `Combined`
+                                    // intact and fall back best-effort.
+                                    for stmt in [tz_stmt, stats_stmt] {
+                                        let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(stmt.as_str()))
+                                            .execute(&mut *conn)
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ConnectSetupMode::TimeZoneOnly => {
+                        let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(tz_stmt.as_str()))
                             .execute(&mut *conn)
                             .await;
                     }
+                    ConnectSetupMode::StatsExpiryOnly => {
+                        let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(stats_stmt.as_str()))
+                            .execute(&mut *conn)
+                            .await;
+                    }
+                    ConnectSetupMode::None => {}
                 }
                 Ok(())
             })
@@ -1852,6 +1932,41 @@ async fn build_pool(cfg: &ResolvedConfig) -> Result<sqlx::MySqlPool> {
         .connect_with(opts)
         .await
         .map_err(types::upstream)
+}
+
+const ER_UNKNOWN_SYSTEM_VARIABLE: u16 = 1193;
+const ER_UNKNOWN_TIME_ZONE: u16 = 1298;
+
+/// Pool-wide memo of which `after_connect` `SET` statements the target server
+/// accepts, learned from the first SQL error so connections 2..N stay 1 RTT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum ConnectSetupMode {
+    Combined = 0,
+    TimeZoneOnly = 1,
+    StatsExpiryOnly = 2,
+    None = 3,
+}
+
+impl ConnectSetupMode {
+    fn load(slot: &std::sync::atomic::AtomicU8) -> Self {
+        match slot.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => Self::TimeZoneOnly,
+            2 => Self::StatsExpiryOnly,
+            3 => Self::None,
+            _ => Self::Combined,
+        }
+    }
+
+    fn store(self, slot: &std::sync::atomic::AtomicU8) {
+        slot.store(self as u8, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn mysql_error_number(err: &sqlx::Error) -> Option<u16> {
+    err.as_database_error()?
+        .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+        .map(sqlx::mysql::MySqlDatabaseError::number)
 }
 
 /// The MySQL `SET time_zone` value for a connection. Defaults to UTC
@@ -1867,8 +1982,10 @@ fn escape_mysql_str(s: &str) -> String {
 }
 
 fn connect_setup_sql(tz: &str) -> String {
+    // Versioned comment: MySQL 8.0+ sets both variables in 1 RTT; MySQL < 8.0
+    // skips the comment and sets `time_zone` in 1 RTT without failing.
     format!(
-        "SET time_zone = '{}', SESSION information_schema_stats_expiry = 86400",
+        "SET time_zone = '{}' /*!80000 , SESSION information_schema_stats_expiry = 86400 */",
         escape_mysql_str(tz)
     )
 }
@@ -3414,14 +3531,15 @@ mod cache_isolation_tests {
     }
 
     /// DB2-01 round-trip guard: a NEW connection's setup is ONE `SET` (it was
-    /// two sequential prepared statements), escaped, with a per-variable
-    /// fallback for servers that reject one of the settings.
+    /// two sequential prepared statements), escaped, version-gated for MySQL 8+
+    /// so MySQL < 8.0 stays 1 RTT, with a per-variable fallback for MariaDB /
+    /// servers that reject one of the settings.
     #[test]
     fn connect_setup_is_one_statement() {
         let sql = connect_setup_sql("Europe/O'X");
         assert_eq!(
             sql,
-            "SET time_zone = 'Europe/O''X', SESSION information_schema_stats_expiry = 86400"
+            "SET time_zone = 'Europe/O''X' /*!80000 , SESSION information_schema_stats_expiry = 86400 */"
         );
         assert_eq!(sql.matches("SET ").count(), 1, "{sql}");
         assert!(
@@ -3431,6 +3549,21 @@ mod cache_isolation_tests {
         let [tz, stats] = connect_setup_fallback_sql("+00:00");
         assert_eq!(tz, "SET time_zone = '+00:00'");
         assert!(stats.contains("information_schema_stats_expiry"));
+
+        let slot = std::sync::atomic::AtomicU8::new(ConnectSetupMode::Combined as u8);
+        assert_eq!(ConnectSetupMode::load(&slot), ConnectSetupMode::Combined);
+        ConnectSetupMode::TimeZoneOnly.store(&slot);
+        assert_eq!(
+            ConnectSetupMode::load(&slot),
+            ConnectSetupMode::TimeZoneOnly
+        );
+        ConnectSetupMode::StatsExpiryOnly.store(&slot);
+        assert_eq!(
+            ConnectSetupMode::load(&slot),
+            ConnectSetupMode::StatsExpiryOnly
+        );
+        ConnectSetupMode::None.store(&slot);
+        assert_eq!(ConnectSetupMode::load(&slot), ConnectSetupMode::None);
     }
 
     #[test]
@@ -3504,7 +3637,7 @@ mod cache_isolation_tests {
         // cannot break out of the quoted literal via `\'`.
         let sql = connect_setup_sql(r"UTC\', @@session.sql_mode='' -- ");
         assert!(
-            sql.starts_with(r"SET time_zone = 'UTC\\'', @@session.sql_mode='''' -- ', "),
+            sql.starts_with(r"SET time_zone = 'UTC\\'', @@session.sql_mode='''' -- ' "),
             "{sql}"
         );
         let fb = connect_setup_fallback_sql(r"UTC\'");

@@ -121,7 +121,8 @@ export class DatabaseStore {
 
   // ── Workbench persistence (./database/workbenchPersist.svelte.ts) ─────────
   flushTabDrafts(): void { this.persist.flushTabDrafts(); }
-  restoreWorkbench(): Promise<void> { return this.persist.restoreWorkbench(); }
+  hydrateOpenTabs(all: readonly Connection[]): void { this.persist.hydrateOpenTabs(all); }
+  restoreWorkbench(priorityId?: Id): Promise<void> { return this.persist.restoreWorkbench(priorityId); }
   /** Per-connection open generation (see `ConnEpochs`): shared by every part,
    *  bumped by `closeConnection` and by an access change. */
   readonly epochs = new ConnEpochs(() => this.openConnIds);
@@ -484,6 +485,7 @@ export class DatabaseStore {
       this.otherConnections = [];
       this.openConnIds = [];
       this.selectedConnId = null;
+      this.persist.resetRestoreState();
       this.conn.snapshots.clear();
       this.tabs = [blankTab()];
       this.activeTab = 0;
@@ -559,12 +561,9 @@ export class DatabaseStore {
    * survive both. Closed tabs' runs are cancelled exactly like `closeTab`; when
    * nothing survives a fresh blank tab takes over.
    */
-  closeOtherTabs(i: number): void {
-    this.closeTabsWhere((t, idx) => idx !== i && !t.pinned, i);
-  }
-  closeAllTabs(): void {
-    this.closeTabsWhere((t) => !t.pinned, null);
-  }
+  closeOtherTabs(i: number): void { this.closeTabsWhere((t, idx) => idx !== i && !t.pinned, i); }
+  closeTabsToRight(i: number): void { this.closeTabsWhere((t, idx) => idx > i && !t.pinned, this.activeTab > i ? i : this.activeTab); }
+  closeAllTabs(): void { this.closeTabsWhere((t) => !t.pinned, null); }
   private closeTabsWhere(
     shouldClose: (t: QueryTab, idx: number) => boolean,
     keepActive: number | null,

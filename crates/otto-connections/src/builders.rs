@@ -109,6 +109,8 @@ fn maybe_wrap_ssh_tunnel(
     if let Some(identity) = opt_str(p, "identity_file") {
         ssh_args.push("-i".into());
         ssh_args.push(identity.into());
+        ssh_args.push("-o".into());
+        ssh_args.push("IdentitiesOnly=yes".into());
     }
     ssh_args.push(jump.into());
     ssh_args.push("--".into());
@@ -213,6 +215,8 @@ fn build_command_with_ssh_config(
             if let Some(identity) = identity {
                 args.push("-i".into());
                 args.push(identity.into());
+                args.push("-o".into());
+                args.push("IdentitiesOnly=yes".into());
             }
             if let Some(port) = opt_port(p, "port", "ssh")? {
                 args.push("-p".into());
@@ -585,6 +589,8 @@ mod tests {
                 "ServerAliveCountMax=2",
                 "-i",
                 "/home/me/.ssh/id_ed25519",
+                "-o",
+                "IdentitiesOnly=yes",
                 "-p",
                 "2222",
                 "-o",
@@ -1009,6 +1015,8 @@ mod tests {
                 "ServerAliveCountMax=2",
                 "-i",
                 "/home/me/.ssh/id_rsa",
+                "-o",
+                "IdentitiesOnly=yes",
                 "bastion.example.com",
                 "--",
                 "mysql",

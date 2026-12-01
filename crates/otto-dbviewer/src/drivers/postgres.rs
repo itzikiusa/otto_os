@@ -105,9 +105,12 @@ impl Driver for PostgresDriver {
                 });
             }
         };
-        let version: String = match sqlx::query_scalar("SELECT version()")
+        // Unprepared simple query: 0 parameters, so 1 RTT instead of
+        // extended Parse + Bind + Execute.
+        let version: String = match sqlx::raw_sql("SELECT version()")
             .fetch_one(&pool)
             .await
+            .and_then(|row| row.try_get(0))
         {
             Ok(v) => v,
             Err(e) => {
@@ -212,9 +215,10 @@ impl Driver for PostgresDriver {
 
     async fn schema_root(&self, cfg: &ResolvedConfig) -> Result<Vec<SchemaNode>> {
         let pool = self.pool(cfg).await?;
-        // The connection's database, browsed by schema: skip the system schemas
-        // (`pg_*`, `information_schema`) and show `public` first.
-        let rows: Vec<(String,)> = sqlx::query_as(
+        // Unprepared simple query: 0 parameters, so 1 RTT instead of
+        // Parse + Bind + Execute. Skip system schemas (`pg_*`,
+        // `information_schema`) and show `public` first.
+        let rows = sqlx::raw_sql(
             "SELECT nspname FROM pg_catalog.pg_namespace \
              WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' \
              ORDER BY (nspname <> 'public'), nspname",
@@ -222,12 +226,12 @@ impl Driver for PostgresDriver {
         .fetch_all(&pool)
         .await
         .map_err(types::upstream)?;
-        Ok(rows
-            .into_iter()
-            .map(|(name,)| {
-                SchemaNode::new(format!("db:{name}"), name, NodeKind::Schema).expandable()
+        rows.into_iter()
+            .map(|row| {
+                let name: String = row.try_get(0).map_err(types::upstream)?;
+                Ok(SchemaNode::new(format!("db:{name}"), name, NodeKind::Schema).expandable())
             })
-            .collect())
+            .collect()
     }
 
     async fn search_objects(
@@ -340,13 +344,20 @@ impl Driver for PostgresDriver {
             .expandable(),
         ];
         if let Ok(pool) = self.pool(cfg).await {
-            let matviews: i64 = sqlx::query_scalar(
+            let matviews_q = sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM pg_catalog.pg_matviews WHERE schemaname = $1",
             )
             .bind(&schema)
-            .fetch_one(&pool)
-            .await
-            .unwrap_or(0);
+            .fetch_one(&pool);
+            let functions_q = sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM pg_catalog.pg_proc p \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE n.nspname = $1",
+            )
+            .bind(&schema)
+            .fetch_one(&pool);
+            let (matviews, functions) = tokio::join!(matviews_q, functions_q);
+            let matviews = matviews.unwrap_or(0);
             if matviews > 0 {
                 folders.push(
                     SchemaNode::new(
@@ -358,15 +369,7 @@ impl Driver for PostgresDriver {
                     .expandable(),
                 );
             }
-            let functions: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_catalog.pg_proc p \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-                 WHERE n.nspname = $1",
-            )
-            .bind(&schema)
-            .fetch_one(&pool)
-            .await
-            .unwrap_or(0);
+            let functions = functions.unwrap_or(0);
             if functions > 0 {
                 folders.push(
                     SchemaNode::new(

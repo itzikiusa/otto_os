@@ -43,7 +43,8 @@
   import { processEngine } from './process-list';
   import { copyWithToast } from '../../lib/clipboard';
   import { databaseAccessChild } from '../../lib/access-options';
-  import { database, engineGlyph, type DbMainTab, type DbSideTab } from '../../lib/stores/database.svelte';
+  import { database, engineGlyph, type DbMainTab, type DbSideTab, type SshTab } from '../../lib/stores/database.svelte';
+  import { orderedWorkbenchTabs, workbenchTabCloseMenuItems, type WorkbenchTabRef } from '../../lib/database/workbenchTabs';
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
   import { brokers } from '../../lib/stores/brokers.svelte';
   import { ws, DB_PANE_ID } from '../../lib/stores/workspace.svelte';
@@ -56,10 +57,7 @@
   import { popoutItems } from '../../lib/popoutMenu';
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
-  import type {
-    BrokerCluster,
-    Connection,
-  } from '../../lib/api/types';
+  import type { BrokerCluster, Connection } from '../../lib/api/types';
 
   // Secondary views and the SSH/Kafka/SFTP panes load on first open, not with
   // the page: xterm, the Kafka viewer (+ lag alerts) and ~4.7k lines of
@@ -98,12 +96,8 @@
   // Kafka cluster form (New Cluster / edit a cluster row).
   let clusterFormOpen = $state(false);
   let editingCluster = $state<BrokerCluster | null>(null);
-  // SFTP file browser over an ssh profile's row action.
   // Spinner guard while a terminal session is being spawned for a row.
   let opening = $state<Record<string, boolean>>({});
-
-  // ── Phone accordion ────────────────────────────────────────────────────────
-  // On a phone the whole page scrolls and each major section (Connections /
 
   // Dock this connection as a pane in the Agents split (beside an agent), with
   // the full DB Explorer. Right-clicked from a connection tab or sidebar row.
@@ -137,8 +131,9 @@
       ...(auth.isRoot || connectionAccess(c,'manage_access','admin') ? [{ label: 'Access', icon: 'key', action: () => {accessFor=c;} }] : []),
     ];
   }
+  const tabCloseItems = (target: WorkbenchTabRef): MenuItem[] => workbenchTabCloseMenuItems(allWorkbenchTabs, target, { selectedDbId: database.selectedConnId, closeDb: (id) => database.closeConnection(id), closeKafka: closeKafkaTab, closeSsh: (id) => sshTabs.close(id) });
   function connMenu(e: MouseEvent, c: Connection): void {
-    ctxMenu.show(e, connItems(c));
+    ctxMenu.show(e, [...connItems(c), { separator: true }, ...tabCloseItems({ kind: 'db', id: c.id })]);
   }
 
   // ── The header's one ⋯ (grouped): view, query, connection, sidebar ───────
@@ -249,6 +244,15 @@
       { separator: true },
       { label: 'Edit', icon: 'edit', action: () => editCluster(cl) },
       { label: 'Remove…', icon: 'trash', danger: true, action: () => void deleteCluster(cl) },
+      { separator: true },
+      ...tabCloseItems({ kind: 'kafka', id: cl.id }),
+    ]);
+  }
+  function sshMenu(e: MouseEvent, s: SshTab): void {
+    const sc = sshConn(s.connId);
+    ctxMenu.show(e, [
+      ...(sc ? [{ label: 'Reconnect', icon: 'refresh' as const, action: () => void openTerminal(sc, true) }, ...(connectionAccess(sc, 'configure', 'admin') ? [{ label: 'Edit…', icon: 'edit' as const, action: () => editConnection(sc) }] : []), { separator: true as const }] : []),
+      ...tabCloseItems({ kind: 'ssh', id: s.connId }),
     ]);
   }
 
@@ -346,9 +350,10 @@
   // resolves — the restore filters against the loaded list.
   $effect(() => {
     if (ws.currentId) {
+      const target = untrack(() => deepId) || undefined;
       void (async () => {
         await database.loadConnections();
-        await database.restoreWorkbench();
+        await database.restoreWorkbench(target);
         connsSettled = true;
       })();
       void brokers.ensure(ws.currentId); // Kafka tabs (the list page has usually read them)
@@ -419,6 +424,7 @@
       .map((id) => database.connections.find((c) => c.id === id))
       .filter((c): c is NonNullable<typeof c> => c != null),
   );
+  const allWorkbenchTabs = $derived(orderedWorkbenchTabs(openConns.map((c) => c.id), brokers.openClusters.map((c) => c.id), database.sshTabs.map((s) => s.connId)));
 
   // The unified workbench renders three kinds of tab: DB connections (openConns),
   // Kafka clusters (brokers store), and ssh/custom terminals (database.sshTabs).
@@ -493,10 +499,9 @@
   function closeKafkaTab(id: string): void {
     const wasActive = database.activePane?.kind === 'kafka' && database.activePane.id === id;
     brokers.close(id);
-    if (wasActive) {
-      if (brokers.selectedId) database.focusKafka(brokers.selectedId);
-      else database.activePane = null;
-    }
+    if (!wasActive) return;
+    if (brokers.selectedId) database.focusKafka(brokers.selectedId);
+    else { database.activePane = null; if (!database.selectedConnId && database.openConnIds.length > 0) void database.openConnection(database.openConnIds[0]); }
   }
 
   // ── Environment guardrail (danger styling) ─────────────────────────────────
@@ -630,20 +635,8 @@
               <!-- In words, never a bare dot; the open tab's header says it already. -->
               <span class="conn-tab-word" aria-hidden="true" title={st.error}>Can’t connect</span>
             {/if}
-            <button class="conn-tab-more" onclick={(e) => connMenu(e, c)} aria-haspopup="menu" aria-label="More actions for {c.name}" title="More actions for {c.name}">
-              <Icon name="more" size={12} />
-            </button>
-            <button
-              class="conn-tab-close"
-              onclick={(e) => {
-                e.stopPropagation();
-                database.closeConnection(c.id);
-              }}
-              aria-label="Close connection tab"
-              title="Close connection tab"
-            >
-              <Icon name="x" size={12} />
-            </button>
+            <button class="conn-tab-more" onclick={(e) => connMenu(e, c)} aria-haspopup="menu" aria-label="More actions for {c.name}" title="More actions for {c.name}"><Icon name="more" size={12} /></button>
+            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); database.closeConnection(c.id); }} aria-label="Close connection tab" title="Close connection tab"><Icon name="x" size={12} /></button>
           </div>
         {/each}
         {#each brokers.openClusters as cl (cl.id)}
@@ -654,28 +647,23 @@
               <span class="conn-tab-name ellipsis">{cl.name}</span>
               {#if envBadge(cl)}<EnvBadge env={cl.environment} readOnly={cl.read_only} />{/if}
             </button>
-            <button class="conn-tab-more" onclick={(e) => clusterMenu(e, cl)} aria-haspopup="menu" aria-label="More actions for {cl.name}" title="More actions for {cl.name}">
-              <Icon name="more" size={12} />
-            </button>
-            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); closeKafkaTab(cl.id); }} aria-label="Close cluster tab" title="Close cluster tab">
-              <Icon name="x" size={12} />
-            </button>
+            <button class="conn-tab-more" onclick={(e) => clusterMenu(e, cl)} aria-haspopup="menu" aria-label="More actions for {cl.name}" title="More actions for {cl.name}"><Icon name="more" size={12} /></button>
+            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); closeKafkaTab(cl.id); }} aria-label="Close cluster tab" title="Close cluster tab"><Icon name="x" size={12} /></button>
           </div>
         {/each}
         {#each database.sshTabs as s (s.connId)}
           {@const on = database.activePane?.kind === 'ssh' && database.activePane.id === s.connId}
           {@const sc = sshConn(s.connId)}
           {@const ended = sshTabs.liveness(s.sessionId) === 'exited'}
-          <div class="conn-tab" class:active={on} class:prod={!!sc && isProdConn(sc)} role="presentation" data-testid="ssh-tab">
+          <div use:rowMenu class="conn-tab" class:active={on} class:prod={!!sc && isProdConn(sc)} role="presentation" data-testid="ssh-tab" oncontextmenu={(e) => { e.preventDefault(); sshMenu(e, s); }}>
             <button class="conn-tab-main" role="tab" aria-selected={on} aria-describedby={ended ? `ssh-st-${s.connId}` : undefined} tabindex={connTabStop(on, `ssh:${s.connId}`)} onclick={() => database.focusSsh(s.connId)} title={s.name}>
               <span class="conn-tab-glyph {s.kind}"><Icon name={engineGlyph(s.kind)} size={12} /></span>
               <span class="conn-tab-name ellipsis">{s.name}</span>
               {#if sc && envBadge(sc)}<EnvBadge env={sc.environment} readOnly={sc.read_only} />{/if}
             </button>
             {#if ended}<span id="ssh-st-{s.connId}" class="sr-only">Session ended</span><span class="conn-tab-word" aria-hidden="true" title="Session ended — click the connection or Reconnect to start a new one" data-testid="ssh-tab-ended">Ended</span>{/if}
-            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); void sshTabs.close(s.connId); }} aria-label="Close terminal tab" title="Close terminal tab">
-              <Icon name="x" size={12} />
-            </button>
+            <button class="conn-tab-more" onclick={(e) => sshMenu(e, s)} aria-haspopup="menu" aria-label="More actions for {s.name}" title="More actions for {s.name}"><Icon name="more" size={12} /></button>
+            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); void sshTabs.close(s.connId); }} aria-label="Close terminal tab" title="Close terminal tab"><Icon name="x" size={12} /></button>
           </div>
         {/each}
       </div>

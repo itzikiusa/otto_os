@@ -148,6 +148,32 @@ export function idChunks(ids: Iterable<string>): string[][] {
   return out;
 }
 
+/** Re-partition an already-loaded session pool across the newly selected
+ *  workspace (`targetId` + scratch) and all other workspaces, deduped by id,
+ *  so switching workspaces never blanks the sidebar while the daemon refresh
+ *  reconciles in the background. */
+export function partitionSessionsForWorkspace(
+  sessions: readonly Session[],
+  otherWsSessions: readonly Session[],
+  targetId: string,
+  otherWorkspaceIds: ReadonlySet<string> | null,
+  visible: (s: Session) => boolean,
+): { sessions: Session[]; otherWsSessions: Session[] } {
+  const seen = new Set<string>();
+  const nextSessions: Session[] = [];
+  const nextOther: Session[] = [];
+  for (const s of [...sessions, ...otherWsSessions]) {
+    if (seen.has(s.id)) continue;
+    seen.add(s.id);
+    if (s.workspace_id === targetId || s.workspace_id === SCRATCH_ID) {
+      if (visible(s)) nextSessions.push(s);
+    } else if (!s.archived && visible(s) && (otherWorkspaceIds === null || otherWorkspaceIds.has(s.workspace_id))) {
+      nextOther.push(s);
+    }
+  }
+  return { sessions: nextSessions, otherWsSessions: nextOther };
+}
+
 const byRecent = (a: Session, b: Session): number => b.last_active_at.localeCompare(a.last_active_at);
 
 export interface SessionBuckets {

@@ -228,3 +228,71 @@ test('a daemon restart marks open connections stale and re-warms them', async ()
   await flush();
   assert.equal(db.conn.snapshots.get('b').schemaRoot[0].id, 'db:y', 'the parked tree is refilled in place');
 });
+
+test('restoreWorkbench(priorityId): DB deep-link opens FIRST without blocking behind saved tab A, and defers bg warming', async () => {
+  const { db, calls, schema } = setup(['a', 'c'], 'a');
+  db.connections = ['a', 'b', 'c'].map((id) => ({ id, name: id, kind: 'mysql' }));
+  // Deep-link directly to B while saved tabs are [a, c] with selected = a.
+  await db.restoreWorkbench('b');
+  await flush();
+  assert.deepEqual([...db.openConnIds], ['a', 'c', 'b'], 'priority DB tab added immediately alongside saved tabs');
+  assert.equal(db.selectedConnId, 'b', 'priority DB tab focused immediately');
+  assert.equal(db.connStatus.get('a').phase, 'idle', 'saved tab a stays idle while b dials');
+  assert.equal(db.connStatus.get('c').phase, 'idle', 'saved tab c stays idle while b dials');
+  assert.deepEqual(schemaCalls(calls), ['int:b'], 'only b dialed so far — no stale dial for a, no bg warm yet');
+  // Once b settles, background warming starts for a and c.
+  schema.get('int:b')!.resolve([]);
+  await flush();
+  await flush();
+  assert.deepEqual(schemaCalls(calls).slice(1).sort(), ['bg:a', 'bg:c'], 'other saved tabs warm after priority tab settles');
+});
+
+test('restoreWorkbench(priorityId): SSH / Kafka deep-link restores saved DB tabs idle without dialing saved DB tab A', async () => {
+  const { db, calls } = setup(['a', 'c'], 'a');
+  // 'ssh-1' is not in db.connections (it is an SSH profile or Kafka cluster).
+  await db.restoreWorkbench('ssh-1');
+  assert.deepEqual([...db.openConnIds], ['a', 'c'], 'saved DB tab chips appear immediately');
+  assert.equal(db.selectedConnId, null, 'does not hijack selection to saved DB tab a');
+  assert.equal(db.connStatus.get('a').phase, 'idle');
+  assert.equal(schemaCalls(calls).length, 0, 'no DB dial ran synchronously before the SSH/Kafka deep-link starts');
+  // After macrotask tick, bg warming begins for saved DB tabs.
+  await flush();
+  assert.deepEqual(schemaCalls(calls).sort(), ['bg:a', 'bg:c']);
+});
+
+test('hydrateOpenTabs lightly populates openConnIds with zero network calls and respects closes before restoreWorkbench', async () => {
+  const { db, calls, schema } = setup(['a', 'b', 'c'], 'a');
+  db.hydrateOpenTabs(db.connections);
+  assert.deepEqual([...db.openConnIds], ['a', 'b', 'c']);
+  assert.equal(db.selectedConnId, null);
+  assert.equal(db.connStatus.get('a').phase, 'idle');
+  assert.equal(schemaCalls(calls).length, 0, 'hydrateOpenTabs triggers zero network dials');
+  // User closes tab 'c' from Connections home screen before visiting workbench.
+  db.closeConnection('c');
+  assert.deepEqual([...db.openConnIds], ['a', 'b']);
+  await db.restoreWorkbench('b');
+  await flush();
+  assert.deepEqual([...db.openConnIds], ['a', 'b'], 'closed tab c stays closed on restore');
+  assert.equal(db.selectedConnId, 'b');
+  assert.deepEqual(schemaCalls(calls), ['int:b']);
+  schema.get('int:b')!.resolve([]);
+  await flush();
+});
+
+test('closeTabsToRight closes unpinned query tabs to the right while preserving pinned tabs and active focus', () => {
+  const { db } = setup(['a'], 'a');
+  db.tabs[0].statement = 'SELECT 0';
+  db.newTab('SELECT 1');
+  db.newTab('SELECT 2');
+  db.newTab('SELECT 3');
+  db.switchTab(3); // active is rightmost
+  db.closeTabsToRight(1);
+  assert.deepEqual([...db.tabs.map((t: { statement: string }) => t.statement)], ['SELECT 0', 'SELECT 1']);
+  assert.equal(db.activeTab, 1, 'focus moves to target tab when active tab was closed');
+  // If active tab is left of target, focus stays on active tab.
+  db.newTab('SELECT 2');
+  db.switchTab(0);
+  db.closeTabsToRight(1);
+  assert.deepEqual([...db.tabs.map((t: { statement: string }) => t.statement)], ['SELECT 0', 'SELECT 1']);
+  assert.equal(db.activeTab, 0, 'focus stays on left active tab');
+});

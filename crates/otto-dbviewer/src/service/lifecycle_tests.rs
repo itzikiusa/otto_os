@@ -789,3 +789,104 @@ async fn dead_pooled_sessions_are_dropped_and_an_idempotent_read_retried() {
     service.schema_root(&conn, &user).await.unwrap();
     assert_eq!(driver.detached.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn enforced_resolve_reuses_pool_across_operations_and_isolates_users_and_revisions() {
+    let (mut service, conn, user) = fixture().await;
+    assert!(service.is_enforced(&conn).await.unwrap());
+    let driver = Arc::new(CancelFixture {
+        held: ResourceCache::default(),
+        started: Arc::new(tokio::sync::Semaphore::new(0)),
+        release: Arc::new(tokio::sync::Semaphore::new(0)),
+    });
+    service.registry.set_for_test(Engine::Mysql, driver.clone());
+
+    let r_discover = service
+        .resolve(&conn, &user, None, "discover")
+        .await
+        .unwrap();
+    let r_configure = service
+        .resolve(&conn, &user, None, "configure")
+        .await
+        .unwrap();
+    let r_browse = service
+        .resolve(&conn, &user, Some("shopdb"), "db_browse")
+        .await
+        .unwrap();
+    let r_query = service
+        .resolve(&conn, &user, Some("shopdb"), "db_query")
+        .await
+        .unwrap();
+
+    // All operations for the same (user, profile, policy revision) share one pool key.
+    let key = r_discover.config.cache_key();
+    assert_eq!(r_configure.config.cache_key(), key);
+    assert_eq!(r_browse.config.cache_key(), key);
+    assert_eq!(r_query.config.cache_key(), key);
+
+    // Per-operation/per-child `__access_scope` remains distinct and strictly checked.
+    assert_ne!(
+        r_discover.config.params.get("__access_scope"),
+        r_query.config.params.get("__access_scope")
+    );
+    let snap = service.access_snapshot(&conn).await.unwrap();
+    assert!(service
+        .check_resolved_scope_snap(&snap, &user, Some("shopdb"), "db_query", &r_query)
+        .await
+        .is_ok());
+    assert!(service
+        .check_resolved_scope_snap(&snap, &user, Some("shopdb"), "db_query", &r_discover)
+        .await
+        .is_err());
+
+    // A second root user gets an isolated pool; closing user1 leaves user2's pool live.
+    let user2 = otto_state::UsersRepo::new(service.connections.pool())
+        .create("fixture2", "", "Fixture 2", true)
+        .await
+        .unwrap();
+    let r_user2 = service
+        .resolve(&conn, &user2.id, Some("shopdb"), "db_query")
+        .await
+        .unwrap();
+    let key2 = r_user2.config.cache_key();
+    assert_ne!(key, key2);
+
+    let dropped1 = Arc::new(AtomicUsize::new(0));
+    let dropped2 = Arc::new(AtomicUsize::new(0));
+    driver
+        .held
+        .insert_ready(key.clone(), Arc::new(DropCount(dropped1.clone())));
+    driver
+        .held
+        .insert_ready(key2.clone(), Arc::new(DropCount(dropped2.clone())));
+
+    service.close_for_user(&conn, &user).await.unwrap();
+    assert!(driver.held.get_ready(&key).is_none());
+    assert!(driver.held.get_ready(&key2).is_some());
+
+    // Bumping policy revision changes the cache key and evicts user2's previous pool.
+    let repo = otto_state::resource_access::ResourceAccessRepo::new(service.connections.pool());
+    let current = repo
+        .get_policy(otto_core::access::ResourceKind::Connection, &conn)
+        .await
+        .unwrap();
+    repo.put_policy(
+        &current,
+        current.revision,
+        &otto_core::access::AccessActor {
+            real_user_id: user.clone(),
+            effective_user_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let r_user2_rev2 = service
+        .resolve(&conn, &user2.id, Some("shopdb"), "db_query")
+        .await
+        .unwrap();
+    assert_ne!(r_user2_rev2.config.cache_key(), key2);
+    assert!(
+        driver.held.get_ready(&key2).is_none(),
+        "policy revision bump must evict superseded pool"
+    );
+}

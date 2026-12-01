@@ -21,15 +21,27 @@ export function sessionListStatus(key: string, cls: InboxClass): SessionListStat
   return 'idle';
 }
 
+function parseTimestamp(ts: string | null | undefined): { at: number; nanos: number } {
+  if (!ts) return { at: 0, nanos: 0 };
+  // Date.parse truncates the daemon's fractional seconds to milliseconds.
+  const fraction = /\.\d{3}(\d{1,6})/.exec(ts)?.[1];
+  return { at: Date.parse(ts) || 0, nanos: Number(fraction?.padEnd(6, '0') ?? 0) };
+}
+
 /** Compare activity timestamps once per row. Break ties by id so a refresh
  *  that brings the same rows in a different order doesn't move them. */
 export function byRecent<T extends Pick<Session, 'id' | 'last_active_at'>>(list: readonly T[]): T[] {
   return list
-    .map((row) => {
-      // Date.parse truncates the daemon's fractional seconds to milliseconds.
-      const fraction = /\.\d{3}(\d{1,6})/.exec(row.last_active_at)?.[1];
-      return { row, at: Date.parse(row.last_active_at) || 0, nanos: Number(fraction?.padEnd(6, '0') ?? 0) };
-    })
+    .map((row) => ({ row, ...parseTimestamp(row.last_active_at) }))
+    .sort((a, b) => b.at - a.at || b.nanos - a.nanos || a.row.id.localeCompare(b.row.id))
+    .map(({ row }) => row);
+}
+
+/** Compare creation timestamps once per row (newest first). Break ties by id
+ *  so clicking a session or flipping working ↔ idle never reshuffles rows. */
+export function byCreated<T extends Pick<Session, 'id'> & { created_at?: string | null }>(list: readonly T[]): T[] {
+  return list
+    .map((row) => ({ row, ...parseTimestamp(row.created_at) }))
     .sort((a, b) => b.at - a.at || b.nanos - a.nanos || a.row.id.localeCompare(b.row.id))
     .map(({ row }) => row);
 }
@@ -38,38 +50,42 @@ function statusBuckets(): StatusBuckets {
   return { needs: [], working: [], idle: [], done: [] };
 }
 
-/** One recency sort followed by a stable bucket pass. In Workspace mode,
- *  map insertion order records each workspace's newest session, even when
- *  that session sorts below older ones inside the workspace. */
+/** Group sessions for the Agents inbox.
+ *  - In `workspace` mode: workspace groups stay in a completely stable
+ *    alphabetical order by `workspaceLabel(id)` (falling back to `id`, tie-broken
+ *    by `id`) — never hoisting `currentWorkspaceId` — and rows inside each group
+ *    sort stably by `created_at` descending (tie-broken by `id`) so switching
+ *    sessions or status/activity flips never reshuffle the sidebar.
+ *  - In `status`, `single`, and `none` modes: one recency sort followed by a
+ *    stable status-bucket pass. */
 export function groupAgentSessions(
   list: readonly Session[],
   statusOf: (s: Session) => SessionListStatus,
   groupBy: SessionGrouping | 'single',
-  currentWorkspaceId: string | null,
+  _currentWorkspaceId: string | null,
   keepInputOrder = false,
+  workspaceLabel?: (id: string) => string,
 ): InboxGroup[] {
   if (list.length === 0) return [];
-  const rows = groupBy === 'single' && keepInputOrder ? list : byRecent(list);
-  if (groupBy === 'none') return [{ kind: 'flat', key: 'flat', sessions: rows }];
 
   if (groupBy === 'workspace') {
-    const workspaces = new Map<string, StatusBuckets>();
-    for (const row of rows) {
-      let buckets = workspaces.get(row.workspace_id);
-      if (!buckets) {
-        buckets = statusBuckets();
-        workspaces.set(row.workspace_id, buckets);
+    const workspaces = new Map<string, Session[]>();
+    for (const row of byCreated(list)) {
+      let groupRows = workspaces.get(row.workspace_id);
+      if (!groupRows) {
+        groupRows = [];
+        workspaces.set(row.workspace_id, groupRows);
       }
-      buckets[statusOf(row)].push(row);
+      groupRows.push(row);
     }
-    const groups: InboxGroup[] = [];
-    for (const [key, buckets] of workspaces) {
-      const group = { kind: 'workspace' as const, key, sessions: STATUS_ORDER.flatMap((status) => buckets[status]) };
-      if (key === currentWorkspaceId) groups.unshift(group);
-      else groups.push(group);
-    }
-    return groups;
+    const labelOf = (id: string): string => workspaceLabel?.(id) ?? id;
+    return [...workspaces.entries()]
+      .sort(([a], [b]) => labelOf(a).localeCompare(labelOf(b)) || a.localeCompare(b))
+      .map(([key, sessions]) => ({ kind: 'workspace' as const, key, sessions }));
   }
+
+  const rows = groupBy === 'single' && keepInputOrder ? list : byRecent(list);
+  if (groupBy === 'none') return [{ kind: 'flat', key: 'flat', sessions: rows }];
 
   const buckets = statusBuckets();
   for (const row of rows) buckets[statusOf(row)].push(row);

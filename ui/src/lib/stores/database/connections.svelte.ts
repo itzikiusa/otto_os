@@ -637,13 +637,12 @@ export class DbConnectionsStore {
     this.db.activePane = { kind: 'ssh', id: tab.connId };
   }
 
-  /** Close an SSH/custom terminal tab. The session keeps running and stays
-   *  reachable in the Agents list — closing the tab only detaches it from the
-   *  workbench. When it was the focused pane, fall back to the DB workbench. */
+  /** Close an SSH/custom terminal tab; when active, return to the DB workbench. */
   closeSshTab(connId: Id): void {
     this.db.sshTabs = this.db.sshTabs.filter((t) => t.connId !== connId);
     if (this.db.activePane?.kind === 'ssh' && this.db.activePane.id === connId) {
       this.db.activePane = null;
+      if (!this.db.selectedConnId && this.db.openConnIds.length > 0) void this.openConnection(this.db.openConnIds[0]);
     }
   }
 
