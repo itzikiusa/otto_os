@@ -141,7 +141,7 @@ impl Engine {
         Ok((version, program))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) async fn execute<Fut>(
         &self,
         roots: &[PathBuf],
