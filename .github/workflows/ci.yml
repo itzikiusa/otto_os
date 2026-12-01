@@ -391,20 +391,39 @@ jobs:
           restore-keys: |
             cargo-advisory-db-${{ runner.os }}-v1-
 
-      - name: cargo deny & advisory cargo audit (parallel)
+      - name: cargo deny, advisory audit & otto-pty budgets (parallel)
+        env:
+          OTTO_PERF: '1'
+          OTTO_PERF_BUDGET_SCALE: '3'
+          RUN_PTY_FAST: ${{ needs.changes.outputs.rust_has_otto_pty == 'true' && steps.pty-nx-cache.outputs.cache-hit == 'true' }}
         run: |
-          tc="${RUSTUP_TOOLCHAIN:-}"
-          if ! rustup toolchain list | grep -q '^1\.99\.1'; then
-            tc="$(rustup toolchain list | awk '{print $1; exit}')"
+          # Pick 1.99.1 if installed, otherwise the runner's preinstalled toolchain
+          # without triggering rustup's 9s auto-download on the clippy fast-path.
+          if RUSTUP_TOOLCHAIN= rustup toolchain list | grep -q '^1\.99\.1'; then
+            tc="1.99.1"
+          else
+            tc="$(RUSTUP_TOOLCHAIN= rustup toolchain list | awk '{print $1; exit}')"
           fi
-          RUSTUP_TOOLCHAIN="$tc" cargo deny check bans &
+          RUSTUP_TOOLCHAIN="$tc" cargo-deny check bans &
           p_deny=$!
-          (cargo audit --ignore RUSTSEC-2023-0071 || echo "::warning::cargo audit reported advisories (advisory)") &
+          (cargo-audit audit --ignore RUSTSEC-2023-0071 || echo "::warning::cargo audit reported advisories (advisory)") &
           p_audit=$!
-          wait "$p_deny"
-          deny_rc=$?
+          p_pty=""
+          if [ "$RUN_PTY_FAST" = "true" ]; then
+            cargo-nextest nextest run \
+              --archive-file target/ci-nextest-pty-rel.tar.zst \
+              --workspace-remap . \
+              -E 'test(/perf_budgets/)' \
+              --no-capture &
+            p_pty=$!
+          fi
+          rc=0
+          wait "$p_deny" || rc=1
+          if [ -n "$p_pty" ]; then
+            wait "$p_pty" || rc=1
+          fi
           wait "$p_audit" || true
-          exit "$deny_rc"
+          exit "$rc"
 
       - name: Guards (when fast crate lint is skipped)
         if: needs.changes.outputs.rust_has_crates_fast != 'true'
@@ -594,7 +613,7 @@ jobs:
         run: python3 scripts/ci-prune-caches.py --prefix "nextest-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-" --keep 1
 
       - name: Terminal emulator budgets (otto-pty, release)
-        if: needs.changes.outputs.rust_has_otto_pty == 'true'
+        if: needs.changes.outputs.rust_has_otto_pty == 'true' && steps.pty-nx-cache.outputs.cache-hit != 'true'
         env:
           OTTO_PERF: '1'
           OTTO_PERF_BUDGET_SCALE: '3'

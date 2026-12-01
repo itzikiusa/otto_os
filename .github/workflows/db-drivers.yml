@@ -123,7 +123,7 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: target/ci-nextest-dbviewer.tar.zst
-          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-dbviewer-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**', 'vendor/klickhouse/**', 'vendor/sqlx-mysql/**', 'vendor/mongodb/**') }}
+          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-dbviewer-pr-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**', 'vendor/klickhouse/**', 'vendor/sqlx-mysql/**', 'vendor/mongodb/**') }}
 
       - name: Install stable toolchain
         if: steps.nx-cache.outputs.cache-hit != 'true'
@@ -213,50 +213,16 @@ jobs:
         uses: actions/cache/save@v6.1.0
         with:
           path: target/ci-nextest-dbviewer.tar.zst
-          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-dbviewer-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**', 'vendor/klickhouse/**', 'vendor/sqlx-mysql/**', 'vendor/mongodb/**') }}
+          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-dbviewer-pr-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-dbviewer/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**', 'vendor/klickhouse/**', 'vendor/sqlx-mysql/**', 'vendor/mongodb/**') }}
 
       - name: Prune superseded dbviewer archives
         if: steps.nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci-prune-caches.py --prefix "nextest-e2e-${{ runner.os }}-${{ runner.arch }}-dbviewer-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-" --keep 1
+        run: python3 scripts/ci-prune-caches.py --prefix "nextest-e2e-${{ runner.os }}-${{ runner.arch }}-dbviewer-pr-v1-" --keep 1
 
-      - name: Wait for healthy DB servers
-        run: |
-          if [ -f "$RUNNER_TEMP/db-stack-start.pid" ]; then
-            pid="$(cat "$RUNNER_TEMP/db-stack-start.pid")"
-            while kill -0 "$pid" 2>/dev/null; do sleep 1; done
-            cat "$RUNNER_TEMP/db-stack-start.log"
-          fi
-          for _ in $(seq 1 60); do
-            unhealthy=$(docker ps --filter name=otto- --format '{{.Names}} {{.Status}}' \
-              | grep -v 'redis-seed' | grep -vc '(healthy)' || true)
-            [ "$unhealthy" = "0" ] && break
-            sleep 2
-          done
-          docker ps --format '{{.Names}}  {{.Status}}'
-          for _ in $(seq 1 60); do
-            docker exec rafix-mysql mysql -h127.0.0.1 -uotto_reader -potto_fixture_only \
-              -e 'SELECT total FROM shop.orders' >/dev/null 2>&1 \
-            && docker exec -e PGPASSWORD=otto_fixture_only rafix-pg psql -h 127.0.0.1 \
-              -U otto_reader -d resourcefixture -c 'SELECT total FROM shop.orders' >/dev/null 2>&1 \
-            && { fixture_ready=1; break; }
-            sleep 2
-          done
-          if [ "${fixture_ready:-0}" != "1" ]; then
-            echo "::error::resource-access fixture never became ready"
-            docker logs --tail 80 rafix-mysql
-            docker logs --tail 80 rafix-pg
-            exit 1
-          fi
-          if [ "$unhealthy" != "0" ]; then
-            echo "::error::DB stack never became healthy"
-            docker compose -f dev/dbviewer/docker-compose.yml logs --tail 80
-            exit 1
-          fi
-
-      - name: DB Explorer driver suites (ignored live-server tests)
+      - name: Wait for healthy DB servers & run DB Explorer driver suites
         env:
           OTTO_DBV_E2E: '1'
           OTTO_DBV_PARITY: '1'
@@ -266,12 +232,84 @@ jobs:
           OTTO_REDIS_PARITY_PASSWORD: 'ottoredis'
           OTTO_RESOURCE_MYSQL_PORT: '23306'
           OTTO_RESOURCE_PG_PORT: '25432'
-        run: >-
-          cargo-nextest nextest run
-          --archive-file target/ci-nextest-dbviewer.tar.zst
-          --workspace-remap .
-          --profile ci --test-threads 6
-          --run-ignored only --no-fail-fast
+        run: |
+          # Launch the 31s Redis blocking-command proof as soon as otto-dbv-redis
+          # is healthy (~5s) so it overlaps with MySQL/ClickHouse/Postgres boot
+          # instead of adding 31s at the tail after the other 115 tests finish.
+          redis_pid=""
+          redis_log="$RUNNER_TEMP/redis-blocking.log"
+          maybe_start_redis_blocking() {
+            [ -n "$redis_pid" ] && return 0
+            if docker ps --filter 'name=^/otto-dbv-redis$' --format '{{.Status}}' | grep -q '(healthy)'; then
+              echo "otto-dbv-redis healthy — starting 31s Redis blocking test in background"
+              cargo-nextest nextest run \
+                --archive-file target/ci-nextest-dbviewer.tar.zst \
+                --workspace-remap . \
+                --profile ci --run-ignored only \
+                -E 'test(=redis_e2e::redis_parity_quotes_batches_transactions_select_and_blocking)' \
+                > "$redis_log" 2>&1 &
+              redis_pid=$!
+            fi
+          }
+
+          if [ -f "$RUNNER_TEMP/db-stack-start.pid" ]; then
+            pid="$(cat "$RUNNER_TEMP/db-stack-start.pid")"
+            while kill -0 "$pid" 2>/dev/null; do
+              maybe_start_redis_blocking
+              sleep 1
+            done
+            cat "$RUNNER_TEMP/db-stack-start.log"
+          fi
+          for _ in $(seq 1 60); do
+            maybe_start_redis_blocking
+            unhealthy=$(docker ps --filter name=otto- --format '{{.Names}} {{.Status}}' \
+              | grep -v 'redis-seed' | grep -vc '(healthy)' || true)
+            [ "$unhealthy" = "0" ] && break
+            sleep 2
+          done
+          docker ps --format '{{.Names}}  {{.Status}}'
+          for _ in $(seq 1 60); do
+            maybe_start_redis_blocking
+            docker exec rafix-mysql mysql -h127.0.0.1 -uotto_reader -potto_fixture_only \
+              -e 'SELECT total FROM shop.orders' >/dev/null 2>&1 \
+            && docker exec -e PGPASSWORD=otto_fixture_only rafix-pg psql -h 127.0.0.1 \
+              -U otto_reader -d resourcefixture -c 'SELECT total FROM shop.orders' >/dev/null 2>&1 \
+            && { fixture_ready=1; break; }
+            sleep 2
+          done
+          if [ "${fixture_ready:-0}" != "1" ]; then
+            [ -n "$redis_pid" ] && kill "$redis_pid" 2>/dev/null || true
+            echo "::error::resource-access fixture never became ready"
+            docker logs --tail 80 rafix-mysql
+            docker logs --tail 80 rafix-pg
+            exit 1
+          fi
+          if [ "$unhealthy" != "0" ]; then
+            [ -n "$redis_pid" ] && kill "$redis_pid" 2>/dev/null || true
+            echo "::error::DB stack never became healthy"
+            docker compose -f dev/dbviewer/docker-compose.yml logs --tail 80
+            exit 1
+          fi
+
+          rc=0
+          if [ -n "$redis_pid" ]; then
+            cargo-nextest nextest run \
+              --archive-file target/ci-nextest-dbviewer.tar.zst \
+              --workspace-remap . \
+              --profile ci --test-threads 8 \
+              --run-ignored only --no-fail-fast \
+              -E 'not test(=redis_e2e::redis_parity_quotes_batches_transactions_select_and_blocking)' || rc=1
+            wait "$redis_pid" || rc=1
+            echo "=== Background 31s Redis blocking test ==="
+            cat "$redis_log"
+          else
+            cargo-nextest nextest run \
+              --archive-file target/ci-nextest-dbviewer.tar.zst \
+              --workspace-remap . \
+              --profile ci --test-threads 8 \
+              --run-ignored only --no-fail-fast || rc=1
+          fi
+          exit "$rc"
 
       - name: Server logs
         if: failure()
@@ -311,7 +349,7 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: target/ci-nextest-brokers.tar.zst
-          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-brokers-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-brokers/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**') }}
+          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-brokers-pr-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-brokers/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**') }}
 
       - name: Install stable toolchain
         if: steps.nx-cache.outputs.cache-hit != 'true'
@@ -385,14 +423,14 @@ jobs:
         uses: actions/cache/save@v6.1.0
         with:
           path: target/ci-nextest-brokers.tar.zst
-          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-brokers-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-brokers/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**') }}
+          key: nextest-e2e-${{ runner.os }}-${{ runner.arch }}-brokers-pr-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-brokers/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-ssh/**', 'crates/otto-netguard/**') }}
 
       - name: Prune superseded broker archives
         if: steps.nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci-prune-caches.py --prefix "nextest-e2e-${{ runner.os }}-${{ runner.arch }}-brokers-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-" --keep 1
+        run: python3 scripts/ci-prune-caches.py --prefix "nextest-e2e-${{ runner.os }}-${{ runner.arch }}-brokers-pr-v1-" --keep 1
 
       - name: Wait for healthy Redpanda
         run: |

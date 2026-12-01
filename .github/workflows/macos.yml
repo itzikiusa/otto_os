@@ -306,11 +306,16 @@ jobs:
           $MAC_SCOPE
           -- -D warnings
 
-      - name: Build & archive daemon test binaries (PR)
-        if: github.event_name == 'pull_request' && needs.changes.outputs.daemon == 'true' && needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true'
+      - name: Build & archive daemon test binaries (PR / main seed)
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_tests == 'true') && steps.nx-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p target
-          cargo nextest archive $MAC_SCOPE --profile ci --archive-file target/ci-nextest-mac-daemon.tar.zst
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            # shellcheck disable=SC2086
+            cargo nextest archive $MAC_SCOPE --profile ci --archive-file target/ci-nextest-mac-daemon.tar.zst
+          else
+            cargo nextest archive -p otto-keychain -p otto-pty -p otto-sandbox -p otto-sessions -p otto-ssh --lib --bins --profile ci --archive-file target/ci-nextest-mac-daemon.tar.zst
+          fi
 
       - name: Build test binaries (main/nightly)
         if: github.event_name != 'pull_request' && needs.changes.outputs.daemon == 'true' && steps.cargo-cache.outputs.cache-hit != 'true'
@@ -319,15 +324,15 @@ jobs:
           $MAC_SCOPE
           --profile ci
 
-      - name: Save macOS daemon test archive (PR)
-        if: github.event_name == 'pull_request' && needs.changes.outputs.daemon == 'true' && needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true' && github.event.pull_request.head.repo.full_name == github.repository
+      - name: Save macOS daemon test archive (PR / main seed)
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_tests == 'true') && steps.nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/cache/save@v6.1.0
         with:
           path: target/ci-nextest-mac-daemon.tar.zst
           key: nextest-mac-daemon-pr-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-keychain/**', 'crates/otto-pty/**', 'crates/otto-sandbox/**', 'crates/otto-sessions/**', 'crates/otto-ssh/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-telemetry/**', 'crates/otto-netguard/**', 'crates/otto-git-cmd/**', 'vendor/vt100/**', 'vendor/sqlx-sqlite/**') }}
 
       - name: Prune superseded macOS daemon archives
-        if: github.event_name == 'pull_request' && needs.changes.outputs.daemon == 'true' && needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true' && github.event.pull_request.head.repo.full_name == github.repository
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_tests == 'true') && steps.nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -371,13 +376,35 @@ jobs:
         if: needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_tests == 'true')
         env:
           EVENT: ${{ github.event_name }}
+          RUN_DESKTOP_PARALLEL: ${{ github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true' && steps.desktop-nx-cache.outputs.cache-hit == 'true' }}
         run: |
           if [ "$EVENT" = pull_request ]; then
             mkdir -p target/tmp
-            cargo-nextest nextest run \
-              --archive-file target/ci-nextest-mac-daemon.tar.zst \
-              --workspace-remap . \
-              --profile ci --no-fail-fast
+            if [ "$RUN_DESKTOP_PARALLEL" = "true" ]; then
+              desktop_log="$RUNNER_TEMP/desktop-nextest.log"
+              (
+                cd apps/desktop/src-tauri
+                cargo-nextest nextest run \
+                  --archive-file target/ci-nextest-desktop.tar.zst \
+                  --workspace-remap . \
+                  --no-fail-fast
+              ) > "$desktop_log" 2>&1 &
+              p_desktop=$!
+              rc=0
+              cargo-nextest nextest run \
+                --archive-file target/ci-nextest-mac-daemon.tar.zst \
+                --workspace-remap . \
+                --profile ci --no-fail-fast || rc=1
+              wait "$p_desktop" || rc=1
+              echo "=== Desktop · run tests (PR archive, parallel) ==="
+              cat "$desktop_log"
+              exit "$rc"
+            else
+              cargo-nextest nextest run \
+                --archive-file target/ci-nextest-mac-daemon.tar.zst \
+                --workspace-remap . \
+                --profile ci --no-fail-fast
+            fi
           else
             # shellcheck disable=SC2086
             cargo nextest run $MAC_SCOPE --profile ci --no-fail-fast
@@ -425,22 +452,22 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
 
-      - name: Desktop · build & archive tests (PR)
-        if: github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true' && steps.desktop-nx-cache.outputs.cache-hit != 'true'
+      - name: Desktop · build & archive tests (PR / main seed)
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && needs.changes.outputs.desktop == 'true' && steps.desktop-nx-cache.outputs.cache-hit != 'true'
         working-directory: apps/desktop/src-tauri
         run: |
           mkdir -p target
           cargo nextest archive --archive-file target/ci-nextest-desktop.tar.zst
 
-      - name: Desktop · save test archive (PR)
-        if: github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true' && steps.desktop-nx-cache.outputs.cache-hit != 'true' && github.event.pull_request.head.repo.full_name == github.repository
+      - name: Desktop · save test archive (PR / main seed)
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && needs.changes.outputs.desktop == 'true' && steps.desktop-nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/cache/save@v6.1.0
         with:
           path: apps/desktop/src-tauri/target/ci-nextest-desktop.tar.zst
           key: nextest-mac-desktop-pr-v1-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/examples/**') }}
 
       - name: Desktop · prune superseded test archives
-        if: github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true' && steps.desktop-nx-cache.outputs.cache-hit != 'true' && github.event.pull_request.head.repo.full_name == github.repository
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && needs.changes.outputs.desktop == 'true' && steps.desktop-nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -472,7 +499,7 @@ jobs:
         run: python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-desktop-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-" --keep 1
 
       - name: Desktop · run tests (PR archive)
-        if: github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true'
+        if: github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true' && !(needs.changes.outputs.daemon == 'true' && needs.changes.outputs.mac_tests == 'true' && steps.desktop-nx-cache.outputs.cache-hit == 'true')
         working-directory: apps/desktop/src-tauri
         run: >-
           cargo-nextest nextest run
