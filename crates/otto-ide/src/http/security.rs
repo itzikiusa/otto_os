@@ -1,19 +1,47 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use std::path::PathBuf;
-
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use otto_core::auth::AuthUser;
 use otto_core::domain::User;
 use otto_core::{Error, Result};
-use otto_security::{ManageScan, ProjectScans, ScanDetail, ScanSettings, ScanSummary};
+use otto_security::{
+    ManageScan, ProjectScans, RuntimeHints, ScanDetail, ScanSettings, ScanSummary, SeverityCounts,
+    StartScanRequest,
+};
 use serde_json::{json, Value};
 
 use super::ApiResult;
 use crate::types::IdeTargetSpec;
 use crate::IdeCtx;
+
+async fn validate_local_root(
+    ctx: &dyn IdeCtx,
+    user: &User,
+    data_dir: &std::path::Path,
+    raw: String,
+) -> Result<PathBuf> {
+    let spec = IdeTargetSpec::local(raw.clone());
+    ctx.authorize_local_target(user, &spec, false).await?;
+    let root = tokio::fs::canonicalize(&raw)
+        .await
+        .map_err(|_| Error::Invalid("A project folder is unavailable.".into()))?;
+    if !otto_core::auth::root_authority(user) {
+        crate::target::enforce_non_root_path(&root)?;
+    }
+    if root.parent().is_none() || !tokio::fs::metadata(&root).await.is_ok_and(|m| m.is_dir()) {
+        return Err(Error::Invalid("Choose a local project directory.".into()));
+    }
+    if data_dir.starts_with(&root) || root.starts_with(data_dir) {
+        return Err(Error::Invalid(
+            "Select a project folder outside Otto's data directory.".into(),
+        ));
+    }
+    Ok(root)
+}
 
 pub(super) async fn project_roots(ctx: &dyn IdeCtx, user: &User, id: &str) -> Result<Vec<PathBuf>> {
     let project = ctx
@@ -27,29 +55,104 @@ pub(super) async fn project_roots(ctx: &dyn IdeCtx, user: &User, id: &str) -> Re
     let data_dir = tokio::fs::canonicalize(ctx.data_dir())
         .await
         .unwrap_or_else(|_| ctx.data_dir().to_path_buf());
+    let primary_raw = project.primary_root.clone();
     let mut roots = Vec::new();
-    for root in std::iter::once(project.primary_root).chain(project.folders) {
-        let spec = IdeTargetSpec::local(root.clone());
-        ctx.authorize_local_target(user, &spec, false).await?;
-        let root = tokio::fs::canonicalize(&root)
-            .await
-            .map_err(|_| Error::Invalid("A project folder is unavailable.".into()))?;
-        if !otto_core::auth::root_authority(user) {
-            crate::target::enforce_non_root_path(&root)?;
-        }
-        if root.parent().is_none() || !tokio::fs::metadata(&root).await.is_ok_and(|m| m.is_dir()) {
-            return Err(Error::Invalid("Choose a local project directory.".into()));
-        }
-        if data_dir.starts_with(&root) || root.starts_with(&data_dir) {
-            return Err(Error::Invalid(
-                "Select a project folder outside Otto's data directory.".into(),
-            ));
-        }
+    for raw in std::iter::once(project.primary_root).chain(project.folders) {
+        let root = validate_local_root(ctx, user, &data_dir, raw).await?;
         if !roots.contains(&root) {
             roots.push(root);
         }
     }
+    // Also merge roots attached via `ide_project_environments.additional_roots`.
+    let primary_spec = IdeTargetSpec::local(primary_raw);
+    if let Ok(env) = ctx
+        .ide()
+        .environments
+        .get_project_env(&ctx.pool(), &primary_spec)
+        .await
+    {
+        for extra in env.additional_roots {
+            match validate_local_root(ctx, user, &data_dir, extra).await {
+                Ok(root) => {
+                    if !roots.contains(&root) {
+                        roots.push(root);
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, project_id = %id, "skipping unavailable additional project root for security scan");
+                }
+            }
+        }
+    }
     Ok(roots)
+}
+
+pub(super) async fn project_runtime_hints(ctx: &dyn IdeCtx, roots: &[PathBuf]) -> RuntimeHints {
+    ctx.ide().environments.ensure_hydrated(&ctx.pool()).await;
+    let mut hints = RuntimeHints::default();
+    let record =
+        |hints: &mut RuntimeHints, key: String, env: &crate::types::IdeProjectEnvironment| {
+            if let Some(go_root) = &env.go_root {
+                hints.go_roots.insert(key.clone(), go_root.clone());
+            }
+            if let Some(node_home) = &env.node_home {
+                hints.node_homes.insert(key.clone(), node_home.clone());
+            }
+            if let Some(py) = &env.python_interpreter {
+                hints.python_interpreters.insert(key.clone(), py.clone());
+            }
+            if let Some(rust_tc) = &env.rust_toolchain {
+                hints.rust_toolchains.insert(key.clone(), rust_tc.clone());
+            }
+            if let Some(java_home) = &env.java_home {
+                hints.java_homes.insert(key, java_home.clone());
+            }
+        };
+    for (idx, root) in roots.iter().enumerate() {
+        let root_str = root.to_string_lossy().into_owned();
+        let env = ctx
+            .ide()
+            .environments
+            .cached_project_env(&root_str)
+            .or_else(|| {
+                ctx.ide()
+                    .environments
+                    .cached_project_env(&format!("local:{root_str}"))
+            });
+        if let Some(env) = env {
+            if idx == 0 {
+                // Project primary env serves as fallback for sibling roots without explicit overrides.
+                record(&mut hints, String::new(), &env);
+            }
+            record(&mut hints, root_str, &env);
+        }
+    }
+    hints
+}
+
+async fn resolve_requested_roots(
+    all_roots: &[PathBuf],
+    requested: &[String],
+) -> Result<Vec<PathBuf>> {
+    let mut selected = Vec::with_capacity(requested.len());
+    for raw in requested {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Invalid("Scan root path cannot be empty.".into()));
+        }
+        let canon = tokio::fs::canonicalize(trimmed)
+            .await
+            .map_err(|_| Error::Invalid("Requested scan root is outside this project.".into()))?;
+        if !all_roots.contains(&canon) {
+            return Err(Error::Invalid(
+                "Requested scan root is outside this project.".into(),
+            ));
+        }
+        if !selected.contains(&canon) {
+            selected.push(canon);
+        }
+    }
+    Ok(selected)
 }
 
 pub(super) async fn project(
@@ -57,8 +160,13 @@ pub(super) async fn project(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<ProjectScans>> {
-    project_roots(&ctx, &user, &id).await?;
-    Ok(Json(ctx.ide().security.project(&ctx.pool(), &id).await?))
+    let roots = project_roots(&ctx, &user, &id).await?;
+    let mut overview = ctx.ide().security.project(&ctx.pool(), &id).await?;
+    overview.roots = roots
+        .iter()
+        .map(|root| root.to_string_lossy().into_owned())
+        .collect();
+    Ok(Json(overview))
 }
 
 pub(super) async fn configure(
@@ -80,23 +188,95 @@ pub(super) async fn start(
     State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
+    body: Bytes,
 ) -> ApiResult<(StatusCode, Json<ScanSummary>)> {
-    let scan = enqueue(&ctx, user, id).await?;
+    let request: StartScanRequest = if body.is_empty() {
+        StartScanRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| Error::Invalid("Invalid scan request options.".into()))?
+    };
+    let scan = enqueue(&ctx, user, id, request.roots).await?;
     Ok((StatusCode::ACCEPTED, Json(scan)))
 }
 
-async fn enqueue(ctx: &Arc<dyn IdeCtx>, user: User, id: String) -> Result<ScanSummary> {
-    project_roots(ctx, &user, &id).await?;
+async fn enqueue(
+    ctx: &Arc<dyn IdeCtx>,
+    user: User,
+    id: String,
+    requested_roots: Vec<String>,
+) -> Result<ScanSummary> {
+    let all_roots = project_roots(ctx, &user, &id).await?;
+    let explicit_subset = if requested_roots.is_empty() {
+        None
+    } else {
+        Some(resolve_requested_roots(&all_roots, &requested_roots).await?)
+    };
+    let initial_roots = match &explicit_subset {
+        Some(subset) => subset.clone(),
+        None => {
+            let settings = ctx.ide().security.settings(&ctx.pool(), &id).await?;
+            let filtered: Vec<PathBuf> = all_roots
+                .into_iter()
+                .filter(|root| !settings.is_root_excluded(root))
+                .collect();
+            if filtered.is_empty() {
+                return Err(Error::Invalid(
+                    "All project roots are excluded in scan settings.".into(),
+                ));
+            }
+            filtered
+        }
+    };
+    let initial_root_strings: Vec<String> = initial_roots
+        .iter()
+        .map(|root| root.to_string_lossy().into_owned())
+        .collect();
+    let hints = project_runtime_hints(ctx, &initial_roots).await;
+
     let service = ctx.ide().security.clone();
     let pool = ctx.pool();
     let job_project = id.clone();
     let host = Arc::clone(ctx);
     let load_host = Arc::clone(ctx);
     service
-        .enqueue(
+        .enqueue_with_options(
             pool,
             id,
-            move || async move { project_roots(&host, &user, &job_project).await },
+            initial_root_strings,
+            hints,
+            move || async move {
+                let current_roots = project_roots(&host, &user, &job_project).await?;
+                match explicit_subset {
+                    Some(subset) => {
+                        for root in &subset {
+                            if !current_roots.contains(root) {
+                                return Err(Error::Invalid(
+                                    "Requested scan root is no longer part of this project.".into(),
+                                ));
+                            }
+                        }
+                        Ok(subset)
+                    }
+                    None => {
+                        let settings = host
+                            .ide()
+                            .security
+                            .settings(&host.pool(), &job_project)
+                            .await?;
+                        let filtered: Vec<PathBuf> = current_roots
+                            .into_iter()
+                            .filter(|root| !settings.is_root_excluded(root))
+                            .collect();
+                        if filtered.is_empty() {
+                            return Err(Error::Invalid(
+                                "All project roots are excluded in scan settings.".into(),
+                            ));
+                        }
+                        Ok(filtered)
+                    }
+                }
+            },
             move || {
                 let ctx = load_host.clone();
                 async move { ctx.security_scan_busy().await }
@@ -124,16 +304,19 @@ pub(super) async fn detail(
     Path((id, scan_id)): Path<(String, String)>,
 ) -> ApiResult<Json<ScanDetail>> {
     let roots = project_roots(&ctx, &user, &id).await?;
+    let hints = project_runtime_hints(&ctx, &roots).await;
     let mut scan = ctx
         .ide()
         .security
-        .detail(&ctx.pool(), &id, &scan_id)
+        .detail_with_hints(&ctx.pool(), &id, &scan_id, &hints)
         .await?;
     scan.findings.retain(|item| {
         roots
             .iter()
             .any(|root| root == std::path::Path::new(&item.root))
     });
+    scan.by_severity = Some(SeverityCounts::from_findings(&scan.findings));
+    scan.finding_count = Some(scan.findings.len() as u32);
     Ok(Json(scan))
 }
 
@@ -198,10 +381,141 @@ pub(super) async fn export(
     Path((id, scan_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
     let roots = project_roots(&ctx, &user, &id).await?;
+    let hints = project_runtime_hints(&ctx, &roots).await;
     let scan = ctx
         .ide()
         .security
-        .detail(&ctx.pool(), &id, &scan_id)
+        .detail_with_hints(&ctx.pool(), &id, &scan_id, &hints)
         .await?;
     Ok(Json(otto_security::sarif::export(&scan, &roots)))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{Method, StatusCode};
+    use serde_json::json;
+
+    use super::super::security_dast::tests::{send_json, setup_fixture};
+    use crate::IdeCtx;
+
+    #[tokio::test]
+    async fn overview_merges_additional_roots_and_start_validates_scope_and_excluded_roots() {
+        let (_tmp, ws, ctx, app, user) = setup_fixture().await;
+        let sibling = ws.parent().unwrap().join("sibling-repo");
+        let outside = ws.parent().unwrap().join("outside-repo");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Create named project with primary_root = ws.
+        let (status, created) = send_json(
+            &app,
+            &user,
+            Method::POST,
+            "/ide/projects",
+            Some(json!({
+                "name": "Multi Repo",
+                "primary_root": ws.to_string_lossy(),
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "create project: {created}");
+        let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+        // Attach sibling via `ide_project_environments.additional_roots`.
+        let (status, attach_resp) = send_json(
+            &app,
+            &user,
+            Method::POST,
+            "/ide/projects/folders",
+            Some(json!({
+                "target": { "kind": "local", "root": ws.to_string_lossy() },
+                "folder_path": sibling.to_string_lossy(),
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "attach folder: {attach_resp}");
+
+        let ws_str = ws.to_string_lossy().to_string();
+        let sibling_str = sibling.to_string_lossy().to_string();
+
+        // Overview lists both primary_root and additional_roots.
+        let (status, overview) = send_json(
+            &app,
+            &user,
+            Method::GET,
+            &format!("/ide/projects/{project_id}/security"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "overview: {overview}");
+        let listed_roots: Vec<String> = overview["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(listed_roots, vec![ws_str.clone(), sibling_str.clone()]);
+
+        // Requesting a root outside the project is rejected with 400.
+        let (status, err) = send_json(
+            &app,
+            &user,
+            Method::POST,
+            &format!("/ide/projects/{project_id}/security/scans"),
+            Some(json!({ "roots": [outside.to_string_lossy()] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "outside root: {err}");
+
+        // Excluding ALL roots rejects a default whole-project scan with 400.
+        let (status, cfg) = send_json(
+            &app,
+            &user,
+            Method::PUT,
+            &format!("/ide/projects/{project_id}/security"),
+            Some(json!({
+                "checks": ["secret"],
+                "excludes": [],
+                "parallelism": 1,
+                "memory_mib": 1024,
+                "timeout_secs": 180,
+                "include_tests": false,
+                "excluded_roots": [ws_str.clone(), sibling_str.clone()],
+                "root_excludes": { sibling_str.clone(): ["generated/**"] }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "configure: {cfg}");
+
+        let (status, err) = send_json(
+            &app,
+            &user,
+            Method::POST,
+            &format!("/ide/projects/{project_id}/security/scans"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "all excluded: {err}");
+
+        // Explicitly requesting an excluded root still accepts and records scanned_roots.
+        let (status, started) = send_json(
+            &app,
+            &user,
+            Method::POST,
+            &format!("/ide/projects/{project_id}/security/scans"),
+            Some(json!({ "roots": [sibling_str.clone()] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "explicit root: {started}");
+        let scan_id = started["id"].as_str().unwrap().to_string();
+        assert_eq!(started["scanned_roots"], json!([sibling_str]));
+
+        // Clean up running scan.
+        let _ = ctx
+            .ide()
+            .security
+            .cancel(&ctx.pool(), &project_id, &scan_id)
+            .await;
+        ctx.ide().security.shutdown().await;
+    }
 }

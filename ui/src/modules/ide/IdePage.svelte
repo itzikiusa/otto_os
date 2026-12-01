@@ -6,6 +6,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
@@ -68,7 +69,20 @@
   const IdeAttachModalLazy = lazyComponent(() => import('./debug/IdeAttachModal.svelte'));
 
   let quickPrefs = $state(readQuickSchemePrefs());
-  let securityOpen = $state(false);
+  function isIdeSecurityRoute(parts: readonly string[]): boolean {
+    if (parts[0] === 'ide' && parts[1] === 'security') return true;
+    if (parts[0]?.startsWith('ide?')) {
+      return new URLSearchParams(parts[0].slice(4)).get('view') === 'security';
+    }
+    return false;
+  }
+  const securityOpen = $derived(isIdeSecurityRoute(router.parts));
+  function openSecurityView(): void {
+    router.go('ide/security');
+  }
+  function closeSecurityView(): void {
+    router.go('ide');
+  }
   // Jenkins (ide/jenkins) for a Jenkinsfile or shared-library file: lint on save and the
   // controller's step catalogue for the Jenkinsfile server, in every layout (a phone has no
   // status strip). A changed controller choice syncs again.
@@ -99,13 +113,13 @@
   });
 
   function openSecurityFinding(finding: SecurityFinding) {
-    securityOpen = false;
+    closeSecurityView();
     showPane('editor');
     void ide.openFile(findingPath(finding), { line: finding.line ?? 1, preview: false });
   }
 
   function draftSecurityFix(finding: SecurityFinding) {
-    securityOpen = false;
+    closeSecurityView();
     ideAgent.composerText = [
       ideAgent.composerText.trimEnd(),
       `Review and propose a fix for ${finding.rule} from ${finding.engine}.`,
@@ -113,6 +127,23 @@
       finding.description,
       finding.fix,
     ].filter(Boolean).join('\n');
+    ideAgent.togglePanel(true);
+    focusAgentComposer();
+  }
+
+  function launchSecurityAudit() {
+    closeSecurityView();
+    const projectName = ide.activeProject?.name ?? (ide.target.root ? ideBasename(ide.target.root) : 'this project');
+    const rootPaths = ide.projectRoots.map((r) => r.path);
+    const scope = rootPaths.length
+      ? `Project roots:\n${rootPaths.map((p) => `- ${p}`).join('\n')}`
+      : (ide.target.root ? `Project root: ${ide.target.root}` : '');
+    ideAgent.composerText = [
+      `Use the bundled \`security-audit\` skill to run a strictly read-only defensive security audit for ${projectName}.`,
+      scope,
+      'Focus on OWASP Top 10, authentication/authorization, IDOR and tenant isolation, triage of scanner findings, and Cloudflare/edge WAF defense-in-depth.',
+      'Do not edit files or send intrusive probes; report prioritized findings with exact file and line citations.',
+    ].filter(Boolean).join('\n\n');
     ideAgent.togglePanel(true);
     focusAgentComposer();
   }
@@ -317,6 +348,7 @@
     if (!rawQuery || rawQuery === lastHandledQuery) return;
     lastHandledQuery = rawQuery;
     const params = new URLSearchParams(rawQuery);
+    if (params.get('view') === 'security') return;
     const collabId = params.get('collab');
     const token = params.get('token');
     const guestName = params.get('name') || 'Teammate';
@@ -454,16 +486,41 @@
   bind:clientWidth={ideLayout.width}
   bind:clientHeight={ideLayout.height}
 >
-  {#if securityOpen && ide.activeProjectId && ide.activeProject && !ide.collabIsGuest && ide.target.kind === 'local'}
-    {#key ide.activeProjectId}
-      {@const projectId = ide.activeProjectId}
-      <LazyMount lazy={IdeSecurityPageLazy} what="project security" variant="panel" props={{
-        projectId, projectName: ide.activeProject.name,
-        onBack: () => { securityOpen = false; },
-        onOpen: openSecurityFinding, onDraft: draftSecurityFix,
-        onDiagnostics: (items: IdeDiagnostic[]) => { if (ide.activeProjectId === projectId) projectSecurity.problems = items; },
-      }} />
-    {/key}
+  {#if securityOpen && !ide.collabIsGuest && ide.target.kind === 'local'}
+    {#if ide.activeProjectId}
+      {#key ide.activeProjectId}
+        {@const projectId = ide.activeProjectId}
+        <LazyMount lazy={IdeSecurityPageLazy} what="project security" variant="panel" props={{
+          projectId,
+          projectName: ide.activeProject?.name ?? (ide.target.root ? ideBasename(ide.target.root) : 'Project'),
+          roots: ide.projectRoots.map((r) => r.path),
+          onBack: closeSecurityView,
+          onOpen: openSecurityFinding, onDraft: draftSecurityFix, onAudit: launchSecurityAudit,
+          onDiagnostics: (items: IdeDiagnostic[]) => { if (ide.activeProjectId === projectId) projectSecurity.problems = items; },
+        }} />
+      {/key}
+    {:else}
+      <PageHeader title="Security" icon="shield">
+        {#snippet leading()}
+          <button type="button" class="btn small ghost" onclick={closeSecurityView}>Back to IDE</button>
+        {/snippet}
+      </PageHeader>
+      <PageBody width="full">
+        {#if !ws.listSettled}
+          <LoadState what="project security" variant="page" loading empty />
+        {:else}
+          <EmptyState
+            variant="page"
+            headingLevel={2}
+            icon="shield"
+            title="No local project selected"
+            body="Open a local project in the IDE to view or run security scans."
+            actionLabel="Back to IDE"
+            onaction={closeSecurityView}
+          />
+        {/if}
+      </PageBody>
+    {/if}
   {:else}
   <!-- One toolbar row (G13). A phone: the explorer is the page (its views are
        the header) and a file is pushed with "‹ Files"; a phone on its side
@@ -484,7 +541,7 @@
     {#snippet actions()}
       <!-- Security is a header button on a desktop; a phone or tablet has it under the one ⋯. -->
       {#if !stack && viewport.isDesktop && ide.activeProjectId && !ide.collabIsGuest && ide.target.kind === 'local'}
-        <button type="button" class="btn small ghost" data-icon="shield" onclick={() => { securityOpen = true; }}>
+        <button type="button" class="btn small ghost" data-icon="shield" onclick={openSecurityView}>
           <Icon name="shield" size={14} /> Security
         </button>
       {/if}
@@ -495,7 +552,7 @@
         onAttachFolder={() => (folderPickerMode = 'attach')}
         onShowPane={showPane}
         onOpenScratches={() => void openScratches()}
-        onOpenSecurity={(stack || !viewport.isDesktop) && ide.activeProjectId && ide.target.kind === 'local' ? () => (securityOpen = true) : undefined}
+        onOpenSecurity={(stack || !viewport.isDesktop) && ide.activeProjectId && ide.target.kind === 'local' ? openSecurityView : undefined}
         onToggleAgentDock={toggleAgentDock}
       />{/if}
     {/snippet}

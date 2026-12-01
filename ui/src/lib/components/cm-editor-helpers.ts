@@ -455,25 +455,92 @@ export function foldMarkerGutter(): Extension {
   });
 }
 
+export function replaceBufferContentSync(
+  view: EditorView,
+  nextContent: string,
+  range?: { from: number; to: number },
+): boolean {
+  const normInsert = nextContent.indexOf('\r') >= 0 ? nextContent.replace(/\r\n?/g, '\n') : nextContent;
+  if (!range) {
+    const main = view.state.selection.main;
+    const upd = computeMinimalTextUpdate(view.state.doc.toString(), normInsert, main.anchor, main.head);
+    if (!upd) return false;
+    view.dispatch({
+      changes: { from: upd.from, to: upd.to, insert: upd.insert },
+      selection: EditorSelection.range(upd.anchor, upd.head),
+      scrollIntoView: false,
+      userEvent: 'input.complete',
+    });
+    return true;
+  }
+  const docLen = view.state.doc.length;
+  const from = Math.max(0, Math.min(docLen, range.from));
+  const to = Math.max(from, Math.min(docLen, range.to));
+  const newDocLen = Math.max(0, docLen - (to - from) + normInsert.length);
+  const nextCursor = Math.max(0, Math.min(newDocLen, from + normInsert.length));
+  view.dispatch({
+    changes: { from, to, insert: normInsert },
+    selection: EditorSelection.cursor(nextCursor),
+    scrollIntoView: true,
+    userEvent: 'input.complete',
+  });
+  return true;
+}
+
+export function securityFindingsKey(items: readonly { line: number; message: string }[]): string {
+  return items.length === 0 ? '' : items.map((x) => `${x.line}:${x.message}`).join('\u0000');
+}
+
+export function applySavedSelectionIfDefault(
+  st: EditorState,
+  savedPos: { anchor: number; head: number } | null | undefined,
+): EditorState {
+  if (!savedPos || (savedPos.anchor <= 0 && savedPos.head <= 0)) return st;
+  const curSel = st.selection.main;
+  if (curSel.anchor !== 0 || curSel.head !== 0) return st;
+  return st.update({ selection: clampSelectionToDoc(st.doc.length, savedPos.anchor, savedPos.head) }).state;
+}
+
+const pendingRevealCancels = new WeakMap<EditorView, () => void>();
+
+export function cancelPendingReveal(view: EditorView | null | undefined): void {
+  if (!view) return;
+  const cancel = pendingRevealCancels.get(view);
+  if (cancel) { pendingRevealCancels.delete(view); cancel(); }
+}
+
 export function revealEditorLine(getView: () => EditorView | null, line: number, col?: number | null): void {
   const v = getView();
   if (!v || v.state.doc.lines === 0) return;
-  const doc = v.state.doc;
-  const lineInfo = doc.line(Math.max(1, Math.min(line, doc.lines)));
+  cancelPendingReveal(v);
+  const initialDoc = v.state.doc, initialSel = v.state.selection.main;
+  const lineInfo = initialDoc.line(Math.max(1, Math.min(line, initialDoc.lines)));
   const pos = col != null && col > 0 ? Math.min(lineInfo.from + (col - 1), lineInfo.to) : lineInfo.from;
-  requestAnimationFrame(() => {
+  let canceled = false, rafId: number | null = null;
+  const dom = v.dom, events = ['pointerdown', 'mousedown', 'keydown', 'touchstart'] as const;
+  const cleanup = (): void => { if (dom?.removeEventListener) for (const ev of events) dom.removeEventListener(ev, cancel, true); };
+  const cancel = (): void => {
+    if (canceled) return;
+    canceled = true;
+    if (rafId !== null && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(rafId); rafId = null; }
+    cleanup();
+    if (pendingRevealCancels.get(v) === cancel) pendingRevealCancels.delete(v);
+  };
+  pendingRevealCancels.set(v, cancel);
+  if (dom?.addEventListener) for (const ev of events) dom.addEventListener(ev, cancel, true);
+  rafId = requestAnimationFrame(() => {
+    rafId = null; cleanup();
+    if (pendingRevealCancels.get(v) === cancel) pendingRevealCancels.delete(v);
+    if (canceled) return;
     const cur = getView();
-    if (!cur || cur.state.doc.lines === 0) return;
+    if (!cur || cur !== v || cur.state.doc.lines === 0 || cur.dom?.isConnected === false || cur.state.doc !== initialDoc) return;
+    const curSel = cur.state.selection.main;
+    if (curSel.anchor !== initialSel.anchor || curSel.head !== initialSel.head) return;
     const clampedPos = Math.max(0, Math.min(cur.state.doc.length, pos));
     try {
-      cur.dispatch({
-        selection: { anchor: clampedPos, head: clampedPos },
-        effects: EditorView.scrollIntoView(clampedPos, { y: 'center' }),
-      });
+      cur.dispatch({ selection: { anchor: clampedPos, head: clampedPos }, effects: EditorView.scrollIntoView(clampedPos, { y: 'center' }) });
       cur.focus();
-    } catch {
-      /* doc replaced mid-flight */
-    }
+    } catch { /* doc replaced mid-flight */ }
   });
 }
 

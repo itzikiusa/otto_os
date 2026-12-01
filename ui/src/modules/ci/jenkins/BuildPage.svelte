@@ -17,6 +17,7 @@
   import BuildLog from './BuildLog.svelte';
   import { buildStatus, durationText } from './jenkinsModel';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
+  import type { JenkinsBuildTab } from './jenkinsViewState';
 
   interface Props {
     controller: string;
@@ -30,13 +31,21 @@
     refresh: number;
     /** The build's page in Jenkins. */
     buildUrl: string;
+    /** Controlled build detail tab (persisted across module switches by JenkinsConsole). */
+    tab?: JenkinsBuildTab;
+    ontab?: (t: JenkinsBuildTab) => void;
     /** "Diagnose with an agent" (a failed or unstable build). */
     ondiagnose?: () => void;
   }
-  let { controller, job, builds, view, stage, onstage, onpick, refresh, buildUrl, ondiagnose }: Props = $props();
+  let { controller, job, builds, view, stage, onstage, onpick, refresh, buildUrl, tab: controlledTab, ontab, ondiagnose }: Props = $props();
 
-  type Tab = 'log' | 'tests' | 'artefacts' | 'changes';
-  let tab = $state<Tab>('log');
+  type Tab = JenkinsBuildTab;
+  let localTab = $state<Tab>('log');
+  const tab = $derived<Tab>(controlledTab ?? localTab);
+  function setTab(next: Tab): void {
+    localTab = next;
+    ontab?.(next);
+  }
   const d = $derived(view.detail);
   const st = $derived(buildStatus(d));
   const elapsed = $derived(d.building ? Math.max(0, Date.now() - d.timestamp) : d.duration_ms);
@@ -65,7 +74,7 @@
   const shownParams = $derived(d.parameters.map((p) => `${p.name}=${p.secret ? '••• (set)' : String(p.value ?? '')}`));
 
   function pickStage(s: JenkinsStage): void {
-    tab = 'log';
+    setTab('log');
     onstage(s);
   }
 
@@ -112,7 +121,7 @@
   {/if}
 
   <div class="tabs-row">
-    <Tabs label="Build details" {tabs} value={tab} onchange={(id) => (tab = id)} idBase="jk-build" />
+    <Tabs label="Build details" {tabs} value={tab} onchange={setTab} idBase="jk-build" />
   </div>
 
   <div class="panel" role="tabpanel" id="jk-build-panel-{tab}" aria-labelledby="jk-build-tab-{tab}">

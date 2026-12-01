@@ -27,6 +27,32 @@ import {
 
 const SELECTION_KEY = 'containers.selected';
 
+export interface ContainersViewState {
+  activeTab: ContainersMainTab;
+  detailTab: ContainerDetailTab;
+  selectedId: string | null;
+  phoneDetailOpen: boolean;
+}
+
+const DEFAULT_VIEW_STATE: ContainersViewState = {
+  activeTab: 'containers',
+  detailTab: 'overview',
+  selectedId: null,
+  phoneDetailOpen: false,
+};
+
+let savedViewState: ContainersViewState = { ...DEFAULT_VIEW_STATE };
+
+export function resetContainersViewStateForTests(): void {
+  savedViewState = { ...DEFAULT_VIEW_STATE };
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('otto:auth-changed', () => {
+    savedViewState = { ...DEFAULT_VIEW_STATE };
+  });
+}
+
 export class ContainersController {
   status = $state<ContainersStatusResp | null>(null);
   statusError = $state<string | null>(null);
@@ -36,10 +62,10 @@ export class ContainersController {
   runtimeBusy = $state<'install' | 'start' | 'stop' | 'restart' | null>(null);
   runtimeError = $state<string | null>(null);
 
-  activeTab = $state<ContainersMainTab>('containers');
-  detailTab = $state<ContainerDetailTab>('overview');
-  selectedId = $state<string | null>(null);
-  phoneDetailOpen = $state(false);
+  activeTab = $state<ContainersMainTab>(savedViewState.activeTab);
+  detailTab = $state<ContainerDetailTab>(savedViewState.detailTab);
+  selectedId = $state<string | null>(savedViewState.selectedId);
+  phoneDetailOpen = $state(savedViewState.phoneDetailOpen);
 
   containers = $state.raw<ContainerSummary[]>([]);
   containersLoading = $state(false);
@@ -67,6 +93,25 @@ export class ContainersController {
   detailRefreshTick = $state(0);
 
   private bootSeq = 0;
+
+  dispose(): void {
+    this.bootSeq += 1;
+  }
+
+  setActiveTab(tab: ContainersMainTab): void {
+    this.activeTab = tab;
+    savedViewState.activeTab = tab;
+  }
+
+  setDetailTab(tab: ContainerDetailTab): void {
+    this.detailTab = tab;
+    savedViewState.detailTab = tab;
+  }
+
+  setPhoneDetailOpen(open: boolean): void {
+    this.phoneDetailOpen = open;
+    savedViewState.phoneDetailOpen = open;
+  }
 
   get selectedContainer(): ContainerSummary | null {
     return this.selectedId ? (this.containers.find((c) => c.id === this.selectedId) ?? null) : null;
@@ -111,6 +156,7 @@ export class ContainersController {
       this.containers = resp.containers;
       const picked = pickInitialContainer(resp.containers, this.selectedId ?? recallSelection(SELECTION_KEY));
       this.selectedId = picked;
+      savedViewState.selectedId = picked;
       if (picked) rememberSelection(SELECTION_KEY, picked);
       this.detailRefreshTick += 1;
     } catch (e) {
@@ -173,7 +219,9 @@ export class ContainersController {
 
   switchTab(tab: ContainersMainTab): void {
     this.activeTab = tab;
+    savedViewState.activeTab = tab;
     this.phoneDetailOpen = false;
+    savedViewState.phoneDetailOpen = false;
     if (!this.status?.available) return;
     if (tab === 'containers' && this.containers.length === 0 && !this.containersLoading) {
       void this.loadContainers();
@@ -188,9 +236,16 @@ export class ContainersController {
 
   selectContainer(id: string, isPhone: boolean, tab?: ContainerDetailTab): void {
     this.selectedId = id;
+    savedViewState.selectedId = id;
     rememberSelection(SELECTION_KEY, id);
-    if (tab) this.detailTab = tab;
-    if (isPhone) this.phoneDetailOpen = true;
+    if (tab) {
+      this.detailTab = tab;
+      savedViewState.detailTab = tab;
+    }
+    if (isPhone) {
+      this.phoneDetailOpen = true;
+      savedViewState.phoneDetailOpen = true;
+    }
   }
 
   async handleContainerAction(
@@ -235,7 +290,10 @@ export class ContainersController {
         const isRunning = c.state.toLowerCase() === 'running';
         await containersApi.remove(c.id, { force: isRunning });
         toasts.success('Container removed', c.name);
-        if (this.selectedId === c.id) this.phoneDetailOpen = false;
+        if (this.selectedId === c.id) {
+          this.phoneDetailOpen = false;
+          savedViewState.phoneDetailOpen = false;
+        }
       }
       await Promise.all([this.loadStatusAndContexts(), this.loadContainers()]);
     } catch (e) {
@@ -460,7 +518,9 @@ export class ContainersController {
       this.volumesLoaded = false;
       this.networksLoaded = false;
       this.selectedId = null;
+      savedViewState.selectedId = null;
       this.phoneDetailOpen = false;
+      savedViewState.phoneDetailOpen = false;
       toasts.info('Switched Docker context', `${ctx.name} (${ctx.socket_path})`);
       await this.refreshActiveTab();
     } catch (e) {

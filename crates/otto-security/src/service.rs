@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use otto_core::{Error, Result};
 use otto_state::DbPool;
@@ -10,10 +10,11 @@ use tokio::sync::{Mutex, OnceCell, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::{Engine, EngineKind};
+use crate::relevance::RuntimeHints;
 pub use crate::store::JobOutput;
 use crate::{
-    governor::cancelled, store, EngineRun, Finding, ProjectScans, ScanDetail, ScanSettings,
-    ScanSummary,
+    governor::cancelled, store, EngineNote, EngineRun, Finding, ProjectScans, ScanDetail,
+    ScanProgress, ScanSettings, ScanStage, ScanStatus, ScanSummary, SeverityCounts,
 };
 
 pub struct SecurityScans {
@@ -24,11 +25,159 @@ pub struct SecurityScans {
     shutdown: CancellationToken,
     init: OnceCell<()>,
     jobs: Mutex<HashMap<String, Job>>,
+    live: Arc<std::sync::Mutex<HashMap<String, LiveScanState>>>,
 }
 
 struct Job {
     project: String,
     cancel: CancellationToken,
+}
+
+pub(crate) struct LiveScanState {
+    started_at: Instant,
+    progress: ScanProgress,
+    findings: Vec<Finding>,
+    truncated: bool,
+    engines_total: usize,
+    root_engine_done: HashMap<String, usize>,
+}
+
+impl LiveScanState {
+    fn new(roots_total: u32) -> Self {
+        Self {
+            started_at: Instant::now(),
+            progress: ScanProgress {
+                stage: ScanStage::Queued,
+                message: "Queued for scan".into(),
+                total_steps: 0,
+                completed_steps: 0,
+                current_engine: None,
+                current_root: None,
+                roots_total,
+                roots_completed: 0,
+                findings_so_far: 0,
+                by_severity: SeverityCounts::default(),
+                elapsed_ms: 0,
+            },
+            findings: Vec::new(),
+            truncated: false,
+            engines_total: 1,
+            root_engine_done: HashMap::new(),
+        }
+    }
+
+    fn snapshot_progress(&self) -> ScanProgress {
+        let mut progress = self.progress.clone();
+        progress.elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        progress
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ProgressTracker {
+    scan_id: String,
+    live: Arc<std::sync::Mutex<HashMap<String, LiveScanState>>>,
+}
+
+impl ProgressTracker {
+    pub(crate) fn set_plan(&self, roots: &[PathBuf], engines_total: usize) {
+        let mut guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.get_mut(&self.scan_id) {
+            state.engines_total = engines_total.max(1);
+            state.progress.roots_total = roots.len() as u32;
+            state.progress.roots_completed = 0;
+            state.progress.total_steps = (roots.len() * engines_total) as u32;
+            state.progress.completed_steps = 0;
+            state.root_engine_done.clear();
+            state.progress.elapsed_ms = state.started_at.elapsed().as_millis() as u64;
+        }
+    }
+
+    pub(crate) fn set_stage(
+        &self,
+        stage: ScanStage,
+        message: impl Into<String>,
+        engine: Option<&str>,
+        root: Option<&str>,
+    ) {
+        let mut guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.get_mut(&self.scan_id) {
+            state.progress.stage = stage;
+            state.progress.message = message.into();
+            state.progress.current_engine = engine.map(str::to_owned);
+            state.progress.current_root = root.map(str::to_owned);
+            state.progress.elapsed_ms = state.started_at.elapsed().as_millis() as u64;
+        }
+    }
+
+    pub(crate) fn set_waiting_idle(&self) {
+        let mut guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.get_mut(&self.scan_id) {
+            state.progress.stage = ScanStage::WaitingIdle;
+            state.progress.message =
+                "Paused while machine is busy (will resume automatically)".into();
+            state.progress.elapsed_ms = state.started_at.elapsed().as_millis() as u64;
+        }
+    }
+
+    pub(crate) fn current_step_display(&self) -> (u32, u32) {
+        let guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.get(&self.scan_id) {
+            let total = state.progress.total_steps.max(1);
+            let step = (state.progress.completed_steps + 1).min(total);
+            (step, total)
+        } else {
+            (1, 1)
+        }
+    }
+
+    pub(crate) fn record_step_complete(&self, root: &Path, batch: &[Finding]) {
+        let mut guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.get_mut(&self.scan_id) {
+            if !batch.is_empty() {
+                state.findings.extend(batch.iter().cloned());
+                state.truncated |= crate::report::sort_and_truncate_findings(
+                    &mut state.findings,
+                    crate::report::MAX_FINDINGS,
+                );
+            }
+            state.progress.findings_so_far = state.findings.len() as u32;
+            state.progress.by_severity = SeverityCounts::from_findings(&state.findings);
+            state.progress.completed_steps = state.progress.completed_steps.saturating_add(1);
+            let root_key = root.to_string_lossy().into_owned();
+            *state.root_engine_done.entry(root_key).or_insert(0) += 1;
+            let engines_needed = state.engines_total.max(1);
+            state.progress.roots_completed = state
+                .root_engine_done
+                .values()
+                .filter(|&&done| done >= engines_needed)
+                .count() as u32;
+            state.progress.elapsed_ms = state.started_at.elapsed().as_millis() as u64;
+        }
+    }
+
+    pub(crate) fn add_extra_steps(&self, count: u32) {
+        let mut guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.get_mut(&self.scan_id) {
+            state.progress.total_steps = state.progress.total_steps.saturating_add(count);
+            state.progress.elapsed_ms = state.started_at.elapsed().as_millis() as u64;
+        }
+    }
+
+    pub(crate) fn record_extra_step_complete(&self, all_findings: &[Finding]) {
+        let mut guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.get_mut(&self.scan_id) {
+            state.findings = all_findings.to_vec();
+            state.truncated |= crate::report::sort_and_truncate_findings(
+                &mut state.findings,
+                crate::report::MAX_FINDINGS,
+            );
+            state.progress.findings_so_far = state.findings.len() as u32;
+            state.progress.by_severity = SeverityCounts::from_findings(&state.findings);
+            state.progress.completed_steps = state.progress.completed_steps.saturating_add(1);
+            state.progress.elapsed_ms = state.started_at.elapsed().as_millis() as u64;
+        }
+    }
 }
 
 impl SecurityScans {
@@ -41,6 +190,7 @@ impl SecurityScans {
             shutdown: CancellationToken::new(),
             init: OnceCell::new(),
             jobs: Mutex::new(HashMap::new()),
+            live: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -49,12 +199,27 @@ impl SecurityScans {
         Ok(())
     }
 
+    pub async fn settings(&self, pool: &DbPool, project: &str) -> Result<ScanSettings> {
+        self.recover(pool).await?;
+        store::settings(pool, project).await
+    }
+
     pub async fn project(&self, pool: &DbPool, project: &str) -> Result<ProjectScans> {
         self.recover(pool).await?;
         let mut status = store::list(pool, project).await?;
         status.engine = self.engine.status().await;
         status.opengrep = self.sast.status().await;
         status.nuclei = self.dast.status().await;
+        let live_guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        for scan in &mut status.scans {
+            if matches!(scan.status, ScanStatus::Queued | ScanStatus::Running) {
+                if let Some(state) = live_guard.get(&scan.id) {
+                    scan.progress = Some(state.snapshot_progress());
+                    scan.count = state.findings.len() as u32;
+                    scan.truncated = state.truncated;
+                }
+            }
+        }
         Ok(status)
     }
 
@@ -104,8 +269,50 @@ impl SecurityScans {
     }
 
     pub async fn detail(&self, pool: &DbPool, project: &str, id: &str) -> Result<ScanDetail> {
+        self.detail_with_hints(pool, project, id, &RuntimeHints::default())
+            .await
+    }
+
+    pub async fn detail_with_hints(
+        &self,
+        pool: &DbPool,
+        project: &str,
+        id: &str,
+        hints: &RuntimeHints,
+    ) -> Result<ScanDetail> {
         self.recover(pool).await?;
-        store::detail(pool, project, id).await
+        let mut detail = store::detail(pool, project, id).await?;
+        if matches!(detail.scan.status, ScanStatus::Queued | ScanStatus::Running) {
+            let live_guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = live_guard.get(id) {
+                let progress = state.snapshot_progress();
+                let findings = state.findings.clone();
+                let by_severity = SeverityCounts::from_findings(&findings);
+                let count = findings.len() as u32;
+                detail.scan.progress = Some(progress.clone());
+                detail.scan.count = count;
+                detail.scan.truncated = state.truncated;
+                detail.progress = Some(progress);
+                detail.truncated = state.truncated;
+                detail.findings = findings;
+                detail.by_severity = Some(by_severity);
+                detail.finding_count = Some(count);
+                return Ok(detail);
+            }
+        }
+        // Historical / completed scan: backfill legacy metadata and evaluate relevance
+        // for any findings that do not yet have a relevance verdict.
+        for finding in &mut detail.findings {
+            crate::relevance::backfill_legacy_metadata(finding);
+        }
+        if detail.findings.iter().any(|f| f.relevance.is_none()) {
+            crate::relevance::evaluate_relevance(&mut detail.findings, hints);
+            crate::report::sort_findings(&mut detail.findings);
+        }
+        detail.truncated = detail.scan.truncated;
+        detail.by_severity = Some(SeverityCounts::from_findings(&detail.findings));
+        detail.finding_count = Some(detail.findings.len() as u32);
+        Ok(detail)
     }
 
     pub async fn enqueue<F, Fut, R, Roots>(
@@ -121,21 +328,67 @@ impl SecurityScans {
         R: FnOnce() -> Roots + Send + 'static,
         Roots: Future<Output = Result<Vec<PathBuf>>> + Send,
     {
+        self.enqueue_with_options(
+            pool,
+            project,
+            Vec::new(),
+            RuntimeHints::default(),
+            resolve_roots,
+            busy,
+        )
+        .await
+    }
+
+    pub async fn enqueue_with_options<F, Fut, R, Roots>(
+        self: &Arc<Self>,
+        pool: DbPool,
+        project: String,
+        initial_roots: Vec<String>,
+        hints: RuntimeHints,
+        resolve_roots: R,
+        busy: F,
+    ) -> Result<ScanSummary>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = bool> + Send,
+        R: FnOnce() -> Roots + Send + 'static,
+        Roots: Future<Output = Result<Vec<PathBuf>>> + Send,
+    {
         let service = self.clone();
-        self.enqueue_job(
+        let update_pool = pool.clone();
+        self.enqueue_job_internal(
             pool,
             project,
             crate::ScanTrigger::Manual,
+            initial_roots,
             busy,
-            move |settings, cancel, busy| async move {
+            move |scan_id, settings, cancel, busy, tracker| async move {
                 let roots = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(cancelled()),
                     result = resolve_roots() => result?,
                 };
-                service
-                    .scan_sources(&roots, &settings, &cancel, &busy)
-                    .await
+                let root_strings: Vec<String> = roots
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let _ = store::set_scanned_roots(&update_pool, &scan_id, &root_strings).await;
+                let (runs, findings, skipped, truncated) = service
+                    .scan_sources_internal(
+                        &roots,
+                        &settings,
+                        &hints,
+                        Some(&tracker),
+                        &cancel,
+                        &busy,
+                    )
+                    .await?;
+                Ok(JobOutput {
+                    runs,
+                    findings,
+                    skipped,
+                    truncated,
+                })
             },
         )
         .await
@@ -151,20 +404,86 @@ impl SecurityScans {
     where
         Fut: Future<Output = bool> + Send,
     {
+        let (runs, findings, _, _) = self
+            .scan_sources_internal(
+                roots,
+                settings,
+                &RuntimeHints::default(),
+                None,
+                cancel,
+                busy,
+            )
+            .await?;
+        Ok((runs, findings))
+    }
+
+    pub async fn scan_sources_with_hints<Fut>(
+        &self,
+        roots: &[PathBuf],
+        settings: &ScanSettings,
+        hints: &RuntimeHints,
+        cancel: &CancellationToken,
+        busy: &(impl Fn() -> Fut + Sync),
+    ) -> Result<(Vec<EngineRun>, Vec<Finding>, bool)>
+    where
+        Fut: Future<Output = bool> + Send,
+    {
+        let (runs, findings, _, truncated) = self
+            .scan_sources_internal(roots, settings, hints, None, cancel, busy)
+            .await?;
+        Ok((runs, findings, truncated))
+    }
+
+    async fn scan_sources_internal<Fut>(
+        &self,
+        roots: &[PathBuf],
+        settings: &ScanSettings,
+        hints: &RuntimeHints,
+        progress: Option<&ProgressTracker>,
+        cancel: &CancellationToken,
+        busy: &(impl Fn() -> Fut + Sync),
+    ) -> Result<(Vec<EngineRun>, Vec<Finding>, Vec<EngineNote>, bool)>
+    where
+        Fut: Future<Output = bool> + Send,
+    {
+        let planned_engines: Vec<(&Engine, ScanSettings)> =
+            [(&self.engine, false), (&self.sast, true)]
+                .into_iter()
+                .filter_map(|(engine, only_sast)| {
+                    let mut config = settings.clone();
+                    config
+                        .checks
+                        .retain(|check| (*check == crate::Check::Sast) == only_sast);
+                    (!config.checks.is_empty()).then_some((engine, config))
+                })
+                .collect();
+        if let Some(tracker) = progress {
+            tracker.set_plan(roots, planned_engines.len());
+        }
         let mut runs = Vec::new();
         let mut findings = Vec::new();
-        for (engine, only_sast) in [(&self.engine, false), (&self.sast, true)] {
-            let mut config = settings.clone();
-            config
-                .checks
-                .retain(|check| (*check == crate::Check::Sast) == only_sast);
-            if !config.checks.is_empty() {
-                let (run, mut result) = engine.execute(roots, &config, cancel, busy).await?;
-                runs.push(run);
-                findings.append(&mut result);
-            }
+        let mut skipped = Vec::new();
+        let mut truncated = false;
+        for (engine, config) in planned_engines {
+            let (run, mut result, engine_truncated) = engine
+                .execute_with_progress(roots, &config, hints, progress, cancel, busy)
+                .await?;
+            runs.push(run);
+            findings.append(&mut result);
+            truncated |= engine_truncated;
         }
-        Ok((runs, findings))
+        truncated |= crate::extra_scanners::run_extra_scanners(
+            roots,
+            settings,
+            hints,
+            &mut findings,
+            &mut runs,
+            &mut skipped,
+            progress,
+            cancel,
+        )
+        .await?;
+        Ok((runs, findings, skipped, truncated))
     }
 
     pub async fn enqueue_job<F, Fut, J, JobFuture, Out>(
@@ -182,13 +501,63 @@ impl SecurityScans {
         JobFuture: Future<Output = Result<Out>> + Send,
         Out: Into<JobOutput>,
     {
+        self.enqueue_job_with_roots(pool, project, trigger, Vec::new(), busy, job)
+            .await
+    }
+
+    pub async fn enqueue_job_with_roots<F, Fut, J, JobFuture, Out>(
+        self: &Arc<Self>,
+        pool: DbPool,
+        project: String,
+        trigger: crate::ScanTrigger,
+        initial_roots: Vec<String>,
+        busy: F,
+        job: J,
+    ) -> Result<ScanSummary>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = bool> + Send,
+        J: FnOnce(ScanSettings, CancellationToken, F) -> JobFuture + Send + 'static,
+        JobFuture: Future<Output = Result<Out>> + Send,
+        Out: Into<JobOutput>,
+    {
+        self.enqueue_job_internal(
+            pool,
+            project,
+            trigger,
+            initial_roots,
+            busy,
+            move |_scan_id, settings, cancel, busy, _tracker| async move {
+                Ok(job(settings, cancel, busy).await?.into())
+            },
+        )
+        .await
+    }
+
+    async fn enqueue_job_internal<F, Fut, J, JobFuture>(
+        self: &Arc<Self>,
+        pool: DbPool,
+        project: String,
+        trigger: crate::ScanTrigger,
+        initial_roots: Vec<String>,
+        busy: F,
+        job: J,
+    ) -> Result<ScanSummary>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = bool> + Send,
+        J: FnOnce(String, ScanSettings, CancellationToken, F, ProgressTracker) -> JobFuture
+            + Send
+            + 'static,
+        JobFuture: Future<Output = Result<JobOutput>> + Send,
+    {
         self.recover(&pool).await?;
         let settings = store::settings(&pool, &project).await?;
         let mut jobs = self.jobs.lock().await;
         if self.shutdown.is_cancelled() {
             return Err(Error::Conflict("Otto is shutting down.".into()));
         }
-        let scan = store::insert(&pool, &project, trigger).await?;
+        let mut scan = store::insert(&pool, &project, trigger, &initial_roots).await?;
         let cancel = self.shutdown.child_token();
         jobs.insert(
             scan.id.clone(),
@@ -197,10 +566,20 @@ impl SecurityScans {
                 cancel: cancel.clone(),
             },
         );
+        {
+            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            let state = LiveScanState::new(initial_roots.len() as u32);
+            scan.progress = Some(state.snapshot_progress());
+            live.insert(scan.id.clone(), state);
+        }
         drop(jobs);
 
         let id = scan.id.clone();
         let service = self.clone();
+        let tracker = ProgressTracker {
+            scan_id: id.clone(),
+            live: self.live.clone(),
+        };
         tokio::spawn(async move {
             let run = async {
                 let _turn = tokio::select! {
@@ -208,21 +587,17 @@ impl SecurityScans {
                     _ = cancel.cancelled() => return Err(cancelled()),
                     permit = service.queue.acquire() => permit.expect("scan queue never closes"),
                 };
-                wait_for_idle(&busy, &cancel).await?;
+                wait_for_idle_with_progress(&busy, &cancel, Some(&tracker)).await?;
                 if cancel.is_cancelled() || !store::start(&pool, &id).await? {
                     return Err(cancelled());
                 }
-                let mut output: JobOutput = job(settings, cancel.clone(), busy).await?.into();
-                output.findings.sort_unstable_by(|a, b| {
-                    a.severity
-                        .cmp(&b.severity)
-                        .then_with(|| a.fingerprint.cmp(&b.fingerprint))
-                });
-                if output.findings.len() > crate::report::MAX_FINDINGS {
-                    return Err(Error::internal_public(
-                        "This scan produced too many findings. Narrow its scope and retry.",
-                    ));
-                }
+                let mut output =
+                    job(id.clone(), settings, cancel.clone(), busy, tracker.clone()).await?;
+                tracker.set_stage(ScanStage::Saving, "Saving scan results", None, None);
+                output.truncated |= crate::report::sort_and_truncate_findings(
+                    &mut output.findings,
+                    crate::report::MAX_FINDINGS,
+                );
                 Ok(output)
             };
             // Cancel queued scans without waiting for the active scan. Once the
@@ -238,6 +613,11 @@ impl SecurityScans {
                 tracing::error!(scan_id = %id, %error, "could not record security scan result");
             }
             jobs.remove(&id);
+            service
+                .live
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
         });
         Ok(scan)
     }
@@ -249,7 +629,12 @@ impl SecurityScans {
             job.cancel.cancel();
         }
         drop(jobs);
-        store::cancel(pool, project, id).await
+        let summary = store::cancel(pool, project, id).await?;
+        self.live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        Ok(summary)
     }
 
     pub async fn shutdown(&self) {
@@ -264,8 +649,22 @@ pub async fn wait_for_idle<Fut>(busy: &impl Fn() -> Fut, cancel: &CancellationTo
 where
     Fut: Future<Output = bool>,
 {
+    wait_for_idle_with_progress(busy, cancel, None).await
+}
+
+pub(crate) async fn wait_for_idle_with_progress<Fut>(
+    busy: &impl Fn() -> Fut,
+    cancel: &CancellationToken,
+    progress: Option<&ProgressTracker>,
+) -> Result<()>
+where
+    Fut: Future<Output = bool>,
+{
     let idle = async {
         while busy().await {
+            if let Some(tracker) = progress {
+                tracker.set_waiting_idle();
+            }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     };
@@ -276,9 +675,20 @@ where
     }
 }
 
+fn valid_exclude_pattern(path: &str) -> bool {
+    !(path.is_empty()
+        || path.len() > 240
+        || path.contains(',')
+        || path.chars().any(char::is_control)
+        || Path::new(path)
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_))))
+}
+
 fn validate(settings: &mut ScanSettings) -> Result<()> {
     if settings.checks.is_empty()
         || settings.checks.contains(&crate::Check::Dast)
+        || settings.checks.contains(&crate::Check::Edge)
         || !(1..=2).contains(&settings.parallelism)
         || !(256..=4096).contains(&settings.memory_mib)
         || !(10..=900).contains(&settings.timeout_secs)
@@ -288,21 +698,72 @@ fn validate(settings: &mut ScanSettings) -> Result<()> {
                 .into(),
         ));
     }
-    if settings.excludes.len() > 64
-        || settings.excludes.iter().any(|path| {
-            path.is_empty()
-                || path.len() > 240
-                || path.contains(',')
-                || path.chars().any(char::is_control)
-                || Path::new(path)
-                    .components()
-                    .any(|part| !matches!(part, Component::Normal(_)))
-        })
-    {
+    if settings.excludes.len() > 64 || settings.excludes.iter().any(|p| !valid_exclude_pattern(p)) {
         return Err(Error::Invalid(
             "Use up to 64 relative exclude patterns without commas or parent directories.".into(),
         ));
     }
+    if settings.excluded_roots.len() > 128 {
+        return Err(Error::Invalid("Too many excluded project roots.".into()));
+    }
+    let mut clean_excluded_roots = Vec::with_capacity(settings.excluded_roots.len());
+    for raw in &settings.excluded_roots {
+        let trimmed = raw.trim();
+        let normalized = if trimmed == "/" {
+            trimmed
+        } else {
+            trimmed.trim_end_matches('/')
+        };
+        if normalized.is_empty()
+            || normalized.len() > 1024
+            || normalized.chars().any(char::is_control)
+        {
+            return Err(Error::Invalid(
+                "Excluded roots must be non-empty paths.".into(),
+            ));
+        }
+        if !clean_excluded_roots
+            .iter()
+            .any(|existing| existing == normalized)
+        {
+            clean_excluded_roots.push(normalized.to_owned());
+        }
+    }
+    settings.excluded_roots = clean_excluded_roots;
+
+    if settings.root_excludes.len() > 128 {
+        return Err(Error::Invalid(
+            "Too many per-root exclude configurations.".into(),
+        ));
+    }
+    let mut clean_root_excludes = BTreeMap::new();
+    for (raw_root, patterns) in &settings.root_excludes {
+        let trimmed = raw_root.trim();
+        let normalized = if trimmed == "/" {
+            trimmed
+        } else {
+            trimmed.trim_end_matches('/')
+        };
+        if normalized.is_empty()
+            || normalized.len() > 1024
+            || normalized.chars().any(char::is_control)
+        {
+            return Err(Error::Invalid(
+                "Per-root exclude keys must be non-empty paths.".into(),
+            ));
+        }
+        if patterns.len() > 64 || patterns.iter().any(|p| !valid_exclude_pattern(p)) {
+            return Err(Error::Invalid(
+                "Use up to 64 relative exclude patterns per root without commas or parent directories."
+                    .into(),
+            ));
+        }
+        if !patterns.is_empty() {
+            clean_root_excludes.insert(normalized.to_owned(), patterns.clone());
+        }
+    }
+    settings.root_excludes = clean_root_excludes;
+
     crate::incremental::exclude_globs(settings)?;
     settings.checks.sort_unstable();
     settings.checks.dedup();
@@ -345,6 +806,18 @@ mod tests {
                 excludes: vec!["invalid[".into()],
                 ..Default::default()
             },
+            ScanSettings {
+                excluded_roots: vec!["".into()],
+                ..Default::default()
+            },
+            ScanSettings {
+                root_excludes: BTreeMap::from([("/repo".into(), vec!["../escape".into()])]),
+                ..Default::default()
+            },
+            ScanSettings {
+                root_excludes: BTreeMap::from([("/repo".into(), vec!["bad[glob".into()])]),
+                ..Default::default()
+            },
         ] {
             assert!(
                 matches!(validate(&mut settings.clone()), Err(Error::Invalid(_))),
@@ -354,10 +827,78 @@ mod tests {
         let mut settings = ScanSettings {
             checks: vec![Check::Sast, Check::Sast],
             excludes: vec!["generated/**".into()],
+            include_tests: false,
+            excluded_roots: vec!["/ws/legacy/".into(), "/ws/legacy".into()],
+            root_excludes: BTreeMap::from([(
+                "/ws/api/".into(),
+                vec!["vendor/**".into(), "docs/*.md".into()],
+            )]),
             ..Default::default()
         };
         validate(&mut settings).unwrap();
         assert_eq!(settings.checks, [Check::Sast]);
+        assert_eq!(settings.excluded_roots, vec!["/ws/legacy"]);
+        assert!(settings.is_root_excluded(Path::new("/ws/legacy")));
+        assert!(!settings.is_root_excluded(Path::new("/ws/api")));
+
+        let api_excludes = settings.effective_excludes_for_root(Path::new("/ws/api"));
+        assert!(api_excludes.contains(&"generated/**".to_string()));
+        assert!(api_excludes.contains(&"vendor/**".to_string()));
+        assert!(api_excludes.contains(&"**/*_test.go".to_string()));
+
+        let web_excludes = settings.effective_excludes_for_root(Path::new("/ws/web"));
+        assert!(web_excludes.contains(&"generated/**".to_string()));
+        assert!(!web_excludes.contains(&"vendor/**".to_string()));
+        assert!(web_excludes.contains(&"**/*.spec.*".to_string()));
+    }
+
+    #[test]
+    fn include_tests_false_matches_standard_test_paths_and_preserves_production_paths() {
+        let settings = ScanSettings {
+            include_tests: false,
+            ..Default::default()
+        };
+        let globs =
+            crate::incremental::exclude_globs_for_root(&settings, Path::new("/ws/app")).unwrap();
+        for excluded in [
+            "handler_test.go",
+            "pkg/auth/handler_test.go",
+            "src/app.test.ts",
+            "src/app.spec.js",
+            "src/__tests__/login.ts",
+            "test/helper.go",
+            "pkg/tests/integration.py",
+            "pkg/testdata/sample.json",
+            "fixtures/users.json",
+            "mocks/db.go",
+            "pkg/repo_mock.go",
+            "pkg/mock_client.go",
+            "src/UserServiceTest.java",
+            "src/DepositITCase.java",
+            "src/BonusCTCase.java",
+            "tests/test_auth.py",
+            "app/auth_test.py",
+            "src/parser_test.rs",
+        ] {
+            assert!(
+                globs.is_match(Path::new(excluded)),
+                "expected test path {excluded} to be excluded"
+            );
+        }
+        for included in [
+            "main.go",
+            "pkg/auth/handler.go",
+            "src/app.ts",
+            "src/UserService.java",
+            "app/auth.py",
+            "src/lib.rs",
+            "go.mod",
+        ] {
+            assert!(
+                !globs.is_match(Path::new(included)),
+                "expected production path {included} NOT to be excluded"
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -459,5 +1000,164 @@ printf '%s' '{"Results":[]}' > "$2"
         tokio::time::timeout(Duration::from_secs(1), service.shutdown())
             .await
             .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn live_progress_updates_incrementally_across_multi_root_scan_and_filters_tests() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let service = Arc::new(SecurityScans::new(&root.join("tools")));
+        let tools = root.join("tools/security-trivy");
+        let binary = tools.join("releases/1.2.3/trivy");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        // Stub Trivy emits a production misconfig AND a test-file misconfig for each root.
+        std::fs::write(
+            &binary,
+            r#"#!/bin/sh
+OUT=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--output" ]; then OUT="$2"; shift 2; else shift; fi
+done
+printf '%s' '{"Results":[
+  {"Target":"infra/Dockerfile","Misconfigurations":[{"ID":"DS001","Severity":"HIGH","Title":"Root user","Description":"Avoid root","Resolution":"Add USER"}]},
+  {"Target":"pkg/foo_test.go","Misconfigurations":[{"ID":"DS002","Severity":"MEDIUM","Title":"Test file","Description":"Test only","Resolution":"Ignore"}]}
+]}' > "$OUT"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::engine::write_json(
+            &tools.join("engine.json"),
+            &crate::EngineVersion {
+                version: "1.2.3".into(),
+                checked_at: store::now(),
+                updated_at: store::now(),
+            },
+        )
+        .await
+        .unwrap();
+        crate::engine::write_json(&tools.join("release-attempt.json"), &store::now())
+            .await
+            .unwrap();
+
+        let first = root.join("repo-a");
+        let second = root.join("repo-b");
+        for folder in [&first, &second] {
+            std::fs::create_dir_all(folder.join("infra")).unwrap();
+            std::fs::write(folder.join("infra/Dockerfile"), "FROM scratch\n").unwrap();
+        }
+        let roots = vec![first.clone(), second.clone()];
+        let root_strings: Vec<String> = roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+
+        let pool = otto_state::db::test_pool().await;
+        sqlx::query("INSERT INTO ide_named_projects (id) VALUES ('project')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        service
+            .configure(
+                &pool,
+                "project",
+                ScanSettings {
+                    checks: vec![Check::Misconfiguration],
+                    include_tests: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Pause after first root completes so we can inspect live incremental findings & progress.
+        let gate_busy = Arc::new(AtomicBool::new(false));
+        let paused_notify = Arc::new(Notify::new());
+        let cache = tools.join("result-cache");
+
+        let scan = service
+            .enqueue_with_options(
+                pool.clone(),
+                "project".into(),
+                root_strings.clone(),
+                RuntimeHints::default(),
+                {
+                    let roots = roots.clone();
+                    move || async move { Ok(roots) }
+                },
+                {
+                    let cache = cache.clone();
+                    let gate_busy = gate_busy.clone();
+                    let paused_notify = paused_notify.clone();
+                    move || {
+                        let cache = cache.clone();
+                        let gate_busy = gate_busy.clone();
+                        let paused_notify = paused_notify.clone();
+                        async move {
+                            if cache.exists() && !gate_busy.load(Ordering::SeqCst) {
+                                paused_notify.notify_one();
+                                return true;
+                            }
+                            false
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(scan.scanned_roots, root_strings);
+
+        // Wait until first root completes and the second root pauses on busy.
+        tokio::time::timeout(Duration::from_secs(5), paused_notify.notified())
+            .await
+            .unwrap();
+        // Give the busy handler a brief moment to record WaitingIdle.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let mid = service.detail(&pool, "project", &scan.id).await.unwrap();
+        assert_eq!(mid.scan.status, ScanStatus::Running);
+        let progress = mid.progress.expect("live progress during running scan");
+        assert_eq!(progress.stage, ScanStage::WaitingIdle);
+        assert_eq!(progress.roots_total, 2);
+        assert_eq!(progress.roots_completed, 1);
+        assert_eq!(progress.completed_steps, 1);
+        assert_eq!(progress.total_steps, 2);
+        assert_eq!(progress.findings_so_far, 1);
+        assert_eq!(progress.by_severity.high, 1);
+        assert_eq!(mid.findings.len(), 1);
+        assert_eq!(mid.findings[0].path, "infra/Dockerfile");
+        assert_eq!(mid.finding_count, Some(1));
+
+        // Release the busy gate and wait for completion.
+        gate_busy.store(true, Ordering::SeqCst);
+        let final_detail = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let d = service.detail(&pool, "project", &scan.id).await.unwrap();
+                if d.scan.status == ScanStatus::Completed {
+                    return d;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(final_detail.scan.scanned_roots, root_strings);
+        assert!(final_detail.progress.is_none());
+        assert!(final_detail.scan.progress.is_none());
+        assert_eq!(final_detail.findings.len(), 2);
+        assert!(final_detail
+            .findings
+            .iter()
+            .all(|f| f.path == "infra/Dockerfile"));
+        assert_eq!(final_detail.by_severity.unwrap().high, 2);
+        assert_eq!(final_detail.finding_count, Some(2));
+        // Live map must be cleaned up after completion.
+        assert!(service.live.lock().unwrap().is_empty());
     }
 }

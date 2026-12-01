@@ -528,6 +528,7 @@
             keymapPreset={ide.keymapPreset} onSave={() => void saveWithOptionalFormat(pTab.path)} onConsoleAction={isPythonFile(pTab.path) ? (sel) => openPythonConsole(sel.text) : null}
             fontLigatures={prefs.fontLigatures}
             jumpToLine={resolvePaneJump(ide.jumpRequest, pTab.path, stagedSplitTab?.path ?? null, 'primary', ide.focusedPane)}
+            onJumpConsumed={(seq) => ide.consumeJumpRequest(seq)}
             onchange={(val) => { ide.updateBuffer(pTab.path, val); }}
             onCursorChange={(info) => { ide.setFocusedPane('primary'); ide.updateCursor(pTab.path, { line: info.line, col: info.column, cursors: info.cursorCount, selections: info.selections }); }}
             onDefinitionJump={(t) => void performIdeDive('definition', pTab.path, t, pTab.content)}
@@ -622,6 +623,7 @@
                 keymapPreset={ide.keymapPreset} onSave={() => void saveWithOptionalFormat(sTab.path)} onConsoleAction={isPythonFile(sTab.path) ? (sel) => openPythonConsole(sel.text) : null}
                 fontLigatures={prefs.fontLigatures}
                 jumpToLine={resolvePaneJump(ide.jumpRequest, sTab.path, stagedPrimaryTab?.path ?? null, 'split', ide.focusedPane)}
+                onJumpConsumed={(seq) => ide.consumeJumpRequest(seq)}
                 onchange={(val) => { ide.updateBuffer(sTab.path, val); }}
                 onCursorChange={(info) => { ide.setFocusedPane('split'); ide.updateCursor(sTab.path, { line: info.line, col: info.column, cursors: info.cursorCount, selections: info.selections }); }}
                 onDefinitionJump={(t) => void performIdeDive('definition', sTab.path, t, sTab.content)}

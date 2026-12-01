@@ -44,6 +44,7 @@
   import { keyContext } from '../../lib/keys';
   import { router } from '../../lib/router.svelte';
   import type { Id } from '../../lib/api/types';
+  import { apiPageState, type ApiPageView } from './apiPageState.svelte';
 
   type Side = 'collections' | 'automations' | 'history';
   const SIDE_KEY = 'otto_api_side';
@@ -65,10 +66,12 @@
     side = s;
     try { localStorage.setItem(SIDE_KEY, s); } catch { /* per-device convenience only */ }
   }
-  // What the main area shows.
-  type View = { kind: 'request' } | { kind: 'environments'; envId: Id | null } | { kind: 'automation'; id: Id };
-  let view = $state<View>({ kind: 'request' });
-  let builderTab = $state<'params' | 'headers' | 'body' | 'auth' | 'settings' | 'scripts' | 'docs'>('params');
+  // What the main area shows (persisted across module switches via apiPageState).
+  type View = ApiPageView;
+  let view = $state<View>(untrack(() => apiPageState.view));
+  $effect(() => {
+    apiPageState.view = view;
+  });
   // Phone: the list is the page until something is opened (pushed, "‹ Collections").
   // A `#/api/<id>` link opens on the request.
   let phoneOpen = $state(untrack(() => router.parts[0] === 'api' && !!router.parts[1]));
@@ -141,11 +144,13 @@
 
   // Load everything when the workspace changes. Keyed on the workspace ONLY:
   // loadAll's synchronous prologue reads (and rewrites) the open tabs, which
-  // must not become dependencies of this effect.
+  // must not become dependencies of this effect. Same-workspace remounts keep
+  // the remembered view (environments / automation / request) intact.
   $effect(() => {
-    if (ws.currentId) {
+    const wid = ws.currentId;
+    if (wid) {
       untrack(() => {
-        view = { kind: 'request' };
+        if (apiPageState.syncWorkspace(wid)) view = { kind: 'request' };
         void apiClient.loadAll();
         void apiClient.loadAutomations();
       });
@@ -154,8 +159,15 @@
 
   // Agent UI control: an agent editing/sending a request brings the request
   // editor to the front (apiClient.showRequestView, lib/uiCommands/api.ts).
+  // Compare against the tick seen at mount so remounting does not replay an
+  // older tick and clobber an active Environments / Automation view.
+  let seenRequestViewTick = untrack(() => apiClient.requestViewTick);
   $effect(() => {
-    if (apiClient.requestViewTick > 0) untrack(() => showRequest());
+    const tickNow = apiClient.requestViewTick;
+    if (tickNow !== seenRequestViewTick) {
+      seenRequestViewTick = tickNow;
+      untrack(() => void showRequest());
+    }
   });
 
   // Open on an item: the first time this device opens a workspace's API client
@@ -398,7 +410,7 @@
     });
   });
   function showTimeoutSettings(): void {
-    builderTab = 'settings';
+    apiPageState.builderTab = 'settings';
     if (viewport.isPhone) void tick().then(() => builderEl?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' }));
   }
 
@@ -505,7 +517,7 @@
                   style:max-height={!viewport.isPhone && !horizontalSplit && ui.apiBuilderHeight > 0 ? 'none' : null}
                   style:width={horizontalSplit ? `${splitPct}%` : null}
                 >
-                  <RequestBuilder bind:tab={builderTab} />
+                  <RequestBuilder bind:tab={apiPageState.builderTab} />
                 </div>
                 {#if !viewport.isPhone && horizontalSplit}
                   <div

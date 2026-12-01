@@ -1,0 +1,585 @@
+import type {
+  SecurityCheck,
+  SecurityFinding,
+  SecurityFindingRelevance,
+  SecurityScanDetail,
+  SecurityScanStage,
+  SecuritySeverity,
+  SecuritySeverityCounts,
+} from '../../../lib/api/types';
+import type { BadgeTone } from '../../../lib/status';
+import type { SecurityGroupBy, SecurityRelevanceFilter } from './projectSecurity.svelte';
+
+export const SEVERITY_ORDER: readonly SecuritySeverity[] = ['critical', 'high', 'medium', 'low', 'unknown'];
+
+const SEVERITY_RANK: Record<SecuritySeverity, number> = {
+  critical: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+  unknown: 4,
+};
+
+const RELEVANCE_RANK: Record<SecurityFindingRelevance, number> = {
+  applicable: 0,
+  low_confidence: 1,
+  runtime_mitigated: 2,
+  unreachable: 3,
+};
+
+export const CHECK_LABELS: Record<SecurityCheck, string> = {
+  vulnerability: 'Dependencies',
+  sast: 'Source analysis',
+  secret: 'Secrets',
+  misconfiguration: 'Misconfiguration',
+  license: 'Licenses',
+  dast: 'DAST',
+  edge: 'Edge / WAF',
+};
+
+const ENGINE_LABELS: Record<string, string> = {
+  trivy: 'Trivy',
+  opengrep: 'Opengrep',
+  nuclei: 'Nuclei',
+  'otto-passive-http': 'HTTP Audit',
+  cloudflare: 'Cloudflare',
+  gosec: 'gosec',
+  gitleaks: 'Gitleaks',
+  govulncheck: 'govulncheck',
+};
+
+const STAGE_LABELS: Record<SecurityScanStage, string> = {
+  queued: 'Queued',
+  waiting_idle: 'Waiting for machine load',
+  preparing: 'Preparing tools',
+  hashing: 'Checking files',
+  scanning: 'Scanning',
+  saving: 'Saving',
+};
+
+export interface SecurityFilterState {
+  severity: string;
+  checkFilter: string;
+  engineFilter: string;
+  repoFilter: string;
+  relevanceFilter: SecurityRelevanceFilter;
+  search: string;
+  showSuppressed: boolean;
+}
+
+export interface RepoCount {
+  path: string;
+  name: string;
+  count: number;
+}
+
+export interface ScannedScopeSummary {
+  explicit: boolean;
+  scannedCount: number;
+  totalProjectRoots: number;
+  headline: string;
+  inlinePreview: string;
+  repos: RepoCount[];
+}
+
+export interface EngineCount {
+  engine: string;
+  label: string;
+  count: number;
+}
+
+export interface FindingsSummary {
+  total: number;
+  actionableCount: number;
+  mitigatedCount: number;
+  lowConfidenceCount: number;
+  unreachableCount: number;
+  hiddenByRelevanceCount: number;
+  bySeverity: SecuritySeverityCounts;
+  byEngine: EngineCount[];
+  uniqueEngines: string[];
+  uniqueRepos: RepoCount[];
+}
+
+export interface SecurityFindingGroupModel {
+  key: string;
+  groupBy: SecurityGroupBy;
+  title: string;
+  subtitle: string;
+  severity: SecuritySeverity;
+  originalSeverity: SecuritySeverity | null;
+  relevance: SecurityFindingRelevance;
+  mitigationReason: string | null;
+  cveIds: string[];
+  cweIds: string[];
+  packageName: string | null;
+  installedVersion: string | null;
+  fixedVersion: string | null;
+  engines: string[];
+  checks: SecurityCheck[];
+  description: string;
+  fix: string;
+  references: string[];
+  findings: SecurityFinding[];
+  repos: RepoCount[];
+  repoSummary: string;
+}
+
+export function severityTone(severity: SecuritySeverity): BadgeTone {
+  switch (severity) {
+    case 'critical':
+    case 'high':
+      return 'bad';
+    case 'medium':
+      return 'warn';
+    case 'low':
+      return 'info';
+    default:
+      return 'neutral';
+  }
+}
+
+export function severityLabel(severity: SecuritySeverity): string {
+  return severity.charAt(0).toUpperCase() + severity.slice(1);
+}
+
+export function checkLabel(check: SecurityCheck): string {
+  return CHECK_LABELS[check] ?? check;
+}
+
+export function engineLabel(engine: string): string {
+  if (ENGINE_LABELS[engine]) return ENGINE_LABELS[engine];
+  return engine ? engine.charAt(0).toUpperCase() + engine.slice(1) : 'Scanner';
+}
+
+export function stageLabel(stage: SecurityScanStage | undefined | null): string {
+  if (!stage) return 'Scanning';
+  return STAGE_LABELS[stage] ?? stage;
+}
+
+export function formatElapsedMs(ms: number): string {
+  const safe = Math.max(0, Number.isFinite(ms) ? ms : 0);
+  const secs = safe / 1000;
+  if (secs < 60) return `${secs.toFixed(1)}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = Math.round(secs % 60);
+  return `${mins}m ${rem}s`;
+}
+
+export function repoDisplayName(rootPath: string): string {
+  const clean = rootPath.replace(/\/+$/, '');
+  if (!clean) return 'Project';
+  const idx = clean.lastIndexOf('/');
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
+export function formatRepoListSummary(names: string[], maxInline = 2): string {
+  if (names.length === 0) return '';
+  if (names.length <= maxInline) return names.join(', ');
+  const head = names.slice(0, maxInline).join(', ');
+  const remaining = names.length - maxInline;
+  return `${head}, and ${remaining} more…`;
+}
+
+export function findingRelevance(finding: SecurityFinding): SecurityFindingRelevance {
+  return finding.relevance ?? 'applicable';
+}
+
+export function safeExternalUrls(urls?: string[] | null): string[] {
+  if (!urls?.length) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < urls.length; i += 1) {
+    const raw = urls[i]?.trim();
+    if (!raw || seen.has(raw)) continue;
+    if (raw.startsWith('https://') || raw.startsWith('http://')) {
+      seen.add(raw);
+      out.push(raw);
+    }
+  }
+  return out;
+}
+
+export function formatPackageLabel(
+  packageName?: string | null,
+  installedVersion?: string | null,
+  fixedVersion?: string | null,
+): string {
+  if (!packageName) return '';
+  const parts = [packageName];
+  if (installedVersion && fixedVersion && installedVersion !== fixedVersion) {
+    parts.push(`${installedVersion} → ${fixedVersion}`);
+  } else if (installedVersion) {
+    parts.push(installedVersion);
+  } else if (fixedVersion) {
+    parts.push(`fix ${fixedVersion}`);
+  }
+  return parts.join(' ');
+}
+
+export function matchesRelevance(finding: SecurityFinding, filter: SecurityRelevanceFilter): boolean {
+  const rel = findingRelevance(finding);
+  if (filter === 'all') return true;
+  if (filter === 'actionable') return rel === 'applicable';
+  return rel === filter;
+}
+
+export function matchesSearch(finding: SecurityFinding, rawQuery: string): boolean {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return true;
+  const terms = query.split(/\s+/).filter(Boolean);
+  if (!terms.length) return true;
+  const haystack = [
+    finding.rule,
+    finding.title,
+    finding.description,
+    finding.fix,
+    finding.engine,
+    engineLabel(finding.engine),
+    finding.check,
+    checkLabel(finding.check),
+    finding.severity,
+    finding.root,
+    repoDisplayName(finding.root),
+    finding.path,
+    finding.package_name ?? '',
+    finding.installed_version ?? '',
+    finding.fixed_version ?? '',
+    finding.mitigation_reason ?? '',
+    ...(finding.cve_ids ?? []),
+    ...(finding.cwe_ids ?? []),
+  ].join(' ').toLowerCase();
+  return terms.every((term) => haystack.includes(term));
+}
+
+export function filterFindings(
+  findings: readonly SecurityFinding[],
+  suppressions: Record<string, string>,
+  filters: SecurityFilterState,
+): SecurityFinding[] {
+  const out: SecurityFinding[] = [];
+  for (let i = 0; i < findings.length; i += 1) {
+    const finding = findings[i];
+    if (!filters.showSuppressed && suppressions[finding.fingerprint]) continue;
+    if (!matchesRelevance(finding, filters.relevanceFilter)) continue;
+    if (filters.severity !== 'all' && finding.severity !== filters.severity) continue;
+    if (filters.checkFilter !== 'all' && finding.check !== filters.checkFilter) continue;
+    if (filters.engineFilter !== 'all' && finding.engine !== filters.engineFilter) continue;
+    if (filters.repoFilter !== 'all' && finding.root !== filters.repoFilter) continue;
+    if (!matchesSearch(finding, filters.search)) continue;
+    out.push(finding);
+  }
+  return out;
+}
+
+export function countActiveSecondaryFilters(filters: SecurityFilterState): number {
+  let count = 0;
+  if (filters.severity !== 'all') count += 1;
+  if (filters.checkFilter !== 'all') count += 1;
+  if (filters.engineFilter !== 'all') count += 1;
+  if (filters.repoFilter !== 'all') count += 1;
+  if (filters.relevanceFilter !== 'actionable') count += 1;
+  if (filters.showSuppressed) count += 1;
+  return count;
+}
+
+export function buildScannedScopeSummary(
+  detail: SecurityScanDetail | null,
+  projectRoots: readonly string[],
+): ScannedScopeSummary | null {
+  if (!detail) return null;
+  const counts = new Map<string, number>();
+  for (let i = 0; i < detail.findings.length; i += 1) {
+    const root = detail.findings[i].root;
+    if (!root) continue;
+    counts.set(root, (counts.get(root) ?? 0) + 1);
+  }
+
+  const scannedRoots = detail.scan.scanned_roots?.filter(Boolean) ?? [];
+  const totalProjectRoots = Math.max(projectRoots.length, scannedRoots.length);
+
+  if (scannedRoots.length > 0) {
+    const repos: RepoCount[] = scannedRoots
+      .map((path) => ({ path, name: repoDisplayName(path), count: counts.get(path) ?? 0 }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+    const names = repos.map((r) => r.name);
+    const headline = scannedRoots.length === 1 && totalProjectRoots <= 1
+      ? `Scanned ${names[0]}`
+      : scannedRoots.length === totalProjectRoots && totalProjectRoots > 1
+        ? `Scanned all ${scannedRoots.length} repos`
+        : `Scanned ${scannedRoots.length} of ${totalProjectRoots} repos`;
+    const inlinePreview = names.length <= 3
+      ? names.join(', ')
+      : `${names.slice(0, 2).join(', ')}, +${names.length - 2} more`;
+    return {
+      explicit: true,
+      scannedCount: scannedRoots.length,
+      totalProjectRoots,
+      headline,
+      inlinePreview,
+      repos,
+    };
+  }
+
+  const inferred = [...counts.entries()]
+    .map(([path, count]) => ({ path, name: repoDisplayName(path), count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  if (inferred.length === 0) {
+    return {
+      explicit: false,
+      scannedCount: projectRoots.length,
+      totalProjectRoots: projectRoots.length,
+      headline: projectRoots.length > 1 ? `Project (${projectRoots.length} repos)` : 'Project scan',
+      inlinePreview: projectRoots.length === 1 ? repoDisplayName(projectRoots[0]) : '',
+      repos: projectRoots.map((path) => ({ path, name: repoDisplayName(path), count: 0 })),
+    };
+  }
+  const inlinePreview = inferred.length <= 3
+    ? inferred.map((r) => `${r.name} (${r.count})`).join(', ')
+    : `${inferred.slice(0, 2).map((r) => `${r.name} (${r.count})`).join(', ')}, +${inferred.length - 2} more`;
+  return {
+    explicit: false,
+    scannedCount: inferred.length,
+    totalProjectRoots,
+    headline: `Findings across ${inferred.length} ${inferred.length === 1 ? 'repo' : 'repos'}`,
+    inlinePreview,
+    repos: inferred,
+  };
+}
+
+export function summarizeFindings(
+  detail: SecurityScanDetail | null,
+  showSuppressed: boolean,
+  relevanceFilter: SecurityRelevanceFilter,
+): FindingsSummary {
+  const bySeverity: SecuritySeverityCounts = { critical: 0, high: 0, medium: 0, low: 0, unknown: 0 };
+  const engineCounts = new Map<string, number>();
+  const repoCounts = new Map<string, number>();
+  let actionableCount = 0;
+  let mitigatedCount = 0;
+  let lowConfidenceCount = 0;
+  let unreachableCount = 0;
+  let total = 0;
+
+  if (detail) {
+    for (let i = 0; i < detail.scan.engines.length; i += 1) {
+      const name = detail.scan.engines[i].name;
+      if (name && !engineCounts.has(name)) engineCounts.set(name, 0);
+    }
+    const suppressions = detail.annotations.suppressions ?? {};
+    for (let i = 0; i < detail.findings.length; i += 1) {
+      const finding = detail.findings[i];
+      if (!showSuppressed && suppressions[finding.fingerprint]) continue;
+      const rel = findingRelevance(finding);
+      if (rel === 'runtime_mitigated') mitigatedCount += 1;
+      else if (rel === 'low_confidence') lowConfidenceCount += 1;
+      else if (rel === 'unreachable') unreachableCount += 1;
+      else actionableCount += 1;
+
+      if (finding.root) {
+        repoCounts.set(finding.root, (repoCounts.get(finding.root) ?? 0) + 1);
+      }
+      if (!engineCounts.has(finding.engine)) engineCounts.set(finding.engine, 0);
+
+      if (matchesRelevance(finding, relevanceFilter)) {
+        total += 1;
+        bySeverity[finding.severity] = (bySeverity[finding.severity] ?? 0) + 1;
+        engineCounts.set(finding.engine, (engineCounts.get(finding.engine) ?? 0) + 1);
+      }
+    }
+  }
+
+  const byEngine: EngineCount[] = [...engineCounts.entries()]
+    .map(([engine, count]) => ({ engine, label: engineLabel(engine), count }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+
+  const uniqueRepos: RepoCount[] = [...repoCounts.entries()]
+    .map(([path, count]) => ({ path, name: repoDisplayName(path), count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+  return {
+    total,
+    actionableCount,
+    mitigatedCount,
+    lowConfidenceCount,
+    unreachableCount,
+    hiddenByRelevanceCount: relevanceFilter === 'actionable' ? mitigatedCount + lowConfidenceCount + unreachableCount : 0,
+    bySeverity,
+    byEngine,
+    uniqueEngines: byEngine.map((e) => e.engine),
+    uniqueRepos,
+  };
+}
+
+function groupKeyFor(finding: SecurityFinding, groupBy: SecurityGroupBy): { key: string; label: string } {
+  switch (groupBy) {
+    case 'flat':
+      return {
+        key: finding.fingerprint,
+        label: finding.cve_ids?.[0] || finding.rule,
+      };
+    case 'cve': {
+      const cve = finding.cve_ids?.[0];
+      if (cve) return { key: `cve::${cve}`, label: cve };
+      return { key: `nocve::${finding.check}::${finding.rule}`, label: finding.rule };
+    }
+    case 'cwe': {
+      const cwe = finding.cwe_ids?.[0];
+      return cwe
+        ? { key: `cwe::${cwe}`, label: cwe }
+        : { key: 'cwe::none', label: 'Uncategorized (No CWE)' };
+    }
+    case 'package': {
+      if (finding.package_name) {
+        return { key: `pkg::${finding.package_name}`, label: finding.package_name };
+      }
+      return {
+        key: `nonpkg::${finding.check}::${finding.engine}`,
+        label: `${checkLabel(finding.check)} (${engineLabel(finding.engine)})`,
+      };
+    }
+    case 'repo': {
+      if (finding.root) {
+        return { key: `repo::${finding.root}`, label: repoDisplayName(finding.root) };
+      }
+      return { key: 'repo::external', label: 'External / DAST' };
+    }
+    case 'issue':
+    default: {
+      const key = `${finding.check}::${finding.rule}::${finding.package_name ?? ''}`;
+      const label = finding.cve_ids?.[0] || finding.rule;
+      return { key, label };
+    }
+  }
+}
+
+function compareFinding(a: SecurityFinding, b: SecurityFinding): number {
+  const sevDiff = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+  if (sevDiff !== 0) return sevDiff;
+  const relDiff = RELEVANCE_RANK[findingRelevance(a)] - RELEVANCE_RANK[findingRelevance(b)];
+  if (relDiff !== 0) return relDiff;
+  const repoDiff = repoDisplayName(a.root).localeCompare(repoDisplayName(b.root));
+  if (repoDiff !== 0) return repoDiff;
+  const pathDiff = a.path.localeCompare(b.path);
+  if (pathDiff !== 0) return pathDiff;
+  return (a.line ?? 0) - (b.line ?? 0);
+}
+
+export function groupFindings(
+  findings: readonly SecurityFinding[],
+  groupBy: SecurityGroupBy,
+): SecurityFindingGroupModel[] {
+  const buckets = new Map<string, { label: string; items: SecurityFinding[] }>();
+  for (let i = 0; i < findings.length; i += 1) {
+    const finding = findings[i];
+    const { key, label } = groupKeyFor(finding, groupBy);
+    const existing = buckets.get(key);
+    if (existing) existing.items.push(finding);
+    else buckets.set(key, { label, items: [finding] });
+  }
+
+  const groups: SecurityFindingGroupModel[] = [];
+  for (const [key, bucket] of buckets) {
+    const sorted = [...bucket.items].sort(compareFinding);
+    const lead = sorted[0];
+
+    let bestSeverity: SecuritySeverity = lead.severity;
+    let bestOriginal: SecuritySeverity | null = lead.original_severity ?? null;
+    let bestRelevance: SecurityFindingRelevance = findingRelevance(lead);
+    let mitigationReason: string | null = lead.mitigation_reason ?? null;
+    const cveSet = new Set<string>();
+    const cweSet = new Set<string>();
+    const engineSet = new Set<string>();
+    const checkSet = new Set<SecurityCheck>();
+    const refSet = new Set<string>();
+    const repoMap = new Map<string, number>();
+
+    for (let i = 0; i < sorted.length; i += 1) {
+      const f = sorted[i];
+      if (SEVERITY_RANK[f.severity] < SEVERITY_RANK[bestSeverity]) bestSeverity = f.severity;
+      if (f.original_severity && (!bestOriginal || SEVERITY_RANK[f.original_severity] < SEVERITY_RANK[bestOriginal])) {
+        bestOriginal = f.original_severity;
+      }
+      const rel = findingRelevance(f);
+      if (RELEVANCE_RANK[rel] < RELEVANCE_RANK[bestRelevance]) bestRelevance = rel;
+      if (!mitigationReason && f.mitigation_reason) mitigationReason = f.mitigation_reason;
+      for (const cve of f.cve_ids ?? []) cveSet.add(cve);
+      for (const cwe of f.cwe_ids ?? []) cweSet.add(cwe);
+      if (f.engine) engineSet.add(f.engine);
+      checkSet.add(f.check);
+      for (const url of safeExternalUrls(f.references)) refSet.add(url);
+      if (f.root) repoMap.set(f.root, (repoMap.get(f.root) ?? 0) + 1);
+    }
+
+    const repos: RepoCount[] = [...repoMap.entries()]
+      .map(([path, count]) => ({ path, name: repoDisplayName(path), count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+    let repoSummary = '';
+    if (sorted.length === 1) {
+      const loc = lead.check === 'dast'
+        ? lead.path
+        : `${lead.path}${lead.line ? `:${lead.line}` : ''}`;
+      repoSummary = lead.root ? `${repoDisplayName(lead.root)} · ${loc}` : loc;
+    } else if (repos.length > 1) {
+      repoSummary = `Found in ${formatRepoListSummary(repos.map((r) => r.name), 2)} (${repos.length} repos, ${sorted.length} locations)`;
+    } else if (repos.length === 1) {
+      repoSummary = `Found in ${repos[0].name} (${sorted.length} locations)`;
+    } else {
+      repoSummary = `${sorted.length} locations`;
+    }
+
+    const packageName = groupBy === 'package'
+      ? (lead.package_name ?? null)
+      : (sorted.every((f) => f.package_name === lead.package_name) ? (lead.package_name ?? null) : null);
+
+    const installedVersion = packageName
+      ? (sorted.find((f) => f.installed_version)?.installed_version ?? null)
+      : null;
+    const fixedVersion = packageName
+      ? (sorted.find((f) => f.fixed_version)?.fixed_version ?? null)
+      : null;
+
+    const title = bucket.label;
+    const rawSubtitle = groupBy === 'repo'
+      ? `${sorted.length} ${sorted.length === 1 ? 'finding' : 'findings'}`
+      : groupBy === 'cwe' || groupBy === 'package'
+        ? `${sorted.length} ${sorted.length === 1 ? 'finding' : 'findings'} · ${lead.title || lead.rule}`
+        : (lead.title && lead.title !== title ? lead.title : '');
+
+    groups.push({
+      key,
+      groupBy,
+      title,
+      subtitle: rawSubtitle,
+      severity: bestSeverity,
+      originalSeverity: bestOriginal,
+      relevance: bestRelevance,
+      mitigationReason,
+      cveIds: [...cveSet],
+      cweIds: [...cweSet],
+      packageName,
+      installedVersion,
+      fixedVersion,
+      engines: [...engineSet],
+      checks: [...checkSet],
+      description: lead.description || lead.title || '',
+      fix: sorted.find((f) => f.fix)?.fix ?? '',
+      references: [...refSet],
+      findings: sorted,
+      repos,
+      repoSummary,
+    });
+  }
+
+  groups.sort((a, b) => {
+    const sevDiff = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+    if (sevDiff !== 0) return sevDiff;
+    const relDiff = RELEVANCE_RANK[a.relevance] - RELEVANCE_RANK[b.relevance];
+    if (relDiff !== 0) return relDiff;
+    if (b.findings.length !== a.findings.length) return b.findings.length - a.findings.length;
+    return a.title.localeCompare(b.title);
+  });
+
+  return groups;
+}

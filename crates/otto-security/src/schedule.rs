@@ -275,7 +275,7 @@ mod tests {
             assert_eq!(user.id, owner.id);
             count.fetch_add(1, Ordering::Relaxed);
             let pool = &pool;
-            async move { store::insert(pool, &project, crate::ScanTrigger::Manual).await }
+            async move { store::insert(pool, &project, crate::ScanTrigger::Manual, &[]).await }
         };
         tick(&pool, now, dispatch).await.unwrap();
         tick(&pool, now, dispatch).await.unwrap();

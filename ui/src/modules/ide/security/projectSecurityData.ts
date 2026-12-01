@@ -22,7 +22,21 @@ export function latestFileScan(scans: SecurityScanSummary[]): SecurityScanSummar
 }
 
 export function scanDetailChanged(previous: SecurityScanSummary | undefined, next: SecurityScanSummary | undefined): boolean {
-  return previous?.id !== next?.id || previous?.status !== next?.status || previous?.finished_at !== next?.finished_at;
+  if (previous?.id !== next?.id || previous?.status !== next?.status || previous?.finished_at !== next?.finished_at) {
+    return true;
+  }
+  if ((previous?.count ?? 0) !== (next?.count ?? 0)) return true;
+  const prevP = previous?.progress;
+  const nextP = next?.progress;
+  if (!prevP && !nextP) return false;
+  if (!prevP || !nextP) return true;
+  return prevP.stage !== nextP.stage
+    || prevP.completed_steps !== nextP.completed_steps
+    || prevP.total_steps !== nextP.total_steps
+    || prevP.roots_completed !== nextP.roots_completed
+    || prevP.findings_so_far !== nextP.findings_so_far
+    || prevP.message !== nextP.message
+    || prevP.elapsed_ms !== nextP.elapsed_ms;
 }
 
 export async function latestSecurityDiagnostics(id: string, signal: AbortSignal): Promise<IdeDiagnostic[]> {

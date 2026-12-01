@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use otto_core::{Error, Result};
@@ -11,15 +11,25 @@ use tokio_util::sync::CancellationToken;
 use crate::download::{io_error, upstream};
 use crate::engine::{fresh, read_json, write_json, BASE_EXCLUDED_DIRS};
 use crate::incremental::Selection;
-use crate::report::{relative_path, text, MAX_FINDINGS};
-use crate::{Check, Finding, ScanSettings, Severity};
+use crate::report::{
+    extract_cve_ids, extract_cwe_ids, relative_path, sanitize_references, text, MAX_REFERENCES,
+};
+use crate::{Check, Finding, FindingRelevance, ScanSettings, Severity};
 
 const REGISTRY: &str = "https://semgrep.dev/c/p/default";
+const SECONDARY_REGISTRIES: &[&str] = &[
+    "https://semgrep.dev/c/p/owasp-top-ten",
+    "https://semgrep.dev/c/p/golang",
+];
+const MAX_PACK_BYTES: usize = 8 * 1024 * 1024;
+const RULES_SCHEMA_VERSION: u8 = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Rules {
     pub(crate) digest: String,
     checked_at: String,
+    #[serde(default)]
+    schema_version: u8,
     config: Value,
     descriptions: BTreeMap<String, Description>,
 }
@@ -28,6 +38,43 @@ pub(crate) struct Rules {
 struct Description {
     message: String,
     fix: String,
+    #[serde(default)]
+    cwe: Vec<String>,
+    #[serde(default)]
+    references: Vec<String>,
+    #[serde(default)]
+    low_confidence: bool,
+}
+
+fn value_strings(value: &Value) -> Vec<&str> {
+    match value {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+async fn fetch_pack(client: &Client, url: &str) -> Result<Vec<u8>> {
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| upstream("The community security rules could not be downloaded."))?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| upstream("Security rule download failed."))?
+    {
+        if bytes.len() + chunk.len() > MAX_PACK_BYTES {
+            return Err(upstream(
+                "The community security rules exceeded their size cap.",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 pub(crate) async fn refresh_rules(
@@ -37,33 +84,28 @@ pub(crate) async fn refresh_rules(
 ) -> Result<Rules> {
     let path = dir.join("community-rules.json");
     let current: Option<Rules> = read_json(&path).await;
-    if current
-        .as_ref()
-        .is_some_and(|rules| fresh(&rules.checked_at, 24))
-    {
+    if current.as_ref().is_some_and(|rules| {
+        rules.schema_version >= RULES_SCHEMA_VERSION && fresh(&rules.checked_at, 24)
+    }) {
         return Ok(current.expect("cached rules"));
     }
     let fetch = async {
-        let mut response = client
-            .get(REGISTRY)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| upstream("The community security rules could not be downloaded."))?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| upstream("Security rule download failed."))?
-        {
-            if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
-                return Err(upstream(
-                    "The community security rules exceeded their size cap.",
-                ));
+        let primary = fetch_pack(client, REGISTRY).await?;
+        let mut packs = Vec::with_capacity(1 + SECONDARY_REGISTRIES.len());
+        packs.push(primary);
+        for &url in SECONDARY_REGISTRIES {
+            match fetch_pack(client, url).await {
+                Ok(bytes) => packs.push(bytes),
+                Err(error) => {
+                    tracing::warn!(
+                        url,
+                        %error,
+                        "secondary security rule pack unavailable; continuing with primary pack"
+                    );
+                }
             }
-            bytes.extend_from_slice(&chunk);
         }
-        tokio::task::spawn_blocking(move || compile_rules(&bytes))
+        tokio::task::spawn_blocking(move || compile_rules_multi(&packs))
             .await
             .map_err(|_| Error::Internal("security rules worker stopped".into()))?
     };
@@ -81,72 +123,122 @@ pub(crate) async fn refresh_rules(
     }
 }
 
+#[cfg(test)]
 fn compile_rules(bytes: &[u8]) -> Result<Rules> {
+    compile_rules_multi(&[bytes.to_vec()])
+}
+
+fn retain_security_rule(rule: &Value) -> bool {
+    let category = rule["metadata"]["category"].as_str();
+    category == Some("security")
+        && rule["languages"].as_array().is_some_and(|languages| {
+            languages.iter().any(|lang| {
+                matches!(
+                    lang.as_str(),
+                    Some(
+                        "c" | "cpp"
+                            | "csharp"
+                            | "C#"
+                            | "java"
+                            | "javascript"
+                            | "typescript"
+                            | "go"
+                            | "golang"
+                            | "python"
+                            | "rust"
+                            | "kotlin"
+                            | "kt"
+                            | "js"
+                            | "ts"
+                    )
+                )
+            })
+        })
+}
+
+fn compile_rules_multi(packs: &[Vec<u8>]) -> Result<Rules> {
     #[cfg(target_os = "macos")]
     let _background = crate::download::BackgroundThread::enter();
 
-    let pack: Value = serde_yaml::from_slice(bytes)
+    let primary_bytes = packs
+        .first()
+        .ok_or_else(|| upstream("No community security rules were returned."))?;
+    let primary_pack: Value = serde_yaml::from_slice(primary_bytes)
         .map_err(|_| upstream("The community security rules were unreadable."))?;
-    let rules = pack["rules"]
+    let primary_rules = primary_pack["rules"]
         .as_array()
         .ok_or_else(|| upstream("No community security rules were returned."))?;
-    let mut retained: Vec<_> = rules
-        .iter()
-        .filter(|rule| {
-            let category = rule["metadata"]["category"].as_str();
-            let confidence = rule["metadata"]["confidence"].as_str().unwrap_or_default();
-            category == Some("security")
-                && rule["languages"].as_array().is_some_and(|languages| {
-                    languages.iter().any(|lang| {
-                        if matches!(lang.as_str(), Some("c" | "cpp")) {
-                            return !confidence.eq_ignore_ascii_case("low");
-                        }
-                        confidence.eq_ignore_ascii_case("high")
-                            && matches!(
-                                lang.as_str(),
-                                Some(
-                                    "c" | "cpp"
-                                        | "csharp"
-                                        | "C#"
-                                        | "java"
-                                        | "javascript"
-                                        | "typescript"
-                                        | "go"
-                                        | "golang"
-                                        | "python"
-                                        | "rust"
-                                        | "kotlin"
-                                        | "kt"
-                                        | "js"
-                                        | "ts"
-                                )
-                            )
-                    })
-                })
-        })
-        .cloned()
-        .collect();
+
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut retained: Vec<Value> = Vec::new();
+    let mut push_rules = |rules: &[Value]| {
+        for rule in rules {
+            if !retain_security_rule(rule) {
+                continue;
+            }
+            let Some(id) = rule["id"].as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            if seen_ids.insert(id.to_owned()) {
+                retained.push(rule.clone());
+            }
+        }
+    };
+
+    push_rules(primary_rules);
+
+    for (idx, secondary_bytes) in packs.iter().skip(1).enumerate() {
+        match serde_yaml::from_slice::<Value>(secondary_bytes) {
+            Ok(pack) => {
+                if let Some(rules) = pack["rules"].as_array() {
+                    push_rules(rules);
+                } else {
+                    tracing::warn!(
+                        pack_index = idx + 1,
+                        "secondary security rule pack had no rules array; skipping"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    pack_index = idx + 1,
+                    %error,
+                    "secondary security rule pack could not be parsed; skipping"
+                );
+            }
+        }
+    }
+
     if retained.is_empty() {
         return Err(upstream(
             "No matching community security rules were returned.",
         ));
     }
-    retained.push(json!({
-        "id": "otto.zig.runtime-safety-disabled",
-        "languages": ["generic"],
-        "severity": "WARNING",
-        "message": "This Zig code explicitly disables runtime safety checks.",
-        "paths": {"include": ["*.zig"]},
-        "pattern": "@setRuntimeSafety(false)"
-    }));
-    retained.push(json!({
-        "id": "otto.cpp.unbounded-input",
-        "languages": ["cpp"],
-        "severity": "ERROR",
-        "message": "gets reads unchecked input into a fixed-size buffer.",
-        "pattern-either": [{"pattern": "gets(...)"}, {"pattern": "std::gets(...)"}],
-        "fix": "Use std::getline for strings or a bounded input API."
-    }));
+    let builtins = [
+        json!({
+            "id": "otto.zig.runtime-safety-disabled",
+            "languages": ["generic"],
+            "severity": "WARNING",
+            "message": "This Zig code explicitly disables runtime safety checks.",
+            "paths": {"include": ["*.zig"]},
+            "pattern": "@setRuntimeSafety(false)"
+        }),
+        json!({
+            "id": "otto.cpp.unbounded-input",
+            "languages": ["cpp"],
+            "severity": "ERROR",
+            "message": "gets reads unchecked input into a fixed-size buffer.",
+            "pattern-either": [{"pattern": "gets(...)"}, {"pattern": "std::gets(...)"}],
+            "fix": "Use std::getline for strings or a bounded input API."
+        }),
+    ];
+    for rule in builtins {
+        if let Some(id) = rule["id"].as_str() {
+            if seen_ids.insert(id.to_owned()) {
+                retained.push(rule);
+            }
+        }
+    }
     let mut descriptions = BTreeMap::new();
     for rule in &mut retained {
         if let Some(obj) = rule.as_object_mut() {
@@ -155,6 +247,13 @@ fn compile_rules(bytes: &[u8]) -> Result<Rules> {
             obj.remove("options");
         }
         if let Some(id) = rule["id"].as_str() {
+            let cwe_raw = value_strings(&rule["metadata"]["cwe"]);
+            let cwe = extract_cwe_ids(&cwe_raw);
+            let ref_raw = value_strings(&rule["metadata"]["references"]);
+            let references = sanitize_references(ref_raw, MAX_REFERENCES);
+            let low_confidence = rule["metadata"]["confidence"]
+                .as_str()
+                .is_some_and(|c| c.eq_ignore_ascii_case("low"));
             descriptions.insert(
                 id.to_owned(),
                 Description {
@@ -170,6 +269,9 @@ fn compile_rules(bytes: &[u8]) -> Result<Rules> {
                             .unwrap_or("Review the matched line and follow the rule guidance."),
                         600,
                     ),
+                    cwe,
+                    references,
+                    low_confidence,
                 },
             );
         }
@@ -178,6 +280,7 @@ fn compile_rules(bytes: &[u8]) -> Result<Rules> {
     Ok(Rules {
         digest: hex::encode(Sha256::digest(crate::store::encode(&config)?.as_bytes())),
         checked_at: crate::store::now(),
+        schema_version: RULES_SCHEMA_VERSION,
         config,
         descriptions,
     })
@@ -189,6 +292,7 @@ pub(crate) async fn args(
     output: &Path,
     rules: &Rules,
     settings: &ScanSettings,
+    excludes: &[String],
     selection: &Selection,
 ) -> Result<Vec<String>> {
     let config = output.join("rules.json");
@@ -214,7 +318,7 @@ pub(crate) async fn args(
     for excluded in BASE_EXCLUDED_DIRS
         .iter()
         .map(|s| s.to_string())
-        .chain(settings.excludes.iter().cloned())
+        .chain(excludes.iter().cloned())
     {
         args.push(format!("--exclude={excluded}"));
     }
@@ -231,11 +335,6 @@ pub(crate) fn parse(bytes: &[u8], root: &Path, rules: &Rules) -> Result<Vec<Find
     let matches = report["results"]
         .as_array()
         .ok_or_else(|| Error::internal_public("Opengrep did not return findings."))?;
-    if matches.len() > MAX_FINDINGS {
-        return Err(Error::internal_public(
-            "This scan produced too many findings. Narrow its scope and retry.",
-        ));
-    }
     Ok(matches
         .iter()
         .filter_map(|item| {
@@ -249,11 +348,13 @@ pub(crate) fn parse(bytes: &[u8], root: &Path, rules: &Rules) -> Result<Vec<Find
                 _ => Severity::Unknown,
             };
             let line = item["start"]["line"].as_u64().filter(|line| *line > 0);
+            let end_line = item["end"]["line"].as_u64().filter(|line| *line > 0);
             let root = root.to_string_lossy().into_owned();
             let identity = format!(
                 "opengrep\\0{root}\\0{path}\\0{rule}\\0{line:?}\\0{}",
                 item["start"]["col"]
             );
+            let cve_ids = extract_cve_ids(&[rule, &description.message]);
             Some(Finding {
                 fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),
                 engine: "opengrep".into(),
@@ -262,10 +363,22 @@ pub(crate) fn parse(bytes: &[u8], root: &Path, rules: &Rules) -> Result<Vec<Find
                 root,
                 path,
                 line,
+                end_line,
                 rule: rule.into(),
                 title: text(&description.message, 240),
                 description: description.message.clone(),
                 fix: description.fix.clone(),
+                cve_ids,
+                cwe_ids: description.cwe.clone(),
+                package_name: None,
+                installed_version: None,
+                fixed_version: None,
+                references: description.references.clone(),
+                original_severity: None,
+                relevance: description
+                    .low_confidence
+                    .then_some(FindingRelevance::LowConfidence),
+                mitigation_reason: None,
             })
         })
         .collect())
@@ -278,18 +391,45 @@ mod tests {
     #[test]
     fn compiled_rules_remove_options_and_findings_use_only_static_descriptions() {
         let pack = json!({"rules": [
-            {"id":"known", "languages":["rust"], "metadata":{"category":"security","confidence":"HIGH"},
+            {"id":"known", "languages":["rust"], "metadata":{
+                "category":"security",
+                "confidence":"HIGH",
+                "cwe": "CWE-89: Improper Neutralization of Special Elements used in an SQL Command",
+                "references": ["https://owasp.org/www-community/attacks/SQL_Injection", "javascript:alert(1)"]
+            },
                 "message":"Static guidance", "fix":"Static fix", "options":{"interfile":true}},
-            {"id":"style", "languages":["rust"], "metadata":{"category":"style","confidence":"HIGH"}}
+            {"id":"multi-cwe", "languages":["go"], "metadata":{
+                "category":"security",
+                "confidence":"MEDIUM",
+                "cwe": ["CWE-22: Path Traversal", "CWE-73"],
+                "references": "https://cwe.mitre.org/data/definitions/22.html"
+            },
+                "message":"Path traversal risk"},
+            {"id":"low-conf", "languages":["go"], "metadata":{
+                "category":"security",
+                "confidence":"LOW",
+                "cwe": "CWE-200"
+            },
+                "message":"Possible info leak"},
+            {"id":"style", "languages":["rust"], "metadata":{"category":"style","confidence":"HIGH"}},
+            {"id":"bp", "languages":["go"], "metadata":{"category":"best-practice","confidence":"HIGH"}}
         ]});
         let rules = compile_rules(&serde_json::to_vec(&pack).unwrap()).unwrap();
+        assert_eq!(rules.schema_version, RULES_SCHEMA_VERSION);
         let selected = rules.config["rules"].as_array().unwrap();
         assert!(selected.iter().all(|rule| rule.get("options").is_none()));
         assert!(!rules.descriptions.contains_key("style"));
+        assert!(!rules.descriptions.contains_key("bp"));
+        assert!(rules.descriptions.contains_key("multi-cwe"));
+        assert!(rules.descriptions["low-conf"].low_confidence);
 
         let report = json!({"results":[
-            {"check_id":"known", "path":"src/lib.rs", "start":{"line":4,"col":2},
+            {"check_id":"known", "path":"src/lib.rs", "start":{"line":4,"col":2}, "end":{"line":9,"col":10},
                 "extra":{"message":"Matched input", "fix":"Matched replacement", "severity":"ERROR"}},
+            {"check_id":"multi-cwe", "path":"pkg/fs.go", "start":{"line":12,"col":1}, "end":{"line":15,"col":5},
+                "extra":{"severity":"WARNING"}},
+            {"check_id":"low-conf", "path":"pkg/info.go", "start":{"line":20,"col":1},
+                "extra":{"severity":"INFO"}},
             {"check_id":"style", "path":"src/lib.rs"},
             {"check_id":"known", "path":"../outside.rs"}
         ]});
@@ -299,10 +439,79 @@ mod tests {
             &rules,
         )
         .unwrap();
-        assert_eq!(findings.len(), 1);
+        assert_eq!(findings.len(), 3);
         assert_eq!(findings[0].line, Some(4));
+        assert_eq!(findings[0].end_line, Some(9));
         assert_eq!(findings[0].severity, Severity::High);
         assert_eq!(findings[0].description, "Static guidance");
         assert_eq!(findings[0].fix, "Static fix");
+        assert_eq!(findings[0].cwe_ids, vec!["CWE-89"]);
+        assert_eq!(findings[0].relevance, None);
+        assert_eq!(
+            findings[0].references,
+            vec!["https://owasp.org/www-community/attacks/SQL_Injection"]
+        );
+        assert_eq!(findings[1].cwe_ids, vec!["CWE-22", "CWE-73"]);
+        assert_eq!(findings[1].relevance, None);
+        assert_eq!(
+            findings[1].references,
+            vec!["https://cwe.mitre.org/data/definitions/22.html"]
+        );
+        assert_eq!(findings[2].cwe_ids, vec!["CWE-200"]);
+        assert_eq!(findings[2].relevance, Some(FindingRelevance::LowConfidence));
+    }
+
+    #[test]
+    fn legacy_cached_rules_without_cwe_or_references_deserialize_cleanly() {
+        let legacy = json!({
+            "digest": "abc",
+            "checked_at": "2026-01-01T00:00:00Z",
+            "config": {"rules": []},
+            "descriptions": {
+                "r1": {"message": "Old msg", "fix": "Old fix"}
+            }
+        });
+        let parsed: Rules = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.schema_version, 0);
+        assert!(parsed.descriptions["r1"].cwe.is_empty());
+        assert!(parsed.descriptions["r1"].references.is_empty());
+        assert!(!parsed.descriptions["r1"].low_confidence);
+    }
+
+    #[test]
+    fn multi_pack_merges_deduplicates_and_tolerates_malformed_secondary_packs() {
+        let primary = serde_json::to_vec(&json!({"rules": [
+            {"id": "shared.sql", "languages": ["go"], "metadata": {"category": "security"}, "message": "Primary SQL msg"},
+            {"id": "default.only", "languages": ["rust"], "metadata": {"category": "security"}, "message": "Default rule"}
+        ]}))
+        .unwrap();
+        let owasp = serde_json::to_vec(&json!({"rules": [
+            {"id": "shared.sql", "languages": ["go"], "metadata": {"category": "security"}, "message": "Duplicate SQL msg"},
+            {"id": "owasp.ssrf", "languages": ["typescript"], "metadata": {"category": "security", "cwe": "CWE-918"}, "message": "SSRF risk"}
+        ]}))
+        .unwrap();
+        let golang = serde_json::to_vec(&json!({"rules": [
+            {"id": "go.crypto.md5", "languages": ["go"], "metadata": {"category": "security", "cwe": "CWE-327"}, "message": "Weak MD5 hash"},
+            {"id": "go.style.skip", "languages": ["go"], "metadata": {"category": "style"}, "message": "Style only"}
+        ]}))
+        .unwrap();
+        let broken = b":::not valid yaml::: [".to_vec();
+
+        let rules = compile_rules_multi(&[primary, broken, owasp, golang]).unwrap();
+        assert_eq!(rules.schema_version, 3);
+        assert_eq!(rules.descriptions["shared.sql"].message, "Primary SQL msg");
+        assert!(rules.descriptions.contains_key("default.only"));
+        assert!(rules.descriptions.contains_key("owasp.ssrf"));
+        assert!(rules.descriptions.contains_key("go.crypto.md5"));
+        assert!(!rules.descriptions.contains_key("go.style.skip"));
+        // Verify no duplicate rule IDs in compiled config array.
+        let ids: Vec<&str> = rules.config["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        let unique: HashSet<&str> = ids.iter().copied().collect();
+        assert_eq!(ids.len(), unique.len());
     }
 }

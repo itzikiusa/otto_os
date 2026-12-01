@@ -391,21 +391,31 @@
   // id left in the URL must not hold the page on "restoring" for good.
   let deepTried = $state('');
   let deepSeq = 0;
-  $effect(() => { const id = deepId; if (connsSettled && id) untrack(() => startDeep(id)); });
+  let syncedId = '';
+  $effect(() => {
+    const id = deepId;
+    if (!connsSettled || !id) return;
+    untrack(() => {
+      if (syncedId === id) { syncedId = ''; deepTried = id; return; }
+      startDeep(id);
+    });
+  });
   /** Only the latest open counts: an older, slower one (A → B → A) neither opens nor claims the link. */
   function startDeep(id: string): void {
     const seq = ++deepSeq;
     deepTried = '';
     void openDeep(id, () => seq === deepSeq).finally(() => { if (seq === deepSeq && id === deepId) deepTried = id; });
   }
-  // …and the URL follows the open connection (a tab switch), so a reload or
-  // a copied link comes back to it, not to the one the page was opened on.
+  // …and the URL follows the open connection (DB, SSH or Kafka tab switch), so
+  // a reload, module resume, or copied link comes back to the active pane.
   $effect(() => {
-    const id = database.activePane === null ? database.selectedConnId : null;
+    const id = database.activePane !== null ? database.activePane.id : database.selectedConnId;
     if (!id || !isPage || !connsSettled || id === deepId || (deepId && deepTried !== deepId)) return;
-    untrack(() => router.replace(`database/${id}`));
+    untrack(() => { syncedId = id; router.replace(`database/${id}`); });
   });
   async function openDeep(id: string, latest: () => boolean): Promise<void> {
+    if (database.activePane?.kind === 'ssh' && database.activePane.id === id && database.sshTabs.some((t) => t.connId === id)) return;
+    if (database.activePane?.kind === 'kafka' && database.activePane.id === id && brokers.openClusters.some((c) => c.id === id)) return;
     if (database.connections.some((c) => c.id === id)) {
       connectionList.stampOpened(id);
       await database.openConnection(id);

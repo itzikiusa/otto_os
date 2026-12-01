@@ -24,6 +24,7 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { canonicalProductTab } from './chatActions';
   import { nextStoryAfterDelete } from './storySelection';
+  import { productRouteFor, shouldResetProductTab, syncProductWorkspace } from './productPageState';
   import ProductModeTabs, { type ProductMode } from '../../lib/components/ProductModeTabs.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -240,6 +241,9 @@
       return;
     }
     await product.changeView(mode);
+    if (product.view !== mode) return;
+    const want = productRouteFor(mode, product.selectedId);
+    if (router.parts.join('/') !== want) router.replace(want);
   }
 
   // ── Mobile (≤640px) push navigation ───────────────────────────────────────
@@ -303,13 +307,12 @@
     }
   });
 
-  // Reload stories whenever the workspace changes (mirrors DatabasePage pattern).
+  // Reload stories on workspace change; only teardown when switching workspaces.
   $effect(() => {
-    if (ws.currentId && canProduct) {
-      // A workspace switch leaves no artifact open: release the arena's cached
-      // blob URLs / editor bases before the new list loads.
+    const wid = ws.currentId;
+    if (wid && canProduct) {
       untrack(() => {
-        product.teardown();
+        if (syncProductWorkspace(wid)) product.teardown();
         void loadStories();
       });
     }
@@ -340,22 +343,24 @@
   // the URL always names the open story. Opening still goes through
   // `openStory` (the store's draft guard decides); `routePending` holds the
   // write-back while a routed open is in flight so it can't clobber the link.
-  let routePending = $state<string | null>(null);
+  let routePending = $state<string | null>(
+    untrack(() => (router.parts[0] === 'product' && router.parts[1] && router.parts[1] !== 'design' ? router.parts[1] : null)),
+  );
+  function switchRouteView(next: 'stories' | 'learnings'): void {
+    if (product.view === next) { routePending = null; return; }
+    routePending = next;
+    void product.changeView(next).finally(() => { if (routePending === next) routePending = null; });
+  }
   $effect(() => {
     const [mod, storyId] = router.parts;
-    if (mod === 'product' && (storyId === 'design' || storyId === 'learnings')) {
-      untrack(() => {
-        if (storyId === 'design') router.replace('design');
-        else { void product.changeView('learnings'); router.replace('product'); }
-      });
-      return;
-    }
-    // Workspace initialization clears selection; follow its reset before opening
-    // a deep link, including when the workspace arrives after this page mounts.
+    if (mod === 'product' && storyId === 'design') { untrack(() => { routePending = null; router.replace('design'); }); return; }
+    if (mod === 'product' && storyId === 'learnings') { untrack(() => switchRouteView('learnings')); return; }
     const workspaceId = ws.currentId;
-    if (!canProduct || !workspaceId || mod !== 'product' || !storyId) return;
+    if (!canProduct || !workspaceId || mod !== 'product') return;
+    if (!storyId) { untrack(() => switchRouteView('stories')); return; }
     untrack(() => {
-      if (storyId === product.selectedId && product.view === 'stories') return;
+      if (storyId === product.selectedId && product.view === 'stories') { routePending = null; return; }
+      const prevSelectedId = product.selectedId;
       routePending = storyId;
       void (async () => {
         try {
@@ -364,21 +369,16 @@
           await openStory(storyId);
           if (product.selectedId !== storyId) return;
           rememberSelection('product', storyId);
-          product.tab = 'overview';
+          if (shouldResetProductTab(prevSelectedId, storyId)) product.tab = 'overview';
           mobileSection = 'content';
-        } finally {
-          if (routePending === storyId) routePending = null;
-        }
+        } finally { if (routePending === storyId) routePending = null; }
       })();
     });
   });
   $effect(() => {
-    const id = product.view === 'stories' ? product.selectedId : null;
-    if (!canProduct || !ws.currentId || routePending || router.module !== 'product' || router.parts[1] === 'design' || router.parts[1] === 'learnings') return;
-    const want = id ? `product/${id}` : 'product';
-    untrack(() => {
-      if (router.parts.join('/') !== want) router.replace(want);
-    });
+    const want = productRouteFor(product.view, product.selectedId);
+    if (!canProduct || !ws.currentId || routePending || router.module !== 'product' || router.parts[1] === 'design') return;
+    untrack(() => { if (router.parts.join('/') !== want) router.replace(want); });
   });
 
   // ⌘K: the page's verbs.
@@ -503,12 +503,11 @@
   }
 
   async function selectStory(s: ProductStory): Promise<void> {
+    const prevSelectedId = product.selectedId;
     await openStory(s.id);
     if (product.selectedId !== s.id) return;
     rememberSelection('product', s.id);
-    // Reset to overview whenever a new story is selected.
-    product.tab = 'overview';
-    // On mobile, switch to the content panel so the picked story is visible.
+    if (shouldResetProductTab(prevSelectedId, s.id)) product.tab = 'overview';
     mobileSection = 'content';
   }
 

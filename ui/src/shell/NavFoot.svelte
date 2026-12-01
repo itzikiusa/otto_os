@@ -53,7 +53,7 @@
         class="foot-btn"
         class:on={router.module === 'walkthroughs'}
         aria-current={router.module === 'walkthroughs' ? 'page' : undefined}
-        onclick={() => router.go('walkthroughs')}
+        onclick={() => router.openModule('walkthroughs')}
         title="Help"
         aria-label="Help"
       >
@@ -66,7 +66,7 @@
         class="foot-btn"
         class:on={router.module === 'settings'}
         aria-current={router.module === 'settings' ? 'page' : undefined}
-        onclick={() => router.go('settings/appearance')}
+        onclick={() => router.openModule('settings')}
         title="Settings"
         aria-label="Settings"
         aria-keyshortcuts="Meta+,"

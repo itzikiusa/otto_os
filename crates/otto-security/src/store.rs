@@ -5,7 +5,7 @@ use serde::{de::DeserializeOwned, Serialize};
 
 use crate::{
     EngineNote, EngineRun, Finding, ProjectScans, ScanDetail, ScanSettings, ScanStatus,
-    ScanSummary, ScanTrigger,
+    ScanSummary, ScanTrigger, SeverityCounts,
 };
 
 /// What a finished scan job produced: engine runs and findings, plus the
@@ -15,6 +15,7 @@ pub struct JobOutput {
     pub runs: Vec<EngineRun>,
     pub findings: Vec<Finding>,
     pub skipped: Vec<EngineNote>,
+    pub truncated: bool,
 }
 
 impl From<(Vec<EngineRun>, Vec<Finding>)> for JobOutput {
@@ -23,6 +24,7 @@ impl From<(Vec<EngineRun>, Vec<Finding>)> for JobOutput {
             runs,
             findings,
             skipped: Vec::new(),
+            truncated: false,
         }
     }
 }
@@ -56,6 +58,8 @@ struct Row {
     engines: String,
     trigger: String,
     skipped: Option<String>,
+    scanned_roots: String,
+    truncated: i64,
 }
 
 impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for Row {
@@ -73,6 +77,8 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for Row {
             engines: sqlx::Row::try_get(row, "engines")?,
             trigger: sqlx::Row::try_get(row, "trigger")?,
             skipped: sqlx::Row::try_get(row, "skipped")?,
+            scanned_roots: sqlx::Row::try_get(row, "scanned_roots")?,
+            truncated: sqlx::Row::try_get(row, "truncated")?,
         })
     }
 }
@@ -111,6 +117,9 @@ impl TryFrom<Row> for ScanSummary {
                 .map(decode)
                 .transpose()?
                 .unwrap_or_default(),
+            scanned_roots: decode(&row.scanned_roots).unwrap_or_default(),
+            truncated: row.truncated != 0,
+            progress: None,
         })
     }
 }
@@ -119,7 +128,7 @@ macro_rules! summary_query {
     ($prefix:literal, $suffix:literal) => {
         concat!(
             $prefix,
-            "id, status, created_at, started_at, finished_at, engine, metrics, error, count, engines, trigger, skipped",
+            "id, status, created_at, started_at, finished_at, engine, metrics, error, count, engines, trigger, skipped, scanned_roots, truncated",
             $suffix,
         )
     };
@@ -188,6 +197,7 @@ pub(crate) async fn list(pool: &DbPool, project: &str) -> Result<ProjectScans> {
         nuclei: None,
         schedule: crate::schedule::get(pool, project).await?,
         baseline: crate::preferences::baseline(pool, project).await?,
+        roots: Vec::new(),
     })
 }
 
@@ -217,10 +227,18 @@ pub(crate) async fn detail(pool: &DbPool, project: &str, id: &str) -> Result<Sca
         .ok_or_else(|| Error::NotFound("security scan".into()))?;
     let scan: ScanSummary = row.row.try_into()?;
     let annotations = crate::preferences::annotations(pool, project, &scan).await?;
+    let findings: Vec<Finding> = decode(&row.findings)?;
+    let by_severity = SeverityCounts::from_findings(&findings);
+    let finding_count = findings.len() as u32;
+    let truncated = scan.truncated;
     Ok(ScanDetail {
         scan,
-        findings: decode(&row.findings)?,
+        findings,
         annotations,
+        progress: None,
+        truncated,
+        by_severity: Some(by_severity),
+        finding_count: Some(finding_count),
     })
 }
 
@@ -228,10 +246,11 @@ pub(crate) async fn insert(
     pool: &DbPool,
     project: &str,
     trigger: ScanTrigger,
+    scanned_roots: &[String],
 ) -> Result<ScanSummary> {
     let id = otto_core::new_id().to_string();
     let query = summary_query!(
-        "INSERT INTO ide_security_scans (id, project_id, status, created_at, trigger) VALUES (?, ?, 'queued', ?, ?) RETURNING ",
+        "INSERT INTO ide_security_scans (id, project_id, status, created_at, trigger, scanned_roots) VALUES (?, ?, 'queued', ?, ?, ?) RETURNING ",
         ""
     );
     sqlx::query_as::<_, Row>(query)
@@ -242,6 +261,7 @@ pub(crate) async fn insert(
             ScanTrigger::Manual => "manual",
             ScanTrigger::Scheduled => "scheduled",
         })
+        .bind(encode(&scanned_roots)?)
         .fetch_one(pool)
         .await
         .map_err(|e| {
@@ -254,6 +274,20 @@ pub(crate) async fn insert(
             }
         })?
         .try_into()
+}
+
+pub(crate) async fn set_scanned_roots(
+    pool: &DbPool,
+    id: &str,
+    scanned_roots: &[String],
+) -> Result<()> {
+    sqlx::query("UPDATE ide_security_scans SET scanned_roots = ? WHERE id = ?")
+        .bind(encode(&scanned_roots)?)
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(db_error)?;
+    Ok(())
 }
 
 pub(crate) async fn start(pool: &DbPool, id: &str) -> Result<bool> {
@@ -269,49 +303,53 @@ pub(crate) async fn start(pool: &DbPool, id: &str) -> Result<bool> {
 }
 
 pub(crate) async fn finish(pool: &DbPool, id: &str, result: Result<JobOutput>) -> Result<()> {
-    let (status, engine, metrics, error, count, findings, engines, skipped) = match result {
-        Ok(JobOutput {
-            runs: engines,
-            findings,
-            skipped,
-        }) => {
-            let primary = engines
-                .first()
-                .map(|run| encode(&run.version))
-                .transpose()?;
-            let mut metrics = crate::ScanMetrics::default();
-            for run in &engines {
-                metrics.wall_ms += run.metrics.wall_ms;
-                metrics.peak_cpu_percent =
-                    metrics.peak_cpu_percent.max(run.metrics.peak_cpu_percent);
-                metrics.peak_rss_bytes = metrics.peak_rss_bytes.max(run.metrics.peak_rss_bytes);
+    let (status, engine, metrics, error, count, findings, engines, skipped, truncated) =
+        match result {
+            Ok(JobOutput {
+                runs: engines,
+                findings,
+                skipped,
+                truncated,
+            }) => {
+                let primary = engines
+                    .first()
+                    .map(|run| encode(&run.version))
+                    .transpose()?;
+                let mut metrics = crate::ScanMetrics::default();
+                for run in &engines {
+                    metrics.wall_ms += run.metrics.wall_ms;
+                    metrics.peak_cpu_percent =
+                        metrics.peak_cpu_percent.max(run.metrics.peak_cpu_percent);
+                    metrics.peak_rss_bytes = metrics.peak_rss_bytes.max(run.metrics.peak_rss_bytes);
+                }
+                (
+                    "completed",
+                    primary,
+                    Some(encode(&metrics)?),
+                    None,
+                    findings.len(),
+                    encode(&findings)?,
+                    encode(&engines)?,
+                    (!skipped.is_empty())
+                        .then(|| encode(&skipped))
+                        .transpose()?,
+                    if truncated { 1i64 } else { 0i64 },
+                )
             }
-            (
-                "completed",
-                primary,
-                Some(encode(&metrics)?),
+            Err(error) => (
+                "failed",
                 None,
-                findings.len(),
-                encode(&findings)?,
-                encode(&engines)?,
-                (!skipped.is_empty())
-                    .then(|| encode(&skipped))
-                    .transpose()?,
-            )
-        }
-        Err(error) => (
-            "failed",
-            None,
-            None,
-            Some(error.public_message()),
-            0,
-            "[]".into(),
-            "[]".into(),
-            None,
-        ),
-    };
+                None,
+                Some(error.public_message()),
+                0,
+                "[]".into(),
+                "[]".into(),
+                None,
+                0i64,
+            ),
+        };
     sqlx::query(
-        "UPDATE ide_security_scans          SET status = ?, finished_at = ?, engine = ?, metrics = ?, error = ?, count = ?, findings = ?, engines = ?, skipped = ?          WHERE id = ? AND status IN ('queued', 'running')",
+        "UPDATE ide_security_scans          SET status = ?, finished_at = ?, engine = ?, metrics = ?, error = ?, count = ?, findings = ?, engines = ?, skipped = ?, truncated = ?          WHERE id = ? AND status IN ('queued', 'running')",
     )
     .bind(status)
     .bind(now())
@@ -322,11 +360,71 @@ pub(crate) async fn finish(pool: &DbPool, id: &str, result: Result<JobOutput>) -
     .bind(findings)
     .bind(engines)
     .bind(skipped)
+    .bind(truncated)
     .bind(id)
     .execute(pool)
     .await
     .map_err(db_error)?;
     Ok(())
+}
+
+pub(crate) async fn record_completed_scan(
+    pool: &DbPool,
+    project: &str,
+    trigger: ScanTrigger,
+    scanned_roots: &[String],
+    started_at: &str,
+    mut output: JobOutput,
+) -> Result<ScanSummary> {
+    output.truncated |= crate::report::sort_and_truncate_findings(
+        &mut output.findings,
+        crate::report::MAX_FINDINGS,
+    );
+    let id = otto_core::new_id().to_string();
+    let finished_at = now();
+    let primary = output
+        .runs
+        .first()
+        .map(|run| encode(&run.version))
+        .transpose()?;
+    let mut metrics = crate::ScanMetrics::default();
+    for run in &output.runs {
+        metrics.wall_ms += run.metrics.wall_ms;
+        metrics.peak_cpu_percent = metrics.peak_cpu_percent.max(run.metrics.peak_cpu_percent);
+        metrics.peak_rss_bytes = metrics.peak_rss_bytes.max(run.metrics.peak_rss_bytes);
+    }
+    let query = summary_query!(
+        "INSERT INTO ide_security_scans \
+         (id, project_id, status, created_at, started_at, finished_at, engine, metrics, error, count, findings, engines, trigger, skipped, scanned_roots, truncated) \
+         VALUES (?, ?, 'completed', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?) RETURNING ",
+        ""
+    );
+    sqlx::query_as::<_, Row>(query)
+        .bind(&id)
+        .bind(project)
+        .bind(started_at)
+        .bind(started_at)
+        .bind(&finished_at)
+        .bind(primary)
+        .bind(encode(&metrics)?)
+        .bind(output.findings.len() as u32)
+        .bind(encode(&output.findings)?)
+        .bind(encode(&output.runs)?)
+        .bind(match trigger {
+            ScanTrigger::Manual => "manual",
+            ScanTrigger::Scheduled => "scheduled",
+        })
+        .bind(
+            (!output.skipped.is_empty())
+                .then(|| encode(&output.skipped))
+                .transpose()?,
+        )
+        .bind(encode(&scanned_roots)?)
+        .bind(if output.truncated { 1i64 } else { 0i64 })
+        .fetch_one(pool)
+        .await
+        .map_err(db_error)?
+        .try_into()
 }
 
 pub(crate) async fn cancel(pool: &DbPool, project: &str, id: &str) -> Result<ScanSummary> {
@@ -369,9 +467,13 @@ mod tests {
     #[tokio::test]
     async fn isolates_projects_and_only_allows_one_queued_or_running_scan_per_project() {
         let pool = database().await;
-        let scan = insert(&pool, "project", ScanTrigger::Manual).await.unwrap();
+        let roots = vec!["/repo/a".to_string(), "/repo/b".to_string()];
+        let scan = insert(&pool, "project", ScanTrigger::Manual, &roots)
+            .await
+            .unwrap();
+        assert_eq!(scan.scanned_roots, roots);
         assert!(matches!(
-            insert(&pool, "project", ScanTrigger::Manual).await,
+            insert(&pool, "project", ScanTrigger::Manual, &[]).await,
             Err(Error::Conflict(_))
         ));
         assert!(matches!(
@@ -382,14 +484,9 @@ mod tests {
             cancel(&pool, "other", &scan.id).await,
             Err(Error::NotFound(_))
         ));
-        assert_eq!(
-            detail(&pool, "project", &scan.id)
-                .await
-                .unwrap()
-                .scan
-                .status,
-            ScanStatus::Queued
-        );
+        let loaded = detail(&pool, "project", &scan.id).await.unwrap();
+        assert_eq!(loaded.scan.status, ScanStatus::Queued);
+        assert_eq!(loaded.scan.scanned_roots, roots);
         assert!(start(&pool, &scan.id).await.unwrap());
         assert_eq!(
             cancel(&pool, "project", &scan.id).await.unwrap().status,
@@ -406,19 +503,51 @@ mod tests {
                 .status,
             ScanStatus::Cancelled
         );
-        assert!(insert(&pool, "project", ScanTrigger::Manual).await.is_ok());
+        assert!(insert(&pool, "project", ScanTrigger::Manual, &[])
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn persists_scanned_roots_and_truncated_flag() {
+        let pool = database().await;
+        let roots = vec!["/ws/api".to_string(), "/ws/web".to_string()];
+        let scan = insert(&pool, "project", ScanTrigger::Manual, &roots)
+            .await
+            .unwrap();
+        assert!(start(&pool, &scan.id).await.unwrap());
+        finish(
+            &pool,
+            &scan.id,
+            Ok(JobOutput {
+                runs: Vec::new(),
+                findings: Vec::new(),
+                skipped: Vec::new(),
+                truncated: true,
+            }),
+        )
+        .await
+        .unwrap();
+        let loaded = detail(&pool, "project", &scan.id).await.unwrap();
+        assert_eq!(loaded.scan.scanned_roots, roots);
+        assert!(loaded.scan.truncated);
+        assert!(loaded.truncated);
     }
 
     #[tokio::test]
     async fn recovery_ends_orphaned_scans_and_preserves_history() {
         let pool = database().await;
-        let interrupted = insert(&pool, "project", ScanTrigger::Manual).await.unwrap();
+        let interrupted = insert(&pool, "project", ScanTrigger::Manual, &[])
+            .await
+            .unwrap();
         recover(&pool).await.unwrap();
         let status = list(&pool, "project").await.unwrap();
         assert_eq!(status.scans.len(), 1);
         assert_eq!(status.scans[0].id, interrupted.id);
         assert_eq!(status.scans[0].status, ScanStatus::Failed);
-        assert!(insert(&pool, "project", ScanTrigger::Manual).await.is_ok());
+        assert!(insert(&pool, "project", ScanTrigger::Manual, &[])
+            .await
+            .is_ok());
     }
 
     #[tokio::test]

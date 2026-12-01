@@ -33,16 +33,21 @@
   import { untrack } from 'svelte';
 
   type Tab = ClusterView;
-  let tab = $state<Tab>('overview');
+  let tab = $state<Tab>(untrack(() => (brokers.selectedId ? brokers.tabFor(brokers.selectedId) : 'overview')));
   let replayPrefill = $state<ReplayPrefill | null>(null);
   let replayPrefillSeq = 0;
   let formOpen = $state(false);
   let editTarget = $state<BrokerCluster | null>(null);
   let testing = $state(false), topicOpen = $state(false); // reading a topic: cluster actions move to ⋯
 
+  function setTab(next: Tab): void {
+    tab = next;
+    if (brokers.selectedId) brokers.setTab(brokers.selectedId, next);
+  }
+
   function openReplayFrom(prefill: ReplayPrefill) {
     replayPrefill = { ...prefill, seq: ++replayPrefillSeq };
-    tab = 'replay';
+    setTab('replay');
   }
 
   // Phone: the cluster list is the page; a picked cluster is pushed over it
@@ -70,13 +75,13 @@
   });
 
   $effect(() => {
-    // reset to overview when the selected cluster changes
-    void brokers.selectedId;
-    tab = 'overview';
+    // Restore the remembered sub-tab for the selected cluster.
+    const id = brokers.selectedId;
+    tab = id ? brokers.tabFor(id) : 'overview';
     replayPrefill = null;
   });
   // Agent UI control (lib/uiCommands/brokers.ts) switches the sub-tab here.
-  $effect(() => brokersPagePort.bind({ setTab: (v) => (tab = v) }));
+  $effect(() => brokersPagePort.bind({ setTab }));
 
   const selected = $derived(brokers.selected);
   const openClusterTabs = $derived<TabItem<string>[]>(
@@ -442,7 +447,7 @@
       {/if}
       {#if selected}
         <div class="tabs">
-          <Tabs label="Kafka cluster views" tabs={CLUSTER_VIEWS} value={tab} onchange={(id) => (tab = id)} idBase="brokers-view" />
+          <Tabs label="Kafka cluster views" tabs={CLUSTER_VIEWS} value={tab} onchange={setTab} idBase="brokers-view" />
         </div>
 
         <div class="tab-body" role="tabpanel" id="brokers-view-panel-{tab}" aria-labelledby="brokers-view-tab-{tab}">

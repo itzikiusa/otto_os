@@ -1,13 +1,17 @@
 //! Security scans for named local IDE projects.
 
 pub mod active_grant;
+pub mod cloudflare;
 mod dast;
 mod download;
+pub mod edge;
 mod engine;
+mod extra_scanners;
 mod governor;
 mod incremental;
 pub mod passive;
 pub mod preferences;
+pub mod relevance;
 mod report;
 pub mod sarif;
 mod sast;
@@ -16,6 +20,7 @@ mod service;
 mod store;
 mod types;
 
+pub use relevance::RuntimeHints;
 pub use service::{wait_for_idle, JobOutput, SecurityScans};
 pub use tokio_util::sync::CancellationToken;
 pub use types::*;

@@ -10,8 +10,10 @@
   // connections) instead of navigating away. Self-contained: it owns its sub-tab
   // + warm-tunnel state and does the Test call itself; Edit/Remove are delegated
   // to the host via callbacks so each page can wire them to its own flow.
+  import { untrack } from 'svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import { api } from '../../lib/api/client';
+  import { brokers } from '../../lib/stores/brokers.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import type { BrokerCluster, TestClusterResp } from '../../lib/api/types';
   import OverviewTab from './OverviewTab.svelte';
@@ -29,20 +31,25 @@
   let { cluster, onEdit, onRemove }: Props = $props();
 
   type Tab = ClusterView;
-  let tab = $state<Tab>('overview');
+  let tab = $state<Tab>(untrack(() => brokers.tabFor(cluster.id)));
   let testing = $state(false);
   let replayPrefill = $state<ReplayPrefill | null>(null);
   let replayPrefillSeq = 0;
 
-  function openReplayFrom(prefill: ReplayPrefill) {
-    replayPrefill = { ...prefill, seq: ++replayPrefillSeq };
-    tab = 'replay';
+  function setTab(next: Tab): void {
+    tab = next;
+    brokers.setTab(cluster.id, next);
   }
 
-  // Reset to Overview whenever the shown cluster changes (tab switch in the host).
+  function openReplayFrom(prefill: ReplayPrefill) {
+    replayPrefill = { ...prefill, seq: ++replayPrefillSeq };
+    setTab('replay');
+  }
+
+  // Restore this cluster's last sub-tab whenever the shown cluster changes.
   $effect(() => {
-    void cluster.id;
-    tab = 'overview';
+    const id = cluster.id;
+    tab = brokers.tabFor(id);
     replayPrefill = null;
   });
 
@@ -101,7 +108,7 @@
     </div>
   </header>
 
-  <Tabs label="Kafka cluster views" tabs={CLUSTER_VIEWS} value={tab} onchange={(id) => (tab = id)} idBase="kafka-cv" />
+  <Tabs label="Kafka cluster views" tabs={CLUSTER_VIEWS} value={tab} onchange={setTab} idBase="kafka-cv" />
 
   <div class="cv-body" role="tabpanel" id="kafka-cv-panel-{tab}" aria-labelledby="kafka-cv-tab-{tab}">
     {#key cluster.id}

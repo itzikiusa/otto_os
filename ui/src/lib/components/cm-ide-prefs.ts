@@ -107,6 +107,8 @@ export interface IdePreferences {
   gitTreeBadges: boolean;
   /** Project tree: lockfiles & companions fold under their file (go.sum under go.mod). */
   nestRelatedFiles: boolean;
+  /** Project tree: automatically reveal and scroll to the active editor tab on switch. */
+  alwaysSelectOpenedFile: boolean;
   localHistoryEnabled: boolean;
   localHistoryRetentionDays: number;
   breakOnExceptions: boolean;
@@ -157,6 +159,7 @@ export const DEFAULT_IDE_PREFERENCES: IdePreferences = {
   unusedImports: true,
   gitTreeBadges: true,
   nestRelatedFiles: true,
+  alwaysSelectOpenedFile: false,
   localHistoryEnabled: true,
   localHistoryRetentionDays: 14,
   breakOnExceptions: false,
@@ -305,6 +308,7 @@ export function normalizeIdePreferencesRecord(
       d.gitTreeBadges,
     ),
     nestRelatedFiles: asBool(p.nestRelatedFiles, d.nestRelatedFiles),
+    alwaysSelectOpenedFile: asBool(p.alwaysSelectOpenedFile, d.alwaysSelectOpenedFile),
     localHistoryEnabled: asBool(
       p.localHistoryEnabled ?? p.enableLocalHistory,
       d.localHistoryEnabled,

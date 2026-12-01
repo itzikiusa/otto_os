@@ -466,6 +466,7 @@ class IdeStore {
   cycleTab(delta: 1 | -1): void { const next = cycleTabPath(this.tabs, this._activePath, delta); if (next) this.activePath = next; }
   reorderTab(fromPath: string, toPath: string): void { const next = reorderTabs(this.tabs, fromPath, toPath); if (next.some((t, i) => t !== this.tabs[i])) { this.tabs = next; saveWorkspaceOpenTabs(this); this.syncWorkspacePort(); } }
   jumpTo(path: string, line: number, col = 1): void { this.jumpSeq += 1; this.jumpRequest = { path, line, col, seq: this.jumpSeq }; }
+  consumeJumpRequest(seq: number): void { if (this.jumpRequest && this.jumpRequest.seq === seq) this.jumpRequest = null; }
   async closeTab(path: string): Promise<void> {
     await performCloseTab(this, this.bufPerf, path);
     if (!this.tabs.some((t) => t.path === path)) { this.forgetClosedTabs([path]); saveWorkspaceOpenTabs(this); }
@@ -478,6 +479,7 @@ class IdeStore {
     await this.openFile(next, { preview: false });
   }
   private forgetClosedTabs(paths: string[]): void {
+    if (this.jumpRequest && paths.includes(this.jumpRequest.path)) this.jumpRequest = null;
     this.closedTabPaths = [...paths, ...this.closedTabPaths.filter((p) => !paths.includes(p))].slice(0, 20);
     this.evictClosedMetadata(paths);
     for (const p of paths) if (p.endsWith('.ipynb')) void api.post('/ide/notebooks/shutdown', { target: this.target, notebook_path: p }).catch(() => {});

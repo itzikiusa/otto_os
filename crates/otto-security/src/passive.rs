@@ -390,10 +390,20 @@ fn inspect_headers(root: &Path, url: &Url, headers: &HeaderMap) -> Vec<Finding> 
                 root: root.clone(),
                 path: url.to_string(),
                 line: None,
+                end_line: None,
                 rule: rule.into(),
                 title: description.into(),
                 description: description.into(),
                 fix: fix.into(),
+                cve_ids: Vec::new(),
+                cwe_ids: Vec::new(),
+                package_name: None,
+                installed_version: None,
+                fixed_version: None,
+                references: Vec::new(),
+                original_severity: None,
+                relevance: None,
+                mitigation_reason: None,
             }
         })
         .collect()
