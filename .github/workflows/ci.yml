@@ -227,16 +227,24 @@ jobs:
           [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      - name: Restore cargo + workspace metadata
-        id: cargo-cache
-        if: needs.changes.outputs.full_ci == 'true' || steps.clippy-ok.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v6.1.0
+      - name: Cache Cargo registry & git checkouts
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore cargo + workspace metadata
+        id: cargo-cache
+        if: needs.changes.outputs.full_ci == 'true' || steps.clippy-ok.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -288,14 +296,10 @@ jobs:
         run: python3 scripts/ci-cargo-cache.py prepare-save
 
       - name: Save cargo cache
-        if: steps.prep-cache.outputs.dirty == 'true'
+        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
         uses: actions/cache/save@v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            ~/.cargo/git/checkouts
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -459,16 +463,24 @@ jobs:
           [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      - name: Restore cargo + workspace metadata
-        id: cargo-cache
-        if: (needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true') && (needs.changes.outputs.full_ci == 'true' || steps.clippy-ok.outputs.cache-hit != 'true')
-        uses: actions/cache/restore@v6.1.0
+      - name: Cache Cargo registry & git checkouts
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore cargo + workspace metadata
+        id: cargo-cache
+        if: (needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true') && (needs.changes.outputs.full_ci == 'true' || steps.clippy-ok.outputs.cache-hit != 'true')
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -536,14 +548,10 @@ jobs:
         run: python3 scripts/ci-cargo-cache.py prepare-save --keep-incremental otto_server --max-workspace-hashes 1 --keep-bins "none"
 
       - name: Save cargo cache
-        if: steps.prep-cache.outputs.dirty == 'true'
+        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
         uses: actions/cache/save@v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            ~/.cargo/git/checkouts
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -573,8 +581,6 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
             target/release/.fingerprint
             target/release/build
             target/release/deps
@@ -632,8 +638,6 @@ jobs:
         uses: actions/cache/save@v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
             target/release/.fingerprint
             target/release/build
             target/release/deps
@@ -701,22 +705,26 @@ jobs:
           [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      - name: Restore cargo + daemon targets
-        id: cargo-cache
-        uses: actions/cache/restore@v6.1.0
+      - name: Cache Cargo registry & git checkouts
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore cargo + daemon targets
+        id: cargo-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-            target/debug/ottod
-            target/debug/otto-fake-claude
-            target/debug/otto-fake-codex
-            target/debug/otto-fake-agent
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
@@ -763,21 +771,13 @@ jobs:
         run: python3 scripts/ci-cargo-cache.py prepare-save
 
       - name: Save cargo cache
-        if: steps.prep-cache.outputs.dirty == 'true'
+        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
         uses: actions/cache/save@v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            ~/.cargo/git/checkouts
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-            target/debug/ottod
-            target/debug/otto-fake-claude
-            target/debug/otto-fake-codex
-            target/debug/otto-fake-agent
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
@@ -844,21 +844,25 @@ jobs:
           [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      - name: Restore cargo + daemon targets
-        uses: actions/cache/restore@v6.1.0
+      - name: Cache Cargo registry & git checkouts
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore cargo + daemon targets
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-            target/debug/ottod
-            target/debug/otto-fake-claude
-            target/debug/otto-fake-codex
-            target/debug/otto-fake-agent
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
@@ -952,16 +956,24 @@ jobs:
           [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      - name: Restore cargo + core crate targets
-        id: cargo-cache
-        if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v6.1.0
+      - name: Cache Cargo registry & git checkouts
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore cargo + core crate targets
+        id: cargo-cache
+        if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -1058,14 +1070,10 @@ jobs:
         run: python3 scripts/ci-cargo-cache.py prepare-save
 
       - name: Save cargo cache
-        if: steps.prep-cache.outputs.dirty == 'true'
+        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
         uses: actions/cache/save@v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            ~/.cargo/git/checkouts
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -1148,16 +1156,24 @@ jobs:
           [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      - name: Restore cargo + agent crate targets
-        id: cargo-cache
-        if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v6.1.0
+      - name: Cache Cargo registry & git checkouts
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore cargo + agent crate targets
+        id: cargo-cache
+        if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -1254,14 +1270,10 @@ jobs:
         run: python3 scripts/ci-cargo-cache.py prepare-save --keep-bins "otto-sessions,otto-agent-run,otto-agent-protocol,otto-orchestrator,otto-git,otto-issues,otto-channels,otto-mcp,otto-review,otto-fake-agent,otto-fake-claude,otto-fake-codex"
 
       - name: Save cargo cache
-        if: steps.prep-cache.outputs.dirty == 'true'
+        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
         uses: actions/cache/save@v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            ~/.cargo/git/checkouts
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -1340,15 +1352,23 @@ jobs:
           [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      - name: Restore cargo + agent crate targets
-        if: steps.nx-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v6.1.0
+      - name: Cache Cargo registry & git checkouts
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore cargo + agent crate targets
+        if: steps.nx-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -1447,16 +1467,24 @@ jobs:
           [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      - name: Restore cargo + product crate targets
-        id: cargo-cache
-        if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v6.1.0
+      - name: Cache Cargo registry & git checkouts
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore cargo + product crate targets
+        id: cargo-cache
+        if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -1554,14 +1582,10 @@ jobs:
         run: python3 scripts/ci-cargo-cache.py prepare-save --keep-bins "otto-product,otto-design,otto-design-assist,otto-canvas,otto-media,otto-vault,otto-workflows,otto-rooms,otto-assistant,otto-automation"
 
       - name: Save cargo cache
-        if: steps.prep-cache.outputs.dirty == 'true'
+        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
         uses: actions/cache/save@v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            ~/.cargo/git/checkouts
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -1640,15 +1664,23 @@ jobs:
           [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      - name: Restore cargo + product crate targets
-        if: steps.nx-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v6.1.0
+      - name: Cache Cargo registry & git checkouts
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore cargo + product crate targets
+        if: steps.nx-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -1747,16 +1779,24 @@ jobs:
           [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      - name: Restore cargo + data crate targets
-        id: cargo-cache
-        if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v6.1.0
+      - name: Cache Cargo registry & git checkouts
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore cargo + data crate targets
+        id: cargo-cache
+        if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -1853,14 +1893,10 @@ jobs:
         run: python3 scripts/ci-cargo-cache.py prepare-save
 
       - name: Save cargo cache
-        if: steps.prep-cache.outputs.dirty == 'true'
+        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
         uses: actions/cache/save@v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            ~/.cargo/git/checkouts
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -1943,16 +1979,24 @@ jobs:
           [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      - name: Restore cargo + dev crate targets
-        id: cargo-cache
-        if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v6.1.0
+      - name: Cache Cargo registry & git checkouts
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore cargo + dev crate targets
+        id: cargo-cache
+        if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -2059,14 +2103,10 @@ jobs:
         run: python3 scripts/ci-cargo-cache.py prepare-save
 
       - name: Save cargo cache
-        if: steps.prep-cache.outputs.dirty == 'true'
+        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
         uses: actions/cache/save@v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            ~/.cargo/git/checkouts
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -2151,16 +2191,24 @@ jobs:
           [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      - name: Restore cargo + server unit targets
-        id: cargo-cache
-        if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v6.1.0
+      - name: Cache Cargo registry & git checkouts
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore cargo + server unit targets
+        id: cargo-cache
+        if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -2257,14 +2305,10 @@ jobs:
         run: python3 scripts/ci-cargo-cache.py prepare-save --keep-incremental otto_server --max-workspace-hashes 1 --drop-rlib otto_server --keep-bins otto-server
 
       - name: Save cargo cache
-        if: always() && steps.prep-cache.outputs.dirty == 'true'
+        if: github.event_name != 'pull_request' && (always() && steps.prep-cache.outputs.dirty == 'true')
         uses: actions/cache/save@v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            ~/.cargo/git/checkouts
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -2348,15 +2392,23 @@ jobs:
           [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      - name: Restore cargo + server unit targets
-        if: steps.nx-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v6.1.0
+      - name: Cache Cargo registry & git checkouts
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore cargo + server unit targets
+        if: steps.nx-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -2457,15 +2509,23 @@ jobs:
           [ -e /usr/bin/x86_64-linux-gnu-ld ] && sudo ln -sf "$lld_bin" /usr/bin/x86_64-linux-gnu-ld
           ld --version | head -n 1 | grep -qi lld
 
-      - name: Restore cargo + server targets
-        id: cargo-cache
-        uses: actions/cache/restore@v6.1.0
+      - name: Cache Cargo registry & git checkouts
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore cargo + server targets
+        id: cargo-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
@@ -2530,14 +2590,10 @@ jobs:
         run: python3 scripts/ci-cargo-cache.py prepare-save
 
       - name: Save cargo cache
-        if: steps.prep-cache.outputs.dirty == 'true'
+        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
         uses: actions/cache/save@v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            ~/.cargo/git/checkouts
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps

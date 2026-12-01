@@ -256,20 +256,28 @@ jobs:
             echo "MAC_SCOPE=-p otto-agent-protocol -p otto-apiclient -p otto-automation -p otto-browser -p otto-containers -p otto-ide -p otto-keychain -p otto-media -p otto-pty -p otto-rooms -p otto-sandbox -p otto-security -p otto-server -p otto-sessions -p otto-ssh -p otto-telemetry-collector -p ottod --features otto-server/test-util --lib --bins --test holder --test ring_allocation --test seatbelt_exec --test agent_messaging --test broadcast_e2e --test folder_trust_overcome --test isolation --test persist_restart --test terminal_latency --test lightpanda --test lightpanda_login --test snips --test profile_lock" >> "$GITHUB_ENV"
           fi
 
-      - name: Restore cargo + workspace targets
-        id: cargo-cache
+      - name: Cache Cargo registry & git checkouts
         if: needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || (needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true'))
-        uses: actions/cache/restore@v6.1.0
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore cargo + workspace targets
+        id: cargo-cache
+        if: needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || (needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true'))
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-            target/debug/ottod
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-daemon-${{ github.event_name == 'pull_request' && 'pr-v2' || 'v2' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
@@ -306,8 +314,8 @@ jobs:
           $MAC_SCOPE
           -- -D warnings
 
-      - name: Build & archive daemon test binaries (PR / main seed)
-        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_tests == 'true') && steps.nx-cache.outputs.cache-hit != 'true'
+      - name: Build & archive daemon test binaries (PR only)
+        if: github.event_name == 'pull_request' && needs.changes.outputs.daemon == 'true' && needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p target
           if [ "${{ github.event_name }}" = "pull_request" ]; then
@@ -324,15 +332,15 @@ jobs:
           $MAC_SCOPE
           --profile ci
 
-      - name: Save macOS daemon test archive (PR / main seed)
-        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_tests == 'true') && steps.nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      - name: Save macOS daemon test archive (PR only)
+        if: github.event_name == 'pull_request' && needs.changes.outputs.daemon == 'true' && needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true' && github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/cache/save@v6.1.0
         with:
           path: target/ci-nextest-mac-daemon.tar.zst
           key: nextest-mac-daemon-pr-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/otto-keychain/**', 'crates/otto-pty/**', 'crates/otto-sandbox/**', 'crates/otto-sessions/**', 'crates/otto-ssh/**', 'crates/otto-core/**', 'crates/otto-state/**', 'crates/otto-telemetry/**', 'crates/otto-netguard/**', 'crates/otto-git-cmd/**', 'vendor/vt100/**', 'vendor/sqlx-sqlite/**') }}
 
       - name: Prune superseded macOS daemon archives
-        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_tests == 'true') && steps.nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: github.event_name == 'pull_request' && needs.changes.outputs.daemon == 'true' && needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true' && github.event.pull_request.head.repo.full_name == github.repository
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -344,18 +352,13 @@ jobs:
         run: python3 scripts/ci-cargo-cache.py prepare-save
 
       - name: Save cargo cache
-        if: steps.prep-cache.outputs.dirty == 'true'
+        if: github.event_name != 'pull_request' && (steps.prep-cache.outputs.dirty == 'true')
         uses: actions/cache/save@v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            ~/.cargo/git/checkouts
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-            target/debug/ottod
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-daemon-${{ github.event_name == 'pull_request' && 'pr-v2' || 'v2' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
@@ -420,14 +423,23 @@ jobs:
 
       # ── Desktop app (Tauri, macOS) ────────────────────────────────────────
       # Runs in the same macOS VM so PRs never queue for a second macOS runner.
+      - name: Cache desktop Cargo registry
+        if: needs.changes.outputs.desktop == 'true' && (github.event_name != 'pull_request' || steps.desktop-nx-cache.outputs.cache-hit != 'true')
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-registry-desktop-v1-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-desktop-v1-
+
       - name: Restore desktop cargo cache
         id: desktop-cache
         if: needs.changes.outputs.desktop == 'true' && (github.event_name != 'pull_request' || steps.desktop-nx-cache.outputs.cache-hit != 'true')
         uses: actions/cache/restore@v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
             apps/desktop/src-tauri/target/debug/.fingerprint
             apps/desktop/src-tauri/target/debug/build
             apps/desktop/src-tauri/target/debug/deps
@@ -486,12 +498,10 @@ jobs:
         run: python3 scripts/ci-cargo-cache.py prepare-save apps/desktop/src-tauri
 
       - name: Desktop · save cargo cache
-        if: steps.prep-desktop-cache.outputs.dirty == 'true'
+        if: github.event_name != 'pull_request' && (steps.prep-desktop-cache.outputs.dirty == 'true')
         uses: actions/cache/save@v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
             apps/desktop/src-tauri/target/debug/.fingerprint
             apps/desktop/src-tauri/target/debug/build
             apps/desktop/src-tauri/target/debug/deps
