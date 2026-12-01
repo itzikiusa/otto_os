@@ -651,6 +651,9 @@ const CALC_REL: &str = "core/src/main/java/com/acme/core/Calc.java";
 async fn java_fixture() -> Fixture {
     Fixture::new(
         &[
+            // Offline Maven: never hit Maven Central on CI runners with an
+            // empty ~/.m2 (when plugins are absent, javac fallback runs in <1s).
+            (".mvn/maven.config", "-o\n"),
             ("pom.xml", POM_PARENT),
             ("core/pom.xml", POM_CORE),
             ("legacy/pom.xml", POM_LEGACY),
@@ -1352,6 +1355,7 @@ async fn matrix_java_run_and_debug_test_in_a_deeper_package() {
     }
     let f = Fixture::new(
         &[
+            (".mvn/maven.config", "-o\n"),
             ("pom.xml", POM_PARENT),
             ("core/pom.xml", POM_CORE),
             ("legacy/pom.xml", POM_LEGACY),
@@ -1707,7 +1711,15 @@ async fn matrix_java_maven_hot_swap_while_running() {
         );
     let env = passthrough_build_env();
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let f = Fixture::new(&[("pom.xml", HS_POM), (HS_APP_REL, &slow)], &env).await;
+    let f = Fixture::new(
+        &[
+            (".mvn/maven.config", "-o\n"),
+            ("pom.xml", HS_POM),
+            (HS_APP_REL, &slow),
+        ],
+        &env,
+    )
+    .await;
     let item = f.gutter(HS_APP_REL, "main", "main").await;
     let sid = f.start_debug(&item, Vec::new()).await;
     let text = |s: &Value| -> String {
@@ -1755,7 +1767,15 @@ async fn matrix_java_maven_hot_swap_while_paused() {
     }
     let env = passthrough_build_env();
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let f = Fixture::new(&[("pom.xml", HS_POM), (HS_APP_REL, HS_APP)], &env).await;
+    let f = Fixture::new(
+        &[
+            (".mvn/maven.config", "-o\n"),
+            ("pom.xml", HS_POM),
+            (HS_APP_REL, HS_APP),
+        ],
+        &env,
+    )
+    .await;
     hot_swap_flow(&f).await;
 }
 

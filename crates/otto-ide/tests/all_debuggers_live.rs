@@ -315,6 +315,8 @@ async fn live_java_jdwp_multi_module_breakpoints_locals_fields_eval_step_and_mid
     std::fs::create_dir_all(toolkit.join("src/main/java/com/acme/tk")).unwrap();
     std::fs::create_dir_all(app_dir.join("src/main/java/com/acme/app")).unwrap();
 
+    std::fs::create_dir_all(toolkit.join(".mvn")).unwrap();
+    std::fs::write(toolkit.join(".mvn/maven.config"), "-o\n").unwrap();
     std::fs::write(
         toolkit.join("pom.xml"),
         "<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>toolkit</artifactId><version>1.0.0</version></project>\n",
@@ -327,6 +329,8 @@ async fn live_java_jdwp_multi_module_breakpoints_locals_fields_eval_step_and_mid
     )
     .unwrap();
 
+    std::fs::create_dir_all(app_dir.join(".mvn")).unwrap();
+    std::fs::write(app_dir.join(".mvn/maven.config"), "-o\n").unwrap();
     std::fs::write(
         app_dir.join("pom.xml"),
         "<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>service-app</artifactId><version>1.0.0</version><dependencies><dependency><groupId>com.acme</groupId><artifactId>toolkit</artifactId><version>1.0.0</version></dependency></dependencies></project>\n",
@@ -2027,6 +2031,8 @@ async fn live_spring_boot_actuator_devtools_and_config_intelligence() {
     std::fs::create_dir_all(&res_dir).unwrap();
     std::fs::create_dir_all(&classes_dir).unwrap();
 
+    std::fs::create_dir_all(ws.join(".mvn")).unwrap();
+    std::fs::write(ws.join(".mvn/maven.config"), "-o\n").unwrap();
     std::fs::write(
         ws.join("pom.xml"),
         r#"<project>
