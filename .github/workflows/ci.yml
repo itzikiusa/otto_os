@@ -434,15 +434,15 @@ jobs:
             fi
           fi
 
-      - name: Build & archive infra + IDE crates tests
+      - name: Build & archive infra + IDE + usage crates tests
         run: |
           cargo nextest archive \
-            -p otto-ide -p otto-k8s -p otto-dbviewer -p otto-apiclient -p otto-brokers -p otto-connections \
+            -p otto-ide -p otto-k8s -p otto-dbviewer -p otto-apiclient -p otto-brokers -p otto-connections -p otto-usage \
             --profile ci \
             --archive-file "$RUNNER_TEMP/nextest-crates-heavy.tar.zst"
           python3 scripts/check-nextest-filters.py \
             --archive-file "$RUNNER_TEMP/nextest-crates-heavy.tar.zst" \
-            --packages otto-ide
+            --packages otto-ide otto-usage
 
       - name: Upload nextest heavy crates archive
         uses: actions/upload-artifact@v7.0.2
@@ -984,16 +984,16 @@ jobs:
             fi
           fi
 
-      - name: Build & archive daemon + protocol + usage (single Cargo pass)
+      - name: Build & archive daemon + protocol (single Cargo pass)
         if: needs.changes.outputs.rust == 'true'
         run: |
           cargo nextest archive \
-            -p ottod -p otto-agent-protocol -p otto-usage \
+            -p ottod -p otto-agent-protocol \
             --profile ci \
             --archive-file "$RUNNER_TEMP/nextest-daemon.tar.zst"
           python3 scripts/check-nextest-filters.py \
             --archive-file "$RUNNER_TEMP/nextest-daemon.tar.zst" \
-            --packages ottod otto-agent-protocol otto-usage
+            --packages ottod otto-agent-protocol
           for bin in ottod otto-fake-claude otto-fake-codex otto-fake-agent; do
             if [ ! -x "target/debug/$bin" ]; then
               echo "::error::Expected target/debug/$bin to be built by nextest archive"
@@ -1051,7 +1051,7 @@ jobs:
         run: python3 scripts/ci-prune-caches.py --prefix "cargo-daemon-${{ runner.os }}-${{ runner.arch }}-v2-" --keep 1
 
   rust-test-crates-heavy:
-    name: Rust · infra & IDE tests (${{ matrix.shard }}/3)
+    name: Rust · infra, IDE & usage tests (${{ matrix.label }})
     needs: [changes, rust-build-crates-heavy]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -1059,7 +1059,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        include:
+          - kind: general
+            shard: 1
+            total: 3
+            label: '1/4 general'
+          - kind: general
+            shard: 2
+            total: 3
+            label: '2/4 general'
+          - kind: general
+            shard: 3
+            total: 3
+            label: '3/4 general'
+          - kind: clickhouse
+            shard: 1
+            total: 1
+            label: '4/4 usage ClickHouse'
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1083,6 +1099,7 @@ jobs:
             /dev/jenkins-sandbox/
 
       - name: Install toolchain (needed by otto-ide Rust runner tests)
+        if: matrix.kind == 'general'
         uses: dtolnay/rust-toolchain@1.99.1
 
       - name: Download nextest heavy crates archive
@@ -1096,14 +1113,52 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
 
-      - name: Run infra & IDE tests (shard ${{ matrix.shard }}/3)
+      - name: Run infra, IDE & usage unit tests (shard ${{ matrix.shard }}/${{ matrix.total }})
+        if: matrix.kind == 'general'
         run: |
           mkdir -p target/tmp
           cargo-nextest nextest run \
             --archive-file "$RUNNER_TEMP/nextest-crates-heavy.tar.zst" \
             --workspace-remap . \
             --profile ci --no-fail-fast --no-tests=pass \
-            --partition "hash:${{ matrix.shard }}/3"
+            --partition "hash:${{ matrix.shard }}/${{ matrix.total }}" \
+            -E 'not (package(otto-usage) & binary(e2e))'
+
+      - name: Cache ClickHouse binary
+        if: matrix.kind == 'clickhouse' && needs.changes.outputs.no_cache != 'true'
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/otto-tools/clickhouse/${{ env.CLICKHOUSE_VERSION }}
+          key: clickhouse-${{ runner.os }}-${{ runner.arch }}-${{ env.CLICKHOUSE_VERSION }}
+
+      - name: Install ClickHouse
+        if: matrix.kind == 'clickhouse'
+        run: |
+          ch_dir="$HOME/.cache/otto-tools/clickhouse/$CLICKHOUSE_VERSION"
+          if [ ! -x "$ch_dir/clickhouse" ]; then
+            archive="$RUNNER_TEMP/clickhouse.tgz"
+            curl --fail --location --silent --show-error --retry 3 \
+              "https://github.com/ClickHouse/ClickHouse/releases/download/v$CLICKHOUSE_VERSION-lts/clickhouse-common-static-$CLICKHOUSE_VERSION-amd64.tgz" \
+              --output "$archive"
+            printf '%s  %s\n' "$CLICKHOUSE_SHA512" "$archive" | sha512sum --check
+            mkdir -p "$RUNNER_TEMP/ch" "$ch_dir"
+            tar -xzf "$archive" -C "$RUNNER_TEMP/ch"
+            install -m 0755 "$(find "$RUNNER_TEMP/ch" -type f -name clickhouse -path '*/bin/*' | head -n 1)" "$ch_dir/clickhouse"
+            rm -rf "$RUNNER_TEMP/ch" "$archive"
+          fi
+          echo "$ch_dir" >> "$GITHUB_PATH"
+
+      - name: Run otto-usage ClickHouse e2e tests
+        if: matrix.kind == 'clickhouse'
+        env:
+          OTTO_REQUIRE_CLICKHOUSE: '1'
+        run: |
+          mkdir -p target/tmp
+          cargo-nextest nextest run \
+            --archive-file "$RUNNER_TEMP/nextest-crates-heavy.tar.zst" \
+            --workspace-remap . \
+            --profile ci --no-fail-fast --no-tests=pass \
+            -E 'package(otto-usage) & binary(e2e)'
 
   rust-test-crates-core:
     name: Rust · core crates tests (${{ matrix.shard }}/3)
@@ -1309,7 +1364,7 @@ jobs:
             -E '(package(otto-server) & binary(it) & test(/^k8s_monitor_clickhouse::/)) | (package(otto-server) & binary(it) & test(/^k8s_backfill_budget::/)) | (package(otto-server) & binary(it) & test(/^runtime_lag::/))'
 
   rust-test-daemon:
-    name: Rust · daemon, protocol & usage tests (${{ matrix.label }})
+    name: Rust · daemon & protocol tests (${{ matrix.label }})
     needs: [changes, rust-build-daemon]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -1319,9 +1374,9 @@ jobs:
       matrix:
         include:
           - kind: protocol
-            label: '1/2 protocol, ottod & usage'
-          - kind: clickhouse_budget
-            label: '2/2 usage ClickHouse & daemon budget'
+            label: '1/2 protocol & ottod'
+          - kind: budget
+            label: '2/2 daemon perf budget'
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1337,77 +1392,42 @@ jobs:
             /docs/contracts/
 
       - name: Download nextest daemon archive
+        if: matrix.kind == 'protocol'
         uses: actions/download-artifact@v8.0.2
         with:
           name: nextest-daemon
           path: ${{ runner.temp }}
 
       - name: Install nextest
+        if: matrix.kind == 'protocol'
         uses: taiki-e/install-action@v2.88.1
         with:
           tool: cargo-nextest@0.9.150
 
-      - name: Run protocol, ottod & usage unit tests
+      - name: Run protocol & ottod tests
         if: matrix.kind == 'protocol'
         run: |
           mkdir -p target/tmp
           cargo-nextest nextest run \
             --archive-file "$RUNNER_TEMP/nextest-daemon.tar.zst" \
             --workspace-remap . \
-            --profile ci --no-fail-fast --no-tests=pass \
-            -E 'not (package(otto-usage) & binary(e2e))'
-
-      - name: Cache ClickHouse binary
-        if: matrix.kind == 'clickhouse_budget' && needs.changes.outputs.no_cache != 'true'
-        uses: actions/cache@v6.1.0
-        with:
-          path: ~/.cache/otto-tools/clickhouse/${{ env.CLICKHOUSE_VERSION }}
-          key: clickhouse-${{ runner.os }}-${{ runner.arch }}-${{ env.CLICKHOUSE_VERSION }}
-
-      - name: Install ClickHouse
-        if: matrix.kind == 'clickhouse_budget'
-        run: |
-          ch_dir="$HOME/.cache/otto-tools/clickhouse/$CLICKHOUSE_VERSION"
-          if [ ! -x "$ch_dir/clickhouse" ]; then
-            archive="$RUNNER_TEMP/clickhouse.tgz"
-            curl --fail --location --silent --show-error --retry 3 \
-              "https://github.com/ClickHouse/ClickHouse/releases/download/v$CLICKHOUSE_VERSION-lts/clickhouse-common-static-$CLICKHOUSE_VERSION-amd64.tgz" \
-              --output "$archive"
-            printf '%s  %s\n' "$CLICKHOUSE_SHA512" "$archive" | sha512sum --check
-            mkdir -p "$RUNNER_TEMP/ch" "$ch_dir"
-            tar -xzf "$archive" -C "$RUNNER_TEMP/ch"
-            install -m 0755 "$(find "$RUNNER_TEMP/ch" -type f -name clickhouse -path '*/bin/*' | head -n 1)" "$ch_dir/clickhouse"
-            rm -rf "$RUNNER_TEMP/ch" "$archive"
-          fi
-          echo "$ch_dir" >> "$GITHUB_PATH"
-
-      - name: Run otto-usage ClickHouse e2e tests
-        if: matrix.kind == 'clickhouse_budget'
-        env:
-          OTTO_REQUIRE_CLICKHOUSE: '1'
-        run: |
-          mkdir -p target/tmp
-          cargo-nextest nextest run \
-            --archive-file "$RUNNER_TEMP/nextest-daemon.tar.zst" \
-            --workspace-remap . \
-            --profile ci --no-fail-fast --no-tests=pass \
-            -E 'package(otto-usage) & binary(e2e)'
+            --profile ci --no-fail-fast --no-tests=pass
 
       - name: Download test daemon for perf budget
-        if: matrix.kind == 'clickhouse_budget'
+        if: matrix.kind == 'budget'
         uses: actions/download-artifact@v8.0.2
         with:
           name: ottod-debug
           path: target/debug
 
       - name: Install Node for daemon perf budget
-        if: matrix.kind == 'clickhouse_budget'
+        if: matrix.kind == 'budget'
         uses: actions/setup-node@v7.1.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Daemon perf budget
-        if: matrix.kind == 'clickhouse_budget'
+        if: matrix.kind == 'budget'
         env:
           OTTO_PERF_BUDGET_SCALE: '3'
         run: |
@@ -1429,24 +1449,32 @@ jobs:
         include:
           - project: desktop-browser
             shard: 1
-            total: 3
+            total: 5
             slot: 1
           - project: desktop-browser
             shard: 2
-            total: 3
+            total: 5
             slot: 2
           - project: desktop-browser
             shard: 3
-            total: 3
+            total: 5
             slot: 3
+          - project: desktop-browser
+            shard: 4
+            total: 5
+            slot: 4
+          - project: desktop-browser
+            shard: 5
+            total: 5
+            slot: 5
           - project: iphone-portrait
             shard: 1
             total: 2
-            slot: 4
+            slot: 6
           - project: iphone-portrait
             shard: 2
             total: 2
-            slot: 5
+            slot: 7
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1544,8 +1572,8 @@ jobs:
         run: |
           shopt -s globstar nullglob
           files=(../shard-results/**/\.results-*.json)
-          if [ "${#files[@]}" -lt 5 ]; then
-            echo "::error::Expected 5 E2E gate shard JSON reports, found ${#files[@]}"
+          if [ "${#files[@]}" -lt 7 ]; then
+            echo "::error::Expected 7 E2E gate shard JSON reports, found ${#files[@]}"
             exit 1
           fi
           node scripts/e2e-flaky-check.mjs --gate --summary "${files[@]}"
