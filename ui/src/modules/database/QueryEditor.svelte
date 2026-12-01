@@ -335,6 +335,15 @@
     rememberClosed(database.tabs.filter((x, idx) => idx !== at && !x.pinned));
     database.closeOtherTabs(at);
   }
+  async function closeRightAt(i: number): Promise<void> {
+    const keep = database.tabs[i];
+    const closing = database.tabs.filter((x, idx) => idx > i && !x.pinned);
+    if (!(await okToDiscard(closing))) return;
+    const at = database.tabs.indexOf(keep);
+    if (at < 0) return;
+    rememberClosed(database.tabs.filter((x, idx) => idx > at && !x.pinned));
+    database.closeTabsToRight(at);
+  }
   async function closeAll(): Promise<void> {
     if (!(await okToDiscard(database.tabs.filter((x) => !x.pinned)))) return;
     rememberClosed(database.tabs.filter((x) => !x.pinned));
@@ -355,32 +364,21 @@
     database.switchTab(database.activeTab); // same-index no-op → persists tabs
   }
 
-  // Tab strip right-click: pin/unpin, rename, close others / close all. Pinned
-  // tabs survive the bulk closes, and the labels say so whenever a pin exists.
+  // Tab strip right-click: pin/unpin, rename, close / close others / close to the right / close all.
   function tabMenu(e: MouseEvent, i: number, t: QueryTab): void {
     const anyPinned = database.tabs.some((x) => x.pinned);
     const keeps = anyPinned ? ' (keeps pinned tabs)' : '';
     const others = database.tabs.filter((x, idx) => idx !== i && !x.pinned).length;
+    const toRight = database.tabs.filter((x, idx) => idx > i && !x.pinned).length;
     ctxMenu.show(e, [
-      {
-        label: t.pinned ? 'Unpin tab' : 'Pin tab',
-        icon: 'pin',
-        action: () => database.togglePinTab(i),
-      },
+      { label: t.pinned ? 'Unpin tab' : 'Pin tab', icon: 'pin', action: () => database.togglePinTab(i) },
       { label: 'Rename', icon: 'edit', action: () => startRename(i, t) },
-      ...(database.supportsBuilder
-        ? [
-            {
-              label: 'Open in Builder',
-              icon: 'layers' as const,
-              disabled: !t.statement.trim(),
-              action: () => database.openInBuilder(t.statement),
-            },
-          ]
-        : []),
+      ...(database.supportsBuilder ? [{ label: 'Open in Builder', icon: 'layers' as const, disabled: !t.statement.trim(), action: () => database.openInBuilder(t.statement) }] : []),
       { separator: true },
+      { label: 'Close', icon: 'x', disabled: !!t.pinned, action: () => void closeTabAt(i) },
       { label: `Close others${keeps}`, disabled: others === 0, action: () => void closeOthersAt(i) },
-      { label: `Close all${keeps}`, action: () => void closeAll() },
+      { label: `Close to the right${keeps}`, disabled: toRight === 0, action: () => void closeRightAt(i) },
+      { label: `Close all${keeps}`, icon: 'x', action: () => void closeAll() },
     ]);
   }
 

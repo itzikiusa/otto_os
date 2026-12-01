@@ -121,6 +121,26 @@ export function rowWord(check: ConnCheck | undefined, now: number, ago: (at: num
   return { ...resourceWord('connected'), reason: null, latency, tip: `Connected ${when}${check.serverVersion ? ` · ${check.serverVersion}` : ''}` };
 }
 
+/** Row status word, preferring live open workbench state (ready DB, open
+ *  Kafka cluster, active SSH tab) over a stale/missing last check. */
+export function liveRowWord(
+  live: 'connected' | 'connecting' | null,
+  latencyMs: number | null | undefined,
+  check: ConnCheck | undefined,
+  now: number,
+  ago: (at: number) => string,
+): RowWord {
+  if (live === 'connected') {
+    const latency = latencyMs != null ? `${Math.round(latencyMs)} ms` : null;
+    const ver = check?.ok && check.serverVersion ? ` · ${check.serverVersion}` : '';
+    return { ...resourceWord('connected'), reason: null, latency, tip: `Open in workbench${ver}` };
+  }
+  if (live === 'connecting') {
+    return { word: 'Connecting…', tone: '', reason: null, latency: null, tip: 'Connecting in workbench…' };
+  }
+  return rowWord(check, now, ago);
+}
+
 /** First clause of a driver error, short enough for line 3. */
 export function shortReason(msg: string): string | null {
   const m = msg.replace(/\s+/g, ' ').trim();
@@ -189,20 +209,38 @@ export function orderedSections(sections: readonly ConnectionSection[]): Connect
  * then "Ungrouped". With no sections at all it is one heading-less group.
  * Empty sections are listed too (so they can be renamed or deleted) unless a
  * search or filter is narrowing the list.
+ *
+ * When `isConnected` is provided, connected rows sort FIRST within every group
+ * (alphabetical among connected, then alphabetical among non-connected), and
+ * groups with at least one connected row sort FIRST (preserving tree order
+ * within connected groups, then tree order within non-connected groups).
  */
-export function groupItems(items: readonly ListItem[], sections: readonly ConnectionSection[], narrowed: boolean): ListGroup[] {
+export function groupItems(
+  items: readonly ListItem[],
+  sections: readonly ConnectionSection[],
+  narrowed: boolean,
+  isConnected?: (item: ListItem) => boolean,
+): ListGroup[] {
+  const sortItems = (list: ListItem[]): ListItem[] => {
+    if (!isConnected) return list.sort(byName);
+    return list.sort((a, b) => (isConnected(a) ? 0 : 1) - (isConnected(b) ? 0 : 1) || byName(a, b));
+  };
   const groups: ListGroup[] = [];
   const known = new Set(sections.map((s) => s.id));
-  const loose = items.filter((i) => !i.sectionId || !known.has(i.sectionId)).sort(byName);
+  const loose = sortItems(items.filter((i) => !i.sectionId || !known.has(i.sectionId)));
   if (sections.length === 0) {
     groups.push({ key: 'all', label: null, items: loose, section: null });
     return groups;
   }
   for (const s of orderedSections(sections)) {
-    const inIt = items.filter((i) => i.sectionId === s.id).sort(byName);
+    const inIt = sortItems(items.filter((i) => i.sectionId === s.id));
     if (inIt.length === 0 && narrowed) continue;
     groups.push({ key: s.id, label: sectionPath(sections, s.id), items: inIt, section: s });
   }
   if (loose.length > 0) groups.push({ key: 'ungrouped', label: 'Ungrouped', items: loose, section: null });
-  return groups;
+  if (!isConnected) return groups;
+  const active: ListGroup[] = [];
+  const rest: ListGroup[] = [];
+  for (const g of groups) (g.items.some(isConnected) ? active : rest).push(g);
+  return [...active, ...rest];
 }

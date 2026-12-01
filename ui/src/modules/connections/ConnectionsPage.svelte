@@ -20,6 +20,8 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { connectionList } from '../../lib/stores/connectionList.svelte';
   import { brokers } from '../../lib/stores/brokers.svelte';
+  import { workbenchOpenState } from '../../lib/stores/workbenchOpenState.svelte';
+  import { orderedWorkbenchTabs, workbenchTabCloseMenuItems, type WorkbenchTabRef } from '../../lib/database/workbenchTabs';
   import { ws, DB_PANE_ID } from '../../lib/stores/workspace.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
@@ -40,9 +42,10 @@
   import type { ConnectionPrefill } from './ConnectionForm.svelte';
   import type { BrokerCluster, Connection, ConnectionKind, ConnectionSection, DbTestResult, TestConnectionResp } from '../../lib/api/types';
   import {
-    KIND_LABEL, KIND_ORDER, fromCluster, fromConnection, groupItems, matches, rowWord, sectionPath,
+    KIND_LABEL, KIND_ORDER, fromCluster, fromConnection, groupItems, liveRowWord, matches, rowWord, sectionPath,
     type ListItem,
   } from './connectionRows';
+  import OpenSessionsStrip, { type OpenSessionItem } from './OpenSessionsStrip.svelte';
 
   const FormLazy = lazyComponent(() => import('./ConnectionForm.svelte'));
   const ImportLazy = lazyComponent(() => import('./ConnectionImportDialog.svelte'));
@@ -67,6 +70,14 @@
   $effect(() => {
     for (const c of connectionList.rows) void resourceAccess.load('connection', c.id);
   });
+  // Lightly restore persisted open DB tab ids (zero network dials, zero
+  // workbench chunk import) so previously open sessions appear in the strip.
+  $effect(() => {
+    if (connectionList.loaded && connectionList.rows.length > 0) {
+      const dbIds = connectionList.rows.filter((c) => DB_KINDS.includes(c.kind)).map((c) => c.id);
+      untrack(() => workbenchOpenState.hydratePersistedDbIds(dbIds));
+    }
+  });
 
   // ── Search + one filter menu (kind, section) ─────────────────────────────
   // The kind filter keeps the old hub's key, so a remembered choice survives.
@@ -84,6 +95,109 @@
   // Minute-grain: a check's freshness and "opened 4m ago" change per minute.
   const now = $derived(nowMinute());
 
+  const openDbSet = $derived(new Set(workbenchOpenState.openConnIds));
+  const openKafkaSet = $derived(new Set(brokers.openIds));
+  const liveSshSet = $derived(new Set(workbenchOpenState.sshTabs.filter((t) => workbenchOpenState.sshLiveness.get(t.sessionId) !== 'exited').map((t) => t.connId)));
+  const connById = $derived(new Map(connectionList.rows.map((c) => [c.id, c])));
+
+  const openSessions = $derived.by((): OpenSessionItem[] => {
+    const out: OpenSessionItem[] = [];
+    for (const id of workbenchOpenState.openConnIds) {
+      const c = connById.get(id);
+      if (!c) continue;
+      const st = workbenchOpenState.connStatus.get(id);
+      const status = st?.phase === 'ready' ? 'connected' : st?.phase === 'connecting' ? 'connecting' : st?.phase === 'error' ? 'error' : 'idle';
+      const statusTitle = st?.phase === 'error' ? (st.error || 'Can’t connect') : st?.phase === 'ready' ? 'Connected' : st?.phase === 'connecting' ? 'Connecting…' : 'Open tab';
+      out.push({ kind: 'db', id: c.id, name: c.name, engineKind: c.kind, status, statusTitle, prod: c.environment === 'prod' });
+    }
+    for (const cl of brokers.openClusters) {
+      out.push({ kind: 'kafka', id: cl.id, name: cl.name, engineKind: 'kafka', status: 'connected', statusTitle: 'Open in workbench', prod: cl.environment === 'prod' });
+    }
+    for (const t of workbenchOpenState.sshTabs) {
+      const ended = workbenchOpenState.sshLiveness.get(t.sessionId) === 'exited';
+      const sc = connById.get(t.connId);
+      out.push({ kind: 'ssh', id: t.connId, name: t.name, engineKind: t.kind, status: ended ? 'ended' : 'connected', statusTitle: ended ? 'Session ended' : 'Connected', prod: sc?.environment === 'prod' });
+    }
+    return out;
+  });
+
+  function liveStateOf(item: ListItem): { live: 'connected' | 'connecting' | null; latencyMs?: number | null } {
+    if (item.kind === 'kafka') return { live: openKafkaSet.has(item.id) ? 'connected' : null };
+    if (liveSshSet.has(item.id)) return { live: 'connected' };
+    if (openDbSet.has(item.id)) {
+      const st = workbenchOpenState.connStatus.get(item.id);
+      if (st?.phase === 'ready') return { live: 'connected', latencyMs: st.latencyMs };
+      if (st?.phase === 'connecting') return { live: 'connecting' };
+    }
+    return { live: null };
+  }
+
+  function isConnectedItem(item: ListItem): boolean {
+    if (openKafkaSet.has(item.id) || liveSshSet.has(item.id)) return true;
+    if (openDbSet.has(item.id) && workbenchOpenState.connStatus.get(item.id)?.phase !== 'error') return true;
+    return rowWord(connectionList.checks[item.id], now, (at) => rel(at)).word === 'Connected';
+  }
+
+  async function closeDbHome(id: string): Promise<void> {
+    if (!workbenchOpenState.dbStoreLoaded) {
+      workbenchOpenState.removePersistedDbId(id);
+      return;
+    }
+    const { database } = await import('../../lib/stores/database.svelte');
+    database.closeConnection(id);
+  }
+
+  async function closeKafkaHome(id: string): Promise<void> {
+    brokers.close(id);
+    if (!workbenchOpenState.dbStoreLoaded) return;
+    const { database } = await import('../../lib/stores/database.svelte');
+    if (database.activePane?.kind === 'kafka' && database.activePane.id === id) {
+      database.activePane = brokers.selectedId ? { kind: 'kafka', id: brokers.selectedId } : null;
+    }
+  }
+
+  async function closeSshHome(id: string): Promise<void> {
+    const { sshTabs } = await import('../../lib/stores/sshTabs.svelte');
+    await sshTabs.close(id);
+  }
+
+  function openSessionTab(s: OpenSessionItem): void {
+    connectionList.stampOpened(s.id);
+    if (s.kind === 'kafka') brokers.select(s.id);
+    if (workbenchOpenState.dbStoreLoaded && (s.kind === 'kafka' || s.kind === 'ssh')) {
+      void import('../../lib/stores/database.svelte').then(({ database }) => {
+        if (s.kind === 'kafka') database.focusKafka(s.id);
+        else database.focusSsh(s.id);
+      });
+    }
+    router.go(`database/${s.id}`);
+  }
+
+  function closeSessionTab(s: OpenSessionItem): void {
+    if (s.kind === 'db') void closeDbHome(s.id);
+    else if (s.kind === 'kafka') void closeKafkaHome(s.id);
+    else void closeSshHome(s.id);
+  }
+
+  function sessionTabMenu(e: MouseEvent, s: OpenSessionItem): void {
+    const all = orderedWorkbenchTabs(
+      openSessions.filter((x) => x.kind === 'db').map((x) => x.id),
+      openSessions.filter((x) => x.kind === 'kafka').map((x) => x.id),
+      openSessions.filter((x) => x.kind === 'ssh').map((x) => x.id),
+    );
+    const target: WorkbenchTabRef = { kind: s.kind, id: s.id };
+    ctxMenu.show(e, [
+      { label: 'Open', icon: engineGlyph(s.engineKind), action: () => openSessionTab(s) },
+      { separator: true },
+      ...workbenchTabCloseMenuItems(all, target, {
+        selectedDbId: workbenchOpenState.selectedConnId,
+        closeDb: (id) => void closeDbHome(id),
+        closeKafka: (id) => void closeKafkaHome(id),
+        closeSsh: closeSshHome,
+      }),
+    ]);
+  }
+
   const allItems = $derived([
     ...connectionList.rows.map(fromConnection),
     ...brokers.clusters.map(fromCluster),
@@ -91,7 +205,7 @@
   const presentKinds = $derived(KIND_ORDER.filter((k) => allItems.some((i) => i.kind === k)));
   const narrowed = $derived(!!q.trim() || kind !== 'all' || section !== null);
   const shown = $derived(allItems.filter((i) => matches(i, { q, kind, section }, connectionList.sections)));
-  const groups = $derived(groupItems(shown, connectionList.sections, narrowed));
+  const groups = $derived(groupItems(shown, connectionList.sections, narrowed, isConnectedItem));
   // Kafka clusters are rows too: not "No connections yet" while they load or failed to.
   const isEmpty = $derived(connectionList.loaded && !connectionList.error && !brokers.loading && !brokers.loadError && allItems.length === 0 && connectionList.sections.length === 0);
 
@@ -395,6 +509,7 @@
 </PageHeader>
 <PageBody>
   <div class="list-col conn-page">
+    <OpenSessionsStrip sessions={openSessions} onopen={openSessionTab} onclose={closeSessionTab} onmenu={sessionTabMenu} />
     {#if !isEmpty}
       <div class="conn-search" role="search">
         <Icon name="search" size={14} />
@@ -476,7 +591,8 @@
 
 {#snippet rows(items: ListItem[])}
   {#each items as item (item.id)}
-    {@const w = testing[item.id] ? null : rowWord(connectionList.checks[item.id], now, (at) => rel(at))}
+    {@const ls = liveStateOf(item)}
+    {@const w = testing[item.id] ? null : liveRowWord(ls.live, ls.latencyMs, connectionList.checks[item.id], now, (at) => rel(at))}
     {@const env = envWord(item)}
     <div class="conn-row" data-connection-id={item.id}>
       <InboxRow

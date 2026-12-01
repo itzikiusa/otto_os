@@ -7,6 +7,28 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.7.1
 
+#### 0.7.1-rc.6
+
+- **Connections tabs close like the IDE.** Right-clicking any open database,
+  Kafka, or SSH tab — or opening its **⋯** menu — now offers **Close**,
+  **Close others**, **Close to the right**, and **Close all**; inner query
+  tabs also add **Close** and **Close to the right**.
+- **Connected sessions stay visible and come first.** The Connections page now
+  shows an **Open sessions** strip at the top so you can see every active
+  database, Kafka, or SSH session and jump straight to it (or close one,
+  others, or all). Inside the list, connected items and groups with connected
+  items sort to the top.
+- **Faster connection opens over SSH bastions.** Clicking a connection opens
+  it immediately instead of waiting behind restored background tabs; enforced
+  connections now reuse their database pool across schema discovery, health
+  checks, browsing, and queries; SSH tunnels wake immediately when forwarding
+  binds with `IdentitiesOnly=yes` and `GSSAPIAuthentication=no`; and MySQL /
+  PostgreSQL metadata queries use 1-RTT text queries and run folder lookups in
+  parallel.
+- **Agents sessions stay in place when you switch.** Switching between
+  sessions or workspaces no longer hoists the active workspace to the top,
+  reshuffles rows on status/unread changes, or flashes an empty loading state.
+
 #### 0.7.1-rc.5
 
 - **Plugin pages open again in the app.** A plugin's page (Team Performance)

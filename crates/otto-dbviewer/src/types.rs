@@ -194,11 +194,17 @@ impl ResolvedConfig {
         // Read-only is scoped by a rollback-on-drop native transaction, not a
         // pool/session setting. It must not orphan the tracked pool key when a
         // separately authorized development mutation chooses writable execution.
+        // `__access_scope` carries the per-call `{operation}:{child}:{rules}`
+        // verified by `check_resolved_scope_snap` and must not fragment the
+        // driver pool across `discover` / `configure` / `db_browse` / `db_query`
+        // for the same user, credential profile, and policy revision — enforced
+        // pool isolation is carried by `__pool_owner` instead.
         let mut cache_params = self.params.clone();
         if let Some(map) = cache_params.as_object_mut() {
             map.remove("__read_only_execution");
             map.remove("__mysql_local_infile_authorized");
             map.remove("__mongosh_authorized");
+            map.remove("__access_scope");
         }
         let raw = format!(
             "{engine}|{host}|{port}|{user}|pw{password_len}|{database}|\
@@ -2924,5 +2930,68 @@ mod tests {
         let back: ColumnDef =
             serde_json::from_str(r#"{"name":"a","data_type":"int","nullable":false}"#).unwrap();
         assert_eq!(back.collation, None);
+    }
+
+    #[test]
+    fn cache_key_reuses_pool_across_access_scope_operations_and_isolates_owner() {
+        let base = |access_scope: Option<&str>, pool_owner: Option<&str>| {
+            let mut params = serde_json::json!({ "host": "127.0.0.1", "port": 3306 });
+            let map = params.as_object_mut().unwrap();
+            if let Some(scope) = access_scope {
+                map.insert("__access_scope".into(), Value::String(scope.into()));
+            }
+            if let Some(owner) = pool_owner {
+                map.insert("__pool_owner".into(), Value::String(owner.into()));
+            }
+            ResolvedConfig {
+                lifecycle: None,
+                engine: Engine::Mysql,
+                host: "127.0.0.1".into(),
+                port: 3306,
+                user: Some("app".into()),
+                password: Some("secret".into()),
+                database: Some("shopdb".into()),
+                tls: TlsConfig::default(),
+                params,
+            }
+        };
+
+        let owner = "conn1\0user1\0prof1\x001";
+        let discover = base(Some("user1:1:discover::r1:k:dev:false"), Some(owner)).cache_key();
+        let configure = base(Some("user1:1:configure::r1:k:dev:false"), Some(owner)).cache_key();
+        let browse = base(Some("user1:1:db_browse:shopdb:r2:k:dev:false"), Some(owner)).cache_key();
+        let query = base(Some("user1:1:db_query:shopdb:r3:k:dev:false"), Some(owner)).cache_key();
+        assert_eq!(discover, configure);
+        assert_eq!(discover, browse);
+        assert_eq!(discover, query);
+
+        // Isolation: different user_id, profile_id, policy.revision, or legacy mode.
+        let other_user = base(
+            Some("user2:1:db_query:shopdb:r3:k:dev:false"),
+            Some("conn1\0user2\0prof1\x001"),
+        )
+        .cache_key();
+        let other_profile = base(
+            Some("user1:1:db_query:shopdb:r3:k:dev:false"),
+            Some("conn1\0user1\0prof2\x001"),
+        )
+        .cache_key();
+        let other_revision = base(
+            Some("user1:2:db_query:shopdb:r3:k:dev:false"),
+            Some("conn1\0user1\0prof1\x002"),
+        )
+        .cache_key();
+        let legacy = base(None, None).cache_key();
+
+        assert_ne!(discover, other_user, "different user must isolate pool");
+        assert_ne!(
+            discover, other_profile,
+            "different profile must isolate pool"
+        );
+        assert_ne!(
+            discover, other_revision,
+            "different policy revision must isolate pool"
+        );
+        assert_ne!(discover, legacy, "enforced vs legacy must isolate pool");
     }
 }

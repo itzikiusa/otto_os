@@ -17,7 +17,7 @@ import { isEmbedded } from '../desktop';
 import { SCRATCH_WORKSPACE_ID, sessionVerbsApply } from './sessionScope';
 import { runtimeFlagged } from './runtimeAttention.svelte';
 import { applyStatusPatches, canDropExited, patchSessionIn, staleStatusIds, type StatusPatch } from './sessionPatch';
-import { bucketSessions, hiddenFromAgents, idChunks, inThreadsScope, isForeground, isShownKind, isThreadSurfaceSession, sessionRoute, shownListQuery, visibleWorkingCount } from './sessionBuckets';
+import { bucketSessions, hiddenFromAgents, idChunks, inThreadsScope, isForeground, isShownKind, isThreadSurfaceSession, partitionSessionsForWorkspace, sessionRoute, shownListQuery, visibleWorkingCount } from './sessionBuckets';
 import { whenIdle } from '../lazy-component.svelte';
 import { toastError } from '../toastError';
 import { loadErrorText } from '../loadError';
@@ -608,14 +608,14 @@ class WorkspaceStore {
   private async selectApproved(id: Id): Promise<boolean> {
     if (this.currentId === id && this.sessions.length > 0 && !this.sessionsError && this.layoutReady) return true;
     if (this.currentId !== id) {
-      this.sessions = [];
-      this.otherWsSessions = [];
-      this.otherWsLoaded = false;
+      if (this.sessions.length > 0 || this.otherWsSessions.length > 0) {
+        const others = this.workspaces.length > 0 ? new Set(this.workspaces.filter((w) => w.id !== id).map((w) => w.id)) : null;
+        ({ sessions: this.sessions, otherWsSessions: this.otherWsSessions } = partitionSessionsForWorkspace(this.sessions, this.otherWsSessions, id, others, visibleOnThisDevice));
+      } else {
+        this.sessions = []; this.otherWsSessions = []; this.otherWsLoaded = false;
+      }
       this.tabRefs = [];
-      // The previous workspace's runs must not show under this one while its
-      // sessions load (or forever, if that load fails); a late refresh for
-      // the old id is dropped against this new target.
-      workflowRuns.clear(id);
+      workflowRuns.clear(id); // clear old workspace's runs immediately; late refreshes drop against `id`
     }
     const generation = ++this.selectionGeneration;
     this.currentId = id;

@@ -198,6 +198,7 @@
     grouping,
     ws.currentId,
     manualSort || tokensSort,
+    (id) => wsName(id),
   ));
   const historyRows = $derived(
     [...ws.archivedAgentSessions, ...(rt ? rt.rows(true).filter((s) => isForeground(s) && scope(s)) : [])].filter(matches),
@@ -472,7 +473,7 @@
   primary={{ icon: 'plus', label: 'New session (⌘T)', onclick: () => (ui.newSessionOpen = true), testid: 'agents-inbox-new' }}
   menu={paneMenu}
   selection={selectMode ? selectionBar : undefined}
-  loading={ws.sessionsLoading && ws.sessions.length === 0}
+  loading={ws.sessionsLoading && ptyRows.length === 0 && threadRows.length === 0}
   rows=".tr-main"
   testid="agents-inbox"
 >

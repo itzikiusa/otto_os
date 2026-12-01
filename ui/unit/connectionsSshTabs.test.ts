@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 
-const rules = loadSource(new URL('../src/modules/database/ssh-tab-rules.ts', import.meta.url), {});
+const rules = loadSource(new URL('../src/lib/database/sshTabRules.ts', import.meta.url), {});
 
 const tabs = [
   { connId: 'a', sessionId: 's-a' },

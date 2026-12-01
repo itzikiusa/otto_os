@@ -66,6 +66,9 @@ function setup(options: { holdCancel?: boolean; holdReplacement?: boolean } = {}
       if (path.endsWith('/clipHistory.svelte')) return { clipHistory: { setGuard() {} } };
       if (path.endsWith('/connectionList.svelte')) return { connectionList: { onRefreshed: () => () => {}, recordStatus() {}, ensure: async () => {}, rows: [], error: null } };
       if (path.endsWith('/userIdle')) return { idleMs: () => 0 };
+      if (path.endsWith('/workbenchOpenState.svelte')) return {
+        workbenchOpenState: { openConnIds: [], selectedConnId: null, sshTabs: [], connStatus: new Map(), sshLiveness: new Map(), dbStoreLoaded: false, hydratedOnly: false },
+      };
       if (path.endsWith('/sql-util')) return { isDdl: () => false };
       if (path.endsWith('/dbPrefs.svelte')) return {
         dbPrefs: { warmRestored: 'background', keepAlive: true, onKeepAliveChange() {}, setKeepAlive() {}, setWarmRestored() {} },

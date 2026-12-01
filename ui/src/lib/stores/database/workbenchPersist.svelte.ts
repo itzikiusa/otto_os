@@ -5,11 +5,11 @@
 // one instance as `persist` and delegates `restoreWorkbench` / `flushTabDrafts`.
 
 import { auth } from '../auth.svelte';
-import type { Id } from '../../api/types';
+import type { Connection, Id } from '../../api/types';
 import { ws } from '../workspace.svelte';
 import { toasts } from '../../toast.svelte';
 import { hydrateEditorHistory } from '../../editor-history';
-import { PENDING_SQL_MAX, blankTab, isViewMode, normalizeVars, orderPinnedFirst } from './model';
+import { PENDING_SQL_MAX, blankTab, isDbKind, isViewMode, normalizeVars, orderPinnedFirst } from './model';
 import type { DbMainTab, DbSideTab, QueryTab, ViewMode } from './model';
 import type { DatabaseStore } from '../database.svelte';
 
@@ -24,6 +24,7 @@ export type WorkbenchPersistHost = Pick<
   | 'connections'
   | 'mainTab'
   | 'openConnIds'
+  | 'openState'
   | 'selectedConnId'
   | 'sideTab'
   | 'tabs'
@@ -38,6 +39,17 @@ export class DbWorkbenchPersistStore {
   /** True while `restoreWorkbench` is re-opening persisted tabs, so the
    *  per-open-change persistence calls don't thrash localStorage mid-restore. */
   restoring = false;
+  /** True when `hydrateOpenTabs` populated `openConnIds` lightly (no dials)
+   *  so `ConnectionsPage` can show saved open tabs before the workbench opens. */
+  get hydratedOnly(): boolean { return this.db.openState.hydratedOnly; }
+  set hydratedOnly(v: boolean) { this.db.openState.hydratedOnly = v; }
+  /** True once `restoreWorkbench` has run for this identity. */
+  workbenchRestored = false;
+  /** Reset restore flags on identity switch. */
+  resetRestoreState(): void {
+    this.hydratedOnly = false;
+    this.workbenchRestored = false;
+  }
   /**
    * Connections closed WHILE `restoreWorkbench` was running. The restore loop
    * (and its final `selected` re-focus) would otherwise re-open a tab the user
@@ -336,41 +348,132 @@ export class DbWorkbenchPersistStore {
     }
   }
 
+  /** Read the persisted open-connection ids + selection without mutating state. */
+  readPersistedOpen(): { open: Id[]; selected: Id | null } | null {
+    if (typeof localStorage === 'undefined') return null;
+    const legacy = this.legacyOpenKey();
+    const raw =
+      localStorage.getItem(this.openKey()) ?? (legacy ? localStorage.getItem(legacy) : null);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as { open?: unknown; selected?: unknown };
+      const open = Array.isArray(parsed.open)
+        ? parsed.open.filter((id): id is Id => typeof id === 'string')
+        : [];
+      const selected = typeof parsed.selected === 'string' ? parsed.selected : null;
+      return { open, selected };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Lightweight, non-blocking hydration of just the saved `openConnIds` list
+   * (marked `idle`, zero network dials) so the Connections home screen can
+   * display previously open sessions before the workbench has mounted.
+   */
+  hydrateOpenTabs(all: readonly Connection[]): void {
+    if (this.db.openConnIds.length > 0 || this.workbenchRestored || this.hydratedOnly) return;
+    const saved = this.readPersistedOpen();
+    if (!saved || saved.open.length === 0) return;
+    const dbIds = new Set(all.filter((c) => isDbKind(c.kind)).map((c) => c.id));
+    const open = saved.open.filter((id) => dbIds.has(id));
+    if (open.length === 0) return;
+    this.db.openConnIds = open;
+    const cs = new Map(this.db.connStatus);
+    for (const id of open) if (!cs.has(id)) cs.set(id, { phase: 'idle' });
+    this.db.connStatus = cs;
+    this.hydratedOnly = true;
+  }
+
   /**
    * Re-open the persisted global workbench (open connections + focused tab).
    * MUST run only AFTER `loadConnections` resolves — the restore filters against
    * the loaded connection list, so running earlier would re-open nothing. No-op
-   * when tabs are already open (a refresh or workspace switch mustn't re-open
+   * when tabs are already live (a refresh or workspace switch mustn't re-open
    * closed tabs) or when nothing was persisted. Each connection's main/side view
    * is restored by `loadConnectionFresh` from its own `otto_db_view:` entry.
+   *
+   * When `priorityId` is given (a `#/database/<id>` deep-link):
+   *  - If it's a DB connection: add it to `openConnIds`, mark saved tabs idle,
+   *    kick off `openConnection(priorityId)` FIRST (never blocking behind a
+   *    stale saved tab), and defer background warming until `priorityId` settles.
+   *  - If it's an SSH/Kafka/non-DB target: restore saved DB tab chips as idle
+   *    without dialing any DB tab up front, and defer warming so the deep-link
+   *    opens immediately.
    */
-  async restoreWorkbench(): Promise<void> {
+  async restoreWorkbench(priorityId?: Id): Promise<void> {
     if (typeof localStorage === 'undefined') return;
-    if (this.db.openConnIds.length > 0) return;
-    const legacy = this.legacyOpenKey();
-    const raw =
-      localStorage.getItem(this.openKey()) ?? (legacy ? localStorage.getItem(legacy) : null);
-    if (!raw) return;
-    let parsed: { open?: string[]; selected?: string | null };
-    try {
-      parsed = JSON.parse(raw) as { open?: string[]; selected?: string | null };
-    } catch {
+    if ((this.db.openConnIds.length > 0 && !this.hydratedOnly) || this.db.selectedConnId !== null) return;
+    const saved = this.readPersistedOpen();
+    const knownDb = (id: Id) => this.db.connections.some((c) => c.id === id);
+    const savedOpen = this.hydratedOnly
+      ? this.db.openConnIds.filter(knownDb)
+      : (saved?.open ?? []).filter(knownDb);
+    const isPriorityDb = !!priorityId && knownDb(priorityId);
+    const open = isPriorityDb
+      ? savedOpen.includes(priorityId)
+        ? savedOpen
+        : [...savedOpen, priorityId]
+      : savedOpen;
+    if (open.length === 0) {
+      this.hydratedOnly = false;
+      this.workbenchRestored = true;
       return;
     }
-    // Only re-open connections that still exist in the library.
-    const open = (parsed.open ?? []).filter((id) => this.db.connections.some((c) => c.id === id));
-    if (open.length === 0) return;
     // Bring persisted undo histories into memory before the editors mount
     // (IndexedDB, a few ms) so ⌘Z reaches past the reload.
     await hydrateEditorHistory();
-    if (this.db.openConnIds.length > 0) return; // something opened meanwhile
+    if ((this.db.openConnIds.length > 0 && !this.hydratedOnly) || this.db.selectedConnId !== null) {
+      this.hydratedOnly = false;
+      this.workbenchRestored = true;
+      return; // something opened meanwhile
+    }
+    this.hydratedOnly = false;
+    this.workbenchRestored = true;
+
+    if (priorityId) {
+      this.db.openConnIds = open;
+      const cs = new Map(this.db.connStatus);
+      for (const id of open) {
+        if (!isPriorityDb || id !== priorityId) {
+          if (!cs.has(id)) cs.set(id, { phase: 'idle' });
+        }
+      }
+      this.db.connStatus = cs;
+      if (isPriorityDb) {
+        const others = open.filter((id) => id !== priorityId);
+        // Kick off the deep-linked DB connection FIRST; do not await a stale
+        // saved tab or compete with background warms while it connects.
+        const active = this.db.conn.openConnection(priorityId);
+        if (this.db.conn.warmRestored === 'background' && others.length > 0) {
+          void active.finally(() => {
+            const live = others.filter((id) => this.db.openConnIds.includes(id));
+            if (live.length > 0) void this.db.conn.warmMany(live);
+          });
+        }
+        this.db.conn.ensureKeepAlive();
+        this.persistWorkbench();
+      } else {
+        // SSH / Kafka deep-link: leave saved DB tabs idle and defer warming so
+        // the deep-link opens immediately without waiting on an unrelated DB.
+        if (this.db.conn.warmRestored === 'background' && open.length > 0) {
+          setTimeout(() => {
+            const live = open.filter((id) => this.db.openConnIds.includes(id));
+            if (live.length > 0) void this.db.conn.warmMany(live);
+          }, 0);
+        }
+        this.db.conn.ensureKeepAlive();
+      }
+      return;
+    }
 
     // Every tab chip appears at once; only the ACTIVE tab connects in the
     // foreground. The rest show "Not connected yet" and warm in the background
     // (3 at a time, bg lane) unless the user chose "connect on click only".
     // The old loop awaited `openConnection` per id — serial (N × dial) and it
     // moved the selection to each id in turn, overriding a click mid-restore.
-    const selected = parsed.selected && open.includes(parsed.selected) ? parsed.selected : open[0];
+    const selected = saved?.selected && open.includes(saved.selected) ? saved.selected : open[0];
     this.restoring = true;
     this.restoreTombstones.clear();
     let others: Id[] = [];

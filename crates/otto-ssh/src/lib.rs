@@ -20,11 +20,11 @@
 //! driver stack.
 
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use otto_core::{Error, Result};
 use serde::{Deserialize, Serialize};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 
 pub mod diagnose;
@@ -266,19 +266,30 @@ impl SshTunnel {
     /// Spawn `ssh` with the prepared args and wait for the forward to come up.
     /// Shared by both forwarding modes.
     ///
-    /// Readiness is ssh's OWN "Local forwarding listening on 127.0.0.1 port N"
+    /// Readiness is ssh's OWN "Local forwarding listening on 127.0.0.1 port N."
     /// line (`LogLevel=DEBUG1`, see [`base_args`]), not a bare TCP probe. The
     /// reserved port is released before ssh binds it, and OpenSSH binds `-L` /
     /// `-D` only AFTER authentication — so for the whole connect, host-key and
     /// auth phase a foreign process that grabbed the port would answer a probe
     /// while ssh is still alive, and the tunnel's first client (a DB driver,
-    /// with its password) would talk to that process. Once ssh has logged the
-    /// bind, the listener on the port is ssh's (a lost bind exits instead,
-    /// `ExitOnForwardFailure`); the probe then only confirms it accepts.
+    /// with its password) would talk to that process. OpenSSH calls `bind()`
+    /// and `listen()` before logging that line (and exits on bind failure via
+    /// `ExitOnForwardFailure`), so once the line arrives the listener is ssh's
+    /// and already accepting connections — waking immediately via [`StderrTap`]
+    /// avoids both a polling delay and a redundant dummy TCP connect.
     async fn launch(args: Vec<String>, local_port: u16) -> Result<SshTunnel> {
         let mut cmd = Command::new("ssh");
-        cmd.args(&args).kill_on_drop(true);
-        cmd.stdin(std::process::Stdio::null())
+        cmd.args(&args);
+        Self::launch_command(cmd, local_port, Duration::from_secs(12)).await
+    }
+
+    async fn launch_command(
+        mut cmd: Command,
+        local_port: u16,
+        timeout: Duration,
+    ) -> Result<SshTunnel> {
+        cmd.kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
 
@@ -291,26 +302,51 @@ impl SshTunnel {
         // — wedging the tunnel while `is_alive()` still reports true.
         let mut tap = StderrTap::spawn(child.stderr.take(), local_port);
 
-        let deadline = Instant::now() + Duration::from_secs(12);
-        loop {
-            if let Ok(Some(status)) = child.try_wait() {
-                // ssh exited early — surface its stderr.
-                return Err(tap.exit_error(&format!("exited early ({status})")).await);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let timeout_msg = format!("did not become ready within {}s", timeout.as_secs());
+
+        let ready = tokio::select! {
+            status = child.wait() => {
+                let reason = match status {
+                    Ok(s) => format!("exited early ({s})"),
+                    Err(e) => format!("exited early ({e})"),
+                };
+                return Err(tap.exit_error(&reason).await);
             }
-            if tap.forward_ready() && TcpStream::connect(("127.0.0.1", local_port)).await.is_ok() {
-                return Ok(SshTunnel {
-                    child: Mutex::new(child),
-                    local_port,
-                    last_stderr: tap.last,
-                });
-            }
-            if Instant::now() >= deadline {
+            ready = tap.wait_ready() => ready,
+            _ = tokio::time::sleep_until(deadline) => {
                 // Killing ssh closes its stderr, so whatever it said about the
                 // stall (a hung jump host, an unanswered DNS lookup) is readable.
                 let _ = child.start_kill();
-                return Err(tap.exit_error("did not become ready within 12s").await);
+                return Err(tap.exit_error(&timeout_msg).await);
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+        };
+
+        if ready {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(tap.exit_error(&format!("exited early ({status})")).await);
+            }
+            return Ok(SshTunnel {
+                child: Mutex::new(child),
+                local_port,
+                last_stderr: tap.last,
+            });
+        }
+
+        // Stderr closed without a readiness line: wait for the child's exit
+        // status (bounded by the same deadline) so early-exit diagnostics match.
+        tokio::select! {
+            status = child.wait() => {
+                let reason = match status {
+                    Ok(s) => format!("exited early ({s})"),
+                    Err(e) => format!("exited early ({e})"),
+                };
+                Err(tap.exit_error(&reason).await)
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = child.start_kill();
+                Err(tap.exit_error(&timeout_msg).await)
+            }
         }
     }
 }
@@ -326,9 +362,9 @@ fn is_forward_ready_line(line: &str, port: u16) -> bool {
 
 /// ssh's stderr, read line by line from spawn on. Keeps the non-debug text for
 /// the early-exit diagnosis (bounded), the last non-debug line for a death
-/// report, and flips `ready` on the forward's readiness line.
+/// report, and signals `ready_rx` immediately on the forward's readiness line.
 struct StderrTap {
-    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ready_rx: tokio::sync::watch::Receiver<bool>,
     text: std::sync::Arc<Mutex<String>>,
     last: std::sync::Arc<Mutex<String>>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -340,12 +376,11 @@ const STDERR_KEEP: usize = 16 * 1024;
 
 impl StderrTap {
     fn spawn(err: Option<tokio::process::ChildStderr>, port: u16) -> StderrTap {
-        use std::sync::atomic::Ordering;
-        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
         let text = std::sync::Arc::new(Mutex::new(String::new()));
         let last = std::sync::Arc::new(Mutex::new(String::new()));
         let task = err.map(|err| {
-            let (ready, text, last) = (ready.clone(), text.clone(), last.clone());
+            let (text, last) = (text.clone(), last.clone());
             tokio::spawn(async move {
                 use tokio::io::AsyncBufReadExt;
                 let mut lines = tokio::io::BufReader::new(err).lines();
@@ -355,7 +390,7 @@ impl StderrTap {
                         continue;
                     }
                     if is_forward_ready_line(&line, port) {
-                        ready.store(true, Ordering::Release);
+                        ready_tx.send_replace(true);
                     }
                     if line.starts_with("debug") {
                         tracing::trace!(target: "otto_ssh", "ssh tunnel stderr: {line}");
@@ -375,15 +410,22 @@ impl StderrTap {
             })
         });
         StderrTap {
-            ready,
+            ready_rx,
             text,
             last,
             task,
         }
     }
 
+    #[cfg(test)]
     fn forward_ready(&self) -> bool {
-        self.ready.load(std::sync::atomic::Ordering::Acquire)
+        *self.ready_rx.borrow()
+    }
+
+    /// Wait until ssh emits the forward-ready line (`true`) or stderr closes
+    /// before it ever does (`false`).
+    async fn wait_ready(&mut self) -> bool {
+        self.ready_rx.wait_for(|&r| r).await.is_ok()
     }
 
     /// The error for a tunnel whose `ssh` exited (or was killed) before the
@@ -445,6 +487,10 @@ fn base_args(cfg: &SshTunnelConfig) -> Vec<String> {
         "-N".into(),
         "-o".into(),
         "BatchMode=yes".into(),
+        // Skip Kerberos/GSSAPI negotiation (and its reverse-DNS lookup) on
+        // non-interactive tunnels.
+        "-o".into(),
+        "GSSAPIAuthentication=no".into(),
         "-o".into(),
         "StrictHostKeyChecking=accept-new".into(),
         "-o".into(),
@@ -477,6 +523,9 @@ fn base_args(cfg: &SshTunnelConfig) -> Vec<String> {
     if let Some(identity) = identity {
         args.push("-i".into());
         args.push(identity.to_string());
+        // Don't offer every unrelated key in ssh-agent before the explicit key.
+        args.push("-o".into());
+        args.push("IdentitiesOnly=yes".into());
     }
     if let Some(jump) = cfg.jump() {
         args.extend(jump_args(jump, identity));
@@ -623,9 +672,11 @@ mod tests {
         assert_eq!(args[l + 1], "127.0.0.1:54321:db.internal:3306");
         assert!(!args.iter().any(|a| a == "-D"));
         assert!(args.iter().any(|a| a == "BatchMode=yes"));
+        assert!(args.iter().any(|a| a == "GSSAPIAuthentication=no"));
         assert!(args.iter().any(|a| a == "StrictHostKeyChecking=accept-new"));
         assert!(args.iter().any(|a| a == "ExitOnForwardFailure=yes"));
         assert!(args.iter().any(|a| a == "ServerAliveCountMax=2"));
+        assert!(args.iter().any(|a| a == "IdentitiesOnly=yes"));
         assert_no_multiplexing(&args);
         assert_eq!(
             args[args.iter().position(|a| a == "-p").unwrap() + 1],
@@ -737,6 +788,55 @@ mod tests {
         c.identity_file = None;
         let args = socks_forward_args(&c, 1080);
         assert!(!args.iter().any(|a| a == "-i"));
+        assert!(!args.iter().any(|a| a == "IdentitiesOnly=yes"));
+        assert!(args.iter().any(|a| a == "GSSAPIAuthentication=no"));
+    }
+
+    #[tokio::test]
+    async fn launch_wakes_immediately_on_forward_ready_line() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "echo 'debug1: Local forwarding listening on 127.0.0.1 port 54321.' >&2; exec sleep 30",
+        ]);
+        let started = std::time::Instant::now();
+        let tunnel = SshTunnel::launch_command(cmd, 54321, Duration::from_secs(5))
+            .await
+            .expect("ready line must wake launch without a dummy TCP probe");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected prompt event-driven wakeup, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(tunnel.local_port(), 54321);
+        assert!(tunnel.is_alive());
+        drop(tunnel);
+    }
+
+    #[tokio::test]
+    async fn launch_surfaces_early_exit_without_polling_delay() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "echo 'me@h: Permission denied (publickey).' >&2; exit 255",
+        ]);
+        let err = SshTunnel::launch_command(cmd, 54322, Duration::from_secs(5))
+            .await
+            .err()
+            .expect("early exit must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("Permission denied (publickey)"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn launch_times_out_when_ready_line_never_arrives() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec sleep 30"]);
+        let err = SshTunnel::launch_command(cmd, 54323, Duration::from_millis(80))
+            .await
+            .err()
+            .expect("stalled ssh must time out");
+        assert!(err.to_string().contains("did not become ready"), "{err}");
     }
 
     /// A profile (possibly imported) can never smuggle an option into ssh's
