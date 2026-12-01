@@ -381,20 +381,38 @@ jobs:
           if [ "$EVENT" = pull_request ]; then
             mkdir -p target/tmp
             if [ "$RUN_DESKTOP_PARALLEL" = "true" ]; then
+              # Run otto-keychain alone first (<1s) so it never races with
+              # desktop's updater::testkit `security list-keychains -d user`.
+              cargo-nextest nextest run \
+                --archive-file target/ci-nextest-mac-daemon.tar.zst \
+                --workspace-remap . \
+                --profile ci --no-fail-fast \
+                -E 'package(otto-keychain)'
               desktop_log="$RUNNER_TEMP/desktop-nextest.log"
               (
                 cd apps/desktop/src-tauri
+                drc=0
                 cargo-nextest nextest run \
                   --archive-file target/ci-nextest-desktop.tar.zst \
                   --workspace-remap . \
-                  --no-fail-fast
+                  --no-fail-fast \
+                  -E 'not test(/^updater::/)' || drc=1
+                # updater::* tests share macOS user keychain search list across
+                # processes (in-process SEARCH_LIST mutex in testkit.rs).
+                cargo-nextest nextest run \
+                  --archive-file target/ci-nextest-desktop.tar.zst \
+                  --workspace-remap . \
+                  --test-threads 1 --no-fail-fast \
+                  -E 'test(/^updater::/)' || drc=1
+                exit "$drc"
               ) > "$desktop_log" 2>&1 &
               p_desktop=$!
               rc=0
               cargo-nextest nextest run \
                 --archive-file target/ci-nextest-mac-daemon.tar.zst \
                 --workspace-remap . \
-                --profile ci --no-fail-fast || rc=1
+                --profile ci --no-fail-fast \
+                -E 'not package(otto-keychain)' || rc=1
               wait "$p_desktop" || rc=1
               echo "=== Desktop · run tests (PR archive, parallel) ==="
               cat "$desktop_log"
@@ -501,11 +519,19 @@ jobs:
       - name: Desktop · run tests (PR archive)
         if: github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true' && !(needs.changes.outputs.daemon == 'true' && needs.changes.outputs.mac_tests == 'true' && steps.desktop-nx-cache.outputs.cache-hit == 'true')
         working-directory: apps/desktop/src-tauri
-        run: >-
-          cargo-nextest nextest run
-          --archive-file target/ci-nextest-desktop.tar.zst
-          --workspace-remap .
-          --no-fail-fast
+        run: |
+          rc=0
+          cargo-nextest nextest run \
+            --archive-file target/ci-nextest-desktop.tar.zst \
+            --workspace-remap . \
+            --no-fail-fast \
+            -E 'not test(/^updater::/)' || rc=1
+          cargo-nextest nextest run \
+            --archive-file target/ci-nextest-desktop.tar.zst \
+            --workspace-remap . \
+            --test-threads 1 --no-fail-fast \
+            -E 'test(/^updater::/)' || rc=1
+          exit "$rc"
 
       - name: Desktop · run tests (main/nightly)
         if: github.event_name != 'pull_request' && needs.changes.outputs.desktop == 'true'
