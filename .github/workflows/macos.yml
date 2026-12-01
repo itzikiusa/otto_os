@@ -225,7 +225,7 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: apps/desktop/src-tauri/target/ci-nextest-desktop.tar.zst
-          key: nextest-mac-desktop-pr-v1-${{ hashFiles('apps/desktop/src-tauri/**') }}
+          key: nextest-mac-desktop-pr-v1-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/examples/**') }}
 
       - name: Install stable toolchain
         if: >-
@@ -397,7 +397,7 @@ jobs:
             apps/desktop/src-tauri/target/debug/build
             apps/desktop/src-tauri/target/debug/deps
             apps/desktop/src-tauri/target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-desktop-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('apps/desktop/src-tauri/**') }}
+          key: cargo-full-${{ runner.os }}-desktop-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/examples/**') }}
           restore-keys: |
             cargo-full-${{ runner.os }}-desktop-pr-v1-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}-
             cargo-full-${{ runner.os }}-desktop-v1-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}-
@@ -437,7 +437,7 @@ jobs:
         uses: actions/cache/save@v6.1.0
         with:
           path: apps/desktop/src-tauri/target/ci-nextest-desktop.tar.zst
-          key: nextest-mac-desktop-pr-v1-${{ hashFiles('apps/desktop/src-tauri/**') }}
+          key: nextest-mac-desktop-pr-v1-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/examples/**') }}
 
       - name: Desktop · prune superseded test archives
         if: github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true' && steps.desktop-nx-cache.outputs.cache-hit != 'true' && github.event.pull_request.head.repo.full_name == github.repository
@@ -462,7 +462,7 @@ jobs:
             apps/desktop/src-tauri/target/debug/build
             apps/desktop/src-tauri/target/debug/deps
             apps/desktop/src-tauri/target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-desktop-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('apps/desktop/src-tauri/**') }}
+          key: cargo-full-${{ runner.os }}-desktop-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/examples/**') }}
 
       - name: Desktop · prune superseded cargo caches
         if: steps.prep-desktop-cache.outputs.dirty == 'true'
