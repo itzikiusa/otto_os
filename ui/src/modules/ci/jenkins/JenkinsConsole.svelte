@@ -40,6 +40,7 @@
   import { buildStatus, findJob, isContainer, jobLabel, keepLoaded, landingStage, openingJob, parentOf, visibleRows } from './jenkinsModel';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { jenkinsOpen, type JenkinsOpenRequest } from '../../../lib/jenkins/jenkinsOpen.svelte';
+  import { getJenkinsViewState, setJenkinsViewState, type JenkinsBuildTab } from './jenkinsViewState';
 
   // Replay (design §4 layer 3) and Diagnose (layer 4) load as their own chunks.
   const Replay = lazyComponent(() => import('../../../lib/jenkins/ReplayModal.svelte'));
@@ -77,6 +78,8 @@
   let view = $state<JenkinsBuildView | null>(null);
   let viewError = $state('');
   let stage = $state<JenkinsStage | null>(null);
+  let buildTab = $state<JenkinsBuildTab>('log');
+  let pendingStageId: string | null | undefined = undefined;
   let refresh = $state(0);
   let status = $state<JenkinsStatus | null>(null);
   let queued = $state<JenkinsQueueState | null>(null);
@@ -101,15 +104,19 @@
     return ctrl.url + full.split('/').map((s) => `job/${encodeURIComponent(s)}/`).join('');
   }
 
-  // A controller switch starts over.
+  // A controller switch restores that controller's remembered view (or lands fresh).
   $effect(() => {
     const id = ctrlKey;
     untrack(() => {
+      const saved = getJenkinsViewState(id);
       tree = [];
       selected = null;
       jobView = null;
+      number = null;
       view = null;
       stage = null;
+      buildTab = saved?.tab ?? 'log';
+      pendingStageId = saved?.stageId;
       queued = null;
       status = null;
       diagnoseFor = null;
@@ -132,8 +139,16 @@
       tree = keepLoaded(t, tree);
       treeError = '';
       if (land && !handedOff) {
-        const full = openingJob(t, recallSelection(`jenkins.job.${id}`));
-        if (full) void selectJob(full, findJob(t, full)?.last_build?.number);
+        const saved = getJenkinsViewState(id);
+        if (saved?.job) {
+          void selectJob(saved.job, saved.number ?? findJob(t, saved.job)?.last_build?.number, {
+            restoring: true,
+            restoreStageId: saved.stageId,
+          });
+        } else {
+          const full = openingJob(t, recallSelection(`jenkins.job.${id}`));
+          if (full) void selectJob(full, findJob(t, full)?.last_build?.number);
+        }
       }
     } catch (e) {
       if (my === seq) treeError = loadErrorText(e);
@@ -172,9 +187,19 @@
     }
   }
 
-  async function selectJob(full: string, pick?: number): Promise<void> {
+  async function selectJob(
+    full: string,
+    pick?: number,
+    opts?: { restoring?: boolean; restoreStageId?: string | null | undefined },
+  ): Promise<void> {
     selected = full;
     rememberSelection(`jenkins.job.${ctrl.id}`, full);
+    if (opts?.restoring) {
+      pendingStageId = opts.restoreStageId;
+    } else {
+      pendingStageId = undefined;
+      setJenkinsViewState(ctrl.id, { job: full, number: pick ?? null, stageId: undefined });
+    }
     for (let p = parentOf(full); p; p = parentOf(p)) open.add(p);
     void loadAncestors(full);
     jobView = null;
@@ -182,10 +207,10 @@
     view = null;
     viewError = '';
     missed = 0;
-    await loadJob(pick);
+    await loadJob(pick, opts?.restoring);
   }
 
-  async function loadJob(pick?: number): Promise<void> {
+  async function loadJob(pick?: number, restoring = false): Promise<void> {
     const full = selected;
     if (!full) return;
     try {
@@ -194,18 +219,22 @@
       jobView = v;
       jobError = '';
       const n = pick ?? v.builds[0]?.number ?? null;
-      if (n !== number || !view) void openBuild(n);
+      if (n !== number || !view) void openBuild(n, true, restoring);
     } catch (e) {
       if (selected === full) jobError = loadErrorText(e);
     }
   }
 
-  async function openBuild(n: number | null, land = true): Promise<void> {
+  async function openBuild(n: number | null, land = true, restoring = false): Promise<void> {
     number = n;
     view = null;
     viewError = '';
     missed = 0;
     stage = null;
+    if (!restoring) {
+      pendingStageId = undefined;
+      setJenkinsViewState(ctrl.id, { job: selected, number: n, stageId: undefined });
+    }
     if (n === null || !selected) return;
     await loadBuild(land);
   }
@@ -221,9 +250,22 @@
       view = v;
       viewError = '';
       missed = 0;
-      // A failed build lands on its failing stage (also when it just failed
-      // while watched, unless a stage was picked).
-      if ((land || (finished && !stage)) && !v.detail.building && v.stages.source === 'graph_view') {
+      setJenkinsViewState(ctrl.id, { job: full, number: v.detail.number });
+      if (pendingStageId !== undefined) {
+        const targetStageId = pendingStageId;
+        pendingStageId = undefined;
+        if (targetStageId === null) {
+          stage = null;
+        } else {
+          stage =
+            findStage(v.stages.stages, targetStageId) ??
+            (land && !v.detail.building && v.stages.source === 'graph_view'
+              ? landingStage(v.stages.stages)
+              : null);
+        }
+      } else if ((land || (finished && !stage)) && !v.detail.building && v.stages.source === 'graph_view') {
+        // A failed build lands on its failing stage (also when it just failed
+        // while watched, unless a stage was picked).
         stage = landingStage(v.stages.stages);
       } else if (stage) {
         stage = findStage(v.stages.stages, stage.id) ?? stage;
@@ -597,7 +639,15 @@
               builds={jobView.builds}
               {view}
               {stage}
-              onstage={(s) => (stage = s)}
+              tab={buildTab}
+              ontab={(t) => {
+                buildTab = t;
+                setJenkinsViewState(ctrl.id, { tab: t });
+              }}
+              onstage={(s) => {
+                stage = s;
+                setJenkinsViewState(ctrl.id, { job: selected, number, stageId: s?.id ?? null });
+              }}
               onpick={(n) => void openBuild(n)}
               {refresh}
               buildUrl="{jobUrl(selected)}{view.detail.number}/"

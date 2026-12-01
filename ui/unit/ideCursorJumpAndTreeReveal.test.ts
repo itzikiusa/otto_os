@@ -1,0 +1,530 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { EditorSelection, EditorState } from '@codemirror/state';
+import {
+  applySavedSelectionIfDefault,
+  cancelPendingReveal,
+  computeMinimalTextUpdate,
+  replaceBufferContentSync,
+  revealEditorLine,
+  securityFindingsKey,
+} from '../src/lib/components/cm-editor-helpers.ts';
+import {
+  DEFAULT_IDE_PREFERENCES,
+  normalizeIdePreferencesRecord,
+  readIdePreferences,
+  writeIdePreferences,
+} from '../src/lib/components/cm-ide-prefs.ts';
+import { shouldAutoFoldImportRange } from '../src/lib/components/cm-ide-semantic.ts';
+import { componentFunctions } from './componentFunctions.ts';
+import { loadSource } from './sourceHarness.ts';
+
+class MemoryStorage {
+  private map = new Map<string, string>();
+  getItem(k: string): string | null { return this.map.has(k) ? (this.map.get(k) ?? null) : null; }
+  setItem(k: string, v: string): void { this.map.set(k, String(v)); }
+  removeItem(k: string): void { this.map.delete(k); }
+}
+
+function withMockStorage<T>(fn: (storage: MemoryStorage) => T): T {
+  const prev = (globalThis as Record<string, unknown>).localStorage;
+  const storage = new MemoryStorage();
+  (globalThis as Record<string, unknown>).localStorage = storage;
+  try {
+    return fn(storage);
+  } finally {
+    if (prev === undefined) delete (globalThis as Record<string, unknown>).localStorage;
+    else (globalThis as Record<string, unknown>).localStorage = prev;
+  }
+}
+
+function withFakeRaf<T>(fn: (controls: { flush: () => void; pendingCount: () => number }) => T): T {
+  const g = globalThis as Record<string, unknown>;
+  const prevRaf = g.requestAnimationFrame;
+  const prevCaf = g.cancelAnimationFrame;
+  let nextId = 1;
+  const queue = new Map<number, FrameRequestCallback>();
+  g.requestAnimationFrame = (cb: FrameRequestCallback): number => {
+    const id = nextId++;
+    queue.set(id, cb);
+    return id;
+  };
+  g.cancelAnimationFrame = (id: number): void => {
+    queue.delete(id);
+  };
+  try {
+    return fn({
+      flush: () => {
+        const entries = [...queue.entries()];
+        queue.clear();
+        for (const [, cb] of entries) cb(16);
+      },
+      pendingCount: () => queue.size,
+    });
+  } finally {
+    if (prevRaf === undefined) delete g.requestAnimationFrame;
+    else g.requestAnimationFrame = prevRaf;
+    if (prevCaf === undefined) delete g.cancelAnimationFrame;
+    else g.cancelAnimationFrame = prevCaf;
+  }
+}
+
+function makeFakeEditorView(text: string, anchor = 0, head = anchor) {
+  let state = EditorState.create({
+    doc: text,
+    selection: EditorSelection.range(anchor, head),
+  });
+  const listeners = new Map<string, Set<EventListener>>();
+  const dispatches: unknown[] = [];
+  let focusCalls = 0;
+  const dom = {
+    isConnected: true,
+    addEventListener(type: string, fn: EventListener) {
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: EventListener) {
+      listeners.get(type)?.delete(fn);
+    },
+    emit(type: string) {
+      for (const fn of [...(listeners.get(type) ?? [])]) fn({} as Event);
+    },
+  };
+  const view = {
+    get state() { return state; },
+    setState(next: EditorState) { state = next; },
+    dom,
+    dispatch(spec: Parameters<EditorState['update']>[0]) {
+      dispatches.push(spec);
+      state = state.update(spec).state;
+    },
+    focus() { focusCalls += 1; },
+  };
+  return { view, dom, dispatches, getFocusCalls: () => focusCalls };
+}
+
+describe('Part 1: Cursor jump root-cause fixes', () => {
+  it('revealEditorLine cancels stale rAF on user pointerdown/keydown, doc swap, or selection move', () => {
+    withFakeRaf(({ flush, pendingCount }) => {
+      const sample = 'line 1\nline 2\nline 3\nline 4\n';
+
+      // 1. Clean reveal applies selection and focuses.
+      const clean = makeFakeEditorView(sample, 0);
+      revealEditorLine(() => clean.view as never, 3, 2);
+      assert.equal(pendingCount(), 1);
+      flush();
+      assert.equal(clean.dispatches.length, 1);
+      assert.equal(clean.view.state.selection.main.head, sample.indexOf('line 3') + 1);
+      assert.equal(clean.getFocusCalls(), 1);
+
+      // 2. User pointerdown before rAF fires cancels the reveal so cursor is not yanked back.
+      const clicked = makeFakeEditorView(sample, 0);
+      revealEditorLine(() => clicked.view as never, 4, 1);
+      clicked.dom.emit('pointerdown');
+      assert.equal(pendingCount(), 0);
+      flush();
+      assert.equal(clicked.dispatches.length, 0);
+      assert.equal(clicked.getFocusCalls(), 0);
+
+      // 3. Selection changed before rAF fires bails out cleanly.
+      const moved = makeFakeEditorView(sample, 0);
+      revealEditorLine(() => moved.view as never, 1, 1);
+      moved.view.setState(moved.view.state.update({ selection: EditorSelection.cursor(12) }).state);
+      flush();
+      assert.equal(moved.dispatches.length, 0);
+      assert.equal(moved.view.state.selection.main.head, 12);
+
+      // 4. Document replaced/swapped before rAF fires bails out cleanly.
+      const swapped = makeFakeEditorView(sample, 0);
+      revealEditorLine(() => swapped.view as never, 2, 1);
+      swapped.view.setState(EditorState.create({ doc: 'other file content\nsecond line\n' }));
+      flush();
+      assert.equal(swapped.dispatches.length, 0);
+
+      // 5. Explicit cancelPendingReveal (used by swapState/teardownEditor) aborts pending rAF.
+      const aborted = makeFakeEditorView(sample, 0);
+      revealEditorLine(() => aborted.view as never, 3, 1);
+      cancelPendingReveal(aborted.view as never);
+      assert.equal(pendingCount(), 0);
+      flush();
+      assert.equal(aborted.dispatches.length, 0);
+    });
+  });
+
+  it('shouldAutoFoldImportRange only folds when selection is at 0 before the import fold range', () => {
+    const fold = { from: 22, to: 140 };
+    assert.equal(shouldAutoFoldImportRange(fold, { anchor: 0, head: 0 }, 400), true);
+    assert.equal(shouldAutoFoldImportRange(fold, { anchor: 30, head: 30 }, 400), false, 'cursor inside imports');
+    assert.equal(shouldAutoFoldImportRange(fold, { anchor: 220, head: 220 }, 400), false, 'cursor past imports');
+    assert.equal(shouldAutoFoldImportRange(fold, { anchor: 5, head: 5 }, 400), false, 'non-zero restored cursor');
+    assert.equal(shouldAutoFoldImportRange({ from: 22, to: 22 }, { anchor: 0, head: 0 }, 400), false, 'empty range');
+  });
+
+  it('replaceBufferContentSync & computeMinimalTextUpdate preserve cursor/selection when lines above change', () => {
+    const before = [
+      'package main',
+      '',
+      'import "fmt"',
+      '',
+      'func run() {',
+      '\tfmt.Println("hello")',
+      '}',
+      '',
+    ].join('\n');
+    const after = [
+      'package main',
+      '',
+      'import (',
+      '\t"fmt"',
+      '\t"strings"',
+      ')',
+      '',
+      'func run() {',
+      '\tfmt.Println("hello")',
+      '}',
+      '',
+    ].join('\n');
+
+    const helloBefore = before.indexOf('hello');
+    const helloAfter = after.indexOf('hello');
+    const upd = computeMinimalTextUpdate(before, after, helloBefore, helloBefore + 5);
+    assert.ok(upd);
+    assert.equal(upd.anchor, helloAfter);
+    assert.equal(upd.head, helloAfter + 5);
+    assert.equal(after.slice(upd.anchor, upd.head), 'hello');
+
+    // Drive replaceBufferContentSync on a real EditorState-backed view.
+    const fake = makeFakeEditorView(before, helloBefore, helloBefore + 5);
+    assert.equal(replaceBufferContentSync(fake.view as never, after), true);
+    assert.equal(fake.view.state.doc.toString(), after);
+    assert.equal(fake.view.state.selection.main.anchor, helloAfter);
+    assert.equal(fake.view.state.selection.main.head, helloAfter + 5);
+
+    // Identical replacement is a no-op (no unnecessary dispatch).
+    const beforeDispatches = fake.dispatches.length;
+    assert.equal(replaceBufferContentSync(fake.view as never, after), false);
+    assert.equal(fake.dispatches.length, beforeDispatches);
+  });
+
+  it('applySavedSelectionIfDefault never overwrites a restored non-zero selection with 0,0', () => {
+    const doc = 'line 1\nline 2\nline 3\nline 4\n';
+    const restoredState = EditorState.create({ doc, selection: EditorSelection.cursor(18) });
+    const kept = applySavedSelectionIfDefault(restoredState, { anchor: 0, head: 0 });
+    assert.equal(kept.selection.main.head, 18, '0,0 savedPos must not clobber restored cursor');
+
+    const keptOther = applySavedSelectionIfDefault(restoredState, { anchor: 5, head: 5 });
+    assert.equal(keptOther.selection.main.head, 18, 'already-restored non-zero cursor wins');
+
+    const freshState = EditorState.create({ doc, selection: EditorSelection.cursor(0) });
+    const applied = applySavedSelectionIfDefault(freshState, { anchor: 14, head: 14 });
+    assert.equal(applied.selection.main.head, 14, '0,0 default selection accepts non-zero savedPos');
+
+    assert.equal(securityFindingsKey([]), '');
+    assert.equal(securityFindingsKey([]), securityFindingsKey([]));
+    assert.notEqual(securityFindingsKey([{ line: 4, message: 'SQLi' }]), '');
+  });
+
+  it('consumeJumpRequest clears only matching seq and resetTargetLifecycleState clears jumpRequest', () => {
+    const slices = loadSource(
+      new URL('../src/modules/ide/store/ideStateSlices.svelte.ts', import.meta.url),
+      {
+        svelte: { tick: async () => {} },
+        '../../../lib/api/client': { api: { get: async () => ({}) }, ApiError: class extends Error { status = 0; }, getToken: () => '', laneFetch: () => { throw new Error('unused'); } },
+        '../../../lib/components/cm-ide-drafts': { readIdeUndoDraft: () => null, removeIdeUndoDraft: () => {}, writeIdeUndoDraftImmediate: () => {} },
+        '../../../lib/components/cm-ide-prefs': { readIdePreferences: () => ({}) },
+        '../../../lib/confirm.svelte': { confirmer: {} },
+        '../../../lib/toast.svelte': { toasts: {} },
+        '../../../lib/toastError': { toastError: () => {} },
+        '../../../lib/ideProjectsModel': { loadNamedIdeProjectsLocal: () => [], saveNamedIdeProjectsLocal: () => {}, fetchNamedIdeProjectsFromServer: async () => [], parseNamedIdeProject: () => null },
+        '../../../lib/ideWorkspacePort.svelte': { ideWorkspacePort: { rootsForLocal: () => [] } },
+        '../../../lib/storage': { lsGet: () => null, lsSet: () => {}, lsRemove: () => {} },
+        '../../../lib/components/cm-ide-lsp': { disposePooledLspClients: async () => {} },
+      },
+      {},
+      { relative: true },
+      new Map(),
+    );
+
+    const host = {
+      target: { kind: 'local', workspace_id: null, root: '/repo-a', connection_id: null, connection_name: null },
+      additionalRoots: [],
+      projectRoots: [{ path: '/repo-a', name: 'repo-a', isPrimary: true }],
+      showHidden: false,
+      treeRootEntries: [],
+      childrenByDir: {},
+      expandedDirs: {},
+      treeLoading: false,
+      treeError: null,
+      runConfigs: [],
+      detectedConfigs: [],
+      selectedConfigId: null,
+      tabs: [],
+      closedTabPaths: [],
+      hasClosedAllTabs: false,
+      activePath: '/repo-a/a.ts' as string | null,
+      splitPath: null,
+      splitDirection: null,
+      gutterByPath: {},
+      symbolsByPath: {},
+      problems: [],
+      usages: [],
+      searchResults: [],
+      replacePreview: null,
+      navHistory: [],
+      navIndex: -1,
+      jumpRequest: { path: '/repo-a/a.ts', line: 12, col: 4, seq: 7 } as { path: string; line: number; col: number; seq: number } | null,
+      collabIsGuest: false,
+      targetOs: '',
+      targetArch: '',
+      collabState: { reset: () => {}, collabIsGuest: false },
+      debugState: { reset: () => {}, activeDebug: null },
+      envState: { reset: () => {}, activeRun: null, runsHistory: [] },
+      resolvePath: (p: string) => p,
+      toggleDir: async () => {},
+      openInSplit: () => {},
+      closeSplit: () => {},
+      syncWorkspacePort: () => {},
+      loadTree: async () => {},
+    };
+
+    slices.resetTargetLifecycleState(
+      host,
+      { kind: 'local', workspace_id: null, root: '/repo-b', connection_id: null, connection_name: null },
+      () => { host.activePath = null; },
+    );
+    assert.equal(host.jumpRequest, null);
+
+    // Load real IdeStore class and exercise jumpTo / consumeJumpRequest directly.
+    const ideStoreMod = loadSource(
+      new URL('../src/modules/ide/ideStore.svelte.ts', import.meta.url),
+      {
+        './store/ideTypes': { ideBasename: (p: string) => p, ideTargetKey: () => '' },
+        '../../lib/api/client': { api: { get: async () => ({}), post: async () => ({}) }, ApiError: class extends Error {} },
+        '../../lib/fileUri': { fileUriToPath: (p: string) => p },
+        '../../lib/idePreferences.svelte': { idePreferences: { current: { ...DEFAULT_IDE_PREFERENCES }, update: () => {} } },
+        '../../lib/ideWorkspacePort.svelte': { ideWorkspacePort: { publish: () => {}, rootsForLocal: () => [] } },
+        '../../lib/poll': {},
+        '../../lib/storage': { lsGet: () => null, lsSet: () => {}, lsRemove: () => {} },
+        '../../lib/stores/workspace.svelte': { SCRATCH_WORKSPACE_ID: 'scratch', ws: { current: null, workspaces: [], listSettled: true } },
+        '../../lib/toastError': { toastError: () => {} },
+        './shell/ideProjectHelpers': {
+          attachProjectFolder: async () => false, canonicalizeLocalProjectPath: (p: string) => p, canonicalRootKey: (p: string) => p,
+          createTemplatedFile: async () => false, detachProjectFolder: async () => false, detectBuildToolFromState: () => null,
+          formatRelativeToRoots: (p: string) => p, loadActiveProjectIdLocal: () => null, loadNamedProjectsLocal: () => [],
+          confirmDiscardOnSwitch: async () => true, mutatePathBreakpoints: (b: unknown) => b, normalizeRootPath: (p: string) => p,
+          performCloseAllTabs: async () => {}, pushNavigationHistory: () => ({ history: [], index: -1 }),
+          restoreWorkspaceTabsOrInitial: async () => {}, revealPathInTree: async () => {}, saveActiveProjectIdLocal: () => {},
+          saveBuildToolPrefsLocal: () => {}, saveLastIdeRoot: () => {}, loadLastSshTarget: () => null, shouldSkipLocalTargetSwitch: () => false,
+        },
+        './store/ideBufferPerf': {
+          applyFallbackPrefixSuffix: (s: string) => s, computeFallbackSelection: () => null,
+          IdeBufferPerfController: class { flushAll() {} evictPaths() {} isTabDirty() { return false; } cancelHiddenLoads() {} liveBuffers = new Map(); },
+          nextTabAccessStamp: () => 1, performAgentEdit: async () => false, performCloseTab: async () => {},
+          performOpenFile: async () => {}, performSaveFile: async () => false, saveWorkspaceOpenTabs: () => {},
+        },
+        './store/ideStateSlices.svelte': {
+          computeIdeProjectRoots: () => [], fetchIdeWorkspaceTree: async () => {}, loadIdeWorkspaceTree: async () => {},
+          relistIdeTreeDir: async () => {}, toggledExpansion: (e: unknown) => e,
+          IdeCollabState: class { canEditCollab = true; },
+          IdeDebugState: class { allBreakpoints = []; effectiveBreakpoints = []; canRestart = false; },
+          IdeTargetEnvState: class {},
+          normalizePathDiagnostics: () => [], onIdeTargetReset: () => {}, performCloseTabBatch: () => {},
+          performCloseTabsToRight: () => {}, resetTargetLifecycleState: () => {}, syncAdditionalRootsFromEnvState: () => {},
+        },
+        './store/ideTabOrder': { cycleTabPath: () => null, reorderTabs: (t: unknown) => t },
+        './search/ideFindInPathState.svelte': { ideFindInPath: { seedFromSelection: () => {}, applyScopeOverride: () => {} } },
+        './store/ideParkedRuns': { setParkedRunReopener: () => {} },
+        './store/ideLazyModules': { debugEnvLoaded: () => false, lspRequested: () => null, loadCollabMod: async () => ({}), loadDebugEnvMod: async () => ({}), loadLspMod: async () => ({}), loadProjMod: async () => ({}), loadRepoActionsMod: async () => ({}) },
+        './store/ideRepoTestAndBuildTags': { resolveRepoGoBuildTags: () => [], resolveRepoRootForPath: () => ({ path: '' }) },
+      },
+    );
+
+    const store = ideStoreMod.ide;
+    store.jumpTo('/repo/a.ts', 42, 7);
+    assert.ok(store.jumpRequest);
+    const seq = store.jumpRequest.seq;
+    store.consumeJumpRequest(seq - 1);
+    assert.ok(store.jumpRequest, 'mismatched seq must not clear jumpRequest');
+    store.consumeJumpRequest(seq);
+    assert.equal(store.jumpRequest, null, 'matching seq clears jumpRequest');
+  });
+
+  it('async LSP completion resolve bails out if doc or cursor changed before resolve settled', async () => {
+    let capturedSource: ((ctx: unknown) => Promise<{ from: number; options: Array<{ label: string; apply: (v: unknown, c: unknown, from: number, to: number) => void }> } | null>) | null = null;
+    const cmState = await import('@codemirror/state');
+    const cmView = await import('@codemirror/view');
+    const mod = loadSource(
+      new URL('../src/lib/components/cm-ide-lsp-completion.ts', import.meta.url),
+      {
+        '@codemirror/autocomplete': {
+          autocompletion: ({ override }: { override: Array<(ctx: unknown) => Promise<never>> }) => {
+            capturedSource = override[0];
+            return [];
+          },
+          startCompletion: () => false,
+        },
+        '@codemirror/state': cmState,
+        '@codemirror/view': cmView,
+      },
+      {},
+      { relative: true },
+      new Map(),
+    );
+
+    type ResolvedItem = {
+      label: string;
+      insertText: string;
+      additionalTextEdits: Array<{ range: { start: { line: number; character: number }; end: { line: number; character: number } }; newText: string }>;
+    };
+    let resolveDeferred!: (item: ResolvedItem | null) => void;
+    mod.createIdeLspCompletionExtension({
+      documentUri: 'file:///repo/main.go',
+      languageId: 'go',
+      isReady: () => true,
+      requestCompletion: async () => [{ label: 'Println', insertText: 'Println', data: { id: 1 } }],
+      resolveItem: () => new Promise<ResolvedItem | null>((r) => { resolveDeferred = r; }),
+    });
+    assert.ok(capturedSource);
+
+    const runCompletion = async (fake: ReturnType<typeof makeFakeEditorView>) => {
+      const pos = fake.view.state.selection.main.head;
+      const res = await capturedSource!({
+        state: fake.view.state,
+        pos,
+        explicit: true,
+        matchBefore: () => null,
+      });
+      assert.ok(res && res.options.length === 1);
+      res.options[0].apply(fake.view, res.options[0], res.from, pos);
+    };
+
+    const resolvedPayload: ResolvedItem = {
+      label: 'Println',
+      insertText: 'Println',
+      additionalTextEdits: [
+        { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 0 } }, newText: 'import "fmt"\n' },
+      ],
+    };
+
+    // Case 1: doc changed before async resolve settles -> must NOT dispatch stale edits.
+    const docChanged = makeFakeEditorView('package main\n\nfunc main() { fmt.Pri }', 35);
+    await runCompletion(docChanged);
+    docChanged.view.setState(EditorState.create({ doc: 'package other\n// switched tab\n', selection: EditorSelection.cursor(5) }));
+    resolveDeferred(resolvedPayload);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(docChanged.dispatches.length, 0);
+
+    // Case 2: user moved cursor before async resolve settles -> must NOT yank cursor.
+    const cursorMoved = makeFakeEditorView('package main\n\nfunc main() { fmt.Pri }', 35);
+    await runCompletion(cursorMoved);
+    cursorMoved.view.setState(cursorMoved.view.state.update({ selection: EditorSelection.cursor(8) }).state);
+    resolveDeferred(resolvedPayload);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(cursorMoved.dispatches.length, 0);
+    assert.equal(cursorMoved.view.state.selection.main.head, 8);
+
+    // Case 3: doc & cursor untouched -> applies resolved edit + additionalTextEdits cleanly.
+    const intact = makeFakeEditorView('package main\n\nfunc main() { fmt.Pri }', 35);
+    await runCompletion(intact);
+    resolveDeferred(resolvedPayload);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(intact.dispatches.length, 1);
+    assert.ok(intact.view.state.doc.toString().includes('import "fmt"'));
+    assert.ok(intact.view.state.doc.toString().includes('fmt.Println'));
+  });
+});
+
+describe('Part 2: File tree Select Opened File & Always Select Opened File', () => {
+  it('alwaysSelectOpenedFile defaults to false and normalizes/persists cleanly', () => {
+    assert.equal(DEFAULT_IDE_PREFERENCES.alwaysSelectOpenedFile, false);
+    assert.equal(normalizeIdePreferencesRecord({}).alwaysSelectOpenedFile, false);
+    assert.equal(normalizeIdePreferencesRecord({ alwaysSelectOpenedFile: true }).alwaysSelectOpenedFile, true);
+    assert.equal(normalizeIdePreferencesRecord({ alwaysSelectOpenedFile: false }).alwaysSelectOpenedFile, false);
+    assert.equal(normalizeIdePreferencesRecord({ alwaysSelectOpenedFile: 'yes' }).alwaysSelectOpenedFile, false);
+
+    withMockStorage(() => {
+      assert.equal(readIdePreferences().alwaysSelectOpenedFile, false);
+      const enabled = writeIdePreferences({ alwaysSelectOpenedFile: true });
+      assert.equal(enabled.alwaysSelectOpenedFile, true);
+      assert.equal(readIdePreferences().alwaysSelectOpenedFile, true);
+
+      const disabled = writeIdePreferences({ alwaysSelectOpenedFile: false });
+      assert.equal(disabled.alwaysSelectOpenedFile, false);
+      assert.equal(readIdePreferences().alwaysSelectOpenedFile, false);
+    });
+  });
+
+  it('ideDockPrefs exposes alwaysSelectOpenedFile getter, setter, and toggle', () => {
+    let current = { ...DEFAULT_IDE_PREFERENCES };
+    const { ideDockPrefs } = loadSource(
+      new URL('../src/modules/ide/debug/ideDockPrefs.svelte.ts', import.meta.url),
+      {
+        '../../../lib/idePreferences.svelte': {
+          IDE_PREFS_EVENT: 'otto:ide-prefs-changed',
+          IDE_PREFS_STORAGE_KEY: 'otto.ide.preferences.v1',
+          idePreferences: {
+            get current() { return current; },
+            reload() {},
+            update(patch: Partial<typeof current>) { current = { ...current, ...patch }; },
+          },
+        },
+      },
+    );
+
+    assert.equal(ideDockPrefs.alwaysSelectOpenedFile, false);
+    ideDockPrefs.setAlwaysSelectOpenedFile(true);
+    assert.equal(ideDockPrefs.alwaysSelectOpenedFile, true);
+    ideDockPrefs.toggleAlwaysSelectOpenedFile();
+    assert.equal(ideDockPrefs.alwaysSelectOpenedFile, false);
+    ideDockPrefs.toggleAlwaysSelectOpenedFile();
+    assert.equal(ideDockPrefs.alwaysSelectOpenedFile, true);
+  });
+
+  it('IdeProjectTree explorerMenu toggles alwaysSelectOpenedFile and immediately reveals active file when turned on', () => {
+    let alwaysSelect = false;
+    const revealed: string[] = [];
+    const fns = componentFunctions(
+      new URL('../src/modules/ide/IdeProjectTree.svelte', import.meta.url),
+      ['explorerMenu'],
+      {
+        ide: {
+          target: { kind: 'local', root: '/repo' },
+          showHidden: false,
+          activePath: '/repo/src/app.ts',
+          loadTree: async () => {},
+          collapseAllDirs: () => {},
+          revealInProjectTree: async (p?: string) => { revealed.push(p ?? '/repo/src/app.ts'); },
+        },
+        ideDockPrefs: {
+          get alwaysSelectOpenedFile() { return alwaysSelect; },
+          setAlwaysSelectOpenedFile(v: boolean) { alwaysSelect = v; },
+        },
+        selectedDirPath: null,
+        addFolderPickerOpen: false,
+        openCompareModal: () => {},
+      },
+    );
+
+    const items1 = fns.explorerMenu() as Array<{ label?: string; checked?: boolean; action?: () => void }>;
+    const toggle1 = items1.find((i) => i.label === 'Always select opened file');
+    assert.ok(toggle1, 'explorerMenu must include "Always select opened file"');
+    assert.equal(toggle1.checked, false);
+
+    // Toggle OFF -> ON: persists true AND immediately reveals active file.
+    toggle1.action?.();
+    assert.equal(alwaysSelect, true);
+    assert.deepEqual(revealed, ['/repo/src/app.ts']);
+
+    // Toggle ON -> OFF: persists false AND does NOT reveal again.
+    const items2 = fns.explorerMenu() as Array<{ label?: string; checked?: boolean; action?: () => void }>;
+    const toggle2 = items2.find((i) => i.label === 'Always select opened file');
+    assert.equal(toggle2?.checked, true);
+    toggle2?.action?.();
+    assert.equal(alwaysSelect, false);
+    assert.deepEqual(revealed, ['/repo/src/app.ts']);
+  });
+});

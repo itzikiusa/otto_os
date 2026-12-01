@@ -555,6 +555,76 @@ mod tests {
     }
 
     #[test]
+    fn security_audit_skill_is_bundled_complete_and_passes_static_review() {
+        let skill = list_bundled()
+            .into_iter()
+            .find(|s| s.name == "security-audit")
+            .expect("security-audit bundled");
+        assert_eq!(skill.category, "review");
+        assert!(skill.version >= 1);
+        assert!(skill.description.to_lowercase().contains("defensive"));
+        assert!(skill.description.contains("Cloudflare"));
+        assert!(skill.description.contains("Do not use"));
+
+        let body = bundled_body("security-audit").expect("security-audit body");
+        assert!(body.contains("Cloudflare"));
+        assert!(body.contains("references/code-audit-checklist.md"));
+        assert!(body.contains("references/scanner-triage-guide.md"));
+        assert!(body.contains("references/cloudflare-edge-posture.md"));
+        assert!(body.contains("references/severity-and-evidence.md"));
+        assert!(body.contains("assets/audit-report-template.md"));
+        assert!(body.contains("scripts/audit-surface-scan.sh"));
+
+        let files = bundled_files("security-audit");
+        for expected in [
+            "SKILL.md",
+            "README.md",
+            "references/code-audit-checklist.md",
+            "references/scanner-triage-guide.md",
+            "references/cloudflare-edge-posture.md",
+            "references/severity-and-evidence.md",
+            "assets/audit-report-template.md",
+            "scripts/audit-surface-scan.sh",
+            "evals/evals.json",
+        ] {
+            assert!(
+                files.iter().any(|p| p == expected),
+                "missing bundled file {expected}"
+            );
+            assert!(
+                bundled_file("security-audit", expected).is_some(),
+                "unreadable bundled file {expected}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("security-audit");
+        assert!(copy_bundled_into("security-audit", &dest).unwrap());
+        let script = dest.join("scripts/audit-surface-scan.sh");
+        assert!(script.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(
+                std::fs::metadata(&script).unwrap().permissions().mode() & 0o111,
+                0
+            );
+        }
+
+        let report = crate::review_static::static_review(&dest);
+        assert_eq!(
+            report.verdict, "Ready",
+            "static review findings: {:?}",
+            report.findings
+        );
+        assert!(
+            report.findings.is_empty(),
+            "expected zero static review findings, got: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
     fn bundled_development_commit_pr_skills_present() {
         let all = list_bundled();
         for name in ["commit-message", "pull-request", "d2-diagram"] {

@@ -596,8 +596,13 @@ export function createIdeLspCompletionExtension(opts: {
           type: mapLspCompletionKind(it.kind),
           boost: it.sortText ? Math.max(-90, 50 - idx) : undefined,
           apply: (view, _comp, from, to) => {
+            const docAtTrigger = view.state.doc;
+            const selAtTrigger = view.state.selection.main;
             const runApply = (resolved: RawLspCompletionItem) => {
-              if (!view.dom.isConnected) return;
+              if (view.dom?.isConnected === false) return;
+              if (view.state.doc !== docAtTrigger) return;
+              const curSel = view.state.selection.main;
+              if (curSel.anchor !== selAtTrigger.anchor || curSel.head !== selAtTrigger.head) return;
               const finalRaw = resolved.textEdit?.newText ?? resolved.insertText ?? cleanInsert;
               const finalInsert = resolved.insertTextFormat === 2 ? stripLspSnippetPlaceholders(finalRaw) : finalRaw;
               const finalRange = resolved.textEdit?.replace ?? resolved.textEdit?.range ?? resolved.textEdit?.insert ?? editRange;

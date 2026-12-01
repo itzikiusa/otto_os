@@ -274,7 +274,7 @@
       const root = roots[r];
       const rp = normPath(root.path);
       const rootKids = root.isPrimary ? ide.treeRootEntries : (ide.childrenByDir[root.path] ?? []);
-      const holdsActive = Boolean(curActive) && (curActive === rp || curActive.startsWith(`${rp}/`));
+      const holdsActive = ideDockPrefs.alwaysSelectOpenedFile && Boolean(curActive) && (curActive === rp || curActive.startsWith(`${rp}/`));
       const defaultExpanded = root.isPrimary || !manyRoots || holdsActive;
       const isExpanded = ide.expandedDirs[root.path] ?? defaultExpanded;
       out.push({
@@ -399,15 +399,22 @@
     void scrollRowIntoView(req.path);
   });
 
-  // Reveal the active file (VS Code's autoReveal): when the open tab changes while the Files
+  // Reveal the active file only when "Always select opened file" is turned on (default OFF,
+  // matching IntelliJ/GoLand): when toggled on or when the open tab changes while the Files
   // view shows, open its folders and bring its row into view — without taking focus. Coming
   // back to the IDE (a remount) or tabs coming back with the project (a switch, a reload) is
   // not the open tab changing: the tree stays as the person left it.
+  let prevAlwaysSelect = ideDockPrefs.alwaysSelectOpenedFile;
   $effect(() => {
+    const alwaysSelect = ideDockPrefs.alwaysSelectOpenedFile;
     const p = ide.activePath;
-    if (!p || activeTab !== 'files' || p === lastAutoReveal) return;
+    const toggledOn = alwaysSelect && !prevAlwaysSelect;
+    prevAlwaysSelect = alwaysSelect;
+    if (!alwaysSelect) return;
+    if (!p || activeTab !== 'files') return;
+    if (!toggledOn && p === lastAutoReveal) return;
     lastAutoReveal = p;
-    if (ideTabRestore.active) return;
+    if (!toggledOn && ideTabRestore.active) return;
     // Already on screen in the flattened tree: just scroll; else the store opens its folders
     // (loading them) and sends a reveal request the effect above scrolls to.
     untrack(() => {
@@ -493,11 +500,27 @@
           ]
         : []),
       { label: 'Show dotfiles', checked: ide.showHidden, action: () => { ide.showHidden = !ide.showHidden; void ide.loadTree(); } },
+      {
+        label: 'Always select opened file',
+        checked: ideDockPrefs.alwaysSelectOpenedFile,
+        action: () => {
+          const next = !ideDockPrefs.alwaysSelectOpenedFile;
+          ideDockPrefs.setAlwaysSelectOpenedFile(next);
+          if (next && ide.activePath) void ide.revealInProjectTree(ide.activePath);
+        },
+      },
       { separator: true },
       { label: 'Collapse all folders', icon: 'fold', action: () => ide.collapseAllDirs() },
       { label: 'Refresh', icon: 'refresh', action: () => void ide.loadTree() },
     ];
   }
+  const selectOpenedFile = $derived({
+    icon: 'target' as const,
+    label: 'Select Opened File',
+    disabled: !ide.activePath,
+    testid: 'ide-tree-select-opened-file',
+    onclick: () => void ide.revealInProjectTree(),
+  });
   const newFile = $derived(onScratches()
     ? { icon: 'plus' as const, label: 'New scratch file…', onclick: () => void newScratchFile(), testid: 'ide-tree-new-file' }
     : { icon: 'plus' as const, label: 'New file…', onclick: () => triggerNewTreeEntry(selectedDirPath || ide.target.root || '', 'create_file'), testid: 'ide-tree-new-file' });
@@ -515,6 +538,7 @@
 
 <ListPane
   searchRow={activeTab === 'files' ? filesSearch : undefined}
+  secondary={activeTab === 'files' ? selectOpenedFile : undefined}
   primary={activeTab === 'files' ? newFile : undefined}
   menu={activeTab === 'files' ? explorerMenu : undefined}
   footer={activeTab === 'files' ? footer : undefined}

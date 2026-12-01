@@ -177,9 +177,9 @@ fn include_safe(path: &str) -> bool {
     path.len() < 512 && !path.contains(['*', '?', '[', ']', '{', '}', '\\', '\n', '\r'])
 }
 
-pub(crate) fn exclude_globs(settings: &ScanSettings) -> Result<GlobSet> {
+pub(crate) fn exclude_globs_for_patterns(patterns: &[String]) -> Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
-    for pattern in &settings.excludes {
+    for pattern in patterns {
         let glob = GlobBuilder::new(pattern)
             .literal_separator(true)
             .build()
@@ -191,13 +191,26 @@ pub(crate) fn exclude_globs(settings: &ScanSettings) -> Result<GlobSet> {
         .map_err(|_| Error::Invalid("Invalid scan exclude patterns.".into()))
 }
 
+pub(crate) fn exclude_globs_for_root(settings: &ScanSettings, root: &Path) -> Result<GlobSet> {
+    let patterns = settings.effective_excludes_for_root(root);
+    exclude_globs_for_patterns(&patterns)
+}
+
+pub(crate) fn exclude_globs(settings: &ScanSettings) -> Result<GlobSet> {
+    let mut all = settings.excludes.clone();
+    for entries in settings.root_excludes.values() {
+        all.extend(entries.iter().cloned());
+    }
+    exclude_globs_for_patterns(&all)
+}
+
 async fn snapshot(
     root: &Path,
     settings: &ScanSettings,
     cancel: &CancellationToken,
 ) -> Result<Option<Snapshot>> {
     let root = root.to_path_buf();
-    let excludes = exclude_globs(settings)?;
+    let excludes = exclude_globs_for_root(settings, &root)?;
     let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || {
         let result = collect(&root, excludes, &cancel);
@@ -443,10 +456,20 @@ mod tests {
                     root: "/src".into(),
                     path: path.clone(),
                     line: Some(1),
+                    end_line: None,
                     rule: "rule".into(),
                     title: String::new(),
                     description: String::new(),
                     fix: String::new(),
+                    cve_ids: Vec::new(),
+                    cwe_ids: Vec::new(),
+                    package_name: None,
+                    installed_version: None,
+                    fixed_version: None,
+                    references: Vec::new(),
+                    original_severity: None,
+                    relevance: None,
+                    mitigation_reason: None,
                 })
                 .collect(),
         };

@@ -64,7 +64,7 @@
 
   function onRunCreated(resp: RunContainerResp): void {
     closeRunModal();
-    ctrl.activeTab = 'containers';
+    ctrl.setActiveTab('containers');
     ctrl.selectContainer(resp.id, viewport.navDrawer);
     void Promise.all([ctrl.loadStatusAndContexts(), ctrl.loadContainers()]);
   }
@@ -145,6 +145,7 @@
     untrack(() => {
       void ctrl.refreshActiveTab();
     });
+    return () => ctrl.dispose();
   });
 
   $effect(() =>
@@ -157,7 +158,7 @@
         available: !!ctrl.status?.available,
         openTab: (tab) => ctrl.switchTab(tab),
         selectContainer: (id, dt) => {
-          ctrl.activeTab = 'containers';
+          ctrl.setActiveTab('containers');
           ctrl.selectContainer(id, viewport.navDrawer, dt);
         },
         openRunModal: () => openRunModal(),
@@ -389,7 +390,7 @@
             />
           {/snippet}
 
-          <ListDetail module="containers" name="Containers" open={phoneOpen} onback={() => (ctrl.phoneDetailOpen = false)}>
+          <ListDetail module="containers" name="Containers" open={phoneOpen} onback={() => ctrl.setPhoneDetailOpen(false)}>
             {#snippet list()}
               <ContainersList
                 containers={ctrl.containers}
@@ -411,7 +412,7 @@
                 busy={ctrl.busyIds.has(selectedContainer.id)}
                 dockerCliAvailable={ctrl.status.docker_cli_available}
                 refreshTick={ctrl.detailRefreshTick}
-                ontabchange={(t) => (ctrl.detailTab = t)}
+                ontabchange={(t) => ctrl.setDetailTab(t)}
                 onaction={(c, act) => void ctrl.handleContainerAction(c, act)}
               />
             {/if}

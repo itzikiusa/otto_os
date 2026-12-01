@@ -31,6 +31,8 @@
     count?: number | null;
     /** The ONE header action (usually "New"); none when the page's primary does the same. */
     primary?: { icon: IconName; label: string; onclick: () => void; testid?: string };
+    /** Optional secondary icon action rendered right before `primary`. */
+    secondary?: { icon: IconName; label: string; onclick: () => void; disabled?: boolean; testid?: string };
     /** Everything else, under ⋯ (after "Hide <name> ⌘B"). */
     menu?: () => MenuItem[];
     /** A segmented control in place of the name (views AS the header). */
@@ -55,7 +57,7 @@
     testid?: string;
     children: Snippet;
   }
-  let { name, count = null, primary, menu, views, selection, searchRow, filterRow, footer, loading = false, error = null, onretry, head = true, as = 'aside', rows, testid, children }: Props = $props();
+  let { name, count = null, primary, secondary, menu, views, selection, searchRow, filterRow, footer, loading = false, error = null, onretry, head = true, as = 'aside', rows, testid, children }: Props = $props();
 
   const ld = getContext<ListDetailCtx | null | undefined>(LIST_HOST);
   const label = $derived(name ?? ld?.name ?? '');
@@ -100,6 +102,19 @@
         <h2 class="sph-title">{label}</h2>
         {#if count !== null}<span class="sph-count" aria-label="{count} items">{count}</span>{/if}
         <span class="sph-grow"></span>
+      {/if}
+      {#if secondary}
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label={secondary.label}
+          title={secondary.label}
+          disabled={secondary.disabled}
+          data-testid={secondary.testid}
+          onclick={secondary.onclick}
+        >
+          <Icon name={secondary.icon} size={16} />
+        </button>
       {/if}
       {#if primary}
         <button type="button" class="icon-btn sph-primary" aria-label={primary.label} title={primary.label} data-testid={primary.testid} onclick={primary.onclick}>

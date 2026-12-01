@@ -7,41 +7,66 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::report::{relative_path, text, MAX_FINDINGS};
+use crate::report::{
+    extract_cve_ids, extract_cwe_ids, relative_path, sanitize_references, text, MAX_FINDINGS,
+    MAX_REFERENCES,
+};
 use crate::store::{db_error, encode, now};
 use crate::{Check, Finding, ScanDetail, Severity};
 
 pub fn export(scan: &ScanDetail, roots: &[PathBuf]) -> Value {
-    let results: Vec<_> = scan.findings.iter().filter_map(|finding| {
-        let root = roots.iter().position(|root| root == Path::new(&finding.root))?;
-        let uri = finding.path.split('/').map(|part| utf8_percent_encode(part, NON_ALPHANUMERIC).to_string())
-            .collect::<Vec<_>>().join("/");
-        let artifact = if finding.check == Check::Dast {
-            json!({"uri": finding.path})
-        } else {
-            json!({"uri": uri, "uriBaseId": format!("ROOT_{root}")})
-        };
-        let mut physical = json!({"artifactLocation": artifact});
-        if let Some(line) = finding.line {
-            physical["region"] = json!({"startLine": line});
-        }
-        let level = match finding.severity {
-            Severity::Critical | Severity::High => "error",
-            Severity::Medium => "warning",
-            Severity::Low | Severity::Unknown => "note",
-        };
-        let mut item = json!({
-            "ruleId": finding.rule, "level": level,
-            "message": {"text": finding.description},
-            "locations": [{"physicalLocation": physical}],
-            "partialFingerprints": {"otto/v1": finding.fingerprint},
-            "properties": {"check": finding.check, "engine": finding.engine, "fix": finding.fix},
-        });
-        if let Some(reason) = scan.annotations.suppressions.get(&finding.fingerprint) {
-            item["suppressions"] = json!([{"kind": "external", "justification": reason}]);
-        }
-        Some(item)
-    }).collect();
+    let results: Vec<_> = scan
+        .findings
+        .iter()
+        .filter_map(|finding| {
+            let root = roots
+                .iter()
+                .position(|root| root == Path::new(&finding.root))?;
+            let uri = finding
+                .path
+                .split('/')
+                .map(|part| utf8_percent_encode(part, NON_ALPHANUMERIC).to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            let artifact = if matches!(finding.check, Check::Dast | Check::Edge) {
+                json!({"uri": finding.path})
+            } else {
+                json!({"uri": uri, "uriBaseId": format!("ROOT_{root}")})
+            };
+            let mut physical = json!({"artifactLocation": artifact});
+            if let Some(line) = finding.line {
+                let mut region = json!({"startLine": line});
+                if let Some(end_line) = finding.end_line {
+                    region["endLine"] = json!(end_line);
+                }
+                physical["region"] = region;
+            }
+            let level = match finding.severity {
+                Severity::Critical | Severity::High => "error",
+                Severity::Medium => "warning",
+                Severity::Low | Severity::Unknown => "note",
+            };
+            let mut props =
+                json!({"check": finding.check, "engine": finding.engine, "fix": finding.fix});
+            if !finding.cve_ids.is_empty() {
+                props["cve_ids"] = json!(finding.cve_ids);
+            }
+            if !finding.cwe_ids.is_empty() {
+                props["cwe_ids"] = json!(finding.cwe_ids);
+            }
+            let mut item = json!({
+                "ruleId": finding.rule, "level": level,
+                "message": {"text": finding.description},
+                "locations": [{"physicalLocation": physical}],
+                "partialFingerprints": {"otto/v1": finding.fingerprint},
+                "properties": props,
+            });
+            if let Some(reason) = scan.annotations.suppressions.get(&finding.fingerprint) {
+                item["suppressions"] = json!([{"kind": "external", "justification": reason}]);
+            }
+            Some(item)
+        })
+        .collect();
     json!({
         "version": "2.1.0",
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -58,11 +83,15 @@ pub async fn import(
     let findings = parse(&payload, roots)?;
     let id = otto_core::new_id();
     let timestamp = now();
+    let scanned_roots: Vec<String> = roots
+        .iter()
+        .map(|r| r.to_string_lossy().into_owned())
+        .collect();
     sqlx::query(
-        "INSERT INTO ide_security_scans (id, project_id, status, created_at, finished_at, findings, count)
-         VALUES (?, ?, 'completed', ?, ?, ?, ?)",
+        "INSERT INTO ide_security_scans (id, project_id, status, created_at, finished_at, findings, count, scanned_roots)
+         VALUES (?, ?, 'completed', ?, ?, ?, ?, ?)",
     ).bind(&id).bind(project).bind(&timestamp).bind(&timestamp).bind(encode(&findings)?)
-        .bind(findings.len() as u32).execute(pool).await.map_err(db_error)?;
+        .bind(findings.len() as u32).bind(encode(&scanned_roots)?).execute(pool).await.map_err(db_error)?;
     Ok(id)
 }
 
@@ -110,6 +139,11 @@ fn import_finding(item: &Value, roots: &[PathBuf]) -> Option<Finding> {
     let raw_uri = artifact["uri"].as_str()?;
     let path = if read_check == Some(Check::Dast) {
         crate::passive::parse_url(raw_uri).ok()?.0.to_string()
+    } else if read_check == Some(Check::Edge) {
+        if raw_uri.is_empty() || raw_uri.len() > 512 || raw_uri.chars().any(char::is_control) {
+            return None;
+        }
+        raw_uri.to_owned()
     } else {
         let uri = percent_decode_str(raw_uri).decode_utf8().ok()?;
         if Path::new(uri.as_ref()).is_absolute()
@@ -146,6 +180,9 @@ fn import_finding(item: &Value, roots: &[PathBuf]) -> Option<Finding> {
     let line = physical["region"]["startLine"]
         .as_u64()
         .filter(|line| *line > 0);
+    let end_line = physical["region"]["endLine"]
+        .as_u64()
+        .filter(|line| *line > 0);
     let identity = format!("sarif\\0{root}\\0{path}\\0{rule}\\0{line:?}");
     let severity = match item["level"].as_str() {
         Some("error") => Severity::High,
@@ -180,6 +217,45 @@ fn import_finding(item: &Value, roots: &[PathBuf]) -> Option<Finding> {
             ),
         )
     };
+    let mut id_sources: Vec<&str> = vec![rule.as_str()];
+    if !secret {
+        id_sources.push(description.as_str());
+    }
+    let props = &item["properties"];
+    for key in ["tags", "cwe", "cve", "cwe_ids", "cve_ids"] {
+        match &props[key] {
+            Value::String(s) => id_sources.push(s.as_str()),
+            Value::Array(items) => {
+                for entry in items {
+                    if let Some(s) = entry.as_str() {
+                        id_sources.push(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let cve_ids = extract_cve_ids(&id_sources);
+    let cwe_ids = extract_cwe_ids(&id_sources);
+    let references = if secret {
+        Vec::new()
+    } else {
+        let mut raw_refs = Vec::new();
+        for key in ["references", "helpUri"] {
+            match &props[key] {
+                Value::String(s) => raw_refs.push(s.as_str()),
+                Value::Array(items) => {
+                    for entry in items {
+                        if let Some(s) = entry.as_str() {
+                            raw_refs.push(s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        sanitize_references(raw_refs, MAX_REFERENCES)
+    };
     Some(Finding {
         fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),
         engine: "sarif".into(),
@@ -188,10 +264,20 @@ fn import_finding(item: &Value, roots: &[PathBuf]) -> Option<Finding> {
         root,
         path,
         line,
+        end_line,
         title: rule.clone(),
         rule,
         description,
         fix,
+        cve_ids,
+        cwe_ids,
+        package_name: None,
+        installed_version: None,
+        fixed_version: None,
+        references,
+        original_severity: None,
+        relevance: None,
+        mitigation_reason: None,
     })
 }
 
@@ -243,5 +329,24 @@ mod tests {
         assert_eq!(finding.check, Check::Sast);
         assert_eq!(finding.description, "Observed [redacted]");
         assert_eq!(finding.fix, "Remove [redacted]");
+
+        let rich = import_finding(
+            &json!({
+                "ruleId": "CVE-2025-66630",
+                "level": "error",
+                "message": {"text": "Vulnerability in parser"},
+                "properties": {"tags": ["external/cwe/cwe-338", "security"]},
+                "locations": [{"physicalLocation": {
+                    "artifactLocation": {"uri": "go.mod"},
+                    "region": {"startLine": 10, "endLine": 14}
+                }}]
+            }),
+            &roots,
+        )
+        .unwrap();
+        assert_eq!(rich.line, Some(10));
+        assert_eq!(rich.end_line, Some(14));
+        assert_eq!(rich.cve_ids, vec!["CVE-2025-66630"]);
+        assert_eq!(rich.cwe_ids, vec!["CWE-338"]);
     }
 }

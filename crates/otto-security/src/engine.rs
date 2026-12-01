@@ -10,7 +10,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::download::{self, io_error, upstream};
 use crate::governor::{self, cancelled};
-use crate::{Check, EngineVersion, Finding, ScanMetrics, ScanSettings};
+use crate::relevance::RuntimeHints;
+use crate::service::ProgressTracker;
+use crate::{Check, EngineVersion, Finding, ScanMetrics, ScanSettings, ScanStage};
 
 const MIB: u64 = 1024 * 1024;
 const DB_REFRESH_HOURS: i64 = 6;
@@ -139,6 +141,7 @@ impl Engine {
         Ok((version, program))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn execute<Fut>(
         &self,
         roots: &[PathBuf],
@@ -149,12 +152,45 @@ impl Engine {
     where
         Fut: Future<Output = bool> + Send,
     {
+        let (run, findings, _) = self
+            .execute_with_progress(
+                roots,
+                settings,
+                &RuntimeHints::default(),
+                None,
+                cancel,
+                busy,
+            )
+            .await?;
+        Ok((run, findings))
+    }
+
+    pub(crate) async fn execute_with_progress<Fut>(
+        &self,
+        roots: &[PathBuf],
+        settings: &ScanSettings,
+        hints: &RuntimeHints,
+        progress: Option<&ProgressTracker>,
+        cancel: &CancellationToken,
+        busy: &(impl Fn() -> Fut + Sync),
+    ) -> Result<(crate::EngineRun, Vec<Finding>, bool)>
+    where
+        Fut: Future<Output = bool> + Send,
+    {
         if !cfg!(target_os = "macos") {
             return Err(Error::Invalid(
                 "Security scans require macOS Seatbelt.".into(),
             ));
         }
-        crate::wait_for_idle(busy, cancel).await?;
+        crate::service::wait_for_idle_with_progress(busy, cancel, progress).await?;
+        if let Some(tracker) = progress {
+            tracker.set_stage(
+                ScanStage::Preparing,
+                "Preparing scanner tools and databases",
+                Some(self.kind.name()),
+                None,
+            );
+        }
         tokio::fs::create_dir_all(&self.dir)
             .await
             .map_err(io_error)?;
@@ -186,7 +222,7 @@ impl Engine {
             mode: crate::ScanMode::Cached,
         };
         let key = crate::store::encode(&(
-            "2",
+            "3",
             &version.version,
             &cache,
             rules.as_ref().map(|rules| &rules.digest),
@@ -194,20 +230,48 @@ impl Engine {
         ))?;
         let cache_context = crate::incremental::CacheContext::new(&self.dir, &key, settings);
         let mut findings = Vec::new();
+        let mut truncated = false;
         for root in roots {
-            crate::wait_for_idle(busy, cancel).await?;
+            let root_str = root.to_string_lossy().into_owned();
+            let repo_name = root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&root_str);
+            crate::service::wait_for_idle_with_progress(busy, cancel, progress).await?;
+            if let Some(tracker) = progress {
+                tracker.set_stage(
+                    ScanStage::Hashing,
+                    format!("Checking changed files in {repo_name}"),
+                    Some(self.kind.name()),
+                    Some(&root_str),
+                );
+            }
             let plan = cache_context.plan(root, self.kind, cancel).await?;
+            let effective_excludes = settings.effective_excludes_for_root(root);
             let (run, results) = match &plan.selection {
                 crate::incremental::Selection::Files(files) if files.is_empty() => {
                     (ScanMetrics::default(), Vec::new())
                 }
                 selection => {
-                    crate::wait_for_idle(busy, cancel).await?;
+                    crate::service::wait_for_idle_with_progress(busy, cancel, progress).await?;
+                    if let Some(tracker) = progress {
+                        let (step, total) = tracker.current_step_display();
+                        tracker.set_stage(
+                            ScanStage::Scanning,
+                            format!(
+                                "Scanning {repo_name} with {} ({step}/{total})",
+                                self.kind.name()
+                            ),
+                            Some(self.kind.name()),
+                            Some(&root_str),
+                        );
+                    }
                     self.scan_root(
                         &program,
                         &cache,
                         root,
                         settings,
+                        &effective_excludes,
                         rules.as_ref(),
                         selection,
                         cancel,
@@ -218,6 +282,12 @@ impl Engine {
             let mut results = cache_context
                 .finish(root, plan, &mut engine_run.mode, results, cancel)
                 .await?;
+            let exclude_set = crate::incremental::exclude_globs_for_patterns(&effective_excludes)?;
+            results.retain(|finding| !exclude_set.is_match(Path::new(&finding.path)));
+            crate::relevance::evaluate_relevance(&mut results, hints);
+            if let Some(tracker) = progress {
+                tracker.record_step_complete(root, &results);
+            }
             engine_run.metrics.wall_ms += run.wall_ms;
             engine_run.metrics.peak_cpu_percent = engine_run
                 .metrics
@@ -226,19 +296,16 @@ impl Engine {
             engine_run.metrics.peak_rss_bytes =
                 engine_run.metrics.peak_rss_bytes.max(run.peak_rss_bytes);
             findings.append(&mut results);
-            if findings.len() > crate::report::MAX_FINDINGS {
-                return Err(Error::internal_public(
-                    "This scan produced too many findings. Narrow its scope and retry.",
-                ));
+            if findings.len() > crate::report::MAX_FINDINGS * 2 {
+                truncated |= crate::report::sort_and_truncate_findings(
+                    &mut findings,
+                    crate::report::MAX_FINDINGS,
+                );
             }
         }
-        findings.sort_unstable_by(|a, b| {
-            a.severity
-                .cmp(&b.severity)
-                .then_with(|| a.fingerprint.cmp(&b.fingerprint))
-        });
-        findings.dedup_by(|a, b| a.fingerprint == b.fingerprint);
-        Ok((engine_run, findings))
+        truncated |=
+            crate::report::sort_and_truncate_findings(&mut findings, crate::report::MAX_FINDINGS);
+        Ok((engine_run, findings, truncated))
     }
 
     #[allow(clippy::too_many_arguments)] // Already-prepared engine inputs and the run cancellation token.
@@ -248,6 +315,7 @@ impl Engine {
         cache: &Path,
         root: &Path,
         settings: &ScanSettings,
+        excludes: &[String],
         rules: Option<&crate::sast::Rules>,
         selection: &crate::incremental::Selection,
         cancel: &CancellationToken,
@@ -258,11 +326,11 @@ impl Engine {
             .map_err(io_error)?;
         let report = output.join("report.json");
         let args = if let Some(rules) = rules {
-            crate::sast::args(root, &report, &output, rules, settings, selection).await?
+            crate::sast::args(root, &report, &output, rules, settings, excludes, selection).await?
         } else {
             let config = output.join("config.yaml");
             tokio::fs::write(&config, "{}\n").await.map_err(io_error)?;
-            trivy_args(root, cache, &report, &config, settings)
+            trivy_args(root, cache, &report, &config, settings, excludes)
         };
         let metrics = governor::run(program, &args, root, cache, &output, settings, cancel).await?;
         let path = root.to_path_buf();
@@ -671,6 +739,7 @@ fn trivy_args(
     report: &Path,
     config: &Path,
     settings: &ScanSettings,
+    excludes: &[String],
 ) -> Vec<String> {
     let checks = settings
         .checks
@@ -680,7 +749,9 @@ fn trivy_args(
             Check::Secret => "secret",
             Check::Misconfiguration => "misconfig",
             Check::License => "license",
-            Check::Sast | Check::Dast => unreachable!("Trivy receives only Trivy checks"),
+            Check::Sast | Check::Dast | Check::Edge => {
+                unreachable!("Trivy receives only Trivy checks")
+            }
         })
         .collect::<Vec<_>>()
         .join(",");
@@ -722,7 +793,7 @@ fn trivy_args(
     for entry in BASE_EXCLUDED_DIRS {
         args.extend(["--skip-dirs".into(), format!("**/{entry}")]);
     }
-    for entry in &settings.excludes {
+    for entry in excludes {
         args.extend([
             "--skip-dirs".into(),
             entry.clone(),

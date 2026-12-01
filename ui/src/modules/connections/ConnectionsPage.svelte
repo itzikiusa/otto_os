@@ -1,3 +1,9 @@
+<script module lang="ts">
+  // Preserve search query and section filter across module switches.
+  let savedQuery = '';
+  let savedSection: string | null = null;
+</script>
+
 <script lang="ts">
   // Connections — the list IS the page (docs/design/guidelines/patterns.md
   // §10): every saved profile (databases, SSH hosts, custom CLIs) and Kafka
@@ -80,15 +86,27 @@
   });
 
   // ── Search + one filter menu (kind, section) ─────────────────────────────
-  // The kind filter keeps the old hub's key, so a remembered choice survives.
+  // The kind filter keeps the old hub's key, so a remembered choice survives;
+  // q and section stay in module-level state across sidebar module switches.
   const FILTER_KEY = 'otto_connhub_filter';
-  let q = $state('');
+  let q = $state(savedQuery);
   let kind = $state(lsGet(FILTER_KEY) || 'all');
-  let section = $state<string | null>(null);
+  let section = $state<string | null>(savedSection);
   function setKind(k: string): void {
     kind = k;
     lsSet(FILTER_KEY, k);
   }
+  $effect(() => {
+    savedQuery = q;
+  });
+  $effect(() => {
+    savedSection = section;
+  });
+  $effect(() => {
+    if (section && connectionList.loaded && !connectionList.sections.some((s) => s.id === section)) {
+      section = null;
+    }
+  });
 
   /** Rows with a Test in flight. */
   let testing = $state<Record<string, true>>({});
@@ -264,6 +282,8 @@
       form = clusterForm = null;
       sftpFor = accessFor = null;
       importOpen = false;
+      q = '';
+      section = null;
     }),
   );
 

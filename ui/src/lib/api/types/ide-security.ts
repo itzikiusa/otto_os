@@ -1,6 +1,41 @@
-export type SecurityCheck = 'vulnerability' | 'secret' | 'misconfiguration' | 'license' | 'sast' | 'dast';
+export type SecurityCheck =
+  | 'vulnerability'
+  | 'secret'
+  | 'misconfiguration'
+  | 'license'
+  | 'sast'
+  | 'dast'
+  | 'edge';
 export type SecuritySeverity = 'critical' | 'high' | 'medium' | 'low' | 'unknown';
 export type SecurityScanStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type SecurityFindingRelevance =
+  | 'applicable'
+  | 'runtime_mitigated'
+  | 'low_confidence'
+  | 'unreachable';
+export type SecurityScanStage = 'queued' | 'waiting_idle' | 'preparing' | 'hashing' | 'scanning' | 'saving';
+
+export interface SecuritySeverityCounts {
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  unknown: number;
+}
+
+export interface SecurityScanProgress {
+  stage: SecurityScanStage;
+  message: string;
+  total_steps: number;
+  completed_steps: number;
+  current_engine?: string | null;
+  current_root?: string | null;
+  roots_total: number;
+  roots_completed: number;
+  findings_so_far: number;
+  by_severity: SecuritySeverityCounts;
+  elapsed_ms: number;
+}
 
 export interface ScanSettings {
   checks: SecurityCheck[];
@@ -8,6 +43,9 @@ export interface ScanSettings {
   parallelism: number;
   memory_mib: number;
   timeout_secs: number;
+  include_tests?: boolean;
+  excluded_roots?: string[];
+  root_excludes?: Record<string, string[]>;
 }
 
 export interface SecurityFinding {
@@ -18,10 +56,20 @@ export interface SecurityFinding {
   root: string;
   path: string;
   line: number | null;
+  end_line?: number | null;
   rule: string;
   title: string;
   description: string;
   fix: string;
+  cve_ids?: string[];
+  cwe_ids?: string[];
+  package_name?: string | null;
+  installed_version?: string | null;
+  fixed_version?: string | null;
+  references?: string[];
+  original_severity?: SecuritySeverity | null;
+  relevance?: SecurityFindingRelevance | null;
+  mitigation_reason?: string | null;
 }
 
 export interface SecurityEngineVersion {
@@ -51,6 +99,9 @@ export interface SecurityScanSummary {
   trigger: 'manual' | 'scheduled';
   /** Engines refused (`failed: false`) or failed without failing the scan. */
   skipped: { engine: string; reason: string; failed: boolean }[];
+  scanned_roots?: string[];
+  truncated?: boolean;
+  progress?: SecurityScanProgress | null;
 }
 
 export interface SecurityScanDetail {
@@ -61,6 +112,10 @@ export interface SecurityScanDetail {
     baseline: string[];
     suppressions: Record<string, string>;
   };
+  progress?: SecurityScanProgress | null;
+  truncated?: boolean;
+  by_severity?: SecuritySeverityCounts | null;
+  finding_count?: number | null;
 }
 
 export interface ProjectScans {
@@ -71,6 +126,13 @@ export interface ProjectScans {
   nuclei: SecurityEngineVersion | null;
   schedule: SecuritySchedule | null;
   baseline: string | null;
+  roots?: string[];
+}
+
+export type SecurityOverview = ProjectScans;
+
+export interface StartSecurityScanRequest {
+  roots?: string[];
 }
 
 export interface SecurityScheduleInput {
@@ -160,3 +222,44 @@ export type RunDastRequest =
       url?: string;
       confirmed_at?: string;
     };
+
+export type EdgeProviderKind = 'cloudflare';
+
+export interface EdgeProviderDescriptor {
+  id: EdgeProviderKind;
+  name: string;
+  resource_label: string;
+  resource_placeholder: string;
+  account_label: string;
+  token_label: string;
+  token_hint: string;
+  capabilities: string[];
+}
+
+export interface EdgeProviderConfig {
+  provider: EdgeProviderKind;
+  resource_id: string;
+  label: string;
+  account_id: string;
+  has_token: boolean;
+  updated_at: string;
+}
+
+export interface ProjectEdgeSecurity {
+  providers: EdgeProviderConfig[];
+  supported: EdgeProviderDescriptor[];
+}
+
+export interface UpsertEdgeProviderRequest {
+  resource_id: string;
+  label?: string;
+  account_id?: string;
+  api_token?: string;
+}
+
+export interface EdgeAuditResponse {
+  provider: EdgeProviderKind;
+  scan_id: string;
+  findings_count: number;
+  summary: SecurityScanSummary;
+}

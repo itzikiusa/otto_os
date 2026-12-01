@@ -224,6 +224,7 @@ export function routeAllowed(route: string, can: (feature: Feature) => boolean):
  */
 /** The route a sidebar entry opens on (its `home`, else its id). */
 export function moduleHome(id: string): string {
+  if (id === 'settings') return 'settings/appearance';
   return SIDEBAR_MODULES.find((m) => m.id === id)?.home ?? id;
 }
 
@@ -693,9 +694,9 @@ export interface GoToEntry {
  *  derived from ONE file and cannot drift. Canvas is NOT here: it is Design
  *  Hall's Whiteboard studio, so "Go to Design Hall" (whose keywords carry
  *  canvas / whiteboard / excalidraw) is its one ⌘K door. */
-export const EXTRA_GOTO: readonly { id: string; label: string; route: string; detail: string; keywords: string }[] = [
+export const EXTRA_GOTO: readonly { id: string; label: string; route: string; detail: string; keywords: string; viaModule?: boolean }[] = [
   { id: 'brokers', label: 'Message Brokers', route: 'brokers', detail: 'Infrastructure', keywords: 'message broker kafka redpanda topic consumer producer partition schema registry avro protobuf' },
-  { id: 'walkthroughs', label: 'Help', route: 'walkthroughs', detail: 'Guides, shortcuts and walkthroughs', keywords: 'help guide guides readme docs shortcuts keys intro tour film video walkthroughs onboarding' },
+  { id: 'walkthroughs', label: 'Help', route: 'walkthroughs', detail: 'Guides, shortcuts and walkthroughs', keywords: 'help guide guides readme docs shortcuts keys intro tour film video walkthroughs onboarding', viaModule: true },
 ];
 
 /**
@@ -719,7 +720,7 @@ export function goToEntries(mods: SidebarModule[]): GoToEntry[] {
     detail: e.detail,
     keywords: e.keywords,
     route: e.route,
-    viaModule: false,
+    viaModule: e.viaModule ?? false,
   }));
   return [...fromModules, ...extras];
 }

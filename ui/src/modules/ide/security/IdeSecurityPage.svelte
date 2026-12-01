@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { api } from '../../../lib/api/client';
   import { loadErrorText } from '../../../lib/loadError';
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
@@ -8,42 +8,64 @@
   import type {
     ConfirmPassiveAudit, PassiveAuditTarget, ProjectPassiveAudit, ProjectScans, RunDastRequest,
     ScanSettings, SecurityCheck, SecurityFinding, SecurityManageAction,
-    SecurityScanDetail, SecurityScanSummary, SecuritySchedule,
+    SecurityScanDetail, SecurityScanSummary, SecuritySchedule, SecuritySeverity,
+    StartSecurityScanRequest,
   } from '../../../lib/api/types';
   import { confirmer } from '../../../lib/confirm.svelte';
   import type { MenuItem } from '../../../lib/contextmenu.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
-  import Icon from '../../../lib/components/Icon.svelte';
   import PageBody from '../../../lib/components/PageBody.svelte';
   import PageHeader from '../../../lib/components/PageHeader.svelte';
   import type { IdeDiagnostic } from '../store/ideTypes';
   import { diagnostics, latestFileScan, projectSecurityPath, scanDetailChanged } from './projectSecurityData';
+  import { getSecurityUiState, setSecurityUiState, type SecurityGroupBy, type SecurityRelevanceFilter } from './projectSecurity.svelte';
+  import { buildScannedScopeSummary, countActiveSecondaryFilters, engineLabel, filterFindings, groupFindings, summarizeFindings } from './securityViewModel';
+  import { clearSnippetCache } from './securitySnippet';
+  import SecurityFindingGroup from './SecurityFindingGroup.svelte';
+  import SecurityFindingsToolbar from './SecurityFindingsToolbar.svelte';
+  import SecurityScanScopePicker from './SecurityScanScopePicker.svelte';
+  import SecurityScanStatus from './SecurityScanStatus.svelte';
+  import SecuritySettingsPanel from './SecuritySettingsPanel.svelte';
   import { ide } from '../ideStore.svelte';
 
   interface Props {
     projectId: string;
     projectName: string;
+    roots?: string[];
     onBack: () => void;
     onOpen: (finding: SecurityFinding) => void;
     onDraft: (finding: SecurityFinding) => void;
+    onAudit?: () => void;
     onDiagnostics: (items: IdeDiagnostic[]) => void;
   }
 
-  let { projectId, projectName, onBack, onOpen, onDraft, onDiagnostics }: Props = $props();
+  let { projectId, projectName, roots = [], onBack, onOpen, onDraft, onAudit, onDiagnostics }: Props = $props();
+  const initialUi = untrack(() => getSecurityUiState(projectId));
+
   const checkLabels: [SecurityCheck, string][] = [
     ['vulnerability', 'Dependencies'], ['secret', 'Secrets'], ['misconfiguration', 'Misconfiguration'],
     ['license', 'Licenses'], ['sast', 'Source analysis'],
   ];
+
   let overview = $state<ProjectScans | null>(null);
   let detail = $state<SecurityScanDetail | null>(null);
-  let selected = $state('');
+  let selected = $state(initialUi.selected);
   let settings = $state<ScanSettings | null>(null);
   let loading = $state(true);
   let error = $state('');
   let acting = $state(false);
-  let showSettings = $state(false);
-  let showSuppressed = $state(false);
-  let severity = $state('all');
+  let showSettings = $state(initialUi.showSettings);
+  let showFilters = $state(initialUi.showFilters);
+  let showSuppressed = $state(initialUi.showSuppressed);
+  let severity = $state(initialUi.severity);
+  let checkFilter = $state(initialUi.checkFilter);
+  let engineFilter = $state(initialUi.engineFilter);
+  let repoFilter = $state(initialUi.repoFilter);
+  let relevanceFilter = $state<SecurityRelevanceFilter>(initialUi.relevanceFilter);
+  let groupBy = $state<SecurityGroupBy>(initialUi.groupBy);
+  let search = $state(initialUi.search);
+  let selectedScanRoots = $state<string[] | null>(initialUi.selectedScanRoots);
+  let customScopeOpen = $state(false);
   let limit = $state(100);
   let cron = $state('');
   let timezone = $state('UTC');
@@ -65,6 +87,12 @@
   let lastDiagnostics: SecurityScanSummary | undefined;
 
   const base = $derived(projectSecurityPath(projectId));
+  const projectRoots = $derived(overview?.roots?.length ? overview.roots : roots);
+  const excludedRootSet = $derived(new Set(overview?.settings.excluded_roots ?? []));
+  const activeProjectRoots = $derived(projectRoots.filter((r) => !excludedRootSet.has(r)));
+  const validSelectedRoots = $derived(
+    selectedScanRoots ? selectedScanRoots.filter((r) => projectRoots.includes(r)) : null,
+  );
   const passiveCandidate = $derived(passive?.candidates.find((candidate) => candidate.run_config_id === passiveConfig));
   const auditTarget = $derived(ide.runConfigs.find((config) => config.id === auditConfig) ?? ide.runConfigs[0]);
   const confirmedHere = $derived(confirmationFor(passive, passiveConfig));
@@ -77,17 +105,52 @@
   const scheduledActiveLine = $derived(scheduledActiveOn && grant ? `On for ${grant.target_url} until ${day(grant.expires_at)}`
     : grant?.invalid_reason ? `Paused: ${grant.invalid_reason}`
     : passive?.active_schedule.blocked ? `Off · ${passive.active_schedule.blocked}` : 'Off');
-  const visible = $derived((detail?.findings ?? []).filter((finding) =>
-    (severity === 'all' || finding.severity === severity)
-    && (showSuppressed || !detail?.annotations.suppressions[finding.fingerprint])));
+
+  const suppressions = $derived(detail?.annotations.suppressions ?? {});
   const existing = $derived(new Set(detail?.annotations.existing));
   const baseline = $derived(new Set(detail?.annotations.baseline));
+  const filterState = $derived({ severity, checkFilter, engineFilter, repoFilter, relevanceFilter, search, showSuppressed });
+  const summary = $derived(summarizeFindings(detail, showSuppressed, relevanceFilter));
+  const scannedScope = $derived(buildScannedScopeSummary(detail, projectRoots));
+  const filteredFindings = $derived(filterFindings(detail?.findings ?? [], suppressions, filterState));
+  const groups = $derived(groupFindings(filteredFindings, groupBy));
+  const visibleGroups = $derived(groups.slice(0, limit));
+  const activeSecondaryFilters = $derived(countActiveSecondaryFilters(filterState));
+  const isTruncated = $derived(Boolean(detail?.truncated || detail?.scan.truncated));
+  const liveProgress = $derived(
+    detail?.scan.status === 'queued' || detail?.scan.status === 'running'
+      ? (detail.progress ?? detail.scan.progress ?? (active?.id === detail.scan.id ? active.progress : null) ?? null)
+      : null,
+  );
   const completed = $derived((overview?.scans ?? []).filter((scan) => scan.status === 'completed'));
   const maxTrend = $derived(Math.max(1, ...completed.slice(0, 8).map((scan) => scan.count)));
   const when = (date: string, timeZone?: string) => new Date(date).toLocaleString(undefined, { timeZone });
 
+  $effect(() => {
+    setSecurityUiState(projectId, {
+      selected, showSettings, showFilters, severity, checkFilter, engineFilter,
+      repoFilter, relevanceFilter, groupBy, search, showSuppressed, selectedScanRoots,
+    });
+  });
+
+  $effect(() => {
+    void [selected, severity, checkFilter, engineFilter, repoFilter, relevanceFilter, groupBy, search, showSuppressed];
+    limit = 100;
+  });
+
   function resetSettings(saved: ProjectScans) {
-    settings = { ...saved.settings, checks: [...saved.settings.checks], excludes: [...saved.settings.excludes] };
+    const rawRootExcludes = saved.settings.root_excludes ?? {};
+    const clonedRootExcludes = Object.fromEntries(
+      Object.entries(rawRootExcludes).map(([k, v]) => [k, [...v]]),
+    );
+    settings = {
+      ...saved.settings,
+      checks: [...saved.settings.checks],
+      excludes: [...saved.settings.excludes],
+      include_tests: saved.settings.include_tests ?? true,
+      excluded_roots: [...(saved.settings.excluded_roots ?? [])],
+      root_excludes: clonedRootExcludes,
+    };
     excludes = saved.settings.excludes.join('\n');
     cron = saved.schedule?.cron ?? '';
     timezone = saved.schedule?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'UTC';
@@ -103,7 +166,8 @@
   }
 
   function scanPollMs() {
-    return active ? 3500 : 60_000;
+    if (!active) return 60_000;
+    return active.progress ? 1200 : 3500;
   }
 
   async function refresh(preferred?: string, signal?: AbortSignal): Promise<void> {
@@ -115,8 +179,9 @@
       const choice = next.scans.find((item) => item.id === id) ?? next.scans[0];
       const last = latestFileScan(next.scans);
       const wasActive = !!active;
+      const hadProgress = !!active?.progress;
       overview = next;
-      if (wasActive !== !!active) poller?.reschedule?.();
+      if (wasActive !== !!active || hadProgress !== !!active?.progress) poller?.reschedule?.();
       if (!settings) resetSettings(next);
       selected = choice?.id ?? '';
       const readDetail = !signal || scanDetailChanged(detail?.scan, choice);
@@ -147,6 +212,7 @@
     return () => {
       alive = false;
       poller?.stop();
+      clearSnippetCache();
     };
   });
 
@@ -307,9 +373,36 @@
     });
   }
 
+  function handleScopeSelect(value: string) {
+    if (value === '__all__') {
+      selectedScanRoots = null;
+      customScopeOpen = false;
+    } else if (value === '__custom__') {
+      if (!validSelectedRoots || validSelectedRoots.length === 0) {
+        selectedScanRoots = activeProjectRoots.length ? [...activeProjectRoots] : [...projectRoots];
+      }
+      customScopeOpen = true;
+    } else {
+      selectedScanRoots = [value];
+      customScopeOpen = false;
+    }
+  }
+
+  function toggleCustomScanRoot(root: string, checked: boolean) {
+    const current = new Set(validSelectedRoots ?? activeProjectRoots);
+    if (checked) current.add(root);
+    else current.delete(root);
+    selectedScanRoots = [...current];
+  }
+
   function scanNow() {
     void action(async () => {
-      const result = await api.post<{ id: string }>(`${base}/scans`);
+      const scoped = validSelectedRoots;
+      const body: StartSecurityScanRequest | undefined = scoped && scoped.length > 0 ? { roots: scoped } : undefined;
+      const result = body
+        ? await api.post<{ id: string }>(`${base}/scans`, body)
+        : await api.post<{ id: string }>(`${base}/scans`);
+      customScopeOpen = false;
       await refresh(result.id);
     });
   }
@@ -337,7 +430,13 @@
   function saveSettings(event: SubmitEvent) {
     event.preventDefault();
     if (!settings) return;
-    const config = { ...settings, excludes: excludes.split('\n').map((line) => line.trim()).filter(Boolean) };
+    const config: ScanSettings = {
+      ...settings,
+      excludes: excludes.split('\n').map((line) => line.trim()).filter(Boolean),
+      include_tests: settings.include_tests ?? true,
+      excluded_roots: settings.excluded_roots ?? [],
+      root_excludes: settings.root_excludes ?? {},
+    };
     const schedule = cron.trim() ? { cron, timezone } : null;
     void action(async () => {
       if (schedule) await manage({ action: 'preview_schedule', schedule });
@@ -399,6 +498,24 @@
     });
   }
 
+  function toggleSeverityChip(level: SecuritySeverity) {
+    severity = severity === level ? 'all' : level;
+  }
+
+  function toggleEngineChip(engine: string) {
+    engineFilter = engineFilter === engine ? 'all' : engine;
+  }
+
+  function resetAllFilters() {
+    severity = 'all';
+    checkFilter = 'all';
+    engineFilter = 'all';
+    repoFilter = 'all';
+    relevanceFilter = 'actionable';
+    search = '';
+    showSuppressed = false;
+  }
+
   function securityMore(): MenuItem[] {
     const completed = detail?.scan.status === 'completed';
     const items: MenuItem[] = [
@@ -414,9 +531,66 @@
         action: () => void runActiveDast(),
       });
     }
+    if (typeof onAudit === 'function') {
+      items.push({
+        label: 'Run defensive security audit (Thread)…',
+        disabled: acting,
+        action: () => onAudit?.(),
+      });
+    }
     return items;
   }
 </script>
+
+{#snippet findingsSection()}
+  <SecurityFindingsToolbar
+    bind:search
+    bind:groupBy
+    bind:showFilters
+    bind:severity
+    bind:checkFilter
+    bind:engineFilter
+    bind:repoFilter
+    bind:relevanceFilter
+    bind:showSuppressed
+    {activeSecondaryFilters}
+    {summary}
+    groupCount={groups.length}
+    findingCount={filteredFindings.length}
+    onReset={resetAllFilters}
+  />
+  {#if groups.length === 0}
+    <EmptyState
+      icon="shield"
+      title={detail?.findings.length ? 'No matching findings' : 'No findings in this scan'}
+      body={detail?.findings.length && (activeSecondaryFilters > 0 || search.trim())
+        ? 'Try clearing a filter or showing runtime-mitigated findings.'
+        : undefined}
+    />
+  {:else}
+    <ul class="sec-groups" aria-label="Security findings">
+      {#each visibleGroups as group (group.key)}
+        <SecurityFindingGroup
+          {group}
+          {suppressions}
+          {existing}
+          {baseline}
+          {acting}
+          {onOpen}
+          {onDraft}
+          onSuppress={(finding) => void suppress(finding)}
+        />
+      {/each}
+    </ul>
+    {#if groups.length > limit}
+      <div class="sec-more-wrap">
+        <button type="button" class="btn small" onclick={() => { limit += 100; }}>
+          Show more findings ({groups.length - limit} more {groups.length - limit === 1 ? 'group' : 'groups'})
+        </button>
+      </div>
+    {/if}
+  {/if}
+{/snippet}
 
 <PageHeader title="Security" subtitle={projectName} icon="shield" more={securityMore}>
   {#snippet leading()}
@@ -425,18 +599,26 @@
   {#snippet actions()}
     <button type="button" class="btn small ghost" onclick={toggleSettings}
       disabled={!settings || acting} aria-expanded={showSettings}>Settings</button>
+    {#if onAudit}
+      <button type="button" class="btn small ghost" onclick={onAudit} disabled={acting}>AI Audit</button>
+    {/if}
     {#if passiveRunReady}
       <button type="button" class="btn small ghost" onclick={runPassive} disabled={acting || passiveLoading || !!active}>Run passive audit</button>
     {/if}
     {#if active}
       <button type="button" class="btn small" onclick={cancel} disabled={acting}>Cancel scan</button>
     {:else if overview?.scans.length}
-      <button type="button" class="btn small primary" onclick={scanNow} disabled={acting}>Scan now</button>
+      <button
+        type="button"
+        class="btn small primary"
+        onclick={scanNow}
+        disabled={acting || (customScopeOpen && (!validSelectedRoots || validSelectedRoots.length === 0))}
+      >Scan now</button>
     {/if}
   {/snippet}
 </PageHeader>
 
-<PageBody width="full" fill>
+<PageBody width="full">
   <input hidden type="file" accept=".sarif,.json,application/sarif+json" bind:this={importInput} onchange={importSarif} />
   <div class="security" data-testid="ide-security-page">
     {#if loading}
@@ -445,118 +627,31 @@
       <EmptyState variant="page" headingLevel={2} tone="error" title="Couldn’t load security scans"
         body={error} actionLabel="Retry" onaction={() => { loading = true; void refresh(); }} />
     {:else}
-      {#if error}<p class="error" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
+      {#if error}<p class="sec-error" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
+
       {#if showSettings && settings}
-        <form class="settings" onsubmit={saveSettings}>
-          <fieldset>
-            <legend>Checks</legend>
-            <div class="checks">
-              {#each checkLabels as [check, label] (check)}
-                <label><input type="checkbox" checked={settings.checks.includes(check)}
-                  onchange={(event) => changeCheck(check, event.currentTarget.checked)} /> {label}</label>
-              {/each}
-            </div>
-          </fieldset>
-          <div class="settings-grid">
-            <label>Workers<input type="number" min="1" max="2" required bind:value={settings.parallelism} /></label>
-            <label>Memory limit (MiB)<input type="number" min="256" max="4096" required bind:value={settings.memory_mib} /></label>
-            <label>Time limit (seconds)<input type="number" min="10" max="900" required bind:value={settings.timeout_secs} /></label>
-          </div>
-          <label>Excludes, one relative glob per line<textarea dir="ltr" rows="3" bind:value={excludes}></textarea></label>
-          <div class="settings-grid">
-            <label>Cron schedule<input dir="ltr" placeholder="0 9 * * 1-5" bind:value={cron} /></label>
-            <label>Timezone<input dir="ltr" placeholder="UTC" bind:value={timezone} /></label>
-          </div>
-          <div class="actions">
-            <button type="button" class="btn small ghost" onclick={preview} disabled={acting || !cron.trim()}>Preview next runs</button>
-            <button type="submit" class="btn small" disabled={acting}>Save settings</button>
-          </div>
-          {#if schedulePreview?.next_runs.length}
-            <ul class="moments" aria-label="Next scheduled runs">
-              {#each schedulePreview.next_runs as run (run)}<li>{when(run, schedulePreview.timezone)}</li>{/each}
-            </ul>
-          {/if}
-        </form>
-        <section class="settings" aria-label="HTTP audit and DAST">
-          <h2>HTTP audit &amp; DAST</h2>
-          <p class="muted">Checks the running app’s security headers and cookies with one request. Code and dependency scans don’t need this.</p>
-          {#if !passiveLoading && passiveError}
-            <LoadState what="audit targets" variant="compact" error={passiveError} empty onretry={() => void refreshPassive()} />
-          {:else if passiveLoading || !passive}
-            <LoadState what="audit targets" variant="compact" loading empty />
-          {:else if passive.candidates.length && !editingUrl}
-            <label>Saved run configuration<select bind:value={passiveConfig}>
-              {#each passive.candidates as candidate (candidate.run_config_id)}
-                <option value={candidate.run_config_id}>{candidate.run_config_name}</option>
-              {/each}
-            </select></label>
-            {#if passiveCandidate}
-              <div class="actions">
-                <span class="audit-url" dir="ltr">{passiveCandidate.url}</span>
-                <button type="button" class="btn small ghost" onclick={editAuditUrl} disabled={acting}>Edit</button>
-              </div>
-            {/if}
-            <label class="audit-toggle">
-              <input type="checkbox" bind:checked={passiveScheduled} />
-              Include passive audit in scheduled scans
-            </label>
-            {#if confirmedHere}
-              <label class="audit-toggle">
-                <input type="checkbox" role="switch" checked={scheduledActiveOn}
-                  disabled={acting || (!scheduledActiveOn && !passive.active_schedule.offer)}
-                  onchange={(event) => void toggleScheduledActive(event.currentTarget)} />
-                Also run the active check on this schedule
-              </label>
-              <p class="muted" data-testid="scheduled-active-state">{scheduledActiveLine}</p>
-            {/if}
-            <div class="actions">
-              <button type="button" class="btn small" onclick={() => void confirmPassive()} disabled={acting || !passiveCandidate}>
-                {confirmedHere ? 'Update confirmation' : 'Review and confirm'}
-              </button>
-              {#if confirmedHere}
-                <button type="button" class="btn small ghost" onclick={() => void runActiveDast()} disabled={acting || passiveLoading || !!active}>
-                  Run active scan (Nuclei)…
-                </button>
-              {/if}
-              {#if confirmedHere}
-                <button type="button" class="btn small ghost" onclick={revokePassive} disabled={acting}>Revoke confirmation</button>
-              {/if}
-            </div>
-            {#if confirmedHere}
-              <p class="muted">Confirmed {confirmedHere.url} · {when(confirmedHere.confirmed_at)}</p>
-            {/if}
-          {:else}
-            {#if auditTarget}
-              <form class="audit-form" onsubmit={(event) => { event.preventDefault(); void saveAuditUrl(); }}>
-                {#if !editingUrl && ide.runConfigs.length > 1}
-                  <label>Run configuration that serves the app<select value={auditTarget.id} onchange={(event) => (auditConfig = event.currentTarget.value)}>
-                    {#each ide.runConfigs as config (config.id)}
-                      <option value={config.id}>{config.name}</option>
-                    {/each}
-                  </select></label>
-                {:else}
-                  <p class="audit-url">Run configuration: {auditTarget.name}</p>
-                {/if}
-                <label>URL it serves<input type="url" dir="ltr" required placeholder="http://localhost:3000/" bind:value={auditUrl} /></label>
-                <div class="actions">
-                  <button type="submit" class="btn small" disabled={acting || !auditUrl.trim()}>Save</button>
-                  {#if editingUrl}<button type="button" class="btn small ghost" onclick={() => { editingUrl = false; auditError = ''; }}>Cancel</button>{/if}
-                </div>
-              </form>
-              {#if auditError}<p class="error" use:announceShown={{ text: auditError, assertive: true }}>{auditError}</p>{/if}
-            {:else}
-              <p class="muted">Add a run configuration that starts the app, then give its URL here.</p>
-            {/if}
-            <p class="muted">Active scanning (Nuclei) runs only when you start it: Run active scan, here or under ⋯, once the URL is confirmed and the app is running.</p>
-          {/if}
-        </section>
+        <SecuritySettingsPanel
+          {base} bind:settings {checkLabels} roots={projectRoots}
+          bind:excludes bind:cron bind:timezone {schedulePreview}
+          {acting} active={!!active} {passive} bind:passiveConfig bind:passiveScheduled
+          {passiveError} {passiveLoading} {passiveCandidate} {confirmedHere}
+          {scheduledActiveOn} {scheduledActiveLine} {editingUrl} {auditTarget}
+          runConfigs={ide.runConfigs} bind:auditUrl {auditError} {when}
+          onChangeCheck={changeCheck} onPreviewSchedule={preview} onSaveSettings={saveSettings}
+          onRefreshPassive={() => void refreshPassive()} onEditAuditUrl={editAuditUrl}
+          onCancelEditAuditUrl={() => { editingUrl = false; auditError = ''; }}
+          onSaveAuditUrl={() => void saveAuditUrl()} onAuditConfigChange={(id) => { auditConfig = id; }}
+          onConfirmPassive={() => void confirmPassive()} onRunActiveDast={() => void runActiveDast()}
+          onRevokePassive={revokePassive} onToggleScheduledActive={(input) => void toggleScheduledActive(input)}
+          onEdgeAuditDone={(scanId) => refresh(scanId)}
+        />
       {/if}
 
       {#if overview?.schedule && !showSettings}
-        <p class="muted">Next scan {overview.schedule.next_runs[0] ? when(overview.schedule.next_runs[0], overview.schedule.timezone) : 'unavailable'} · {overview.schedule.timezone}</p>
+        <p class="sec-muted">Next scan {overview.schedule.next_runs[0] ? when(overview.schedule.next_runs[0], overview.schedule.timezone) : 'unavailable'} · {overview.schedule.timezone}</p>
       {/if}
       {#if overview?.engine || overview?.opengrep || overview?.nuclei}
-        <div class="engine-list">
+        <div class="sec-engine-list">
           {#each [['Trivy', overview.engine], ['Opengrep', overview.opengrep], ['Nuclei', overview.nuclei]] as [name, metadata] (name)}
             {#if typeof metadata === 'object' && metadata}
               <span>{name} {metadata.version} · updated {when(metadata.updated_at)}</span>
@@ -565,81 +660,65 @@
         </div>
       {/if}
 
+      {#if projectRoots.length > 1 && !active}
+        <SecurityScanScopePicker
+          {projectRoots}
+          {activeProjectRoots}
+          bind:selectedScanRoots
+          bind:customScopeOpen
+          onScopeSelect={handleScopeSelect}
+          onToggleRoot={toggleCustomScanRoot}
+        />
+      {/if}
+
       {#if !overview?.scans.length}
         <EmptyState variant="page" headingLevel={2} icon="shield" title="No security scans yet"
           body="Run a scan to review findings and build a project history." actionLabel="Scan now" onaction={scanNow} />
       {:else}
-        <div class="scan-controls">
-          <label>Scan<select value={selected} onchange={(event) => { limit = 100; void refresh(event.currentTarget.value); }}>
-            {#each overview.scans as scan (scan.id)}
-              <option value={scan.id}>{when(scan.created_at)}{scan.trigger === 'scheduled' ? ' · scheduled' : ''}{scan.engines.some((run) => run.name === 'nuclei') ? ' · active' : ''} · {scan.status} · {scan.count} findings</option>
-            {/each}
-          </select></label>
-          {#if detail?.scan.status === 'completed'}
-            <label>Severity<select bind:value={severity}>
-              <option value="all">All severities</option>
-              {#each ['critical', 'high', 'medium', 'low', 'unknown'] as level (level)}
-                <option value={level}>{level}</option>
+        <div class="sec-scan-header">
+          <label class="sec-field sec-scan-picker">
+            <span>Scan</span>
+            <select value={selected} onchange={(event) => { limit = 100; void refresh(event.currentTarget.value); }}>
+              {#each overview.scans as scan (scan.id)}
+                <option value={scan.id}>
+                  {when(scan.created_at)}{scan.trigger === 'scheduled' ? ' · scheduled' : ''}{scan.engines.some((run) => run.name === 'nuclei') ? ' · active' : ''} · {scan.status} · {scan.count} findings
+                </option>
               {/each}
-            </select></label>
-            <label class="toggle"><input type="checkbox" bind:checked={showSuppressed} /> Show suppressed</label>
-          {/if}
+            </select>
+          </label>
         </div>
+
+        {#if detail}
+          <SecurityScanStatus
+            {detail} {scannedScope} {summary} {isTruncated} {liveProgress}
+            {severity} {engineFilter} {repoFilter} {relevanceFilter}
+            onToggleSeverity={toggleSeverityChip} onToggleEngine={toggleEngineChip}
+            onToggleRepo={(path) => { repoFilter = repoFilter === path ? 'all' : path; }}
+            onToggleMitigated={() => { relevanceFilter = relevanceFilter === 'runtime_mitigated' ? 'actionable' : 'runtime_mitigated'; }}
+          />
+        {/if}
 
         {#if detail?.scan.status === 'failed'}
           <EmptyState tone="error" title="Scan failed" body={detail.scan.error ?? 'Start a new scan to retry.'} />
         {:else if detail?.scan.status === 'queued' || detail?.scan.status === 'running'}
-          {@const message = detail.scan.status === 'queued' ? 'Waiting for the scan queue and machine load' : 'Scanning project'}
-          <p use:announceShown={message}>{message}</p>
+          {#if detail.findings.length > 0}
+            {@render findingsSection()}
+          {/if}
         {:else if detail?.scan.status === 'cancelled'}
           <p use:announceShown={'Scan canceled'}>Scan canceled</p>
         {:else if detail}
           {#if detail.scan.engines.length}
-            <p class="muted">{detail.scan.engines.map((run) =>
-              `${run.name} · ${run.mode} · ${(run.metrics.wall_ms / 1000).toFixed(1)} s`).join(' / ')}</p>
+            <p class="sec-muted">{detail.scan.engines.map((run) =>
+              `${engineLabel(run.name)} · ${run.mode} · ${(run.metrics.wall_ms / 1000).toFixed(1)} s`).join(' / ')}</p>
           {/if}
           {#each detail.scan.skipped ?? [] as note (note.engine)}
-            <p class={note.failed ? 'error' : 'muted'}>{note.failed ? note.reason : `Active checks skipped: ${note.reason}`}</p>
+            <p class={note.failed ? 'sec-error' : 'sec-muted'}>{note.failed ? note.reason : `Active checks skipped: ${note.reason}`}</p>
           {/each}
-          {#if visible.length === 0}
-            <EmptyState icon="shield" title={detail.findings.length ? 'No matching findings' : 'No findings in this scan'} />
-          {:else}
-            <ul class="findings" aria-label="Security findings">
-              {#each visible.slice(0, limit) as finding (finding.fingerprint)}
-                {@const reason = detail.annotations.suppressions[finding.fingerprint]}
-                <li>
-                  <div class="finding-head">
-                    {#if finding.check === 'dast'}
-                      <span dir="ltr">{finding.path}</span>
-                    {:else}
-                      <button type="button" class="location" onclick={() => onOpen(finding)}>
-                        {finding.path}{finding.line ? `:${finding.line}` : ''}
-                      </button>
-                    {/if}
-                    <span class="severity" data-level={finding.severity}>{finding.severity}</span>
-                  </div>
-                  <div class="muted">{finding.rule} · {finding.engine} · {existing.has(finding.fingerprint) ? 'Existing' : 'New'}
-                    {baseline.has(finding.fingerprint) ? ' · In baseline' : ''}</div>
-                  <p>{finding.description || finding.title}</p>
-                  {#if finding.fix}<p class="muted">{finding.fix}</p>{/if}
-                  {#if reason}<p class="muted">Suppressed · {reason}</p>{/if}
-                  <div class="actions">
-                    <button type="button" class="btn small ghost" onclick={() => onDraft(finding)}>Ask an agent to fix</button>
-                    <button type="button" class="btn small ghost" onclick={() => void suppress(finding)} disabled={acting}>
-                      {reason ? 'Restore finding' : 'Suppress'}
-                    </button>
-                  </div>
-                </li>
-              {/each}
-            </ul>
-            {#if visible.length > limit}
-              <button type="button" class="btn small" onclick={() => limit += 100}>Show more findings</button>
-            {/if}
-          {/if}
+          {@render findingsSection()}
         {/if}
 
         {#if completed.length > 1}
-          <details class="trend"><summary>Finding trend</summary>
+          <details class="sec-trend"><summary>Finding trend</summary>
             <ul aria-label="Findings in recent completed scans">
               {#each completed.slice(0, 8).reverse() as scan (scan.id)}
                 <li><span>{when(scan.created_at)}</span>
@@ -655,34 +734,17 @@
 </PageBody>
 
 <style>
-  .security { display: grid; gap: 12px; min-inline-size: 0; max-inline-size: 980px; margin-inline: auto; }
-  .settings, .findings, .trend { border: 1px solid var(--border); border-radius: var(--radius-m); }
-  .settings { display: grid; gap: 12px; padding: 12px; }
-  .settings fieldset { margin: 0; padding: 8px; border: 1px solid var(--border); }
-  .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
-  .settings label, .scan-controls label { display: grid; gap: 4px; min-inline-size: 0; }
-  .settings input:not([type='checkbox']), .settings textarea, .settings select, .scan-controls select {
-    inline-size: 100%; min-inline-size: 0; color: var(--text); background: var(--surface-2);
-    border: 1px solid var(--border); border-radius: var(--radius-s); padding: 6px;
-  }
-  .checks, .scan-controls, .actions, .finding-head, .engine-list { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  .checks label, .scan-controls .toggle { display: flex; align-items: center; }
-  .scan-controls label:first-child { flex: 1 1 210px; }
-  .engine-list, .muted { font-size: var(--fs-s); color: var(--text-dim); }
-  .findings, .trend ul { list-style: none; margin: 0; padding: 0; }
-  .findings li { padding: 10px 12px; overflow-wrap: anywhere; }
-  .findings li + li { border-block-start: 1px solid var(--border); }
-  .findings p { margin-block: 6px; }
-  .location { padding: 2px; border: 0; background: transparent; color: var(--accent-text); text-align: start; overflow-wrap: anywhere; }
-  .severity { font-size: var(--fs-s); text-transform: capitalize; }
-  .severity[data-level='high'], .severity[data-level='critical'], .error { color: var(--danger); }
-  .severity[data-level='medium'] { color: var(--warning); }
-  .trend { padding: 10px; }
-  .trend li { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding-block: 4px; }
-  .trend meter { min-inline-size: 50px; flex: 1; }
-  .moments { margin: 0; }
-  .settings h2 { margin: 0; font-size: var(--fs-m); }
-  .settings .audit-toggle { display: flex; align-items: center; }
-  .audit-url { margin: 0; overflow-wrap: anywhere; }
-  .audit-form { display: grid; gap: 8px; }
+  .security { display: grid; gap: var(--sp-5); min-inline-size: 0; max-inline-size: var(--list-col); margin-inline: auto; padding-block-end: var(--sp-8); }
+  .sec-engine-list, .sec-muted { margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
+  .sec-engine-list, .sec-scan-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-4); }
+  .sec-error { margin: 0; font-size: var(--fs-s); color: var(--danger); }
+  .sec-scan-picker { flex: 1 1 280px; }
+  .sec-field { display: grid; gap: var(--sp-2); font-size: var(--fs-xs); color: var(--text-dim); min-inline-size: 0; }
+  .sec-field select { inline-size: 100%; min-inline-size: 0; color: var(--text); background: var(--surface-2); border: 1px solid var(--control-border); border-radius: var(--radius-s); padding: var(--sp-3) var(--sp-4); font-size: var(--fs-s); }
+  .sec-groups { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-4); }
+  .sec-more-wrap { display: flex; justify-content: center; }
+  .sec-trend { border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); padding: var(--sp-5); }
+  .sec-trend ul { list-style: none; margin: var(--sp-4) 0 0; padding: 0; }
+  .sec-trend li { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-4); padding-block: var(--sp-2); font-size: var(--fs-s); }
+  .sec-trend meter { min-inline-size: 50px; flex: 1; }
 </style>

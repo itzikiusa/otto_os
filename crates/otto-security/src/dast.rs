@@ -16,7 +16,9 @@ use crate::download::io_error;
 use crate::engine::{fresh, read_json, write_json, Engine};
 use crate::governor::{self, cancelled, NetworkScope};
 use crate::passive::{self, Target};
-use crate::report::{text, MAX_FINDINGS};
+use crate::report::{
+    extract_cve_ids, extract_cwe_ids, sanitize_references, text, MAX_FINDINGS, MAX_REFERENCES,
+};
 use crate::{Check, EngineRun, Finding, ScanMetrics, ScanMode, ScanSettings, Severity};
 
 const TEMPLATES_REFRESH_HOURS: i64 = 24;
@@ -629,6 +631,15 @@ struct NucleiEvent {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
+struct NucleiClassification {
+    #[serde(rename = "cve-id", default)]
+    cve_id: serde_json::Value,
+    #[serde(rename = "cwe-id", default)]
+    cwe_id: serde_json::Value,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct NucleiInfo {
     name: String,
     severity: String,
@@ -636,6 +647,18 @@ struct NucleiInfo {
     remediation: String,
     #[serde(default)]
     tags: TagsField,
+    #[serde(default)]
+    classification: NucleiClassification,
+    #[serde(default)]
+    reference: serde_json::Value,
+}
+
+fn json_string_values(value: &serde_json::Value) -> Vec<&str> {
+    match value {
+        serde_json::Value::String(s) => vec![s.as_str()],
+        serde_json::Value::Array(items) => items.iter().filter_map(|v| v.as_str()).collect(),
+        _ => Vec::new(),
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -691,10 +714,8 @@ pub(crate) fn parse_jsonl_line(
     if event.template_id.trim().is_empty() {
         return Ok(());
     }
-    if findings.len() == MAX_FINDINGS {
-        return Err(Error::internal_public(
-            "This scan produced too many findings. Narrow its scope and retry.",
-        ));
+    if findings.len() >= MAX_FINDINGS * 5 {
+        return Ok(());
     }
     let path = sanitize_matched_url(&event.matched_at, &event.host, fallback_url);
     let rule_raw = if event.matcher_name.trim().is_empty() {
@@ -742,6 +763,12 @@ pub(crate) fn parse_jsonl_line(
             600,
         )
     };
+    let mut cve_inputs = json_string_values(&event.info.classification.cve_id);
+    cve_inputs.push(&rule);
+    let cve_ids = extract_cve_ids(&cve_inputs);
+    let cwe_inputs = json_string_values(&event.info.classification.cwe_id);
+    let cwe_ids = extract_cwe_ids(&cwe_inputs);
+    let references = sanitize_references(json_string_values(&event.info.reference), MAX_REFERENCES);
     let identity = format!("nuclei\0{root_str}\0{path}\0{rule}");
     findings.push(Finding {
         fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),
@@ -751,10 +778,20 @@ pub(crate) fn parse_jsonl_line(
         root: root_str.to_owned(),
         path,
         line: None,
+        end_line: None,
         rule,
         title,
         description,
         fix,
+        cve_ids,
+        cwe_ids,
+        package_name: None,
+        installed_version: None,
+        fixed_version: None,
+        references,
+        original_severity: None,
+        relevance: None,
+        mitigation_reason: None,
     });
     Ok(())
 }
@@ -829,6 +866,21 @@ mod tests {
             .contains("Matched response content is omitted"));
         assert_eq!(findings[2].severity, Severity::High);
         assert_eq!(findings[2].fix, "Restrict Access-Control-Allow-Origin.");
+
+        // Classification CVE/CWE + reference extraction (string & array forms)
+        let meta_fixture = concat!(
+            r#"{"template-id":"CVE-2025-12345","matched-at":"http://127.0.0.1:3000/v1","info":{"name":"Meta Test","severity":"high","classification":{"cve-id":"cve-2025-12345","cwe-id":["CWE-89","cwe-79"]},"reference":["https://nvd.nist.gov/vuln/detail/CVE-2025-12345","javascript:evil()"]}}"#,
+            "\n",
+        );
+        let meta_findings =
+            parse_jsonl(meta_fixture.as_bytes(), &fallback, Path::new("/project")).unwrap();
+        assert_eq!(meta_findings.len(), 1);
+        assert_eq!(meta_findings[0].cve_ids, vec!["CVE-2025-12345"]);
+        assert_eq!(meta_findings[0].cwe_ids, vec!["CWE-89", "CWE-79"]);
+        assert_eq!(
+            meta_findings[0].references,
+            vec!["https://nvd.nist.gov/vuln/detail/CVE-2025-12345"]
+        );
 
         let encoded = serde_json::to_string(&findings).unwrap();
         for forbidden in [

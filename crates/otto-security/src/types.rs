@@ -1,4 +1,36 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
+
+/// Built-in test-file exclude globs appended when `ScanSettings::include_tests` is `false`.
+pub const TEST_EXCLUDE_GLOBS: &[&str] = &[
+    "**/*_test.go",
+    "**/*.test.*",
+    "**/*.spec.*",
+    "**/__tests__/**",
+    "**/test/**",
+    "**/tests/**",
+    "**/testdata/**",
+    "**/fixtures/**",
+    "**/mocks/**",
+    "**/*_mock.*",
+    "**/mock_*.go",
+    "**/*Test.java",
+    "**/*ITCase.java",
+    "**/*CTCase.java",
+    "**/test_*.py",
+    "**/*_test.py",
+    "**/*_test.rs",
+];
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -9,6 +41,7 @@ pub enum Check {
     License,
     Sast,
     Dast,
+    Edge,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +52,12 @@ pub struct ScanSettings {
     pub parallelism: u8,
     pub memory_mib: u32,
     pub timeout_secs: u32,
+    #[serde(default = "default_true")]
+    pub include_tests: bool,
+    #[serde(default)]
+    pub excluded_roots: Vec<String>,
+    #[serde(default)]
+    pub root_excludes: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for ScanSettings {
@@ -34,7 +73,68 @@ impl Default for ScanSettings {
             parallelism: 1,
             memory_mib: 1024,
             timeout_secs: 180,
+            include_tests: true,
+            excluded_roots: Vec::new(),
+            root_excludes: BTreeMap::new(),
         }
+    }
+}
+
+impl ScanSettings {
+    /// Returns the deduplicated exclude globs effective for scanning `root`:
+    /// global `excludes` + `root_excludes[root]` + built-in test globs when
+    /// `include_tests` is `false`.
+    pub fn effective_excludes_for_root(&self, root: &Path) -> Vec<String> {
+        let mut combined = Vec::with_capacity(
+            self.excludes.len()
+                + if self.include_tests {
+                    0
+                } else {
+                    TEST_EXCLUDE_GLOBS.len()
+                },
+        );
+        let mut push_unique = |pattern: &str| {
+            if !pattern.is_empty() && !combined.iter().any(|existing| existing == pattern) {
+                combined.push(pattern.to_owned());
+            }
+        };
+        for pattern in &self.excludes {
+            push_unique(pattern);
+        }
+        let root_str = root.to_string_lossy();
+        let trimmed = root_str.trim_end_matches('/');
+        if let Some(entries) = self.root_excludes.get(root_str.as_ref()).or_else(|| {
+            (trimmed != root_str.as_ref())
+                .then(|| self.root_excludes.get(trimmed))
+                .flatten()
+        }) {
+            for pattern in entries {
+                push_unique(pattern);
+            }
+        } else {
+            // Also check entries stored with trailing slash.
+            let with_slash = format!("{trimmed}/");
+            if let Some(entries) = self.root_excludes.get(&with_slash) {
+                for pattern in entries {
+                    push_unique(pattern);
+                }
+            }
+        }
+        if !self.include_tests {
+            for pattern in TEST_EXCLUDE_GLOBS {
+                push_unique(pattern);
+            }
+        }
+        combined
+    }
+
+    /// Returns whether `root` is listed in `excluded_roots` (normalizing trailing slashes).
+    pub fn is_root_excluded(&self, root: &Path) -> bool {
+        let target = root.to_string_lossy();
+        let target_trimmed = target.trim_end_matches('/');
+        self.excluded_roots
+            .iter()
+            .any(|entry| entry.trim().trim_end_matches('/') == target_trimmed)
     }
 }
 
@@ -48,6 +148,44 @@ pub enum Severity {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingRelevance {
+    Applicable,
+    RuntimeMitigated,
+    LowConfidence,
+    Unreachable,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeverityCounts {
+    pub critical: u32,
+    pub high: u32,
+    pub medium: u32,
+    pub low: u32,
+    pub unknown: u32,
+}
+
+impl SeverityCounts {
+    pub fn from_findings(findings: &[Finding]) -> Self {
+        let mut counts = Self::default();
+        for finding in findings {
+            counts.add(finding.severity);
+        }
+        counts
+    }
+
+    pub fn add(&mut self, severity: Severity) {
+        match severity {
+            Severity::Critical => self.critical = self.critical.saturating_add(1),
+            Severity::High => self.high = self.high.saturating_add(1),
+            Severity::Medium => self.medium = self.medium.saturating_add(1),
+            Severity::Low => self.low = self.low.saturating_add(1),
+            Severity::Unknown => self.unknown = self.unknown.saturating_add(1),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     pub fingerprint: String,
@@ -57,10 +195,58 @@ pub struct Finding {
     pub root: String,
     pub path: String,
     pub line: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u64>,
     pub rule: String,
     pub title: String,
     pub description: String,
     pub fix: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cve_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cwe_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_severity: Option<Severity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relevance: Option<FindingRelevance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mitigation_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanStage {
+    Queued,
+    WaitingIdle,
+    Preparing,
+    Hashing,
+    Scanning,
+    Saving,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanProgress {
+    pub stage: ScanStage,
+    pub message: String,
+    pub total_steps: u32,
+    pub completed_steps: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_root: Option<String>,
+    pub roots_total: u32,
+    pub roots_completed: u32,
+    pub findings_so_far: u32,
+    pub by_severity: SeverityCounts,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -137,6 +323,12 @@ pub struct ScanSummary {
     pub trigger: ScanTrigger,
     #[serde(default)]
     pub skipped: Vec<EngineNote>,
+    #[serde(default)]
+    pub scanned_roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ScanProgress>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +336,14 @@ pub struct ScanDetail {
     pub scan: ScanSummary,
     pub findings: Vec<Finding>,
     pub annotations: FindingAnnotations,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ScanProgress>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_severity: Option<SeverityCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +355,15 @@ pub struct ProjectScans {
     pub nuclei: Option<EngineVersion>,
     pub schedule: Option<Schedule>,
     pub baseline: Option<String>,
+    #[serde(default)]
+    pub roots: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartScanRequest {
+    #[serde(default)]
+    pub roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,4 +406,85 @@ pub enum ManageScan {
     ImportSarif {
         sarif: serde_json::Value,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeProviderKind {
+    Cloudflare,
+}
+
+impl EdgeProviderKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cloudflare => "cloudflare",
+        }
+    }
+}
+
+impl std::fmt::Display for EdgeProviderKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for EdgeProviderKind {
+    type Err = otto_core::Error;
+
+    fn from_str(raw: &str) -> otto_core::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cloudflare" => Ok(Self::Cloudflare),
+            other => Err(otto_core::Error::Invalid(format!(
+                "Unsupported edge security provider '{other}'."
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeProviderDescriptor {
+    pub id: EdgeProviderKind,
+    pub name: String,
+    pub resource_label: String,
+    pub resource_placeholder: String,
+    pub account_label: String,
+    pub token_label: String,
+    pub token_hint: String,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeProviderConfig {
+    pub provider: EdgeProviderKind,
+    pub resource_id: String,
+    pub label: String,
+    pub account_id: String,
+    pub has_token: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectEdgeSecurity {
+    pub providers: Vec<EdgeProviderConfig>,
+    pub supported: Vec<EdgeProviderDescriptor>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertEdgeProviderRequest {
+    pub resource_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub api_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeAuditResponse {
+    pub provider: EdgeProviderKind,
+    pub scan_id: String,
+    pub findings_count: u32,
+    pub summary: ScanSummary,
 }

@@ -459,9 +459,21 @@ export interface CreateIdeSemanticOptions {
 }
 
 const AUTHORITATIVE_LSP_SOURCES = new Set(['gopls', 'jdtls', 'kotlin-language-server', 'rust-analyzer', 'zls', 'clangd', 'pyright', 'typescript', 'tsserver']);
+const autoFoldedFilesByView = new WeakMap<EditorView, Set<string>>();
+const markAutoFoldHandled = (view: EditorView, key: string): void => {
+  let set = autoFoldedFilesByView.get(view);
+  if (!set) { set = new Set(); autoFoldedFilesByView.set(view, set); }
+  set.add(key);
+};
+
+export function shouldAutoFoldImportRange(range: { from: number; to: number }, sel: { anchor: number; head: number }, docLen: number): boolean {
+  if (range.from < 0 || range.to <= range.from || range.to > docLen) return false;
+  return Math.min(sel.anchor, sel.head) === 0 && Math.max(sel.anchor, sel.head) < range.from;
+}
 
 export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Extension {
   const lang = detectSemanticLang(opts.filePath, opts.language);
+  const autoFoldKey = opts.filePath || '__untitled__';
 
   const importFoldExt = foldService.of((state, lineStart) => {
     const ln = state.doc.lineAt(lineStart).number;
@@ -491,6 +503,7 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
       }
 
       update(u: ViewUpdate) {
+        if (u.docChanged || u.selectionSet) { this.didAutoFold = true; markAutoFoldHandled(u.view, autoFoldKey); }
         const has = (t: typeof semanticRefreshEffect | typeof setServerUnresolvedEffect): boolean =>
           u.transactions.some((tr) => tr.effects.some((e) => e.is(t)));
         if (u.docChanged) {
@@ -520,8 +533,9 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
 
       maybeAutoFoldImports(view: EditorView) {
         const prefs = opts.getPreferences();
-        if (this.didAutoFold || !prefs.autoFoldImports) return;
+        if (this.didAutoFold || !prefs.autoFoldImports || autoFoldedFilesByView.get(view)?.has(autoFoldKey)) return;
         this.didAutoFold = true;
+        markAutoFoldHandled(view, autoFoldKey);
         const { docText } = getCachedSemanticDoc(view.state.doc, lang, undefined, prefs, false, false);
         const errLines = new Set<number>(
           lang === 'java'
@@ -529,7 +543,7 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
             : [],
         );
         const r = computeImportFoldRange(docText, lang, errLines);
-        if (r && r.from >= 0 && r.to <= view.state.doc.length) {
+        if (r && shouldAutoFoldImportRange(r, view.state.selection.main, view.state.doc.length)) {
           view.dispatch({ effects: foldEffect.of({ from: r.from, to: r.to }) });
         }
       }

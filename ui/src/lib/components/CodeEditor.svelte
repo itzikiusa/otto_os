@@ -38,13 +38,13 @@
   import type * as CmIdeMod from './cm-ide-extensions';
   import type * as CmIdeDepsMod from './cm-ide-deps';
   import {
-    applyLinePrefixSuffixSync, buildEditorFindProviderSpec,
-    buildReadOnlyExtension, clampSelectionToDoc, computeCursorChangeInfo, computeMinimalTextUpdate,
+    applyLinePrefixSuffixSync, applySavedSelectionIfDefault, buildEditorFindProviderSpec,
+    buildReadOnlyExtension, cancelPendingReveal, clampSelectionToDoc, computeCursorChangeInfo, computeMinimalTextUpdate,
     createCompletionExtension, createCopyRecorder, createEditorStateCache, createIdeColdGutterPlaceholders, createPlainLineWatch,
     foldMarkerGutter, hasLongLine, langExtOf, langGutters,
     lightEditorTheme, parkEditorHistory, placeholderEditorTheme,
-    restoreOrCreateEditorState, revealEditorLine,
-    splitSelectionIntoLinesSync, type CursorChangeInfo, outsideText,
+    replaceBufferContentSync, restoreOrCreateEditorState, revealEditorLine,
+    securityFindingsKey, splitSelectionIntoLinesSync, type CursorChangeInfo, outsideText,
   } from './cm-editor-helpers';
   import { isIdeManifestPath } from './cm-ide-manifest';
   import { ui } from '../stores/ui.svelte';
@@ -69,6 +69,7 @@
     pausedLine?: number | null; executionLine?: number | null; inlineValues?: IdeInlineValue[]; selectedFrameLine?: number | null; onDebugHover?: ((expression: string) => Promise<string>) | null;
     peerCursors?: (IdePeerCursor | IdeCollabPeer)[]; keymapPreset?: 'jetbrains' | 'standard' | 'vim'; fontLigatures?: boolean; onSave?: (() => void) | null; onConsoleAction?: ((sel: CmIdeMod.IdeEditorSelectionRange) => void) | null;
     jumpToLine?: { line: number; column?: number | null; seq?: number } | number | null;
+    onJumpConsumed?: ((seq: number) => void) | null;
     onCursorChange?: ((info: CursorChangeInfo) => void) | null;
     onDefinitionJump?: CmIdeMod.IdeEditorCallbacks['onDefinitionJump']; onImplementationJump?: CmIdeMod.IdeEditorCallbacks['onImplementationJump'];
     onFindUsages?: ((ctx: { line: number; column: number; symbol?: string }) => void) | null;
@@ -92,7 +93,7 @@
     highlightLineLimit = 0, ideMode = false, connectionId = null, projectFolders = [], savedContent = null, gitBaseContent = undefined,
     breakpoints = [], breakpointsMuted = false, blameByLine = null,
     onToggleBreakpoint = null, onEditBreakpoint = null, onBreakpointsMoved = null, gutterItems = [], onGutterAction = null, selectedFrameLine = null, onDebugHover = null,
-    pausedLine = null, executionLine = null, inlineValues = [], peerCursors = [], keymapPreset = 'jetbrains', fontLigatures, jumpToLine = null,
+    pausedLine = null, executionLine = null, inlineValues = [], peerCursors = [], keymapPreset = 'jetbrains', fontLigatures, jumpToLine = null, onJumpConsumed = null,
     onCursorChange = null, onDefinitionJump = null, onImplementationJump = null,
     onFindUsages = null, onFileStructure = null, onJumpSymbol = null, onNavigateBack = null, onNavigateForward = null,
     onQuickFix = null, onRenameSymbol = null, onFormat = null, onToggleBlame = null,
@@ -311,7 +312,7 @@
   }
 
   function teardownEditor(): void {
-    changes.cancel(); plainWatcher.cancel();
+    changes.cancel(); plainWatcher.cancel(); cancelPendingReveal(view);
     detachScrollTracker?.(); detachScrollTracker = null;
     ideMounted = false; appliedIdePath = ''; appliedManifestDepsPath = '';
     attachedLspRoot = ''; attachedLspPath = ''; ++lspAttachSeq;
@@ -341,22 +342,7 @@
 
   export function replaceBufferContent(nextContent: string, range?: { from: number; to: number }): boolean {
     if (!view) return false;
-    const normInsert = nextContent.indexOf('\r') >= 0 ? nextContent.replace(/\r\n?/g, '\n') : nextContent;
-    const docLen = view.state.doc.length;
-    const from = range ? Math.max(0, Math.min(docLen, range.from)) : 0;
-    const to = range ? Math.max(from, Math.min(docLen, range.to)) : docLen;
-    const newDocLen = Math.max(0, docLen - (to - from) + normInsert.length);
-    const main = view.state.selection.main;
-    const nextCursor = range
-      ? Math.max(0, Math.min(newDocLen, from + normInsert.length))
-      : Math.max(0, Math.min(newDocLen, main.head));
-    view.dispatch({
-      changes: { from, to, insert: normInsert },
-      selection: EditorSelection.cursor(nextCursor),
-      scrollIntoView: Boolean(range),
-      userEvent: 'input.complete',
-    });
-    changes.flush(); parkLive();
+    if (replaceBufferContentSync(view, nextContent, range)) { changes.flush(); parkLive(); }
     return true;
   }
 
@@ -451,8 +437,9 @@
   const readOnlyExt = (ro: boolean, hk?: { key: string; persist: boolean } | null): Extension =>
     buildReadOnlyExtension(ro, ideMode, hk, splitSelectionToLines);
 
+  let appliedSecurityKey = '', appliedCoverage: CoverageLines | null = null;
   function createState(filePath: string, fileContent: string): EditorState {
-    appliedDialect = sqlDialect; appliedReadOnly = readOnly;
+    appliedDialect = sqlDialect; appliedReadOnly = readOnly; appliedSecurityKey = securityFindingsKey(securityFindings); appliedCoverage = coverage;
     const hk = readOnly ? null : (historyKey?.(filePath) ?? null), limit = highlightLineLimit;
     const doc = limit > 0 ? Text.of(fileContent.split(/\r\n?|\n/)) : null;
     appliedPlain = !!doc && hasLongLine(doc, limit);
@@ -586,6 +573,7 @@
 
   function swapState(fromPath: string, toPath: string, toContent: string): void {
     if (!view) return;
+    cancelPendingReveal(view);
     changes.flush();
     if (historySaveTimer !== null) clearTimeout(historySaveTimer);
     historySaveTimer = null;
@@ -610,12 +598,8 @@
     if (!kept) {
       const st = createState(toPath, toContent);
       const savedPos = coreSmartMod?.getIdeViewPosition(root, toPath) ?? stateCache.lightTabMeta.get(toPath) ?? null;
-      if (savedPos) {
-        if (pendingScrollTop == null) pendingScrollTop = savedPos.scrollTop;
-        view.setState(st.update({ selection: clampSelectionToDoc(st.doc.length, savedPos.anchor, savedPos.head) }).state);
-      } else {
-        view.setState(st);
-      }
+      if (savedPos && pendingScrollTop == null) pendingScrollTop = savedPos.scrollTop;
+      view.setState(applySavedSelectionIfDefault(st, savedPos));
       applyPendingScroll();
       ensureLang(toPath);
       mountIdeExtensions(view, toPath);
@@ -637,6 +621,7 @@
       ];
       if (lsp) effects.push(...[setDiagnostics(kept.state, []).effects ?? []].flat()); // the kept marks belong to the detached LSP plugin
       if (ideMod && isIdeActive()) {
+        appliedSecurityKey = securityFindingsKey(securityFindings); appliedCoverage = coverage;
         effects.push(ideBpCompartment.reconfigure(buildIdeBpExtIfLoaded(toPath)), ideCompartment.reconfigure(buildIdeExtIfLoaded(toPath)), securityCompartment.reconfigure(securityGutter(securityFindings)), coverageCompartment.reconfigure(coverageGutter(coverage)));
       }
       appliedDialect = kept.dialect; appliedLangReady = kept.langReady; appliedLanguage = kept.language;
@@ -676,7 +661,7 @@
       untrack(() => swapState(fromPath, curPath, curContent));
     } else if (!view || curPath !== prevPath || curRoot !== prevRoot || curConn !== prevConnId) {
       prevPath = curPath; prevRoot = curRoot; prevConnId = curConn; prevContent = curContent;
-      buildEditor(el, curPath, curContent, curRoot, curConn);
+      untrack(() => buildEditor(el, curPath, curContent, curRoot, curConn));
     } else if (curContent !== prevContent && !changes.pending && (!contentEchoed || view.state.doc.toString() !== curContent)) {
       prevContent = curContent;
       const upd = computeMinimalTextUpdate(view.state.doc.toString(), curContent, view.state.selection.main.anchor, view.state.selection.main.head);
@@ -729,7 +714,8 @@
   });
   $effect(() => { const v = blameByLine; syncIdeEffect('blame', v != null, (m) => m.setBlameLinesEffect.of(v)); });
   $effect(() => { const b = breakpoints, mu = breakpointsMuted; syncIdeEffect('bp', b.length > 0 || !!onToggleBreakpoint, (m) => m.setBreakpointsEffect.of({ breakpoints: b, muted: mu })); });
-  $effect(() => { const items = securityFindings, lines = coverage; untrack(() => { refreshSecurityGutter(view, securityCompartment, items); refreshCoverageGutter(view, coverageCompartment, lines); }); });
+  $effect(() => { const items = securityFindings; untrack(() => { const key = securityFindingsKey(items); if (view && key !== appliedSecurityKey) { appliedSecurityKey = key; refreshSecurityGutter(view, securityCompartment, items); } }); });
+  $effect(() => { const lines = coverage; untrack(() => { if (view && lines !== appliedCoverage) { appliedCoverage = lines; refreshCoverageGutter(view, coverageCompartment, lines); } }); });
   $effect(() => { const v = gutterItems; syncIdeEffect('gutter', v.length > 0, (m) => m.setGutterItemsEffect.of(v)); });
   $effect(() => {
     const p = effectivePausedLine, sf = selectedFrameLine, iv = inlineValues, curPath = path;
@@ -813,10 +799,10 @@
   $effect(() => {
     const j = jumpToLine;
     if (!view || j == null) return;
-    const line = typeof j === 'number' ? j : j.line, col = typeof j === 'number' ? null : (j.column ?? null);
-    const key = `${line}:${col ?? ''}:${typeof j === 'number' ? '' : String(j.seq ?? '')}`;
+    const line = typeof j === 'number' ? j : j.line, col = typeof j === 'number' ? null : (j.column ?? null), seq = typeof j === 'number' ? undefined : j.seq;
+    const key = `${line}:${col ?? ''}:${seq === undefined ? '' : String(seq)}`;
     if (key === prevJumpKey) return;
-    prevJumpKey = key; revealLine(line, col);
+    prevJumpKey = key; untrack(() => { revealLine(line, col); if (seq !== undefined) onJumpConsumed?.(seq); });
   });
 
   const unregisterParker = registerLiveParker(() => { if (historySaveTimer !== null) parkLive(); });

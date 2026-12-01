@@ -40,6 +40,17 @@ class BrokersStore {
    *  Remove and Move act on these ids by id alone (`/brokers/clusters/{id}`). */
   private loadedWs: Id | null = null;
   private loadGen = latestOnly();
+  /** Last active sub-tab per cluster id so leaving and returning to Connections
+   *  or Message Brokers restores the exact cluster tab instead of Overview. */
+  private clusterTabs = new Map<Id, ClusterView>();
+
+  tabFor(id: Id): ClusterView {
+    return this.clusterTabs.get(id) ?? 'overview';
+  }
+
+  setTab(id: Id, view: ClusterView): void {
+    this.clusterTabs.set(id, view);
+  }
 
   /** Load unless this workspace's clusters are here already (read, or being
    *  read, by the page that came before — the Connections list). */
@@ -52,12 +63,14 @@ class BrokersStore {
    *  shared connection list (lib/stores/connectionList.svelte.ts) instead. */
   async load(wsId: Id, { withSections = true }: { withSections?: boolean } = {}): Promise<void> {
     if (this.loadedWs !== wsId) {
+      const switched = this.loadedWs !== null;
       // Entering another workspace: drop the previous one's clusters, tabs and
       // sections so a failed load can't leave them listed under this one.
       this.clusters = [];
       this.sections = [];
       this.openIds = [];
       this.selectedId = null;
+      if (switched) this.clusterTabs.clear();
       this.loadError = null;
       this.loadedWs = wsId;
     }
@@ -197,6 +210,7 @@ class BrokersStore {
 
   async remove(id: Id): Promise<void> {
     await api.del(`/brokers/clusters/${id}`);
+    this.clusterTabs.delete(id);
     this.close(id);
     await this.refresh();
   }

@@ -278,6 +278,7 @@ export interface IdeTreeTabsHost extends ProjectHelperHost {
   replacePreview: IdeReplaceResp | null;
   navHistory: IdeNavLocation[];
   navIndex: number;
+  jumpRequest?: { path: string; line: number; col: number; seq: number } | null;
   collabState: IdeCollabState;
   debugState: IdeDebugState;
   envState: IdeTargetEnvState;
@@ -348,6 +349,7 @@ export function resetTargetLifecycleState(
   host.replacePreview = null;
   host.navHistory = [];
   host.navIndex = -1;
+  host.jumpRequest = null;
   host.syncWorkspacePort();
   enterIdeTarget(host);
 }

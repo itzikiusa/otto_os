@@ -23,6 +23,8 @@ pub mod security;
 mod security_active;
 #[path = "http/security_dast.rs"]
 mod security_dast;
+#[path = "http/security_edge.rs"]
+mod security_edge;
 #[path = "http/spring_boot.rs"]
 mod spring_boot;
 #[path = "http/sse_framing.rs"]
@@ -222,6 +224,15 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
                 .route(
                     "/ide/projects/{id}/security/dast/schedule",
                     put(security_active::allow).delete(security_active::revoke),
+                )
+                .route("/ide/projects/{id}/security/edge", get(security_edge::list))
+                .route(
+                    "/ide/projects/{id}/security/edge/{provider}",
+                    put(security_edge::upsert).delete(security_edge::remove),
+                )
+                .route(
+                    "/ide/projects/{id}/security/edge/{provider}/audit",
+                    post(security_edge::audit),
                 )
                 .route("/ide/projects/scan-repos", post(scan_repos))
                 .route(

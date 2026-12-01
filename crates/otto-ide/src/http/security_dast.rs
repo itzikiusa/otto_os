@@ -258,19 +258,29 @@ pub(super) async fn enqueue_scheduled(
     let load_ctx = Arc::clone(ctx);
     let job_ctx = Arc::clone(ctx);
     let project = id.clone();
+    let initial_roots: Vec<String> = roots
+        .iter()
+        .map(|r| r.to_string_lossy().into_owned())
+        .collect();
     service
-        .enqueue_job(
+        .enqueue_job_with_roots(
             ctx.pool(),
             id,
             ScanTrigger::Scheduled,
+            initial_roots,
             move || {
                 let ctx = load_ctx.clone();
                 async move { ctx.security_scan_busy().await }
             },
             move |settings, cancel, busy| async move {
-                let roots = project_roots(&job_ctx, &user, &project).await?;
-                let (mut runs, mut findings) = worker
-                    .scan_sources(&roots, &settings, &cancel, &busy)
+                let all_roots = project_roots(&job_ctx, &user, &project).await?;
+                let roots: Vec<PathBuf> = all_roots
+                    .into_iter()
+                    .filter(|r| !settings.is_root_excluded(r))
+                    .collect();
+                let hints = super::security::project_runtime_hints(&job_ctx, &roots).await;
+                let (mut runs, mut findings, truncated) = worker
+                    .scan_sources_with_hints(&roots, &settings, &hints, &cancel, &busy)
                     .await?;
                 if let Some((expected, _)) = expected {
                     otto_security::wait_for_idle(&busy, &cancel).await?;
@@ -305,6 +315,7 @@ pub(super) async fn enqueue_scheduled(
                     runs,
                     findings,
                     skipped: note.into_iter().collect(),
+                    truncated,
                 })
             },
         )

@@ -544,7 +544,7 @@
         ui.openPalette('english');
         break;
       case 'settings':
-        router.go('settings/appearance');
+        router.openModule('settings');
         break;
       case 'updateCLIs':
         void updateAllCLIs();

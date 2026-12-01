@@ -185,6 +185,14 @@
         />
         <span class="ea-title">Nest related files in the Project tree (go.sum under go.mod…)</span>
       </div>
+      <div class="ea-sw-row">
+        <Switch
+          checked={ideSettings.draft.alwaysSelectOpenedFile}
+          label="Always select opened file in Project tree"
+          onchange={(v) => (ideSettings.draft.alwaysSelectOpenedFile = v)}
+        />
+        <span class="ea-title">Always select opened file in Project tree</span>
+      </div>
     </div>
   </div>
 

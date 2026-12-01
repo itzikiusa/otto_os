@@ -24,9 +24,16 @@ const SYNC: Record<string, Build> = {
 };
 
 const js = () => import('@codemirror/lang-javascript');
-// Markdown + the IDE's writing help (cm-md-assist.ts: active in IDE editors only).
+// Markdown (GFM) + fenced code-block highlighting for all supported languages + IDE writing help.
 const md = (): Promise<Build> =>
-  Promise.all([import('@codemirror/lang-markdown'), import('./cm-md-assist.ts')]).then(([m, a]) => () => [m.markdown(), a.markdownAssist()]);
+  Promise.all([
+    import('@codemirror/lang-markdown'),
+    import('./cm-md-assist.ts'),
+    import('./cm-md-code-langs.ts'),
+  ]).then(([m, a, c]) => () => [
+    m.markdown({ base: m.markdownLanguage, codeLanguages: c.resolveMarkdownCodeLanguage }),
+    a.markdownAssist(),
+  ]);
 const extra = () => import('./cm-langs-extra.ts');
 const config = () => import('./cm-langs-config.ts');
 const infra = () => import('./cm-langs-infra.ts');

@@ -33,6 +33,10 @@ class IdeDockPreferences {
     return idePreferences.current.nestRelatedFiles;
   }
 
+  get alwaysSelectOpenedFile(): boolean {
+    return idePreferences.current.alwaysSelectOpenedFile;
+  }
+
   get dbgShowFrames(): boolean {
     return idePreferences.current.dbgShowFrames;
   }
@@ -71,6 +75,14 @@ class IdeDockPreferences {
 
   setConsoleWrapLines(next: boolean): void {
     idePreferences.update({ consoleLineWrap: next });
+  }
+
+  setAlwaysSelectOpenedFile(next: boolean): void {
+    idePreferences.update({ alwaysSelectOpenedFile: Boolean(next) });
+  }
+
+  toggleAlwaysSelectOpenedFile(): void {
+    this.setAlwaysSelectOpenedFile(!this.alwaysSelectOpenedFile);
   }
 
   toggleFrames(): void {
