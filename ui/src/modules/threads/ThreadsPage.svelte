@@ -123,8 +123,8 @@
   });
   $effect(() => {
     const wids = [ws.currentId, ws.scratch ? SCRATCH_WORKSPACE_ID : null].filter((w): w is string => !!w);
-    // Single-flight cross-workspace fetch with short freshness TTL (avoids quadruple mount storm).
-    untrack(() => runtimeThreads.loadAll({ ttlMs: 10_000, workspaces: wids })).catch(() => {});
+    // Single-flight cross-workspace fetch (replaces the old 3-call mount storm while always picking up fresh threads).
+    untrack(() => runtimeThreads.loadAll({ workspaces: wids })).catch(() => {});
   });
 
   // Like T3, no status bar while Threads is open (the list's status words

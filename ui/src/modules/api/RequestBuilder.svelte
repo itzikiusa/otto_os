@@ -11,6 +11,7 @@
   // else) · type + method + URL + Send · the {{variables}} this request uses
   // and what they resolve to · Params / Headers / Body / Auth / Scripts / Docs
   // / Settings, each with a one-line explanation.
+  import { untrack } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
@@ -125,15 +126,15 @@
 
   // ── Bidirectional URL <-> Params + {{variables}} ───────────────────────────
   let editingUrl = $state<string | null>(null);
-  let lastUrlTabId = $state<string | undefined>(undefined);
-  let lastUrlReqId = $state<string | null>(null);
+  let lastUrlTabId: string | undefined = undefined;
+  let lastUrlReqId: string | null = null;
   $effect(() => {
     const tid = draft.tabId;
     const rid = draft.requestId;
     if (tid !== lastUrlTabId || rid !== lastUrlReqId) {
       lastUrlTabId = tid;
       lastUrlReqId = rid;
-      editingUrl = null;
+      untrack(() => { editingUrl = null; });
     }
   });
   const composedUrl = $derived(composeDisplayUrl(draft.url, draft.query));
@@ -466,21 +467,24 @@
   $effect(() => {
     const wid = ws.currentId;
     const openIds = apiClient.tabs.map((t) => t.tabId);
-    apiStream.reconcileTabs(wid, openIds, draft.tabId);
-    if (grpcCacheWorkspace !== wid) {
-      grpcCacheWorkspace = wid;
-      if (grpcServicesCache.size > 0) {
-        grpcServicesCache.clear();
-        grpcCacheTick++;
+    const activeTabId = draft.tabId;
+    untrack(() => {
+      apiStream.reconcileTabs(wid, openIds, activeTabId);
+      if (grpcCacheWorkspace !== wid) {
+        grpcCacheWorkspace = wid;
+        if (grpcServicesCache.size > 0) {
+          grpcServicesCache.clear();
+          grpcCacheTick++;
+        }
+      } else if (grpcServicesCache.size > 0) {
+        const live = new Set(openIds);
+        let pruned = false;
+        for (const k of [...grpcServicesCache.keys()]) {
+          if (!live.has(k)) { grpcServicesCache.delete(k); pruned = true; }
+        }
+        if (pruned) grpcCacheTick++;
       }
-    } else if (grpcServicesCache.size > 0) {
-      const live = new Set(openIds);
-      let pruned = false;
-      for (const k of [...grpcServicesCache.keys()]) {
-        if (!live.has(k)) { grpcServicesCache.delete(k); pruned = true; }
-      }
-      if (pruned) grpcCacheTick++;
-    }
+    });
   });
   function selectGrpcMethod(m: GrpcMethod): void {
     apiClient.draft = { ...apiClient.draft, grpc_method: m.full, body: draft.body?.trim() ? draft.body : m.input_schema };

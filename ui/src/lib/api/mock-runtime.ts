@@ -304,6 +304,10 @@ export const runtimeMockRoutes: MockRoute[] = [
   // The new-thread stage checks its folder before it sends (lib/folderCheck).
   { method: 'GET', re: /^\/fs\/stat$/, handle: (_m, _b, q) => ({ json: { path: q.get('path') ?? '', is_dir: true } }) },
   {
+    method: 'GET', re: /^\/runtime-sessions$/,
+    handle: () => ({ json: [...threads].sort((a, b) => b.last_active_at.localeCompare(a.last_active_at)) }),
+  },
+  {
     method: 'GET', re: /^\/workspaces\/([^/]+)\/runtime-sessions$/,
     handle: (m, _b, q) => {
       const source = q.get('source');
