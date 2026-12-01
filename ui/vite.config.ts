@@ -156,6 +156,17 @@ export default defineConfig({
       },
     },
   },
+  server: {
+    warmup: {
+      // Pre-transform the heavy Threads / RuntimeThread ESM waterfall while
+      // Vite boots so the first E2E test to open `#/threads/...` never spends
+      // 15s compiling nested Svelte components under parallel worker load.
+      clientFiles: [
+        './src/modules/threads/ThreadsPage.svelte',
+        './src/modules/threads/runtime/RuntimeThread.svelte',
+      ],
+    },
+  },
   optimizeDeps: {
     // Scan lazy pages/widgets before serving the first page. Discovering their
     // dependencies later changes shared chunk hashes and can load two Svelte
@@ -163,7 +174,16 @@ export default defineConfig({
     // Explicitly pre-bundle dynamically imported CJS/ESM packages so Vite never
     // triggers a mid-test re-optimization (which aborts in-flight lazy imports).
     entries: ['index.html', 'src/**/*.{ts,svelte}'],
-    include: ['highlight.js/lib/common', 'marked', 'qrcode', 'yaml'],
+    include: [
+      '@xterm/xterm',
+      '@xterm/addon-fit',
+      '@xterm/addon-search',
+      '@xterm/addon-webgl',
+      'highlight.js/lib/common',
+      'marked',
+      'qrcode',
+      'yaml',
+    ],
     exclude: ['@terrastruct/d2'],
   },
   // The LSP client's nested open-rpc transport uses EventEmitter. Resolve its

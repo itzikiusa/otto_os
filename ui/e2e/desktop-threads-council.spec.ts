@@ -114,7 +114,7 @@ test('a council is a group of threads: nested rows, side by side, synthesize and
   await hook(page, 'say', 'rt_s1', ['Use Redis.']);
   await hook(page, 'say', 'rt_s2', ['Use Memcached.']);
   await page.evaluate(() => { location.hash = '#/threads/rt_s1'; });
-  await expect(page.getByTestId('runtime-thread-rt_s1')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('runtime-thread-rt_s1')).toBeVisible({ timeout: 30_000 });
 
   // The seats nest under seat 1 like any child thread, each named by its agent.
   const sidebar = page.getByTestId('threads-sidebar');
@@ -158,7 +158,7 @@ test('a council is a group of threads: nested rows, side by side, synthesize and
   await (await threadMenu(page, 'Compare answers with')).hover();
   await page.locator('.ctx-submenu').getByRole('menuitem', { name: /^Claude/ }).click();
   const judge = canvas.locator('[data-testid^="thread-pane-"]', { hasText: 'Mock synthesis' });
-  await expect(judge).toBeVisible({ timeout: 15_000 });
+  await expect(judge).toBeVisible({ timeout: 30_000 });
   await expect(canvas.locator('[data-testid^="thread-pane-"]')).toHaveCount(4);
   await expect(judge).toContainText('Use Redis.');
   await page.screenshot({ path: info.outputPath('council-synthesis-light.png'), animations: 'disabled' });
