@@ -7,6 +7,42 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.7.1
 
+#### 0.7.1-rc.8
+
+- **IDE cursor stability, File Tree sync control & Markdown code highlighting.**
+  Eliminated sporadic editor cursor jumps to the start of a line or file by
+  clearing consumed jump requests, cancelling stale reveal frames on user
+  interaction, preventing import auto-folding on reconfigure, using minimal
+  diffs on buffer reloads, and guarding async LSP completion edits. Added a
+  GoLand-style crosshair **Select Opened File** button and a persisted
+  **Always select opened file** toggle (off by default) so clicking file tabs
+  no longer jumps the tree unless opted in. Fenced code blocks in Markdown
+  editors (`go`, `rust`, `ts`, `yaml`, `bash`, `sql`, and 43 total languages)
+  now render with full GFM and lazy syntax highlighting.
+- **IDE Security overhaul: scrolling, whole-project scope, smart relevance, grouping & snippets.**
+  Fixed the unscrollable findings list (`170+` findings now scroll smoothly),
+  merged attached project folders into whole-project scans, added explicit scan
+  scope selection and per-repo breakdowns, live scan progress with streaming
+  findings, and Settings controls for **Include test files**, per-repo
+  exclusions, and repository checkboxes. Added smart runtime-version mitigation
+  (Go `go.mod`/toolchain/SDK, Node, Python, Rust, Java), multi-repo grouping
+  (**Issue**, **Repository**, **CVE**, **CWE**, **Package**, **Flat**),
+  multi-facet search & filtering, and expandable on-demand code snippets (with
+  secret line masking and manifest line detection). Expanded Opengrep security
+  packs (`p/default`, `p/owasp-top-ten`, `p/golang`), added auto-discovered
+  `govulncheck` reachability (`unreachable`), `gosec`, and `gitleaks`, added a
+  provider-generic read-only **Edge / WAF & Cloud Posture** audit (starting with
+  Cloudflare, Keychain-only token storage, TLS/HSTS/DNS/WAF checks + 24h
+  firewall anomaly analysis), and bundled the defensive **`security-audit`**
+  skill with a 1-click **AI Audit** button.
+- **App-wide navigation state preservation & Connections fuzzy search.**
+  Switching away from IDE Security (or Settings, Help, API, Product,
+  Database/Brokers, Containers, Jenkins, and Connections) and returning via the
+  sidebar now restores your exact sub-view, tab, and filters (`#/ide/security`,
+  `router.openModule`). Connections search now performs ranked fuzzy matching
+  across separators, abbreviations, and fields (e.g. `ams prod` matches
+  `ams - prod`).
+
 #### 0.7.1-rc.7
 
 - **Consistent URL & Params in API Client, plus Postman-class tab & folder actions.**
