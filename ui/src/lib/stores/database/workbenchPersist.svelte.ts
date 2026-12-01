@@ -24,6 +24,7 @@ export type WorkbenchPersistHost = Pick<
   | 'connections'
   | 'mainTab'
   | 'openConnIds'
+  | 'openState'
   | 'selectedConnId'
   | 'sideTab'
   | 'tabs'
@@ -40,7 +41,8 @@ export class DbWorkbenchPersistStore {
   restoring = false;
   /** True when `hydrateOpenTabs` populated `openConnIds` lightly (no dials)
    *  so `ConnectionsPage` can show saved open tabs before the workbench opens. */
-  hydratedOnly = false;
+  get hydratedOnly(): boolean { return this.db.openState.hydratedOnly; }
+  set hydratedOnly(v: boolean) { this.db.openState.hydratedOnly = v; }
   /** True once `restoreWorkbench` has run for this identity. */
   workbenchRestored = false;
   /** Reset restore flags on identity switch. */

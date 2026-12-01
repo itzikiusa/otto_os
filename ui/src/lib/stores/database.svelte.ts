@@ -78,6 +78,7 @@ import { DbObjectOpsStore } from './database/objectOps.svelte';
 import { DbQueryRunsStore } from './database/queryRuns.svelte';
 import { DbWorkbenchPersistStore } from './database/workbenchPersist.svelte';
 import { DbMcpActivityStore, type DbMcpActivityEvent, type DbMcpActivityItem } from './database/mcpActivity.svelte';
+import { WorkbenchOpenState, workbenchOpenState } from './workbenchOpenState.svelte';
 export { DbDashboardsStore, type DashboardsHost } from './database/dashboards.svelte';
 export { DbAssistStore, type AssistHost } from './database/assist.svelte';
 export { DbSavedQueriesStore, type SavedQueriesHost } from './database/savedQueries.svelte';
@@ -91,32 +92,27 @@ export { DbWorkbenchPersistStore, type WorkbenchPersistHost } from './database/w
 export { DbMcpActivityStore, type DbMcpActivityEvent, type DbMcpActivityItem, type McpActivityHost } from './database/mcpActivity.svelte';
 
 export class DatabaseStore {
+  readonly openState: WorkbenchOpenState = workbenchOpenState;
+  constructor() {
+    this.openState.dbStoreLoaded = true;
+  }
+
   // ── Connections ────────────────────────────────────────────────────────────
   /** All workspace connections, filtered to the DB engines (workbench-openable). */
   connections: Connection[] = $state([]);
-  /** Non-DB profiles (ssh/custom) — rendered in the unified sidebar tree;
-   *  opening one spawns a terminal session instead of a workbench tab. */
+  /** Non-DB profiles (ssh/custom) rendered in the unified sidebar tree. */
   otherConnections: Connection[] = $state([]);
-  /** Connection-list load state: a failed load renders inline with Retry in the
-   *  sidebar — never as "No connections yet". */
   connectionsLoading = $state(false);
   connectionsError: string | null = $state(null);
-  selectedConnId: Id | null = $state(null);
+  get selectedConnId(): Id | null { return this.openState.selectedConnId; }
+  set selectedConnId(v: Id | null) { this.openState.selectedConnId = v; }
   /** Connections currently open as top-level tabs, in display order. */
-  openConnIds: Id[] = $state([]);
-  /**
-   * ssh/custom profiles opened as workbench tabs, each backed by a live PTY
-   * session. Kafka clusters use the `brokers` store's own tab list; DB kinds use
-   * `openConnIds`. The tab strip renders all three so every connection kind opens
-   * seamlessly in the same workbench (see `activePane`).
-   */
-  sshTabs: SshTab[] = $state([]);
-  /**
-   * Which non-DB pane is focused, or `null` when a DB connection tab is active
-   * (the DB workbench keys off `selectedConnId`). Set by the tab strip / tree so
-   * the main area can render the Kafka viewer or an SSH terminal in place instead
-   * of navigating away.
-   */
+  get openConnIds(): Id[] { return this.openState.openConnIds; }
+  set openConnIds(v: Id[]) { this.openState.openConnIds = v; }
+  /** ssh/custom profiles opened as workbench tabs, backed by live PTY sessions. */
+  get sshTabs(): SshTab[] { return this.openState.sshTabs; }
+  set sshTabs(v: SshTab[]) { this.openState.sshTabs = v; }
+  /** Focused non-DB pane, or `null` when a DB connection tab is active. */
   activePane: { kind: 'kafka' | 'ssh'; id: Id } | null = $state(null);
 
   // ── Workbench persistence (./database/workbenchPersist.svelte.ts) ─────────
@@ -145,7 +141,8 @@ export class DatabaseStore {
    * per-connection snapshot, so a background tab keeps its red dot. Drives the
    * tab status indicator and the schema panel's connecting/error states.
    */
-  connStatus: Map<Id, ConnStatus> = $state(new Map());
+  get connStatus(): Map<Id, ConnStatus> { return this.openState.connStatus; }
+  set connStatus(v: Map<Id, ConnStatus>) { this.openState.connStatus = v; }
   capabilities: DbCapabilities | null = $state(null);
   /**
    * The result view remembered for the selected connection — the last explicit

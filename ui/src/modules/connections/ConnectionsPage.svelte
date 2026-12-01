@@ -20,8 +20,7 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { connectionList } from '../../lib/stores/connectionList.svelte';
   import { brokers } from '../../lib/stores/brokers.svelte';
-  import { database } from '../../lib/stores/database.svelte';
-  import { sshTabs } from '../../lib/stores/sshTabs.svelte';
+  import { workbenchOpenState } from '../../lib/stores/workbenchOpenState.svelte';
   import { orderedWorkbenchTabs, workbenchTabCloseMenuItems, type WorkbenchTabRef } from '../../lib/database/workbenchTabs';
   import { ws, DB_PANE_ID } from '../../lib/stores/workspace.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -71,11 +70,12 @@
   $effect(() => {
     for (const c of connectionList.rows) void resourceAccess.load('connection', c.id);
   });
-  // Lightly restore persisted open DB tab ids (zero network dials) so previously
-  // open sessions appear in the strip before the workbench has mounted.
+  // Lightly restore persisted open DB tab ids (zero network dials, zero
+  // workbench chunk import) so previously open sessions appear in the strip.
   $effect(() => {
     if (connectionList.loaded && connectionList.rows.length > 0) {
-      untrack(() => database.hydrateOpenTabs(connectionList.rows));
+      const dbIds = connectionList.rows.filter((c) => DB_KINDS.includes(c.kind)).map((c) => c.id);
+      untrack(() => workbenchOpenState.hydratePersistedDbIds(dbIds));
     }
   });
 
@@ -95,17 +95,17 @@
   // Minute-grain: a check's freshness and "opened 4m ago" change per minute.
   const now = $derived(nowMinute());
 
-  const openDbSet = $derived(new Set(database.openConnIds));
+  const openDbSet = $derived(new Set(workbenchOpenState.openConnIds));
   const openKafkaSet = $derived(new Set(brokers.openIds));
-  const liveSshSet = $derived(new Set(database.sshTabs.filter((t) => sshTabs.liveness(t.sessionId) !== 'exited').map((t) => t.connId)));
+  const liveSshSet = $derived(new Set(workbenchOpenState.sshTabs.filter((t) => workbenchOpenState.sshLiveness.get(t.sessionId) !== 'exited').map((t) => t.connId)));
   const connById = $derived(new Map(connectionList.rows.map((c) => [c.id, c])));
 
   const openSessions = $derived.by((): OpenSessionItem[] => {
     const out: OpenSessionItem[] = [];
-    for (const id of database.openConnIds) {
-      const c = connById.get(id) ?? database.connections.find((x) => x.id === id);
+    for (const id of workbenchOpenState.openConnIds) {
+      const c = connById.get(id);
       if (!c) continue;
-      const st = database.connStatus.get(id);
+      const st = workbenchOpenState.connStatus.get(id);
       const status = st?.phase === 'ready' ? 'connected' : st?.phase === 'connecting' ? 'connecting' : st?.phase === 'error' ? 'error' : 'idle';
       const statusTitle = st?.phase === 'error' ? (st.error || 'Can’t connect') : st?.phase === 'ready' ? 'Connected' : st?.phase === 'connecting' ? 'Connecting…' : 'Open tab';
       out.push({ kind: 'db', id: c.id, name: c.name, engineKind: c.kind, status, statusTitle, prod: c.environment === 'prod' });
@@ -113,8 +113,8 @@
     for (const cl of brokers.openClusters) {
       out.push({ kind: 'kafka', id: cl.id, name: cl.name, engineKind: 'kafka', status: 'connected', statusTitle: 'Open in workbench', prod: cl.environment === 'prod' });
     }
-    for (const t of database.sshTabs) {
-      const ended = sshTabs.liveness(t.sessionId) === 'exited';
+    for (const t of workbenchOpenState.sshTabs) {
+      const ended = workbenchOpenState.sshLiveness.get(t.sessionId) === 'exited';
       const sc = connById.get(t.connId);
       out.push({ kind: 'ssh', id: t.connId, name: t.name, engineKind: t.kind, status: ended ? 'ended' : 'connected', statusTitle: ended ? 'Session ended' : 'Connected', prod: sc?.environment === 'prod' });
     }
@@ -125,7 +125,7 @@
     if (item.kind === 'kafka') return { live: openKafkaSet.has(item.id) ? 'connected' : null };
     if (liveSshSet.has(item.id)) return { live: 'connected' };
     if (openDbSet.has(item.id)) {
-      const st = database.connStatus.get(item.id);
+      const st = workbenchOpenState.connStatus.get(item.id);
       if (st?.phase === 'ready') return { live: 'connected', latencyMs: st.latencyMs };
       if (st?.phase === 'connecting') return { live: 'connecting' };
     }
@@ -134,27 +134,49 @@
 
   function isConnectedItem(item: ListItem): boolean {
     if (openKafkaSet.has(item.id) || liveSshSet.has(item.id)) return true;
-    if (openDbSet.has(item.id) && database.connStatus.get(item.id)?.phase !== 'error') return true;
+    if (openDbSet.has(item.id) && workbenchOpenState.connStatus.get(item.id)?.phase !== 'error') return true;
     return rowWord(connectionList.checks[item.id], now, (at) => rel(at)).word === 'Connected';
   }
 
-  function closeKafkaHome(id: string): void {
-    const wasActive = database.activePane?.kind === 'kafka' && database.activePane.id === id;
+  async function closeDbHome(id: string): Promise<void> {
+    if (!workbenchOpenState.dbStoreLoaded) {
+      workbenchOpenState.removePersistedDbId(id);
+      return;
+    }
+    const { database } = await import('../../lib/stores/database.svelte');
+    database.closeConnection(id);
+  }
+
+  async function closeKafkaHome(id: string): Promise<void> {
     brokers.close(id);
-    if (wasActive) database.activePane = brokers.selectedId ? { kind: 'kafka', id: brokers.selectedId } : null;
+    if (!workbenchOpenState.dbStoreLoaded) return;
+    const { database } = await import('../../lib/stores/database.svelte');
+    if (database.activePane?.kind === 'kafka' && database.activePane.id === id) {
+      database.activePane = brokers.selectedId ? { kind: 'kafka', id: brokers.selectedId } : null;
+    }
+  }
+
+  async function closeSshHome(id: string): Promise<void> {
+    const { sshTabs } = await import('../../lib/stores/sshTabs.svelte');
+    await sshTabs.close(id);
   }
 
   function openSessionTab(s: OpenSessionItem): void {
     connectionList.stampOpened(s.id);
-    if (s.kind === 'kafka') { brokers.select(s.id); database.focusKafka(s.id); }
-    else if (s.kind === 'ssh') database.focusSsh(s.id);
+    if (s.kind === 'kafka') brokers.select(s.id);
+    if (workbenchOpenState.dbStoreLoaded && (s.kind === 'kafka' || s.kind === 'ssh')) {
+      void import('../../lib/stores/database.svelte').then(({ database }) => {
+        if (s.kind === 'kafka') database.focusKafka(s.id);
+        else database.focusSsh(s.id);
+      });
+    }
     router.go(`database/${s.id}`);
   }
 
   function closeSessionTab(s: OpenSessionItem): void {
-    if (s.kind === 'db') database.closeConnection(s.id);
-    else if (s.kind === 'kafka') closeKafkaHome(s.id);
-    else void sshTabs.close(s.id);
+    if (s.kind === 'db') void closeDbHome(s.id);
+    else if (s.kind === 'kafka') void closeKafkaHome(s.id);
+    else void closeSshHome(s.id);
   }
 
   function sessionTabMenu(e: MouseEvent, s: OpenSessionItem): void {
@@ -168,10 +190,10 @@
       { label: 'Open', icon: engineGlyph(s.engineKind), action: () => openSessionTab(s) },
       { separator: true },
       ...workbenchTabCloseMenuItems(all, target, {
-        selectedDbId: database.selectedConnId,
-        closeDb: (id) => database.closeConnection(id),
-        closeKafka: closeKafkaHome,
-        closeSsh: (id) => sshTabs.close(id),
+        selectedDbId: workbenchOpenState.selectedConnId,
+        closeDb: (id) => void closeDbHome(id),
+        closeKafka: (id) => void closeKafkaHome(id),
+        closeSsh: closeSshHome,
       }),
     ]);
   }

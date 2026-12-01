@@ -3,17 +3,19 @@
 // in the database store (`database.sshTabs`); shared under lib/stores so both
 // DatabasePage and ConnectionsPage can read liveness and close tabs cleanly.
 
-import { SvelteMap } from 'svelte/reactivity';
 import { api } from '../api/client';
 import { confirmer } from '../confirm.svelte';
 import { database } from './database.svelte';
+import { workbenchOpenState } from './workbenchOpenState.svelte';
 import type { Connection, Session, SessionStatus } from '../api/types';
 import { livenessOf, sshCloseQuestion, sshOpenAction, withSession, type SshLiveness } from '../database/sshTabRules';
 
 class SshTabs {
   /** Session id → last liveness the tab's Terminal reported. Only the shown
    *  tab mounts a Terminal, so a background tab keeps its last-known state. */
-  private readonly live = new SvelteMap<string, SshLiveness>();
+  private get live() {
+    return workbenchOpenState.sshLiveness;
+  }
 
   liveness(sessionId: string): SshLiveness | undefined {
     return this.live.get(sessionId);
