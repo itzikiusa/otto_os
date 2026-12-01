@@ -695,7 +695,6 @@ jobs:
           fi
 
       - name: Build ottod + fake agent CLIs (no test harnesses)
-        if: steps.cargo-cache.outputs.cache-hit != 'true'
         run: |
           cargo build -p ottod -p otto-agent-protocol --bins
           for f in ottod otto-fake-claude otto-fake-codex otto-fake-agent; do test -x "target/debug/$f"; done
