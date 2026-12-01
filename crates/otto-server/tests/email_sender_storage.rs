@@ -68,10 +68,7 @@ async fn mk_pool() -> DbPool {
         .connect_with(opts)
         .await
         .expect("connect sqlite");
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .expect("migrations");
+    otto_state::migrator().run(&pool).await.expect("migrations");
     pool.into()
 }
 

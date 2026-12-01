@@ -5,6 +5,8 @@
 //! controller writes are also person-only there (`route_class` Admin).
 //! Controller writes are audited as `jenkins.controller_*`.
 
+use std::sync::Arc;
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -80,30 +82,31 @@ pub fn route_capability(p: &str, get: bool) -> Option<Capability> {
 }
 
 /// REST routes; the server nests this under `/api/v1` and supplies the state.
-pub fn api_router<S: JenkinsCtx>() -> Router<S> {
+pub fn api_router(ctx: Arc<dyn JenkinsCtx>) -> Router {
     Router::new()
         .route(
             "/jenkins/controllers",
-            get(list_controllers::<S>).post(create_controller::<S>),
+            get(list_controllers).post(create_controller),
         )
         .route(
             "/jenkins/controllers/{id}",
-            get(get_controller::<S>)
-                .patch(update_controller::<S>)
-                .delete(delete_controller::<S>),
+            get(get_controller)
+                .patch(update_controller)
+                .delete(delete_controller),
         )
-        .route("/jenkins/controllers/{id}/test", post(test_controller::<S>))
-        .merge(crate::console::router::<S>())
-        .merge(crate::reads::router::<S>())
-        .merge(crate::catalog::router::<S>())
-        .merge(crate::registry::router::<S>())
-        .merge(crate::replay::router::<S>())
-        .merge(crate::diagnose::router::<S>())
+        .route("/jenkins/controllers/{id}/test", post(test_controller))
+        .merge(crate::console::router())
+        .merge(crate::reads::router())
+        .merge(crate::catalog::router())
+        .merge(crate::registry::router())
+        .merge(crate::replay::router())
+        .merge(crate::diagnose::router())
+        .with_state(ctx)
 }
 
 /// Audit a controller write; a failed audit insert is logged, never fatal.
-pub async fn audit<S: JenkinsCtx>(
-    ctx: &S,
+pub async fn audit(
+    ctx: &dyn JenkinsCtx,
     user: &User,
     action: &str,
     target: &Id,
@@ -128,64 +131,78 @@ fn audit_detail(c: &JenkinsController) -> serde_json::Value {
 }
 
 /// GET /jenkins/controllers — Jenkins:View
-async fn list_controllers<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn list_controllers(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
 ) -> ApiResult<Json<Vec<JenkinsController>>> {
     Ok(Json(controllers::list(&ctx.pool()).await?))
 }
 
 /// POST /jenkins/controllers — Jenkins:Admin → 201
-async fn create_controller<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn create_controller(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<CreateControllerReq>,
 ) -> ApiResult<(StatusCode, Json<JenkinsController>)> {
-    let c = controllers::create(&ctx, &user.id, req).await?;
-    audit(&ctx, &user, "controller_create", &c.id, audit_detail(&c)).await;
+    let c = controllers::create(ctx.as_ref(), &user.id, req).await?;
+    audit(
+        ctx.as_ref(),
+        &user,
+        "controller_create",
+        &c.id,
+        audit_detail(&c),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(c)))
 }
 
 /// GET /jenkins/controllers/{id} — Jenkins:View
-async fn get_controller<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn get_controller(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<JenkinsController>> {
     Ok(Json(controllers::get(&ctx.pool(), &id).await?))
 }
 
 /// PATCH /jenkins/controllers/{id} — Jenkins:Admin
-async fn update_controller<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn update_controller(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<PatchControllerReq>,
 ) -> ApiResult<Json<JenkinsController>> {
     let token_changed = req.token.as_deref().is_some_and(|t| !t.trim().is_empty());
-    let c = controllers::update(&ctx, &id, req).await?;
+    let c = controllers::update(ctx.as_ref(), &id, req).await?;
     let mut detail = audit_detail(&c);
     detail["token_changed"] = token_changed.into();
-    audit(&ctx, &user, "controller_update", &id, detail).await;
+    audit(ctx.as_ref(), &user, "controller_update", &id, detail).await;
     Ok(Json(c))
 }
 
 /// DELETE /jenkins/controllers/{id} — Jenkins:Admin → 204 (removes the Keychain item)
-async fn delete_controller<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn delete_controller(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<StatusCode> {
     let c = controllers::get(&ctx.pool(), &id).await?;
-    controllers::delete(&ctx, &id).await?;
-    audit(&ctx, &user, "controller_delete", &id, audit_detail(&c)).await;
+    controllers::delete(ctx.as_ref(), &id).await?;
+    audit(
+        ctx.as_ref(),
+        &user,
+        "controller_delete",
+        &id,
+        audit_detail(&c),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// POST /jenkins/controllers/{id}/test — Jenkins:View. Always 200; a failed
 /// connection is `ok: false` with the next step in `message`.
-async fn test_controller<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn test_controller(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<JenkinsTestResp>> {
     let c = controllers::get(&ctx.pool(), &id).await?;
-    Ok(Json(controllers::test(&ctx, &c).await))
+    Ok(Json(controllers::test(ctx.as_ref(), &c).await))
 }

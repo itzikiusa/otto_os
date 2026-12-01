@@ -137,7 +137,7 @@ impl InsightsConfig {
 /// Resolve `<data_dir>/insights` from the context library root
 /// (`<data_dir>/library`). Falls back to the library root's own parent (or the
 /// library root itself if it has no parent) so this never panics.
-pub fn insights_dir<C: InsightsCtx>(ctx: &C) -> PathBuf {
+pub fn insights_dir(ctx: &dyn InsightsCtx) -> PathBuf {
     let lib = &ctx.library().root;
     let data_dir = lib.parent().unwrap_or(lib);
     data_dir.join("insights")
@@ -815,7 +815,7 @@ static ACTIVE_RUNS: std::sync::LazyLock<Mutex<ActiveRuns>> =
 
 /// Is this registered run still working? Its session must be working (see
 /// [`session_working`]) and its report must not have changed since it started.
-async fn run_alive<C: InsightsCtx>(ctx: &C, dir: &Path, run: &ActiveRun) -> bool {
+async fn run_alive(ctx: &dyn InsightsCtx, dir: &Path, run: &ActiveRun) -> bool {
     if let Some(age) = pending_age(run) {
         // A slot reserved while its session spawns (S4-19a): alive until the
         // spawn settles it, bounded so a crashed spawn can't wedge the period.
@@ -859,7 +859,7 @@ fn run_completed(dir: &Path, run: &ActiveRun) -> bool {
 
 /// Poll until the run session `id` is archived (or gone), at most
 /// [`RUN_HARD_CAP`] plus one poll.
-async fn wait_run_archived<C: InsightsCtx>(ctx: &C, id: &otto_core::Id) {
+async fn wait_run_archived(ctx: &dyn InsightsCtx, id: &otto_core::Id) {
     let deadline = tokio::time::Instant::now() + RUN_HARD_CAP + RUN_POLL;
     while tokio::time::Instant::now() < deadline {
         match ctx.manager().get(id).await {
@@ -885,7 +885,7 @@ fn pending_age(run: &ActiveRun) -> Option<chrono::Duration> {
 }
 
 /// Live runs under `dir`, with liveness evaluated (async) before the prune.
-async fn live_runs<C: InsightsCtx>(ctx: &C, dir: &Path) -> Vec<ActiveRun> {
+async fn live_runs(ctx: &dyn InsightsCtx, dir: &Path) -> Vec<ActiveRun> {
     let candidates = ACTIVE_RUNS.lock().await.all_live(dir, |_| true);
     let mut dead = Vec::new();
     for r in &candidates {
@@ -992,8 +992,8 @@ fn materialize_collector(dir: &Path) -> std::io::Result<PathBuf> {
 /// Returns the spawned session id on success. Returns `Ok(None)` (a no-op) when
 /// the `insights` skill is not installed in the Library — the caller logs a
 /// warning and the UI tells the user to install it.
-pub async fn run_insights<C: InsightsCtx>(
-    ctx: &C,
+pub async fn run_insights(
+    ctx: &Arc<dyn InsightsCtx>,
     kind: Kind,
     offset: i64,
     as_of: NaiveDate,
@@ -1014,14 +1014,14 @@ pub async fn run_insights<C: InsightsCtx>(
     // Pick a host workspace + actor user. Insights are global, but a session
     // row needs a valid workspace_id + created_by FK, so use the first
     // non-archived workspace and one of its members (a root user if available).
-    let Some((ws, user_id)) = pick_host(ctx).await else {
+    let Some((ws, user_id)) = pick_host(ctx.as_ref()).await else {
         warn!("insights: no workspace/user available to host the run — skipping");
         return Ok(None);
     };
 
     // Agent sessions cannot start in Otto's data root. The report directory is
     // an allowed agent work area; create it for first runs before cwd validation.
-    let dir = insights_dir(ctx);
+    let dir = insights_dir(ctx.as_ref());
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| otto_core::Error::Internal(format!("prepare insights directory: {e}")))?;
@@ -1043,7 +1043,7 @@ pub async fn run_insights<C: InsightsCtx>(
     let report_key = requested_period(kind, offset.max(0), as_of)
         .map(|(s, e)| period_key(kind, s, e))
         .ok_or_else(|| otto_core::Error::Invalid("report offset is out of range".into()))?;
-    if let Some(run) = live_runs(ctx, &dir)
+    if let Some(run) = live_runs(ctx.as_ref(), &dir)
         .await
         .into_iter()
         .find(|r| r.report_key == report_key)
@@ -1098,7 +1098,7 @@ pub async fn run_insights<C: InsightsCtx>(
             .and_then(|s| s.html_revision)
     };
 
-    let collector = materialize_collector(&insights_dir(ctx))
+    let collector = materialize_collector(&insights_dir(ctx.as_ref()))
         .map_err(|e| otto_core::Error::Internal(format!("prepare insights collector: {e}")))?;
     let (artifact_dir, stem) = artifact_stem(&dir, &report_key)
         .ok_or_else(|| otto_core::Error::Invalid("invalid insights report key".into()))?;
@@ -1193,7 +1193,7 @@ pub async fn run_insights<C: InsightsCtx>(
 
     // Inject the prompt once the TUI has drawn + settled, then let it run
     // headlessly (no result-file watch — the skill writes its own artifacts).
-    let host = ctx.clone();
+    let host = Arc::clone(ctx);
     let watched = ActiveRun {
         run_id: sid.to_string(),
         report_key: report_key_for_watch,
@@ -1213,7 +1213,7 @@ pub async fn run_insights<C: InsightsCtx>(
         // Agents list. Insights is a global scheduled job and its report
         // artifacts are written to disk independently, so the session itself
         // is disposable — mirrors the review-session cleanup.
-        while run_alive(&host, &dir_for_watch, &watched).await {
+        while run_alive(host.as_ref(), &dir_for_watch, &watched).await {
             tokio::time::sleep(RUN_POLL).await;
         }
         let _ = host.manager().archive(&sid).await;
@@ -1226,9 +1226,7 @@ pub async fn run_insights<C: InsightsCtx>(
 /// Prefers a root member; falls back to any member. User-facing list: the
 /// scratch workspace is created at boot (so it would sort first) and has no
 /// members, which would leave insights with no host on a fresh install.
-async fn pick_host<C: InsightsCtx>(
-    ctx: &C,
-) -> Option<(otto_core::domain::Workspace, otto_core::Id)> {
+async fn pick_host(ctx: &dyn InsightsCtx) -> Option<(otto_core::domain::Workspace, otto_core::Id)> {
     let workspaces = ctx.workspaces().list_user_all().await.ok()?;
     let ws = workspaces.into_iter().find(|w| !w.archived)?;
     let members = ctx.workspaces().members(&ws.id).await.ok()?;
@@ -1275,40 +1273,38 @@ pub struct RunResp {
 
 /// Insights API routes. Paths are relative to the `/api/v1` mount; auth is
 /// applied by the host middleware (writes additionally require root).
-pub fn routes<C: InsightsCtx>() -> Router<C> {
+pub fn routes(ctx: Arc<dyn InsightsCtx>) -> Router {
     Router::new()
-        .route(
-            "/insights/config",
-            get(get_config::<C>).put(put_config::<C>),
-        )
-        .route("/insights/reports", get(get_reports::<C>))
-        .route("/insights/report", get(get_report::<C>))
-        .route("/insights/report-status", get(get_report_status::<C>))
-        .route("/insights/run", post(post_run::<C>))
-        .route("/insights/runs/active", get(get_active_runs::<C>))
-        .route("/insights/runs/{id}/cancel", post(cancel_run::<C>))
+        .route("/insights/config", get(get_config).put(put_config))
+        .route("/insights/reports", get(get_reports))
+        .route("/insights/report", get(get_report))
+        .route("/insights/report-status", get(get_report_status))
+        .route("/insights/run", post(post_run))
+        .route("/insights/runs/active", get(get_active_runs))
+        .route("/insights/runs/{id}/cancel", post(cancel_run))
+        .with_state(ctx)
 }
 
 /// `GET /insights/runs/active` — runs still generating (oldest first), so the
 /// page restores its progress banner after being left and re-opened.
-async fn get_active_runs<C: InsightsCtx>(
-    State(ctx): State<C>,
+async fn get_active_runs(
+    State(ctx): State<Arc<dyn InsightsCtx>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<ActiveRun>>> {
     require_root(&user)?;
-    let dir = insights_dir(&ctx);
-    Ok(Json(live_runs(&ctx, &dir).await))
+    let dir = insights_dir(ctx.as_ref());
+    Ok(Json(live_runs(ctx.as_ref(), &dir).await))
 }
 
 /// `POST /insights/runs/{id}/cancel` — stop a run: kill its session and drop
 /// it from the registry. Root only, like starting one. 404 for an unknown run.
-async fn cancel_run<C: InsightsCtx>(
-    State(ctx): State<C>,
+async fn cancel_run(
+    State(ctx): State<Arc<dyn InsightsCtx>>,
     CurrentUser(user): CurrentUser,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> ApiResult<axum::http::StatusCode> {
     require_root(&user)?;
-    let dir = insights_dir(&ctx);
+    let dir = insights_dir(ctx.as_ref());
     let run = ACTIVE_RUNS
         .lock()
         .await
@@ -1327,12 +1323,12 @@ async fn cancel_run<C: InsightsCtx>(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-async fn get_config<C: InsightsCtx>(
-    State(ctx): State<C>,
+async fn get_config(
+    State(ctx): State<Arc<dyn InsightsCtx>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<InsightsConfigView>> {
     require_root(&user)?;
-    let dir = insights_dir(&ctx);
+    let dir = insights_dir(ctx.as_ref());
     // std::fs off the async workers, like every other insights file read.
     let cfg = tokio::task::spawn_blocking(move || InsightsConfigView {
         config: read_config(&dir),
@@ -1347,13 +1343,13 @@ async fn get_config<C: InsightsCtx>(
     Ok(Json(cfg))
 }
 
-async fn put_config<C: InsightsCtx>(
-    State(ctx): State<C>,
+async fn put_config(
+    State(ctx): State<Arc<dyn InsightsCtx>>,
     CurrentUser(user): CurrentUser,
     Json(cfg): Json<InsightsConfig>,
 ) -> ApiResult<Json<InsightsConfig>> {
     require_root(&user)?;
-    let dir = insights_dir(&ctx);
+    let dir = insights_dir(ctx.as_ref());
     let to_write = cfg.clone();
     tokio::task::spawn_blocking(move || write_config(&dir, &to_write))
         .await
@@ -1367,13 +1363,13 @@ async fn put_config<C: InsightsCtx>(
     Ok(Json(cfg))
 }
 
-async fn get_reports<C: InsightsCtx>(
-    State(ctx): State<C>,
+async fn get_reports(
+    State(ctx): State<Arc<dyn InsightsCtx>>,
     CurrentUser(user): CurrentUser,
     Query(q): Query<ReportsQuery>,
 ) -> ApiResult<Json<Vec<ReportView>>> {
     require_root(&user)?;
-    let dir = insights_dir(&ctx);
+    let dir = insights_dir(ctx.as_ref());
     // ~300 reads + ~900 stats of synchronous std::fs: off the async runtime
     // (the Insights page polls this every 3 s during a run — backlog B6 / SE-17).
     let reports = tokio::task::spawn_blocking(move || report_page(&dir, &q))
@@ -1393,13 +1389,13 @@ struct StatusQuery {
     summary: bool,
 }
 
-async fn get_report_status<C: InsightsCtx>(
-    State(ctx): State<C>,
+async fn get_report_status(
+    State(ctx): State<Arc<dyn InsightsCtx>>,
     CurrentUser(user): CurrentUser,
     Query(q): Query<StatusQuery>,
 ) -> ApiResult<Json<ReportStatus>> {
     require_root(&user)?;
-    let dir = insights_dir(&ctx);
+    let dir = insights_dir(ctx.as_ref());
     let status = ctx::blocking(move || report_status(&dir, &q.key, q.summary))
         .await
         .map_err(ApiError)?;
@@ -1457,14 +1453,14 @@ fn resolve_report_artifact_path(dir: &Path, requested: &str) -> Result<PathBuf, 
 /// Serve one report artifact by path (see [`resolve_report_artifact_path`]),
 /// gated to root. The UI loads the HTML (with the bearer token) into the
 /// report iframe and reads the summary, metrics and `index.json` as text.
-async fn get_report<C: InsightsCtx>(
-    State(ctx): State<C>,
+async fn get_report(
+    State(ctx): State<Arc<dyn InsightsCtx>>,
     CurrentUser(user): CurrentUser,
     Query(q): Query<ReportQuery>,
 ) -> ApiResult<Html<String>> {
     require_root(&user)?;
     // Canonicalize + validate + read on the blocking pool, not a runtime worker.
-    let dir = insights_dir(&ctx);
+    let dir = insights_dir(ctx.as_ref());
     let html = tokio::task::spawn_blocking(move || -> Result<String, ApiError> {
         let req = resolve_report_artifact_path(&dir, &q.path).map_err(ApiError)?;
         std::fs::read_to_string(&req)
@@ -1475,8 +1471,8 @@ async fn get_report<C: InsightsCtx>(
     Ok(Html(html))
 }
 
-async fn post_run<C: InsightsCtx>(
-    State(ctx): State<C>,
+async fn post_run(
+    State(ctx): State<Arc<dyn InsightsCtx>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<RunReq>,
 ) -> ApiResult<Json<RunResp>> {
@@ -1495,11 +1491,11 @@ async fn post_run<C: InsightsCtx>(
         ))
     })?;
 
-    let dir = insights_dir(&ctx);
+    let dir = insights_dir(ctx.as_ref());
     let key = period_key(kind, start, end);
     // A run for this period is already generating: attach to it (same run id,
     // its pre-run revision) instead of starting a duplicate agent.
-    if let Some(run) = live_runs(&ctx, &dir)
+    if let Some(run) = live_runs(ctx.as_ref(), &dir)
         .await
         .into_iter()
         .find(|r| r.report_key == key)
@@ -1669,13 +1665,13 @@ impl Drop for InFlightGuard {
 /// The opt-in, catch-up insights scheduler. Ticks ~hourly; for each ENABLED
 /// cadence whose currently-due period has no report, it runs the skill (one run
 /// at a time via an in-flight set).
-pub struct InsightsScheduler<C: InsightsCtx> {
-    ctx: C,
+pub struct InsightsScheduler {
+    ctx: Arc<dyn InsightsCtx>,
 }
 
-impl<C: InsightsCtx> InsightsScheduler<C> {
-    pub fn new(ctx: C) -> Self {
-        Self { ctx }
+impl InsightsScheduler {
+    pub fn new<C: InsightsCtx>(ctx: C) -> Self {
+        Self { ctx: Arc::new(ctx) }
     }
 
     /// Spawn the supervisor task. Returns a handle that cancels on drop.
@@ -1728,7 +1724,7 @@ impl<C: InsightsCtx> InsightsScheduler<C> {
         attempts: &mut PeriodAttempts,
     ) {
         use std::sync::atomic::Ordering;
-        let dir = insights_dir(&self.ctx);
+        let dir = insights_dir(self.ctx.as_ref());
         let cfg = read_config(&dir);
         let due: Vec<String> = Kind::ALL
             .into_iter()
@@ -1751,7 +1747,7 @@ impl<C: InsightsCtx> InsightsScheduler<C> {
         let key = period_key(kind, start, end);
         let attempt_no = attempts.count(&key);
 
-        let ctx = self.ctx.clone();
+        let ctx = Arc::clone(&self.ctx);
         let word = kind.word();
         info!(kind = word, "insights: scheduled catch-up run is due");
         tokio::spawn(async move {
@@ -1784,7 +1780,7 @@ impl<C: InsightsCtx> InsightsScheduler<C> {
                 // window), bounded by the cap, so no other scheduled run
                 // starts beside it.
                 if let Some(id) = session_id.as_ref() {
-                    wait_run_archived(&ctx, id).await;
+                    wait_run_archived(ctx.as_ref(), id).await;
                 }
                 session_id
             };
@@ -1792,7 +1788,7 @@ impl<C: InsightsCtx> InsightsScheduler<C> {
             // After the grace window, check whether the period's report landed.
             // If so, emit `InsightReady` so the channel notifier + UI can react
             // without polling. Best-effort: a missed send is not an error.
-            let dir = insights_dir(&ctx);
+            let dir = insights_dir(ctx.as_ref());
             if period_done(&dir, kind, start, end) {
                 let _ = ctx::blocking(move || write_schedule_status(&dir, word, None)).await;
                 let period_label = format!("{} {}", word, start.format("%Y-%m-%d"));

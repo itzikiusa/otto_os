@@ -13,7 +13,7 @@ use crate::host::ProductRunHost;
 
 /// The body of skill `name`: the context library first, then the bundled
 /// copy, else empty.
-pub(super) fn skill_body<C: ProductRunHost>(ctx: &C, name: &str) -> String {
+pub(super) fn skill_body(ctx: &dyn ProductRunHost, name: &str) -> String {
     ctx.context_library()
         .get_skill(name)
         .map(|s| s.body)
@@ -35,8 +35,8 @@ pub(super) fn story_work(story_id: &Id) -> Option<serde_json::Value> {
 /// The enriched story context document (body, Jira details, learnings,
 /// `focus`). When it cannot be built, the bare story body under its title.
 /// `tag` prefixes the warning (`product_run(rewrite)`, …).
-pub(super) async fn story_context_md<C: ProductRunHost>(
-    ctx: &C,
+pub(super) async fn story_context_md(
+    ctx: &dyn ProductRunHost,
     story_id: &Id,
     title: &str,
     focus: Option<&str>,
@@ -57,8 +57,8 @@ pub(super) async fn story_context_md<C: ProductRunHost>(
 
 /// Append the story's answered questions and its latest analysis summary to
 /// a context document (the rewrite, test and plan writers need both).
-pub(super) async fn append_answers_and_summary<C: ProductRunHost>(
-    ctx: &C,
+pub(super) async fn append_answers_and_summary(
+    ctx: &dyn ProductRunHost,
     story_id: &Id,
     context_md: &mut String,
 ) {

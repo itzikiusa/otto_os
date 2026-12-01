@@ -2,10 +2,8 @@
 //! local-history symlink & preference enforcement, legacy project migration,
 //! LSP pool status, and process-run SSE tests.
 
-mod common;
-
+use crate::common::{build_test_app, non_root_user, router_as, send_json, send_raw, urlencode};
 use axum::http::{Method, StatusCode};
-use common::{build_test_app, non_root_user, router_as, send_json, send_raw, urlencode};
 use otto_ide::types::{IdeRunConfig, IdeRunnerKind, IdeStartRunReq, IdeTargetSpec};
 use serde_json::json;
 

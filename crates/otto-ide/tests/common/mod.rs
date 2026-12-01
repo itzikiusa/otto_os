@@ -259,9 +259,7 @@ pub fn router_as(ctx: &TestIdeCtx, user: User, allowed_roots: Vec<PathBuf>) -> R
     let mut scoped = ctx.clone();
     scoped.allowed_roots = allowed_roots;
     scoped.writable_roots = None;
-    otto_ide::api_router::<TestIdeCtx>()
-        .layer(Extension(AuthUser(user)))
-        .with_state(scoped)
+    otto_ide::api_router(Arc::new(scoped)).layer(Extension(AuthUser(user)))
 }
 
 pub fn router_as_with_write_roots(
@@ -273,13 +271,11 @@ pub fn router_as_with_write_roots(
     let mut scoped = ctx.clone();
     scoped.allowed_roots = allowed_roots;
     scoped.writable_roots = Some(writable_roots);
-    otto_ide::api_router::<TestIdeCtx>()
-        .layer(Extension(AuthUser(user)))
-        .with_state(scoped)
+    otto_ide::api_router(Arc::new(scoped)).layer(Extension(AuthUser(user)))
 }
 
 pub fn public_router_for(ctx: &TestIdeCtx) -> Router {
-    otto_ide::public_router::<TestIdeCtx>().with_state(ctx.clone())
+    otto_ide::public_router(Arc::new(ctx.clone()))
 }
 
 pub async fn build_test_app_as(

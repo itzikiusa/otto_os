@@ -285,17 +285,21 @@ mod tests {
         }
         /// The host's check (the workspace default is `claude` here), then
         /// the fake planner; the pick is recorded as the host received it.
-        async fn production_planner(
-            &self,
-            _ws: &otto_core::domain::Workspace,
-            _user: &User,
-            pick: &Pick,
-        ) -> Result<Arc<dyn crate::productions::ProductionPlanner>> {
-            let agent = pick.provider.as_deref().unwrap_or("claude");
-            let (model, effort) = (pick.model.as_deref(), pick.effort.as_deref());
-            crate::productions::agent::check_agent(&self.providers, agent, model, effort).await?;
-            self.picks.lock().unwrap().push(pick.clone());
-            Ok(self.planner.clone())
+        fn production_planner<'a>(
+            &'a self,
+            _ws: &'a otto_core::domain::Workspace,
+            _user: &'a User,
+            pick: &'a Pick,
+        ) -> otto_core::auth::BoxFuture<'a, Result<Arc<dyn crate::productions::ProductionPlanner>>>
+        {
+            Box::pin(async move {
+                let agent = pick.provider.as_deref().unwrap_or("claude");
+                let (model, effort) = (pick.model.as_deref(), pick.effort.as_deref());
+                crate::productions::agent::check_agent(&self.providers, agent, model, effort)
+                    .await?;
+                self.picks.lock().unwrap().push(pick.clone());
+                Ok(self.planner.clone() as Arc<dyn crate::productions::ProductionPlanner>)
+            })
         }
     }
 
@@ -514,9 +518,7 @@ mod tests {
     #[tokio::test]
     async fn generated_artifact_version_keeps_manifest_provenance() {
         let (ctx, ws_id, _dd, _ws_dir, _secrets) = setup_test(true).await;
-        let app = api_router::<TestCtx>()
-            .layer(Extension(AuthUser(test_user("u1"))))
-            .with_state(ctx.clone());
+        let app = api_router(Arc::new(ctx.clone())).layer(Extension(AuthUser(test_user("u1"))));
         for prompt in ["Knight from a concept image", "oversize manifest"] {
             let (st, job) = call_json(
                 &app,
@@ -552,9 +554,7 @@ mod tests {
     #[tokio::test]
     async fn full_3d_provider_job_versioning_export_and_agent_guard_flow() {
         let (ctx, ws_id, _dd, ws_dir, secrets) = setup_test(true).await;
-        let app = api_router::<TestCtx>()
-            .layer(Extension(AuthUser(test_user("u1"))))
-            .with_state(ctx.clone());
+        let app = api_router(Arc::new(ctx.clone())).layer(Extension(AuthUser(test_user("u1"))));
 
         // Built-in Otto Forge, TRELLIS.2, and Hunyuan3D-Omni exist out of the box;
         // Hunyuan3D-Omni is NOT default (ordered last) and carries territory license_warning.
@@ -727,9 +727,7 @@ mod tests {
     #[tokio::test]
     async fn full_tts_synthesize_audio_stream_export_and_delete_flow() {
         let (ctx, ws_id, _dd, ws_dir, _secrets) = setup_test(true).await;
-        let app = api_router::<TestCtx>()
-            .layer(Extension(AuthUser(test_user("u1"))))
-            .with_state(ctx.clone());
+        let app = api_router(Arc::new(ctx.clone())).layer(Extension(AuthUser(test_user("u1"))));
 
         // Built-in macOS TTS provider exists and cannot be deleted.
         let (st, providers) =
@@ -891,9 +889,7 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&script_path, perms).unwrap();
 
-        let app = api_router::<TestCtx>()
-            .layer(Extension(AuthUser(test_user("u1"))))
-            .with_state(ctx.clone());
+        let app = api_router(Arc::new(ctx.clone())).layer(Extension(AuthUser(test_user("u1"))));
 
         // Seed an initial v1 GLB artifact in Design Hall.
         let v1 = ctx
@@ -1000,14 +996,14 @@ mod tests {
             dir.path(),
             "fake_forge.sh",
             "#!/bin/sh\nset -e\nSTAGE=\"$1\"\nMESH=\"$2\"\nOUT=\"$3\"\n\
-             progress() { echo \"$1\" >&2; sleep 1; }\n\
+             progress() { echo \"$1\" >&2; sleep 0.15; }\n\
              if [ \"$STAGE\" = rig ]; then\n\
                echo '{\"stage\":\"rig\",\"pct\":5,\"message\":\"fitting a skeleton\"}' >&2\n\
                echo 'Traceback (most recent call last): boom' >&2\n\
                echo '{\"error\": \"SkinTokens weights are missing\"}' >&2\n\
                exit 1\n\
              fi\n\
-             sleep 1\n\
+             sleep 0.15\n\
              progress '{\"stage\":\"gameready\",\"pct\":30,\"message\":\"Baking ORM maps\"}'\n\
              echo 'Blender 5.2.2 starting' >&2\n\
              progress '{\"stage\":\"gameready\",\"pct\":60,\"message\":\"Building LODs\"}'\n\
@@ -1015,9 +1011,7 @@ mod tests {
              progress '{\"stage\":\"gameready\",\"pct\":100,\"message\":\"wrote output\"}'\n\
              cp \"$MESH\" \"$OUT\"\n",
         );
-        let app = api_router::<TestCtx>()
-            .layer(Extension(AuthUser(test_user("u1"))))
-            .with_state(ctx.clone());
+        let app = api_router(Arc::new(ctx.clone())).layer(Extension(AuthUser(test_user("u1"))));
         let (st, patched) = call_json(
             &app,
             Method::PATCH,
@@ -1187,9 +1181,7 @@ mod tests {
         });
 
         let (ctx, ws_id, _dd, _ws, _sec) = setup_test(false).await;
-        let app = api_router::<TestCtx>()
-            .layer(Extension(AuthUser(test_user("u1"))))
-            .with_state(ctx.clone());
+        let app = api_router(Arc::new(ctx.clone())).layer(Extension(AuthUser(test_user("u1"))));
         let (st, provider) = call_json(
             &app,
             Method::POST,
@@ -1253,9 +1245,7 @@ mod tests {
     }
 
     fn app(ctx: &TestCtx) -> Router {
-        api_router::<TestCtx>()
-            .layer(Extension(AuthUser(test_user("u1"))))
-            .with_state(ctx.clone())
+        api_router(Arc::new(ctx.clone())).layer(Extension(AuthUser(test_user("u1"))))
     }
 
     async fn seed_glb(ctx: &TestCtx, ws_id: &str) -> String {

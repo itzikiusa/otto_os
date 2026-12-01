@@ -2851,7 +2851,6 @@ fn try_get_int(row: &MySqlRow, name: &str) -> Option<i64> {
 
 // --- Introspection row structs ----------------------------------------------
 
-#[derive(sqlx::FromRow)]
 struct ColumnRow {
     column_name: String,
     data_type: String,
@@ -2864,7 +2863,22 @@ struct ColumnRow {
     collation_name: Option<String>,
 }
 
-#[derive(sqlx::FromRow)]
+impl<'r> sqlx::FromRow<'r, MySqlRow> for ColumnRow {
+    fn from_row(row: &'r MySqlRow) -> std::result::Result<Self, sqlx::Error> {
+        Ok(Self {
+            column_name: row.try_get("column_name")?,
+            data_type: row.try_get("data_type")?,
+            column_type: row.try_get("column_type")?,
+            is_nullable: row.try_get("is_nullable")?,
+            column_default: row.try_get("column_default")?,
+            column_key: row.try_get("column_key")?,
+            extra: row.try_get("extra")?,
+            column_comment: row.try_get("column_comment")?,
+            collation_name: row.try_get("collation_name")?,
+        })
+    }
+}
+
 struct RoutineParamRow {
     ordinal_position: i64,
     parameter_mode: Option<String>,
@@ -2872,20 +2886,51 @@ struct RoutineParamRow {
     dtd_identifier: Option<String>,
 }
 
-#[derive(sqlx::FromRow)]
+impl<'r> sqlx::FromRow<'r, MySqlRow> for RoutineParamRow {
+    fn from_row(row: &'r MySqlRow) -> std::result::Result<Self, sqlx::Error> {
+        Ok(Self {
+            ordinal_position: row.try_get("ordinal_position")?,
+            parameter_mode: row.try_get("parameter_mode")?,
+            parameter_name: row.try_get("parameter_name")?,
+            dtd_identifier: row.try_get("dtd_identifier")?,
+        })
+    }
+}
+
 struct TriggerRow {
     event_manipulation: Option<String>,
     action_timing: Option<String>,
     event_object_table: Option<String>,
 }
 
-#[derive(sqlx::FromRow)]
+impl<'r> sqlx::FromRow<'r, MySqlRow> for TriggerRow {
+    fn from_row(row: &'r MySqlRow) -> std::result::Result<Self, sqlx::Error> {
+        Ok(Self {
+            event_manipulation: row.try_get("event_manipulation")?,
+            action_timing: row.try_get("action_timing")?,
+            event_object_table: row.try_get("event_object_table")?,
+        })
+    }
+}
+
 struct FkRow {
     constraint_name: String,
     column_name: String,
     referenced_table_schema: Option<String>,
     referenced_table_name: Option<String>,
     referenced_column_name: Option<String>,
+}
+
+impl<'r> sqlx::FromRow<'r, MySqlRow> for FkRow {
+    fn from_row(row: &'r MySqlRow) -> std::result::Result<Self, sqlx::Error> {
+        Ok(Self {
+            constraint_name: row.try_get("constraint_name")?,
+            column_name: row.try_get("column_name")?,
+            referenced_table_schema: row.try_get("referenced_table_schema")?,
+            referenced_table_name: row.try_get("referenced_table_name")?,
+            referenced_column_name: row.try_get("referenced_column_name")?,
+        })
+    }
 }
 
 // --- Completion data --------------------------------------------------------

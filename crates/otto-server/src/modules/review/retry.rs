@@ -313,7 +313,7 @@ pub(crate) async fn retry_review_agent(
     let threads = review_threads(&ctx, None).await;
     let (slots, ctx_bg) = (threads.is_none().then(reviewer_slots), ctx.clone());
     claim.disarm(); // the spawned task owns the row now
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let _slot = otto_review::scope::acquire_slot(slots, &agent_cancel).await; // SI-11 reviewer cap
                                                                                   // A PR reviewer must verify against the PR head, not the user's
                                                                                   // checkout (the original run's worktree is gone) — rebuild one, unique
@@ -459,7 +459,7 @@ pub(crate) async fn rerun_summarizer(
     let review_id_bg = review_id.clone();
     let repo_id = review.repo_id.clone();
     let pr_number = review.pr_number;
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let _cancel_guard = attempt_registration;
         // Fingerprints anchor on the flagged line's TEXT; a PR review's lines
         // are in the PR head, not the user's checkout. Rebuild a head worktree

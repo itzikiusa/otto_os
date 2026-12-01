@@ -231,7 +231,7 @@ pub(crate) fn delay_session_input(
     let ctx = ctx.clone();
     let user_id = user.id.clone();
     let session_id = session_id.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         tokio::time::sleep(delay).await;
         let result: Result<()> = async {
             let auth = ctx.authenticator.authenticate(&token).await?;
@@ -263,10 +263,11 @@ pub(crate) fn delay_session_input(
 /// Routes: POST /sessions/{id}/input, POST /sessions/{id}/message,
 /// GET /sessions/{id}/wait
 pub fn session_input_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/sessions/{id}/input", post(send_input))
         .route("/sessions/{id}/message", post(session_message))
         .route("/sessions/{id}/wait", get(wait_session))
+        .into_router()
 }
 
 /// Longest a `/sessions/{id}/wait` call may block. Kept under the 30 s the
@@ -348,7 +349,7 @@ pub(crate) async fn open_agent_session(
         Some(prompt) => {
             let manager = ctx.manager.clone();
             let sid = session.id.clone();
-            tokio::spawn(async move {
+            otto_core::supervise::spawn_boxed(async move {
                 if otto_sessions::submit::submit_prompt(&manager, &sid, &prompt).await {
                     manager.record_user_message(&sid, &prompt).await;
                 } else {
@@ -608,10 +609,7 @@ mod terminal_input_access_tests {
                 .await
                 .unwrap(),
         );
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
         let users = otto_state::UsersRepo::new(pool.clone());
         let owner = users.create("owner", "hash", "Owner", false).await.unwrap();
         let outsider = users

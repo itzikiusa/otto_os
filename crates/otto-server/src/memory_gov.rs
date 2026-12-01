@@ -12,7 +12,6 @@
 //! Policy: all routes require `WorkspaceRole::Editor` (Product:Edit).
 
 use axum::extract::{Path, State};
-use axum::routing::post;
 use axum::Json;
 use axum::Router;
 use otto_core::domain::WorkspaceRole;
@@ -20,6 +19,7 @@ use otto_core::Id;
 
 use crate::auth::{require_ws_role, CurrentUser};
 use crate::error::ApiResult;
+use crate::fast_routing::{post, FastRouter};
 use crate::state::ServerCtx;
 
 use otto_memory::governance::{
@@ -148,7 +148,7 @@ pub async fn import_governed(
 /// Memory governance router — merged into the protected API by `build_router`.
 /// Paths are relative to the `/api/v1` mount point.
 pub fn memory_gov_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/workspaces/{ws}/memory/{mid}/state", post(set_state))
         .route("/workspaces/{ws}/memory/{mid}/forget", post(forget))
         .route(
@@ -158,4 +158,5 @@ pub fn memory_gov_routes() -> Router<ServerCtx> {
         .route("/workspaces/{ws}/memory/merge", post(merge))
         .route("/workspaces/{ws}/memory/{mid}/split", post(split))
         .route("/workspaces/{ws}/memory/import", post(import_governed))
+        .into_router()
 }

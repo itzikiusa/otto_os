@@ -913,12 +913,12 @@ async fn resource_sampling_continues_while_export_worker_is_blocked() {
     .await
     .unwrap();
     let first = *service.last_sample.lock().unwrap();
-    tokio::time::sleep(Duration::from_millis(4300)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let subsequent = *service.last_sample.lock().unwrap();
     // Release before assertions so both passing and failing tests tear down.
     drop(blocked_export);
     service.configure(TelemetryConfig::default()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(2200)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     let stopped_sampling = service.last_sample.lock().unwrap().is_none();
     service.shutdown().await;
     usage.shutdown().await;

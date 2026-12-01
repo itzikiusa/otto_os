@@ -1,6 +1,8 @@
 //! HTTP handlers for Share-with-Friends Collaboration (`/ide/collab/*`) and
 //! Runtime IDE Plugins (`/ide/plugins/*`).
 
+use std::sync::Arc;
+
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap};
 use axum::response::Response;
@@ -25,8 +27,8 @@ use crate::IdeCtx;
 // E. "Share with Friends" Host Routes
 // ---------------------------------------------------------------------------
 
-pub(super) async fn create_collab_room<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn create_collab_room(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(mut req): Json<IdeCreateCollabRoomReq>,
 ) -> ApiResult<Json<IdeCreateCollabRoomResp>> {
@@ -50,16 +52,16 @@ pub(super) async fn create_collab_room<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-pub(super) async fn list_collab_rooms<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn list_collab_rooms(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<IdeCollabRoomsResp>> {
     let rooms = ctx.ide().collab.list_rooms(&user)?;
     Ok(Json(IdeCollabRoomsResp { rooms }))
 }
 
-pub(super) async fn set_collab_role<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn set_collab_role(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(room_id): Path<String>,
     Json(req): Json<IdeCollabRoleReq>,
@@ -71,8 +73,8 @@ pub(super) async fn set_collab_role<S: IdeCtx>(
     Ok(Json(IdeCollabRoomResp { room }))
 }
 
-pub(super) async fn close_collab_room<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn close_collab_room(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(room_id): Path<String>,
 ) -> ApiResult<Json<IdeOkResp>> {
@@ -84,8 +86,8 @@ pub(super) async fn close_collab_room<S: IdeCtx>(
 // F. Runtime IDE Plugins Routes
 // ---------------------------------------------------------------------------
 
-pub(super) async fn list_plugins<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn list_plugins(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
 ) -> ApiResult<Json<IdePluginsResp>> {
     let plugins_reg = ctx.ide().plugins.clone();
@@ -95,8 +97,8 @@ pub(super) async fn list_plugins<S: IdeCtx>(
     Ok(Json(IdePluginsResp { plugins, catalog }))
 }
 
-pub(super) async fn install_plugin<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn install_plugin(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeInstallPluginReq>,
 ) -> ApiResult<Json<IdePluginResp>> {
@@ -106,8 +108,8 @@ pub(super) async fn install_plugin<S: IdeCtx>(
     Ok(Json(IdePluginResp { plugin }))
 }
 
-pub(super) async fn toggle_plugin<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn toggle_plugin(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(slug): Path<String>,
     Json(req): Json<IdeTogglePluginReq>,
@@ -122,8 +124,8 @@ pub(super) async fn toggle_plugin<S: IdeCtx>(
     Ok(Json(IdePluginResp { plugin }))
 }
 
-pub(super) async fn uninstall_plugin<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn uninstall_plugin(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(slug): Path<String>,
 ) -> ApiResult<Json<IdeOkResp>> {
@@ -190,8 +192,8 @@ fn fill_peer_secret_from_headers(headers: &HeaderMap, peer_secret: &mut String) 
     }
 }
 
-pub(super) async fn collab_guest_join<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn collab_guest_join(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Path(room_id): Path<String>,
     headers: HeaderMap,
     Json(mut req): Json<IdeCollabJoinReq>,
@@ -204,8 +206,8 @@ pub(super) async fn collab_guest_join<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-pub(super) async fn collab_guest_state<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn collab_guest_state(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Path(room_id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Json<IdeCollabStateResp>> {
@@ -230,8 +232,8 @@ pub(super) async fn collab_guest_state<S: IdeCtx>(
     Ok(Json(state))
 }
 
-pub(super) async fn collab_guest_events<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn collab_guest_events(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Path(room_id): Path<String>,
     headers: HeaderMap,
     Query(q): Query<CollabGuestQuery>,
@@ -253,8 +255,8 @@ pub(super) async fn collab_guest_events<S: IdeCtx>(
     Ok(build_collab_sse_response(room, rx, on_close))
 }
 
-pub(super) async fn collab_guest_cursor<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn collab_guest_cursor(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Path(room_id): Path<String>,
     headers: HeaderMap,
     Json(mut req): Json<IdeCollabCursorReq>,
@@ -264,8 +266,8 @@ pub(super) async fn collab_guest_cursor<S: IdeCtx>(
     Ok(Json(IdeOkResp { ok: true }))
 }
 
-pub(super) async fn collab_guest_edit<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn collab_guest_edit(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Path(room_id): Path<String>,
     headers: HeaderMap,
     Json(mut req): Json<IdeCollabEditReq>,
@@ -360,8 +362,8 @@ pub(super) async fn collab_guest_edit<S: IdeCtx>(
     Ok(Json(IdeCollabEditResp { version }))
 }
 
-pub(super) async fn collab_guest_debug_action<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn collab_guest_debug_action(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Path(room_id): Path<String>,
     headers: HeaderMap,
     Json(mut req): Json<IdeCollabDebugActionReq>,
@@ -476,8 +478,8 @@ fn refuse_guest_control_path(resolved: &std::path::Path) -> Result<()> {
 /// rooms close, and a demoted host's guests write with the demoted rights.
 /// (Otto disables users rather than deleting them; a missing row keeps the
 /// room's copy.)
-async fn current_host<S: IdeCtx>(
-    ctx: &S,
+async fn current_host(
+    ctx: &dyn IdeCtx,
     room_id: &str,
     frozen: otto_core::domain::User,
 ) -> Result<otto_core::domain::User> {
@@ -495,7 +497,7 @@ async fn current_host<S: IdeCtx>(
 }
 
 /// [`current_host`] for routes that only need the room to still be valid.
-async fn ensure_host_active<S: IdeCtx>(ctx: &S, room_id: &str) -> Result<()> {
+async fn ensure_host_active(ctx: &dyn IdeCtx, room_id: &str) -> Result<()> {
     let Some(host_id) = ctx.ide().collab.host_user_id(room_id) else {
         return Ok(()); // unknown room: the hub answers 404 itself
     };

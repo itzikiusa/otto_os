@@ -619,7 +619,7 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::migrate!().run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         pool.into()
     }
 

@@ -56,7 +56,7 @@ impl LiveState {
     }
 }
 
-async fn live_state<S: IdeCtx>(ctx: &S, project: &str, roots: &[PathBuf]) -> Result<LiveState> {
+async fn live_state(ctx: &dyn IdeCtx, project: &str, roots: &[PathBuf]) -> Result<LiveState> {
     let pool = ctx.pool();
     let mut state = LiveState {
         target: passive::get(&pool, project).await?,
@@ -104,8 +104,8 @@ async fn live_state<S: IdeCtx>(ctx: &S, project: &str, roots: &[PathBuf]) -> Res
 }
 
 /// What `user` may allow now, or the one missing condition.
-async fn offer<S: IdeCtx>(
-    ctx: &S,
+async fn offer(
+    ctx: &dyn IdeCtx,
     user: &User,
     project: &str,
     roots: &[PathBuf],
@@ -133,8 +133,8 @@ async fn offer<S: IdeCtx>(
     ))
 }
 
-pub(super) async fn view<S: IdeCtx>(
-    ctx: &S,
+pub(super) async fn view(
+    ctx: &dyn IdeCtx,
     user: &User,
     project: &str,
     roots: &[PathBuf],
@@ -164,7 +164,7 @@ pub(super) async fn view<S: IdeCtx>(
     })
 }
 
-async fn audit<S: IdeCtx>(ctx: &S, user: Option<&str>, action: &str, project: &str, detail: Value) {
+async fn audit(ctx: &dyn IdeCtx, user: Option<&str>, action: &str, project: &str, detail: Value) {
     let entry = otto_state::NewAuditEntry {
         user_id: user.map(str::to_string),
         action: format!("security.active_schedule.{action}"),
@@ -178,8 +178,8 @@ async fn audit<S: IdeCtx>(ctx: &S, user: Option<&str>, action: &str, project: &s
 }
 
 /// `kind`: `paused`, `findings` or `failed` (one notice per failure streak).
-async fn notice<S: IdeCtx>(
-    ctx: &S,
+async fn notice(
+    ctx: &dyn IdeCtx,
     grant: &ActiveGrant,
     project: &str,
     kind: &str,
@@ -217,8 +217,8 @@ fn notice_key(project: &str, kind: &str) -> String {
 
 /// `PUT .../security/dast/schedule`: allow (or renew) scheduled active checks
 /// for exactly the identity the person was shown.
-pub(super) async fn allow<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn allow(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Json(request): Json<GrantRequest>,
@@ -259,8 +259,8 @@ pub(super) async fn allow<S: IdeCtx>(
 
 /// `DELETE .../security/dast/schedule`: stop scheduled active checks now; a
 /// job already preparing is refused at its probe-boundary check.
-pub(super) async fn revoke<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn revoke(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
@@ -276,8 +276,8 @@ type Refused = (Option<ActiveGrant>, Refusal);
 type Checked = std::result::Result<(ActiveGrant, LiveState), Refused>;
 
 /// Re-reads the grant and the live state and checks one against the other.
-async fn recheck<S: IdeCtx>(
-    ctx: &S,
+async fn recheck(
+    ctx: &dyn IdeCtx,
     project: &str,
     roots: &[PathBuf],
     addresses: Option<&[SocketAddr]>,
@@ -294,8 +294,8 @@ async fn recheck<S: IdeCtx>(
 
 /// Records a refusal: a pausing one invalidates the grant (audited and
 /// announced once); the scan always carries the reason.
-async fn refuse<S: IdeCtx>(
-    ctx: &S,
+async fn refuse(
+    ctx: &dyn IdeCtx,
     project: &str,
     grant: Option<ActiveGrant>,
     refusal: Refusal,
@@ -336,8 +336,8 @@ async fn refuse<S: IdeCtx>(
 /// audit: Nuclei runs only while a person's grant still matches live state,
 /// checked here and again right before the probe spawns. A refusal or an
 /// engine failure leaves the rest of the scan intact and says why.
-pub(super) async fn scheduled<S: IdeCtx, Fut>(
-    ctx: &S,
+pub(super) async fn scheduled<Fut>(
+    ctx: &Arc<dyn IdeCtx>,
     project: &str,
     roots: &[PathBuf],
     settings: &ScanSettings,
@@ -375,7 +375,7 @@ where
     };
     let refused: Arc<Mutex<Option<Refused>>> = Arc::default();
     let verify = {
-        let (ctx, project, roots) = (ctx.clone(), project.to_string(), roots.to_vec());
+        let (ctx, project, roots) = (Arc::clone(ctx), project.to_string(), roots.to_vec());
         let (target, refused) = (target.clone(), refused.clone());
         move |addresses: Vec<SocketAddr>| {
             let (ctx, project, roots) = (ctx.clone(), project.clone(), roots.clone());

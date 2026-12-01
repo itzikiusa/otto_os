@@ -2,12 +2,10 @@
 //! `@` path completion across 10k-file multi-root workspaces, named multi-repo
 //! projects, detected SDKs, and per-module Python `.venv` environments.
 
-mod common;
-
 use std::time::{Duration, Instant};
 
+use crate::common::{build_test_app, send_json, urlencode};
 use axum::http::{Method, StatusCode};
-use common::{build_test_app, send_json, urlencode};
 use serde_json::json;
 
 #[tokio::test]

@@ -5,6 +5,8 @@
 //! `--grep`/`--author` limiting patterns the graph search bar issues. `blame`
 //! runs `--porcelain` and groups its output into per-run rows.
 
+use std::sync::Arc;
+
 use std::collections::HashMap;
 
 use axum::extract::{Path, Query, State};
@@ -375,8 +377,8 @@ struct BlameQuery {
     rev: Option<String>,
 }
 
-async fn repo_blame<S: GitCtx>(
-    State(s): State<S>,
+async fn repo_blame(
+    State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<BlameQuery>,
@@ -393,8 +395,8 @@ async fn repo_blame<S: GitCtx>(
 }
 
 /// Routes owned by this module (merged into `crate::http::router`).
-pub fn router<S: GitCtx>() -> Router<S> {
-    Router::new().route("/repos/{id}/blame", get(repo_blame::<S>))
+pub fn router() -> Router<Arc<dyn GitCtx>> {
+    Router::new().route("/repos/{id}/blame", get(repo_blame))
 }
 
 /// The validated `until` target: 4–64 hex chars (a sha or a prefix), lower-

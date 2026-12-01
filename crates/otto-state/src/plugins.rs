@@ -197,7 +197,7 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         let repo = PluginsRepo::new(pool.clone());
 
         let raw = "raw-plugin-secret-token";

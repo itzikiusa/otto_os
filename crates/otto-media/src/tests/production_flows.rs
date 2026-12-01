@@ -46,7 +46,7 @@ if [ \"$PROMPT\" = --help ] || [ \"$STAGE\" = --help ]; then echo '$HELP'; exit 
 if [ \"$STAGE\" = concept-server ]; then echo \"start server\" >> \"$LOG\"; trap 'echo \"server stopped\" >> \"$LOG\"; exit 0' TERM\n\
 printf '{\"ready\": true, \"url\": \"http://127.0.0.1:%s\"}\n' \"$3\"; while :; do sleep 0.1; done; fi\n\
 if [ \"$STAGE $PROMPT\" = \"generate --prompt\" ]; then P=\"$3\"; while [ $# -gt 0 ]; do case \"$1\" in --output) O=\"$2\"; shift;; --concept-server) U=\" $2\"; shift;; --kind) K=\" kind=$2\"; shift;; --body) echo \"body concept $P $2\" >> \"$LOG\"; shift;; esac; shift; done\n\
-echo \"start concept $P$U$K\" >> \"$LOG\"; sleep 0.3; printf '\\211PNG %s' \"$P\" > \"$O\"; echo \"end concept $P\" >> \"$LOG\"; exit 0; fi\n\
+echo \"start concept $P$U$K\" >> \"$LOG\"; sleep 0.04; printf '\\211PNG %s' \"$P\" > \"$O\"; echo \"end concept $P\" >> \"$LOG\"; exit 0; fi\n\
 if [ \"$STAGE\" = library ]; then echo \"library $3 $5 $9\" >> \"$LOG\"; n=0; while [ -f \"$LOG.hold-library\" ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done; case \"$3\" in *library*|Ranger*|\"Key. An old\"*)\n\
 printf 'glTF\\002\\000\\000\\000\\014\\000\\000\\000' > \"$7\"; printf '%s' \"$3\" >> \"$7\";\n\
 echo '{\"source\": \"library\", \"id\": \"fantasy-props-megakit/chest-wood\", \"licence\": \"CC0\"}' > \"$7.manifest.json\"; exit 0;; esac\n\
@@ -62,17 +62,18 @@ echo \"start $STAGE $PROMPT\" >> \"$LOG\"\n\
 case \"$PROMPT\" in *boom*) echo '{\"error\": \"the model fell apart\"}' >&2; exit 1;; esac\n\
 case \"$STAGE $PROMPT\" in \"rig \"*fox*) echo '{\"error\": \"bone_names failed (exit 1): rigged.glb: no humanoid body found in the skeleton (legs too short to find the feet: [[0.1]])\"}' >&2; exit 1;; esac\n\
 case \"$STAGE $PROMPT\" in \"rig \"*stiff*) if [ ! -f \"$LOG.stiff\" ]; then touch \"$LOG.stiff\"; sleep 20; fi;; esac\n\
-case \"$PROMPT\" in *slow*) sleep 20;; esac\n\
+case \"$PROMPT\" in *slow*) n=0; while [ $n -lt 400 ] && [ ! -f \"$LOG.release-slow\" ]; do sleep 0.05; n=$((n+1)); done;; esac\n\
 if [ \"$STAGE\" = generate ]; then prev=; for arg in \"$@\"; do if [ \"$prev\" = --body ]; then echo \"body generate $PROMPT $arg\" >> \"$LOG\"; fi; prev=\"$arg\"; done; mkdir -p \"$WORK\"; if [ -n \"$IMAGE\" ]; then echo \"picture $PROMPT $(tail -c +6 \"$IMAGE\")\" >> \"$LOG\"\n\
-else step concept 2 0.2; printf '\\211PNG fake' > \"$WORK/concept.png\"; fi; step matte 15 0.2\n\
-case \"$PROMPT\" in *queued*) /bin/sh -c 'sleep 1; :' \"$WORK/tools/heavy.sh\" \"$WORK/\";; esac\n\
-printf '[3/6] shape SLAT flow\n      [flow] [##########..........]  4/8   11.7s  ~12s left\n' > \"$WORK/generate.log\"; step generate 20 0.2\n\
-case \" $* \" in *\" --skip-gameready \"*) ;; *) echo \"cpu $STAGE $PROMPT\" >> \"$LOG\"; step gameready 90 0.8;; esac; rm -rf \"$WORK\"\n\
+else step concept 2 0.01; printf '\\211PNG fake' > \"$WORK/concept.png\"; fi; step matte 15 0.01\n\
+case \"$PROMPT\" in *queued*) /bin/sh -c 'sleep 0.2; :' \"$WORK/tools/heavy.sh\" \"$WORK/\";; esac\n\
+GEN_T=0.01; GR_T=0.02; if [ -f \"$LOG.overlap-slow\" ]; then GEN_T=0.12; GR_T=0.50; fi\n\
+printf '[3/6] shape SLAT flow\n      [flow] [##########..........]  4/8   11.7s  ~12s left\n' > \"$WORK/generate.log\"; step generate 20 \"$GEN_T\"\n\
+case \" $* \" in *\" --skip-gameready \"*) ;; *) echo \"cpu $STAGE $PROMPT\" >> \"$LOG\"; step gameready 90 \"$GR_T\";; esac; rm -rf \"$WORK\"\n\
 case \" $* \" in *\" --skip-gameready --kind character \"*) mkdir -p \"$OUT.finish/raw.svviews\"; echo '{}' > \"$OUT.finish/raw.svviews/transforms.json\"\n\
 printf '{\"finish\": {\"kind\": \"character\", \"inputs\": \"%s.finish\"}}' \"$(basename \"$OUT\")\" > \"$OUT.manifest.json\"; echo \"draft character $PROMPT\" >> \"$LOG\";; esac\n\
 elif [ \"$STAGE\" = gameready ] && [ -f \"$MESH.finish/raw.svviews/transforms.json\" ]; then\n\
-grep -q \"$(basename \"$MESH\").finish\" \"$MESH.manifest.json\" && echo \"finish character $PROMPT\" >> \"$LOG\"; rm -rf \"$MESH.finish\"; sleep 0.8\n\
-elif [ \"$STAGE\" = rig ]; then sleep 0.4; elif [ \"$STAGE\" = gameready ]; then sleep 0.8; else sleep 0.1; fi\n\
+grep -q \"$(basename \"$MESH\").finish\" \"$MESH.manifest.json\" && echo \"finish character $PROMPT\" >> \"$LOG\"; rm -rf \"$MESH.finish\"; sleep 0.01\n\
+elif [ \"$STAGE\" = rig ]; then sleep 0.01; elif [ \"$STAGE\" = gameready ]; then sleep 0.01; else sleep 0.01; fi\n\
 if [ \"$STAGE\" = rig ]; then echo '{\"body_plan\": \"biped\", \"legs\": 2, \"body\": {\"forward\":[0,0,1]}}' > \"$OUT.manifest.json\"; fi\n\
 if [ -n \"$MESH\" ]; then cp \"$MESH\" \"$OUT\"; else printf 'glTF\\002\\000\\000\\000\\014\\000\\000\\000' > \"$OUT\"; printf '%s' \"$PROMPT\" >> \"$OUT\"; fi\n\
 if [ \"$STAGE\" = animate ]; then echo '{\"rig\": {\"gameready\": {\"a\": {\"b\": {\"c\": {\"d\": {\"e\": {\"f\": 1}}}}}}}}' > \"$OUT.manifest.json\"; fi\n\
@@ -263,6 +264,7 @@ async fn a_plan_that_fails_validation_is_retried_once_then_fails_plainly() {
 #[tokio::test]
 async fn models_overlap_one_gpu_step_at_a_time_and_skeletons_come_last() {
     let rig = Rig::new().await;
+    std::fs::write(format!("{}.overlap-slow", rig.log.display()), b"1").unwrap();
     let plan = json!({
         "title": "Sword", "summary": "A man and his sword.", "notes": [],
         "items": [
@@ -2186,6 +2188,7 @@ exec "$(dirname "$0")/forge-test-backend" "$@"
 #[tokio::test]
 async fn pictures_come_first_then_shapes_one_gpu_job_at_a_time() {
     let rig = Rig::with_help(&format!("{FAST_HELP} --body")).await;
+    std::fs::write(format!("{}.overlap-slow", rig.log.display()), b"1").unwrap();
     let root = rig.log.parent().unwrap().to_path_buf();
     let plan = json!({
         "title": "Camp", "summary": "A man, a crate and a lamp.", "notes": [],
@@ -2480,7 +2483,9 @@ async fn a_change_while_making_redraws_only_that_piece() {
         )
         .await;
     assert_eq!(p["status"], "running");
-    // The rock takes 20 s in the fake engine.
+    // Release the fake engine's `*slow*` hold now that mid-run redraw & steer
+    // have been accepted while the rock is actively generating.
+    std::fs::write(format!("{}.release-slow", rig.log.display()), "").unwrap();
     let mut done = Value::Null;
     for _ in 0..2400 {
         done = get_json(&rig.app, &format!("/design/productions/{id}")).await;
@@ -2569,7 +2574,10 @@ async fn a_spoken_line_is_made_beside_a_model_and_a_sound_waits_for_the_gpu() {
     let id = rig.ready(&plan).await;
     rig.post(&format!("/design/productions/{id}/start"), json!({}))
         .await;
-    let seen = watch(&rig, &id, |p| item(p, "hello")["status"] == "done").await;
+    let seen = watch(&rig, &id, |p| {
+        item(p, "hello")["status"] == "done" && item(p, "rock")["status"] == "working"
+    })
+    .await;
     let now = seen.last().unwrap();
     assert_eq!(item(now, "rock")["status"], "working", "{now}");
     assert_eq!(item(now, "wind")["status"], "waiting", "{now}");

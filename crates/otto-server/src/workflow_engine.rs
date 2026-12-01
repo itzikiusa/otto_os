@@ -116,7 +116,10 @@ const LOG_PERSIST_EVERY: Duration = Duration::from_millis(250);
 /// at once; this only covers a status flip that bypassed `request_cancel`.
 const CANCEL_SAFETY_TICKS: u32 = 15;
 /// A running node's cancel-poll tick (see [`CancelWatch`]).
+#[cfg(not(test))]
 const CANCEL_POLL: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const CANCEL_POLL: Duration = Duration::from_millis(80);
 
 /// What a running node's [`CancelWatch`] woke for.
 #[derive(Debug, PartialEq, Eq)]
@@ -841,7 +844,7 @@ fn spawn_recovery_delivery(
 ) {
     let (ctx, wf, nodes, input) = (ctx.clone(), wf.clone(), nodes.to_vec(), input.clone());
     let run_id = run_id.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         deliver_run_result(&ctx, &wf, &run_id, &nodes, status, &input, None).await;
     });
 }
@@ -1018,6 +1021,9 @@ fn clear_skip_markers(ctx: &ServerCtx, run_id: &str) {
 /// subsystem that already live there (event triggers) reach the server
 /// through these handles only.
 impl otto_workflows::WorkflowCtx for ServerCtx {
+    fn clone_arc(&self) -> std::sync::Arc<dyn otto_workflows::WorkflowCtx> {
+        std::sync::Arc::new(self.clone())
+    }
     fn pool(&self) -> &otto_state::DbPool {
         &self.pool
     }
@@ -1046,20 +1052,25 @@ impl otto_workflows::WorkflowCtx for ServerCtx {
             s.insert(skip_marker_key(run_id, node_id));
         }
     }
-    async fn check_run_location(
-        &self,
-        ws: &Workspace,
-        input: &Value,
-    ) -> std::result::Result<(), String> {
-        ensure_run_location(self, ws, input)
-            .await
-            .map_err(|e| match e {
-                otto_core::Error::Invalid(m) => m,
-                other => other.to_string(),
-            })
+    fn check_run_location<'a>(
+        &'a self,
+        ws: &'a Workspace,
+        input: &'a Value,
+    ) -> otto_workflows::BoxFut<'a, std::result::Result<(), String>> {
+        Box::pin(async move {
+            ensure_run_location(self, ws, input)
+                .await
+                .map_err(|e| match e {
+                    otto_core::Error::Invalid(m) => m,
+                    other => other.to_string(),
+                })
+        })
     }
-    async fn origin_names(&self, input: &Value) -> otto_channels::slack_names::OriginNames {
-        crate::origin_names::for_input(self, input).await
+    fn origin_names<'a>(
+        &'a self,
+        input: &'a Value,
+    ) -> otto_workflows::BoxFut<'a, otto_channels::slack_names::OriginNames> {
+        Box::pin(crate::origin_names::for_input(self, input))
     }
 }
 
@@ -1123,7 +1134,7 @@ pub fn spawn_run(
     // Registered BEFORE the task starts, so a retry request can never slip in
     // between "spawned" and "driver alive".
     let driver = DriverGuard::register(&run_id);
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let _driver = driver;
         {
             let scope_json = serde_json::to_string(&scope).unwrap_or_else(|_| "{}".into());
@@ -1377,7 +1388,7 @@ pub static ORPHANED_RUNS_SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// — can never finish, and blocks its workflow's triggers (S3-07).
 pub fn start_orphan_run_sweep(ctx: &ServerCtx) {
     let ctx = ctx.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let mut suspects = HashSet::new();
         loop {
             tokio::time::sleep(ORPHAN_SWEEP).await;

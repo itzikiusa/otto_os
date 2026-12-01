@@ -10,6 +10,8 @@
 //!   DELETE /mcp/profiles/{id}          delete (Full: 400; the default → Full)
 //!   POST   /mcp/profiles/{id}/default  make it the default
 
+use std::sync::Arc;
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
@@ -25,20 +27,17 @@ use crate::http::{ApiErr, McpCtx};
 
 type ApiResult<T> = std::result::Result<T, ApiErr>;
 
-pub fn router<S: McpCtx>() -> Router<S> {
+pub fn router() -> Router<Arc<dyn McpCtx>> {
     Router::new()
-        .route(
-            "/mcp/profiles",
-            get(list_profiles::<S>).post(create_profile::<S>),
-        )
+        .route("/mcp/profiles", get(list_profiles).post(create_profile))
         .route(
             "/mcp/profiles/{id}",
-            patch(update_profile::<S>).delete(delete_profile::<S>),
+            patch(update_profile).delete(delete_profile),
         )
-        .route("/mcp/profiles/{id}/default", post(set_default::<S>))
+        .route("/mcp/profiles/{id}/default", post(set_default))
 }
 
-fn repo<S: McpCtx>(ctx: &S) -> McpProfileRepo {
+fn repo(ctx: &dyn McpCtx) -> McpProfileRepo {
     McpProfileRepo::new(ctx.mcp_pool().clone())
 }
 
@@ -63,7 +62,7 @@ fn require_person(auth: Option<&AuthContext>) -> ApiResult<()> {
     Ok(())
 }
 
-async fn audit<S: McpCtx>(ctx: &S, user: &otto_core::domain::User, verb: &str, p: &McpProfile) {
+async fn audit(ctx: &dyn McpCtx, user: &otto_core::domain::User, verb: &str, p: &McpProfile) {
     let entry = NewAuditEntry {
         user_id: Some(user.id.clone()),
         action: format!("mcp.profile.{verb}"),
@@ -109,8 +108,8 @@ fn groups_view() -> Vec<Value> {
 }
 
 /// `GET /mcp/profiles`
-async fn list_profiles<S: McpCtx>(
-    State(ctx): State<S>,
+async fn list_profiles(
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Value>> {
     let profiles = repo(&ctx).list().await?;
@@ -180,8 +179,8 @@ fn fields_from(req: ProfileReq, base: McpProfileFields) -> Result<McpProfileFiel
 }
 
 /// `POST /mcp/profiles` (MCP Admin, person).
-async fn create_profile<S: McpCtx>(
-    State(ctx): State<S>,
+async fn create_profile(
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<AuthContext>>,
     Json(req): Json<ProfileReq>,
@@ -194,8 +193,8 @@ async fn create_profile<S: McpCtx>(
 }
 
 /// `PATCH /mcp/profiles/{id}` (MCP Admin, person).
-async fn update_profile<S: McpCtx>(
-    State(ctx): State<S>,
+async fn update_profile(
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<AuthContext>>,
     Path(id): Path<String>,
@@ -236,8 +235,8 @@ async fn update_profile<S: McpCtx>(
 
 /// `DELETE /mcp/profiles/{id}` (MCP Admin, person). Sessions that still name
 /// it fall back to the remaining profiles, or the default.
-async fn delete_profile<S: McpCtx>(
-    State(ctx): State<S>,
+async fn delete_profile(
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<AuthContext>>,
     Path(id): Path<String>,
@@ -249,8 +248,8 @@ async fn delete_profile<S: McpCtx>(
 }
 
 /// `POST /mcp/profiles/{id}/default` (MCP Admin, person).
-async fn set_default<S: McpCtx>(
-    State(ctx): State<S>,
+async fn set_default(
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<AuthContext>>,
     Path(id): Path<String>,

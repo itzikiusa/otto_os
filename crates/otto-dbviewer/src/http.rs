@@ -27,7 +27,7 @@ use crate::types::{
 };
 
 /// Server-side context required by the DB Explorer routes.
-pub trait DbViewerCtx: Clone + Send + Sync + 'static {
+pub trait DbViewerCtx: Send + Sync + 'static {
     fn db(&self) -> &Arc<DbViewerService>;
     fn roles(&self) -> &Arc<dyn RoleChecker>;
 
@@ -59,13 +59,39 @@ pub trait DbViewerCtx: Clone + Send + Sync + 'static {
     /// (`otto_db_query`, `otto_query_db`, `otto_db_schema`, `otto_db_children`,
     /// `otto_db_object`). Async so `"started"` broadcasts strictly before
     /// `"finished"` / `"error"`.
-    fn on_mcp_activity(
-        &self,
-        _auth: Option<&otto_core::auth::AuthContext>,
-        _conn: &Connection,
+    fn on_mcp_activity<'a>(
+        &'a self,
+        _auth: Option<&'a otto_core::auth::AuthContext>,
+        _conn: &'a Connection,
         _ev: McpDbEvent,
-    ) -> impl std::future::Future<Output = ()> + Send {
-        async {}
+    ) -> otto_core::auth::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+impl DbViewerCtx for Arc<dyn DbViewerCtx> {
+    fn db(&self) -> &Arc<DbViewerService> {
+        (**self).db()
+    }
+    fn roles(&self) -> &Arc<dyn RoleChecker> {
+        (**self).roles()
+    }
+    fn pool(&self) -> Option<otto_state::DbPool> {
+        (**self).pool()
+    }
+    fn on_confirmed_write(&self, user: &User, conn: &Connection, statement: &str) {
+        (**self).on_confirmed_write(user, conn, statement)
+    }
+    fn drafter(&self) -> Option<std::sync::Arc<dyn crate::nl::SqlDrafter>> {
+        (**self).drafter()
+    }
+    fn on_mcp_activity<'a>(
+        &'a self,
+        auth: Option<&'a otto_core::auth::AuthContext>,
+        conn: &'a Connection,
+        ev: McpDbEvent,
+    ) -> otto_core::auth::BoxFuture<'a, ()> {
+        (**self).on_mcp_activity(auth, conn, ev)
     }
 }
 
@@ -281,100 +307,86 @@ struct UpdateWidgetReq {
 }
 
 /// REST routes; the server nests this under `/api/v1` and supplies the state.
-pub fn api_router<S: DbViewerCtx>() -> Router<S> {
+pub fn api_router(ctx: Arc<dyn DbViewerCtx>) -> Router {
     Router::new()
         // Unsaved-config probe (no `{id}` — nothing persisted yet). Named
         // `…/db/test` so the existing policy class (connectivity probe,
         // non-mutating) covers it.
-        .route("/connections/unsaved/db/test", post(test_unsaved::<S>))
+        .route("/connections/unsaved/db/test", post(test_unsaved))
         // Connection-scoped operations.
-        .route("/connections/{id}/db/test", post(test::<S>))
-        .route("/connections/{id}/db/capabilities", get(capabilities::<S>))
-        .route("/connections/{id}/db/schema", get(schema_root::<S>))
+        .route("/connections/{id}/db/test", post(test))
+        .route("/connections/{id}/db/capabilities", get(capabilities))
+        .route("/connections/{id}/db/schema", get(schema_root))
         .route(
             "/connections/{id}/db/schema/children",
-            post(schema_children::<S>),
+            post(schema_children),
         )
-        .route(
-            "/connections/{id}/db/search-objects",
-            post(search_objects::<S>),
-        )
-        .route("/connections/{id}/db/object", post(object_detail::<S>))
-        .route("/connections/{id}/db/schema-graph", post(schema_graph::<S>))
-        .route("/connections/{id}/db/query", post(run_query::<S>))
-        .route("/connections/{id}/db/query-plan", post(query_plan::<S>))
-        .route("/connections/{id}/db/mcp-query", post(mcp_query::<S>))
-        .route("/connections/{id}/db/export", post(export_query::<S>))
-        .route(
-            "/connections/{id}/db/export-to-path",
-            post(export_to_path::<S>),
-        )
-        .route("/connections/{id}/db/cancel", post(cancel_query::<S>))
-        .route("/connections/{id}/db/close", post(close_connection::<S>))
-        .route("/connections/{id}/db/query-status", post(query_status::<S>))
-        .route("/connections/{id}/db/completion", post(completion::<S>))
+        .route("/connections/{id}/db/search-objects", post(search_objects))
+        .route("/connections/{id}/db/object", post(object_detail))
+        .route("/connections/{id}/db/schema-graph", post(schema_graph))
+        .route("/connections/{id}/db/query", post(run_query))
+        .route("/connections/{id}/db/query-plan", post(query_plan))
+        .route("/connections/{id}/db/mcp-query", post(mcp_query))
+        .route("/connections/{id}/db/export", post(export_query))
+        .route("/connections/{id}/db/export-to-path", post(export_to_path))
+        .route("/connections/{id}/db/cancel", post(cancel_query))
+        .route("/connections/{id}/db/close", post(close_connection))
+        .route("/connections/{id}/db/query-status", post(query_status))
+        .route("/connections/{id}/db/completion", post(completion))
         .route(
             "/connections/{id}/db/completion/refresh",
-            post(refresh_completion::<S>),
+            post(refresh_completion),
         )
-        .route("/connections/{id}/db/import", post(import_query::<S>))
+        .route("/connections/{id}/db/import", post(import_query))
         // The raw file is the body: ClickHouse streams it into `INSERT … FORMAT`
         // (unbounded), other engines buffer under `IMPORT_MAX_BYTES` (service).
         .route(
             "/connections/{id}/db/import-upload",
-            post(import_upload::<S>).layer(axum::extract::DefaultBodyLimit::disable()),
+            post(import_upload).layer(axum::extract::DefaultBodyLimit::disable()),
         )
-        .route("/connections/{id}/db/nl-to-sql", post(nl_to_sql::<S>))
-        .route("/connections/{id}/db/history", get(history::<S>))
-        .route(
-            "/connections/{id}/db/history/{entry}",
-            get(history_entry::<S>),
-        )
+        .route("/connections/{id}/db/nl-to-sql", post(nl_to_sql))
+        .route("/connections/{id}/db/history", get(history))
+        .route("/connections/{id}/db/history/{entry}", get(history_entry))
         // Daemon-level probe (no `{id}` — the binary is per-machine, not
         // per-connection): is the `mongosh` CLI available for script runs?
-        .route("/db/mongosh", get(mongosh_info::<S>))
+        .route("/db/mongosh", get(mongosh_info))
         // Saved queries.
         .route(
             "/workspaces/{wid}/db/saved-queries",
-            get(list_saved::<S>).post(create_saved::<S>),
+            get(list_saved).post(create_saved),
         )
         .route(
             "/db/saved-queries/{qid}",
-            patch(update_saved::<S>).delete(delete_saved::<S>),
+            patch(update_saved).delete(delete_saved),
         )
         // Dashboards.
         .route(
             "/workspaces/{wid}/db/dashboards",
-            get(list_dashboards::<S>).post(create_dashboard::<S>),
+            get(list_dashboards).post(create_dashboard),
         )
         .route(
             "/db/dashboards/{id}",
-            get(get_dashboard::<S>)
-                .patch(update_dashboard::<S>)
-                .delete(delete_dashboard::<S>),
+            get(get_dashboard)
+                .patch(update_dashboard)
+                .delete(delete_dashboard),
         )
         // Widgets.
         .route(
             "/workspaces/{wid}/db/widgets",
-            get(list_widgets::<S>).post(create_widget::<S>),
+            get(list_widgets).post(create_widget),
         )
         .route(
             "/db/widgets/{id}",
-            patch(update_widget::<S>).delete(delete_widget::<S>),
+            patch(update_widget).delete(delete_widget),
         )
-        .route("/db/widgets/{id}/run", post(run_widget::<S>))
+        .route("/db/widgets/{id}/run", post(run_widget))
         // Multi-target / parameterised runs ("Run on…").
-        .route("/db/multi-run/plan", post(multirun::plan::<S>))
-        .route(
-            "/db/multi-runs",
-            get(multirun::list::<S>).post(multirun::start::<S>),
-        )
-        .route("/db/multi-runs/{rid}", get(multirun::get_one::<S>))
-        .route(
-            "/db/multi-runs/{rid}/items/{index}",
-            get(multirun::item::<S>),
-        )
-        .route("/db/multi-runs/{rid}/cancel", post(multirun::cancel::<S>))
+        .route("/db/multi-run/plan", post(multirun::plan))
+        .route("/db/multi-runs", get(multirun::list).post(multirun::start))
+        .route("/db/multi-runs/{rid}", get(multirun::get_one))
+        .route("/db/multi-runs/{rid}/items/{index}", get(multirun::item))
+        .route("/db/multi-runs/{rid}/cancel", post(multirun::cancel))
+        .with_state(ctx)
 }
 
 /// `min` in the connection's workspace; for **global** (workspace-less)
@@ -386,8 +398,8 @@ pub fn api_router<S: DbViewerCtx>() -> Router<S> {
 /// A context that can't reach the grants table ([`DbViewerCtx::pool`] → `None`,
 /// only the crate's own check-only unit tests) keeps the old root-only
 /// behaviour: fail closed, never open.
-async fn check_conn_role<S: DbViewerCtx>(
-    ctx: &S,
+async fn check_conn_role(
+    ctx: &dyn DbViewerCtx,
     user: &User,
     conn: &Connection,
     min: WorkspaceRole,
@@ -450,7 +462,7 @@ async fn check_conn_role<S: DbViewerCtx>(
 /// connection answers 404 to everyone, root included. The workspace role and
 /// ownership checks the caller runs next still apply. Edit and run keep the
 /// strict gate (they would use the connection).
-async fn authorize_delete_conn<S: DbViewerCtx>(ctx: &S, user: &User, conn: &Id) -> ApiResult<()> {
+async fn authorize_delete_conn(ctx: &dyn DbViewerCtx, user: &User, conn: &Id) -> ApiResult<()> {
     match ctx.db().get_connection(conn).await {
         Err(Error::NotFound(_)) => Ok(()),
         Err(e) => Err(e.into()),
@@ -461,8 +473,8 @@ async fn authorize_delete_conn<S: DbViewerCtx>(ctx: &S, user: &User, conn: &Id) 
     }
 }
 
-async fn require_owner_or_ws_admin<S: DbViewerCtx>(
-    ctx: &S,
+async fn require_owner_or_ws_admin(
+    ctx: &dyn DbViewerCtx,
     user: &User,
     created_by: &Id,
     workspace_id: &Id,
@@ -478,8 +490,8 @@ async fn require_owner_or_ws_admin<S: DbViewerCtx>(
 
 // --- Connection-scoped handlers ---------------------------------------------
 
-async fn test<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn test(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
@@ -502,8 +514,8 @@ struct TestUnsavedReq {
     secret: Option<String>,
 }
 
-async fn test_unsaved<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn test_unsaved(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<TestUnsavedReq>,
 ) -> ApiResult<Response> {
@@ -525,8 +537,8 @@ async fn test_unsaved<S: DbViewerCtx>(
     Ok(Json(result).into_response())
 }
 
-async fn capabilities<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn capabilities(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
@@ -535,8 +547,8 @@ async fn capabilities<S: DbViewerCtx>(
     Ok(Json(ctx.db().capabilities(&id, &user.id).await?).into_response())
 }
 
-async fn schema_root<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn schema_root(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<otto_core::auth::AuthContext>>,
     Path(id): Path<Id>,
@@ -626,8 +638,8 @@ async fn schema_root<S: DbViewerCtx>(
     }
 }
 
-async fn schema_children<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn schema_children(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<otto_core::auth::AuthContext>>,
     Path(id): Path<Id>,
@@ -725,8 +737,8 @@ async fn schema_children<S: DbViewerCtx>(
 
 /// Find tables/views/collections by NAME across one schema or every schema the
 /// connection can reach. Read-only introspection, so `Viewer` like its siblings.
-async fn search_objects<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn search_objects(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<ObjectSearchReq>,
@@ -736,8 +748,8 @@ async fn search_objects<S: DbViewerCtx>(
     Ok(Json(ctx.db().search_objects(&id, &user.id, &req).await?).into_response())
 }
 
-async fn object_detail<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn object_detail(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<otto_core::auth::AuthContext>>,
     Path(id): Path<Id>,
@@ -837,8 +849,8 @@ async fn object_detail<S: DbViewerCtx>(
 
 /// Read-only relationship graph (ERD) for a schema: tables + columns + FK edges.
 /// Gated at `Viewer` like the other introspection routes.
-async fn schema_graph<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn schema_graph(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<SchemaGraphReq>,
@@ -856,8 +868,8 @@ async fn schema_graph<S: DbViewerCtx>(
     .into_response())
 }
 
-async fn run_query<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn run_query(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<otto_core::auth::AuthContext>>,
     Path(id): Path<Id>,
@@ -1010,8 +1022,8 @@ struct QueryPlanReq {
 /// **never executed raw** — read-only by construction — so this is gated at
 /// `Viewer` (like schema browse), not `Editor`. Redis has no plan surface and
 /// returns `400` (the driver default).
-async fn query_plan<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn query_plan(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<QueryPlanReq>,
@@ -1046,8 +1058,8 @@ struct McpQueryReq {
 /// `Viewer` (read-only; global connections: root only). Writes/DDL are refused by
 /// [`DbViewerService::run_read_only`] **before** any driver call, independent of
 /// the connection's write-guard — the security trust boundary for LLM-supplied SQL.
-async fn mcp_query<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn mcp_query(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<otto_core::auth::AuthContext>>,
     Path(id): Path<Id>,
@@ -1135,8 +1147,8 @@ async fn mcp_query<S: DbViewerCtx>(
 /// unknown / already-finished `query_id` is a success (`not_running`), never
 /// an error — the caller just wants the query gone. The body says what the
 /// Stop actually achieved (see [`crate::service::CancelStatus`]).
-async fn cancel_query<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn cancel_query(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<CancelReq>,
@@ -1153,8 +1165,8 @@ async fn cancel_query<S: DbViewerCtx>(
 /// is not a write, and anyone who can browse it should be able to release the
 /// resources their browsing opened. Idempotent: closing an already-closed (or
 /// never-opened) connection is a success.
-async fn close_connection<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn close_connection(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
@@ -1176,8 +1188,8 @@ struct QueryStatusReq {
 /// (dropping its wait) re-attaches here: `running` while it executes, `done`
 /// (+ result/error) while the parked outcome is retained, `unknown` otherwise.
 /// Gated at `Editor` like `run_query` — it returns query result data.
-async fn query_status<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn query_status(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<QueryStatusReq>,
@@ -1212,8 +1224,8 @@ struct ExportReq {
 /// interactive query (`run`) and silently truncated at the driver default (1000
 /// rows for MySQL/CH, 50 for Mongo). A guarded write is rejected up front with a
 /// clean error. Gated at `Editor` — same as `run_query`.
-async fn export_query<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn export_query(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<ExportReq>,
@@ -1356,8 +1368,8 @@ fn resolve_export_dest(local_path: &str, format: PathFormat) -> Result<std::path
 /// the user's local path instead of a server-side `INTO OUTFILE` that would land
 /// on the tunnel/remote host. Gated at `Editor` (global connections: root only),
 /// same as `run_query` — it executes a statement against the live database.
-async fn export_to_path<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn export_to_path(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<ExportToPathReq>,
@@ -1487,8 +1499,8 @@ struct ImportReq {
 /// `confirm_write` returns the standard `write_blocked:` error in the `{error}`
 /// line. Each INSERT batch routes through `DbViewerService::run` → `guard_write`,
 /// so no parallel safety code is added here.
-async fn import_query<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn import_query(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<ImportReq>,
@@ -1563,8 +1575,8 @@ struct ImportUploadQuery {
 /// computer"). Unlike `import_query` it reads no daemon-host path, so it is not
 /// root-only: `Editor` on the connection plus every write gate in
 /// `DbViewerService::import_upload`. Answers `{done,rows,batches}` JSON.
-async fn import_upload<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn import_upload(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     axum::extract::Query(q): axum::extract::Query<ImportUploadQuery>,
@@ -1612,8 +1624,8 @@ struct NlToSqlReq {
 /// been validated with `EXPLAIN` against the live schema. Gated at `Editor`
 /// (global connections: root) — it runs `EXPLAIN` against the database. Returns
 /// 400 when no drafter is configured.
-async fn nl_to_sql<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn nl_to_sql(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<NlToSqlReq>,
@@ -1653,8 +1665,8 @@ async fn nl_to_sql<S: DbViewerCtx>(
     Ok(Json(outcome).into_response())
 }
 
-async fn completion<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn completion(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<CompletionContext>,
@@ -1666,8 +1678,8 @@ async fn completion<S: DbViewerCtx>(
 
 /// Clear the cached completion snapshot for a connection so the next completion
 /// re-introspects. Called by the UI's "Refresh schema" action.
-async fn refresh_completion<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn refresh_completion(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
@@ -1677,8 +1689,8 @@ async fn refresh_completion<S: DbViewerCtx>(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn history<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn history(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<HistoryQuery>,
@@ -1700,8 +1712,8 @@ async fn history<S: DbViewerCtx>(
 
 /// `GET /connections/{id}/db/history/{entry}` — one history row with its FULL
 /// statement (the list clips statements to a preview; see `statement_len`).
-async fn history_entry<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn history_entry(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, entry)): Path<(Id, Id)>,
 ) -> ApiResult<Response> {
@@ -1721,8 +1733,8 @@ async fn history_entry<S: DbViewerCtx>(
 /// startup, hundreds of ms), so the outcome is cached for a minute — snappy
 /// for the editor, and a fresh `brew install mongosh` still shows up without
 /// restarting the daemon.
-async fn mongosh_info<S: DbViewerCtx>(
-    State(_ctx): State<S>,
+async fn mongosh_info(
+    State(_ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(_user)): Extension<AuthUser>,
 ) -> Json<MongoshInfo> {
     use std::sync::OnceLock;
@@ -1765,8 +1777,8 @@ async fn mongosh_info<S: DbViewerCtx>(
 
 // --- Saved queries ----------------------------------------------------------
 
-async fn list_saved<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn list_saved(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(wid): Path<Id>,
 ) -> ApiResult<Response> {
@@ -1784,8 +1796,8 @@ async fn list_saved<S: DbViewerCtx>(
     Ok(Json(queries).into_response())
 }
 
-async fn create_saved<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn create_saved(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(wid): Path<Id>,
     Json(req): Json<NewSavedQueryReq>,
@@ -1806,8 +1818,8 @@ async fn create_saved<S: DbViewerCtx>(
     Ok(Json(saved).into_response())
 }
 
-async fn update_saved<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn update_saved(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(qid): Path<Id>,
     Json(req): Json<UpdateSavedQueryReq>,
@@ -1830,8 +1842,8 @@ async fn update_saved<S: DbViewerCtx>(
     Ok(Json(updated).into_response())
 }
 
-async fn delete_saved<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn delete_saved(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(qid): Path<Id>,
 ) -> ApiResult<StatusCode> {
@@ -1851,8 +1863,8 @@ async fn delete_saved<S: DbViewerCtx>(
 
 // --- Dashboards -------------------------------------------------------------
 
-async fn list_dashboards<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn list_dashboards(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(wid): Path<Id>,
 ) -> ApiResult<Response> {
@@ -1868,8 +1880,8 @@ async fn list_dashboards<S: DbViewerCtx>(
     Ok(Json(dashboards).into_response())
 }
 
-async fn create_dashboard<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn create_dashboard(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(wid): Path<Id>,
     Json(req): Json<CreateDashboardReq>,
@@ -1880,8 +1892,8 @@ async fn create_dashboard<S: DbViewerCtx>(
     Ok(Json(ctx.db().create_dashboard(&wid, &req.name, &user.id).await?).into_response())
 }
 
-async fn get_dashboard<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn get_dashboard(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
@@ -1893,8 +1905,8 @@ async fn get_dashboard<S: DbViewerCtx>(
     Ok(Json(dash).into_response())
 }
 
-async fn update_dashboard<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn update_dashboard(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<UpdateDashboardReq>,
@@ -1916,8 +1928,8 @@ async fn update_dashboard<S: DbViewerCtx>(
     Ok(Json(updated).into_response())
 }
 
-async fn delete_dashboard<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn delete_dashboard(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<StatusCode> {
@@ -1932,8 +1944,8 @@ async fn delete_dashboard<S: DbViewerCtx>(
 
 // --- Widgets ----------------------------------------------------------------
 
-async fn list_widgets<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn list_widgets(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(wid): Path<Id>,
 ) -> ApiResult<Response> {
@@ -1949,8 +1961,8 @@ async fn list_widgets<S: DbViewerCtx>(
     Ok(Json(widgets).into_response())
 }
 
-async fn create_widget<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn create_widget(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(wid): Path<Id>,
     Json(req): Json<CreateWidgetReq>,
@@ -1975,8 +1987,8 @@ async fn create_widget<S: DbViewerCtx>(
     Ok(Json(widget).into_response())
 }
 
-async fn update_widget<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn update_widget(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<UpdateWidgetReq>,
@@ -2004,8 +2016,8 @@ async fn update_widget<S: DbViewerCtx>(
     Ok(Json(updated).into_response())
 }
 
-async fn delete_widget<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn delete_widget(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<StatusCode> {
@@ -2019,8 +2031,8 @@ async fn delete_widget<S: DbViewerCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn run_widget<S: DbViewerCtx>(
-    State(ctx): State<S>,
+async fn run_widget(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
@@ -2148,10 +2160,7 @@ mod tests {
             )
             .await
             .expect("in-memory pool");
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .expect("migrations");
+        otto_state::migrator().run(&pool).await.expect("migrations");
         pool.into()
     }
 

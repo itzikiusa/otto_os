@@ -8,7 +8,6 @@
 use std::path::PathBuf;
 
 use axum::extract::{DefaultBodyLimit, Query, State};
-use axum::routing::get;
 use axum::{Json, Router};
 use otto_core::domain::User;
 use otto_core::Result;
@@ -17,17 +16,21 @@ use serde::Deserialize;
 
 use crate::auth::CurrentUser;
 use crate::error::ApiResult;
+use crate::fast_routing::{get, FastRouter};
 use crate::state::ServerCtx;
 
 pub use otto_ide::scratches::{default_home, user_root, MAX_FILE_BYTES};
 
 pub fn scratches_routes() -> Router<ServerCtx> {
-    Router::new().route("/scratches", get(list)).route(
-        "/scratches/file",
-        get(read_file)
-            .put(write_file)
-            .layer(DefaultBodyLimit::max(MAX_FILE_BYTES + 64 * 1024)),
-    )
+    FastRouter::new()
+        .route("/scratches", get(list))
+        .route(
+            "/scratches/file",
+            get(read_file)
+                .put(write_file)
+                .layer_body_limit(DefaultBodyLimit::max(MAX_FILE_BYTES + 64 * 1024)),
+        )
+        .into_router()
 }
 
 /// The caller's folder, created on first use, with any not-yet-copied

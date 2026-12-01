@@ -35,10 +35,7 @@ async fn mk_repo() -> (otto_state::DbPool, ApiClientRepo, Id) {
             .await
             .unwrap(),
     );
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     let ws = otto_core::new_id();
     let user = otto_core::new_id();
     let now = chrono::Utc::now().to_rfc3339();

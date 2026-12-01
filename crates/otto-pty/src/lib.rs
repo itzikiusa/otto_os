@@ -118,7 +118,10 @@ const READ_BLOCK: usize = 64 * 1024;
 
 /// Pause between kill-escalation steps: `SIGHUP` → grace → `SIGTERM` → grace
 /// → `SIGKILL`, each step skipped once the child has exited.
+#[cfg(not(test))]
 pub const KILL_GRACE: Duration = Duration::from_secs(2);
+#[cfg(test)]
+pub const KILL_GRACE: Duration = Duration::from_millis(200);
 
 /// Depth (in write jobs) of a PTY's input queue. The macOS tty input queue is
 /// ~1 KiB, so a child that is not reading its terminal (TUI still booting, a

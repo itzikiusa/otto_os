@@ -1,5 +1,7 @@
 //! Axum REST router for `/simulators/*` (nested under `/api/v1` by `otto-server`).
 
+use std::sync::Arc;
+
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -18,70 +20,50 @@ use crate::types::{
 use crate::SimulatorsCtx;
 
 /// All `/simulators/*` REST routes (handler-relative; mounted under `/api/v1`).
-pub fn api_router<S: SimulatorsCtx>() -> Router<S> {
+pub fn api_router(ctx: Arc<dyn SimulatorsCtx>) -> Router {
     Router::new()
-        .route("/simulators/status", get(get_status::<S>))
-        .route("/simulators/catalog", get(get_catalog::<S>))
-        .route("/simulators/install/status", get(get_install_status::<S>))
-        .route("/simulators/install", post(start_install::<S>))
-        .route("/simulators/install/cancel", post(cancel_install::<S>))
-        .route(
-            "/simulators/devices",
-            get(list_devices::<S>).post(create_device::<S>),
-        )
+        .route("/simulators/status", get(get_status))
+        .route("/simulators/catalog", get(get_catalog))
+        .route("/simulators/install/status", get(get_install_status))
+        .route("/simulators/install", post(start_install))
+        .route("/simulators/install/cancel", post(cancel_install))
+        .route("/simulators/devices", get(list_devices).post(create_device))
         .route(
             "/simulators/devices/{id}",
-            get(get_device::<S>).delete(delete_device::<S>),
+            get(get_device).delete(delete_device),
         )
-        .route("/simulators/devices/{id}/boot", post(boot_device::<S>))
-        .route(
-            "/simulators/devices/{id}/shutdown",
-            post(shutdown_device::<S>),
-        )
-        .route(
-            "/simulators/devices/{id}/restart",
-            post(restart_device::<S>),
-        )
-        .route("/simulators/devices/{id}/open-url", post(open_url::<S>))
-        .route("/simulators/devices/{id}/screenshot", get(screenshot::<S>))
-        .route("/simulators/devices/{id}/logs", get(recent_logs::<S>))
-        .route("/simulators/devices/{id}/input", post(send_input::<S>))
+        .route("/simulators/devices/{id}/boot", post(boot_device))
+        .route("/simulators/devices/{id}/shutdown", post(shutdown_device))
+        .route("/simulators/devices/{id}/restart", post(restart_device))
+        .route("/simulators/devices/{id}/open-url", post(open_url))
+        .route("/simulators/devices/{id}/screenshot", get(screenshot))
+        .route("/simulators/devices/{id}/logs", get(recent_logs))
+        .route("/simulators/devices/{id}/input", post(send_input))
         .route(
             "/simulators/devices/{id}/orientation",
-            post(set_orientation::<S>),
+            post(set_orientation),
         )
-        .route(
-            "/simulators/devices/{id}/appearance",
-            post(set_appearance::<S>),
-        )
-        .route(
-            "/simulators/devices/{id}/status-bar",
-            post(set_status_bar::<S>),
-        )
+        .route("/simulators/devices/{id}/appearance", post(set_appearance))
+        .route("/simulators/devices/{id}/status-bar", post(set_status_bar))
         .route(
             "/simulators/devices/{id}/clipboard",
-            get(get_clipboard::<S>).post(set_clipboard::<S>),
+            get(get_clipboard).post(set_clipboard),
         )
-        .route(
-            "/simulators/devices/{id}/apps/install",
-            post(install_app::<S>),
-        )
-        .route(
-            "/simulators/devices/{id}/apps/launch",
-            post(launch_app::<S>),
-        )
+        .route("/simulators/devices/{id}/apps/install", post(install_app))
+        .route("/simulators/devices/{id}/apps/launch", post(launch_app))
         .route(
             "/simulators/devices/{id}/apps/terminate",
-            post(terminate_app::<S>),
+            post(terminate_app),
         )
         .route(
             "/simulators/devices/{id}/ports",
-            get(list_ports::<S>).post(add_port_forward::<S>),
+            get(list_ports).post(add_port_forward),
         )
         .route(
             "/simulators/devices/{id}/ports/{remote_port}",
-            delete(remove_port_forward::<S>),
+            delete(remove_port_forward),
         )
+        .with_state(ctx)
 }
 
 fn err_resp(err: otto_core::Error) -> Response {
@@ -112,19 +94,19 @@ struct StatusQuery {
     refresh: bool,
 }
 
-async fn get_status<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn get_status(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Query(q): Query<StatusQuery>,
 ) -> Response {
     Json(ctx.simulators().status(q.refresh).await).into_response()
 }
 
-async fn get_install_status<S: SimulatorsCtx>(State(ctx): State<S>) -> Response {
+async fn get_install_status(State(ctx): State<Arc<dyn SimulatorsCtx>>) -> Response {
     Json(ctx.simulators().install_status().await).into_response()
 }
 
-async fn start_install<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn start_install(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Json(req): Json<SimInstallReq>,
 ) -> Response {
     match ctx.simulators().start_install(req).await {
@@ -133,7 +115,7 @@ async fn start_install<S: SimulatorsCtx>(
     }
 }
 
-async fn cancel_install<S: SimulatorsCtx>(State(ctx): State<S>) -> Response {
+async fn cancel_install(State(ctx): State<Arc<dyn SimulatorsCtx>>) -> Response {
     Json(ctx.simulators().cancel_install().await).into_response()
 }
 
@@ -143,8 +125,8 @@ struct CatalogQuery {
     platform: Option<Platform>,
 }
 
-async fn get_catalog<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn get_catalog(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Query(q): Query<CatalogQuery>,
 ) -> Response {
     match ctx.simulators().catalog(q.platform).await {
@@ -163,8 +145,8 @@ struct DevicesQuery {
     refresh: bool,
 }
 
-async fn list_devices<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn list_devices(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Query(q): Query<DevicesQuery>,
 ) -> Response {
     match ctx
@@ -177,8 +159,8 @@ async fn list_devices<S: SimulatorsCtx>(
     }
 }
 
-async fn create_device<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn create_device(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Json(req): Json<CreateSimDeviceReq>,
 ) -> Response {
     match ctx.simulators().create_device(req).await {
@@ -187,22 +169,25 @@ async fn create_device<S: SimulatorsCtx>(
     }
 }
 
-async fn get_device<S: SimulatorsCtx>(State(ctx): State<S>, Path(id): Path<String>) -> Response {
+async fn get_device(State(ctx): State<Arc<dyn SimulatorsCtx>>, Path(id): Path<String>) -> Response {
     match ctx.simulators().get_device(&id).await {
         Ok(dev) => Json(dev).into_response(),
         Err(e) => err_resp(e),
     }
 }
 
-async fn delete_device<S: SimulatorsCtx>(State(ctx): State<S>, Path(id): Path<String>) -> Response {
+async fn delete_device(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
+    Path(id): Path<String>,
+) -> Response {
     match ctx.simulators().delete_device(&id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => err_resp(e),
     }
 }
 
-async fn boot_device<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn boot_device(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path(id): Path<String>,
     body: Option<Json<BootSimDeviceReq>>,
 ) -> Response {
@@ -213,8 +198,8 @@ async fn boot_device<S: SimulatorsCtx>(
     }
 }
 
-async fn shutdown_device<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn shutdown_device(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path(id): Path<String>,
 ) -> Response {
     match ctx.simulators().shutdown_device(&id).await {
@@ -223,8 +208,8 @@ async fn shutdown_device<S: SimulatorsCtx>(
     }
 }
 
-async fn restart_device<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn restart_device(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path(id): Path<String>,
     body: Option<Json<RestartSimDeviceReq>>,
 ) -> Response {
@@ -235,8 +220,8 @@ async fn restart_device<S: SimulatorsCtx>(
     }
 }
 
-async fn open_url<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn open_url(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path(id): Path<String>,
     Json(req): Json<OpenSimUrlReq>,
 ) -> Response {
@@ -258,8 +243,8 @@ struct ScreenshotQuery {
     encoding: ScreenshotEncoding,
 }
 
-async fn screenshot<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn screenshot(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path(id): Path<String>,
     Query(q): Query<ScreenshotQuery>,
 ) -> Response {
@@ -297,8 +282,8 @@ struct RecentLogsQuery {
     lines: Option<usize>,
 }
 
-async fn recent_logs<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn recent_logs(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path(id): Path<String>,
     Query(q): Query<RecentLogsQuery>,
 ) -> Response {
@@ -321,8 +306,8 @@ async fn recent_logs<S: SimulatorsCtx>(
     }
 }
 
-async fn send_input<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn send_input(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path(id): Path<String>,
     Json(req): Json<InputAction>,
 ) -> Response {
@@ -332,8 +317,8 @@ async fn send_input<S: SimulatorsCtx>(
     }
 }
 
-async fn set_orientation<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn set_orientation(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path(id): Path<String>,
     Json(req): Json<OrientationReq>,
 ) -> Response {
@@ -343,8 +328,8 @@ async fn set_orientation<S: SimulatorsCtx>(
     }
 }
 
-async fn set_appearance<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn set_appearance(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path(id): Path<String>,
     Json(req): Json<AppearanceReq>,
 ) -> Response {
@@ -354,8 +339,8 @@ async fn set_appearance<S: SimulatorsCtx>(
     }
 }
 
-async fn set_status_bar<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn set_status_bar(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path(id): Path<String>,
     Json(req): Json<StatusBarReq>,
 ) -> Response {
@@ -365,15 +350,18 @@ async fn set_status_bar<S: SimulatorsCtx>(
     }
 }
 
-async fn get_clipboard<S: SimulatorsCtx>(State(ctx): State<S>, Path(id): Path<String>) -> Response {
+async fn get_clipboard(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
+    Path(id): Path<String>,
+) -> Response {
     match ctx.simulators().get_clipboard(&id).await {
         Ok(r) => Json(r).into_response(),
         Err(e) => err_resp(e),
     }
 }
 
-async fn set_clipboard<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn set_clipboard(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path(id): Path<String>,
     Json(req): Json<SetClipboardReq>,
 ) -> Response {
@@ -383,8 +371,8 @@ async fn set_clipboard<S: SimulatorsCtx>(
     }
 }
 
-async fn install_app<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn install_app(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path(id): Path<String>,
     Json(req): Json<InstallAppReq>,
 ) -> Response {
@@ -394,8 +382,8 @@ async fn install_app<S: SimulatorsCtx>(
     }
 }
 
-async fn launch_app<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn launch_app(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path(id): Path<String>,
     Json(req): Json<LaunchAppReq>,
 ) -> Response {
@@ -409,8 +397,8 @@ async fn launch_app<S: SimulatorsCtx>(
     }
 }
 
-async fn terminate_app<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn terminate_app(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path(id): Path<String>,
     Json(req): Json<TerminateAppReq>,
 ) -> Response {
@@ -420,15 +408,15 @@ async fn terminate_app<S: SimulatorsCtx>(
     }
 }
 
-async fn list_ports<S: SimulatorsCtx>(State(ctx): State<S>, Path(id): Path<String>) -> Response {
+async fn list_ports(State(ctx): State<Arc<dyn SimulatorsCtx>>, Path(id): Path<String>) -> Response {
     match ctx.simulators().list_ports(&id).await {
         Ok(ports) => Json(PortsResp { ports }).into_response(),
         Err(e) => err_resp(e),
     }
 }
 
-async fn add_port_forward<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn add_port_forward(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path(id): Path<String>,
     Json(req): Json<CreatePortForwardReq>,
 ) -> Response {
@@ -442,8 +430,8 @@ async fn add_port_forward<S: SimulatorsCtx>(
     }
 }
 
-async fn remove_port_forward<S: SimulatorsCtx>(
-    State(ctx): State<S>,
+async fn remove_port_forward(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
     Path((id, remote_port)): Path<(String, u16)>,
 ) -> Response {
     match ctx.simulators().remove_port_forward(&id, remote_port).await {

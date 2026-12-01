@@ -66,16 +66,17 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 
 use otto_core::domain::SCRATCH_WORKSPACE_ID;
 
+use crate::fast_routing::{delete, get, patch, post, put, FastRouter};
 use crate::state::ServerCtx;
 
 /// Routes reachable without authentication.
-pub fn public_routes() -> Router<ServerCtx> {
-    Router::new()
+pub fn public_routes(ctx: ServerCtx) -> Router {
+    let shared = std::sync::Arc::new(ctx.clone());
+    FastRouter::new()
         .route("/health", get(meta::health))
         .route("/api-client/oauth2/callback", get(api_oauth::callback))
         .route("/meta", get(meta::meta))
@@ -92,12 +93,6 @@ pub fn public_routes() -> Router<ServerCtx> {
         // OTTO_PLUGIN_TOKEN (validated in each handler) — NOT a user bearer, so it
         // lives in public_routes (outside the user auth chokepoint), like /ingest/*.
         .merge(crate::plugins::host_routes())
-        // Phone pairing claim + poll: the code / poll secret in the body is
-        // the credential; tailnet peers only (otto-phone routes.rs).
-        .merge(otto_phone::public_router::<ServerCtx>())
-        // IDE live collaborative editing guest capability-token endpoints
-        // (`/ide/collab/guest/*`; token verified per request inside handler).
-        .merge(otto_ide::public_router::<ServerCtx>())
         // Email-OTP share gate (mobile plan Task 7.3): redeem an emailed code for
         // a share token. PUBLIC by design — the share token in the body IS the
         // auth, so this must be reachable BEFORE the (still OTP-pending) scoped
@@ -130,12 +125,29 @@ pub fn public_routes() -> Router<ServerCtx> {
         // bearer chokepoint), like `/ingest/*`; the handler validates the key and
         // refuses writes. POLICY EXEMPTION: classified `Exempt` in policy.rs.
         .route("/db-assist/{aid}/query", post(crate::db_assist::query_tool))
+        .with_state(ctx)
+        // Phone pairing claim + poll: the code / poll secret in the body is
+        // the credential; tailnet peers only (otto-phone routes.rs).
+        .merge(otto_phone::public_router(shared.clone()))
+        // IDE live collaborative editing guest capability-token endpoints
+        // (`/ide/collab/guest/*`; token verified per request inside handler).
+        .merge(otto_ide::public_router(shared))
 }
 
 /// Routes that require a bearer token (the auth middleware is layered on top
 /// of this router, together with any api_extras, by `build_router`).
 pub fn protected_routes() -> Router<ServerCtx> {
-    meta::machine_routes() // GET /machine/status (the status-bar chip)
+    auth_and_admin_routes()
+        .merge(workspace_and_settings_routes())
+        .merge(mcp_and_ui_control_routes())
+        .merge(telemetry_notifications_and_fs_routes())
+        .merge(api_client_routes())
+        .merge(session_and_conversation_routes())
+        .merge(workflow_and_media_routes())
+}
+
+fn auth_and_admin_routes() -> Router<ServerCtx> {
+    FastRouter::from_router(meta::machine_routes()) // GET /machine/status (the status-bar chip)
         .route("/system/restart-impact", get(meta::restart_impact))
         .merge(provider_accounts::routes())
         .merge(projects::routes())
@@ -218,6 +230,11 @@ pub fn protected_routes() -> Router<ServerCtx> {
             "/admin/impersonate/stop",
             post(impersonate::stop::<ServerCtx>),
         )
+        .into_router()
+}
+
+fn workspace_and_settings_routes() -> Router<ServerCtx> {
+    FastRouter::new()
         .route(
             "/workspaces",
             get(workspaces::list).post(workspaces::create),
@@ -302,6 +319,11 @@ pub fn protected_routes() -> Router<ServerCtx> {
         //     cross-workspace directory + friendly-reference resolution. -----
         .route("/refs/directory", get(crate::agent_refs::refs_directory))
         .route("/refs/resolve", get(crate::agent_refs::refs_resolve))
+        .into_router()
+}
+
+fn mcp_and_ui_control_routes() -> Router<ServerCtx> {
+    FastRouter::new()
         // --- MCP Control Plane: outward "Otto as MCP server" + gateway + the
         //     capability endpoints behind the otto.* tools. (The registry /
         //     governance routes live in the otto-mcp module router.) ----------
@@ -315,7 +337,7 @@ pub fn protected_routes() -> Router<ServerCtx> {
         .route("/ui/commands/catalog", get(ui_commands::catalog))
         .route(
             "/ui/commands/{id}/result",
-            post(ui_commands::post_result).layer(axum::extract::DefaultBodyLimit::max(
+            post(ui_commands::post_result).layer_body_limit(axum::extract::DefaultBodyLimit::max(
                 ui_commands::MAX_RESULT_BYTES,
             )),
         )
@@ -344,7 +366,7 @@ pub fn protected_routes() -> Router<ServerCtx> {
         // the daemon (no per-session writer connection to the live DB).
         .route(
             "/mcp/tool-calls",
-            axum::routing::post(crate::mcp_outward::record_tool_call),
+            post(crate::mcp_outward::record_tool_call),
         )
         // MCP auto-approve rules: the explicit opt-in under which a mutating
         // otto.* tool skips the per-call approval (View reads, Admin writes).
@@ -393,6 +415,11 @@ pub fn protected_routes() -> Router<ServerCtx> {
             "/workspaces/{wid}/mcp/context-packet",
             post(crate::mcp_capabilities::context_packet),
         )
+        .into_router()
+}
+
+fn telemetry_notifications_and_fs_routes() -> Router<ServerCtx> {
+    FastRouter::new()
         // --- Usage tracking & system metrics (embedded ClickHouse) -------
         .merge(telemetry::routes())
         .merge(usage::read_routes())
@@ -441,6 +468,11 @@ pub fn protected_routes() -> Router<ServerCtx> {
         .route("/logs/daemon", get(logs::daemon_logs))
         // UI last-resort error report (self-heal hook in ui/src/main.ts).
         .route("/client/errors", post(logs::client_error))
+        .into_router()
+}
+
+fn api_client_routes() -> Router<ServerCtx> {
+    FastRouter::new()
         // --- API client ("Postman") -------------------------------------
         .route(
             "/workspaces/{wid}/api-client/overview",
@@ -582,6 +614,11 @@ pub fn protected_routes() -> Router<ServerCtx> {
             post(api_client::postman_sync),
         )
         .route("/api-client/import-curl", post(api_client::import_curl))
+        .into_router()
+}
+
+fn session_and_conversation_routes() -> Router<ServerCtx> {
+    FastRouter::new()
         // --- Share-link: session-level mint + list (mobile plan Task 1.9) --
         .route("/sessions/{id}/share", post(share::mint_share))
         .route("/sessions/{id}/shares", get(share::list_shares))
@@ -636,6 +673,11 @@ pub fn protected_routes() -> Router<ServerCtx> {
             "/sessions/{id}/handover/brief",
             post(handover::handover_brief),
         )
+        .into_router()
+}
+
+fn workflow_and_media_routes() -> Router<ServerCtx> {
+    FastRouter::new()
         // --- Workflow engine --------------------------------------------
         .route("/workflows/node-types", get(workflows::node_types))
         .route("/workflows/templates", get(workflows::list_templates))
@@ -726,6 +768,7 @@ pub fn protected_routes() -> Router<ServerCtx> {
         .merge(browser_live::routes())
         // --- Scratches (each user's scratch folder; the IDE's Scratches project)
         .merge(scratches::scratches_routes())
+        .into_router()
 }
 
 // ── The `scratch` workspace is a SESSION home, not a workspace API ──────────

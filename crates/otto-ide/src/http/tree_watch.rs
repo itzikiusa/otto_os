@@ -1,5 +1,7 @@
 //! `POST /ide/fs/watch` — the live project-tree lease (`crate::fs_watch`).
 
+use std::sync::Arc;
+
 use axum::extract::State;
 use axum::{Extension, Json};
 use otto_core::auth::AuthUser;
@@ -27,8 +29,8 @@ pub struct IdeFsWatchResp {
     pub watched: Vec<String>,
 }
 
-pub(super) async fn fs_watch<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn fs_watch(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeFsWatchReq>,
 ) -> ApiResult<Json<IdeFsWatchResp>> {

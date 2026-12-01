@@ -961,6 +961,30 @@ async fn unresolved_audit(ctx: &ServerCtx, audit: &mut NewCallLog, err: &Error) 
 /// (caller resubmits later).
 ///
 /// Event-driven: see [`otto_mcp::approval_wait::wait_for_decision`].
+/// Test-only override for [`HEADLESS_WAIT_SECS`] (in milliseconds; `0` = use
+/// the real 15 s constant). Lets integration tests verify the headless vs
+/// interactive hold split in ~200 ms instead of sleeping 35 real seconds.
+#[cfg(any(test, debug_assertions, feature = "test-util"))]
+static TEST_HEADLESS_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(any(test, debug_assertions, feature = "test-util"))]
+pub struct TestHeadlessWaitGuard(u64);
+
+#[cfg(any(test, debug_assertions, feature = "test-util"))]
+impl Drop for TestHeadlessWaitGuard {
+    fn drop(&mut self) {
+        TEST_HEADLESS_WAIT_MS.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Override the headless approval hold duration for the lifetime of the
+/// returned RAII guard (dev/test/`test-util` only; never compiled in release builds).
+#[cfg(any(test, debug_assertions, feature = "test-util"))]
+pub fn override_headless_wait_for_test(ms: u64) -> TestHeadlessWaitGuard {
+    let prev = TEST_HEADLESS_WAIT_MS.swap(ms, std::sync::atomic::Ordering::Relaxed);
+    TestHeadlessWaitGuard(prev)
+}
+
 async fn wait_for_decision(
     ctx: &ServerCtx,
     approval_id: &str,
@@ -975,6 +999,16 @@ async fn wait_for_decision(
         }
         _ => MAX_WAIT_SECS,
     };
+    #[cfg(any(test, debug_assertions, feature = "test-util"))]
+    let budget = {
+        let test_ms = TEST_HEADLESS_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if test_ms > 0 && cap == otto_mcp::approval_wait::HEADLESS_WAIT_SECS && asked > cap {
+            Duration::from_millis(test_ms)
+        } else {
+            Duration::from_secs(asked.min(cap))
+        }
+    };
+    #[cfg(not(any(test, debug_assertions, feature = "test-util")))]
     let budget = Duration::from_secs(asked.min(cap));
     let approvals = ctx.mcp.approvals();
     let wait = otto_mcp::approval_wait::wait_for_decision(
@@ -2365,10 +2399,7 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
         let db: otto_state::DbPool = pool.into();
         let empty_q = std::collections::HashMap::new();
 

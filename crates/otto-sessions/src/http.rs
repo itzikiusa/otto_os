@@ -1,8 +1,8 @@
 //! Sessions REST router (contract endpoints #17–#22).
 //!
-//! The router is generic over a context the server implements; handlers read
-//! the authenticated user from `Extension<AuthUser>` (inserted by the
-//! server's auth middleware).
+//! Handlers read the authenticated user from `Extension<AuthUser>` (inserted
+//! by the server's auth middleware) and the context from
+//! `State<Arc<dyn SessionsCtx>>`.
 
 use std::sync::Arc;
 
@@ -27,8 +27,8 @@ use crate::screen::SessionScreen;
 /// `Forbidden` [`ApiErr`] otherwise. This is the chokepoint that stops one user
 /// reading or controlling another user's session (#L1–#L7) — the single source
 /// of truth lives in `otto_core::auth`, shared with `otto-server`.
-async fn ensure_session_owner_or_admin<S: SessionsCtx>(
-    ctx: &S,
+async fn ensure_session_owner_or_admin(
+    ctx: &dyn SessionsCtx,
     user: &User,
     session: &Session,
 ) -> ApiResult<()> {
@@ -43,7 +43,7 @@ async fn ensure_session_owner_or_admin<S: SessionsCtx>(
 }
 
 /// Server-side context required by the sessions routes.
-pub trait SessionsCtx: Clone + Send + Sync + 'static {
+pub trait SessionsCtx: Send + Sync + 'static {
     /// Resource-bound sessions reauthorize on reads, control, and reconnect.
     fn check_resource<'a>(
         &'a self,
@@ -122,33 +122,32 @@ impl IntoResponse for ApiErr {
 
 type ApiResult<T> = std::result::Result<T, ApiErr>;
 
-/// REST routes; the server nests this under `/api/v1` and supplies the state.
-pub fn api_router<S: SessionsCtx>() -> Router<S> {
+/// REST routes; the server nests this under `/api/v1`.
+pub fn api_router(ctx: Arc<dyn SessionsCtx>) -> Router {
     Router::new()
         .route(
             "/workspaces/{id}/sessions",
-            get(list_sessions::<S>).post(create_session::<S>),
+            get(list_sessions).post(create_session),
         )
         // Cross-workspace live list (tray / all-workspaces sidebar): one query
         // instead of one `/workspaces/{id}/sessions` per workspace.
-        .route("/sessions", get(list_all_sessions::<S>))
+        .route("/sessions", get(list_all_sessions))
         .route(
             "/sessions/{id}",
-            get(get_session::<S>)
-                .patch(patch_session::<S>)
-                .delete(delete_session::<S>),
+            get(get_session).patch(patch_session).delete(delete_session),
         )
-        .route("/sessions/{id}/restart", post(restart_session::<S>))
-        .route("/sessions/{id}/resume", post(resume_session::<S>))
-        .route("/sessions/{id}/archive", post(archive_session::<S>))
-        .route("/sessions/{id}/unarchive", post(unarchive_session::<S>))
-        .route("/sessions/{id}/kill", post(kill_session::<S>))
+        .route("/sessions/{id}/restart", post(restart_session))
+        .route("/sessions/{id}/resume", post(resume_session))
+        .route("/sessions/{id}/archive", post(archive_session))
+        .route("/sessions/{id}/unarchive", post(unarchive_session))
+        .route("/sessions/{id}/kill", post(kill_session))
         // Live terminal screen as plain text (Home "Otto School" monitors).
-        .route("/sessions/{id}/screen", get(session_screen::<S>))
+        .route("/sessions/{id}/screen", get(session_screen))
         // Static segment beats the `{id}` capture in axum's route priority.
-        .route("/sessions/bulk", post(bulk_sessions::<S>))
+        .route("/sessions/bulk", post(bulk_sessions))
         // Distinct prefix so it can't collide with `/sessions/{id}`.
-        .route("/app/kill-sessions", post(kill_all_sessions::<S>))
+        .route("/app/kill-sessions", post(kill_all_sessions))
+        .with_state(ctx)
 }
 
 /// A [`Session`] as the list/get endpoints serve it: the domain row plus the
@@ -169,12 +168,12 @@ struct SessionOut {
 
 /// Whether held PTYs survive a restart — read only when some row could use
 /// it (a settings lookup, skipped for lists with no holder-backed PTY).
-async fn persistence_for<S: SessionsCtx>(ctx: &S, sessions: &[Session]) -> bool {
+async fn persistence_for(ctx: &dyn SessionsCtx, sessions: &[Session]) -> bool {
     sessions.iter().any(|s| ctx.manager().runs_in_holder(&s.id))
         && ctx.manager().persistence_enabled().await
 }
 
-fn with_live<S: SessionsCtx>(ctx: &S, session: Session, persistence: bool) -> SessionOut {
+fn with_live(ctx: &dyn SessionsCtx, session: Session, persistence: bool) -> SessionOut {
     let live = ctx.manager().is_live(&session.id);
     let viewers = ctx.manager().attached_count(&session.id) as u32;
     let held = persistence && ctx.manager().runs_in_holder(&session.id);
@@ -291,8 +290,8 @@ impl ListSessionsQuery {
 /// Root-only (#L8): any authenticated non-root caller receives 403. The
 /// endpoint is still "Exempt" in the policy table (no workspace context) but
 /// the handler enforces the root requirement directly.
-async fn kill_all_sessions<S: SessionsCtx>(
-    State(ctx): State<S>,
+async fn kill_all_sessions(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<serde_json::Value>> {
     if !user.is_root {
@@ -309,8 +308,8 @@ async fn kill_all_sessions<S: SessionsCtx>(
 /// Membership (Viewer+) is still required to list a workspace at all. Within it,
 /// a non-admin caller sees only **their own** sessions (#L1); root and workspace
 /// **Admins** keep the full cross-user list (the sanctioned team/admin view).
-async fn list_sessions<S: SessionsCtx>(
-    State(ctx): State<S>,
+async fn list_sessions(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
     Query(q): Query<ListSessionsQuery>,
@@ -331,7 +330,7 @@ async fn list_sessions<S: SessionsCtx>(
     };
     let filter = q.into_filter()?;
     let sessions = ctx.manager().list_filtered(&[scope], &filter).await?;
-    Ok(Json(visible_out(&ctx, &user, sessions).await))
+    Ok(Json(visible_out(ctx.as_ref(), &user, sessions).await))
 }
 
 /// GET /sessions — the caller's sessions across EVERY workspace they belong to
@@ -341,8 +340,8 @@ async fn list_sessions<S: SessionsCtx>(
 /// is the tray / all-workspaces-sidebar feed, which used to fan #17 out once
 /// per workspace (16 concurrent full-history reads every 20 s, starving the
 /// 8-connection SQLite pool and the webview's 6 sockets).
-async fn list_all_sessions<S: SessionsCtx>(
-    State(ctx): State<S>,
+async fn list_all_sessions(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(mut q): Query<ListSessionsQuery>,
 ) -> ApiResult<Json<Vec<SessionOut>>> {
@@ -383,13 +382,13 @@ async fn list_all_sessions<S: SessionsCtx>(
     };
     let filter = q.into_filter()?;
     let sessions = ctx.manager().list_filtered(&scopes, &filter).await?;
-    Ok(Json(visible_out(&ctx, &user, sessions).await))
+    Ok(Json(visible_out(ctx.as_ref(), &user, sessions).await))
 }
 
 /// Drop rows whose bound resource the caller may no longer reach, and attach
 /// the live PTY state.
-async fn visible_out<S: SessionsCtx>(
-    ctx: &S,
+async fn visible_out(
+    ctx: &dyn SessionsCtx,
     user: &User,
     sessions: Vec<Session>,
 ) -> Vec<SessionOut> {
@@ -404,8 +403,8 @@ async fn visible_out<S: SessionsCtx>(
 }
 
 /// #18 POST /workspaces/{id}/sessions — editor
-async fn create_session<S: SessionsCtx>(
-    State(ctx): State<S>,
+async fn create_session(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<otto_core::auth::AuthContext>>,
     Path(ws_id): Path<Id>,
@@ -473,22 +472,22 @@ async fn create_session<S: SessionsCtx>(
 }
 
 /// #19 GET /sessions/{id} — owner-or-admin.
-async fn get_session<S: SessionsCtx>(
-    State(ctx): State<S>,
+async fn get_session(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<SessionOut>> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(&ctx, &user, &session).await?;
-    let persistence = persistence_for(&ctx, std::slice::from_ref(&session)).await;
-    Ok(Json(with_live(&ctx, session, persistence)))
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
+    let persistence = persistence_for(ctx.as_ref(), std::slice::from_ref(&session)).await;
+    Ok(Json(with_live(ctx.as_ref(), session, persistence)))
 }
 
 /// GET /sessions/{id}/screen — the CURRENT terminal screen as plain text
 /// ([`crate::screen`]). Same gate as the transcript reads: ws viewer +
 /// owner-or-admin. Not live → `live: false` (never spawns or resumes).
-async fn session_screen<S: SessionsCtx>(
-    State(ctx): State<S>,
+async fn session_screen(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<SessionScreen>> {
@@ -496,7 +495,7 @@ async fn session_screen<S: SessionsCtx>(
     ctx.roles()
         .check(&user, &session.workspace_id, WorkspaceRole::Viewer)
         .await?;
-    ensure_session_owner_or_admin(&ctx, &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
     let Some(handle) = ctx.manager().live_handle(&id) else {
         return Ok(Json(SessionScreen::offline()));
     };
@@ -653,15 +652,15 @@ pub const SWARM_BINDING_META: &[&str] = &[
 ];
 
 /// #20 PATCH /sessions/{id} — owner-or-admin
-async fn patch_session<S: SessionsCtx>(
-    State(ctx): State<S>,
+async fn patch_session(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<AuthContext>>,
     Path(id): Path<Id>,
     Json(mut req): Json<UpdateSessionReq>,
 ) -> ApiResult<Json<Session>> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(&ctx, &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
     ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
     if let Some(meta) = &req.meta {
         // These fields bind a terminal to its originating protected resource.
@@ -723,28 +722,28 @@ async fn patch_session<S: SessionsCtx>(
 }
 
 /// #21 DELETE /sessions/{id} — owner-or-admin; kills PTY + removes row
-async fn delete_session<S: SessionsCtx>(
-    State(ctx): State<S>,
+async fn delete_session(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<AuthContext>>,
     Path(id): Path<Id>,
 ) -> ApiResult<StatusCode> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(&ctx, &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
     ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
     ctx.manager().remove(&id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// POST /sessions/{id}/resume — open-if-live, with no destructive fallback.
-async fn resume_session<S: SessionsCtx>(
-    State(ctx): State<S>,
+async fn resume_session(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<AuthContext>>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Session>> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(&ctx, &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
     ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
     if session.archived {
         return Err(Error::Conflict("session is archived — unarchive it first".into()).into());
@@ -760,40 +759,40 @@ async fn resume_session<S: SessionsCtx>(
 }
 
 /// #22 POST /sessions/{id}/restart — owner-or-admin
-async fn restart_session<S: SessionsCtx>(
-    State(ctx): State<S>,
+async fn restart_session(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<AuthContext>>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Session>> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(&ctx, &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
     ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
     Ok(Json(ctx.manager().restart(&id, None).await?))
 }
 
 /// POST /sessions/{id}/archive — owner-or-admin; kills PTY, keeps row + history
-async fn archive_session<S: SessionsCtx>(
-    State(ctx): State<S>,
+async fn archive_session(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<AuthContext>>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Session>> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(&ctx, &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
     ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
     Ok(Json(ctx.manager().archive(&id).await?))
 }
 
 /// POST /sessions/{id}/unarchive — owner-or-admin
-async fn unarchive_session<S: SessionsCtx>(
-    State(ctx): State<S>,
+async fn unarchive_session(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<AuthContext>>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Session>> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(&ctx, &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
     ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
     Ok(Json(ctx.manager().unarchive(&id).await?))
 }
@@ -802,14 +801,14 @@ async fn unarchive_session<S: SessionsCtx>(
 /// un-archived ("stop the process, leave it in my list"). The session stays
 /// resumable/reopenable exactly like an idle-suspended one. Previously the
 /// only kill-but-keep path was the admin terminate route.
-async fn kill_session<S: SessionsCtx>(
-    State(ctx): State<S>,
+async fn kill_session(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<AuthContext>>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Session>> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(&ctx, &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
     ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
     ctx.manager().kill_session(&id).await?;
     Ok(Json(ctx.manager().get(&id).await?))
@@ -837,8 +836,8 @@ struct BulkSessionResult {
 /// are SKIPPED (reported `ok:false, error:"forbidden"`) rather than failing
 /// the whole batch, so "clean up my exited sessions" degrades gracefully for
 /// non-admins. Capped to keep one request from tying up the manager.
-async fn bulk_sessions<S: SessionsCtx>(
-    State(ctx): State<S>,
+async fn bulk_sessions(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<AuthContext>>,
     Json(req): Json<BulkSessionsReq>,

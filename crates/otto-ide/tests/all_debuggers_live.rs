@@ -12,13 +12,11 @@
 //! 6. Shell (`shell_bridge`) — both `bash` (`DEBUG` trap) and `zsh` (`TRAPDEBUG` + `funcfiletrace`),
 //!    variable inspection, `evaluate`, and live mid-run breakpoints.
 
-mod common;
-
 use std::time::{Duration, Instant};
 
+use crate::common::{build_test_app, ensure_bins_or_skip, extended_path, find_bin, send_json};
 use axum::http::{Method, StatusCode};
 use axum::Router;
-use common::{build_test_app, ensure_bins_or_skip, extended_path, find_bin, send_json};
 use serde_json::{json, Value};
 
 /// Variable names only: a failure message must never print values, which

@@ -24,6 +24,8 @@
 //! require Viewer. The workspace is resolved from the owning story (annotation
 //! routes resolve the attachment → story → workspace).
 
+use std::sync::Arc;
+
 use std::path::{Component, Path, PathBuf};
 
 use axum::body::Body;
@@ -271,9 +273,9 @@ fn canonicalize_lexical(p: &Path) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 /// `POST /product/stories/{sid}/attachments` — Editor. Base64 JSON upload.
-pub async fn upload_attachment<C: ProductStudioHost>(
+pub async fn upload_attachment(
     AxPath(sid): AxPath<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<UploadReq>,
 ) -> ApiResult<Json<ProductAttachment>> {
@@ -334,7 +336,7 @@ pub async fn upload_attachment<C: ProductStudioHost>(
 /// Tell Design Hall a story attachment was added, renamed or removed, so its
 /// mirror follows now instead of at the next daemon start (a content save
 /// already broadcasts `MockupUpdated`). Best-effort: nobody listening is fine.
-fn design_source_changed<C: ProductStudioHost>(ctx: &C, workspace_id: &Id, id: &Id) {
+fn design_source_changed(ctx: &dyn ProductStudioHost, workspace_id: &Id, id: &Id) {
     let _ = ctx.events().send(Event::DesignSourceChanged {
         workspace_id: workspace_id.clone(),
         kind: "product_attachment".into(),
@@ -343,9 +345,9 @@ fn design_source_changed<C: ProductStudioHost>(ctx: &C, workspace_id: &Id, id: &
 }
 
 /// `GET /product/stories/{sid}/attachments` — Viewer.
-pub async fn list_attachments<C: ProductStudioHost>(
+pub async fn list_attachments(
     AxPath(sid): AxPath<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<ProductAttachment>>> {
     let story = ctx.product_repo().get_story(&sid).await.map_err(ApiError)?;
@@ -364,9 +366,9 @@ pub async fn list_attachments<C: ProductStudioHost>(
 /// content-type, `Content-Disposition: inline`, and `X-Content-Type-Options:
 /// nosniff`. Canonicalizes the resolved path and asserts containment under the
 /// attachments root before reading (defense in depth — paths are daemon-managed).
-pub async fn serve_attachment<C: ProductStudioHost>(
+pub async fn serve_attachment(
     AxPath(aid): AxPath<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Response> {
     let att = load_attachment(&ctx, &aid).await?;
@@ -471,9 +473,9 @@ mod csp_tests {
 }
 
 /// `PATCH /product/attachments/{aid}` — Editor. Update `kind`/`filename`.
-pub async fn patch_attachment<C: ProductStudioHost>(
+pub async fn patch_attachment(
     AxPath(aid): AxPath<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<AttachmentPatchReq>,
 ) -> ApiResult<Json<ProductAttachment>> {
@@ -504,9 +506,9 @@ pub async fn patch_attachment<C: ProductStudioHost>(
 /// bad document). Persists via an immutable-file CAS (size + `updated_at`, meta
 /// untouched) and broadcasts `MockupUpdated` — `content` is the source for text
 /// formats and `null` for binaries / oversized payloads.
-pub async fn put_attachment_content<C: ProductStudioHost>(
+pub async fn put_attachment_content(
     AxPath(aid): AxPath<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<ContentPutReq>,
 ) -> ApiResult<Json<ProductAttachment>> {
@@ -756,9 +758,9 @@ pub fn decode_content(mime: &str, data_b64: &str) -> Result<Vec<u8>, Error> {
 
 /// `DELETE /product/attachments/{aid}` — Editor. Removes the DB row + the file
 /// (best effort).
-pub async fn delete_attachment<C: ProductStudioHost>(
+pub async fn delete_attachment(
     AxPath(aid): AxPath<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<StatusCode> {
     let att = load_attachment(&ctx, &aid).await?;
@@ -778,9 +780,9 @@ pub async fn delete_attachment<C: ProductStudioHost>(
 // ---------------------------------------------------------------------------
 
 /// `GET /product/attachments/{aid}/annotations` — Viewer.
-pub async fn list_annotations<C: ProductStudioHost>(
+pub async fn list_annotations(
     AxPath(aid): AxPath<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<MockupAnnotation>>> {
     let att = load_attachment(&ctx, &aid).await?;
@@ -823,9 +825,9 @@ fn validate_annotation_coords(x_pct: f64, y_pct: f64) -> Result<(), Error> {
 
 /// `POST /product/attachments/{aid}/annotations` — Editor. Resolves the
 /// attachment → story/workspace for the new row.
-pub async fn create_annotation<C: ProductStudioHost>(
+pub async fn create_annotation(
     AxPath(aid): AxPath<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<AnnotationCreateReq>,
 ) -> ApiResult<Json<MockupAnnotation>> {
@@ -852,9 +854,9 @@ pub async fn create_annotation<C: ProductStudioHost>(
 }
 
 /// `PATCH /product/annotations/{id}` — Editor.
-pub async fn patch_annotation<C: ProductStudioHost>(
+pub async fn patch_annotation(
     AxPath(id): AxPath<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<AnnotationPatchReq>,
 ) -> ApiResult<Json<MockupAnnotation>> {
@@ -881,9 +883,9 @@ pub async fn patch_annotation<C: ProductStudioHost>(
 }
 
 /// `DELETE /product/annotations/{id}` — Editor.
-pub async fn delete_annotation<C: ProductStudioHost>(
+pub async fn delete_annotation(
     AxPath(id): AxPath<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<StatusCode> {
     let ann = ctx.mockup_repo().get(&id).await.map_err(ApiError)?;
@@ -900,7 +902,7 @@ pub async fn delete_annotation<C: ProductStudioHost>(
 // ---------------------------------------------------------------------------
 
 /// Load an attachment by id, mapping absence to a 404.
-async fn load_attachment<C: ProductStudioHost>(ctx: &C, aid: &Id) -> ApiResult<ProductAttachment> {
+async fn load_attachment(ctx: &dyn ProductStudioHost, aid: &Id) -> ApiResult<ProductAttachment> {
     ctx.attachments()
         .get(aid)
         .await

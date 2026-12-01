@@ -376,6 +376,17 @@ impl Kit {
             && std::env::var_os("GITHUB_ACTIONS").is_some()
         {
             let _one = SEARCH_LIST.lock().unwrap_or_else(|p| p.into_inner());
+            // Serialize across OS processes too (cargo-nextest runs each test
+            // in its own process, so the in-process Mutex alone can race).
+            let lock_file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(std::env::temp_dir().join("otto-testkit-keychain-search-list.lock"))
+                .expect("open keychain search-list lock file");
+            lock_file
+                .lock()
+                .expect("lock keychain search-list lock file");
             let listed =
                 run(Command::new("/usr/bin/security").args(["list-keychains", "-d", "user"]));
             let before: Vec<String> = listed

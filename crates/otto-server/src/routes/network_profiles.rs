@@ -2,11 +2,11 @@
 use crate::{
     auth::{check_session_owner_or_admin, CurrentUser},
     error::{ApiError, ApiResult},
+    fast_routing::{get, FastRouter},
     state::ServerCtx,
 };
 use axum::{
     extract::{FromRef, Path, State},
-    routing::get,
     Json, Router,
 };
 use otto_core::{
@@ -34,10 +34,11 @@ impl FromRef<ServerCtx> for NetworkCtx {
 }
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/workspaces/{id}/network-profiles", get(list).post(create))
         .route("/network-profiles/{id}", get(one).put(update))
         .route("/sessions/{id}/network", get(status))
+        .into_router()
 }
 fn repo(ctx: &NetworkCtx) -> NetworkProfilesRepo {
     NetworkProfilesRepo::new(ctx.pool.clone())
@@ -222,10 +223,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
         let users = otto_state::UsersRepo::new(pool.clone());
         let owner = users
             .create("network-owner", "hash", "Owner", false)
@@ -277,7 +275,7 @@ mod tests {
         };
         let request = |user: User| {
             let app = Router::new()
-                .route("/sessions/{id}/network", get(status))
+                .route("/sessions/{id}/network", axum::routing::get(status))
                 .with_state(ctx.clone())
                 .layer(Extension(AuthUser(user)));
             let req = Request::builder()

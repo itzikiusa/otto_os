@@ -37,7 +37,7 @@ async fn file_pool(dir: &std::path::Path) -> DbPool {
         .connect_with(opts)
         .await
         .expect("connect sqlite");
-    sqlx::migrate!("../otto-state/migrations")
+    otto_state::migrator()
         .run(&pool)
         .await
         .expect("run migrations");
@@ -2427,6 +2427,7 @@ async fn a_session_token_skips_only_the_outward_switch() {
 /// then runs on the answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_an_interactive_session_holds_a_governed_call_for_its_person() {
+    let _guard = otto_server::mcp_outward::override_headless_wait_for_test(100);
     let d = Arc::new(boot().await);
     let bg = SessionsRepo::new(d.pool.clone())
         .create(NewSession {
@@ -2472,10 +2473,7 @@ async fn only_an_interactive_session_holds_a_governed_call_for_its_person() {
 
     // The interactive session (a claude thread with no background source).
     let interactive = call(d.agent.clone());
-    tokio::time::sleep(std::time::Duration::from_secs(
-        otto_mcp::approval_wait::HEADLESS_WAIT_SECS + 3,
-    ))
-    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     assert!(
         !interactive.is_finished(),
         "an interactive call gave up at the headless wait"

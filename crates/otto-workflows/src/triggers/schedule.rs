@@ -32,8 +32,8 @@ pub(crate) const ACTIVE_RUN: &str = "previous run of this workflow still active"
 /// due at `now`. `cancelled` is polled between steps; once it returns true no
 /// further run is admitted or started (an admitted-but-unstarted run stays a
 /// durable pending row for `resume_queued_runs` on next boot).
-pub async fn tick<C: WorkflowCtx>(
-    ctx: &C,
+pub async fn tick(
+    ctx: &dyn WorkflowCtx,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> otto_core::Result<()> {
     if cancelled() {
@@ -154,8 +154,8 @@ pub fn schedule_run_input(spec: &Value) -> Value {
 
 /// The scheduler's durable admission boundary, separated from background engine
 /// execution so stale captured ticks can be exercised against the real database.
-pub async fn admit_schedule_run<C: WorkflowCtx>(
-    ctx: &C,
+pub async fn admit_schedule_run(
+    ctx: &dyn WorkflowCtx,
     trigger: &otto_state::WorkflowTrigger,
     workspace_id: &otto_core::Id,
     input: &Value,

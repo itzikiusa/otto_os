@@ -78,10 +78,7 @@ async fn setup_ctx() -> (Round5Ctx, AuthUser, Id) {
         .connect_with(opts)
         .await
         .unwrap();
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&raw_pool)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&raw_pool).await.unwrap();
     let pool: DbPool = raw_pool.into();
     let uid = new_id();
     let wid = new_id();
@@ -146,9 +143,7 @@ fn init_repo_at(dir: &FsPath) {
 #[tokio::test]
 async fn detect_and_register_repo_reject_broad_roots_and_accept_nested_subrepo() {
     let (ctx, user, ws) = setup_ctx().await;
-    let app = router::<Round5Ctx>()
-        .with_state(ctx.clone())
-        .layer(Extension(user));
+    let app = router(Arc::new(ctx.clone())).layer(Extension(user));
 
     for broad in ["/tmp", "~", "/"] {
         let resp = app
@@ -228,7 +223,7 @@ async fn status_fresh_query_bypasses_memo_immediately() {
     git_sh(&repo_dir, &["add", "tracked.txt"]);
     git_sh(&repo_dir, &["commit", "-q", "-m", "init"]);
 
-    let app = router::<Round5Ctx>().with_state(ctx).layer(Extension(user));
+    let app = router(Arc::new(ctx)).layer(Extension(user));
 
     let reg = app
         .clone()
@@ -316,7 +311,7 @@ async fn repo_file_reads_exact_head_blob_crlf_rename_binary_untracked_and_unborn
     let repo_dir = tmp.path().canonicalize().unwrap();
     init_repo_at(&repo_dir);
 
-    let app = router::<Round5Ctx>().with_state(ctx).layer(Extension(user));
+    let app = router(Arc::new(ctx)).layer(Extension(user));
 
     let reg = app
         .clone()

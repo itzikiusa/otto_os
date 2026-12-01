@@ -2,6 +2,8 @@
 //! 3D job routes: Design feature gates from the path, then the production's
 //! workspace role (Viewer reads, Editor everything else).
 
+use std::sync::Arc;
+
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -20,34 +22,31 @@ struct ListQuery {
     workspace_id: Id,
 }
 
-pub fn router<S: MediaCtx>() -> Router<S> {
+pub fn router() -> Router<Arc<dyn MediaCtx>> {
     Router::new()
-        .route("/design/productions", get(list::<S>).post(create::<S>))
-        .route(
-            "/design/productions/{id}",
-            get(get_one::<S>).patch(patch::<S>),
-        )
-        .route("/design/productions/{id}/start", post(start::<S>))
-        .route("/design/productions/{id}/cancel", post(cancel::<S>))
-        .route("/design/productions/{id}/steer", post(steer::<S>))
-        .route("/design/productions/{id}/revert", post(revert::<S>))
-        .route("/design/productions/{id}/scene", post(rebuild_scene::<S>))
+        .route("/design/productions", get(list).post(create))
+        .route("/design/productions/{id}", get(get_one).patch(patch))
+        .route("/design/productions/{id}/start", post(start))
+        .route("/design/productions/{id}/cancel", post(cancel))
+        .route("/design/productions/{id}/steer", post(steer))
+        .route("/design/productions/{id}/revert", post(revert))
+        .route("/design/productions/{id}/scene", post(rebuild_scene))
         .route(
             "/design/productions/{id}/items/{item_id}/preview",
-            get(preview::<S>),
+            get(preview),
         )
         .route(
             "/design/productions/{id}/items/{item_id}/redraw",
-            post(redraw::<S>),
+            post(redraw),
         )
-        .route("/design/creations", get(creations::<S>))
+        .route("/design/creations", get(creations))
 }
 
 /// Everything made in Create across every workspace the caller is a Viewer
 /// of (Create is not workspace-scoped for a person; each piece still lives
 /// in the workspace it was made in).
-async fn creations<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn creations(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Response> {
     let mut seen = Vec::new();
@@ -61,14 +60,14 @@ async fn creations<S: MediaCtx>(
 }
 
 /// The production's workspace role check; returns the user for the call.
-async fn gate<S: MediaCtx>(ctx: &S, user: &User, id: &str, min: WorkspaceRole) -> ApiResult<()> {
+async fn gate(ctx: &dyn MediaCtx, user: &User, id: &str, min: WorkspaceRole) -> ApiResult<()> {
     let p = ctx.media().store().require_production(id).await?;
     ctx.roles().check(user, &p.workspace_id, min).await?;
     Ok(())
 }
 
-async fn create<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn create(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<CreateProductionReq>,
 ) -> ApiResult<Response> {
@@ -88,8 +87,8 @@ async fn create<S: MediaCtx>(
     Ok((StatusCode::CREATED, Json(p)).into_response())
 }
 
-async fn list<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn list(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Response> {
@@ -101,8 +100,8 @@ async fn list<S: MediaCtx>(
     Ok(Json(list).into_response())
 }
 
-async fn get_one<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn get_one(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
@@ -111,8 +110,8 @@ async fn get_one<S: MediaCtx>(
 }
 
 /// An item's picture (404 while it has none); `?rev=` only busts caches.
-async fn preview<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn preview(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, item_id)): Path<(Id, String)>,
 ) -> ApiResult<Response> {
@@ -127,8 +126,8 @@ async fn preview<S: MediaCtx>(
 }
 
 /// "Not this one": the piece is drawn again (another seed), at its turn.
-async fn redraw<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn redraw(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, item_id)): Path<(Id, String)>,
 ) -> ApiResult<Response> {
@@ -136,8 +135,8 @@ async fn redraw<S: MediaCtx>(
     Ok(Json(ctx.media().redraw_item(&id, &item_id).await?).into_response())
 }
 
-async fn patch<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn patch(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<PatchProductionReq>,
@@ -146,8 +145,8 @@ async fn patch<S: MediaCtx>(
     Ok(Json(ctx.media().patch_production(&id, req).await?).into_response())
 }
 
-async fn start<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn start(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
@@ -156,8 +155,8 @@ async fn start<S: MediaCtx>(
 }
 
 /// The scene written again from what is made, with the current builder.
-async fn rebuild_scene<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn rebuild_scene(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
@@ -165,8 +164,8 @@ async fn rebuild_scene<S: MediaCtx>(
     Ok(Json(ctx.media().rebuild_scene(&id, &user.id).await?).into_response())
 }
 
-async fn cancel<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn cancel(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
@@ -174,8 +173,8 @@ async fn cancel<S: MediaCtx>(
     Ok(Json(ctx.media().cancel_production(&id).await?).into_response())
 }
 
-async fn steer<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn steer(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<SteerReq>,
@@ -194,8 +193,8 @@ async fn steer<S: MediaCtx>(
     .into_response())
 }
 
-async fn revert<S: MediaCtx>(
-    State(ctx): State<S>,
+async fn revert(
+    State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<RevertReq>,

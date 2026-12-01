@@ -16,7 +16,7 @@ use otto_core::{
 };
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -96,8 +96,8 @@ impl Transfers {
     }
 }
 
-async fn authorize_transfer<S: ConnectionsCtx>(
-    ctx: &S,
+async fn authorize_transfer(
+    ctx: &dyn ConnectionsCtx,
     actor: &Id,
     id: &Id,
     params: &serde_json::Value,
@@ -127,8 +127,8 @@ async fn authorize_transfer<S: ConnectionsCtx>(
     Ok(())
 }
 
-pub(crate) async fn list<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+pub(crate) async fn list(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> Result<Json<Vec<SftpTransfer>>, ApiErr> {
@@ -151,8 +151,8 @@ pub(crate) async fn list<S: ConnectionsCtx>(
     }
     Ok(Json(visible))
 }
-pub(crate) async fn cancel<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+pub(crate) async fn cancel(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, transfer)): Path<(Id, Id)>,
 ) -> Result<StatusCode, ApiErr> {
@@ -164,8 +164,8 @@ pub(crate) async fn cancel<S: ConnectionsCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(crate) async fn start<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+pub(crate) async fn start(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<SftpTransferReq>,
@@ -419,7 +419,6 @@ mod transport_tests {
     };
     use otto_state::{ConnectionSectionsRepo, ConnectionsRepo, DbPool};
     use std::path::PathBuf;
-    use std::sync::Arc;
     struct Secrets;
     impl otto_core::secrets::SecretStore for Secrets {
         fn put(&self, _: &str, _: &str) -> Result<()> {
@@ -539,10 +538,7 @@ for line in sys.stdin:
                     .await
                     .unwrap(),
             );
-            sqlx::migrate!("../otto-state/migrations")
-                .run(&pool)
-                .await
-                .unwrap();
+            otto_state::migrator().run(&pool).await.unwrap();
             let id = otto_core::new_id();
             sqlx::query("INSERT INTO users(id,username,password_hash,display_name,is_root,disabled,created_at) VALUES(?,?, 'hash','Fixture',1,0,strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
                 .bind(&id).bind(&id).execute(&pool).await.unwrap();
@@ -593,7 +589,7 @@ for line in sys.stdin:
             timeout: u64,
         ) -> SftpTransfer {
             let (status, Json(job)) = start(
-                State(self.ctx.clone()),
+                State(Arc::new(self.ctx.clone()) as Arc<dyn ConnectionsCtx>),
                 Extension(AuthUser(self.user.clone())),
                 Path(self.connection.id.clone()),
                 Json(SftpTransferReq {
@@ -629,7 +625,7 @@ for line in sys.stdin:
             tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
                     let Json(jobs) = list(
-                        State(self.ctx.clone()),
+                        State(Arc::new(self.ctx.clone()) as Arc<dyn ConnectionsCtx>),
                         Extension(AuthUser(self.user.clone())),
                         Path(self.connection.id.clone()),
                     )
@@ -681,7 +677,7 @@ for line in sys.stdin:
             .unwrap();
         let planted = fixture.root.join("planted.zshenv");
         let err = start(
-            State(fixture.ctx.clone()),
+            State(Arc::new(fixture.ctx.clone()) as Arc<dyn ConnectionsCtx>),
             Extension(AuthUser(editor.clone())),
             Path(fixture.connection.id.clone()),
             Json(SftpTransferReq {
@@ -853,7 +849,7 @@ for line in sys.stdin:
         let job = fixture.start("upload", "small", "slowpublish", 15).await;
         fixture.wait(&job.id, |j| j.status == "finalizing").await;
         cancel(
-            State(fixture.ctx.clone()),
+            State(Arc::new(fixture.ctx.clone()) as Arc<dyn ConnectionsCtx>),
             Extension(AuthUser(fixture.user.clone())),
             Path((fixture.connection.id.clone(), job.id.clone())),
         )
@@ -875,7 +871,7 @@ for line in sys.stdin:
         let cancelled = fixture.start("download", "large", "cancelled", 15).await;
         fixture.wait(&cancelled.id, |j| j.bytes > 0).await;
         cancel(
-            State(fixture.ctx.clone()),
+            State(Arc::new(fixture.ctx.clone()) as Arc<dyn ConnectionsCtx>),
             Extension(AuthUser(fixture.user.clone())),
             Path((fixture.connection.id.clone(), cancelled.id.clone())),
         )

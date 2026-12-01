@@ -309,7 +309,7 @@ fn spawn_handover_worker(
     mut delivery: Delivery,
     claim: DeliveryClaim,
 ) {
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let _claim = claim;
         let brief = match &params.brief {
             Some(b) => b.trim().to_string(),

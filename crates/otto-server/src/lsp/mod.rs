@@ -19,7 +19,6 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use otto_core::api::{CreateSessionReq, Problem};
 use otto_core::auth::TokenAuthenticator;
@@ -35,6 +34,7 @@ use otto_ide::lsp_host::ws_bridge::{
 
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, post, FastRouter};
 use crate::state::ServerCtx;
 
 /// `GET /api/v1/lsp/capabilities` — available to any authenticated user
@@ -79,7 +79,7 @@ async fn install_servers(
     let manager = Arc::clone(&ctx.manager);
     let session_id = session.id.clone();
     let ide_plugins = ctx.ide.plugins.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let _ = &ide_plugins;
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         if let Err(e) = manager
@@ -269,16 +269,17 @@ async fn serve_lsp(mut socket: WebSocket, pool: Arc<pool::LspPool>, prepared: Pr
 
 /// API routes (mounted under `/api/v1` with bearer auth): capabilities + install.
 pub fn api_router() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/lsp/capabilities", get(capabilities))
         .route("/workspaces/{id}/lsp/install", post(install_servers))
+        .into_router()
 }
 
 /// Root-level WS router (self-authenticates via the `otto-bearer` subprotocol).
 pub fn ws_router(authenticator: Arc<dyn TokenAuthenticator>, ctx: ServerCtx) -> Router {
     let pool = Arc::clone(&ctx.ide.lsp_pool);
     Router::new()
-        .route("/ws/lsp", get(lsp_ws))
+        .route("/ws/lsp", axum::routing::get(lsp_ws))
         .with_state(LspWsState {
             auth: authenticator,
             ctx,

@@ -50,7 +50,7 @@ pub use install::{InstallJob, InstallState, Tool, ToolStatus};
 pub use resources::{Health, K8sRow, Kind, NodeRow};
 
 /// Server-side context required by the Kubernetes routes.
-pub trait K8sCtx: Clone + Send + Sync + 'static {
+pub trait K8sCtx: Send + Sync + 'static {
     fn pool(&self) -> DbPool;
     fn secrets(&self) -> &Arc<dyn SecretStore>;
     fn events(&self) -> &broadcast::Sender<Event>;
@@ -62,6 +62,27 @@ pub trait K8sCtx: Clone + Send + Sync + 'static {
     /// Time-series store for the monitoring module (`None` = the daemon has
     /// no usage engine; monitoring cannot be enabled).
     fn monitor_sink(&self) -> Option<Arc<dyn MonitorSink>>;
+}
+
+impl K8sCtx for Arc<dyn K8sCtx> {
+    fn pool(&self) -> DbPool {
+        (**self).pool()
+    }
+    fn secrets(&self) -> &Arc<dyn SecretStore> {
+        (**self).secrets()
+    }
+    fn events(&self) -> &broadcast::Sender<Event> {
+        (**self).events()
+    }
+    fn data_dir(&self) -> &std::path::Path {
+        (**self).data_dir()
+    }
+    fn spawner(&self) -> &Arc<dyn Spawner> {
+        (**self).spawner()
+    }
+    fn monitor_sink(&self) -> Option<Arc<dyn MonitorSink>> {
+        (**self).monitor_sink()
+    }
 }
 
 /// Boxed `Send` future used by the object-safe [`MonitorSink`].
@@ -85,6 +106,6 @@ pub trait MonitorSink: Send + Sync {
 }
 
 /// All `/k8s/*` routes (handler-relative templates; nested under `/api/v1`).
-pub fn api_router<S: K8sCtx>() -> Router<S> {
-    http::api_router::<S>()
+pub fn api_router(ctx: Arc<dyn K8sCtx>) -> Router {
+    http::api_router(ctx)
 }

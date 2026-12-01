@@ -7,16 +7,15 @@
 //!   (pool, event bus, session manager, memory, MCP approvals, …);
 //! * **hooks** — daemon-owned helpers that belong to other subsystems
 //!   (session driving / retries, report delivery, run notices, transcript
-//!   resolution, cadence maths). They are thin delegations in the server; the
-//!   pure ones are associated functions so unit tests can call them through
-//!   the real implementation without building a context.
+//!   resolution). They are thin delegations in the server; every method takes
+//!   `&self` so [`AssistantCtx`] is dyn-compatible and the engine compiles once
+//!   inside `otto-assistant`.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use otto_core::agent_runtime::RuntimeSession;
 use otto_core::cancel_signal::CancelSignal;
 use otto_core::domain::Session;
@@ -75,7 +74,10 @@ pub struct RunFailureNotice {
 }
 
 /// Server-side context required by the Assistant + Personal Agents engines.
-pub trait AssistantCtx: Clone + Send + Sync + 'static {
+pub trait AssistantCtx: Send + Sync + 'static {
+    /// Clone this context into a type-erased `'static` handle (for spawned tasks).
+    fn clone_arc(&self) -> Arc<dyn AssistantCtx>;
+
     // ---- handles -----------------------------------------------------------
     fn pool(&self) -> &DbPool;
     fn events(&self) -> &broadcast::Sender<Event>;
@@ -126,12 +128,6 @@ pub trait AssistantCtx: Clone + Send + Sync + 'static {
         session: &'a Session,
     ) -> BoxFut<'a, Option<(otto_transcript::Provider, PathBuf)>>;
 
-    /// Run blocking work on the measured blocking pool (`offload::blocking`).
-    fn blocking<T, F>(f: F) -> impl Future<Output = T> + Send
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static;
-
     // ---- report delivery + notices ----------------------------------------
     /// Deliver a report to `destination` (`report_delivery::deliver_destination`).
     #[allow(clippy::too_many_arguments)]
@@ -148,41 +144,111 @@ pub trait AssistantCtx: Clone + Send + Sync + 'static {
     /// Post a failure notice once per streak (`run_notices::notify_failure`).
     fn notify_run_failure(&self, notice: RunFailureNotice) -> BoxFut<'_, ()>;
     /// `run_notices::streak_key`.
-    fn run_streak_key(kind: &str, id: &str) -> String;
+    fn run_streak_key(&self, kind: &str, id: &str) -> String;
     /// `run_notices::clear_streak`.
-    fn clear_run_streak(key: &str);
+    fn clear_run_streak(&self, key: &str);
     /// `report_delivery::extract_summary`.
-    fn extract_summary(report: &str) -> String;
+    fn extract_summary(&self, report: &str) -> String;
     /// `report_delivery::report_hash`.
-    fn report_hash(report: &str) -> String;
+    fn report_hash(&self, report: &str) -> String;
     /// `report_delivery::report_hash_matches` (a stored hash may be legacy).
-    fn report_hash_matches(stored: &str, report: &str) -> bool;
+    fn report_hash_matches(&self, stored: &str, report: &str) -> bool;
     /// `report_delivery::augment_report_prompt`: append the "write your
     /// report to FILE" contract.
-    fn augment_report_prompt(base: &str, out_path: &str) -> String;
+    fn augment_report_prompt(&self, base: &str, out_path: &str) -> String;
     /// `report_delivery::write_report`.
-    fn write_report<'a>(abs: &'a Path, report: &'a str) -> BoxFut<'a, Result<()>>;
+    fn write_report<'a>(&'a self, abs: &'a Path, report: &'a str) -> BoxFut<'a, Result<()>>;
+}
 
-    // ---- cadence (pure; `tz` is the IANA name, `cadence::task_tz` applied) --
-    fn cadence_validate(spec: &Value) -> Result<()>;
-    fn cadence_once_at(spec: &Value, tz: &str) -> Option<DateTime<Utc>>;
-    fn cadence_is_due(
-        spec: &Value,
-        last_run: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
-        tz: &str,
-    ) -> bool;
-    fn cadence_is_due_since(
-        spec: &Value,
-        last_run: Option<DateTime<Utc>>,
-        created: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
-        tz: &str,
-    ) -> bool;
-    fn cadence_effective_cursor(
-        spec: &Value,
-        last_run: Option<DateTime<Utc>>,
-        armed: Option<DateTime<Utc>>,
-    ) -> Option<DateTime<Utc>>;
-    fn cadence_next_run(spec: &Value, from: DateTime<Utc>, tz: &str) -> Option<DateTime<Utc>>;
+impl AssistantCtx for Arc<dyn AssistantCtx> {
+    fn clone_arc(&self) -> Arc<dyn AssistantCtx> {
+        Arc::clone(self)
+    }
+    fn pool(&self) -> &DbPool {
+        self.as_ref().pool()
+    }
+    fn events(&self) -> &broadcast::Sender<Event> {
+        self.as_ref().events()
+    }
+    fn data_dir(&self) -> &Path {
+        self.as_ref().data_dir()
+    }
+    fn manager(&self) -> &Arc<otto_sessions::SessionManager> {
+        self.as_ref().manager()
+    }
+    fn workspaces(&self) -> &WorkspacesRepo {
+        self.as_ref().workspaces()
+    }
+    fn mcp(&self) -> &Arc<otto_mcp::McpService> {
+        self.as_ref().mcp()
+    }
+    fn orchestrator(&self) -> &Arc<otto_orchestrator::Orchestrator> {
+        self.as_ref().orchestrator()
+    }
+    fn context_library(&self) -> &otto_context::Library {
+        self.as_ref().context_library()
+    }
+    fn memory(&self) -> &Arc<otto_memory::MemoryService> {
+        self.as_ref().memory()
+    }
+    fn roles(&self) -> &Arc<dyn otto_core::auth::RoleChecker> {
+        self.as_ref().roles()
+    }
+    fn agent_runtime(&self) -> &otto_agent_protocol::AgentRuntime {
+        self.as_ref().agent_runtime()
+    }
+    fn reopen_thread<'a>(&'a self, id: &'a Id) -> BoxFut<'a, Result<RuntimeSession>> {
+        self.as_ref().reopen_thread(id)
+    }
+    fn thread_notice<'a>(&'a self, id: &'a Id, message: &'a str) -> BoxFut<'a, Result<()>> {
+        self.as_ref().thread_notice(id, message)
+    }
+    fn create_notice(&self, notice: otto_state::NewNotice) -> BoxFut<'_, Result<()>> {
+        self.as_ref().create_notice(notice)
+    }
+    fn submit_prompt<'a>(&'a self, sid: &'a Id, prompt: &'a str) -> BoxFut<'a, bool> {
+        self.as_ref().submit_prompt(sid, prompt)
+    }
+    fn session_transcript<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> BoxFut<'a, Option<(otto_transcript::Provider, PathBuf)>> {
+        self.as_ref().session_transcript(session)
+    }
+    fn deliver_destination<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        owner: Option<&'a str>,
+        name: &'a str,
+        destination: &'a Value,
+        summary: &'a str,
+        report: &'a str,
+    ) -> BoxFut<'a, (bool, Option<String>)> {
+        self.as_ref()
+            .deliver_destination(workspace_id, owner, name, destination, summary, report)
+    }
+    fn notify_run_failure(&self, notice: RunFailureNotice) -> BoxFut<'_, ()> {
+        self.as_ref().notify_run_failure(notice)
+    }
+    fn run_streak_key(&self, kind: &str, id: &str) -> String {
+        self.as_ref().run_streak_key(kind, id)
+    }
+    fn clear_run_streak(&self, key: &str) {
+        self.as_ref().clear_run_streak(key)
+    }
+    fn extract_summary(&self, report: &str) -> String {
+        self.as_ref().extract_summary(report)
+    }
+    fn report_hash(&self, report: &str) -> String {
+        self.as_ref().report_hash(report)
+    }
+    fn report_hash_matches(&self, stored: &str, report: &str) -> bool {
+        self.as_ref().report_hash_matches(stored, report)
+    }
+    fn augment_report_prompt(&self, base: &str, out_path: &str) -> String {
+        self.as_ref().augment_report_prompt(base, out_path)
+    }
+    fn write_report<'a>(&'a self, abs: &'a Path, report: &'a str) -> BoxFut<'a, Result<()>> {
+        self.as_ref().write_report(abs, report)
+    }
 }

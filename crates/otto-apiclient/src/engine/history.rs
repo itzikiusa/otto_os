@@ -45,8 +45,8 @@ pub async fn storage_gauge(repo: &ApiClientRepo, wid: &Id) -> EngineResult<ApiCl
 
 /// Insert a history row best-effort, stamp its source metadata, then notify
 /// workspace clients. A failed insert emits no event.
-pub(crate) async fn record_history<C: ApiClientCtx>(
-    ctx: &C,
+pub(crate) async fn record_history(
+    ctx: &dyn ApiClientCtx,
     repo: &ApiClientRepo,
     mut history: NewApiHistory,
     source: &Value,
@@ -96,7 +96,7 @@ pub(crate) const PRUNE_MIN_INTERVAL: Duration = Duration::from_secs(30);
 /// Run the workspace's history retention in the background, throttled to one
 /// pass per [`PRUNE_MIN_INTERVAL`]. Best-effort, like the inline prune it
 /// replaced.
-pub(crate) fn schedule_history_prune<C: ApiClientCtx>(ctx: &C, repo: &ApiClientRepo, wid: &Id) {
+pub(crate) fn schedule_history_prune(ctx: &dyn ApiClientCtx, repo: &ApiClientRepo, wid: &Id) {
     static LAST: OnceLock<StdMutex<HashMap<Id, Instant>>> = OnceLock::new();
     {
         let mut last = LAST
@@ -111,9 +111,9 @@ pub(crate) fn schedule_history_prune<C: ApiClientCtx>(ctx: &C, repo: &ApiClientR
         }
         last.insert(wid.clone(), Instant::now());
     }
-    let (ctx, repo, wid) = (ctx.clone(), repo.clone(), wid.clone());
+    let (ctx, repo, wid) = (ctx.clone_arc(), repo.clone(), wid.clone());
     tokio::spawn(async move {
-        let (max_rows, max_days) = history_retention(&ctx, &wid).await;
+        let (max_rows, max_days) = history_retention(ctx.as_ref(), &wid).await;
         if (max_rows > 0 || max_days > 0)
             && repo
                 .prune_history(&wid, max_rows, max_days)
@@ -195,7 +195,7 @@ pub(crate) const HISTORY_BODY_MAX: usize = 64 * 1024;
 /// `settings.api_client.history_max_rows` / `history_max_days` (non-negative
 /// integers; `0` disables that limit), defaulting to
 /// [`HISTORY_KEEP_ROWS_DEFAULT`] / [`HISTORY_KEEP_DAYS_DEFAULT`].
-pub async fn history_retention<C: ApiClientCtx>(ctx: &C, wid: &Id) -> (i64, i64) {
+pub async fn history_retention(ctx: &dyn ApiClientCtx, wid: &Id) -> (i64, i64) {
     retention_from_settings(ctx.workspace_settings(wid).await.as_ref())
 }
 

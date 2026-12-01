@@ -80,10 +80,7 @@ async fn boot() -> Daemon {
         .connect_with(opts)
         .await
         .unwrap();
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&raw)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&raw).await.unwrap();
     let pool: DbPool = raw.into();
     let now = Utc::now().to_rfc3339();
     for (id, root) in [("root", "1"), ("vera", "0")] {

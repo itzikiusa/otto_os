@@ -328,22 +328,23 @@ pub struct DesignLearnExtractResp {
 /// The design-assist routes (paths relative to `/api/v1`). The artifact path
 /// segment is `{id}` — the same name `otto_design::router` uses, so the two
 /// routers merge without a matchit conflict.
-pub fn routes<C: DesignAssistCtx>() -> Router<C> {
+pub fn routes(ctx: Arc<dyn DesignAssistCtx>) -> Router {
     Router::new()
         .route(
             "/design/artifacts/{id}/assist",
-            get(list_turns::<C>).post(start_assist::<C>),
+            get(list_turns).post(start_assist),
         )
         .route(
             "/design/artifacts/{id}/variants",
-            get(list_variant_runs::<C>).post(start_variants::<C>),
+            get(list_variant_runs).post(start_variants),
         )
         .route(
             "/design/artifacts/{id}/variants/{version}/accept",
-            post(accept_variant::<C>),
+            post(accept_variant),
         )
-        .route("/design/learned", get(get_learned::<C>))
-        .route("/design/learned/extract", post(extract_learned::<C>))
+        .route("/design/learned", get(get_learned))
+        .route("/design/learned/extract", post(extract_learned))
+        .with_state(ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -1180,14 +1181,14 @@ struct Assembled {
 }
 
 /// Caches "may this user view workspace X" for one request.
-struct ViewCheck<'a, C> {
-    ctx: &'a C,
+struct ViewCheck<'a> {
+    ctx: &'a dyn DesignAssistCtx,
     user: &'a User,
     cache: HashMap<Id, bool>,
 }
 
-impl<'a, C: DesignAssistCtx> ViewCheck<'a, C> {
-    fn new(ctx: &'a C, user: &'a User) -> Self {
+impl<'a> ViewCheck<'a> {
+    fn new(ctx: &'a dyn DesignAssistCtx, user: &'a User) -> Self {
         Self {
             ctx,
             user,
@@ -1286,8 +1287,8 @@ fn is_png_file(p: &FsPath) -> bool {
 /// state). Explicit references that don't exist / aren't visible are errors;
 /// everything else degrades to "none".
 #[allow(clippy::too_many_arguments)]
-async fn assemble<C: DesignAssistCtx>(
-    ctx: &C,
+async fn assemble(
+    ctx: &dyn DesignAssistCtx,
     svc: &DesignService,
     user: &User,
     a: &DesignArtifact,
@@ -1823,8 +1824,8 @@ fn clean_selection(sel: Option<Value>) -> Result<Option<Value>, Error> {
     }
 }
 
-async fn pick_provider<C: DesignAssistCtx>(
-    ctx: &C,
+async fn pick_provider(
+    ctx: &dyn DesignAssistCtx,
     ws: &Workspace,
     requested: Option<&str>,
 ) -> String {
@@ -1832,8 +1833,8 @@ async fn pick_provider<C: DesignAssistCtx>(
         .await
 }
 
-async fn load_editable<C: DesignAssistCtx>(
-    ctx: &C,
+async fn load_editable(
+    ctx: &dyn DesignAssistCtx,
     svc: &DesignService,
     user: &User,
     id: &str,
@@ -1847,8 +1848,8 @@ async fn load_editable<C: DesignAssistCtx>(
 /// [`load_editable`] at Editor for a turn / variants run / accept: a mirrored
 /// Canvas scene or story attachment is refused with 409 `mirrored` until a
 /// person adopts it (the source would overwrite the agent's work otherwise).
-async fn load_writable<C: DesignAssistCtx>(
-    ctx: &C,
+async fn load_writable(
+    ctx: &dyn DesignAssistCtx,
     svc: &DesignService,
     user: &User,
     id: &str,
@@ -1898,9 +1899,9 @@ fn new_turn(
 /// artifact's working copy. Answers 202 once the session is live (or after
 /// `READY_WAIT`); completion arrives as `design_assist_updated` (+ the usual
 /// `design_artifact_updated` for a committed version).
-pub async fn start_assist<C: DesignAssistCtx>(
+pub async fn start_assist(
     Path(id): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn DesignAssistCtx>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<DesignAssistReq>,
 ) -> ApiResult<(StatusCode, Json<DesignAssistTurn>)> {
@@ -1908,7 +1909,7 @@ pub async fn start_assist<C: DesignAssistCtx>(
     let mode = Mode::parse(req.mode.as_deref())?;
     let selection = clean_selection(req.selection)?;
     let svc = ctx.design();
-    let a = load_writable(&ctx, &svc, &user, &id).await?;
+    let a = load_writable(ctx.as_ref(), &svc, &user, &id).await?;
     let (head, base_doc) = svc.head_content(&a).await?;
     let adapter = adapter_for(&a.format, &base_doc)?;
     let work_file = svc.work_file(&a).ok_or_else(|| {
@@ -1926,10 +1927,10 @@ pub async fn start_assist<C: DesignAssistCtx>(
     let guard = try_busy(&a.id, format!("turn:{turn_id}"))?;
 
     let ws = ctx.workspaces().get(&a.workspace_id).await?;
-    let provider = pick_provider(&ctx, &ws, req.provider.as_deref()).await;
+    let provider = pick_provider(ctx.as_ref(), &ws, req.provider.as_deref()).await;
     let existing = stored_session(&a.meta, &provider);
     let ctxin = assemble(
-        &ctx,
+        ctx.as_ref(),
         &svc,
         &user,
         &a,
@@ -2014,22 +2015,22 @@ pub async fn start_assist<C: DesignAssistCtx>(
 }
 
 /// `GET /design/artifacts/{id}/assist` — recent turns (in memory; newest first).
-pub async fn list_turns<C: DesignAssistCtx>(
+pub async fn list_turns(
     Path(id): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn DesignAssistCtx>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<DesignAssistTurn>>> {
     let svc = ctx.design();
-    let a = load_editable(&ctx, &svc, &user, &id, WorkspaceRole::Viewer).await?;
+    let a = load_editable(ctx.as_ref(), &svc, &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(turns_for(&a.id)))
 }
 
 /// `POST /design/artifacts/{id}/variants` — n (≤ 4) parallel fresh turns, each
 /// committed on `variant/<run>/<k>` (head untouched). `design_variants_ready`
 /// fires once every turn finished.
-pub async fn start_variants<C: DesignAssistCtx>(
+pub async fn start_variants(
     Path(id): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn DesignAssistCtx>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<DesignVariantsReq>,
 ) -> ApiResult<(StatusCode, Json<DesignVariantRun>)> {
@@ -2043,15 +2044,15 @@ pub async fn start_variants<C: DesignAssistCtx>(
     }
     let selection = clean_selection(req.selection)?;
     let svc = ctx.design();
-    let a = load_writable(&ctx, &svc, &user, &id).await?;
+    let a = load_writable(ctx.as_ref(), &svc, &user, &id).await?;
     let (head, base_doc) = svc.head_content(&a).await?;
     let adapter = adapter_for(&a.format, &base_doc)?;
     let run_id = new_id();
     let guard = try_busy(&a.id, format!("variants:{run_id}"))?;
     let ws = ctx.workspaces().get(&a.workspace_id).await?;
-    let default_provider = pick_provider(&ctx, &ws, req.provider.as_deref()).await;
+    let default_provider = pick_provider(ctx.as_ref(), &ws, req.provider.as_deref()).await;
     let ctxin = assemble(
-        &ctx,
+        ctx.as_ref(),
         &svc,
         &user,
         &a,
@@ -2088,7 +2089,7 @@ pub async fn start_variants<C: DesignAssistCtx>(
             default_provider.clone()
         } else {
             pick_provider(
-                &ctx,
+                ctx.as_ref(),
                 &ws,
                 Some(req.providers[(k - 1) % req.providers.len()].as_str()),
             )
@@ -2207,13 +2208,13 @@ pub async fn start_variants<C: DesignAssistCtx>(
 
 /// `GET /design/artifacts/{id}/variants` — the artifact's variant runs,
 /// newest first (≤ 10): persisted versions + live turn states.
-pub async fn list_variant_runs<C: DesignAssistCtx>(
+pub async fn list_variant_runs(
     Path(id): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn DesignAssistCtx>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<DesignVariantRun>>> {
     let svc = ctx.design();
-    let a = load_editable(&ctx, &svc, &user, &id, WorkspaceRole::Viewer).await?;
+    let a = load_editable(ctx.as_ref(), &svc, &user, &id, WorkspaceRole::Viewer).await?;
     let versions = svc
         .store()
         .versions_on_branch_prefix(&a.id, otto_design::variants::VARIANT_PREFIX)
@@ -2299,15 +2300,15 @@ pub async fn list_variant_runs<C: DesignAssistCtx>(
 /// `POST /design/artifacts/{id}/variants/{version}/accept` — fast-forward main
 /// to the variant, record `variant_accepted` / `variant_rejected`, then run a
 /// learning pass in the background (suggest-only).
-pub async fn accept_variant<C: DesignAssistCtx>(
+pub async fn accept_variant(
     Path((id, version)): Path<(Id, String)>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn DesignAssistCtx>>,
     CurrentUser(user): CurrentUser,
     body: Option<Json<AcceptVariantReq>>,
 ) -> ApiResult<Json<DesignVariantAcceptResp>> {
     let force = body.map(|Json(b)| b.force).unwrap_or(false);
     let svc = ctx.design();
-    let a = load_writable(&ctx, &svc, &user, &id).await?;
+    let a = load_writable(ctx.as_ref(), &svc, &user, &id).await?;
     if let Some(b) = busy_of(&a.id) {
         return Err(ApiError(Error::Conflict(format!(
             "an agent is still working on this artifact ({b}); accept once it finished"
@@ -2319,7 +2320,7 @@ pub async fn accept_variant<C: DesignAssistCtx>(
     let bg = ctx.clone();
     let ws = a.workspace_id.clone();
     tokio::spawn(async move {
-        if let Err(e) = run_learning_pass(&bg, &ws).await {
+        if let Err(e) = run_learning_pass(bg.as_ref(), &ws).await {
             tracing::warn!("design learning pass after a variant accept failed: {}", e);
         }
     });
@@ -2336,8 +2337,8 @@ pub async fn accept_variant<C: DesignAssistCtx>(
 // Learning v1
 // ---------------------------------------------------------------------------
 
-async fn workspace_candidates<C: DesignAssistCtx>(
-    ctx: &C,
+async fn workspace_candidates(
+    ctx: &dyn DesignAssistCtx,
     ws_id: &Id,
 ) -> Result<Vec<RuleCandidate>, Error> {
     let svc = ctx.design();
@@ -2356,8 +2357,8 @@ async fn workspace_candidates<C: DesignAssistCtx>(
 }
 
 /// Extract candidates and propose the ready ones (unless learning is `off`).
-async fn run_learning_pass<C: DesignAssistCtx>(
-    ctx: &C,
+async fn run_learning_pass(
+    ctx: &dyn DesignAssistCtx,
     ws_id: &Id,
 ) -> Result<(String, otto_improve::DesignLearnOutcome, Vec<RuleCandidate>), Error> {
     let ws = ctx.workspaces().get(ws_id).await?;
@@ -2409,12 +2410,12 @@ fn learned_edit(e: &otto_core::domain::ImprovementEdit) -> DesignLearnedEdit {
 
 /// `GET /design/learned?workspace_id=` — active rules (with evidence), the
 /// pending proposals, the decision history and the current candidates.
-pub async fn get_learned<C: DesignAssistCtx>(
-    State(ctx): State<C>,
+pub async fn get_learned(
+    State(ctx): State<Arc<dyn DesignAssistCtx>>,
     CurrentUser(user): CurrentUser,
     Query(q): Query<LearnedQuery>,
 ) -> ApiResult<Json<DesignLearnedResp>> {
-    require_ws_role(&ctx, &user, &q.workspace_id, WorkspaceRole::Viewer).await?;
+    require_ws_role(ctx.as_ref(), &user, &q.workspace_id, WorkspaceRole::Viewer).await?;
     let ws = ctx.workspaces().get(&q.workspace_id).await?;
     let engine = ctx.improve_engine();
     let path = engine.design_skill_path(&ws.id).await?;
@@ -2447,7 +2448,7 @@ pub async fn get_learned<C: DesignAssistCtx>(
         .take(50)
         .map(learned_edit)
         .collect();
-    let candidates = workspace_candidates(&ctx, &ws.id).await?;
+    let candidates = workspace_candidates(ctx.as_ref(), &ws.id).await?;
     Ok(Json(DesignLearnedResp {
         workspace_id: ws.id.clone(),
         mode: learning_mode(&ws.settings).to_string(),
@@ -2462,13 +2463,19 @@ pub async fn get_learned<C: DesignAssistCtx>(
 
 /// `POST /design/learned/extract {workspace_id}` — run the extractor now and
 /// propose the ready candidates as pending edits (suggest-only).
-pub async fn extract_learned<C: DesignAssistCtx>(
-    State(ctx): State<C>,
+pub async fn extract_learned(
+    State(ctx): State<Arc<dyn DesignAssistCtx>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<LearnExtractReq>,
 ) -> ApiResult<Json<DesignLearnExtractResp>> {
-    require_ws_role(&ctx, &user, &req.workspace_id, WorkspaceRole::Editor).await?;
-    let (mode, outcome, candidates) = run_learning_pass(&ctx, &req.workspace_id).await?;
+    require_ws_role(
+        ctx.as_ref(),
+        &user,
+        &req.workspace_id,
+        WorkspaceRole::Editor,
+    )
+    .await?;
+    let (mode, outcome, candidates) = run_learning_pass(ctx.as_ref(), &req.workspace_id).await?;
     Ok(Json(DesignLearnExtractResp {
         mode,
         run_id: outcome.run_id,

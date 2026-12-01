@@ -1,6 +1,8 @@
 //! HTTP handlers for LSP Intelligence (`/ide/lsp/*`), Local History (`/ide/history/*`),
 //! and `<15ms` `@` File Completion (`POST /ide/fs/complete`).
 
+use std::sync::Arc;
+
 use std::path::{Path as FsPath, PathBuf};
 
 use axum::extract::{Query, State};
@@ -25,8 +27,8 @@ use crate::IdeCtx;
 // Extended LSP & Fast Code Intelligence (`/ide/lsp/*`)
 // ---------------------------------------------------------------------------
 
-pub(super) async fn lsp_status<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn lsp_status(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<IdeLspStatusResp>> {
     let engine = ctx.ide().clone();
@@ -40,8 +42,8 @@ pub(super) async fn lsp_status<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-pub(super) async fn lsp_symbols<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn lsp_symbols(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeSymbolsReq>,
 ) -> ApiResult<Json<IdeSymbolsResp>> {
@@ -60,8 +62,8 @@ pub(super) async fn lsp_symbols<S: IdeCtx>(
     ))
 }
 
-pub(super) async fn lsp_definition<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn lsp_definition(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(mut req): Json<IdeReferencesReq>,
 ) -> ApiResult<Json<IdeReferencesResp>> {
@@ -75,8 +77,8 @@ pub(super) async fn lsp_definition<S: IdeCtx>(
     ))
 }
 
-pub(super) async fn lsp_implementation<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn lsp_implementation(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(mut req): Json<IdeReferencesReq>,
 ) -> ApiResult<Json<IdeReferencesResp>> {
@@ -90,8 +92,8 @@ pub(super) async fn lsp_implementation<S: IdeCtx>(
     ))
 }
 
-pub(super) async fn lsp_references<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn lsp_references(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(mut req): Json<IdeReferencesReq>,
 ) -> ApiResult<Json<IdeReferencesResp>> {
@@ -105,8 +107,8 @@ pub(super) async fn lsp_references<S: IdeCtx>(
     ))
 }
 
-pub(super) async fn lsp_rename<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn lsp_rename(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(mut req): Json<IdeRenameReq>,
 ) -> ApiResult<Json<IdeRenameResp>> {
@@ -123,8 +125,8 @@ pub(super) async fn lsp_rename<S: IdeCtx>(
     ))
 }
 
-pub(super) async fn lsp_format<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn lsp_format(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeFormatReq>,
 ) -> ApiResult<Json<IdeFormatResp>> {
@@ -133,8 +135,8 @@ pub(super) async fn lsp_format<S: IdeCtx>(
     ))
 }
 
-pub(super) async fn lsp_code_actions<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn lsp_code_actions(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeCodeActionsReq>,
 ) -> ApiResult<Json<IdeCodeActionsResp>> {
@@ -149,8 +151,8 @@ pub(super) async fn lsp_code_actions<S: IdeCtx>(
     ))
 }
 
-pub(super) async fn lsp_diagnostics<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn lsp_diagnostics(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(mut req): Json<IdeDiagnosticsReq>,
 ) -> ApiResult<Json<IdeDiagnosticsResp>> {
@@ -162,8 +164,8 @@ pub(super) async fn lsp_diagnostics<S: IdeCtx>(
     ))
 }
 
-pub(super) async fn lsp_hover<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn lsp_hover(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(mut req): Json<IdeHoverReq>,
 ) -> ApiResult<Json<IdeHoverResp>> {
@@ -191,8 +193,8 @@ fn push_canon_dir(out: &mut Vec<PathBuf>, raw: &str) {
     }
 }
 
-pub(super) async fn fs_complete<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn fs_complete(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeFsCompleteReq>,
 ) -> ApiResult<Json<IdeFsCompleteResp>> {
@@ -276,8 +278,8 @@ pub(super) async fn fs_complete<S: IdeCtx>(
 // Backend Local History & Deleted-File Recovery (`/ide/history/*`)
 // ---------------------------------------------------------------------------
 
-async fn authorize_history_root<S: IdeCtx>(
-    ctx: &S,
+async fn authorize_history_root(
+    ctx: &dyn IdeCtx,
     user: &User,
     raw_root: &str,
     write: bool,
@@ -303,8 +305,8 @@ async fn authorize_history_root<S: IdeCtx>(
     }
 }
 
-pub(super) async fn history_list<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn history_list(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<IdeHistoryListQuery>,
 ) -> ApiResult<Json<IdeHistoryListResp>> {
@@ -327,8 +329,8 @@ pub(super) async fn history_list<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-pub(super) async fn history_entry<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn history_entry(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<IdeHistoryEntryQuery>,
 ) -> ApiResult<Json<IdeHistoryEntryResp>> {
@@ -343,8 +345,8 @@ pub(super) async fn history_entry<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-pub(super) async fn history_restore<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn history_restore(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeHistoryRestoreReq>,
 ) -> ApiResult<Json<IdeHistoryRestoreResp>> {
@@ -367,8 +369,8 @@ pub(super) async fn history_restore<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-pub(super) async fn history_snapshot<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn history_snapshot(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeHistorySnapshotReq>,
 ) -> ApiResult<Json<IdeHistorySnapshotResp>> {

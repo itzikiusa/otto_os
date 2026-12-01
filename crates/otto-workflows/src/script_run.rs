@@ -41,6 +41,18 @@ pub async fn run(
     at: &ScriptRun<'_>,
     p: &Value,
 ) -> Result<(Value, Vec<String>), String> {
+    run_with_min_timeout(host, at, p, 10).await
+}
+
+/// Same as [`run`], with a caller-supplied lower bound for `timeout_s` so
+/// unit tests can exercise real process-group timeouts without waiting 10 s.
+#[doc(hidden)]
+pub async fn run_with_min_timeout(
+    host: &dyn ScriptHost,
+    at: &ScriptRun<'_>,
+    p: &Value,
+    min_timeout_s: u64,
+) -> Result<(Value, Vec<String>), String> {
     let env_files = at.files;
     let command = p
         .get("command")
@@ -54,7 +66,7 @@ pub async fn run(
         .get("timeout_s")
         .and_then(Value::as_u64)
         .unwrap_or(900)
-        .clamp(10, 7_200);
+        .clamp(min_timeout_s.max(1), 7_200);
     let ok_codes: Vec<i32> = p
         .get("ok_exit_codes")
         .and_then(Value::as_array)

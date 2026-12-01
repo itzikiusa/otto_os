@@ -43,10 +43,7 @@ async fn pool() -> DbPool {
         .connect_with(opts)
         .await
         .unwrap();
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&p)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&p).await.unwrap();
     p.into()
 }
 
@@ -516,9 +513,8 @@ async fn http_filters_servers_tools_configuration_and_guessed_actions() {
         secrets,
         roles: Arc::new(otto_rbac::RbacRoleChecker::new(pool)),
     };
-    let app = otto_mcp::api_router::<HttpCtx>()
-        .layer(axum::Extension(otto_core::auth::AuthUser(user)))
-        .with_state(ctx);
+    let app =
+        otto_mcp::api_router(Arc::new(ctx)).layer(axum::Extension(otto_core::auth::AuthUser(user)));
     for (method, path, expected) in [
         ("GET", format!("/workspaces/{ws}/mcp/servers"), 200),
         ("GET", format!("/mcp/servers/{}", visible.id), 200),
@@ -604,9 +600,8 @@ async fn delegated_configure_cannot_attach_or_repoint_native_mcp_credentials() {
         secrets,
         roles: Arc::new(otto_rbac::RbacRoleChecker::new(pool)),
     };
-    let app = otto_mcp::api_router::<HttpCtx>()
-        .layer(axum::Extension(otto_core::auth::AuthUser(user)))
-        .with_state(ctx);
+    let app =
+        otto_mcp::api_router(Arc::new(ctx)).layer(axum::Extension(otto_core::auth::AuthUser(user)));
     for (body, expected) in [
         (serde_json::json!({"command":"hidden-command"}), 403),
         (serde_json::json!({"env":{"AWS_PROFILE":"hidden"}}), 403),
@@ -794,9 +789,8 @@ async fn patching_secret_env_preserves_omitted_secret_headers() {
         secrets: secrets.clone(),
         roles: Arc::new(otto_rbac::RbacRoleChecker::new(pool)),
     };
-    let app = otto_mcp::api_router::<HttpCtx>()
-        .layer(axum::Extension(otto_core::auth::AuthUser(user)))
-        .with_state(context);
+    let app = otto_mcp::api_router(Arc::new(context))
+        .layer(axum::Extension(otto_core::auth::AuthUser(user)));
     for env in [serde_json::json!({"NEW":"new"}), serde_json::json!({})] {
         let response = app
             .clone()

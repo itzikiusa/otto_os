@@ -4,10 +4,7 @@
 //! overview — still decode into the frozen 0.6 types and keep the 0.6
 //! statuses, so a rolled-back binary reads, lists and cancels them.
 
-// Only the node and checkpoint types are needed here.
-#[allow(dead_code)]
-#[path = "fixtures/workflow_types_0_6.rs"]
-mod old;
+use crate::workflow_types_0_6 as old;
 
 use chrono::{TimeZone, Utc};
 use otto_core::agent_runtime::{Attention, AttentionKind, TranscriptDigest};

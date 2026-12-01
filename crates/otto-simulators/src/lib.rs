@@ -9,7 +9,7 @@
 //!   screenshots, app install/launch, logcat).
 //! - [`service`] — unified [`SimulatorsService`] with discovery caching and
 //!   per-device single-flight screenshot locking.
-//! - [`http`] — `/simulators/*` Axum REST router generic over [`SimulatorsCtx`].
+//! - [`http`] — `/simulators/*` Axum REST router backed by [`SimulatorsCtx`].
 //! - [`ws`] — live screencast + bidirectional input (`WS /ws/simulators/{id}/stream`)
 //!   and live log streaming (`WS /ws/simulators/{id}/logs`).
 
@@ -32,11 +32,11 @@ pub use service::SimulatorsService;
 pub use types::*;
 
 /// Server-side context required by the `/simulators/*` REST router.
-pub trait SimulatorsCtx: Clone + Send + Sync + 'static {
+pub trait SimulatorsCtx: Send + Sync + 'static {
     fn simulators(&self) -> &Arc<SimulatorsService>;
 }
 
 /// All `/simulators/*` REST routes (handler-relative; nested under `/api/v1`).
-pub fn api_router<S: SimulatorsCtx>() -> Router<S> {
-    http::api_router::<S>()
+pub fn api_router(ctx: Arc<dyn SimulatorsCtx>) -> Router {
+    http::api_router(ctx)
 }

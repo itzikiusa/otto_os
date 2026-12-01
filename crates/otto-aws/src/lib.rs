@@ -38,7 +38,7 @@ use otto_state::DbPool;
 use tokio::sync::broadcast;
 
 /// Server-side context required by the AWS routes.
-pub trait AwsCtx: Clone + Send + Sync + 'static {
+pub trait AwsCtx: Send + Sync + 'static {
     fn pool(&self) -> DbPool;
     fn secrets(&self) -> &Arc<dyn SecretStore>;
     fn events(&self) -> &broadcast::Sender<Event>;
@@ -54,9 +54,30 @@ pub trait AwsCtx: Clone + Send + Sync + 'static {
     }
 }
 
+impl AwsCtx for Arc<dyn AwsCtx> {
+    fn pool(&self) -> DbPool {
+        (**self).pool()
+    }
+    fn secrets(&self) -> &Arc<dyn SecretStore> {
+        (**self).secrets()
+    }
+    fn events(&self) -> &broadcast::Sender<Event> {
+        (**self).events()
+    }
+    fn data_dir(&self) -> &std::path::Path {
+        (**self).data_dir()
+    }
+    fn spawner(&self) -> &Arc<dyn Spawner> {
+        (**self).spawner()
+    }
+    fn aws_native(&self) -> native::Mode {
+        (**self).aws_native()
+    }
+}
+
 /// All `/aws/*` routes (handler-relative templates; nested under `/api/v1`).
-pub fn api_router<S: AwsCtx>() -> Router<S> {
-    http::api_router::<S>()
+pub fn api_router(ctx: Arc<dyn AwsCtx>) -> Router {
+    http::api_router(ctx)
 }
 
 pub use accounts::{

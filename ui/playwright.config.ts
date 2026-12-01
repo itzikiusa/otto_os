@@ -28,6 +28,9 @@ const MOBILE_IGNORE = /desktop-.*\.spec\.ts/;
 // fails on any skipped test or an `expected` count below GATE_MIN_EXPECTED
 // (scripts/e2e-flaky-check.mjs --gate).
 const GATE = process.env.OTTO_E2E_GATE === '1';
+// CI shards can serve a prebuilt `ui/dist` with `vite preview` instead of
+// cold-crawling thousands of source modules with `vite` dev server.
+const PREVIEW = process.env.OTTO_E2E_PREVIEW === '1';
 
 export default defineConfig({
   testDir: './e2e',
@@ -56,7 +59,9 @@ export default defineConfig({
     screenshot: 'only-on-failure',
   },
   webServer: {
-    command: `npm run dev -- --port ${PW_PORT} --strictPort`,
+    command: PREVIEW
+      ? `npx vite preview --port ${PW_PORT} --strictPort --host 127.0.0.1`
+      : `npm run dev -- --port ${PW_PORT} --strictPort`,
     url: UI,
     reuseExistingServer: !process.env.CI,
     timeout: 90_000,

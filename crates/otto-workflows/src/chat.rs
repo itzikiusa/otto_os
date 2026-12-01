@@ -798,11 +798,76 @@ fn with_origin_names(mut input: Value, names: otto_channels::slack_names::Origin
 }
 
 /// otto-server's implementation of the channel workflow trigger.
+///
+/// Thin generic wrapper around the non-generic [`ChatTrigger`] so the entire
+/// trigger implementation compiles once inside `otto-workflows` while existing
+/// `WorkflowChatTriggerImpl { ctx }` call sites stay unchanged.
 pub struct WorkflowChatTriggerImpl<C: WorkflowCtx> {
     pub ctx: C,
 }
 
-impl<C: WorkflowCtx> WorkflowChatTriggerImpl<C> {
+#[async_trait]
+impl<C: WorkflowCtx> WorkflowChatTrigger for WorkflowChatTriggerImpl<C> {
+    async fn try_start(
+        &self,
+        workspace_id: &str,
+        channel: &str,
+        chat: &str,
+        thread: Option<&str>,
+        user: &str,
+        user_name: Option<&str>,
+        text: &str,
+        attachments: &[InboundAttachment],
+    ) -> Option<WorkflowChatAck> {
+        ChatTrigger { ctx: &self.ctx }
+            .try_start(
+                workspace_id,
+                channel,
+                chat,
+                thread,
+                user,
+                user_name,
+                text,
+                attachments,
+            )
+            .await
+    }
+
+    async fn note_rejected_sender(
+        &self,
+        workspace_id: &str,
+        channel: &str,
+        chat: &str,
+        thread: Option<&str>,
+        user: &str,
+        text: &str,
+    ) {
+        crate::chat_rejected::note(&self.ctx, workspace_id, channel, chat, thread, user, text)
+            .await;
+    }
+
+    async fn try_control(
+        &self,
+        workspace_id: &str,
+        channel: &str,
+        chat: &str,
+        thread: Option<&str>,
+        _user: &str,
+        text: &str,
+        _attachments: &[InboundAttachment],
+    ) -> Option<WorkflowChatAck> {
+        ChatTrigger { ctx: &self.ctx }
+            .try_control(workspace_id, channel, chat, thread, text)
+            .await
+    }
+}
+
+/// Non-generic chat-trigger engine behind `&dyn WorkflowCtx`.
+struct ChatTrigger<'a> {
+    ctx: &'a dyn WorkflowCtx,
+}
+
+impl ChatTrigger<'_> {
     /// Shared run-start body for all three resolution paths: create the run
     /// row, spawn the workflow engine in the background, and build the ack.
     /// `goals` / `notes` go into the ack (see [`ack_reply`]). `channel`/`chat`
@@ -1012,10 +1077,8 @@ impl<C: WorkflowCtx> WorkflowChatTriggerImpl<C> {
             .ok()??;
         repo.get_run(&id).await.ok()
     }
-}
 
-#[async_trait]
-impl<C: WorkflowCtx> WorkflowChatTrigger for WorkflowChatTriggerImpl<C> {
+    #[allow(clippy::too_many_arguments)]
     async fn try_start(
         &self,
         workspace_id: &str,
@@ -1282,28 +1345,13 @@ impl<C: WorkflowCtx> WorkflowChatTrigger for WorkflowChatTriggerImpl<C> {
         .await
     }
 
-    async fn note_rejected_sender(
-        &self,
-        workspace_id: &str,
-        channel: &str,
-        chat: &str,
-        thread: Option<&str>,
-        user: &str,
-        text: &str,
-    ) {
-        crate::chat_rejected::note(&self.ctx, workspace_id, channel, chat, thread, user, text)
-            .await;
-    }
-
     async fn try_control(
         &self,
         workspace_id: &str,
         channel: &str,
         chat: &str,
         thread: Option<&str>,
-        _user: &str,
         text: &str,
-        _attachments: &[InboundAttachment],
     ) -> Option<WorkflowChatAck> {
         let control = parse_wf_control(text)?;
 
@@ -1350,7 +1398,7 @@ impl<C: WorkflowCtx> WorkflowChatTrigger for WorkflowChatTriggerImpl<C> {
                 .await
                 .ok()??;
             let previous = repo.get_run(&id).await.ok()?;
-            let reply = match crate::rereview::start(&self.ctx, &previous, None, true).await {
+            let reply = match crate::rereview::start(self.ctx, &previous, None, true).await {
                 Ok(run) => format!("{ACK_PREFIX} re-review (run `{}`, previous `{}`). Refreshing the PR revision, checking every previous finding, then reviewing and scoring again. This repeats the workflow's configured notifications and PR-comment steps.", run.id, previous.id),
                 Err(error) => format!("Can't re-review: {error}"),
             };

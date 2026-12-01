@@ -610,7 +610,7 @@ fn spawn_answer_poll(
     let answer_path = answer_path.to_path_buf();
     let note_path = note_path.to_path_buf();
     let mut last = String::new();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         loop {
             tokio::time::sleep(POLL).await;
             if let Ok(sql) = tokio::fs::read_to_string(&answer_path).await {

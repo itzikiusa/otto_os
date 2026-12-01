@@ -232,7 +232,7 @@ pub fn touch(ctx: &ServerCtx, session: &Session, provider: Provider, path: &Path
     };
     let ctx = ctx.clone();
     let session = session.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let _slot = slot; // freed on every exit path, panics included
         run(ctx, session, live).await;
     });

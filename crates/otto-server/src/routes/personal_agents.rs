@@ -18,7 +18,6 @@
 use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -38,6 +37,7 @@ use otto_state::{
 use crate::auth::{require_ws_role, CurrentAuthContext, CurrentUser};
 use crate::cadence;
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{delete, get, patch, post, FastRouter};
 use crate::personal_agents_engine;
 use crate::state::ServerCtx;
 
@@ -66,7 +66,7 @@ fn room_name(raw: &str) -> Result<&str, ApiError> {
 }
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/workspaces/{id}/personal-agents", get(list).post(create))
         .route(
             "/personal-agents/{id}",
@@ -78,7 +78,7 @@ pub fn routes() -> Router<ServerCtx> {
         )
         .route(
             "/personal-agents/schedules/{schedule_id}",
-            axum::routing::patch(update_schedule).delete(delete_schedule),
+            patch(update_schedule).delete(delete_schedule),
         )
         .route(
             "/personal-agents/{id}/memory",
@@ -104,7 +104,7 @@ pub fn routes() -> Router<ServerCtx> {
         .route("/agent-rooms/{id}/members", post(add_member))
         .route(
             "/agent-rooms/{id}/members/{agent_id}",
-            axum::routing::delete(remove_member),
+            delete(remove_member),
         )
         .route(
             "/agent-rooms/{id}/messages",
@@ -113,6 +113,7 @@ pub fn routes() -> Router<ServerCtx> {
         .merge(autonomy::routes())
         .merge(own::routes())
         .merge(team::routes())
+        .into_router()
 }
 
 fn agents(ctx: &ServerCtx) -> PersonalAgentsRepo {

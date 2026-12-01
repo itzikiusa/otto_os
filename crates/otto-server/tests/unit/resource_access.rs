@@ -98,10 +98,7 @@ async fn setup() -> (TestAccess, User, User, Id) {
             .await
             .unwrap(),
     );
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     let users = UsersRepo::new(pool.clone());
     let root = users.create("root", "hash", "Root", true).await.unwrap();
     let viewer = users

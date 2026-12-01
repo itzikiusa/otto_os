@@ -287,7 +287,7 @@ pub async fn inbound(
         Err(response) => return *response,
     };
     let adapter: Arc<dyn Adapter> = Arc::new(WebhookAdapter::new(callback));
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         bridge.handle(&integ, adapter, msg, permit).await;
     });
 

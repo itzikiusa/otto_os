@@ -1,6 +1,8 @@
 //! Per-agent retry: re-run a single failed / stuck analysis lens agent on its
 //! EXISTING row (the user's Retry, and the boot reaper's auto-resume).
 
+use std::sync::Arc;
+
 use otto_core::Id;
 use tracing::warn;
 
@@ -17,8 +19,8 @@ use crate::host::ProductRunHost;
 ///
 /// All errors are isolated — nothing panics.  The caller (the HTTP handler)
 /// spawns this as a background task and returns 202 immediately.
-pub async fn retry_analysis_agent<C: ProductRunHost>(
-    ctx: C,
+pub async fn retry_analysis_agent(
+    ctx: Arc<dyn ProductRunHost>,
     ws: otto_core::domain::Workspace,
     user_id: Id,
     analysis_id: Id,
@@ -35,8 +37,8 @@ fn retry_model(model: &str) -> Option<&str> {
     (!model.is_empty()).then_some(model)
 }
 
-pub(crate) async fn retry_analysis_agent_owned<C: ProductRunHost>(
-    ctx: C,
+pub(crate) async fn retry_analysis_agent_owned(
+    ctx: Arc<dyn ProductRunHost>,
     ws: otto_core::domain::Workspace,
     user_id: Id,
     analysis_id: Id,

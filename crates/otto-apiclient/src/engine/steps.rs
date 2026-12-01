@@ -53,8 +53,8 @@ impl StepSecretBinding {
 /// applying extractions into `vars` for later steps. Resilient: any error is
 /// captured into the returned [`ApiRunStepResult`] rather than propagated.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_step<C: ApiClientCtx>(
-    ctx: &C,
+pub async fn run_step(
+    ctx: &dyn ApiClientCtx,
     repo: &ApiClientRepo,
     wid: &Id,
     step: &Value,

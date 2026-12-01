@@ -11,13 +11,13 @@
 
 #![allow(clippy::disallowed_methods)] // process sampling in a live test
 
-mod common;
+use crate::common;
 
 use std::time::{Duration, Instant};
 
+use crate::common::{build_test_app, send_json};
 use axum::http::Method;
 use axum::Router;
-use common::{build_test_app, send_json};
 use serde_json::{json, Value};
 
 struct Live {

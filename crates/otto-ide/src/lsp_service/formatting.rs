@@ -255,8 +255,8 @@ fn parse_rfc4180_records(content: &str, delim: char) -> Vec<Vec<(String, bool)>>
     rows
 }
 
-pub(super) async fn run_stdin_formatter<S: IdeCtx>(
-    ctx: &S,
+pub(super) async fn run_stdin_formatter(
+    ctx: &dyn IdeCtx,
     resolved: &ResolvedTarget,
     cmd: &str,
     args: &[String],
@@ -325,8 +325,8 @@ pub(super) async fn run_stdin_formatter<S: IdeCtx>(
 /// formatter runs with does NOT carry project vars) or the run env sets
 /// [`TRUST_FORMATTER_CONFIG_ENV`]`=1`. Only root may change those vars, and
 /// the plan honours it for a root caller only.
-fn formatter_config_trusted<S: IdeCtx>(
-    ctx: &S,
+fn formatter_config_trusted(
+    ctx: &dyn IdeCtx,
     resolved: &ResolvedTarget,
     env_map: &BTreeMap<String, String>,
 ) -> bool {

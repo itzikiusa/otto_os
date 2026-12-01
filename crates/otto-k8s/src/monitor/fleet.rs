@@ -21,6 +21,7 @@
 //! gone still shows under its id, so history never silently disappears.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::routing::get;
@@ -52,14 +53,14 @@ type ApiResult<T> = std::result::Result<T, ApiErr>;
 /// `(cluster_id, namespace, workload, pod)` — pod is empty in workload grouping.
 type RowKey = (String, String, String, String);
 
-pub fn routes<S: K8sCtx>() -> Router<S> {
+pub fn routes() -> Router<Arc<dyn K8sCtx>> {
     Router::new()
-        .route("/k8s/monitor/fleet/filters", get(filters::<S>))
-        .route("/k8s/monitor/fleet/table", get(table::<S>))
-        .route("/k8s/monitor/fleet/series", get(series::<S>))
-        .route("/k8s/monitor/fleet/series/batch", get(series_batch::<S>))
-        .route("/k8s/monitor/fleet/events", get(events::<S>))
-        .route("/k8s/monitor/fleet/requests", get(requests::<S>))
+        .route("/k8s/monitor/fleet/filters", get(filters))
+        .route("/k8s/monitor/fleet/table", get(table))
+        .route("/k8s/monitor/fleet/series", get(series))
+        .route("/k8s/monitor/fleet/series/batch", get(series_batch))
+        .route("/k8s/monitor/fleet/events", get(events))
+        .route("/k8s/monitor/fleet/requests", get(requests))
 }
 
 // ---------------------------------------------------------------------------
@@ -703,13 +704,13 @@ where
     Ok(Json(v))
 }
 
-fn sink_of<S: K8sCtx>(ctx: &S) -> ApiResult<std::sync::Arc<dyn MonitorSink>> {
+fn sink_of(ctx: &dyn K8sCtx) -> ApiResult<std::sync::Arc<dyn MonitorSink>> {
     ctx.monitor_sink()
         .filter(|s| s.available())
         .ok_or_else(|| Error::Conflict("usage engine (ClickHouse) is not available".into()).into())
 }
 
-async fn cluster_names<S: K8sCtx>(ctx: &S) -> HashMap<String, Value> {
+async fn cluster_names(ctx: &dyn K8sCtx) -> HashMap<String, Value> {
     let mut m = HashMap::new();
     if let Ok(list) = Clusters::new(ctx).list().await {
         for c in list {
@@ -725,7 +726,7 @@ async fn cluster_names<S: K8sCtx>(ctx: &S) -> HashMap<String, Value> {
 /// Resolve the caller's fleet scope (S6-05): root reads everything; anyone
 /// else sees only clusters they can discover, each whole when `metrics` is
 /// granted cluster-wide, else limited to the namespaces granted `metrics`.
-async fn scoped<S: K8sCtx>(ctx: &S, user: &User, mut q: FleetQuery) -> ApiResult<FleetQuery> {
+async fn scoped(ctx: &dyn K8sCtx, user: &User, mut q: FleetQuery) -> ApiResult<FleetQuery> {
     q.scope = None;
     if user.is_root && !user.disabled {
         return Ok(q);
@@ -792,8 +793,8 @@ fn parse_common(
 }
 
 /// `GET /k8s/monitor/fleet/filters?window=&cluster=&ns=&workload=`.
-async fn filters<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn filters(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
 ) -> ApiResult<Json<Value>> {
@@ -804,8 +805,8 @@ async fn filters<S: K8sCtx>(
     cached(key, || filters_body(ctx, q, names)).await
 }
 
-async fn filters_body<S: K8sCtx>(
-    ctx: S,
+async fn filters_body(
+    ctx: Arc<dyn K8sCtx>,
     q: FleetQuery,
     names: HashMap<String, Value>,
 ) -> ApiResult<Json<Value>> {
@@ -909,8 +910,8 @@ const TABLE_SORT_KEYS: [&str; 16] = [
 ];
 
 /// `GET /k8s/monitor/fleet/table?window=&cluster=&ns=&workload=&pod=&group=&sort=&dir=&limit=&offset=`.
-async fn table<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn table(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
 ) -> ApiResult<Json<Value>> {
@@ -921,8 +922,8 @@ async fn table<S: K8sCtx>(
     cached(key, || table_body(ctx, q, names)).await
 }
 
-async fn table_body<S: K8sCtx>(
-    ctx: S,
+async fn table_body(
+    ctx: Arc<dyn K8sCtx>,
     q: FleetQuery,
     names: HashMap<String, Value>,
 ) -> ApiResult<Json<Value>> {
@@ -1104,8 +1105,8 @@ async fn table_body<S: K8sCtx>(
 }
 
 /// `GET /k8s/monitor/fleet/series?metric=&by=&window=&step=&cluster=&ns=&workload=&pod=`.
-async fn series<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn series(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
 ) -> ApiResult<Json<Value>> {
@@ -1123,8 +1124,8 @@ const SERIES_BATCH_MAX: usize = 8;
 /// charts in ONE request (it was 5 parallel requests per tick, most of the
 /// browser's connection budget). Each metric runs concurrently through the
 /// same cache key + single-flight as `/series?metric=`.
-async fn series_batch<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn series_batch(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
 ) -> ApiResult<Json<Value>> {
@@ -1166,8 +1167,8 @@ async fn series_batch<S: K8sCtx>(
     Ok(Json(json!({ "series": out })))
 }
 
-async fn series_body<S: K8sCtx>(
-    ctx: S,
+async fn series_body(
+    ctx: Arc<dyn K8sCtx>,
     q: FleetQuery,
     names: HashMap<String, Value>,
 ) -> ApiResult<Json<Value>> {
@@ -1228,8 +1229,8 @@ async fn series_body<S: K8sCtx>(
 }
 
 /// `GET /k8s/monitor/fleet/events?window=&class=&sort=&dir=&limit=&offset=&cluster=&ns=&workload=&pod=`.
-async fn events<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn events(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
 ) -> ApiResult<Json<Value>> {
@@ -1240,8 +1241,8 @@ async fn events<S: K8sCtx>(
     cached(key, || events_body(ctx, q, names)).await
 }
 
-async fn events_body<S: K8sCtx>(
-    ctx: S,
+async fn events_body(
+    ctx: Arc<dyn K8sCtx>,
     q: FleetQuery,
     names: HashMap<String, Value>,
 ) -> ApiResult<Json<Value>> {
@@ -1278,8 +1279,8 @@ async fn events_body<S: K8sCtx>(
 }
 
 /// `GET /k8s/monitor/fleet/requests?window=&cluster=&ns=&workload=&pod=`.
-async fn requests<S: K8sCtx>(
-    State(ctx): State<S>,
+async fn requests(
+    State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<FleetQuery>,
 ) -> ApiResult<Json<Value>> {
@@ -1287,7 +1288,7 @@ async fn requests<S: K8sCtx>(
     requests_body(ctx, q).await
 }
 
-async fn requests_body<S: K8sCtx>(ctx: S, q: FleetQuery) -> ApiResult<Json<Value>> {
+async fn requests_body(ctx: Arc<dyn K8sCtx>, q: FleetQuery) -> ApiResult<Json<Value>> {
     let (label, window, f) = parse_common(&q, "24h")?;
     let sink = sink_of(&ctx)?;
     // Which registered clusters keep request labels — so the page can say

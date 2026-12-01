@@ -90,7 +90,7 @@ fn drops_by_name(sql: &str, kind: &str, name: &str) -> bool {
 async fn rebuilds_keep_every_index_and_trigger_of_the_table() {
     let pool = memory().await;
     let mut conn = pool.acquire().await.unwrap();
-    let migrator = sqlx::migrate!("./migrations");
+    let migrator = otto_state::migrator();
     let mut failures = Vec::new();
     for m in migrator
         .iter()
@@ -167,7 +167,7 @@ async fn issue_accounts_rebuild_keeps_jira_rows_and_only_widens_the_provider_che
         .execute(&mut *conn)
         .await
         .unwrap();
-    let migrator = sqlx::migrate!("./migrations");
+    let migrator = otto_state::migrator();
     let ups: Vec<_> = migrator
         .iter()
         .filter(|m| !m.migration_type.is_down_migration())

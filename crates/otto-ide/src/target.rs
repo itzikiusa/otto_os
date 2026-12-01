@@ -248,9 +248,9 @@ impl TargetManager {
     }
 
     /// Resolve and authorize an [`IdeTargetSpec`] for read operations using [`IdeCtx`].
-    pub async fn resolve<S: IdeCtx>(
+    pub async fn resolve(
         &self,
-        ctx: &S,
+        ctx: &dyn IdeCtx,
         user: &User,
         spec: &IdeTargetSpec,
     ) -> Result<ResolvedTarget> {
@@ -258,18 +258,18 @@ impl TargetManager {
     }
 
     /// Resolve and authorize an [`IdeTargetSpec`] for write/exec operations using [`IdeCtx`].
-    pub async fn resolve_write<S: IdeCtx>(
+    pub async fn resolve_write(
         &self,
-        ctx: &S,
+        ctx: &dyn IdeCtx,
         user: &User,
         spec: &IdeTargetSpec,
     ) -> Result<ResolvedTarget> {
         self.resolve_with_access(ctx, user, spec, true).await
     }
 
-    async fn resolve_with_access<S: IdeCtx>(
+    async fn resolve_with_access(
         &self,
-        ctx: &S,
+        ctx: &dyn IdeCtx,
         user: &User,
         spec: &IdeTargetSpec,
         write: bool,

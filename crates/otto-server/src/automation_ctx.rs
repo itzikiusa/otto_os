@@ -5,14 +5,13 @@
 //! that still own them. `otto_automation::agent` re-exports the shared
 //! `otto_agent_run` result types, so runner outcomes pass through unconverted.
 
-use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
 use otto_automation::agent as au;
-use otto_automation::AutomationCtx;
+use otto_automation::{AttemptFn, AutomationCtx, BoxFut, WatchStatusFn};
 use otto_core::domain::{NoticeSeverity, Workspace};
 use otto_core::event::Event;
 use otto_core::secrets::SecretStore;
@@ -27,6 +26,9 @@ use crate::agent_run as ar;
 use crate::state::ServerCtx;
 
 impl AutomationCtx for ServerCtx {
+    fn clone_arc(&self) -> Arc<dyn AutomationCtx> {
+        Arc::new(self.clone())
+    }
     fn pool(&self) -> &DbPool {
         &self.pool
     }
@@ -51,54 +53,56 @@ impl AutomationCtx for ServerCtx {
     fn scheduled_tasks(&self) -> &ScheduledTasksRepo {
         &self.scheduled_tasks
     }
-    async fn security_scan_tick(&self) -> Result<()> {
-        otto_ide::http::security::scheduled_tick(self).await
+    fn security_scan_tick(&self) -> BoxFut<'_, Result<()>> {
+        Box::pin(async move { otto_ide::http::security::scheduled_tick(self).await })
     }
-    async fn resolve_provider(
-        &self,
-        ws: Option<&Workspace>,
-        requested: Option<&str>,
-    ) -> Result<String> {
-        ServerCtx::resolve_provider(self, ws, requested).await
-    }
-
-    async fn resolve_provider_for_ws(&self, ws_id: &Id, requested: Option<&str>) -> Result<String> {
-        ServerCtx::resolve_provider_for_ws(self, ws_id, requested).await
+    fn resolve_provider<'a>(
+        &'a self,
+        ws: Option<&'a Workspace>,
+        requested: Option<&'a str>,
+    ) -> BoxFut<'a, Result<String>> {
+        Box::pin(ServerCtx::resolve_provider(self, ws, requested))
     }
 
-    async fn run_with_recovery<F, Fut>(
-        &self,
+    fn resolve_provider_for_ws<'a>(
+        &'a self,
+        ws_id: &'a Id,
+        requested: Option<&'a str>,
+    ) -> BoxFut<'a, Result<String>> {
+        Box::pin(ServerCtx::resolve_provider_for_ws(self, ws_id, requested))
+    }
+
+    fn run_with_recovery<'a>(
+        &'a self,
         max_attempts: u32,
-        backoff: &[Duration],
-        cancel: Option<&Arc<AtomicBool>>,
-        attempt: F,
-    ) -> au::RunOutcome
-    where
-        F: FnMut(u32) -> Fut + Send,
-        Fut: Future<Output = au::RunOutcome> + Send,
-    {
-        ar::run_with_recovery(&self.manager, max_attempts, backoff, cancel, attempt).await
+        backoff: &'a [Duration],
+        cancel: Option<&'a Arc<AtomicBool>>,
+        attempt: AttemptFn<'a>,
+    ) -> BoxFut<'a, au::RunOutcome> {
+        Box::pin(ar::run_with_recovery(
+            &self.manager,
+            max_attempts,
+            backoff,
+            cancel,
+            attempt,
+        ))
     }
 
-    async fn watch_for_result<F, Fut>(
-        &self,
-        sid: &Id,
-        provider: &str,
-        provider_session_id: Option<&str>,
-        cwd: &str,
-        out_path: &Path,
+    fn watch_for_result<'a>(
+        &'a self,
+        sid: &'a Id,
+        provider: &'a str,
+        provider_session_id: Option<&'a str>,
+        cwd: &'a str,
+        out_path: &'a Path,
         timeout: Duration,
         waiting_idle: Duration,
         stuck_idle: Duration,
         transcript_ok: Option<fn(&str) -> bool>,
         result_ok: Option<fn(&str) -> bool>,
-        on_status: F,
-    ) -> au::RunOutcome
-    where
-        F: FnMut(au::WatchStatus) -> Fut + Send,
-        Fut: Future<Output = ()> + Send,
-    {
-        ar::watch_for_result_guarded(
+        on_status: WatchStatusFn<'a>,
+    ) -> BoxFut<'a, au::RunOutcome> {
+        Box::pin(ar::watch_for_result_guarded(
             &self.manager,
             sid,
             provider,
@@ -115,8 +119,7 @@ impl AutomationCtx for ServerCtx {
             },
             on_status,
             |_| async {},
-        )
-        .await
+        ))
     }
 
     fn compose_skill_prompt(&self, skill: &str, wrapped: &str) -> String {
@@ -144,33 +147,35 @@ impl AutomationCtx for ServerCtx {
         );
     }
 
-    async fn run_notice(
-        &self,
-        kind: &str,
-        id: &str,
+    fn run_notice<'a>(
+        &'a self,
+        kind: &'a str,
+        id: &'a str,
         failure: Option<(String, String)>,
         route: String,
         workspace_id: Option<String>,
         user_id: Option<String>,
-    ) {
-        let key = crate::run_notices::streak_key(kind, id);
-        let Some((title, body)) = failure else {
-            crate::run_notices::clear_streak(&key);
-            return;
-        };
-        crate::run_notices::notify_failure(
-            self,
-            crate::run_notices::RunNotice {
-                key,
-                severity: NoticeSeverity::Error,
-                title,
-                body,
-                route,
-                workspace_id,
-                user_id,
-            },
-        )
-        .await;
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let key = crate::run_notices::streak_key(kind, id);
+            let Some((title, body)) = failure else {
+                crate::run_notices::clear_streak(&key);
+                return;
+            };
+            crate::run_notices::notify_failure(
+                self,
+                crate::run_notices::RunNotice {
+                    key,
+                    severity: NoticeSeverity::Error,
+                    title,
+                    body,
+                    route,
+                    workspace_id,
+                    user_id,
+                },
+            )
+            .await;
+        })
     }
 }
 

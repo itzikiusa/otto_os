@@ -129,10 +129,7 @@ async fn fixture() -> (DbViewerService, Id, Id, Arc<MongoMetadata>) {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     let users = otto_state::UsersRepo::new(pool.clone());
     let root = users.create("root", "", "Root", true).await.unwrap();
     let reader = users.create("reader", "", "Reader", false).await.unwrap();

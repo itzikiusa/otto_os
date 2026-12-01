@@ -5,7 +5,7 @@ use super::{archive, store, Capture};
 use crate::{recap_engines, RoomsCtx};
 use otto_core::{api::*, Error, Result};
 use serde::Deserialize;
-pub async fn settings<C: RoomsCtx>(ctx: &C) -> Result<RecapEngineSettings> {
+pub async fn settings(ctx: &dyn RoomsCtx) -> Result<RecapEngineSettings> {
     Ok(ctx
         .setting("room_recap_engine")
         .await?
@@ -22,8 +22,8 @@ pub fn config(s: RecapEngineSettings) -> recap_engines::EngineConfig {
         threads: s.threads,
     }
 }
-pub async fn put_settings<C: RoomsCtx>(
-    ctx: &C,
+pub async fn put_settings(
+    ctx: &dyn RoomsCtx,
     req: RecapEngineSettings,
 ) -> Result<RecapEngineSettings> {
     if !(1..=4).contains(&req.threads)
@@ -40,12 +40,12 @@ pub async fn put_settings<C: RoomsCtx>(
         .await?;
     Ok(req)
 }
-pub async fn capabilities<C: RoomsCtx>(ctx: &C) -> Result<serde_json::Value> {
+pub async fn capabilities(ctx: &dyn RoomsCtx) -> Result<serde_json::Value> {
     recap_engines::capabilities(&config(settings(ctx).await?)).await
 }
 /// Open a recap archive for the owner's live room (consent comes later).
-pub async fn create<C: RoomsCtx>(
-    ctx: &C,
+pub async fn create(
+    ctx: &dyn RoomsCtx,
     owner: &str,
     id: &str,
     req: CreateRecapReq,
@@ -137,7 +137,7 @@ pub async fn create<C: RoomsCtx>(
     drop(r);
     Ok(archive.metadata())
 }
-pub async fn list<C: RoomsCtx>(ctx: &C, owner: &str) -> Result<Vec<RecapMetadata>> {
+pub async fn list(ctx: &dyn RoomsCtx, owner: &str) -> Result<Vec<RecapMetadata>> {
     let store = store(ctx).await?;
     let owner = owner.to_owned();
     tokio::task::spawn_blocking(move || store.list(&owner))
@@ -155,26 +155,21 @@ pub struct Page {
 fn limit() -> usize {
     200
 }
-pub async fn revision<C: RoomsCtx>(ctx: &C, owner: &str, id: String) -> Result<RecapRevision> {
+pub async fn revision(ctx: &dyn RoomsCtx, owner: &str, id: String) -> Result<RecapRevision> {
     let store = store(ctx).await?;
     let owner = owner.to_owned();
     tokio::task::spawn_blocking(move || store.revision(&id, &owner))
         .await
         .map_err(|e| Error::Internal(e.to_string()))?
 }
-pub async fn detail<C: RoomsCtx>(
-    ctx: &C,
-    owner: &str,
-    id: &str,
-    page: Page,
-) -> Result<RecapDetail> {
+pub async fn detail(ctx: &dyn RoomsCtx, owner: &str, id: &str, page: Page) -> Result<RecapDetail> {
     let a = super::get_archive(ctx, id, owner).await?;
     tokio::task::spawn_blocking(move || a.detail(page.after, page.limit))
         .await
         .map_err(|e| Error::Internal(e.to_string()))?
 }
 /// One stored JPEG of the owner's archive.
-pub async fn image<C: RoomsCtx>(ctx: &C, owner: &str, id: &str, image: String) -> Result<Vec<u8>> {
+pub async fn image(ctx: &dyn RoomsCtx, owner: &str, id: &str, image: String) -> Result<Vec<u8>> {
     let a = super::get_archive(ctx, id, owner).await?;
     tokio::task::spawn_blocking(move || a.image(&image))
         .await
@@ -187,7 +182,7 @@ pub struct Export {
     pub extent: u64,
     pub tail: Vec<u8>,
 }
-pub async fn export<C: RoomsCtx>(ctx: &C, owner: &str, id: &str) -> Result<Export> {
+pub async fn export(ctx: &dyn RoomsCtx, owner: &str, id: &str) -> Result<Export> {
     let archive = super::get_archive(ctx, id, owner).await?;
     let file = tokio::fs::File::open(archive.events_path()?)
         .await
@@ -196,7 +191,7 @@ pub async fn export<C: RoomsCtx>(ctx: &C, owner: &str, id: &str) -> Result<Expor
     Ok(Export { file, extent, tail })
 }
 /// Queue a draft summary; a newer request or a cancel supersedes it.
-pub async fn summary<C: RoomsCtx>(ctx: &C, owner: &str, id: String) -> Result<RecapQueued> {
+pub async fn summary(ctx: &dyn RoomsCtx, owner: &str, id: String) -> Result<RecapQueued> {
     let store = store(ctx).await?;
     let lookup = store.clone();
     let owner = owner.to_owned();
@@ -246,7 +241,7 @@ pub async fn summary<C: RoomsCtx>(ctx: &C, owner: &str, id: String) -> Result<Re
     }
     Ok(RecapQueued { queued: true })
 }
-pub async fn cancel_summary<C: RoomsCtx>(ctx: &C, owner: &str, id: &str) -> Result<()> {
+pub async fn cancel_summary(ctx: &dyn RoomsCtx, owner: &str, id: &str) -> Result<()> {
     let a = super::get_archive(ctx, id, owner).await?;
     let (generation, snapshot) = {
         let mut s = a.state.lock().unwrap();

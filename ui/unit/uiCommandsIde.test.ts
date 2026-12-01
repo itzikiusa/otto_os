@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 import {
@@ -31,6 +31,8 @@ function paused(seq: number, line: number, vars: [string, string, number?][] = [
     ...extra,
   });
 }
+
+describe('uiCommandsIde', { concurrency: 4 }, () => {
 
 // ── shapes ─────────────────────────────────────────────────────────────────
 
@@ -782,4 +784,5 @@ test('C3-001: a saved connection is asked about BEFORE anything contacts it; dec
   assert.equal(targeted.length, 1);
   assert.equal(targeted[0].confirm_target, true, 'the daemon sees the person confirmed this target');
   assert.equal(started.length, 1);
+});
 });

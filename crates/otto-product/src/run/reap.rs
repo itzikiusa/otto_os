@@ -1,6 +1,8 @@
 //! Orphan reaper: auto-resume analysis agents stranded by a daemon restart,
 //! and the summarizer-row naming it (and the retry route) tell apart.
 
+use std::sync::Arc;
+
 use tracing::warn;
 
 use super::retry::retry_analysis_agent;
@@ -29,6 +31,10 @@ pub fn is_summarizer_agent(name: &str) -> bool {
 /// with full recovery); otherwise mark it errored and notify. Running this only at
 /// startup avoids racing legitimately-in-flight agents (there are none yet).
 pub async fn reap_orphaned_agents_on_startup<C: ProductRunHost>(ctx: C) {
+    reap_orphaned_agents_on_startup_inner(Arc::new(ctx)).await;
+}
+
+async fn reap_orphaned_agents_on_startup_inner(ctx: Arc<dyn ProductRunHost>) {
     // The analysis rows themselves (S4-10): `run_analysis` — the only writer of
     // their final status — died with the previous daemon, so a `running` row
     // would spin the Analysis tab forever. Finalize each as `partial` (a

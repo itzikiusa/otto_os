@@ -71,7 +71,7 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::migrate!().run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         let pool: DbPool = pool.into();
         let repo = WorkflowsRepo::new(pool.clone());
         let graph = Default::default();

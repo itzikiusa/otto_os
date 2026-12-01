@@ -55,6 +55,7 @@ test('a slow background read on a long path never holds the fast polls\' two slo
   // k8s / Kafka read, repo status) took ~1 s and held one of the two slots.
   const lane = loadSource(new URL('../src/lib/api/lane.ts', import.meta.url), {});
   const fetched: string[] = [];
+  const release: (() => void)[] = [];
   const c = loadSource(new URL('../src/lib/api/client.ts', import.meta.url), {
     '../stores/serviceHealth.svelte': { serviceHealth: { report() {} } },
     './lane': lane,
@@ -62,17 +63,25 @@ test('a slow background read on a long path never holds the fast polls\' two slo
     location: { port: '7700', origin: 'http://localhost:7700' },
     fetch: (url: string) => {
       fetched.push(String(url));
-      return /\/usage\//.test(String(url)) ? new Promise(() => {}) : Promise.resolve(new Response('{}'));
+      return /\/usage\//.test(String(url))
+        ? new Promise<Response>((resolve) => release.push(() => resolve(new Response('{}'))))
+        : Promise.resolve(new Response('{}'));
     },
   });
+  const slow: Promise<unknown>[] = [];
   lane.inLane('bg', () => {
-    void c.api.get('/usage/summary?days=7').catch(() => {});
-    void c.api.get('/usage/status').catch(() => {});
+    slow.push(c.api.get('/usage/summary?days=7').catch(() => {}));
+    slow.push(c.api.get('/usage/status').catch(() => {}));
   });
-  const fast = lane.inLane('bg', () => c.api.get('/notifications'));
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.ok(fetched.some((u) => u.includes('/notifications')), 'the fast poll went out: ' + fetched.join(' '));
-  await fast;
+  try {
+    const fast = lane.inLane('bg', () => c.api.get('/notifications'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(fetched.some((u) => u.includes('/notifications')), 'the fast poll went out: ' + fetched.join(' '));
+    await fast;
+  } finally {
+    for (const r of release) r();
+    await Promise.allSettled(slow);
+  }
 });
 
 test('a slow background read still takes an app-wide slot and keeps the read deadline', async () => {

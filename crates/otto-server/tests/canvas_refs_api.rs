@@ -38,7 +38,7 @@ async fn mem_pool() -> DbPool {
         .connect_with(opts)
         .await
         .expect("connect in-memory sqlite");
-    sqlx::migrate!("../otto-state/migrations")
+    otto_state::migrator()
         .run(&pool)
         .await
         .expect("run migrations");
@@ -382,9 +382,7 @@ async fn canvas_files_are_served_once_and_scoped_to_the_workspace() {
     let at = scene.doc_json.find(marker).expect("stored with a ref");
     let sha = scene.doc_json[at + marker.len()..at + marker.len() + 64].to_string();
 
-    let app: Router = Router::new()
-        .merge(otto_canvas::router::<ServerCtx>())
-        .with_state(test_ctx(&pool).await);
+    let app: Router = otto_canvas::router(std::sync::Arc::new(test_ctx(&pool).await));
     let alice = user("alice", false);
 
     // The editor's read: refs only — small.
@@ -500,9 +498,10 @@ async fn canvas_assist_refuses_to_resume_another_users_session() {
     let app = Router::new()
         .route(
             "/api/v1/canvas/scenes/{id}/assist",
-            axum::routing::post(otto_canvas::assist::assist_scene::<ServerCtx>),
+            axum::routing::post(otto_canvas::assist::assist_scene),
         )
-        .with_state(test_ctx(&pool).await);
+        .with_state(std::sync::Arc::new(test_ctx(&pool).await)
+            as std::sync::Arc<dyn otto_canvas::CanvasAssistCtx>);
     let status = post_json_as(
         &app,
         &user("carol", false),

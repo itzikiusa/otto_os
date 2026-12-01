@@ -332,22 +332,22 @@ pub async fn run_session_turn_with(
     let mut guard = lifecycle::SessionGuard::new(Arc::clone(manager), should_stop);
     let slot = Arc::clone(&guard.slot);
     let startup = lifecycle::Startup::default();
-    let turn = run_session_turn_inner(
-        manager,
-        ws,
-        user,
-        existing,
-        title,
-        cwd,
-        provider,
-        meta,
-        prompt,
-        stuck_after,
-        opts,
-        slot,
-        &startup,
-        on_ready,
-    );
+    let turn = async {
+        match prepare_session_turn(
+            manager, ws, user, existing, title, cwd, provider, meta, prompt, opts, slot, &startup,
+        )
+        .await?
+        {
+            PreparedTurn::E2eCanned { reply, sid } => {
+                on_ready(&sid);
+                Ok((reply, sid))
+            }
+            PreparedTurn::Ready(prepared) => {
+                on_ready(&prepared.sid);
+                execute_session_turn(manager, prompt, stuck_after, *prepared).await
+            }
+        }
+    };
     let result = tokio::select! {
         biased;
         () = lifecycle::cancelled(cancel) => Err(Error::Conflict("agent turn stopped".into())),
@@ -369,8 +369,21 @@ pub async fn run_session_turn_with(
     result
 }
 
+struct PreparedSession {
+    sid: Id,
+    psid: Option<String>,
+    cwd_canon: String,
+    opts: TurnOpts,
+    _turn_hold: otto_sessions::manager::TurnHold,
+}
+
+enum PreparedTurn {
+    E2eCanned { reply: String, sid: Id },
+    Ready(Box<PreparedSession>),
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn run_session_turn_inner(
+async fn prepare_session_turn(
     manager: &Arc<SessionManager>,
     ws: &Workspace,
     user: &User,
@@ -380,15 +393,10 @@ async fn run_session_turn_inner(
     provider: &str,
     meta: Value,
     prompt: &str,
-    // No-output idle trip. Workflow steps pass a short value (e.g. 3 min) as an
-    // early "stuck" signal; interactive callers pass STUCK_IDLE (10h) to keep the
-    // long backstop. Never lengthens past TURN_TIMEOUT.
-    stuck_after: Duration,
     mut opts: TurnOpts,
     owner: lifecycle::OwnershipSlot,
     startup: &lifecycle::Startup,
-    on_ready: impl FnOnce(&Id),
-) -> otto_core::Result<(String, Id)> {
+) -> otto_core::Result<PreparedTurn> {
     // 1. E2E short-circuit: the offline test daemon points CLAUDE_BIN at a
     //    nonexistent path, so a real session can't spawn. Return the deterministic
     //    canned reply (routed by an OTTO_TASK: sentinel in the prompt).
@@ -397,8 +405,7 @@ async fn run_session_turn_inner(
             .map_err(|e| Error::Internal(format!("offline agent artifacts: {e}")))?;
         let reply = otto_orchestrator::e2e_stub::canned_reply(prompt);
         let sid = existing.cloned().unwrap_or_else(otto_core::new_id);
-        on_ready(&sid);
-        return Ok((reply, sid));
+        return Ok(PreparedTurn::E2eCanned { reply, sid });
     }
 
     // 2. Canonicalize cwd — claude symlink-resolves it for the transcript dir, so
@@ -482,7 +489,7 @@ async fn run_session_turn_inner(
     // for up to 15 min, three times the sweep's grace; without the hold the
     // sweep SIGHUP'd a workflow step mid-linger and the engine re-ran the
     // whole step in a fresh session (2026-09-14).
-    let _turn_hold = manager.hold_for_turn(&sid);
+    let turn_hold = manager.hold_for_turn(&sid);
 
     // Session exists now — let the caller surface its id (e.g. attach the live
     // shell in the Canvas panel) BEFORE the long turn runs.
@@ -496,7 +503,31 @@ async fn run_session_turn_inner(
     if let Some(guard) = created_guard.as_mut() {
         guard.transfer_to(&owner);
     }
-    on_ready(&sid);
+    Ok(PreparedTurn::Ready(Box::new(PreparedSession {
+        sid,
+        psid,
+        cwd_canon,
+        opts,
+        _turn_hold: turn_hold,
+    })))
+}
+
+async fn execute_session_turn(
+    manager: &Arc<SessionManager>,
+    prompt: &str,
+    // No-output idle trip. Workflow steps pass a short value (e.g. 3 min) as an
+    // early "stuck" signal; interactive callers pass STUCK_IDLE (10h) to keep the
+    // long backstop. Never lengthens past TURN_TIMEOUT.
+    stuck_after: Duration,
+    prepared: PreparedSession,
+) -> otto_core::Result<(String, Id)> {
+    let PreparedSession {
+        sid,
+        psid,
+        cwd_canon,
+        mut opts,
+        _turn_hold,
+    } = prepared;
     let session_info = manager.get(&sid).await?;
     // A custom slug (`claudework`) behaves as its CLI family from here on.
     let family = manager

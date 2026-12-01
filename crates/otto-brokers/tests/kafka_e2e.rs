@@ -126,9 +126,7 @@ async fn build_app() -> (Router, Id) {
         brokers: svc,
         roles: Arc::new(AllowAll),
     };
-    let app = api_router::<TestCtx>()
-        .layer(Extension(AuthUser(root_user(&user_id))))
-        .with_state(ctx);
+    let app = api_router(Arc::new(ctx)).layer(Extension(AuthUser(root_user(&user_id))));
     (app, ws_id)
 }
 

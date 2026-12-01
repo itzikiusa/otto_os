@@ -13,7 +13,6 @@
 use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -31,11 +30,12 @@ use otto_state::{
 use crate::auth::{require_ws_role, CurrentUser};
 use crate::cadence;
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, post, FastRouter};
 use crate::scheduled_tasks_engine;
 use crate::state::ServerCtx;
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/workspaces/{id}/scheduled-tasks", get(list).post(create))
         .route("/scheduled-tasks/presets", get(presets))
         .route("/scheduled-tasks/preview", post(preview))
@@ -51,6 +51,7 @@ pub fn routes() -> Router<ServerCtx> {
             "/scheduled-tasks/{id}/convert-to-workflow",
             post(convert_to_workflow),
         )
+        .into_router()
 }
 
 /// Resolve a scheduled-task agent provider through the configured default:

@@ -294,7 +294,11 @@ test('computeLineDiff produces exact line numbers and stays fast past 600 lines'
   assert.deepEqual(reconAfter, afterLines);
   assert.equal(largeDiff.filter((d) => d.kind === 'del').length, 4);
   assert.equal(largeDiff.filter((d) => d.kind === 'add').length, 5);
-  assert.ok(elapsedMs < 50, `expected sub-50ms large diff, took ${elapsedMs.toFixed(2)}ms`);
+  // Shared 4-vCPU CI runners running parallel unit batches can pause V8 for
+  // ~50ms on GC/scheduling; keep 50ms locally and 150ms on CI (still orders of
+  // magnitude below an O(N^2) regression on 900 lines).
+  const budgetMs = process.env.CI ? 150 : 50;
+  assert.ok(elapsedMs < budgetMs, `expected sub-${budgetMs}ms large diff, took ${elapsedMs.toFixed(2)}ms`);
 });
 
 test('offsetsForLineRange, lineRangeFromOffsets, and spliceCodeRange preserve surrounding lines', () => {

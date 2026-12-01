@@ -393,8 +393,8 @@ fn project_code_trust(lang: &str) -> (&'static str, LspWsError) {
 
 /// Validate query parameters, authorize SSH or local workspace roots, sync
 /// effective Go build tags for `go`, and prepare the [`PoolKey`] + [`SpawnLaunch`].
-pub async fn prepare_lsp_ws_session<C: IdeCtx>(
-    ctx: &C,
+pub async fn prepare_lsp_ws_session(
+    ctx: &dyn IdeCtx,
     user: &User,
     q: LspWsQuery,
 ) -> std::result::Result<PreparedLspSession, LspWsError> {

@@ -14,14 +14,14 @@ use axum::Json;
 use otto_core::domain::WorkspaceRole;
 use otto_core::{Error, Id};
 
-use crate::host::ProductStudioHost;
+use crate::host::{ProductRunHost, ProductStudioHost};
 use crate::http::{ApiError, ApiResult, CurrentUser};
 
 /// `GET /workspaces/{id}/product/lenses` — the curated analysis-lens catalog
 /// the Analysis tab renders as configurable checks. Read-only: Viewer role.
-pub async fn product_lenses<C: ProductStudioHost>(
+pub async fn product_lenses(
     Path(ws_id): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<otto_core::api::ProductLens>>> {
     ctx.roles()
@@ -32,9 +32,9 @@ pub async fn product_lenses<C: ProductStudioHost>(
 
 /// `POST /workspaces/{id}/product/stories/{sid}/analyze` — create a
 /// `ProductAnalysis` row and spawn the multi-agent fan-out in the background.
-pub async fn analyze<C: ProductStudioHost>(
+pub async fn analyze(
     Path((ws_id, sid)): Path<(Id, Id)>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<crate::types::AnalyzeReq>,
 ) -> ApiResult<Json<otto_state::ProductAnalysis>> {
@@ -186,7 +186,7 @@ pub async fn analyze<C: ProductStudioHost>(
     let crash_id = analysis.id.clone();
     spawn_supervised(
         crate::run::run_analysis(
-            ctx.clone(),
+            Arc::clone(&ctx) as Arc<dyn ProductRunHost>,
             ws.clone(),
             user.id.clone(),
             sid.clone(),
@@ -245,8 +245,8 @@ where
 /// Resolve an agent cwd: the request's (400 when invalid) → the story's (a
 /// stale/invalid stored value falls back with a warning) → the temp dir. Every
 /// accepted path passed [`crate::service::validate_agent_cwd`] (S4-13).
-async fn resolve_agent_cwd<C: ProductStudioHost>(
-    ctx: &C,
+async fn resolve_agent_cwd(
+    ctx: &dyn ProductStudioHost,
     ws_id: &Id,
     req_cwd: Option<String>,
     story_cwd: Option<String>,
@@ -291,9 +291,9 @@ pub fn validate_fanout(agents: &[crate::types::AnalyzeAgentReq]) -> Result<(), E
 
 /// `POST /workspaces/{id}/product/stories/{sid}/rewrite` — spawn the writer
 /// agent as a background task and return 202 Accepted immediately.
-pub async fn rewrite<C: ProductStudioHost>(
+pub async fn rewrite(
     Path((ws_id, sid)): Path<(Id, Id)>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     body: Option<Json<crate::types::RewriteReq>>,
 ) -> ApiResult<StatusCode> {
@@ -341,7 +341,7 @@ pub async fn rewrite<C: ProductStudioHost>(
     // Spawn background task; errors are isolated inside run_rewrite.
     crate::run::spawn_scratch_sweep(ctx.pool().clone());
     tokio::spawn(crate::run::run_rewrite(
-        ctx.clone(),
+        Arc::clone(&ctx) as Arc<dyn ProductRunHost>,
         ws.clone(),
         user.id.clone(),
         sid,
@@ -356,9 +356,9 @@ pub async fn rewrite<C: ProductStudioHost>(
 
 /// `POST /workspaces/{id}/product/stories/{sid}/testcases/generate` — spawn
 /// the test-case generation agent as a background task and return 202 Accepted.
-pub async fn generate_tests<C: ProductStudioHost>(
+pub async fn generate_tests(
     Path((ws_id, sid)): Path<(Id, Id)>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     body: Option<Json<crate::types::GenerateTestsReq>>,
 ) -> ApiResult<StatusCode> {
@@ -406,7 +406,7 @@ pub async fn generate_tests<C: ProductStudioHost>(
     // Spawn background task; errors are isolated inside run_generate_tests.
     crate::run::spawn_scratch_sweep(ctx.pool().clone());
     tokio::spawn(crate::run::run_generate_tests(
-        ctx.clone(),
+        Arc::clone(&ctx) as Arc<dyn ProductRunHost>,
         ws.clone(),
         user.id.clone(),
         sid,
@@ -422,9 +422,9 @@ pub async fn generate_tests<C: ProductStudioHost>(
 /// `POST /workspaces/{id}/product/stories/{sid}/plan/generate` — spawn the
 /// task-breakdown agent as a background task and return 202 Accepted. Mirrors
 /// `rewrite`/`generate_tests`.
-pub async fn generate_plan<C: ProductStudioHost>(
+pub async fn generate_plan(
     Path((ws_id, sid)): Path<(Id, Id)>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     body: Option<Json<crate::types::GeneratePlanReq>>,
 ) -> ApiResult<StatusCode> {
@@ -504,7 +504,7 @@ pub async fn generate_plan<C: ProductStudioHost>(
     // Spawn background task; errors are isolated inside run_generate_plan.
     crate::run::spawn_scratch_sweep(ctx.pool().clone());
     tokio::spawn(crate::run::run_generate_plan(
-        ctx.clone(),
+        Arc::clone(&ctx) as Arc<dyn ProductRunHost>,
         ws.clone(),
         user.id.clone(),
         sid,
@@ -522,9 +522,9 @@ pub async fn generate_plan<C: ProductStudioHost>(
 /// `POST /workspaces/{id}/product/stories/{sid}/plan` — persist PO checkbox
 /// toggles by overwriting the latest `kind="plan"` version's body in place (no
 /// new version, so we never spam the version history). Returns 204 No Content.
-pub async fn save_plan<C: ProductStudioHost>(
+pub async fn save_plan(
     Path((ws_id, sid)): Path<(Id, Id)>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<crate::types::SavePlanReq>,
 ) -> ApiResult<StatusCode> {
@@ -565,9 +565,9 @@ pub async fn save_plan<C: ProductStudioHost>(
 /// Mounted by the host (it needs the `ImprovementEngine` via
 /// [`ProductStudioHost::improve_engine`]); [`crate::router`] does not register
 /// this route, avoiding an axum duplicate-route panic.
-pub async fn approve_testcase_run<C: ProductStudioHost>(
+pub async fn approve_testcase_run(
     Path(rid): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<otto_state::ProductTestcaseRun>> {
     // Resolve workspace via run → story, then role-check.
@@ -626,9 +626,9 @@ pub async fn approve_testcase_run<C: ProductStudioHost>(
 /// Resolves the workspace via agent → analysis → story → workspace, performs
 /// an Editor role check, then spawns `retry_analysis_agent` as a background
 /// task and returns 202 Accepted immediately (exactly like a PR-review retry).
-pub async fn retry_analysis_agent<C: ProductStudioHost>(
+pub async fn retry_analysis_agent(
     Path((aid, agent_id)): Path<(Id, Id)>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<StatusCode> {
     // Resolve workspace: agent → analysis → story → workspace, then role-check.
@@ -681,7 +681,7 @@ pub async fn retry_analysis_agent<C: ProductStudioHost>(
         )));
     }
     tokio::spawn(crate::run::retry_analysis_agent_owned(
-        ctx.clone(),
+        Arc::clone(&ctx) as Arc<dyn ProductRunHost>,
         ws,
         user.id.clone(),
         aid,
@@ -696,9 +696,9 @@ pub async fn retry_analysis_agent<C: ProductStudioHost>(
 /// analysis agent on demand. Trips its cancel flag (so the recovery loop does NOT
 /// treat the kill as a failure and retry), kills the live session, and marks the
 /// agent errored ("stopped by user"). Idempotent.
-pub async fn stop_analysis_agent<C: ProductStudioHost>(
+pub async fn stop_analysis_agent(
     Path((aid, agent_id)): Path<(Id, Id)>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<StatusCode> {
     let analysis = ctx

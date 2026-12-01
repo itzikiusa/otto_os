@@ -497,7 +497,7 @@ impl otto_dbviewer::DbViewerCtx for ServerCtx {
         let environment = conn.environment.as_str().to_string();
         // Keep a bounded statement preview (audit detail, not a query log).
         let preview: String = statement.chars().take(512).collect();
-        tokio::spawn(async move {
+        otto_core::supervise::spawn_boxed(async move {
             ctx.audit(otto_state::NewAuditEntry {
                 user_id: Some(user_id),
                 action: "db.write_confirmed".into(),
@@ -511,18 +511,18 @@ impl otto_dbviewer::DbViewerCtx for ServerCtx {
             .await;
         });
     }
-    fn on_mcp_activity(
-        &self,
-        auth: Option<&otto_core::auth::AuthContext>,
-        conn: &otto_core::domain::Connection,
+    fn on_mcp_activity<'a>(
+        &'a self,
+        auth: Option<&'a otto_core::auth::AuthContext>,
+        conn: &'a otto_core::domain::Connection,
         ev: otto_dbviewer::McpDbEvent,
-    ) -> impl std::future::Future<Output = ()> + Send {
+    ) -> BoxFuture<'a, ()> {
         let manager = Arc::clone(&self.manager);
         let events = self.events.clone();
         let agent_sid = auth.and_then(|a| crate::feature_guard::agent_session_of(a).cloned());
         let conn_id = conn.id.clone();
         let conn_ws = conn.workspace_id.clone();
-        async move {
+        Box::pin(async move {
             let (ws_id, session_id, session_title) = match agent_sid {
                 Some(sid) => match manager.get(&sid).await {
                     Ok(s) => (Some(s.workspace_id), Some(s.id), Some(s.title)),
@@ -550,7 +550,7 @@ impl otto_dbviewer::DbViewerCtx for ServerCtx {
                 error: ev.error,
                 ts: chrono::Utc::now().to_rfc3339(),
             });
-        }
+        })
     }
 }
 
@@ -791,12 +791,12 @@ impl otto_canvas::CanvasAssistCtx for ServerCtx {
     fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
     }
-    async fn resolve_provider(
-        &self,
-        ws: Option<&otto_core::domain::Workspace>,
-        requested: Option<&str>,
-    ) -> otto_core::Result<String> {
-        ServerCtx::resolve_provider(self, ws, requested).await
+    fn resolve_provider<'a>(
+        &'a self,
+        ws: Option<&'a otto_core::domain::Workspace>,
+        requested: Option<&'a str>,
+    ) -> BoxFuture<'a, otto_core::Result<String>> {
+        Box::pin(ServerCtx::resolve_provider(self, ws, requested))
     }
     fn ensure_trusted(&self, provider: &str, cwd: &str) {
         otto_sessions::trust::ensure_trusted(provider, cwd);
@@ -822,19 +822,21 @@ impl otto_insights::InsightsCtx for ServerCtx {
     fn workspaces(&self) -> &otto_state::WorkspacesRepo {
         &self.workspaces
     }
-    async fn resolve_provider(
-        &self,
-        ws: Option<&otto_core::domain::Workspace>,
-        requested: Option<&str>,
-    ) -> otto_core::Result<String> {
-        ServerCtx::resolve_provider(self, ws, requested).await
+    fn resolve_provider<'a>(
+        &'a self,
+        ws: Option<&'a otto_core::domain::Workspace>,
+        requested: Option<&'a str>,
+    ) -> BoxFuture<'a, otto_core::Result<String>> {
+        Box::pin(ServerCtx::resolve_provider(self, ws, requested))
     }
-    async fn submit_prompt(&self, sid: &otto_core::Id, prompt: &str) -> bool {
+    fn submit_prompt<'a>(&'a self, sid: &'a otto_core::Id, prompt: &'a str) -> BoxFuture<'a, bool> {
         // The one locked submit (paste → Enter → re-Enter under the session's
         // submit lock, re-Enter covering a TUI that ate the first Enter).
-        self.manager
-            .submit_prompt(sid, prompt, otto_sessions::submit::SubmitOpts::default())
-            .await
+        Box::pin(self.manager.submit_prompt(
+            sid,
+            prompt,
+            otto_sessions::submit::SubmitOpts::default(),
+        ))
     }
 }
 
@@ -866,20 +868,30 @@ impl otto_media::MediaCtx for ServerCtx {
     fn workspaces(&self) -> &otto_state::WorkspacesRepo {
         &self.workspaces
     }
-    async fn production_planner(
-        &self,
-        ws: &otto_core::domain::Workspace,
-        user: &otto_core::domain::User,
-        pick: &otto_media::productions::AgentPick,
-    ) -> otto_core::Result<Arc<dyn otto_media::productions::ProductionPlanner>> {
-        if otto_core::e2e::isolated() {
-            return Ok(Arc::new(otto_media::productions::e2e::FixedPlanner));
-        }
-        let provider =
-            ServerCtx::resolve_provider(self, Some(ws), pick.provider.as_deref()).await?;
-        let (ws, user, m) = (ws.clone(), user.clone(), self.manager.clone());
-        otto_media::productions::agent::agent_planner(m, ws, user, provider, pick, &self.data_dir)
+    fn production_planner<'a>(
+        &'a self,
+        ws: &'a otto_core::domain::Workspace,
+        user: &'a otto_core::domain::User,
+        pick: &'a otto_media::productions::AgentPick,
+    ) -> BoxFuture<'a, otto_core::Result<Arc<dyn otto_media::productions::ProductionPlanner>>> {
+        Box::pin(async move {
+            if otto_core::e2e::isolated() {
+                return Ok(Arc::new(otto_media::productions::e2e::FixedPlanner)
+                    as Arc<dyn otto_media::productions::ProductionPlanner>);
+            }
+            let provider =
+                ServerCtx::resolve_provider(self, Some(ws), pick.provider.as_deref()).await?;
+            let (ws, user, m) = (ws.clone(), user.clone(), self.manager.clone());
+            otto_media::productions::agent::agent_planner(
+                m,
+                ws,
+                user,
+                provider,
+                pick,
+                &self.data_dir,
+            )
             .await
+        })
     }
 }
 
@@ -899,13 +911,15 @@ impl otto_design_assist::DesignAssistCtx for ServerCtx {
     fn memory(&self) -> &Arc<otto_memory::MemoryService> {
         &self.memory
     }
-    async fn resolve_provider_or_fallback(
-        &self,
-        ws: Option<&otto_core::domain::Workspace>,
-        requested: Option<&str>,
+    fn resolve_provider_or_fallback<'a>(
+        &'a self,
+        ws: Option<&'a otto_core::domain::Workspace>,
+        requested: Option<&'a str>,
         site: &'static str,
-    ) -> String {
-        ServerCtx::resolve_provider_or_fallback(self, ws, requested, site).await
+    ) -> BoxFuture<'a, String> {
+        Box::pin(ServerCtx::resolve_provider_or_fallback(
+            self, ws, requested, site,
+        ))
     }
     fn sessions(&self) -> &Arc<otto_sessions::SessionManager> {
         &self.manager
@@ -952,7 +966,7 @@ impl Spawner for PtySpawner {
                 let session_id = session.id.clone();
                 let user_id = user_id.clone();
                 let pool = self.pool.clone();
-                tokio::spawn(async move {
+                otto_core::supervise::spawn_boxed(async move {
                     tokio::time::sleep(Duration::from_millis(1500)).await;
                     let result: Result<()> = async {
                         let current = manager.get(&session_id).await?;

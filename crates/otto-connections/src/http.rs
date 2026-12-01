@@ -30,7 +30,7 @@ use crate::conn_import::{
 use crate::service::{key_perms_warning_for, ConnectionsService, DbTester, Spawner};
 
 /// Server-side context required by the connections routes.
-pub trait ConnectionsCtx: Clone + Send + Sync + 'static {
+pub trait ConnectionsCtx: Send + Sync + 'static {
     fn connections(&self) -> &Arc<ConnectionsService>;
     fn roles(&self) -> &Arc<dyn RoleChecker>;
     fn spawner(&self) -> &Arc<dyn Spawner>;
@@ -45,9 +45,27 @@ pub trait ConnectionsCtx: Clone + Send + Sync + 'static {
     }
 }
 
+impl ConnectionsCtx for Arc<dyn ConnectionsCtx> {
+    fn connections(&self) -> &Arc<ConnectionsService> {
+        (**self).connections()
+    }
+    fn roles(&self) -> &Arc<dyn RoleChecker> {
+        (**self).roles()
+    }
+    fn spawner(&self) -> &Arc<dyn Spawner> {
+        (**self).spawner()
+    }
+    fn pool(&self) -> DbPool {
+        (**self).pool()
+    }
+    fn db_tester(&self) -> Option<Arc<dyn DbTester>> {
+        (**self).db_tester()
+    }
+}
+
 /// Returns `true` when the `connections.owner_private` setting is explicitly
 /// set to `true`. Absent or non-boolean ⇒ `false` (default-off).
-pub async fn owner_private_enabled<S: ConnectionsCtx>(ctx: &S) -> bool {
+pub async fn owner_private_enabled(ctx: &dyn ConnectionsCtx) -> bool {
     otto_state::SettingsRepo::new(ctx.pool())
         .get("connections.owner_private")
         .await
@@ -132,69 +150,64 @@ pub struct PinConnectionReq {
 }
 
 /// REST routes; the server nests this under `/api/v1` and supplies the state.
-pub fn api_router<S: ConnectionsCtx>() -> Router<S> {
+pub fn api_router(ctx: Arc<dyn ConnectionsCtx>) -> Router {
     Router::new()
         .route(
             "/workspaces/{id}/connections",
-            get(list_connections::<S>).post(create_connection::<S>),
+            get(list_connections).post(create_connection),
         )
         // --- Import connections from other DB tools ---
         .route(
             "/workspaces/{id}/connections/import/sources",
-            get(import_sources::<S>),
+            get(import_sources),
         )
         .route(
             "/workspaces/{id}/connections/import/scan",
-            post(import_scan::<S>),
+            post(import_scan),
         )
         .route(
             "/workspaces/{id}/connections/import/create",
-            post(import_create::<S>),
+            post(import_create),
         )
         .route(
             "/connections/{id}",
-            axum::routing::patch(update_connection::<S>).delete(delete_connection::<S>),
+            axum::routing::patch(update_connection).delete(delete_connection),
         )
-        .route(
-            "/connections/{id}/duplicate",
-            post(duplicate_connection::<S>),
-        )
-        .route("/connections/{id}/open", post(open_connection::<S>))
-        .route("/connections/{id}/test", post(test_connection::<S>))
-        .route(
-            "/connections/unsaved/test",
-            post(test_unsaved_connection::<S>),
-        )
-        .route("/connections/{id}/pin", patch(pin_connection::<S>))
+        .route("/connections/{id}/duplicate", post(duplicate_connection))
+        .route("/connections/{id}/open", post(open_connection))
+        .route("/connections/{id}/test", post(test_connection))
+        .route("/connections/unsaved/test", post(test_unsaved_connection))
+        .route("/connections/{id}/pin", patch(pin_connection))
         // --- SFTP file browser (SSH connections only) ---
         .route(
             "/connections/{id}/sftp/transfers",
-            get(crate::transfers::list::<S>).post(crate::transfers::start::<S>),
+            get(crate::transfers::list).post(crate::transfers::start),
         )
         .route(
             "/connections/{id}/sftp/transfers/{transfer_id}/cancel",
-            post(crate::transfers::cancel::<S>),
+            post(crate::transfers::cancel),
         )
-        .route("/connections/{id}/sftp/list", get(sftp_list::<S>))
-        .route("/connections/{id}/sftp/read", get(sftp_read::<S>))
-        .route("/connections/{id}/sftp/download", post(sftp_download::<S>))
-        .route("/connections/{id}/sftp/upload", post(sftp_upload::<S>))
-        .route("/connections/{id}/sftp/mkdir", post(sftp_mkdir::<S>))
-        .route("/connections/{id}/sftp/remove", post(sftp_remove::<S>))
-        .route("/connections/{id}/sftp/rename", post(sftp_rename::<S>))
+        .route("/connections/{id}/sftp/list", get(sftp_list))
+        .route("/connections/{id}/sftp/read", get(sftp_read))
+        .route("/connections/{id}/sftp/download", post(sftp_download))
+        .route("/connections/{id}/sftp/upload", post(sftp_upload))
+        .route("/connections/{id}/sftp/mkdir", post(sftp_mkdir))
+        .route("/connections/{id}/sftp/remove", post(sftp_remove))
+        .route("/connections/{id}/sftp/rename", post(sftp_rename))
         .route(
             "/workspaces/{id}/connection-sections",
-            get(list_sections::<S>).post(create_section::<S>),
+            get(list_sections).post(create_section),
         )
         .route(
             "/workspaces/{id}/connection-sections/reorder",
-            post(reorder_sections::<S>),
+            post(reorder_sections),
         )
         .route(
             "/connection-sections/{id}",
-            axum::routing::patch(rename_section::<S>).delete(delete_section::<S>),
+            axum::routing::patch(rename_section).delete(delete_section),
         )
-        .route("/connection-sections/{id}/move", post(move_section::<S>))
+        .route("/connection-sections/{id}/move", post(move_section))
+        .with_state(ctx)
 }
 
 /// `min` in the connection's workspace; for **global** (workspace-less)
@@ -205,8 +218,8 @@ pub fn api_router<S: ConnectionsCtx>() -> Router<S> {
 /// on root alone made the whole library unusable for every other account. The
 /// feature axis is the right one for a row with no workspace; see
 /// [`otto_state::capability_for_role`] for the mapping.
-pub(crate) async fn check_conn_role<S: ConnectionsCtx>(
-    ctx: &S,
+pub(crate) async fn check_conn_role(
+    ctx: &dyn ConnectionsCtx,
     user: &User,
     conn: &Connection,
     min: WorkspaceRole,
@@ -219,8 +232,8 @@ pub(crate) async fn check_conn_role<S: ConnectionsCtx>(
 /// `Editor`, but a global one is visible to everyone holding the feature, so
 /// rewriting or deleting it takes `Connections:Admin`: an `Edit`-level teammate
 /// can *use* the shared library without being able to break it for everyone.
-async fn check_conn_manage<S: ConnectionsCtx>(
-    ctx: &S,
+async fn check_conn_manage(
+    ctx: &dyn ConnectionsCtx,
     user: &User,
     conn: &Connection,
 ) -> Result<(), Error> {
@@ -229,8 +242,8 @@ async fn check_conn_manage<S: ConnectionsCtx>(
 
 /// Shared body of the two gates above: workspace role when the connection has a
 /// workspace, feature grant when it doesn't.
-async fn check_conn_access<S: ConnectionsCtx>(
-    ctx: &S,
+async fn check_conn_access(
+    ctx: &dyn ConnectionsCtx,
     user: &User,
     conn: &Connection,
     min: WorkspaceRole,
@@ -265,8 +278,8 @@ async fn check_conn_access<S: ConnectionsCtx>(
 }
 
 /// #25 GET /workspaces/{id}/connections — viewer
-async fn list_connections<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn list_connections(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
 ) -> ApiResult<Json<Vec<Connection>>> {
@@ -277,8 +290,8 @@ async fn list_connections<S: ConnectionsCtx>(
 }
 
 /// #26 POST /workspaces/{id}/connections — editor
-async fn create_connection<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn create_connection(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
     Json(req): Json<UpsertConnectionReq>,
@@ -308,8 +321,8 @@ struct ImportScanBody {
 
 /// GET /workspaces/{id}/connections/import/sources — editor.
 /// Detects all four tools at their default macOS paths (stat + parse-count).
-async fn import_sources<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn import_sources(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
 ) -> ApiResult<Json<Vec<SourceStatus>>> {
@@ -335,8 +348,8 @@ async fn import_sources<S: ConnectionsCtx>(
 
 /// POST /workspaces/{id}/connections/import/scan — editor.
 /// Locates the chosen tool's default config, reads it, and parses it.
-async fn import_scan<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn import_scan(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
     Json(body): Json<ImportScanBody>,
@@ -359,8 +372,8 @@ async fn import_scan<S: ConnectionsCtx>(
 /// POST /workspaces/{id}/connections/import/create — editor.
 /// Best-effort batch create: each item goes through the normal create path with
 /// `secret: None`; one failure never aborts the batch.
-async fn import_create<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn import_create(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
     Json(req): Json<ImportCreateReq>,
@@ -447,8 +460,8 @@ async fn import_create<S: ConnectionsCtx>(
 }
 
 /// #27 PATCH /connections/{id} — ws editor (global: `Connections:Admin`)
-async fn update_connection<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn update_connection(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<UpsertConnectionReq>,
@@ -473,8 +486,8 @@ async fn update_connection<S: ConnectionsCtx>(
     Ok(Json(updated))
 }
 
-async fn duplicate_connection<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn duplicate_connection(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Connection>> {
@@ -484,8 +497,8 @@ async fn duplicate_connection<S: ConnectionsCtx>(
 }
 
 /// #28 DELETE /connections/{id} — ws editor (global: `Connections:Admin`)
-async fn delete_connection<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn delete_connection(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<StatusCode> {
@@ -502,8 +515,8 @@ async fn delete_connection<S: ConnectionsCtx>(
 }
 
 /// #29 POST /connections/{id}/open — editor → Session
-async fn open_connection<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn open_connection(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     body: Option<Json<OpenConnectionReq>>,
@@ -562,8 +575,8 @@ pub struct TestConnectionOut {
 /// forward) rather than spawning a fresh `ssh -J` child per probe, so a second
 /// `test` on an already-open connection skips the SSH handshake entirely.
 /// SSH and Custom connections always fall back to the CLI subprocess path.
-async fn test_connection<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn test_connection(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<TestConnectionOut>> {
@@ -611,8 +624,8 @@ async fn test_connection<S: ConnectionsCtx>(
 /// POST /connections/unsaved/test — ws editor + root. Test-before-save for an
 /// SSH profile: probes the form's current values (nothing is persisted), with
 /// the same diagnosis + fix hint and key-permission warning as a saved test.
-async fn test_unsaved_connection<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn test_unsaved_connection(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<TestUnsavedConnectionReq>,
 ) -> ApiResult<Json<TestConnectionOut>> {
@@ -628,8 +641,8 @@ async fn test_unsaved_connection<S: ConnectionsCtx>(
 }
 
 /// PATCH /connections/{id}/pin — editor (global: root); toggle the pinned flag.
-async fn pin_connection<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn pin_connection(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<PinConnectionReq>,
@@ -728,8 +741,8 @@ fn sftp_params_for(conn: &Connection) -> Result<SftpParams, Error> {
 
 /// Resolve an SSH connection profile, enforce workspace/global RBAC, owner-private
 /// mode, and operation policy, and return validated [`SftpParams`].
-pub async fn resolve_ssh_params_for<S: ConnectionsCtx>(
-    ctx: &S,
+pub async fn resolve_ssh_params_for(
+    ctx: &dyn ConnectionsCtx,
     user: &User,
     id: &Id,
     min: WorkspaceRole,
@@ -747,8 +760,8 @@ pub async fn resolve_ssh_params_for<S: ConnectionsCtx>(
 
 /// Resolve the connection, enforce the workspace role, ensure it's SSH, and
 /// build a live `SftpSession`. Shared by every SFTP handler.
-pub(crate) async fn open_sftp<S: ConnectionsCtx>(
-    ctx: &S,
+pub(crate) async fn open_sftp(
+    ctx: &dyn ConnectionsCtx,
     user: &User,
     id: &Id,
     min: WorkspaceRole,
@@ -759,8 +772,8 @@ pub(crate) async fn open_sftp<S: ConnectionsCtx>(
         .1)
 }
 
-pub(crate) async fn open_sftp_with_connection<S: ConnectionsCtx>(
-    ctx: &S,
+pub(crate) async fn open_sftp_with_connection(
+    ctx: &dyn ConnectionsCtx,
     user: &User,
     id: &Id,
     min: WorkspaceRole,
@@ -790,8 +803,8 @@ pub struct SftpPathQuery {
 }
 
 /// GET /connections/{id}/sftp/list?path= — Connections:View. Empty path → pwd().
-async fn sftp_list<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn sftp_list(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<SftpPathQuery>,
@@ -831,8 +844,8 @@ async fn sftp_list<S: ConnectionsCtx>(
 /// reading one ships any host file (`~/.ssh/id_ed25519`) to the remote. That
 /// is the host owner's power, so it is root-only for EVERY connection, Legacy
 /// included (S6-302) — workspace Editors transfer through the browser.
-pub(crate) async fn require_root_for_host_path<S: ConnectionsCtx>(
-    ctx: &S,
+pub(crate) async fn require_root_for_host_path(
+    ctx: &dyn ConnectionsCtx,
     user: &otto_core::domain::User,
 ) -> ApiResult<()> {
     let current = otto_state::UsersRepo::new(ctx.pool()).get(&user.id).await?;
@@ -848,8 +861,8 @@ pub const HOST_PATH_ROOT_ONLY: &str =
      transfer through your browser instead";
 
 /// POST /connections/{id}/sftp/download — Connections:Edit.
-async fn sftp_download<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn sftp_download(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<SftpDownloadReq>,
@@ -888,8 +901,8 @@ async fn sftp_download<S: ConnectionsCtx>(
 }
 
 /// POST /connections/{id}/sftp/upload — Connections:Edit.
-async fn sftp_upload<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn sftp_upload(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<SftpUploadReq>,
@@ -904,8 +917,8 @@ async fn sftp_upload<S: ConnectionsCtx>(
 }
 
 /// POST /connections/{id}/sftp/mkdir — Connections:Edit.
-async fn sftp_mkdir<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn sftp_mkdir(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<SftpMkdirReq>,
@@ -916,8 +929,8 @@ async fn sftp_mkdir<S: ConnectionsCtx>(
 }
 
 /// POST /connections/{id}/sftp/remove — Connections:Edit. `dir` → rmdir else rm.
-async fn sftp_remove<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn sftp_remove(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<SftpRemoveReq>,
@@ -932,8 +945,8 @@ async fn sftp_remove<S: ConnectionsCtx>(
 }
 
 /// POST /connections/{id}/sftp/rename — Connections:Edit.
-async fn sftp_rename<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn sftp_rename(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<SftpRenameReq>,
@@ -949,8 +962,8 @@ const SFTP_READ_CAP: u64 = 1024 * 1024;
 /// GET /connections/{id}/sftp/read?path= — Connections:View. Downloads (at
 /// most a cap-sized prefix) to a temp file, reads up to the cap, returns text +
 /// a truncated flag.
-async fn sftp_read<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn sftp_read(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<SftpPathQuery>,
@@ -1059,8 +1072,8 @@ fn norm_scope(scope: Option<&str>) -> ApiResult<&'static str> {
 /// Returns the single global section tree (the `scope` query param is accepted
 /// for backward compatibility but ignored — both pages share one tree). The
 /// path workspace is used only to authorize the caller.
-async fn list_sections<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn list_sections(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
     Query(_q): Query<SectionScopeQuery>,
@@ -1104,8 +1117,8 @@ async fn list_sections<S: ConnectionsCtx>(
 }
 
 /// POST /workspaces/{id}/connection-sections — editor
-async fn create_section<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn create_section(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
     Json(req): Json<UpsertSectionReq>,
@@ -1126,8 +1139,8 @@ async fn create_section<S: ConnectionsCtx>(
 }
 
 /// PATCH /connection-sections/{id} — editor in the section's workspace
-async fn rename_section<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn rename_section(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<UpsertSectionReq>,
@@ -1144,8 +1157,8 @@ async fn rename_section<S: ConnectionsCtx>(
 }
 
 /// DELETE /connection-sections/{id} — editor; connections fall back to ungrouped
-async fn delete_section<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn delete_section(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<StatusCode> {
@@ -1158,8 +1171,8 @@ async fn delete_section<S: ConnectionsCtx>(
 }
 
 /// POST /workspaces/{id}/connection-sections/reorder — editor
-async fn reorder_sections<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn reorder_sections(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(ws_id): Path<Id>,
     Json(req): Json<ReorderSectionsReq>,
@@ -1172,8 +1185,8 @@ async fn reorder_sections<S: ConnectionsCtx>(
 }
 
 /// POST /connection-sections/{id}/move — editor; reparent (None = top-level)
-async fn move_section<S: ConnectionsCtx>(
-    State(ctx): State<S>,
+async fn move_section(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<MoveSectionReq>,

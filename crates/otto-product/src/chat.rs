@@ -16,6 +16,8 @@
 //!   POST /api/v1/product/discovery-chats/{cid}/archive   (ws editor) → DiscoveryChat
 //!   POST /api/v1/product/discovery-chats/{cid}/apply     (ws editor) → ApplyResult
 
+use std::sync::Arc;
+
 use axum::extract::{Path, State};
 use axum::Json;
 use otto_core::domain::{User, WorkspaceRole};
@@ -55,8 +57,8 @@ pub struct ChatDetail {
 // Workspace resolution helper
 // ---------------------------------------------------------------------------
 
-async fn chat_with_role<C: ProductStudioHost>(
-    ctx: &C,
+async fn chat_with_role(
+    ctx: &dyn ProductStudioHost,
     user: &User,
     cid: &Id,
     role: WorkspaceRole,
@@ -77,9 +79,9 @@ async fn chat_with_role<C: ProductStudioHost>(
 
 /// `POST /product/stories/{sid}/discovery-chats` — start a discovery chat on a
 /// story (Editor). Allocates a fresh scratch working dir for the agent.
-pub async fn create_chat<C: ProductStudioHost>(
+pub async fn create_chat(
     Path(sid): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     body: Option<Json<CreateChatReq>>,
 ) -> ApiResult<Json<DiscoveryChat>> {
@@ -121,9 +123,9 @@ pub async fn create_chat<C: ProductStudioHost>(
 }
 
 /// `GET /product/stories/{sid}/discovery-chats` — list a story's chats (Viewer).
-pub async fn list_chats<C: ProductStudioHost>(
+pub async fn list_chats(
     Path(sid): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<DiscoveryChat>>> {
     let story = ctx.product_repo().get_story(&sid).await.map_err(ApiError)?;
@@ -139,9 +141,9 @@ pub async fn list_chats<C: ProductStudioHost>(
 }
 
 /// `GET /product/discovery-chats/{cid}` — a chat + its transcript (Viewer).
-pub async fn get_chat<C: ProductStudioHost>(
+pub async fn get_chat(
     Path(cid): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<ChatDetail>> {
     let chat = chat_with_role(&ctx, &user, &cid, WorkspaceRole::Viewer).await?;
@@ -154,9 +156,9 @@ pub async fn get_chat<C: ProductStudioHost>(
 }
 
 /// `POST /product/discovery-chats/{cid}/archive` — archive a chat (Editor).
-pub async fn archive_chat<C: ProductStudioHost>(
+pub async fn archive_chat(
     Path(cid): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<DiscoveryChat>> {
     chat_with_role(&ctx, &user, &cid, WorkspaceRole::Editor).await?;
@@ -172,9 +174,9 @@ pub async fn archive_chat<C: ProductStudioHost>(
 /// discovery chat is read-only history. The conversation continues in the
 /// story Chat (`refine`), which writes suggestions instead of replacing text.
 /// Kept as a route so an old client gets a clear answer, not a 404.
-pub async fn send_message<C: ProductStudioHost>(
+pub async fn send_message(
     Path(cid): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Value>> {
     chat_with_role(&ctx, &user, &cid, WorkspaceRole::Editor).await?;
@@ -186,9 +188,9 @@ pub async fn send_message<C: ProductStudioHost>(
 /// `POST /product/discovery-chats/{cid}/apply` — apply ONE action proposed
 /// in an earlier chat (Editor), on the same rules as the story Chat
 /// (`chat_actions`): a proposed body becomes a `suggested` version.
-pub async fn apply_action<C: ProductStudioHost>(
+pub async fn apply_action(
     Path(cid): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<ApplyReq>,
 ) -> ApiResult<Json<ApplyResult>> {
@@ -211,7 +213,7 @@ pub async fn apply_action<C: ProductStudioHost>(
 /// Build the relevance-bounded context string for a story. Pulls the latest
 /// relevant version, attachments (text mockups inlined), the most recent
 /// discovery report, open questions and notes. Bounded by `CTX_BUDGET`.
-pub(crate) async fn assemble_context<C: ProductStudioHost>(ctx: &C, story_id: &Id) -> String {
+pub(crate) async fn assemble_context(ctx: &dyn ProductStudioHost, story_id: &Id) -> String {
     let story = match ctx.product_repo().get_story(story_id).await {
         Ok(s) => s,
         Err(_) => return String::new(),
@@ -468,9 +470,9 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 /// Stop exactly the caller's turn and wait for managed-session cleanup.
-pub async fn stop_turn<C: ProductStudioHost>(
+pub async fn stop_turn(
     Path(id): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<StopTurnReq>,
 ) -> ApiResult<Json<StopTurnResp>> {

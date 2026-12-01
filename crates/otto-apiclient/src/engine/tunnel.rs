@@ -155,8 +155,8 @@ pub(crate) async fn socks_proxy_url(cfg: &SshTunnelConfig) -> Result<String, Str
 /// `ssh_connection_id`. `Ok(None)` when no tunnel is requested. The referenced
 /// connection must be an `ssh`-kind profile visible to `wid` (workspace-scoped
 /// or a global profile). Errors are human-readable (surfaced as a 502).
-pub async fn resolve_socks_proxy<C: ApiClientCtx>(
-    ctx: &C,
+pub async fn resolve_socks_proxy(
+    ctx: &dyn ApiClientCtx,
     wid: &Id,
     ssh_connection_id: Option<&Id>,
     actor: &Id,

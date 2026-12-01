@@ -14,10 +14,14 @@
 //! returned handle also aborts the run in progress.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
+
+type BoxedFut = Pin<Box<dyn Future<Output = ()> + Send>>;
+type BoxedLoop = Box<dyn Fn() -> BoxedFut + Send + 'static>;
 
 /// Delay before the first restart.
 pub const BACKOFF_START: Duration = Duration::from_secs(1);
@@ -40,6 +44,24 @@ pub fn backoff(consecutive: u32) -> Duration {
     BACKOFF_START.saturating_mul(1 << shift).min(BACKOFF_MAX)
 }
 
+/// Spawn a unit-returning future through a single erased `tokio::spawn`
+/// monomorphization (`Pin<Box<dyn Future<Output = ()> + Send>>`).
+///
+/// Calling `tokio::spawn(async move { ... })` directly instantiates dozens of
+/// `tokio::runtime::task::Harness<F, S>` symbols per call site; routing through
+/// `spawn_boxed` compiles `Harness` once in `otto-core` instead of per call site.
+pub fn spawn_boxed<Fut>(fut: Fut) -> JoinHandle<()>
+where
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    spawn_erased(Box::pin(fut))
+}
+
+#[inline(never)]
+fn spawn_erased(fut: BoxedFut) -> JoinHandle<()> {
+    tokio::spawn(fut)
+}
+
 /// Spawn `run(state.clone())` as a supervised loop named `name`. `state` is
 /// what the loop owns (handles, repos); each restart gets a fresh clone.
 pub fn spawn<S, F, Fut>(name: &'static str, state: S, run: F) -> JoinHandle<()>
@@ -48,7 +70,8 @@ where
     F: Fn(S) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    tokio::spawn(supervise(name, state, run, backoff))
+    let factory: BoxedLoop = Box::new(move || -> BoxedFut { Box::pin(run(state.clone())) });
+    tokio::spawn(supervise(name, factory, backoff))
 }
 
 /// Aborts the run in progress when the supervisor itself is dropped/aborted.
@@ -60,16 +83,11 @@ impl Drop for Child {
     }
 }
 
-async fn supervise<S, F, Fut>(name: &'static str, state: S, run: F, delay: fn(u32) -> Duration)
-where
-    S: Clone + Send + 'static,
-    F: Fn(S) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
-{
+async fn supervise(name: &'static str, run: BoxedLoop, delay: fn(u32) -> Duration) {
     let mut consecutive = 0u32;
     loop {
         let started = tokio::time::Instant::now();
-        let mut child = Child(tokio::spawn(run(state.clone())));
+        let mut child = Child(tokio::spawn(run()));
         let err = match (&mut child.0).await {
             Ok(()) => return,
             Err(e) if e.is_cancelled() => return,
@@ -121,14 +139,17 @@ mod tests {
     async fn a_panicking_loop_is_restarted_and_counted() {
         let runs = Arc::new(AtomicU32::new(0));
         let before = restarts();
+        let runs_loop = Arc::clone(&runs);
         let sup = tokio::spawn(supervise(
             "test-panics-twice",
-            Arc::clone(&runs),
-            |runs: Arc<AtomicU32>| async move {
-                if runs.fetch_add(1, Ordering::SeqCst) < 2 {
-                    panic!("boom");
-                }
-            },
+            Box::new(move || -> BoxedFut {
+                let runs = Arc::clone(&runs_loop);
+                Box::pin(async move {
+                    if runs.fetch_add(1, Ordering::SeqCst) < 2 {
+                        panic!("boom");
+                    }
+                })
+            }),
             fast,
         ));
         tokio::time::timeout(Duration::from_secs(5), sup)
@@ -142,12 +163,15 @@ mod tests {
     #[tokio::test]
     async fn a_loop_that_returns_is_not_restarted() {
         let runs = Arc::new(AtomicU32::new(0));
+        let runs_loop = Arc::clone(&runs);
         let sup = tokio::spawn(supervise(
             "test-returns",
-            Arc::clone(&runs),
-            |runs: Arc<AtomicU32>| async move {
-                runs.fetch_add(1, Ordering::SeqCst);
-            },
+            Box::new(move || -> BoxedFut {
+                let runs = Arc::clone(&runs_loop);
+                Box::pin(async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                })
+            }),
             fast,
         ));
         tokio::time::timeout(Duration::from_secs(5), sup)

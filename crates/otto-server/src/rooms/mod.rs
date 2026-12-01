@@ -8,14 +8,12 @@ mod ice;
 mod recap;
 mod socket;
 mod terminal;
+use crate::fast_routing::{delete, get, post, FastRouter};
 use crate::ServerCtx;
-use axum::{
-    routing::{delete, get, post, put},
-    Router,
-};
+use axum::Router;
 pub use otto_rooms::{capability, recap_engines, RoomRegistry};
 pub fn protected_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/rooms/{id}/recaps", post(recap::create))
         .route("/room-recaps", get(recap::list))
         .route("/room-recaps/{id}", get(recap::detail))
@@ -40,15 +38,16 @@ pub fn protected_routes() -> Router<ServerCtx> {
         .route("/rooms/{id}/invites", post(http::invite))
         .route(
             "/room-settings",
-            get(ice::get_settings).merge(put(ice::put_settings)),
+            get(ice::get_settings).put(ice::put_settings),
         )
+        .into_router()
 }
 pub fn public_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/room-join", post(http::join))
         .route(
             "/room-paste/{id}",
-            post(guest::paste).layer(axum::extract::DefaultBodyLimit::max(
+            post(guest::paste).layer_body_limit(axum::extract::DefaultBodyLimit::max(
                 guest::MAX_ROOM_PASTE_BYTES,
             )),
         )
@@ -58,9 +57,11 @@ pub fn public_routes() -> Router<ServerCtx> {
             "/room-transcript/{id}/images/{img}",
             get(guest::transcript_image),
         )
+        .into_router()
 }
 pub fn ws_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/ws/rooms/{id}", get(socket::upgrade))
         .route("/ws/rooms/{id}/terminal", get(terminal::upgrade))
+        .into_router()
 }

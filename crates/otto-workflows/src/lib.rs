@@ -61,10 +61,15 @@ use otto_state::{DbPool, IssuesRepo, WorkspacesRepo};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
+/// Boxed `Send` future returned by async [`WorkflowCtx`] methods.
+pub type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 /// What this crate needs from the daemon. Implemented by otto-server's
 /// `ServerCtx`; derived from the `ctx.` uses of the moved code (the event
 /// trigger listener, chat trigger, `prepare_context` helpers) — grow it only as more of the engine moves here.
-pub trait WorkflowCtx: Clone + Send + Sync + 'static {
+pub trait WorkflowCtx: Send + Sync + 'static {
+    /// Clone this context behind an `Arc<dyn WorkflowCtx>` for spawned tasks.
+    fn clone_arc(&self) -> std::sync::Arc<dyn WorkflowCtx>;
     /// The daemon state DB (workflows, triggers, runs).
     fn pool(&self) -> &DbPool;
     /// The daemon data dir (runs' context dirs live under it).
@@ -91,18 +96,18 @@ pub trait WorkflowCtx: Clone + Send + Sync + 'static {
     /// `repos`, `repo_id`) is not a repo registered in Otto (any workspace, or a
     /// linked worktree of one) or `ws`'s root, or a path inside them. `Err`
     /// carries the user-facing reason.
-    fn check_run_location(
-        &self,
-        ws: &Workspace,
-        input: &Value,
-    ) -> impl std::future::Future<Output = Result<(), String>> + Send;
+    fn check_run_location<'a>(
+        &'a self,
+        ws: &'a Workspace,
+        input: &'a Value,
+    ) -> BoxFut<'a, Result<(), String>>;
     /// The names of a chat run's origin (sender, conversation, the message's
     /// permalink), resolved by the daemon through the receiving integration
     /// and stored in the run's input when it is created. Default: none.
-    fn origin_names(
-        &self,
-        _input: &Value,
-    ) -> impl std::future::Future<Output = otto_channels::slack_names::OriginNames> + Send {
-        async { Default::default() }
+    fn origin_names<'a>(
+        &'a self,
+        _input: &'a Value,
+    ) -> BoxFut<'a, otto_channels::slack_names::OriginNames> {
+        Box::pin(async { Default::default() })
     }
 }

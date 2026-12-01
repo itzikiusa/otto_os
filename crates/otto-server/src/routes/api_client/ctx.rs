@@ -18,6 +18,10 @@ use crate::state::ServerCtx;
 
 #[async_trait::async_trait]
 impl ApiClientCtx for ServerCtx {
+    fn clone_arc(&self) -> Arc<dyn ApiClientCtx> {
+        Arc::new(self.clone())
+    }
+
     fn repo(&self) -> ApiClientRepo {
         super::repo(self)
     }

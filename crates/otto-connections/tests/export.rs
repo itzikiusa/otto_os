@@ -31,10 +31,7 @@ async fn fixture() -> Fixture {
             .await
             .unwrap(),
     );
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     for (id, root) in [("root", 1), ("member", 0)] {
         sqlx::query("INSERT INTO users(id,username,password_hash,display_name,is_root,disabled,created_at) VALUES(?,?, '',?, ?,0,?)").bind(id).bind(id).bind(id).bind(root).bind(chrono::Utc::now().to_rfc3339()).execute(&pool).await.unwrap();
     }

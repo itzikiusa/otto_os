@@ -47,7 +47,7 @@ pub fn template_policy() -> String {
     format!("exposures-{}", &hex::encode(hash.finalize())[..12])
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveGrant {
     pub granted_by: String,
     pub granted_at: String,
@@ -55,7 +55,6 @@ pub struct ActiveGrant {
     pub target_run_config_id: String,
     pub target_url: String,
     pub target_confirmed_at: String,
-    #[sqlx(json)]
     pub addresses: Vec<String>,
     pub schedule_cron: String,
     pub schedule_timezone: String,
@@ -63,6 +62,26 @@ pub struct ActiveGrant {
     pub template_policy: String,
     pub invalidated_at: Option<String>,
     pub invalid_reason: Option<String>,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for ActiveGrant {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> sqlx::Result<Self> {
+        Ok(Self {
+            granted_by: sqlx::Row::try_get(row, "granted_by")?,
+            granted_at: sqlx::Row::try_get(row, "granted_at")?,
+            expires_at: sqlx::Row::try_get(row, "expires_at")?,
+            target_run_config_id: sqlx::Row::try_get(row, "target_run_config_id")?,
+            target_url: sqlx::Row::try_get(row, "target_url")?,
+            target_confirmed_at: sqlx::Row::try_get(row, "target_confirmed_at")?,
+            addresses: sqlx::Row::try_get::<sqlx::types::Json<Vec<String>>, _>(row, "addresses")?.0,
+            schedule_cron: sqlx::Row::try_get(row, "schedule_cron")?,
+            schedule_timezone: sqlx::Row::try_get(row, "schedule_timezone")?,
+            schedule_armed_at: sqlx::Row::try_get(row, "schedule_armed_at")?,
+            template_policy: sqlx::Row::try_get(row, "template_policy")?,
+            invalidated_at: sqlx::Row::try_get(row, "invalidated_at")?,
+            invalid_reason: sqlx::Row::try_get(row, "invalid_reason")?,
+        })
+    }
 }
 
 /// The exact identity a person is shown and allows. The server computes the

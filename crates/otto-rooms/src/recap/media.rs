@@ -7,7 +7,7 @@ use super::{
 use crate::{recap_engines, registry::SharedRoom, RoomsCtx};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use otto_core::{api::*, Error, Result};
-async fn room<C: RoomsCtx>(ctx: &C, id: &str, owner: &str) -> Result<SharedRoom> {
+async fn room(ctx: &dyn RoomsCtx, id: &str, owner: &str) -> Result<SharedRoom> {
     let a = super::get_archive(ctx, id, owner).await?;
     let shared = ctx.rooms().get(&a.metadata().room_id).await?;
     {
@@ -93,8 +93,8 @@ fn wav(bytes: &[u8], duration: u64) -> Result<()> {
 fn jpeg(bytes: &[u8]) -> Result<()> {
     recap_engines::jpeg_dimensions(bytes).map(|_| ())
 }
-pub async fn audio<C: RoomsCtx>(
-    ctx: &C,
+pub async fn audio(
+    ctx: &dyn RoomsCtx,
     owner: &str,
     id: String,
     req: RecapAudioReq,
@@ -225,8 +225,8 @@ pub async fn audio<C: RoomsCtx>(
     });
     Ok(RecapQueued { queued: true })
 }
-pub async fn screen<C: RoomsCtx>(
-    ctx: &C,
+pub async fn screen(
+    ctx: &dyn RoomsCtx,
     owner: &str,
     id: String,
     req: RecapScreenReq,
@@ -359,8 +359,8 @@ pub async fn screen<C: RoomsCtx>(
     });
     Ok(RecapQueued { queued: true })
 }
-pub async fn gap<C: RoomsCtx>(
-    ctx: &C,
+pub async fn gap(
+    ctx: &dyn RoomsCtx,
     owner: &str,
     id: String,
     req: RecapGapReq,

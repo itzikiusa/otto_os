@@ -112,13 +112,9 @@ async fn remove_ref(
 
 /// Routes for session canvas references.
 pub fn canvas_refs_routes() -> axum::Router<ServerCtx> {
-    axum::Router::new()
-        .route(
-            "/sessions/{sid}/canvas-refs",
-            axum::routing::get(list_refs).post(add_ref),
-        )
-        .route(
-            "/sessions/{sid}/canvas-refs/{scene_id}",
-            axum::routing::delete(remove_ref),
-        )
+    use crate::fast_routing::{delete, get, FastRouter};
+    FastRouter::new()
+        .route("/sessions/{sid}/canvas-refs", get(list_refs).post(add_ref))
+        .route("/sessions/{sid}/canvas-refs/{scene_id}", delete(remove_ref))
+        .into_router()
 }

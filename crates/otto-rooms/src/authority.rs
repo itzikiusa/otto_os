@@ -7,11 +7,12 @@ use crate::{
     RoomAudit, RoomsCtx,
 };
 use otto_core::{api::*, Error, Result};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Audit membership/permission decisions, never chat, SDP, media or credentials.
-pub async fn audit<C: RoomsCtx>(
-    ctx: &C,
+pub async fn audit(
+    ctx: &dyn RoomsCtx,
     room: &str,
     user: Option<String>,
     member: Option<String>,
@@ -48,7 +49,7 @@ pub fn audit_action(action: &RoomAction) -> Option<(&'static str, Option<String>
 }
 /// Copy the manager's driver and grant epoch into the room. Fails when the
 /// session's authority no longer belongs to this room.
-pub async fn sync_authority<C: RoomsCtx>(ctx: &C, room: &mut Room) -> Result<()> {
+pub async fn sync_authority(ctx: &dyn RoomsCtx, room: &mut Room) -> Result<()> {
     let authority = ctx
         .authority(&room.session)
         .await
@@ -60,13 +61,13 @@ pub async fn sync_authority<C: RoomsCtx>(ctx: &C, room: &mut Room) -> Result<()>
     room.grant_epoch = authority.epoch;
     Ok(())
 }
-pub async fn end_room<C: RoomsCtx>(ctx: &C, room: &mut Room, reason: &str) {
+pub async fn end_room(ctx: &dyn RoomsCtx, room: &mut Room, reason: &str) {
     ctx.end_authority(&room.session, &room.id).await;
     room.end(reason);
     audit(ctx, &room.id, None, None, "closed").await;
 }
 /// Carry out an action's PTY-authority effect, then resync the room.
-pub async fn effect<C: RoomsCtx>(ctx: &C, room: &mut Room, effect: Effect) -> Result<()> {
+pub async fn effect(ctx: &dyn RoomsCtx, room: &mut Room, effect: Effect) -> Result<()> {
     match effect {
         Effect::None => {}
         Effect::Driver(member) => {
@@ -84,7 +85,7 @@ pub async fn effect<C: RoomsCtx>(ctx: &C, room: &mut Room, effect: Effect) -> Re
 }
 /// A member's socket closed: withdraw its media, reclaim the driver when it
 /// held control (or was the host), and publish the new state.
-pub async fn disconnect<C: RoomsCtx>(ctx: &C, shared: &SharedRoom, member: &str, generation: u64) {
+pub async fn disconnect(ctx: &dyn RoomsCtx, shared: &SharedRoom, member: &str, generation: u64) {
     let mut room = shared.lock().await;
     if room.ended {
         return;
@@ -102,7 +103,7 @@ pub async fn disconnect<C: RoomsCtx>(ctx: &C, shared: &SharedRoom, member: &str,
 /// Reconnect cannot restore a previous grant. Advance even when the same
 /// member is regranted, fencing old terminal sockets and queued frames.
 /// `None` ends (or refuses) the connection.
-pub async fn connect<C: RoomsCtx>(ctx: &C, room: &mut Room, member: &str) -> Option<u64> {
+pub async fn connect(ctx: &dyn RoomsCtx, room: &mut Room, member: &str) -> Option<u64> {
     let generation = room.connect(member).ok()?;
     if ctx
         .fence_connection(&room.session, &room.id, member)
@@ -118,6 +119,10 @@ pub async fn connect<C: RoomsCtx>(ctx: &C, room: &mut Room, member: &str) -> Opt
 /// One bounded maintenance task per room, including when no sockets remain.
 /// It never resumes/kills a PTY or broadcasts through ordinary session streams.
 pub fn maintain<C: RoomsCtx>(ctx: C, shared: SharedRoom) {
+    maintain_erased(Arc::new(ctx), shared);
+}
+
+pub(crate) fn maintain_erased(ctx: Arc<dyn RoomsCtx>, shared: SharedRoom) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
@@ -138,7 +143,7 @@ pub fn maintain<C: RoomsCtx>(ctx: C, shared: SharedRoom) {
                 .is_none_or(|m| m.disconnected.is_some_and(|t| t.elapsed() >= GRACE));
             if !live || room.live().is_err() || host_expired {
                 end_room(
-                    &ctx,
+                    ctx.as_ref(),
                     &mut room,
                     if host_expired {
                         "Host disconnected"
@@ -151,13 +156,13 @@ pub fn maintain<C: RoomsCtx>(ctx: C, shared: SharedRoom) {
             }
             let (mut changed, reclaim) = room.sweep(Instant::now());
             if reclaim && ctx.set_driver(&room.session, &room.id, None).await.is_err() {
-                end_room(&ctx, &mut room, "Terminal control ended").await;
+                end_room(ctx.as_ref(), &mut room, "Terminal control ended").await;
                 continue;
             }
             changed |= room.settle_audio();
             let previous = room.grant_epoch;
-            if sync_authority(&ctx, &mut room).await.is_err() {
-                end_room(&ctx, &mut room, "Terminal control ended").await;
+            if sync_authority(ctx.as_ref(), &mut room).await.is_err() {
+                end_room(ctx.as_ref(), &mut room, "Terminal control ended").await;
                 continue;
             }
             if changed || previous != room.grant_epoch {

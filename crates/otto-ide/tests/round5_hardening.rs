@@ -12,14 +12,11 @@
 
 #![allow(clippy::disallowed_methods)]
 
-mod common;
-mod round5_env;
-
 use std::path::Path;
 use std::process::Command;
 
+use crate::common::{build_test_app, send_json, urlencode};
 use axum::http::{Method, StatusCode};
-use common::{build_test_app, send_json, urlencode};
 use serde_json::json;
 
 #[allow(clippy::disallowed_methods)]

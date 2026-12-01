@@ -64,7 +64,7 @@ fn find_loom_env() -> Option<std::path::PathBuf> {
 
 /// Seed the given workspace's Slack/Telegram integrations from the loom env file.
 /// Returns the list of integrations that were created/updated (may be empty).
-pub async fn seed_from_loom<S: ChannelsCtx>(ctx: &S, ws_id: &Id) -> Result<Vec<Integration>> {
+pub async fn seed_from_loom(ctx: &dyn ChannelsCtx, ws_id: &Id) -> Result<Vec<Integration>> {
     // Find the file; silently return empty if missing.
     let path = match find_loom_env() {
         Some(p) => p,

@@ -48,9 +48,9 @@ impl EnvironmentManager {
     /// Hydrate `target.additional_roots` with server-stored folders while filtering
     /// each local secondary root against `user`'s RBAC so an unpermitted sibling root
     /// never poisons primary workspace resolution with `403 Forbidden`.
-    pub async fn enrich_target_roots_authorized<S: crate::IdeCtx>(
+    pub async fn enrich_target_roots_authorized(
         &self,
-        ctx: &S,
+        ctx: &dyn crate::IdeCtx,
         user: &User,
         target: &mut IdeTargetSpec,
         write: bool,

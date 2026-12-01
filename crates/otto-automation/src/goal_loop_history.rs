@@ -213,7 +213,7 @@ pub async fn worktree_diff(loop_: &GoalLoop, max_patch_bytes: usize) -> Result<G
 const CLEANUP_GRACE: Duration = Duration::from_secs(10);
 
 /// List + kill all executor sessions tagged for this loop.
-pub async fn cleanup_executor_sessions(ctx: &impl AutomationCtx, ws_id: &Id, loop_id: &Id) {
+pub async fn cleanup_executor_sessions(ctx: &dyn AutomationCtx, ws_id: &Id, loop_id: &Id) {
     let _ = tokio::time::timeout(
         CLEANUP_GRACE,
         cleanup_executor_sessions_inner(ctx, ws_id, loop_id),
@@ -221,7 +221,7 @@ pub async fn cleanup_executor_sessions(ctx: &impl AutomationCtx, ws_id: &Id, loo
     .await;
 }
 
-async fn cleanup_executor_sessions_inner(ctx: &impl AutomationCtx, ws_id: &Id, loop_id: &Id) {
+async fn cleanup_executor_sessions_inner(ctx: &dyn AutomationCtx, ws_id: &Id, loop_id: &Id) {
     // `meta.source` narrows in SQL (indexed); only the loop id is checked here
     // — the workspace's whole session history is never decoded.
     let scope = otto_state::SessionScope {
@@ -258,7 +258,7 @@ const RESTART_NOTICE_KIND: &str = "goal_loop_restart";
 /// `pty-holder` executor outlives the restart); for each loop the restart
 /// paused, post one notice that opens it.
 /// `swept` is what `fail_running` returned (their pre-sweep rows).
-pub async fn announce_restart_pause(ctx: &impl AutomationCtx, swept: &[GoalLoop]) {
+pub async fn announce_restart_pause(ctx: &dyn AutomationCtx, swept: &[GoalLoop]) {
     for l in swept {
         cleanup_executor_sessions(ctx, &l.workspace_id, &l.id).await;
         if !paused_by_restart(l.status) {

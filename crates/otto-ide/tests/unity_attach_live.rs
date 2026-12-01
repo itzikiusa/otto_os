@@ -19,15 +19,13 @@
 
 #![allow(clippy::disallowed_methods)] // fixture builds and process checks in a live test
 
-mod common;
-
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::common::{build_test_app, send_json};
 use axum::http::Method;
 use axum::Router;
-use common::{build_test_app, send_json};
 use serde_json::{json, Value};
 
 const PLAYER_UPDATE_LINE: u32 = 12; // string name = "player-" + frame;

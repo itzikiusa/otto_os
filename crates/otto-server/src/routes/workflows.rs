@@ -922,23 +922,16 @@ impl RunListQuery {
 /// The workspace-wide run lists: in-flight runs (the "Running" sidebar) and
 /// the searchable run history.
 pub fn workspace_run_routes() -> axum::Router<ServerCtx> {
-    axum::Router::new()
-        .route(
-            "/workflow-runs/{id}/re-review",
-            axum::routing::post(rereview_run),
-        )
+    use crate::fast_routing::{get, post, FastRouter};
+    FastRouter::new()
+        .route("/workflow-runs/{id}/re-review", post(rereview_run))
         .route(
             "/workspaces/{wid}/workflow-runs/active",
-            axum::routing::get(list_active_runs),
+            get(list_active_runs),
         )
-        .route(
-            "/workspaces/{wid}/workflow-runs/queue",
-            axum::routing::get(run_queue),
-        )
-        .route(
-            "/workspaces/{wid}/workflow-runs",
-            axum::routing::get(search_runs),
-        )
+        .route("/workspaces/{wid}/workflow-runs/queue", get(run_queue))
+        .route("/workspaces/{wid}/workflow-runs", get(search_runs))
+        .into_router()
 }
 
 /// `GET /workspaces/{wid}/workflow-runs?q=&status=&workflow_id=&attention=1&limit=&cursor=`

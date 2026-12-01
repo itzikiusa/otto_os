@@ -272,20 +272,16 @@ pub fn normalize_schedule(spec: &Value) -> Result<Value> {
 }
 
 /// The routine's next `n` fire times.
-pub fn next_runs<C: AssistantCtx>(
-    spec: &Value,
-    tz: &str,
-    from: DateTime<Utc>,
-    n: usize,
-) -> Vec<String> {
+pub fn next_runs(spec: &Value, tz: &str, from: DateTime<Utc>, n: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut at = from;
+    let zone = otto_core::cadence::task_tz(tz);
     // In the user's own clock, so an agent quoting them never says "UTC".
     let user_tz = local_timezone()
         .parse::<chrono_tz::Tz>()
         .unwrap_or(chrono_tz::UTC);
     for _ in 0..n {
-        match C::cadence_next_run(spec, at, tz) {
+        match otto_core::cadence::next_run(spec, at, zone) {
             Some(t) if t > at => {
                 out.push(t.with_timezone(&user_tz).to_rfc3339());
                 at = t;
@@ -297,7 +293,7 @@ pub fn next_runs<C: AssistantCtx>(
 }
 
 /// A routine as its agent / the UI sees it.
-pub fn routine_view<C: AssistantCtx>(agent: &PersonalAgent, s: &PersonalAgentSchedule) -> Value {
+pub fn routine_view(agent: &PersonalAgent, s: &PersonalAgentSchedule) -> Value {
     json!({
         "id": s.id,
         "agent_id": agent.id,
@@ -313,7 +309,7 @@ pub fn routine_view<C: AssistantCtx>(agent: &PersonalAgent, s: &PersonalAgentSch
         "deliver": deliver_of(s),
         "last_run_at": s.last_run_at,
         "next_runs": if s.enabled && agent.enabled {
-            next_runs::<C>(&s.schedule, &s.timezone, Utc::now(), NEXT_RUNS)
+            next_runs(&s.schedule, &s.timezone, Utc::now(), NEXT_RUNS)
         } else {
             Vec::new()
         },
@@ -338,8 +334,8 @@ fn deliver_of(s: &PersonalAgentSchedule) -> Value {
 const SLACK_AS_ME_MARK: &str = "[Deliver: post the result to Slack as the user";
 
 /// The routine's destination (`delivery_json`) and the instruction it runs.
-async fn plan_delivery<C: AssistantCtx>(
-    ctx: &C,
+async fn plan_delivery(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     instruction: &str,
     deliver: Option<&Deliver>,
@@ -456,8 +452,8 @@ pub fn outward_delivery_reason(bare: &str, args: &Value) -> Option<String> {
 /// `deliver`, a pure pause, a chat-only routine, or a routine that cannot be
 /// read (the update itself then fails). `id` defaults to `args.routine_id`
 /// (the REST route carries it in the path instead).
-pub async fn with_stored_deliver<C: AssistantCtx>(
-    ctx: &C,
+pub async fn with_stored_deliver(
+    ctx: &dyn AssistantCtx,
     bare: &str,
     id: Option<&str>,
     args: &Value,
@@ -516,8 +512,8 @@ fn schedule_words(s: &Value) -> String {
 
 /// The agent a routine call acts on: the caller, or — for the main agent —
 /// one of its owner's agents in its workspace (`agent` = id or name).
-pub async fn target<C: AssistantCtx>(
-    ctx: &C,
+pub async fn target(
+    ctx: &dyn AssistantCtx,
     caller: &PersonalAgent,
     agent: Option<&str>,
 ) -> Result<PersonalAgent> {
@@ -543,18 +539,18 @@ pub async fn target<C: AssistantCtx>(
 }
 
 /// `otto.routine_list`.
-pub async fn list<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent) -> Result<Value> {
+pub async fn list(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Result<Value> {
     let schedules = pa_engine::repo(ctx).list_schedules(&agent.id).await?;
     Ok(json!({
         "agent": {"id": agent.id, "name": agent.name, "enabled": agent.enabled},
         "user_timezone": local_timezone(),
-        "routines": schedules.iter().map(|s| routine_view::<C>(agent, s)).collect::<Vec<_>>(),
+        "routines": schedules.iter().map(|s| routine_view(agent, s)).collect::<Vec<_>>(),
     }))
 }
 
 /// `otto.routine_create`: validated, armed now, announced.
-pub async fn create<C: AssistantCtx>(
-    ctx: &C,
+pub async fn create(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     req: RoutineIn,
 ) -> Result<Value> {
@@ -584,7 +580,7 @@ pub async fn create<C: AssistantCtx>(
         .unwrap_or_else(local_timezone);
     crate::personal_agent_admin::check_timezone(&tz)?;
     crate::personal_agent_admin::check_permission(req.permission.as_deref())?;
-    C::cadence_validate(&spec)?;
+    otto_core::cadence::validate(&spec)?;
     let (delivery, directive) =
         plan_delivery(ctx, agent, &instruction, req.deliver.as_ref()).await?;
     let s = repo
@@ -601,7 +597,7 @@ pub async fn create<C: AssistantCtx>(
         )
         .await?;
     repo.set_schedule_delivery(&s.id, delivery.as_ref()).await?;
-    crate::personal_agent_admin::refresh_next_run::<C>(&repo, &s).await;
+    crate::personal_agent_admin::refresh_next_run_inner(&repo, &s).await;
     let resumed =
         s.enabled && crate::personal_agent_admin::resume_for_routine(&repo, agent).await?;
     pa_engine::emit_changed(ctx, &agent.workspace_id, &agent.id, "schedules");
@@ -609,7 +605,7 @@ pub async fn create<C: AssistantCtx>(
         enabled: agent.enabled || resumed,
         ..agent.clone()
     };
-    let mut view = routine_view::<C>(&agent, &repo.get_schedule(&s.id).await?);
+    let mut view = routine_view(&agent, &repo.get_schedule(&s.id).await?);
     // A near-duplicate is usually a misunderstanding — say so, don't block.
     if let Some(twin) = existing
         .iter()
@@ -629,8 +625,8 @@ pub async fn create<C: AssistantCtx>(
 }
 
 /// The routine `id` of `agent` (never another agent's).
-async fn own<C: AssistantCtx>(
-    ctx: &C,
+async fn own(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     id: &str,
 ) -> Result<PersonalAgentSchedule> {
@@ -645,8 +641,8 @@ async fn own<C: AssistantCtx>(
 }
 
 /// `otto.routine_update` (also pause / resume with `enabled`).
-pub async fn update<C: AssistantCtx>(
-    ctx: &C,
+pub async fn update(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     id: &str,
     req: RoutineIn,
@@ -655,7 +651,7 @@ pub async fn update<C: AssistantCtx>(
     let cur = own(ctx, agent, id).await?;
     let spec = req.schedule.as_ref().map(normalize_schedule).transpose()?;
     if let Some(s) = &spec {
-        C::cadence_validate(s)?;
+        otto_core::cadence::validate(s)?;
     }
     if let Some(tz) = req.timezone.as_deref() {
         crate::personal_agent_admin::check_timezone(tz)?;
@@ -704,9 +700,9 @@ pub async fn update<C: AssistantCtx>(
             },
         )
         .await?;
-    crate::personal_agent_admin::refresh_next_run::<C>(&repo, &updated).await;
+    crate::personal_agent_admin::refresh_next_run_inner(&repo, &updated).await;
     pa_engine::emit_changed(ctx, &agent.workspace_id, &agent.id, "schedules");
-    Ok(routine_view::<C>(agent, &repo.get_schedule(id).await?))
+    Ok(routine_view(agent, &repo.get_schedule(id).await?))
 }
 
 fn slack_as_me_channel(directive: &str) -> Option<String> {
@@ -718,7 +714,7 @@ fn slack_as_me_channel(directive: &str) -> Option<String> {
 }
 
 /// `otto.routine_delete`.
-pub async fn delete<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent, id: &str) -> Result<Value> {
+pub async fn delete(ctx: &dyn AssistantCtx, agent: &PersonalAgent, id: &str) -> Result<Value> {
     let s = own(ctx, agent, id).await?;
     pa_engine::repo(ctx).delete_schedule(&s.id).await?;
     pa_engine::emit_changed(ctx, &agent.workspace_id, &agent.id, "schedules");
@@ -732,8 +728,8 @@ pub async fn delete<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent, id: &str) -
 /// `otto.personality_set` (and the Details editor): a preset id ("" = the
 /// default for its role) + a free-text tweak. Re-provisioned on the next
 /// session.
-pub async fn set_personality<C: AssistantCtx>(
-    ctx: &C,
+pub async fn set_personality(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     preset_id: Option<&str>,
     note: Option<&str>,
@@ -773,7 +769,7 @@ fn history_path(dir: &Path) -> PathBuf {
 
 /// The agent's pending instruction proposal, if any:
 /// `{from, to, reason, proposed_at}`.
-pub async fn proposal<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent) -> Result<Option<Value>> {
+pub async fn proposal(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Result<Option<Value>> {
     let dir = pa_engine::agent_directory(ctx, agent)?;
     match tokio::fs::read_to_string(proposal_path(&dir)).await {
         Ok(t) => Ok(serde_json::from_str(&t).ok()),
@@ -784,8 +780,8 @@ pub async fn proposal<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent) -> Result
 
 /// `otto.instructions_propose`: record a proposed new version of the agent's
 /// own instructions for the user to decide on (replaces an older one).
-pub async fn propose<C: AssistantCtx>(
-    ctx: &C,
+pub async fn propose(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     to: &str,
     reason: &str,
@@ -823,8 +819,8 @@ async fn write_json(path: &Path, v: &Value) -> Result<()> {
 
 /// Apply the pending proposal (optionally edited first: `text`), keeping the
 /// previous instructions for Undo. Returns the new instructions.
-pub async fn apply_proposal<C: AssistantCtx>(
-    ctx: &C,
+pub async fn apply_proposal(
+    ctx: &dyn AssistantCtx,
     agent: &PersonalAgent,
     text: Option<&str>,
 ) -> Result<String> {
@@ -845,7 +841,7 @@ pub async fn apply_proposal<C: AssistantCtx>(
 }
 
 /// Write new instructions, remembering the old ones for one-step Undo.
-async fn set_instructions<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent, to: &str) -> Result<()> {
+async fn set_instructions(ctx: &dyn AssistantCtx, agent: &PersonalAgent, to: &str) -> Result<()> {
     let dir = pa_engine::agent_directory(ctx, agent)?;
     write_json(
         &history_path(&dir),
@@ -866,7 +862,7 @@ async fn set_instructions<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent, to: &
 }
 
 /// Dismiss the pending proposal.
-pub async fn dismiss_proposal<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent) -> Result<()> {
+pub async fn dismiss_proposal(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Result<()> {
     let dir = pa_engine::agent_directory(ctx, agent)?;
     let _ = tokio::fs::remove_file(proposal_path(&dir)).await;
     pa_engine::emit_changed(ctx, &agent.workspace_id, &agent.id, "agent");
@@ -874,7 +870,7 @@ pub async fn dismiss_proposal<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent) -
 }
 
 /// Undo the last applied instruction change (restores the previous text).
-pub async fn undo_instructions<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent) -> Result<String> {
+pub async fn undo_instructions(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Result<String> {
     let dir = pa_engine::agent_directory(ctx, agent)?;
     let h: Value = tokio::fs::read_to_string(history_path(&dir))
         .await
@@ -889,7 +885,7 @@ pub async fn undo_instructions<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent) 
 }
 
 /// Whether an applied change can be undone.
-pub async fn can_undo<C: AssistantCtx>(ctx: &C, agent: &PersonalAgent) -> bool {
+pub async fn can_undo(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> bool {
     match pa_engine::agent_directory(ctx, agent) {
         Ok(dir) => tokio::fs::try_exists(history_path(&dir))
             .await

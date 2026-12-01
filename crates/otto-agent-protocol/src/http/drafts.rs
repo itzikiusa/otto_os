@@ -3,8 +3,8 @@ use super::*;
 use base64::Engine;
 use otto_core::runtime_drafts::{RuntimeDraftContent, RuntimeDraftRecord, SaveRuntimeDraftReq};
 
-pub(super) async fn get<S: RuntimeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn get(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
@@ -18,8 +18,8 @@ pub(super) async fn get<S: RuntimeCtx>(
             .await?,
     ))
 }
-pub(super) async fn put<S: RuntimeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn put(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,

@@ -1111,10 +1111,7 @@ async fn interrupted_recovery_persists_flat_and_nested_review_states() {
         )
         .await
         .unwrap();
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     let repo = otto_state::VaultDocsRunsRepo::new(pool);
     let reviewer = sample_reviewer("running", vec![]);
     let mut run = sample_run("reviewing");

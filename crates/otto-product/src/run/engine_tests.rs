@@ -157,21 +157,21 @@ impl ProductRunHost for Host {
         &self.library
     }
     #[allow(clippy::too_many_arguments)]
-    fn run_agent_with_recovery(
-        &self,
-        _ws: &Workspace,
-        _user_id: &Id,
-        provider: &str,
-        _model: Option<&str>,
+    fn run_agent_with_recovery<'a>(
+        &'a self,
+        _ws: &'a Workspace,
+        _user_id: &'a Id,
+        provider: &'a str,
+        _model: Option<&'a str>,
         work: Option<serde_json::Value>,
-        _cwd: &str,
-        prompt: &str,
-        _out_path: &Path,
+        _cwd: &'a str,
+        prompt: &'a str,
+        _out_path: &'a Path,
         _timeout: Duration,
-        _agent_id: Option<&Id>,
-        appearance: &SessionAppearance,
-        on_session: Option<&(dyn Fn(&Id) + Send + Sync)>,
-    ) -> impl std::future::Future<Output = LensRunResult> + Send {
+        _agent_id: Option<&'a Id>,
+        appearance: &'a SessionAppearance,
+        on_session: Option<&'a (dyn Fn(&Id) + Send + Sync)>,
+    ) -> otto_core::auth::BoxFuture<'a, LensRunResult> {
         self.calls.lock().unwrap().push(Call {
             provider: provider.into(),
             title: appearance.title.clone(),
@@ -180,7 +180,7 @@ impl ProductRunHost for Host {
         if let Some(on_session) = on_session {
             on_session(&format!("sid-{provider}"));
         }
-        std::future::ready(self.reply(provider, work.as_ref()))
+        Box::pin(std::future::ready(self.reply(provider, work.as_ref())))
     }
 }
 
@@ -202,10 +202,7 @@ async fn fixture() -> Fixture {
         .connect_with(opts)
         .await
         .unwrap();
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     let pool: DbPool = pool.into();
     let now = chrono::Utc::now();
     let user = otto_core::new_id();
@@ -305,7 +302,7 @@ impl Fixture {
             .unwrap()
             .id;
         run_analysis(
-            self.host.clone(),
+            Arc::new(self.host.clone()),
             self.ws.clone(),
             self.user.clone(),
             self.story.clone(),
@@ -344,7 +341,7 @@ impl Fixture {
 
     async fn plan(&self, planners: &[&str], summarizer: &str) -> Option<String> {
         run_generate_plan(
-            self.host.clone(),
+            Arc::new(self.host.clone()),
             self.ws.clone(),
             self.user.clone(),
             self.story.clone(),

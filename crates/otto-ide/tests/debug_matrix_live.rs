@@ -24,14 +24,12 @@
 // Fixture setup probes toolchains and caches synchronously, once per cell.
 #![allow(clippy::disallowed_methods)]
 
-mod common;
-
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::common::{build_test_app, ensure_bins_or_skip, extended_path, find_bin, send_json};
 use axum::http::{Method, StatusCode};
 use axum::Router;
-use common::{build_test_app, ensure_bins_or_skip, extended_path, find_bin, send_json};
 use serde_json::{json, Value};
 
 /// Budget for the first pause: it includes the build (go, javac + mvn, cargo). Under

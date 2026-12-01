@@ -1,6 +1,8 @@
 //! HTTP handlers for Spring Boot Actuator inspection (`POST /ide/spring/actuator`)
 //! and DevTools live restart (`POST /ide/spring/devtools-restart`).
 
+use std::sync::Arc;
+
 use axum::extract::State;
 use axum::{Extension, Json};
 use otto_core::auth::AuthUser;
@@ -14,8 +16,8 @@ use crate::types::{
 };
 use crate::IdeCtx;
 
-pub(super) async fn spring_actuator<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn spring_actuator(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeSpringActuatorReq>,
 ) -> ApiResult<Json<IdeSpringActuatorResp>> {
@@ -28,8 +30,8 @@ pub(super) async fn spring_actuator<S: IdeCtx>(
     Ok(Json(resp))
 }
 
-pub(super) async fn spring_devtools_restart<S: IdeCtx>(
-    State(ctx): State<S>,
+pub(super) async fn spring_devtools_restart(
+    State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<IdeSpringDevtoolsRestartReq>,
 ) -> ApiResult<Json<IdeSpringDevtoolsRestartResp>> {

@@ -21,8 +21,39 @@ use tokio::sync::broadcast;
 
 /// Composition-root context cloned into every handler. Implements the ctx
 /// traits of the sessions/connections/git routers (see `modules.rs`).
+///
+/// Boxed in an `Arc` so cloning `ServerCtx` (e.g. `State<ServerCtx>` in every
+/// route handler and async state machine) is a single refcount increment
+/// instead of cloning 70 fields + generating 70-field drop/unwind glue across
+/// every async fn in the crate.
 #[derive(Clone)]
-pub struct ServerCtx {
+pub struct ServerCtx(Arc<ServerCtxInner>);
+
+impl ServerCtx {
+    pub(crate) fn new(inner: ServerCtxInner) -> Self {
+        Self(Arc::new(inner))
+    }
+}
+
+impl std::ops::Deref for ServerCtx {
+    type Target = ServerCtxInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ServerCtx {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+/// Inner storage behind [`ServerCtx`].
+#[derive(Clone)]
+pub struct ServerCtxInner {
     pub pool: DbPool,
     pub secrets: Arc<dyn SecretStore>,
     /// Where outbound workflow chat goes; a test sets a recording adapter's.

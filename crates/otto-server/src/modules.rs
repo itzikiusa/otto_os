@@ -7,9 +7,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use otto_connections::{ConnectionsService, Spawner};
 use otto_core::api::{
@@ -34,6 +33,7 @@ use serde_json::Value;
 
 use crate::auth::{CurrentAuthContext, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{delete, get, patch, post, FastRouter};
 use crate::state::ServerCtx;
 use otto_core::cancel::{CancelGuard, CancelRegistryExt};
 // The review engine's pure core lives in otto-review. The four items other
@@ -78,7 +78,7 @@ pub(crate) use self::skill_staging::{stage_skill_packages_at, StagedSkillPackage
 /// Routes: POST /workspaces/{id}/orchestrate, .../orchestrate/execute, and the
 /// dedicated AI-free .../broadcast.
 pub fn orchestrator_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/workspaces/{id}/orchestrate", post(orchestrate))
         .route(
             "/workspaces/{id}/orchestrate/execute",
@@ -87,133 +87,9 @@ pub fn orchestrator_routes() -> Router<ServerCtx> {
         .route("/workspaces/{id}/broadcast", post(workspace_broadcast))
         .route("/workspaces/{id}/relay", post(workspace_relay))
         .route("/workspaces/{id}/sessions/open", post(open_agent_session))
-        .route(
-            "/workspaces/{id}/product/stories/{sid}/analyze",
-            post(otto_product::analysis::analyze::<ServerCtx>),
-        )
-        // Curated analysis-lens catalog the Analysis tab renders as configurable
-        // checks. Read-only (Viewer); the prefix policy gates it as Product/View.
-        .route(
-            "/workspaces/{id}/product/lenses",
-            get(otto_product::analysis::product_lenses::<ServerCtx>),
-        )
-        .route(
-            "/workspaces/{id}/product/stories/{sid}/rewrite",
-            post(otto_product::analysis::rewrite::<ServerCtx>),
-        )
-        .route(
-            "/workspaces/{id}/product/stories/{sid}/testcases/generate",
-            post(otto_product::analysis::generate_tests::<ServerCtx>),
-        )
-        .route(
-            "/workspaces/{id}/product/stories/{sid}/plan/generate",
-            post(otto_product::analysis::generate_plan::<ServerCtx>),
-        )
-        .route(
-            "/workspaces/{id}/product/stories/{sid}/plan",
-            post(otto_product::analysis::save_plan::<ServerCtx>),
-        )
-        // Product → Canvas: list the Canvas scenes linked to a story (Viewer).
-        .route(
-            "/product/stories/{sid}/linked-canvases",
-            get(otto_product::http::list_linked_canvases::<ServerCtx>),
-        )
-        // Talk-to-agent refinement: a conversational thread on a story. Create +
-        // list its threads (story-scoped), then read/converse/archive a thread
-        // (resolves the workspace from the thread → its story). The converse turn
-        // runs the agent inline and may write a new `suggested` story version.
-        .route(
-            "/product/stories/{sid}/refinement-threads",
-            post(otto_product::refine::create_thread::<ServerCtx>)
-                .get(otto_product::refine::list_threads::<ServerCtx>),
-        )
-        .route(
-            "/product/refinement-threads/{tid}",
-            get(otto_product::refine::get_thread::<ServerCtx>),
-        )
-        .route(
-            "/product/refinement-threads/{tid}/messages",
-            post(otto_product::refine::send_message::<ServerCtx>),
-        )
-        .route(
-            "/product/refinement-threads/{tid}/stop",
-            post(otto_product::refine::stop_turn::<ServerCtx>),
-        )
-        .route(
-            "/product/refinement-threads/{tid}/apply",
-            post(otto_product::refine::apply_action::<ServerCtx>),
-        )
-        .route(
-            "/product/refinement-threads/{tid}/archive",
-            post(otto_product::refine::archive_thread::<ServerCtx>),
-        )
-        // Discovery Chat: a lightweight conversational agent on a story (works
-        // from an empty draft) for early discovery/research. Each turn assembles
-        // a relevance-bounded context bundle and may propose actions the user
-        // applies explicitly. Covered by the `/product/` policy prefix.
-        .route(
-            "/product/stories/{sid}/discovery-chats",
-            post(otto_product::chat::create_chat::<ServerCtx>)
-                .get(otto_product::chat::list_chats::<ServerCtx>),
-        )
-        .route(
-            "/product/discovery-chats/{cid}",
-            get(otto_product::chat::get_chat::<ServerCtx>),
-        )
-        .route(
-            "/product/discovery-chats/{cid}/messages",
-            post(otto_product::chat::send_message::<ServerCtx>),
-        )
-        .route(
-            "/product/discovery-chats/{cid}/stop",
-            post(otto_product::chat::stop_turn::<ServerCtx>),
-        )
-        .route(
-            "/product/discovery-chats/{cid}/archive",
-            post(otto_product::chat::archive_chat::<ServerCtx>),
-        )
-        .route(
-            "/product/discovery-chats/{cid}/apply",
-            post(otto_product::chat::apply_action::<ServerCtx>),
-        )
-        // Canvas agent-assist: turn a prompt into diagram blocks. The engine is
-        // otto-canvas's; the agent turn runs through `CanvasAssistCtx` (above).
-        .route(
-            "/canvas/scenes/{id}/assist",
-            post(otto_canvas::assist::assist_scene::<ServerCtx>),
-        )
-        .route(
-            "/canvas/scenes/{id}/assist/stop",
-            post(otto_canvas::assist::stop_assist::<ServerCtx>),
-        )
-        .route(
-            "/canvas/assist/preview",
-            post(otto_canvas::assist::assist_preview::<ServerCtx>),
-        )
         // Session ↔ Canvas scene references — needs the SessionManager to resolve
         // a session's workspace, so it lives here rather than in otto-canvas.
         .merge(crate::canvas_refs::canvas_refs_routes())
-        // Story attachments — upload route gets its own 40 MB body cap to bound
-        // the ~33 % base64 inflation (raw content cap is enforced at 25 MB).
-        .route(
-            "/product/stories/{sid}/attachments",
-            post(otto_product::media::upload_attachment::<ServerCtx>)
-                .layer(DefaultBodyLimit::max(40 * 1024 * 1024))
-                .get(otto_product::media::list_attachments::<ServerCtx>),
-        )
-        .route(
-            "/product/attachments/{aid}",
-            get(otto_product::media::serve_attachment::<ServerCtx>)
-                .patch(otto_product::media::patch_attachment::<ServerCtx>)
-                .delete(otto_product::media::delete_attachment::<ServerCtx>),
-        )
-        // Design arena: save an edited artifact from the UI editor. Same 40 MB
-        // body cap as the upload (base64 inflation over the 25 MB raw cap).
-        .route(
-            "/product/attachments/{aid}/content",
-            put(otto_product::media::put_attachment_content::<ServerCtx>)
-                .layer(DefaultBodyLimit::max(40 * 1024 * 1024)),
-        )
         // In-place design agent: generate / refine an artifact (html | mermaid |
         // excalidraw | scene3d) with a live, file-backed agent session (hidden
         // from the Agents list).
@@ -239,31 +115,7 @@ pub fn orchestrator_routes() -> Router<ServerCtx> {
             "/product/stories/{sid}/design/{aid}/blender-script",
             get(crate::design_blender::blender_script),
         )
-        .route(
-            "/product/attachments/{aid}/annotations",
-            get(otto_product::media::list_annotations::<ServerCtx>)
-                .post(otto_product::media::create_annotation::<ServerCtx>),
-        )
-        .route(
-            "/product/annotations/{id}",
-            patch(otto_product::media::patch_annotation::<ServerCtx>)
-                .delete(otto_product::media::delete_annotation::<ServerCtx>),
-        )
-        // Approve lives here (not in otto-product) so it can trigger self-improvement.
-        .route(
-            "/product/testcase-runs/{rid}/approve",
-            post(otto_product::analysis::approve_testcase_run::<ServerCtx>),
-        )
-        // Per-agent retry: re-run a single failed/stuck analysis lens agent.
-        .route(
-            "/product/analyses/{aid}/agents/{agent_id}/retry",
-            post(otto_product::analysis::retry_analysis_agent::<ServerCtx>),
-        )
-        // Per-agent stop: kill a running/waiting analysis agent on demand.
-        .route(
-            "/product/analyses/{aid}/agents/{agent_id}/stop",
-            post(otto_product::analysis::stop_analysis_agent::<ServerCtx>),
-        )
+        .into_router()
 }
 
 async fn orchestrate(
@@ -530,7 +382,9 @@ pub(crate) use review_launch::run_review_for_branch;
 
 /// Routes: POST /workspaces/{id}/providers/update
 pub fn provider_routes() -> Router<ServerCtx> {
-    Router::new().route("/workspaces/{id}/providers/update", post(update_providers))
+    FastRouter::new()
+        .route("/workspaces/{id}/providers/update", post(update_providers))
+        .into_router()
 }
 
 async fn update_providers(
@@ -650,7 +504,9 @@ async fn browser_proxy_ticket(
 
 /// Authed API route that mints proxy tickets (mounted under `/api/v1`).
 pub fn browser_proxy_ticket_routes() -> Router<ServerCtx> {
-    Router::new().route("/browser/proxy-ticket", post(browser_proxy_ticket))
+    FastRouter::new()
+        .route("/browser/proxy-ticket", post(browser_proxy_ticket))
+        .into_router()
 }
 
 /// Body of `POST /connections/{id}/db/explain-with-agent`. The UI sends the
@@ -674,7 +530,7 @@ struct DbExplainReq {
 /// plus the file-backed **DB Assistant** turns (the connection-scoped half — the
 /// `q`-tool query route is a PUBLIC route in `routes/mod.rs`, assist-key authed).
 pub fn db_explorer_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route(
             "/connections/{id}/db/explain-with-agent",
             post(db_explain_with_agent),
@@ -689,8 +545,9 @@ pub fn db_explorer_routes() -> Router<ServerCtx> {
         )
         .route(
             "/connections/{id}/db/assist/{aid}",
-            axum::routing::delete(crate::db_assist::close),
+            delete(crate::db_assist::close),
         )
+        .into_router()
 }
 
 async fn db_explain_with_agent(
@@ -892,10 +749,12 @@ async fn inject_session(
 
 /// Routes for the inject-session endpoint.
 pub fn inject_session_routes() -> Router<ServerCtx> {
-    Router::new().route(
-        "/workspaces/{id}/product/stories/{sid}/inject-session",
-        post(inject_session),
-    )
+    FastRouter::new()
+        .route(
+            "/workspaces/{id}/product/stories/{sid}/inject-session",
+            post(inject_session),
+        )
+        .into_router()
 }
 
 // ---------------------------------------------------------------------------
@@ -970,80 +829,89 @@ async fn attach_product_story(
 
 /// Routes for the attach-product-story endpoint.
 pub fn attach_product_routes() -> Router<ServerCtx> {
-    Router::new().route(
-        "/sessions/{session_id}/attach-product",
-        post(attach_product_story),
-    )
+    FastRouter::new()
+        .route(
+            "/sessions/{session_id}/attach-product",
+            post(attach_product_story),
+        )
+        .into_router()
 }
 
 /// All module routers: `(api_extras, root_extras)` for [`crate::build_router`].
-pub fn module_routers(ctx: &ServerCtx) -> (Vec<Router<ServerCtx>>, Vec<Router>) {
-    let api = vec![
-        otto_sessions::api_router::<ServerCtx>(),
-        otto_connections::api_router::<ServerCtx>(),
-        otto_aws::api_router::<ServerCtx>(),
-        otto_phone::protected_router::<ServerCtx>(),
-        otto_ide::api_router::<ServerCtx>(),
-        otto_simulators::api_router::<ServerCtx>(),
-        otto_agent_protocol::api_router::<ServerCtx>(),
-        otto_k8s::api_router::<ServerCtx>(),
-        otto_containers::api_router::<ServerCtx>(),
-        otto_jenkins::api_router::<ServerCtx>(),
-        otto_dbviewer::api_router::<ServerCtx>(),
-        otto_brokers::api_router::<ServerCtx>(),
-        otto_mcp::api_router::<ServerCtx>(),
-        otto_product::router::<ServerCtx>(),
-        otto_canvas::router::<ServerCtx>(),
-        // Design Hall — the artifact graph (`/design/*`, Feature::Design).
-        otto_design::router::<ServerCtx>(),
-        // Native 3D generation providers/jobs (`/design/3d/*`) + TTS (`/product/tts/*`).
-        otto_media::api_router::<ServerCtx>(),
-        // The unified design-assist pipeline (agent turns, variants, learned
-        // rules) — otto-design-assist's; the turn runs via `DesignAssistCtx`.
-        otto_design_assist::routes::<ServerCtx>(),
-        otto_memory::router::<ServerCtx>(),
-        otto_vault::router::<ServerCtx>(),
-        crate::vault_docs_agent::routes(),
-        crate::memory_gov::memory_gov_routes(),
-        otto_git::router::<ServerCtx>(),
-        otto_issues::router::<ServerCtx>(),
-        otto_channels::router::<ServerCtx>(),
-        otto_improve::router::<ServerCtx>(),
-        otto_context::router::<ServerCtx>(),
-        otto_skills::http::router::<ServerCtx>(),
-        crate::routes::goals::routes(),
-        otto_insights::routes::<ServerCtx>(),
-        orchestrator_routes(),
-        db_explorer_routes(),
-        pr_review_routes(),
-        crate::routes::findings::routes(),
-        crate::routes::repo_rules::routes(),
-        crate::routes::proof_pack::routes(),
-        crate::routes::scheduled_tasks::routes(),
-        crate::routes::personal_agents::routes(),
-        review_config_routes(),
-        crate::skill_eval::routes(),
-        crate::eval_lab_routes::routes(),
-        crate::skill_review::routes(),
-        provider_routes(),
-        session_input_routes(),
-        inject_session_routes(),
-        attach_product_routes(),
-        crate::context_packet::context_packet_routes(),
-        crate::lsp::api_router(),
-        crate::routes::capabilities::capabilities_routes(),
-        crate::routes::search::search_routes(),
-        crate::routes::backup::backup_routes(),
-        crate::routes::connection_export::routes(),
-        crate::routes::backup_git::routes(),
+pub fn module_routers(ctx: &ServerCtx) -> (Vec<Router>, Vec<Router>) {
+    let shared = Arc::new(ctx.clone());
+    let local = Router::new()
+        .merge(crate::vault_docs_agent::routes())
+        .merge(crate::memory_gov::memory_gov_routes())
+        .merge(crate::routes::goals::routes())
+        .merge(orchestrator_routes())
+        .merge(db_explorer_routes())
+        .merge(pr_review_routes())
+        .merge(crate::routes::findings::routes())
+        .merge(crate::routes::repo_rules::routes())
+        .merge(crate::routes::proof_pack::routes())
+        .merge(crate::routes::scheduled_tasks::routes())
+        .merge(crate::routes::personal_agents::routes())
+        .merge(review_config_routes())
+        .merge(crate::skill_eval::routes())
+        .merge(crate::eval_lab_routes::routes())
+        .merge(crate::skill_review::routes())
+        .merge(provider_routes())
+        .merge(session_input_routes())
+        .merge(inject_session_routes())
+        .merge(attach_product_routes())
+        .merge(crate::context_packet::context_packet_routes())
+        .merge(crate::lsp::api_router())
+        .merge(crate::routes::capabilities::capabilities_routes())
+        .merge(crate::routes::search::search_routes())
+        .merge(crate::routes::backup::backup_routes())
+        .merge(crate::routes::connection_export::routes())
+        .merge(crate::routes::backup_git::routes())
         // Runtime custom plugins: management + scoped host-API + reverse-proxy to
         // sidecar processes. (Asset/iframe routes are root-mounted; see root vec.)
-        crate::plugins::api_routes(),
+        .merge(crate::plugins::api_routes())
         // Single-use tickets for the root-level `/browser/proxy` take-over frame.
-        browser_proxy_ticket_routes(),
+        .merge(browser_proxy_ticket_routes())
+        .with_state(ctx.clone());
+
+    let api = vec![
+        otto_sessions::api_router(shared.clone()),
+        otto_connections::api_router(shared.clone()),
+        otto_aws::api_router(shared.clone()),
+        otto_phone::protected_router(shared.clone()),
+        otto_ide::api_router(shared.clone()),
+        otto_simulators::api_router(shared.clone()),
+        otto_agent_protocol::api_router(shared.clone()),
+        otto_k8s::api_router(shared.clone()),
+        otto_containers::api_router(shared.clone()),
+        otto_jenkins::api_router(shared.clone()),
+        otto_dbviewer::api_router(shared.clone()),
+        otto_brokers::api_router(shared.clone()),
+        otto_mcp::api_router(shared.clone()),
+        otto_product::router(shared.clone()),
+        otto_product::studio_router(shared.clone()),
+        otto_canvas::router(shared.clone()),
+        otto_canvas::assist::router(shared.clone()),
+        // Design Hall — the artifact graph (`/design/*`, Feature::Design).
+        otto_design::router(shared.clone()),
+        // Native 3D generation providers/jobs (`/design/3d/*`) + TTS (`/product/tts/*`).
+        otto_media::api_router(shared.clone()),
+        // The unified design-assist pipeline (agent turns, variants, learned
+        // rules) — otto-design-assist's; the turn runs via `DesignAssistCtx`.
+        otto_design_assist::routes(shared.clone()),
+        otto_memory::router(shared.clone()),
+        otto_vault::router(shared.clone()),
+        otto_git::router(shared.clone()),
+        otto_issues::router(shared.clone()),
+        otto_channels::router(shared.clone()),
+        otto_improve::router(shared.clone()),
+        otto_context::router(shared.clone()),
+        otto_skills::http::router(shared.clone()),
+        otto_insights::routes(shared.clone()),
+        local,
     ];
     let root = vec![
-        otto_sessions::ws_router(ctx.authenticator.clone(), ctx.clone()),
+        otto_sessions::ws_router(ctx.authenticator.clone(), shared),
         crate::lsp::ws_router(ctx.authenticator.clone(), ctx.clone()),
         crate::routes::api_stream::ws_router(ctx.clone()),
         // Remote live browser viewer socket (`/ws/browser/{tab_id}/live`).

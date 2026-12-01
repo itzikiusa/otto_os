@@ -8,15 +8,17 @@
 
 #![allow(clippy::disallowed_methods)] // fixture builds and process checks in a live test
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::common::{
+    build_test_app, build_test_app_as, ensure_bins_or_skip, non_root_user, send_json,
+};
 use axum::http::{Method, StatusCode};
 use axum::Router;
-use common::{build_test_app, build_test_app_as, ensure_bins_or_skip, non_root_user, send_json};
 use serde_json::{json, Value};
 
 const PAUSE: Duration = Duration::from_secs(90);

@@ -1,6 +1,6 @@
 //! The `RoomsCtx` seam, driven through a fake host: invite origins, the
 //! authority sync, the audit trail, ICE credentials and the maintenance pass.
-use crate::{authority, ice, lifecycle, Authority, RoomAudit, RoomRegistry, RoomsCtx};
+use crate::{authority, ice, lifecycle, Authority, BoxFut, RoomAudit, RoomRegistry, RoomsCtx};
 use otto_core::{api::*, secrets::SecretStore, Error, Result};
 use std::{
     collections::HashMap,
@@ -59,6 +59,9 @@ impl Fake {
     }
 }
 impl RoomsCtx for Fake {
+    fn clone_arc(&self) -> Arc<dyn RoomsCtx> {
+        Arc::new(self.clone())
+    }
     fn rooms(&self) -> &RoomRegistry {
         &self.rooms
     }
@@ -77,46 +80,74 @@ impl RoomsCtx for Fake {
     fn secrets(&self) -> &Arc<dyn SecretStore> {
         &self.secrets
     }
-    async fn setting(&self, key: &str) -> Result<Option<serde_json::Value>> {
-        Ok(self.settings.lock().unwrap().get(key).cloned())
+    fn setting<'a>(&'a self, key: &'a str) -> BoxFut<'a, Result<Option<serde_json::Value>>> {
+        Box::pin(async move { Ok(self.settings.lock().unwrap().get(key).cloned()) })
     }
-    async fn put_setting(&self, key: &str, value: &serde_json::Value) -> Result<()> {
-        self.settings
-            .lock()
-            .unwrap()
-            .insert(key.into(), value.clone());
-        Ok(())
+    fn put_setting<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a serde_json::Value,
+    ) -> BoxFut<'a, Result<()>> {
+        Box::pin(async move {
+            self.settings
+                .lock()
+                .unwrap()
+                .insert(key.into(), value.clone());
+            Ok(())
+        })
     }
-    async fn audit(&self, entry: RoomAudit) {
-        self.audits.lock().unwrap().push(entry);
+    fn audit(&self, entry: RoomAudit) -> BoxFut<'_, ()> {
+        Box::pin(async move {
+            self.audits.lock().unwrap().push(entry);
+        })
     }
     fn live_handle(&self, _session: &str) -> Option<Arc<otto_pty::PtyHandle>> {
         None
     }
-    async fn begin_authority(&self, _: &str, _: &str, _: &str, _: &str) -> Result<()> {
-        Ok(())
+    fn begin_authority<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
-    async fn authority(&self, session: &str) -> Option<Authority> {
-        self.authority.lock().unwrap().get(session).cloned()
+    fn authority<'a>(&'a self, session: &'a str) -> BoxFut<'a, Option<Authority>> {
+        Box::pin(async move { self.authority.lock().unwrap().get(session).cloned() })
     }
-    async fn set_driver(&self, session: &str, room: &str, member: Option<&str>) -> Result<u64> {
-        let mut map = self.authority.lock().unwrap();
-        let a = map.get_mut(session).ok_or(Error::Unauthorized)?;
-        if a.room_id != room {
-            return Err(Error::Unauthorized);
-        }
-        a.driver = member.map(str::to_owned);
-        a.epoch += 1;
-        Ok(a.epoch)
+    fn set_driver<'a>(
+        &'a self,
+        session: &'a str,
+        room: &'a str,
+        member: Option<&'a str>,
+    ) -> BoxFut<'a, Result<u64>> {
+        Box::pin(async move {
+            let mut map = self.authority.lock().unwrap();
+            let a = map.get_mut(session).ok_or(Error::Unauthorized)?;
+            if a.room_id != room {
+                return Err(Error::Unauthorized);
+            }
+            a.driver = member.map(str::to_owned);
+            a.epoch += 1;
+            Ok(a.epoch)
+        })
     }
-    async fn fence_connection(&self, session: &str, room: &str, _: &str) -> Result<u64> {
-        self.set_driver(session, room, None).await
+    fn fence_connection<'a>(
+        &'a self,
+        session: &'a str,
+        room: &'a str,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<u64>> {
+        self.set_driver(session, room, None)
     }
-    async fn end_authority(&self, session: &str, room: &str) {
-        self.ended
-            .lock()
-            .unwrap()
-            .push((session.into(), room.into()));
+    fn end_authority<'a>(&'a self, session: &'a str, room: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            self.ended
+                .lock()
+                .unwrap()
+                .push((session.into(), room.into()));
+        })
     }
 }
 

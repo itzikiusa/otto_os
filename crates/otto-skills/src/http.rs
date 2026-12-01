@@ -9,6 +9,7 @@
 //! consent; the backend always keeps the safety copy.
 
 use std::path::Path as FsPath;
+use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -177,15 +178,16 @@ fn default_true() -> bool {
 // ---------------------------------------------------------------------------
 
 /// Build the bundled-skills router. Paths are relative to the `/api/v1` mount.
-pub fn router<C: ContextCtx>() -> Router<C> {
+pub fn router(ctx: Arc<dyn ContextCtx>) -> Router {
     Router::new()
-        .route("/library/bundled", get(list_bundled_skills::<C>))
-        .route("/library/bundled/install-all", post(install_all::<C>))
+        .route("/library/bundled", get(list_bundled_skills))
+        .route("/library/bundled/install-all", post(install_all))
         .route(
             "/library/bundled/{name}/install",
-            post(install_bundled_skill::<C>),
+            post(install_bundled_skill),
         )
-        .route("/library/bundled/{name}", get(get_bundled_skill::<C>))
+        .route("/library/bundled/{name}", get(get_bundled_skill))
+        .with_state(ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -207,8 +209,8 @@ fn state_view(st: Option<InstallState>, on_disk: Option<u32>) -> (String, Option
     }
 }
 
-async fn list_bundled_skills<C: ContextCtx>(
-    State(s): State<C>,
+async fn list_bundled_skills(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(_user): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<BundledView>>> {
     // `install_state` hashes each installed tree: blocking fs work.
@@ -246,8 +248,8 @@ fn bundled_views(library: &Library) -> Vec<BundledView> {
 
 /// Full content of one bundled skill (body + file list) so the Skills Lab can
 /// view a skill that is not installed into the Library yet.
-async fn get_bundled_skill<C: ContextCtx>(
-    State(_s): State<C>,
+async fn get_bundled_skill(
+    State(_s): State<Arc<dyn ContextCtx>>,
     Extension(_user): Extension<AuthUser>,
     Path(name): Path<String>,
 ) -> ApiResult<Json<BundledSkillContent>> {
@@ -279,8 +281,8 @@ async fn get_bundled_skill<C: ContextCtx>(
     }))
 }
 
-async fn install_bundled_skill<C: ContextCtx>(
-    State(s): State<C>,
+async fn install_bundled_skill(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(name): Path<String>,
     Query(q): Query<InstallQuery>,
@@ -299,8 +301,8 @@ async fn install_bundled_skill<C: ContextCtx>(
     Ok(Json(result))
 }
 
-async fn install_all<C: ContextCtx>(
-    State(s): State<C>,
+async fn install_all(
+    State(s): State<Arc<dyn ContextCtx>>,
     Extension(user): Extension<AuthUser>,
     Query(q): Query<InstallAllQuery>,
 ) -> ApiResult<Json<InstallAllResult>> {

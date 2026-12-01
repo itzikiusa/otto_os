@@ -185,6 +185,8 @@ struct Ctx {
     /// The single stdout writer's channel, for server-initiated
     /// notifications. Taken (dropped) at shutdown so the writer can finish.
     notify: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Value>>>,
+    #[cfg(test)]
+    last_budget: std::sync::Mutex<Option<Duration>>,
 }
 
 /// What `GET /mcp/otto-server/enabled` answers, as the bridge keeps it.
@@ -225,6 +227,10 @@ impl Ctx {
     /// route legitimately blocks longer than [`CALL_TIMEOUT`] (the
     /// `otto_wait_session` long-poll, see [`wait_session_budget`]).
     async fn get_json_within(&self, path: &str, budget: Duration) -> Result<Value, String> {
+        #[cfg(test)]
+        {
+            *self.last_budget.lock().unwrap() = Some(budget);
+        }
         let url = format!("{}/api/v1{}", self.base.trim_end_matches('/'), path);
         let resp = tokio::time::timeout(
             budget,
@@ -287,6 +293,10 @@ impl Ctx {
         body: &Value,
         budget: Duration,
     ) -> Result<Value, String> {
+        #[cfg(test)]
+        {
+            *self.last_budget.lock().unwrap() = Some(budget);
+        }
         let url = format!("{}/api/v1{}", self.base.trim_end_matches('/'), path);
         let resp = tokio::time::timeout(
             budget,
@@ -1766,6 +1776,8 @@ impl Ctx {
             advertised_ui: Default::default(),
             advertised_listing: Default::default(),
             notify: Default::default(),
+            #[cfg(test)]
+            last_budget: Default::default(),
         }
     }
 }

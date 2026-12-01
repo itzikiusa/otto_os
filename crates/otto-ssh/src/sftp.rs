@@ -1371,7 +1371,7 @@ mod file_size_tests {
             .unwrap();
             // Budget includes cold executable startup under parallel crate tests.
             // Production remains 500 ms; this fixture verifies cleanup, not startup latency.
-            fixture.probe_timeout = std::time::Duration::from_secs(3);
+            fixture.probe_timeout = std::time::Duration::from_millis(400);
             let session = std::sync::Arc::new(fixture);
             let task_session = session.clone();
             let mut task = tokio::spawn(async move { task_session.file_size("/stage").await });

@@ -410,15 +410,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let r = run_setup_within(
             "slow",
-            "sh -c 'sleep 2; touch left-running'; true",
+            "sh -c 'sleep 0.5; touch left-running'; true",
             dir.path(),
             None,
-            Duration::from_millis(300),
+            Duration::from_millis(200),
         )
         .await
         .unwrap();
         assert!(!r.ok);
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
         assert!(!dir.path().join("left-running").exists());
     }
 

@@ -27,7 +27,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path as AxPath, State};
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use otto_core::api::{CreateSessionReq, StartSkillReviewReq};
 use otto_core::domain::{
@@ -40,6 +39,7 @@ use tempfile::TempDir;
 
 use crate::auth::{require_ws_role, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, post, FastRouter};
 use crate::skill_eval::signal_cancel;
 use crate::state::ServerCtx;
 use otto_agent_run::fanout;
@@ -214,7 +214,7 @@ fn stage_target(ctx: &ServerCtx, skill_name: &str, source: &str) -> Result<Stage
 // ---------------------------------------------------------------------------
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route(
             "/workspaces/{id}/skill-reviews",
             post(start_review).get(list_reviews),
@@ -226,6 +226,7 @@ pub fn routes() -> Router<ServerCtx> {
             post(retry_agent),
         )
         .route("/skill-reviews/{id}/apply", post(apply_fixes))
+        .into_router()
 }
 
 async fn start_review(
@@ -280,7 +281,7 @@ async fn start_review(
     let skill_name = req.skill_name.clone();
     let source_s = source.to_string();
     let cancel = ctx.skill_review_cancels.register(&review_id);
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         run_review(
             ctx_bg,
             review_id,
@@ -444,7 +445,7 @@ async fn retry_agent(
         )));
     }
     emit(&ctx, &ws.id, &id, "running");
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let staged = match stage_target(&ctx_bg, &skill_name, &source) {
             Ok(s) => s,
             Err(error) => {
@@ -602,7 +603,7 @@ async fn apply_fixes(
     let ctx_bg = ctx.clone();
     let review_id = id.clone();
     otto_sessions::trust::ensure_trusted(&provider, &dir.to_string_lossy());
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         run_fix_agent(
             &ctx_bg,
             &ws,

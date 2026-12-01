@@ -16,7 +16,6 @@
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use otto_state::{NewAuditEntry, SettingsRepo};
 use serde::{Deserialize, Serialize};
@@ -24,6 +23,7 @@ use serde_json::{Map, Value};
 
 use crate::auth::{require_root, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, post, FastRouter};
 use crate::state::ServerCtx;
 
 // ---------------------------------------------------------------------------
@@ -31,20 +31,22 @@ use crate::state::ServerCtx;
 // ---------------------------------------------------------------------------
 
 pub fn backup_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/settings/export", get(export_settings))
         .route("/settings/import", post(import_settings))
         .route("/state/backup", get(state_backup))
         .route("/state/restore", post(state_restore))
         .merge(
-            Router::new()
+            FastRouter::new()
                 .route("/state/archive", get(full_archive))
                 .route("/state/archive/preview", post(archive_preview))
                 .route("/state/archive/restore", post(archive_restore))
+                .into_router()
                 .layer(DefaultBodyLimit::max(
                     crate::state_archive::MAX_ARCHIVE_BYTES + 1024 * 1024,
                 )),
         )
+        .into_router()
 }
 
 // ---------------------------------------------------------------------------

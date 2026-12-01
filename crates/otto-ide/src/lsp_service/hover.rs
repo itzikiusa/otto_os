@@ -20,7 +20,7 @@ use super::navigation::{
 use super::{extract_identifier_at, is_ident_char, resolve_language};
 
 /// `POST /ide/lsp/hover` — Structured Quick-Doc Hover without neighbor comment bleed.
-pub async fn hover<S: IdeCtx>(ctx: &S, user: &User, req: IdeHoverReq) -> Result<IdeHoverResp> {
+pub async fn hover(ctx: &dyn IdeCtx, user: &User, req: IdeHoverReq) -> Result<IdeHoverResp> {
     if req.path.trim().is_empty() && req.content.is_none() {
         return Ok(IdeHoverResp::default());
     }

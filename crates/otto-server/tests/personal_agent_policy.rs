@@ -39,7 +39,7 @@ async fn file_pool(dir: &std::path::Path) -> DbPool {
         .connect_with(opts)
         .await
         .expect("connect sqlite");
-    sqlx::migrate!("../otto-state/migrations")
+    otto_state::migrator()
         .run(&pool)
         .await
         .expect("run migrations");

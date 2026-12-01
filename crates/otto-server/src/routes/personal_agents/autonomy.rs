@@ -5,7 +5,6 @@
 //! workspace role on ITS workspace (IDOR guard), like the parent module.
 
 use axum::extract::{Path, Query, State};
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -16,6 +15,7 @@ use otto_state::{AgentAutonomy, AgentRule, PersonalAgentsRepo, ProactiveConfig, 
 
 use crate::auth::{require_ws_role, CurrentAuthContext, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, post, FastRouter};
 use crate::personal_agent_memory;
 use crate::personal_agents_engine;
 use crate::state::ServerCtx;
@@ -26,7 +26,7 @@ const MAX_RULES: usize = 30;
 const MAX_TEXT_CHARS: usize = 500;
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route(
             "/personal-agents/{id}/autonomy",
             get(read_autonomy).put(save_autonomy),
@@ -36,6 +36,7 @@ pub fn routes() -> Router<ServerCtx> {
         .route("/personal-agents/{id}/memories", get(list_memories))
         .route("/personal-agents/{id}/memories/edit", post(edit_memory))
         .route("/personal-agents/{id}/reset", post(reset))
+        .into_router()
 }
 
 fn agents(ctx: &ServerCtx) -> PersonalAgentsRepo {

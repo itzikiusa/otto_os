@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -101,15 +102,30 @@ def disjunct_packages(disjunct: str) -> set[str]:
     return set(re.findall(r"package\(([A-Za-z0-9_-]+)\)", disjunct))
 
 
-def list_matches(disjunct: str, extra_cargo_args: list[str] | None = None) -> int:
-    scope = extra_cargo_args if extra_cargo_args else ["--workspace"]
-    proc = subprocess.run(
-        [
+def list_matches(
+    disjunct: str,
+    extra_cargo_args: list[str] | None = None,
+    archive_file: str | None = None,
+) -> int:
+    if archive_file:
+        cmd = [
+            "cargo", "nextest", "list",
+            "--archive-file", archive_file,
+            "--workspace-remap", str(ROOT),
+            "--run-ignored", "all",
+            "--message-format", "json",
+            "-E", disjunct,
+        ]
+    else:
+        scope = extra_cargo_args if extra_cargo_args else ["--workspace"]
+        cmd = [
             "cargo", "nextest", "list", *scope,
             "--run-ignored", "all",
             "--message-format", "json",
             "-E", disjunct,
-        ],
+        ]
+    proc = subprocess.run(
+        cmd,
         cwd=ROOT,
         stdout=subprocess.PIPE,
         text=True,
@@ -123,7 +139,9 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--print", action="store_true")
     ap.add_argument("--packages", nargs="+")
+    ap.add_argument("--features", action="append", default=[])
     ap.add_argument("--cargo-arg", action="append", default=[])
+    ap.add_argument("--archive-file", default=None)
     ns, _ = ap.parse_known_args(argv)
 
     config = tomllib.loads(CONFIG.read_text())
@@ -137,6 +155,9 @@ def main(argv: list[str]) -> int:
         return 0
 
     extra_args: list[str] = []
+    feature_args: list[str] = []
+    for feat in ns.features:
+        feature_args.extend(["--features", feat])
     if ns.packages:
         wanted = set(ns.packages)
         disjuncts = [
@@ -151,28 +172,39 @@ def main(argv: list[str]) -> int:
         # run` step and reuses its compiled binaries without recompiling.
         for pkg in ns.packages:
             extra_args.extend(["-p", pkg])
+        extra_args.extend(feature_args)
         extra_args.extend(ns.cargo_arg)
-    elif ns.cargo_arg:
-        extra_args.extend(["--workspace", *ns.cargo_arg])
+    elif feature_args or ns.cargo_arg:
+        extra_args.extend(["--workspace", *feature_args, *ns.cargo_arg])
 
-    # Build/list the target scope ONCE up front: when the tests don't compile
-    # (the nextest step already failed on that), every per-disjunct
-    # `cargo nextest list` would retry the failed build — minutes of noise.
-    scope = extra_args if extra_args else ["--workspace"]
-    pre = subprocess.run(
-        ["cargo", "nextest", "list", *scope, "--message-format", "json"],
-        cwd=ROOT,
-        stdout=subprocess.DEVNULL,
-    )
-    if pre.returncode != 0:
-        print("::error::cargo nextest list failed (tests do not build) — fix the build first")
-        return 1
+    if not ns.archive_file:
+        # Build/list the target scope ONCE up front: when the tests don't compile
+        # (the nextest step already failed on that), every per-disjunct
+        # `cargo nextest list` would retry the failed build — minutes of noise.
+        scope = extra_args if extra_args else ["--workspace"]
+        pre = subprocess.run(
+            ["cargo", "nextest", "list", *scope, "--message-format", "json"],
+            cwd=ROOT,
+            stdout=subprocess.DEVNULL,
+        )
+        if pre.returncode != 0:
+            print("::error::cargo nextest list failed (tests do not build) — fix the build first")
+            return 1
     orphaned = []
-    for profile, d in disjuncts:
-        n = list_matches(d, extra_args or None)
-        print(f"{n:5d}  [{profile}] {d}")
-        if n == 0:
-            orphaned.append((profile, d))
+    # Run listing calls in parallel: each invocation only runs `--list` on
+    # already-built binaries (or reads the archive), so 4 workers cut wall time
+    # ~3-4x without triggering rebuilds.
+    max_workers = 1 if ns.archive_file else min(4, max(1, len(disjuncts)))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [
+            (profile, d, pool.submit(list_matches, d, extra_args or None, ns.archive_file))
+            for profile, d in disjuncts
+        ]
+        for profile, d, fut in futures:
+            n = fut.result()
+            print(f"{n:5d}  [{profile}] {d}")
+            if n == 0:
+                orphaned.append((profile, d))
     for profile, d in orphaned:
         print(
             f"::error file=.config/nextest.toml::override filter in profile "

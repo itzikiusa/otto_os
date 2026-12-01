@@ -1,10 +1,31 @@
 // Execute production stores with deterministic transports. Rune identities are
 // intentional: these tests exercise asynchronous ownership, not DOM reactivity.
-import { existsSync, readFileSync } from 'node:fs';
-import { runInNewContext } from 'node:vm';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { Script } from 'node:vm';
 import ts from 'typescript';
 import { webcrypto } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+
+const compiledFileCache = new Map<string, Script>();
+const CJS_COMPILER_OPTIONS: ts.CompilerOptions = {
+  module: ts.ModuleKind.CommonJS,
+  target: ts.ScriptTarget.ES2022,
+};
+
+/** Read, transpile (CommonJS/ES2022), and compile a TS file into a reusable
+ *  `vm.Script`, cached by `(href, mtimeMs, size)` for the life of the process. */
+export function transpileFileCached(path: URL): Script {
+  const st = statSync(path);
+  const key = `${path.href}:${st.mtimeMs}:${st.size}`;
+  let script = compiledFileCache.get(key);
+  if (!script) {
+    const source = readFileSync(path, 'utf8');
+    const compiled = ts.transpileModule(source, { compilerOptions: CJS_COMPILER_OPTIONS }).outputText;
+    script = new Script(compiled, { filename: path.pathname });
+    compiledFileCache.set(key, script);
+  }
+  return script;
+}
 
 export function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -51,17 +72,14 @@ export function loadSource(
 ) {
   const cached = cache.get(path.href);
   if (cached) return cached;
-  const source = readFileSync(path, 'utf8');
-  const compiled = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
+  const script = transpileFileCached(path);
   const exports: Record<string, any> = {};
   // Registered before running, so an import cycle gets the partial exports
   // (CommonJS semantics) instead of recursing.
   if (options.relative) cache.set(path.href, exports);
   const storage = new Map<string, string>();
   const state = Object.assign((v: unknown) => v, { raw: (v: unknown) => v, snapshot: (v: unknown) => v });
-  runInNewContext(compiled, {
+  script.runInNewContext({
     exports,
     require: (name: string) => {
       // Transport/router gained an opt-in dependency. Execute the real disabled
@@ -114,6 +132,6 @@ export function loadSource(
     console, setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask,
     performance, crypto: webcrypto,
     ...globals,
-  }, { timeout: 5000, filename: path.pathname });
+  }, { timeout: 5000 });
   return exports;
 }

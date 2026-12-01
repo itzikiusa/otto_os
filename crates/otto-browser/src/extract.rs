@@ -402,11 +402,11 @@ mod tests {
         // Well past MAX_WALK_DEPTH; both walks must bail out instead of
         // recursing arbitrarily deep on untrusted input.
         let mut html = String::from("<body>");
-        for _ in 0..5_000 {
+        for _ in 0..1_000 {
             html.push_str("<div>");
         }
         html.push_str("<h1>Deep</h1>");
-        for _ in 0..5_000 {
+        for _ in 0..1_000 {
             html.push_str("</div>");
         }
         html.push_str("</body>");

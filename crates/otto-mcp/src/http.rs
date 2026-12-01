@@ -24,11 +24,26 @@ use crate::service::{InvokeCtx, InvokeOutcome, McpService};
 use crate::types::*;
 
 /// Server-side context required by the control-plane routes.
-pub trait McpCtx: Clone + Send + Sync + 'static {
+pub trait McpCtx: Send + Sync + 'static {
     fn mcp(&self) -> &Arc<McpService>;
     fn mcp_pool(&self) -> &DbPool;
     fn mcp_secrets(&self) -> &Arc<dyn SecretStore>;
     fn roles(&self) -> &Arc<dyn RoleChecker>;
+}
+
+impl McpCtx for Arc<dyn McpCtx> {
+    fn mcp(&self) -> &Arc<McpService> {
+        (**self).mcp()
+    }
+    fn mcp_pool(&self) -> &DbPool {
+        (**self).mcp_pool()
+    }
+    fn mcp_secrets(&self) -> &Arc<dyn SecretStore> {
+        (**self).mcp_secrets()
+    }
+    fn roles(&self) -> &Arc<dyn RoleChecker> {
+        (**self).roles()
+    }
 }
 
 /// Local problem mapper (orphan rule: can't impl `IntoResponse` for `Error`).
@@ -68,8 +83,8 @@ type ApiResult<T> = std::result::Result<T, ApiErr>;
 
 // ---- authz helpers --------------------------------------------------------
 
-async fn require_ws<S: McpCtx>(
-    ctx: &S,
+async fn require_ws(
+    ctx: &dyn McpCtx,
     user: &User,
     ws: &Id,
     min: WorkspaceRole,
@@ -78,8 +93,8 @@ async fn require_ws<S: McpCtx>(
 }
 
 /// Feature availability, workspace membership and resource authority intersect.
-async fn require_resource<S: McpCtx>(
-    ctx: &S,
+async fn require_resource(
+    ctx: &dyn McpCtx,
     user: &User,
     server: &McpServerDetail,
     operation: &str,
@@ -118,8 +133,8 @@ async fn require_resource<S: McpCtx>(
 /// (`configure`) stay with its home workspace; using it is open to a member
 /// of any workspace it is shared with (`otto_state::mcp_scope`: never
 /// Scratch or an archived workspace).
-async fn require_reach<S: McpCtx>(
-    ctx: &S,
+async fn require_reach(
+    ctx: &dyn McpCtx,
     user: &User,
     server: &McpServerDetail,
     operation: &str,
@@ -145,8 +160,8 @@ async fn require_reach<S: McpCtx>(
 /// [`require_resource`] for a call made FROM workspace `ws` (its allowlist,
 /// policies and audit apply): the server must be available there and the
 /// caller hold the same role there.
-async fn require_resource_in<S: McpCtx>(
-    ctx: &S,
+async fn require_resource_in(
+    ctx: &dyn McpCtx,
     user: &User,
     server: &McpServerDetail,
     ws: &Id,
@@ -171,8 +186,8 @@ async fn require_resource_in<S: McpCtx>(
     require_ws(ctx, user, ws, min).await
 }
 
-async fn public_server<S: McpCtx>(
-    ctx: &S,
+async fn public_server(
+    ctx: &dyn McpCtx,
     user: &User,
     server: McpServerDetail,
 ) -> Result<McpServerDetail, ApiErr> {
@@ -185,8 +200,8 @@ async fn public_server<S: McpCtx>(
 
 /// [`public_server`] under an already-loaded live policy, sharing the
 /// caller-level inputs across the servers of one list request.
-async fn public_server_with<S: McpCtx>(
-    ctx: &S,
+async fn public_server_with(
+    ctx: &dyn McpCtx,
     user: &User,
     mut server: McpServerDetail,
     policy: &otto_core::access::AccessPolicy,
@@ -242,8 +257,8 @@ struct VisibilityMemo {
 /// Whether the caller may see a governance row tied to `server_id` / `tool`
 /// (`discover` on the server / tool; a row with no server is visible).
 /// Memoized per request through `memo`.
-async fn visible_record_memo<S: McpCtx>(
-    ctx: &S,
+async fn visible_record_memo(
+    ctx: &dyn McpCtx,
     user: &User,
     memo: &mut VisibilityMemo,
     server_id: Option<&String>,
@@ -290,7 +305,7 @@ async fn visible_record_memo<S: McpCtx>(
 }
 
 /// The workspaces a caller may see governance data for. `None` = all (root).
-async fn accessible_ws<S: McpCtx>(ctx: &S, user: &User) -> Result<Option<Vec<String>>, ApiErr> {
+async fn accessible_ws(ctx: &dyn McpCtx, user: &User) -> Result<Option<Vec<String>>, ApiErr> {
     if user.is_root {
         return Ok(None);
     }
@@ -308,66 +323,59 @@ async fn accessible_ws<S: McpCtx>(ctx: &S, user: &User) -> Result<Option<Vec<Str
 // Router
 // ===========================================================================
 
-pub fn api_router<S: McpCtx>() -> Router<S> {
+pub fn api_router(ctx: Arc<dyn McpCtx>) -> Router {
     Router::new()
         // registry (workspace-scoped collection)
         .route(
             "/workspaces/{wid}/mcp/servers",
-            get(list_servers::<S>).post(create_server::<S>),
+            get(list_servers).post(create_server),
         )
         .route(
             "/mcp/servers/{id}",
-            get(get_server::<S>)
-                .patch(update_server::<S>)
-                .delete(delete_server::<S>),
+            get(get_server).patch(update_server).delete(delete_server),
         )
-        .route("/mcp/servers/{id}/health", post(health_server::<S>))
-        .route("/mcp/servers/{id}/discover", post(discover_server::<S>))
+        .route("/mcp/servers/{id}/health", post(health_server))
+        .route("/mcp/servers/{id}/discover", post(discover_server))
         .route(
             "/mcp/servers/{id}/oauth",
-            get(oauth_status::<S>).delete(oauth_sign_out::<S>),
+            get(oauth_status).delete(oauth_sign_out),
         )
-        .route("/mcp/servers/{id}/oauth/start", post(oauth_start::<S>))
-        .route("/mcp/servers/{id}/tools", get(list_tools::<S>))
-        .route(
-            "/mcp/servers/{id}/tools/{name}/invoke",
-            post(invoke_tool::<S>),
-        )
-        .route("/mcp/tools/{tool_id}", patch(patch_tool::<S>))
+        .route("/mcp/servers/{id}/oauth/start", post(oauth_start))
+        .route("/mcp/servers/{id}/tools", get(list_tools))
+        .route("/mcp/servers/{id}/tools/{name}/invoke", post(invoke_tool))
+        .route("/mcp/tools/{tool_id}", patch(patch_tool))
         // allowlists
         .route(
             "/workspaces/{wid}/mcp/allowlist",
-            get(get_allowlist::<S>).put(set_allowlist::<S>),
+            get(get_allowlist).put(set_allowlist),
         )
         // policy-as-code
-        .route(
-            "/mcp/policies",
-            get(list_policies::<S>).post(create_policy::<S>),
-        )
+        .route("/mcp/policies", get(list_policies).post(create_policy))
         .route(
             "/mcp/policies/{id}",
-            patch(update_policy::<S>).delete(delete_policy::<S>),
+            patch(update_policy).delete(delete_policy),
         )
-        .route("/mcp/policies/export", get(export_policies::<S>))
-        .route("/mcp/policies/import", post(import_policies::<S>))
-        .route("/mcp/policies/evaluate", post(evaluate_policy::<S>))
+        .route("/mcp/policies/export", get(export_policies))
+        .route("/mcp/policies/import", post(import_policies))
+        .route("/mcp/policies/evaluate", post(evaluate_policy))
         // approvals
-        .route("/mcp/approvals", get(list_approvals::<S>))
-        .route("/mcp/approvals/count", get(count_approvals::<S>))
-        .route("/mcp/approvals/{id}/decide", post(decide_approval::<S>))
+        .route("/mcp/approvals", get(list_approvals))
+        .route("/mcp/approvals/count", get(count_approvals))
+        .route("/mcp/approvals/{id}/decide", post(decide_approval))
         // audit + stats
-        .route("/mcp/audit", get(list_audit::<S>))
-        .route("/mcp/stats", get(stats::<S>))
-        .merge(crate::profiles::routes::router::<S>())
+        .route("/mcp/audit", get(list_audit))
+        .route("/mcp/stats", get(stats))
+        .merge(crate::profiles::routes::router())
+        .with_state(ctx)
 }
 
 // ===========================================================================
 // Registry handlers
 // ===========================================================================
 
-async fn list_servers<S: McpCtx>(
+async fn list_servers(
     Path(wid): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<McpServerDetail>>> {
     require_ws(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
@@ -396,9 +404,9 @@ async fn list_servers<S: McpCtx>(
     Ok(Json(visible))
 }
 
-async fn create_server<S: McpCtx>(
+async fn create_server(
     Path(wid): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<CreateServerReq>,
 ) -> ApiResult<Json<McpServerDetail>> {
@@ -517,9 +525,9 @@ async fn create_server<S: McpCtx>(
         .map_err(ApiErr)
 }
 
-async fn get_server<S: McpCtx>(
+async fn get_server(
     Path(id): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Value>> {
     let server = ctx.mcp().registry().get(&id).await.map_err(ApiErr)?;
@@ -542,9 +550,9 @@ async fn get_server<S: McpCtx>(
     ))
 }
 
-async fn update_server<S: McpCtx>(
+async fn update_server(
     Path(id): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<UpdateServerReq>,
 ) -> ApiResult<Json<McpServerDetail>> {
@@ -682,9 +690,9 @@ async fn update_server<S: McpCtx>(
     Ok(Json(updated))
 }
 
-async fn delete_server<S: McpCtx>(
+async fn delete_server(
     Path(id): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<StatusCode> {
     let server = ctx.mcp().registry().get(&id).await.map_err(ApiErr)?;
@@ -704,9 +712,9 @@ async fn delete_server<S: McpCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn health_server<S: McpCtx>(
+async fn health_server(
     Path(id): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<McpServerDetail>> {
     let server = ctx.mcp().registry().get(&id).await.map_err(ApiErr)?;
@@ -755,9 +763,9 @@ struct OAuthStartReq {
 
 /// `POST /mcp/servers/{id}/oauth/start` → the authorization URL to open in
 /// the browser and its host (the UI confirms both first).
-async fn oauth_start<S: McpCtx>(
+async fn oauth_start(
     Path(id): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<otto_core::auth::AuthContext>>,
     body: Option<Json<OAuthStartReq>>,
@@ -799,9 +807,9 @@ async fn oauth_start<S: McpCtx>(
     ))
 }
 
-async fn oauth_status<S: McpCtx>(
+async fn oauth_status(
     Path(id): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<crate::service::oauth_state::OAuthStatus>> {
     let server = ctx.mcp().registry().get(&id).await.map_err(ApiErr)?;
@@ -830,9 +838,9 @@ async fn oauth_status<S: McpCtx>(
     Ok(Json(status))
 }
 
-async fn oauth_sign_out<S: McpCtx>(
+async fn oauth_sign_out(
     Path(id): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<otto_core::auth::AuthContext>>,
 ) -> ApiResult<StatusCode> {
@@ -851,9 +859,9 @@ async fn oauth_sign_out<S: McpCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn discover_server<S: McpCtx>(
+async fn discover_server(
     Path(id): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<otto_state::McpTool>>> {
     let server = ctx.mcp().registry().get(&id).await.map_err(ApiErr)?;
@@ -869,9 +877,9 @@ async fn discover_server<S: McpCtx>(
     ctx.mcp().discover(&id).await.map(Json).map_err(ApiErr)
 }
 
-async fn list_tools<S: McpCtx>(
+async fn list_tools(
     Path(id): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<otto_state::McpTool>>> {
     let server = ctx.mcp().registry().get(&id).await.map_err(ApiErr)?;
@@ -891,9 +899,9 @@ async fn list_tools<S: McpCtx>(
         .map_err(ApiErr)
 }
 
-async fn patch_tool<S: McpCtx>(
+async fn patch_tool(
     Path(tool_id): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<PatchToolReq>,
 ) -> ApiResult<Json<otto_state::McpTool>> {
@@ -936,9 +944,9 @@ async fn patch_tool<S: McpCtx>(
         .map_err(ApiErr)
 }
 
-async fn invoke_tool<S: McpCtx>(
+async fn invoke_tool(
     Path((id, name)): Path<(Id, String)>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<InvokeReq>,
 ) -> ApiResult<Json<InvokeResp>> {
@@ -1024,9 +1032,9 @@ pub fn outcome_to_resp(outcome: InvokeOutcome) -> InvokeResp {
 // Allowlist handlers
 // ===========================================================================
 
-async fn get_allowlist<S: McpCtx>(
+async fn get_allowlist(
     Path(wid): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<otto_state::McpAllowlistEntry>>> {
     require_ws(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
@@ -1048,9 +1056,9 @@ async fn get_allowlist<S: McpCtx>(
     Ok(Json(visible))
 }
 
-async fn set_allowlist<S: McpCtx>(
+async fn set_allowlist(
     Path(wid): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<SetAllowlistReq>,
 ) -> ApiResult<StatusCode> {
@@ -1108,8 +1116,8 @@ struct PolicyListQuery {
 
 /// Verify the caller is authorized to manage or view policies in `workspace_id`.
 /// Global policies (`workspace_id == None`) require root for mutations.
-async fn require_policy_scope<S: McpCtx>(
-    ctx: &S,
+async fn require_policy_scope(
+    ctx: &dyn McpCtx,
     user: &User,
     workspace_id: Option<&Id>,
     min: WorkspaceRole,
@@ -1123,8 +1131,8 @@ async fn require_policy_scope<S: McpCtx>(
     }
 }
 
-async fn audit_policy<S: McpCtx>(
-    ctx: &S,
+async fn audit_policy(
+    ctx: &dyn McpCtx,
     user_id: &str,
     action: &str,
     target: Option<String>,
@@ -1141,8 +1149,8 @@ async fn audit_policy<S: McpCtx>(
         .await;
 }
 
-async fn filter_visible_policies<S: McpCtx>(
-    ctx: &S,
+async fn filter_visible_policies(
+    ctx: &dyn McpCtx,
     user: &User,
     policies: Vec<otto_state::McpPolicy>,
 ) -> Vec<otto_state::McpPolicy> {
@@ -1175,8 +1183,8 @@ async fn filter_visible_policies<S: McpCtx>(
     out
 }
 
-async fn list_policies<S: McpCtx>(
-    State(ctx): State<S>,
+async fn list_policies(
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<PolicyListQuery>,
 ) -> ApiResult<Json<Vec<otto_state::McpPolicy>>> {
@@ -1192,8 +1200,8 @@ async fn list_policies<S: McpCtx>(
     Ok(Json(filter_visible_policies(&ctx, &user, rows).await))
 }
 
-async fn create_policy<S: McpCtx>(
-    State(ctx): State<S>,
+async fn create_policy(
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<CreatePolicyReq>,
 ) -> ApiResult<Json<otto_state::McpPolicy>> {
@@ -1230,9 +1238,9 @@ async fn create_policy<S: McpCtx>(
     Ok(Json(created))
 }
 
-async fn update_policy<S: McpCtx>(
+async fn update_policy(
     Path(id): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<UpdatePolicyReq>,
 ) -> ApiResult<Json<otto_state::McpPolicy>> {
@@ -1278,9 +1286,9 @@ async fn update_policy<S: McpCtx>(
     Ok(Json(updated))
 }
 
-async fn delete_policy<S: McpCtx>(
+async fn delete_policy(
     Path(id): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<StatusCode> {
     let existing = ctx.mcp().policies().get(&id).await.map_err(ApiErr)?;
@@ -1306,8 +1314,8 @@ async fn delete_policy<S: McpCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn export_policies<S: McpCtx>(
-    State(ctx): State<S>,
+async fn export_policies(
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Value>> {
     let all = ctx.mcp().policies().list(None).await.map_err(ApiErr)?;
@@ -1315,8 +1323,8 @@ async fn export_policies<S: McpCtx>(
     Ok(Json(json!({ "version": 1, "policies": visible })))
 }
 
-async fn import_policies<S: McpCtx>(
-    State(ctx): State<S>,
+async fn import_policies(
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<ImportPoliciesReq>,
 ) -> ApiResult<Json<Value>> {
@@ -1361,8 +1369,8 @@ async fn import_policies<S: McpCtx>(
     ))
 }
 
-async fn evaluate_policy<S: McpCtx>(
-    State(ctx): State<S>,
+async fn evaluate_policy(
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<EvaluateReq>,
 ) -> ApiResult<Json<Value>> {
@@ -1422,8 +1430,8 @@ struct ApprovalQuery {
     status: Option<String>,
 }
 
-async fn list_approvals<S: McpCtx>(
-    State(ctx): State<S>,
+async fn list_approvals(
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<ApprovalQuery>,
 ) -> ApiResult<Json<Vec<otto_state::McpApproval>>> {
@@ -1455,8 +1463,8 @@ async fn list_approvals<S: McpCtx>(
 /// with exactly the visibility of `GET /mcp/approvals` (workspace scoping +
 /// `discover` per (server, tool)), from one grouped count instead of 200
 /// whole rows (perf2/10-mcp R7). Uncapped (the list stops at 200 rows).
-async fn count_approvals<S: McpCtx>(
-    State(ctx): State<S>,
+async fn count_approvals(
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<ApprovalQuery>,
 ) -> ApiResult<Json<Value>> {
@@ -1476,9 +1484,9 @@ async fn count_approvals<S: McpCtx>(
     Ok(Json(json!({ "count": count })))
 }
 
-async fn decide_approval<S: McpCtx>(
+async fn decide_approval(
     Path(id): Path<Id>,
-    State(ctx): State<S>,
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<otto_core::auth::AuthContext>>,
     Json(req): Json<DecideReq>,
@@ -1572,8 +1580,8 @@ struct AuditPage {
     has_more: bool,
 }
 
-async fn list_audit<S: McpCtx>(
-    State(ctx): State<S>,
+async fn list_audit(
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<AuditQuery>,
 ) -> ApiResult<Response> {
@@ -1624,8 +1632,8 @@ async fn list_audit<S: McpCtx>(
     Ok(Json(visible).into_response())
 }
 
-async fn stats<S: McpCtx>(
-    State(ctx): State<S>,
+async fn stats(
+    State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<otto_state::McpToolStats>>> {
     let ws = accessible_ws(&ctx, &user).await?;

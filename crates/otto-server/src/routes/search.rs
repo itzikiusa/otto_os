@@ -229,7 +229,10 @@ pub async fn search(
 
 /// Registers `GET /workspaces/{id}/search`; merged into `module_routers()`.
 pub fn search_routes() -> axum::Router<ServerCtx> {
-    axum::Router::new().route("/workspaces/{id}/search", axum::routing::get(search))
+    use crate::fast_routing::{get, FastRouter};
+    FastRouter::new()
+        .route("/workspaces/{id}/search", get(search))
+        .into_router()
 }
 
 #[cfg(test)]

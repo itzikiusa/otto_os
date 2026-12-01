@@ -218,10 +218,7 @@ async fn pool_with(opts: sqlx::sqlite::SqliteConnectOptions) -> DbPool {
         .connect_with(opts)
         .await
         .unwrap();
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "INSERT INTO users (id, username, password_hash, display_name, is_root, created_at) \

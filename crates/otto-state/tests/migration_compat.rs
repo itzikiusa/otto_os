@@ -126,7 +126,7 @@ async fn apply(conn: &mut SqliteConnection, sql: &str, no_tx: bool) {
 async fn migrations_after_the_baseline_stay_compatible_with_the_previous_build() {
     let pool = memory().await;
     let mut conn = pool.acquire().await.unwrap();
-    let migrator = sqlx::migrate!("./migrations");
+    let migrator = otto_state::migrator();
     let mut failures = Vec::new();
     for m in migrator
         .iter()

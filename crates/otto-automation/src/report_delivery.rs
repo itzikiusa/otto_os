@@ -123,7 +123,7 @@ pub async fn write_report(abs: &std::path::Path, report: &str) -> Result<()> {
 /// redacted (the report leaves the machine). Best-effort by contract: the
 /// report is stored regardless.
 pub async fn deliver_destination(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     workspace_id: &str,
     owner: Option<&str>,
     name: &str,
@@ -155,7 +155,7 @@ pub async fn deliver_destination(
 }
 
 async fn deliver_channel(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     workspace_id: &str,
     destination: &Value,
     kind: &str,
@@ -215,7 +215,7 @@ async fn deliver_channel(
 }
 
 async fn deliver_email(
-    ctx: &impl AutomationCtx,
+    ctx: &dyn AutomationCtx,
     owner: Option<&str>,
     destination: &Value,
     msg: &str,

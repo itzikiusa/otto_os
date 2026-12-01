@@ -29,11 +29,12 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::ServerCtx;
 
 pub fn routes() -> axum::Router<ServerCtx> {
-    use axum::routing::post;
-    axum::Router::new()
+    use crate::fast_routing::{post, FastRouter};
+    FastRouter::new()
         .route("/workflow-runs/{id}/nodes/{node_id}/skip", post(skip_node))
         .route("/workflows/{id}/optimize", post(draft))
         .route("/workflows/{id}/optimize/apply", post(apply))
+        .into_router()
 }
 
 async fn skip_node(

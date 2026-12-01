@@ -39,7 +39,7 @@ pub mod types;
 pub mod watcher;
 
 pub use host::{BudgetGate, ProductRunHost, ProductStudioHost};
-pub use http::{router, ProductCtx};
+pub use http::{router, studio_router, ProductCtx};
 pub use memory_facade::ProductMemory;
 pub use otto_skills::product::{analysis_lenses, seed_skills, skill_body, SKILL_NAMES};
 pub use service::{build_watch_cursor, validate_tree_kind, CommentInfo, ProductService};

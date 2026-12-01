@@ -2,11 +2,11 @@
 use crate::{
     auth::{require_ws_role, CurrentUser},
     error::ApiResult,
+    fast_routing::{get, FastRouter},
     state::ServerCtx,
 };
 use axum::{
     extract::{Path, Query, State},
-    routing::get,
     Json, Router,
 };
 use otto_core::{
@@ -17,10 +17,11 @@ use otto_state::projects::{Project, ProjectInput, ProjectsRepo};
 use serde::Deserialize;
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/workspaces/{id}/projects", get(list).post(create))
         .route("/projects/{id}", get(get_one).put(update))
         .route("/projects/{id}/sessions", get(sessions))
+        .into_router()
 }
 fn repo(ctx: &ServerCtx) -> ProjectsRepo {
     ProjectsRepo::new(ctx.pool.clone())

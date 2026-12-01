@@ -23,7 +23,7 @@ use crate::convert::{dberr, dberr_unique, fmt};
 
 /// A stored site credential. Deliberately has **no password field** — see
 /// module docs. Safe to `Serialize` and return from list/get routes.
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserCredential {
     pub id: Id,
     pub workspace_id: Id,
@@ -36,6 +36,22 @@ pub struct BrowserCredential {
     pub notes: String,
     pub created_at: String,
     pub last_used_at: Option<String>,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for BrowserCredential {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> sqlx::Result<Self> {
+        Ok(Self {
+            id: sqlx::Row::try_get(row, "id")?,
+            workspace_id: sqlx::Row::try_get(row, "workspace_id")?,
+            domain: sqlx::Row::try_get(row, "domain")?,
+            username: sqlx::Row::try_get(row, "username")?,
+            keychain_ref: sqlx::Row::try_get(row, "keychain_ref")?,
+            allow_agent_use: sqlx::Row::try_get(row, "allow_agent_use")?,
+            notes: sqlx::Row::try_get(row, "notes")?,
+            created_at: sqlx::Row::try_get(row, "created_at")?,
+            last_used_at: sqlx::Row::try_get(row, "last_used_at")?,
+        })
+    }
 }
 
 pub struct NewBrowserCredential {
@@ -224,7 +240,7 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::migrate!().run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         pool.into()
     }
 

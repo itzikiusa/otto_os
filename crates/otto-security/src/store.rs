@@ -43,7 +43,6 @@ pub(crate) fn db_error(error: sqlx::Error) -> Error {
     Error::Internal(format!("security scan storage: {error}"))
 }
 
-#[derive(sqlx::FromRow)]
 struct Row {
     id: String,
     status: String,
@@ -57,6 +56,25 @@ struct Row {
     engines: String,
     trigger: String,
     skipped: Option<String>,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for Row {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> sqlx::Result<Self> {
+        Ok(Self {
+            id: sqlx::Row::try_get(row, "id")?,
+            status: sqlx::Row::try_get(row, "status")?,
+            created_at: sqlx::Row::try_get(row, "created_at")?,
+            started_at: sqlx::Row::try_get(row, "started_at")?,
+            finished_at: sqlx::Row::try_get(row, "finished_at")?,
+            engine: sqlx::Row::try_get(row, "engine")?,
+            metrics: sqlx::Row::try_get(row, "metrics")?,
+            error: sqlx::Row::try_get(row, "error")?,
+            count: sqlx::Row::try_get(row, "count")?,
+            engines: sqlx::Row::try_get(row, "engines")?,
+            trigger: sqlx::Row::try_get(row, "trigger")?,
+            skipped: sqlx::Row::try_get(row, "skipped")?,
+        })
+    }
 }
 
 impl TryFrom<Row> for ScanSummary {
@@ -174,11 +192,17 @@ pub(crate) async fn list(pool: &DbPool, project: &str) -> Result<ProjectScans> {
 }
 
 pub(crate) async fn detail(pool: &DbPool, project: &str, id: &str) -> Result<ScanDetail> {
-    #[derive(sqlx::FromRow)]
     struct Detail {
-        #[sqlx(flatten)]
         row: Row,
         findings: String,
+    }
+    impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for Detail {
+        fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> sqlx::Result<Self> {
+            Ok(Self {
+                row: <Row as sqlx::FromRow<'r, sqlx::sqlite::SqliteRow>>::from_row(row)?,
+                findings: sqlx::Row::try_get(row, "findings")?,
+            })
+        }
     }
     let query = summary_query!(
         "SELECT ",

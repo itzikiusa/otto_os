@@ -2,14 +2,12 @@
 //! Personal Agents engines live in the `otto-assistant` crate; this module is
 //! the daemon glue: shared handles plus thin delegations to the daemon-owned
 //! helpers they use (`report_delivery`, `run_notices`, transcript
-//! resolution, `cadence`). A run's session (a Threads thread, or a terminal
+//! resolution). A run's session (a Threads thread, or a terminal
 //! session for the other providers) is driven in `otto-assistant`.
 
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use otto_assistant::{AssistantCtx, BoxFut, RunFailureNotice};
 use otto_core::domain::Session;
 use otto_core::event::Event;
@@ -18,10 +16,12 @@ use otto_state::{DbPool, WorkspacesRepo};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-use crate::cadence;
 use crate::state::ServerCtx;
 
 impl AssistantCtx for ServerCtx {
+    fn clone_arc(&self) -> Arc<dyn AssistantCtx> {
+        Arc::new(self.clone())
+    }
     fn pool(&self) -> &DbPool {
         &self.pool
     }
@@ -88,14 +88,6 @@ impl AssistantCtx for ServerCtx {
         })
     }
 
-    fn blocking<T, F>(f: F) -> impl Future<Output = T> + Send
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        crate::offload::blocking(f)
-    }
-
     fn deliver_destination<'a>(
         &'a self,
         workspace_id: &'a str,
@@ -130,59 +122,25 @@ impl AssistantCtx for ServerCtx {
             },
         ))
     }
-    fn run_streak_key(kind: &str, id: &str) -> String {
+    fn run_streak_key(&self, kind: &str, id: &str) -> String {
         crate::run_notices::streak_key(kind, id)
     }
-    fn clear_run_streak(key: &str) {
+    fn clear_run_streak(&self, key: &str) {
         crate::run_notices::clear_streak(key)
     }
-    fn extract_summary(report: &str) -> String {
+    fn extract_summary(&self, report: &str) -> String {
         crate::report_delivery::extract_summary(report)
     }
-    fn report_hash(report: &str) -> String {
+    fn report_hash(&self, report: &str) -> String {
         crate::report_delivery::report_hash(report)
     }
-    fn report_hash_matches(stored: &str, report: &str) -> bool {
+    fn report_hash_matches(&self, stored: &str, report: &str) -> bool {
         crate::report_delivery::report_hash_matches(stored, report)
     }
-    fn augment_report_prompt(base: &str, out_path: &str) -> String {
+    fn augment_report_prompt(&self, base: &str, out_path: &str) -> String {
         crate::report_delivery::augment_report_prompt(base, out_path)
     }
-    fn write_report<'a>(abs: &'a Path, report: &'a str) -> BoxFut<'a, Result<()>> {
+    fn write_report<'a>(&'a self, abs: &'a Path, report: &'a str) -> BoxFut<'a, Result<()>> {
         Box::pin(crate::report_delivery::write_report(abs, report))
-    }
-
-    fn cadence_validate(spec: &Value) -> Result<()> {
-        cadence::validate(spec)
-    }
-    fn cadence_once_at(spec: &Value, tz: &str) -> Option<DateTime<Utc>> {
-        cadence::once_at(spec, cadence::task_tz(tz))
-    }
-    fn cadence_is_due(
-        spec: &Value,
-        last_run: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
-        tz: &str,
-    ) -> bool {
-        cadence::is_due(spec, last_run, now, cadence::task_tz(tz))
-    }
-    fn cadence_is_due_since(
-        spec: &Value,
-        last_run: Option<DateTime<Utc>>,
-        created: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
-        tz: &str,
-    ) -> bool {
-        cadence::is_due_since(spec, last_run, created, now, cadence::task_tz(tz))
-    }
-    fn cadence_effective_cursor(
-        spec: &Value,
-        last_run: Option<DateTime<Utc>>,
-        armed: Option<DateTime<Utc>>,
-    ) -> Option<DateTime<Utc>> {
-        cadence::effective_cursor(spec, last_run, armed)
-    }
-    fn cadence_next_run(spec: &Value, from: DateTime<Utc>, tz: &str) -> Option<DateTime<Utc>> {
-        cadence::next_run(spec, from, cadence::task_tz(tz))
     }
 }

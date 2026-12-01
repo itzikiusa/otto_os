@@ -25,10 +25,7 @@ async fn mem_repo() -> WorkflowsRepo {
         .connect_with(opts)
         .await
         .expect("in-memory sqlite");
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&pool)
-        .await
-        .expect("migrations");
+    otto_state::migrator().run(&pool).await.expect("migrations");
     WorkflowsRepo::new(pool)
 }
 
@@ -46,10 +43,7 @@ async fn cancel_watch_reads_status_only_and_wakes_on_announce() {
         .connect_with(opts)
         .await
         .unwrap();
-    sqlx::migrate!("../otto-state/migrations")
-        .run(&raw)
-        .await
-        .unwrap();
+    otto_state::migrator().run(&raw).await.unwrap();
     let pool = otto_state::DbPool::from(raw);
     let repo = WorkflowsRepo::new(pool.clone());
     let wf = repo

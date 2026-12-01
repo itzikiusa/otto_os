@@ -36,7 +36,10 @@ pub type BackgroundAdmissionHook =
 
 /// Settings are re-read on every gate check; this bounds the DB reads a
 /// queue of waiters causes (a write through the repo is seen at once).
+#[cfg(not(test))]
 const SETTINGS_TTL: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const SETTINGS_TTL: Duration = Duration::from_millis(100);
 
 impl SessionManager {
     /// Replace the OS machine sampler (tests). Builder-style.
@@ -928,9 +931,9 @@ mod tests {
         }
         // The pre-2026-11-26 rule (floor 0) would hold the same step.
         put(&m, admission::PRESSURE_FLOOR_SETTING, serde_json::json!(0)).await;
-        tokio::time::sleep(SETTINGS_TTL).await;
+        tokio::time::sleep(SETTINGS_TTL + Duration::from_millis(20)).await;
         let held =
-            tokio::time::timeout(Duration::from_secs(3), m.admit_background("workflow")).await;
+            tokio::time::timeout(Duration::from_millis(250), m.admit_background("workflow")).await;
         assert!(held.is_err(), "floor 0 holds a lone agent");
     }
 

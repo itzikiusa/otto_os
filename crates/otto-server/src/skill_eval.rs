@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path as AxPath, Query as AxQuery, State};
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use otto_core::api::{
     CreateSessionReq, EvalTarget, ImplDiffResp, LibrarySkill, PromoteSkillReq, RateIterationReq,
@@ -34,6 +33,7 @@ use otto_state::{NewNotice, SkillEvalsRepo};
 
 use crate::auth::{require_root, require_ws_role, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, post, FastRouter};
 use crate::state::ServerCtx;
 
 /// Per-run cancellation flags, keyed by eval id. A running eval checks its flag
@@ -2237,7 +2237,7 @@ pub(crate) async fn launch_eval(
     let ctx_bg = ctx.clone();
     let eval_id = eval.id.clone();
     let cancel = ctx.skill_eval_cancels.register(&eval_id);
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         run_skill_eval(ctx_bg, eval_id, ws, run_user, req, cancel).await;
     });
 
@@ -3175,7 +3175,7 @@ async fn retry_validation(
     let iter_num = it.iter;
     let provider = agent.provider.clone();
     let base = agent.clone();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         let cancel = Arc::clone(&retry.flag);
         let mut pass_scores: Vec<f64> = Vec::new();
         let mut union: Vec<EvalFinding> = Vec::new();
@@ -3254,7 +3254,7 @@ async fn resolve_repo_for_cwd(ctx: &ServerCtx, ws_id: &str, cwd: &str) -> Option
 
 /// Routes under /api/v1 for the Skills Evaluator.
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route(
             "/workspaces/{id}/skill-evaluations",
             post(start_eval).get(list_evals),
@@ -3288,6 +3288,7 @@ pub fn routes() -> Router<ServerCtx> {
             post(retry_validation),
         )
         .route("/settings/skill-eval", get(get_config).put(put_config))
+        .into_router()
 }
 
 #[cfg(test)]

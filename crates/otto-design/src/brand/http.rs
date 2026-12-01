@@ -11,6 +11,7 @@
 //! "target_approved"}` fan-out tells every `follow_approved` consumer.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -84,21 +85,15 @@ struct ExportQuery {
 }
 
 /// The brand routes, relative to the `/api/v1` mount point.
-pub fn routes<S: DesignCtx>() -> Router<S> {
+pub fn routes() -> Router<Arc<dyn DesignCtx>> {
     Router::new()
-        .route(
-            "/design/artifacts/{id}/brand/impact",
-            post(impact_route::<S>),
-        )
-        .route(
-            "/design/artifacts/{id}/brand/export",
-            get(export_route::<S>),
-        )
+        .route("/design/artifacts/{id}/brand/impact", post(impact_route))
+        .route("/design/artifacts/{id}/brand/export", get(export_route))
 }
 
 /// The kit (an `otto-brand` artifact) the caller may view.
-async fn load_kit<S: DesignCtx>(
-    ctx: &S,
+async fn load_kit(
+    ctx: &Arc<dyn DesignCtx>,
     svc: &DesignService,
     user: &User,
     id: &str,
@@ -129,8 +124,8 @@ async fn consumer_text(svc: &DesignService, a: &DesignArtifact) -> Option<String
     String::from_utf8(bytes).ok()
 }
 
-async fn impact_route<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn impact_route(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Json(req): Json<impact::BrandImpactReq>,
@@ -251,8 +246,8 @@ async fn impact_route<S: DesignCtx>(
     Ok(Json(resp).into_response())
 }
 
-async fn export_route<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn export_route(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Query(q): Query<ExportQuery>,
@@ -316,8 +311,6 @@ async fn export_route<S: DesignCtx>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use axum::http::{Method, Request};
     use http_body_util::BodyExt;
     use otto_core::auth::{BoxFuture, RoleChecker};
@@ -378,9 +371,7 @@ mod tests {
             disabled: false,
             created_at: chrono::Utc::now(),
         };
-        crate::http::router::<TestCtx>()
-            .with_state(ctx)
-            .layer(Extension(AuthUser(user)))
+        crate::http::router(Arc::new(ctx)).layer(Extension(AuthUser(user)))
     }
 
     async fn call(

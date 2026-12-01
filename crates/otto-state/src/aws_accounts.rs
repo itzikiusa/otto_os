@@ -254,7 +254,7 @@ mod tests {
             )
             .await
             .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         pool.into()
     }
 

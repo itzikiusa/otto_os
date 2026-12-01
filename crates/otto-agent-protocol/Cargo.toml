@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Structured agent runtime: agent CLIs driven over stdio protocols (stream-json / app-server / ACP) behind one driver trait, the normalized event stream + replay ring, and the /runtime-sessions router"
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it.rs"
 
 [dependencies]
 otto-core = { workspace = true }

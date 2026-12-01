@@ -15,6 +15,7 @@
 //!                 {type:"error", message}
 //!                 {type:"closed", detail}
 
+use crate::fast_routing::{get, FastRouter};
 use crate::state::ServerCtx;
 use otto_core::{
     api::ExecuteApiReq,
@@ -27,7 +28,6 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -47,7 +47,7 @@ struct OpenSpec {
 
 /// Root-level WS router: authenticate AND authorize before upgrading.
 pub fn ws_router(ctx: ServerCtx) -> Router {
-    Router::new()
+    FastRouter::new()
         .route("/ws/api-client/stream", get(stream_ws))
         .with_state(ctx)
 }

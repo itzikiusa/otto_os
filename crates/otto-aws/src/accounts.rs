@@ -445,7 +445,7 @@ pub struct AwsService {
 }
 
 impl AwsService {
-    pub fn from_ctx<S: AwsCtx>(ctx: &S) -> Self {
+    pub fn from_ctx(ctx: &dyn AwsCtx) -> Self {
         Self {
             pool: ctx.pool(),
             repo: AwsAccountsRepo::new(ctx.pool()),

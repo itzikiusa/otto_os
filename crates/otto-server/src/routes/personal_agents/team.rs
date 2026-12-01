@@ -6,7 +6,6 @@
 //! templates catalog and an agent's overview (`personal_agent_admin`).
 
 use axum::extract::{Query, State};
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::Value;
@@ -20,15 +19,17 @@ use otto_state::PersonalAgent;
 
 use crate::auth::{require_ws_role, CurrentAuthContext, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, post, FastRouter};
 use crate::state::ServerCtx;
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/personal-agents/team", get(list).post(create))
         .route("/personal-agents/team/delegate", post(delegate))
         .route("/personal-agents/templates", get(templates))
         .route("/personal-agents/{id}/overview", get(overview))
         .route("/personal-agents/{id}/delegations", get(delegations))
+        .into_router()
 }
 
 /// `GET /personal-agents/templates` — the New-agent templates

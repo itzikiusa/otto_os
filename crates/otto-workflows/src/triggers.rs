@@ -317,17 +317,24 @@ fn filter_matches(filter: Option<&Value>, event_payload: &Value) -> bool {
 
 /// Start the event-trigger listener task. Returns a cancel flag; set to `true`
 /// to stop the loop (it parks on the event bus, so it costs no idle wakeups).
-pub fn spawn_event_trigger_listener<C: WorkflowCtx>(ctx: C) -> Arc<AtomicBool> {
+pub fn spawn_event_trigger_listener(ctx: impl WorkflowCtx) -> Arc<AtomicBool> {
     let signal = otto_core::cancel_signal::CancelSignal::new();
     let flag = signal.share_flag();
-    spawn_event_trigger_listener_with_signal(ctx, signal);
+    spawn_event_trigger_listener_erased(Arc::new(ctx), signal);
     flag
 }
 
 /// [`spawn_event_trigger_listener`] with a wakeable [`CancelSignal`](otto_core::cancel_signal::CancelSignal) (`Notify`)
 /// so shutdown wakes the listener immediately without waiting for the next event.
-pub fn spawn_event_trigger_listener_with_signal<C: WorkflowCtx>(
-    ctx: C,
+pub fn spawn_event_trigger_listener_with_signal(
+    ctx: impl WorkflowCtx,
+    cancel: otto_core::cancel_signal::CancelSignal,
+) {
+    spawn_event_trigger_listener_erased(Arc::new(ctx), cancel);
+}
+
+fn spawn_event_trigger_listener_erased(
+    ctx: Arc<dyn WorkflowCtx>,
     cancel: otto_core::cancel_signal::CancelSignal,
 ) {
     let mut rx = ctx.events().subscribe();

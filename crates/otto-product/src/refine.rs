@@ -26,6 +26,8 @@
 //!   POST /api/v1/product/refinement-threads/{tid}/apply     (ws editor) → ApplyResult
 //!   POST /api/v1/product/refinement-threads/{tid}/archive   (ws editor) → RefinementThread
 
+use std::sync::Arc;
+
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -107,8 +109,8 @@ pub struct TurnResp {
 
 /// Load a thread, resolve its story → workspace, and role-check the caller.
 /// Returns the loaded thread on success (404 when the thread is absent).
-async fn thread_with_role<C: ProductStudioHost>(
-    ctx: &C,
+async fn thread_with_role(
+    ctx: &dyn ProductStudioHost,
     user: &User,
     tid: &Id,
     role: WorkspaceRole,
@@ -137,9 +139,9 @@ async fn thread_with_role<C: ProductStudioHost>(
 /// linked discovery run's repo path when present + resolvable, else a fresh
 /// scratch dir under `data_dir/product/refine/`). The dir is created lazily in
 /// the turn engine, not here.
-pub async fn create_thread<C: ProductStudioHost>(
+pub async fn create_thread(
     Path(sid): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     body: Option<Json<CreateThreadReq>>,
 ) -> ApiResult<Json<RefinementThread>> {
@@ -184,9 +186,9 @@ pub async fn create_thread<C: ProductStudioHost>(
 
 /// `GET /product/stories/{sid}/refinement-threads` — list a story's refinement
 /// threads, newest first (Viewer).
-pub async fn list_threads<C: ProductStudioHost>(
+pub async fn list_threads(
     Path(sid): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<RefinementThread>>> {
     let story = ctx.product_repo().get_story(&sid).await.map_err(ApiError)?;
@@ -203,9 +205,9 @@ pub async fn list_threads<C: ProductStudioHost>(
 
 /// `GET /product/refinement-threads/{tid}` — a thread + its full transcript
 /// (Viewer).
-pub async fn get_thread<C: ProductStudioHost>(
+pub async fn get_thread(
     Path(tid): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<ThreadDetail>> {
     let thread = thread_with_role(&ctx, &user, &tid, WorkspaceRole::Viewer).await?;
@@ -219,9 +221,9 @@ pub async fn get_thread<C: ProductStudioHost>(
 
 /// `POST /product/refinement-threads/{tid}/archive` — archive a thread (Editor),
 /// returning the reloaded (archived) thread.
-pub async fn archive_thread<C: ProductStudioHost>(
+pub async fn archive_thread(
     Path(tid): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<RefinementThread>> {
     thread_with_role(&ctx, &user, &tid, WorkspaceRole::Editor).await?;
@@ -252,9 +254,9 @@ pub async fn archive_thread<C: ProductStudioHost>(
 ///   9. Persist the agent message (meta `{story_updated, version_no, actions?}`)
 ///      + record a Product event.
 ///  10. Return the user + agent messages, the update result and the cards.
-pub async fn send_message<C: ProductStudioHost>(
+pub async fn send_message(
     Path(tid): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<SendMessageReq>,
 ) -> ApiResult<Json<TurnResp>> {
@@ -266,9 +268,9 @@ pub async fn send_message<C: ProductStudioHost>(
     .await
 }
 
-async fn send_message_inner<C: ProductStudioHost>(
+async fn send_message_inner(
     Path(tid): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<SendMessageReq>,
 ) -> ApiResult<Json<TurnResp>> {
@@ -436,9 +438,9 @@ async fn send_message_inner<C: ProductStudioHost>(
 /// `POST /product/refinement-threads/{tid}/apply` — apply ONE card the agent
 /// proposed in this conversation (Editor): questions, notes or a diagram, on
 /// the shared rules in `chat_actions`.
-pub async fn apply_action<C: ProductStudioHost>(
+pub async fn apply_action(
     Path(tid): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<ApplyReq>,
 ) -> ApiResult<Json<ApplyResult>> {
@@ -592,9 +594,9 @@ fn parse_turn(raw: &str) -> ParsedTurn {
 }
 
 /// Stop exactly the caller's turn and wait for managed-session cleanup.
-pub async fn stop_turn<C: ProductStudioHost>(
+pub async fn stop_turn(
     Path(id): Path<Id>,
-    State(ctx): State<C>,
+    State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<crate::chat::StopTurnReq>,
 ) -> ApiResult<Json<crate::chat::StopTurnResp>> {

@@ -22,7 +22,7 @@ use crate::service::BrokersService;
 use crate::types::*;
 
 /// Server-side context required by the Message Brokers routes.
-pub trait BrokersCtx: Clone + Send + Sync + 'static {
+pub trait BrokersCtx: Send + Sync + 'static {
     fn brokers(&self) -> &Arc<BrokersService>;
     fn roles(&self) -> &Arc<dyn RoleChecker>;
 
@@ -66,83 +66,81 @@ impl IntoResponse for ApiErr {
 
 type ApiResult<T> = std::result::Result<T, ApiErr>;
 
-pub fn api_router<S: BrokersCtx>() -> Router<S> {
+pub fn api_router(ctx: Arc<dyn BrokersCtx>) -> Router {
     Router::new()
         .route(
             "/workspaces/{wid}/brokers/clusters",
-            get(list_clusters::<S>).post(create_cluster::<S>),
+            get(list_clusters).post(create_cluster),
         )
         .route(
             "/brokers/clusters/{id}",
-            get(get_cluster::<S>)
-                .patch(update_cluster::<S>)
-                .delete(delete_cluster::<S>),
+            get(get_cluster)
+                .patch(update_cluster)
+                .delete(delete_cluster),
         )
-        .route("/brokers/clusters/{id}/test", post(test::<S>))
-        .route("/brokers/clusters/{id}/overview", get(overview::<S>))
-        .route("/brokers/clusters/{id}/metrics", get(metrics::<S>))
+        .route("/brokers/clusters/{id}/test", post(test))
+        .route("/brokers/clusters/{id}/overview", get(overview))
+        .route("/brokers/clusters/{id}/metrics", get(metrics))
         .route(
             "/brokers/clusters/{id}/topics",
-            get(list_topics::<S>).post(create_topic::<S>),
+            get(list_topics).post(create_topic),
         )
         .route(
             "/brokers/clusters/{id}/topics/{topic}",
-            get(topic_detail::<S>).delete(delete_topic::<S>),
+            get(topic_detail).delete(delete_topic),
         )
         .route(
             "/brokers/clusters/{id}/topics/{topic}/stats",
-            get(topic_stats::<S>),
+            get(topic_stats),
         )
         .route(
             "/brokers/clusters/{id}/topics/stats",
-            post(batch_topic_stats::<S>),
+            post(batch_topic_stats),
         )
         .route(
             "/brokers/clusters/{id}/topics/{topic}/configs",
-            get(get_configs::<S>).put(put_configs::<S>),
+            get(get_configs).put(put_configs),
         )
         .route(
             "/brokers/clusters/{id}/topics/{topic}/consume",
-            post(consume::<S>),
+            post(consume),
         )
         .route(
             "/brokers/clusters/{id}/topics/{topic}/produce",
-            post(produce::<S>),
+            post(produce),
         )
-        .route("/brokers/clusters/{id}/groups", get(list_groups::<S>))
-        .route(
-            "/brokers/clusters/{id}/groups/{group}",
-            get(describe_group::<S>),
-        )
+        .route("/brokers/clusters/{id}/groups", get(list_groups))
+        .route("/brokers/clusters/{id}/groups/{group}", get(describe_group))
         .route(
             "/brokers/clusters/{id}/groups/{group}/reset",
-            post(reset_group_offsets::<S>),
+            post(reset_group_offsets),
         )
-        .route("/brokers/clusters/{id}/replay", post(replay::<S>))
+        .route("/brokers/clusters/{id}/replay", post(replay))
         .route(
             "/brokers/clusters/{id}/schema-registry/subjects",
-            get(schema_subjects::<S>),
+            get(schema_subjects),
         )
         .route(
             "/brokers/clusters/{id}/schema-registry/subjects/{subject}/versions",
-            get(schema_subject_versions::<S>),
+            get(schema_subject_versions),
         )
         .route(
             "/brokers/clusters/{id}/schema-registry/subjects/{subject}/versions/{version}",
-            get(schema_subject_version_detail::<S>),
+            get(schema_subject_version_detail),
         )
         .route(
             "/brokers/clusters/{id}/schema-registry/subjects/{subject}/compatibility",
-            post(schema_check_compatibility::<S>),
+            post(schema_check_compatibility),
         )
         .route(
             "/brokers/clusters/{id}/lag-alerts",
-            get(list_lag_alerts::<S>).post(create_lag_alert::<S>),
+            get(list_lag_alerts).post(create_lag_alert),
         )
         .route(
             "/brokers/clusters/{id}/lag-alerts/{alert_id}",
-            axum::routing::delete(delete_lag_alert::<S>),
+            axum::routing::delete(delete_lag_alert),
         )
+        .with_state(ctx)
 }
 
 // ---- authorization helpers ------------------------------------------------
@@ -155,8 +153,8 @@ pub fn api_router<S: BrokersCtx>() -> Router<S> {
 /// global cluster unusable for every other account. Brokers have no dedicated
 /// Feature key — `policy.rs` gates them on `Database` (read=View, mutate=Edit),
 /// so that's the axis here too. A context without a pool fails closed.
-async fn authorize<S: BrokersCtx>(
-    ctx: &S,
+async fn authorize(
+    ctx: &dyn BrokersCtx,
     user: &User,
     id: &Id,
     min: WorkspaceRole,
@@ -236,8 +234,8 @@ struct ResetQuery {
 
 // ---- cluster CRUD ---------------------------------------------------------
 
-async fn list_clusters<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn list_clusters(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(wid): Path<Id>,
 ) -> ApiResult<Response> {
@@ -248,8 +246,8 @@ async fn list_clusters<S: BrokersCtx>(
     Ok(Json(clusters).into_response())
 }
 
-async fn create_cluster<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn create_cluster(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(wid): Path<Id>,
     Json(req): Json<UpsertClusterReq>,
@@ -267,22 +265,22 @@ async fn create_cluster<S: BrokersCtx>(
     Ok((StatusCode::CREATED, Json(cluster)).into_response())
 }
 
-async fn get_cluster<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn get_cluster(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(ctx.brokers().get_cluster(&id).await?).into_response())
 }
 
-async fn update_cluster<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn update_cluster(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<UpsertClusterReq>,
 ) -> ApiResult<Response> {
-    let row = authorize(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    let row = authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     refuse_agent_unguard(&row, &req)?;
     Ok(Json(ctx.brokers().update_cluster(&id, req).await?).into_response())
 }
@@ -321,109 +319,109 @@ fn refuse_agent_delete_guarded(row: &BrokerClusterRow) -> Result<(), Error> {
     Ok(())
 }
 
-async fn delete_cluster<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn delete_cluster(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
-    let row = authorize(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    let row = authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     refuse_agent_delete_guarded(&row)?;
     ctx.brokers().delete_cluster(&id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn test<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn test(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     Ok(Json(ctx.brokers().test(&id).await?).into_response())
 }
 
 // ---- cluster reads --------------------------------------------------------
 
-async fn overview<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn overview(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(ctx.brokers().overview(&id).await?).into_response())
 }
 
-async fn metrics<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn metrics(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(ctx.brokers().metrics(&id).await?).into_response())
 }
 
 // ---- topics ---------------------------------------------------------------
 
-async fn list_topics<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn list_topics(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(ctx.brokers().list_topics(&id).await?).into_response())
 }
 
-async fn create_topic<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn create_topic(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<CreateTopicReq>,
 ) -> ApiResult<Response> {
-    let row = authorize(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    let row = authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     guard(&row, req.confirm)?;
     let topic = ctx.brokers().create_topic(&id, &req).await?;
     Ok((StatusCode::CREATED, Json(topic)).into_response())
 }
 
-async fn topic_detail<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn topic_detail(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, topic)): Path<(Id, String)>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(ctx.brokers().topic_detail(&id, &topic).await?).into_response())
 }
 
-async fn topic_stats<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn topic_stats(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, topic)): Path<(Id, String)>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(ctx.brokers().topic_stats(&id, &topic).await?).into_response())
 }
 
 /// Batch-load message counts for multiple topics in one call. The UI uses this
 /// instead of N×1 `/topics/{name}/stats` calls to reduce round-trips.
-async fn batch_topic_stats<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn batch_topic_stats(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<BatchStatsReq>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     if req.names.len() > 500 {
         return Err(Error::Invalid("batch stats: at most 500 names per call".into()).into());
     }
     Ok(Json(ctx.brokers().batch_topic_stats(&id, req.names).await?).into_response())
 }
 
-async fn delete_topic<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn delete_topic(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, topic)): Path<(Id, String)>,
     Query(q): Query<ConfirmQuery>,
 ) -> ApiResult<Response> {
-    let row = authorize(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    let row = authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     guard(&row, q.confirm)?;
     ctx.brokers().delete_topic(&id, &topic).await?;
     ctx.brokers()
@@ -437,22 +435,22 @@ async fn delete_topic<S: BrokersCtx>(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn get_configs<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn get_configs(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, topic)): Path<(Id, String)>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(ctx.brokers().topic_configs(&id, &topic).await?).into_response())
 }
 
-async fn put_configs<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn put_configs(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, topic)): Path<(Id, String)>,
     Json(req): Json<AlterConfigsReq>,
 ) -> ApiResult<Response> {
-    let row = authorize(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    let row = authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     guard(&row, req.confirm)?;
     let configs = ctx
         .brokers()
@@ -469,13 +467,13 @@ async fn put_configs<S: BrokersCtx>(
     Ok(Json(configs).into_response())
 }
 
-async fn consume<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn consume(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, topic)): Path<(Id, String)>,
     Json(body): Json<ConsumeHttpReq>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(
         ctx.brokers()
             .consume_with(&id, &topic, &body.req, &body.opts)
@@ -484,13 +482,13 @@ async fn consume<S: BrokersCtx>(
     .into_response())
 }
 
-async fn produce<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn produce(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, topic)): Path<(Id, String)>,
     Json(req): Json<ProduceReq>,
 ) -> ApiResult<Response> {
-    let row = authorize(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    let row = authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     guard(&row, req.confirm)?;
     let resp = ctx.brokers().produce(&id, &topic, &req).await?;
     ctx.brokers()
@@ -506,32 +504,32 @@ async fn produce<S: BrokersCtx>(
 
 // ---- consumer groups + schema registry ------------------------------------
 
-async fn list_groups<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn list_groups(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(ctx.brokers().list_groups(&id).await?).into_response())
 }
 
-async fn describe_group<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn describe_group(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, group)): Path<(Id, String)>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(ctx.brokers().describe_group(&id, &group).await?).into_response())
 }
 
-async fn reset_group_offsets<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn reset_group_offsets(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, group)): Path<(Id, String)>,
     Query(q): Query<ResetQuery>,
     Json(req): Json<GroupResetReq>,
 ) -> ApiResult<Response> {
-    let row = authorize(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    let row = authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
 
     if q.dry_run {
         // Dry-run: compute target offsets and lag delta without committing.
@@ -552,32 +550,32 @@ async fn reset_group_offsets<S: BrokersCtx>(
     Ok(Json(detail).into_response())
 }
 
-async fn schema_subjects<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn schema_subjects(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(ctx.brokers().schema_subjects(&id).await?).into_response())
 }
 
 // ---- schema version history + compat -------------------------------------
 
-async fn schema_subject_versions<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn schema_subject_versions(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, subject)): Path<(Id, String)>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(ctx.brokers().schema_subject_versions(&id, &subject).await?).into_response())
 }
 
-async fn schema_subject_version_detail<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn schema_subject_version_detail(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, subject, version)): Path<(Id, String, String)>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(
         ctx.brokers()
             .schema_subject_version_detail(&id, &subject, &version)
@@ -586,14 +584,14 @@ async fn schema_subject_version_detail<S: BrokersCtx>(
     .into_response())
 }
 
-async fn schema_check_compatibility<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn schema_check_compatibility(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, subject)): Path<(Id, String)>,
     Json(req): Json<CompatCheckReq>,
 ) -> ApiResult<Response> {
     // Compatibility check is a read (calls the registry read endpoint); Viewer is enough.
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     Ok(Json(
         ctx.brokers()
             .schema_check_compatibility(&id, &subject, &req)
@@ -604,13 +602,13 @@ async fn schema_check_compatibility<S: BrokersCtx>(
 
 // ---- DLQ / replay --------------------------------------------------------
 
-async fn replay<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn replay(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<ReplayReq>,
 ) -> ApiResult<Response> {
-    let row = authorize(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    let row = authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     guard(&row, req.confirm)?;
     // Own the publication even if the client disconnects (concurrency-async-5-01,
     // the `state_archive` convention): hyper drops this handler's future on
@@ -645,35 +643,35 @@ async fn replay<S: BrokersCtx>(
 
 // ---- lag alerts ----------------------------------------------------------
 
-async fn list_lag_alerts<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn list_lag_alerts(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
     // Evaluated on read (bounded): no background evaluator exists yet.
     Ok(Json(ctx.brokers().evaluate_lag_alerts(&id).await?).into_response())
 }
 
-async fn create_lag_alert<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn create_lag_alert(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Json(req): Json<NewLagAlertReq>,
 ) -> ApiResult<Response> {
-    authorize(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     let alert = ctx.brokers().create_lag_alert(&id, &req).await?;
     Ok((StatusCode::CREATED, Json(alert)).into_response())
 }
 
-async fn delete_lag_alert<S: BrokersCtx>(
-    State(ctx): State<S>,
+async fn delete_lag_alert(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, alert_id)): Path<(Id, Id)>,
 ) -> ApiResult<Response> {
     // Verify the cluster is accessible (authorization) but the alert delete is
     // just a record removal — Editor required to modify cluster operations.
-    authorize(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     ctx.brokers().delete_lag_alert(&alert_id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -762,9 +760,7 @@ mod lag_alert_route_tests {
             disabled: false,
             created_at: chrono::Utc::now(),
         };
-        let app = api_router::<Ctx>()
-            .layer(Extension(AuthUser(root)))
-            .with_state(ctx);
+        let app = api_router(Arc::new(ctx)).layer(Extension(AuthUser(root)));
         let res = app
             .oneshot(
                 Request::get(format!("/brokers/clusters/{}/lag-alerts", cluster.id))
@@ -818,9 +814,7 @@ mod lag_alert_route_tests {
             roles: Arc::new(AllowAll),
             pool,
         };
-        api_router::<Ctx>()
-            .layer(Extension(AuthUser(user)))
-            .with_state(ctx)
+        api_router(Arc::new(ctx)).layer(Extension(AuthUser(user)))
     }
 
     async fn call(

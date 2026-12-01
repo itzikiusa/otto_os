@@ -855,7 +855,7 @@ mod live_policy_tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         let repo = ResourceAccessRepo::new(pool.clone());
         let missing = repo
             .get_live_policy(ResourceKind::McpServer, &"nope".to_string())

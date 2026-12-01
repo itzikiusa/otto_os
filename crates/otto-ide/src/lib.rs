@@ -63,7 +63,7 @@ pub struct IdeNotice {
 }
 
 /// Host context required by `otto-ide`'s routers and services.
-pub trait IdeCtx: Clone + Send + Sync + 'static {
+pub trait IdeCtx: Send + Sync + 'static {
     fn ide(&self) -> &Arc<IdeEngine>;
     fn pool(&self) -> DbPool;
     fn secrets(&self) -> &Arc<dyn SecretStore>;
@@ -125,6 +125,72 @@ pub trait IdeCtx: Clone + Send + Sync + 'static {
                 "Kubernetes cluster resolver is not wired in this context".into(),
             ))
         })
+    }
+}
+
+impl IdeCtx for Arc<dyn IdeCtx> {
+    fn ide(&self) -> &Arc<IdeEngine> {
+        (**self).ide()
+    }
+    fn pool(&self) -> DbPool {
+        (**self).pool()
+    }
+    fn secrets(&self) -> &Arc<dyn SecretStore> {
+        (**self).secrets()
+    }
+    fn data_dir(&self) -> &Path {
+        (**self).data_dir()
+    }
+    fn roles(&self) -> &Arc<dyn RoleChecker> {
+        (**self).roles()
+    }
+    fn security_scan_busy(&self) -> BoxFuture<'_, bool> {
+        (**self).security_scan_busy()
+    }
+    fn post_notice(&self, notice: IdeNotice, streak: bool) -> BoxFuture<'_, ()> {
+        (**self).post_notice(notice, streak)
+    }
+    fn end_notice_streak(&self, key: &str) {
+        (**self).end_notice_streak(key)
+    }
+    fn events(&self) -> Option<&tokio::sync::broadcast::Sender<otto_core::event::Event>> {
+        (**self).events()
+    }
+    fn resolve_ssh_connection<'a>(
+        &'a self,
+        user: &'a User,
+        connection_id: &'a Id,
+    ) -> BoxFuture<'a, Result<IdeSshSpec>> {
+        (**self).resolve_ssh_connection(user, connection_id)
+    }
+    fn authorize_local_target<'a>(
+        &'a self,
+        user: &'a User,
+        spec: &'a types::IdeTargetSpec,
+        write: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        (**self).authorize_local_target(user, spec, write)
+    }
+    fn list_saved_db_targets<'a>(
+        &'a self,
+        user: &'a User,
+    ) -> BoxFuture<'a, Result<Vec<db_watch::IdeSavedDbTarget>>> {
+        (**self).list_saved_db_targets(user)
+    }
+    fn execute_db_watch_query<'a>(
+        &'a self,
+        user: &'a User,
+        exec: db_watch::DbWatchQueryExec,
+    ) -> BoxFuture<'a, Result<db_watch::DbWatchExecOutcome>> {
+        (**self).execute_db_watch_query(user, exec)
+    }
+    fn resolve_k8s_cluster<'a>(
+        &'a self,
+        user: &'a User,
+        cluster_id: &'a Id,
+        namespace: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<netbridge::IdeK8sSpec>> {
+        (**self).resolve_k8s_cluster(user, cluster_id, namespace)
     }
 }
 
@@ -278,11 +344,11 @@ impl IdeEngine {
 }
 
 /// Protected `/ide/*` REST & SSE routes (nested under `/api/v1`).
-pub fn api_router<S: IdeCtx>() -> Router<S> {
-    http::api_router::<S>()
+pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
+    http::api_router(ctx)
 }
 
 /// Public capability-token `/ide/collab/guest/*` routes (nested under `/api/v1`).
-pub fn public_router<S: IdeCtx>() -> Router<S> {
-    http::public_router::<S>()
+pub fn public_router(ctx: Arc<dyn IdeCtx>) -> Router {
+    http::public_router(ctx)
 }

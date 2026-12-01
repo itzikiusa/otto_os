@@ -4,6 +4,8 @@
 //! token may open/message/read same-owner, same-workspace linked threads at no
 //! wider access mode).
 
+use std::sync::Arc;
+
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -66,112 +68,98 @@ impl IntoResponse for ApiErr {
 type ApiResult<T> = std::result::Result<T, ApiErr>;
 
 /// REST routes; the server nests this under `/api/v1` and supplies the state.
-pub fn api_router<S: RuntimeCtx>() -> Router<S> {
+pub fn api_router(ctx: Arc<dyn RuntimeCtx>) -> Router {
     Router::new()
         // The caller's threads across every workspace (a thread started on
         // another device lands in whatever workspace that device had open).
-        .route("/runtime-sessions", get(list_all::<S>))
-        .route(
-            "/workspaces/{id}/runtime-sessions",
-            get(list::<S>).post(create::<S>),
-        )
+        .route("/runtime-sessions", get(list_all))
+        .route("/workspaces/{id}/runtime-sessions", get(list).post(create))
         // One prompt to 2–4 agents; inline images ride in the body.
         .route(
             "/workspaces/{id}/runtime-sessions/council",
-            post(create_council::<S>).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+            post(create_council).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route(
             "/runtime-sessions/{id}/council/synthesize",
-            post(synthesize_council::<S>),
+            post(synthesize_council),
         )
         .route(
             "/runtime-sessions/{id}",
-            get(get_one::<S>).patch(rename::<S>).delete(delete_one::<S>),
+            get(get_one).patch(rename).delete(delete_one),
         )
         .route(
             "/runtime-sessions/{id}/draft",
-            get(drafts::get::<S>)
-                .put(drafts::put::<S>)
+            get(drafts::get)
+                .put(drafts::put)
                 .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
         )
         // Inline base64 images ride in the body (axum's default cap is 2 MB).
         .route(
             "/runtime-sessions/{id}/prompt",
-            post(prompt::<S>).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+            post(prompt).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
-        .route("/runtime-sessions/{id}/interrupt", post(interrupt::<S>))
-        .route(
-            "/runtime-sessions/{id}/requests/{request_id}",
-            post(answer::<S>),
-        )
-        .route("/runtime-sessions/{id}/close", post(close::<S>))
-        .route("/runtime-sessions/{id}/reopen", post(reopen::<S>))
-        .route("/runtime-sessions/{id}/resume-at", post(resume_at::<S>))
+        .route("/runtime-sessions/{id}/interrupt", post(interrupt))
+        .route("/runtime-sessions/{id}/requests/{request_id}", post(answer))
+        .route("/runtime-sessions/{id}/close", post(close))
+        .route("/runtime-sessions/{id}/reopen", post(reopen))
+        .route("/runtime-sessions/{id}/resume-at", post(resume_at))
         .route(
             "/runtime-sessions/{id}/queue/{queued_id}",
-            post(deliver_queued::<S>).delete(unqueue::<S>),
+            post(deliver_queued).delete(unqueue),
         )
-        .route("/runtime-sessions/{id}/events", get(events::<S>))
-        .route("/runtime-sessions/{id}/items/{item_id}", get(get_item::<S>))
+        .route("/runtime-sessions/{id}/events", get(events))
+        .route("/runtime-sessions/{id}/items/{item_id}", get(get_item))
         .route(
             "/runtime-sessions/{id}/attachments/{attachment_id}",
-            get(attachment::<S>),
+            get(attachment),
         )
         .route(
             "/runtime-sessions/{id}/items/{item_id}/images/{n}",
-            get(tool_image::<S>),
+            get(tool_image),
         )
         // Work the agent runs off its protocol stream (Agents & tasks).
         .route(
             "/runtime-sessions/{id}/tasks/{task_id}/output",
-            get(task_output::<S>),
+            get(task_output),
         )
         // A person stops background work (the turn's Stop does not).
-        .route(
-            "/runtime-sessions/{id}/tasks/stop",
-            post(tasks::stop_all::<S>),
-        )
+        .route("/runtime-sessions/{id}/tasks/stop", post(tasks::stop_all))
         .route(
             "/runtime-sessions/{id}/tasks/{task_id}/stop",
-            post(tasks::stop_one::<S>),
+            post(tasks::stop_one),
         )
-        .route("/runtime-sessions/{id}/swarm", get(swarm::<S>))
-        .route(
-            "/runtime-sessions/{id}/peers",
-            get(peers::<S>).post(open_peer::<S>),
-        )
-        .route("/runtime-sessions/{id}/stop-family", post(stop_family::<S>))
+        .route("/runtime-sessions/{id}/swarm", get(swarm))
+        .route("/runtime-sessions/{id}/peers", get(peers).post(open_peer))
+        .route("/runtime-sessions/{id}/stop-family", post(stop_family))
         .route(
             "/runtime-sessions/{id}/subagent-targets",
-            get(subagent_targets::<S>),
+            get(subagent_targets),
         )
         .route(
             "/runtime-sessions/{id}/peers/{peer}/message",
-            post(message_peer::<S>),
+            post(message_peer),
         )
         .route(
             "/runtime-sessions/{id}/peers/{peer}/answer",
-            post(answer_peer::<S>),
+            post(answer_peer),
         )
-        .route(
-            "/runtime-sessions/{id}/peers/{peer}/reply",
-            get(peer_reply::<S>),
-        )
+        .route("/runtime-sessions/{id}/peers/{peer}/reply", get(peer_reply))
         .route(
             "/runtime-sessions/{id}/peers/{peer}/close",
-            post(close_peer::<S>),
+            post(close_peer),
         )
         // "Ask another agent" from a thread's composer; images ride in the body.
         .route(
             "/runtime-sessions/{id}/children",
-            post(ask_children::<S>).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+            post(ask_children).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
+        .with_state(ctx)
 }
 
 /// POST /runtime-sessions/{id}/children — a PERSON sends one message to 1–4
 /// new threads linked to `{id}` (editor+, the thread's owner or an admin).
-async fn ask_children<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn ask_children(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
@@ -190,8 +178,8 @@ async fn ask_children<S: RuntimeCtx>(
 /// A linked-thread call AS thread `id`: its owner (a person) or that
 /// thread's own agent — never another session's credential, an external MCP
 /// or a share token.
-async fn as_thread<S: RuntimeCtx>(
-    ctx: &S,
+async fn as_thread(
+    ctx: &dyn RuntimeCtx,
     user: &User,
     auth: &AuthContext,
     id: &Id,
@@ -208,8 +196,8 @@ async fn as_thread<S: RuntimeCtx>(
 }
 
 /// GET /runtime-sessions/{id}/peers — the linked group.
-async fn peers<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn peers(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
@@ -219,8 +207,8 @@ async fn peers<S: RuntimeCtx>(
 }
 
 /// POST /runtime-sessions/{id}/stop-family — one Stop for it and its subagents.
-async fn stop_family<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn stop_family(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
@@ -235,8 +223,8 @@ async fn stop_family<S: RuntimeCtx>(
 }
 
 /// GET /runtime-sessions/{id}/subagent-targets — who it may delegate to.
-async fn subagent_targets<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn subagent_targets(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
@@ -246,8 +234,8 @@ async fn subagent_targets<S: RuntimeCtx>(
 }
 
 /// POST /runtime-sessions/{id}/peers — open a linked thread.
-async fn open_peer<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn open_peer(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
@@ -285,8 +273,8 @@ struct OpenPeerResp {
 }
 
 /// POST /runtime-sessions/{id}/peers/{peer}/message — the peer's next turn.
-async fn message_peer<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn message_peer(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path((id, peer)): Path<(Id, Id)>,
@@ -309,8 +297,8 @@ struct PeerAnswerReq {
 
 /// POST /runtime-sessions/{id}/peers/{peer}/answer — `{id}` (its person or
 /// its own agent) answers a question its subagent `{peer}` asks.
-async fn answer_peer<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn answer_peer(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path((id, peer)): Path<(Id, Id)>,
@@ -332,8 +320,8 @@ struct ClosePeerReq {
 }
 
 /// POST /runtime-sessions/{id}/peers/{peer}/close — close a linked thread.
-async fn close_peer<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn close_peer(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path((id, peer)): Path<(Id, Id)>,
@@ -354,8 +342,8 @@ struct ReplyQuery {
 }
 
 /// GET /runtime-sessions/{id}/peers/{peer}/reply?wait_secs= — its last reply.
-async fn peer_reply<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn peer_reply(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path((id, peer)): Path<(Id, Id)>,
@@ -368,7 +356,7 @@ async fn peer_reply<S: RuntimeCtx>(
     ))
 }
 
-fn require_human<S: RuntimeCtx>(ctx: &S, auth: &AuthContext) -> ApiResult<()> {
+fn require_human(ctx: &dyn RuntimeCtx, auth: &AuthContext) -> ApiResult<()> {
     if ctx.is_human(auth) {
         Ok(())
     } else {
@@ -380,7 +368,7 @@ fn require_human<S: RuntimeCtx>(ctx: &S, auth: &AuthContext) -> ApiResult<()> {
     }
 }
 
-async fn is_ws_admin<S: RuntimeCtx>(ctx: &S, user: &User, ws: &Id) -> bool {
+async fn is_ws_admin(ctx: &dyn RuntimeCtx, user: &User, ws: &Id) -> bool {
     user.is_root
         || ctx
             .roles()
@@ -390,7 +378,7 @@ async fn is_ws_admin<S: RuntimeCtx>(ctx: &S, user: &User, ws: &Id) -> bool {
 }
 
 /// The session, if `user` may see it: workspace viewer+, then owner / admin / root.
-async fn authorized<S: RuntimeCtx>(ctx: &S, user: &User, id: &Id) -> ApiResult<RuntimeSession> {
+async fn authorized(ctx: &dyn RuntimeCtx, user: &User, id: &Id) -> ApiResult<RuntimeSession> {
     let s = ctx.agent_runtime().get(id).await?;
     ctx.roles()
         .check(user, &s.workspace_id, WorkspaceRole::Viewer)
@@ -417,8 +405,8 @@ struct ListQuery {
 /// GET /workspaces/{id}/runtime-sessions[?source=&origin_id=] — the caller's
 /// own (all, for an admin); the filters narrow that same set, closed
 /// threads included.
-async fn list<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn list(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(ws): Path<Id>,
     Query(q): Query<ListQuery>,
@@ -436,8 +424,8 @@ async fn list<S: RuntimeCtx>(
 
 /// GET /runtime-sessions — the caller's own sessions in every workspace they
 /// can view (root: everyone's), newest activity first, max 500.
-async fn list_all<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn list_all(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<RuntimeSession>>> {
     let owner = (!user.is_root).then_some(&user.id);
@@ -465,8 +453,8 @@ async fn list_all<S: RuntimeCtx>(
 }
 
 /// POST /workspaces/{id}/runtime-sessions — create + spawn (editor+).
-async fn create<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn create(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(ws): Path<Id>,
@@ -492,8 +480,8 @@ async fn create<S: RuntimeCtx>(
 
 /// POST /workspaces/{id}/runtime-sessions/council — 2–4 seats, created all
 /// or none, each sent the prompt (editor+, a person).
-async fn create_council<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn create_council(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(ws): Path<Id>,
@@ -510,8 +498,8 @@ async fn create_council<S: RuntimeCtx>(
 
 /// POST /runtime-sessions/{id}/council/synthesize — open the council's judge
 /// (`{id}` = any of its threads); 409 while a seat still works.
-async fn synthesize_council<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn synthesize_council(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
@@ -526,16 +514,16 @@ async fn synthesize_council<S: RuntimeCtx>(
     Ok((StatusCode::CREATED, Json(judge)))
 }
 
-async fn get_one<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn get_one(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<RuntimeSession>> {
     Ok(Json(authorized(&ctx, &user, &id).await?))
 }
 
-async fn prompt<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn prompt(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
@@ -557,8 +545,8 @@ struct InterruptResp {
     background_tasks: usize,
 }
 
-async fn interrupt<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn interrupt(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
@@ -573,8 +561,8 @@ async fn interrupt<S: RuntimeCtx>(
     }))
 }
 
-async fn answer<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn answer(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path((id, request_id)): Path<(Id, String)>,
@@ -605,8 +593,8 @@ async fn answer<S: RuntimeCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn rename<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn rename(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
@@ -636,8 +624,8 @@ async fn rename<S: RuntimeCtx>(
     }
 }
 
-async fn close<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn close(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
@@ -649,8 +637,8 @@ async fn close<S: RuntimeCtx>(
 
 /// POST /runtime-sessions/{id}/reopen — a closed thread takes prompts again
 /// (its agent respawns immediately; MCP/resume readiness completes asynchronously).
-async fn reopen<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn reopen(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
@@ -670,8 +658,8 @@ struct ResumeAtReq {
 /// POST /runtime-sessions/{id}/resume-at — arm the thread's ONE resume when
 /// its provider's usage limit resets (kept in its meta, so a restart keeps
 /// it), or cancel it. At most a week ahead.
-async fn resume_at<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn resume_at(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
@@ -689,8 +677,8 @@ async fn resume_at<S: RuntimeCtx>(
 }
 
 /// DELETE /runtime-sessions/{id} — stop its agent and remove it with its history.
-async fn delete_one<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn delete_one(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
@@ -703,8 +691,8 @@ async fn delete_one<S: RuntimeCtx>(
 
 /// POST /runtime-sessions/{id}/queue/{queued_id} — deliver a queued message
 /// now (`steer` into the running turn, or `interrupt` it and send next).
-async fn deliver_queued<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn deliver_queued(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path((id, queued_id)): Path<(Id, String)>,
@@ -722,8 +710,8 @@ async fn deliver_queued<S: RuntimeCtx>(
 
 /// DELETE /runtime-sessions/{id}/queue/{queued_id} — drop a queued message
 /// and return its text + attachments so Edit can restore them into the composer.
-async fn unqueue<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn unqueue(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path((id, queued_id)): Path<(Id, String)>,
@@ -745,8 +733,8 @@ async fn unqueue<S: RuntimeCtx>(
 }
 
 /// GET /runtime-sessions/{id}/attachments/{attachment_id} — the raw bytes.
-async fn attachment<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn attachment(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, attachment_id)): Path<(Id, String)>,
 ) -> ApiResult<Response> {
@@ -765,8 +753,8 @@ async fn attachment<S: RuntimeCtx>(
 
 /// GET /runtime-sessions/{id}/items/{item_id}/images/{n} — an image a tool
 /// left on disk (Codex `imageView` / `imageGeneration`), read-only.
-async fn tool_image<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn tool_image(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, item_id, n)): Path<(Id, String, usize)>,
 ) -> ApiResult<Response> {
@@ -784,8 +772,8 @@ async fn tool_image<S: RuntimeCtx>(
 /// GET /runtime-sessions/{id}/tasks/{task_id}/output — a Claude background
 /// command's output so far (`{text, truncated}`); 404 for other agents, an
 /// unknown task, or output Claude no longer keeps.
-async fn task_output<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn task_output(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, task_id)): Path<(Id, String)>,
 ) -> ApiResult<Json<crate::native_work::TaskOutput>> {
@@ -816,8 +804,8 @@ struct SwarmQuery {
 
 /// GET /runtime-sessions/{id}/swarm?member= — an Antigravity thread's swarm
 /// (members, their board posts, `member`'s own steps); 404 without one.
-async fn swarm<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn swarm(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<SwarmQuery>,
@@ -857,8 +845,8 @@ struct EventsQuery {
 }
 
 /// GET /runtime-sessions/{id}/events?after_sequence= — events, tail snapshot, or older turn page.
-async fn events<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn events(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<EventsQuery>,
@@ -884,8 +872,8 @@ async fn events<S: RuntimeCtx>(
 }
 
 /// GET /runtime-sessions/{id}/items/{item_id} — one full (uncompacted) TurnItem on demand.
-async fn get_item<S: RuntimeCtx>(
-    State(ctx): State<S>,
+async fn get_item(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, item_id)): Path<(Id, Id)>,
 ) -> ApiResult<Json<TurnItem>> {
@@ -895,8 +883,6 @@ async fn get_item<S: RuntimeCtx>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::{
         AgentRuntime, DriverFactory, LaunchSpec, McpDelivery, McpServerDef, RuntimeConfig,
@@ -1042,7 +1028,7 @@ mod tests {
         body: serde_json::Value,
     ) -> Result<RuntimeSession, StatusCode> {
         rename(
-            State(ctx.clone()),
+            State(Arc::new(ctx.clone()) as Arc<dyn RuntimeCtx>),
             Extension(AuthUser(user.clone())),
             Extension(auth(user, scoped)),
             Path(id.clone()),
@@ -1065,10 +1051,7 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&raw_pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&raw_pool).await.unwrap();
         let pool: DbPool = raw_pool.into();
         let users = UsersRepo::new(pool.clone());
         let owner = users.create("owner", "Owner", "h", false).await.unwrap();
@@ -1206,10 +1189,7 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&raw_pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&raw_pool).await.unwrap();
         let pool: DbPool = raw_pool.into();
         let users = UsersRepo::new(pool.clone());
         let owner = users.create("owner", "Owner", "h", false).await.unwrap();
@@ -1252,7 +1232,7 @@ mod tests {
         };
         let call = |user: &User, at: Option<chrono::DateTime<chrono::Utc>>| {
             resume_at(
-                State(ctx.clone()),
+                State(Arc::new(ctx.clone()) as Arc<dyn RuntimeCtx>),
                 Extension(AuthUser(user.clone())),
                 Extension(auth(user, false)),
                 Path(s.id.clone()),
@@ -1345,10 +1325,7 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&raw_pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&raw_pool).await.unwrap();
         let pool: DbPool = raw_pool.into();
         let users = UsersRepo::new(pool.clone());
         let owner = users.create("owner", "Owner", "h", false).await.unwrap();
@@ -1391,7 +1368,7 @@ mod tests {
 
         // Non-owner workspace member is rejected with 403 Forbidden before item lookup.
         let err = match get_item(
-            State(ctx.clone()),
+            State(Arc::new(ctx.clone()) as Arc<dyn RuntimeCtx>),
             Extension(AuthUser(other.clone())),
             Path((s.id.clone(), "any-item".into())),
         )
@@ -1403,7 +1380,7 @@ mod tests {
         assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
 
         let ev_err = match events(
-            State(ctx.clone()),
+            State(Arc::new(ctx.clone()) as Arc<dyn RuntimeCtx>),
             Extension(AuthUser(other)),
             Path(s.id.clone()),
             Query(EventsQuery {
@@ -1421,7 +1398,7 @@ mod tests {
 
         // Owner passes authz and receives 404 NotFound for an unknown item ID.
         let miss = match get_item(
-            State(ctx),
+            State(Arc::new(ctx) as Arc<dyn RuntimeCtx>),
             Extension(AuthUser(owner)),
             Path((s.id, "missing-item".into())),
         )

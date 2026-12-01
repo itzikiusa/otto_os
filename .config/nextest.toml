@@ -73,6 +73,8 @@ filter = '''
 | (package(otto-state) & test(/maintenance::tests::offline_compaction_swaps_verified_copy_and_keeps_old_until_confirmed$/))
 | (package(otto-keychain) & test(/control::tests::locked_keychain_times_out_instead_of_blocking$/))
 | (package(otto-server) & binary(snips) & test(/^raw_15mb_upload_and_annotated_save_within_budget$/))
+| (package(otto-ide) & binary(it) & test(/^debug_matrix_live::matrix_java_maven_hot_swap_while_paused$/))
+| (package(otto-design) & test(/^http::tests::put_content_4mb_never_blocks_a_worker$/))
 '''
 test-group = 'timing'
 threads-required = 'num-test-threads'

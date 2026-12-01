@@ -12,6 +12,8 @@
 //! Setting it is the agent **owner's** call only (it lends the owner's own
 //! Slack identity) and only from a person's credential — never an agent's.
 
+use std::sync::Arc;
+
 use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
@@ -103,8 +105,8 @@ fn governed_as_me_write(bare: &str, args: &Value) -> bool {
 /// personal agent must NAME one of the teams its owner allowed — a default
 /// team is resolved only on the replay, among all of the person's teams —
 /// and that name must pick the same team among all of them.
-pub async fn team_refusal<S: ChannelsCtx>(
-    s: &S,
+pub async fn team_refusal(
+    s: &dyn ChannelsCtx,
     auth: &AuthContext,
     bare: &str,
     args: &Value,
@@ -145,10 +147,10 @@ pub async fn team_refusal<S: ChannelsCtx>(
     }
 }
 
-pub(crate) fn routes<S: ChannelsCtx>(r: Router<S>) -> Router<S> {
+pub(crate) fn routes(r: Router<Arc<dyn ChannelsCtx>>) -> Router<Arc<dyn ChannelsCtx>> {
     r.route(
         "/personal-agents/{id}/slack-as-me",
-        get(read_grant::<S>).put(save_grant::<S>),
+        get(read_grant).put(save_grant),
     )
 }
 
@@ -168,8 +170,8 @@ pub struct GrantReq {
     pub teams: Vec<String>,
 }
 
-async fn agent_for<S: ChannelsCtx>(
-    s: &S,
+async fn agent_for(
+    s: &dyn ChannelsCtx,
     user: &AuthUser,
     id: &str,
     role: WorkspaceRole,
@@ -181,8 +183,8 @@ async fn agent_for<S: ChannelsCtx>(
     Ok(agent)
 }
 
-async fn view<S: ChannelsCtx>(
-    s: &S,
+async fn view(
+    s: &dyn ChannelsCtx,
     user: &AuthUser,
     agent: &otto_state::PersonalAgent,
 ) -> Result<GrantView> {
@@ -206,8 +208,8 @@ async fn view<S: ChannelsCtx>(
     })
 }
 
-async fn read_grant<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn read_grant(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<GrantView>, crate::slack_tools::ApiErr> {
@@ -217,8 +219,8 @@ async fn read_grant<S: ChannelsCtx>(
 
 /// `PUT /personal-agents/{id}/slack-as-me` — `{teams}`: the owner's own
 /// connected team ids (others are refused); `[]` turns it off.
-async fn save_grant<S: ChannelsCtx>(
-    State(s): State<S>,
+async fn save_grant(
+    State(s): State<Arc<dyn ChannelsCtx>>,
     Extension(user): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,

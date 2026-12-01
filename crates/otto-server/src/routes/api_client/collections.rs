@@ -136,10 +136,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
         let now = chrono::Utc::now().to_rfc3339();
         let (a, b) = (otto_core::new_id(), otto_core::new_id());
         for ws in [&a, &b] {

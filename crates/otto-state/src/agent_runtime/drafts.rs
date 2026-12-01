@@ -126,7 +126,7 @@ mod tests {
             )
             .await
             .unwrap();
-        sqlx::migrate!().run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         let pool: DbPool = pool.into();
         for (id, username) in [("u1", "one"), ("u2", "two")] {
             sqlx::query("INSERT INTO users(id,username,password_hash,display_name,is_root,created_at) VALUES (?,?,'x','U',0,'2026-11-07T00:00:00Z')")

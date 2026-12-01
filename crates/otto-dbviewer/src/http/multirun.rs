@@ -8,8 +8,8 @@ use super::*;
 use crate::multirun::{MultiRunSpec, StartMultiRunReq};
 
 /// Load every distinct target connection and require `Editor` on each.
-async fn check_targets<S: DbViewerCtx>(
-    ctx: &S,
+async fn check_targets(
+    ctx: &dyn DbViewerCtx,
     user: &User,
     spec: &MultiRunSpec,
 ) -> Result<Vec<Connection>, Error> {
@@ -28,8 +28,8 @@ async fn check_targets<S: DbViewerCtx>(
 /// `POST /db/multi-run/plan` — the preview: final statement per run, write /
 /// guard flags, ClickHouse cluster detection per target. Runs only the
 /// read-only topology probes.
-pub(super) async fn plan<S: DbViewerCtx>(
-    State(ctx): State<S>,
+pub(super) async fn plan(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(spec): Json<MultiRunSpec>,
 ) -> ApiResult<Response> {
@@ -39,8 +39,8 @@ pub(super) async fn plan<S: DbViewerCtx>(
 
 /// `POST /db/multi-runs` — start a multi-run in the background (202 + the job).
 /// A guarded write without `confirm_write` is refused before anything runs.
-pub(super) async fn start<S: DbViewerCtx>(
-    State(ctx): State<S>,
+pub(super) async fn start(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<StartMultiRunReq>,
 ) -> ApiResult<Response> {
@@ -60,8 +60,8 @@ pub(super) async fn start<S: DbViewerCtx>(
 }
 
 /// `GET /db/multi-runs` — the caller's retained multi-runs, newest first.
-pub(super) async fn list<S: DbViewerCtx>(
-    State(ctx): State<S>,
+pub(super) async fn list(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Response> {
     Ok(Json(ctx.db().multi_run_list(&user.id, user.is_root)).into_response())
@@ -75,8 +75,8 @@ pub(super) struct SinceQuery {
 
 /// `GET /db/multi-runs/{rid}` — status, summary and per-run detail (no rows);
 /// with `?since=<seq>` only the runs changed after it (`partial: true`).
-pub(super) async fn get_one<S: DbViewerCtx>(
-    State(ctx): State<S>,
+pub(super) async fn get_one(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(rid): Path<String>,
     Query(q): Query<SinceQuery>,
@@ -91,8 +91,8 @@ pub(super) async fn get_one<S: DbViewerCtx>(
 /// `GET /db/multi-runs/{rid}/items/{index}` — one run's full statement and
 /// retained result. Result data: the caller must still hold `Editor` on the
 /// run's connection (as for `…/db/query-status`).
-pub(super) async fn item<S: DbViewerCtx>(
-    State(ctx): State<S>,
+pub(super) async fn item(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((rid, index)): Path<(String, usize)>,
 ) -> ApiResult<Response> {
@@ -105,8 +105,8 @@ pub(super) async fn item<S: DbViewerCtx>(
 }
 
 /// `POST /db/multi-runs/{rid}/cancel` — stop the multi-run (idempotent).
-pub(super) async fn cancel<S: DbViewerCtx>(
-    State(ctx): State<S>,
+pub(super) async fn cancel(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(rid): Path<String>,
 ) -> ApiResult<Response> {

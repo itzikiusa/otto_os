@@ -11,6 +11,8 @@
 //! artifact takes comments too. Every write emits the usual
 //! `design_artifact_updated {change: "comments"}` so other tabs refresh.
 
+use std::sync::Arc;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -109,20 +111,17 @@ struct UpdateReq {
 }
 
 /// The comment routes, relative to the `/api/v1` mount point.
-pub fn routes<S: DesignCtx>() -> Router<S> {
+pub fn routes() -> Router<Arc<dyn DesignCtx>> {
     Router::new()
-        .route(
-            "/design/artifacts/{id}/comments",
-            get(list::<S>).post(create::<S>),
-        )
+        .route("/design/artifacts/{id}/comments", get(list).post(create))
         .route(
             "/design/artifacts/{id}/comments/{comment_id}",
-            patch(update::<S>).delete(remove::<S>),
+            patch(update).delete(remove),
         )
 }
 
-async fn load_artifact<S: DesignCtx>(
-    ctx: &S,
+async fn load_artifact(
+    ctx: &Arc<dyn DesignCtx>,
     svc: &DesignService,
     user: &User,
     id: &str,
@@ -172,8 +171,8 @@ fn notify(svc: &DesignService, a: &DesignArtifact) {
     });
 }
 
-async fn list<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn list(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Query(q): Query<ListQuery>,
@@ -189,8 +188,8 @@ async fn list<S: DesignCtx>(
     Ok(Json(svc.store().list_comments(&a.id, &f).await?).into_response())
 }
 
-async fn create<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn create(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Json(req): Json<CreateReq>,
@@ -267,8 +266,8 @@ async fn create<S: DesignCtx>(
     Ok((StatusCode::CREATED, Json(c)).into_response())
 }
 
-async fn update<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn update(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(CommentPath { id, comment_id }): Path<CommentPath>,
     Json(req): Json<UpdateReq>,
@@ -311,8 +310,8 @@ async fn update<S: DesignCtx>(
     Ok(Json(out).into_response())
 }
 
-async fn remove<S: DesignCtx>(
-    State(ctx): State<S>,
+async fn remove(
+    State(ctx): State<Arc<dyn DesignCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(CommentPath { id, comment_id }): Path<CommentPath>,
 ) -> CommentResult<Response> {

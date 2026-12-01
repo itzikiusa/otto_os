@@ -104,7 +104,7 @@ pub async fn post(ctx: &ServerCtx, n: RunNotice) {
 /// costs no idle wakeups.
 pub fn spawn_listener(ctx: ServerCtx) {
     let mut rx = ctx.events.subscribe();
-    tokio::spawn(async move {
+    otto_core::supervise::spawn_boxed(async move {
         loop {
             let ev = match rx.recv().await {
                 Ok(e) => e,

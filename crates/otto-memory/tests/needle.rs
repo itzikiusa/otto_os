@@ -193,7 +193,7 @@ async fn needle_in_haystack_over_http() {
         mem: Arc::new(svc),
         roles: Arc::new(AllowRoles),
     };
-    let app = otto_memory::router::<TestCtx>().with_state(ctx);
+    let app = otto_memory::router(Arc::new(ctx));
     let u = test_user(&user);
 
     // 1) Write the needle via the HTTP route.
@@ -300,10 +300,10 @@ async fn private_rows_are_not_mutable_or_discoverable_through_graph_routes() {
         .link(&rows[1].id, &rows[0].id, "relates_to", 1.0, None)
         .await
         .unwrap();
-    let app = otto_memory::router::<TestCtx>().with_state(TestCtx {
+    let app = otto_memory::router(Arc::new(TestCtx {
         mem: svc.clone(),
         roles: Arc::new(AllowRoles),
-    });
+    }));
     let mut other = test_user("other");
     other.is_root = false;
     for (method, suffix, body) in [

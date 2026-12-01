@@ -503,7 +503,10 @@ pub async fn start(
 const STATE_MISMATCH: &str = "the sign-in answer didn't match (state); refused";
 /// How long one connection to the loopback listener may take to send its
 /// request line (an idle one must not stall the window).
+#[cfg(not(test))]
 const CALLBACK_READ: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const CALLBACK_READ: Duration = Duration::from_millis(150);
 
 /// Constant-time string equality (the state check).
 fn same(a: &str, b: &str) -> bool {

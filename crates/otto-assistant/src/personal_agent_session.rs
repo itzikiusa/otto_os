@@ -23,8 +23,8 @@ use crate::personal_agents_engine::{
 use crate::AssistantCtx;
 
 /// The visible-session attempt loop for one run.
-pub(crate) async fn run_pty_session<C: AssistantCtx>(
-    ctx: &C,
+pub(crate) async fn run_pty_session(
+    ctx: &dyn AssistantCtx,
     run: AgentSessionRun<'_>,
 ) -> Result<AgentSessionOutcome> {
     let AgentSessionRun {
@@ -44,7 +44,7 @@ pub(crate) async fn run_pty_session<C: AssistantCtx>(
         let _ = tokio::fs::create_dir_all(p).await;
     }
     let _ = std::fs::remove_file(&out_path);
-    let augmented = C::augment_report_prompt(prompt, &out_path.to_string_lossy());
+    let augmented = ctx.augment_report_prompt(prompt, &out_path.to_string_lossy());
 
     // Pre-trust so the session doesn't stall on the "trust this folder?" prompt.
     otto_sessions::trust::ensure_trusted(&agent.provider, cwd);
@@ -114,8 +114,8 @@ struct OneSession<'a> {
 /// One attempt: create a fresh visible session of the agent's provider, inject
 /// the prompt, and watch for the report file. Mirrors
 /// `scheduled_tasks_engine::run_one_agent_session`.
-async fn run_one_session<C: AssistantCtx>(
-    ctx: &C,
+async fn run_one_session(
+    ctx: &dyn AssistantCtx,
     one: OneSession<'_>,
     captured_sid: &Arc<Mutex<Option<String>>>,
 ) -> RunOutcome {
@@ -148,7 +148,7 @@ async fn run_one_session<C: AssistantCtx>(
     // completion publishes the exact session ID, then kills it when Stop won
     // before publication. No prompt can be submitted by this detached setup.
     let (ctx2, ws2, owner2, run2, stopped) = (
-        ctx.clone(),
+        ctx.clone_arc(),
         ws.clone(),
         owner.to_string(),
         run_id.to_string(),
@@ -156,7 +156,7 @@ async fn run_one_session<C: AssistantCtx>(
     );
     let creation = tokio::spawn(async move {
         let session = ctx2.manager().create(&ws2, &owner2, req, None).await?;
-        if let Err(e) = pa_engine::repo(&ctx2)
+        if let Err(e) = pa_engine::repo(ctx2.as_ref())
             .set_run_session(&run2, &session.id)
             .await
         {

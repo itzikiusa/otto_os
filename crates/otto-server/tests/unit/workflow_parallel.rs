@@ -783,7 +783,7 @@ async fn skipping_one_of_two_running_steps_leaves_the_other_running() {
         nodes: vec![
             node("start", "log", json!({})),
             node("long", "delay", json!({"ms": 15000})),
-            node("short", "delay", json!({"ms": 2500})),
+            node("short", "delay", json!({"ms": 500})),
             node("after", "log", json!({})),
         ],
         edges: vec![

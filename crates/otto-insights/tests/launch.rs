@@ -1,6 +1,7 @@
 //! Exercise report admission through the real session cwd guard and PTY launch.
 use std::sync::Arc;
 
+use otto_core::auth::BoxFuture;
 use otto_core::domain::Workspace;
 use otto_core::event::Event;
 use otto_core::Id;
@@ -31,16 +32,19 @@ impl InsightsCtx for Host {
     fn workspaces(&self) -> &WorkspacesRepo {
         &self.workspaces
     }
-    async fn resolve_provider(
-        &self,
-        _: Option<&Workspace>,
-        _: Option<&str>,
-    ) -> otto_core::Result<String> {
-        Ok("insights-test".into())
+    fn resolve_provider<'a>(
+        &'a self,
+        _: Option<&'a Workspace>,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, otto_core::Result<String>> {
+        Box::pin(async { Ok("insights-test".into()) })
     }
-    async fn submit_prompt(&self, _: &Id, prompt: &str) -> bool {
-        self.prompts.send(prompt.into()).unwrap();
-        true
+    fn submit_prompt<'a>(&'a self, _: &'a Id, prompt: &'a str) -> BoxFuture<'a, bool> {
+        let prompt = prompt.to_string();
+        Box::pin(async move {
+            self.prompts.send(prompt).unwrap();
+            true
+        })
     }
 }
 
@@ -89,8 +93,9 @@ async fn manual_and_scheduled_runs_launch_in_the_allowed_report_directory() {
             !reports.exists(),
             "first run must create its work directory"
         );
+        let host_dyn: Arc<dyn InsightsCtx> = Arc::new(host.clone());
         let result = otto_insights::run_insights(
-            &host,
+            &host_dyn,
             Kind::Day,
             1,
             chrono::NaiveDate::from_ymd_opt(2026, 10, 11).unwrap(),

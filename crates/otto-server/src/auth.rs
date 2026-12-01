@@ -214,10 +214,7 @@ mod session_owner_tests {
             .connect_with(opts)
             .await
             .expect("in-memory sqlite");
-        sqlx::migrate!("../otto-state/migrations")
-            .run(&pool)
-            .await
-            .expect("migrations");
+        otto_state::migrator().run(&pool).await.expect("migrations");
         pool.into()
     }
 

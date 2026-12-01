@@ -66,7 +66,7 @@ fn valid_urls(items: &[String], turn: bool) -> Result<()> {
 /// The public origin invites point at: the configured `room_public_origin`,
 /// else the LAN TLS listener's address when it is serving, else this daemon's
 /// (loopback) base URL — validated either way.
-pub async fn public_origin<C: RoomsCtx>(ctx: &C) -> Result<String> {
+pub async fn public_origin(ctx: &dyn RoomsCtx) -> Result<String> {
     let configured = ctx.setting("room_public_origin").await?;
     if let Some(origin) = configured.as_ref().and_then(|v| v.as_str()) {
         return valid_origin(origin);
@@ -99,7 +99,7 @@ pub fn pem_sha256(pem: &str) -> Option<String> {
 }
 /// [`public_origin`] plus, when it is the LAN listener (self-signed), that
 /// certificate's SHA-256 for the invite to carry (`…/<code>/<sha256>`).
-pub async fn invite_origin<C: RoomsCtx>(ctx: &C) -> Result<(String, Option<String>)> {
+pub async fn invite_origin(ctx: &dyn RoomsCtx) -> Result<(String, Option<String>)> {
     let configured = ctx.setting("room_public_origin").await?;
     if configured.as_ref().and_then(|v| v.as_str()).is_none() {
         if let Some(lan) = ctx.lan_origin() {
@@ -113,7 +113,7 @@ pub async fn invite_origin<C: RoomsCtx>(ctx: &C) -> Result<(String, Option<Strin
     Ok((public_origin(ctx).await?, None))
 }
 /// The operator's room settings (root-only routes; the handler checks).
-pub async fn settings<C: RoomsCtx>(ctx: &C) -> Result<RoomSettings> {
+pub async fn settings(ctx: &dyn RoomsCtx) -> Result<RoomSettings> {
     let ice = ctx.setting("room_ice").await?.unwrap_or_default();
     let origin = ctx
         .setting("room_public_origin")
@@ -133,7 +133,7 @@ pub async fn settings<C: RoomsCtx>(ctx: &C) -> Result<RoomSettings> {
             .is_some_and(|s| !s.is_empty()),
     })
 }
-pub async fn put_settings<C: RoomsCtx>(ctx: &C, req: RoomSettingsReq) -> Result<RoomSettings> {
+pub async fn put_settings(ctx: &dyn RoomsCtx, req: RoomSettingsReq) -> Result<RoomSettings> {
     let origin = valid_origin(&req.public_origin)?;
     valid_urls(&req.stun_urls, false)?;
     valid_urls(&req.turn_urls, true)?;
@@ -154,7 +154,7 @@ pub async fn put_settings<C: RoomsCtx>(ctx: &C, req: RoomSettingsReq) -> Result<
 }
 /// A `RequestIce` answer: STUN as configured, TURN with a ten-minute REST
 /// credential for this member when a shared secret is set.
-pub async fn configuration<C: RoomsCtx>(ctx: &C, member: &str) -> Result<RoomEvent> {
+pub async fn configuration(ctx: &dyn RoomsCtx, member: &str) -> Result<RoomEvent> {
     let ice = ctx.setting("room_ice").await?.unwrap_or_default();
     let stun = urls(ice.get("stun_urls"));
     let turn = urls(ice.get("turn_urls"));

@@ -800,10 +800,7 @@ mod tests {
             .connect_with(opts)
             .await
             .expect("sqlite");
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .expect("migrations");
+        crate::migrator().run(&pool).await.expect("migrations");
         pool.into()
     }
 

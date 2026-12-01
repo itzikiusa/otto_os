@@ -26,7 +26,10 @@ use crate::types::{Media3dProviderRecord, ProviderTestResult};
 const MAX_STDERR_TAIL_BYTES: usize = 8 * 1024;
 const MAX_JSON_STATUS_BYTES: usize = 64 * 1024;
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+#[cfg(not(test))]
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const POLL_INTERVAL: Duration = Duration::from_millis(40);
 /// How long a stopped CLI gets between SIGTERM and SIGKILL. Otto Forge's own
 /// clean-up (SIGTERM its child's group, 2 s, SIGKILL, 2 s) fits inside it.
 const CLI_STOP_GRACE: Duration = Duration::from_secs(5);

@@ -314,7 +314,7 @@ mod tests {
 
     async fn pool() -> DbPool {
         let pool = DbPool::connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         pool
     }
 

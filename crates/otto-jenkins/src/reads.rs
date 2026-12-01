@@ -7,6 +7,7 @@
 
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
@@ -35,15 +36,15 @@ pub const MAX_MAX_BYTES: usize = 512 * 1024;
 /// Largest Jenkinsfile read from the workspace.
 pub const MAX_JENKINSFILE: u64 = 1024 * 1024;
 
-pub fn router<S: JenkinsCtx>() -> Router<S> {
+pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
     Router::new()
-        .route("/jenkins/controllers/{id}/job-list", get(job_list::<S>))
-        .route("/jenkins/controllers/{id}/log-slice", get(log_slice::<S>))
-        .route("/jenkins/controllers/{id}/lint", post(lint::<S>))
-        .route("/jenkins/controllers/{id}/steps", get(steps_route::<S>))
+        .route("/jenkins/controllers/{id}/job-list", get(job_list))
+        .route("/jenkins/controllers/{id}/log-slice", get(log_slice))
+        .route("/jenkins/controllers/{id}/lint", post(lint))
+        .route("/jenkins/controllers/{id}/steps", get(steps_route))
 }
 
-async fn open<S: JenkinsCtx>(ctx: &S, id: &Id) -> Result<(JenkinsController, JenkinsClient)> {
+async fn open(ctx: &dyn JenkinsCtx, id: &Id) -> Result<(JenkinsController, JenkinsClient)> {
     let c = controllers::get(&ctx.pool(), id).await?;
     let client = controllers::client_for(ctx, &c).await?;
     Ok((c, client))
@@ -100,12 +101,12 @@ pub fn flatten(nodes: Vec<JobNode>, q: &str, out: &mut Vec<JobRow>) {
 /// GET …/job-list?folder=&q=&depth=&offset=&limit= — the jobs under
 /// `folder` (root when absent), `depth` levels (1–4, default 2), as one
 /// flat page (`limit` 1–500, default 100).
-async fn job_list<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn job_list(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
     Query(q): Query<JobListQ>,
 ) -> ApiResult<Json<JobList>> {
-    let (_, c) = open(&ctx, &id).await?;
+    let (_, c) = open(ctx.as_ref(), &id).await?;
     let folder = q.folder.as_deref().filter(|f| !f.is_empty());
     let tree = jobs::job_tree(
         &c,
@@ -209,12 +210,12 @@ fn whole_lines(
 /// - `offset`: forward from that raw offset (a previous `next_offset`), at
 ///   most `max_bytes` and `tail` lines;
 /// - `node`: the tail of one stage's log (a stage id from the build page).
-async fn log_slice<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn log_slice(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
     Query(q): Query<SliceQ>,
 ) -> ApiResult<Json<LogSlice>> {
-    let (_, c) = open(&ctx, &id).await?;
+    let (_, c) = open(ctx.as_ref(), &id).await?;
     let lines = q
         .tail
         .unwrap_or(if q.offset.is_some() {
@@ -375,8 +376,8 @@ async fn workspace_file(
 
 /// POST …/lint {text} | {path, workspace_id?} — the controller's
 /// Declarative linter (`validateJenkinsfile`, Overall/Read).
-async fn lint<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn lint(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
     Json(req): Json<LintReq>,
@@ -393,7 +394,7 @@ async fn lint<S: JenkinsCtx>(
         }
         _ => return Err(Error::Invalid("Send either text or path.".into()).into()),
     };
-    let (_, c) = open(&ctx, &id).await?;
+    let (_, c) = open(ctx.as_ref(), &id).await?;
     let result = pipeline::lint(&c, &text).await.map_err(Error::from)?;
     Ok(Json(LintResp { result, file }))
 }
@@ -413,12 +414,12 @@ pub struct StepsResp {
 /// GET …/steps?q=&limit= — steps and global variables the controller's
 /// plugins provide: the catalogue the editor completes from (cached, asked
 /// again after 6 h), searched by name and title (`limit` 1–100, default 20).
-async fn steps_route<S: JenkinsCtx>(
-    State(ctx): State<S>,
+async fn steps_route(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
     Query(q): Query<StepsQ>,
 ) -> ApiResult<Json<StepsResp>> {
-    let (meta, root) = catalog::ensure_for(&ctx, &id, false).await?;
+    let (meta, root) = catalog::ensure_for(ctx.as_ref(), &id, false).await?;
     // Never the bundled baseline: it is not what this controller has.
     if let (true, Some(e)) = (meta.source != "controller", meta.error) {
         return Err(Error::Upstream(e).into());

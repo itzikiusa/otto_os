@@ -82,8 +82,8 @@ pub fn person_only_settings_change(
 /// Refuse (403) an AGENT credential's workspace update that changes a
 /// person-only setting ([`person_only_settings_change`]). Outside a request
 /// scope this fails closed ([`otto_core::auth::request_is_agent`]).
-pub async fn refuse_agent_guard_settings<C: ApiClientCtx>(
-    ctx: &C,
+pub async fn refuse_agent_guard_settings(
+    ctx: &dyn ApiClientCtx,
     wid: &Id,
     req: &otto_core::api::UpdateWorkspaceReq,
 ) -> otto_core::Result<()> {

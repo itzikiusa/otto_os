@@ -9,6 +9,7 @@
 //! The digest is the registry's `Docker-Content-Digest` (for a multi-arch
 //! image, its index).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::Query;
@@ -249,7 +250,7 @@ struct DigestQuery {
     registry: Option<String>,
 }
 
-pub fn router<S: JenkinsCtx>() -> Router<S> {
+pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
     Router::new().route("/jenkins/image-digest", get(image_digest))
 }
 

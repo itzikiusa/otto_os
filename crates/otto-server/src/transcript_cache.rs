@@ -264,7 +264,7 @@ impl TranscriptCache {
         }
         let weak = Arc::downgrade(&self.inner);
         self.inner.janitor.get_or_init(|| {
-            tokio::spawn(async move {
+            otto_core::supervise::spawn_boxed(async move {
                 let mut tick = tokio::time::interval(SWEEP_EVERY);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 tick.tick().await;
@@ -331,7 +331,7 @@ impl TranscriptCache {
                     let inner = self.inner.clone();
                     // This detached task owns the actual blocking job. Dropping an
                     // HTTP waiter never frees the permit or abandons publication.
-                    tokio::spawn(async move {
+                    otto_core::supervise::spawn_boxed(async move {
                         // Queue for a worker permit (the semaphore is never
                         // closed, so this only fails if the cache is gone).
                         let permit = permits.acquire_owned().await;

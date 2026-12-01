@@ -10,7 +10,6 @@
 //! an instruction proposal (owner-only: instructions are what the agent runs).
 
 use axum::extract::{Path, Query, State};
-use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -24,10 +23,11 @@ use otto_state::PersonalAgent;
 
 use crate::auth::{require_ws_role, CurrentAuthContext, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{get, patch, post, put, FastRouter};
 use crate::state::ServerCtx;
 
 pub fn routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route("/personal-agents/routines", get(list).post(create))
         .route(
             "/personal-agents/routines/{schedule_id}",
@@ -51,6 +51,7 @@ pub fn routes() -> Router<ServerCtx> {
             post(dismiss_proposal),
         )
         .route("/personal-agents/{id}/instructions/undo", post(undo))
+        .into_router()
 }
 
 /// The agent the call acts as.

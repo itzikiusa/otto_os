@@ -1,5 +1,5 @@
 import * as splitLayoutPure from '../src/lib/stores/splitLayout.ts';
-import { test } from 'node:test';
+import { test, describe, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 import * as sessionScope from '../src/lib/stores/sessionScope.ts';
@@ -8,6 +8,8 @@ import * as sessionBuckets from '../src/lib/stores/sessionBuckets.ts';
 
 // S13-01: ⌘W / File ▸ Close Tab / End Session used to end the focused pane's
 // session from ANY page, and under "Always delete" did so silently.
+
+const activeTimers = new Set<ReturnType<typeof setTimeout>>();
 
 function store(module: string, pref: '' | 'archive' | 'delete', confirmAnswer = true) {
   const deleted: string[] = [];
@@ -39,10 +41,15 @@ function store(module: string, pref: '' | 'archive' | 'delete', confirmAnswer = 
     push(_l: string, _t: string, _b: string, ms: number, o: any) {
       let closed = false;
       let handle: ReturnType<typeof setTimeout> | null = null;
-      const close = (reason: string) => { if (closed) return; closed = true; if (handle) clearTimeout(handle); o?.onClose?.(reason); };
-      const arm = () => { handle = setTimeout(() => close('expired'), ms); };
+      const clear = () => { if (handle) { clearTimeout(handle); activeTimers.delete(handle); handle = null; } };
+      const close = (reason: string) => { if (closed) return; closed = true; clear(); o?.onClose?.(reason); };
+      const arm = () => {
+        clear();
+        handle = setTimeout(() => { activeTimers.delete(handle!); handle = null; close('expired'); }, ms);
+        activeTimers.add(handle);
+      };
       arm();
-      held.push({ pause: () => { if (handle) clearTimeout(handle); handle = null; }, resume: arm });
+      held.push({ pause: clear, resume: arm });
       if (o?.action) undo.push(async () => { close('action'); await o.action.run(); });
       return 1;
     },
@@ -65,6 +72,12 @@ function store(module: string, pref: '' | 'archive' | 'delete', confirmAnswer = 
 }
 
 const tick = () => new Promise((r) => setImmediate(r));
+
+describe('closeTabSafety', () => {
+afterEach(() => {
+  for (const handle of activeTimers) clearTimeout(handle);
+  activeTimers.clear();
+});
 
 test('⌘W on a non-Agents page never touches the hidden session', async () => {
   for (const module of ['git', 'vault', 'settings', 'home']) {
@@ -279,4 +292,5 @@ test('requestArchive and confirmRestart ask for a working agent', async () => {
   assert.equal(await ws.requestArchive('s1'), false);
   assert.equal(await ws.confirmRestart('s1'), false);
   assert.equal(asked.length, 2);
+});
 });

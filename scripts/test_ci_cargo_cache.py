@@ -105,6 +105,127 @@ class CiCargoCacheTests(unittest.TestCase):
             self.assertTrue(fresh_dep.exists())
             self.assertFalse(old_dep.exists())
 
+    def test_prepare_save_prunes_superseded_workspace_hashes_keeping_newest_two(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            deps = root / "target" / "debug" / "deps"
+            deps.mkdir(parents=True)
+            now = time.time()
+            h1 = deps / "libotto_server-0000000000000001.rlib"
+            h2 = deps / "libotto_server-0000000000000002.rlib"
+            h3 = deps / "libotto_server-0000000000000003.rlib"
+            for i, p in enumerate((h1, h2, h3)):
+                p.write_text(f"rlib-{i}")
+                os.utime(p, (now - 100 + i * 10, now - 100 + i * 10))
+            ext = deps / "libtokio-0000000000000001.rlib"
+            ext.write_text("ext")
+
+            self.assertEqual(ci_cargo_cache.cmd_prepare_save(root), 0)
+            self.assertFalse(h1.exists())
+            self.assertTrue(h2.exists())
+            self.assertTrue(h3.exists())
+            self.assertTrue(ext.exists())
+
+    def test_prepare_save_detects_clean_fingerprints_and_skips_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            fp = root / "target" / "debug" / ".fingerprint" / "otto-core-111"
+            fp.mkdir(parents=True)
+            self.assertEqual(ci_cargo_cache.cmd_prepare_save(root), 0)
+            self.assertEqual(ci_cargo_cache.cmd_restore(root), 0)
+
+            gh_out = root / "gh_out.txt"
+            old_env = os.environ.get("GITHUB_OUTPUT")
+            os.environ["GITHUB_OUTPUT"] = str(gh_out)
+            try:
+                self.assertEqual(ci_cargo_cache.cmd_prepare_save(root), 0)
+                self.assertIn("dirty=false", gh_out.read_text())
+
+                # Now simulate Cargo rebuilding an existing crate hash in-place.
+                self.assertEqual(ci_cargo_cache.cmd_restore(root), 0)
+                ts = fp / "invoked.timestamp"
+                ts.write_text("1")
+                future_ns = time.time_ns() + 5_000_000_000
+                os.utime(ts, ns=(future_ns, future_ns))
+                gh_out.write_text("")
+                self.assertEqual(ci_cargo_cache.cmd_prepare_save(root), 0)
+                self.assertIn("dirty=true", gh_out.read_text())
+            finally:
+                if old_env is None:
+                    os.environ.pop("GITHUB_OUTPUT", None)
+                else:
+                    os.environ["GITHUB_OUTPUT"] = old_env
+
+    def test_keep_incremental_prunes_other_crates_and_old_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            inc = root / "target" / "debug" / "incremental"
+            other = inc / "otto_core-aaa" / "s-old-1"
+            s_old = inc / "otto_server-bbb" / "s-001-aaa-hash1"
+            s_new = inc / "otto_server-bbb" / "s-002-bbb-hash2"
+            for d in (other, s_old, s_new):
+                d.mkdir(parents=True)
+            lock_old = inc / "otto_server-bbb" / "s-001-aaa.lock"
+            lock_new = inc / "otto_server-bbb" / "s-002-bbb.lock"
+            lock_old.write_text("")
+            lock_new.write_text("")
+            now = time.time()
+            os.utime(s_old, (now - 60, now - 60))
+            os.utime(s_new, (now, now))
+
+            self.assertEqual(
+                ci_cargo_cache.cmd_prepare_save(root, keep_incremental=("otto_server",)),
+                0,
+            )
+            self.assertFalse((inc / "otto_core-aaa").exists())
+            self.assertFalse(s_old.exists())
+            self.assertFalse(lock_old.exists())
+            self.assertTrue(s_new.exists())
+            self.assertTrue(lock_new.exists())
+
+    def test_keep_incremental_keeps_only_newest_hash_dir_and_prunes_rlibs_and_bins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            inc = root / "target" / "debug" / "incremental"
+            old_hash = inc / "otto_server-oldhash" / "s-001"
+            new_hash = inc / "otto_server-newhash" / "s-002"
+            old_hash.mkdir(parents=True)
+            new_hash.mkdir(parents=True)
+            now = time.time()
+            os.utime(old_hash, (now - 120, now - 120))
+            os.utime(old_hash.parent, (now - 120, now - 120))
+            os.utime(new_hash, (now, now))
+            os.utime(new_hash.parent, (now, now))
+
+            deps = root / "target" / "debug" / "deps"
+            deps.mkdir(parents=True)
+            srv_rlib = deps / "libotto_server-0000000000000001.rlib"
+            srv_bin = deps / "otto_server-0000000000000001"
+            media_bin = deps / "otto_media-0000000000000002"
+            media_rlib = deps / "libotto_media-0000000000000002.rlib"
+            for f in (srv_rlib, srv_bin, media_bin, media_rlib):
+                f.write_text("x")
+
+            self.assertEqual(
+                ci_cargo_cache.cmd_prepare_save(
+                    root,
+                    keep_incremental=("otto_server",),
+                    drop_rlibs=("otto_server",),
+                    keep_bins=frozenset({"otto_server"}),
+                ),
+                0,
+            )
+            self.assertFalse(old_hash.parent.exists())
+            self.assertTrue(new_hash.exists())
+            self.assertFalse(srv_rlib.exists())
+            self.assertTrue(srv_bin.exists())
+            self.assertFalse(media_bin.exists())
+            self.assertTrue(media_rlib.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

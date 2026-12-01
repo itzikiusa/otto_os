@@ -235,7 +235,7 @@ mod tests {
             .connect_with(sqlx::sqlite::SqliteConnectOptions::new().in_memory(true))
             .await
             .unwrap();
-        sqlx::migrate!().run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         let repo = SettingsRepo::new(pool);
         let ttl = std::time::Duration::from_secs(60);
         repo.put("a", &json!(1)).await.unwrap();
@@ -301,7 +301,7 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         let repo = SettingsRepo::new(pool.clone());
         let migration =
             include_str!("../migrations/0183_sandbox_exempt_existing_custom_providers.sql");
@@ -348,7 +348,7 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         let repo = SettingsRepo::new(pool.clone());
         let ttl = std::time::Duration::from_secs(60);
         repo.put("cache_probe", &json!(1)).await.unwrap();

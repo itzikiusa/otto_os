@@ -38,9 +38,10 @@ async fn product_stop_preserves_editor_boundary_and_root_access() {
         .create_draft(&ws.id, &owner.id, Some("Stop fixture"))
         .await
         .unwrap();
+    let studio_ctx: Arc<dyn otto_product::ProductStudioHost> = Arc::new(ctx.clone());
     let chat = otto_product::chat::create_chat(
         Path(story.story.id.clone()),
-        State(ctx.clone()),
+        State(studio_ctx.clone()),
         CurrentUser(owner.clone()),
         None,
     )
@@ -49,7 +50,7 @@ async fn product_stop_preserves_editor_boundary_and_root_access() {
     .0;
     let thread = otto_product::refine::create_thread(
         Path(story.story.id),
-        State(ctx.clone()),
+        State(studio_ctx.clone()),
         CurrentUser(owner.clone()),
         None,
     )
@@ -69,14 +70,14 @@ async fn product_stop_preserves_editor_boundary_and_root_access() {
         };
         let chat_result = otto_product::chat::stop_turn(
             Path(chat.id.clone()),
-            State(ctx.clone()),
+            State(studio_ctx.clone()),
             CurrentUser(user.clone()),
             req(),
         )
         .await;
         let refine_result = otto_product::refine::stop_turn(
             Path(thread.id.clone()),
-            State(ctx.clone()),
+            State(studio_ctx.clone()),
             CurrentUser(user),
             req(),
         )

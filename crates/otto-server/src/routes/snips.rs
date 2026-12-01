@@ -32,7 +32,6 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path as AxPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
-use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -41,6 +40,7 @@ use otto_core::Error;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ApiResult};
+use crate::fast_routing::{delete, get, post, FastRouter};
 use crate::state::ServerCtx;
 
 /// Storage sub-path under `data_dir`.
@@ -64,11 +64,11 @@ static LAST_PRUNE: AtomicI64 = AtomicI64::new(0);
 const PRUNE_EVERY_SECS: i64 = 3600;
 
 pub fn snips_routes() -> Router<ServerCtx> {
-    Router::new()
+    FastRouter::new()
         .route(
             "/snips",
             post(upload_snip)
-                .layer(DefaultBodyLimit::max(40 * 1024 * 1024))
+                .layer_body_limit(DefaultBodyLimit::max(40 * 1024 * 1024))
                 .get(list_snips),
         )
         .route("/snips/capture", post(capture_snip))
@@ -77,10 +77,11 @@ pub fn snips_routes() -> Router<ServerCtx> {
         .route(
             "/snips/{id}/annotated",
             post(save_annotated)
-                .layer(DefaultBodyLimit::max(40 * 1024 * 1024))
+                .layer_body_limit(DefaultBodyLimit::max(40 * 1024 * 1024))
                 .get(snip_annotated),
         )
         .route("/snips/{id}/copy", post(copy_snip))
+        .into_router()
 }
 
 // ---------------------------------------------------------------------------

@@ -7,8 +7,8 @@ use super::*;
 /// row and its Keychain blob. Keychain-backed secret variables are resolved
 /// in-memory here (execute/automation time only — no read path returns them);
 /// the row and blob never leave the engine and its route callers.
-pub async fn resolve_environment<C: ApiClientCtx>(
-    ctx: &C,
+pub async fn resolve_environment(
+    ctx: &dyn ApiClientCtx,
     repo: &ApiClientRepo,
     wid: &Id,
     environment_id: Option<&Id>,

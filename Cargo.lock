@@ -5018,7 +5018,6 @@ dependencies = [
  "otto-review",
  "otto-rooms",
  "otto-sandbox",
- "otto-server",
  "otto-sessions",
  "otto-simulators",
  "otto-skills",
@@ -5138,6 +5137,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "hex",
+ "libsqlite3-sys",
  "otto-core",
  "otto-telemetry",
  "regex",
@@ -7064,7 +7064,6 @@ dependencies = [
  "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.119",
- "thiserror 2.0.21",
  "tokio",
  "url",
 ]

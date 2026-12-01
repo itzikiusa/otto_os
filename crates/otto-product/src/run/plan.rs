@@ -55,8 +55,8 @@ fn parse_plan(raw: Option<&str>) -> Option<String> {
 /// The shared context file is enriched with answered questions, the latest
 /// analysis summary, AND the latest run's approved test cases.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_generate_plan<C: ProductRunHost>(
-    ctx: C,
+pub async fn run_generate_plan(
+    ctx: Arc<dyn ProductRunHost>,
     ws: otto_core::domain::Workspace,
     user_id: otto_core::Id,
     story_id: otto_core::Id,
@@ -229,15 +229,15 @@ pub async fn run_generate_plan<C: ProductRunHost>(
 /// reports its session the moment it exists; every new one re-emits a
 /// `plan_run` event so the Plan tab can tile the sessions live.
 #[derive(Clone)]
-struct PlanSessions<C> {
-    ctx: C,
+struct PlanSessions {
+    ctx: Arc<dyn ProductRunHost>,
     ws_id: Id,
     story_id: Id,
     interactive: bool,
     ids: Arc<Mutex<Vec<Id>>>,
 }
 
-impl<C: ProductRunHost> PlanSessions<C> {
+impl PlanSessions {
     fn record(&self, sid: &Id) {
         let ids = {
             let mut guard = self.ids.lock().unwrap_or_else(|e| e.into_inner());
@@ -258,17 +258,17 @@ impl<C: ProductRunHost> PlanSessions<C> {
 /// What every plan session shares: who runs it, where it is attributed, and
 /// the live-tiling hook.
 #[derive(Clone)]
-struct PlanTurn<C> {
-    ctx: C,
+struct PlanTurn {
+    ctx: Arc<dyn ProductRunHost>,
     ws: otto_core::domain::Workspace,
     user_id: Id,
     model: Option<String>,
     work: Option<serde_json::Value>,
     interactive: bool,
-    sessions: PlanSessions<C>,
+    sessions: PlanSessions,
 }
 
-impl<C: ProductRunHost> PlanTurn<C> {
+impl PlanTurn {
     /// Run one VISIBLE plan session (`product-plan` sessions tile in the
     /// Agents view) and return its raw reply. Non-interactive runs (the
     /// default) prepend the autonomy directive so it never blocks on input.
@@ -311,7 +311,7 @@ impl<C: ProductRunHost> PlanTurn<C> {
 
 /// Append the latest test run's APPROVED cases to the plan context (mirrors
 /// inject bundle section 4).
-async fn append_approved_tests<C: ProductRunHost>(ctx: &C, story_id: &Id, context_md: &mut String) {
+async fn append_approved_tests(ctx: &dyn ProductRunHost, story_id: &Id, context_md: &mut String) {
     // Append approved test cases from the latest run (mirrors inject bundle
     // section 4: list_testcase_runs → first → list_testcases → approved).
     let approved: Vec<otto_state::ProductTestcase> = {
@@ -373,8 +373,8 @@ async fn append_approved_tests<C: ProductRunHost>(ctx: &C, story_id: &Id, contex
 
 /// Persist the final (consolidated, or single) plan as a new kind="plan"
 /// version, or record why there is none.
-async fn persist_plan<C: ProductRunHost>(
-    ctx: &C,
+async fn persist_plan(
+    ctx: &dyn ProductRunHost,
     ws_id: &Id,
     story: &otto_state::ProductStory,
     final_plan: Option<String>,

@@ -76,9 +76,7 @@ async fn fixture(role: WorkspaceRole) -> (Router, tempfile::TempDir, i64) {
         vault,
         roles: Arc::new(FixedRoles(role)),
     };
-    let app = otto_vault::router::<TestCtx>()
-        .with_state(ctx)
-        .layer(Extension(AuthUser(user())));
+    let app = otto_vault::router(Arc::new(ctx)).layer(Extension(AuthUser(user())));
     (app, td, rec.id)
 }
 

@@ -1015,7 +1015,7 @@ mod tests {
 
     async fn setup() -> (DbPool, Id) {
         let pool = DbPool::connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!().run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         // A workspace row is required for the FK.
         let ws = new_id();
         let user = new_id();

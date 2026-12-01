@@ -919,9 +919,13 @@ impl TelemetryService {
                 continue;
             }
             let _ = self.sample().await;
+            #[cfg(not(test))]
+            const SAMPLE_TICK: Duration = Duration::from_secs(1);
+            #[cfg(test)]
+            const SAMPLE_TICK: Duration = Duration::from_millis(50);
             tokio::select! {
                 _ = self.sampling_changed.notified() => {},
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                _ = tokio::time::sleep(SAMPLE_TICK) => {},
             }
         }
     }
@@ -935,9 +939,11 @@ impl TelemetryService {
                 return Ok(());
             }
             let mut last = self.last_sample.lock().unwrap();
-            if last.is_some_and(|last| {
-                last.elapsed() < Duration::from_secs(c.sample_interval_secs.into())
-            }) {
+            #[cfg(not(test))]
+            let min_gap = Duration::from_secs(c.sample_interval_secs.into());
+            #[cfg(test)]
+            let min_gap = Duration::from_millis(u64::from(c.sample_interval_secs) * 100);
+            if last.is_some_and(|last| last.elapsed() < min_gap) {
                 return Ok(());
             }
             *last = Some(Instant::now());

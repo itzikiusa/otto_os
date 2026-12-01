@@ -24,7 +24,7 @@ use crate::types::*;
 // ---------------------------------------------------------------------------
 
 /// Host-application context required by the memory router.
-pub trait MemoryCtx: Clone + Send + Sync + 'static {
+pub trait MemoryCtx: Send + Sync + 'static {
     fn memory(&self) -> &Arc<MemoryService>;
     fn roles(&self) -> &Arc<dyn RoleChecker>;
 }
@@ -64,8 +64,8 @@ impl IntoResponse for ApiErr {
 
 type ApiResult<T> = std::result::Result<T, ApiErr>;
 
-async fn require<C: MemoryCtx>(
-    c: &C,
+async fn require(
+    c: &dyn MemoryCtx,
     user: &User,
     ws: &Id,
     min: WorkspaceRole,
@@ -166,13 +166,13 @@ struct EntityGraphResp {
 // Handlers
 // ---------------------------------------------------------------------------
 
-async fn list<C: MemoryCtx>(
-    State(c): State<C>,
+async fn list(
+    State(c): State<Arc<dyn MemoryCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsPath { ws }): Path<WsPath>,
     Query(q): Query<ListQ>,
 ) -> ApiResult<Json<Vec<Memory>>> {
-    require(&c, &user, &ws, WorkspaceRole::Viewer).await?;
+    require(c.as_ref(), &user, &ws, WorkspaceRole::Viewer).await?;
     let f = ListFilter {
         collection: q.collection,
         kind: q.kind,
@@ -189,23 +189,23 @@ async fn list<C: MemoryCtx>(
     Ok(Json(c.memory().list(&ws, f).await?))
 }
 
-async fn create<C: MemoryCtx>(
-    State(c): State<C>,
+async fn create(
+    State(c): State<Arc<dyn MemoryCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsPath { ws }): Path<WsPath>,
     Json(body): Json<NewMemory>,
 ) -> ApiResult<Json<Memory>> {
-    require(&c, &user, &ws, WorkspaceRole::Editor).await?;
+    require(c.as_ref(), &user, &ws, WorkspaceRole::Editor).await?;
     let mut v = c.memory().save(&ws, &user.id, vec![body]).await?;
     Ok(Json(v.remove(0)))
 }
 
-async fn get_one<C: MemoryCtx>(
-    State(c): State<C>,
+async fn get_one(
+    State(c): State<Arc<dyn MemoryCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsIdPath { ws, id }): Path<WsIdPath>,
 ) -> ApiResult<Json<Memory>> {
-    require(&c, &user, &ws, WorkspaceRole::Viewer).await?;
+    require(c.as_ref(), &user, &ws, WorkspaceRole::Viewer).await?;
     let m = c
         .memory()
         .get_visible(&ws, &id, (!user.is_root).then_some(user.id.as_str()))
@@ -213,25 +213,25 @@ async fn get_one<C: MemoryCtx>(
     Ok(Json(m))
 }
 
-async fn patch_one<C: MemoryCtx>(
-    State(c): State<C>,
+async fn patch_one(
+    State(c): State<Arc<dyn MemoryCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsIdPath { ws, id }): Path<WsIdPath>,
     Json(p): Json<MemoryPatch>,
 ) -> ApiResult<Json<Memory>> {
-    require(&c, &user, &ws, WorkspaceRole::Editor).await?;
+    require(c.as_ref(), &user, &ws, WorkspaceRole::Editor).await?;
     c.memory()
         .get_visible(&ws, &id, (!user.is_root).then_some(user.id.as_str()))
         .await?;
     Ok(Json(c.memory().update(&ws, &id, p).await?))
 }
 
-async fn delete_one<C: MemoryCtx>(
-    State(c): State<C>,
+async fn delete_one(
+    State(c): State<Arc<dyn MemoryCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsIdPath { ws, id }): Path<WsIdPath>,
 ) -> ApiResult<StatusCode> {
-    require(&c, &user, &ws, WorkspaceRole::Editor).await?;
+    require(c.as_ref(), &user, &ws, WorkspaceRole::Editor).await?;
     c.memory()
         .get_visible(&ws, &id, (!user.is_root).then_some(user.id.as_str()))
         .await?;
@@ -239,13 +239,13 @@ async fn delete_one<C: MemoryCtx>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn search<C: MemoryCtx>(
-    State(c): State<C>,
+async fn search(
+    State(c): State<Arc<dyn MemoryCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsPath { ws }): Path<WsPath>,
     Json(mut q): Json<MemoryQuery>,
 ) -> ApiResult<Json<Vec<MemoryHit>>> {
-    require(&c, &user, &ws, WorkspaceRole::Viewer).await?;
+    require(c.as_ref(), &user, &ws, WorkspaceRole::Viewer).await?;
     q.viewer = if user.is_root {
         None
     } else {
@@ -254,13 +254,13 @@ async fn search<C: MemoryCtx>(
     Ok(Json(c.memory().search(&ws, q).await?))
 }
 
-async fn recall<C: MemoryCtx>(
-    State(c): State<C>,
+async fn recall(
+    State(c): State<Arc<dyn MemoryCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsPath { ws }): Path<WsPath>,
     Json(r): Json<RecallReq>,
 ) -> ApiResult<Json<RecallBrief>> {
-    require(&c, &user, &ws, WorkspaceRole::Viewer).await?;
+    require(c.as_ref(), &user, &ws, WorkspaceRole::Viewer).await?;
     let opts = RecallOpts {
         focus: r.focus,
         token_budget: r.token_budget,
@@ -274,12 +274,12 @@ async fn recall<C: MemoryCtx>(
     Ok(Json(c.memory().recall_brief(&ws, &r.story_id, opts).await?))
 }
 
-async fn links<C: MemoryCtx>(
-    State(c): State<C>,
+async fn links(
+    State(c): State<Arc<dyn MemoryCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsIdPath { ws, id }): Path<WsIdPath>,
 ) -> ApiResult<Json<Vec<MemoryLink>>> {
-    require(&c, &user, &ws, WorkspaceRole::Viewer).await?;
+    require(c.as_ref(), &user, &ws, WorkspaceRole::Viewer).await?;
     Ok(Json(
         c.memory()
             .links_visible(&ws, &id, (!user.is_root).then_some(user.id.as_str()))
@@ -287,13 +287,13 @@ async fn links<C: MemoryCtx>(
     ))
 }
 
-async fn graph<C: MemoryCtx>(
-    State(c): State<C>,
+async fn graph(
+    State(c): State<Arc<dyn MemoryCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsPath { ws }): Path<WsPath>,
     Query(q): Query<GraphQ>,
 ) -> ApiResult<Json<GraphData>> {
-    require(&c, &user, &ws, WorkspaceRole::Viewer).await?;
+    require(c.as_ref(), &user, &ws, WorkspaceRole::Viewer).await?;
     let viewer = (!user.is_root).then_some(user.id.as_str());
     Ok(Json(
         c.memory()
@@ -302,13 +302,13 @@ async fn graph<C: MemoryCtx>(
     ))
 }
 
-async fn ingest_text<C: MemoryCtx>(
-    State(c): State<C>,
+async fn ingest_text(
+    State(c): State<Arc<dyn MemoryCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsPath { ws }): Path<WsPath>,
     Json(req): Json<IngestTextReq>,
 ) -> ApiResult<Json<IngestTextResp>> {
-    require(&c, &user, &ws, WorkspaceRole::Editor).await?;
+    require(c.as_ref(), &user, &ws, WorkspaceRole::Editor).await?;
     let chunks = c
         .memory()
         .ingest_text(&ws, &user.id, &req.collection, &req.path, &req.content)
@@ -316,13 +316,13 @@ async fn ingest_text<C: MemoryCtx>(
     Ok(Json(IngestTextResp { chunks }))
 }
 
-async fn import_graph<C: MemoryCtx>(
-    State(c): State<C>,
+async fn import_graph(
+    State(c): State<Arc<dyn MemoryCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsPath { ws }): Path<WsPath>,
     Json(req): Json<ImportGraphReq>,
 ) -> ApiResult<Json<crate::ingest::ImportStats>> {
-    require(&c, &user, &ws, WorkspaceRole::Editor).await?;
+    require(c.as_ref(), &user, &ws, WorkspaceRole::Editor).await?;
     Ok(Json(
         c.memory()
             .import_graph(&ws, &user.id, &req.collection, req.graph)
@@ -330,12 +330,12 @@ async fn import_graph<C: MemoryCtx>(
     ))
 }
 
-async fn entity_graph<C: MemoryCtx>(
-    State(c): State<C>,
+async fn entity_graph(
+    State(c): State<Arc<dyn MemoryCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsIdPath { ws, id }): Path<WsIdPath>,
 ) -> ApiResult<Json<EntityGraphResp>> {
-    require(&c, &user, &ws, WorkspaceRole::Viewer).await?;
+    require(c.as_ref(), &user, &ws, WorkspaceRole::Viewer).await?;
     let (links, neighbors) = c
         .memory()
         .entity_graph_visible(&ws, &id, (!user.is_root).then_some(user.id.as_str()))
@@ -348,32 +348,22 @@ async fn entity_graph<C: MemoryCtx>(
 // ---------------------------------------------------------------------------
 
 /// Build the memory router. Paths are relative to the `/api/v1` mount point.
-pub fn router<C: MemoryCtx>() -> Router<C> {
+pub fn router(ctx: Arc<dyn MemoryCtx>) -> Router {
     Router::new()
-        .route(
-            "/workspaces/{ws}/memories",
-            get(list::<C>).post(create::<C>),
-        )
+        .route("/workspaces/{ws}/memories", get(list).post(create))
         .route(
             "/workspaces/{ws}/memories/{id}",
-            get(get_one::<C>)
-                .patch(patch_one::<C>)
-                .delete(delete_one::<C>),
+            get(get_one).patch(patch_one).delete(delete_one),
         )
-        .route("/workspaces/{ws}/memories/{id}/links", get(links::<C>))
-        .route("/workspaces/{ws}/memory/search", post(search::<C>))
-        .route("/workspaces/{ws}/memory/recall", post(recall::<C>))
-        .route("/workspaces/{ws}/memory/graph", get(graph::<C>))
-        .route(
-            "/workspaces/{ws}/memory/ingest-text",
-            post(ingest_text::<C>),
-        )
-        .route(
-            "/workspaces/{ws}/memory/import-graph",
-            post(import_graph::<C>),
-        )
+        .route("/workspaces/{ws}/memories/{id}/links", get(links))
+        .route("/workspaces/{ws}/memory/search", post(search))
+        .route("/workspaces/{ws}/memory/recall", post(recall))
+        .route("/workspaces/{ws}/memory/graph", get(graph))
+        .route("/workspaces/{ws}/memory/ingest-text", post(ingest_text))
+        .route("/workspaces/{ws}/memory/import-graph", post(import_graph))
         .route(
             "/workspaces/{ws}/memory/entities/{id}/graph",
-            get(entity_graph::<C>),
+            get(entity_graph),
         )
+        .with_state(ctx)
 }

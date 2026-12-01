@@ -550,7 +550,7 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        crate::migrator().run(&pool).await.unwrap();
         let repo = WorkflowsRepo::new(pool.clone());
         let wf = repo
             .create(
