@@ -1,6 +1,5 @@
 import hashlib
 import importlib.util
-import os
 import stat
 import tempfile
 import unittest
@@ -37,6 +36,15 @@ class TestCiDownloadArtifact(unittest.TestCase):
         self.assertEqual([a["id"] for a in exact], [5])
         pat = MOD.select_artifacts(items, name=None, pattern="e2e-gate-json-*")
         self.assertEqual([a["name"] for a in pat], ["e2e-gate-json-1", "e2e-gate-json-2"])
+
+    def test_compute_ranges_covers_file_contiguously(self) -> None:
+        total = 100 * 1024 * 1024 + 13
+        ranges = MOD.compute_ranges(total, 16)
+        self.assertEqual(len(ranges), 16)
+        self.assertEqual(ranges[0][0], 0)
+        self.assertEqual(ranges[-1][1], total - 1)
+        for (_, prev_end), (next_start, _) in zip(ranges, ranges[1:]):
+            self.assertEqual(next_start, prev_end + 1)
 
     def test_extract_zip_preserves_exec_bit_and_blocks_traversal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -91,6 +99,7 @@ class TestCiDownloadArtifact(unittest.TestCase):
             dest = root / "dest"
             with (
                 mock.patch.object(MOD, "resolve_download_url", return_value="https://blob.invalid/a.zip"),
+                mock.patch.object(MOD, "probe_blob", return_value=(len(good_bytes), True)),
                 mock.patch.object(MOD, "curl_download", side_effect=fake_curl),
                 mock.patch.object(MOD.time, "sleep", return_value=None),
             ):
@@ -99,6 +108,7 @@ class TestCiDownloadArtifact(unittest.TestCase):
                     dest,
                     "tok",
                     attempts=4,
+                    workers=16,
                     connect_timeout=5,
                     speed_time=5,
                     speed_limit=1024,
@@ -107,6 +117,52 @@ class TestCiDownloadArtifact(unittest.TestCase):
                 )
             self.assertEqual(calls["n"], 3)
             self.assertEqual((dest / "archive.tar.zst").read_bytes(), b"payload")
+
+    def test_parallel_range_download_reassembles_and_retries_single_chunk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_zip = root / "big.zip"
+            payload = (b"0123456789abcdef" * 512)  # 8 KiB
+            digest = _make_zip(src_zip, {"bin.dat": (payload, stat.S_IFREG | 0o644)})
+            raw = src_zip.read_bytes()
+            failed_once = {"done": False}
+
+            def fake_curl(url, out_path, byte_range=None, **kwargs):
+                assert byte_range is not None
+                start, end = byte_range
+                if start == 0 and not failed_once["done"]:
+                    failed_once["done"] = True
+                    raise RuntimeError("transient chunk timeout")
+                out_path.write_bytes(raw[start : end + 1])
+
+            artifact = {
+                "name": "nextest-crates-core",
+                "archive_download_url": "https://api.github.com/repos/o/r/actions/artifacts/2/zip",
+                "digest": digest,
+            }
+            dest = root / "out"
+            with (
+                mock.patch.object(MOD, "PARALLEL_THRESHOLD_BYTES", 1),
+                mock.patch.object(MOD, "MIN_CHUNK_BYTES", 64),
+                mock.patch.object(MOD, "resolve_download_url", return_value="https://blob.invalid/b.zip"),
+                mock.patch.object(MOD, "probe_blob", return_value=(len(raw), True)),
+                mock.patch.object(MOD, "curl_download", side_effect=fake_curl),
+                mock.patch.object(MOD.time, "sleep", return_value=None),
+            ):
+                MOD.download_single_artifact(
+                    artifact,
+                    dest,
+                    "tok",
+                    attempts=2,
+                    workers=4,
+                    connect_timeout=5,
+                    speed_time=5,
+                    speed_limit=1024,
+                    max_time=10,
+                    backoff_base=0.0,
+                )
+            self.assertTrue(failed_once["done"])
+            self.assertEqual((dest / "bin.dat").read_bytes(), payload)
 
 
 if __name__ == "__main__":
