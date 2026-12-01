@@ -369,6 +369,11 @@ jobs:
           key: nextest-pty-rel-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/otto-pty/Cargo.toml', 'vendor/vt100/Cargo.toml') }}-${{ hashFiles('crates/otto-pty/**', 'vendor/vt100/**') }}
 
       - name: Install stable toolchain
+        if: >-
+          needs.changes.outputs.full_ci == 'true'
+          || needs.changes.outputs.rust_has_crates_fast != 'true'
+          || ((needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true') && steps.clippy-ok.outputs.cache-hit != 'true')
+          || (needs.changes.outputs.rust_has_otto_pty == 'true' && steps.pty-nx-cache.outputs.cache-hit != 'true')
         uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy
@@ -388,7 +393,11 @@ jobs:
 
       - name: cargo deny & advisory cargo audit (parallel)
         run: |
-          cargo deny check bans &
+          tc="${RUSTUP_TOOLCHAIN:-}"
+          if ! rustup toolchain list | grep -q '^1\.99\.1'; then
+            tc="$(rustup toolchain list | awk '{print $1; exit}')"
+          fi
+          RUSTUP_TOOLCHAIN="$tc" cargo deny check bans &
           p_deny=$!
           (cargo audit --ignore RUSTSEC-2023-0071 || echo "::warning::cargo audit reported advisories (advisory)") &
           p_audit=$!
@@ -3067,15 +3076,37 @@ jobs:
 
   ui-check:
     name: UI · typecheck (guards · svelte-check · tsc)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
     defaults:
       run:
         working-directory: ui
     steps:
+      - name: Check if code changed
+        id: gate
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
+        run: |
+          if [ "$EVENT" != pull_request ] || [ "${CHANGED:-0}" -ge 3000 ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' 2>/dev/null || true)"
+          if [ -z "$files" ] || echo "$files" | grep -qvP '^(docs/(?!contracts/)|marketing/|README\.md$|CHANGELOG\.md$|LICENSE$|[^/]+\.md$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v7.0.1
+        if: steps.gate.outputs.run == 'true'
         with:
           filter: blob:none
           sparse-checkout-cone-mode: false
@@ -3084,22 +3115,25 @@ jobs:
             /docs/contracts/
 
       - name: Install Node
+        if: steps.gate.outputs.run == 'true'
         uses: actions/setup-node@v7.1.0
         with:
           node-version: 26.13.0
 
       - name: Cache ui/node_modules
         id: nm-cache
+        if: steps.gate.outputs.run == 'true'
         uses: actions/cache@v6.1.0
         with:
           path: ui/node_modules
           key: ui-node-modules-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('ui/package-lock.json') }}
 
       - name: npm ci
-        if: steps.nm-cache.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.run == 'true' && steps.nm-cache.outputs.cache-hit != 'true'
         run: npm ci
 
       - name: Typecheck & UI guards (parallel)
+        if: steps.gate.outputs.run == 'true'
         run: |
           node scripts/ui-guards.mjs &
           pid_guards=$!
@@ -3117,12 +3151,45 @@ jobs:
 
   ui-build:
     name: UI · production build & budget
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
+      - name: Check if code or plugin changed
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
+          FULL_CI_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          if [ "$EVENT" != pull_request ] || [ "$FULL_CI_LABEL" = "true" ]; then
+            echo "full_ci=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "full_ci=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$EVENT" != pull_request ] || [ "${CHANGED:-0}" -ge 3000 ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "plugin=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' 2>/dev/null || true)"
+          if [ -z "$files" ] || echo "$files" | grep -qvP '^(docs/(?!contracts/)|marketing/|README\.md$|CHANGELOG\.md$|LICENSE$|[^/]+\.md$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -z "$files" ] || echo "$files" | grep -qE '^(examples/plugins/team-performance/|ui/src/lib/tokens\.css$|ui/package(-lock)?\.json$|\.github/workflows/ci\.yml$)'; then
+            echo "plugin=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "plugin=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v7.0.1
+        if: steps.gate.outputs.run == 'true'
         with:
           filter: blob:none
           sparse-checkout-cone-mode: false
@@ -3132,26 +3199,29 @@ jobs:
             /examples/plugins/team-performance/
 
       - name: Install Node
+        if: steps.gate.outputs.run == 'true'
         uses: actions/setup-node@v7.1.0
         with:
           node-version: 26.13.0
 
       - name: Restore ui/node_modules
         id: nm-cache
+        if: steps.gate.outputs.run == 'true'
         uses: actions/cache/restore@v6.1.0
         with:
           path: ui/node_modules
           key: ui-node-modules-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('ui/package-lock.json') }}
 
       - name: npm ci
-        if: steps.nm-cache.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.run == 'true' && steps.nm-cache.outputs.cache-hit != 'true'
         working-directory: ui
         run: npm ci
 
       - name: Production build, budget & PR plugin tests
+        if: steps.gate.outputs.run == 'true'
         env:
-          FULL_CI: ${{ needs.changes.outputs.full_ci }}
-          RUN_PLUGIN: ${{ needs.changes.outputs.plugin }}
+          FULL_CI: ${{ steps.gate.outputs.full_ci }}
+          RUN_PLUGIN: ${{ steps.gate.outputs.plugin }}
         run: |
           (cd ui && npm run build && node scripts/bundle-budget.mjs) &
           p_build=$!
@@ -3174,15 +3244,37 @@ jobs:
 
   ui:
     name: UI · unit tests
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
     defaults:
       run:
         working-directory: ui
     steps:
+      - name: Check if code changed
+        id: gate
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
+        run: |
+          if [ "$EVENT" != pull_request ] || [ "${CHANGED:-0}" -ge 3000 ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' 2>/dev/null || true)"
+          if [ -z "$files" ] || echo "$files" | grep -qvP '^(docs/(?!contracts/)|marketing/|README\.md$|CHANGELOG\.md$|LICENSE$|[^/]+\.md$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v7.0.1
+        if: steps.gate.outputs.run == 'true'
         with:
           filter: blob:none
           sparse-checkout-cone-mode: false
@@ -3204,22 +3296,25 @@ jobs:
             /crates/otto-workflows/
 
       - name: Install Node
+        if: steps.gate.outputs.run == 'true'
         uses: actions/setup-node@v7.1.0
         with:
           node-version: 26.13.0
 
       - name: Restore ui/node_modules
         id: nm-cache
+        if: steps.gate.outputs.run == 'true'
         uses: actions/cache/restore@v6.1.0
         with:
           path: ui/node_modules
           key: ui-node-modules-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('ui/package-lock.json') }}
 
       - name: npm ci
-        if: steps.nm-cache.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.run == 'true' && steps.nm-cache.outputs.cache-hit != 'true'
         run: npm ci
 
       - name: npm run test:unit
+        if: steps.gate.outputs.run == 'true'
         run: npm run test:unit
 
   plugin-team-performance:

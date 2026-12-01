@@ -206,6 +206,7 @@ jobs:
             /ui/src/lib/sidePane.ts
             /ui/src/lib/uiCommands/
             /ui/src/lib/telemetryRuntime.ts
+            /ui/public/room-recap-worklet.js
             /examples/ide-plugins/
             /dev/jenkins-sandbox/
             /apps/desktop/

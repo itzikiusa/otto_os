@@ -107,13 +107,14 @@ jobs:
           GRANT SELECT ON shop.orders TO otto_reader;
           SQL
           (
-            docker compose -f dev/dbviewer/docker-compose.yml up -d
+            docker compose -f dev/dbviewer/docker-compose.yml up -d &
             docker run -d --name rafix-mysql -p 127.0.0.1:23306:3306 \
               -e MYSQL_ROOT_PASSWORD=otto_fixture_only \
-              -v "$fixture/mysql:/docker-entrypoint-initdb.d:ro" mysql:9.7
+              -v "$fixture/mysql:/docker-entrypoint-initdb.d:ro" mysql:9.7 &
             docker run -d --name rafix-pg -p 127.0.0.1:25432:5432 \
               -e POSTGRES_PASSWORD=otto_fixture_only -e POSTGRES_DB=resourcefixture \
-              -v "$fixture/pg:/docker-entrypoint-initdb.d:ro" postgres:17
+              -v "$fixture/pg:/docker-entrypoint-initdb.d:ro" postgres:17 &
+            wait
           ) > "$RUNNER_TEMP/db-stack-start.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/db-stack-start.pid"
 
