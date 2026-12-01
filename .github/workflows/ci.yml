@@ -847,7 +847,7 @@ jobs:
             fi
           fi
 
-      - name: Build & archive otto-server integration tests (it + snips) & run ottod tests
+      - name: Build & archive otto-server integration tests (it + snips)
         run: |
           cargo nextest archive \
             -p otto-server --test it --test snips \
@@ -856,8 +856,6 @@ jobs:
           python3 scripts/check-nextest-filters.py \
             --archive-file "$RUNNER_TEMP/nextest-server-it.tar.zst" \
             --packages otto-server
-          mkdir -p target/tmp
-          cargo nextest run -p ottod --profile ci --no-fail-fast
 
       - name: Upload nextest server-it archive
         uses: actions/upload-artifact@v7.0.2
@@ -1034,6 +1032,107 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-prune-caches.py --prefix "cargo-daemon-${{ runner.os }}-${{ runner.arch }}-v3-" --keep 1
+
+  rust-test-ottod:
+    name: Rust · ottod unit & lock tests
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Cargo.toml
+            /Cargo.lock
+            /deny.toml
+            /.cargo/
+            /.config/
+            /rust-toolchain*
+            /crates/
+            /vendor/
+            /scripts/
+            /docs/contracts/
+            /ui/src/modules/workflows/triggerForm.ts
+            /ui/src/lib/sidebar.ts
+            /ui/src/lib/sidePane.ts
+            /ui/src/lib/uiCommands/
+            /ui/src/lib/telemetryRuntime.ts
+            /examples/ide-plugins/
+            /dev/jenkins-sandbox/
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Enable fast lld linker
+        run: |
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
+          fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2.88.1
+        with:
+          tool: cargo-nextest@0.9.150
+
+      - name: Cache Cargo registry & git checkouts
+        if: needs.changes.outputs.no_cache != 'true'
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore daemon Cargo cache (read-only)
+        if: needs.changes.outputs.no_cache != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/.ci-source-hashes.json
+          key: cargo-daemon-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          restore-keys: |
+            cargo-daemon-${{ runner.os }}-${{ runner.arch }}-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-daemon-${{ runner.os }}-${{ runner.arch }}-v3-
+
+      - name: Restore cached source mtimes
+        run: python3 scripts/ci-cargo-cache.py restore
+
+      - name: Ensure librdkafka build deps
+        run: |
+          if [ -z "$(ls target/debug/build/rdkafka-sys-*/out/lib*/librdkafka.a 2>/dev/null)" ]; then
+            pkgs=()
+            command -v cmake >/dev/null 2>&1 || pkgs+=(cmake)
+            pkg-config --exists openssl 2>/dev/null || pkgs+=(pkg-config libssl-dev)
+            cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1 || pkgs+=(libcurl4-openssl-dev)
+            if [ "${#pkgs[@]}" -gt 0 ]; then
+              sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}"
+            fi
+          fi
+
+      - name: Run ottod unit & lock tests
+        run: |
+          mkdir -p target/tmp
+          cargo nextest run -p ottod --profile ci --no-fail-fast
 
   rust-test-crates-heavy:
     name: Rust · infra, IDE & usage tests (${{ matrix.label }})
