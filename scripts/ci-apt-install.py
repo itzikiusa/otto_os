@@ -24,7 +24,11 @@ def fallback_mirror(apt_dir: Path) -> None:
         if not path.is_file():
             continue
         original = path.read_text()
-        changed = re.sub(r"https?://azure\.archive\.ubuntu\.com(?=/)", "https://archive.ubuntu.com", original)
+        changed = re.sub(
+            r"https?://(?:azure|[a-z0-9-]+\.ec2)\.archive\.ubuntu\.com(?=/)",
+            "https://archive.ubuntu.com",
+            original,
+        )
         if changed != original:
             path.write_text(changed)
             print(f"Using Ubuntu's official archive in {path}", flush=True)

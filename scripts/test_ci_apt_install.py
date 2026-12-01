@@ -130,5 +130,12 @@ if mode == 'install_fail' and phase == 'install': sys.exit(100)
         self.assertEqual([c["phase"] for c in commands], ["update", "download", "install"])
 
 
+    def test_fallback_also_rewrites_ec2_ubuntu_mirrors(self):
+        ec2 = self.apt / "sources.list.d/ec2.list"
+        ec2.write_text("deb http://us-west-2.ec2.archive.ubuntu.com/ubuntu resolute main\n")
+        installer.fallback_mirror(self.apt)
+        self.assertEqual(ec2.read_text(), "deb https://archive.ubuntu.com/ubuntu resolute main\n")
+
+
 if __name__ == "__main__":
     unittest.main()
