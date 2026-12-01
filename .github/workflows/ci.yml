@@ -270,7 +270,7 @@ jobs:
           mkdir -p target && echo ok > target/.ci-clippy-fast.ok
 
       - name: Repo-wide source classification guard (PR)
-        if: needs.changes.outputs.full_ci != 'true'
+        if: needs.changes.outputs.full_ci != 'true' && steps.clippy-ok.outputs.cache-hit != 'true'
         run: cargo test -p otto-core --lib background_sources_cover_every_engine
 
       - name: Save clippy sentinel (PR)
@@ -2010,6 +2010,11 @@ jobs:
             -p otto-server --lib \
             --profile ci --archive-file target/ci-nextest-server-unit.tar.zst
 
+      - name: RBAC policy golden snapshot guard (PR)
+        if: needs.changes.outputs.full_ci != 'true' && steps.nx-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo test -p otto-server --test it policy_coverage::
+
       - name: Save server-unit test archive (PR)
         if: needs.changes.outputs.full_ci != 'true' && steps.nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/cache/save@v6.1.0
@@ -2031,11 +2036,6 @@ jobs:
           cargo-nextest nextest run \
             --archive-file target/ci-nextest-server-unit.tar.zst --workspace-remap . \
             --profile ci --partition hash:1/2 --no-fail-fast --no-tests=pass --retries 1
-
-      - name: RBAC policy golden snapshot guard (PR)
-        if: needs.changes.outputs.full_ci != 'true'
-        run: |
-          cargo test -p otto-server --test it policy_coverage::
 
       - name: Build & archive otto-server lib unit tests (full CI)
         id: build-full
