@@ -270,14 +270,14 @@ jobs:
           mkdir -p target && echo ok > target/.ci-clippy-fast.ok
 
       - name: Save clippy sentinel (PR)
-        if: needs.changes.outputs.full_ci != 'true' && steps.clippy-ok.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: (needs.changes.outputs.full_ci != 'true' || github.ref == 'refs/heads/main') && steps.clippy-ok.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/cache/save@v6.1.0
         with:
           path: target/.ci-clippy-fast.ok
           key: clippy-ok-${{ runner.os }}-${{ runner.arch }}-fast-pr-v1-${{ needs.changes.outputs.rust_crates_fast_hash }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prune superseded fast clippy sentinels
-        if: needs.changes.outputs.full_ci != 'true' && steps.clippy-ok.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: (needs.changes.outputs.full_ci != 'true' || github.ref == 'refs/heads/main') && steps.clippy-ok.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -500,14 +500,14 @@ jobs:
           mkdir -p target && echo ok > target/.ci-clippy-server.ok
 
       - name: Save clippy sentinel (PR)
-        if: needs.changes.outputs.full_ci != 'true' && (needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true') && steps.clippy-ok.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: (needs.changes.outputs.full_ci != 'true' || github.ref == 'refs/heads/main') && (needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true') && steps.clippy-ok.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/cache/save@v6.1.0
         with:
           path: target/.ci-clippy-server.ok
           key: clippy-ok-${{ runner.os }}-${{ runner.arch }}-server-pr-v1-${{ needs.changes.outputs.rust_crates_heavy_hash }}-${{ needs.changes.outputs.rust_has_otto_server }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prune superseded server clippy sentinels
-        if: needs.changes.outputs.full_ci != 'true' && (needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true') && steps.clippy-ok.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: (needs.changes.outputs.full_ci != 'true' || github.ref == 'refs/heads/main') && (needs.changes.outputs.rust_has_crates_heavy == 'true' || needs.changes.outputs.rust_has_server_tests == 'true') && steps.clippy-ok.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -994,7 +994,7 @@ jobs:
         if: needs.changes.outputs.full_ci != 'true'
         run: |
           mkdir -p target/tmp
-          cargo-nextest nextest run --archive-file target/ci-nextest-core.tar.zst --workspace-remap . --profile ci --test-threads 6 --no-fail-fast --no-tests=pass --retries 1
+          cargo-nextest nextest run --archive-file target/ci-nextest-core.tar.zst --workspace-remap . --profile ci --test-threads 6 -E 'kind(lib) | kind(bin)' --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive core crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -1003,6 +1003,7 @@ jobs:
         run: |
           # shellcheck disable=SC2086
           cargo nextest archive $ARGS --profile ci --archive-file "$RUNNER_TEMP/nextest-crates-core.tar.zst"
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then mkdir -p target && cp "$RUNNER_TEMP/nextest-crates-core.tar.zst" target/ci-nextest-core.tar.zst; fi
 
       - name: nextest override filters match core crate tests
         if: needs.changes.outputs.full_ci == 'true'
@@ -1029,6 +1030,13 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+
+      - name: Seed core test archive for new PRs (main)
+        if: needs.changes.outputs.full_ci == 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: target/ci-nextest-core.tar.zst
+          key: nextest-pr-${{ runner.os }}-${{ runner.arch }}-core-v1-${{ needs.changes.outputs.rust_crates_core_hash }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prepare cargo cache manifest
         id: prep-cache
@@ -1183,7 +1191,7 @@ jobs:
         if: needs.changes.outputs.full_ci != 'true'
         run: |
           mkdir -p target/tmp
-          cargo-nextest nextest run --archive-file target/ci-nextest-agents.tar.zst --workspace-remap . --profile ci --test-threads 6 --partition hash:1/2 --no-fail-fast --no-tests=pass --retries 1
+          cargo-nextest nextest run --archive-file target/ci-nextest-agents.tar.zst --workspace-remap . --profile ci --test-threads 6 --partition hash:1/2 -E 'kind(lib) | kind(bin)' --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive agent crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -1192,6 +1200,7 @@ jobs:
         run: |
           # shellcheck disable=SC2086
           cargo nextest archive $ARGS --profile ci --archive-file "$RUNNER_TEMP/nextest-crates-agents.tar.zst"
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then mkdir -p target && cp "$RUNNER_TEMP/nextest-crates-agents.tar.zst" target/ci-nextest-agents.tar.zst; fi
 
       - name: nextest override filters match agent crate tests
         if: needs.changes.outputs.full_ci == 'true'
@@ -1218,6 +1227,13 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+
+      - name: Seed agent test archive for new PRs (main)
+        if: needs.changes.outputs.full_ci == 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: target/ci-nextest-agents.tar.zst
+          key: nextest-pr-${{ runner.os }}-${{ runner.arch }}-agents-v1-${{ needs.changes.outputs.rust_crates_agents_hash }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prepare cargo cache manifest
         id: prep-cache
@@ -1344,7 +1360,7 @@ jobs:
         if: steps.nx-cache.outputs.cache-hit == 'true'
         run: |
           mkdir -p target/tmp
-          cargo-nextest nextest run --archive-file target/ci-nextest-agents.tar.zst --workspace-remap . --profile ci --test-threads 6 --partition hash:2/2 --no-fail-fast --no-tests=pass --retries 1
+          cargo-nextest nextest run --archive-file target/ci-nextest-agents.tar.zst --workspace-remap . --profile ci --test-threads 6 --partition hash:2/2 -E 'kind(lib) | kind(bin)' --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & test agent crates (PR incremental · shard 2/2)
         if: steps.nx-cache.outputs.cache-hit != 'true'
@@ -1477,7 +1493,7 @@ jobs:
         if: needs.changes.outputs.full_ci != 'true'
         run: |
           mkdir -p target/tmp
-          cargo-nextest nextest run --archive-file target/ci-nextest-product.tar.zst --workspace-remap . --profile ci --test-threads 6 --partition hash:1/2 --no-fail-fast --no-tests=pass --retries 1
+          cargo-nextest nextest run --archive-file target/ci-nextest-product.tar.zst --workspace-remap . --profile ci --test-threads 6 --partition hash:1/2 -E 'kind(lib) | kind(bin)' --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive product crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -1486,6 +1502,7 @@ jobs:
         run: |
           # shellcheck disable=SC2086
           cargo nextest archive $ARGS --profile ci --archive-file "$RUNNER_TEMP/nextest-crates-product.tar.zst"
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then mkdir -p target && cp "$RUNNER_TEMP/nextest-crates-product.tar.zst" target/ci-nextest-product.tar.zst; fi
 
       - name: nextest override filters match product crate tests
         if: needs.changes.outputs.full_ci == 'true'
@@ -1512,6 +1529,13 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+
+      - name: Seed product test archive for new PRs (main)
+        if: needs.changes.outputs.full_ci == 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: target/ci-nextest-product.tar.zst
+          key: nextest-pr-${{ runner.os }}-${{ runner.arch }}-product-v1-${{ needs.changes.outputs.rust_crates_product_hash }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prepare cargo cache manifest
         id: prep-cache
@@ -1638,7 +1662,7 @@ jobs:
         if: steps.nx-cache.outputs.cache-hit == 'true'
         run: |
           mkdir -p target/tmp
-          cargo-nextest nextest run --archive-file target/ci-nextest-product.tar.zst --workspace-remap . --profile ci --test-threads 6 --partition hash:2/2 --no-fail-fast --no-tests=pass --retries 1
+          cargo-nextest nextest run --archive-file target/ci-nextest-product.tar.zst --workspace-remap . --profile ci --test-threads 6 --partition hash:2/2 -E 'kind(lib) | kind(bin)' --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & test product crates (PR incremental · shard 2/2)
         if: steps.nx-cache.outputs.cache-hit != 'true'
@@ -1770,7 +1794,7 @@ jobs:
         if: needs.changes.outputs.full_ci != 'true'
         run: |
           mkdir -p target/tmp
-          cargo-nextest nextest run --archive-file target/ci-nextest-data.tar.zst --workspace-remap . --profile ci --test-threads 6 --no-fail-fast --no-tests=pass --retries 1
+          cargo-nextest nextest run --archive-file target/ci-nextest-data.tar.zst --workspace-remap . --profile ci --test-threads 6 -E 'kind(lib) | kind(bin)' --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive data crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -1779,6 +1803,7 @@ jobs:
         run: |
           # shellcheck disable=SC2086
           cargo nextest archive $ARGS --profile ci --archive-file "$RUNNER_TEMP/nextest-crates-data.tar.zst"
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then mkdir -p target && cp "$RUNNER_TEMP/nextest-crates-data.tar.zst" target/ci-nextest-data.tar.zst; fi
 
       - name: nextest override filters match data crate tests
         if: needs.changes.outputs.full_ci == 'true'
@@ -1805,6 +1830,13 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+
+      - name: Seed data test archive for new PRs (main)
+        if: needs.changes.outputs.full_ci == 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: target/ci-nextest-data.tar.zst
+          key: nextest-pr-${{ runner.os }}-${{ runner.arch }}-data-v1-${{ needs.changes.outputs.rust_crates_data_hash }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prepare cargo cache manifest
         id: prep-cache
@@ -1969,7 +2001,7 @@ jobs:
         if: needs.changes.outputs.full_ci != 'true'
         run: |
           mkdir -p target/tmp
-          cargo-nextest nextest run --archive-file target/ci-nextest-dev.tar.zst --workspace-remap . --profile ci --test-threads 6 --no-fail-fast --no-tests=pass --retries 1
+          cargo-nextest nextest run --archive-file target/ci-nextest-dev.tar.zst --workspace-remap . --profile ci --test-threads 6 -E 'kind(lib) | kind(bin)' --no-fail-fast --no-tests=pass --retries 1
 
       - name: Build & archive dev crate tests (full CI)
         if: needs.changes.outputs.full_ci == 'true'
@@ -1978,6 +2010,7 @@ jobs:
         run: |
           # shellcheck disable=SC2086
           cargo nextest archive $ARGS --profile ci --archive-file "$RUNNER_TEMP/nextest-crates-dev.tar.zst"
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then mkdir -p target && cp "$RUNNER_TEMP/nextest-crates-dev.tar.zst" target/ci-nextest-dev.tar.zst; fi
 
       - name: nextest override filters match dev crate tests
         if: needs.changes.outputs.full_ci == 'true'
@@ -2004,6 +2037,13 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+
+      - name: Seed dev test archive for new PRs (main)
+        if: needs.changes.outputs.full_ci == 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: target/ci-nextest-dev.tar.zst
+          key: nextest-pr-${{ runner.os }}-${{ runner.arch }}-dev-v1-${{ needs.changes.outputs.rust_crates_dev_hash }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prepare cargo cache manifest
         id: prep-cache
@@ -2185,6 +2225,7 @@ jobs:
             -p otto-server --lib \
             --profile ci \
             --archive-file "$RUNNER_TEMP/nextest-server-unit.tar.zst"
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then mkdir -p target && cp "$RUNNER_TEMP/nextest-server-unit.tar.zst" target/ci-nextest-server-unit.tar.zst; fi
 
       - name: Upload nextest server unit archive
         if: needs.changes.outputs.full_ci == 'true'
@@ -2195,6 +2236,13 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+
+      - name: Seed server-unit test archive for new PRs (main)
+        if: needs.changes.outputs.full_ci == 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: target/ci-nextest-server-unit.tar.zst
+          key: nextest-pr-${{ runner.os }}-${{ runner.arch }}-server-unit-v1-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prepare cargo cache manifest
         id: prep-cache
