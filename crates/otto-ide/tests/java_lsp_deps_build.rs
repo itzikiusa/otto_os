@@ -501,6 +501,11 @@ public class AppMain {
 "#;
     let app_main = service_app.join("src/main/java/com/acme/app/AppMain.java");
     std::fs::write(&app_main, app_main_src).unwrap();
+    // Keep Maven strictly offline against the synthetic empty `m2_repo` so this
+    // test never stalls trying to download Maven Central plugins before falling
+    // back to javac.
+    std::fs::create_dir_all(service_app.join(".mvn")).unwrap();
+    std::fs::write(service_app.join(".mvn/maven.config"), "-o\n").unwrap();
 
     let (_ctx, app) = build_test_app(data_dir, &db_path).await;
     let svc_str = service_app.to_string_lossy().into_owned();
