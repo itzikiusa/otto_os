@@ -208,17 +208,36 @@ where
     let result = {
         tokio::pin!(turn);
         let work = async {
+            let publishing: Option<PF> = None;
+            tokio::pin!(publishing);
             loop {
+                let has_publish = publishing.is_some();
                 tokio::select! {
                     biased;
                     Ok(sid) = &mut ready, if session_id.is_none() => {
                         session_id = Some(sid.clone());
-                        publish.take().expect("publish once")(sid).await?;
+                        // Poll `publish` concurrently with `turn` instead of
+                        // awaiting it inline: suspending `turn` while `publish`
+                        // hits the DB deadlocks on a small/single-connection
+                        // pool when `turn` itself is mid-query.
+                        publishing.set(Some(publish.take().expect("publish once")(sid)));
+                    }
+                    pub_res = std::future::poll_fn(|cx| match publishing.as_mut().as_pin_mut() {
+                        Some(f) => f.poll(cx),
+                        None => std::task::Poll::Pending,
+                    }), if has_publish => {
+                        publishing.set(None);
+                        pub_res?;
                     }
                     result = &mut turn => {
                         // A canned/immediately failing runner can send ready and
-                        // return in the same poll. Publish before returning it too.
-                        if session_id.is_none() {
+                        // return in the same poll, or finish while `publish` is
+                        // still in flight. Finish publishing before returning it.
+                        if let Some(f) = publishing.as_mut().as_pin_mut() {
+                            let pub_res = f.await;
+                            publishing.set(None);
+                            pub_res?;
+                        } else if session_id.is_none() {
                             if let Ok(sid) = ready.try_recv() {
                                 session_id = Some(sid.clone());
                                 publish.take().expect("publish once")(sid).await?;
@@ -537,5 +556,41 @@ mod tests {
             &[1, 0, 0, 1, 3, 1, 4, 1]
         ));
         assert_eq!(comments.iter().filter(|c| !c.suppressed()).count(), 7);
+    }
+
+    #[tokio::test]
+    async fn publish_polls_concurrently_with_turn_so_shared_resource_cannot_deadlock() {
+        // Reproduces the 1-connection pool deadlock: `turn` acquires the only
+        // permit, sends `ready`, and yields once before releasing the permit,
+        // while `publish` needs that same permit. If `drive` awaited `publish`
+        // without polling `turn`, this would hang until `deadline`.
+        let pool = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let (tx, rx) = oneshot::channel();
+        let turn_pool = std::sync::Arc::clone(&pool);
+        let turn = async move {
+            let permit = turn_pool.acquire_owned().await.unwrap();
+            let _ = tx.send("s-1".to_string());
+            tokio::task::yield_now().await;
+            drop(permit);
+            Ok("[]".to_string())
+        };
+        let pub_pool = std::sync::Arc::clone(&pool);
+        let published = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let pub_seen = std::sync::Arc::clone(&published);
+        let out = drive(
+            turn,
+            rx,
+            Instant::now() + Duration::from_secs(2),
+            std::future::pending(),
+            move |sid| async move {
+                let _permit = pub_pool.acquire_owned().await.unwrap();
+                *pub_seen.lock().unwrap() = Some(sid);
+                Ok(())
+            },
+            |_| async {},
+        )
+        .await;
+        assert_eq!(out, Ok("[]".to_string()));
+        assert_eq!(published.lock().unwrap().as_deref(), Some("s-1"));
     }
 }

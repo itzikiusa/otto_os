@@ -985,25 +985,25 @@ jobs:
           fi
 
       - name: Build & archive daemon + protocol (single Cargo pass)
-        if: needs.changes.outputs.rust == 'true'
         run: |
+          # Always build via nextest archive (even on UI-only PRs) so Cargo uses
+          # the exact same feature unification as `cargo-daemon-*-v2` and hits
+          # the warm cache in ~55s instead of recompiling under `--bins`.
           cargo nextest archive \
             -p ottod -p otto-agent-protocol \
             --profile ci \
             --archive-file "$RUNNER_TEMP/nextest-daemon.tar.zst"
-          python3 scripts/check-nextest-filters.py \
-            --archive-file "$RUNNER_TEMP/nextest-daemon.tar.zst" \
-            --packages ottod otto-agent-protocol
+          if [ "${{ needs.changes.outputs.rust }}" = "true" ]; then
+            python3 scripts/check-nextest-filters.py \
+              --archive-file "$RUNNER_TEMP/nextest-daemon.tar.zst" \
+              --packages ottod otto-agent-protocol
+          fi
           for bin in ottod otto-fake-claude otto-fake-codex otto-fake-agent; do
             if [ ! -x "target/debug/$bin" ]; then
               echo "::error::Expected target/debug/$bin to be built by nextest archive"
               exit 1
             fi
           done
-
-      - name: Build test daemon binaries (UI-only PRs)
-        if: needs.changes.outputs.rust != 'true'
-        run: cargo build -p ottod -p otto-agent-protocol --bins
 
       - name: Upload nextest daemon archive
         if: needs.changes.outputs.rust == 'true'
