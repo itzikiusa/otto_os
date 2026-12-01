@@ -27,6 +27,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -114,6 +115,7 @@ jobs:
             python3 -B -m unittest discover -s scripts -p 'test_macos_ci_crates.py'
             python3 -B -m unittest discover -s scripts -p 'test_loc_ratchet.py'
             python3 -B -m unittest discover -s scripts -p 'test_ci_apt_install.py'
+            python3 -B -m unittest discover -s scripts -p 'test_ci_download_artifact.py'
             python3 -B -m unittest discover -s scripts -p 'test_ci_cargo_cache.py'
             python3 -B -m unittest discover -s scripts -p 'test_ci_speed_scripts.py'
             python3 -B -m unittest discover -s scripts -p 'test_repo_guards.py'
@@ -1103,10 +1105,9 @@ jobs:
         uses: dtolnay/rust-toolchain@1.99.1
 
       - name: Download nextest heavy crates archive
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: nextest-crates-heavy
-          path: ${{ runner.temp }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci-download-artifact.py --name nextest-crates-heavy --path "${{ runner.temp }}"
 
       - name: Install nextest
         uses: taiki-e/install-action@v2.88.1
@@ -1138,6 +1139,7 @@ jobs:
           if [ ! -x "$ch_dir/clickhouse" ]; then
             archive="$RUNNER_TEMP/clickhouse.tgz"
             curl --fail --location --silent --show-error --retry 3 \
+              --connect-timeout 15 --speed-time 15 --speed-limit 65536 --max-time 90 \
               "https://github.com/ClickHouse/ClickHouse/releases/download/v$CLICKHOUSE_VERSION-lts/clickhouse-common-static-$CLICKHOUSE_VERSION-amd64.tgz" \
               --output "$archive"
             printf '%s  %s\n' "$CLICKHOUSE_SHA512" "$archive" | sha512sum --check
@@ -1192,10 +1194,9 @@ jobs:
             /dev/jenkins-sandbox/
 
       - name: Download nextest core crates archive
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: nextest-crates-core
-          path: ${{ runner.temp }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci-download-artifact.py --name nextest-crates-core --path "${{ runner.temp }}"
 
       - name: Install nextest
         uses: taiki-e/install-action@v2.88.1
@@ -1243,10 +1244,9 @@ jobs:
             /dev/jenkins-sandbox/
 
       - name: Download nextest server-unit archive
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: nextest-server-unit
-          path: ${{ runner.temp }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci-download-artifact.py --name nextest-server-unit --path "${{ runner.temp }}"
 
       - name: Install nextest
         uses: taiki-e/install-action@v2.88.1
@@ -1306,10 +1306,9 @@ jobs:
             /dev/jenkins-sandbox/
 
       - name: Download nextest server-it archive
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: nextest-server-it
-          path: ${{ runner.temp }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci-download-artifact.py --name nextest-server-it --path "${{ runner.temp }}"
 
       - name: Install nextest
         uses: taiki-e/install-action@v2.88.1
@@ -1341,6 +1340,7 @@ jobs:
           if [ ! -x "$ch_dir/clickhouse" ]; then
             archive="$RUNNER_TEMP/clickhouse.tgz"
             curl --fail --location --silent --show-error --retry 3 \
+              --connect-timeout 15 --speed-time 15 --speed-limit 65536 --max-time 90 \
               "https://github.com/ClickHouse/ClickHouse/releases/download/v$CLICKHOUSE_VERSION-lts/clickhouse-common-static-$CLICKHOUSE_VERSION-amd64.tgz" \
               --output "$archive"
             printf '%s  %s\n' "$CLICKHOUSE_SHA512" "$archive" | sha512sum --check
@@ -1393,10 +1393,9 @@ jobs:
 
       - name: Download nextest daemon archive
         if: matrix.kind == 'protocol'
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: nextest-daemon
-          path: ${{ runner.temp }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci-download-artifact.py --name nextest-daemon --path "${{ runner.temp }}"
 
       - name: Install nextest
         if: matrix.kind == 'protocol'
@@ -1415,10 +1414,9 @@ jobs:
 
       - name: Download test daemon for perf budget
         if: matrix.kind == 'budget'
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: ottod-debug
-          path: target/debug
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci-download-artifact.py --name ottod-debug --path target/debug
 
       - name: Install Node for daemon perf budget
         if: matrix.kind == 'budget'
@@ -1487,10 +1485,9 @@ jobs:
             !/docs/testing/room-games/
 
       - name: Download test daemon
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: ottod-debug
-          path: target/debug
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci-download-artifact.py --name ottod-debug --path target/debug
 
       - name: Make test daemon executable
         run: chmod +x target/debug/ottod target/debug/otto-fake-claude target/debug/otto-fake-codex target/debug/otto-fake-agent
@@ -1558,14 +1555,14 @@ jobs:
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            /scripts/ci-download-artifact.py
             /ui/scripts/e2e-flaky-check.mjs
             /ui/e2e/gate-specs.ts
 
       - name: Download all E2E shard JSON results
-        uses: actions/download-artifact@v8.0.2
-        with:
-          pattern: e2e-gate-json-*
-          path: shard-results
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci-download-artifact.py --pattern 'e2e-gate-json-*' --path shard-results
 
       - name: Check zero flakes, zero skips & pass floor
         working-directory: ui
