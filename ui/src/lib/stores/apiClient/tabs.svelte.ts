@@ -19,6 +19,7 @@
 import type { ApiAuth, ApiRequest, ApiResponse, Id } from '../../api/types';
 import type { TestResult } from '../../api/scripts';
 import { stripSecretsForStorage } from '../../api/apiSecretShapes';
+import { confirmer } from '../../confirm.svelte';
 import type { ApiClientStore } from '../apiClient.svelte';
 import {
   blankDraft, emptySlot, MAX_TAB_RESPONSES, sanitizeDraft, tabsKey, TABS_FALLBACK_BODY_MAX, TABS_WRITE_DELAY_MS,
@@ -27,7 +28,7 @@ import {
 import { newId } from '../../id';
 
 /** The store members this part reads and calls (its whole contract with the façade). */
-export type TabsHost = Pick<ApiClientStore, 'fullRequests' | 'wsId' | 'upsertRequest'>;
+export type TabsHost = Pick<ApiClientStore, 'fullRequests' | 'wsId' | 'upsertRequest' | 'isDirty'>;
 
 export class ApiTabs {
   /** Open request tabs; the active one is edited via `draft`. */
@@ -90,6 +91,78 @@ export class ApiTabs {
       else if (i < this.activeTab) this.activeTab -= 1;
     }
     this.persist();
+  }
+
+  /** Single batched dirty-tab confirmation for multi-tab close operations. */
+  private async confirmCloseBatch(targets: readonly ApiDraft[]): Promise<boolean> {
+    const dirty = targets.filter((t) => this.host.isDirty(t));
+    if (dirty.length === 0) return true;
+    if (dirty.length === 1) {
+      const t = dirty[0];
+      return confirmer.ask(
+        `“${this.tabLabel(t)}” has unsaved changes. Close the tab and discard them?${t.requestId ? ' The saved request is kept.' : ' This unsaved draft will be removed.'}`,
+        { title: 'Discard changes?', confirmLabel: 'Discard changes', danger: true },
+      );
+    }
+    const preview = dirty.slice(0, 5).map((t) => `• ${this.tabLabel(t)}`);
+    if (dirty.length > 5) preview.push(`• …and ${dirty.length - 5} more`);
+    return confirmer.ask(
+      `${dirty.length} tabs have unsaved changes. Close them and discard their changes?\n\n${preview.join('\n')}`,
+      { title: `Discard changes in ${dirty.length} tabs?`, confirmLabel: 'Discard changes', danger: true },
+    );
+  }
+
+  /** Remove all tabs whose `tabId` is in `dropIds`, keeping `preferredId` active when present. */
+  private removeTabsById(dropIds: ReadonlySet<string | undefined>, preferredId?: string): void {
+    for (const id of dropIds) this.dropSlot(id);
+    const remaining = this.tabs.filter((t) => !dropIds.has(t.tabId));
+    if (remaining.length === 0) {
+      this.tabs = [blankDraft()];
+      this.activeTab = 0;
+    } else {
+      this.tabs = remaining;
+      if (preferredId) {
+        const idx = remaining.findIndex((t) => t.tabId === preferredId);
+        this.activeTab = idx >= 0 ? idx : Math.min(this.activeTab, remaining.length - 1);
+      } else {
+        this.activeTab = Math.min(this.activeTab, remaining.length - 1);
+      }
+    }
+    this.persist();
+  }
+
+  /** Close every tab except the one at index `i`, confirming all dirty tabs once. */
+  async closeOtherTabs(i: number): Promise<boolean> {
+    if (i < 0 || i >= this.tabs.length) return false;
+    const keepId = this.tabs[i].tabId;
+    const targets = this.tabs.filter((_, idx) => idx !== i);
+    if (targets.length === 0) return false;
+    const dropIds = new Set(targets.map((t) => t.tabId));
+    if (!(await this.confirmCloseBatch(targets))) return false;
+    this.removeTabsById(dropIds, keepId);
+    return true;
+  }
+
+  /** Close every tab to the right of index `i`, confirming all dirty tabs once. */
+  async closeTabsToRight(i: number): Promise<boolean> {
+    if (i < 0 || i >= this.tabs.length - 1) return false;
+    const activeId = this.tabs[this.activeTab]?.tabId;
+    const targets = this.tabs.slice(i + 1);
+    if (targets.length === 0) return false;
+    const dropIds = new Set(targets.map((t) => t.tabId));
+    if (!(await this.confirmCloseBatch(targets))) return false;
+    this.removeTabsById(dropIds, activeId);
+    return true;
+  }
+
+  /** Close every open tab (resetting to one clean blank tab), confirming all dirty tabs once. */
+  async closeAllTabs(): Promise<boolean> {
+    if (this.tabs.length === 0) return false;
+    const targets = [...this.tabs];
+    const dropIds = new Set(targets.map((t) => t.tabId));
+    if (!(await this.confirmCloseBatch(targets))) return false;
+    this.removeTabsById(dropIds);
+    return true;
   }
 
   // ── Persistence ───────────────────────────────────────────────────────────

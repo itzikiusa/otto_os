@@ -43,6 +43,6 @@ export function openGoToSymbol(): void {
 /** ⌘G (⌃G in Standard) and the status strip's `Ln, Col`: the picker in `:` mode —
  *  type `42` or `42:7` and ⏎ to move the cursor in the active file. */
 export function openGoToLine(): void {
-  if (!ide.activePath) return;
+  if (!(ide.focusedPath ?? ide.activePath)) return;
   openQuickOpen('files', ':');
 }

@@ -1,0 +1,196 @@
+<script lang="ts">
+  // Request tab bar for ApiPage: renders open request tabs (with dirty badge,
+  // send status, and live stream indicator dot), special views (Environments /
+  // Automation), right-click context menu, middle-click close, new-tab button,
+  // and the horizontal/vertical split layout toggle.
+  import Icon from '../../lib/components/Icon.svelte';
+  import MethodTag from './MethodTag.svelte';
+  import { apiClient, type ApiDraft } from '../../lib/stores/apiClient.svelte';
+  import { apiStream } from '../../lib/stores/apiStream.svelte';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { toasts } from '../../lib/toast.svelte';
+  import { copyTextOrThrow } from '../../lib/clipboard';
+  import { viewport } from '../../lib/stores/viewport.svelte';
+
+  interface Props {
+    viewKind: 'request' | 'environments' | 'automation';
+    automationName: string;
+    horizontalSplit: boolean;
+    onswitch: (i: number) => void;
+    onclose: (i: number) => void;
+    onnew: () => void;
+    onshowrequest: () => void;
+    ontogglesplit: () => void;
+  }
+  let {
+    viewKind,
+    automationName,
+    horizontalSplit,
+    onswitch,
+    onclose,
+    onnew,
+    onshowrequest,
+    ontogglesplit,
+  }: Props = $props();
+
+  async function copyTabCurl(t: ApiDraft): Promise<void> {
+    try {
+      await copyTextOrThrow(apiClient.toCurl(t));
+      toasts.success('Copied as cURL');
+    } catch {
+      toasts.error('Couldn’t copy', 'The clipboard isn’t available here. Select the text and copy it manually.');
+    }
+  }
+
+  function reqTabMenu(e: MouseEvent, i: number): void {
+    const t = apiClient.tabs[i];
+    if (!t) return;
+    const hasOthers = apiClient.tabs.length > 1;
+    const hasRight = i < apiClient.tabs.length - 1;
+    ctxMenu.show(e, [
+      { label: 'Close', icon: 'x', action: () => onclose(i) },
+      { label: 'Close others', disabled: !hasOthers, action: () => void apiClient.closeOtherTabs(i) },
+      { label: 'Close to the right', disabled: !hasRight, action: () => void apiClient.closeTabsToRight(i) },
+      { label: 'Close all', icon: 'x', action: () => void apiClient.closeAllTabs() },
+      { separator: true },
+      { label: 'Duplicate', icon: 'copy', action: () => { apiClient.duplicateDraft(t); onshowrequest(); } },
+      { label: 'Copy as cURL', icon: 'terminal', action: () => void copyTabCurl(t) },
+    ]);
+  }
+</script>
+
+<div class="req-tabs">
+  <div class="req-tablist scroll-thin">
+    {#each apiClient.tabs as t, i (t.tabId ?? i)}
+      {@const active = viewKind === 'request' && apiClient.activeTab === i}
+      {@const st = apiClient.tabStatus(t.tabId)}
+      {@const streamSt = apiStream.statusFor(t.tabId)}
+      {@const streamLive = streamSt === 'open' || streamSt === 'connecting'}
+      <div
+        class="req-tab"
+        role="presentation"
+        class:active
+        oncontextmenu={(e) => reqTabMenu(e, i)}
+        onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
+        onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); onclose(i); } }}
+      >
+        <button
+          class="req-tab-main"
+          aria-label={`${apiClient.tabLabel(t)}${apiClient.isDirty(t) ? ', unsaved changes' : ''}${streamLive ? ', live stream active' : ''}${st === 'ok' ? ', last send succeeded' : st === 'fail' ? ', last send failed' : st === 'sending' ? ', sending' : ''}`}
+          aria-current={active ? 'true' : undefined}
+          onclick={() => onswitch(i)}
+          title={apiClient.isDirty(t) ? `${apiClient.tabLabel(t)} (unsaved changes)` : apiClient.tabLabel(t)}
+        >
+          <MethodTag method={t.kind === 'http' || t.kind === 'sse' ? t.method : t.kind === 'grpc' ? 'gRPC' : 'WS'} />
+          <span class="req-tab-label">{apiClient.tabLabel(t)}</span>
+          {#if streamLive}<span class="req-tab-stream" class:connecting={streamSt === 'connecting'} title={streamSt === 'open' ? 'Live stream connected' : 'Stream connecting…'} aria-hidden="true"></span>{/if}
+          {#if apiClient.isDirty(t)}<span class="req-tab-dirty" aria-hidden="true">Edited</span>{/if}
+          {#if st === 'sending'}<span class="spinner" style="--spinner-size: 9px" aria-hidden="true" title="Sending…"></span>
+          {:else if st}<span class="req-tab-status {st}" aria-label={st === 'ok' ? 'Last send succeeded' : 'Last send failed'} title={st === 'ok' ? 'Last send succeeded' : 'Last send failed'}><Icon name={st === 'ok' ? 'check' : 'x'} size={12} /></span>{/if}
+        </button>
+        <button class="req-tab-close icon-btn" title={`Close tab ${apiClient.tabLabel(t)}`} aria-label={`Close tab ${apiClient.tabLabel(t)}`} onclick={() => onclose(i)}><Icon name="x" size={12} /></button>
+      </div>
+    {/each}
+    {#if viewKind !== 'request'}
+      <div class="req-tab active special">
+        <button class="req-tab-main" aria-current="true">
+          <Icon name={viewKind === 'environments' ? 'globe' : 'zap'} size={12} />
+          <span class="req-tab-label">{viewKind === 'environments' ? 'Environments' : automationName}</span>
+        </button>
+        <button class="req-tab-close icon-btn" title="Close" aria-label="Close {viewKind === 'environments' ? 'environments' : 'automation'}" onclick={onshowrequest}><Icon name="x" size={12} /></button>
+      </div>
+    {/if}
+  </div>
+  <button class="req-tab-new icon-btn" title="New request (⌘T)" aria-label="New request tab" onclick={onnew}><Icon name="plus" size={14} /></button>
+  {#if !viewport.isPhone && viewKind === 'request'}
+    <button
+      class="req-tab-split icon-btn"
+      aria-pressed={horizontalSplit}
+      aria-label={horizontalSplit ? 'Switch to stacked layout (request above response)' : 'Switch to side-by-side layout (request beside response)'}
+      title={horizontalSplit ? 'Stacked layout (request above response)' : 'Side-by-side layout (request beside response)'}
+      onclick={ontogglesplit}
+    >
+      <Icon name={horizontalSplit ? 'unified' : 'columns'} size={14} />
+    </button>
+  {/if}
+</div>
+
+<style>
+  .req-tabs {
+    display: flex;
+    align-items: stretch;
+    gap: 2px;
+    padding: 6px 8px 0;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+    min-width: 0;
+  }
+  .req-tablist {
+    display: flex;
+    gap: 2px;
+    overflow-x: auto;
+    min-width: 0;
+  }
+  .req-tab {
+    display: flex;
+    align-items: center;
+    max-width: 220px;
+    flex-shrink: 0;
+    padding-inline-end: 2px;
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-radius: var(--radius-s) var(--radius-s) 0 0;
+    color: var(--text-dim);
+  }
+  .req-tab:hover {
+    background: var(--hover);
+  }
+  .req-tab.active {
+    background: var(--surface);
+    border-color: var(--border);
+    color: var(--text);
+    margin-bottom: -1px;
+    padding-bottom: 1px;
+  }
+  .req-tab-main {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    height: 30px;
+    padding-block: 0;
+    padding-inline: 10px 6px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font-size: var(--fs-s);
+    cursor: pointer;
+  }
+  .req-tab-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .req-tab-dirty { color: var(--warning); font-size: var(--fs-xs); flex-shrink: 0; }
+  .req-tab-stream { width: 7px; height: 7px; border-radius: 50%; background: var(--success); flex-shrink: 0; }
+  .req-tab-stream.connecting { background: var(--warning); }
+  .req-tab-status { display: inline-flex; flex-shrink: 0; }
+  .req-tab-status.ok { color: var(--success); }
+  .req-tab-status.fail { color: var(--danger); }
+  @media (pointer: coarse), (max-width: 640px) {
+    .req-tab-main { min-height: 36px; }
+    .req-tab-close { min-width: 36px; min-height: 36px; }
+  }
+  .req-tab-close {
+    width: 20px;
+    height: 20px;
+  }
+  .req-tab-new,
+  .req-tab-split {
+    align-self: center;
+    flex-shrink: 0;
+  }
+  .req-tab-split {
+    margin-inline-start: auto;
+  }
+</style>

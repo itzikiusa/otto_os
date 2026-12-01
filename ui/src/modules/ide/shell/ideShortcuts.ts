@@ -81,6 +81,10 @@ export const IDE_SHORTCUTS = [
   { id: 'saveAll', title: 'Save all files', category: 'Tabs', scope: 'window', ...both(m('s', { alt: true })) },
   { id: 'closeTab', title: 'Close editor tab', category: 'Tabs', scope: 'window', ...both(m('w')) },
   { id: 'reopenTab', title: 'Reopen closed tab', category: 'Tabs', scope: 'window', ...both(m('t', { shift: true })) },
+  { id: 'nextTab', title: 'Next editor tab', category: 'Tabs', scope: 'window', ...both(k('Tab', { ctrl: true })) },
+  { id: 'prevTab', title: 'Previous editor tab', category: 'Tabs', scope: 'window', ...both(k('Tab', { ctrl: true, shift: true })) },
+  { id: 'toggleSplitFocus', title: 'Switch split editor pane', category: 'Tabs', scope: 'window', ...both(m('\\', { alt: true })) },
+  { id: 'closeSplit', title: 'Close split editor', category: 'Tabs', scope: 'window', ...both(m('w', { alt: true })) },
   { id: 'toggleExplorer', title: 'Toggle project explorer', category: 'Windows', scope: 'window', jetbrains: [m('1')], standard: [m('b')] },
   { id: 'toggleDock', title: 'Toggle tool dock', category: 'Windows', scope: 'window', jetbrains: [], standard: [m('j')] },
   { id: 'runPanel', title: 'Run tool window', category: 'Windows', scope: 'window', ...both(m('4')) },
@@ -145,7 +149,7 @@ export function ideShortcutLabels(id: IdeShortcutId, preset: IdeKeymapPreset): s
 
 const CODE_FOR: Record<string, string> = {
   ',': 'Comma', '.': 'Period', '/': 'Slash', '`': 'Backquote', '-': 'Minus',
-  '[': 'BracketLeft', ']': 'BracketRight',
+  '[': 'BracketLeft', ']': 'BracketRight', '\\': 'Backslash', Tab: 'Tab',
 };
 
 function codeFor(key: string): string | undefined {

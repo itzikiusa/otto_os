@@ -1,8 +1,10 @@
 <script lang="ts">
   // Quick switcher (⌘O inside the vault): server-side fuzzy over
-  // title/aliases/path; Enter opens, Shift+Enter creates a note by that name.
+  // title/aliases/path; Enter opens, ⌘Enter opens in a new tab, Shift+Enter creates.
+  import { onDestroy } from 'svelte';
   import type { VaultSwitchHit } from '../../lib/api/types';
   import { vault } from './vault.svelte';
+  import { orderSwitcherWithRecents } from './vaultNavigation';
   import { loadErrorText } from '../../lib/loadError';
   import { announce } from '../../lib/announce.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -16,26 +18,57 @@
   let loading = $state(false);
   let lookupError = $state('');
   let resolvedQuery = $state<string | null>(null);
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeAbort: AbortController | null = null;
   const canCreate = $derived(!loading && !lookupError && resolvedQuery === query && hits.length === 0 && !!query.trim());
 
   $effect(() => {
     if (vault.switcherOpen) {
       query = '';
-      hits = [];
       sel = 0;
-      void refresh('');
+      lookupError = '';
+      resolvedQuery = null;
+      if (vault.recentPaths.length > 0) {
+        hits = orderSwitcherWithRecents([], vault.recentPaths, '');
+      }
+      scheduleRefresh('', 0);
       requestAnimationFrame(() => input?.focus());
+    } else {
+      cancelPending();
     }
   });
 
-  async function refresh(q: string): Promise<void> {
+  onDestroy(cancelPending);
+
+  function cancelPending(): void {
+    if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+    activeAbort?.abort();
+    activeAbort = null;
+  }
+
+  function scheduleRefresh(q: string, delayMs = 80): void {
+    cancelPending();
+    const run = () => {
+      activeAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      void refresh(q, activeAbort?.signal);
+    };
+    if (delayMs <= 0) run();
+    else debounceTimer = setTimeout(run, delayMs);
+  }
+
+  async function refresh(q: string, signal?: AbortSignal): Promise<void> {
     const my = ++seq;
     const id = vault.current?.id, workspace = vault.wsId, generation = vault.lookupGeneration;
-    const current = () => my === seq && query === q && vault.switcherOpen && vault.current?.id === id && vault.wsId === workspace && vault.lookupGeneration === generation;
-    loading = true; lookupError = ''; resolvedQuery = null; hits = []; sel = 0;
+    const current = () => !signal?.aborted && my === seq && query === q && vault.switcherOpen && vault.current?.id === id && vault.wsId === workspace && vault.lookupGeneration === generation;
+    loading = true; lookupError = ''; resolvedQuery = null;
     try {
-      const got = await vault.switcherQuery(q);
-      if (current()) { hits = got; sel = 0; resolvedQuery = q; }
+      const got = await vault.switcherQuery(q, signal);
+      if (current()) {
+        const recents = Array.isArray(vault.recentPaths) ? vault.recentPaths : [];
+        hits = typeof orderSwitcherWithRecents === 'function' ? orderSwitcherWithRecents(got, recents, q) : got;
+        sel = 0;
+        resolvedQuery = q;
+      }
     } catch (e) {
       if (current()) { lookupError = loadErrorText(e); announce(`Couldn’t search notes. ${lookupError}`, { assertive: true }); }
     } finally {
@@ -47,10 +80,11 @@
     vault.switcherOpen = false;
   }
 
-  function pick(h: VaultSwitchHit | undefined): void {
+  function pick(h: VaultSwitchHit | undefined, newTab = false): void {
     if (!h) return;
     close();
-    void vault.open(h.path);
+    if (newTab) void vault.open(h.path, { newTab: true });
+    else void vault.open(h.path);
   }
 
   function createFromQuery(explicit = false): void {
@@ -79,7 +113,7 @@
       if (e.shiftKey) createFromQuery(true);
       else if (loading || lookupError || resolvedQuery !== query) return;
       else if (visibleCount === 0) createFromQuery();
-      else pick(hits[Math.min(sel, visibleCount - 1)]);
+      else pick(hits[Math.min(sel, visibleCount - 1)], Boolean(e.metaKey || e.ctrlKey));
     }
   }
 </script>
@@ -91,26 +125,26 @@
         bind:this={input}
         bind:value={query}
         class="vs-input"
-        placeholder="Open note… (Shift+Enter creates)"
+        placeholder="Open note… (⌘Enter new tab · Shift+Enter creates)"
         aria-label="Open note"
         role="combobox"
         aria-autocomplete="list"
         aria-controls="vs-list"
         aria-expanded={hits.length > 0 || canCreate}
         aria-activedescendant={hits.length > 0 ? `vs-opt-${sel}` : canCreate ? 'vs-opt-create' : undefined}
-        oninput={() => void refresh(query)}
+        oninput={() => scheduleRefresh(query, 80)}
         onkeydown={onKey}
       />
-      {#if loading}
-        <div>Searching notes…</div>
+      {#if loading && hits.length === 0}
+        <div class="vs-status">Searching notes…</div>
       {:else if lookupError}
-        <LoadState what="notes" errorTitle="Couldn’t search notes" variant="compact" error={lookupError} empty onretry={() => void refresh(query)} />
+        <LoadState what="notes" errorTitle="Couldn’t search notes" variant="compact" error={lookupError} empty onretry={() => scheduleRefresh(query, 0)} />
       {/if}
       <!-- Combobox + listbox: focus stays in the input, ↑/↓ move the active
            option (aria-activedescendant); options are clickable too. -->
-      <div class="hits" id="vs-list" role="listbox" aria-label="Matching notes">
+      <div class="hits" class:refreshing={loading && hits.length > 0} id="vs-list" role="listbox" aria-label="Matching notes">
         {#each hits.slice(0, 30) as h, i (h.path + (h.alias ?? ''))}
-          <button class="hit" class:sel={i === sel} id="vs-opt-{i}" role="option" aria-selected={i === sel} tabindex="-1" onclick={() => pick(h)}>
+          <button class="hit" class:sel={i === sel} id="vs-opt-{i}" role="option" aria-selected={i === sel} tabindex="-1" onclick={(e) => pick(h, Boolean(e.metaKey || e.ctrlKey))}>
             <span class="t">{h.alias ?? h.title}</span>
             {#if h.alias}<span class="via">→ {h.title}</span>{/if}
             <span class="p" title={h.path}>{h.path}</span>
@@ -146,8 +180,18 @@
     border-color: var(--accent-text);
     box-shadow: 0 0 0 3px var(--accent-soft-strong);
   }
+  .vs-status {
+    padding: 6px 2px 0;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
   .hits {
     padding: 6px 0 0;
+    max-block-size: 360px;
+    overflow-y: auto;
+  }
+  .hits.refreshing {
+    opacity: 0.65;
   }
   .hit {
     display: flex;

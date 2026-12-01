@@ -25,13 +25,7 @@
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import {
-    database,
-    effectiveViewMode,
-    viewModeReason,
-    TAB_HISTORY_PREFIX,
-    type QueryTab,
-  } from '../../lib/stores/database.svelte';
+  import { database, effectiveViewMode, isSavedQueryDirty, viewModeReason, TAB_HISTORY_PREFIX, type QueryTab } from '../../lib/stores/database.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -40,6 +34,7 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { editorBar, type EditorBar } from './workbenchBar.svelte';
   import { confirmRun, settingsMenuItems, settingsSummary as querySettingsSummary, setMask } from './query-settings';
+  import { discardConfirmPrompt } from './queryTabClose';
   import { clipHistory } from '../../lib/stores/clipHistory.svelte';
   import { parkedEditCount } from '../../lib/database/grid-tab-state';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -298,23 +293,17 @@
       }));
     if (worth.length) closedTabs = [...closedTabs, ...worth].slice(-MAX_CLOSED);
   }
-  /** Un-applied grid edits a closing tab would lose: the live grid's for the
-   *  active tab, the parked ones (grid-tab-state) for the others. */
+  const savedStatementById = $derived(new Map(database.savedQueries.map((q) => [q.id, q.statement])));
+  const isSavedDirty = (t: QueryTab): boolean => isSavedQueryDirty(t, savedStatementById);
+  /** Un-applied grid edits a closing tab would lose: live grid for active, parked for others. */
   function unappliedEdits(closing: QueryTab[]): number {
     const active = database.tab;
-    return closing.reduce(
-      (n, t) => n + (t === active ? database.livePendingEdits : parkedEditCount(t.uid)),
-      0,
-    );
+    return closing.reduce((n, t) => n + (t === active ? database.livePendingEdits : parkedEditCount(t.uid)), 0);
   }
-  /** Ask before a close throws away un-applied cell edits. */
+  /** Ask before a close throws away un-applied cell edits or unsaved saved-query changes. */
   async function okToDiscard(closing: QueryTab[]): Promise<boolean> {
-    const n = unappliedEdits(closing);
-    if (n === 0) return true;
-    return confirmer.ask(
-      `${plural(n, 'un-applied change')} in the results ${n === 1 ? 'is' : 'are'} not saved to the database and will be lost.`,
-      { title: `Discard ${plural(n, 'change')}?`, confirmLabel: 'Discard', danger: true },
-    );
+    const prompt = discardConfirmPrompt(unappliedEdits(closing), closing.filter(isSavedDirty).map((t) => t.name));
+    return prompt ? confirmer.ask(prompt.body, { title: prompt.title, confirmLabel: 'Discard', danger: true }) : true;
   }
   async function closeTabAt(i: number): Promise<void> {
     const t = database.tabs[i];
@@ -779,11 +768,12 @@
   let saving = $state(false);
   let saveName = $state('');
   let savePending = $state(false);
-  /** True when this tab was opened from a saved query that still exists — then
-   *  the primary Save UPDATES it in place ("Save as new" forks a fresh one). */
-  const savedLinked = $derived(
-    !!tab?.savedQueryId && database.savedQueries.some((q) => q.id === tab.savedQueryId),
-  );
+  const savedLinked = $derived(!!tab?.savedQueryId && database.savedQueries.some((q) => q.id === tab.savedQueryId));
+  async function saveInPlace(): Promise<void> {
+    if (savePending) return;
+    savePending = true;
+    try { if (await database.saveActiveTab('')) { saving = false; saveName = ''; } } finally { savePending = false; }
+  }
   async function openSave(): Promise<void> {
     if (savePending) return;
     saveName = tab.name && tab.name !== 'Query' ? tab.name : '';
@@ -894,7 +884,10 @@
     if (stmtCount > 1 && !isMongoshScript) lead.push({ label: `Run all ${stmtCount} statements`, icon: 'play', hint: '⇧⌘↵', disabled: !canQuery || tab.running, action: runAll });
     const edit: MenuItem[] = [];
     if (database.queryLanguage !== 'redis') edit.push({ label: 'Format', icon: 'format', hint: '⇧⌘F', disabled: !hasStatement || tab.running || isMongoshScript, action: formatNow });
-    if (canEdit) edit.push({ label: savedLinked ? 'Update saved query…' : 'Save query…', icon: 'file', hint: '⌘S', disabled: !hasStatement, action: () => void openSave() });
+    if (canEdit) edit.push(...(savedLinked ? [
+      { label: 'Save query', icon: 'file', hint: '⌘S', disabled: !hasStatement || savePending, action: () => void saveInPlace() },
+      { label: 'Save as new…', icon: 'file', hint: '⇧⌘S', disabled: !hasStatement, action: () => void openSave() },
+    ] : [{ label: 'Save query…', icon: 'file', hint: '⌘S', disabled: !hasStatement, action: () => void openSave() }]));
     edit.push(
       { label: 'Ask AI', icon: 'sparkle', disabled: !canAssist, title: canAssist ? 'The DB Assistant opens beside the editor' : 'Needs agent access and query permission on this connection', children: aiItems() },
       { label: settingsChanged ? `Query settings · ${settingsSummary}` : 'Query settings', icon: 'gear', children: settingsMenuItems() },
@@ -954,6 +947,7 @@
     { keys: '⌘↵', label: 'Run' },
     { keys: '⇧⌘↵', label: 'Run all statements' },
     { keys: '⌘S', label: 'Save query' },
+    { keys: '⇧⌘S', label: 'Save query as new…' },
     { keys: '⇧⌘F', label: 'Format' },
     { keys: '⇧⌘V', label: 'Cycle results view (Grid → Vertical → JSON)' },
     { keys: 'Esc', label: 'Cancel running query' },
@@ -994,10 +988,11 @@
       if (!tab.running && database.selectedConnId) runAll();
       return;
     }
-    // ⌘S — save the query.
-    if (cmd && !e.shiftKey && !e.altKey && e.code === 'KeyS') {
+    // ⌘S saves linked saved query in place; unlinked ⌘S or ⇧⌘S opens the Save bar.
+    if (cmd && !e.altKey && e.code === 'KeyS') {
       e.preventDefault();
-      if (canEdit && hasStatement) void openSave();
+      if (!canEdit || !hasStatement) return;
+      if (!e.shiftKey && savedLinked) void saveInPlace(); else void openSave();
       return;
     }
     // ⇧⌘F — format (⌘F alone stays the app-global find). A mongosh SCRIPT is
@@ -1144,6 +1139,7 @@
         class="qe-tab"
         class:active={i === database.activeTab}
         class:agent={!!t.agent}
+        class:dirty={isSavedDirty(t)}
         data-db-tab-id={t.id}
         role="presentation"
         onclick={() => database.switchTab(i)}
@@ -1210,7 +1206,8 @@
             {/if}
             <span class="qe-tab-label">{tabLabel(t, i)}</span>
             {#if t.running}<span class="qe-tab-dot running" title="Running"></span>
-            {:else if t.error}<span class="qe-tab-dot error" title="Error"></span>{/if}
+            {:else if t.error}<span class="qe-tab-dot error" title="Error"></span>
+            {:else if isSavedDirty(t)}<span class="qe-tab-dot dirty" title="Unsaved changes — ⌘S to update saved query" aria-label="Unsaved changes"></span>{/if}
           </button>
           {#if database.tabs.length > 1 && !t.pinned}
             <button
@@ -1592,9 +1589,8 @@
     .qe-tab-dot.running { animation: none; }
   }
   .qe-tabs.single { padding-block: 0; min-height: 24px; }
-  .qe-tab-dot.error {
-    background: var(--status-exited);
-  }
+  .qe-tab-dot.error { background: var(--status-exited); }
+  .qe-tab-dot.dirty { background: var(--status-warn); }
   
   .qe-tab-close {
     display: inline-flex;

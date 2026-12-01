@@ -79,10 +79,10 @@ export class ApiDrafts {
     this.host.tabSet.openTab({ ...blankDraft(), collectionHint });
   }
 
-  /** Open a copy of the active request in a new, unsaved tab. Keychain-backed
+  /** Open a copy of the given (or active) request in a new, unsaved tab. Keychain-backed
    *  credentials are not copied (they belong to the original's Keychain item). */
-  duplicateDraft(): void {
-    const src = $state.snapshot(this.host.draft) as ApiDraft;
+  duplicateDraft(source: ApiDraft = this.host.draft): void {
+    const src = $state.snapshot(source) as ApiDraft;
     const saved = src.requestId ? this.host.requests.find((r) => r.id === src.requestId) : undefined;
     const { blanked, ...copy } = forDuplicate(src);
     this.host.tabSet.openTab({

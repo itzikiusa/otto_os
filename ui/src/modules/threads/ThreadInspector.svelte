@@ -12,8 +12,8 @@
   import { addComposerContext, type ComposerContext } from './runtime/composerContext';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
-  import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
   import type { IconName } from '../../lib/components/Icon.svelte';
+  import { onTabKey } from '../../lib/tabKeys';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { git } from '../../lib/stores/git.svelte';
@@ -105,7 +105,7 @@
 
   const open = $derived(threadsChrome.surfaces);
   const active = $derived(open.includes(threads.inspectorTab) ? threads.inspectorTab : null);
-  const tabs = $derived<TabItem<ThreadsInspectorTab>[]>(
+  const tabs = $derived(
     open.map((id) => ({ id, label: id === 'subagent' ? (runtimeThreads.get(threadsChrome.subagentId)?.title ?? 'Subagent') : SURFACE_LABEL[id], testid: `threads-tab-${id}` })),
   );
 
@@ -137,17 +137,22 @@
 
   let addBtnEl = $state<HTMLButtonElement | null>(null);
 
-  function closeActive(): void {
-    if (!active) return;
-    const next = threadsChrome.closeSurface(active);
-    if (active === 'subagent') threadsChrome.subagentId = null;
-    if (next) threads.setInspectorTab(next);
+  function closeSurface(id: ThreadsInspectorTab): void {
+    const wasActive = active === id;
+    const next = threadsChrome.closeSurface(id);
+    if (id === 'subagent') threadsChrome.subagentId = null;
+    if (wasActive && next) threads.setInspectorTab(next);
     void tick().then(() => {
-      const target = next
-        ? document.querySelector<HTMLElement>(`[data-testid="threads-inspector"] [data-testid="threads-tab-${next}"]`)
+      const focusId = wasActive ? next : active;
+      const target = focusId
+        ? document.querySelector<HTMLElement>(`[data-testid="threads-inspector"] [data-testid="threads-tab-${focusId}"]`)
         : addBtnEl;
       target?.focus({ preventScroll: true });
     });
+  }
+
+  function closeActive(): void {
+    if (active) closeSurface(active);
   }
 
   function openAddMenu(e: MouseEvent): void {
@@ -201,15 +206,38 @@
 >
   {#snippet views()}
     {#if tabs.length > 0}
-      <Tabs
-        label="Open panels"
-        size="s"
-        idBase="threads-insp"
-        testid="threads-inspector-tabs"
-        {tabs}
-        value={active ?? tabs[0].id}
-        onchange={(id) => threads.setInspectorTab(id)}
-      />
+      <div class="ti-tabs" role="tablist" aria-label="Open panels" data-testid="threads-inspector-tabs"><!-- ui-guards: allow — closable inspector surface tabs with sibling × buttons -->
+        {#each tabs as t (t.id)}
+          {@const selected = (active ?? tabs[0].id) === t.id}
+          <div class="ti-tab" class:selected role="presentation">
+            <button
+              type="button"
+              role="tab"
+              id="threads-insp-tab-{t.id}"
+              aria-selected={selected}
+              aria-controls="threads-insp-panel-{t.id}"
+              tabindex={selected ? 0 : -1}
+              class="ti-tab-btn"
+              data-testid={t.testid}
+              onclick={() => threads.setInspectorTab(t.id)}
+              onkeydown={onTabKey}
+              onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); closeSurface(t.id); } }}
+            >
+              <span class="ellipsis">{t.label}</span>
+            </button>
+            <button
+              type="button"
+              class="icon-btn ti-tab-x"
+              aria-label="Close {t.label}"
+              title="Close {t.label}"
+              data-testid="threads-tab-close-{t.id}"
+              onclick={() => closeSurface(t.id)}
+            >
+              <Icon name="x" size={12} />
+            </button>
+          </div>
+        {/each}
+      </div>
     {:else}
       <span class="ti-title">Open a panel</span>
     {/if}
@@ -237,28 +265,45 @@
   {/if}
   {#if contextThreadId}<ThreadAgentsTasks sessionId={contextThreadId} />{/if}
 
-  <div
-    class="ti-panel"
-    role={active ? 'tabpanel' : undefined}
-    id={active ? `threads-insp-panel-${active}` : undefined}
-    aria-labelledby={active ? `threads-insp-tab-${active}` : undefined}
-  >
-    {#if active === 'files'}
-      <LazyMount lazy={FilesView} what="files" variant="panel" props={{ rootPath, wsKey }} />
-    {:else if active === 'changes'}
-      <LazyMount lazy={ChangesView} what="changes" variant="panel" props={{ workspaceId, sessionCwd: contextCwd, wsKey, threadId: contextThreadId, oncontext: addContext }} />
-    {:else if active === 'pr'}
-      <LazyMount lazy={PrSurfaceView} what="the pull request" variant="panel" props={{ repo, branch, threadId: contextThreadId, oncontext: addContext }} />
-    {:else if active === 'side'}
-      <LazyMount lazy={SideChatView} what="the side chat" variant="panel" props={{ mainId: focusedSession?.id ?? null }} />
-    {:else if active === 'connections'}
-      <LazyMount lazy={ConnectionsView} what="connections" variant="panel" props={{ workspaceId, focusedSessionId: threads.focusedSessionId }} />
-    {:else if active === 'subagent' && threadsChrome.subagentId}
-      <RuntimeSubagentPane id={threadsChrome.subagentId} />
-    {:else if active === 'browser'}
-      <!-- The ask bar submits to the focused terminal thread; a structured
-           thread has no PTY to type into, so it gets the unbound hint. -->
-      <LazyMount lazy={BrowserTab} what="the browser" variant="panel" props={{ embedded: true, targetSessionId: focusedSession && !isRuntimeThread(focusedSession) && focusedSession.kind === 'agent' ? focusedSession.id : null }} />
+  <div class="ti-panel">
+    {#if open.length > 0}
+      {#if open.includes('files')}
+        <div class="ti-surface" hidden={active !== 'files'} role="tabpanel" id="threads-insp-panel-files" aria-labelledby="threads-insp-tab-files">
+          <LazyMount lazy={FilesView} what="files" variant="panel" props={{ rootPath, wsKey }} />
+        </div>
+      {/if}
+      {#if open.includes('changes')}
+        <div class="ti-surface" hidden={active !== 'changes'} role="tabpanel" id="threads-insp-panel-changes" aria-labelledby="threads-insp-tab-changes">
+          <LazyMount lazy={ChangesView} what="changes" variant="panel" props={{ workspaceId, sessionCwd: contextCwd, wsKey, threadId: contextThreadId, oncontext: addContext }} />
+        </div>
+      {/if}
+      {#if open.includes('pr')}
+        <div class="ti-surface" hidden={active !== 'pr'} role="tabpanel" id="threads-insp-panel-pr" aria-labelledby="threads-insp-tab-pr">
+          <LazyMount lazy={PrSurfaceView} what="the pull request" variant="panel" props={{ repo, branch, threadId: contextThreadId, oncontext: addContext }} />
+        </div>
+      {/if}
+      {#if open.includes('side')}
+        <div class="ti-surface" hidden={active !== 'side'} role="tabpanel" id="threads-insp-panel-side" aria-labelledby="threads-insp-tab-side">
+          <LazyMount lazy={SideChatView} what="the side chat" variant="panel" props={{ mainId: focusedSession?.id ?? null }} />
+        </div>
+      {/if}
+      {#if open.includes('connections')}
+        <div class="ti-surface" hidden={active !== 'connections'} role="tabpanel" id="threads-insp-panel-connections" aria-labelledby="threads-insp-tab-connections">
+          <LazyMount lazy={ConnectionsView} what="connections" variant="panel" props={{ workspaceId, focusedSessionId: threads.focusedSessionId }} />
+        </div>
+      {/if}
+      {#if open.includes('subagent') && threadsChrome.subagentId}
+        <div class="ti-surface" hidden={active !== 'subagent'} role="tabpanel" id="threads-insp-panel-subagent" aria-labelledby="threads-insp-tab-subagent">
+          <RuntimeSubagentPane id={threadsChrome.subagentId} />
+        </div>
+      {/if}
+      {#if open.includes('browser')}
+        <div class="ti-surface" hidden={active !== 'browser'} role="tabpanel" id="threads-insp-panel-browser" aria-labelledby="threads-insp-tab-browser">
+          <!-- The ask bar submits to the focused terminal thread; a structured
+               thread has no PTY to type into, so it gets the unbound hint. -->
+          <LazyMount lazy={BrowserTab} what="the browser" variant="panel" props={{ embedded: true, targetSessionId: focusedSession && !isRuntimeThread(focusedSession) && focusedSession.kind === 'agent' ? focusedSession.id : null }} />
+        </div>
+      {/if}
     {:else}
       <ul class="ti-launch" data-testid="threads-surface-launcher">
         {#each launcher as s (s.id)}
@@ -307,6 +352,58 @@
     font-weight: 600;
     color: var(--text);
   }
+  .ti-tabs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex: 1;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .ti-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .ti-tab {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    max-inline-size: 160px;
+    border-bottom: 2px solid transparent;
+    border-radius: var(--radius-s) var(--radius-s) 0 0;
+  }
+  .ti-tab.selected {
+    border-bottom-color: var(--accent-text);
+  }
+  .ti-tab-btn {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+    padding-block: 4px;
+    padding-inline: 8px 2px;
+    border: 0;
+    background: transparent;
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-s);
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .ti-tab.selected .ti-tab-btn,
+  .ti-tab-btn:hover {
+    color: var(--text);
+  }
+  .ti-tab-x {
+    flex: none;
+    inline-size: 18px;
+    block-size: 18px;
+    margin-inline-end: 2px;
+    color: var(--text-dim);
+  }
+  .ti-tab-x:hover {
+    color: var(--text);
+  }
   .ti-panel {
     flex: 1;
     min-width: 0;
@@ -314,6 +411,17 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
+  }
+  .ti-surface {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .ti-surface[hidden] {
+    display: none;
   }
   .ti-launch {
     list-style: none;

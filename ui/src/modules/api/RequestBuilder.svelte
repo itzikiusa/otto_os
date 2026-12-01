@@ -1,3 +1,10 @@
+<script lang="ts" module>
+  interface GrpcMethod { name: string; full: string; input_type: string; output_type: string; input_schema: string; client_streaming: boolean; server_streaming: boolean; }
+  interface GrpcService { name: string; methods: GrpcMethod[]; }
+  const grpcServicesCache = new Map<string, GrpcService[]>();
+  let grpcCacheWorkspace: string | null = null;
+</script>
+
 <script lang="ts">
   // The request editor, shared by the full API page and the compact right
   // panel. Top to bottom: name + where it's saved (Save ⌘S, ⋯ for everything
@@ -14,9 +21,16 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
-  import MethodTag from './MethodTag.svelte';
   import SaveRequestDialog from './SaveRequestDialog.svelte';
   import ImportDialog from './ImportDialog.svelte';
+  import VarChipsBar from './VarChipsBar.svelte';
+  import { composeDisplayUrl, syncUrlToParams } from './urlParams';
+  import { buildMoveToMenuItems, moveSavedRequest } from './requestActions';
+  import {
+    beautifyXml, BODY_CHOICES, COMMON_HEADERS, contentTypeFor, fileToBase64, headerValues,
+    QUICK_HEADERS, RAW_LANG, RAW_PATH, TEXT_TYPES, withAutoContentType,
+    type BodyChoice, type RawType,
+  } from './builderHelpers';
   import { apiClient, HTTP_METHODS, defaultSettings, confirmNewHost, draftSecrets, type ApiDraft, type ApiRequestKind, type ApiSettings } from '../../lib/stores/apiClient.svelte';
   import { apiStream } from '../../lib/stores/apiStream.svelte';
   import { api, baseUrl, isAbortError, newHostConfirmHost } from '../../lib/api/client';
@@ -54,19 +68,6 @@
   const LONG_LINE_PLAIN = 20_000;
 
   // ── Body types ─────────────────────────────────────────────────────────────
-  // One plain-language picker over the backend modes: "Text" covers 'raw' (with
-  // a sub-type for the Content-Type), "JSON" is 'json'.
-  type RawType = 'Text' | 'JavaScript' | 'JSON' | 'HTML' | 'XML';
-  const TEXT_TYPES: RawType[] = ['Text', 'JavaScript', 'HTML', 'XML'];
-  type BodyChoice = 'none' | 'json' | 'text' | 'form' | 'multipart' | 'graphql';
-  const BODY_CHOICES: { id: BodyChoice; label: string; help: string }[] = [
-    { id: 'none', label: 'No body', help: 'Most GET and DELETE requests don’t send a body.' },
-    { id: 'json', label: 'JSON', help: 'Sent as application/json. Use {{variables}} anywhere in it.' },
-    { id: 'text', label: 'Text / XML / HTML', help: 'Sent as-is with the Content-Type you pick.' },
-    { id: 'form', label: 'Form (URL-encoded)', help: 'key=value pairs, like an HTML form (application/x-www-form-urlencoded).' },
-    { id: 'multipart', label: 'Multipart form (files)', help: 'Fields and file uploads (multipart/form-data).' },
-    { id: 'graphql', label: 'GraphQL', help: 'A query plus JSON variables, sent as {"query","variables"}.' },
-  ];
   const bodyChoice = $derived<BodyChoice>(draft.body_mode === 'raw' ? 'text' : (draft.body_mode as BodyChoice));
   const rawActive = $derived(draft.body_mode === 'raw' || draft.body_mode === 'json');
   const formActive = $derived(draft.body_mode === 'form' || draft.body_mode === 'multipart');
@@ -87,51 +88,9 @@
   function currentContentType(): string {
     return draft.headers.find((h) => h.key.trim().toLowerCase() === 'content-type')?.value ?? '';
   }
-  const RAW_PATH: Record<RawType, string> = { Text: 'body.txt', JavaScript: 'body.js', JSON: 'body.json', HTML: 'body.html', XML: 'body.xml' };
-  const RAW_LANG: Record<RawType, string> = { Text: '', JavaScript: 'js', JSON: 'json', HTML: 'html', XML: 'xml' };
   const editorPath = $derived(draft.body_mode === 'graphql' ? 'body.graphql' : RAW_PATH[rawType]);
   const editorLang = $derived(draft.body_mode === 'graphql' ? '' : RAW_LANG[rawType]);
 
-  // ── Content-Type auto-management ───────────────────────────────────────────
-  // Values we consider "auto-set" and therefore safe to overwrite/remove when
-  // the body type changes. A Content-Type the user typed by hand is preserved.
-  const AUTO_CONTENT_TYPES = new Set([
-    'application/json', 'application/x-www-form-urlencoded', 'multipart/form-data',
-    'text/plain', 'application/javascript', 'text/html', 'application/xml', 'text/xml',
-    'application/graphql',
-  ]);
-  function contentTypeFor(mode: ApiBodyMode, rt: RawType): string | null {
-    switch (mode) {
-      case 'json':
-      case 'graphql': return 'application/json';
-      case 'form': return 'application/x-www-form-urlencoded';
-      case 'multipart': return null; // reqwest sets the boundary itself
-      case 'raw':
-        switch (rt) {
-          case 'JavaScript': return 'application/javascript';
-          case 'HTML': return 'text/html';
-          case 'XML': return 'application/xml';
-          default: return 'text/plain';
-        }
-      default: return null;
-    }
-  }
-  /** Returns headers with the implied Content-Type applied (custom values kept). */
-  function withAutoContentType(rows: ApiKeyVal[], ct: string | null): ApiKeyVal[] {
-    const headers = rows.map((r) => ({ ...r }));
-    const idx = headers.findIndex((h) => h.key.trim().toLowerCase() === 'content-type');
-    if (ct === null) {
-      if (idx >= 0 && AUTO_CONTENT_TYPES.has(headers[idx].value.trim().toLowerCase())) headers.splice(idx, 1);
-      return headers;
-    }
-    if (idx < 0) {
-      headers.push({ key: 'Content-Type', value: ct, enabled: true });
-      return headers;
-    }
-    const cur = headers[idx].value.trim().toLowerCase();
-    if (cur === '' || AUTO_CONTENT_TYPES.has(cur)) headers[idx] = { ...headers[idx], value: ct };
-    return headers;
-  }
   /** Set body mode + raw sub-type in one shot, syncing the Content-Type header. */
   function applyBody(mode: ApiBodyMode, rt: RawType): void {
     const headers = withAutoContentType(draft.headers, contentTypeFor(mode, rt));
@@ -163,26 +122,32 @@
       toasts.error('Couldn’t format the body', rawType === 'JSON' ? 'The body isn’t valid JSON.' : 'The body couldn’t be parsed.');
     }
   }
-  function beautifyXml(xml: string): string {
-    const PAD = '  ';
-    const withBreaks = xml.replace(/>\s*</g, '>\n<').trim();
-    let pad = 0;
-    const lines: string[] = [];
-    for (const raw of withBreaks.split('\n')) {
-      const node = raw.trim();
-      if (!node) continue;
-      const isClose = /^<\//.test(node);
-      const isSelfContained = /^<[^>]+>.*<\/[^>]+>$/.test(node);
-      const isOpen = /^<[^/!?][^>]*[^/]>$/.test(node) && !isSelfContained;
-      if (isClose && pad > 0) pad--;
-      lines.push(PAD.repeat(pad) + node);
-      if (isOpen) pad++;
+
+  // ── Bidirectional URL <-> Params + {{variables}} ───────────────────────────
+  let editingUrl = $state<string | null>(null);
+  let lastUrlTabId = $state<string | undefined>(undefined);
+  let lastUrlReqId = $state<string | null>(null);
+  $effect(() => {
+    const tid = draft.tabId;
+    const rid = draft.requestId;
+    if (tid !== lastUrlTabId || rid !== lastUrlReqId) {
+      lastUrlTabId = tid;
+      lastUrlReqId = rid;
+      editingUrl = null;
     }
-    return lines.join('\n');
+  });
+  const composedUrl = $derived(composeDisplayUrl(draft.url, draft.query));
+  const shownUrl = $derived(editingUrl ?? composedUrl);
+  const urlSegments = $derived(splitVars(shownUrl));
+  function onUrlInput(raw: string): void {
+    editingUrl = raw;
+    const { baseUrl: nextBase, query: nextQuery } = syncUrlToParams(raw, draft.query);
+    apiClient.draft = { ...draft, url: nextBase, query: nextQuery };
+  }
+  function onUrlBlur(): void {
+    editingUrl = null;
   }
 
-  // ── {{variables}} ──────────────────────────────────────────────────────────
-  const urlSegments = $derived(splitVars(draft.url));
   const envForVars = $derived(apiClient.activeEnv);
   // The body's `{{vars}}` are scanned per keystroke only while it is small;
   // above 64 KB the scan (a regex over the whole body) runs 300 ms after the
@@ -199,7 +164,6 @@
   const usedVars = $derived(
     requestVarNames(draft, bodyVars).map((n) => resolveVar(n, apiClient.runtimeVars, envForVars)),
   );
-  const missingVars = $derived(usedVars.filter((v) => v.kind === 'missing').length);
   // Params tab: the URL as sent — enabled rows appended and encoded, known
   // variables filled in (secrets / built-ins / missing ones stay {{name}}).
   const sentUrl = $derived(fullRequestUrl(draft.url, draft.query, apiClient.runtimeVars, envForVars, draft.auth));
@@ -207,25 +171,22 @@
 
   // ── key/value rows ────────────────────────────────────────────────────────
   function addRow(which: 'headers' | 'query', key = '', value = ''): void {
+    if (which === 'query') editingUrl = null;
     apiClient.draft = { ...draft, [which]: [...draft[which], { key, value, enabled: true }] };
   }
   function updateRow(which: 'headers' | 'query', i: number, patch: Partial<ApiKeyVal>): void {
+    if (which === 'query') editingUrl = null;
     const rows = draft[which].map((r, idx) => (idx === i ? { ...r, ...patch } : r));
     apiClient.draft = { ...draft, [which]: rows };
   }
   function removeRow(which: 'headers' | 'query', i: number, e?: Event): void {
+    if (which === 'query') editingUrl = null;
     const list = e ? rowListOf(e, '.kv-list') : null;
     apiClient.draft = { ...draft, [which]: draft[which].filter((_, idx) => idx !== i) };
     void focusAfterRowRemoval(list, i, '.add-row');
   }
 
   // ── form-body rows ─────────────────────────────────────────────────────────
-  // Kept in LOCAL state (not derived from the encoded body) so that *empty* rows
-  // persist in the editor — the encoders drop empty-key pairs when sending, so a
-  // derived approach would make "Add field" appear to do nothing.
-  //   • x-www-form-urlencoded ('form')  → `k=v&…`
-  //   • multipart/form-data ('multipart') → JSON `[{key,type,value,filename}]`,
-  //     so a row can be a File (value = base64 of the file's bytes).
   type FieldType = 'text' | 'file';
   interface FormRow { key: string; value: string; type: FieldType; filename?: string; missing_content?: boolean; size?: number; }
   function parseForm(s: string, mode: ApiBodyMode): FormRow[] {
@@ -297,46 +258,9 @@
       if (current()) toasts.error('Couldn’t read the file', file.name);
     }
   }
-  function fileToBase64(file: File): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const res = reader.result as string;
-        resolve(res.slice(res.indexOf(',') + 1)); // strip the `data:…;base64,` prefix
-      };
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(file);
-    });
-  }
   function setRowType(i: number, type: FieldType): void {
     updateFormRow(i, { type, value: '', filename: undefined }); // text ⇄ file aren't interchangeable
   }
-
-  // ── header name/value completions (datalist) ───────────────────────────────
-  const COMMON_HEADERS = [
-    'Accept', 'Accept-Encoding', 'Accept-Language', 'Authorization', 'Cache-Control',
-    'Connection', 'Content-Disposition', 'Content-Encoding', 'Content-Length',
-    'Content-Type', 'Cookie', 'Date', 'ETag', 'Host', 'If-Match', 'If-None-Match',
-    'If-Modified-Since', 'Location', 'Origin', 'Pragma', 'Range', 'Referer',
-    'User-Agent', 'WWW-Authenticate', 'X-Api-Key', 'X-Correlation-Id',
-    'X-CSRF-Token', 'X-Forwarded-For', 'X-Forwarded-Host', 'X-Forwarded-Proto',
-    'X-Request-Id', 'X-Requested-With',
-  ];
-  const HEADER_VALUES: Record<string, string[]> = {
-    'content-type': ['application/json', 'application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain', 'text/html', 'application/xml', 'text/xml', 'application/octet-stream', 'application/graphql'],
-    accept: ['application/json', '*/*', 'text/html', 'application/xml', 'text/plain'],
-    'accept-encoding': ['gzip, deflate, br', 'gzip', 'deflate', 'br', 'identity'],
-    'cache-control': ['no-cache', 'no-store', 'max-age=0', 'must-revalidate', 'public', 'private'],
-    connection: ['keep-alive', 'close'],
-    authorization: ['Bearer ', 'Basic '],
-    pragma: ['no-cache'],
-    'x-requested-with': ['XMLHttpRequest'],
-    'content-encoding': ['gzip', 'deflate', 'br', 'identity'],
-  };
-  function headerValues(key: string): string[] {
-    return HEADER_VALUES[key.trim().toLowerCase()] ?? [];
-  }
-  const QUICK_HEADERS: [string, string][] = [['Accept', 'application/json'], ['Content-Type', 'application/json'], ['Authorization', 'Bearer {{api_token}}']];
 
   // ── field setters ──────────────────────────────────────────────────────────
   function setField<K extends keyof ApiDraft>(k: K, v: ApiDraft[K]): void {
@@ -429,7 +353,7 @@
   ];
   const isStreaming = $derived(draft.kind === 'sse' || draft.kind === 'websocket');
   function setKind(k: ApiRequestKind): void {
-    if (apiStream.active) apiStream.disconnect();
+    if (apiStream.active) apiStream.disconnect(draft.tabId);
     apiClient.draft = { ...draft, kind: k, ...(k === 'websocket' ? { method: 'GET', body_mode: 'none', body: '' } : {}) };
   }
 
@@ -458,11 +382,16 @@
     if (!tabs.some((t) => t.id === tab)) tab = tabs[0].id;
   });
 
-  // ── gRPC state ──────────────────────────────────────────────────────────────
-  interface GrpcMethod { name: string; full: string; input_type: string; output_type: string; input_schema: string; client_streaming: boolean; server_streaming: boolean; }
-  interface GrpcService { name: string; methods: GrpcMethod[]; }
-  let grpcServices = $state<GrpcService[]>([]);
+  // ── gRPC state (cached per tabId so switching tabs keeps reflected methods) ─
+  let grpcCacheTick = $state(0);
+  const grpcServices = $derived((void grpcCacheTick, draft.tabId ? (grpcServicesCache.get(draft.tabId) ?? []) : []));
   let grpcParsing = $state(false);
+  function setGrpcServices(tabId: string | undefined, services: GrpcService[]): void {
+    if (!tabId) return;
+    if (services.length > 0) grpcServicesCache.set(tabId, services);
+    else grpcServicesCache.delete(tabId);
+    grpcCacheTick++;
+  }
 
   async function onProtoFile(input: HTMLInputElement): Promise<void> {
     const f = input.files?.[0];
@@ -474,7 +403,7 @@
       const text = await f.text();
       if (!current()) return;
       apiClient.draft = { ...owner, proto: text, grpc_method: '' };
-      grpcServices = [];
+      setGrpcServices(owner.tabId, []);
       await parseProto();
     } catch {
       if (current()) toasts.error('Couldn’t read the file', f.name);
@@ -490,7 +419,7 @@
     try {
       const res = await api.post<{ services: GrpcService[] }>(`/workspaces/${wid}/api-client/grpc/describe`, { proto: draft.proto });
       if (!current()) return;
-      grpcServices = res.services;
+      setGrpcServices(owner.tabId, res.services);
       const first = res.services.find((s) => s.methods.length);
       if (first && !draft.grpc_method) selectGrpcMethod(first.methods[0]);
       toasts.success('Read the .proto file', `${res.services.length} service(s)`);
@@ -524,7 +453,7 @@
         res = await api.long.post<{services:GrpcService[]}>(`/workspaces/${wid}/api-client/grpc/reflect`, {...body,confirm_new_host:true});
       }
       if (!current()) return;
-      grpcServices = res.services;
+      setGrpcServices(owner.tabId, res.services);
       const first = res.services.find((s) => s.methods.length);
       if (first) selectGrpcMethod(first.methods[0]);
       toasts.success('Loaded services from the server', `${res.services.length} service(s)`);
@@ -534,8 +463,25 @@
       grpcReflecting = false;
     }
   }
-  let grpcTabId = $state<string | undefined>();
-  $effect(() => { if (draft.tabId !== grpcTabId) { grpcTabId = draft.tabId; grpcServices = []; } });
+  $effect(() => {
+    const wid = ws.currentId;
+    const openIds = apiClient.tabs.map((t) => t.tabId);
+    apiStream.reconcileTabs(wid, openIds, draft.tabId);
+    if (grpcCacheWorkspace !== wid) {
+      grpcCacheWorkspace = wid;
+      if (grpcServicesCache.size > 0) {
+        grpcServicesCache.clear();
+        grpcCacheTick++;
+      }
+    } else if (grpcServicesCache.size > 0) {
+      const live = new Set(openIds);
+      let pruned = false;
+      for (const k of [...grpcServicesCache.keys()]) {
+        if (!live.has(k)) { grpcServicesCache.delete(k); pruned = true; }
+      }
+      if (pruned) grpcCacheTick++;
+    }
+  });
   function selectGrpcMethod(m: GrpcMethod): void {
     apiClient.draft = { ...apiClient.draft, grpc_method: m.full, body: draft.body?.trim() ? draft.body : m.input_schema };
   }
@@ -544,13 +490,9 @@
     if (m) selectGrpcMethod(m);
   }
 
-  $effect(() => {
-    apiStream.retainOwner(ws.currentId, draft.tabId);
-  });
-
   // ── actions ────────────────────────────────────────────────────────────────
   async function send(): Promise<void> {
-    if (isStreaming && apiStream.active) { apiStream.disconnect(); return; }
+    if (isStreaming && apiStream.active) { apiStream.disconnect(draft.tabId); return; }
     const envName = apiClient.activeEnv?.name;
     if (isProdApiEnv(envName) && isMutatingApiCall(draft)) {
       const tabId = draft.tabId, wid = ws.currentId, targetUrl = draft.url.trim() || '(no URL)';
@@ -610,7 +552,7 @@
 
   function stopRequest(): void {
     if (draft.kind === 'http' || draft.kind === 'grpc') apiClient.cancelExecute();
-    else apiStream.disconnect();
+    else apiStream.disconnect(draft.tabId);
   }
   const canStop = $derived(((draft.kind === 'http' || draft.kind === 'grpc') && apiClient.sending) || (isStreaming && apiStream.active));
 
@@ -619,6 +561,7 @@
     const text = e.clipboardData?.getData('text') ?? '';
     if (/^\s*curl[\s]/i.test(text)) {
       e.preventDefault();
+      editingUrl = null;
       void apiClient.importCurl(text);
     }
   }
@@ -711,6 +654,14 @@
     await apiClient.deleteRequest(saved.id);
   }
 
+  function openMoveMenu(e: MouseEvent): void {
+    if (!saved || !canEdit) return;
+    ctxMenu.show(
+      e,
+      buildMoveToMenuItems(saved.collection_id ?? null, (colId) => void moveSavedRequest(saved.id, colId)),
+    );
+  }
+
   function moreMenu(e: MouseEvent): void {
     const items: MenuItem[] = [
       { label: 'Duplicate  ⌘D', icon: 'copy', action: () => apiClient.duplicateDraft() },
@@ -741,10 +692,23 @@
         oninput={(e) => setField('name', (e.currentTarget as HTMLInputElement).value)}
         spellcheck="false"
       />
-      <span class="where" title={location ?? 'Not saved yet'}>
-        {#if location}<Icon name="folder" size={12} /><span class="trunc">{location}</span>{:else}Not saved{/if}
-        {#if dirty && saved}<span class="edited">· Edited</span>{/if}
-      </span>
+      {#if saved && canEdit && location}
+        <button
+          type="button"
+          class="where where-btn"
+          aria-haspopup="menu"
+          title="{location} — click to move to another collection"
+          onclick={openMoveMenu}
+        >
+          <Icon name="folder" size={12} /><span class="trunc">{location}</span><Icon name="chevronDown" size={12} />
+        </button>
+        {#if dirty}<span class="edited">· Edited</span>{/if}
+      {:else}
+        <span class="where" title={location ?? 'Not saved yet'}>
+          {#if location}<Icon name="folder" size={12} /><span class="trunc">{location}</span>{:else}Not saved{/if}
+          {#if dirty && saved}<span class="edited">· Edited</span>{/if}
+        </span>
+      {/if}
       <span class="grow"></span>
       <button class="btn small" onclick={() => void save()} title={canEdit ? 'Save request (⌘S)' : 'Viewers can’t save requests'} disabled={!canEdit}>Save</button>
       <button class="icon-btn" onclick={moreMenu} aria-label="More request actions" title="More request actions"><Icon name="more" size={14} /></button>
@@ -778,8 +742,9 @@
       <input
         class="url-layer url-input"
         placeholder={draft.kind === 'websocket' ? 'wss://echo.example.com/socket' : draft.kind === 'grpc' ? 'https://grpc.example.com:443' : 'https://api.example.com/v1/users  or  {{base_url}}/users'}
-        value={draft.url}
-        oninput={(e) => setField('url', (e.currentTarget as HTMLInputElement).value)}
+        value={shownUrl}
+        oninput={(e) => onUrlInput((e.currentTarget as HTMLInputElement).value)}
+        onblur={onUrlBlur}
         onkeydown={onUrlKeydown}
         onpaste={onUrlPaste}
         spellcheck="false"
@@ -798,21 +763,7 @@
 
   <!-- what the {{variables}} resolve to -->
   {#if usedVars.length > 0}
-    <div class="vars" aria-label="Variables used by this request">
-      <span class="vars-label">Variables{envForVars ? ` from ${envForVars.name}` : ''}</span>
-      {#each usedVars as v (v.name)}
-        <span class="var-chip {v.kind}" title={v.detail}>
-          <span class="vn mono">{v.name}</span>
-          <span class="vv mono">
-            {#if v.kind === 'secret'}<Icon name="lock" size={12} />secret
-            {:else if v.kind === 'missing'}not set
-            {:else if v.kind === 'dynamic'}generated
-            {:else}<span class="trunc">{v.value === '' ? '(empty)' : v.value}</span>{/if}
-          </span>
-        </span>
-      {/each}
-      {#if missingVars}<span class="vars-warn">{missingVars === 1 ? '1 variable isn’t set' : `${missingVars} variables aren’t set`}; {envForVars ? 'add it to the environment' : 'pick an environment'} or it’s sent as typed.</span>{/if}
-    </div>
+    <VarChipsBar {usedVars} env={envForVars} {canEdit} />
   {:else if !compact && !draft.url.trim()}
     <p class="tip">Type or paste a URL, or paste a whole <code>curl</code> command. Use <code>{'{{name}}'}</code> to insert a value from the active environment.</p>
   {/if}
@@ -1327,6 +1278,24 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .where-btn {
+    border: 1px solid transparent;
+    border-radius: var(--radius-s);
+    background: transparent;
+    padding: 2px 6px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .where-btn:hover {
+    color: var(--text);
+    background: var(--hover);
+    border-color: var(--border);
+  }
+  .where-btn:focus-visible {
+    outline: none;
+    border-color: var(--accent-text);
+    box-shadow: 0 0 0 2px var(--accent-soft-strong);
+  }
   /* `.where`/`.vv` are inline-flex, so their own text-overflow never reaches a
      bare text node — the path/value needs a real child to get its ellipsis. */
   .trunc {
@@ -1423,54 +1392,6 @@
   .stop {
     height: 32px;
     flex-shrink: 0;
-  }
-  .vars {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
-    font-size: var(--fs-xs);
-    min-width: 0;
-  }
-  .vars-label {
-    color: var(--text-dim);
-  }
-  .var-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    max-width: 320px;
-    height: 20px;
-    padding: 0 8px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    cursor: help;
-  }
-  .vn {
-    font-size: var(--fs-xs);
-    color: var(--text);
-  }
-  .vv {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
-  }
-  .var-chip.missing {
-    border-color: color-mix(in srgb, var(--warning) 40%, transparent);
-    background: var(--warning-soft);
-  }
-  .var-chip.missing .vv {
-    color: var(--warning);
-  }
-  .vars-warn {
-    color: var(--warning);
   }
   .tip,
   .tab-help {

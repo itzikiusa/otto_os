@@ -12,6 +12,8 @@
   import { toastError } from '../../lib/toastError';
   import { api, isAbortError } from '../../lib/api/client';
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
+  import { keyContext } from '../../lib/keys';
+  import { ui } from '../../lib/stores/ui.svelte';
   import Icon from '../../lib/components/Icon.svelte';
 
   interface Props {
@@ -45,15 +47,20 @@
     return () => clear();
   });
 
-  function onWindowKeydown(e: KeyboardEvent): void {
-    // Only while this bar is mounted — i.e. the graph is the visible tab — so
-    // ⌘F keeps its browser meaning everywhere else.
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') {
-      e.preventDefault();
-      inputEl?.focus();
-      inputEl?.select();
-    }
-  }
+  // Coordinate ⌘F through `keyContext.pageFind` so `routeFind` focuses commit
+  // search cleanly instead of popping `FindInPage` over it.
+  $effect(() => {
+    const claim = (): boolean => {
+      if (ui.overlayOpen || !inputEl || inputEl.getClientRects().length === 0) return false;
+      inputEl.focus();
+      inputEl.select();
+      return true;
+    };
+    keyContext.pageFind = claim;
+    return () => {
+      if (keyContext.pageFind === claim) keyContext.pageFind = null;
+    };
+  });
 
   function clear(): void {
     if (timer) clearTimeout(timer);
@@ -135,8 +142,6 @@
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString();
   }
 </script>
-
-<svelte:window onkeydown={onWindowKeydown} />
 
 <div class="gsb" bind:this={rootEl}>
   <div class="gsb-row">

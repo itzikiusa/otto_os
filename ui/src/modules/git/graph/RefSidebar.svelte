@@ -24,6 +24,7 @@
   import type { GraphMenus } from './graphMenus';
   import type { GraphRefIndex } from './graphRefIndex.svelte';
   import type { GraphSelection } from './graphSelection.svelte';
+  import type { GraphSidebarState } from '../graph-cache';
 
   interface Props {
     repoId: string;
@@ -43,6 +44,8 @@
     menus: GraphMenus;
     selection: GraphSelection;
     onmergerequest?: (source: string, target: string) => void;
+    initialState?: GraphSidebarState;
+    onstatechange?: (state: GraphSidebarState) => void;
   }
   let {
     repoId,
@@ -62,6 +65,8 @@
     menus,
     selection,
     onmergerequest,
+    initialState,
+    onstatechange,
   }: Props = $props();
 
   const drag = createRefDrag({ get onmergerequest() { return onmergerequest; } });
@@ -70,13 +75,33 @@
    *  selection, still marked after the phone's Back. */
   let picked = $state('');
 
-  // Section collapse state
-  let localOpen = $state(true);
-  let remoteOpen = $state(true);
-  let tagsOpen = $state(false);
+  // Section collapse state + live ref filter (restored from GraphSnapshot on remount).
+  // svelte-ignore state_referenced_locally
+  let filter = $state(initialState?.filter ?? '');
+  let filterEl = $state<HTMLInputElement | null>(null);
+  // svelte-ignore state_referenced_locally
+  let localOpen = $state(initialState?.localOpen ?? true);
+  // svelte-ignore state_referenced_locally
+  let remoteOpen = $state(initialState?.remoteOpen ?? true);
+  // svelte-ignore state_referenced_locally
+  let tagsOpen = $state(initialState?.tagsOpen ?? false);
   // Collapsed branch FOLDERS (e.g. "local:feature", "remote:release"). Default
   // expanded; a folder key here is collapsed. See groupBranches()/folderKey().
-  let collapsedFolders = $state(new Set<string>());
+  // svelte-ignore state_referenced_locally
+  let collapsedFolders = $state(new Set<string>(initialState?.collapsedFolders ?? []));
+  $effect(() => {
+    onstatechange?.({
+      localOpen,
+      remoteOpen,
+      tagsOpen,
+      collapsedFolders: [...collapsedFolders],
+      filter,
+    });
+  });
+  function clearFilter(): void {
+    filter = '';
+    filterEl?.focus();
+  }
   function folderKey(section: 'local' | 'remote', name: string): string {
     return `${section}:${name}`;
   }
@@ -87,13 +112,33 @@
     collapsedFolders = next;
   }
 
-  // Grouped once per `refs` change (not re-sorted inside the template on every
-  // render of the section).
+  const filterNeedle = $derived(filter.trim().toLowerCase());
+  const filtering = $derived(filterNeedle !== '');
+  const filteredLocal = $derived(
+    !refs ? [] : !filtering ? refs.local : refs.local.filter((b) => b.name.toLowerCase().includes(filterNeedle)),
+  );
+  const filteredRemote = $derived(
+    !refs ? [] : !filtering ? refs.remote : refs.remote.filter((b) => b.name.toLowerCase().includes(filterNeedle)),
+  );
+  const filteredTags = $derived(
+    !refs ? [] : !filtering ? refs.tags : refs.tags.filter((t) => t.name.toLowerCase().includes(filterNeedle)),
+  );
+  const filteredWorktrees = $derived(
+    !filtering
+      ? worktrees
+      : worktrees.filter(
+          (w) =>
+            w.path.toLowerCase().includes(filterNeedle) ||
+            (w.branch ?? '').toLowerCase().includes(filterNeedle) ||
+            actions.wtName(w).toLowerCase().includes(filterNeedle),
+        ),
+  );
+
+  // Grouped once per `refs` / filter change.
   type Grouped = { loose: BranchLeaf[]; folders: BranchFolder[] };
   type SectionPlan = Plan<BranchLeaf>;
-  const EMPTY_GROUPS: Grouped = { loose: [], folders: [] };
-  const groupedLocal = $derived(refs ? groupBranches(refs.local) : EMPTY_GROUPS);
-  const groupedRemote = $derived(refs ? groupBranches(refs.remote) : EMPTY_GROUPS);
+  const groupedLocal = $derived(groupBranches(filteredLocal));
+  const groupedRemote = $derived(groupBranches(filteredRemote));
 
   // A repo with thousands of `origin/*` branches must not mount thousands of
   // rows. The budget is per SECTION (LOCAL / REMOTE / TAGS), shared by loose
@@ -110,12 +155,12 @@
   }
   const localPlan = $derived(
     planSection(groupedLocal.loose, groupedLocal.folders, leafLimit('local:'), (n) =>
-      collapsedFolders.has(folderKey('local', n)),
+      !filtering && collapsedFolders.has(folderKey('local', n)),
     ),
   );
   const remotePlan = $derived(
     planSection(groupedRemote.loose, groupedRemote.folders, leafLimit('remote:'), (n) =>
-      collapsedFolders.has(folderKey('remote', n)),
+      !filtering && collapsedFolders.has(folderKey('remote', n)),
     ),
   );
 
@@ -262,7 +307,7 @@
 <!-- A collapsible branch FOLDER (feature/, release/, …): a tree node. -->
 {#snippet folderHeader(section: 'local' | 'remote', folder: BranchFolder)}
   {@const key = folderKey(section, folder.name)}
-  {@const folded = collapsedFolders.has(key)}
+  {@const folded = !filtering && collapsedFolders.has(key)}
   <div class="side-row">
     <button class="side-row-main ref-folder" data-side-row role="treeitem" aria-selected={false} aria-level={1} aria-expanded={!folded} onclick={() => toggleFolder(key)} title={folder.name}>
       <Icon name={folded ? 'chevronRight' : 'chevronDown'} size={12} />
@@ -300,7 +345,7 @@
       {/each}
       {#each plan.folders as { folder, shown } (folder.name)}
         {@render folderHeader(section, folder)}
-        {#if !collapsedFolders.has(folderKey(section, folder.name)) && shown > 0}
+        {#if (filtering || !collapsedFolders.has(folderKey(section, folder.name))) && shown > 0}
           {#each folder.leaves.slice(0, shown) as leaf (leaf.b.name)}
             {@render (section === 'local' ? localRow : remoteRow)(leaf, true)}
           {/each}
@@ -319,22 +364,39 @@
   {onretry}
   testid="git-refs"
 >
+  {#snippet searchRow()}
+    <div class="side-search">
+      <Icon name="search" size={14} />
+      <input
+        bind:this={filterEl}
+        type="search"
+        dir="auto"
+        bind:value={filter}
+        placeholder="Filter branches, tags, worktrees…"
+        aria-label="Filter branches, tags, and worktrees"
+        data-testid="git-refs-filter"
+      />
+      {#if filter}
+        <button type="button" class="icon-btn" aria-label="Clear filter" title="Clear filter" onclick={clearFilter}><Icon name="x" size={12} /></button>
+      {/if}
+    </div>
+  {/snippet}
   {#if refs}
     <div class="refs-panel">
-      <SideSection title="Local" count={refs.local.length} bind:open={localOpen}>
+      <SideSection title="Local" count={filteredLocal.length} bind:open={() => (filtering ? filteredLocal.length > 0 : localOpen), (v) => { if (!filtering) localOpen = v; }}>
         {#snippet actions()}{@render cleanup('local', refs.local)}{/snippet}
-        {@render branchRows('local', refs.local, groupedLocal, localPlan)}
+        {@render branchRows('local', filteredLocal, groupedLocal, localPlan)}
       </SideSection>
-      <SideSection title="Remote" count={refs.remote.length} bind:open={remoteOpen}>
+      <SideSection title="Remote" count={filteredRemote.length} bind:open={() => (filtering ? filteredRemote.length > 0 : remoteOpen), (v) => { if (!filtering) remoteOpen = v; }}>
         {#snippet actions()}{@render cleanup('remote', refs.remote)}{/snippet}
-        {@render branchRows('remote', refs.remote, groupedRemote, remotePlan)}
+        {@render branchRows('remote', filteredRemote, groupedRemote, remotePlan)}
       </SideSection>
-      <SideSection title="Tags" count={refs.tags.length} bind:open={tagsOpen}>
-        {#if refs.tags.length === 0}
-          <div class="dim ref-empty">No tags</div>
+      <SideSection title="Tags" count={filteredTags.length} bind:open={() => (filtering ? filteredTags.length > 0 : tagsOpen), (v) => { if (!filtering) tagsOpen = v; }}>
+        {#if filteredTags.length === 0}
+          <div class="dim ref-empty">{filtering ? 'No matching tags' : 'No tags'}</div>
         {:else}
           <div role="tree" aria-label="Tags">
-            {#each refs.tags.slice(0, leafLimit('tags:')) as t (t.name)}
+            {#each filteredTags.slice(0, leafLimit('tags:')) as t (t.name)}
               {@const key = `tag:${t.name}`}
               <div class="side-row ref-action-row" class:selected={picked === key}>
                 <button use:rowMenu
@@ -354,12 +416,12 @@
                 {@render more(`Actions for tag ${t.name}`, (e) => menus.tagMenu(e, t))}
               </div>
             {/each}
-            {@render moreLeaves('tags:', refs.tags.length - Math.min(refs.tags.length, leafLimit('tags:')))}
+            {@render moreLeaves('tags:', filteredTags.length - Math.min(filteredTags.length, leafLimit('tags:')))}
           </div>
         {/if}
       </SideSection>
 
-      <RefSideLists {stashes} {worktrees} {submodules} {currentRepoPath} {openWtBusy} {actions} {menus} {selection} bind:picked />
+      <RefSideLists {stashes} worktrees={filteredWorktrees} {submodules} {currentRepoPath} {openWtBusy} {actions} {menus} {selection} bind:picked {filtering} />
     </div>
   {/if}
 </ListPane>

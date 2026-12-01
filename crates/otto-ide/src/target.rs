@@ -45,7 +45,7 @@ use self::sdk_paths::{
     collect_base_readonly_sdk_roots, collect_readonly_sdk_roots_with_env,
     discover_local_go_replace_roots,
 };
-pub(crate) use self::search::is_generated_build_dir;
+pub(crate) use self::search::{invalidate_file_index_cache, is_generated_build_dir};
 pub(crate) use self::ssh_exec::canonicalize_local_root_dir;
 use self::ssh_exec::{
     join_remote, map_io_err, remote_parent, resolve_local_prospective_in_roots,

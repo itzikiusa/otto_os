@@ -116,9 +116,11 @@ export function rowWord(check: ConnCheck | undefined, now: number, ago: (at: num
     const state = AUTH_RE.test(msg) ? 'auth' : 'error';
     return { ...resourceWord(state), reason: shortReason(msg), latency: null, tip: `${msg || 'The server gave no reason'} (${when})` };
   }
-  if (age > CHECK_FRESH_MS) return { ...resourceWord(null), reason: null, latency: null, tip: `Last connected ${when}` };
+  if (age > CHECK_FRESH_MS) return { ...resourceWord(null), reason: null, latency: null, tip: `Last checked ${when}` };
   const latency = check.latencyMs != null ? `${Math.round(check.latencyMs)} ms` : null;
-  return { ...resourceWord('connected'), reason: null, latency, tip: `Connected ${when}${check.serverVersion ? ` · ${check.serverVersion}` : ''}` };
+  // Closed rows never claim green "Connected" from a past check — only an open,
+  // live workbench session (liveRowWord) says "Connected".
+  return { ...resourceWord('reachable'), reason: null, latency, tip: `Last checked ${when}${check.serverVersion ? ` · ${check.serverVersion}` : ''}` };
 }
 
 /** Row status word, preferring live open workbench state (ready DB, open

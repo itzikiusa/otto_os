@@ -21,14 +21,17 @@ test('hostOf: host:port, a tunnel reads via → target, a URI never shows creden
   assert.equal(hostOf(conn({ kind: 'custom', params: {} })), '');
 });
 
-test('rowWord: no check is "Not checked"; a fresh success is Connected with its latency; a stale one is Not checked again', () => {
+test('rowWord: no check is "Not checked"; a fresh success is quiet Reachable with latency; a stale one is Not checked again', () => {
   const now = 10_000_000;
   assert.equal(rowWord(undefined, now, ago).word, 'Not checked');
-  const ok = rowWord({ ok: true, latencyMs: 14.2, at: now - 60_000 }, now, ago);
-  assert.equal(ok.word, 'Connected');
-  assert.equal(ok.tone, 'success');
+  const ok = rowWord({ ok: true, latencyMs: 14.2, serverVersion: '8.0.36', at: now - 60_000 }, now, ago);
+  assert.equal(ok.word, 'Reachable');
+  assert.equal(ok.tone, '');
   assert.equal(ok.latency, '14 ms');
-  assert.equal(rowWord({ ok: true, latencyMs: 14, at: now - CHECK_FRESH_MS - 1 }, now, ago).word, 'Not checked');
+  assert.equal(ok.tip, `Last checked at ${now - 60_000} · 8.0.36`);
+  const stale = rowWord({ ok: true, latencyMs: 14, at: now - CHECK_FRESH_MS - 1 }, now, ago);
+  assert.equal(stale.word, 'Not checked');
+  assert.equal(stale.tip, `Last checked at ${now - CHECK_FRESH_MS - 1}`);
 });
 
 test('rowWord: a failure is Can’t connect with a short reason; an auth failure is Needs sign-in — whatever its age', () => {
@@ -123,4 +126,10 @@ test('liveRowWord prefers live open workbench state over missing/stale check', (
 
   const fallback = liveRowWord(null, null, undefined, now, ago);
   assert.equal(fallback.word, 'Not checked');
+
+  // A closed tab with a fresh check says calm Reachable, never green Connected.
+  const closedChecked = liveRowWord(null, null, { ok: true, latencyMs: 22, at: now - 5_000 }, now, ago);
+  assert.equal(closedChecked.word, 'Reachable');
+  assert.equal(closedChecked.tone, '');
+  assert.equal(closedChecked.latency, '22 ms');
 });

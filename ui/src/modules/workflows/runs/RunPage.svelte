@@ -85,16 +85,30 @@
   const currentRunId = $derived(runId);
   $effect(() => {
     const id = currentRunId;
+    const wfId = workflowId;
     void reload;
     loading = true;
     error = null;
     missing = false;
     (async () => {
       try {
-        const run = await api.get<WorkflowRun>(`/workflow-runs/${encodeURIComponent(id)}`);
-        const g = await (run.workflow_version
-          ? api.get<WorkflowVersion>(`/workflows/${encodeURIComponent(run.workflow_id)}/versions/${run.workflow_version}`).catch(() => api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`))
-          : api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`)).catch(() => null);
+        // Kick off workflow fetch in parallel with get_run when workflowId is known.
+        const wfPromise = wfId
+          ? api.get<Workflow>(`/workflows/${encodeURIComponent(wfId)}`).catch(() => null)
+          : Promise.resolve(null);
+        const [run, prefetchedWf] = await Promise.all([
+          api.get<WorkflowRun>(`/workflow-runs/${encodeURIComponent(id)}`),
+          wfPromise,
+        ]);
+        const matchedWf = prefetchedWf && prefetchedWf.id === run.workflow_id ? prefetchedWf : null;
+        let g: Pick<Workflow, 'graph' | 'name'> | null = matchedWf;
+        if (run.workflow_version && matchedWf?.version !== run.workflow_version) {
+          g = await api
+            .get<WorkflowVersion>(`/workflows/${encodeURIComponent(run.workflow_id)}/versions/${run.workflow_version}`)
+            .catch(() => matchedWf ?? api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`).catch(() => null));
+        } else if (!g) {
+          g = await api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`).catch(() => null);
+        }
         if (id !== currentRunId) return;
         graph = g?.graph ?? { nodes: [], edges: [] };
         workflowName = g?.name ?? '';

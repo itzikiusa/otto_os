@@ -1493,3 +1493,43 @@ async fn new_note_reconciles_only_candidate_links() {
     let back = e.store.backlinks(id, "sub/fresh-note.md").await.unwrap();
     assert_eq!(back.len(), 1, "[[Fresh-Note]] now resolves to the new note");
 }
+
+#[tokio::test]
+async fn empty_switcher_sorts_by_mtime_desc_with_path_tiebreak() {
+    let (e, _dir, id) = fixture().await;
+    // Create notes with explicit mtime_ns ordering that contradicts alphabetical order.
+    e.write_note("ws", id, "z-newest.md", "# Z Newest", None)
+        .await
+        .unwrap();
+    e.write_note("ws", id, "m-tie-b.md", "# M Tie B", None)
+        .await
+        .unwrap();
+    e.write_note("ws", id, "m-tie-a.md", "# M Tie A", None)
+        .await
+        .unwrap();
+    // Set deterministic mtime_ns values in SQLite and rehydrate the index cache
+    // so the test does not rely on coarse filesystem timestamp granularity.
+    for (path, mtime_ns) in [
+        ("a.md", 1_000_i64),
+        ("b.md", 2_000_i64),
+        ("m-tie-b.md", 5_000_i64),
+        ("m-tie-a.md", 5_000_i64),
+        ("z-newest.md", 9_000_i64),
+    ] {
+        sqlx::query("UPDATE vault_notes SET mtime_ns = ? WHERE vault_id = ? AND path = ?")
+            .bind(mtime_ns)
+            .bind(id)
+            .bind(path)
+            .execute(e.store.pool())
+            .await
+            .unwrap();
+    }
+    e.index_state(id).invalidate();
+
+    let hits = e.switcher("ws", id, "").await.unwrap();
+    let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec!["z-newest.md", "m-tie-a.md", "m-tie-b.md", "b.md", "a.md"]
+    );
+}

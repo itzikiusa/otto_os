@@ -189,37 +189,38 @@ pub async fn run_saved(
         "ssh_connection_id": exec.ssh_connection_id,
     });
     let (source, session_id) = caller_source(headers);
-    let proxy = match resolve_socks_proxy(ctx, wid, exec.ssh_connection_id.as_ref(), &user.id).await
-    {
-        Ok(proxy) => proxy,
-        Err(error) => {
-            let error = api_secrets::scrub_str(&error, &secret_values);
-            record_history(
-                ctx,
-                &repo,
-                NewApiHistory {
-                    workspace_id: wid.clone(),
-                    method: method.clone(),
-                    url: resolved_url,
-                    status: None,
-                    duration_ms: None,
-                    request: request_snapshot,
-                    response: json!({"error": error}),
-                },
-                &source,
-                session_id,
-                Some(request.id.clone()),
-            )
-            .await;
-            return Err(EngineError::Upstream(error));
-        }
-    };
+    let proxy =
+        match resolve_socks_proxy_leased(ctx, wid, exec.ssh_connection_id.as_ref(), &user.id).await
+        {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                let error = api_secrets::scrub_str(&error, &secret_values);
+                record_history(
+                    ctx,
+                    &repo,
+                    NewApiHistory {
+                        workspace_id: wid.clone(),
+                        method: method.clone(),
+                        url: resolved_url,
+                        status: None,
+                        duration_ms: None,
+                        request: request_snapshot,
+                        response: json!({"error": error}),
+                    },
+                    &source,
+                    session_id,
+                    Some(request.id.clone()),
+                )
+                .await;
+                return Err(EngineError::Upstream(error));
+            }
+        };
     let allow_local = workspace_allows_local(ctx, wid).await;
     let mut response = match build_and_send_with(
         &jar_scope(wid, &user.id),
         &exec,
         &vars,
-        proxy.as_deref(),
+        proxy.as_ref().map(LeasedSocksProxy::url),
         allow_local,
         uses_env_secret(&exec, &vars, &env_blob, &secret_keys),
     )
@@ -492,8 +493,11 @@ pub async fn execute_service(
     }
 
     // Resolve the optional SSH tunnel first; a resolution failure flows through
-    // the same error/history path as a network failure below.
-    let send = match resolve_socks_proxy(ctx, wid, req.ssh_connection_id.as_ref(), &user.id).await {
+    // the same error/history path as a network failure below. The leased
+    // `Arc<SshTunnel>` stays alive for the entire duration of `build_and_send_with`.
+    let send = match resolve_socks_proxy_leased(ctx, wid, req.ssh_connection_id.as_ref(), &user.id)
+        .await
+    {
         Ok(proxy) => {
             // A person confirmed this debug request: loopback for this call only.
             let allow_local = (debug.is_some() && !is_agent_credential(auth))
@@ -502,7 +506,7 @@ pub async fn execute_service(
                 &jar_scope(wid, &user.id),
                 &exec_req,
                 &vars,
-                proxy.as_deref(),
+                proxy.as_ref().map(LeasedSocksProxy::url),
                 allow_local,
                 credentialed,
             )

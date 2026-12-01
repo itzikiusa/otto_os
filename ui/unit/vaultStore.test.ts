@@ -8,6 +8,7 @@ import { deferred } from './sourceHarness.ts';
 import { strictRequire, unused } from './strictRequire.ts';
 import * as loadError from '../src/lib/loadError.ts';
 import * as backlinkPaging from '../src/modules/vault/backlinkPaging.ts';
+import * as vaultNavigation from '../src/modules/vault/vaultNavigation.ts';
 
 // Execute the actual store methods; the harness supplies only transport and
 // browser globals. State proxies are immaterial to these transition tests.
@@ -31,6 +32,7 @@ function setup(overrides: Record<string, unknown> = {}) {
     require: strictRequire([
       ['/treeRefresh', {refreshVisibleTree}],
       ['/backlinkPaging', backlinkPaging],
+      ['/vaultNavigation', vaultNavigation],
       ['/api/vault', api],
       ['/api/client', {ApiError, authedBlobUrl: unused('client.authedBlobUrl')}],
       ['/api/types', unused('/api/types')],

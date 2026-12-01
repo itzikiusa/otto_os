@@ -392,6 +392,17 @@ export function blankTab(statement = ''): QueryTab {
   };
 }
 
+/** True when a query tab is linked to an existing saved query and its
+ *  current statement differs from the saved copy. */
+export function isSavedQueryDirty(
+  tab: Pick<QueryTab, 'savedQueryId' | 'statement'>,
+  savedById: ReadonlyMap<Id, string>,
+): boolean {
+  if (!tab.savedQueryId) return false;
+  const saved = savedById.get(tab.savedQueryId);
+  return saved !== undefined && tab.statement !== saved;
+}
+
 /**
  * Pinned tabs first (stable within each group), the way the strip shows them —
  * shared by pin/unpin and the reload restore so the order never changes across a

@@ -46,9 +46,10 @@
   import { newScratchSession, newSessionIn, workspaceMenuItems } from '../../shell/workspaceActions';
   import AgentsInboxRow from './AgentsInboxRow.svelte';
   import {
-    byRecent, groupAgentSessions, matchesQuery, sessionListStatus,
+    buildRepoPathMap, byRecent, findRepoByPath, groupAgentSessions, matchesQuery, sessionListStatus,
     SESSION_GROUPING_LABELS, SESSION_LIST_STATUS_LABELS, type InboxGroup, type SessionGrouping,
   } from './agentsInbox';
+  import { agentsInboxState } from './agentsInboxState.svelte';
   import { startThreadFeeds } from './threadFeeds.svelte';
 
   // The inbox lists the same structured threads as Threads (spec A: one set of sessions, two views).
@@ -59,15 +60,17 @@
   // The Threads footer's meter (the focused session's agent): after first paint.
   const UsageMeter = lazyComponent(() => import('../threads/ThreadUsageMeter.svelte')); // ui-guards: allow — the Threads footer meter, one implementation
 
-  let query = $state('');
-  let historyOpen = $state(false);
-  let telegramOpen = $state(false);
-  let slackOpen = $state(false);
+  let query = $state(agentsInboxState.query);
+  $effect(() => { agentsInboxState.query = query; });
   let selectMode = $state(false);
   let sel = $state<Set<string>>(new Set());
   let shareId = $state<string | null>(null);
   let removedOpen = $state(false);
   let archivedError = $state<string | null>(null);
+
+  $effect(() => {
+    if (agentsInboxState.historyOpen && !ws.archivedLoaded && !ws.archivedLoading) void loadArchived(false);
+  });
 
   // Structured threads come from the Threads runtime store — its own chunk,
   // loaded after first paint so the terminal is never behind it.
@@ -176,11 +179,12 @@
     nav && isThread(s) ? nav.threadClass(s, unread(s), state) : inboxClass(state.key, unread(s));
   /** A thread's pending requests' kinds (Approval vs Question in its word). */
   const kindsOf = (s: Session): string[] => (live && isThread(s) ? live.kindsOf(s.id) : []);
+  const repoByPath = $derived(buildRepoPathMap(git.allRepos, git.repos));
   const branchOf = (s: Session): string | null => {
     const m = s.meta as Record<string, unknown> | null | undefined;
     const b = m?.git_branch ?? m?.branch ?? m?.worktree_branch;
     if (typeof b === 'string' && b.trim()) return b.trim();
-    const repo = s.cwd ? git.repos.find((r) => s.cwd === r.path || s.cwd!.startsWith(r.path.replace(/\/+$/, '') + '/')) : null;
+    const repo = findRepoByPath(s.cwd, repoByPath);
     return repo ? (git.statusById[repo.id]?.branch ?? null) : null;
   };
   // The branch / workspace lookups run only while a query asks (not per row on every change).
@@ -207,14 +211,17 @@
   const slack = $derived(ws.slackSessions.filter(matches));
 
   // ── Select mode: Tile · Archive · Delete for the checked rows ────────────
-  // This workspace's rows (and "No workspace"), as the old list's select mode.
+  // Archive / Delete span workspaces (respecting per-workspace role); Tile stays
+  // scoped to same-workspace rows (the tiled grid shows this workspace's sessions).
   const own = (s: Session): boolean => s.workspace_id === ws.currentId || s.workspace_id === SCRATCH_WORKSPACE_ID;
+  const canSelect = (s: Session): boolean => !isThread(s) && ws.canEditSession(s);
   const selectable = $derived(
-    [...inbox.flatMap((group) => isCollapsed(group) ? [] : group.sessions), ...(historyOpen ? historyRows : [])]
-      .filter((s) => !isThread(s) && own(s) && ws.canEditSession(s)),
+    [...inbox.flatMap((group) => isCollapsed(group) ? [] : group.sessions), ...(agentsInboxState.historyOpen ? historyRows : [])]
+      .filter(canSelect),
   );
   const selIds = $derived(selectable.filter((s) => sel.has(s.id)).map((s) => s.id));
   const liveSel = $derived(selIds.filter((id) => !ws.archivedAgentSessions.some((a) => a.id === id)));
+  const tileSel = $derived(selectable.filter((s) => sel.has(s.id) && own(s) && !s.archived).map((s) => s.id));
   function toggleSel(id: string): void {
     const next = new Set(sel);
     if (next.has(id)) next.delete(id);
@@ -247,8 +254,8 @@
     setSelectMode(false);
   }
   function tileSelected(): void {
-    if (liveSel.length === 0) return;
-    ws.tileSessions(liveSel);
+    if (tileSel.length === 0) return;
+    ws.tileSessions(tileSel);
     setSelectMode(false);
   }
 
@@ -288,7 +295,7 @@
 
   // ── Row actions ────────────────────────────────────────────────────────
   function open(e: MouseEvent, s: Session): void {
-    if (selectMode && !isThread(s)) return toggleSel(s.id);
+    if (selectMode && canSelect(s)) return toggleSel(s.id);
     // A thread opens (or focuses) as a chat pane here; ⌘-click takes it to Threads.
     if (isThread(s) && (e.metaKey || e.ctrlKey)) return router.go(`threads/${s.id}`);
     if (isThread(s)) {
@@ -411,13 +418,13 @@
   // The selection bar's ⋯: Tile and Delete (Archive is its one button).
   function selectionMenu(e: MouseEvent): void {
     ctxMenu.showAt(e.currentTarget as HTMLElement, [
-      { label: 'Tile', icon: 'grid', disabled: liveSel.length < 2, action: tileSelected },
+      { label: 'Tile', icon: 'grid', disabled: tileSel.length < 2, action: tileSelected },
       { label: 'Delete…', icon: 'trash', danger: true, disabled: selIds.length === 0, action: () => void deleteSelected() },
     ], { align: 'end' });
   }
   function toggleHistory(): void {
-    historyOpen = !historyOpen;
-    if (historyOpen && !ws.archivedLoaded) void loadArchived(false);
+    agentsInboxState.historyOpen = !agentsInboxState.historyOpen;
+    if (agentsInboxState.historyOpen && !ws.archivedLoaded) void loadArchived(false);
   }
   async function loadArchived(more: boolean): Promise<void> {
     archivedError = null;
@@ -446,7 +453,7 @@
     inPane={ws.panes.includes(s.id)}
     tip={[s.title, st.hint ?? st.label, s.cwd].filter(Boolean).join('\n')}
     stateKey={s.archived ? 'archived' : st.key}
-    select={selectMode && !thread && own(s) && ws.canEditSession(s) ? { on: true, checked: sel.has(s.id), ontoggle: () => toggleSel(s.id) } : null}
+    select={selectMode && canSelect(s) ? { on: true, checked: sel.has(s.id), ontoggle: () => toggleSel(s.id) } : null}
     drag={dragFor(s)}
     onclick={(e) => open(e, s)}
     onmenu={(e) => rowMenu(e, s)}
@@ -546,18 +553,18 @@
       {/each}
     </div>
     {#if telegram.length > 0}
-      <InboxFold label="Telegram" count={telegram.length} expanded={telegramOpen} ontoggle={() => (telegramOpen = !telegramOpen)}>
-        {#if telegramOpen}{#each telegram as s (s.id)}{@render row(s)}{/each}{/if}
+      <InboxFold label="Telegram" count={telegram.length} expanded={agentsInboxState.telegramOpen} ontoggle={() => (agentsInboxState.telegramOpen = !agentsInboxState.telegramOpen)}>
+        {#if agentsInboxState.telegramOpen}{#each telegram as s (s.id)}{@render row(s)}{/each}{/if}
       </InboxFold>
     {/if}
     {#if slack.length > 0}
-      <InboxFold label="Slack" count={slack.length} expanded={slackOpen} ontoggle={() => (slackOpen = !slackOpen)}>
-        {#if slackOpen}{#each slack as s (s.id)}{@render row(s)}{/each}{/if}
+      <InboxFold label="Slack" count={slack.length} expanded={agentsInboxState.slackOpen} ontoggle={() => (agentsInboxState.slackOpen = !agentsInboxState.slackOpen)}>
+        {#if agentsInboxState.slackOpen}{#each slack as s (s.id)}{@render row(s)}{/each}{/if}
       </InboxFold>
     {/if}
     {#if ws.hasArchived || historyRows.length > 0}
-      <InboxFold label="History" ariaLabel="Archived sessions" count={ws.archivedLoaded ? historyRows.length : undefined} expanded={historyOpen} testid="archived-toggle" ontoggle={toggleHistory}>
-        {#if historyOpen}
+      <InboxFold label="History" ariaLabel="Archived sessions" count={ws.archivedLoaded ? historyRows.length : undefined} expanded={agentsInboxState.historyOpen} testid="archived-toggle" ontoggle={toggleHistory}>
+        {#if agentsInboxState.historyOpen}
           <div class="ai-list" data-testid="agents-history-list">
             {#each historyRows as s (s.id)}
               {@render row(s)}

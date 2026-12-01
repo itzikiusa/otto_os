@@ -15,7 +15,7 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { onTabKey } from '../../lib/tabKeys';
-  import { branchMode, repoTabLabel } from './repoTabFit';
+  import { branchMode, buildRepoTabMenu, repoTabLabel } from './repoTabFit';
 
   interface Props {
     /** Open a repo as a tab (parent loads/wires the active RepoView). */
@@ -36,6 +36,7 @@
   /** So tight that even the active tab needs Focus's word: Focus is its icon. */
   let focusIcon = $state(false);
   let stripEl = $state<HTMLDivElement | null>(null);
+  let addBtnEl = $state<HTMLButtonElement | null>(null);
 
   const selectedId = $derived(focus ? null : git.activeRepoId);
 
@@ -66,29 +67,22 @@
     return (git.statusById[id]?.changes.length ?? 0) > 0;
   }
 
+  function pickerItems(): MenuItem[] {
+    return [
+      { label: 'Clone a repository…', icon: 'download', pinned: true, action: () => onadd('clone') },
+      { label: 'Browse remote to clone…', icon: 'globe', pinned: true, action: () => onadd('browse') },
+      { label: 'Add a local repository…', icon: 'folder', pinned: true, action: () => onadd('register') },
+      ...(closedRepos.length > 0 ? [{ separator: true }] : []),
+      ...closedRepos.map((r) => ({ label: r.name, icon: 'branch' as const, action: () => onopen(r.id) })),
+    ];
+  }
+  const PICKER_OPTS = { filter: true, filterPlaceholder: 'Filter repositories…', maxVisible: 12 } as const;
   function openPicker(e: MouseEvent): void {
-    // ALWAYS offer ways to add a new repo (clone or local) — even when every
-    // registered repo is already open — then list any not-yet-open repos to
-    // open. Picking one that's already open just activates it (openRepoTab is
-    // idempotent), so there's no duplicate-tab risk.
-    // The repo list is data-driven and can be long — searchable, and capped at
-    // a dozen visible rows (the search narrows into the rest). The three add
-    // actions stay pinned above the list.
-    ctxMenu.show(
-      e,
-      [
-        { label: 'Clone a repository…', icon: 'download', pinned: true, action: () => onadd('clone') },
-        { label: 'Browse remote to clone…', icon: 'globe', pinned: true, action: () => onadd('browse') },
-        { label: 'Add a local repository…', icon: 'folder', pinned: true, action: () => onadd('register') },
-        ...(closedRepos.length > 0 ? [{ separator: true }] : []),
-        ...closedRepos.map((r) => ({
-          label: r.name,
-          icon: 'branch',
-          action: () => onopen(r.id),
-        })),
-      ],
-      { filter: true, filterPlaceholder: 'Filter repositories…', maxVisible: 12 },
-    );
+    ctxMenu.show(e, pickerItems(), PICKER_OPTS);
+  }
+  export function openAddPicker(): void {
+    if (addBtnEl) ctxMenu.showAt(addBtnEl, pickerItems(), PICKER_OPTS);
+    else onadd('register');
   }
 
   /** The "+N" menu: the open repos whose tabs don't fit; picking one makes it
@@ -137,22 +131,12 @@
     void tick().then(() => listEl?.querySelector<HTMLElement>(`[data-repo-id="${CSS.escape(id)}"]`)?.focus());
   }
 
-  /** The tab's context menu: "Move left / right" are the pointer-free way to
-   *  reorder (also ⌥⇧←/→); they name the VISUAL direction, so in RTL "Move
-   *  left" moves toward the end of the strip. */
   function tabMenu(e: MouseEvent, id: string): void {
     const rtl = getComputedStyle(e.currentTarget as Element).direction === 'rtl';
-    const i = git.openRepoIds.indexOf(id);
-    const canBack = i > 0;
-    const canFwd = i >= 0 && i < git.openRepoIds.length - 1;
-    const leftOk = rtl ? canFwd : canBack;
-    const rightOk = rtl ? canBack : canFwd;
-    ctxMenu.show(e, [
-      ...(leftOk ? [{ label: 'Move left', hint: '⌥⇧←', action: () => moveTab(id, rtl ? 1 : -1) } as MenuItem] : []),
-      ...(rightOk ? [{ label: 'Move right', hint: '⌥⇧→', action: () => moveTab(id, rtl ? -1 : 1) } as MenuItem] : []),
-      ...(leftOk || rightOk ? [{ separator: true } as MenuItem] : []),
-      { label: 'Close tab', icon: 'x', action: () => git.closeRepoTab(id) },
-    ]);
+    ctxMenu.show(e, buildRepoTabMenu(git.openRepoIds, id, rtl, {
+      move: (dir) => moveTab(id, dir),
+      close: (ids) => { for (const x of ids) git.closeRepoTab(x); },
+    }) as MenuItem[]);
   }
 
   // ── Drag-to-reorder (mirrors shell/TabBar) ───────────────────────────────
@@ -326,7 +310,14 @@
       }
     });
     if (row) ro.observe(row);
-    const mo = new MutationObserver(scheduleFit);
+    let lastActsText = acts?.textContent ?? '';
+    const mo = new MutationObserver(() => {
+      if (!acts || acts.getAttribute('data-git-fit') === 'measure') return;
+      const nextText = acts.textContent ?? '';
+      if (nextText === lastActsText) return;
+      lastActsText = nextText;
+      scheduleFit();
+    });
     if (acts) mo.observe(acts, { childList: true, subtree: true, characterData: true });
     scheduleFit();
     return () => {
@@ -441,7 +432,7 @@
   <button type="button" class="git-tab-more" class:none={hiddenRepos.length === 0} aria-haspopup="menu" aria-label="{hiddenRepos.length} more open {hiddenRepos.length === 1 ? 'repository' : 'repositories'}" title={hiddenRepos.map((r) => repoTabLabel(r.name, branchOf(r.id))).join('\n')} data-testid="git-tabs-overflow" onclick={openOverflow}>
     +{hiddenRepos.length}
   </button>
-  <button class="git-tab-new" title="Open a repository" aria-label="Open a repository" onclick={openPicker}>
+  <button bind:this={addBtnEl} class="git-tab-new" title="Open a repository (⌘T)" aria-label="Open a repository" onclick={openPicker}>
     <Icon name="plus" size={14} />
   </button>
 </div>

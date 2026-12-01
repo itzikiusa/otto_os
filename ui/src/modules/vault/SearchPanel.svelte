@@ -3,10 +3,13 @@
   // search row, the predicate chips its filter row, hits its rows. FTS5 with
   // `tag:` / `path:` / `type:` operators; snippets come highlighted with ‹›
   // markers from bm25.
+  import { onDestroy } from 'svelte';
   import type { Snippet } from 'svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import type { IconName } from '../../lib/components/Icon.svelte';
+  import type { VaultSearchHit } from '../../lib/api/types';
   import { vault } from './vault.svelte';
+  import { extractSearchMatchText } from './vaultNavigation';
   import { escapeHtml } from '../../lib/html';
   import Icon from '../../lib/components/Icon.svelte';
   import { announceShown } from '../../lib/announce.svelte';
@@ -31,25 +34,87 @@
   let { views, primary, onpick }: Props = $props();
 
   let input = $state<HTMLInputElement | undefined>();
+  let selIdx = $state(-1);
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let searchCtl: AbortController | null = null;
   // While the full-text index rebuilds, results come from the indexed part:
   // say so, and search again once it completes so the list is whole.
   const partial = $derived(vault.status?.search_index ?? null);
   let wasPartial = false;
   $effect(() => {
     const now = !!partial;
-    if (wasPartial && !now && vault.searchedQuery && !vault.searching) void vault.runSearch();
+    if (wasPartial && !now && vault.searchedQuery && !vault.searching) runSearchNow();
     wasPartial = now;
   });
 
   $effect(() => {
-    if (vault.leftMode === 'search') input?.focus();
+    void vault.searchFocusSeq;
+    if (vault.leftMode === 'search') {
+      requestAnimationFrame(() => {
+        input?.focus();
+        input?.select();
+      });
+    }
   });
+
+  $effect(() => {
+    void vault.searchHits;
+    selIdx = vault.searchHits.length > 0 ? 0 : -1;
+  });
+
+  onDestroy(() => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    searchCtl?.abort();
+  });
+
+  function runSearchNow(): void {
+    if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+    searchCtl?.abort();
+    searchCtl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    void vault.runSearch(searchCtl?.signal);
+  }
+
+  function scheduleSearch(delayMs = 200): void {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    if (!vault.searchQuery.trim()) {
+      runSearchNow();
+      return;
+    }
+    debounceTimer = setTimeout(runSearchNow, delayMs);
+  }
+
+  function openHit(h: VaultSearchHit, newTab = false): void {
+    const matchText = extractSearchMatchText(h.snippet, vault.searchedQuery || vault.searchQuery);
+    onpick();
+    void vault.open(h.path, { newTab, matchText: matchText || undefined });
+  }
+
+  function onInputKeydown(e: KeyboardEvent): void {
+    const count = vault.searchHits.length;
+    if (e.key === 'ArrowDown' && count > 0) {
+      e.preventDefault();
+      selIdx = selIdx < 0 ? 0 : (selIdx + 1) % count;
+      document.getElementById(`vsearch-hit-${selIdx}`)?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'ArrowUp' && count > 0) {
+      e.preventDefault();
+      selIdx = selIdx <= 0 ? count - 1 : selIdx - 1;
+      document.getElementById(`vsearch-hit-${selIdx}`)?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const trimmed = vault.searchQuery.trim();
+      if (trimmed && trimmed === vault.searchedQuery && selIdx >= 0 && selIdx < count) {
+        openHit(vault.searchHits[selIdx], Boolean(e.metaKey || e.ctrlKey));
+      } else {
+        runSearchNow();
+      }
+    }
+  }
 
   const activeCount = $derived(activePredicates(vault.searchQuery).length);
 
   function onTogglePredicate(token: string, exclusivePrefix?: string): void {
     vault.searchQuery = togglePredicate(vault.searchQuery, token, exclusivePrefix);
-    void vault.runSearch();
+    runSearchNow();
   }
 
   function onInsertPrefix(prefix: string): void {
@@ -61,7 +126,7 @@
 
   function onClearPredicates(): void {
     vault.searchQuery = clearPredicates(vault.searchQuery);
-    void vault.runSearch();
+    runSearchNow();
   }
 
   function renderSnippet(s: string): string {
@@ -81,11 +146,10 @@
       type="search"
       placeholder="Search… (status: stale:true orphan:true tag:)"
       aria-label="Search this vault"
-      title="Full-text search. Operators: status:, type:, tag:, path:, stale:true, orphan:true, links-to:. Press Enter to search."
-      oninput={() => {
-        if (!vault.searchQuery.trim()) void vault.runSearch();
-      }}
-      onkeydown={(e) => e.key === 'Enter' && void vault.runSearch()}
+      title="Full-text search. Operators: status:, type:, tag:, path:, stale:true, orphan:true, links-to:."
+      aria-activedescendant={selIdx >= 0 && selIdx < vault.searchHits.length ? `vsearch-hit-${selIdx}` : undefined}
+      oninput={() => scheduleSearch(200)}
+      onkeydown={onInputKeydown}
     />
   {/snippet}
   {#snippet filterRow()}
@@ -120,33 +184,33 @@
       {/if}
     </div>
   {/snippet}
-  {#if vault.searching}
+  {#if vault.searching && vault.searchHits.length === 0}
     <div class="dim">Searching…</div>
   {:else if vault.searchError}
-    <LoadState variant="compact" what="search results" error={vault.searchError} empty onretry={() => void vault.runSearch()} />
-  {:else if vault.searchQuery.trim() && vault.searchQuery.trim() !== vault.searchedQuery}
-    <!-- Search runs on Enter: "No results" before it ran was a lie. -->
-    <div class="dim">Press Enter to search</div>
-  {:else if vault.searchQuery.trim() && vault.searchHits.length === 0}
+    <LoadState variant="compact" what="search results" error={vault.searchError} empty onretry={runSearchNow} />
+  {:else if !vault.searching && vault.searchQuery.trim() && vault.searchQuery.trim() === vault.searchedQuery && vault.searchHits.length === 0}
     <div class="dim">No notes match “{vault.searchQuery.trim()}”.</div>
   {/if}
   {#if partial && vault.searchedQuery && !vault.searchError}
     <div class="partial" use:announceShown={searchIndexNotice(partial)}><Icon name="info" size={12} /> {searchIndexNotice(partial)}</div>
   {/if}
-  {#if !vault.searching && !vault.searchError && vault.searchedQuery && vault.searchQuery.trim() === vault.searchedQuery}
-    {#each vault.searchHits as h (h.path)}
+  {#if !vault.searchError && vault.searchHits.length > 0 && vault.searchQuery.trim()}
+    <div class="hits-wrap" class:refreshing={vault.searching}>
+    {#each vault.searchHits as h, idx (h.path)}
       {@const open = vault.centerMode === 'note' && vault.notePath === h.path}
       <!-- The shared row look with a third line: the matched snippet. -->
-      <div class="side-row two-line" class:selected={open}>
+      <div class="side-row two-line" class:selected={open} class:kbd-sel={idx === selIdx}>
         <button
+          id="vsearch-hit-{idx}"
           type="button"
           class="side-row-main hit"
           class:reserved={h.reserved}
           data-side-row
           aria-current={open ? 'true' : undefined}
-          onclick={() => {
-            onpick();
-            void vault.open(h.path);
+          onmouseenter={() => (selIdx = idx)}
+          onclick={(e) => openHit(h, Boolean(e.metaKey || e.ctrlKey))}
+          onauxclick={(e) => {
+            if (e.button === 1) { e.preventDefault(); openHit(h, true); }
           }}
         >
           <span class="side-row-text">
@@ -163,6 +227,7 @@
     {#if vault.searchHits.length >= 50}
       <div class="dim cap-note">Showing the first 50 matches. Narrow with status:, type:, tag:, path:, stale:true, orphan:true, or links-to:.</div>
     {/if}
+    </div>
   {/if}
 </ListPane>
 
@@ -239,6 +304,13 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
     white-space: normal;
+  }
+  .hits-wrap.refreshing {
+    opacity: 0.6;
+  }
+  .kbd-sel {
+    outline: 1px solid var(--accent-line);
+    outline-offset: -1px;
   }
   .s :global(mark) {
     background: var(--accent-line);

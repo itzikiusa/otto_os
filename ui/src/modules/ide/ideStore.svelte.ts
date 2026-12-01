@@ -23,9 +23,11 @@ import {
 } from './store/ideBufferPerf';
 import {
   computeIdeProjectRoots, fetchIdeWorkspaceTree, loadIdeWorkspaceTree, relistIdeTreeDir, toggledExpansion, IdeCollabState, IdeDebugState, IdeTargetEnvState,
-  normalizePathDiagnostics, onIdeTargetReset, performCloseTabBatch, resetTargetLifecycleState, syncAdditionalRootsFromEnvState,
+  normalizePathDiagnostics, onIdeTargetReset, performCloseTabBatch, performCloseTabsToRight, resetTargetLifecycleState, syncAdditionalRootsFromEnvState,
   type IdeDebugLaunchMemo, type IdeRunLaunchMemo, type IncomingIdeDiagnostic,
 } from './store/ideStateSlices.svelte';
+import { cycleTabPath, reorderTabs, type IdeEditorPane } from './store/ideTabOrder';
+import { ideFindInPath } from './search/ideFindInPathState.svelte';
 import { setParkedRunReopener } from './store/ideParkedRuns';
 import { debugEnvLoaded, lspRequested, loadCollabMod, loadDebugEnvMod, loadLspMod, loadProjMod, loadRepoActionsMod } from './store/ideLazyModules';
 import { resolveRepoGoBuildTags, resolveRepoRootForPath, type RepoTestExecutionMode } from './store/ideRepoTestAndBuildTags';
@@ -69,6 +71,7 @@ class IdeStore {
   private _activePath = $state<string | null>(null);
   splitPath = $state<string | null>(null);
   splitDirection = $state<'right' | 'down' | null>(null);
+  focusedPane = $state<IdeEditorPane>('primary');
   recentPaths = $state<string[]>([]);
   navHistory = $state<IdeNavLocation[]>([]);
   navIndex = $state(-1);
@@ -111,7 +114,7 @@ class IdeStore {
   pendingTerminalCwd = $state<{ cwd: string; seq: number } | null>(null);
   bottomDockOpen = $state(lsGet(DOCK_OPEN_KEY) === '1');
   activeBottomTab = $state<IdeBottomTab>(
-    (['debug', 'run', 'git', 'problems', 'usages', 'terminal', 'dbwatch', 'console'].includes(lsGet(DOCK_TAB_KEY) ?? '') ? lsGet(DOCK_TAB_KEY) : 'run') as IdeBottomTab,
+    (['debug', 'run', 'git', 'problems', 'usages', 'find', 'terminal', 'dbwatch', 'console'].includes(lsGet(DOCK_TAB_KEY) ?? '') ? lsGet(DOCK_TAB_KEY) : 'run') as IdeBottomTab,
   );
 
   // Delegated sub-store accessors (single source of truth on `envState` / `debugState` / `collabState`)
@@ -188,6 +191,8 @@ class IdeStore {
   readonly projectRoots = $derived.by((): IdeProjectRoot[] => computeIdeProjectRoots(this.target.root, this.additionalRoots));
   readonly activeTab = $derived(this.tabs.find((t) => t.path === this._activePath) ?? null);
   readonly splitTab = $derived(this.splitPath ? (this.tabs.find((t) => t.path === this.splitPath) ?? null) : null);
+  readonly focusedPath = $derived(this.focusedPane === 'split' && this.splitPath ? this.splitPath : this._activePath);
+  readonly focusedTab = $derived(this.focusedPane === 'split' && this.splitTab ? this.splitTab : this.activeTab);
   readonly activeSymbols = $derived(this._activePath ? (this.symbolsByPath[this._activePath] ?? []) : []);
   readonly canNavigateBack = $derived(this.navIndex > 0);
   readonly canNavigateForward = $derived(this.navIndex >= 0 && this.navIndex < this.navHistory.length - 1);
@@ -357,6 +362,7 @@ class IdeStore {
   setFormatOnSave(next: boolean): void { idePreferences.update({ formatOnSave: Boolean(next) }); }
   openEnvironmentsModal(tab: 'env' | 'configs' = 'env'): void { this.environmentsInitialTab = tab; this.environmentsOpen = true; }
   openSearchEverywhere(tab: 'all' | 'files' | 'symbols' | 'text' | 'actions' = 'all', opts: { scopePath?: string | null; replace?: boolean } = {}): void {
+    if (tab === 'text') { ideFindInPath.seedFromSelection(this.getSelectionRange()?.text); if (opts.scopePath) ideFindInPath.applyScopeOverride(opts.scopePath); }
     if (opts.scopePath !== undefined) this.searchScopePath = opts.scopePath;
     this.searchReplaceMode = opts.replace ?? false; this.searchInitialTab = tab; this.searchEverywhereOpen = true;
   }
@@ -450,19 +456,19 @@ class IdeStore {
   pinTab(path: string): void { const tab = this.tabs.find((t) => t.path === path); if (tab) { tab.preview = false; tab.pinned = true; saveWorkspaceOpenTabs(this); } }
   togglePinTab(path: string): void { const tab = this.tabs.find((t) => t.path === path); if (tab) { tab.preview = false; tab.pinned = !tab.pinned; saveWorkspaceOpenTabs(this); } }
   openInSplit(path: string, dir: 'right' | 'down' = 'right'): void {
-    this.bufPerf.flushAll(this);
-    const tab = this.tabs.find((t) => t.path === path);
+    this.bufPerf.flushAll(this); const tab = this.tabs.find((t) => t.path === path);
     if (tab) tab.lastAccessedAt = nextTabAccessStamp();
-    this.splitPath = path; this.splitDirection = dir; saveWorkspaceOpenTabs(this); if (tab?.deferred && !this.collabIsGuest) void this.openFile(path, { background: true });
+    this.splitPath = path; this.splitDirection = dir; this.focusedPane = 'split'; saveWorkspaceOpenTabs(this); if (tab?.deferred && !this.collabIsGuest) void this.openFile(path, { background: true });
   }
-  closeSplit(): void { this.bufPerf.flushAll(this); this.splitPath = null; this.splitDirection = null; saveWorkspaceOpenTabs(this); this.bufPerf.cancelHiddenLoads(this); }
+  closeSplit(): void { this.bufPerf.flushAll(this); this.splitPath = null; this.splitDirection = null; this.focusedPane = 'primary'; saveWorkspaceOpenTabs(this); this.bufPerf.cancelHiddenLoads(this); }
+  setFocusedPane(pane: IdeEditorPane): void { this.focusedPane = pane === 'split' && this.splitPath ? 'split' : 'primary'; }
+  toggleFocusedPane(): void { if (!this.splitPath) return; this.focusedPane = this.focusedPane === 'split' ? 'primary' : 'split'; this.editorHandles[this.focusedPane]?.focus(); }
+  cycleTab(delta: 1 | -1): void { const next = cycleTabPath(this.tabs, this._activePath, delta); if (next) this.activePath = next; }
+  reorderTab(fromPath: string, toPath: string): void { const next = reorderTabs(this.tabs, fromPath, toPath); if (next.some((t, i) => t !== this.tabs[i])) { this.tabs = next; saveWorkspaceOpenTabs(this); this.syncWorkspacePort(); } }
   jumpTo(path: string, line: number, col = 1): void { this.jumpSeq += 1; this.jumpRequest = { path, line, col, seq: this.jumpSeq }; }
   async closeTab(path: string): Promise<void> {
     await performCloseTab(this, this.bufPerf, path);
-    if (!this.tabs.some((t) => t.path === path)) {
-      this.forgetClosedTabs([path]);
-      saveWorkspaceOpenTabs(this);
-    }
+    if (!this.tabs.some((t) => t.path === path)) { this.forgetClosedTabs([path]); saveWorkspaceOpenTabs(this); }
     this.syncWorkspacePort();
   }
   async reopenClosedTab(): Promise<void> {
@@ -472,18 +478,16 @@ class IdeStore {
     await this.openFile(next, { preview: false });
   }
   private forgetClosedTabs(paths: string[]): void {
-    this.closedTabPaths = [...paths, ...this.closedTabPaths.filter((p) => !paths.includes(p))].slice(0, 20); // ⌘⇧T reopens newest first
+    this.closedTabPaths = [...paths, ...this.closedTabPaths.filter((p) => !paths.includes(p))].slice(0, 20);
     this.evictClosedMetadata(paths);
-    // A closed notebook stops its kernel (one kernel per open notebook).
     for (const p of paths) if (p.endsWith('.ipynb')) void api.post('/ide/notebooks/shutdown', { target: this.target, notebook_path: p }).catch(() => {});
   }
   closeOtherTabs(keepPath: string): void { performCloseTabBatch(this, this.bufPerf, (closing) => this.forgetClosedTabs(closing), keepPath); }
+  closeTabsToRight(anchorPath: string): void { performCloseTabsToRight(this, this.bufPerf, (closing) => this.forgetClosedTabs(closing), anchorPath); }
   closeUnmodifiedTabs(): void { performCloseTabBatch(this, this.bufPerf, (closing) => this.forgetClosedTabs(closing)); }
-
   async closeAllTabs(opts?: { force?: boolean }): Promise<void> {
     await performCloseAllTabs(this, this.bufPerf, (paths) => this.forgetClosedTabs(paths), (p) => this.saveFile(p, false, { silent: true }), opts);
-    saveWorkspaceOpenTabs(this);
-    this.syncWorkspacePort();
+    saveWorkspaceOpenTabs(this); this.syncWorkspacePort();
   }
 
   getBuffer(path?: string): string {
@@ -522,8 +526,9 @@ class IdeStore {
   }
 
   getSelectionRange(): IdeEditorSelectionRange | null {
-    if (this.editorHandles.primary?.getSelectionRange) return this.editorHandles.primary.getSelectionRange();
-    const tab = this.activeTab;
+    const handle = this.focusedPane === 'split' && this.splitPath ? this.editorHandles.split : this.editorHandles.primary;
+    if (handle?.getSelectionRange) return handle.getSelectionRange();
+    const tab = this.focusedTab;
     return tab ? computeFallbackSelection(this.getBuffer(tab.path), this.cursorInfo) : null;
   }
 
@@ -630,25 +635,18 @@ class IdeStore {
   async stopRun(runId?: string): Promise<void> {
     const id = runId ?? this.activeRun?.id;
     if (!id) return;
-    this.runSseCtl?.abort();
-    this.runSseCtl = null;
+    this.runSseCtl?.abort(); this.runSseCtl = null;
+    const archive = (r: IdeRunState) => {
+      const a = r.output.length > 200 ? { ...r, output: r.output.slice(-200) } : r;
+      this.activeRun = r; this.runsHistory = [a, ...this.runsHistory.filter((x) => x.id !== a.id)].slice(0, 8);
+      this.runPoller?.stop(); this.runPoller = null;
+    };
     try {
-      const stopped = (await api.post<{ run: IdeRunState }>(`/ide/runs/${encodeURIComponent(id)}/stop`, {})).run;
-      this.activeRun = stopped;
-      const archived = stopped.output.length > 200 ? { ...stopped, output: stopped.output.slice(-200) } : stopped;
-      this.runsHistory = [archived, ...this.runsHistory.filter((x) => x.id !== archived.id)].slice(0, 8);
-      this.runPoller?.stop();
-      this.runPoller = null;
+      archive((await api.post<{ run: IdeRunState }>(`/ide/runs/${encodeURIComponent(id)}/stop`, {})).run);
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) {
-        if (this.activeRun && this.activeRun.id === id) {
-          const fallback: IdeRunState = { ...this.activeRun, status: 'stopped' };
-          this.activeRun = fallback;
-          const archived = fallback.output.length > 200 ? { ...fallback, output: fallback.output.slice(-200) } : fallback;
-          this.runsHistory = [archived, ...this.runsHistory.filter((x) => x.id !== archived.id)].slice(0, 8);
-        }
-        this.runPoller?.stop();
-        this.runPoller = null;
+        if (this.activeRun?.id === id) archive({ ...this.activeRun, status: 'stopped' });
+        else { this.runPoller?.stop(); this.runPoller = null; }
         return;
       }
       toastError('Couldn’t stop run', e);

@@ -69,7 +69,7 @@ export class DbSchemaTreeStore {
         }
       }
       // Ready — record the schema round-trip as an immediate latency figure for
-      // the health chip (the db/test probe refines it + adds the server version).
+      // the health chip (no extra /db/test probe on open; explicit Test adds serverVersion).
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
       this.db.conn.mergeConnStatus(id, {
         phase: 'ready',
@@ -98,6 +98,72 @@ export class DbSchemaTreeStore {
     // the schema the user just refreshed (fire-and-forget; non-blocking).
     void this.db.refreshCompletions(this.db.selectedConnId);
     await this.loadSchemaRoot(this.db.selectedConnId);
+  }
+
+  /** Re-fetch a single node's branch without collapsing sibling schemas.
+   *  Invalidates only `node.id` and its cached descendants, reloads `node.id`,
+   *  and refreshes any still-present expanded descendants under it. */
+  async refreshNode(node: SchemaNode): Promise<void> {
+    const id = this.db.selectedConnId;
+    if (!id || !node.has_children) return;
+    const epoch = this.db.epochs.of(id);
+    const stale = (): boolean => !this.db.epochs.live(id, epoch) || this.db.selectedConnId !== id;
+
+    // Collect node.id and every cached descendant (by tree walk + path prefix).
+    const toDrop = new Set<string>([node.id]);
+    const queue: string[] = [node.id];
+    while (queue.length > 0) {
+      const cur = queue.pop()!;
+      for (const child of this.db.childrenCache.get(cur) ?? []) {
+        if (!toDrop.has(child.id)) {
+          toDrop.add(child.id);
+          queue.push(child.id);
+        }
+      }
+    }
+    const prefix = `${node.id}/`;
+    for (const key of this.db.childrenCache.keys()) {
+      if (key.startsWith(prefix)) toDrop.add(key);
+    }
+
+    const nextCache = new Map(this.db.childrenCache);
+    for (const k of toDrop) nextCache.delete(k);
+    this.db.childrenCache = nextCache;
+
+    if (this.db.builderTablesCache.size > 0) {
+      let builderChanged = false;
+      const nextBuilder = new Map(this.db.builderTablesCache);
+      for (const k of toDrop) {
+        if (nextBuilder.delete(k)) builderChanged = true;
+      }
+      if (builderChanged) this.db.builderTablesCache = nextBuilder;
+    }
+
+    const prevExpanded = new Set<string>();
+    for (const k of toDrop) {
+      if (k !== node.id && this.db.expanded.has(k)) prevExpanded.add(k);
+    }
+    const nextExpanded = new Set(this.db.expanded);
+    for (const k of prevExpanded) nextExpanded.delete(k);
+    nextExpanded.add(node.id);
+    this.db.expanded = nextExpanded;
+
+    void this.db.refreshCompletions(id);
+    await this.loadChildren(id, node.id);
+    if (stale()) return;
+
+    const reloadExpanded = async (parentId: string): Promise<void> => {
+      const kids = this.db.childrenCache.get(parentId) ?? [];
+      for (const kid of kids) {
+        if (stale()) return;
+        if (kid.has_children && prevExpanded.has(kid.id)) {
+          this.db.expanded = new Set(this.db.expanded).add(kid.id);
+          await this.loadChildren(id, kid.id);
+          if (!stale()) await reloadExpanded(kid.id);
+        }
+      }
+    };
+    await reloadExpanded(node.id);
   }
 
   // ── Tree expansion ──────────────────────────────────────────────────────

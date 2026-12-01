@@ -40,11 +40,13 @@
     onreopen: (s: Session, beside: boolean) => void;
     onmenu: (e: MouseEvent, s: Session) => void;
     onselect?: () => void;
+    /** Multi-select checkbox (bulk Archive / Close mode). */
+    select?: { on: boolean; checked: boolean; ontoggle: () => void } | null;
     /** Threads nested under this one (threadFamilies.ts): fold, count, aggregate status; or detached from its parent. */
     family?: { kids: string[]; detached: boolean; folded: boolean; ontoggle: () => void };
   }
 
-  let { session: s, variant, child = false, onrowclick, onreopen, onmenu, onselect, family }: Props = $props();
+  let { session: s, variant, child = false, onrowclick, onreopen, onmenu, onselect, select = null, family }: Props = $props();
 
   const history = $derived(variant === 'history');
   const st = $derived(threadRowState(s));
@@ -110,7 +112,11 @@
   );
 </script>
 
-<InboxRow
+<div class="tsr-wrap">
+  {#if select?.on}
+    <input type="checkbox" class="tsr-check" checked={select.checked} onchange={select.ontoggle} aria-label="Select {s.title}" />
+  {/if}
+  <InboxRow
   title={label}
   project={child ? null : project}
   {word}
@@ -190,9 +196,23 @@
       <Icon name="more" size={12} />
     </button>
   {/snippet}
-</InboxRow>
+  </InboxRow>
+</div>
 
 <style>
+  .tsr-wrap {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+  }
+  .tsr-wrap > :global(.tr-row) {
+    flex: 1;
+    min-width: 0;
+  }
+  .tsr-check {
+    flex: none;
+    margin-inline: var(--sp-3) 0;
+  }
   .tr-branch {
     min-width: 0;
   }

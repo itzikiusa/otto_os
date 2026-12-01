@@ -18,6 +18,9 @@ export interface GraphViewportHost {
   loadMore(): void;
   /** Replay an auto-fetch re-sync parked while the graph was hidden. */
   flushResync(): void;
+  /** Restored scrollTop from GraphSnapshot, and callback to persist changes. */
+  initialScrollTop?: number;
+  onscrolltop?: (top: number) => void;
 }
 
 export type GraphViewport = ReturnType<typeof createGraphViewport>;
@@ -58,11 +61,16 @@ export function createGraphViewport(h: GraphViewportHost) {
     viewH = el.clientHeight;
   }
 
+  let scrollRestored = false;
   // Keep `viewH` correct across panel resizes (detail pane opening, window
   // resize, the phone push) — a stale height renders too few or too many rows.
   $effect(() => {
     const el = panelEl;
     if (!el) return;
+    if (!scrollRestored && h.initialScrollTop && h.initialScrollTop > 0 && h.commits.length > 0) {
+      scrollRestored = true;
+      el.scrollTop = h.initialScrollTop;
+    }
     sync();
     const ro = new ResizeObserver(() => {
       sync();
@@ -91,7 +99,9 @@ export function createGraphViewport(h: GraphViewportHost) {
   function onScrollFrame(): void {
     sync();
     const el = panelEl;
-    if (!el || h.loadingMore || !h.hasMore) return;
+    if (!el) return;
+    h.onscrolltop?.(el.scrollTop);
+    if (h.loadingMore || !h.hasMore) return;
     // Two viewports of runway — enough that the next page is usually there
     // before the user reaches the end.
     if (el.scrollTop + el.clientHeight * 3 >= el.scrollHeight) h.loadMore();

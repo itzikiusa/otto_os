@@ -21,14 +21,15 @@ function withSrcKeys(m: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
-type Call = { method: string; path: string; lane: 'int' | 'bg' };
+type Call = { method: string; path: string; lane: 'int' | 'bg' | 'long' };
 
 function setup(ids: string[], selected: string, opts: { onClick?: boolean } = {}) {
   const calls: Call[] = [];
   const schema = new Map<string, ReturnType<typeof deferred<unknown>>>();
+  const tests = new Map<string, ReturnType<typeof deferred<unknown>>>();
   let bgInFlight = 0;
   let bgPeak = 0;
-  const route = (method: string, path: string, lane: 'int' | 'bg'): Promise<unknown> => {
+  const route = (method: string, path: string, lane: 'int' | 'bg' | 'long'): Promise<unknown> => {
     calls.push({ method, path, lane });
     const m = /^\/connections\/([^/]+)\/db\/schema$/.exec(path);
     if (m) {
@@ -39,6 +40,12 @@ function setup(ids: string[], selected: string, opts: { onClick?: boolean } = {}
         bgPeak = Math.max(bgPeak, bgInFlight);
         return d.promise.finally(() => bgInFlight--);
       }
+      return d.promise;
+    }
+    const tm = /^\/connections\/([^/]+)\/db\/test$/.exec(path);
+    if (tm && lane === 'long') {
+      const d = deferred<unknown>();
+      tests.set(tm[1], d);
       return d.promise;
     }
     if (path.endsWith('/capabilities')) {
@@ -55,6 +62,10 @@ function setup(ids: string[], selected: string, opts: { onClick?: boolean } = {}
     bg: {
       get: (p: string) => route('GET', p, 'bg'),
       post: (p: string) => route('POST', p, 'bg'),
+    },
+    long: {
+      get: (p: string) => route('GET', p, 'long'),
+      post: (p: string) => route('POST', p, 'long'),
     },
   };
   const poll = loadSource(new URL('../src/lib/poll.ts', import.meta.url), {
@@ -131,7 +142,7 @@ function setup(ids: string[], selected: string, opts: { onClick?: boolean } = {}
   if (opts.onClick) db.setWarmRestored('on-click');
   db.connections = ids.map((id) => ({ id, name: id, kind: 'mysql' }));
   localStorage.setItem('otto_db_open', JSON.stringify({ open: ids, selected }));
-  return { db, calls, schema, peak: () => bgPeak };
+  return { db, calls, schema, tests, store, peak: () => bgPeak };
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -295,4 +306,49 @@ test('closeTabsToRight closes unpinned query tabs to the right while preserving 
   db.closeTabsToRight(1);
   assert.deepEqual([...db.tabs.map((t: { statement: string }) => t.statement)], ['SELECT 0', 'SELECT 1']);
   assert.equal(db.activeTab, 0, 'focus stays on left active tab');
+});
+
+test('openConnection stamps lastOpened and does NOT fire a redundant /db/test probe on open', async () => {
+  const { db, calls, schema, store } = setup(['a'], 'a', { onClick: true });
+  const opening = db.openConnection('a');
+  await flush();
+  schema.get('int:a')!.resolve([{ id: 'db:shop', label: 'shop', kind: 'database' }]);
+  await opening;
+  await flush();
+  assert.equal(db.connStatus.get('a')?.phase, 'ready');
+  assert.deepEqual(
+    calls.filter((c) => c.path.endsWith('/db/test')),
+    [],
+    'opening a DB must not automatically fire POST /db/test',
+  );
+  const openedRaw = store.get('otto.connections.opened');
+  assert.ok(openedRaw, 'openConnection persists stampOpened timestamp');
+  const opened = JSON.parse(openedRaw!) as Record<string, string>;
+  assert.ok(typeof opened.a === 'string' && opened.a.length > 0, 'connection a stamped as opened');
+});
+
+test('keepAliveTick pings only ready tabs, skips idle/error tabs, and ignores overlapping ticks', async () => {
+  const { db, calls, schema, tests } = setup(['a', 'b', 'c'], 'a', { onClick: true });
+  const done = db.restoreWorkbench();
+  await flush();
+  schema.get('int:a')!.resolve([]);
+  await done;
+  // b is idle, c is in error, only a is ready.
+  db.conn.setConnStatus('c', { phase: 'error', error: 'down' });
+  assert.equal(db.connStatus.get('a')?.phase, 'ready');
+  assert.equal(db.connStatus.get('b')?.phase, 'idle');
+  assert.equal(db.connStatus.get('c')?.phase, 'error');
+
+  const tick1 = db.keepAliveTick();
+  const tick2 = db.keepAliveTick(); // overlapping tick must be skipped
+  await flush();
+  assert.deepEqual(
+    calls.filter((c) => c.path.endsWith('/db/test')).map((c) => `${c.lane}:${c.path}`),
+    ['long:/connections/a/db/test'],
+    'only ready connection a is pinged once on the long lane',
+  );
+  tests.get('a')!.resolve({ ok: true, latency_ms: 19, server_version: '8.0.36' });
+  await Promise.all([tick1, tick2]);
+  assert.equal(db.connStatus.get('a')?.latencyMs, 19);
+  assert.equal(db.connStatus.get('a')?.serverVersion, '8.0.36');
 });

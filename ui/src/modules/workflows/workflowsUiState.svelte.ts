@@ -38,13 +38,14 @@ class WorkflowsUiState {
    *  resolves true), never over a newer save made elsewhere (A1): the
    *  daemon's 409 asks the person to reload theirs (to `onreload`) or
    *  overwrite with this one. */
-  async saveGraph(id: string, graph: WorkflowGraph, version: number | undefined, onsaved: (wf: Workflow) => void, onreload: (wf: Workflow) => void): Promise<boolean> {
-    const save = async (body: { graph: WorkflowGraph; expected_version?: number }): Promise<true> => {
+  async saveGraph(id: string, graph: WorkflowGraph, version: number | undefined, onsaved: (wf: Workflow) => void, onreload: (wf: Workflow) => void, instructions?: string): Promise<boolean> {
+    const save = async (body: { graph: WorkflowGraph; instructions?: string; expected_version?: number }): Promise<true> => {
       onsaved(await patchWorkflow(id, body));
       return true;
     };
+    const payload = instructions === undefined ? { graph } : { graph, instructions };
     try {
-      return await save({ graph, expected_version: version });
+      return await save({ ...payload, expected_version: version });
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 409)) throw e;
       const { value } = await confirmer.choose('This workflow was saved elsewhere after you opened it.', {
@@ -55,7 +56,7 @@ class WorkflowsUiState {
         ],
       });
       if (value === 'reload') onreload(await api.get<Workflow>(`/workflows/${encodeURIComponent(id)}`));
-      return value === 'overwrite' ? save({ graph }) : false;
+      return value === 'overwrite' ? save(payload) : false;
     }
   }
 

@@ -18,6 +18,7 @@
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import type { ActiveWorkflowRun, RunListPage } from '../../../lib/api/types';
   import RunRow from './RunRow.svelte';
+  import { matchesRunFilter, mergeRecentPage } from './inboxFilter';
   import { fromActive, fromHistory, inboxFold, inboxFolds, type InboxRun } from './runWords';
   import { markInboxSeen, seenRuns } from './seenRuns';
 
@@ -51,6 +52,7 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   let loadingMore = $state(false);
+  let loadedMore = $state(false);
   let reload = $state(0);
 
   $effect(() => {
@@ -74,7 +76,9 @@
     const key = params();
     void reload;
     loading = true;
+    loadedMore = false;
     error = null;
+    let firstFetch = true;
     const poller = liveQuery({
       on: ['workflow_run_updated'],
       // Only a run that ends changes Recent.
@@ -86,8 +90,11 @@
         try {
           const page = await api.bg.get<RunListPage>(`/workspaces/${wid}/workflow-runs?${key}`, signal);
           if (signal.aborted) return;
-          recent = page.items.map(fromHistory);
-          next = page.next_cursor ?? null;
+          const incoming = page.items.map(fromHistory);
+          const preserveTail = !firstFetch && loadedMore;
+          recent = mergeRecentPage(recent, incoming, preserveTail);
+          if (!preserveTail) next = page.next_cursor ?? null;
+          firstFetch = false;
           error = null;
         } catch (e) {
           if (!signal.aborted) error = loadErrorText(e);
@@ -107,6 +114,7 @@
       const page = await api.get<RunListPage>(`/workspaces/${workspaceId}/workflow-runs?${params(next)}`);
       recent = [...recent, ...page.items.map(fromHistory).filter((i) => !recent.some((x) => x.id === i.id))];
       next = page.next_cursor ?? null;
+      loadedMore = true;
     } catch (e) {
       error = loadErrorText(e);
     } finally {
@@ -114,7 +122,7 @@
     }
   }
 
-  const live = $derived(active.map(fromActive).filter((r) => !workflowFilter || r.workflowId === workflowFilter));
+  const live = $derived(active.map(fromActive).filter((r) => matchesRunFilter(r, { q, onlyFailed, workflowFilter })));
   const folds = $derived.by(() => {
     const ids = new Set(live.map((r) => r.id));
     return inboxFolds([...live, ...recent.filter((r) => !ids.has(r.id) && inboxFold(r.state) === 'recent')], isUnread);

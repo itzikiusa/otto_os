@@ -65,6 +65,21 @@ pub struct ClickhouseDriver {
     /// setting; the first refusal flips the flag so every later read-only
     /// request skips the param instead of paying a failed round trip first.
     readonly_refused: std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Per-`cache_key` server version captured by `schema_root` / `test`.
+    server_versions: std::sync::Mutex<HashMap<String, String>>,
+}
+
+impl ClickhouseDriver {
+    fn record_version(&self, cfg: &ResolvedConfig, version: &str) {
+        let v = version.trim();
+        if v.is_empty() {
+            return;
+        }
+        self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cfg.cache_key(), v.to_string());
+    }
 }
 
 /// A parked native connection and the session it was set up for.
@@ -502,8 +517,9 @@ impl ClickhouseDriver {
         cfg: &ResolvedConfig,
         active_db: Option<&str>,
         query_id: Option<String>,
+        need_map_arrays: bool,
     ) -> Result<Conn> {
-        self.connect_id_timeout(cfg, active_db, query_id, None)
+        self.connect_id_timeout(cfg, active_db, query_id, None, need_map_arrays)
             .await
     }
 
@@ -513,6 +529,7 @@ impl ClickhouseDriver {
         active_db: Option<&str>,
         query_id: Option<String>,
         timeout_secs: Option<u64>,
+        need_map_arrays: bool,
     ) -> Result<Conn> {
         let client = self.client(cfg).await?;
         let mut conn =
@@ -520,17 +537,19 @@ impl ClickhouseDriver {
         if conn.readonly {
             conn.readonly_refused = self.readonly_memo(&cfg.cache_key());
         }
-        conn.map_arrays = self.map_arrays.get_or_try_init(cfg.cache_key(), cfg.lifecycle.as_ref(), |_| true, async {
-            // Negotiate before executing user SQL; never replay a user query
-            // after an unsupported-setting error on an older server.
-            let response = conn.client.post(&conn.base).headers(conn.headers.clone())
-                .timeout(Duration::from_secs(5))
-                .body("SELECT count() FROM system.settings WHERE name = 'output_format_json_map_as_array_of_tuples' FORMAT TSV")
-                .send().await.map_err(req_err)?;
-            if !response.status().is_success() { return Ok(false); }
-            let bytes = response.bytes().await.map_err(req_err)?;
-            Ok(bytes.as_ref() == b"1\n")
-        }).await?;
+        if need_map_arrays {
+            conn.map_arrays = self.map_arrays.get_or_try_init(cfg.cache_key(), cfg.lifecycle.as_ref(), |_| true, async {
+                // Negotiate before executing user SQL; never replay a user query
+                // after an unsupported-setting error on an older server.
+                let response = conn.client.post(&conn.base).headers(conn.headers.clone())
+                    .timeout(Duration::from_secs(5))
+                    .body("SELECT count() FROM system.settings WHERE name = 'output_format_json_map_as_array_of_tuples' FORMAT TSV")
+                    .send().await.map_err(req_err)?;
+                if !response.status().is_success() { return Ok(false); }
+                let bytes = response.bytes().await.map_err(req_err)?;
+                Ok(bytes.as_ref() == b"1\n")
+            }).await?;
+        }
         Ok(conn)
     }
 
@@ -817,8 +836,17 @@ impl ClickhouseDriver {
         query_id: Option<String>,
         timeout_secs: Option<u64>,
     ) -> Result<RawRows> {
-        self.query_rows_db_capped(cfg, sql, active_db, query_id, timeout_secs, None, false)
-            .await
+        self.query_rows_db_capped(
+            cfg,
+            sql,
+            active_db,
+            query_id,
+            timeout_secs,
+            None,
+            false,
+            false,
+        )
+        .await
     }
 
     /// Full-fat variant: `row_cap` bounds how many rows either transport
@@ -837,11 +865,12 @@ impl ClickhouseDriver {
         timeout_secs: Option<u64>,
         row_cap: Option<usize>,
         server_cap: bool,
+        need_map_arrays: bool,
     ) -> Result<RawRows> {
         match transport_for(cfg) {
             Transport::Http => {
                 let mut conn = self
-                    .connect_id_timeout(cfg, active_db, query_id, timeout_secs)
+                    .connect_id_timeout(cfg, active_db, query_id, timeout_secs, need_map_arrays)
                     .await?;
                 match row_cap {
                     Some(cap) => {
@@ -893,7 +922,7 @@ impl ClickhouseDriver {
         match transport_for(cfg) {
             Transport::Http => {
                 let conn = self
-                    .connect_id_timeout(cfg, active_db, query_id, timeout_secs)
+                    .connect_id_timeout(cfg, active_db, query_id, timeout_secs, false)
                     .await?;
                 conn.query_raw(sql).await
             }
@@ -944,6 +973,7 @@ impl ClickhouseDriver {
                 timeout_secs,
                 Some(max_rows.saturating_add(1)),
                 server_cap,
+                true,
             )
             .await?;
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -2621,6 +2651,9 @@ impl Driver for ClickhouseDriver {
                     .and_then(|row| row.first())
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                if let Some(ref v) = version {
+                    self.record_version(cfg, v);
+                }
                 Ok(TestResult {
                     ok: true,
                     latency_ms: Some(latency),
@@ -2637,10 +2670,29 @@ impl Driver for ClickhouseDriver {
         }
     }
 
+    fn cached_server_version(&self, cfg: &ResolvedConfig) -> Option<String> {
+        self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cfg.cache_key())
+            .cloned()
+    }
+
     async fn schema_root(&self, cfg: &ResolvedConfig) -> Result<Vec<SchemaNode>> {
         let resp = self
-            .query_rows(cfg, "SELECT name FROM system.databases ORDER BY name")
+            .query_rows(
+                cfg,
+                "SELECT name, version() FROM system.databases ORDER BY name",
+            )
             .await?;
+        if let Some(ver) = resp
+            .data
+            .first()
+            .and_then(|row| row.get(1))
+            .and_then(Value::as_str)
+        {
+            self.record_version(cfg, ver);
+        }
         let mut nodes: Vec<(bool, SchemaNode)> = resp
             .first_col_strs()
             .map(|name| {
@@ -2957,6 +3009,10 @@ impl Driver for ClickhouseDriver {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(cache_key);
+        self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(cache_key);
     }
 
     /// Detach handles idle past `idle` and DROP the cache's reference — never
@@ -3227,7 +3283,7 @@ impl Driver for ClickhouseDriver {
             ));
         }
         let active_db = node.map(str::trim).filter(|s| !s.is_empty());
-        let conn = self.connect_id(cfg, active_db, None).await?;
+        let conn = self.connect_id(cfg, active_db, None, false).await?;
         conn.post_body(statement, body).await
     }
 
@@ -3370,7 +3426,7 @@ impl ClickhouseDriver {
     ) -> Result<ExportCounts> {
         use futures_util::StreamExt as _;
         let id = new_query_id();
-        let conn = self.connect_id(cfg, active_db, Some(id)).await?;
+        let conn = self.connect_id(cfg, active_db, Some(id), true).await?;
         let response = conn
             .post_stream(
                 output_format_sql(sql, "JSONCompactEachRowWithNamesAndTypes"),
@@ -3481,7 +3537,10 @@ impl ClickhouseDriver {
                 .export_http_capped(cfg, sql, active_db, format, cap, w)
                 .await;
         }
-        let conn = self.connect_id(cfg, active_db, None).await?;
+        let need_map_arrays = matches!(format, ExportFormat::Json | ExportFormat::Ndjson);
+        let conn = self
+            .connect_id(cfg, active_db, None, need_map_arrays)
+            .await?;
         let body = output_format_sql(sql, ch_format);
         let resp = conn.post_stream(body, format == ExportFormat::Json).await?;
 

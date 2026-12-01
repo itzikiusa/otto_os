@@ -21,6 +21,9 @@ pub(crate) struct IndexRecord {
     pub okf_type: Option<String>,
     pub reserved: bool,
     pub aliases: Vec<String>,
+    /// Last-modified timestamp (nanoseconds since UNIX epoch), used to rank
+    /// empty-query Quick Switcher results by recency (`mtime_ns DESC`).
+    pub mtime_ns: i64,
     /// Hash of everything the graph reads from this note (title, type,
     /// reserved, tags, link targets). `None` = unknown (hydrated from the DB),
     /// so the first re-index of such a note counts as a graph change.
@@ -46,6 +49,7 @@ impl IndexRecord {
             okf_type: row.okf_type.clone(),
             reserved: row.reserved,
             aliases: serde_json::from_str(&row.aliases_json).unwrap_or_default(),
+            mtime_ns: row.mtime_ns,
             graph_sig: None,
             search_lc: Vec::new(),
         }
@@ -59,6 +63,7 @@ impl IndexRecord {
             okf_type: None,
             reserved: false,
             aliases: vec![],
+            mtime_ns: 0,
             graph_sig: None,
             search_lc: Vec::new(),
         }
@@ -197,7 +202,7 @@ impl IndexState {
         #[cfg(test)]
         store.all_reads.fetch_add(1, Ordering::Relaxed);
         let mut tx = store.pool().begin_read().await.map_err(db_error)?;
-        let notes = sqlx::query("SELECT path,title,okf_type,reserved,aliases_json FROM vault_notes WHERE vault_id=? ORDER BY path").bind(vault).fetch_all(&mut *tx).await.map_err(db_error)?;
+        let notes = sqlx::query("SELECT path,title,okf_type,reserved,aliases_json,mtime_ns FROM vault_notes WHERE vault_id=? ORDER BY path").bind(vault).fetch_all(&mut *tx).await.map_err(db_error)?;
         let files = sqlx::query_scalar::<_, String>(
             "SELECT path FROM vault_files WHERE vault_id=? ORDER BY path",
         )
@@ -226,6 +231,7 @@ impl IndexState {
                     reserved: r.get::<i64, _>("reserved") != 0,
                     aliases: serde_json::from_str(&r.get::<String, _>("aliases_json"))
                         .unwrap_or_default(),
+                    mtime_ns: r.get("mtime_ns"),
                     graph_sig: None,
                     search_lc: Vec::new(),
                 }

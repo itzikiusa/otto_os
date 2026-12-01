@@ -10,7 +10,7 @@
   // The left pane only lists things; whatever you EDIT (a request, the
   // environments, an automation) opens in the main area. A brand-new
   // workspace shows an onboarding empty state instead of an empty editor.
-  import { paneResizer, RESIZE_TITLE_VERTICAL } from '../../lib/paneResizer';
+  import { paneResizer, RESIZE_TITLE, RESIZE_TITLE_VERTICAL } from '../../lib/paneResizer';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import { untrack, tick } from 'svelte';
@@ -30,7 +30,8 @@
   import EnvironmentsView from './EnvironmentsView.svelte';
   import ImportDialog from './ImportDialog.svelte';
   import GitSyncDialog from './GitSyncDialog.svelte';
-  import MethodTag from './MethodTag.svelte';
+  import EnvQuickLookModal from './EnvQuickLookModal.svelte';
+  import ApiTabBar from './ApiTabBar.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
   import { apiStream } from '../../lib/stores/apiStream.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -124,6 +125,12 @@
     // The tab list may have shifted while the dialog was open.
     const at = t?.tabId ? apiClient.tabs.findIndex((x) => x.tabId === t.tabId) : i;
     if (at >= 0) apiClient.closeTab(at);
+  }
+  function cycleRequestTab(delta: 1 | -1): void {
+    const n = apiClient.tabs.length;
+    if (n <= 1) return;
+    const next = (apiClient.activeTab + delta + n) % n;
+    void switchRequestTab(next);
   }
   async function openEnvironments(envId: Id | null = null): Promise<void> {
     await changeView({ kind: 'environments', envId });
@@ -265,15 +272,40 @@
 
   let importOpen = $state(false);
   let gitOpen = $state(false);
+  let envQuickLookOpen = $state(false);
 
-  // ── drag-to-resize: builder height (persisted) ─────────────────────────────
-  // Overlay cursor + one size write per frame + one localStorage write on
-  // release (lib/dragCursor.ts) — no per-mousemove persist.
+  // ── split layout: vertical (stacked) vs horizontal (side-by-side), persisted ─
+  type SplitDir = 'vertical' | 'horizontal';
+  const SPLIT_DIR_KEY = 'otto_api_split_dir';
+  const SPLIT_PCT_KEY = 'otto_api_split_pct';
+  function readSplitDir(): SplitDir {
+    try { return localStorage.getItem(SPLIT_DIR_KEY) === 'horizontal' ? 'horizontal' : 'vertical'; } catch { return 'vertical'; }
+  }
+  function readSplitPct(): number {
+    try {
+      const v = Number(localStorage.getItem(SPLIT_PCT_KEY));
+      return Number.isFinite(v) && v >= 25 && v <= 75 ? v : 50;
+    } catch { return 50; }
+  }
+  let splitDir = $state<SplitDir>(readSplitDir());
+  let splitPct = $state<number>(readSplitPct());
+  const horizontalSplit = $derived(!viewport.isPhone && splitDir === 'horizontal');
+  function toggleSplitDir(): void {
+    splitDir = splitDir === 'horizontal' ? 'vertical' : 'horizontal';
+    try { localStorage.setItem(SPLIT_DIR_KEY, splitDir); } catch { /* per-device convenience only */ }
+  }
+  function setSplitPct(pct: number, persist = true): void {
+    splitPct = Math.max(25, Math.min(75, Math.round(pct)));
+    if (persist) {
+      try { localStorage.setItem(SPLIT_PCT_KEY, String(splitPct)); } catch { /* per-device convenience only */ }
+    }
+  }
+
+  // ── drag-to-resize: builder height / split width (persisted) ───────────────
   let builderEl: HTMLDivElement | null = $state(null);
+  let splitEl: HTMLDivElement | null = $state(null);
   function startBuilderResize(e: MouseEvent): void {
     const startY = e.clientY;
-    // Until the first drag the height is CSS-driven — seed from the rendered
-    // height so the divider doesn't jump on grab.
     const startH = ui.apiBuilderHeight || builderEl?.offsetHeight || 300;
     startMouseDrag(e, {
       cursor: 'row-resize',
@@ -281,23 +313,65 @@
       onEnd: () => ui.setApiBuilderHeight(ui.apiBuilderHeight),
     });
   }
+  function startHorizontalResize(e: MouseEvent): void {
+    const rect = splitEl?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    startMouseDrag(e, {
+      cursor: 'col-resize',
+      onMove: (ev) => setSplitPct(((ev.clientX - rect.left) / rect.width) * 100, false),
+      onEnd: () => setSplitPct(splitPct, true),
+    });
+  }
   // ── keyboard + ⌘K ─────────────────────────────────────────────────────────
-  // ⌘T → new request tab and ⌘D → duplicate, instead of the global
-  // new-session / split chords (which would act on the Agents page unseen).
+  // Claim ⌘T (new), ⌘D (duplicate), ⌘W / ⌥⌘W (close tab), ⌥⌘← / ⌥⌘→ (cycle tabs)
+  // via `keyContext.pageChords`, plus capture-phase ⌃Tab / ⌃⇧Tab cycling.
   $effect(() => {
     keyContext.pageChords = (e) => {
       if (!(e.metaKey || e.ctrlKey) || e.shiftKey || ui.overlayOpen) return false;
       const k = e.key.toLowerCase();
-      if (k === 't') { e.preventDefault(); newRequest(); return true; }
-      if (k === 'd') { e.preventDefault(); apiClient.duplicateDraft(); showRequest(); return true; }
+      if (e.altKey) {
+        if (e.code === 'KeyW' || k === 'w') {
+          e.preventDefault();
+          if (view.kind !== 'request') void showRequest();
+          else void closeRequestTab(apiClient.activeTab);
+          return true;
+        }
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          cycleRequestTab(e.key === 'ArrowRight' ? 1 : -1);
+          return true;
+        }
+        return false;
+      }
+      if (k === 't') { e.preventDefault(); void newRequest(); return true; }
+      if (k === 'd') { e.preventDefault(); apiClient.duplicateDraft(); void showRequest(); return true; }
+      if (k === 'w') {
+        e.preventDefault();
+        if (view.kind !== 'request') void showRequest();
+        else void closeRequestTab(apiClient.activeTab);
+        return true;
+      }
       return false;
     };
-    return () => { keyContext.pageChords = null; };
+    const onCtrlTab = (e: KeyboardEvent): void => {
+      if (!e.ctrlKey || e.metaKey || e.altKey || e.key !== 'Tab' || ui.overlayOpen) return;
+      if (keyContext.terminalFocused || (document.activeElement as HTMLElement | null)?.closest?.('.xterm')) return;
+      if (apiClient.tabs.length <= 1) return;
+      e.preventDefault();
+      e.stopPropagation();
+      cycleRequestTab(e.shiftKey ? -1 : 1);
+    };
+    window.addEventListener('keydown', onCtrlTab, true);
+    return () => {
+      keyContext.pageChords = null;
+      window.removeEventListener('keydown', onCtrlTab, true);
+    };
   });
   $effect(() => {
     return registry.register('api', [
       { id: 'api.new', title: 'New API request', group: 'API', shortcut: '⌘T', keywords: 'http rest call postman', run: newRequest },
       { id: 'api.duplicate', title: 'Duplicate API request', group: 'API', shortcut: '⌘D', keywords: 'copy clone', run: () => { apiClient.duplicateDraft(); showRequest(); } },
+      { id: 'api.split', title: 'Toggle API horizontal / vertical split', group: 'API', keywords: 'layout side by side stacked split', run: toggleSplitDir },
       { id: 'api.import', title: 'Import into API…', group: 'API', keywords: 'curl postman openapi swagger har', run: () => (importOpen = true) },
       { id: 'api.envs', title: 'Manage API environments', group: 'API', keywords: 'variables base_url staging production secrets', run: () => openEnvironments() },
       { id: 'api.history', title: 'Show API history', group: 'API', keywords: 'recent sent requests', run: () => { setSide('history'); phoneOpen = false; } },
@@ -357,6 +431,9 @@
         {#if activeEnvProd}<EnvBadge env="prod" />{/if}
         <Icon name="chevronDown" size={12} />
       </button>
+      <button class="btn small icon-only" data-keep onclick={() => (envQuickLookOpen = true)} aria-label="Quick look: environment and session variables" title="Quick look: environment & session variables">
+        <Icon name="eye" size={13} />
+      </button>
       <button class="btn small" data-icon="download" data-overflow="0" onclick={() => (importOpen = true)}><Icon name="download" size={12} />Import…</button>
       <button class="btn small" data-icon="branch" data-overflow="-1" onclick={() => (gitOpen = true)} disabled={ws.myRole === 'viewer'} title={ws.myRole === 'viewer' ? 'Viewers can’t sync API collections with Git' : undefined}><Icon name="branch" size={12} />Sync with Git…</button>
       {#if !onboarding}
@@ -400,35 +477,16 @@
             {/if}
           {/snippet}
           <div class="api-main" class:danger-rail={activeEnvProd}>
-            <div class="req-tabs">
-              <div class="req-tablist scroll-thin">
-                {#each apiClient.tabs as t, i (t.tabId ?? i)}
-                  {@const active = view.kind === 'request' && apiClient.activeTab === i}
-                  {@const st = apiClient.tabStatus(t.tabId)}
-                  <div class="req-tab" class:active>
-                    <button class="req-tab-main" aria-label={`${apiClient.tabLabel(t)}${apiClient.isDirty(t) ? ', unsaved changes' : ''}${st === 'ok' ? ', last send succeeded' : st === 'fail' ? ', last send failed' : st === 'sending' ? ', sending' : ''}`} aria-current={active ? 'true' : undefined} onclick={() => switchRequestTab(i)}
-                      title={apiClient.isDirty(t) ? `${apiClient.tabLabel(t)} (unsaved changes)` : apiClient.tabLabel(t)}>
-                      <MethodTag method={t.kind === 'http' || t.kind === 'sse' ? t.method : t.kind === 'grpc' ? 'gRPC' : 'WS'} />
-                      <span class="req-tab-label">{apiClient.tabLabel(t)}</span>
-                      {#if apiClient.isDirty(t)}<span class="req-tab-dirty" aria-hidden="true">Edited</span>{/if}
-                      {#if st === 'sending'}<span class="spinner" style="--spinner-size: 9px" aria-hidden="true" title="Sending…"></span>
-                      {:else if st}<span class="req-tab-status {st}" aria-label={st === 'ok' ? 'Last send succeeded' : 'Last send failed'} title={st === 'ok' ? 'Last send succeeded' : 'Last send failed'}><Icon name={st === 'ok' ? 'check' : 'x'} size={12} /></span>{/if}
-                    </button>
-                    <button class="req-tab-close icon-btn" title={`Close tab ${apiClient.tabLabel(t)}`} aria-label={`Close tab ${apiClient.tabLabel(t)}`} onclick={() => void closeRequestTab(i)}><Icon name="x" size={12} /></button>
-                  </div>
-                {/each}
-                {#if view.kind !== 'request'}
-                  <div class="req-tab active special">
-                    <button class="req-tab-main" aria-current="true">
-                      <Icon name={view.kind === 'environments' ? 'globe' : 'zap'} size={12} />
-                      <span class="req-tab-label">{view.kind === 'environments' ? 'Environments' : automationName}</span>
-                    </button>
-                    <button class="req-tab-close icon-btn" title="Close" aria-label="Close {view.kind === 'environments' ? 'environments' : 'automation'}" onclick={showRequest}><Icon name="x" size={12} /></button>
-                  </div>
-                {/if}
-              </div>
-              <button class="req-tab-new icon-btn" title="New request (⌘T)" aria-label="New request tab" onclick={newRequest}><Icon name="plus" size={14} /></button>
-            </div>
+            <ApiTabBar
+              viewKind={view.kind}
+              {automationName}
+              {horizontalSplit}
+              onswitch={(i) => void switchRequestTab(i)}
+              onclose={(i) => void closeRequestTab(i)}
+              onnew={() => void newRequest()}
+              onshowrequest={() => void showRequest()}
+              ontogglesplit={toggleSplitDir}
+            />
 
             {#if view.kind === 'environments'}
               {#key view.envId}
@@ -439,27 +497,38 @@
                 <AutomationEditor bind:this={automationEditor} automationId={view.id} ondeleted={showRequest} />
               {/key}
             {:else}
-              <div
-                class="builder-pane"
-                bind:this={builderEl}
-                style:height={!viewport.isPhone && ui.apiBuilderHeight > 0 ? `${ui.apiBuilderHeight}px` : null}
-                style:max-height={!viewport.isPhone && ui.apiBuilderHeight > 0 ? 'none' : null}
-              >
-                <RequestBuilder bind:tab={builderTab} />
-              </div>
-              {#if !viewport.isPhone}
-                <!-- paneResizer makes it the focusable window splitter and wires the drag + double-click reset. -->
+              <div class="work-split" class:side-by-side={horizontalSplit} bind:this={splitEl}>
                 <div
-                  class="resizer row"
-                  role="separator"
-                  aria-label="Resize the request and response panes"
-                  title={RESIZE_TITLE_VERTICAL}
-                  use:paneResizer={{ onDragStart: startBuilderResize, value: ui.apiBuilderHeight || builderEl?.offsetHeight || 300, min: 180, max: Math.round((typeof window === 'undefined' ? 900 : window.innerHeight) * 0.8), orientation: 'horizontal', step: 10, bigStep: 40, onChange: (h) => ui.setApiBuilderHeight(h), onReset: () => ui.resetApiBuilderHeight(), text: (v) => `${Math.round(v)} pixels tall` }}
-                ></div>
-              {/if}
-              <section bind:this={responsePane} class="resp-pane" aria-label="Response">
-                <ResponseViewer onsettings={showTimeoutSettings} />
-              </section>
+                  class="builder-pane"
+                  bind:this={builderEl}
+                  style:height={!viewport.isPhone && !horizontalSplit && ui.apiBuilderHeight > 0 ? `${ui.apiBuilderHeight}px` : null}
+                  style:max-height={!viewport.isPhone && !horizontalSplit && ui.apiBuilderHeight > 0 ? 'none' : null}
+                  style:width={horizontalSplit ? `${splitPct}%` : null}
+                >
+                  <RequestBuilder bind:tab={builderTab} />
+                </div>
+                {#if !viewport.isPhone && horizontalSplit}
+                  <div
+                    class="resizer col"
+                    role="separator"
+                    aria-label="Resize the request and response panes"
+                    title={RESIZE_TITLE}
+                    use:paneResizer={{ onDragStart: startHorizontalResize, value: splitPct, min: 25, max: 75, orientation: 'vertical', step: 2, bigStep: 5, onChange: (p) => setSplitPct(p), onReset: () => setSplitPct(50), text: (v) => `${Math.round(v)} percent wide` }}
+                  ></div>
+                {:else if !viewport.isPhone}
+                  <!-- paneResizer makes it the focusable window splitter and wires the drag + double-click reset. -->
+                  <div
+                    class="resizer row"
+                    role="separator"
+                    aria-label="Resize the request and response panes"
+                    title={RESIZE_TITLE_VERTICAL}
+                    use:paneResizer={{ onDragStart: startBuilderResize, value: ui.apiBuilderHeight || builderEl?.offsetHeight || 300, min: 180, max: Math.round((typeof window === 'undefined' ? 900 : window.innerHeight) * 0.8), orientation: 'horizontal', step: 10, bigStep: 40, onChange: (h) => ui.setApiBuilderHeight(h), onReset: () => ui.resetApiBuilderHeight(), text: (v) => `${Math.round(v)} pixels tall` }}
+                  ></div>
+                {/if}
+                <section bind:this={responsePane} class="resp-pane" aria-label="Response">
+                  <ResponseViewer onsettings={showTimeoutSettings} />
+                </section>
+              </div>
             {/if}
           </div>
         </ListDetail>
@@ -473,6 +542,9 @@
 {/if}
 {#if gitOpen}
   <GitSyncDialog onclose={() => (gitOpen = false)} />
+{/if}
+{#if envQuickLookOpen}
+  <EnvQuickLookModal onclose={() => (envQuickLookOpen = false)} onmanage={(id) => void openEnvironments(id)} />
 {/if}
 
 <style>
@@ -539,75 +611,15 @@
   .api-main.danger-rail {
     border-inline-start: 2px solid var(--danger);
   }
-  .req-tabs {
+  .work-split {
+    flex: 1;
     display: flex;
-    align-items: stretch;
-    gap: 2px;
-    padding: 6px 8px 0;
-    border-bottom: 1px solid var(--border);
-    flex-shrink: 0;
+    flex-direction: column;
+    min-height: 0;
     min-width: 0;
   }
-  .req-tablist {
-    display: flex;
-    gap: 2px;
-    overflow-x: auto;
-    min-width: 0;
-  }
-  .req-tab {
-    display: flex;
-    align-items: center;
-    max-width: 220px;
-    flex-shrink: 0;
-    padding-inline-end: 2px;
-    border: 1px solid transparent;
-    border-bottom: none;
-    border-radius: var(--radius-s) var(--radius-s) 0 0;
-    color: var(--text-dim);
-  }
-  .req-tab:hover {
-    background: var(--hover);
-  }
-  .req-tab.active {
-    background: var(--surface);
-    border-color: var(--border);
-    color: var(--text);
-    margin-bottom: -1px;
-    padding-bottom: 1px;
-  }
-  .req-tab-main {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    height: 30px;
-    padding-block: 0; padding-inline: 10px 6px;
-    border: none;
-    background: transparent;
-    color: inherit;
-    font-size: var(--fs-s);
-    cursor: pointer;
-  }
-  .req-tab-label {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .req-tab-dirty { color: var(--warning); font-size: var(--fs-xs); flex-shrink: 0; }
-  .req-tab-status { display: inline-flex; flex-shrink: 0; }
-  .req-tab-status.ok { color: var(--success); }
-  .req-tab-status.fail { color: var(--danger); }
-  @media (pointer: coarse), (max-width: 640px) {
-    .req-tab-main { min-height: 36px; }
-    .req-tab-close { min-width: 36px; min-height: 36px; }
-  }
-  .req-tab-close {
-    width: 20px;
-    height: 20px;
-  }
-  .req-tab-new {
-    align-self: center;
-    flex-shrink: 0;
+  .work-split.side-by-side {
+    flex-direction: row;
   }
   .builder-pane {
     padding: 14px 16px 12px;
@@ -616,9 +628,15 @@
     max-height: 60%;
     background: var(--surface);
   }
+  .work-split.side-by-side .builder-pane {
+    max-height: none;
+    height: 100%;
+    min-width: 260px;
+  }
   .resp-pane {
     flex: 1;
     min-height: 0;
+    min-width: 0;
     padding: 10px 16px 14px;
     display: flex;
     flex-direction: column;
@@ -635,6 +653,15 @@
     margin-bottom: -2px;
     cursor: row-resize;
     border-top: 1px solid var(--border);
+    background-clip: content-box;
+    position: relative;
+    z-index: 2;
+  }
+  .resizer.col {
+    width: 6px;
+    margin-inline: -2px;
+    cursor: col-resize;
+    border-inline-start: 1px solid var(--border);
     background-clip: content-box;
     position: relative;
     z-index: 2;

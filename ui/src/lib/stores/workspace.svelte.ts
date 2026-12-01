@@ -107,9 +107,12 @@ class WorkspaceStore {
    *  {@link getSession} instead of an O(n) `.find`. Rows are immutable
    *  (`$state.raw`; every update replaces the array), so no deep proxies. */
   sessionById: Map<Id, Session> = $derived(new Map(this.sessions.map((s) => [s.id, s] as const)));
-  /** The loaded row for `id`, or null. */
-  getSession(id: Id | null | undefined): Session | null {
-    return id ? (this.sessionById.get(id) ?? null) : null;
+  getSession(id: Id | null | undefined): Session | null { return id ? (this.sessionById.get(id) ?? null) : null; }
+  /** The loaded row for `id` across current, scratch, and other workspaces. */
+  getAnySession(id: Id | null | undefined): Session | null {
+    if (!id) return null;
+    const own = this.sessionById.size === this.sessions.length ? this.sessionById.get(id) : this.sessions.find((s) => s.id === id);
+    return own ?? (this.otherWsSessionById.size === this.otherWsSessions.length ? this.otherWsSessionById.get(id) : this.otherWsSessions.find((s) => s.id === id)) ?? null;
   }
   /** Every sidebar list in ONE pass over `sessions` (see `bucketSessions`). */
   private buckets = $derived(bucketSessions(this.sessions, this.sessionById));
@@ -231,10 +234,11 @@ class WorkspaceStore {
   );
 
   /** Whether the caller may act on session `s` (rename / archive / delete):
-   *  Editor+ in the current workspace — always true for a workspace-less
-   *  session, since the scratch workspace grants every user Editor. */
+   *  Editor+ in `s`'s own workspace (falling back to `myRole`), always true for scratch. */
   canEditSession(s: Session): boolean {
-    return s.workspace_id === SCRATCH_WORKSPACE_ID || this.myRole !== 'viewer';
+    if (s.workspace_id === SCRATCH_WORKSPACE_ID) return true;
+    const w = this.workspaces.find((x) => x.id === s.workspace_id);
+    return (w ? w.my_role : this.myRole) !== 'viewer';
   }
 
   activeSessionId: Id | null = $derived(this.panes[this.focusedPane] ?? null);
@@ -293,7 +297,10 @@ class WorkspaceStore {
    *  RBAC holds — each per-workspace list is the same one the user would see
    *  after switching there. */
   otherWsSessions: Session[] = $state.raw([]);
+  otherWsSessionById: Map<Id, Session> = $derived(new Map(this.otherWsSessions.map((s) => [s.id, s] as const)));
   otherWsLoaded = $state(false); // refreshOtherSessions answered once (either way) for this identity
+  private otherWsLoadedAt = 0;
+  otherWsFresh(ttlMs = 15_000): boolean { return this.otherWsLoaded && Date.now() - this.otherWsLoadedAt < ttlMs; }
   /** Open views needing them whatever the toggle says (Threads: same threads on desktop and phone). */
   otherWsWanted = 0;
 
@@ -318,7 +325,10 @@ class WorkspaceStore {
     // Only rows the grouped view can show (foreground agents): background
     // engine sessions of every workspace used to ride along. A failure keeps the old groups.
     const rows = await api.get<Session[]>('/sessions?archived=false&foreground=true').catch(() => null);
-    if (token === getToken() && selection === this.selectionGeneration && (this.allWorkspaces || this.otherWsWanted)) this.otherWsLoaded = true;
+    if (token === getToken() && selection === this.selectionGeneration && (this.allWorkspaces || this.otherWsWanted)) {
+      this.otherWsLoaded = true;
+      if (rows) this.otherWsLoadedAt = Date.now();
+    }
     if (!rows) return;
     if (token !== getToken() || selection !== this.selectionGeneration || (!this.allWorkspaces && !this.otherWsWanted)) return;
     const flat = rows.filter((s) => others.has(s.workspace_id) && !s.archived && visibleOnThisDevice(s));
@@ -513,6 +523,7 @@ class WorkspaceStore {
       this.sessions = [];
       this.otherWsSessions = [];
       this.otherWsLoaded = false;
+      this.otherWsLoadedAt = 0;
       workflowRuns.clear();
       this.resetArchived();
     }
@@ -612,7 +623,7 @@ class WorkspaceStore {
         const others = this.workspaces.length > 0 ? new Set(this.workspaces.filter((w) => w.id !== id).map((w) => w.id)) : null;
         ({ sessions: this.sessions, otherWsSessions: this.otherWsSessions } = partitionSessionsForWorkspace(this.sessions, this.otherWsSessions, id, others, visibleOnThisDevice));
       } else {
-        this.sessions = []; this.otherWsSessions = []; this.otherWsLoaded = false;
+        this.sessions = []; this.otherWsSessions = []; this.otherWsLoaded = false; this.otherWsLoadedAt = 0;
       }
       this.tabRefs = [];
       workflowRuns.clear(id); // clear old workspace's runs immediately; late refreshes drop against `id`
@@ -1332,25 +1343,14 @@ class WorkspaceStore {
    *  Running list until archived). The DB pane and unknown ids are excluded. */
   private isEndable(id: Id): boolean {
     if (id === DB_PANE_ID) return false;
-    const s = this.sessions.find((x) => x.id === id);
+    const s = this.getAnySession(id);
     return !!s && !s.archived;
   }
 
-  /** Whether ending `id` now would stop an AGENT mid-turn. Archive/restart
-   *  confirmations use this; "Always delete" still honours the opt-out.
-   *  `working` only means
-   *  "printed in the last few seconds", so a plain shell (whose prompt redraw
-   *  or `ls` output reads as working) is not mid-turn: its close/delete
-   *  honours the remembered choice like an idle session's.
-   *
-   *  `statusMap` only knows the rows this store loaded (current workspace,
-   *  All-workspaces foreground agents, fetched-by-id). A caller that drew the
-   *  row from its OWN list — Classrooms' back row, other workspaces — passes
-   *  what it showed as `hint.working`; either source saying "working" counts
-   *  (S14-301: asking needlessly is cheap, a silent mid-turn kill is not). */
+  /** Whether ending `id` now would stop an AGENT mid-turn (plain shells excluded). */
   isAgentMidTurn(id: Id, hint?: { working?: boolean }): boolean {
     if (this.statusMap[id] !== 'working' && !hint?.working) return false;
-    const s = this.sessions.find((x) => x.id === id) ?? this.otherWsSessions.find((x) => x.id === id);
+    const s = this.getAnySession(id);
     return !s || (s.kind === 'agent' && s.provider !== 'shell');
   }
 
@@ -1375,7 +1375,7 @@ class WorkspaceStore {
     const pref = ui.closeTabPref;
     if (pref === 'archive' && !many) return 'archive';
     if (pref === 'delete' && !many) return 'delete-deferred';
-    const name = this.sessions.find((s) => s.id === ending[0])?.title?.trim() || 'this session';
+    const name = this.getAnySession(ending[0])?.title?.trim() || 'this session';
     const busyNote =
       busy === 0
         ? ''
@@ -1486,7 +1486,7 @@ class WorkspaceStore {
   }
 
   cycleTab(dir: 1 | -1): void {
-    if (this.openTabs.length === 0) return;
+    if (!sessionVerbsApply(router.module) || this.openTabs.length === 0) return;
     const cur = this.activeSessionId;
     const idx = cur ? this.openTabs.indexOf(cur) : -1;
     const next = this.openTabs[(idx + dir + this.openTabs.length) % this.openTabs.length];
@@ -1495,11 +1495,13 @@ class WorkspaceStore {
 
   /** Focus the Nth open session tab (1-based, matching the tab-bar order). */
   focusSessionByIndex(n: number): void {
+    if (!sessionVerbsApply(router.module)) return;
     const target = this.openTabs[n - 1];
     if (target) this.navigateToSession(target);
   }
 
   split(axis: SplitAxis): void {
+    if (!sessionVerbsApply(router.module)) return;
     if (layout.splitFocused(axis)) this.persistPanes();
   }
 
@@ -1593,7 +1595,7 @@ class WorkspaceStore {
   async requestDeleteSession(id: Id): Promise<void> {
     if (ui.closeTabPref !== 'delete') {
       const working = this.isAgentMidTurn(id);
-      const name = this.sessions.find((s) => s.id === id)?.title?.trim();
+      const name = this.getAnySession(id)?.title?.trim() || this.archivedSessions.find((s) => s.id === id)?.title?.trim();
       const ok = await confirmer.ask(
         `Delete ${name ? `“${name}”` : 'this session'} and its entire history? This cannot be undone.${working ? ' It is working right now and will stop mid-turn.' : ''}`,
         { title: 'Delete session', confirmLabel: 'Delete', danger: true },
@@ -1678,7 +1680,7 @@ class WorkspaceStore {
 
   /** A session's title for a bulk-failure toast (its id when unknown). */
   private bulkTitle(id: Id): string {
-    const s = this.sessions.find((x) => x.id === id) ?? this.archivedSessions.find((x) => x.id === id);
+    const s = this.getAnySession(id) ?? this.archivedSessions.find((x) => x.id === id);
     return s?.title || id;
   }
 
@@ -1787,11 +1789,7 @@ class WorkspaceStore {
     // a session a workflow / engine run owns still asks — that run loses it.
     const remembered = ui.closeTabPref === 'archive' && !hint?.engine;
     if (!remembered && this.isAgentMidTurn(id, hint)) {
-      const name =
-        this.sessions.find((x) => x.id === id)?.title?.trim() ||
-        this.otherWsSessions.find((x) => x.id === id)?.title?.trim() ||
-        hint?.title?.trim() ||
-        'this session';
+      const name = this.getAnySession(id)?.title?.trim() || hint?.title?.trim() || 'this session';
       const engine = hint?.engine
         ? ` It is a running ${hint.engine} session, not one you started: the ${hint.engine} run that owns it loses it and may fail.`
         : '';
@@ -1853,7 +1851,7 @@ class WorkspaceStore {
     // The same working-guard as archive/close: a busy plain shell restarts
     // without asking, an agent mid-turn asks (S14-301).
     if (!this.isAgentMidTurn(id)) return true;
-    const name = this.sessions.find((x) => x.id === id)?.title?.trim() || 'this session';
+    const name = this.getAnySession(id)?.title?.trim() || 'this session';
     return confirmer.ask(
       `“${name}” is working right now. Restarting stops its current turn and starts the agent again, resuming its saved conversation where it can.`,
       { title: 'Restart working session?', confirmLabel: 'Restart session', danger: true },

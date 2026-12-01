@@ -131,6 +131,9 @@ export class ApiClientStore {
   openTab(d?: ApiDraft): void { this.tabSet.openTab(d); }
   switchTab(i: number): void { this.tabSet.switchTab(i); }
   closeTab(i: number): void { this.tabSet.closeTab(i); }
+  closeOtherTabs(i: number): Promise<boolean> { return this.tabSet.closeOtherTabs(i); }
+  closeTabsToRight(i: number): Promise<boolean> { return this.tabSet.closeTabsToRight(i); }
+  closeAllTabs(): Promise<boolean> { return this.tabSet.closeAllTabs(); }
   tabStatus(tabId: string | null | undefined): 'sending' | 'ok' | 'fail' | null { return this.tabSet.tabStatus(tabId); }
   cancelExecute(tabId?: string | null): void { this.tabSet.cancelExecute(tabId); }
   applySavedAuth(wid: Id, request: ApiRequest, previousAuth: ApiAuth): void {
@@ -745,7 +748,7 @@ export class ApiClientStore {
   readonly drafts: ApiDrafts = new ApiDrafts(this);
   saveDraft(name: string, collectionId: Id | null): Promise<ApiRequest | null> { return this.drafts.saveDraft(name, collectionId); }
   newDraft(collectionHint: Id | null = null): void { this.drafts.newDraft(collectionHint); }
-  duplicateDraft(): void { this.drafts.duplicateDraft(); }
+  duplicateDraft(source?: ApiDraft): void { this.drafts.duplicateDraft(source); }
   /** (part host) Put a draft in front without losing anyone's edits. */
   placeDraft(d: ApiDraft): void { this.drafts.placeDraft(d); }
   loadRequestIntoDraft(r: ApiRequest): void { this.drafts.loadRequestIntoDraft(r); }

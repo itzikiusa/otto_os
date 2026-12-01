@@ -79,13 +79,8 @@
   }
 
   /** Open a search hit exactly as a browsed node would open. */
-  function openHit(hit: { path: string; name: string; kind: DbNodeKind }): void {
-    openStructure({
-      id: hit.path,
-      label: hit.name,
-      kind: hit.kind,
-      has_children: true,
-    });
+  function openHit(hit: ObjectHit): void {
+    onClick(hitNode(hit));
   }
 
   function openStructure(node: SchemaNode): void {
@@ -485,7 +480,7 @@
       });
     }
     if (node.has_children) {
-      items.push({ label: 'Refresh', icon: 'refresh', action: () => void database.refreshSchema() });
+      items.push({ label: 'Refresh', icon: 'refresh', action: () => void database.refreshNode(node) });
     }
 
     // Destructive SQL actions — pre-fill a tab (NOT auto-run); user reviews + runs.
@@ -568,10 +563,11 @@
     {#if database.objectSearching && hits.length === 0}
       <div class="tree-loading"><span class="spinner" style="--spinner-size: 13px" aria-hidden="true"></span><span>Searching…</span></div>
     {:else if hits.length === 0}
-      <div class="tree-empty">
-        No object matching "{database.objectSearchQuery}"{database.objectSearchScope === 'schema'
-          ? ' in this schema — try All schemas.'
-          : '.'}
+      <div class="tree-empty tree-empty-wrap">
+        <span>No object matching “{database.objectSearchQuery}”{database.objectSearchScope === 'schema' ? ' in this schema.' : '.'}</span>
+        {#if database.objectSearchScope === 'schema'}
+          <button type="button" class="link-btn" onclick={() => setScope('all')}>Search all schemas</button>
+        {/if}
       </div>
     {:else}
       <div class="hit-head">
@@ -696,15 +692,11 @@
     gap: 0;
     min-width: 0;
   }
-  .tree-loading,
-  .tree-empty {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 8px 6px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
+  .tree-loading, .tree-empty { display: flex; align-items: center; gap: 6px; padding: 8px 6px; font-size: var(--fs-s); color: var(--text-dim); }
+  .tree-empty-wrap { flex-wrap: wrap; row-gap: var(--sp-1); }
+  .link-btn { border: 0; padding: 0; background: none; color: var(--accent-text); font: inherit; font-weight: 500; cursor: pointer; text-align: start; }
+  .link-btn:hover { text-decoration: underline; }
+  .link-btn:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; border-radius: var(--radius-s); }
   .node {
     display: flex;
     align-items: center;

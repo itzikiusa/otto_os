@@ -19,11 +19,12 @@
     error: string | null;
     onretry: () => void;
     onopen: (wf: Workflow) => void;
+    onrun?: (wf: Workflow) => void;
     menu: (wf: Workflow) => MenuItem[];
     /** The empty state's primary (absent on a phone). */
     onnew?: () => void;
   }
-  let { workflows, loading, error, onretry, onopen, menu, onnew }: Props = $props();
+  let { workflows, loading, error, onretry, onopen, onrun, menu, onnew }: Props = $props();
 
   let query = $state('');
   let goalsOpen = $state(false);
@@ -43,6 +44,9 @@
     <InboxRow twoLine onPage title={wf.name} word={w.word} tone={w.tone} time={w.time} strong={w.tone === 'warning'} onclick={() => onopen(wf)} oncontextmenu={(e) => openMenu(e, wf)}>
       {#snippet line3()}<span class="ellipsis" dir="auto">{w.line3}</span>{/snippet}
       {#snippet actions()}
+        {#if onrun}
+          <button type="button" class="icon-btn" aria-label="Run {wf.name}" title="Run workflow" data-testid="wf-workflow-run" onclick={(e) => { e.stopPropagation(); onrun(wf); }}><Icon name="play" size={13} /></button>
+        {/if}
         <button type="button" class="icon-btn" aria-label="Workflow actions" title="Workflow actions" onclick={(e) => { e.stopPropagation(); openMenu(e, wf); }}><Icon name="more" size={14} /></button>
       {/snippet}
     </InboxRow>

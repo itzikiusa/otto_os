@@ -8,6 +8,8 @@
   // Below: the other modules' groups, "Working N" (open) and "History N"
   // (folded), and the footer (usage meter; Back while a stage view is open).
   import Icon from '../../lib/components/Icon.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
+  import { loadErrorText } from '../../lib/loadError';
   import { worktreeProjects } from './worktreeProjects.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -48,6 +50,7 @@
   import { buildSidebarLegacyThreadMenu, reviveLegacyThread } from './threadMenu';
   import { runtimeThreadMenu } from './runtime/runtimeMenu';
   import { asThreadSession, isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
+  import { bulkArchiveOrCloseThreads } from './threadBulkActions';
   import { threads } from './threadsStore.svelte';
 
   interface Props {
@@ -56,9 +59,23 @@
   }
   let { onselect, onstartroom }: Props = $props();
 
-  let search = $state('');
-  let historyExpanded = $state(false);
-  let workingExpanded = $state(true);
+  const search = $derived(threads.sidebarSearch);
+  const historyExpanded = $derived(threads.historyExpanded);
+  const workingExpanded = $derived(threads.workingExpanded);
+  const foldedFamilies = $derived(threads.foldedFamilies);
+  let selectMode = $state(false);
+  let sel = $state<Set<string>>(new Set());
+  let archivedError = $state<string | null>(null);
+
+  async function loadArchived(more = false): Promise<void> {
+    archivedError = null;
+    try {
+      await ws.loadArchived(more);
+    } catch (e) {
+      archivedError = loadErrorText(e);
+    }
+  }
+
   $effect(() => inboxLive.mount());
   // Pins / History / "seen" live on the thread: hear other devices, move this
   // browser's old local lists over once, and mark the thread in front as seen.
@@ -69,8 +86,8 @@
 
   // Lazy-load archived sessions when History is expanded or when searching.
   $effect(() => {
-    if ((historyExpanded || search.trim() !== '') && !ws.archivedLoaded && !ws.archivedLoading) {
-      void ws.loadArchived();
+    if ((historyExpanded || search.trim() !== '') && !ws.archivedLoaded && !ws.archivedLoading && !archivedError) {
+      void loadArchived(false);
     }
   });
 
@@ -174,8 +191,6 @@
   // The inbox (threadInbox.ts): every live thread that is not pinned or in
   // History, split into the main list and "Working"; a family moves together
   // and its children nest under it, foldable.
-  /** A thread's subagents start folded under it; `false` = opened here. */
-  let foldedFamilies = $state<Record<string, boolean>>({});
   /** The focused thread's parents: their subagents open, so it stays in view. */
   const focusedParents = $derived.by(() => {
     const out = new Set<string>();
@@ -369,7 +384,31 @@
     );
   }
 
+  const canSelect = (s: Session): boolean => !s.archived && (isRuntimeThread(s) || ws.canEditSession(s));
+  const selectable = $derived.by(() => {
+    const seen = new Set<string>();
+    const out: Session[] = [];
+    for (const s of [...pinnedThreads, ...sections.main.map((r) => r.session), ...(workingExpanded ? sections.working.map((r) => r.session) : [])]) {
+      if (!seen.has(s.id) && canSelect(s)) { seen.add(s.id); out.push(s); }
+    }
+    return out;
+  });
+  const selRows = $derived(selectable.filter((s) => sel.has(s.id)));
+  function toggleSel(id: string): void {
+    const next = new Set(sel);
+    if (!next.delete(id)) next.add(id);
+    sel = next;
+  }
+  function setSelectMode(on: boolean): void {
+    selectMode = on;
+    if (!on) sel = new Set();
+  }
+  async function archiveSelected(): Promise<void> {
+    if (await bulkArchiveOrCloseThreads(selRows)) setSelectMode(false);
+  }
+
   function handleRowClick(e: MouseEvent, s: Session): void {
+    if (selectMode && canSelect(s)) return toggleSel(s.id);
     const split = e.metaKey || e.ctrlKey;
     if (s.archived) {
       void reopenArchived(s, split);
@@ -386,7 +425,7 @@
     onselect?.();
   }
   function toggleFamily(id: string): void {
-    foldedFamilies = { ...foldedFamilies, [id]: !isFolded(id) };
+    threads.setFoldedFamily(id, !isFolded(id));
   }
   // Hundreds of rows: the first screenful renders at once, the rest follows
   // in small chunks after the first paint (folds render nothing until open).
@@ -417,8 +456,7 @@
       threadRepos.reset();
       await ws.refreshSessions();
       await ws.refreshOtherSessions();
-      if (ws.currentId) await runtimeThreads.load(ws.currentId);
-      await runtimeThreads.loadAll();
+      await runtimeThreads.loadAll({ force: true, workspaces: [ws.currentId] });
       if (ws.currentId) await git.loadRepos(ws.currentId, true);
       for (const id of Object.keys(git.statusById)) void git.refreshStatus(id);
     } catch (e) {
@@ -443,7 +481,7 @@
 
   let searchInputEl = $state<HTMLInputElement | null>(null);
   function clearSearch(): void {
-    search = '';
+    threads.setSidebarSearch('');
     searchInputEl?.focus();
   }
 </script>
@@ -454,6 +492,7 @@
       session={item.session}
       variant="active"
       child={item.child}
+      select={selectMode && canSelect(item.session) ? { on: true, checked: sel.has(item.session.id), ontoggle: () => toggleSel(item.session.id) } : null}
       family={{ kids: item.kids, detached: item.detached, folded: isFolded(item.session.id), ontoggle: () => toggleFamily(item.session.id) }}
       onrowclick={handleRowClick}
       onreopen={(sess, beside) => void reopenArchived(sess, beside)}
@@ -463,11 +502,23 @@
   {/each}
 {/snippet}
 
+{#snippet selectionBar()}
+  <div class="th-sel-bar" data-testid="threads-select-tools">
+    <label class="th-sel-count">
+      <input type="checkbox" aria-label="Select all threads" checked={selRows.length > 0 && selRows.length === selectable.length} indeterminate={selRows.length > 0 && selRows.length < selectable.length} onchange={() => (sel = selRows.length === selectable.length ? new Set() : new Set(selectable.map((s) => s.id)))} />
+      <span class="ellipsis">{selRows.length > 0 ? selRows.length : 'All'}</span>
+    </label>
+    <button type="button" class="btn small ghost" disabled={selRows.length === 0} data-testid="threads-archive-selected" onclick={() => void archiveSelected()}>Archive</button>
+    <button type="button" class="btn small ghost" data-testid="threads-select-done" onclick={() => setSelectMode(false)}>Done</button>
+  </div>
+{/snippet}
+
 <ListPane
   name="Threads"
   count={allLiveThreads.length}
   primary={{ icon: 'plus', label: 'New thread', onclick: () => newThreadIn(null), testid: 'threads-new-btn' }}
   menu={paneMenu}
+  selection={selectMode ? selectionBar : undefined}
   rows=".tr-main"
   testid="threads-sidebar"
 >
@@ -478,7 +529,8 @@
         bind:this={searchInputEl}
         type="search"
         dir="auto"
-        bind:value={search}
+        value={search}
+        oninput={(e) => threads.setSidebarSearch(e.currentTarget.value)}
         placeholder="Filter threads…"
         aria-label="Search threads, branches, projects"
         data-testid="threads-search"
@@ -491,6 +543,20 @@
           title="Clear search"
           onclick={clearSearch}
         ><Icon name="x" size={12} /></button>
+      {/if}
+      {#if selectMode || selectable.length > 0}
+        <button
+          type="button"
+          class="icon-btn"
+          class:th-on={selectMode}
+          aria-pressed={selectMode}
+          aria-label="Select threads"
+          title={selectMode ? 'Done selecting' : 'Select threads to archive or close'}
+          data-testid="threads-select-toggle"
+          onclick={() => setSelectMode(!selectMode)}
+        >
+          <Icon name={selectMode ? 'check' : 'square'} size={14} />
+        </button>
       {/if}
       <button
         type="button"
@@ -529,6 +595,7 @@
             <ThreadSidebarRow
               session={s}
               variant="pinned"
+              select={selectMode && canSelect(s) ? { on: true, checked: sel.has(s.id), ontoggle: () => toggleSel(s.id) } : null}
               onrowclick={handleRowClick}
               onreopen={(sess, beside) => void reopenArchived(sess, beside)}
               onmenu={showThreadMenu}
@@ -595,15 +662,17 @@
   <!-- Nothing above (every live thread is working): the fold takes the room, no cramped inner scroll. -->
   <div class="th-folds" class:fill={sections.working.length > 0 && mainPool.length === 0 && pinnedThreads.length === 0}>
     {#if sections.working.length > 0}
-      <InboxFold label="Working" ariaLabel="Working threads" count={sections.working.filter((r) => !r.child).length} expanded={workingExpanded} testid="threads-working-toggle" ontoggle={() => (workingExpanded = !workingExpanded)}>
+      <InboxFold label="Working" ariaLabel="Working threads" count={sections.working.filter((r) => !r.child).length} expanded={workingExpanded} testid="threads-working-toggle" ontoggle={() => threads.setWorkingExpanded(!workingExpanded)}>
         <div class="th-list" data-testid="threads-working-list">
           {@render familyRows(workingExpanded ? sections.working : sections.working.filter((r) => r.session.id === threads.focusedSessionId))}
         </div>
       </InboxFold>
     {/if}
 
-    <InboxFold label="History" ariaLabel="History and archived threads" count={historyItems.length} expanded={historyExpanded} testid="threads-history-toggle" ontoggle={() => (historyExpanded = !historyExpanded)}>
-      {#if historyExpanded && historyItems.length === 0 && !ws.archivedLoading}
+    <InboxFold label="History" ariaLabel="History and archived threads" count={historyItems.length} expanded={historyExpanded} testid="threads-history-toggle" ontoggle={() => threads.setHistoryExpanded(!historyExpanded)}>
+      {#if historyExpanded && archivedError && historyItems.length === 0}
+        <LoadState what="archived threads" variant="compact" error={archivedError} empty onretry={() => void loadArchived(false)} />
+      {:else if historyExpanded && historyItems.length === 0 && !ws.archivedLoading}
         <p class="th-empty-row">Threads you move to History or close appear here.</p>
       {:else}
         <div class="th-list" data-testid="threads-history-list">
@@ -617,12 +686,14 @@
               {onselect}
             />
           {/each}
-          {#if historyExpanded && ws.archivedHasMore}
+          {#if historyExpanded && archivedError}
+            <LoadState what="archived threads" variant="compact" error={archivedError} empty onretry={() => void loadArchived(ws.archivedLoaded)} />
+          {:else if historyExpanded && ws.archivedHasMore}
             <button
               type="button"
               class="btn small ghost th-more"
               disabled={ws.archivedLoading}
-              onclick={() => void ws.loadArchived(true)}
+              onclick={() => void loadArchived(true)}
             >
               {ws.archivedLoading ? 'Loading more…' : 'Load older threads'}
             </button>
@@ -662,6 +733,9 @@
   .th-on {
     color: var(--accent-text);
   }
+  .th-sel-bar { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--sp-2); }
+  .th-sel-count { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; flex: 1; padding-inline-start: 8px; font-size: var(--fs-s); color: var(--text-dim); white-space: nowrap; }
+  .th-sel-bar :global(.btn) { flex: none; }
   .th-filter-note {
     display: flex;
     align-items: center;

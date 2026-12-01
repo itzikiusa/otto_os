@@ -89,6 +89,14 @@
   });
 
   $effect(() => {
+    const el = tabsEl;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => measureOverflow());
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  $effect(() => {
     const id = ws.activeSessionId;
     if (!id || !tabsEl) return;
     tabsEl

@@ -1960,11 +1960,24 @@ impl DbViewerService {
     }
 
     pub async fn schema_root(&self, conn_id: &Id, user_id: &Id) -> Result<Vec<SchemaNode>> {
+        Ok(self.schema_root_with_version(conn_id, user_id).await?.0)
+    }
+
+    /// Top level of the schema tree plus the server version cached by the
+    /// driver (captured alongside `schema_root` or an earlier `test`, with no
+    /// extra round-trip). Backs `GET /db/schema` so it can emit the
+    /// `X-Otto-Server-Version` header.
+    pub async fn schema_root_with_version(
+        &self,
+        conn_id: &Id,
+        user_id: &Id,
+    ) -> Result<(Vec<SchemaNode>, Option<String>)> {
         let child = crate::access::child(None);
         let r = self
             .resolve(conn_id, user_id, child.as_deref(), "discover")
             .await?;
         let nodes = r.read(|| r.driver.schema_root(&r.config)).await?;
+        let server_version = r.driver.cached_server_version(&r.config);
         // One snapshot + one membership load for every root, not 2+ state
         // reads per database (500 databases used to cost ~1,000 reads).
         let snap = self.access_snapshot(conn_id).await?;
@@ -1979,7 +1992,7 @@ impl DbViewerService {
             .collect();
         self.authorize_snap(&snap, user_id, None, "discover")
             .await?;
-        Ok(visible)
+        Ok((visible, server_version))
     }
 
     pub async fn schema_children(

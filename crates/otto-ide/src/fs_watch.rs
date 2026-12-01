@@ -285,6 +285,10 @@ fn arm(root: &Path, inner: Weak<Mutex<Inner>>) -> Option<RootWatch> {
         if !rescan && !changes_listing(&ev.kind) {
             return;
         }
+        // Any create/remove/rename/rescan under this project root invalidates
+        // the IDE quick-open file index cache immediately (even for collapsed
+        // directories not currently in `cb.interest`).
+        crate::target::invalidate_file_index_cache(&cb.root);
         let hits: Vec<PathBuf> = {
             let interest = cb.interest.read().unwrap_or_else(|e| e.into_inner());
             ev.paths

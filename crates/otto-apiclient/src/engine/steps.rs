@@ -88,22 +88,24 @@ pub async fn run_step(
         }
     };
 
-    // Honour the saved request's SSH tunnel choice, if any.
-    let proxy = match resolve_socks_proxy(ctx, wid, request.ssh_connection_id.as_ref(), actor).await
-    {
-        Ok(p) => p,
-        Err(msg) => {
-            return ApiRunStepResult {
-                request_id,
-                name: request.name,
-                status: None,
-                duration_ms: 0,
-                ok: false,
-                assertions: Value::Array(Vec::new()),
-                error: Some(msg),
-            };
-        }
-    };
+    // Honour the saved request's SSH tunnel choice, if any. Keep the leased
+    // tunnel alive across `build_and_send_with`.
+    let proxy =
+        match resolve_socks_proxy_leased(ctx, wid, request.ssh_connection_id.as_ref(), actor).await
+        {
+            Ok(p) => p,
+            Err(msg) => {
+                return ApiRunStepResult {
+                    request_id,
+                    name: request.name,
+                    status: None,
+                    duration_ms: 0,
+                    ok: false,
+                    assertions: Value::Array(Vec::new()),
+                    error: Some(msg),
+                };
+            }
+        };
 
     // The persisted `extras` unlock scripts / settings / GraphQL variables for
     // stored-request replay (this is what automations previously lost).
@@ -288,7 +290,7 @@ pub async fn run_step(
         &jar_scope(wid, actor),
         &exec,
         vars,
-        proxy.as_deref(),
+        proxy.as_ref().map(LeasedSocksProxy::url),
         allow_local,
         credentialed,
     )

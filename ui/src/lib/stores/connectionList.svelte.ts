@@ -29,12 +29,13 @@ export interface ConnCheck {
 }
 
 const CHECKS_KEY = 'otto.connections.checks';
+const OPENED_KEY = 'otto.connections.opened';
 
-function readChecks(): Record<Id, ConnCheck> {
+function readJsonMap<T>(key: string): Record<Id, T> {
   try {
-    const raw = lsGet(CHECKS_KEY);
+    const raw = lsGet(key);
     const v = raw ? (JSON.parse(raw) as unknown) : null;
-    return v && typeof v === 'object' ? (v as Record<Id, ConnCheck>) : {};
+    return v && typeof v === 'object' ? (v as Record<Id, T>) : {};
   } catch {
     return {};
   }
@@ -47,7 +48,9 @@ class ConnectionListStore {
   loaded = $state(false);
   loading = $state(false);
   error: string | null = $state(null);
-  checks: Record<Id, ConnCheck> = $state(readChecks());
+  checks: Record<Id, ConnCheck> = $state(readJsonMap<ConnCheck>(CHECKS_KEY));
+
+  private openedAt: Record<Id, string> = readJsonMap<string>(OPENED_KEY);
 
   private wsKey: Id | null = null;
   private listeners = new Set<(rows: Connection[]) => void>();
@@ -94,7 +97,7 @@ class ConnectionListStore {
         api.get<ConnectionSection[]>(`/workspaces/${wid}/connection-sections`).catch(() => null),
       ]);
       if (seq !== this.seq) return;
-      this.rows = rows;
+      this.rows = rows.map((c) => this.withLocalOpened(c));
       if (sections) this.sections = sections;
       this.error = null;
       this.notify();
@@ -122,6 +125,13 @@ class ConnectionListStore {
     return () => this.listeners.delete(fn);
   }
 
+  private withLocalOpened(c: Connection): Connection {
+    const local = this.openedAt[c.id];
+    if (!local) return c;
+    if (c.last_opened_at && c.last_opened_at >= local) return c;
+    return { ...c, last_opened_at: local };
+  }
+
   /** Replace one row in place (after a save/move) without a refetch; a saved
    *  `edit` may have fixed (or broken) it, so its old health verdict goes. */
   upsert(c: Connection, edited = false): void {
@@ -130,12 +140,18 @@ class ConnectionListStore {
       this.checks = rest;
       lsSet(CHECKS_KEY, JSON.stringify(rest));
     }
-    const i = this.rows.findIndex((x) => x.id === c.id);
-    this.rows = i === -1 ? [...this.rows, c] : this.rows.map((x) => (x.id === c.id ? c : x));
+    const row = this.withLocalOpened(c);
+    const i = this.rows.findIndex((x) => x.id === row.id);
+    this.rows = i === -1 ? [...this.rows, row] : this.rows.map((x) => (x.id === row.id ? row : x));
     this.notify();
   }
 
   remove(id: Id): void {
+    if (id in this.openedAt) {
+      const { [id]: _, ...rest } = this.openedAt;
+      this.openedAt = rest;
+      lsSet(OPENED_KEY, JSON.stringify(rest));
+    }
     this.rows = this.rows.filter((x) => x.id !== id);
     this.notify();
   }
@@ -157,9 +173,12 @@ class ConnectionListStore {
   }
 
   /** The connection was opened just now (keeps "opened 2 min ago" honest
-   *  without a refetch; the daemon stamps the same on its side). */
+   *  across refreshes and reloads even when a DB opens via /db/schema rather
+   *  than POST /connections/{id}/open). */
   stampOpened(id: Id): void {
     const now = new Date().toISOString();
+    this.openedAt = { ...this.openedAt, [id]: now };
+    lsSet(OPENED_KEY, JSON.stringify(this.openedAt));
     this.rows = this.rows.map((x) => (x.id === id ? { ...x, last_opened_at: now } : x));
   }
 }

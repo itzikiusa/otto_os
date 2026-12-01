@@ -28,6 +28,7 @@
   import { ideGit } from './git/ideGitController.svelte';
   import { IDE_DOCK_ON_DEMAND, ideDockOrder, ideDockTabMemory, ideDockTabVisible } from './ideDockTabs.svelte';
   import { ide, type IdeBottomTab } from './ideStore.svelte';
+  import { ideFindInPath } from './search/ideFindInPathState.svelte';
   import { dockMaxFor, ideLayout } from './shell/ideLayout.svelte';
 
   type DockTab = IdeBottomTab | 'git';
@@ -35,6 +36,7 @@
   const IdeDbWatchPanelLazy = lazyComponent(() => import('./dbwatch/IdeDbWatchPanel.svelte'));
   const IdeDevicesPanelLazy = lazyComponent(() => import('./devices/IdeDevicesPanel.svelte'));
   const IdeDebuggerPanelLazy = lazyComponent(() => import('./IdeDebuggerPanel.svelte'));
+  const IdeFindDockPanelLazy = lazyComponent(() => import('./search/IdeFindDockPanel.svelte'));
   const IdeGitToolPanelLazy = lazyComponent(() => import('./git/IdeGitToolPanel.svelte'));
   const IdeProblemsPanelLazy = lazyComponent(() => import('./IdeProblemsPanel.svelte'));
   const IdeRunPanelLazy = lazyComponent(() => import('./IdeRunPanel.svelte'));
@@ -188,6 +190,13 @@
       testid: 'ide-tab-usages',
     },
     {
+      id: 'find',
+      label: 'Find',
+      icon: 'search',
+      count: ideFindInPath.results.length > 0 ? ideFindInPath.results.length : undefined,
+      testid: 'ide-tab-find',
+    },
+    {
       id: 'dbwatch',
       label: 'DB Watch',
       icon: 'db',
@@ -211,6 +220,7 @@
   function tabHasContent(id: DockTab): boolean {
     if (id === 'debug') return Boolean(ide.activeDebug);
     if (id === 'usages') return ide.usages.length > 0 || ide.usagesLoading;
+    if (id === 'find') return ideFindInPath.results.length > 0 || ideFindInPath.query.length > 0;
     if (id === 'dbwatch') return Boolean(ideDbWatch.watch || ideDbWatch.pendingTarget || ideDbWatch.prodWaiting);
     if (id === 'devices') return ideDevices.hasMobileContext;
     if (id === 'console' || id === 'sql' || id === 'macro') return false;
@@ -396,6 +406,8 @@
         <LazyMount lazy={IdeProblemsPanelLazy} what="the problems list" variant="panel" />
       {:else if activeDockTab === 'usages'}
         <LazyMount lazy={IdeUsagesPanelLazy} what="the usages panel" variant="panel" />
+      {:else if activeDockTab === 'find'}
+        <LazyMount lazy={IdeFindDockPanelLazy} what="find in path results" variant="panel" />
       {:else if activeDockTab === 'dbwatch'}
         <LazyMount lazy={IdeDbWatchPanelLazy} what="the database watch panel" variant="panel" />
       {:else if activeDockTab === 'devices'}

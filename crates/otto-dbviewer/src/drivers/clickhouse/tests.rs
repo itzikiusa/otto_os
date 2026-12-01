@@ -939,3 +939,98 @@ fn only_a_provable_read_that_got_no_block_is_retried_on_a_fresh_connection() {
         );
     }
 }
+
+#[tokio::test]
+async fn metadata_queries_skip_map_arrays_probe_and_schema_root_captures_version() {
+    let (addr, seen) = fake_ch(|_, body, sock| async move {
+        if body.contains("FROM system.databases") {
+            reply(
+                sock,
+                "200 OK",
+                r#"{"meta":[{"name":"name","type":"String"},{"name":"version()","type":"String"}],"data":[["analytics","24.8.3.1"],["system","24.8.3.1"]]}"#,
+            )
+            .await;
+        } else if body.contains("FROM system.tables") {
+            reply(
+                sock,
+                "200 OK",
+                r#"{"meta":[{"name":"name","type":"String"},{"name":"engine","type":"String"}],"data":[["events","MergeTree"]]}"#,
+            )
+            .await;
+        } else if body.contains("SELECT version()") {
+            reply(
+                sock,
+                "200 OK",
+                r#"{"meta":[{"name":"version()","type":"String"}],"data":[["24.8.3.1"]]}"#,
+            )
+            .await;
+        } else if body.contains("output_format_json_map_as_array_of_tuples") {
+            reply(sock, "200 OK", "1\n").await;
+        } else if body.contains("SHOW CREATE") {
+            reply(sock, "200 OK", "CREATE TABLE analytics.events (id UInt64)").await;
+        } else {
+            reply(
+                sock,
+                "200 OK",
+                r#"{"meta":[{"name":"x","type":"UInt8"}],"data":[[1]]}"#,
+            )
+            .await;
+        }
+    })
+    .await;
+
+    let mut cfg = base_cfg(addr.port());
+    cfg.host = addr.ip().to_string();
+    cfg.params = json!({"transport": "http"});
+    let driver = ClickhouseDriver::default();
+
+    assert_eq!(driver.cached_server_version(&cfg), None);
+    let roots = driver.schema_root(&cfg).await.unwrap();
+    assert_eq!(roots.len(), 2);
+    assert_eq!(
+        driver.cached_server_version(&cfg).as_deref(),
+        Some("24.8.3.1"),
+        "schema_root must piggyback and cache ClickHouse server version"
+    );
+
+    let _ = driver
+        .schema_children(&cfg, &NodePath::parse("db:analytics"), None)
+        .await
+        .unwrap();
+    let _ = driver.test(&cfg).await.unwrap();
+    let _ = driver
+        .query_text(&cfg, "SHOW CREATE TABLE analytics.events")
+        .await
+        .unwrap();
+
+    {
+        let seen = seen.lock().unwrap();
+        assert!(
+            !seen
+                .iter()
+                .any(|(_, sql)| sql.contains("output_format_json_map_as_array_of_tuples")),
+            "schema_root / schema_children / test / query_raw must NOT issue the map_arrays probe: {seen:?}"
+        );
+    }
+
+    // User `run()` SHOULD negotiate map_arrays once.
+    let res = driver
+        .run(
+            &cfg,
+            &QueryRequest {
+                statement: "SELECT 1".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.rows, vec![vec![json!(1)]]);
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .filter(|(_, sql)| sql.contains("output_format_json_map_as_array_of_tuples"))
+            .count(),
+        1,
+        "user run() must negotiate map_arrays once"
+    );
+}

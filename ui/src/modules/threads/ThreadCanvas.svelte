@@ -26,7 +26,7 @@
   const McpServersSheet = lazyComponent(() => import('./runtime/RuntimeMcpServers.svelte'));
 
   let splitContainer = $state<HTMLDivElement | null>(null);
-  let splitRatio = $state(50);
+  const splitRatio = $derived(threads.splitRatio);
 
   const panes = $derived(threads.paneIds);
   // Terminal and runtime threads alike: needs you first, then working, then recent.
@@ -45,7 +45,7 @@
   });
 
   function setRatio(pct: number): void {
-    splitRatio = Math.max(25, Math.min(75, Math.round(pct)));
+    threads.setSplitRatio(pct);
   }
 
   function startSplitDrag(e: MouseEvent): void {

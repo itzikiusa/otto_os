@@ -25,13 +25,14 @@
     onedgeselect: (id: string | null) => void;
     onconnect: (source: string, target: string) => void;
     ondeletenode: (id: string) => void;
+    onduplicatenode?: (id: string) => void;
     ondeleteedge: (id: string) => void;
     /** Look only (Optimize's Before | After): no ports, no deleting. */
     readOnly?: boolean;
     /** A word on a card ("new", "changed"), which also outlines it. */
     marks?: Record<string, string>;
   }
-  let { graph, selectedId, selectedEdgeId, invalid = {}, triggers = [], defaultProvider, onselect, onedgeselect, onconnect, ondeletenode, ondeleteedge, readOnly = false, marks = {} }: Props = $props();
+  let { graph, selectedId, selectedEdgeId, invalid = {}, triggers = [], defaultProvider, onselect, onedgeselect, onconnect, ondeletenode, onduplicatenode, ondeleteedge, readOnly = false, marks = {} }: Props = $props();
 
   const PAD = 32;
   const layout = $derived(autoLayout(graph));
@@ -137,6 +138,21 @@
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { filter: items.length > 8, filterPlaceholder: 'Find a step…' });
   }
 
+  function nodeContextMenu(e: MouseEvent, n: WorkflowNode): void {
+    if (readOnly) return;
+    e.preventDefault();
+    e.stopPropagation();
+    onselect(n.id);
+    onedgeselect(null);
+    const items: MenuItem[] = [];
+    if (onduplicatenode && n.kind !== 'manual_trigger') {
+      items.push({ label: 'Duplicate step', icon: 'copy', action: () => onduplicatenode(n.id) });
+    }
+    // Instant & undoable (⌘Z) — no confirm dialog.
+    items.push({ label: 'Delete', icon: 'trash', danger: true, action: () => ondeletenode(n.id) }); // ui-guards: allow
+    ctxMenu.show(e, items);
+  }
+
   function onNodeKey(e: KeyboardEvent, id: string): void {
     if (readOnly) return;
     if (e.key === 'Delete' || e.key === 'Backspace') {
@@ -165,11 +181,12 @@
     const dy = Math.max(30, Math.abs(y2 - y1) / 2);
     return `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`;
   }
-  /** "yes" / "no" for a condition's `== true` / `== false` edge, else the expression's start. */
+  /** "yes" / "no" for a condition/check's `== true` / `== false` edge, else the expression's start. */
   function pill(source: WorkflowNode | undefined, c: string): string {
     const t = c.replace(/\s+/g, ' ').trim();
-    if (source?.kind === 'condition' && /^(output\.)?result == true$/.test(t)) return 'yes';
-    if (source?.kind === 'condition' && /^(output\.)?result == false$/.test(t)) return 'no';
+    const isBranch = source?.kind === 'condition' || source?.kind === 'check';
+    if (isBranch && /^(output\.)?result == true$/.test(t)) return 'yes';
+    if (isBranch && /^(output\.)?result == false$/.test(t)) return 'no';
     return t.length > 24 ? `${t.slice(0, 23)}…` : t;
   }
   function mid(s: string, t: string): { x: number; y: number } {
@@ -230,7 +247,7 @@
           style="inset-inline-start: {p.x}px; inset-block-start: {p.y}px;" data-testid="wf-node" data-node-id={n.id} data-kind={n.kind}>
           <button type="button" class="ec-main" aria-pressed={selectedId === n.id} aria-describedby="{hintId}-node"
             aria-label="{label(n)}: {nodeSummary(n, ctx)}{bad ? `. Problem: ${bad}` : ''}"
-            onclick={() => { onselect(n.id); onedgeselect(null); }} onkeydown={(e) => onNodeKey(e, n.id)}>
+            onclick={() => { onselect(n.id); onedgeselect(null); }} oncontextmenu={(e) => nodeContextMenu(e, n)} onkeydown={(e) => onNodeKey(e, n.id)}>
             <span class="ec-tile"><Icon name={nodeIcon(n.kind)} size={14} /></span>
             <span class="ec-text" dir="auto">
               <span class="ec-name">{label(n)}</span>

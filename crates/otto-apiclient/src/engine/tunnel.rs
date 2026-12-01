@@ -10,17 +10,123 @@ use super::*;
 /// DB Explorer's tunnel cache (`otto-dbviewer`).
 pub(crate) const TUNNEL_IDLE_TTL: Duration = Duration::from_secs(600);
 
-pub(crate) struct CachedTunnel {
-    tunnel: Arc<SshTunnel>,
+/// Minimal handle contract so the single-flight pool and lease lifetime rules
+/// can be unit-tested deterministically without spawning `ssh`.
+pub(crate) trait TunnelHandle: Send + Sync + 'static {
+    fn is_alive(&self) -> bool;
+}
+
+impl TunnelHandle for SshTunnel {
+    fn is_alive(&self) -> bool {
+        SshTunnel::is_alive(self)
+    }
+}
+
+pub(crate) struct CachedTunnel<T = SshTunnel> {
+    tunnel: Arc<T>,
     last_used: Instant,
 }
 
+/// A leased SOCKS5 proxy URL paired with a strong reference to its backing
+/// [`SshTunnel`]. Holding this across `build_and_send_with` guarantees that
+/// cache eviction or replacement cannot kill the `ssh -D` child while an
+/// outbound request is actively using its local port.
+#[derive(Clone)]
+pub struct LeasedSocksProxy {
+    url: String,
+    _tunnel: Arc<SshTunnel>,
+}
+
+impl LeasedSocksProxy {
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn tunnel(&self) -> &Arc<SshTunnel> {
+        &self._tunnel
+    }
+}
+
+/// Per-bastion single-flight tunnel cache. Concurrent callers for the same
+/// bastion serialize via [`otto_core::keyed_lock::KeyedLocks`] so only one
+/// `ssh -D` child is opened; every caller receives a cloned `Arc<T>` lease that
+/// keeps the tunnel alive even if the cache later evicts it.
+pub(crate) struct SingleFlightTunnelCache<T = SshTunnel> {
+    entries: StdMutex<HashMap<String, CachedTunnel<T>>>,
+    gates: otto_core::keyed_lock::KeyedLocks<String>,
+    idle_ttl: Duration,
+}
+
+impl<T: TunnelHandle> SingleFlightTunnelCache<T> {
+    pub(crate) fn new(idle_ttl: Duration) -> Self {
+        Self {
+            entries: StdMutex::new(HashMap::new()),
+            gates: otto_core::keyed_lock::KeyedLocks::new(),
+            idle_ttl,
+        }
+    }
+
+    fn reap_locked(&self, entries: &mut HashMap<String, CachedTunnel<T>>) {
+        let ttl = self.idle_ttl;
+        entries.retain(|_, c| c.last_used.elapsed() < ttl && c.tunnel.is_alive());
+    }
+
+    pub(crate) fn reap_idle(&self) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        self.reap_locked(&mut entries);
+    }
+
+    pub(crate) async fn get_or_open<F, Fut>(&self, key: String, opener: F) -> Result<Arc<T>, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, String>>,
+    {
+        // Fast path: live cached tunnel. Never hold the std mutex across `.await`.
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            self.reap_locked(&mut entries);
+            if let Some(c) = entries.get_mut(&key) {
+                c.last_used = Instant::now();
+                return Ok(Arc::clone(&c.tunnel));
+            }
+        }
+
+        // Single-flight per bastion key: concurrent misses share one open.
+        let _guard = self.gates.lock(&key).await;
+
+        // Re-check after acquiring the gate: an earlier waiter may have
+        // populated the entry while we waited.
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            self.reap_locked(&mut entries);
+            if let Some(c) = entries.get_mut(&key) {
+                c.last_used = Instant::now();
+                return Ok(Arc::clone(&c.tunnel));
+            }
+        }
+
+        let tunnel = Arc::new(opener().await?);
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.insert(
+                key,
+                CachedTunnel {
+                    tunnel: Arc::clone(&tunnel),
+                    last_used: Instant::now(),
+                },
+            );
+        }
+        Ok(tunnel)
+    }
+}
+
 /// Daemon-global cache of live SOCKS5 tunnels, keyed by the bastion identity
-/// (`host|port|user|identity`) so distinct requests through the same bastion
-/// share one `ssh` process. The child is killed on `Drop` once evicted.
-pub(crate) fn tunnel_cache() -> &'static StdMutex<HashMap<String, CachedTunnel>> {
-    static C: OnceLock<StdMutex<HashMap<String, CachedTunnel>>> = OnceLock::new();
-    C.get_or_init(|| StdMutex::new(HashMap::new()))
+/// (`host|port|user|identity|proxy_jump`) so distinct requests through the same
+/// bastion share one `ssh` process. Leases keep the `Arc<SshTunnel>` alive
+/// across active requests even if evicted.
+pub(crate) fn tunnel_cache() -> &'static SingleFlightTunnelCache<SshTunnel> {
+    static C: OnceLock<SingleFlightTunnelCache<SshTunnel>> = OnceLock::new();
+    C.get_or_init(|| SingleFlightTunnelCache::new(TUNNEL_IDLE_TTL))
 }
 
 /// Build an [`SshTunnelConfig`] from an `ssh`-kind connection's params. The
@@ -94,8 +200,7 @@ fn tunnel_cache_key(cfg: &SshTunnelConfig) -> String {
 /// Sweep idle or dead SOCKS5 tunnels out of the cache so `ssh -D` children
 /// don't live forever after the last request.
 fn reap_idle_tunnels() {
-    let mut cache = tunnel_cache().lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|_, c| c.last_used.elapsed() < TUNNEL_IDLE_TTL && c.tunnel.is_alive());
+    tunnel_cache().reap_idle();
 }
 
 /// Ensure a single daemon-wide background reaper periodically sweeps idle
@@ -114,53 +219,37 @@ fn ensure_tunnel_reaper() {
     });
 }
 
-/// Open (or reuse) a cached SOCKS5 tunnel for `cfg` and return its proxy URL
-/// (`socks5h://127.0.0.1:<port>`). Dead/idle entries are evicted on access
-/// and periodically by the background reaper.
-pub(crate) async fn socks_proxy_url(cfg: &SshTunnelConfig) -> Result<String, String> {
+/// Open (or reuse) a cached SOCKS5 tunnel for `cfg` with single-flight
+/// initialization per bastion key and return a leased [`LeasedSocksProxy`] that
+/// keeps the `Arc<SshTunnel>` alive while the caller uses its port.
+pub(crate) async fn socks_proxy_lease(cfg: &SshTunnelConfig) -> Result<LeasedSocksProxy, String> {
     ensure_tunnel_reaper();
     let key = tunnel_cache_key(cfg);
-    // Fast path: a live cached tunnel. Evict idle/dead entries while we hold the
-    // lock. The lock is never held across an await.
-    {
-        let mut cache = tunnel_cache().lock().unwrap_or_else(|e| e.into_inner());
-        cache.retain(|_, c| c.last_used.elapsed() < TUNNEL_IDLE_TTL && c.tunnel.is_alive());
-        if let Some(c) = cache.get_mut(&key) {
-            c.last_used = Instant::now();
-            return Ok(format!("socks5h://127.0.0.1:{}", c.tunnel.local_port()));
-        }
-    }
-    // Slow path: open a fresh tunnel (blocks until the local SOCKS port is up),
-    // then cache it. A concurrent opener racing us just replaces the entry; the
-    // loser's tunnel drops (and its `ssh` child is killed) when overwritten.
-    let tunnel = SshTunnel::open_socks(cfg)
-        .await
-        .map_err(|e| format!("SSH tunnel failed: {e}"))?;
-    let port = tunnel.local_port();
-    let tunnel = Arc::new(tunnel);
-    {
-        let mut cache = tunnel_cache().lock().unwrap_or_else(|e| e.into_inner());
-        cache.insert(
-            key,
-            CachedTunnel {
-                tunnel,
-                last_used: Instant::now(),
-            },
-        );
-    }
-    Ok(format!("socks5h://127.0.0.1:{port}"))
+    let cfg = cfg.clone();
+    let tunnel = tunnel_cache()
+        .get_or_open(key, move || async move {
+            SshTunnel::open_socks(&cfg)
+                .await
+                .map_err(|e| format!("SSH tunnel failed: {e}"))
+        })
+        .await?;
+    let url = format!("socks5h://127.0.0.1:{}", tunnel.local_port());
+    Ok(LeasedSocksProxy {
+        url,
+        _tunnel: tunnel,
+    })
 }
 
-/// Resolve the SOCKS5 proxy URL for a request that opts into an SSH tunnel via
-/// `ssh_connection_id`. `Ok(None)` when no tunnel is requested. The referenced
-/// connection must be an `ssh`-kind profile visible to `wid` (workspace-scoped
-/// or a global profile). Errors are human-readable (surfaced as a 502).
-pub async fn resolve_socks_proxy(
+/// Resolve a leased SOCKS5 proxy for a request that opts into an SSH tunnel via
+/// `ssh_connection_id`. `Ok(None)` when no tunnel is requested. The caller
+/// should hold the returned [`LeasedSocksProxy`] across the outbound send so
+/// cache eviction can never kill the `ssh -D` process mid-request.
+pub async fn resolve_socks_proxy_leased(
     ctx: &dyn ApiClientCtx,
     wid: &Id,
     ssh_connection_id: Option<&Id>,
     actor: &Id,
-) -> Result<Option<String>, String> {
+) -> Result<Option<LeasedSocksProxy>, String> {
     let Some(conn_id) = ssh_connection_id else {
         return Ok(None);
     };
@@ -179,7 +268,22 @@ pub async fn resolve_socks_proxy(
         }
     }
     let cfg = ssh_config_from_conn(&conn)?;
-    Ok(Some(socks_proxy_url(&cfg).await?))
+    Ok(Some(socks_proxy_lease(&cfg).await?))
+}
+
+/// Resolve the SOCKS5 proxy URL for a request that opts into an SSH tunnel via
+/// `ssh_connection_id`. `Ok(None)` when no tunnel is requested.
+pub async fn resolve_socks_proxy(
+    ctx: &dyn ApiClientCtx,
+    wid: &Id,
+    ssh_connection_id: Option<&Id>,
+    actor: &Id,
+) -> Result<Option<String>, String> {
+    Ok(
+        resolve_socks_proxy_leased(ctx, wid, ssh_connection_id, actor)
+            .await?
+            .map(|lease| lease.url),
+    )
 }
 
 #[cfg(test)]
@@ -225,5 +329,100 @@ mod tests {
         assert_eq!(cfg1.proxy_jump.as_deref(), Some("edge@jump.example:22"));
         assert_eq!(cfg2.proxy_jump, None);
         assert_ne!(tunnel_cache_key(&cfg1), tunnel_cache_key(&cfg2));
+    }
+
+    struct FakeTunnel {
+        port: u16,
+        alive: std::sync::atomic::AtomicBool,
+        dropped: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl TunnelHandle for FakeTunnel {
+        fn is_alive(&self) -> bool {
+            self.alive.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for FakeTunnel {
+        fn drop(&mut self) {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_opens_share_one_single_flight_tunnel() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let cache = Arc::new(SingleFlightTunnelCache::<FakeTunnel>::new(
+            Duration::from_secs(60),
+        ));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let cache = Arc::clone(&cache);
+            let opens = Arc::clone(&opens);
+            let dropped = Arc::clone(&dropped);
+            tasks.push(tokio::spawn(async move {
+                cache
+                    .get_or_open("bastion|22|ops||".into(), || async move {
+                        let n = opens.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        Ok(FakeTunnel {
+                            port: 40_000 + n as u16,
+                            alive: AtomicBool::new(true),
+                            dropped,
+                        })
+                    })
+                    .await
+                    .unwrap()
+            }));
+        }
+
+        let mut ports = Vec::new();
+        for t in tasks {
+            ports.push(t.await.unwrap().port);
+        }
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            1,
+            "concurrent misses for the same bastion must invoke opener once"
+        );
+        assert!(ports.iter().all(|&p| p == 40_000));
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn eviction_does_not_drop_actively_leased_tunnel() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let cache = SingleFlightTunnelCache::<FakeTunnel>::new(Duration::from_millis(15));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let lease = cache
+            .get_or_open("bastion|22|ops||".into(), || async {
+                Ok(FakeTunnel {
+                    port: 41_234,
+                    alive: AtomicBool::new(true),
+                    dropped: Arc::clone(&dropped),
+                })
+            })
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cache.reap_idle();
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            0,
+            "evicting from cache while a request holds its lease must NOT drop the tunnel"
+        );
+        drop(lease);
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "tunnel drops once the last active lease finishes"
+        );
     }
 }

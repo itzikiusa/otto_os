@@ -158,6 +158,18 @@
   });
   const tabIndex = $derived(tabStop ? flat.findIndex((n) => n.entry.path === tabStop) : -1);
 
+  let lastRevealSeq = 0;
+  $effect(() => {
+    const req = vault.revealRequest;
+    if (!req || req.seq === lastRevealSeq) return;
+    lastRevealSeq = req.seq;
+    if (flat.some((n) => n.entry.path === req.path)) {
+      focusPath = req.path;
+      scrollVer++;
+      void tick().then(() => treeEl?.querySelector<HTMLElement>(`[data-path="${CSS.escape(req.path)}"]`)?.focus());
+    }
+  });
+
   function focusRow(i: number): void {
     const n = flat[Math.max(0, Math.min(flat.length - 1, i))];
     if (!n) return;

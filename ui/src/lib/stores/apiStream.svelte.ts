@@ -1,6 +1,12 @@
-// Streaming API-client transport store. Manages one live connection (SSE or
-// WebSocket) bridged through the daemon's `/ws/api-client/stream` relay, and
-// accumulates the events/messages for the response console.
+// Streaming API-client transport store. Manages per-tab live connections (SSE
+// or WebSocket) bridged through the daemon's `/ws/api-client/stream` relay,
+// keyed by `tabId` (bounded to MAX_OPEN_STREAMS concurrent open streams).
+//
+// Switching request tabs keeps a background tab's stream connected and its
+// event log accumulating; the active tab's composer and console only ever
+// address the active tab's own slot. A tab's stream is torn down only on
+// explicit Disconnect, tab close (`closeTab` / `reconcileTabs`), workspace
+// switch, or eviction when opening more than MAX_OPEN_STREAMS live streams.
 
 import { baseUrl, getToken, WS_BEARER_SUBPROTOCOL } from '../api/client';
 import type { ExecuteApiReq } from '../api/types';
@@ -8,6 +14,9 @@ import { confirmNewHost } from './apiClient.svelte';
 
 export type StreamStatus = 'idle' | 'connecting' | 'open' | 'closed' | 'error';
 export type StreamItemKind = 'open' | 'event' | 'message' | 'error' | 'closed';
+
+/** Maximum number of simultaneously open/connecting streams across tabs. */
+export const MAX_OPEN_STREAMS = 4;
 
 export interface StreamItem {
   t: number;
@@ -32,46 +41,144 @@ interface DaemonMsg {
   message?: string;
 }
 
-class ApiStreamStore {
-  status: StreamStatus = $state('idle');
-  /** The console's messages, oldest first — a snapshot of the ring, replaced
-   *  (never mutated) at most once per animation frame. */
-  items: StreamItem[] = $state.raw([]);
-  error = $state('');
-  dropped = $state(0);
-  workspaceId = $state('');
-  tabId = $state<string | undefined>();
-  mode: 'sse' | 'websocket' = $state('sse');
+interface LastConnect {
+  workspaceId: string;
+  tabId?: string;
+  kind: 'sse' | 'websocket';
+  request: ExecuteApiReq;
+}
 
-  private ws: WebSocket | null = null;
+interface StreamSlot {
+  workspaceId: string;
+  tabId: string;
+  mode: 'sse' | 'websocket';
+  status: StreamStatus;
+  items: StreamItem[];
+  error: string;
+  dropped: number;
+  ws: WebSocket | null;
   // Plain ring (not reactive): live entries are ring[head..]. A 1,000/s stream
-  // used to copy + re-sum the whole 1,000-entry array and flush reactivity per
-  // message; now a message is O(1) and the view updates once per frame.
-  private ring: StreamItem[] = [];
-  private head = 0;
-  private bytes = 0;
-  private pendingDrops = 0;
-  private flushQueued = false;
-  /** The last `connect` call — replayed once with `confirm_new_host` when the
-   *  daemon refuses to send a stored secret to an unbound host and the person
-   *  confirms. */
-  private last: { workspaceId: string; tabId?: string; kind: 'sse' | 'websocket'; request: ExecuteApiReq } | null = null;
+  // stays O(1) per message and flushes its snapshot at most once per frame.
+  ring: StreamItem[];
+  head: number;
+  bytes: number;
+  pendingDrops: number;
+  flushQueued: boolean;
+  openedAt: number;
+  last: LastConnect | null;
+}
 
-  get active(): boolean {
-    return this.status === 'connecting' || this.status === 'open';
+const DEFAULT_TAB = '__default__';
+const EMPTY_ITEMS: StreamItem[] = [];
+
+function isSlotActive(slot: StreamSlot | undefined): boolean {
+  return slot?.status === 'connecting' || slot?.status === 'open';
+}
+
+class ApiStreamStore {
+  private rev = $state(0);
+  private currentWorkspaceId = $state('');
+  private currentKey = $state<string>(DEFAULT_TAB);
+  private activeTabId = $state<string | undefined>(undefined);
+  private slots = new Map<string, StreamSlot>();
+  private openSeq = 0;
+
+  private touch(): void {
+    this.rev++;
   }
 
-  /** Open a streaming connection of the given kind. */
+  private get currentSlot(): StreamSlot | undefined {
+    void this.rev;
+    return this.slots.get(this.currentKey);
+  }
+
+  get status(): StreamStatus {
+    return this.currentSlot?.status ?? 'idle';
+  }
+  /** The active tab's console messages, oldest first — replaced at most once per animation frame. */
+  get items(): StreamItem[] {
+    return this.currentSlot?.items ?? EMPTY_ITEMS;
+  }
+  get error(): string {
+    return this.currentSlot?.error ?? '';
+  }
+  get dropped(): number {
+    return this.currentSlot?.dropped ?? 0;
+  }
+  get workspaceId(): string {
+    return this.currentSlot?.workspaceId ?? this.currentWorkspaceId;
+  }
+  get tabId(): string | undefined {
+    void this.rev;
+    const slot = this.slots.get(this.currentKey);
+    if (slot) return slot.tabId === DEFAULT_TAB ? undefined : slot.tabId;
+    return this.activeTabId;
+  }
+  get mode(): 'sse' | 'websocket' {
+    return this.currentSlot?.mode ?? 'sse';
+  }
+  get active(): boolean {
+    const s = this.status;
+    return s === 'connecting' || s === 'open';
+  }
+  /** Number of currently connecting or open streams across all tabs. */
+  get openCount(): number {
+    void this.rev;
+    let n = 0;
+    for (const s of this.slots.values()) if (isSlotActive(s)) n++;
+    return n;
+  }
+
+  /** Status of a specific tab's stream (for tab-bar live indicators). */
+  statusFor(tabId: string | null | undefined): StreamStatus {
+    void this.rev;
+    if (!tabId) return 'idle';
+    return this.slots.get(tabId)?.status ?? 'idle';
+  }
+
+  /** True when `tabId` has a connecting or open stream. */
+  isActiveTab(tabId: string | null | undefined): boolean {
+    const s = this.statusFor(tabId);
+    return s === 'connecting' || s === 'open';
+  }
+
+  /** Open a streaming connection for `tabId` (or the default slot when omitted). */
   connect(workspaceId: string, kind: 'sse' | 'websocket', request: ExecuteApiReq, tabId?: string): void {
-    this.disconnect();
-    this.reset();
-    this.workspaceId = workspaceId;
-    this.tabId = tabId;
-    this.error = '';
-    this.mode = kind;
-    this.status = 'connecting';
-    const last = { workspaceId, tabId, kind, request };
-    this.last = last;
+    if (this.currentWorkspaceId && this.currentWorkspaceId !== workspaceId) {
+      this.closeAllSlots();
+    }
+    this.currentWorkspaceId = workspaceId;
+    const key = tabId ?? DEFAULT_TAB;
+    this.activeTabId = tabId;
+    this.currentKey = key;
+
+    // Tear down any previous socket owned by this same tab first.
+    const prev = this.slots.get(key);
+    if (prev) this.closeSocket(prev);
+
+    // Enforce bounded concurrency (max MAX_OPEN_STREAMS live streams).
+    this.evictOldestActiveIfFull(key);
+
+    const last: LastConnect = { workspaceId, tabId, kind, request };
+    const slot: StreamSlot = {
+      workspaceId,
+      tabId: key,
+      mode: kind,
+      status: 'connecting',
+      items: [],
+      error: '',
+      dropped: 0,
+      ws: null,
+      ring: [],
+      head: 0,
+      bytes: 0,
+      pendingDrops: 0,
+      flushQueued: false,
+      openedAt: ++this.openSeq,
+      last,
+    };
+    this.slots.set(key, slot);
+    this.touch();
 
     let wsUrl: string;
     try {
@@ -79,7 +186,7 @@ class ApiStreamStore {
       const proto = base.protocol === 'https:' ? 'wss:' : 'ws:';
       wsUrl = `${proto}//${base.host}/ws/api-client/stream?workspace_id=${encodeURIComponent(workspaceId)}`;
     } catch {
-      this.fail('Invalid daemon base URL');
+      this.fail(slot, 'Invalid daemon base URL');
       return;
     }
 
@@ -89,13 +196,13 @@ class ApiStreamStore {
       const token = getToken();
       sock = token ? new WebSocket(wsUrl, [WS_BEARER_SUBPROTOCOL, token]) : new WebSocket(wsUrl);
     } catch {
-      this.fail('Couldn’t open the relay socket');
+      this.fail(slot, 'Couldn’t open the relay socket');
       return;
     }
-    this.ws = sock;
+    slot.ws = sock;
 
     sock.onopen = () => {
-      if (this.ws !== sock) return;
+      if (slot.ws !== sock || this.slots.get(key) !== slot) return;
       sock.send(
         JSON.stringify({
           action: 'open',
@@ -105,153 +212,229 @@ class ApiStreamStore {
       );
     };
     sock.onmessage = (e) => {
-      if (this.ws !== sock) return;
+      if (slot.ws !== sock || this.slots.get(key) !== slot) return;
       let msg: DaemonMsg;
       try {
         msg = JSON.parse(typeof e.data === 'string' ? e.data : '');
       } catch {
         return;
       }
-      this.handle(msg);
+      this.handle(slot, msg);
     };
-    sock.onerror = () => { if (this.ws === sock) this.fail('Relay connection error'); };
+    sock.onerror = () => {
+      if (slot.ws === sock && this.slots.get(key) === slot) this.fail(slot, 'Relay connection error');
+    };
     sock.onclose = () => {
-      if (this.ws !== sock) return;
-      if (this.status !== 'error' && this.active) this.status = 'closed';
-      this.ws = null;
+      if (slot.ws !== sock || this.slots.get(key) !== slot) return;
+      if (slot.status !== 'error' && isSlotActive(slot)) {
+        slot.status = 'closed';
+        this.touch();
+      }
+      slot.ws = null;
     };
   }
 
-  /** Send a message to the upstream (WebSocket only). */
-  send(data: string): void {
-    if (this.ws && this.status === 'open') {
-      this.ws.send(JSON.stringify({ action: 'send', data }));
+  /** Send a message to the upstream (WebSocket only, scoped to the active or given tab). */
+  send(data: string, tabId?: string): void {
+    const slot = this.slots.get(tabId ?? this.currentKey);
+    if (slot?.ws && slot.status === 'open') {
+      slot.ws.send(JSON.stringify({ action: 'send', data }));
     }
   }
 
-  disconnect(): void {
-    this.last = null;
-    if (this.ws) {
-      const socket = this.ws;
-      this.ws = null;
-      try {
-        socket.send(JSON.stringify({ action: 'close' }));
-      } catch {
-        /* ignore */
-      }
-      try {
-        socket.close();
-      } catch {
-        /* ignore */
-      }
-      this.ws = null;
+  /** Explicitly disconnect one tab's stream (default: active tab). */
+  disconnect(tabId?: string): void {
+    const slot = this.slots.get(tabId ?? this.currentKey);
+    if (!slot) return;
+    slot.last = null;
+    this.closeSocket(slot);
+    if (isSlotActive(slot)) {
+      slot.status = 'closed';
+      this.touch();
     }
-    if (this.active) this.status = 'closed';
   }
 
-  /** One relay belongs to one editor tab. Leaving it cannot make another
-   * request's message composer send to the old upstream. */
+  /** Focus `tabId`'s stream without closing other tabs in the same workspace.
+   *  Switching to a different workspace tears down all previous streams. */
   retainOwner(workspaceId: string | null, tabId: string | undefined): void {
-    if (!this.workspaceId || (this.workspaceId === workspaceId && this.tabId === tabId)) return;
-    this.disconnect();
-    this.reset();
-    this.workspaceId = '';
-    this.tabId = undefined;
-    this.status = 'idle';
-    this.error = '';
+    const nextWs = workspaceId ?? '';
+    if (this.currentWorkspaceId && this.currentWorkspaceId !== nextWs) {
+      this.closeAllSlots();
+    }
+    this.currentWorkspaceId = nextWs;
+    this.activeTabId = tabId;
+    this.currentKey = tabId ?? DEFAULT_TAB;
+    this.touch();
   }
 
-  clear(): void {
-    this.reset();
+  /** Synchronize open tabs with the store: switch active focus, tear down
+   *  streams belonging to closed tabs, and reset everything on workspace swap. */
+  reconcileTabs(
+    workspaceId: string | null,
+    openTabIds: readonly (string | undefined)[],
+    activeTabId: string | undefined,
+  ): void {
+    this.retainOwner(workspaceId, activeTabId);
+    const open = new Set(openTabIds.filter((id): id is string => Boolean(id)));
+    for (const key of [...this.slots.keys()]) {
+      if (key !== DEFAULT_TAB && !open.has(key)) {
+        this.closeTab(key);
+      }
+    }
   }
 
-  private reset(): void {
-    this.ring = [];
-    this.head = 0;
-    this.bytes = 0;
-    this.pendingDrops = 0;
-    this.items = [];
-    this.dropped = 0;
+  /** Tear down and remove a closed tab's stream and buffered messages. */
+  closeTab(tabId: string | null | undefined): void {
+    if (!tabId) return;
+    const slot = this.slots.get(tabId);
+    if (!slot) return;
+    slot.last = null;
+    this.closeSocket(slot);
+    this.slots.delete(tabId);
+    this.touch();
   }
 
-  private fail(msg: string): void {
-    this.status = 'error';
-    this.error = msg;
-    this.push({ kind: 'error', data: msg });
+  /** Clear the buffered messages of the active (or specified) tab's console. */
+  clear(tabId?: string): void {
+    const slot = this.slots.get(tabId ?? this.currentKey);
+    if (!slot) return;
+    this.resetSlot(slot);
+    this.touch();
   }
 
-  private async offerNewHostConfirm(
-    last: { workspaceId: string; tabId?: string; kind: 'sse' | 'websocket'; request: ExecuteApiReq },
-    message: string,
-  ): Promise<void> {
+  private closeSocket(slot: StreamSlot): void {
+    const socket = slot.ws;
+    if (!socket) return;
+    slot.ws = null;
+    try {
+      socket.send(JSON.stringify({ action: 'close' }));
+    } catch {
+      /* ignore */
+    }
+    try {
+      socket.close();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private closeAllSlots(): void {
+    for (const slot of this.slots.values()) {
+      slot.last = null;
+      this.closeSocket(slot);
+    }
+    this.slots.clear();
+  }
+
+  private evictOldestActiveIfFull(excludeKey: string): void {
+    const actives: StreamSlot[] = [];
+    for (const [k, s] of this.slots) {
+      if (k !== excludeKey && isSlotActive(s)) actives.push(s);
+    }
+    if (actives.length < MAX_OPEN_STREAMS) return;
+    actives.sort((a, b) => a.openedAt - b.openedAt);
+    const excess = actives.length - MAX_OPEN_STREAMS + 1;
+    for (let i = 0; i < excess; i++) {
+      const victim = actives[i];
+      victim.last = null;
+      this.closeSocket(victim);
+      victim.status = 'closed';
+      this.push(victim, {
+        kind: 'closed',
+        data: `Disconnected (limit of ${MAX_OPEN_STREAMS} concurrent streams reached)`,
+      });
+    }
+  }
+
+  private resetSlot(slot: StreamSlot): void {
+    slot.ring = [];
+    slot.head = 0;
+    slot.bytes = 0;
+    slot.pendingDrops = 0;
+    slot.items = [];
+    slot.dropped = 0;
+  }
+
+  private fail(slot: StreamSlot, msg: string): void {
+    slot.status = 'error';
+    slot.error = msg;
+    this.push(slot, { kind: 'error', data: msg });
+    this.touch();
+  }
+
+  private async offerNewHostConfirm(slot: StreamSlot, last: LastConnect, message: string): Promise<void> {
     const host = /host '([^']*)'/.exec(message)?.[1] ?? '';
     if (!(await confirmNewHost(host))) return;
-    // The person started (or stopped) another stream meanwhile — don't revive this one.
-    if (this.last !== last) return;
+    // The person started, stopped, or closed this tab's stream meanwhile — don't revive it.
+    if (this.slots.get(slot.tabId) !== slot || slot.last !== last) return;
     this.connect(last.workspaceId, last.kind, { ...last.request, confirm_new_host: true }, last.tabId);
   }
 
-  private push(item: Omit<StreamItem, 't'>): void {
+  private push(slot: StreamSlot, item: Omit<StreamItem, 't'>): void {
     const entry: StreamItem = { t: Date.now(), ...item, data: item.data.slice(0, 64 * 1024) };
-    this.ring.push(entry);
-    this.bytes += entry.data.length;
-    while (this.ring.length - this.head > 1 && (this.ring.length - this.head > 1000 || this.bytes > 4 * 1024 * 1024)) {
-      this.bytes -= this.ring[this.head].data.length;
-      this.head++;
-      this.pendingDrops++;
+    slot.ring.push(entry);
+    slot.bytes += entry.data.length;
+    while (slot.ring.length - slot.head > 1 && (slot.ring.length - slot.head > 1000 || slot.bytes > 4 * 1024 * 1024)) {
+      slot.bytes -= slot.ring[slot.head].data.length;
+      slot.head++;
+      slot.pendingDrops++;
     }
     // Compact once the dead prefix dominates (amortised O(1) per message).
-    if (this.head > 1024 && this.head * 2 > this.ring.length) {
-      this.ring = this.ring.slice(this.head);
-      this.head = 0;
+    if (slot.head > 1024 && slot.head * 2 > slot.ring.length) {
+      slot.ring = slot.ring.slice(slot.head);
+      slot.head = 0;
     }
-    this.scheduleFlush();
+    this.scheduleFlush(slot);
   }
 
-  private scheduleFlush(): void {
+  private scheduleFlush(slot: StreamSlot): void {
     if (typeof requestAnimationFrame !== 'function') {
-      this.flush();
+      this.flush(slot);
       return;
     }
-    if (this.flushQueued) return;
-    this.flushQueued = true;
+    if (slot.flushQueued) return;
+    slot.flushQueued = true;
     requestAnimationFrame(() => {
-      this.flushQueued = false;
-      this.flush();
+      slot.flushQueued = false;
+      if (this.slots.get(slot.tabId) === slot) this.flush(slot);
     });
   }
 
-  private flush(): void {
-    this.items = this.ring.slice(this.head);
-    if (this.pendingDrops) {
-      this.dropped += this.pendingDrops;
-      this.pendingDrops = 0;
+  private flush(slot: StreamSlot): void {
+    slot.items = slot.ring.slice(slot.head);
+    if (slot.pendingDrops) {
+      slot.dropped += slot.pendingDrops;
+      slot.pendingDrops = 0;
     }
+    this.touch();
   }
 
-  private handle(msg: DaemonMsg): void {
+  private handle(slot: StreamSlot, msg: DaemonMsg): void {
     switch (msg.type) {
       case 'open':
-        this.status = 'open';
-        this.push({ kind: 'open', data: msg.detail ?? 'connected' });
+        slot.status = 'open';
+        this.push(slot, { kind: 'open', data: msg.detail ?? 'connected' });
+        this.touch();
         break;
       case 'event':
-        this.push({ kind: 'event', event: msg.event, data: msg.data ?? '', id: msg.id });
+        this.push(slot, { kind: 'event', event: msg.event, data: msg.data ?? '', id: msg.id });
         break;
       case 'message':
-        this.push({ kind: 'message', dir: msg.dir, data: msg.data ?? '', binary: msg.binary });
+        this.push(slot, { kind: 'message', dir: msg.dir, data: msg.data ?? '', binary: msg.binary });
         break;
       case 'error':
-        this.error = msg.message ?? 'error';
-        this.status = 'error';
-        this.push({ kind: 'error', data: msg.message ?? 'error' });
-        if (this.error.includes('needs_confirm=new_host') && this.last && !this.last.request.confirm_new_host) {
-          void this.offerNewHostConfirm(this.last, this.error);
+        slot.error = msg.message ?? 'error';
+        slot.status = 'error';
+        this.push(slot, { kind: 'error', data: msg.message ?? 'error' });
+        this.touch();
+        if (slot.error.includes('needs_confirm=new_host') && slot.last && !slot.last.request.confirm_new_host) {
+          void this.offerNewHostConfirm(slot, slot.last, slot.error);
         }
         break;
       case 'closed':
-        if (this.status !== 'error') this.status = 'closed';
-        this.push({ kind: 'closed', data: msg.detail ?? 'closed' });
+        if (slot.status !== 'error') slot.status = 'closed';
+        this.push(slot, { kind: 'closed', data: msg.detail ?? 'closed' });
+        this.touch();
         break;
     }
   }

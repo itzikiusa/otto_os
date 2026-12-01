@@ -47,7 +47,7 @@
   import { threadOrigin } from './threadOrigins';
   import { personalAgentName } from '../../lib/personalAgentBadges';
   import { threads, type ThreadsLayoutMode } from './threadsStore.svelte';
-  import { initialThreadId } from './threadNav.svelte';
+  import { initialThreadId, openAdjacentThread } from './threadNav.svelte';
 
   let centerWidth = $state(1000);
   let roomSessionId = $state<string | null>(null);
@@ -118,16 +118,13 @@
   // …and every workspace's terminal threads, whatever the sidebar toggle says.
   onMount(() => {
     ws.otherWsWanted++;
-    void ws.refreshOtherSessions();
+    if (!ws.otherWsFresh()) void ws.refreshOtherSessions();
     return () => void ws.otherWsWanted--;
   });
   $effect(() => {
-    for (const wid of new Set([ws.currentId, ws.scratch ? SCRATCH_WORKSPACE_ID : null])) {
-      if (wid) untrack(() => runtimeThreads.load(wid)).catch(() => {});
-    }
-    // …and the user's threads of every other workspace (one started on the
-    // phone lands in whatever workspace the phone had open).
-    untrack(() => runtimeThreads.loadAll()).catch(() => {});
+    const wids = [ws.currentId, ws.scratch ? SCRATCH_WORKSPACE_ID : null].filter((w): w is string => !!w);
+    // Single-flight cross-workspace fetch with short freshness TTL (avoids quadruple mount storm).
+    untrack(() => runtimeThreads.loadAll({ ttlMs: 10_000, workspaces: wids })).catch(() => {});
   });
 
   // Like T3, no status bar while Threads is open (the list's status words
@@ -230,20 +227,73 @@
     });
   });
 
-  // ⌘T (and its browser-tab alias ⌃⇧T) starts a thread here, not the
-  // terminal New session sheet; an open dialog keeps the chord.
+  function cycleThreadsOrPanes(dir: 1 | -1): void {
+    if (threads.paneIds.length > 1) {
+      const idx = threads.focusedSessionId ? threads.paneIds.indexOf(threads.focusedSessionId) : -1;
+      const next = threads.paneIds[(idx + dir + threads.paneIds.length) % threads.paneIds.length];
+      if (next) threads.focusPane(next);
+      return;
+    }
+    openAdjacentThread(dir);
+  }
+
+  // Page-scoped chords: ⌘T new thread, ⌘W close focused pane in Split/Grid,
+  // ⌘D split / open beside, ⌃Tab / ⌃⇧Tab / ⌘[ / ⌘] cycle panes or threads.
   $effect(() => {
     const claim = (e: KeyboardEvent): boolean => {
-      if (router.module !== 'threads' || !(e.metaKey || e.ctrlKey) || e.shiftKey || ui.overlayOpen) return false;
-      if (e.key.toLowerCase() !== 't') return false;
-      e.preventDefault();
-      threads.startNewThread({ workspaceId: ws.currentId });
-      return true;
+      if (router.module !== 'threads' || ui.overlayOpen) return false;
+      if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') {
+        e.preventDefault();
+        cycleThreadsOrPanes(e.shiftKey ? -1 : 1);
+        return true;
+      }
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return false;
+      const k = e.key.toLowerCase();
+      if (k === 't') {
+        e.preventDefault();
+        threads.startNewThread({ workspaceId: ws.currentId });
+        return true;
+      }
+      if (k === 'w') {
+        if (threads.paneIds.length > 1 && threads.focusedSessionId) {
+          e.preventDefault();
+          threads.closePane(threads.focusedSessionId);
+          return true;
+        }
+        return false;
+      }
+      if (k === 'd') {
+        e.preventDefault();
+        const extra = liveThreadIds.find((id) => !threads.paneIds.includes(id));
+        if (extra && threads.paneIds.length < 4) threads.openBeside(extra);
+        else threads.setLayout('split', liveThreadIds);
+        return true;
+      }
+      if (e.key === '[' || e.key === ']') {
+        e.preventDefault();
+        cycleThreadsOrPanes(e.key === '[' ? -1 : 1);
+        return true;
+      }
+      return false;
     };
     keyContext.pageChords = claim;
     return () => {
       if (keyContext.pageChords === claim) keyContext.pageChords = null;
     };
+  });
+
+  // Page-level F2 (outside text inputs) renames the focused thread.
+  onMount(() => {
+    const onF2 = (e: KeyboardEvent): void => {
+      if (router.module !== 'threads' || ui.overlayOpen || e.key !== 'F2' || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      const el = document.activeElement as HTMLElement | null;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable || el.closest('.cm-editor, .xterm'))) return;
+      if (!focused) return;
+      e.preventDefault();
+      void renameFocusedThread();
+    };
+    window.addEventListener('keydown', onF2);
+    return () => window.removeEventListener('keydown', onF2);
   });
 
   // The new-thread stage is its own chunk: fetched while idle, so New thread opens at once.

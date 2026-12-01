@@ -29,8 +29,10 @@
     selection: GraphSelection;
     /** The pane's picked row (RefSidebar). */
     picked: string;
+    /** Active RefSidebar filter: auto-expand worktrees when matches exist. */
+    filtering?: boolean;
   }
-  let { stashes, worktrees, submodules, currentRepoPath, openWtBusy, actions, menus, selection, picked = $bindable() }: Props = $props();
+  let { stashes, worktrees, submodules, currentRepoPath, openWtBusy, actions, menus, selection, picked = $bindable(), filtering = false }: Props = $props();
 
   let stashesOpen = $state(false);
   let worktreesOpen = $state(false);
@@ -76,7 +78,7 @@
 <!-- WORKTREES — `git worktree list`; click opens as a git tab (never
      branch-switch). Right-click to remove/prune. Shows agent-created
      trees (swarm, Run-with-Otto, goal loops) too. -->
-<SideSection title="Worktrees" count={worktrees.length} bind:open={worktreesOpen}>
+<SideSection title="Worktrees" count={worktrees.length} bind:open={() => (filtering ? worktrees.length > 0 : worktreesOpen), (v) => { if (!filtering) worktreesOpen = v; }}>
   {#if worktrees.length === 0}
     <div class="dim ref-empty">No worktrees</div>
   {:else}

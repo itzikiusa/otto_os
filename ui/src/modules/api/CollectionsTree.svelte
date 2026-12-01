@@ -20,6 +20,13 @@
   import { toasts } from '../../lib/toast.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import type { ApiCollection, ApiRequestItem as ApiRequest } from '../../lib/api/types';
+  import {
+    buildMoveToMenuItems,
+    copySavedRequestCurl,
+    duplicateSavedRequest,
+    moveSavedRequest,
+    renameSavedRequest,
+  } from './requestActions';
 
   interface Props {
     /** The pane's views (Collections | Automations | History), its header. */
@@ -280,10 +287,71 @@
     const items: MenuItem[] = [
       { label: 'Open', icon: 'external', action: () => void openRequest(r) },
       ...(canEdit
+        ? [
+            { label: 'Rename…', icon: 'edit', action: () => void renameSavedRequest(r) },
+            { label: 'Duplicate', icon: 'copy', action: () => void duplicateSavedRequest(r, onopen) },
+            {
+              label: 'Move to…',
+              icon: 'folder',
+              children: buildMoveToMenuItems(r.collection_id ?? null, (colId) => {
+                void moveSavedRequest(r.id, colId);
+                if (colId) collapsed[colId] = false;
+              }),
+            },
+          ]
+        : []),
+      { label: 'Copy as cURL', icon: 'terminal', action: () => void copySavedRequestCurl(r) },
+      ...(canEdit
         ? [{ separator: true }, { label: 'Delete…', icon: 'trash', danger: true, action: () => void deleteRequest(r) }]
         : []),
     ];
     ctxMenu.show(e, items);
+  }
+
+  // ── Drag-and-drop requests into collections / Ungrouped ───────────────────
+  const DRAG_MIME = 'application/x-otto-api-req';
+  let draggedReqId = $state<string | null>(null);
+  let draggedFromCol = $state<string | null>(null);
+  let dropTarget = $state<string | null>(null);
+
+  function onReqDragStart(e: DragEvent, r: ApiRequest): void {
+    if (!canEdit) return;
+    draggedReqId = r.id;
+    draggedFromCol = r.collection_id ?? null;
+    e.dataTransfer?.setData(DRAG_MIME, r.id);
+    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+  }
+  function onReqDragEnd(): void {
+    draggedReqId = null;
+    draggedFromCol = null;
+    dropTarget = null;
+  }
+  function canDropOn(targetColId: string | null): boolean {
+    return canEdit && !!draggedReqId && draggedFromCol !== targetColId;
+  }
+  function onDropZoneOver(e: DragEvent, targetColId: string | null): void {
+    if (!canDropOn(targetColId)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    dropTarget = targetColId ?? '__ungrouped__';
+  }
+  function onDropZoneLeave(e: DragEvent, key: string): void {
+    const cur = e.currentTarget as HTMLElement | null;
+    const related = e.relatedTarget as Node | null;
+    if (cur && related && cur.contains(related)) return;
+    if (dropTarget === key) dropTarget = null;
+  }
+  function onDropZoneDrop(e: DragEvent, targetColId: string | null): void {
+    if (!canEdit) return;
+    const id = draggedReqId || e.dataTransfer?.getData(DRAG_MIME) || null;
+    const fromCol = draggedFromCol;
+    onReqDragEnd();
+    if (!id || fromCol === targetColId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void moveSavedRequest(id, targetColId);
+    if (targetColId) collapsed[targetColId] = false;
   }
 </script>
 
@@ -305,7 +373,17 @@
   error={isEmpty ? apiClient.requestsLoadError : null}
   onretry={() => void apiClient.loadAll()}
 >
-  <div class="tree-wrap" role="tree" aria-label="Collections" style:--request-row-height={`${ROW_H - 1}px`}>
+  <div
+    class="tree-wrap"
+    class:root-drop={dropTarget === '__ungrouped__'}
+    role="tree"
+    tabindex="-1"
+    aria-label="Collections"
+    style:--request-row-height={`${ROW_H - 1}px`}
+    ondragover={(e) => onDropZoneOver(e, null)}
+    ondragleave={(e) => onDropZoneLeave(e, '__ungrouped__')}
+    ondrop={(e) => onDropZoneDrop(e, null)}
+  >
     {#if isEmpty}
       <EmptyState
         icon="folder"
@@ -329,13 +407,15 @@
           {:else if item.kind === 'req'}
             {@render requestRow(item.r, item.depth)}
           {:else if item.kind === 'empty'}
-            <div class="vrow" role="none">
-              <button class="side-row-main empty-folder" data-side-row style:--side-depth={item.depth + 1} onclick={() => newRequestIn(item.col)}>
+            <div class="vrow" role="none" ondragover={(e) => onDropZoneOver(e, item.col.id)} ondragleave={(e) => onDropZoneLeave(e, item.col.id)} ondrop={(e) => onDropZoneDrop(e, item.col.id)}>
+              <button class="side-row-main empty-folder" class:drop-target={dropTarget === item.col.id} data-side-row style:--side-depth={item.depth + 1} onclick={() => newRequestIn(item.col)}>
                 Empty — add a request
               </button>
             </div>
           {:else}
-            <div class="vrow" role="none"><div class="side-section-head ungrouped"><span class="ssh-title">Ungrouped</span></div></div>
+            <div class="vrow" role="none" ondragover={(e) => onDropZoneOver(e, null)} ondragleave={(e) => onDropZoneLeave(e, '__ungrouped__')} ondrop={(e) => onDropZoneDrop(e, null)}>
+              <div class="side-section-head ungrouped" class:drop-target={dropTarget === '__ungrouped__'}><span class="ssh-title">Ungrouped</span></div>
+            </div>
           {/if}
         {/snippet}
       </VirtualList>
@@ -346,8 +426,8 @@
 </ListPane>
 
 {#snippet collectionNode(node: TreeNode, depth: number, isOpen: boolean)}
-  <div class="vrow" role="none">
-    <div class="side-row col-head" style:--side-depth={depth}>
+  <div class="vrow" role="none" ondragover={(e) => onDropZoneOver(e, node.col.id)} ondragleave={(e) => onDropZoneLeave(e, node.col.id)} ondrop={(e) => onDropZoneDrop(e, node.col.id)}>
+    <div class="side-row col-head" class:drop-target={dropTarget === node.col.id} style:--side-depth={depth}>
       <button use:rowMenu class="side-row-main col-toggle" data-side-row data-side-toggle role="treeitem" aria-level={depth + 1} aria-selected="false" aria-expanded={isOpen} onclick={() => toggle(node.col.id)} oncontextmenu={(e) => collectionMenu(e, node.col)}>
         <Icon name={isOpen ? 'chevronDown' : 'chevronRight'} size={12} />
         <Icon name="folder" size={14} />
@@ -363,8 +443,21 @@
 
 {#snippet requestRow(r: ApiRequest, depth: number)}
   <div class="vrow" role="none">
-    <div class="side-row req-row" class:selected={activeRequestId === r.id} style:--side-depth={depth + 1}>
-      <button use:rowMenu class="side-row-main req-open" data-side-row role="treeitem" aria-level={depth + 1} aria-selected={activeRequestId === r.id} onclick={() => openRequest(r)} oncontextmenu={(e) => requestMenu(e, r)} title="{r.method} {r.url}">
+    <div class="side-row req-row" class:selected={activeRequestId === r.id} class:dragging={draggedReqId === r.id} style:--side-depth={depth + 1}>
+      <button
+        use:rowMenu
+        class="side-row-main req-open"
+        data-side-row
+        role="treeitem"
+        aria-level={depth + 1}
+        aria-selected={activeRequestId === r.id}
+        draggable={canEdit}
+        ondragstart={(e) => onReqDragStart(e, r)}
+        ondragend={onReqDragEnd}
+        onclick={() => openRequest(r)}
+        oncontextmenu={(e) => requestMenu(e, r)}
+        title="{r.method} {r.url}"
+      >
         <MethodTag method={r.method} fixed />
         <span class="side-row-title rname">{r.name}</span>
       </button>
@@ -438,5 +531,19 @@
   .empty-folder:hover {
     color: var(--accent-text);
     background: var(--hover);
+  }
+  .req-row.dragging {
+    opacity: 0.5;
+  }
+  .drop-target {
+    background: var(--accent-soft);
+    outline: 1px solid var(--accent-line);
+    outline-offset: -1px;
+    border-radius: var(--radius-s);
+  }
+  .tree-wrap.root-drop {
+    outline: 1px dashed var(--accent-line);
+    outline-offset: -2px;
+    border-radius: var(--radius-s);
   }
 </style>
