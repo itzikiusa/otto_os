@@ -391,20 +391,10 @@ jobs:
               desktop_log="$RUNNER_TEMP/desktop-nextest.log"
               (
                 cd apps/desktop/src-tauri
-                drc=0
                 cargo-nextest nextest run \
                   --archive-file target/ci-nextest-desktop.tar.zst \
                   --workspace-remap . \
-                  --no-fail-fast \
-                  -E 'not test(/^updater::/)' || drc=1
-                # updater::* tests share macOS user keychain search list across
-                # processes (in-process SEARCH_LIST mutex in testkit.rs).
-                cargo-nextest nextest run \
-                  --archive-file target/ci-nextest-desktop.tar.zst \
-                  --workspace-remap . \
-                  --test-threads 1 --no-fail-fast \
-                  -E 'test(/^updater::/)' || drc=1
-                exit "$drc"
+                  --no-fail-fast
               ) > "$desktop_log" 2>&1 &
               p_desktop=$!
               rc=0
@@ -519,19 +509,11 @@ jobs:
       - name: Desktop · run tests (PR archive)
         if: github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true' && !(needs.changes.outputs.daemon == 'true' && needs.changes.outputs.mac_tests == 'true' && steps.desktop-nx-cache.outputs.cache-hit == 'true')
         working-directory: apps/desktop/src-tauri
-        run: |
-          rc=0
-          cargo-nextest nextest run \
-            --archive-file target/ci-nextest-desktop.tar.zst \
-            --workspace-remap . \
-            --no-fail-fast \
-            -E 'not test(/^updater::/)' || rc=1
-          cargo-nextest nextest run \
-            --archive-file target/ci-nextest-desktop.tar.zst \
-            --workspace-remap . \
-            --test-threads 1 --no-fail-fast \
-            -E 'test(/^updater::/)' || rc=1
-          exit "$rc"
+        run: >-
+          cargo-nextest nextest run
+          --archive-file target/ci-nextest-desktop.tar.zst
+          --workspace-remap .
+          --no-fail-fast
 
       - name: Desktop · run tests (main/nightly)
         if: github.event_name != 'pull_request' && needs.changes.outputs.desktop == 'true'
