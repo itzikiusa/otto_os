@@ -3156,6 +3156,9 @@ mod tests {
             // Smart mode: a model taken from the Forge library (version provenance and
             // artifact meta in otto-media's productions), not a session.
             "library",
+            // Cloudflare GraphQL `firewallEventsAdaptive` test fixtures (otto-security/cloudflare.rs), not a session.
+            "firewallCustom",
+            "firewallManaged",
         ];
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()

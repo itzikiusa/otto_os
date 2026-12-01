@@ -262,15 +262,16 @@ jobs:
         if: needs.changes.outputs.full_ci == 'true' || steps.clippy-ok.outputs.cache-hit != 'true'
         env:
           RUST_CRATES_FAST_ARGS: ${{ needs.changes.outputs.rust_crates_fast_args }}
-          FULL_CI: ${{ needs.changes.outputs.full_ci }}
         run: |
-          target_args=(--lib --bins)
-          if [ "$FULL_CI" = "true" ]; then
-            target_args=(--all-targets)
-          fi
+          # Always lint --all-targets on PRs too so Linux #[cfg(test)] warnings
+          # never slip past PR CI and break main.
           # shellcheck disable=SC2086
-          cargo clippy $RUST_CRATES_FAST_ARGS "${target_args[@]}" -- -D warnings
+          cargo clippy $RUST_CRATES_FAST_ARGS --all-targets -- -D warnings
           mkdir -p target && echo ok > target/.ci-clippy-fast.ok
+
+      - name: Repo-wide source classification guard (PR)
+        if: needs.changes.outputs.full_ci != 'true' && steps.clippy-ok.outputs.cache-hit != 'true'
+        run: cargo test -p otto-core --lib background_sources_cover_every_engine
 
       - name: Save clippy sentinel (PR)
         if: (needs.changes.outputs.full_ci != 'true' || github.ref == 'refs/heads/main') && steps.clippy-ok.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -475,18 +476,13 @@ jobs:
           RUST_CRATES_HEAVY_ARGS: ${{ needs.changes.outputs.rust_crates_heavy_args }}
           RUST_SERVER_ARGS: ${{ needs.changes.outputs.rust_server_args }}
           HAS_SERVER: ${{ needs.changes.outputs.rust_has_otto_server }}
-          FULL_CI: ${{ needs.changes.outputs.full_ci }}
         run: |
-          target_args=(--lib --bins)
           feat_args=()
-          if [ "$FULL_CI" = "true" ]; then
-            target_args=(--all-targets)
-            if [ "$HAS_SERVER" = "true" ]; then
-              feat_args=(--features otto-server/test-util)
-            fi
+          if [ "$HAS_SERVER" = "true" ]; then
+            feat_args=(--features otto-server/test-util)
           fi
           # shellcheck disable=SC2086
-          cargo clippy $RUST_CRATES_HEAVY_ARGS $RUST_SERVER_ARGS "${target_args[@]}" "${feat_args[@]}" -- -D warnings
+          cargo clippy $RUST_CRATES_HEAVY_ARGS $RUST_SERVER_ARGS --all-targets "${feat_args[@]}" -- -D warnings
           mkdir -p target && echo ok > target/.ci-clippy-server.ok
 
       - name: Save clippy sentinel (PR)
@@ -2013,6 +2009,11 @@ jobs:
           cargo nextest archive \
             -p otto-server --lib \
             --profile ci --archive-file target/ci-nextest-server-unit.tar.zst
+
+      - name: RBAC policy golden snapshot guard (PR)
+        if: needs.changes.outputs.full_ci != 'true' && steps.nx-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo test -p otto-server --test it policy_coverage::
 
       - name: Save server-unit test archive (PR)
         if: needs.changes.outputs.full_ci != 'true' && steps.nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
