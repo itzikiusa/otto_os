@@ -153,8 +153,10 @@ jobs:
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /ui/
-            /docs/contracts/
+            /*
+            !/marketing/
+            !/docs/reviews/
+            !/docs/testing/room-games/
 
       - name: Install Node
         uses: actions/setup-node@v7.1.0
@@ -657,8 +659,10 @@ jobs:
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /ui/
-            /docs/contracts/
+            /*
+            !/marketing/
+            !/docs/reviews/
+            !/docs/testing/room-games/
 
       - name: Download test daemon
         uses: actions/download-artifact@v8.0.2
