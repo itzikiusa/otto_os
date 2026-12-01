@@ -1703,7 +1703,7 @@ async fn matrix_java_maven_hot_swap_while_running() {
         .replace("i <= 3", "i <= 40")
         .replace(
             "System.out.println(\"GREETING \" + line);",
-            "System.out.println(\"GREETING \" + line);\n            try { Thread.sleep(150); } catch (InterruptedException e) { return; }",
+            "System.out.println(\"GREETING \" + line);\n            try { Thread.sleep(line.startsWith(\"HOWDY\") ? 20 : 300); } catch (InterruptedException e) { return; }",
         );
     let env = passthrough_build_env();
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();

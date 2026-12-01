@@ -130,5 +130,22 @@ if mode == 'install_fail' and phase == 'install': sys.exit(100)
         self.assertEqual([c["phase"] for c in commands], ["update", "download", "install"])
 
 
+    def test_fallback_also_rewrites_ec2_ubuntu_mirrors(self):
+        ec2 = self.apt / "sources.list.d/ec2.list"
+        ec2.write_text("deb http://us-west-2.ec2.archive.ubuntu.com/ubuntu resolute main\n")
+        installer.fallback_mirror(self.apt)
+        self.assertEqual(ec2.read_text(), "deb https://archive.ubuntu.com/ubuntu resolute main\n")
+
+
+    def test_prefer_official_switches_mirror_before_first_attempt(self):
+        with patch.dict(os.environ, self.env | {"APT_SCENARIO": "slow_update"}):
+            result = installer.install(["libcurl4-openssl-dev"], self.apt, no_recommends=True, prefer_official=True)
+        rows = [json.loads(line) for line in self.log.read_text().splitlines()]
+        commands = [row for row in rows if "phase" in row]
+        self.assertEqual(result, 0)
+        self.assertEqual([c["phase"] for c in commands], ["update", "download", "install"])
+        self.assertEqual([c["azure"] for c in commands], [False, False, False])
+
+
 if __name__ == "__main__":
     unittest.main()

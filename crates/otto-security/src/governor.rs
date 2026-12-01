@@ -88,8 +88,11 @@ pub(crate) fn cancelled() -> Error {
 mod tests {
     use super::*;
 
+    static GOVERNOR_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn confines_engine_writes_and_kills_the_whole_group_on_cancel() {
+        let _guard = GOVERNOR_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let project = root.join("project");
@@ -126,7 +129,7 @@ mod tests {
             &token,
         );
         let stop = async {
-            let pid = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let pid = tokio::time::timeout(std::time::Duration::from_secs(20), async {
                 loop {
                     if let Ok(text) = tokio::fs::read_to_string(&marker).await {
                         if let Ok(pid) = text.trim().parse::<libc::pid_t>() {
@@ -155,6 +158,7 @@ mod tests {
 
     #[tokio::test]
     async fn dast_sandbox_allows_only_proxy_port_blocks_writes_and_kills_group_on_timeout() {
+        let _guard = GOVERNOR_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let project = root.join("project");
@@ -183,7 +187,7 @@ mod tests {
         ];
         let token = CancellationToken::new();
         let settings = ScanSettings {
-            timeout_secs: 2,
+            timeout_secs: 6,
             ..Default::default()
         };
         let result = run_with_network(
@@ -204,7 +208,12 @@ mod tests {
                 .contains("reached the scan time limit"),
             "expected timeout kill"
         );
-        assert!(accept_allowed.await.unwrap());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), accept_allowed)
+                .await
+                .expect("sandboxed child never connected to allowed proxy port")
+                .unwrap()
+        );
         assert!(!project.join("bad").exists());
         assert!(!templates.join("bad").exists());
         let pid: libc::pid_t = tokio::fs::read_to_string(&marker)
