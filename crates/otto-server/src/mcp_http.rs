@@ -79,5 +79,5 @@ pub async fn mcp_http_post(
         inner: &ServerTools(&ctx),
         filter,
     };
-    jsonrpc::post_response(&tools, &auth, &body, env!("CARGO_PKG_VERSION")).await
+    jsonrpc::post_response(&tools, &auth, &body, &ctx.version).await
 }

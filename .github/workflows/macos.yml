@@ -273,9 +273,8 @@ jobs:
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-daemon-${{ github.event_name == 'pull_request' && 'pr-v2' || 'v2' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-daemon-pr-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-daemon-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-daemon-pr-v2-
+            cargo-full-${{ runner.os }}-daemon-${{ github.event_name == 'pull_request' && 'pr-v2' || 'v2' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-daemon-${{ github.event_name == 'pull_request' && 'pr-v2' || 'v2' }}-
             cargo-full-${{ runner.os }}-daemon-v2-
 
       - name: Restore cached source mtimes
@@ -435,9 +434,8 @@ jobs:
             apps/desktop/src-tauri/target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-desktop-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/examples/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-desktop-pr-v1-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}-
-            cargo-full-${{ runner.os }}-desktop-v1-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}-
-            cargo-full-${{ runner.os }}-desktop-pr-v1-
+            cargo-full-${{ runner.os }}-desktop-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}-
+            cargo-full-${{ runner.os }}-desktop-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-
             cargo-full-${{ runner.os }}-desktop-v1-
 
       - name: Restore desktop cached source mtimes

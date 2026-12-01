@@ -21,7 +21,7 @@ commit, and nothing reads or writes a cache.
 1. **ci-gate.** The tag must be `v<semver>` and exist. Its commit must be on
    `main`, with a green `ci.yml` push run there.
 2. **build** (no secrets in this job: it runs the npm and cargo build).
-   - The tag must equal the version in the root `Cargo.toml`,
+   - The tag must equal the version in `crates/ottod/Cargo.toml`,
      `apps/desktop/src-tauri/Cargo.toml` and `tauri.conf.json`.
    - `CHANGELOG.md` must have a `### What's new in <X.Y.Z>` section. A candidate
      `X.Y.Z-rc.N` also needs its own `#### X.Y.Z-rc.N` part inside it, newest

@@ -38,8 +38,9 @@ def run(*args, cwd):
 
 class ReleaseManifest(unittest.TestCase):
     def tree(self, root, version="0.5.4", desktop=None, conf=None):
+        (root / "crates/ottod").mkdir(parents=True)
         (root / "apps/desktop/src-tauri").mkdir(parents=True)
-        (root / "Cargo.toml").write_text(f'[workspace]\nmembers = []\n\n[workspace.package]\nversion = "{version}"\n')
+        (root / "crates/ottod/Cargo.toml").write_text(f'[package]\nname = "ottod"\nversion = "{version}"\n')
         (root / "apps/desktop/src-tauri/Cargo.toml").write_text(f'[package]\nname = "otto-desktop"\nversion = "{desktop or version}"\n')
         (root / "apps/desktop/src-tauri/tauri.conf.json").write_text(json.dumps({"version": conf or version}))
         (root / "CHANGELOG.md").write_text(CHANGELOG)

@@ -59,7 +59,10 @@ members = [
 # docs/superpowers/specs/2026-06-21-runtime-plugins-design.md.
 
 [workspace.package]
-version = "0.7.1-rc.7"
+# Internal workspace library ABI version. Stays constant across release
+# candidates so RC version bumps only recompile the leaf `ottod` binary
+# (crates/ottod/Cargo.toml) instead of invalidating all 45 internal crates.
+version = "0.7.0"
 edition = "2021"
 license = "MIT"
 
