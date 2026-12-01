@@ -52,7 +52,15 @@ def prepare_external_installer(apt_dir: Path = Path("/etc/apt")) -> None:
     )
 
 
-def install(packages: list[str], apt_dir: Path = Path("/etc/apt"), *, no_recommends: bool = False) -> int:
+def install(
+    packages: list[str],
+    apt_dir: Path = Path("/etc/apt"),
+    *,
+    no_recommends: bool = False,
+    prefer_official: bool = False,
+) -> int:
+    if prefer_official:
+        fallback_mirror(apt_dir)
     env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
     options = ["-o", "Acquire::http::Timeout=30", "-o", "Acquire::https::Timeout=30", "-o", "Acquire::Retries=1"]
     install_options = ["install", "-y", *(["--no-install-recommends"] if no_recommends else [])]
@@ -86,14 +94,15 @@ def install(packages: list[str], apt_dir: Path = Path("/etc/apt"), *, no_recomme
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-install-recommends", action="store_true")
+    parser.add_argument("--prefer-official", action="store_true", help="switch Azure/EC2 mirrors to archive.ubuntu.com before attempt 0")
     parser.add_argument("--prepare-external", action="store_true", help="prepare apt for a bounded external installer, without installing packages")
     parser.add_argument("packages", nargs="*")
     args = parser.parse_args()
     if args.prepare_external:
-        if args.packages or args.no_install_recommends:
+        if args.packages or args.no_install_recommends or args.prefer_official:
             parser.error("--prepare-external does not take packages or install options")
         prepare_external_installer()
         sys.exit(0)
     if not args.packages:
         parser.error("at least one package is required")
-    sys.exit(install(args.packages, no_recommends=args.no_install_recommends))
+    sys.exit(install(args.packages, no_recommends=args.no_install_recommends, prefer_official=args.prefer_official))

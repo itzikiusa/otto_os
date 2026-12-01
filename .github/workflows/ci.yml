@@ -4,16 +4,14 @@ name: CI
 #
 # Design principles:
 #   1. Full verification parity on PRs and main — a green PR never breaks main.
-#   2. TWO clean parallel Rust builders (crates vs server+daemon) with disjoint
-#      package scopes, single Cargo feature unification per builder, and ZERO
-#      double-compiles (`ottod` + fake bins are produced directly by the server
-#      nextest archive pass). Peak concurrency <= 10 runners (no queue waits).
-#   3. Zero `apt-get` in normal builds: `cmake`, `pkg-config`, and `libssl-dev`
-#      are already preinstalled on `ubuntu-latest` (`rdkafka` does not use curl),
-#      and Playwright E2E runs inside `mcr.microsoft.com/playwright:v1.64.1-noble`
-#      (Chromium + WebKit + system libs pre-baked).
-#   4. `workflow_dispatch` accepts `no_cache: true` to benchmark & verify true
-#      cold (uncached) builds end-to-end.
+#   2. THREE disjoint parallel Rust builders (`crates-heavy`, `crates-core`,
+#      `server+daemon`) so cold builds finish in ~5-6 min (total workflow <= 9m
+#      cold, <= 4m cached) with ZERO overlap and ZERO double-compiles (`ottod` +
+#      fake CLIs are built directly by the server nextest archive pass).
+#   3. Playwright E2E runs inside `mcr.microsoft.com/playwright:v1.64.1-noble`
+#      (Chromium + WebKit + system libs pre-baked, SHELL=/bin/bash) — zero
+#      `apt-get` / `playwright install-deps` timeout flakes.
+#   4. `workflow_dispatch` accepts `no_cache: true` to verify true cold builds.
 
 on:
   push:
@@ -40,8 +38,6 @@ env:
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
-  CARGO_PROFILE_DEV_CODEGEN_UNITS: '64'
-  CARGO_PROFILE_TEST_CODEGEN_UNITS: '64'
   OTTO_DB_TEMPLATE_DIR: /tmp/otto-db-tpl
   CLICKHOUSE_VERSION: '26.8.34.13'
   CLICKHOUSE_SHA512: 'e5c753b258679daa882747aaec10b351a85bcad1412af7957d4a4616dcf5b45663da219bd37fe0697fde2ae76dbed2ba5b414ce9a5c8044c6d1fa0142e03e4cc'
@@ -241,7 +237,7 @@ jobs:
           fi
           if [ -z "$lld_bin" ]; then
             sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-            sudo python3 scripts/ci-apt-install.py --no-install-recommends lld
+            sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends lld
             lld_bin="$(command -v ld.lld)"
           fi
           sudo ln -sf "$lld_bin" /usr/bin/ld
@@ -291,7 +287,7 @@ jobs:
             cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1 || pkgs+=(libcurl4-openssl-dev)
             if [ "${#pkgs[@]}" -gt 0 ]; then
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-              sudo python3 scripts/ci-apt-install.py --no-install-recommends "${pkgs[@]}"
+              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}"
             fi
           fi
 
@@ -337,8 +333,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-prune-caches.py --prefix "cargo-clippy-${{ runner.os }}-${{ runner.arch }}-v2-" --keep 1
 
-  rust-build-crates:
-    name: Rust · build library crates tests
+  rust-build-crates-heavy:
+    name: Rust · build infra & IDE crates tests
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -383,7 +379,7 @@ jobs:
           fi
           if [ -z "$lld_bin" ]; then
             sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-            sudo python3 scripts/ci-apt-install.py --no-install-recommends lld
+            sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends lld
             lld_bin="$(command -v ld.lld)"
           fi
           sudo ln -sf "$lld_bin" /usr/bin/ld
@@ -406,7 +402,7 @@ jobs:
           restore-keys: |
             cargo-registry-v1-
 
-      - name: Restore library crates Cargo cache
+      - name: Restore heavy crates Cargo cache
         id: cargo-cache
         if: needs.changes.outputs.no_cache != 'true'
         uses: actions/cache/restore@v6.1.0
@@ -416,10 +412,10 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-crates-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-heavy-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-crates-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-crates-${{ runner.os }}-${{ runner.arch }}-v2-
+            cargo-heavy-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-heavy-${{ runner.os }}-${{ runner.arch }}-v2-
 
       - name: Restore cached source mtimes
         run: python3 scripts/ci-cargo-cache.py restore
@@ -433,35 +429,34 @@ jobs:
             cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1 || pkgs+=(libcurl4-openssl-dev)
             if [ "${#pkgs[@]}" -gt 0 ]; then
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-              sudo python3 scripts/ci-apt-install.py --no-install-recommends "${pkgs[@]}"
+              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}"
             fi
           fi
 
-      - name: Build & archive library crates tests
+      - name: Build & archive infra + IDE crates tests
         run: |
           cargo nextest archive \
-            --workspace \
-            --exclude otto-server --exclude ottod --exclude otto-agent-protocol --exclude otto-usage \
+            -p otto-ide -p otto-k8s -p otto-dbviewer -p otto-apiclient -p otto-brokers -p otto-connections \
             --profile ci \
-            --archive-file "$RUNNER_TEMP/nextest-crates.tar.zst"
+            --archive-file "$RUNNER_TEMP/nextest-crates-heavy.tar.zst"
           python3 scripts/check-nextest-filters.py \
-            --archive-file "$RUNNER_TEMP/nextest-crates.tar.zst" \
-            --packages otto-telemetry-collector otto-automation otto-state otto-keychain otto-ide otto-design otto-pty otto-sessions otto-sandbox otto-agent-run
+            --archive-file "$RUNNER_TEMP/nextest-crates-heavy.tar.zst" \
+            --packages otto-ide
 
-      - name: Upload nextest library crates archive
+      - name: Upload nextest heavy crates archive
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: nextest-crates
-          path: ${{ runner.temp }}/nextest-crates.tar.zst
+          name: nextest-crates-heavy
+          path: ${{ runner.temp }}/nextest-crates-heavy.tar.zst
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
 
-      - name: Prepare & save library crates cache (main only)
+      - name: Prepare & save heavy crates cache (main only)
         if: needs.changes.outputs.no_cache != 'true' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         run: python3 scripts/ci-cargo-cache.py prepare-save
 
-      - name: Save library crates cache (main only)
+      - name: Save heavy crates cache (main only)
         if: needs.changes.outputs.no_cache != 'true' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6.1.0
         with:
@@ -470,14 +465,146 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-crates-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-heavy-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
-      - name: Prune superseded library crates caches (main only)
+      - name: Prune superseded heavy crates caches (main only)
         if: needs.changes.outputs.no_cache != 'true' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci-prune-caches.py --prefix "cargo-crates-${{ runner.os }}-${{ runner.arch }}-v2-" --keep 1
+        run: python3 scripts/ci-prune-caches.py --prefix "cargo-heavy-${{ runner.os }}-${{ runner.arch }}-v2-" --keep 1
+
+  rust-build-crates-core:
+    name: Rust · build core crates tests
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Cargo.toml
+            /Cargo.lock
+            /deny.toml
+            /.cargo/
+            /.config/
+            /rust-toolchain*
+            /crates/
+            /vendor/
+            /scripts/
+            /docs/contracts/
+            /ui/src/modules/workflows/triggerForm.ts
+            /ui/src/lib/sidebar.ts
+            /ui/src/lib/sidePane.ts
+            /ui/src/lib/uiCommands/
+            /ui/src/lib/telemetryRuntime.ts
+            /examples/ide-plugins/
+            /dev/jenkins-sandbox/
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Enable fast lld linker
+        run: |
+          lld_bin="$(command -v ld.lld || true)"
+          if [ -z "$lld_bin" ]; then
+            host="$(rustc -vV | awk '/^host:/{print $2}')"
+            cand="$(rustc --print sysroot)/lib/rustlib/${host}/bin/gcc-ld/ld.lld"
+            [ -x "$cand" ] && lld_bin="$cand"
+          fi
+          if [ -z "$lld_bin" ]; then
+            sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
+            sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends lld
+            lld_bin="$(command -v ld.lld)"
+          fi
+          sudo ln -sf "$lld_bin" /usr/bin/ld
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2.88.1
+        with:
+          tool: cargo-nextest@0.9.150
+
+      - name: Cache Cargo registry & git checkouts
+        if: needs.changes.outputs.no_cache != 'true'
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: cargo-registry-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v1-
+
+      - name: Restore core crates Cargo cache
+        id: cargo-cache
+        if: needs.changes.outputs.no_cache != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/.ci-source-hashes.json
+          key: cargo-core-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          restore-keys: |
+            cargo-core-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-core-${{ runner.os }}-${{ runner.arch }}-v2-
+
+      - name: Restore cached source mtimes
+        run: python3 scripts/ci-cargo-cache.py restore
+
+      - name: Build & archive core crates tests
+        run: |
+          # Uses --workspace --exclude so any newly added crate is automatically
+          # covered without editing ci.yml. Zero rdkafka/mongodb/boa/ide deps.
+          cargo nextest archive \
+            --workspace \
+            --exclude otto-server --exclude ottod --exclude otto-agent-protocol --exclude otto-usage \
+            --exclude otto-ide --exclude otto-k8s --exclude otto-dbviewer --exclude otto-apiclient --exclude otto-brokers --exclude otto-connections \
+            --profile ci \
+            --archive-file "$RUNNER_TEMP/nextest-crates-core.tar.zst"
+          python3 scripts/check-nextest-filters.py \
+            --archive-file "$RUNNER_TEMP/nextest-crates-core.tar.zst" \
+            --packages otto-telemetry-collector otto-automation otto-state otto-keychain otto-design otto-pty otto-sessions otto-sandbox otto-agent-run
+
+      - name: Upload nextest core crates archive
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: nextest-crates-core
+          path: ${{ runner.temp }}/nextest-crates-core.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Prepare & save core crates cache (main only)
+        if: needs.changes.outputs.no_cache != 'true' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: python3 scripts/ci-cargo-cache.py prepare-save
+
+      - name: Save core crates cache (main only)
+        if: needs.changes.outputs.no_cache != 'true' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/.ci-source-hashes.json
+          key: cargo-core-${{ runner.os }}-${{ runner.arch }}-v2-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+
+      - name: Prune superseded core crates caches (main only)
+        if: needs.changes.outputs.no_cache != 'true' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-prune-caches.py --prefix "cargo-core-${{ runner.os }}-${{ runner.arch }}-v2-" --keep 1
 
   rust-build-server:
     name: Rust · build server tests & daemon
@@ -525,7 +652,7 @@ jobs:
           fi
           if [ -z "$lld_bin" ]; then
             sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-            sudo python3 scripts/ci-apt-install.py --no-install-recommends lld
+            sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends lld
             lld_bin="$(command -v ld.lld)"
           fi
           sudo ln -sf "$lld_bin" /usr/bin/ld
@@ -575,16 +702,13 @@ jobs:
             cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1 || pkgs+=(libcurl4-openssl-dev)
             if [ "${#pkgs[@]}" -gt 0 ]; then
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-              sudo python3 scripts/ci-apt-install.py --no-install-recommends "${pkgs[@]}"
+              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}"
             fi
           fi
 
       - name: Build & archive server tests + daemon binaries (single Cargo pass)
         if: needs.changes.outputs.rust == 'true'
         run: |
-          # Because `ottod` and `otto-agent-protocol` both have integration tests,
-          # this single nextest archive pass also builds `target/debug/ottod` and
-          # `target/debug/otto-fake-{claude,codex,agent}` with zero recompilation.
           cargo nextest archive \
             -p otto-server -p ottod -p otto-agent-protocol -p otto-usage \
             --profile ci \
@@ -648,16 +772,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-prune-caches.py --prefix "cargo-server-${{ runner.os }}-${{ runner.arch }}-v2-" --keep 1
 
-  rust-test-crates:
-    name: Rust · library crates tests (${{ matrix.shard }}/4)
-    needs: [changes, rust-build-crates]
+  rust-test-crates-heavy:
+    name: Rust · infra & IDE tests (${{ matrix.shard }}/3)
+    needs: [changes, rust-build-crates-heavy]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -683,10 +807,10 @@ jobs:
       - name: Install toolchain (needed by otto-ide Rust runner tests)
         uses: dtolnay/rust-toolchain@1.99.1
 
-      - name: Download nextest library crates archive
+      - name: Download nextest heavy crates archive
         uses: actions/download-artifact@v8.0.2
         with:
-          name: nextest-crates
+          name: nextest-crates-heavy
           path: ${{ runner.temp }}
 
       - name: Install nextest
@@ -694,14 +818,65 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
 
-      - name: Run library crates tests (shard ${{ matrix.shard }}/4)
+      - name: Run infra & IDE tests (shard ${{ matrix.shard }}/3)
         run: |
           mkdir -p target/tmp
           cargo-nextest nextest run \
-            --archive-file "$RUNNER_TEMP/nextest-crates.tar.zst" \
+            --archive-file "$RUNNER_TEMP/nextest-crates-heavy.tar.zst" \
             --workspace-remap . \
             --profile ci --no-fail-fast --no-tests=pass \
-            --partition "hash:${{ matrix.shard }}/4"
+            --partition "hash:${{ matrix.shard }}/3"
+
+  rust-test-crates-core:
+    name: Rust · core crates tests (${{ matrix.shard }}/2)
+    needs: [changes, rust-build-crates-core]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Cargo.toml
+            /Cargo.lock
+            /.config/
+            /crates/
+            /vendor/
+            /scripts/
+            /docs/contracts/
+            /ui/src/modules/workflows/triggerForm.ts
+            /ui/src/lib/sidebar.ts
+            /ui/src/lib/sidePane.ts
+            /ui/src/lib/uiCommands/
+            /ui/src/lib/telemetryRuntime.ts
+            /examples/ide-plugins/
+            /dev/jenkins-sandbox/
+
+      - name: Download nextest core crates archive
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: nextest-crates-core
+          path: ${{ runner.temp }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2.88.1
+        with:
+          tool: cargo-nextest@0.9.150
+
+      - name: Run core crates tests (shard ${{ matrix.shard }}/2)
+        run: |
+          mkdir -p target/tmp
+          cargo-nextest nextest run \
+            --archive-file "$RUNNER_TEMP/nextest-crates-core.tar.zst" \
+            --workspace-remap . \
+            --profile ci --no-fail-fast --no-tests=pass \
+            --partition "hash:${{ matrix.shard }}/2"
 
   rust-test-server:
     name: Rust · server tests (${{ matrix.label }})
@@ -714,9 +889,25 @@ jobs:
       matrix:
         include:
           - kind: general
-            label: '1/2 server & protocol'
-          - kind: ch_and_budget
-            label: '2/2 ClickHouse, timing & budget'
+            shard: 1
+            total: 3
+            label: '1/5 server & protocol'
+          - kind: general
+            shard: 2
+            total: 3
+            label: '2/5 server & protocol'
+          - kind: general
+            shard: 3
+            total: 3
+            label: '3/5 server & protocol'
+          - kind: clickhouse
+            shard: 1
+            total: 1
+            label: '4/5 ClickHouse'
+          - kind: timing_budget
+            shard: 1
+            total: 1
+            label: '5/5 timing & daemon budget'
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -749,7 +940,7 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
 
-      - name: Run server & protocol tests
+      - name: Run server & protocol tests (shard ${{ matrix.shard }}/${{ matrix.total }})
         if: matrix.kind == 'general'
         run: |
           mkdir -p target/tmp
@@ -757,17 +948,18 @@ jobs:
             --archive-file "$RUNNER_TEMP/nextest-server.tar.zst" \
             --workspace-remap . \
             --profile ci --no-fail-fast --no-tests=pass \
+            --partition "hash:${{ matrix.shard }}/${{ matrix.total }}" \
             -E 'not ((package(otto-usage) & binary(e2e)) | (package(otto-server) & binary(it) & test(/^k8s_monitor_clickhouse::/)) | (package(otto-server) & binary(it) & test(/^k8s_backfill_budget::/)) | (package(otto-server) & binary(it) & test(/^runtime_lag::/)))'
 
       - name: Cache ClickHouse binary
-        if: matrix.kind == 'ch_and_budget' && needs.changes.outputs.no_cache != 'true'
+        if: matrix.kind == 'clickhouse' && needs.changes.outputs.no_cache != 'true'
         uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/otto-tools/clickhouse/${{ env.CLICKHOUSE_VERSION }}
           key: clickhouse-${{ runner.os }}-${{ runner.arch }}-${{ env.CLICKHOUSE_VERSION }}
 
       - name: Install ClickHouse
-        if: matrix.kind == 'ch_and_budget'
+        if: matrix.kind == 'clickhouse'
         run: |
           ch_dir="$HOME/.cache/otto-tools/clickhouse/$CLICKHOUSE_VERSION"
           if [ ! -x "$ch_dir/clickhouse" ]; then
@@ -783,8 +975,8 @@ jobs:
           fi
           echo "$ch_dir" >> "$GITHUB_PATH"
 
-      - name: Run ClickHouse & timing tests
-        if: matrix.kind == 'ch_and_budget'
+      - name: Run ClickHouse tests
+        if: matrix.kind == 'clickhouse'
         env:
           OTTO_REQUIRE_CLICKHOUSE: '1'
         run: |
@@ -793,23 +985,33 @@ jobs:
             --archive-file "$RUNNER_TEMP/nextest-server.tar.zst" \
             --workspace-remap . \
             --profile ci --no-fail-fast --no-tests=pass \
-            -E '(package(otto-usage) & binary(e2e)) | (package(otto-server) & binary(it) & test(/^k8s_monitor_clickhouse::/)) | (package(otto-server) & binary(it) & test(/^k8s_backfill_budget::/)) | (package(otto-server) & binary(it) & test(/^runtime_lag::/))'
+            -E '(package(otto-usage) & binary(e2e)) | (package(otto-server) & binary(it) & test(/^k8s_monitor_clickhouse::/)) | (package(otto-server) & binary(it) & test(/^k8s_backfill_budget::/))'
+
+      - name: Run timing tests
+        if: matrix.kind == 'timing_budget'
+        run: |
+          mkdir -p target/tmp
+          cargo-nextest nextest run \
+            --archive-file "$RUNNER_TEMP/nextest-server.tar.zst" \
+            --workspace-remap . \
+            --profile ci --no-fail-fast --no-tests=pass \
+            -E 'package(otto-server) & binary(it) & test(/^runtime_lag::/)'
 
       - name: Download test daemon for perf budget
-        if: matrix.kind == 'ch_and_budget'
+        if: matrix.kind == 'timing_budget'
         uses: actions/download-artifact@v8.0.2
         with:
           name: ottod-debug
           path: target/debug
 
       - name: Install Node for daemon perf budget
-        if: matrix.kind == 'ch_and_budget'
+        if: matrix.kind == 'timing_budget'
         uses: actions/setup-node@v7.1.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Daemon perf budget
-        if: matrix.kind == 'ch_and_budget'
+        if: matrix.kind == 'timing_budget'
         env:
           OTTO_PERF_BUDGET_SCALE: '3'
         run: |
@@ -890,6 +1092,7 @@ jobs:
       - name: E2E smoke shard (container browsers)
         working-directory: ui
         env:
+          SHELL: /bin/bash
           OTTO_E2E_BIN: ${{ github.workspace }}/target/debug/ottod
           OTTO_E2E_REQUIRE_FAKES: '1'
           OTTO_E2E_SLOT: '${{ matrix.slot }}'
