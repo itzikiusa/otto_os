@@ -574,28 +574,44 @@ pub async fn drive(
     resume: Option<otto_core::Id>,
 ) -> Option<StepOutcome> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = Arc::clone(&threads.runner);
-    let run = with_cancel(cancel, |signal| async move {
-        match resume {
-            Some(id) => runner.resume(&id, 0, &turn, tx, signal).await,
-            None => runner.run(turn, tx, signal).await,
-        }
-    });
-    tokio::pin!(run);
-    let result = loop {
-        tokio::select! {
-            r = &mut run => break r,
-            Some(ev) = rx.recv() => {
-                persist(states, reviews, review_id, agent_index, |s| apply_event(s, &ev)).await;
+    // Poll `run` and event persistence concurrently via `tokio::join!` instead
+    // of awaiting `persist` inside a `select!` arm: suspending `run` while
+    // `persist` hits the DB deadlocks on a small/single-connection pool when
+    // `run` itself is mid-query.
+    let run = async move {
+        let res = with_cancel(cancel, |signal| async move {
+            match resume {
+                Some(id) => runner.resume(&id, 0, &turn, tx, signal).await,
+                None => runner.run(turn, tx, signal).await,
             }
-        }
-    };
-    while let Ok(ev) = rx.try_recv() {
-        persist(states, reviews, review_id, agent_index, |s| {
-            apply_event(s, &ev)
         })
         .await;
-    }
+        let _ = done_tx.send(());
+        res
+    };
+    let events = async move {
+        loop {
+            tokio::select! {
+                biased;
+                Some(ev) = rx.recv() => {
+                    persist(states, reviews, review_id, agent_index, |s| {
+                        apply_event(s, &ev)
+                    })
+                    .await;
+                }
+                _ = &mut done_rx => break,
+            }
+        }
+        while let Ok(ev) = rx.try_recv() {
+            persist(states, reviews, review_id, agent_index, |s| {
+                apply_event(s, &ev)
+            })
+            .await;
+        }
+    };
+    let (result, ()) = tokio::join!(run, events);
     let o = match result {
         Ok(o) => o,
         Err(e) => {
