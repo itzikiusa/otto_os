@@ -41,7 +41,7 @@ def check_version(tag):
         fail(f"tag {tag!r} is not v<semver>")
     want = tag[1:]
     found = {
-        "Cargo.toml": tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"],
+        "crates/ottod/Cargo.toml": tomllib.loads(Path("crates/ottod/Cargo.toml").read_text())["package"]["version"],
         f"{DESKTOP}/Cargo.toml": tomllib.loads((DESKTOP / "Cargo.toml").read_text())["package"]["version"],
         f"{DESKTOP}/tauri.conf.json": json.loads((DESKTOP / "tauri.conf.json").read_text())["version"],
     }

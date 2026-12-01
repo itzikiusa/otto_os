@@ -244,11 +244,10 @@ jobs:
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-pr-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-v3-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
 
       - name: Restore cached source mtimes
@@ -477,11 +476,10 @@ jobs:
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-${{ github.event_name == 'pull_request' && 'pr-v5' || 'v5' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-pr-v5-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-v5-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-pr-v5-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-${{ github.event_name == 'pull_request' && 'pr-v5' || 'v5' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-${{ github.event_name == 'pull_request' && 'pr-v5' || 'v5' }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-inc-v5-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-lint-fast-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
 
       - name: Restore cached source mtimes
@@ -722,11 +720,10 @@ jobs:
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-pr-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-v3-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
 
       - name: Restore cached source mtimes
@@ -865,9 +862,8 @@ jobs:
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-pr-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-build-daemon-v3-
 
       - name: Restore cached source mtimes
@@ -972,9 +968,8 @@ jobs:
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-core-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-core-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-core-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-core-pr-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-core-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-core-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-core-v3-
 
       - name: Restore cached source mtimes
@@ -1169,9 +1164,8 @@ jobs:
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-pr-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-v3-
 
       - name: Restore cached source mtimes
@@ -1361,9 +1355,8 @@ jobs:
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-pr-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-v3-
 
       - name: Restore cached source mtimes
@@ -1470,11 +1463,10 @@ jobs:
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-pr-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-v3-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-agents-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
 
       - name: Restore cached source mtimes
         if: needs.changes.outputs.full_ci == 'true' || steps.nx-cache.outputs.cache-hit != 'true'
@@ -1663,9 +1655,8 @@ jobs:
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-pr-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-product-v3-
 
       - name: Restore cached source mtimes
@@ -1772,9 +1763,8 @@ jobs:
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-pr-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-data-v3-
 
       - name: Restore cached source mtimes
@@ -1969,9 +1959,8 @@ jobs:
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-pr-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-crates-dev-v3-
 
       - name: Restore cached source mtimes
@@ -2179,11 +2168,10 @@ jobs:
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-${{ github.event_name == 'pull_request' && 'pr-v4' || 'v4' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-pr-v4-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-v4-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-pr-v4-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-${{ github.event_name == 'pull_request' && 'pr-v4' || 'v4' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-${{ github.event_name == 'pull_request' && 'pr-v4' || 'v4' }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-v4-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
 
       - name: Restore cached source mtimes
@@ -2376,9 +2364,8 @@ jobs:
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-pr-v4-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-pr-v4-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-v4-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-pr-v4-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-${{ github.event_name == 'pull_request' && 'pr-v4' || 'v4' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-${{ github.event_name == 'pull_request' && 'pr-v4' || 'v4' }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-unit-inc-v4-
 
       - name: Restore cached source mtimes
@@ -2489,9 +2476,8 @@ jobs:
             target/.ci-source-hashes.json
           key: cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-pr-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-v3-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-pr-v3-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-${{ github.event_name == 'pull_request' && 'pr-v3' || 'v3' }}-
             cargo-full-${{ runner.os }}-${{ runner.arch }}-build-server-v3-
 
       - name: Restore cached source mtimes
@@ -3025,11 +3011,15 @@ jobs:
             --partition hash:${{ matrix.shard }}/3
 
   rust-test-server-ch:
-    name: Rust · server ClickHouse & timing tests
+    name: Rust · server ClickHouse & timing tests (${{ matrix.shard }}/2)
     needs: [changes, build-server-it]
     if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_has_server_ch == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -3097,7 +3087,8 @@ jobs:
             --archive-file "$RUNNER_TEMP/nextest-server-it.tar.zst" \
             --workspace-remap . \
             --profile ci --no-fail-fast --no-tests=pass \
-            -E '(package(otto-server) & binary(it) & test(/^k8s_monitor_clickhouse::/)) | (package(otto-server) & binary(it) & test(/^k8s_backfill_budget::/)) | (package(otto-server) & binary(it) & test(/^runtime_lag::/))'
+            -E '(package(otto-server) & binary(it) & test(/^k8s_monitor_clickhouse::/)) | (package(otto-server) & binary(it) & test(/^k8s_backfill_budget::/)) | (package(otto-server) & binary(it) & test(/^runtime_lag::/))' \
+            --partition hash:${{ matrix.shard }}/2
 
   scripts-guards:
     name: Scripts & repo guards
@@ -3473,32 +3464,47 @@ jobs:
             project: desktop-browser
             browser: chromium
             shard: 1
-            total: 4
+            total: 6
           - slot: 2
             project: desktop-browser
             browser: chromium
             shard: 2
-            total: 4
+            total: 6
           - slot: 3
             project: desktop-browser
             browser: chromium
             shard: 3
-            total: 4
+            total: 6
           - slot: 4
             project: desktop-browser
             browser: chromium
             shard: 4
-            total: 4
+            total: 6
           - slot: 5
+            project: desktop-browser
+            browser: chromium
+            shard: 5
+            total: 6
+          - slot: 6
+            project: desktop-browser
+            browser: chromium
+            shard: 6
+            total: 6
+          - slot: 7
             project: iphone-portrait
             browser: webkit
             shard: 1
-            total: 2
-          - slot: 6
+            total: 3
+          - slot: 8
             project: iphone-portrait
             browser: webkit
             shard: 2
-            total: 2
+            total: 3
+          - slot: 9
+            project: iphone-portrait
+            browser: webkit
+            shard: 3
+            total: 3
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -3636,8 +3642,8 @@ jobs:
         run: |
           shopt -s globstar nullglob
           files=(../shard-results/**/.results-*.json)
-          if [ "${#files[@]}" -ne 6 ]; then
-            echo "::error::expected 6 shard reports, found ${#files[@]}"
+          if [ "${#files[@]}" -ne 9 ]; then
+            echo "::error::expected 9 shard reports, found ${#files[@]}"
             exit 1
           fi
           node scripts/e2e-flaky-check.mjs --gate --summary "${files[@]}"
