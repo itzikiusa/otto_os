@@ -65,13 +65,17 @@ def install(packages: list[str], apt_dir: Path = Path("/etc/apt"), *, no_recomme
         return subprocess.run(command, env=env, check=False).returncode
 
     for attempt in range(2):
-        status = run(180, "-o", "APT::Update::Error-Mode=any", "update")
+        # Bound attempt 0 tightly so a drip-feeding Azure/EC2 mirror falls back
+        # to archive.ubuntu.com quickly instead of burning 3-5 minutes.
+        update_timeout = 45 if attempt == 0 else 120
+        download_timeout = 60 if attempt == 0 else 180
+        status = run(update_timeout, "-o", "APT::Update::Error-Mode=any", "update")
         if status == 0:
-            status = run(300, *install_options, "--download-only", *packages)
+            status = run(download_timeout, *install_options, "--download-only", *packages)
         if status == 0:
             # Never hide missing packages, or start another network acquisition
             # while configuring. A failed install is terminal, not retried.
-            return run(300, *install_options, "--no-download", *packages)
+            return run(180, *install_options, "--no-download", *packages)
         if attempt == 0:
             print(f"::warning::apt acquisition exited {status}; retrying once with the official Ubuntu archive", flush=True)
             fallback_mirror(apt_dir)

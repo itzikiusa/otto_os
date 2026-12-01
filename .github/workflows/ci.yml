@@ -285,9 +285,13 @@ jobs:
       - name: Ensure librdkafka build deps
         run: |
           if [ -z "$(ls target/debug/build/rdkafka-sys-*/out/lib*/librdkafka.a 2>/dev/null)" ]; then
-            if ! command -v cmake >/dev/null 2>&1 || ! pkg-config --exists openssl 2>/dev/null; then
+            pkgs=()
+            command -v cmake >/dev/null 2>&1 || pkgs+=(cmake)
+            pkg-config --exists openssl 2>/dev/null || pkgs+=(pkg-config libssl-dev)
+            cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1 || pkgs+=(libcurl4-openssl-dev)
+            if [ "${#pkgs[@]}" -gt 0 ]; then
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-              sudo python3 scripts/ci-apt-install.py --no-install-recommends cmake pkg-config libssl-dev
+              sudo python3 scripts/ci-apt-install.py --no-install-recommends "${pkgs[@]}"
             fi
           fi
 
@@ -423,9 +427,13 @@ jobs:
       - name: Ensure librdkafka build deps
         run: |
           if [ -z "$(ls target/debug/build/rdkafka-sys-*/out/lib*/librdkafka.a 2>/dev/null)" ]; then
-            if ! command -v cmake >/dev/null 2>&1 || ! pkg-config --exists openssl 2>/dev/null; then
+            pkgs=()
+            command -v cmake >/dev/null 2>&1 || pkgs+=(cmake)
+            pkg-config --exists openssl 2>/dev/null || pkgs+=(pkg-config libssl-dev)
+            cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1 || pkgs+=(libcurl4-openssl-dev)
+            if [ "${#pkgs[@]}" -gt 0 ]; then
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-              sudo python3 scripts/ci-apt-install.py --no-install-recommends cmake pkg-config libssl-dev
+              sudo python3 scripts/ci-apt-install.py --no-install-recommends "${pkgs[@]}"
             fi
           fi
 
@@ -561,9 +569,13 @@ jobs:
       - name: Ensure librdkafka build deps
         run: |
           if [ -z "$(ls target/debug/build/rdkafka-sys-*/out/lib*/librdkafka.a 2>/dev/null)" ]; then
-            if ! command -v cmake >/dev/null 2>&1 || ! pkg-config --exists openssl 2>/dev/null; then
+            pkgs=()
+            command -v cmake >/dev/null 2>&1 || pkgs+=(cmake)
+            pkg-config --exists openssl 2>/dev/null || pkgs+=(pkg-config libssl-dev)
+            cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1 || pkgs+=(libcurl4-openssl-dev)
+            if [ "${#pkgs[@]}" -gt 0 ]; then
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-              sudo python3 scripts/ci-apt-install.py --no-install-recommends cmake pkg-config libssl-dev
+              sudo python3 scripts/ci-apt-install.py --no-install-recommends "${pkgs[@]}"
             fi
           fi
 
