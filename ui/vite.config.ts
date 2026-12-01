@@ -160,7 +160,10 @@ export default defineConfig({
     // Scan lazy pages/widgets before serving the first page. Discovering their
     // dependencies later changes shared chunk hashes and can load two Svelte
     // runtimes in one document (new widgets then crash in get_first_child).
+    // Explicitly pre-bundle dynamically imported CJS/ESM packages so Vite never
+    // triggers a mid-test re-optimization (which aborts in-flight lazy imports).
     entries: ['index.html', 'src/**/*.{ts,svelte}'],
+    include: ['highlight.js/lib/common', 'marked', 'qrcode', 'yaml'],
     exclude: ['@terrastruct/d2'],
   },
   // The LSP client's nested open-rpc transport uses EventEmitter. Resolve its
