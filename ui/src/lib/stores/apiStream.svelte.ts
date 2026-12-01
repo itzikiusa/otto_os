@@ -258,12 +258,16 @@ class ApiStreamStore {
    *  Switching to a different workspace tears down all previous streams. */
   retainOwner(workspaceId: string | null, tabId: string | undefined): void {
     const nextWs = workspaceId ?? '';
+    const nextKey = tabId ?? DEFAULT_TAB;
+    if (this.currentWorkspaceId === nextWs && this.activeTabId === tabId && this.currentKey === nextKey) {
+      return;
+    }
     if (this.currentWorkspaceId && this.currentWorkspaceId !== nextWs) {
       this.closeAllSlots();
     }
     this.currentWorkspaceId = nextWs;
     this.activeTabId = tabId;
-    this.currentKey = tabId ?? DEFAULT_TAB;
+    this.currentKey = nextKey;
     this.touch();
   }
 

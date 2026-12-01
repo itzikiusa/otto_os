@@ -89,3 +89,11 @@ test('a message burst updates the console once per animation frame',()=>{
  assert.equal(v.items.length,1000);assert.equal(v.dropped,500);assert.equal(v.items[0].data,'500');assert.equal(v.items.at(-1).data,'1499');
  v.clear();assert.equal(v.items.length,0);assert.equal(v.dropped,0);
 });
+test('retainOwner and reconcileTabs are idempotent without bumping rev when unchanged',()=>{
+ const {v}=setup();
+ v.reconcileTabs('A',['tab-1'],'tab-1');
+ const revAfterFirst=(v as unknown as {rev:number}).rev;
+ v.retainOwner('A','tab-1');
+ v.reconcileTabs('A',['tab-1'],'tab-1');
+ assert.equal((v as unknown as {rev:number}).rev,revAfterFirst);
+});
