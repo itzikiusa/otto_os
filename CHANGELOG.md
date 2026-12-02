@@ -7,6 +7,25 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.7.1
 
+#### 0.7.1-rc.9
+
+- **Dynamic Threads & Workflows concurrency controls.** Added live settings under
+  **Settings ▸ Threads ▸ Sub-threads & workflows** for max open sub-threads per
+  group (`1–100`, default `20`, shared by interactive threads and workflow
+  steps), max parallel workflow steps (`1–100`, default `4`), and max
+  agent-to-agent messages (`0–10000`, default `200`, `0` = unlimited) that take
+  effect without restarting the daemon.
+- **Threads scroll preservation & Agents cross-workspace isolation.** Switching
+  away from Threads to another sidebar page and returning now restores your
+  exact scroll position or bottom-tail state instead of jumping to the top.
+  Clicking a chat thread from another workspace in the Agents inbox now switches
+  to that workspace first instead of leaking its pane into the active
+  workspace's tabs or tiled grid.
+- **Faster CI & parallel arm64 release builds.** Streamlined PR/`main` CI to
+  critical compile/startup/boot checks (moving full regression suites to
+  `ci-full.yml` and `e2e-nightly.yml`) and parallelized `ottod` and Tauri
+  desktop shell builds in `release.yml`.
+
 #### 0.7.1-rc.8
 
 - **IDE cursor stability, File Tree sync control & Markdown code highlighting.**
