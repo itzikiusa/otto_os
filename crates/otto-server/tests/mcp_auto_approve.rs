@@ -31,7 +31,10 @@ async fn file_pool(dir: &std::path::Path) -> DbPool {
     let opts = SqliteConnectOptions::new()
         .filename(dir.join("otto.db"))
         .create_if_missing(true)
-        .foreign_keys(true);
+        .foreign_keys(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .busy_timeout(std::time::Duration::from_secs(30));
     let pool = SqlitePoolOptions::new()
         .max_connections(4)
         .connect_with(opts)
@@ -2473,18 +2476,35 @@ async fn only_an_interactive_session_holds_a_governed_call_for_its_person() {
 
     // The interactive session (a claude thread with no background source).
     let interactive = call(d.agent.clone());
+    // Wait until the spawned HTTP request has persisted its approval card
+    // (avoiding a fixed sleep race under shared CI load), then confirm it stays
+    // pending past the headless window instead of returning early.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let id = loop {
+        assert!(
+            !interactive.is_finished(),
+            "an interactive call gave up at the headless wait"
+        );
+        if let Some(id) = d
+            .pending_approvals()
+            .await
+            .into_iter()
+            .find(|a| a["requested_by_session_id"] == d.sid.as_str())
+            .and_then(|a| a["id"].as_str().map(str::to_string))
+        {
+            break id;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the interactive card"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     assert!(
         !interactive.is_finished(),
         "an interactive call gave up at the headless wait"
     );
-    let id = d
-        .pending_approvals()
-        .await
-        .into_iter()
-        .find(|a| a["requested_by_session_id"] == d.sid.as_str())
-        .and_then(|a| a["id"].as_str().map(str::to_string))
-        .expect("the interactive card");
     sqlx::query("UPDATE mcp_approvals SET status = 'denied' WHERE id = ?")
         .bind(&id)
         .execute(&d.pool)
