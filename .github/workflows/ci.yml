@@ -1512,84 +1512,90 @@ jobs:
         include:
           - project: desktop-browser
             shard: 1
-            total: 12
+            total: 14
             slot: 1
           - project: desktop-browser
             shard: 2
-            total: 12
+            total: 14
             slot: 2
           - project: desktop-browser
             shard: 3
-            total: 12
+            total: 14
             slot: 3
           - project: desktop-browser
             shard: 4
-            total: 12
+            total: 14
             slot: 4
           - project: desktop-browser
             shard: 5
-            total: 12
+            total: 14
             slot: 5
           - project: desktop-browser
             shard: 6
-            total: 12
+            total: 14
             slot: 6
           - project: desktop-browser
             shard: 7
-            total: 12
+            total: 14
             slot: 7
           - project: desktop-browser
             shard: 8
-            total: 12
+            total: 14
             slot: 8
           - project: desktop-browser
             shard: 9
-            total: 12
+            total: 14
             slot: 9
           - project: desktop-browser
             shard: 10
-            total: 12
+            total: 14
             slot: 10
           - project: desktop-browser
             shard: 11
-            total: 12
+            total: 14
             slot: 11
           - project: desktop-browser
             shard: 12
-            total: 12
+            total: 14
             slot: 12
-          - project: iphone-portrait
-            shard: 1
-            total: 3
+          - project: desktop-browser
+            shard: 13
+            total: 14
             slot: 13
-          - project: iphone-portrait
-            shard: 2
-            total: 3
+          - project: desktop-browser
+            shard: 14
+            total: 14
             slot: 14
           - project: iphone-portrait
-            shard: 3
-            total: 3
+            shard: 1
+            total: 5
             slot: 15
+          - project: iphone-portrait
+            shard: 2
+            total: 5
+            slot: 16
+          - project: iphone-portrait
+            shard: 3
+            total: 5
+            slot: 17
+          - project: iphone-portrait
+            shard: 4
+            total: 5
+            slot: 18
+          - project: iphone-portrait
+            shard: 5
+            total: 5
+            slot: 19
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /*
-            !/apps/
-            !/vendor/
-            !/marketing/
-            !/docs/reviews/
-            !/docs/testing/room-games/
-
-      - name: Download test daemon
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/ci-download-artifact.py --name ottod-debug --path target/debug
-
-      - name: Make test daemon executable
-        run: chmod +x target/debug/ottod target/debug/otto-fake-claude target/debug/otto-fake-codex target/debug/otto-fake-agent
+            /ui/
+            /scripts/
+            /crates/otto-transcript/fixtures/
+            /docs/testing/telemetry-images/
 
       - name: Install Node
         uses: actions/setup-node@v7.1.0
@@ -1604,10 +1610,20 @@ jobs:
           path: ui/node_modules
           key: ui-nm-${{ runner.os }}-${{ runner.arch }}-${{ env.NODE_VERSION }}-${{ hashFiles('ui/package-lock.json') }}
 
-      - name: Install UI dependencies (cold fallback)
-        if: steps.nm-cache.outputs.cache-hit != 'true'
-        working-directory: ui
-        run: npm ci --no-audit --no-fund
+      - name: Download test daemon & install UI dependencies (parallel on cold runs)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NM_HIT: ${{ steps.nm-cache.outputs.cache-hit }}
+        run: |
+          python3 scripts/ci-download-artifact.py --name ottod-debug --path target/debug &
+          dl_pid=$!
+          rc=0
+          if [ "$NM_HIT" != "true" ]; then
+            (cd ui && npm ci --no-audit --no-fund) || rc=1
+          fi
+          wait "$dl_pid" || rc=1
+          [ "$rc" -eq 0 ] || exit "$rc"
+          chmod +x target/debug/ottod target/debug/otto-fake-claude target/debug/otto-fake-codex target/debug/otto-fake-agent
 
       - name: E2E smoke shard (container browsers)
         working-directory: ui
@@ -1668,8 +1684,8 @@ jobs:
         run: |
           shopt -s globstar nullglob
           files=(../shard-results/**/\.results-*.json)
-          if [ "${#files[@]}" -lt 15 ]; then
-            echo "::error::Expected 15 E2E gate shard JSON reports, found ${#files[@]}"
+          if [ "${#files[@]}" -lt 19 ]; then
+            echo "::error::Expected 19 E2E gate shard JSON reports, found ${#files[@]}"
             exit 1
           fi
           node scripts/e2e-flaky-check.mjs --gate --summary "${files[@]}"
