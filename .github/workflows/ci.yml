@@ -300,8 +300,15 @@ jobs:
             pkg-config --exists openssl 2>/dev/null || pkgs+=(pkg-config libssl-dev)
             cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1 || pkgs+=(libcurl4-openssl-dev)
             if [ "${#pkgs[@]}" -gt 0 ]; then
+              # Overlap cold crates.io fetch (~14s) with apt-get install (~11-17s)
+              # — disjoint destinations (~/.cargo/registry vs /usr/{include,lib}).
+              cargo fetch --locked &
+              fetch_pid=$!
+              rc=0
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}"
+              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}" || rc=1
+              wait "$fetch_pid" || rc=1
+              exit "$rc"
             fi
           fi
 
@@ -442,8 +449,15 @@ jobs:
             pkg-config --exists openssl 2>/dev/null || pkgs+=(pkg-config libssl-dev)
             cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1 || pkgs+=(libcurl4-openssl-dev)
             if [ "${#pkgs[@]}" -gt 0 ]; then
+              # Overlap cold crates.io fetch (~14s) with apt-get install (~11-17s)
+              # — disjoint destinations (~/.cargo/registry vs /usr/{include,lib}).
+              cargo fetch --locked &
+              fetch_pid=$!
+              rc=0
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}"
+              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}" || rc=1
+              wait "$fetch_pid" || rc=1
+              exit "$rc"
             fi
           fi
 
@@ -714,8 +728,15 @@ jobs:
             pkg-config --exists openssl 2>/dev/null || pkgs+=(pkg-config libssl-dev)
             cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1 || pkgs+=(libcurl4-openssl-dev)
             if [ "${#pkgs[@]}" -gt 0 ]; then
+              # Overlap cold crates.io fetch (~14s) with apt-get install (~11-17s)
+              # — disjoint destinations (~/.cargo/registry vs /usr/{include,lib}).
+              cargo fetch --locked &
+              fetch_pid=$!
+              rc=0
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}"
+              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}" || rc=1
+              wait "$fetch_pid" || rc=1
+              exit "$rc"
             fi
           fi
 
@@ -853,8 +874,15 @@ jobs:
             pkg-config --exists openssl 2>/dev/null || pkgs+=(pkg-config libssl-dev)
             cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1 || pkgs+=(libcurl4-openssl-dev)
             if [ "${#pkgs[@]}" -gt 0 ]; then
+              # Overlap cold crates.io fetch (~14s) with apt-get install (~11-17s)
+              # — disjoint destinations (~/.cargo/registry vs /usr/{include,lib}).
+              cargo fetch --locked &
+              fetch_pid=$!
+              rc=0
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}"
+              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}" || rc=1
+              wait "$fetch_pid" || rc=1
+              exit "$rc"
             fi
           fi
 
@@ -990,8 +1018,15 @@ jobs:
             pkg-config --exists openssl 2>/dev/null || pkgs+=(pkg-config libssl-dev)
             cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1 || pkgs+=(libcurl4-openssl-dev)
             if [ "${#pkgs[@]}" -gt 0 ]; then
+              # Overlap cold crates.io fetch (~14s) with apt-get install (~11-17s)
+              # — disjoint destinations (~/.cargo/registry vs /usr/{include,lib}).
+              cargo fetch --locked &
+              fetch_pid=$!
+              rc=0
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}"
+              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}" || rc=1
+              wait "$fetch_pid" || rc=1
+              exit "$rc"
             fi
           fi
 
@@ -1138,8 +1173,15 @@ jobs:
             pkg-config --exists openssl 2>/dev/null || pkgs+=(pkg-config libssl-dev)
             cc -E -x c -include curl/curl.h /dev/null >/dev/null 2>&1 || pkgs+=(libcurl4-openssl-dev)
             if [ "${#pkgs[@]}" -gt 0 ]; then
+              # Overlap cold crates.io fetch (~14s) with apt-get install (~11-17s)
+              # — disjoint destinations (~/.cargo/registry vs /usr/{include,lib}).
+              cargo fetch --locked &
+              fetch_pid=$!
+              rc=0
               sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}"
+              sudo python3 scripts/ci-apt-install.py --prefer-official --no-install-recommends "${pkgs[@]}" || rc=1
+              wait "$fetch_pid" || rc=1
+              exit "$rc"
             fi
           fi
 
@@ -1587,20 +1629,24 @@ jobs:
             slot: 12
           - project: iphone-portrait
             shard: 1
-            total: 4
+            total: 5
             slot: 13
           - project: iphone-portrait
             shard: 2
-            total: 4
+            total: 5
             slot: 14
           - project: iphone-portrait
             shard: 3
-            total: 4
+            total: 5
             slot: 15
           - project: iphone-portrait
             shard: 4
-            total: 4
+            total: 5
             slot: 16
+          - project: iphone-portrait
+            shard: 5
+            total: 5
+            slot: 17
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1710,8 +1756,8 @@ jobs:
         run: |
           shopt -s globstar nullglob
           files=(../shard-results/**/\.results-*.json)
-          if [ "${#files[@]}" -lt 16 ]; then
-            echo "::error::Expected 16 E2E gate shard JSON reports, found ${#files[@]}"
+          if [ "${#files[@]}" -lt 17 ]; then
+            echo "::error::Expected 17 E2E gate shard JSON reports, found ${#files[@]}"
             exit 1
           fi
           node scripts/e2e-flaky-check.mjs --gate --summary "${files[@]}"
