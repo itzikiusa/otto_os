@@ -1,0 +1,265 @@
+<script lang="ts">
+  // Compact worktrees list for the right-side Git panel (GitPanel.svelte):
+  // visible whenever the active repository has linked worktrees (or stale
+  // entries to prune), letting the user inspect and safely delete worktrees
+  // directly from the Git panel without leaving their session or thread.
+  import { untrack } from 'svelte';
+  import { api, ApiError } from '../../lib/api/client';
+  import type { WorktreeInfo } from '../../lib/api/types';
+  import Icon from '../../lib/components/Icon.svelte';
+  import { confirmer } from '../../lib/confirm.svelte';
+  import { git } from '../../lib/stores/git.svelte';
+  import { toasts } from '../../lib/toast.svelte';
+  import { toastError } from '../../lib/toastError';
+  import { plural } from '../../lib/plural';
+  import { normPath } from './ref-menus';
+  import { worktreeFacts, worktreeName, worktreeRemovePlan, worktreeSummary } from './gitopsPlan';
+
+  interface Props {
+    repoId: string;
+    repoPath: string;
+  }
+  let { repoId, repoPath }: Props = $props();
+
+  let worktrees = $state<WorktreeInfo[]>([]);
+  let open = $state(true);
+  let busyPath = $state('');
+  let loadedFor = '';
+
+  const currentNorm = $derived(normPath(repoPath));
+  const hasLinkedOrStale = $derived(worktrees.length > 1 || worktrees.some((w) => w.prunable));
+
+  async function load(id: string): Promise<void> {
+    try {
+      const list = await api.bg.get<WorktreeInfo[]>(`/repos/${id}/worktrees`);
+      if (repoId === id) worktrees = list;
+    } catch {
+      /* optional panel section — leave empty on transient error */
+    }
+  }
+
+  $effect(() => {
+    const id = repoId;
+    if (id && id !== loadedFor) {
+      loadedFor = id;
+      worktrees = [];
+      untrack(() => void load(id));
+    }
+  });
+
+  function cleanupRemovedTab(removedPath: string): void {
+    const norm = normPath(removedPath);
+    const stale = git.allRepos.find((r) => normPath(r.path) === norm);
+    if (stale) {
+      git.closeRepoTab(stale.id);
+      void git.loadAllRepos(true);
+    }
+  }
+
+  async function removeWorktree(w: WorktreeInfo): Promise<void> {
+    if (w.is_main || busyPath !== '') return;
+    const url = `/repos/${repoId}/worktrees`;
+    if (w.prunable) {
+      busyPath = w.path;
+      try {
+        worktrees = await api.post<WorktreeInfo[]>(`${url}/prune`, {});
+        toasts.success('Pruned', 'Stale worktree entries removed');
+      } catch (e) {
+        toastError('Couldn’t prune the worktrees', e);
+      } finally {
+        busyPath = '';
+      }
+      return;
+    }
+    let fresh: WorktreeInfo;
+    busyPath = w.path;
+    try {
+      fresh = await api.get<WorktreeInfo>(`${url}/status?path=${encodeURIComponent(w.path)}`);
+    } catch (e) {
+      toastError('Couldn’t check the worktree', e);
+      return;
+    } finally {
+      busyPath = '';
+    }
+    const plan = worktreeRemovePlan(fresh);
+    if (plan.blocked) {
+      toasts.error(plan.title, plan.message);
+      return;
+    }
+    if (!(await confirmer.ask(plan.message, { title: plan.title, confirmLabel: plan.confirmLabel, danger: true }))) return;
+    busyPath = w.path;
+    try {
+      worktrees = await api.post<WorktreeInfo[]>(`${url}/remove`, { path: w.path, force: plan.force });
+      toasts.success('Worktree removed', w.branch ? `${worktreeName(w)} · branch “${w.branch}” kept` : worktreeName(w));
+      cleanupRemovedTab(w.path);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && !plan.force && /isn.t safe to remove/.test(e.message)) {
+        const force = await confirmer.ask(`${e.message}\n\nThis cannot be undone.`, {
+          title: 'Force-remove worktree',
+          confirmLabel: 'Force remove',
+          danger: true,
+        });
+        if (force) {
+          try {
+            worktrees = await api.post<WorktreeInfo[]>(`${url}/remove`, { path: w.path, force: true });
+            toasts.success('Worktree removed', worktreeName(w));
+            cleanupRemovedTab(w.path);
+          } catch (e2) {
+            toastError('Couldn’t remove the worktree', e2);
+          }
+        }
+      } else {
+        toastError('Couldn’t remove the worktree', e);
+      }
+    } finally {
+      busyPath = '';
+    }
+  }
+</script>
+
+{#if hasLinkedOrStale}
+  <section class="gp-wt" data-testid="git-panel-worktrees" aria-label="Worktrees">
+    <button
+      type="button"
+      class="gp-wt-head"
+      aria-expanded={open}
+      onclick={() => { open = !open; }}
+    >
+      <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
+      <Icon name="worktree" size={12} />
+      <span>Worktrees</span>
+      <span class="gp-wt-count">{worktrees.length}</span>
+    </button>
+    {#if open}
+      <ul class="gp-wt-list">
+        {#each worktrees as w (w.path)}
+          {@const isHere = currentNorm !== '' && normPath(w.path) === currentNorm}
+          {@const f = worktreeFacts(w)}
+          <li class="gp-wt-row" title={`${w.path}${w.branch ? ` · ${w.branch}` : ''} — ${worktreeSummary(w)}`}>
+            <div class="gp-wt-meta">
+              <span class="gp-wt-name ellipsis" class:dim={w.prunable}>{worktreeName(w)}</span>
+              <span class="gp-wt-badges">
+                {#if f.changes + f.untracked > 0}
+                  <span class="gp-wt-dirty" title={`${plural(f.changes, 'uncommitted change')}, ${plural(f.untracked, 'untracked file')}`}>●{f.changes + f.untracked}</span>
+                {/if}
+                {#if f.unpushed > 0}
+                  <span class="gp-wt-dirty" title={`${plural(f.unpushed, 'commit')} exist only here`}>↑{f.unpushed}</span>
+                {/if}
+                {#if w.prunable}
+                  <span class="gp-wt-flag">stale</span>
+                {:else if isHere}
+                  <span class="gp-wt-flag">current</span>
+                {:else if w.is_main}
+                  <span class="gp-wt-flag">main</span>
+                {:else if w.branch}
+                  <span class="gp-wt-flag ellipsis">{w.branch}</span>
+                {/if}
+              </span>
+            </div>
+            {#if !w.is_main}
+              <button
+                type="button"
+                class="icon-btn gp-wt-del"
+                disabled={busyPath !== ''}
+                aria-label={w.prunable ? `Remove stale worktree entry ${worktreeName(w)}` : `Remove worktree ${worktreeName(w)}`}
+                title={w.prunable ? 'Remove stale entry' : `Remove worktree ${worktreeName(w)}`}
+                onclick={() => void removeWorktree(w)}
+              >
+                <Icon name="trash" size={13} />
+              </button>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </section>
+{/if}
+
+<style>
+  .gp-wt {
+    border-block-start: 1px solid var(--border);
+    flex-shrink: 0;
+    background: var(--surface);
+  }
+  .gp-wt-head {
+    inline-size: 100%;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-4);
+    background: none;
+    border: none;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    text-align: start;
+    cursor: pointer;
+  }
+  .gp-wt-head:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
+  .gp-wt-count {
+    margin-inline-start: auto;
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .gp-wt-list {
+    list-style: none;
+    margin: 0;
+    padding: 0 var(--sp-2) var(--sp-2);
+    max-block-size: 180px;
+    overflow-y: auto;
+    display: grid;
+    gap: var(--sp-1);
+  }
+  .gp-wt-row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-1) var(--sp-2);
+    border-radius: var(--radius-s);
+    font-size: var(--fs-xs);
+  }
+  .gp-wt-row:hover {
+    background: var(--hover);
+  }
+  .gp-wt-meta {
+    flex: 1;
+    min-inline-size: 0;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+  }
+  .gp-wt-name {
+    color: var(--text);
+    min-inline-size: 0;
+  }
+  .gp-wt-name.dim {
+    color: var(--text-dim);
+  }
+  .gp-wt-badges {
+    margin-inline-start: auto;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    flex-shrink: 0;
+    max-inline-size: 110px;
+  }
+  .gp-wt-dirty {
+    color: var(--warning);
+    font-family: var(--font-mono);
+  }
+  .gp-wt-flag {
+    color: var(--text-dim);
+    font-family: var(--font-mono);
+  }
+  .gp-wt-del {
+    flex-shrink: 0;
+    color: var(--text-dim);
+  }
+  .gp-wt-del:hover {
+    color: var(--danger);
+  }
+</style>

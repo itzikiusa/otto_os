@@ -399,7 +399,9 @@ impl Projection {
             // The queue's row (the whole prompts) is written by `emit_queue`.
             RuntimeEventBody::CommandOutputDelta { .. }
             | RuntimeEventBody::TurnTerminal { .. }
-            | RuntimeEventBody::QueueUpdated { .. } => None,
+            | RuntimeEventBody::QueueUpdated { .. }
+            | RuntimeEventBody::SessionClosed
+            | RuntimeEventBody::SessionDeleted => None,
         }
     }
 }
@@ -2143,11 +2145,22 @@ impl AgentRuntime {
     /// Delete the session: close it (stopping its agent), then remove its
     /// row, its projection and its attachments. Not undoable.
     pub async fn delete(&self, id: &Id) -> Result<()> {
-        self.close(id).await?;
+        let closed = self.close(id).await?;
         self.flush(id).await;
         self.inner.live.remove(id);
         self.inner.repo.delete(id).await?;
         let _ = tokio::fs::remove_dir_all(self.attachments(id)).await;
+        // Notify every connected UI client so the sidebar drops the thread
+        // immediately without needing a manual refresh.
+        self.inner.host.publish(
+            &closed,
+            Arc::new(RuntimeEvent {
+                session_id: closed.id.clone(),
+                sequence: closed.last_sequence.saturating_add(1),
+                ts: Utc::now(),
+                body: RuntimeEventBody::SessionDeleted,
+            }),
+        );
         Ok(())
     }
 
@@ -2290,6 +2303,7 @@ fn close_locked(inner: &Arc<Inner>, live: &Arc<Live>, st: &mut State) -> Runtime
     set_session_status(inner, live, st, ProviderSessionStatus::Stopped, None);
     st.session.status = RuntimeSessionStatus::Closed;
     let _ = live.persist.send(PersistOp::Closed);
+    emit(inner, live, st, RuntimeEventBody::SessionClosed);
     st.session.clone()
 }
 

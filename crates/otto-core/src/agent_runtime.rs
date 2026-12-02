@@ -950,6 +950,12 @@ pub enum RuntimeEventBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// The thread was closed (moved to History; its agent was stopped).
+    #[serde(rename = "session.closed")]
+    SessionClosed,
+    /// The thread was permanently deleted (removed from storage).
+    #[serde(rename = "session.deleted")]
+    SessionDeleted,
 }
 
 impl RuntimeEventBody {
@@ -966,6 +972,8 @@ impl RuntimeEventBody {
             Self::McpServersUpdated { .. } => "mcp_servers.updated",
             Self::CommandOutputDelta { .. } => "command_output.delta",
             Self::TurnTerminal { .. } => "turn.terminal",
+            Self::SessionClosed => "session.closed",
+            Self::SessionDeleted => "session.deleted",
         }
     }
 }
@@ -2552,6 +2560,8 @@ mod tests {
                 }),
                 reason: None,
             },
+            RuntimeEventBody::SessionClosed,
+            RuntimeEventBody::SessionDeleted,
         ];
         for body in bodies {
             let ev = RuntimeEvent {

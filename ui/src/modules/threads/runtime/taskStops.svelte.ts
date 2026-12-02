@@ -108,6 +108,8 @@ export async function stopThreadWork(id: string, work: { turnRunning: boolean; t
   const s = stopSummary({ ...tally, turn });
   if (s.ok) toasts.info(s.title, s.body);
   else toasts.error(s.title, s.body);
+  // Refresh the row immediately so the Threads sidebar reflects the stopped state.
+  await runtimeThreads.loadOne(id).catch(() => {});
 }
 
 /** One Stop for a thread and its subagents (`POST …/stop-family`): its
@@ -116,11 +118,13 @@ export async function stopThreadWork(id: string, work: { turnRunning: boolean; t
  *  Stop uses it; a Stop that found nothing running says so. */
 export async function stopFamily(id: string, background = false): Promise<void> {
   const r = await api.post<FamilyStopResp | undefined>(`/runtime-sessions/${encodeURIComponent(id)}/stop-family`, { background });
-  // Nothing ran: whatever still said "working" here was stale — re-read the
-  // family's rows (the line goes with them) instead of a puzzling toast.
+  // Re-read the family's rows (especially when turns/tasks were already idle
+  // or finished during stop) so the Threads sidebar clears stale "Working" states.
   if (r && r.turns === 0 && r.tasks === 0) {
     const family = [id, ...Object.values(runtimeThreads.byId).filter((s) => s.status !== 'closed' && (childOf(s)?.id === id || s.parent_id === id)).map((s) => s.id)];
     await Promise.allSettled(family.map((f) => runtimeThreads.loadOne(f)));
+  } else {
+    void runtimeThreads.loadAll({ force: true }).catch(() => {});
   }
 }
 

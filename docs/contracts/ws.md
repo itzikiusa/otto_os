@@ -1790,7 +1790,9 @@ published on the streaming path, never through the internal bus.
   adds the CLI's own servers as `source: cli`; ≤ 100; persisted; also
   `RuntimeSnapshot.mcp_servers`), `command_output.delta {item_id, chunk}`,
   `turn.terminal {turn_id, status: completed|interrupted|cancelled|failed,
-  failure?, reason?}` (`reason: "stalled"` = the stall watchdog stopped it).
+  failure?, reason?}` (`reason: "stalled"` = the stall watchdog stopped it),
+  `session.closed {}` (thread closed and moved to History), and
+  `session.deleted {}` (thread permanently deleted).
   Entities are sent WHOLE (replace by id); `turn_item.type` ∈ `user_message |
   assistant_message | reasoning | todo_list | file_change |
   command_execution | dynamic_tool | web_search | approval_request |

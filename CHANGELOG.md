@@ -7,6 +7,28 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.7.1
 
+- **Worktree deletion directly from the Git panel & sidebar.** Added a
+  collapsible **Worktrees** section with one-click safe removal to the right-side
+  **Git panel**, inline remove buttons on linked worktree rows in the Git
+  sidebar, and **Remove worktree…** directly in the branch context menu for
+  branches checked out in another worktree. Removing the currently open worktree
+  now resolves the main checkout first so listing never fails with `ENOENT`, and
+  automatically closes the removed worktree's tab and refreshes branch locks.
+- **Disambiguated remote branch deletion (`refs/heads/<name>`).** Remote branch
+  deletions (single and bulk) now pass `refs/heads/<name>` instead of an
+  unqualified branch name so deleting a remote branch that shares its name with
+  a tag (e.g. `release/HF-1`) succeeds without `dst refspec matches more than
+  one` and leaves the tag untouched.
+- **Live Threads sidebar updates on delete, close, and stop.** Added
+  `session.closed` and `session.deleted` runtime events, fixed `loadAll()` to
+  prune deleted threads, cleared stale `Working` states on `turn.terminal` and
+  after stopping a thread/subagent family so the Threads sidebar reflects
+  stopped, closed, and deleted threads immediately without manual refresh.
+- **Hermetic IDE security active-schedule tests.** Disabled optional external
+  scanner auto-downloads inside the stubbed `otto-ide` test fixture so
+  `security_active::tests` never download `gitleaks` from GitHub during test
+  runs.
+
 #### 0.7.1-rc.11
 
 - **Automatic security scanner downloads (`gosec`, `gitleaks`, `govulncheck`).**

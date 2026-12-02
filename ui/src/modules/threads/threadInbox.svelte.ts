@@ -34,7 +34,12 @@ class InboxLive {
       const at = t.started_at ? Date.parse(t.started_at) : NaN;
       if ((t.status === 'running' || t.status === 'pending') && Number.isFinite(at)) this.since[id] = at;
       else if (t.completed_at) delete this.since[id];
-    } else if (ev.type === 'turn.terminal') delete this.since[id];
+    } else if (ev.type === 'turn.terminal') {
+      delete this.since[id];
+    } else if (ev.type === 'session.closed' || ev.type === 'session.deleted') {
+      delete this.since[id];
+      delete this.kinds[id];
+    }
   }
 
   /** When `id`'s running turn started (epoch ms): from its live events, else

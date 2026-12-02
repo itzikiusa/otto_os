@@ -362,10 +362,31 @@ export function createGraphActions(h: GraphActionsHost) {
       return;
     }
     if (!(await confirmer.ask(plan.message, { title: plan.title, confirmLabel: plan.confirmLabel, danger: true }))) return;
+    const finishRemoved = async (nextList: WorktreeInfo[], label: string): Promise<void> => {
+      h.worktrees = nextList;
+      toasts.success('Worktree removed', label);
+      const removedNorm = normPath(w.path);
+      const removedRepo = git.allRepos.find((r) => normPath(r.path) === removedNorm);
+      const removedSelf = removedRepo?.id === h.repoId || (h.currentRepoPath !== '' && h.currentRepoPath === removedNorm);
+      if (removedRepo) {
+        git.closeRepoTab(removedRepo.id);
+        if (removedSelf) {
+          const mainWt = nextList.find((x) => x.is_main);
+          const mainRepo = mainWt ? git.allRepos.find((r) => normPath(r.path) === normPath(mainWt.path)) : null;
+          if (mainRepo) git.openRepoTab(mainRepo.id);
+        }
+        void git.loadAllRepos(true);
+      }
+      if (!removedSelf) {
+        // Refresh refs immediately so the branch's worktree lock badge clears.
+        await refreshAfter().catch(() => {});
+      }
+    };
+
     h.openWtBusy = w.path;
     try {
-      h.worktrees = await api.post<WorktreeInfo[]>(`${url}/remove`, { path: w.path, force: plan.force });
-      toasts.success('Worktree removed', w.branch ? `${wtName(w)} · branch “${w.branch}” kept` : wtName(w));
+      const nextList = await api.post<WorktreeInfo[]>(`${url}/remove`, { path: w.path, force: plan.force });
+      await finishRemoved(nextList, w.branch ? `${wtName(w)} · branch “${w.branch}” kept` : wtName(w));
     } catch (e) {
       // Something changed between the check and the remove (an agent wrote a
       // file): the daemon's 409 names it — ask again, explicitly, to force.
@@ -377,8 +398,8 @@ export function createGraphActions(h: GraphActionsHost) {
         });
         if (force) {
           try {
-            h.worktrees = await api.post<WorktreeInfo[]>(`${url}/remove`, { path: w.path, force: true });
-            toasts.success('Worktree removed', wtName(w));
+            const nextList = await api.post<WorktreeInfo[]>(`${url}/remove`, { path: w.path, force: true });
+            await finishRemoved(nextList, wtName(w));
           } catch (e2) {
             toastError('Couldn’t remove the worktree', e2);
           }

@@ -253,6 +253,18 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
           icon: 'worktree',
           action: () => void openWorktree(wtElsewhere),
         });
+        if (!wtElsewhere.is_main) {
+          if (wtElsewhere.prunable) {
+            items.push({ label: 'Remove stale worktree entry', icon: 'trash', danger: true, action: () => void wtPrune() }); // ui-guards: allow — folder is already gone, only its record is dropped
+          } else {
+            items.push({
+              label: wtElsewhere.dirty ? 'Remove worktree (discard changes)…' : 'Remove worktree…',
+              icon: 'trash',
+              danger: true,
+              action: () => void wtRemove(wtElsewhere),
+            });
+          }
+        }
       } else {
         items.push({
           label: 'Checkout',

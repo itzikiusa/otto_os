@@ -459,8 +459,10 @@ pub(super) mod tests {
             .create("owner", "unused", "Owner", true)
             .await
             .unwrap();
+        let ide = Arc::new(IdeEngine::new(data_dir.clone()));
+        ide.security.set_extra_scanners_enabled(false);
         let ctx = TestSecurityCtx {
-            ide: Arc::new(IdeEngine::new(data_dir.clone())),
+            ide,
             pool,
             secrets: Arc::new(NoopSecrets),
             roles: Arc::new(AllowRoles),

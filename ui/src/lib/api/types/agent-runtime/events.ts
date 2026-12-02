@@ -372,7 +372,9 @@ export type RuntimeEventBody =
       failure?: ProviderFailure;
       /** e.g. `stalled` (the stall watchdog stopped it), `the session was closed`. */
       reason?: string;
-    };
+    }
+  | { type: 'session.closed' }
+  | { type: 'session.deleted' };
 
 export type RuntimeEventType = RuntimeEventBody['type'];
 

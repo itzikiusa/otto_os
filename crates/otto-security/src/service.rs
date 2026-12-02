@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ pub struct SecurityScans {
     gosec: Engine,
     gitleaks: Engine,
     toolchains: PathBuf,
+    extra_scanners_enabled: AtomicBool,
     queue: Semaphore,
     shutdown: CancellationToken,
     init: OnceCell<()>,
@@ -192,12 +194,23 @@ impl SecurityScans {
             gosec: Engine::new(toolchains, EngineKind::Gosec),
             gitleaks: Engine::new(toolchains, EngineKind::Gitleaks),
             toolchains: toolchains.to_path_buf(),
+            extra_scanners_enabled: AtomicBool::new(
+                std::env::var_os("OTTO_SECURITY_DISABLE_EXTRA_SCANNERS").is_none(),
+            ),
             queue: Semaphore::new(1),
             shutdown: CancellationToken::new(),
             init: OnceCell::new(),
             jobs: Mutex::new(HashMap::new()),
             live: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Enable or disable optional extra scanners (`gosec`, `gitleaks`,
+    /// `govulncheck`) — used by hermetic downstream test suites with stubbed
+    /// Trivy/Nuclei toolchains so tests never download external binaries.
+    pub fn set_extra_scanners_enabled(&self, enabled: bool) {
+        self.extra_scanners_enabled
+            .store(enabled, Ordering::Relaxed);
     }
 
     async fn recover(&self, pool: &DbPool) -> Result<()> {
@@ -481,23 +494,25 @@ impl SecurityScans {
             findings.append(&mut result);
             truncated |= engine_truncated;
         }
-        let extra_engines = crate::extra_scanners::ExtraScannerEngines {
-            gosec: &self.gosec,
-            gitleaks: &self.gitleaks,
-            toolchains: &self.toolchains,
-        };
-        truncated |= crate::extra_scanners::run_extra_scanners(
-            &extra_engines,
-            roots,
-            settings,
-            hints,
-            &mut findings,
-            &mut runs,
-            &mut skipped,
-            progress,
-            cancel,
-        )
-        .await?;
+        if self.extra_scanners_enabled.load(Ordering::Relaxed) {
+            let extra_engines = crate::extra_scanners::ExtraScannerEngines {
+                gosec: &self.gosec,
+                gitleaks: &self.gitleaks,
+                toolchains: &self.toolchains,
+            };
+            truncated |= crate::extra_scanners::run_extra_scanners(
+                &extra_engines,
+                roots,
+                settings,
+                hints,
+                &mut findings,
+                &mut runs,
+                &mut skipped,
+                progress,
+                cancel,
+            )
+            .await?;
+        }
         Ok((runs, findings, skipped, truncated))
     }
 

@@ -46,10 +46,16 @@ pub(super) async fn repo_worktree_remove(
     let lock = repo_lock(&id);
     let g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    git.worktree_remove_safe(path, req.force.unwrap_or(false))
+    // Resolve the main checkout BEFORE removing `path` so removing the
+    // currently open linked worktree doesn't delete `git.path()` out from
+    // under the trailing `worktree_list_detailed()` call.
+    let main = main_checkout(&git).await;
+    let main_git = crate::LocalGit::new(&main);
+    main_git
+        .worktree_remove_safe(path, req.force.unwrap_or(false))
         .await?;
     drop(g);
-    Ok(Json(git.worktree_list_detailed().await?))
+    Ok(Json(main_git.worktree_list_detailed().await?))
 }
 
 #[derive(Deserialize)]
