@@ -939,6 +939,12 @@ fn build_prompt(p: &PromptInput) -> String {
             s.push_str(&format!("\nSKILL `{name}` — follow it:\n{}\n", body.trim()));
         }
     }
+    if p.adapter.format == "scene3d" {
+        let blender = otto_skills::blender_skills_prompt_section();
+        if !blender.is_empty() {
+            s.push_str(&format!("\n{blender}"));
+        }
+    }
     s.push_str(&format!(
         "\nReply with ONE short sentence describing what you changed (with its [R…] citations).\n\n\
          Request: {}\n",
@@ -1633,6 +1639,22 @@ async fn write_context(dir: &FsPath, ctxin: &Assembled) -> Result<(), Error> {
     Ok(())
 }
 
+/// Stage format-specific embedded skill packages into the turn working dir.
+/// For 3D scenes (`scene3d`), materializes all embedded `blender-*` skills into
+/// `skills/blender-*/` and `.claude/skills/blender-*/` so Blender MCP / bpy
+/// turns can load references and run helper scripts directly.
+async fn stage_format_skills(dir: &FsPath, format: &str) -> Result<(), Error> {
+    if format != "scene3d" {
+        return Ok(());
+    }
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || otto_skills::stage_blender_skills(&dir))
+        .await
+        .map_err(|e| Error::Internal(format!("stage blender skills task failed: {e}")))?
+        .map_err(|e| Error::Internal(format!("stage blender skills: {e}")))?;
+    Ok(())
+}
+
 /// Write `bytes` to `path` via an exclusive temp file in `path`'s parent dir
 /// followed by atomic `rename`, refusing any pre-existing symlink or
 /// non-regular target so a planted symlink in an agent-accessible directory
@@ -1949,6 +1971,7 @@ pub async fn start_assist(
     )
     .await?;
     write_context(&dir, &ctxin).await?;
+    stage_format_skills(&dir, &adapter.format).await?;
     let dir_str = dir.to_string_lossy().to_string();
     otto_sessions::trust::ensure_trusted(&provider, &dir_str);
 
@@ -2098,6 +2121,7 @@ pub async fn start_variants(
         let dir = root.join(k.to_string());
         let agent_path = materialize(&dir, &adapter, None, &base_doc, &run_id).await?;
         write_context(&dir, &ctxin).await?;
+        stage_format_skills(&dir, &adapter.format).await?;
         otto_sessions::trust::ensure_trusted(&provider, &dir.to_string_lossy());
         let branch = Branch::Variant {
             run_id: run_id.clone(),
@@ -2764,6 +2788,28 @@ mod tests {
         assert!(c.contains("MODE: critique") && c.contains("do NOT modify"));
         assert!(c.contains("do not cite any"));
         assert!(!c.contains("TEAM RULES"));
+        assert!(!c.contains("EMBEDDED BLENDER SKILLS"));
+
+        let s3d = adapter_for(
+            "scene3d",
+            br#"{"type":"otto-scene3d","version":1,"objects":[]}"#,
+        )
+        .unwrap();
+        let p3d = build_prompt(&PromptInput {
+            user_prompt: "refine in blender",
+            mode: Mode::Refine,
+            title: "Hero Prop",
+            studio: "3d",
+            adapter: &s3d,
+            direction: None,
+            refs: &[],
+            rules: &[],
+            selection: None,
+        });
+        assert!(p3d.contains("SKILL `otto-design-3d`"));
+        assert!(p3d.contains("EMBEDDED BLENDER SKILLS"));
+        assert!(p3d.contains("SKILL `blender-core`"));
+        assert!(p3d.contains("blender-pbr-materials"));
     }
 
     #[test]

@@ -17,9 +17,14 @@ use include_dir::{include_dir, Dir};
 use otto_context::Library;
 use otto_core::paths::safe_component;
 
+pub mod blender;
 pub mod http;
 pub mod product;
 pub mod review_static;
+
+pub use blender::{
+    blender_skills_prompt_section, bundled_blender_skill_names, stage_blender_skills,
+};
 
 /// The embedded skill tree: `assets/skills/<category>/<name>/{SKILL.md,…}`.
 static BUNDLED: Dir = include_dir!("$CARGO_MANIFEST_DIR/assets/skills");
