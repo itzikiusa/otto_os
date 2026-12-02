@@ -1594,6 +1594,7 @@ jobs:
           sparse-checkout: |
             /ui/
             /scripts/
+            /docs/contracts/
             /crates/otto-transcript/fixtures/
             /docs/testing/telemetry-images/
 
