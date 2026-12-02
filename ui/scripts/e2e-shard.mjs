@@ -124,6 +124,6 @@ function main() {
   process.stdout.write(chosen.map((s) => `e2e/${s}`).join('\n') + '\n');
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main();
 }
