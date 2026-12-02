@@ -63,25 +63,26 @@ pub struct ConfirmTarget {
 #[serde(default, deny_unknown_fields)]
 pub struct RunDastRequest {
     pub active: bool,
+    pub owasp_zap: bool,
     pub run_config_id: Option<String>,
     pub url: Option<String>,
     pub confirmed_at: Option<String>,
 }
 
 impl RunDastRequest {
-    /// Binds active DAST opt-in to the exact confirmation identity displayed to
-    /// the human in the prompt. Passive runs (`active == false`) may omit these
-    /// fields, preserving passive-by-default behavior; if supplied on a passive
-    /// run, they are still checked against `target`.
+    /// Binds active / OWASP ZAP DAST opt-in to the exact confirmation identity
+    /// displayed to the human in the prompt. Passive runs (`!active && !owasp_zap`)
+    /// may omit these fields, preserving passive-by-default behavior; if supplied
+    /// on a passive run, they are still checked against `target`.
     pub fn verify_target(&self, target: &Target) -> Result<()> {
-        if self.active {
+        if self.active || self.owasp_zap {
             let (Some(run_config_id), Some(url), Some(confirmed_at)) = (
                 self.run_config_id.as_deref().filter(|s| !s.is_empty()),
                 self.url.as_deref().filter(|s| !s.is_empty()),
                 self.confirmed_at.as_deref().filter(|s| !s.is_empty()),
             ) else {
                 return Err(Error::Invalid(
-                    "Active DAST requires the confirmed target identity (run_config_id, url, confirmed_at).".into(),
+                    "Active or OWASP ZAP DAST requires the confirmed target identity (run_config_id, url, confirmed_at).".into(),
                 ));
             };
             if run_config_id != target.run_config_id
@@ -229,20 +230,35 @@ pub async fn run(
     root: &Path,
     cancel: &CancellationToken,
 ) -> Result<(EngineRun, Vec<Finding>)> {
+    run_with_routes(target, root, &[], cancel).await
+}
+
+/// Run the passive OWASP HTTP & API audit against the confirmed target URL and,
+/// when statically discovered concrete `GET`/`HEAD` routes are available, probe
+/// up to 15 safe read-only endpoints on the same confirmed origin (checking
+/// OWASP security headers, CORS misconfiguration, cookie flags, server version
+/// disclosure, and unauthenticated `200 OK` on auth-annotated routes).
+pub async fn run_with_routes(
+    target: &Target,
+    root: &Path,
+    discovered_routes: &[&crate::routes_discovery::DiscoveredEndpoint],
+    cancel: &CancellationToken,
+) -> Result<(EngineRun, Vec<Finding>)> {
     let (url, public) = parse_url(&target.url)?;
     if public != target.allow_public {
         return Err(Error::Forbidden("Confirm the audit target again.".into()));
     }
     let start = Instant::now();
-    let request = async {
-        let client = otto_netguard::pinned_client_builder_for(url.as_str(), !public)
-            .await
-            .map_err(Error::Forbidden)?
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|_| Error::Internal("could not construct passive audit client".into()))?;
+    let client = otto_netguard::pinned_client_builder_for(url.as_str(), !public)
+        .await
+        .map_err(Error::Forbidden)?
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|_| Error::Internal("could not construct passive audit client".into()))?;
+
+    let root_request = async {
         client.head(url.clone()).send().await.map_err(|_| {
             Error::Upstream("The confirmed service did not answer the passive audit.".into())
         })
@@ -250,12 +266,15 @@ pub async fn run(
     let response = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(crate::governor::cancelled()),
-        result = tokio::time::timeout(Duration::from_secs(10), request) => {
+        result = tokio::time::timeout(Duration::from_secs(10), root_request) => {
             result.map_err(|_| Error::Upstream("The passive audit reached its time limit.".into()))??
         }
     };
     let status = response.status();
-    if !status.is_success() {
+    let mut findings = Vec::new();
+    if status.is_success() {
+        findings.extend(inspect_headers(root, &url, response.headers()));
+    } else if discovered_routes.is_empty() {
         let reason = if status == StatusCode::METHOD_NOT_ALLOWED {
             "The confirmed URL does not support HEAD. Confirm a URL that accepts HEAD requests."
                 .into()
@@ -265,8 +284,98 @@ pub async fn run(
             format!("The confirmed URL responded with HTTP {status}. Use a URL that returns a successful unauthenticated HEAD response.")
         };
         return Err(Error::Upstream(reason));
+    } else if !status.is_redirection() {
+        // API gateways often return 404/405 on `/`; still audit security headers
+        // on the root response and continue auditing concrete discovered routes.
+        findings.extend(inspect_headers(root, &url, response.headers()));
     }
-    let findings = inspect_headers(root, &url, response.headers());
+
+    // Probe up to 15 concrete safe read-only discovered routes on the same confirmed origin.
+    let origin = format!(
+        "{}://{}{}",
+        url.scheme(),
+        url.host_str().unwrap_or_default(),
+        url.port().map(|p| format!(":{p}")).unwrap_or_default()
+    );
+    for ep in discovered_routes.iter().take(15) {
+        if cancel.is_cancelled() {
+            return Err(crate::governor::cancelled());
+        }
+        let Ok(ep_url) = Url::parse(&format!("{origin}{}", ep.path)) else {
+            continue;
+        };
+        if ep_url == url {
+            continue;
+        }
+        let probe = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(crate::governor::cancelled()),
+            res = tokio::time::timeout(Duration::from_secs(4), client.head(ep_url.clone()).send()) => res,
+        };
+        let resp = match probe {
+            Ok(Ok(r)) if r.status() == StatusCode::METHOD_NOT_ALLOWED => {
+                match tokio::time::timeout(
+                    Duration::from_secs(4),
+                    client.get(ep_url.clone()).send(),
+                )
+                .await
+                {
+                    Ok(Ok(r2)) => r2,
+                    _ => continue,
+                }
+            }
+            Ok(Ok(r)) => r,
+            _ => continue,
+        };
+        findings.extend(inspect_headers(root, &ep_url, resp.headers()));
+        if resp.status().is_success()
+            && matches!(
+                ep.auth_hint.as_deref(),
+                Some("auth_middleware_or_annotation" | "openapi_security")
+            )
+        {
+            let root_str = root.to_string_lossy().into_owned();
+            let rule = "http.unauthenticated-protected-route";
+            let identity = format!("http\0{root_str}\0{ep_url}\0{rule}");
+            findings.push(Finding {
+                fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),
+                engine: "otto-passive-http".into(),
+                check: Check::Dast,
+                severity: Severity::High,
+                root: root_str,
+                path: ep_url.to_string(),
+                line: ep.line,
+                end_line: None,
+                rule: rule.into(),
+                title: format!("Auth-annotated route {} returned HTTP {} without credentials", ep.path, resp.status().as_u16()),
+                description: format!(
+                    "Route {} ({}:{}) is annotated with authentication middleware/security, yet responded with HTTP {} to an unauthenticated request.",
+                    ep.path,
+                    ep.file,
+                    ep.line.unwrap_or(0),
+                    resp.status()
+                ),
+                fix: "Verify authentication middleware ordering and ensure protected endpoints reject unauthenticated requests with 401/403.".into(),
+                cve_ids: Vec::new(),
+                cwe_ids: vec!["CWE-306".into()],
+                package_name: None,
+                installed_version: None,
+                fixed_version: None,
+                references: vec!["https://owasp.org/API-Security/editions/2023/en/0xa2-broken-authentication/".into()],
+                original_severity: None,
+                relevance: None,
+                mitigation_reason: None,
+            });
+        }
+    }
+
+    findings.sort_unstable_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+    });
+    findings.dedup_by(|a, b| a.fingerprint == b.fingerprint);
+
     let sampled = now();
     Ok((
         EngineRun {
@@ -287,10 +396,16 @@ pub async fn run(
 }
 
 fn inspect_headers(root: &Path, url: &Url, headers: &HeaderMap) -> Vec<Finding> {
-    let html = headers
+    let content_type = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/html"));
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let html = content_type.starts_with("text/html");
+    let json_or_api = content_type.starts_with("application/json")
+        || content_type.starts_with("application/problem+json")
+        || content_type.starts_with("application/javascript")
+        || content_type.starts_with("text/javascript");
     let csp = headers
         .get("content-security-policy")
         .and_then(|value| value.to_str().ok())
@@ -336,67 +451,116 @@ fn inspect_headers(root: &Path, url: &Url, headers: &HeaderMap) -> Vec<Finding> 
             !keys.iter().any(|key| key == "samesite")
                 || (url.scheme() == "https" && !keys.iter().any(|key| key == "secure"))
         });
+    let cors_wildcard_with_creds = headers
+        .get("access-control-allow-origin")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "*")
+        && headers
+            .get("access-control-allow-credentials")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    let server_banner_leaked = headers
+        .get("x-powered-by")
+        .or_else(|| headers.get("x-aspnet-version"))
+        .is_some()
+        || headers
+            .get("server")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains('/') && v.chars().any(|c| c.is_ascii_digit()));
+    let nosniff_missing = (html || json_or_api)
+        && !headers
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("nosniff"));
+
+    struct HeaderCheck<'a> {
+        triggered: bool,
+        rule: &'a str,
+        severity: Severity,
+        description: &'a str,
+        fix: &'a str,
+        cwes: &'a [&'a str],
+    }
+
     let checks = [
-        (
-            html && csp.is_empty(),
-            "http.content-security-policy",
-            Severity::Medium,
-            "The HTML response has no Content-Security-Policy header.",
-            "Set a Content-Security-Policy appropriate to the application.",
-        ),
-        (
-            html && !headers.contains_key("x-frame-options") && !frame_ancestors,
-            "http.frame-ancestors",
-            Severity::Low,
-            "The HTML response does not restrict browser embedding.",
-            "Set a frame-ancestors policy for the origins you allow.",
-        ),
-        (
-            html && !headers
-                .get("x-content-type-options")
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("nosniff")),
-            "http.content-type-options",
-            Severity::Low,
-            "The response does not tell browsers to avoid MIME type guessing.",
-            "Send X-Content-Type-Options with the value nosniff.",
-        ),
-        (
-            url.scheme() == "https" && !hsts,
-            "http.strict-transport-security",
-            Severity::Low,
-            "The HTTPS response has no enabled Strict-Transport-Security policy.",
-            "Enable HSTS if this service will always be available over HTTPS.",
-        ),
-        (
-            cookies_insecure,
-            "http.cookie-attributes",
-            Severity::Low,
-            "A response cookie is missing an explicit SameSite policy or HTTPS Secure flag.",
-            "Review cookie attributes and apply SameSite and Secure where appropriate.",
-        ),
+        HeaderCheck {
+            triggered: cors_wildcard_with_creds,
+            rule: "http.cors-wildcard-credentials",
+            severity: Severity::High,
+            description: "CORS allows wildcard origin (*) together with Access-Control-Allow-Credentials: true.",
+            fix: "Restrict Access-Control-Allow-Origin to an explicit allowlist of trusted origins when credentials are enabled.",
+            cwes: &["CWE-942"],
+        },
+        HeaderCheck {
+            triggered: html && csp.is_empty(),
+            rule: "http.content-security-policy",
+            severity: Severity::Medium,
+            description: "The HTML response has no Content-Security-Policy header.",
+            fix: "Set a Content-Security-Policy appropriate to the application.",
+            cwes: &["CWE-693"],
+        },
+        HeaderCheck {
+            triggered: html && !headers.contains_key("x-frame-options") && !frame_ancestors,
+            rule: "http.frame-ancestors",
+            severity: Severity::Low,
+            description: "The HTML response does not restrict browser embedding.",
+            fix: "Set a frame-ancestors policy for the origins you allow.",
+            cwes: &["CWE-1021"],
+        },
+        HeaderCheck {
+            triggered: nosniff_missing,
+            rule: "http.content-type-options",
+            severity: Severity::Low,
+            description: "The response does not tell browsers to avoid MIME type guessing.",
+            fix: "Send X-Content-Type-Options with the value nosniff.",
+            cwes: &["CWE-693"],
+        },
+        HeaderCheck {
+            triggered: url.scheme() == "https" && !hsts,
+            rule: "http.strict-transport-security",
+            severity: Severity::Low,
+            description: "The HTTPS response has no enabled Strict-Transport-Security policy.",
+            fix: "Enable HSTS if this service will always be available over HTTPS.",
+            cwes: &["CWE-319"],
+        },
+        HeaderCheck {
+            triggered: cookies_insecure,
+            rule: "http.cookie-attributes",
+            severity: Severity::Low,
+            description: "A response cookie is missing an explicit SameSite policy or HTTPS Secure flag.",
+            fix: "Review cookie attributes and apply SameSite and Secure where appropriate.",
+            cwes: &["CWE-614", "CWE-1275"],
+        },
+        HeaderCheck {
+            triggered: server_banner_leaked,
+            rule: "http.server-version-disclosure",
+            severity: Severity::Low,
+            description: "The HTTP response exposes server or framework version headers (Server / X-Powered-By).",
+            fix: "Suppress version banners in Server and remove X-Powered-By / X-AspNet-Version headers.",
+            cwes: &["CWE-200"],
+        },
     ];
     let root = root.to_string_lossy().into_owned();
     checks
         .into_iter()
-        .filter(|check| check.0)
-        .map(|(_, rule, severity, description, fix)| {
-            let identity = format!("http\\0{root}\\0{url}\\0{rule}");
+        .filter(|check| check.triggered)
+        .map(|check| {
+            let identity = format!("http\\0{root}\\0{url}\\0{}", check.rule);
             Finding {
                 fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),
                 engine: "otto-passive-http".into(),
                 check: Check::Dast,
-                severity,
+                severity: check.severity,
                 root: root.clone(),
                 path: url.to_string(),
                 line: None,
                 end_line: None,
-                rule: rule.into(),
-                title: description.into(),
-                description: description.into(),
-                fix: fix.into(),
+                rule: check.rule.into(),
+                title: check.description.into(),
+                description: check.description.into(),
+                fix: check.fix.into(),
                 cve_ids: Vec::new(),
-                cwe_ids: Vec::new(),
+                cwe_ids: check.cwes.iter().map(|s| (*s).to_owned()).collect(),
                 package_name: None,
                 installed_version: None,
                 fixed_version: None,
@@ -576,11 +740,19 @@ mod tests {
         // Active request carrying target A's displayed confirmation succeeds on A...
         let bound_to_a = RunDastRequest {
             active: true,
+            owasp_zap: false,
             run_config_id: Some(target_a.run_config_id.clone()),
             url: Some(target_a.url.clone()),
             confirmed_at: Some(target_a.confirmed_at.clone()),
         };
         assert!(bound_to_a.verify_target(&target_a).is_ok());
+
+        // OWASP ZAP request also requires target confirmation identity.
+        let bare_zap: RunDastRequest = serde_json::from_str(r#"{"owasp_zap":true}"#).unwrap();
+        assert!(matches!(
+            bare_zap.verify_target(&target_a),
+            Err(Error::Invalid(_))
+        ));
 
         // ...but is rejected with Conflict if another window confirmed target B,
         // or if A was reconfirmed with a new timestamp.
@@ -670,6 +842,72 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(100), redirect.accept())
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn route_aware_passive_audit_checks_owasp_headers_cors_and_unauthenticated_protected_routes(
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    req.push(stream.read_u8().await.unwrap());
+                }
+                let text = String::from_utf8(req).unwrap();
+                let resp = if text.starts_with("HEAD / ") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nServer: Fiber/2.52.0\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Credentials: true\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n"
+                };
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let target = Target {
+            url: format!("http://{addr}/"),
+            run_config_id: "gw".into(),
+            allow_public: false,
+            scheduled: false,
+            confirmed_at: now(),
+        };
+        let ep = crate::routes_discovery::DiscoveredEndpoint {
+            method: "GET".into(),
+            path: "/gateway/bonus/v1/secret-balance".into(),
+            root: "/repo/go_gateway".into(),
+            repo: "go_gateway".into(),
+            file: "resources/bonus/bonus_controller.go".into(),
+            line: Some(42),
+            framework: "go-fiber".into(),
+            auth_hint: Some("auth_middleware_or_annotation".into()),
+        };
+        let (_run, findings) = run_with_routes(
+            &target,
+            Path::new("/repo/go_gateway"),
+            &[&ep],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        let rules: Vec<&str> = findings.iter().map(|f| f.rule.as_str()).collect();
+        assert!(
+            rules.contains(&"http.cors-wildcard-credentials"),
+            "missing CORS finding: {rules:?}"
+        );
+        assert!(
+            rules.contains(&"http.server-version-disclosure"),
+            "missing server banner finding: {rules:?}"
+        );
+        assert!(
+            rules.contains(&"http.content-type-options"),
+            "missing JSON nosniff finding: {rules:?}"
+        );
+        assert!(
+            rules.contains(&"http.unauthenticated-protected-route"),
+            "missing CWE-306 finding: {rules:?}"
         );
     }
 }

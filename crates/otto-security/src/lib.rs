@@ -21,6 +21,7 @@ pub mod schedule;
 mod service;
 mod store;
 mod types;
+pub mod zap;
 
 pub use relevance::RuntimeHints;
 pub use service::{wait_for_idle, JobOutput, SecurityScans};

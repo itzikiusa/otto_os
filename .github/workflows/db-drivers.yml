@@ -25,14 +25,10 @@ on:
     paths:
       - 'crates/otto-dbviewer/**'
       - 'crates/otto-brokers/**'
-      - 'crates/otto-ssh/**'
-      - 'crates/otto-state/**'
-      - 'crates/otto-core/**'
-      - 'crates/otto-netguard/**'
       - 'vendor/klickhouse/**'
-      - 'Cargo.lock'
       - 'dev/dbviewer/**'
       - 'dev/brokers/**'
+      - '.github/workflows/db-drivers.yml'
   schedule:
     - cron: '23 4 * * *'
   workflow_dispatch:
@@ -296,7 +292,7 @@ jobs:
             cargo-nextest nextest run \
               --archive-file target/ci-nextest-dbviewer.tar.zst \
               --workspace-remap . \
-              --profile ci --test-threads 8 \
+              --profile ci --test-threads 2 \
               --run-ignored only --no-fail-fast \
               -E 'not test(=redis_e2e::redis_parity_quotes_batches_transactions_select_and_blocking)' || rc=1
             wait "$redis_pid" || rc=1
@@ -306,7 +302,7 @@ jobs:
             cargo-nextest nextest run \
               --archive-file target/ci-nextest-dbviewer.tar.zst \
               --workspace-remap . \
-              --profile ci --test-threads 8 \
+              --profile ci --test-threads 2 \
               --run-ignored only --no-fail-fast || rc=1
           fi
           exit "$rc"

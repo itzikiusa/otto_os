@@ -281,13 +281,14 @@
         if (threads.inProjectFilter(p)) ensure(p);
       }
     }
-    // Pinned projects first (in pin order), the rest keep first-seen order.
+    // Pinned projects first (in pin order), then deterministic alphabetical order so
+    // adding or deleting a thread never shuffles project groups around.
     const pinRank = (k: string): number => {
       const i = threads.pinnedProjects.indexOf(k);
       return i < 0 ? Number.MAX_SAFE_INTEGER : i;
     };
     return [...groups.values()]
-      .sort((a, b) => pinRank(a.key) - pinRank(b.key))
+      .sort((a, b) => pinRank(a.key) - pinRank(b.key) || a.label.localeCompare(b.label) || a.key.localeCompare(b.key))
       .map((g) => ({ ...g, ordered: inboxOrder(g.items, score, delegatedParentId, isFolded, cameBack) }));
   });
 
@@ -753,11 +754,13 @@
   .th-folds.fill { flex: 1 1 auto; max-block-size: none; }
   .th-body:has(.th-folds.fill) .th-scroll { flex: 0 1 auto; }
   .th-folds :global(.if-group) { flex: 0 1 auto; min-height: 0; }
-  .th-folds .th-list { min-height: 0; overflow-y: auto; }
+  .th-folds .th-list { min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable; }
   .th-scroll {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    overflow-anchor: none;
+    scrollbar-gutter: stable;
     padding-block: var(--sp-2) var(--sp-4);
     display: flex;
     flex-direction: column;

@@ -198,6 +198,7 @@ pub(crate) async fn list(pool: &DbPool, project: &str) -> Result<ProjectScans> {
         gosec: None,
         gitleaks: None,
         govulncheck: None,
+        zap: None,
         schedule: crate::schedule::get(pool, project).await?,
         baseline: crate::preferences::baseline(pool, project).await?,
         roots: Vec::new(),

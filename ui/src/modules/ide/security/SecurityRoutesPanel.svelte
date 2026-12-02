@@ -168,6 +168,8 @@
               <td>
                 {#if ep.auth_hint === 'explicitly_public'}
                   <Badge tone="warn" label="Public" />
+                {:else if ep.auth_hint === 'optional_auth'}
+                  <Badge tone="info" label="Optional auth" />
                 {:else if ep.auth_hint}
                   <Badge tone="ok" label="Auth detected" />
                 {:else}

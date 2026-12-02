@@ -8,7 +8,7 @@
 // only when they show references or implementations (a click lists them in the
 // Usages dock); run/debug/command lenses are left out — the gutter has Run.
 
-import { StateEffect, StateField, type Extension, type Range, type Text } from '@codemirror/state';
+import { Facet, StateEffect, StateField, type Extension, type Range, type Text } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { IDE_PREFS_EVENT, readIdePreferences } from './cm-ide-prefs.ts';
 import { rustAnalyzerSettings } from './cm-ide-lsp-completion.ts';
@@ -18,10 +18,103 @@ import { fileUriToPath } from '../fileUri.ts';
 export interface LspServerHints { hints: boolean; lenses: boolean }
 
 interface ServerHintsState { owned: LspServerHints; hints: DecorationSet; lenses: DecorationSet }
+const EMPTY_SERVER_HINTS: ServerHintsState = {
+  owned: { hints: false, lenses: false },
+  hints: Decoration.none,
+  lenses: Decoration.none,
+};
 const setServerHints = StateEffect.define<ServerHintsState>();
+interface ServerHintsInitKey { uri: string; client: LspInlayClient }
+const initialServerHintsKey = Facet.define<ServerHintsInitKey, ServerHintsInitKey | null>({
+  combine: (vals) => (vals.length ? vals[vals.length - 1] : null),
+});
+
+interface CachedServerHints {
+  content: string;
+  hints: RawInlayHint[] | null;
+  lenses: RawCodeLens[] | null;
+  span: { from: number; to: number };
+}
+
+const MAX_CACHED_INLAY_DOCS = 64;
+const serverHintsCacheByClient = new WeakMap<LspInlayClient, Map<string, CachedServerHints>>();
+
+function cacheForClient(client: LspInlayClient): Map<string, CachedServerHints> {
+  let map = serverHintsCacheByClient.get(client);
+  if (!map) {
+    map = new Map();
+    serverHintsCacheByClient.set(client, map);
+  }
+  return map;
+}
+
+function getCachedServerHints(client: LspInlayClient, uri: string, doc: Text): CachedServerHints | null {
+  const map = serverHintsCacheByClient.get(client);
+  const entry = map?.get(uri);
+  if (!map || !entry || entry.content.length !== doc.length || entry.content !== doc.toString()) return null;
+  // Refresh LRU order.
+  map.delete(uri);
+  map.set(uri, entry);
+  return entry;
+}
+
+function putCachedServerHints(client: LspInlayClient, uri: string, entry: CachedServerHints): void {
+  const map = cacheForClient(client);
+  map.delete(uri);
+  map.set(uri, entry);
+  while (map.size > MAX_CACHED_INLAY_DOCS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function buildHintDecorations(doc: Text, hints: readonly RawInlayHint[]): DecorationSet {
+  const items: Range<Decoration>[] = [];
+  for (const h of hints) {
+    const pos = lspToPos(doc, h.position);
+    const label = inlayLabelText(h);
+    if (pos == null || !label) continue;
+    const after = h.kind !== 2;
+    const tip = typeof h.tooltip === 'string' ? h.tooltip : h.tooltip?.value ?? '';
+    items.push(Decoration.widget({ widget: new ServerInlayWidget(label, after, tip), side: after ? 1 : -1 }).range(pos));
+  }
+  return Decoration.set(items, true);
+}
+
+function buildLensDecorations(doc: Text, lenses: readonly RawCodeLens[]): { decos: DecorationSet; hasAny: boolean } {
+  const found = usageLenses(doc, lenses);
+  return {
+    hasAny: found.length > 0,
+    decos: Decoration.set(found.map((l) => Decoration.widget({ widget: new UsageLensWidget(l), side: 2 }).range(doc.line(l.line).to)), true),
+  };
+}
+
+function hydrateServerHints(key: ServerHintsInitKey | null, doc: Text): ServerHintsState {
+  if (!key) return EMPTY_SERVER_HINTS;
+  const cached = getCachedServerHints(key.client, key.uri, doc);
+  if (!cached) return EMPTY_SERVER_HINTS;
+  const prefs = readIdePreferences();
+  const owned: LspServerHints = { hints: false, lenses: false };
+  let hints = Decoration.none;
+  if (prefs.inlayHints && cached.hints) {
+    owned.hints = true;
+    hints = buildHintDecorations(doc, cached.hints);
+  }
+  let lenses = Decoration.none;
+  if (prefs.codeVision && cached.lenses) {
+    const built = buildLensDecorations(doc, cached.lenses);
+    owned.lenses = built.hasAny;
+    lenses = built.decos;
+  }
+  return { owned, hints, lenses };
+}
 
 export const lspServerHintsField = StateField.define<ServerHintsState>({
-  create: () => ({ owned: { hints: false, lenses: false }, hints: Decoration.none, lenses: Decoration.none }),
+  create: (state) => {
+    const key = typeof state?.facet === 'function' ? state.facet(initialServerHintsKey) : null;
+    return hydrateServerHints(key, state.doc);
+  },
   update(v, tr) {
     for (const e of tr.effects) if (e.is(setServerHints)) return e.value;
     return tr.docChanged ? { owned: v.owned, hints: v.hints.map(tr.changes), lenses: v.lenses.map(tr.changes) } : v;
@@ -199,8 +292,22 @@ export function createLspInlayExtension(opts: {
       this.view = view;
       this.onPrefs = () => { this.covered = null; this.schedule(0); };
       window.addEventListener(IDE_PREFS_EVENT, this.onPrefs);
-      this.offRefresh = onServerRefresh(opts.client, () => { this.covered = null; this.schedule(50); });
-      this.schedule(140);
+      this.offRefresh = onServerRefresh(opts.client, () => {
+        serverHintsCacheByClient.get(opts.client)?.delete(opts.documentUri);
+        this.covered = null;
+        this.schedule(50);
+      });
+      const cached = getCachedServerHints(opts.client, opts.documentUri, view.state.doc);
+      if (cached) {
+        this.covered = cached.span;
+        const vis = this.visibleLines();
+        if (vis.from < cached.span.from || vis.to > cached.span.to) {
+          this.schedule(0);
+        }
+      } else {
+        // Fetch immediately on first mount instead of sleeping 140ms before asking LSP.
+        this.schedule(0);
+      }
     }
 
     update(u: ViewUpdate) {
@@ -281,24 +388,23 @@ export function createLspInlayExtension(opts: {
       let hintSet = prefs.inlayHints ? prev.hints : Decoration.none;
       if (hints) {
         owned.hints = true;
-        const items: Range<Decoration>[] = [];
-        for (const h of hints) {
-          const pos = lspToPos(doc, h.position);
-          const label = inlayLabelText(h);
-          if (pos == null || !label) continue;
-          const after = h.kind !== 2;
-          const tip = typeof h.tooltip === 'string' ? h.tooltip : h.tooltip?.value ?? '';
-          items.push(Decoration.widget({ widget: new ServerInlayWidget(label, after, tip), side: after ? 1 : -1 }).range(pos));
-        }
-        hintSet = Decoration.set(items, true);
+        hintSet = buildHintDecorations(doc, hints);
       }
       let lensSet = prefs.codeVision ? prev.lenses : Decoration.none;
       if (lenses) {
-        const found = usageLenses(doc, lenses);
-        if (found.length) owned.lenses = true;
-        lensSet = Decoration.set(found.map((l) => Decoration.widget({ widget: new UsageLensWidget(l), side: 2 }).range(doc.line(l.line).to)), true);
+        const built = buildLensDecorations(doc, lenses);
+        if (built.hasAny) owned.lenses = true;
+        lensSet = built.decos;
       }
-      if (hints !== undefined && lenses !== undefined) this.covered = span;
+      if (hints !== undefined && lenses !== undefined) {
+        this.covered = span;
+        putCachedServerHints(opts.client, opts.documentUri, {
+          content: doc.toString(),
+          hints: hints ?? null,
+          lenses: lenses ?? null,
+          span,
+        });
+      }
       view.dispatch({ effects: setServerHints.of({ owned, hints: hintSet, lenses: lensSet }) });
     }
 
@@ -316,5 +422,5 @@ export function createLspInlayExtension(opts: {
       }
     }
   });
-  return [lspServerHintsField, plugin];
+  return [lspServerHintsField, plugin, initialServerHintsKey.of({ uri: opts.documentUri, client: opts.client })];
 }

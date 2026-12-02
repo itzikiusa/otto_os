@@ -88,6 +88,56 @@ export function decodeLspSemanticTokens(
 
 const setLspSemanticDecos = StateEffect.define<DecorationSet>();
 
+interface CachedSemanticTokens {
+  content: string;
+  data: number[];
+  tokenTypes: readonly string[];
+  tokenModifiers: readonly string[];
+}
+
+const MAX_CACHED_SEMANTIC_DOCS = 64;
+const semanticTokensCache = new Map<string, CachedSemanticTokens>();
+
+function getCachedSemanticTokens(uri: string, doc: EditorState['doc']): CachedSemanticTokens | null {
+  const entry = semanticTokensCache.get(uri);
+  if (!entry || entry.content.length !== doc.length || entry.content !== doc.toString()) return null;
+  semanticTokensCache.delete(uri);
+  semanticTokensCache.set(uri, entry);
+  return entry;
+}
+
+function putCachedSemanticTokens(uri: string, entry: CachedSemanticTokens): void {
+  semanticTokensCache.delete(uri);
+  semanticTokensCache.set(uri, entry);
+  while (semanticTokensCache.size > MAX_CACHED_SEMANTIC_DOCS) {
+    const oldest = semanticTokensCache.keys().next().value;
+    if (oldest === undefined) break;
+    semanticTokensCache.delete(oldest);
+  }
+}
+
+function semanticDataEquals(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function buildSemanticDecoSet(
+  doc: EditorState['doc'],
+  data: readonly number[],
+  tokenTypes: readonly string[],
+  tokenModifiers: readonly string[],
+): DecorationSet {
+  const decoded = decodeLspSemanticTokens(doc, data, tokenTypes, tokenModifiers);
+  if (!decoded.length) return Decoration.none;
+  const ranges: Range<Decoration>[] = decoded.map((s) =>
+    Decoration.mark({ class: s.className }).range(s.from, s.to),
+  );
+  return Decoration.set(ranges, true);
+}
+
 export function createLspSemanticTokensExtension(opts: {
   documentUri: string;
   fetchTokens: (uri: string) => Promise<{
@@ -97,7 +147,12 @@ export function createLspSemanticTokensExtension(opts: {
   } | null>;
 }): Extension {
   const field = StateField.define<DecorationSet>({
-    create: () => Decoration.none,
+    create: (state) => {
+      const cached = getCachedSemanticTokens(opts.documentUri, state.doc);
+      return cached
+        ? buildSemanticDecoSet(state.doc, cached.data, cached.tokenTypes, cached.tokenModifiers)
+        : Decoration.none;
+    },
     update(decos, tr) {
       for (const ef of tr.effects) {
         if (ef.is(setLspSemanticDecos)) return ef.value;
@@ -112,7 +167,10 @@ export function createLspSemanticTokensExtension(opts: {
     private destroyed = false;
 
     constructor(view: EditorView) {
-      this.schedule(view, 140);
+      // Hydrated synchronously from cache on tab switch — only fetch immediately on miss.
+      if (!getCachedSemanticTokens(opts.documentUri, view.state.doc)) {
+        this.schedule(view, 0);
+      }
     }
 
     update(u: ViewUpdate) {
@@ -136,17 +194,18 @@ export function createLspSemanticTokensExtension(opts: {
         const res = await opts.fetchTokens(opts.documentUri);
         if (this.destroyed || !view.dom.isConnected || view.state.doc !== snapshotDoc) return;
         if (!res?.data?.length) return;
-        const decoded = decodeLspSemanticTokens(
-          snapshotDoc,
-          res.data,
-          res.tokenTypes ?? DEFAULT_LSP_TOKEN_TYPES,
-          res.tokenModifiers ?? DEFAULT_LSP_TOKEN_MODIFIERS,
-        );
-        const ranges: Range<Decoration>[] = decoded.map((s) =>
-          Decoration.mark({ class: s.className }).range(s.from, s.to),
-        );
+        const tokenTypes = res.tokenTypes ?? DEFAULT_LSP_TOKEN_TYPES;
+        const tokenModifiers = res.tokenModifiers ?? DEFAULT_LSP_TOKEN_MODIFIERS;
+        const prev = getCachedSemanticTokens(opts.documentUri, snapshotDoc);
+        if (prev && semanticDataEquals(prev.data, res.data)) return;
+        putCachedSemanticTokens(opts.documentUri, {
+          content: snapshotDoc.toString(),
+          data: res.data,
+          tokenTypes,
+          tokenModifiers,
+        });
         view.dispatch({
-          effects: setLspSemanticDecos.of(ranges.length ? Decoration.set(ranges, true) : Decoration.none),
+          effects: setLspSemanticDecos.of(buildSemanticDecoSet(snapshotDoc, res.data, tokenTypes, tokenModifiers)),
         });
       } catch {
         /* semanticTokens unsupported or cancelled */

@@ -7,7 +7,7 @@ multi-agent code review, Jira/Confluence product workflows, SSH/database
 connections, an HTTP API client, real token-usage tracking, and Slack/Telegram
 bridges so an agent can work a ticket from a chat thread.
 
-**Version 0.7.1** · macOS (Apple Silicon; Intel from source) · actively developed, so
+**Version 0.7.2** · macOS (Apple Silicon; Intel from source) · actively developed, so
 expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 🎬 **[Watch the product tour](https://github.com/itzikiusa/otto_os/releases/download/walkthroughs/otto-tour-20261128.mp4)**
@@ -15,7 +15,7 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 ## Latest release
 
-**0.7.1** — download it from
+**0.7.2** — download it from
 [Releases](https://github.com/itzikiusa/otto_os/releases). What changed in this
 and every earlier version: **[CHANGELOG.md](./CHANGELOG.md)**.
 
@@ -121,8 +121,11 @@ and every earlier version: **[CHANGELOG.md](./CHANGELOG.md)**.
     across one or multiple project repositories (Go Fiber/Gin/Chi/Echo/`net/http`,
     Express/Fastify/Hono, Rust Axum/Actix, Java Spring/JAX-RS, and existing
     OpenAPI/Swagger specs) and synthesizes a downloadable OpenAPI 3.0.3 spec.
-  - **Passive & opt-in active DAST + Edge posture:** header/cookie checks,
-    opt-in **Nuclei**, **ffuf**, and **sqlmap** scans against confirmed targets,
+  - **Passive & opt-in DAST + Edge posture:** route-aware OWASP HTTP & API
+    passive audits (security headers, CORS, cookies, server banners, and
+    unauthenticated protected-route checks), opt-in **Nuclei** safe exposure &
+    misconfiguration templates, **OWASP ZAP Baseline / Safe API** passive scans
+    (via Docker or local `zap.sh`, fed with discovered OpenAPI 3.0.3 routes),
     read-only **Cloudflare Edge / WAF** posture audits (Keychain-only tokens),
     SARIF / **Markdown** / **JSON** report exports, and 1-click **AI Audit**.
     See [`docs/features/security-scans.md`](./docs/features/security-scans.md).
@@ -478,7 +481,8 @@ The DMG does not bundle the in-app walkthrough videos; they stream from the
   (Usage & cost), Lightpanda (JS-rendered Browser pages), the `aws` CLI v2
   (AWS console), `kubectl` / `k9s` (Kubernetes console), and IDE security
   scanners (`trivy`, `opengrep`, `gosec`, `gitleaks`, `govulncheck`, `nuclei`,
-  `ffuf`, `sqlmap`). None are needed to build or to launch Otto.
+  and OWASP ZAP via Docker or local `zap.sh`). None are needed to build or to
+  launch Otto.
 
 ## Build from source
 

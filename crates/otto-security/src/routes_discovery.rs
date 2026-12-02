@@ -1,9 +1,11 @@
 //! Multi-repo static HTTP route and OpenAPI specification discovery.
 //!
-//! Scans one or more local project roots for existing OpenAPI/Swagger specs and
-//! framework route declarations (Go Fiber/Gin/Chi/Echo/`net/http`, Express/Fastify/Hono,
-//! Rust Axum/Actix, Java Spring/JAX-RS) and synthesizes a unified OpenAPI 3.0.3
-//! JSON specification even when repositories have no `openapi.yaml`.
+//! Scans one or more local project roots (excluding test files and fixtures) for
+//! existing OpenAPI/Swagger specs and framework route declarations (Go
+//! Fiber/Gin/Chi/Echo/`net/http`, Express/Fastify/Hono, Rust Axum/Actix, Java
+//! Spring/JAX-RS), resolving package/local `const`/`var` path expressions,
+//! string concatenations, router groups, and local route-registration helpers,
+//! and synthesizes a unified OpenAPI 3.0.3 JSON specification.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,6 +21,22 @@ use crate::ScanSettings;
 const MAX_FILES_PER_ROOT: usize = 5_000;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_ENDPOINTS: usize = 2_500;
+
+const EXTRA_EXCLUDED_DIRS: &[&str] = &[
+    "vendor",
+    "dist",
+    "tests",
+    "test",
+    "__tests__",
+    "__mocks__",
+    "testdata",
+    "fixtures",
+    "e2e",
+    "spec",
+    "specs",
+    "mocks",
+    "mock",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredEndpoint {
@@ -59,6 +77,11 @@ pub struct RouteDiscoveryReport {
     pub openapi_spec: Value,
 }
 
+struct GoPackageFile {
+    rel_str: String,
+    content: String,
+}
+
 /// Discover HTTP routes and OpenAPI specs across all provided local roots.
 pub fn discover_routes(
     roots: &[PathBuf],
@@ -95,7 +118,9 @@ pub fn discover_routes(
                 }
                 if entry.file_type().is_some_and(|ft| ft.is_dir()) {
                     if let Some(name) = entry.file_name().to_str() {
-                        if BASE_EXCLUDED_DIRS.contains(&name) || name == "vendor" || name == "dist"
+                        let lower = name.to_ascii_lowercase();
+                        if BASE_EXCLUDED_DIRS.contains(&name)
+                            || EXTRA_EXCLUDED_DIRS.contains(&lower.as_str())
                         {
                             return false;
                         }
@@ -103,6 +128,10 @@ pub fn discover_routes(
                 }
                 true
             });
+
+        // Group Go files by their parent directory so package-level constants
+        // and local route-registration helpers resolve across files in a package.
+        let mut go_packages: BTreeMap<PathBuf, Vec<GoPackageFile>> = BTreeMap::new();
 
         let mut root_files = 0usize;
         for entry in walker.build().flatten() {
@@ -117,6 +146,9 @@ pub fn discover_routes(
             let Ok(rel_path) = path.strip_prefix(root) else {
                 continue;
             };
+            if is_test_path(rel_path) {
+                continue;
+            }
             if exclude_set
                 .as_ref()
                 .is_some_and(|set| set.is_match(rel_path))
@@ -151,12 +183,15 @@ pub fn discover_routes(
                     }
                 }
                 FileKind::Go => {
-                    for ep in extract_go_routes(&content, &root_str, &repo, &rel_str) {
-                        push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
-                    }
+                    let pkg_dir = rel_path.parent().map(Path::to_path_buf).unwrap_or_default();
+                    go_packages
+                        .entry(pkg_dir)
+                        .or_default()
+                        .push(GoPackageFile { rel_str, content });
                 }
                 FileKind::JsTs => {
-                    for ep in extract_js_routes(&content, &root_str, &repo, &rel_str) {
+                    let extracted = extract_js_routes(&content, &root_str, &repo, &rel_str);
+                    for ep in collapse_any_middleware(extracted) {
                         push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
                     }
                 }
@@ -170,6 +205,14 @@ pub fn discover_routes(
                         push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
                     }
                 }
+            }
+        }
+
+        for (_pkg_dir, mut files) in go_packages {
+            files.sort_by(|a, b| a.rel_str.cmp(&b.rel_str));
+            let pkg_endpoints = extract_go_package_routes(&files, &root_str, &repo);
+            for ep in collapse_any_middleware(pkg_endpoints) {
+                push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
             }
         }
     }
@@ -203,6 +246,56 @@ enum FileKind {
     JsTs,
     Rust,
     Jvm,
+}
+
+fn is_test_path(rel_path: &Path) -> bool {
+    let rel_lower = rel_path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if rel_lower.contains("/src/test/")
+        || rel_lower.starts_with("src/test/")
+        || rel_lower.contains("/tests/")
+        || rel_lower.starts_with("tests/")
+        || rel_lower.contains("/__tests__/")
+        || rel_lower.contains("/__mocks__/")
+        || rel_lower.contains("/testdata/")
+        || rel_lower.contains("/fixtures/")
+    {
+        return true;
+    }
+    let Some(name) = rel_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with("_test.go")
+        || lower.ends_with("_test.rs")
+        || lower.ends_with("_tests.rs")
+        || lower.ends_with(".test.ts")
+        || lower.ends_with(".test.tsx")
+        || lower.ends_with(".test.js")
+        || lower.ends_with(".test.jsx")
+        || lower.ends_with(".test.mjs")
+        || lower.ends_with(".test.cjs")
+        || lower.ends_with(".spec.ts")
+        || lower.ends_with(".spec.tsx")
+        || lower.ends_with(".spec.js")
+        || lower.ends_with(".spec.jsx")
+        || lower.ends_with(".spec.mjs")
+        || lower.ends_with(".spec.cjs")
+        || lower.ends_with(".stories.ts")
+        || lower.ends_with(".stories.tsx")
+        || lower.ends_with(".stories.js")
+        || lower.ends_with(".mock.ts")
+        || lower.ends_with(".mock.js")
+        || lower.ends_with("test.java")
+        || lower.ends_with("tests.java")
+        || lower.ends_with("it.java")
+        || lower.ends_with("itcase.java")
+        || lower.ends_with("ctcase.java")
+        || lower.ends_with("test.kt")
+        || lower.ends_with("tests.kt")
+        || lower.ends_with("spec.kt")
 }
 
 fn classify_file(path: &Path) -> Option<FileKind> {
@@ -249,6 +342,76 @@ fn push_unique(
     let key = (ep.root.clone(), ep.method.clone(), ep.path.clone());
     if seen.insert(key) {
         endpoints.push(ep);
+    } else if ep.auth_hint.is_some() {
+        // Upgrade an earlier duplicate's auth hint if a later registration had stronger auth metadata.
+        if let Some(existing) = endpoints
+            .iter_mut()
+            .find(|e| e.root == ep.root && e.method == ep.method && e.path == ep.path)
+        {
+            existing.auth_hint =
+                merge_auth_hints(existing.auth_hint.as_deref(), ep.auth_hint.as_deref());
+        }
+    }
+}
+
+/// When Fiber `app.All(path, middleware)` or Express `router.all(path, mw)` is
+/// registered on the same path as concrete HTTP methods (`GET`/`POST`/etc.),
+/// treat `ANY` as middleware: merge its `auth_hint` into the concrete endpoints
+/// and drop the redundant `ANY` row. Keep `ANY` only when no concrete method
+/// exists on that path (e.g. catch-all proxy routes like `/gateway/pspweb/**`).
+fn collapse_any_middleware(endpoints: Vec<DiscoveredEndpoint>) -> Vec<DiscoveredEndpoint> {
+    let mut concrete_paths: HashSet<(String, String)> = HashSet::new();
+    let mut any_auth_by_path: HashMap<(String, String), String> = HashMap::new();
+
+    for ep in &endpoints {
+        let key = (ep.root.clone(), ep.path.clone());
+        if ep.method == "ANY" {
+            if let Some(hint) = ep.auth_hint.as_deref() {
+                let merged =
+                    merge_auth_hints(any_auth_by_path.get(&key).map(String::as_str), Some(hint));
+                if let Some(m) = merged {
+                    any_auth_by_path.insert(key, m);
+                }
+            }
+        } else {
+            concrete_paths.insert(key);
+        }
+    }
+
+    let mut out = Vec::with_capacity(endpoints.len());
+    for mut ep in endpoints {
+        let key = (ep.root.clone(), ep.path.clone());
+        if ep.method == "ANY" && concrete_paths.contains(&key) {
+            continue;
+        }
+        if let Some(extra_auth) = any_auth_by_path.get(&key) {
+            ep.auth_hint = merge_auth_hints(ep.auth_hint.as_deref(), Some(extra_auth.as_str()));
+        }
+        out.push(ep);
+    }
+    out
+}
+
+fn merge_auth_hints(a: Option<&str>, b: Option<&str>) -> Option<String> {
+    fn rank(hint: &str) -> u8 {
+        match hint {
+            "openapi_security" | "auth_middleware_or_annotation" => 3,
+            "optional_auth" => 2,
+            "explicitly_public" => 1,
+            _ => 1,
+        }
+    }
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if rank(y) > rank(x) {
+                Some(y.to_owned())
+            } else {
+                Some(x.to_owned())
+            }
+        }
+        (Some(x), None) => Some(x.to_owned()),
+        (None, Some(y)) => Some(y.to_owned()),
+        (None, None) => None,
     }
 }
 
@@ -285,36 +448,54 @@ fn normalize_path(prefix: &str, segment: &str) -> Option<String> {
     Some(path)
 }
 
-fn detect_auth_hint(lines: &[&str], idx: usize, extra_context: Option<&str>) -> Option<String> {
-    let start = idx.saturating_sub(3);
-    let end = (idx + 3).min(lines.len());
-    let mut combined = lines[start..end].join(" ").to_ascii_lowercase();
-    if let Some(ctx) = extra_context {
-        combined.push(' ');
-        combined.push_str(&ctx.to_ascii_lowercase());
+fn detect_auth_hint_from_text(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("extractplayeridoptional") || lower.contains("optionalauth") {
+        return Some("optional_auth".to_owned());
     }
-    let auth_markers = [
-        "auth",
-        "jwt",
-        "bearer",
-        "rbac",
+    const REQUIRED_AUTH_MARKERS: &[&str] = &[
+        "extractplayerid",
+        "addtokenfiltertoroute",
+        "addcbojwtfiltertoroute",
+        "jwtvalidation",
+        "jwtauth",
         "require_auth",
         "requireauth",
         "authenticated",
         "preauthorize",
         "rolesallowed",
-        "security",
+        "authmiddleware",
+        "auth_middleware",
+        "bearerauth",
         "oauth",
-        "session",
-        "token",
-        "protect",
-        "guard",
+        "rbac",
+        "verifyjwt",
+        "verifytoken",
+        "checkauth",
+        "withauth",
+        "protected",
+        "authguard",
+        "useguards",
     ];
-    if auth_markers.iter().any(|m| combined.contains(m)) {
-        Some("auth_middleware_or_annotation".to_owned())
-    } else {
-        None
+    if REQUIRED_AUTH_MARKERS.iter().any(|m| lower.contains(m)) {
+        return Some("auth_middleware_or_annotation".to_owned());
     }
+    None
+}
+
+fn detect_auth_hint(lines: &[&str], idx: usize, extra_context: Option<&str>) -> Option<String> {
+    let start = idx.saturating_sub(3);
+    let end = (idx + 2).min(lines.len());
+    let mut combined = lines[start..end]
+        .iter()
+        .map(|l| strip_line_comment(l).trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(ctx) = extra_context {
+        combined.push(' ');
+        combined.push_str(ctx);
+    }
+    detect_auth_hint_from_text(&combined)
 }
 
 /// Extract the first quoted string literal (`"..."`, `'...'`, or `` `...` ``) from `input`.
@@ -343,6 +524,180 @@ fn first_quoted_literal(input: &str) -> Option<&str> {
     None
 }
 
+/// Parse an exact quoted string literal (the whole trimmed expression is a single string literal).
+fn exact_quoted_literal(expr: &str) -> Option<String> {
+    let s = expr.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let quote = bytes[0];
+    if quote != b'"' && quote != b'\'' && quote != b'`' {
+        return None;
+    }
+    let mut j = 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' && quote != b'`' {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == quote {
+            if j == bytes.len() - 1 {
+                return Some(s[1..j].to_owned());
+            }
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Split a `+`-concatenated expression outside of quotes/parens.
+fn split_top_level(input: &str, sep: u8) -> Vec<&str> {
+    let bytes = input.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth_paren = 0i32;
+    let mut depth_brack = 0i32;
+    let mut depth_brace = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && q != b'`' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' | b'`' => in_quote = Some(b),
+                b'(' => depth_paren += 1,
+                b')' => depth_paren -= 1,
+                b'[' => depth_brack += 1,
+                b']' => depth_brack -= 1,
+                b'{' => depth_brace += 1,
+                b'}' => depth_brace -= 1,
+                _ if b == sep && depth_paren == 0 && depth_brack == 0 && depth_brace == 0 => {
+                    parts.push(input[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    parts.push(input[start..].trim());
+    parts
+}
+
+/// Extract balanced call arguments from the slice starting right AFTER `(`.
+fn extract_call_args(after_open_paren: &str) -> Vec<String> {
+    let bytes = after_open_paren.as_bytes();
+    let mut depth = 1i32;
+    let mut in_quote: Option<u8> = None;
+    let mut end = bytes.len();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && q != b'`' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' | b'`' => in_quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let inside = &after_open_paren[..end];
+    split_top_level(inside, b',')
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+/// Evaluate a string literal, identifier lookup, or `+`-concatenation against
+/// known local and package-level string bindings.
+fn resolve_string_expr(
+    expr: &str,
+    local: &HashMap<String, String>,
+    pkg: &HashMap<String, String>,
+) -> Option<String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(lit) = exact_quoted_literal(trimmed) {
+        return Some(lit);
+    }
+    // Simple identifier or qualified constant (`pkg.ConstName`)
+    if is_identifier(trimmed) {
+        if let Some(val) = local.get(trimmed).or_else(|| pkg.get(trimmed)) {
+            return Some(val.clone());
+        }
+        if let Some((_, short)) = trimmed.rsplit_once('.') {
+            if let Some(val) = local.get(short).or_else(|| pkg.get(short)) {
+                return Some(val.clone());
+            }
+        }
+        return None;
+    }
+    // String concatenation (`basePath + "/:id/select"`)
+    let parts = split_top_level(trimmed, b'+');
+    if parts.len() > 1 {
+        let mut combined = String::new();
+        for part in parts {
+            let resolved = resolve_string_expr(part, local, pkg)?;
+            combined.push_str(&resolved);
+        }
+        return Some(combined);
+    }
+    // `fmt.Sprintf("%s/sub", basePath)`
+    if let Some(rest) = trimmed.strip_prefix("fmt.Sprintf(") {
+        let args = extract_call_args(rest);
+        if args.len() >= 2 {
+            let fmt_str = resolve_string_expr(&args[0], local, pkg)?;
+            let mut result = fmt_str;
+            for arg in &args[1..] {
+                let replacement = resolve_string_expr(arg, local, pkg)?;
+                let pos = result.find("%s")?;
+                result.replace_range(pos..pos + 2, &replacement);
+            }
+            return Some(result);
+        }
+    }
+    None
+}
+
 fn looks_like_route_path(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 200 {
@@ -360,6 +715,7 @@ fn looks_like_route_path(raw: &str) -> bool {
 fn strip_line_comment(line: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let bytes = line.as_bytes();
     let mut i = 0;
     while i + 1 < bytes.len() {
@@ -368,11 +724,13 @@ fn strip_line_comment(line: &str) -> &str {
             i += 2;
             continue;
         }
-        if b == b'\'' && !in_double {
+        if b == b'`' && !in_single && !in_double {
+            in_backtick = !in_backtick;
+        } else if b == b'\'' && !in_double && !in_backtick {
             in_single = !in_single;
-        } else if b == b'"' && !in_single {
+        } else if b == b'"' && !in_single && !in_backtick {
             in_double = !in_double;
-        } else if !in_single && !in_double && b == b'/' && bytes[i + 1] == b'/' {
+        } else if !in_single && !in_double && !in_backtick && b == b'/' && bytes[i + 1] == b'/' {
             return &line[..i];
         }
         i += 1;
@@ -461,32 +819,412 @@ fn extract_openapi_spec(
 }
 
 // ---------------------------------------------------------------------------
-// Go routes (Fiber, Gin, Echo, Chi, net/http)
+// Go routes (Fiber, Gin, Echo, Chi, net/http) — package-aware
 // ---------------------------------------------------------------------------
 
-fn extract_go_routes(content: &str, root: &str, repo: &str, file: &str) -> Vec<DiscoveredEndpoint> {
-    let lines: Vec<&str> = content.lines().collect();
-    let mut group_prefixes: HashMap<String, (String, Option<String>)> = HashMap::new();
+#[derive(Debug, Clone)]
+struct GoRouteHelper {
+    name: String,
+    method_param: Option<usize>,
+    fixed_method: Option<&'static str>,
+    path_param: usize,
+    framework: &'static str,
+    auth_hint: Option<String>,
+}
+
+const GO_METHODS: &[(&str, &str, &str)] = &[
+    (".Get(", "GET", "go-fiber"),
+    (".Post(", "POST", "go-fiber"),
+    (".Put(", "PUT", "go-fiber"),
+    (".Delete(", "DELETE", "go-fiber"),
+    (".Patch(", "PATCH", "go-fiber"),
+    (".Head(", "HEAD", "go-fiber"),
+    (".Options(", "OPTIONS", "go-fiber"),
+    (".All(", "ANY", "go-fiber"),
+    (".GET(", "GET", "go-gin"),
+    (".POST(", "POST", "go-gin"),
+    (".PUT(", "PUT", "go-gin"),
+    (".DELETE(", "DELETE", "go-gin"),
+    (".PATCH(", "PATCH", "go-gin"),
+    (".HEAD(", "HEAD", "go-gin"),
+    (".OPTIONS(", "OPTIONS", "go-gin"),
+    (".Any(", "ANY", "go-gin"),
+];
+
+const NON_ROUTER_RECEIVERS: &[&str] = &[
+    "viper",
+    "ctx",
+    "c",
+    "header",
+    "headers",
+    "query",
+    "params",
+    "cookie",
+    "cookies",
+    "env",
+    "os",
+    "config",
+    "cfg",
+    "cache",
+    "redis",
+    "client",
+    "httpclient",
+    "restclient",
+    "metrics",
+    "counter",
+    "atomic",
+    "req",
+    "resp",
+    "request",
+    "response",
+    "session",
+    "store",
+    "url",
+    "values",
+    "form",
+];
+
+fn is_non_router_receiver(receiver: &str) -> bool {
+    let base = receiver
+        .rsplit('.')
+        .next()
+        .unwrap_or(receiver)
+        .trim()
+        .to_ascii_lowercase();
+    NON_ROUTER_RECEIVERS.contains(&base.as_str())
+        || base.ends_with("client")
+        || base.ends_with("header")
+        || base.ends_with("headers")
+        || base.ends_with("cache")
+        || base.ends_with("count")
+        || base.ends_with("counter")
+}
+
+fn parse_go_binding(line: &str, in_block: bool) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("type ")
+        || trimmed.starts_with("func ")
+        || trimmed.starts_with("return ")
+        || trimmed.starts_with("if ")
+        || trimmed.starts_with("for ")
+    {
+        return None;
+    }
+
+    let body = if let Some(rest) = trimmed.strip_prefix("const ") {
+        rest.trim()
+    } else if let Some(rest) = trimmed.strip_prefix("var ") {
+        rest.trim()
+    } else if in_block {
+        trimmed
+    } else if let Some((lhs, rhs)) = trimmed.split_once(":=") {
+        let name = lhs.trim();
+        if is_identifier(name) && !name.contains('.') {
+            return Some((name.to_owned(), rhs.trim().to_owned()));
+        }
+        return None;
+    } else {
+        return None;
+    };
+
+    let (lhs, rhs) = body.split_once('=')?;
+    // Handle `const foo string = "/bar"` as well as `const foo = "/bar"`.
+    let name = lhs.split_whitespace().next()?.trim();
+    if is_identifier(name) && !name.contains('.') {
+        return Some((name.to_owned(), rhs.trim().to_owned()));
+    }
+    None
+}
+
+/// Collect raw `(name, rhs_expr)` bindings from top-level declarations across a Go file,
+/// and resolve them via fixed-point evaluation (handling `a + "/suffix"` chains).
+fn collect_go_top_level_bindings(files: &[GoPackageFile]) -> HashMap<String, String> {
+    let mut raw_bindings: Vec<(String, String)> = Vec::new();
+    for file in files {
+        let mut brace_depth = 0i32;
+        let mut in_const_or_var_block = false;
+        for raw_line in file.content.lines() {
+            let line = strip_line_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if brace_depth == 0 {
+                if line == "const ("
+                    || line == "var ("
+                    || line.starts_with("const (")
+                    || line.starts_with("var (")
+                {
+                    in_const_or_var_block = true;
+                    if let Some(after) = line.split_once('(').map(|(_, r)| r.trim()) {
+                        if after.ends_with(')') {
+                            in_const_or_var_block = false;
+                        }
+                    }
+                    continue;
+                }
+                if in_const_or_var_block {
+                    if line == ")" || line.starts_with(')') {
+                        in_const_or_var_block = false;
+                        continue;
+                    }
+                    if let Some(binding) = parse_go_binding(line, true) {
+                        raw_bindings.push(binding);
+                    }
+                    continue;
+                }
+                if let Some(binding) = parse_go_binding(line, false) {
+                    raw_bindings.push(binding);
+                }
+            }
+            brace_depth += count_braces(line);
+            if brace_depth < 0 {
+                brace_depth = 0;
+            }
+        }
+    }
+
+    let empty = HashMap::new();
+    let mut resolved = HashMap::new();
+    for _ in 0..8 {
+        let mut changed = false;
+        for (name, expr) in &raw_bindings {
+            if let Some(val) = resolve_string_expr(expr, &resolved, &empty) {
+                if resolved.get(name).map(String::as_str) != Some(val.as_str()) {
+                    resolved.insert(name.clone(), val);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    resolved
+}
+
+fn count_braces(line: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && q != b'`' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' | b'`' => in_quote = Some(b),
+                b'{' => delta += 1,
+                b'}' => delta -= 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    delta
+}
+
+fn parse_go_func_params(sig_after_open_paren: &str) -> Vec<String> {
+    let mut depth = 1i32;
+    let mut end = sig_after_open_paren.len();
+    for (i, b) in sig_after_open_paren.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = i;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let inside = &sig_after_open_paren[..end];
+    let mut params = Vec::new();
+    for group in split_top_level(inside, b',') {
+        let tokens: Vec<&str> = group.split_whitespace().collect();
+        if let Some(name) = tokens.first() {
+            if is_identifier(name) {
+                params.push((*name).to_owned());
+            }
+        }
+    }
+    params
+}
+
+/// Detect package-local helper functions that wrap `app.Add(method, path, ...)` or `app.<Method>(path, ...)`.
+fn collect_go_route_helpers(files: &[GoPackageFile]) -> Vec<GoRouteHelper> {
+    let mut helpers = Vec::new();
+    for file in files {
+        let lines: Vec<&str> = file.content.lines().collect();
+        let mut idx = 0;
+        while idx < lines.len() {
+            let line = strip_line_comment(lines[idx]).trim();
+            if let Some(rest) = line.strip_prefix("func ") {
+                // Skip methods with receivers (`func (s *Svc) ...`) for now unless plain function
+                if !rest.starts_with('(') {
+                    if let Some(open) = rest.find('(') {
+                        let name = rest[..open].trim();
+                        if is_identifier(name) {
+                            let params = parse_go_func_params(&rest[open + 1..]);
+                            // Collect function body lines using brace depth.
+                            let mut depth = count_braces(line);
+                            let mut body_lines = Vec::new();
+                            let mut j = idx + 1;
+                            while j < lines.len() && depth > 0 {
+                                let bl = strip_line_comment(lines[j]).trim();
+                                body_lines.push(bl);
+                                depth += count_braces(bl);
+                                j += 1;
+                            }
+                            let body_text = body_lines.join("\n");
+                            let auth_hint = detect_auth_hint_from_text(&body_text);
+
+                            // Check for `<router>.Add(methodParam, pathParam, ...)`
+                            let mut found = false;
+                            for bl in &body_lines {
+                                if let Some(pos) = bl.find(".Add(") {
+                                    let args = extract_call_args(&bl[pos + ".Add(".len()..]);
+                                    if args.len() >= 2 {
+                                        let m_idx = params.iter().position(|p| p == args[0].trim());
+                                        let p_idx = params.iter().position(|p| p == args[1].trim());
+                                        if let (Some(mi), Some(pi)) = (m_idx, p_idx) {
+                                            helpers.push(GoRouteHelper {
+                                                name: name.to_owned(),
+                                                method_param: Some(mi),
+                                                fixed_method: None,
+                                                path_param: pi,
+                                                framework: "go-fiber",
+                                                auth_hint: auth_hint.clone(),
+                                            });
+                                            found = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if !found {
+                                for bl in &body_lines {
+                                    for &(needle, method, framework) in GO_METHODS {
+                                        if method == "ANY" {
+                                            continue;
+                                        }
+                                        if let Some(pos) = bl.find(needle) {
+                                            let args = extract_call_args(&bl[pos + needle.len()..]);
+                                            if let Some(first_arg) = args.first() {
+                                                if let Some(pi) = params
+                                                    .iter()
+                                                    .position(|p| p == first_arg.trim())
+                                                {
+                                                    helpers.push(GoRouteHelper {
+                                                        name: name.to_owned(),
+                                                        method_param: None,
+                                                        fixed_method: Some(method),
+                                                        path_param: pi,
+                                                        framework,
+                                                        auth_hint: auth_hint.clone(),
+                                                    });
+                                                    found = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if found {
+                                        break;
+                                    }
+                                }
+                            }
+                            idx = j;
+                            continue;
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+    }
+    helpers
+}
+
+fn parse_go_method_arg(
+    expr: &str,
+    local: &HashMap<String, String>,
+    pkg: &HashMap<String, String>,
+) -> Option<&'static str> {
+    let trimmed = expr.trim();
+    let upper = if let Some(val) = resolve_string_expr(trimmed, local, pkg) {
+        val.to_ascii_uppercase()
+    } else {
+        match trimmed {
+            "fiber.MethodGet" | "http.MethodGet" => "GET".to_owned(),
+            "fiber.MethodPost" | "http.MethodPost" => "POST".to_owned(),
+            "fiber.MethodPut" | "http.MethodPut" => "PUT".to_owned(),
+            "fiber.MethodDelete" | "http.MethodDelete" => "DELETE".to_owned(),
+            "fiber.MethodPatch" | "http.MethodPatch" => "PATCH".to_owned(),
+            "fiber.MethodHead" | "http.MethodHead" => "HEAD".to_owned(),
+            "fiber.MethodOptions" | "http.MethodOptions" => "OPTIONS".to_owned(),
+            _ => return None,
+        }
+    };
+    match upper.as_str() {
+        "GET" => Some("GET"),
+        "POST" => Some("POST"),
+        "PUT" => Some("PUT"),
+        "DELETE" => Some("DELETE"),
+        "PATCH" => Some("PATCH"),
+        "HEAD" => Some("HEAD"),
+        "OPTIONS" => Some("OPTIONS"),
+        _ => None,
+    }
+}
+
+fn extract_go_package_routes(
+    files: &[GoPackageFile],
+    root: &str,
+    repo: &str,
+) -> Vec<DiscoveredEndpoint> {
+    let pkg_bindings = collect_go_top_level_bindings(files);
+    let helpers = collect_go_route_helpers(files);
     let mut out = Vec::new();
 
-    const GO_METHODS: &[(&str, &str, &str)] = &[
-        (".Get(", "GET", "go-fiber"),
-        (".Post(", "POST", "go-fiber"),
-        (".Put(", "PUT", "go-fiber"),
-        (".Delete(", "DELETE", "go-fiber"),
-        (".Patch(", "PATCH", "go-fiber"),
-        (".Head(", "HEAD", "go-fiber"),
-        (".Options(", "OPTIONS", "go-fiber"),
-        (".All(", "ANY", "go-fiber"),
-        (".GET(", "GET", "go-gin"),
-        (".POST(", "POST", "go-gin"),
-        (".PUT(", "PUT", "go-gin"),
-        (".DELETE(", "DELETE", "go-gin"),
-        (".PATCH(", "PATCH", "go-gin"),
-        (".HEAD(", "HEAD", "go-gin"),
-        (".OPTIONS(", "OPTIONS", "go-gin"),
-        (".Any(", "ANY", "go-gin"),
-    ];
+    for file in files {
+        out.extend(extract_go_file_routes(
+            &file.content,
+            root,
+            repo,
+            &file.rel_str,
+            &pkg_bindings,
+            &helpers,
+        ));
+    }
+    out
+}
+
+fn extract_go_file_routes(
+    content: &str,
+    root: &str,
+    repo: &str,
+    file: &str,
+    pkg_bindings: &HashMap<String, String>,
+    helpers: &[GoRouteHelper],
+) -> Vec<DiscoveredEndpoint> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut group_prefixes: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut local_bindings: HashMap<String, String> = HashMap::new();
+    let mut path_auth_hints: HashMap<String, String> = HashMap::new();
+    let mut out = Vec::new();
+
+    let mut brace_depth = 0i32;
+    let mut in_local_block = false;
 
     for (idx, raw_line) in lines.iter().enumerate() {
         let line = strip_line_comment(raw_line).trim();
@@ -494,7 +1232,57 @@ fn extract_go_routes(content: &str, root: &str, repo: &str, file: &str) -> Vec<D
             continue;
         }
 
-        // Track router groups: `v1 := app.Group("/api/v1", authMw)`
+        // Reset function-local bindings and groups at every top-level `func ` boundary.
+        if brace_depth == 0 && line.starts_with("func ") {
+            local_bindings.clear();
+            group_prefixes.clear();
+            in_local_block = false;
+        }
+
+        // Track function-local `const`/`var` declarations.
+        if brace_depth > 0 {
+            if line == "const ("
+                || line == "var ("
+                || line.starts_with("const (")
+                || line.starts_with("var (")
+            {
+                in_local_block = true;
+            } else if in_local_block && (line == ")" || line.starts_with(')')) {
+                in_local_block = false;
+            } else if let Some((name, rhs)) = parse_go_binding(line, in_local_block) {
+                if let Some(val) = resolve_string_expr(&rhs, &local_bindings, pkg_bindings) {
+                    local_bindings.insert(name, val);
+                }
+            }
+        }
+
+        // Track path-scoped auth filter calls like:
+        // `web_filters.AddTokenFilterToRoute(pathVar, app)`
+        // `cbo.AddCBOJwtFilterToRoute(pathVar, cboAuthService, app)`
+        if let Some(hint) = detect_auth_hint_from_text(line) {
+            if let Some(open) = line.find('(') {
+                let args = extract_call_args(&line[open + 1..]);
+                if let Some(first_arg) = args.first() {
+                    if let Some(resolved) =
+                        resolve_string_expr(first_arg, &local_bindings, pkg_bindings)
+                    {
+                        if looks_like_route_path(&resolved) {
+                            if let Some(norm) = normalize_path("", &resolved) {
+                                let merged = merge_auth_hints(
+                                    path_auth_hints.get(&norm).map(String::as_str),
+                                    Some(hint.as_str()),
+                                );
+                                if let Some(m) = merged {
+                                    path_auth_hints.insert(norm, m);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Track router groups: `v1 := app.Group("/api/v1", authMw)` or `v1 := app.Group(basePath)`
         if let Some(group_pos) = line.find(".Group(") {
             if let Some(assign_pos) = line[..group_pos]
                 .find(":=")
@@ -507,88 +1295,237 @@ fn extract_go_routes(content: &str, root: &str, repo: &str, file: &str) -> Vec<D
                     .trim_start_matches('=')
                     .trim();
                 let parent_var = rhs_prefix.split('.').next().unwrap_or("").trim();
-                let after = &line[group_pos + ".Group(".len()..];
-                if let Some(group_path) = first_quoted_literal(after) {
-                    if !var_name.is_empty() && looks_like_route_path(group_path) {
-                        let parent_prefix = group_prefixes
-                            .get(parent_var)
-                            .map(|(p, _)| p.as_str())
-                            .unwrap_or("");
-                        if let Some(full) = normalize_path(parent_prefix, group_path) {
-                            let hint = detect_auth_hint(&lines, idx, Some(line));
-                            group_prefixes.insert(var_name.to_owned(), (full, hint));
+                let args = extract_call_args(&line[group_pos + ".Group(".len()..]);
+                if let Some(first_arg) = args.first() {
+                    if let Some(group_path) =
+                        resolve_string_expr(first_arg, &local_bindings, pkg_bindings)
+                    {
+                        if !var_name.is_empty() && looks_like_route_path(&group_path) {
+                            let (parent_prefix, parent_auth) = group_prefixes
+                                .get(parent_var)
+                                .map(|(p, a)| (p.as_str(), a.as_deref()))
+                                .unwrap_or(("", None));
+                            if let Some(full) = normalize_path(parent_prefix, &group_path) {
+                                let hint = merge_auth_hints(
+                                    parent_auth,
+                                    detect_auth_hint_from_text(line).as_deref(),
+                                );
+                                group_prefixes.insert(var_name.to_owned(), (full, hint));
+                            }
                         }
                     }
                 }
             }
+            brace_depth += count_braces(line);
+            if brace_depth < 0 {
+                brace_depth = 0;
+            }
             continue;
         }
 
-        // HandleFiber/Gin/Chi/Echo method calls
+        // Direct Fiber/Gin/Chi/Echo method calls (`.Get(`, `.Post(`, `.All(`, ...)
         let mut matched = false;
         for &(needle, method, framework) in GO_METHODS {
             if let Some(pos) = line.find(needle) {
                 let receiver = line[..pos]
                     .trim()
-                    .split([' ', '\t', '(', ','])
+                    .split([' ', '\t', '(', ',', ';'])
                     .next_back()
                     .unwrap_or("");
-                let after = &line[pos + needle.len()..];
-                if let Some(raw_path) = first_quoted_literal(after) {
-                    if looks_like_route_path(raw_path) || raw_path.is_empty() {
+                if is_non_router_receiver(receiver) {
+                    continue;
+                }
+                let args = extract_call_args(&line[pos + needle.len()..]);
+                if let Some(first_arg) = args.first() {
+                    if let Some(raw_path) =
+                        resolve_string_expr(first_arg, &local_bindings, pkg_bindings)
+                    {
                         let (prefix, group_auth) = group_prefixes
                             .get(receiver)
                             .map(|(p, a)| (p.as_str(), a.as_deref()))
                             .unwrap_or(("", None));
-                        if let Some(norm) = normalize_path(prefix, raw_path) {
-                            let auth_hint = detect_auth_hint(&lines, idx, group_auth);
-                            out.push(DiscoveredEndpoint {
-                                method: method.to_owned(),
-                                path: norm,
-                                root: root.to_owned(),
-                                repo: repo.to_owned(),
-                                file: file.to_owned(),
-                                line: Some((idx + 1) as u64),
-                                framework: framework.to_owned(),
-                                auth_hint,
-                            });
-                            matched = true;
+                        if looks_like_route_path(&raw_path)
+                            || (raw_path.is_empty() && !prefix.is_empty())
+                        {
+                            if let Some(norm) = normalize_path(prefix, &raw_path) {
+                                let auth_hint = merge_auth_hints(
+                                    path_auth_hints.get(&norm).map(String::as_str),
+                                    merge_auth_hints(
+                                        group_auth,
+                                        detect_auth_hint(&lines, idx, Some(line)).as_deref(),
+                                    )
+                                    .as_deref(),
+                                );
+                                out.push(DiscoveredEndpoint {
+                                    method: method.to_owned(),
+                                    path: norm,
+                                    root: root.to_owned(),
+                                    repo: repo.to_owned(),
+                                    file: file.to_owned(),
+                                    line: Some((idx + 1) as u64),
+                                    framework: framework.to_owned(),
+                                    auth_hint,
+                                });
+                                matched = true;
+                            }
                         }
                     }
                 }
-                break;
+                if matched {
+                    break;
+                }
             }
         }
-        if matched {
-            continue;
+
+        // Direct Fiber `.Add(method, path, ...)`
+        if !matched {
+            if let Some(pos) = line.find(".Add(") {
+                let receiver = line[..pos]
+                    .trim()
+                    .split([' ', '\t', '(', ',', ';'])
+                    .next_back()
+                    .unwrap_or("");
+                if !is_non_router_receiver(receiver) {
+                    let args = extract_call_args(&line[pos + ".Add(".len()..]);
+                    if args.len() >= 2 {
+                        if let (Some(method), Some(raw_path)) = (
+                            parse_go_method_arg(&args[0], &local_bindings, pkg_bindings),
+                            resolve_string_expr(&args[1], &local_bindings, pkg_bindings),
+                        ) {
+                            let (prefix, group_auth) = group_prefixes
+                                .get(receiver)
+                                .map(|(p, a)| (p.as_str(), a.as_deref()))
+                                .unwrap_or(("", None));
+                            if looks_like_route_path(&raw_path)
+                                || (raw_path.is_empty() && !prefix.is_empty())
+                            {
+                                if let Some(norm) = normalize_path(prefix, &raw_path) {
+                                    let auth_hint = merge_auth_hints(
+                                        path_auth_hints.get(&norm).map(String::as_str),
+                                        merge_auth_hints(
+                                            group_auth,
+                                            detect_auth_hint(&lines, idx, Some(line)).as_deref(),
+                                        )
+                                        .as_deref(),
+                                    );
+                                    out.push(DiscoveredEndpoint {
+                                        method: method.to_owned(),
+                                        path: norm,
+                                        root: root.to_owned(),
+                                        repo: repo.to_owned(),
+                                        file: file.to_owned(),
+                                        line: Some((idx + 1) as u64),
+                                        framework: "go-fiber".to_owned(),
+                                        auth_hint,
+                                    });
+                                    matched = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Package-local route-registration helper calls (e.g. `registerPlayerRoute(app, gw, fiber.MethodGet, vipPlayerPath, ...)`)
+        if !matched && !line.starts_with("func ") {
+            for helper in helpers {
+                let call_token = format!("{}(", helper.name);
+                if let Some(pos) = line.find(&call_token) {
+                    let preceded_ok = pos == 0
+                        || (!line.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                            && line.as_bytes()[pos - 1] != b'_');
+                    if !preceded_ok {
+                        continue;
+                    }
+                    let args = extract_call_args(&line[pos + call_token.len()..]);
+                    let method = if let Some(mi) = helper.method_param {
+                        args.get(mi)
+                            .and_then(|a| parse_go_method_arg(a, &local_bindings, pkg_bindings))
+                    } else {
+                        helper.fixed_method
+                    };
+                    let raw_path = args
+                        .get(helper.path_param)
+                        .and_then(|a| resolve_string_expr(a, &local_bindings, pkg_bindings));
+                    if let (Some(method), Some(raw_path)) = (method, raw_path) {
+                        if looks_like_route_path(&raw_path) {
+                            if let Some(norm) = normalize_path("", &raw_path) {
+                                let auth_hint = merge_auth_hints(
+                                    helper.auth_hint.as_deref(),
+                                    merge_auth_hints(
+                                        path_auth_hints.get(&norm).map(String::as_str),
+                                        detect_auth_hint(&lines, idx, None).as_deref(),
+                                    )
+                                    .as_deref(),
+                                );
+                                out.push(DiscoveredEndpoint {
+                                    method: method.to_owned(),
+                                    path: norm,
+                                    root: root.to_owned(),
+                                    repo: repo.to_owned(),
+                                    file: file.to_owned(),
+                                    line: Some((idx + 1) as u64),
+                                    framework: helper.framework.to_owned(),
+                                    auth_hint,
+                                });
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Standard library net/http / gorilla mux: HandleFunc("/path", ...) or HandleFunc("GET /path", ...)
-        for needle in [".HandleFunc(", ".Handle("] {
-            if let Some(pos) = line.find(needle) {
-                let after = &line[pos + needle.len()..];
-                if let Some(raw_spec) = first_quoted_literal(after) {
-                    let (method, raw_path) = split_go_122_pattern(raw_spec);
-                    if looks_like_route_path(raw_path) {
-                        if let Some(norm) = normalize_path("", raw_path) {
-                            let auth_hint = detect_auth_hint(&lines, idx, None);
-                            out.push(DiscoveredEndpoint {
-                                method: method.to_owned(),
-                                path: norm,
-                                root: root.to_owned(),
-                                repo: repo.to_owned(),
-                                file: file.to_owned(),
-                                line: Some((idx + 1) as u64),
-                                framework: "go-net-http".to_owned(),
-                                auth_hint,
-                            });
+        if !matched {
+            for needle in [".HandleFunc(", ".Handle("] {
+                if let Some(pos) = line.find(needle) {
+                    let args = extract_call_args(&line[pos + needle.len()..]);
+                    if let Some(first_arg) = args.first() {
+                        if let Some(raw_spec) =
+                            resolve_string_expr(first_arg, &local_bindings, pkg_bindings)
+                        {
+                            let (method, raw_path) = split_go_122_pattern(&raw_spec);
+                            if looks_like_route_path(raw_path) {
+                                if let Some(norm) = normalize_path("", raw_path) {
+                                    let auth_hint = merge_auth_hints(
+                                        path_auth_hints.get(&norm).map(String::as_str),
+                                        detect_auth_hint(&lines, idx, None).as_deref(),
+                                    );
+                                    out.push(DiscoveredEndpoint {
+                                        method: method.to_owned(),
+                                        path: norm,
+                                        root: root.to_owned(),
+                                        repo: repo.to_owned(),
+                                        file: file.to_owned(),
+                                        line: Some((idx + 1) as u64),
+                                        framework: "go-net-http".to_owned(),
+                                        auth_hint,
+                                    });
+                                }
+                            }
                         }
                     }
+                    break;
                 }
-                break;
             }
         }
+
+        brace_depth += count_braces(line);
+        if brace_depth < 0 {
+            brace_depth = 0;
+        }
     }
+
+    // Backfill path-level auth hints discovered later in the same file.
+    for ep in &mut out {
+        if let Some(extra) = path_auth_hints.get(&ep.path) {
+            ep.auth_hint = merge_auth_hints(ep.auth_hint.as_deref(), Some(extra.as_str()));
+        }
+    }
+
     out
 }
 
@@ -612,6 +1549,8 @@ fn split_go_122_pattern(raw: &str) -> (&str, &str) {
 
 fn extract_js_routes(content: &str, root: &str, repo: &str, file: &str) -> Vec<DiscoveredEndpoint> {
     let lines: Vec<&str> = content.lines().collect();
+    let mut bindings: HashMap<String, String> = HashMap::new();
+    let empty = HashMap::new();
     let mut out = Vec::new();
     const JS_METHODS: &[(&str, &str)] = &[
         (".get(", "GET"),
@@ -627,6 +1566,22 @@ fn extract_js_routes(content: &str, root: &str, repo: &str, file: &str) -> Vec<D
         let line = strip_line_comment(raw_line).trim();
         if line.is_empty() {
             continue;
+        }
+        // Track `const PATH = '/api/...'` / `let PATH = ...`
+        if let Some(rest) = line
+            .strip_prefix("export const ")
+            .or_else(|| line.strip_prefix("const "))
+            .or_else(|| line.strip_prefix("let "))
+        {
+            if let Some((lhs, rhs)) = rest.split_once('=') {
+                let name = lhs.split(':').next().unwrap_or("").trim();
+                let rhs = rhs.trim().trim_end_matches(';');
+                if is_identifier(name) {
+                    if let Some(val) = resolve_string_expr(rhs, &bindings, &empty) {
+                        bindings.insert(name.to_owned(), val);
+                    }
+                }
+            }
         }
         // Ignore common client HTTP calls like `api.get(...)`, `axios.get(...)`, `http.get(...)`, `fetch(...)`.
         let lower = line.to_ascii_lowercase();
@@ -651,21 +1606,23 @@ fn extract_js_routes(content: &str, root: &str, repo: &str, file: &str) -> Vec<D
                 {
                     continue;
                 }
-                let after = &line[pos + needle.len()..];
-                if let Some(raw_path) = first_quoted_literal(after) {
-                    if looks_like_route_path(raw_path) {
-                        if let Some(norm) = normalize_path("", raw_path) {
-                            let auth_hint = detect_auth_hint(&lines, idx, None);
-                            out.push(DiscoveredEndpoint {
-                                method: method.to_owned(),
-                                path: norm,
-                                root: root.to_owned(),
-                                repo: repo.to_owned(),
-                                file: file.to_owned(),
-                                line: Some((idx + 1) as u64),
-                                framework: "express".to_owned(),
-                                auth_hint,
-                            });
+                let args = extract_call_args(&line[pos + needle.len()..]);
+                if let Some(first_arg) = args.first() {
+                    if let Some(raw_path) = resolve_string_expr(first_arg, &bindings, &empty) {
+                        if looks_like_route_path(&raw_path) {
+                            if let Some(norm) = normalize_path("", &raw_path) {
+                                let auth_hint = detect_auth_hint(&lines, idx, None);
+                                out.push(DiscoveredEndpoint {
+                                    method: method.to_owned(),
+                                    path: norm,
+                                    root: root.to_owned(),
+                                    repo: repo.to_owned(),
+                                    file: file.to_owned(),
+                                    line: Some((idx + 1) as u64),
+                                    framework: "express".to_owned(),
+                                    auth_hint,
+                                });
+                            }
                         }
                     }
                 }
@@ -687,6 +1644,8 @@ fn extract_rust_routes(
     file: &str,
 ) -> Vec<DiscoveredEndpoint> {
     let lines: Vec<&str> = content.lines().collect();
+    let mut bindings: HashMap<String, String> = HashMap::new();
+    let empty = HashMap::new();
     let mut out = Vec::new();
     const ACTIX_ATTRS: &[(&str, &str)] = &[
         ("#[get(", "GET"),
@@ -701,6 +1660,25 @@ fn extract_rust_routes(
         let line = strip_line_comment(raw_line).trim();
         if line.is_empty() {
             continue;
+        }
+        // Stop before inline `#[cfg(test)]` modules so test routes are never reported.
+        if line.starts_with("#[cfg(test)]") {
+            break;
+        }
+        // Track `const PATH: &str = "/api/...";`
+        if let Some(rest) = line
+            .strip_prefix("pub const ")
+            .or_else(|| line.strip_prefix("const "))
+        {
+            if let Some((lhs, rhs)) = rest.split_once('=') {
+                let name = lhs.split(':').next().unwrap_or("").trim();
+                let rhs = rhs.trim().trim_end_matches(';');
+                if is_identifier(name) {
+                    if let Some(val) = resolve_string_expr(rhs, &bindings, &empty) {
+                        bindings.insert(name.to_owned(), val);
+                    }
+                }
+            }
         }
 
         // Actix / Rocket attribute macros
@@ -740,9 +1718,14 @@ fn extract_rust_routes(
                 .map(|p| p + ".route(".len())
                 .unwrap_or(pos);
             let after = &snippet[after_offset..];
-            if let Some(raw_path) = first_quoted_literal(after) {
-                if looks_like_route_path(raw_path) {
-                    if let Some(norm) = normalize_path("", raw_path) {
+            let args = extract_call_args(after);
+            let raw_path = args
+                .first()
+                .and_then(|a| resolve_string_expr(a, &bindings, &empty))
+                .or_else(|| first_quoted_literal(after).map(str::to_owned));
+            if let Some(raw_path) = raw_path {
+                if looks_like_route_path(&raw_path) {
+                    if let Some(norm) = normalize_path("", &raw_path) {
                         let methods = extract_axum_methods(after);
                         let auth_hint = detect_auth_hint(&lines, idx, None);
                         for method in methods {
@@ -766,7 +1749,6 @@ fn extract_rust_routes(
 }
 
 fn extract_axum_methods(snippet: &str) -> Vec<&'static str> {
-    // Limit search to the current `.route(...)` call by stopping at the next `.route(`.
     let bounded = match snippet.find(".route(") {
         Some(next) => &snippet[..next],
         None => snippet,
@@ -811,6 +1793,8 @@ fn extract_jvm_routes(
     file: &str,
 ) -> Vec<DiscoveredEndpoint> {
     let lines: Vec<&str> = content.lines().collect();
+    let mut bindings: HashMap<String, String> = HashMap::new();
+    let empty = HashMap::new();
     let mut out = Vec::new();
     let mut class_prefix = String::new();
     let mut seen_class = false;
@@ -829,6 +1813,20 @@ fn extract_jvm_routes(
         let line = strip_line_comment(raw_line).trim();
         if line.is_empty() {
             continue;
+        }
+        // Track `static final String PATH = "/api/...";` / `val PATH = "/api/..."`
+        if (line.contains(" String ") || line.starts_with("const val ") || line.starts_with("val "))
+            && line.contains('=')
+        {
+            if let Some((lhs, rhs)) = line.split_once('=') {
+                let name = lhs.split_whitespace().last().unwrap_or("").trim();
+                let rhs = rhs.trim().trim_end_matches(';');
+                if is_identifier(name) {
+                    if let Some(val) = resolve_string_expr(rhs, &bindings, &empty) {
+                        bindings.insert(name.to_owned(), val);
+                    }
+                }
+            }
         }
         if !seen_class && (line.contains("class ") || line.contains("interface ")) {
             seen_class = true;
@@ -861,12 +1859,17 @@ fn extract_jvm_routes(
 
         if let Some(pos) = line.find("@Path(") {
             let after = &line[pos + "@Path(".len()..];
-            if let Some(raw_path) = first_quoted_literal(after) {
+            let args = extract_call_args(after);
+            let raw_path = args
+                .first()
+                .and_then(|a| resolve_string_expr(a, &bindings, &empty))
+                .or_else(|| first_quoted_literal(after).map(str::to_owned));
+            if let Some(raw_path) = raw_path {
                 if !seen_class {
-                    if let Some(norm) = normalize_path("", raw_path) {
+                    if let Some(norm) = normalize_path("", &raw_path) {
                         class_prefix = norm;
                     }
-                } else if let Some(norm) = normalize_path(&class_prefix, raw_path) {
+                } else if let Some(norm) = normalize_path(&class_prefix, &raw_path) {
                     let method = pending_jaxrs_method.take().unwrap_or("ANY");
                     out.push(DiscoveredEndpoint {
                         method: method.to_owned(),
@@ -886,12 +1889,23 @@ fn extract_jvm_routes(
         for &(ann, default_method) in SPRING_MAPPINGS {
             if let Some(pos) = line.find(ann) {
                 let after = &line[pos + ann.len()..];
-                let raw_path = first_quoted_literal(after).unwrap_or("");
+                let raw_path = if let Some(rest) = after.strip_prefix('(') {
+                    let args = extract_call_args(rest);
+                    args.first()
+                        .and_then(|a| {
+                            let val_part = a.split_once('=').map(|(_, r)| r).unwrap_or(a);
+                            resolve_string_expr(val_part, &bindings, &empty)
+                        })
+                        .or_else(|| first_quoted_literal(after).map(str::to_owned))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 if !seen_class && ann == "@RequestMapping" {
-                    if let Some(norm) = normalize_path("", raw_path) {
+                    if let Some(norm) = normalize_path("", &raw_path) {
                         class_prefix = norm;
                     }
-                } else if let Some(norm) = normalize_path(&class_prefix, raw_path) {
+                } else if let Some(norm) = normalize_path(&class_prefix, &raw_path) {
                     let method = if ann == "@RequestMapping" {
                         extract_spring_request_method(after).unwrap_or(default_method)
                     } else {
@@ -1042,6 +2056,29 @@ fn synthesize_openapi(
     })
 }
 
+/// Return concrete (non-parameterized) safe read-only GET/HEAD paths suitable
+/// for passive/baseline DAST auditing against a confirmed live service.
+pub fn safe_audit_paths(report: &RouteDiscoveryReport, limit: usize) -> Vec<&DiscoveredEndpoint> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for ep in &report.endpoints {
+        if !matches!(ep.method.as_str(), "GET" | "HEAD") {
+            continue;
+        }
+        // Only concrete paths without dynamic placeholders or wildcards.
+        if ep.path.contains(':') || ep.path.contains('{') || ep.path.contains('*') {
+            continue;
+        }
+        if seen.insert(ep.path.as_str()) {
+            out.push(ep);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1157,6 +2194,143 @@ paths:
         assert_eq!(
             player_op["x-otto-source"]["auth_hint"],
             "auth_middleware_or_annotation"
+        );
+    }
+
+    #[test]
+    fn skips_tests_resolves_go_consts_concats_helpers_and_collapses_all_middleware() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("go_gateway");
+        std::fs::create_dir_all(repo.join("resources/bonus")).unwrap();
+        std::fs::create_dir_all(repo.join("resources/flows")).unwrap();
+        std::fs::create_dir_all(repo.join("resources/psp")).unwrap();
+
+        // Test file MUST be ignored even with inline routes.
+        std::fs::write(
+            repo.join("resources/bonus/bonus_controller_test.go"),
+            r#"package bonus
+func TestProbe(t *testing.T) {
+    app := fiber.New()
+    app.Get("/probe", okHandler)
+}
+"#,
+        )
+        .unwrap();
+
+        // Local const + app.All middleware + concrete app.Get/app.Post + auth filters.
+        std::fs::write(
+            repo.join("resources/bonus/bonus_controller.go"),
+            r#"package bonus
+func InitBonusPaths(app *fiber.App, gw helpers.GatewayService) {
+    const getValidateBonusPath = "/gateway/bonus/:version/validate/:brand_id/:coupon"
+    web_filters.AddBrandFilterToRoute(getValidateBonusPath, app)
+    app.All(getValidateBonusPath, filters.AddServiceUriToContext(clients.Bonus, gw))
+    app.Get(getValidateBonusPath, validateHandler)
+
+    const claimCashbackPath = "/gateway/bonus/:version/cashback/eligibility/:brand_id"
+    web_filters.AddTokenFilterToRoute(claimCashbackPath, app)
+    app.All(claimCashbackPath, filters.AddServiceUriToContext(clients.Bonus, gw))
+    app.All(claimCashbackPath, filters.PlayerTokenMiddlewareInstance.ExtractPlayerID)
+    app.Post(claimCashbackPath, claimHandler)
+}
+"#,
+        )
+        .unwrap();
+
+        // Package const block + concatenation + local helper calling app.Add(method, path, ...).
+        std::fs::write(
+            repo.join("resources/flows/flows_controller.go"),
+            r#"package flows
+const (
+    frbChoicesPath      = "/gateway/promotions/flows/player/:version/:brand_id/frb-choices"
+    frbChoiceSelectPath = frbChoicesPath + "/:choice_id/select"
+)
+func InitFlowsPaths(app *fiber.App, gw helpers.GatewayService) {
+    registerPlayerRoute(app, gw, fiber.MethodGet, frbChoicesPath, FRBChoicesTarget)
+    registerPlayerRoute(app, gw, fiber.MethodPost, frbChoiceSelectPath, FRBChoiceSelectTarget)
+}
+func registerPlayerRoute(app *fiber.App, gw helpers.GatewayService, method string, path string, target targetPath) {
+    app.All(path, filters.PlayerTokenMiddlewareInstance.ExtractPlayerID)
+    app.Add(method, path, forwardHandler)
+}
+"#,
+        )
+        .unwrap();
+
+        // Genuine catch-all proxy route (only app.All, no concrete method) MUST be kept as ANY.
+        std::fs::write(
+            repo.join("resources/psp/psp_controller.go"),
+            r#"package psp
+func InitPSPPaths(app *fiber.App, gw helpers.GatewayService) {
+    const pspWebRouterPath = "/gateway/pspweb/**"
+    app.All(pspWebRouterPath, filters.AddServiceUriToContext(clients.PSP, gw))
+    app.All(pspWebRouterPath, RoutePSPWeb)
+}
+"#,
+        )
+        .unwrap();
+
+        let report = discover_routes(&[repo], "Gateway", &ScanSettings::default());
+        assert!(
+            !report
+                .endpoints
+                .iter()
+                .any(|e| e.file.ends_with("_test.go") || e.path == "/probe"),
+            "test routes must never be included: {:?}",
+            report.endpoints
+        );
+
+        let find = |method: &str, path: &str| {
+            report
+                .endpoints
+                .iter()
+                .find(|e| e.method == method && e.path == path)
+        };
+
+        let validate = find("GET", "/gateway/bonus/:version/validate/:brand_id/:coupon")
+            .expect("missing const GET route");
+        assert_eq!(
+            validate.auth_hint, None,
+            "brand filter alone is not player auth"
+        );
+        assert!(
+            find("ANY", "/gateway/bonus/:version/validate/:brand_id/:coupon").is_none(),
+            "app.All middleware must collapse when concrete method exists"
+        );
+
+        let cashback = find(
+            "POST",
+            "/gateway/bonus/:version/cashback/eligibility/:brand_id",
+        )
+        .expect("missing const POST route");
+        assert_eq!(
+            cashback.auth_hint.as_deref(),
+            Some("auth_middleware_or_annotation")
+        );
+
+        let frb_get = find(
+            "GET",
+            "/gateway/promotions/flows/player/:version/:brand_id/frb-choices",
+        )
+        .expect("missing helper GET route");
+        assert_eq!(
+            frb_get.auth_hint.as_deref(),
+            Some("auth_middleware_or_annotation")
+        );
+
+        let frb_post = find(
+            "POST",
+            "/gateway/promotions/flows/player/:version/:brand_id/frb-choices/:choice_id/select",
+        )
+        .expect("missing concatenated const helper POST route");
+        assert_eq!(
+            frb_post.auth_hint.as_deref(),
+            Some("auth_middleware_or_annotation")
+        );
+
+        assert!(
+            find("ANY", "/gateway/pspweb/**").is_some(),
+            "genuine catch-all app.All route must be kept"
         );
     }
 }
