@@ -40,7 +40,8 @@ impl ProductionPlanner for FakePlanner {
 /// it reaches the CPU step), drawing `concept.png` in its work folder; on
 /// "queued" it waits a second in a `heavy.sh` of its own, as Forge does for
 /// a heavy slot. Rig fails like the engine on "fox" and hangs once on "stiff".
-/// The library holds its answer while `$LOG.hold-library` exists.
+/// The library holds its answer while `$LOG.hold-library` exists; a "queued"
+/// item holds its `heavy.sh` wait while `$LOG.hold-queued` exists.
 const FAKE_FORGE: &str = "#!/bin/sh\nSTAGE=\"$1\"\nPROMPT=\"$2\"\nMESH=\"$3\"\nOUT=\"$4\"\nIMAGE=\"$5\"\n\
 if [ \"$PROMPT\" = --help ] || [ \"$STAGE\" = --help ]; then echo '$HELP'; exit 0; fi\n\
 if [ \"$STAGE\" = concept-server ]; then echo \"start server\" >> \"$LOG\"; trap 'echo \"server stopped\" >> \"$LOG\"; exit 0' TERM\n\
@@ -65,7 +66,7 @@ case \"$STAGE $PROMPT\" in \"rig \"*stiff*) if [ ! -f \"$LOG.stiff\" ]; then tou
 case \"$PROMPT\" in *slow*) n=0; while [ $n -lt 400 ] && [ ! -f \"$LOG.release-slow\" ]; do sleep 0.05; n=$((n+1)); done;; esac\n\
 if [ \"$STAGE\" = generate ]; then prev=; for arg in \"$@\"; do if [ \"$prev\" = --body ]; then echo \"body generate $PROMPT $arg\" >> \"$LOG\"; fi; prev=\"$arg\"; done; mkdir -p \"$WORK\"; if [ -n \"$IMAGE\" ]; then echo \"picture $PROMPT $(tail -c +6 \"$IMAGE\")\" >> \"$LOG\"\n\
 else step concept 2 0.01; printf '\\211PNG fake' > \"$WORK/concept.png\"; fi; step matte 15 0.01\n\
-case \"$PROMPT\" in *queued*) /bin/sh -c 'sleep 0.2; :' \"$WORK/tools/heavy.sh\" \"$WORK/\";; esac\n\
+case \"$PROMPT\" in *queued*) if [ -f \"$LOG.hold-queued\" ]; then /bin/sh -c 'n=0; while [ -f \"$2\" ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done' \"$WORK/tools/heavy.sh\" \"$WORK/\" \"$LOG.hold-queued\"; else /bin/sh -c 'sleep 0.2; :' \"$WORK/tools/heavy.sh\" \"$WORK/\"; fi;; esac\n\
 GEN_T=0.01; GR_T=0.02; if [ -f \"$LOG.overlap-slow\" ]; then GEN_T=0.12; GR_T=0.50; fi\n\
 printf '[3/6] shape SLAT flow\n      [flow] [##########..........]  4/8   11.7s  ~12s left\n' > \"$WORK/generate.log\"; step generate 20 \"$GEN_T\"\n\
 case \" $* \" in *\" --skip-gameready \"*) ;; *) echo \"cpu $STAGE $PROMPT\" >> \"$LOG\"; step gameready 90 \"$GR_T\";; esac; rm -rf \"$WORK\"\n\
@@ -2031,10 +2032,12 @@ async fn a_working_model_shows_its_step_its_engine_wait_and_its_picture() {
     let none = format!("/design/productions/{id}/items/rock/preview");
     let (st, _) = call_json(&rig.app, Method::GET, &none, None, false).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
-    // The library answers within milliseconds, sooner than a busy machine's
-    // first poll: the engine holds its answer until the step has been seen.
+    // The library and queued heavy-slot wait can both pass within milliseconds,
+    // sooner than a busy CI runner's next poll: hold each until observed.
     let hold = format!("{}.hold-library", rig.log.display());
+    let hold_queued = format!("{}.hold-queued", rig.log.display());
     std::fs::write(&hold, "").unwrap();
+    std::fs::write(&hold_queued, "").unwrap();
     rig.post(&format!("/design/productions/{id}/start"), json!({}))
         .await;
     let crate_at = |p: &Value| item(p, "queued-crate").clone();
@@ -2043,6 +2046,8 @@ async fn a_working_model_shows_its_step_its_engine_wait_and_its_picture() {
     })
     .await;
     std::fs::remove_file(&hold).unwrap();
+    seen.extend(watch(&rig, &id, |p| crate_at(p)["waiting"] == "engine").await);
+    std::fs::remove_file(&hold_queued).unwrap();
     seen.extend(watch(&rig, &id, |p| p["status"] == "done").await);
     let labels: Vec<String> = seen
         .iter()
