@@ -550,6 +550,10 @@ pub fn engine_setting(key: &str, v: &serde_json::Value) -> Result<(), String> {
             *otto_core::agent_runtime::MAX_LINKED_OPEN_RANGE.start() as u64,
             *otto_core::agent_runtime::MAX_LINKED_OPEN_RANGE.end() as u64,
         ),
+        otto_core::agent_runtime::THREAD_MAX_AGENT_HOPS_SETTING => int_in(
+            *otto_core::agent_runtime::MAX_AGENT_HOPS_RANGE.start() as u64,
+            *otto_core::agent_runtime::MAX_AGENT_HOPS_RANGE.end() as u64,
+        ),
         "workflow_thread_retention_success_hours" | "workflow_thread_retention_failed_hours" => {
             int_in(0, 24 * 365)
         }

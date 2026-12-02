@@ -19,8 +19,11 @@
 
   const DEFAULT_MAX_LINKED_OPEN = 20;
   const DEFAULT_WF_MAX_PARALLEL_STEPS = 4;
+  const DEFAULT_MAX_AGENT_HOPS = 200;
   const CAP_MIN = 1;
   const CAP_MAX = 100;
+  const HOPS_MIN = 0;
+  const HOPS_MAX = 10_000;
 
   let capsLoading = $state(false);
   let capsError = $state('');
@@ -28,22 +31,29 @@
   let capsSaved = $state(false);
   let maxLinkedInput = $state('');
   let wfParallelInput = $state('');
+  let maxHopsInput = $state('');
   let savedMaxLinked = $state('');
   let savedWfParallel = $state('');
+  let savedMaxHops = $state('');
 
-  function parseCap(raw: string): { value: number | null; error: string } {
+  function parseCap(raw: string, min = CAP_MIN, max = CAP_MAX): { value: number | null; error: string } {
     const trimmed = raw.trim();
     if (!trimmed) return { value: null, error: '' };
-    if (!/^\d+$/.test(trimmed)) return { value: null, error: `Enter a whole number between ${CAP_MIN} and ${CAP_MAX}.` };
+    if (!/^\d+$/.test(trimmed)) return { value: null, error: `Enter a whole number between ${min} and ${max}.` };
     const n = Number(trimmed);
-    if (n < CAP_MIN || n > CAP_MAX) return { value: null, error: `Must be between ${CAP_MIN} and ${CAP_MAX}.` };
+    if (n < min || n > max) return { value: null, error: `Must be between ${min} and ${max}.` };
     return { value: n, error: '' };
   }
 
-  const maxLinkedParsed = $derived(parseCap(maxLinkedInput));
-  const wfParallelParsed = $derived(parseCap(wfParallelInput));
-  const capsDirty = $derived(maxLinkedInput.trim() !== savedMaxLinked || wfParallelInput.trim() !== savedWfParallel);
-  const capsValid = $derived(!maxLinkedParsed.error && !wfParallelParsed.error);
+  const maxLinkedParsed = $derived(parseCap(maxLinkedInput, CAP_MIN, CAP_MAX));
+  const wfParallelParsed = $derived(parseCap(wfParallelInput, CAP_MIN, CAP_MAX));
+  const maxHopsParsed = $derived(parseCap(maxHopsInput, HOPS_MIN, HOPS_MAX));
+  const capsDirty = $derived(
+    maxLinkedInput.trim() !== savedMaxLinked
+    || wfParallelInput.trim() !== savedWfParallel
+    || maxHopsInput.trim() !== savedMaxHops,
+  );
+  const capsValid = $derived(!maxLinkedParsed.error && !wfParallelParsed.error && !maxHopsParsed.error);
 
   async function loadCaps(): Promise<void> {
     capsLoading = true;
@@ -52,10 +62,13 @@
       const all = await api.get<Record<string, unknown>>('/settings');
       const ml = typeof all.thread_max_linked_open === 'number' ? String(all.thread_max_linked_open) : '';
       const wf = typeof all.wf_max_parallel_steps === 'number' ? String(all.wf_max_parallel_steps) : '';
+      const hops = typeof all.thread_max_agent_hops === 'number' ? String(all.thread_max_agent_hops) : '';
       maxLinkedInput = ml;
       wfParallelInput = wf;
+      maxHopsInput = hops;
       savedMaxLinked = ml;
       savedWfParallel = wf;
+      savedMaxHops = hops;
     } catch (e) {
       capsError = e instanceof ApiError ? e.message : 'Couldn’t load concurrency limits.';
     } finally {
@@ -73,13 +86,17 @@
       const updated = await api.put<Record<string, unknown>>('/settings', {
         thread_max_linked_open: maxLinkedParsed.value,
         wf_max_parallel_steps: wfParallelParsed.value,
+        thread_max_agent_hops: maxHopsParsed.value,
       });
       const ml = typeof updated.thread_max_linked_open === 'number' ? String(updated.thread_max_linked_open) : '';
       const wf = typeof updated.wf_max_parallel_steps === 'number' ? String(updated.wf_max_parallel_steps) : '';
+      const hops = typeof updated.thread_max_agent_hops === 'number' ? String(updated.thread_max_agent_hops) : '';
       maxLinkedInput = ml;
       wfParallelInput = wf;
+      maxHopsInput = hops;
       savedMaxLinked = ml;
       savedWfParallel = wf;
+      savedMaxHops = hops;
       capsSaved = true;
     } catch (err) {
       capsError = err instanceof ApiError ? err.message : 'Couldn’t save concurrency limits.';
@@ -237,6 +254,30 @@
             {/if}
             <p class="hint-line" id="th-wf-parallel-hint">
               How many steps in one workflow run may run concurrently ({CAP_MIN} = serial, up to {CAP_MAX}; blank = {DEFAULT_WF_MAX_PARALLEL_STEPS}).
+            </p>
+          </div>
+
+          <div class="cap-field">
+            <label for="th-max-hops">Agent-to-agent messages before pause</label>
+            <input
+              id="th-max-hops"
+              class="input cap-num"
+              type="number"
+              min={HOPS_MIN}
+              max={HOPS_MAX}
+              step="1"
+              placeholder={String(DEFAULT_MAX_AGENT_HOPS)}
+              bind:value={maxHopsInput}
+              oninput={() => { capsSaved = false; }}
+              aria-invalid={!!maxHopsParsed.error}
+              aria-describedby="th-max-hops-hint{maxHopsParsed.error ? ' th-max-hops-err' : ''}"
+              data-testid="threads-pref-max-hops"
+            />
+            {#if maxHopsParsed.error}
+              <span class="cap-err" id="th-max-hops-err" use:announceShown={maxHopsParsed.error}>{maxHopsParsed.error}</span>
+            {/if}
+            <p class="hint-line" id="th-max-hops-hint">
+              Brake on runaway ping-pong between linked threads before asking you to continue (0 = unlimited, up to {HOPS_MAX}; blank = {DEFAULT_MAX_AGENT_HOPS}).
             </p>
           </div>
 

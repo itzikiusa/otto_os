@@ -57,6 +57,41 @@ impl SessionManager {
             .flatten()
     }
 
+    /// Dynamic open sub-threads limit per group (interactive & workflow steps),
+    /// read live from `settings.thread_max_linked_open` (default 20, range 1..=100).
+    pub async fn thread_max_linked_open(&self) -> usize {
+        let range = otto_core::agent_runtime::MAX_LINKED_OPEN_RANGE;
+        match &self.settings {
+            Some(sr) => sr
+                .get(otto_core::agent_runtime::THREAD_MAX_LINKED_OPEN_SETTING)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(*range.start(), *range.end()))
+                .unwrap_or(otto_core::agent_runtime::DEFAULT_MAX_LINKED_OPEN),
+            None => otto_core::agent_runtime::DEFAULT_MAX_LINKED_OPEN,
+        }
+    }
+
+    /// Dynamic agent-to-agent message limit per linked group before pausing
+    /// (`0` = unlimited), read live from `settings.thread_max_agent_hops`
+    /// (default 200, range 0..=10000).
+    pub async fn thread_max_agent_hops(&self) -> u32 {
+        let range = otto_core::agent_runtime::MAX_AGENT_HOPS_RANGE;
+        match &self.settings {
+            Some(sr) => sr
+                .get(otto_core::agent_runtime::THREAD_MAX_AGENT_HOPS_SETTING)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_u64())
+                .map(|n| (n.min(u32::MAX as u64) as u32).clamp(*range.start(), *range.end()))
+                .unwrap_or(otto_core::agent_runtime::DEFAULT_MAX_AGENT_HOPS),
+            None => otto_core::agent_runtime::DEFAULT_MAX_AGENT_HOPS,
+        }
+    }
+
     /// The gate's current thresholds (the machine's cores and RAM from its
     /// sample). Disabled without a settings store: the gate is armed only in
     /// the daemon, never in a bare harness.

@@ -225,7 +225,7 @@ fn queue_state(st: &State) -> (bool, bool) {
         .proj
         .queue
         .iter()
-        .any(|q| q.error.as_deref() == Some(loop_guard::PAUSED_QUEUED));
+        .any(|q| q.error.as_deref().is_some_and(loop_guard::is_paused_queued));
     let mut ready = st.proj.queue.iter().filter(|q| q.error.is_none());
     let goes_out = if st.proc.is_none() {
         ready.any(|q| q.wake.is_none())

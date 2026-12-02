@@ -2,13 +2,14 @@
 //! row's `last_turn_status` / `last_error_class` (live and after a restart),
 //! the waiting notice once per episode, and the agent-to-agent loop guard.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
 use otto_agent_protocol::acp::AcpDriver;
 use otto_agent_protocol::codex::CodexDriver;
-use otto_agent_protocol::runtime::{AGENT_HOPS_MAX, PAUSED_ERROR, PAUSED_NOTICE, PAUSED_QUEUED};
+use otto_agent_protocol::runtime::{paused_error, paused_notice, paused_queued, AGENT_HOPS_MAX};
 use otto_agent_protocol::{
     AgentRuntime, DriverFactory, LaunchSpec, McpDelivery, McpServerDef, RuntimeConfig, RuntimeHost,
     StructuredDriver,
@@ -35,6 +36,7 @@ struct Host {
     /// Every `attention` call: (session, what).
     attention: Mutex<Vec<(Id, Option<String>)>>,
     notify: tokio::sync::Notify,
+    max_hops: AtomicU32,
 }
 
 #[async_trait::async_trait]
@@ -71,15 +73,23 @@ impl RuntimeHost for Host {
             .unwrap()
             .push((s.id.clone(), what.map(str::to_string)));
     }
+    async fn max_agent_hops(&self) -> u32 {
+        self.max_hops.load(Ordering::Relaxed)
+    }
 }
 
 impl Host {
     fn new(root: &str) -> Arc<Self> {
+        Self::with_max_hops(root, AGENT_HOPS_MAX)
+    }
+
+    fn with_max_hops(root: &str, max_hops: u32) -> Arc<Self> {
         Arc::new(Self {
             root: root.into(),
             events: Mutex::default(),
             attention: Mutex::default(),
             notify: tokio::sync::Notify::new(),
+            max_hops: AtomicU32::new(max_hops),
         })
     }
 
@@ -357,10 +367,11 @@ async fn settle(rt: &AgentRuntime, id: &Id) {
 
 #[tokio::test]
 async fn agent_messages_pause_a_linked_group_and_a_person_resumes_it() {
+    const LIMIT: u32 = 6;
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_str().unwrap();
     let pool = pool().await;
-    let host = Host::new(cwd);
+    let host = Host::with_max_hops(cwd, LIMIT);
     let rt = runtime(&pool, &host);
     let lead = create(&rt, cwd, RuntimeProvider::Gemini, None).await;
     let open = |prompt: Option<&str>| OpenPeerReq {
@@ -389,12 +400,15 @@ async fn agent_messages_pause_a_linked_group_and_a_person_resumes_it() {
         )
         .await
         .unwrap();
-    // Hops 3..=15.
-    for _ in 2..AGENT_HOPS_MAX - 1 {
+    // Hops 3..=LIMIT-1.
+    for _ in 2..LIMIT - 1 {
         rt.message_peer(&lead.id, &other.id, "ping").await.unwrap();
         settle(&rt, &other.id).await;
     }
-    // Hop 16: the lead's agent asks the child again. Its reply is hop 17:
+    let want_queued = paused_queued(LIMIT);
+    let want_error = paused_error(LIMIT);
+    let want_notice = paused_notice(LIMIT);
+    // Hop LIMIT: the lead's agent asks the child again. Its reply is hop LIMIT+1:
     // held in the lead's queue with the pause as its error, not sent.
     rt.message_peer(&lead.id, &asked.id, "once more")
         .await
@@ -403,7 +417,7 @@ async fn agent_messages_pause_a_linked_group_and_a_person_resumes_it() {
         |e| {
             e.session_id == lead.id
                 && matches!(&e.body, RuntimeEventBody::QueueUpdated { queued_prompts }
-                    if queued_prompts.iter().any(|q| q.error.as_deref() == Some(PAUSED_QUEUED)))
+                    if queued_prompts.iter().any(|q| q.error.as_deref() == Some(want_queued.as_str())))
         },
         1,
     )
@@ -415,7 +429,7 @@ async fn agent_messages_pause_a_linked_group_and_a_person_resumes_it() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, Error::Conflict(m) if m == PAUSED_ERROR),
+            matches!(&err, Error::Conflict(m) if m == &want_error),
             "{err:?}"
         );
     }
@@ -430,10 +444,15 @@ async fn agent_messages_pause_a_linked_group_and_a_person_resumes_it() {
         .filter(|e| {
             matches!(&e.body, RuntimeEventBody::TurnItemUpdated { turn_item }
             if matches!(&turn_item.kind, TurnItemKind::SystemNotice { message, .. }
-                if message == PAUSED_NOTICE))
+                if message == &want_notice))
         })
         .count();
     assert_eq!(notices, 1, "one notice per pause");
+
+    // Raising the dynamic limit (or setting 0 = unlimited) unblocks without a person message.
+    host.max_hops.store(LIMIT + 2, Ordering::Relaxed);
+    rt.message_peer(&lead.id, &other.id, "ping").await.unwrap();
+    settle(&rt, &other.id).await;
 
     // A person's message in any member resumes the group.
     rt.person_prompted(&other.id).await;

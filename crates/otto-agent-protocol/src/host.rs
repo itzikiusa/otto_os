@@ -103,6 +103,12 @@ pub trait RuntimeHost: Send + Sync + 'static {
         crate::runtime::MAX_LINKED_OPEN
     }
 
+    /// Dynamic agent-to-agent message limit per linked group before pausing
+    /// (`0` = unlimited). Defaults to [`crate::runtime::AGENT_HOPS_MAX`].
+    async fn max_agent_hops(&self) -> u32 {
+        crate::runtime::AGENT_HOPS_MAX
+    }
+
     /// Confine an agent-requested `cwd` for linked peer creation to
     /// `ws.root_path`, the calling thread's own `caller_cwd`, or (on
     /// `SessionManagerHost`) registered workspace repos / git worktrees.
@@ -354,6 +360,10 @@ impl RuntimeHost for SessionManagerHost {
 
     async fn max_linked_open(&self) -> usize {
         self.manager.thread_max_linked_open().await
+    }
+
+    async fn max_agent_hops(&self) -> u32 {
+        self.manager.thread_max_agent_hops().await
     }
 
     async fn check_agent_cwd(

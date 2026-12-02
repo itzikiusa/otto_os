@@ -142,7 +142,7 @@ connection library unusable for every non-root account.)
 | 56b | GET /api/v1/repos/{id}/prs/{number}/checks | ws viewer | — | `PrChecksResp {ci: CiStatus, checks: PrCheck[] {name, state, url?, started_at?, completed_at?}}` |
 | 56c | GET /api/v1/repos/{id}/prs/{number}/readiness | ws viewer | — | `PrReadiness {ci_status, approvals, mergeable, conflicts, review?, unpushed, branch_freshness}` — PR-keyed twin of `/reviews/{id}/merge-readiness`; `unpushed`/`branch_freshness` computed from the local checkout when the source branch exists locally |
 | 57 | GET /api/v1/settings | root | — | `{ "<key>": <value_json>, ... }` |
-| 58 | PUT /api/v1/settings | root | same shape | same shape. `trusted_client_ip_header` (string): which forwarded-client header the Host guard trusts for a loopback request that named a non-loopback DNS host (a tunnel on this Mac) — e.g. `"CF-Connecting-IP"` trusts it for every allowed tunnel host; `""`/`"none"` trusts none; **unset** = `CF-Connecting-IP` only for the `share_base_url` host and never when that host is a Tailscale Funnel `*.ts.net` name. Comma lists use the last entry. The workflow & thread concurrency keys are range-checked (**400** otherwise; `null` clears): `wf_step_runner` `"threads"\|"pty"`, `wf_max_parallel_steps` 1–100 (default 4), `thread_max_linked_open` 1–100 (default 20, shared by interactive thread groups and workflow step sub-threads), `workflow_thread_retention_success_hours` / `workflow_thread_retention_failed_hours` 0–8760 (defaults 24 / 168). |
+| 58 | PUT /api/v1/settings | root | same shape | same shape. `trusted_client_ip_header` (string): which forwarded-client header the Host guard trusts for a loopback request that named a non-loopback DNS host (a tunnel on this Mac) — e.g. `"CF-Connecting-IP"` trusts it for every allowed tunnel host; `""`/`"none"` trusts none; **unset** = `CF-Connecting-IP` only for the `share_base_url` host and never when that host is a Tailscale Funnel `*.ts.net` name. Comma lists use the last entry. The workflow & thread concurrency keys are range-checked (**400** otherwise; `null` clears): `wf_step_runner` `"threads"\|"pty"`, `wf_max_parallel_steps` 1–100 (default 4), `thread_max_linked_open` 1–100 (default 20, shared by interactive thread groups and workflow step sub-threads), `thread_max_agent_hops` 0–10000 (default 200; 0 = unlimited), `workflow_thread_retention_success_hours` / `workflow_thread_retention_failed_hours` 0–8760 (defaults 24 / 168). |
 
 Usage & metrics (embedded ClickHouse; types in `crates/otto-usage`). Reads need
 `Usage:View`: **root sees every session (`scope:"all"`); a non-root caller sees only the
@@ -1182,18 +1182,20 @@ originated since a person last prompted any member: `…/peers/{peer}/message`
 sent with the thread's own agent credential (`otto.thread_message`),
 `…/peers` with a `prompt` (`otto.thread_open`; the council judge's daemon-built
 prompt does not count) and a child's reply queued for the agent that asked it
-(the `[Reply from subagent …]` wake). After 16 the next one is refused with
-**409** `these linked threads have exchanged 16 agent-to-agent messages without
-the person — stop here and ask the person to continue (their next message in any
-linked thread resumes)`; a held wake stays in the asker's queue with
-`QueuedPrompt.error` = `Held: these linked threads exchanged 16 agent-to-agent
-messages without you. Send it to continue.` (sent by the person's Retry). The
-first refusal writes ONE `system_notice` item into the root's timeline (the
-refusing thread's when the root is closed): `Linked threads paused after 16
-agent-to-agent messages. Send a message in any of them to continue.` A
-person's `…/prompt`, `…/queue/{queued_id}`, `…/children`, a person's
-`…/peers` / `…/peers/{peer}/message` on any member resets the count; so does a
-daemon restart.
+(the `[Reply from subagent …]` wake). Controlled live by `thread_max_agent_hops`
+(default 200, range 0–10000; 0 disables the pause). After `<limit>` the next one
+is refused with **409** `these linked threads have exchanged <limit>
+agent-to-agent messages without the person — stop here and ask the person to
+continue (their next message in any linked thread resumes, or raise the limit in
+Settings → Threads)`; a held wake stays in the asker's queue with
+`QueuedPrompt.error` = `Held: these linked threads exchanged <limit>
+agent-to-agent messages without you. Send it to continue.` (sent by the person's
+Retry). The first refusal writes ONE `system_notice` item into the root's
+timeline (the refusing thread's when the root is closed): `Linked threads paused
+after <limit> agent-to-agent messages. Send a message in any of them to
+continue.` A person's `…/prompt`, `…/queue/{queued_id}`, `…/children`, a
+person's `…/peers` / `…/peers/{peer}/message` on any member resets the count; so
+does a daemon restart.
 
 **Waiting notice.** A thread that starts waiting on its person — an approval
 or a question (`provider_session.status` → `waiting`) or a private secret

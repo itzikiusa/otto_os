@@ -672,11 +672,13 @@ impl AgentRuntime {
         };
         // A reply to an agent is an agent-to-agent message: past the group's
         // cap it is held in the queue (kept, not sent) until the person sends it.
-        let error = self
-            .admit_agent_prompt(&parent_row)
-            .await
-            .err()
-            .map(|_| loop_guard::PAUSED_QUEUED.to_string());
+        let error = match self.admit_agent_prompt(&parent_row).await {
+            Ok(()) => None,
+            Err(_) => {
+                let limit = self.inner.host.max_agent_hops().await;
+                Some(loop_guard::paused_queued(limit))
+            }
+        };
         let kick = {
             let mut st = live.lock();
             if st.session.status == RuntimeSessionStatus::Closed {

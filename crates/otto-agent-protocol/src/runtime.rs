@@ -50,7 +50,10 @@ mod unattended;
 mod usage_hook;
 pub use admission::{HANDSHAKE_TIMEOUT, MAX_QUEUED_BYTES, MAX_QUEUED_PROMPTS};
 pub use archive::settle_archived_entity_json;
-pub use loop_guard::{AGENT_HOPS_MAX, PAUSED_ERROR, PAUSED_NOTICE, PAUSED_QUEUED};
+pub use loop_guard::{
+    paused_error, paused_notice, paused_queued, AGENT_HOPS_MAX, PAUSED_ERROR, PAUSED_NOTICE,
+    PAUSED_QUEUED,
+};
 use request_ids::RequestIds;
 pub use retention::{retain_stamp, RETAIN_UNTIL_KEY};
 pub use selection::check_effort;

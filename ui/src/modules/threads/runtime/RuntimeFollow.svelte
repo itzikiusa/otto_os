@@ -71,49 +71,104 @@
     const el = scroller;
     const sid = sessionId;
     if (!el) return;
-    const saved = sid ? untrack(() => runtimeViews.getSavedScroll(sid)) : null;
-    if (saved !== null && el.scrollHeight > el.clientHeight) {
-      el.scrollTop = Math.min(saved, Math.max(0, el.scrollHeight - el.clientHeight));
-      const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-      atBottom = gap < END_BAND;
-      farUp = gap > el.clientHeight;
-    } else if (untrack(() => atBottom) && el.scrollHeight > el.clientHeight) {
-      // If the thread already had rows rendered on mount (cached/shared projection),
-      // start on the newest line right away instead of flashing at scrollTop = 0.
-      el.scrollTop = el.scrollHeight;
+    const savedState = sid ? untrack(() => runtimeViews.getSavedScrollState(sid)) : null;
+    // Restore either bottom-trailing (`atBottom`) or the exact scrolled-up offset.
+    // If rows haven't laid out yet at mount time (`scrollHeight <= clientHeight`),
+    // keep `pendingRestore` armed until ResizeObserver sees real scrollable height.
+    let pendingRestore: 'bottom' | number | null =
+      savedState === null || savedState.atBottom ? 'bottom' : savedState.scrollTop;
+    let hasValidScroll = savedState !== null;
+    let lastValidTop = savedState?.scrollTop ?? 0;
+    let lastValidAtBottom = savedState?.atBottom ?? true;
+
+    const applyPendingRestore = (): boolean => {
+      if (pendingRestore === null) return false;
+      if (!el.isConnected || el.clientHeight === 0 || el.scrollHeight <= el.clientHeight) return false;
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (pendingRestore === 'bottom') {
+        el.scrollTop = el.scrollHeight;
+        atBottom = true;
+        farUp = false;
+        pendingRestore = null;
+      } else {
+        const target = Math.min(pendingRestore, maxTop);
+        el.scrollTop = target;
+        const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+        atBottom = gap < END_BAND;
+        farUp = gap > el.clientHeight;
+        // Keep armed if content is still expanding toward a deeper saved offset.
+        if (maxTop >= pendingRestore) pendingRestore = null;
+      }
+      hasValidScroll = true;
+      lastValidTop = el.scrollTop;
+      lastValidAtBottom = untrack(() => atBottom);
+      if (sid) runtimeViews.saveScroll(sid, lastValidTop, lastValidAtBottom);
+      return true;
+    };
+
+    if (savedState !== null) {
+      atBottom = savedState.atBottom;
     }
+    applyPendingRestore();
     el.dataset.atBottom = untrack(() => (atBottom ? '1' : '0'));
     // The reader's input; a scroll within this window of it is theirs
     // (iOS momentum keeps scrolling after the finger lifts).
     let gestureAt = -Infinity;
     const gesture = (): void => {
       gestureAt = performance.now();
+      pendingRestore = null;
     };
     let lastTop = el.scrollTop;
     let lastScrollHeight = el.scrollHeight;
     let lastClientHeight = el.clientHeight;
     const onScroll = (): void => {
+      // Ignore synthetic scroll=0 events emitted while detached or hidden (`display: none`).
+      if (!el.isConnected || el.clientHeight === 0) return;
+      const byUser = performance.now() - gestureAt < 600;
+      if (pendingRestore !== null && !byUser) {
+        if (applyPendingRestore()) {
+          lastTop = el.scrollTop;
+          lastScrollHeight = el.scrollHeight;
+          lastClientHeight = el.clientHeight;
+        }
+        return;
+      }
       const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
       const up = didScrollUpByUser(el.scrollTop, lastTop, el.scrollHeight, lastScrollHeight);
       lastTop = el.scrollTop;
       lastScrollHeight = el.scrollHeight;
       lastClientHeight = el.clientHeight;
-      atBottom = followAfterScroll(atBottom, gap, performance.now() - gestureAt < 600, up);
+      atBottom = followAfterScroll(atBottom, gap, byUser, up);
       farUp = gap > el.clientHeight;
       if (gap < END_BAND) unseen = 0;
-      if (sid) runtimeViews.saveScroll(sid, el.scrollTop);
+      if (el.scrollHeight > el.clientHeight) {
+        hasValidScroll = true;
+        lastValidTop = el.scrollTop;
+        lastValidAtBottom = atBottom;
+        if (sid) runtimeViews.saveScroll(sid, el.scrollTop, atBottom);
+      }
     };
     // Observe both `.rt-scroll` (viewport height changes when `.rt-dock` banners
     // mount/unmount) and `.rt-stream` (all streaming rows, images, and folds
     // added after mount) so bottom-following never misses late layout growth.
     const grown = new ResizeObserver(() => {
+      if (!el.isConnected || el.clientHeight === 0) return;
       const changed = el.scrollHeight !== lastScrollHeight || el.clientHeight !== lastClientHeight;
       lastScrollHeight = el.scrollHeight;
       lastClientHeight = el.clientHeight;
-      if (performance.now() - gestureAt < 600) onScroll();
-      else if (changed && untrack(() => atBottom)) {
+      if (performance.now() - gestureAt < 600) {
+        onScroll();
+      } else if (pendingRestore !== null && applyPendingRestore()) {
+        lastTop = el.scrollTop;
+      } else if (changed && untrack(() => atBottom)) {
         pin();
         lastTop = el.scrollTop;
+        if (el.scrollHeight > el.clientHeight) {
+          hasValidScroll = true;
+          lastValidTop = el.scrollTop;
+          lastValidAtBottom = true;
+          if (sid) runtimeViews.saveScroll(sid, el.scrollTop, true);
+        }
       }
     });
     grown.observe(el);
@@ -129,7 +184,17 @@
     el.addEventListener('pointerdown', gesture, opts);
     el.addEventListener('keydown', keys);
     return () => {
-      if (sid) runtimeViews.saveScroll(sid, el.scrollTop);
+      // On unmount, Svelte may detach the element before cleanup runs, resetting
+      // `el.scrollTop` / `el.clientHeight` to 0. Only read live DOM metrics while
+      // laid out; otherwise preserve the last valid position so returning to
+      // Threads never jumps to the top of the conversation.
+      if (sid) {
+        if (el.isConnected && el.clientHeight > 0 && el.scrollHeight > el.clientHeight && pendingRestore === null) {
+          runtimeViews.saveScroll(sid, el.scrollTop, untrack(() => atBottom));
+        } else if (hasValidScroll) {
+          runtimeViews.saveScroll(sid, lastValidTop, lastValidAtBottom);
+        }
+      }
       grown.disconnect();
       el.removeEventListener('scroll', onScroll);
       el.removeEventListener('wheel', gesture);
@@ -152,6 +217,7 @@
     atBottom = true;
     farUp = false;
     unseen = 0;
+    if (sessionId && scroller) runtimeViews.saveScroll(sessionId, scroller.scrollTop, true);
   }
 
   /** Unpin bottom-following before prepending older history above the viewport. */

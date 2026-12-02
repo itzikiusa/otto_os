@@ -330,6 +330,10 @@ fn engine_settings_out_of_range_are_refused() {
         ("thread_max_linked_open", json!(20)),
         ("thread_max_linked_open", json!(100)),
         ("thread_max_linked_open", Value::Null),
+        ("thread_max_agent_hops", json!(0)),
+        ("thread_max_agent_hops", json!(200)),
+        ("thread_max_agent_hops", json!(10_000)),
+        ("thread_max_agent_hops", Value::Null),
         ("workflow_thread_retention_success_hours", json!(24)),
         ("wf_max_parallel_steps", Value::Null),
         ("theme", json!("anything")),
@@ -344,6 +348,9 @@ fn engine_settings_out_of_range_are_refused() {
         ("thread_max_linked_open", json!(0)),
         ("thread_max_linked_open", json!(101)),
         ("thread_max_linked_open", json!("20")),
+        ("thread_max_agent_hops", json!(-1)),
+        ("thread_max_agent_hops", json!(10_001)),
+        ("thread_max_agent_hops", json!("200")),
         ("workflow_thread_retention_failed_hours", json!(-1)),
     ] {
         assert!(engine_setting(k, &v).is_err(), "{k}={v}");

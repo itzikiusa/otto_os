@@ -299,8 +299,12 @@
     // A thread opens (or focuses) as a chat pane here; ⌘-click takes it to Threads.
     if (isThread(s) && (e.metaKey || e.ctrlKey)) return router.go(`threads/${s.id}`);
     if (isThread(s)) {
-      ws.openSession(s.id, 'thread');
-      ws.navigateToSession(s.id);
+      if (s.workspace_id && s.workspace_id !== ws.currentId && s.workspace_id !== SCRATCH_WORKSPACE_ID) {
+        void ws.openInWorkspace(s.workspace_id, s.id, 'thread');
+      } else {
+        ws.openSession(s.id, 'thread');
+        ws.navigateToSession(s.id);
+      }
     } else if (s.archived) void ws.unarchiveAndOpen(s.id).catch((err) => toastError('Couldn’t reopen the session', err));
     else if (s.workspace_id !== ws.currentId && s.workspace_id !== SCRATCH_WORKSPACE_ID) void ws.openInWorkspace(s.workspace_id, s.id);
     else if (e.metaKey || e.ctrlKey) ws.openInSplit(s.id);
@@ -314,10 +318,11 @@
   function rowMenu(e: MouseEvent, s: Session): void {
     e.preventDefault();
     if (isThread(s)) {
+      const other = !!s.workspace_id && s.workspace_id !== ws.currentId && s.workspace_id !== SCRATCH_WORKSPACE_ID;
       // Here first (open beside the terminals), then Threads; the rest is the thread's own menu.
       const here: MenuItem[] = [
-        { label: 'Open beside', icon: 'split', action: () => void ws.openInSplit(s.id, 'thread') },
-        { label: 'Open in Threads', icon: 'threads', action: () => router.go(`threads/${s.id}`) },
+        ...(other ? [] : [{ label: 'Open beside', icon: 'split' as const, action: () => void ws.openInSplit(s.id, 'thread') }]),
+        { label: 'Open in Threads', icon: 'threads' as const, action: () => router.go(`threads/${s.id}`) },
         { separator: true },
       ];
       // Threads' Active / History tidy changes nothing in this list: Close thread is the way to History here.

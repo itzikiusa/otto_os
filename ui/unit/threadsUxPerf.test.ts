@@ -95,14 +95,23 @@ test('RuntimeViews retains LRU cache of 10 parked projections + scrollTop and ca
   h.gates.shift()!.resolve(makeReplay('s-0', 7, 'first'));
   await flush();
   assert.equal(h.views.projections['s-0']?.lastSequence, 7);
-  h.views.saveScroll('s-0', 420);
+  h.views.saveScroll('s-0', 420, false);
   release0();
 
-  // Listeners stop while parked, yet projection and scrollTop remain cached!
+  // Listeners stop while parked, yet projection and scroll state remain cached!
   assert.equal(h.isLive(), false, 'live listeners stop while parked');
   assert.equal(h.views.parkedCount, 1);
   assert.equal(h.views.projections['s-0']?.lastSequence, 7);
   assert.equal(h.views.getSavedScroll('s-0'), 420);
+  const s0 = h.views.getSavedScrollState('s-0');
+  assert.equal(s0?.scrollTop, 420);
+  assert.equal(s0?.atBottom, false);
+
+  // Saving bottom-pinned state preserves atBottom=true across page switches.
+  h.views.saveScroll('s-0', 1200, true);
+  const s0Bottom = h.views.getSavedScrollState('s-0');
+  assert.equal(s0Bottom?.scrollTop, 1200);
+  assert.equal(s0Bottom?.atBottom, true);
 
   // Reopen s-0: projection is immediately available, catch-up requests after_sequence=7!
   const reopen0 = h.views.open('s-0');
