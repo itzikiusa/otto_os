@@ -67,6 +67,8 @@ pub async fn hover(ctx: &dyn IdeCtx, user: &User, req: IdeHoverReq) -> Result<Id
     let line = req.effective_line();
 
     // Spring Boot `application*.{properties,yml}` & Java/Kotlin `@Value` / `@ConfigurationProperties` hover.
+    if crate::spring_boot::props::is_spring_config_path(&req.path)
+        || matches!(lang.as_str(), "java" | "kotlin")
     {
         let project_roots = resolved_opt
             .as_ref()
@@ -114,6 +116,8 @@ pub async fn hover(ctx: &dyn IdeCtx, user: &User, req: IdeHoverReq) -> Result<Id
                 project_folders: req.project_folders.clone(),
             },
             1,
+            Some(resolved.clone()),
+            true,
         )
         .await
         {

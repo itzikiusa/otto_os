@@ -124,19 +124,24 @@ impl Driver for RedisDriver {
             });
         }
 
-        // INFO server → redis_version.
-        let server_version = match redis::cmd("INFO")
-            .arg("server")
-            .query_async::<String>(&mut conn)
-            .await
-        {
-            Ok(info) => info_field(&info, "redis_version"),
-            Err(_) => None,
+        // INFO server → redis_version (skip extra round-trip when already cached).
+        let server_version = match self.cached_server_version(cfg) {
+            Some(v) => Some(v),
+            None => {
+                let v = match redis::cmd("INFO")
+                    .arg("server")
+                    .query_async::<String>(&mut conn)
+                    .await
+                {
+                    Ok(info) => info_field(&info, "redis_version"),
+                    Err(_) => None,
+                };
+                if let Some(ref ver) = v {
+                    self.record_version(cfg, ver);
+                }
+                v
+            }
         };
-
-        if let Some(ref v) = server_version {
-            self.record_version(cfg, v);
-        }
 
         Ok(TestResult {
             ok: true,
@@ -491,14 +496,20 @@ impl Driver for RedisDriver {
         let timeout = req.timeout_ms.filter(|&t| t > 0).map(Duration::from_millis);
         let max_rows = req.max_rows.unwrap_or(DEFAULT_MAX_ROWS);
 
-        // Operation-isolated connection: each `run()` call executes its batch on
-        // a dedicated connection initially pinned to `keyspace_for(cfg, req)` and
-        // configured with `req.timeout_ms` (so `SELECT`, `MULTI`/`EXEC`/`DISCARD`/
-        // `WATCH`/`UNWATCH`, and blocking commands like `BLPOP` or `XREAD BLOCK`
-        // work across the batch and never leak state or block the cached metadata
-        // connection; dropping `conn` on return or cancel closes the socket).
+        // Simple single non-blocking read-only commands mutate no session state
+        // and cannot block other callers, so they reuse the cached per-db
+        // connection instead of paying a fresh TCP+TLS+AUTH+SELECT handshake.
+        // Multi-command batches, writes, transactions, blocking commands, and
+        // >30s timeouts stay on an operation-isolated connection.
         let db = keyspace_for(cfg, req)?;
-        let mut conn = self.connect_isolated(cfg, db, timeout).await?;
+        let use_pooled = commands.len() == 1
+            && is_poolable_readonly_command(&commands[0].1)
+            && timeout.is_none_or(|d| d <= Duration::from_secs(30));
+        let mut conn = if use_pooled {
+            self.connect(cfg, db).await?
+        } else {
+            self.connect_isolated(cfg, db, timeout).await?
+        };
 
         // Single-command fast path: preserves the exact top-level wire shape
         // (`statement: None`, `more_results: []`, and HTTP error on failure).
@@ -597,6 +608,39 @@ impl Driver for RedisDriver {
 }
 
 // --- Connection -------------------------------------------------------------
+
+/// True for simple single non-blocking read-only commands that cannot mutate
+/// connection state or block other callers on a shared multiplexed connection.
+fn is_poolable_readonly_command(parts: &[Vec<u8>]) -> bool {
+    let Some(first) = parts.first() else {
+        return false;
+    };
+    let Ok(cmd) = std::str::from_utf8(first) else {
+        return false;
+    };
+    matches!(
+        cmd.to_ascii_uppercase().as_str(),
+        "GET"
+            | "MGET"
+            | "HGET"
+            | "HGETALL"
+            | "LRANGE"
+            | "SMEMBERS"
+            | "ZRANGE"
+            | "TYPE"
+            | "TTL"
+            | "PTTL"
+            | "STRLEN"
+            | "LLEN"
+            | "SCARD"
+            | "HLEN"
+            | "ZCARD"
+            | "EXISTS"
+            | "SCAN"
+            | "DBSIZE"
+            | "INFO"
+    )
+}
 
 /// Parse a non-negative Redis logical database index (`0`, `1`, …). Negative
 /// indices are rejected so `kdb:-1` never reaches `SELECT -1` or cache keys.

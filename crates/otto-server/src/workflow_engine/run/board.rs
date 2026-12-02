@@ -15,6 +15,9 @@ pub(in crate::workflow_engine) struct RunBoard {
     /// The run row as the run started; every publish computes its overview
     /// from it and the current node states (engine.md §2.3).
     base: Option<WorkflowRun>,
+    /// Cached `goal_checkpoints` keyed by `checkpoint_write_generation()`.
+    goal_checkpoints:
+        std::sync::Mutex<Option<(u64, Vec<otto_core::workflows::WorkflowCheckpoint>)>>,
 }
 
 impl RunBoard {
@@ -26,6 +29,7 @@ impl RunBoard {
             states: std::sync::Mutex::new(states),
             write: tokio::sync::Mutex::new(()),
             base,
+            goal_checkpoints: std::sync::Mutex::new(None),
         }
     }
 
@@ -90,32 +94,58 @@ impl RunBoard {
                 s.output = Some(out.clone());
             }
         }
+        let mut cp_gen = None;
         let checkpoints = if self.base.is_some()
             && otto_workflows::goal_progress::has_goal_checks(&cx.workflow.graph)
         {
-            cx.repo
-                .goal_checkpoints(cx.run_id)
-                .await
-                .unwrap_or_default()
+            let gen = otto_state::workflows::checkpoint_write_generation();
+            cp_gen = Some(gen);
+            let hit = {
+                let mut g = self
+                    .goal_checkpoints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                g.as_ref()
+                    .is_some_and(|(k, _)| *k == gen)
+                    .then(|| g.take().map(|(_, cps)| cps))
+                    .flatten()
+            };
+            match hit {
+                Some(cps) => cps,
+                None => cx
+                    .repo
+                    .goal_checkpoints(cx.run_id)
+                    .await
+                    .unwrap_or_default(),
+            }
         } else {
             Vec::new()
         };
-        let mut overview = self.base.as_ref().map(|base| {
+        let (mut overview, states) = if let Some(base) = self.base.as_ref() {
             let run = WorkflowRun {
-                nodes: states.clone(),
+                nodes: states,
                 checkpoints,
                 waiting_approval: gate.is_some(),
                 approval_node_id: gate.clone(),
                 ..base.clone()
             };
-            otto_workflows::overview::run_overview(
+            let ov = otto_workflows::overview::run_overview(
                 &run,
                 &cx.workflow.graph,
                 None,
                 None,
                 chrono::Utc::now(),
-            )
-        });
+            );
+            if let Some(gen) = cp_gen {
+                *self
+                    .goal_checkpoints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((gen, run.checkpoints));
+            }
+            (Some(ov), run.nodes)
+        } else {
+            (None, states)
+        };
         let rev = cx
             .repo
             .update_run_progress_with(cx.run_id, &states, overview.as_ref())

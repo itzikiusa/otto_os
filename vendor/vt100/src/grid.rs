@@ -530,6 +530,7 @@ impl Grid {
         while scrollback.rows.len() > scrollback.capacity {
             scrollback.rows.pop_front();
         }
+        scrollback.rows.shrink_to_fit();
         scrollback.offset = scrollback.offset.min(scrollback.rows.len());
     }
 

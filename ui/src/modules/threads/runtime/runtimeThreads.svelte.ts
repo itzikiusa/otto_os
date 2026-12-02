@@ -143,12 +143,19 @@ class RuntimeThreads {
     for (const fn of this.seqListeners) fn(id, seq);
   }
 
-  /** Threads being deleted, or deleted, in this window: never read again. */
+  /** Threads being deleted, deleted, or confirmed 404 in this window: never read again. */
   private gone = new Set<string>();
+  /** Threads that returned 403 for the current identity; cleared on auth change/reset. */
+  private unreadable = new Set<string>();
 
-  removed(id: string): boolean {
-    return this.gone.has(id);
+  constructor() { if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('otto:auth-changed', () => this.unreadable.clear()); }
+  markGone(id: string): void {
+    this.gone.add(id); this.unreadable.delete(id); this.releaseQueued(id, null); this.markRead(id); noteRuntimeWaiting(id, false); delete this.seen[id];
+    if (this.byId[id]) { const { [id]: _removed, ...rest } = this.byId; this.byId = rest; }
   }
+  markUnreadable(id: string): void { this.unreadable.add(id); }
+  clearUnreadable(): void { this.unreadable.clear(); }
+  removed(id: string): boolean { return this.gone.has(id); }
 
   isActiveOrWaiting(id: string): boolean {
     const s = this.byId[id];
@@ -260,12 +267,18 @@ class RuntimeThreads {
   }
 
   private async readOne(id: string): Promise<RuntimeSession> {
-    const r = keepOutcome(await api.get<RuntimeSession>(`/runtime-sessions/${id}`), this.byId[id]);
-    this.byId[r.id] = r;
-    this.readAt.set(r.id, Date.now());
-    noteRuntimeWaiting(r.id, r.status === 'awaiting_permission', r.title);
-    this.emitSequence(r.id, r.last_sequence);
-    return r;
+    if (this.gone.has(id)) throw Object.assign(new Error('Thread not found'), { status: 404 });
+    if (this.unreadable.has(id)) throw Object.assign(new Error('Thread forbidden'), { status: 403 });
+    try {
+      const r = keepOutcome(await api.get<RuntimeSession>(`/runtime-sessions/${id}`), this.byId[id]);
+      this.byId[r.id] = r; this.readAt.set(r.id, Date.now());
+      noteRuntimeWaiting(r.id, r.status === 'awaiting_permission', r.title); this.emitSequence(r.id, r.last_sequence);
+      return r;
+    } catch (e) {
+      const st = (e as { status?: unknown } | null)?.status;
+      if (st === 404) this.markGone(id); else if (st === 403) this.unreadable.add(id);
+      throw e;
+    }
   }
 
   /** `id`'s row is held and `loadOne` read it in the last `ms` (events keep it live since). */
@@ -388,17 +401,20 @@ class RuntimeThreads {
   /** A thread an AGENT opened (`otto.thread_open`) is first seen through its
    *  events: fetch the row once so it appears in the sidebar and the group. */
   private adopt(id: string): void {
-    if (this.fetching.has(id) || this.gone.has(id)) return;
+    if (this.fetching.has(id) || this.gone.has(id) || this.unreadable.has(id)) return;
     this.fetching.add(id);
     void api
       .get<RuntimeSession>(`/runtime-sessions/${id}`)
       .then((r) => {
+        if (this.gone.has(id)) return;
         this.put(r);
         noteRuntimeWaiting(r.id, r.status === 'awaiting_permission', r.title);
         this.emitSequence(r.id, r.last_sequence);
       })
-      .catch(() => {
-        /* not ours to see (another user's thread) */
+      .catch((e: unknown) => {
+        const status = (e as { status?: unknown } | null)?.status;
+        if (status === 404) this.markGone(id);
+        else if (status === 403) this.unreadable.add(id);
       })
       .finally(() => this.fetching.delete(id));
   }
@@ -428,18 +444,11 @@ class RuntimeThreads {
 
   private onEvent(ev: RuntimeEvent): void {
     if (ev.type === 'session.deleted') {
-      this.gone.add(ev.session_id);
-      this.releaseQueued(ev.session_id, null);
-      this.markRead(ev.session_id);
-      noteRuntimeWaiting(ev.session_id, false);
-      delete this.seen[ev.session_id];
-      if (this.byId[ev.session_id]) {
-        const { [ev.session_id]: _removed, ...rest } = this.byId;
-        this.byId = rest;
-      }
+      this.markGone(ev.session_id);
       if (threads.paneIds.includes(ev.session_id)) threads.closePane(ev.session_id);
       return;
     }
+    if (this.gone.has(ev.session_id)) return;
     if (ev.type === 'session.closed') {
       this.seen[ev.session_id] = { status: 'closed', ts: ev.ts, outcome: this.seen[ev.session_id]?.outcome };
       this.markRead(ev.session_id);

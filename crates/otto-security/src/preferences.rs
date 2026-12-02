@@ -4,7 +4,7 @@ use otto_core::{Error, Result};
 use otto_state::DbPool;
 
 use crate::store::{db_error, decode};
-use crate::{Finding, FindingAnnotations, ScanStatus, ScanSummary};
+use crate::{FindingAnnotations, ScanStatus, ScanSummary};
 
 pub async fn baseline(pool: &DbPool, project: &str) -> Result<Option<String>> {
     sqlx::query_scalar("SELECT scan_id FROM ide_security_baselines WHERE project_id = ?")
@@ -104,10 +104,15 @@ pub(crate) async fn annotations(
     })
 }
 
+#[derive(serde::Deserialize)]
+struct FingerprintOnly {
+    fingerprint: String,
+}
+
 fn fingerprints(json: Option<String>) -> Result<Vec<String>> {
     Ok(json
         .as_deref()
-        .map(decode::<Vec<Finding>>)
+        .map(decode::<Vec<FingerprintOnly>>)
         .transpose()?
         .unwrap_or_default()
         .into_iter()

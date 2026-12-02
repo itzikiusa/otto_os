@@ -10,8 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub(crate) use super::go_mod_resolve::{
-    discover_goroot_src_dirs, read_declared_go_package_name, resolve_go_package_dirs,
-    search_go_package_dirs,
+    read_declared_go_package_name, resolve_go_package_dirs, search_go_package_dirs,
 };
 
 /// Escape uppercase letters in a Go module path per `$GOMODCACHE` layout (`GitHub` -> `!git!hub`).

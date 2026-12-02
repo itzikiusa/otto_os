@@ -49,19 +49,30 @@
   let open = $state(false);
   let stopping = $state(false);
 
+  const s = $derived(runtimeThreads.get(id));
+  const p = $derived(runtimeViews.projections[id] ?? null);
+  const childRemoved = $derived(runtimeThreads.removed(id));
+  const isGone = $derived(gone || childRemoved);
+  const needsLiveView = $derived(
+    !s ||
+      s.status === 'working' ||
+      s.status === 'starting' ||
+      s.status === 'awaiting_permission' ||
+      (s.background_tasks?.length ?? 0) > 0,
+  );
+
   $effect(() => {
     const child = id;
-    if (removed) return;
+    if (removed || isGone) return;
+    if (!needsLiveView && !open) return;
     return untrack(() => runtimeViews.open(child));
   });
   $effect(() => {
     const child = id;
-    if (removed || untrack(() => runtimeThreads.get(child))) return;
+    if (removed || isGone || untrack(() => runtimeThreads.get(child))) return;
     untrack(() => void runtimeThreads.loadOne(child).catch(() => (gone = true)));
   });
 
-  const s = $derived(runtimeThreads.get(id));
-  const p = $derived(runtimeViews.projections[id] ?? null);
   const st = $derived(childState(s, p));
   const provider = $derived(s?.provider ?? hint.provider ?? null);
   const model = $derived.by(() => {
@@ -78,7 +89,7 @@
   const parentAgent = $derived(parentRow ? harnessLabel(parentRow.provider).replace(/ Code$/, '') : null);
   let handing = $state(false);
   let handed = $state(false);
-  const line = $derived(gone ? 'This thread was deleted' : live ? activityOf(p) : firstLine(answer) || null);
+  const line = $derived(isGone ? 'This thread was deleted' : live ? activityOf(p) : firstLine(answer) || null);
   const elapsed = $derived.by(() => {
     const ms = elapsedMs(p, now());
     return ms === null ? null : formatDuration(ms);
@@ -123,17 +134,17 @@
     {provider}
     {name}
     {sub}
-    tone={gone ? 'off' : rowTone(st.tone)}
-    status={gone ? 'Deleted' : st.label}
+    tone={isGone ? 'off' : rowTone(st.tone)}
+    status={isGone ? 'Deleted' : st.label}
     {elapsed}
     result={line}
     expanded={open}
-    ontoggle={answer ? () => { open = !open; if (open) threadMeta.markSeen(id); } : undefined}
-    onstop={live && !gone && s?.status !== 'closed' && !stopping && !readOnly?.() ? () => void stop() : undefined}
-    onrow={gone || (!hostOpen && readOnly?.()) ? undefined : (e) => (hostOpen ? hostOpen(id) : openChildThread(id, mainViewKey(e)))}
+    ontoggle={answer || (!p && !live && !isGone && !!s) ? () => { open = !open; if (open) threadMeta.markSeen(id); } : undefined}
+    onstop={live && !isGone && s?.status !== 'closed' && !stopping && !readOnly?.() ? () => void stop() : undefined}
+    onrow={isGone || (!hostOpen && readOnly?.()) ? undefined : (e) => (hostOpen ? hostOpen(id) : openChildThread(id, mainViewKey(e)))}
     testid="runtime-child-row-{id}"
   />
-  {#if parentRow && parentRow.status !== 'closed' && answer && !live && !gone && !readOnly?.()}
+  {#if parentRow && parentRow.status !== 'closed' && answer && !live && !isGone && !readOnly?.()}
     <button
       type="button"
       class="btn small ghost rc-hand"

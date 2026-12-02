@@ -28,7 +28,7 @@
   import { ideBreakpointsNav } from './debug/ideBreakpointsNav.svelte';
   import { ide, ideBasename } from './ideStore.svelte';
   import { isJenkinsProjectFile } from './jenkins/ideJenkinsModel';
-  import { findingPath, projectSecurity } from './security/projectSecurity.svelte';
+  import { findingPath, projectSecurity, securityDiagnosticsCache } from './security/projectSecurity.svelte';
   import type { SecurityFinding } from '../../lib/api/types';
   import type { IdeDiagnostic } from './store/ideTypes';
   import IdeWorkspaceSwitcher from './shell/IdeWorkspaceSwitcher.svelte';
@@ -98,17 +98,21 @@
   $effect(() => {
     const id = ide.activeProjectId;
     const allowed = !!id && !ide.collabIsGuest && ide.target.kind === 'local';
+    if (!allowed || !id) { projectSecurity.clear(); return; }
+    const cached = securityDiagnosticsCache.get(id);
+    if (cached) { projectSecurity.problems = cached; return; }
     const controller = new AbortController();
     projectSecurity.clear();
-    if (allowed && id) {
-      void import('./security/projectSecurityData')
-        .then(async ({ latestSecurityDiagnostics }) => {
-          if (controller.signal.aborted) return;
-          const items = await latestSecurityDiagnostics(id, controller.signal);
-          if (!controller.signal.aborted) projectSecurity.problems = items;
-        })
-        .catch(() => {});
-    }
+    void import('./security/projectSecurityData')
+      .then(async ({ latestSecurityDiagnostics }) => {
+        if (controller.signal.aborted) return;
+        const items = await latestSecurityDiagnostics(id, controller.signal);
+        if (!controller.signal.aborted) {
+          securityDiagnosticsCache.set(id, items);
+          projectSecurity.problems = items;
+        }
+      })
+      .catch(() => {});
     return () => controller.abort();
   });
 
@@ -471,6 +475,8 @@
     if (mode === 'attach' && ide.hasTarget) await ide.addProjectFolder(picked);
     else await ide.setLocalTarget(picked);
   }
+
+  const showingSecurity = $derived(securityOpen && !ide.collabIsGuest && ide.target.kind === 'local');
 </script>
 
 <div
@@ -486,7 +492,7 @@
   bind:clientWidth={ideLayout.width}
   bind:clientHeight={ideLayout.height}
 >
-  {#if securityOpen && !ide.collabIsGuest && ide.target.kind === 'local'}
+  {#if showingSecurity}
     {#if ide.activeProjectId}
       {#key ide.activeProjectId}
         {@const projectId = ide.activeProjectId}
@@ -496,7 +502,10 @@
           roots: ide.projectRoots.map((r) => r.path),
           onBack: closeSecurityView,
           onOpen: openSecurityFinding, onDraft: draftSecurityFix, onAudit: launchSecurityAudit,
-          onDiagnostics: (items: IdeDiagnostic[]) => { if (ide.activeProjectId === projectId) projectSecurity.problems = items; },
+          onDiagnostics: (items: IdeDiagnostic[]) => {
+            securityDiagnosticsCache.set(projectId, items);
+            if (ide.activeProjectId === projectId) projectSecurity.problems = items;
+          },
         }} />
       {/key}
     {:else}
@@ -521,7 +530,8 @@
         {/if}
       </PageBody>
     {/if}
-  {:else}
+  {/if}
+  <div class="ide-workbench-shell" class:is-hidden={showingSecurity} aria-hidden={showingSecurity || undefined}>
   <!-- One toolbar row (G13). A phone: the explorer is the page (its views are
        the header) and a file is pushed with "‹ Files"; a phone on its side
        keeps the open files inline in the row. Wide, the optional project tabs
@@ -662,7 +672,7 @@
       </ListDetail>
     {/if}
   </PageBody>
-  {/if}
+  </div>
 
   {#if folderPickerMode}
     <LazyMount
@@ -749,6 +759,8 @@
 
 <style>
   .ide-page { display: flex; flex-direction: column; flex: 1; min-inline-size: 0; min-block-size: 0; block-size: 100%; --ide-row-py: 4px; --ide-row-px: 8px; --ide-tab-h: 32px; --ide-bar-py: 6px; }
+  .ide-workbench-shell { display: flex; flex-direction: column; flex: 1; min-inline-size: 0; min-block-size: 0; block-size: 100%; }
+  .ide-workbench-shell.is-hidden { display: none; }
   .ide-page[data-ide-density='compact'] { --ide-row-py: 2px; --ide-row-px: 6px; --ide-tab-h: 28px; --ide-bar-py: 4px; }
   .ide-page[data-ide-density='comfortable'] { --ide-row-py: 6px; --ide-row-px: 10px; --ide-tab-h: 34px; --ide-bar-py: 8px; }
   .ide-collab-banner { display: flex; align-items: center; gap: 8px; padding-block: var(--ide-bar-py); padding-inline: 14px; background: var(--surface); border-block-end: 1px solid var(--border); font-size: var(--fs-xs); flex-wrap: wrap; }

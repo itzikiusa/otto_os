@@ -49,6 +49,7 @@ export class IdeTreeLive {
   private inFlight = new Set<string>();
   private again = new Set<string>();
   private lastRefresh = 0;
+  private lastPostedAt = 0;
   /** Every root of the posted lease has a live watcher. */
   private watching = false;
   /** Folders whose listing is on screen (null until the tree says: then all shown ones). */
@@ -74,6 +75,7 @@ export class IdeTreeLive {
     const key = JSON.stringify(body);
     if (!force && key === this.posted) return;
     this.posted = key;
+    this.lastPostedAt = Date.now();
     const before = this.postedDirs;
     this.postedDirs = new Set(body.dirs);
     for (const d of this.stale) if (!this.postedDirs.has(d)) this.stale.delete(d);
@@ -85,7 +87,7 @@ export class IdeTreeLive {
         if (this.posted === key) this.watching = (resp?.watched.length ?? 0) === body.roots.length;
         for (const d of listed) this.refresh(d);
       },
-      () => { if (this.posted === key) { this.posted = ''; this.postedDirs = before; this.watching = false; } }, // retried on the next sync
+      () => { if (this.posted === key) { this.posted = ''; this.lastPostedAt = 0; this.postedDirs = before; this.watching = false; } }, // retried on the next sync
     );
   }
 
@@ -93,6 +95,7 @@ export class IdeTreeLive {
   release(): void {
     if (!this.posted) return;
     this.posted = '';
+    this.lastPostedAt = 0;
     this.postedDirs = new Set();
     this.stale.clear();
     this.watching = false;
@@ -112,9 +115,11 @@ export class IdeTreeLive {
     for (const d of this.stale) if (dirs.has(d)) { this.stale.delete(d); this.relist(d); }
   }
 
-  /** Back to the window: renew the lease; re-list everything when nothing watches it. */
+  /** Back to the window: renew the lease when stale; re-list everything when nothing watches it. */
   onFocus(now = Date.now()): void {
-    this.sync(true);
+    if (!(this.watching && Date.now() - this.lastPostedAt < 30_000)) {
+      this.sync(true);
+    }
     if (!this.watching) this.refreshAll(now);
   }
 

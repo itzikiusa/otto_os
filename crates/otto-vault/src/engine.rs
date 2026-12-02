@@ -6,8 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use otto_core::keyed_lock::KeyedLocks;
 use otto_core::{Error, Result};
 use otto_state::DbPool;
 use rustix::fd::OwnedFd;
@@ -44,7 +45,12 @@ type BacklinkCtxCache = HashMap<(i64, String, String), (String, String, std::tim
 /// (graph generation the payloads were built against, [(opts key, payload)]).
 /// ((generation, graph generation), counts) — see `status_counts`.
 type StatusCountsEntry = ((i64, i64), crate::store::StatusCounts);
-type GraphCacheEntry = (i64, Vec<(String, Arc<GraphPayload>)>);
+#[derive(Clone)]
+struct CachedGraph {
+    payload: Arc<GraphPayload>,
+    json: Arc<OnceLock<axum::body::Bytes>>,
+}
+type GraphCacheEntry = (i64, Vec<(String, CachedGraph)>);
 /// Cached graph payloads kept per vault (full view + a few local views).
 const GRAPH_CACHE_PER_VAULT: usize = 6;
 /// Backlinks per page when the caller names no limit, and the most one
@@ -137,6 +143,9 @@ pub struct VaultEngine {
     /// Built graph payloads per vault, valid for one graph generation and
     /// keyed by the request options (a few entries: full + local views).
     graph_cache: Mutex<HashMap<i64, GraphCacheEntry>>,
+    /// Single-flight locks per `(vault_id, opts_key)` so concurrent cold
+    /// `GET /vault/graph` calls coalesce onto one build instead of N.
+    graph_flights: KeyedLocks<(i64, String)>,
     /// Serialize physical-root mutations, including legacy registrations of
     /// the same root under different ids, folder moves and link rewrites.
     /// Scans have their own lock; mutation holders may await a scan.
@@ -193,6 +202,7 @@ impl VaultEngine {
             generations: Mutex::new(HashMap::new()),
             graph_generations: Mutex::new(HashMap::new()),
             graph_cache: Mutex::new(HashMap::new()),
+            graph_flights: KeyedLocks::new(),
             writes: Mutex::new(HashMap::new()),
             fts_ok: std::sync::atomic::AtomicU8::new(0),
             fts_probe: Default::default(),
@@ -1053,6 +1063,7 @@ impl VaultEngine {
             *indexed_dirs = directories;
             self.generation(id).fetch_add(1, Ordering::Relaxed);
         }
+        state.disk_dirs_scanned.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -1233,6 +1244,44 @@ impl VaultEngine {
             parent = next;
         }
         Err(Error::Invalid(format!("invalid path: {rel}")))
+    }
+
+    fn text_file_bytes_sync(parent: &OwnedFd, name: &str) -> Result<Option<Vec<u8>>> {
+        use std::io::Read as _;
+        match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode).is_symlink() => {
+                return Err(Error::Forbidden(
+                    "text artifact target must not be a symlink".into(),
+                ))
+            }
+            Ok(_) => {}
+            Err(Errno::NOENT) => return Ok(None),
+            Err(e) => {
+                return Err(Error::Internal(format!(
+                    "inspect text artifact {name}: {e}"
+                )))
+            }
+        }
+        let fd = match rustix::fs::openat(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP) => {
+                return Err(Error::Forbidden(
+                    "text artifact target must not be a symlink".into(),
+                ))
+            }
+            Err(e) => return Err(Error::Internal(format!("open text artifact {name}: {e}"))),
+        };
+        let mut file = std::fs::File::from(fd);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| Error::Internal(format!("read text artifact {name}: {e}")))?;
+        Ok(Some(bytes))
     }
 
     pub(crate) async fn text_file_bytes(parent: &OwnedFd, name: &str) -> Result<Option<Vec<u8>>> {
@@ -1453,16 +1502,23 @@ impl VaultEngine {
             .unwrap()
             .as_ref()
             .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?
-            .dir(&rel);
+            .dir_unsorted(&rel);
         // Files use the warm metadata index; physical directories must also
-        // exist without any indexed descendants. Read just this one level,
-        // off-runtime, so create/remove and restart need no schema migration.
-        let root = PathBuf::from(v.root_path);
-        let directory = rel.clone();
-        let dirs = tokio::task::spawn_blocking(move || scan::child_directories(&root, &directory))
-            .await
-            .map_err(|e| Error::Internal(format!("directory listing task: {e}")))?
-            .map_err(|e| Error::Internal(format!("list vault directories: {e}")))?;
+        // exist without any indexed descendants. When the FSEvents watcher is
+        // healthy and a complete scan has populated `disk_dirs`, derive direct
+        // child folders in memory; otherwise read just this one level off-runtime.
+        let dirs =
+            if self.stale_after(id).is_some() && state.disk_dirs_scanned.load(Ordering::Acquire) {
+                let indexed_dirs = state.disk_dirs.lock().unwrap();
+                direct_child_dirs(&indexed_dirs, &rel)
+            } else {
+                let root = PathBuf::from(v.root_path);
+                let directory = rel.clone();
+                tokio::task::spawn_blocking(move || scan::child_directories(&root, &directory))
+                    .await
+                    .map_err(|e| Error::Internal(format!("directory listing task: {e}")))?
+                    .map_err(|e| Error::Internal(format!("list vault directories: {e}")))?
+            };
         let counts: HashMap<_, _> = entries
             .iter()
             .filter(|e| e.kind == "dir")
@@ -1488,14 +1544,19 @@ impl VaultEngine {
         let v = self.get_scoped(ws, id).await?;
         self.ensure_fresh(id);
         let rel = Self::check_rel(path)?;
-        let abs = Self::abs_guarded(&v.root_path, &rel)?;
-        if !abs.exists() {
-            return Err(Error::NotFound(format!("note {rel}")));
-        }
-        let (parent, name) = Self::text_parent(&v.root_path, &rel)?;
-        let bytes = Self::text_file_bytes(&parent, &name)
-            .await?
-            .ok_or_else(|| Error::NotFound(format!("note {rel}")))?;
+        let root_path = v.root_path;
+        let rel_io = rel.clone();
+        let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let abs = Self::abs_guarded(&root_path, &rel_io)?;
+            if !abs.exists() {
+                return Err(Error::NotFound(format!("note {rel_io}")));
+            }
+            let (parent, name) = Self::text_parent(&root_path, &rel_io)?;
+            Self::text_file_bytes_sync(&parent, &name)?
+                .ok_or_else(|| Error::NotFound(format!("note {rel_io}")))
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("note read task: {e}")))??;
         let raw =
             String::from_utf8(bytes).map_err(|_| Error::Invalid("note is not UTF-8".into()))?;
         // Metadata and hash describe these exact response bytes, even if an
@@ -1799,6 +1860,14 @@ impl VaultEngine {
         tokio::fs::create_dir_all(&abs)
             .await
             .map_err(|e| Error::Internal(format!("mkdir: {e}")))?;
+        let state = self.index_state(id);
+        if state.disk_dirs_scanned.load(Ordering::Acquire) {
+            let mut indexed_dirs = state.disk_dirs.lock().unwrap();
+            for (i, _) in rel.match_indices('/') {
+                indexed_dirs.insert(rel[..i].to_string());
+            }
+            indexed_dirs.insert(rel);
+        }
         self.generation(id).fetch_add(1, Ordering::Relaxed);
         self.kick_scan(id);
         Ok(())
@@ -2468,26 +2537,70 @@ impl VaultEngine {
         self.graph_cached(id, o).await
     }
 
+    /// Pre-serialized JSON bytes of [`Self::graph`]: serialized once per cached
+    /// graph entry on the blocking pool so repeat HTTP hits avoid re-running
+    /// `serde_json` over 10k+ nodes/edges.
+    pub async fn graph_json(
+        self: &Arc<Self>,
+        ws: &str,
+        id: i64,
+        o: &GraphOpts,
+    ) -> Result<axum::body::Bytes> {
+        self.get_scoped(ws, id).await?;
+        self.ensure_fresh(id);
+        let cached = self.graph_cached_entry(id, o).await?;
+        if let Some(bytes) = cached.json.get() {
+            return Ok(bytes.clone());
+        }
+        let payload = Arc::clone(&cached.payload);
+        let vec = tokio::task::spawn_blocking(move || serde_json::to_vec(payload.as_ref()))
+            .await
+            .map_err(|e| Error::Internal(format!("vault graph serialize task: {e}")))?
+            .map_err(|e| Error::Internal(format!("vault graph serialize: {e}")))?;
+        let bytes = axum::body::Bytes::from(vec);
+        Ok(cached.json.get_or_init(|| bytes).clone())
+    }
+
     /// Graph payload through the per-vault cache: a request repeated within
     /// one graph generation (every body-only autosave, every status poll that
     /// bumped only the content generation) is served without touching the DB.
     pub(crate) async fn graph_cached(&self, id: i64, o: &GraphOpts) -> Result<Arc<GraphPayload>> {
+        Ok(self.graph_cached_entry(id, o).await?.payload)
+    }
+
+    async fn graph_cached_entry(&self, id: i64, o: &GraphOpts) -> Result<CachedGraph> {
         let key = format!("{o:?}");
+        let lookup = |gen: i64| -> Option<CachedGraph> {
+            self.graph_cache
+                .lock()
+                .unwrap()
+                .get(&id)
+                .filter(|(g, _)| *g == gen)
+                .and_then(|(_, entries)| entries.iter().find(|(k, _)| *k == key))
+                .map(|(_, p)| p.clone())
+        };
         let gen = self.graph_generation(id).load(Ordering::Relaxed);
-        if let Some((g, entries)) = self.graph_cache.lock().unwrap().get(&id) {
-            if *g == gen {
-                if let Some((_, p)) = entries.iter().find(|(k, _)| *k == key) {
-                    return Ok(p.clone());
-                }
-            }
+        if let Some(hit) = lookup(gen) {
+            return Ok(hit);
         }
-        let built = Arc::new(if o.mode == "local" && !o.ghosts && !o.tags {
+        // Single-flight coalescing per `(vault_id, opts_key)`: concurrent cold
+        // requests wait for the first build and share its cached entry + JSON.
+        let _flight = self.graph_flights.lock(&(id, key.clone())).await;
+        let gen = self.graph_generation(id).load(Ordering::Relaxed);
+        if let Some(hit) = lookup(gen) {
+            return Ok(hit);
+        }
+        let built = Arc::new(if o.mode == "local" {
             self.graph_local_indexed(id, o).await?
         } else {
             self.graph_build(id, o).await?
         });
         #[cfg(test)]
         self.graph_builds.fetch_add(1, Ordering::Relaxed);
+        let cached = CachedGraph {
+            payload: built,
+            json: Arc::new(OnceLock::new()),
+        };
         // Built against `gen`: if the shape moved meanwhile, a later request
         // sees a newer generation and rebuilds — never a stale hit.
         let mut cache = self.graph_cache.lock().unwrap();
@@ -2499,14 +2612,75 @@ impl VaultEngine {
         if entry.1.len() >= GRAPH_CACHE_PER_VAULT {
             entry.1.remove(0);
         }
-        entry.1.push((key, built.clone()));
-        Ok(built)
+        entry.1.push((key, cached.clone()));
+        Ok(cached)
     }
 
-    /// Local mode without ghost/tag nodes: a BFS over the indexed link
-    /// columns (`idx_vault_links_src` / `_dst`), touching only the focus
-    /// neighbourhood instead of every note, link and tag in the vault.
+    /// Read note metadata from the warm `IndexState.cache` when populated,
+    /// falling back to SQLite only for missing paths (or when cold).
+    #[allow(clippy::type_complexity)]
+    async fn resolve_notes_meta(
+        &self,
+        id: i64,
+        paths: &[String],
+        meta: &mut HashMap<String, Option<(String, Option<String>, bool)>>,
+    ) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        {
+            let state = self.index_state(id);
+            let guard = state.cache.read().unwrap();
+            if let Some(ix) = guard.as_ref() {
+                for p in paths {
+                    if meta.contains_key(p) {
+                        continue;
+                    }
+                    if let Some(r) = ix.records.get(p) {
+                        if r.kind == "note" {
+                            meta.insert(
+                                p.clone(),
+                                Some((
+                                    r.title.clone().unwrap_or_default(),
+                                    r.okf_type.clone(),
+                                    r.reserved,
+                                )),
+                            );
+                        } else {
+                            meta.insert(p.clone(), None);
+                        }
+                    } else {
+                        missing.push(p.clone());
+                    }
+                }
+            } else {
+                for p in paths {
+                    if !meta.contains_key(p) {
+                        missing.push(p.clone());
+                    }
+                }
+            }
+        }
+        if !missing.is_empty() {
+            for (p, m) in self.store.notes_meta_for(id, &missing).await? {
+                meta.insert(p, m);
+            }
+        }
+        Ok(())
+    }
+
+    /// Local mode: a BFS over indexed link, ghost, and tag tables touching only
+    /// the focus neighbourhood instead of scanning every note, link and tag in
+    /// the vault.
     async fn graph_local_indexed(&self, id: i64, o: &GraphOpts) -> Result<GraphPayload> {
+        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        enum LocalNode {
+            Note(String),
+            Ghost(String),
+            Tag(String),
+        }
+
         let focus = o
             .path
             .as_deref()
@@ -2519,42 +2693,98 @@ impl VaultEngine {
             m.as_ref().is_some_and(|(_, _, r)| include_reserved || !*r)
         };
         let mut meta: HashMap<String, Option<(String, Option<String>, bool)>> = HashMap::new();
-        for (p, m) in self
-            .store
-            .notes_meta_for(id, std::slice::from_ref(&focus_rel))
-            .await?
-        {
-            meta.insert(p, m);
-        }
+        self.resolve_notes_meta(id, std::slice::from_ref(&focus_rel), &mut meta)
+            .await?;
         if !visible(meta.get(&focus_rel).unwrap_or(&None)) {
             return Err(Error::NotFound(format!("note {focus_rel}")));
         }
-        // Breadth-first and capped (crate::local_graph): the nearest notes
-        // win; `found` counts every visible note the walk saw, admitted or not.
-        let mut keep: Vec<String> = vec![focus_rel.clone()];
-        let mut seen: HashSet<String> = HashSet::from([focus_rel.clone()]);
-        let mut edges: HashSet<(String, String)> = HashSet::new();
-        let mut frontier = vec![focus_rel];
+        // Breadth-first and capped (crate::local_graph): the nearest nodes
+        // win; `found` counts every visible node the walk saw, admitted or not.
+        let focus_node = LocalNode::Note(focus_rel);
+        let mut keep: Vec<LocalNode> = vec![focus_node.clone()];
+        let mut seen: HashSet<LocalNode> = HashSet::from([focus_node.clone()]);
+        let mut edges: HashSet<(LocalNode, LocalNode)> = HashSet::new();
+        let mut ghost_raw: HashMap<String, String> = HashMap::new();
+        let mut frontier = vec![focus_node];
         let mut truncated = false;
         let mut found = 1u64;
         for _ in 0..depth {
             if frontier.is_empty() || truncated {
                 break;
             }
-            let pairs = self.store.link_neighbors(id, &frontier).await?;
+            let mut note_frontier = Vec::new();
+            let mut ghost_frontier = Vec::new();
+            let mut tag_frontier = Vec::new();
+            for n in &frontier {
+                match n {
+                    LocalNode::Note(p) => note_frontier.push(p.clone()),
+                    LocalNode::Ghost(k) => ghost_frontier.push(k.clone()),
+                    LocalNode::Tag(t) => tag_frontier.push(t.clone()),
+                }
+            }
+            let (pairs, out_ghosts, out_tags, in_ghosts, in_tags) = tokio::try_join!(
+                async {
+                    if note_frontier.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        self.store.link_neighbors(id, &note_frontier).await
+                    }
+                },
+                async {
+                    if !o.ghosts || note_frontier.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        self.store.ghost_links_for_sources(id, &note_frontier).await
+                    }
+                },
+                async {
+                    if !o.tags || note_frontier.is_empty() {
+                        Ok(HashMap::new())
+                    } else {
+                        self.store.note_tags_for(id, &note_frontier).await
+                    }
+                },
+                async {
+                    if !o.ghosts || ghost_frontier.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        self.store.ghost_sources_for_keys(id, &ghost_frontier).await
+                    }
+                },
+                async {
+                    if !o.tags || tag_frontier.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        self.store.tag_notes_for(id, &tag_frontier).await
+                    }
+                },
+            )?;
             let fresh: Vec<String> = pairs
                 .iter()
                 .flat_map(|(s, d)| [s, d])
+                .chain(in_ghosts.iter().map(|(s, _)| s))
+                .chain(in_tags.iter().map(|(p, _)| p))
                 .filter(|p| !meta.contains_key(*p))
                 .cloned()
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .collect();
-            for (p, m) in self.store.notes_meta_for(id, &fresh).await? {
-                meta.insert(p, m);
-            }
-            let mut ties: HashMap<String, usize> = HashMap::new();
-            let mut layer = Vec::new();
+            self.resolve_notes_meta(id, &fresh, &mut meta).await?;
+
+            let mut ties: HashMap<LocalNode, usize> = HashMap::new();
+            let mut layer: Vec<(LocalNode, LocalNode)> = Vec::new();
+            let mut push_edge = |a: LocalNode, b: LocalNode| {
+                if a == b {
+                    return;
+                }
+                if !seen.contains(&a) {
+                    *ties.entry(a.clone()).or_default() += 1;
+                }
+                if !seen.contains(&b) {
+                    *ties.entry(b.clone()).or_default() += 1;
+                }
+                layer.push((a, b));
+            };
             for (s, d) in pairs {
                 if s == d
                     || !visible(meta.get(&s).unwrap_or(&None))
@@ -2562,12 +2792,29 @@ impl VaultEngine {
                 {
                     continue;
                 }
-                for n in [&s, &d] {
-                    if !seen.contains(n) {
-                        *ties.entry(n.clone()).or_default() += 1;
-                    }
+                push_edge(LocalNode::Note(s), LocalNode::Note(d));
+            }
+            for (src, raw) in out_ghosts.into_iter().chain(in_ghosts) {
+                if !visible(meta.get(&src).unwrap_or(&None)) {
+                    continue;
                 }
-                layer.push((s, d));
+                let key = raw.trim().to_lowercase();
+                ghost_raw.entry(key.clone()).or_insert(raw);
+                push_edge(LocalNode::Note(src), LocalNode::Ghost(key));
+            }
+            for (src, tags_vec) in out_tags {
+                if !visible(meta.get(&src).unwrap_or(&None)) {
+                    continue;
+                }
+                for tag in tags_vec {
+                    push_edge(LocalNode::Note(src.clone()), LocalNode::Tag(tag));
+                }
+            }
+            for (src, tag) in in_tags {
+                if !visible(meta.get(&src).unwrap_or(&None)) {
+                    continue;
+                }
+                push_edge(LocalNode::Note(src), LocalNode::Tag(tag));
             }
             found += ties.len() as u64;
             let room = crate::local_graph::MAX_NODES.saturating_sub(keep.len());
@@ -2582,48 +2829,154 @@ impl VaultEngine {
             edges.extend(
                 layer
                     .into_iter()
-                    .filter(|(s, d)| seen.contains(s) && seen.contains(d)),
+                    .filter(|(a, b)| seen.contains(a) && seen.contains(b)),
             );
             frontier = next;
         }
         // Edges among kept nodes the BFS frontier never walked (the outer
         // ring links to each other) — one more indexed hop over the ring.
         if !frontier.is_empty() {
-            for (s, d) in self.store.link_neighbors(id, &frontier).await? {
-                if s != d && seen.contains(&s) && seen.contains(&d) {
-                    edges.insert((s, d));
+            let mut note_frontier = Vec::new();
+            let mut ghost_frontier = Vec::new();
+            let mut tag_frontier = Vec::new();
+            for n in &frontier {
+                match n {
+                    LocalNode::Note(p) => note_frontier.push(p.clone()),
+                    LocalNode::Ghost(k) => ghost_frontier.push(k.clone()),
+                    LocalNode::Tag(t) => tag_frontier.push(t.clone()),
+                }
+            }
+            let (pairs, out_ghosts, out_tags, in_ghosts, in_tags) = tokio::try_join!(
+                async {
+                    if note_frontier.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        self.store.link_neighbors(id, &note_frontier).await
+                    }
+                },
+                async {
+                    if !o.ghosts || note_frontier.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        self.store.ghost_links_for_sources(id, &note_frontier).await
+                    }
+                },
+                async {
+                    if !o.tags || note_frontier.is_empty() {
+                        Ok(HashMap::new())
+                    } else {
+                        self.store.note_tags_for(id, &note_frontier).await
+                    }
+                },
+                async {
+                    if !o.ghosts || ghost_frontier.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        self.store.ghost_sources_for_keys(id, &ghost_frontier).await
+                    }
+                },
+                async {
+                    if !o.tags || tag_frontier.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        self.store.tag_notes_for(id, &tag_frontier).await
+                    }
+                },
+            )?;
+            for (s, d) in pairs {
+                let (a, b) = (LocalNode::Note(s), LocalNode::Note(d));
+                if a != b && seen.contains(&a) && seen.contains(&b) {
+                    edges.insert((a, b));
+                }
+            }
+            for (src, raw) in out_ghosts.into_iter().chain(in_ghosts) {
+                let key = raw.trim().to_lowercase();
+                let (a, b) = (LocalNode::Note(src), LocalNode::Ghost(key));
+                if seen.contains(&a) && seen.contains(&b) {
+                    edges.insert((a, b));
+                }
+            }
+            for (src, tags_vec) in out_tags {
+                let a = LocalNode::Note(src);
+                if seen.contains(&a) {
+                    for tag in tags_vec {
+                        let b = LocalNode::Tag(tag);
+                        if seen.contains(&b) {
+                            edges.insert((a.clone(), b));
+                        }
+                    }
+                }
+            }
+            for (src, tag) in in_tags {
+                let (a, b) = (LocalNode::Note(src), LocalNode::Tag(tag));
+                if seen.contains(&a) && seen.contains(&b) {
+                    edges.insert((a, b));
                 }
             }
         }
         let total_edges = edges.len() as u64;
-        let rank: HashMap<String, usize> = keep
+        let rank: HashMap<LocalNode, usize> = keep
             .iter()
             .enumerate()
             .map(|(i, p)| (p.clone(), i))
             .collect();
         let (edges, dropped) = crate::local_graph::cap_edges(&rank, edges);
         truncated |= dropped;
-        let tags = self.store.note_tags_for(id, &keep).await?;
+        let kept_notes: Vec<String> = keep
+            .iter()
+            .filter_map(|n| match n {
+                LocalNode::Note(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        let tags = self.store.note_tags_for(id, &kept_notes).await?;
         let mut nodes = NodeTable::default();
-        let mut index: HashMap<String, u32> = HashMap::new();
+        let mut index: HashMap<LocalNode, u32> = HashMap::new();
         keep.sort();
-        for p in &keep {
-            let Some(Some((title, ty, reserved))) = meta.get(p) else {
-                continue;
-            };
-            let service = p
-                .split_once('/')
-                .map(|(d, _)| d.to_string())
-                .unwrap_or_else(|| SERVICE_ROOT.into());
-            let i = nodes.push(
-                p.clone(),
-                title.clone(),
-                if *reserved { NODE_RESERVED } else { 0 },
-                ty.clone().unwrap_or_default(),
-                service,
-                tags.get(p).cloned().unwrap_or_default(),
-            );
-            index.insert(p.clone(), i);
+        for node in &keep {
+            match node {
+                LocalNode::Note(p) => {
+                    let Some(Some((title, ty, reserved))) = meta.get(p) else {
+                        continue;
+                    };
+                    let service = p
+                        .split_once('/')
+                        .map(|(d, _)| d.to_string())
+                        .unwrap_or_else(|| SERVICE_ROOT.into());
+                    let i = nodes.push(
+                        p.clone(),
+                        title.clone(),
+                        if *reserved { NODE_RESERVED } else { 0 },
+                        ty.clone().unwrap_or_default(),
+                        service,
+                        tags.get(p).cloned().unwrap_or_default(),
+                    );
+                    index.insert(node.clone(), i);
+                }
+                LocalNode::Ghost(key) => {
+                    let raw = ghost_raw.get(key).unwrap_or(key);
+                    let i = nodes.push(
+                        format!("ghost:{raw}"),
+                        raw.clone(),
+                        NODE_GHOST,
+                        TYPE_GHOST.into(),
+                        SERVICE_GHOST.into(),
+                        Vec::new(),
+                    );
+                    index.insert(node.clone(), i);
+                }
+                LocalNode::Tag(tag) => {
+                    let i = nodes.push(
+                        format!("tag:{tag}"),
+                        format!("#{tag}"),
+                        NODE_TAG,
+                        TYPE_TAG.into(),
+                        SERVICE_TAGS.into(),
+                        Vec::new(),
+                    );
+                    index.insert(node.clone(), i);
+                }
+            }
         }
         let mut edge_list: Vec<(u32, u32)> = edges
             .iter()
@@ -2639,9 +2992,10 @@ impl VaultEngine {
         Ok(payload)
     }
 
-    /// Build the global/local graph. The SQL reads stay async; the O(N+E)
-    /// assembly (string clones, hash maps, BFS, degree sort) runs on the
-    /// blocking pool so a 10k-note vault never stalls a tokio worker.
+    /// Build the global/local graph. The SQL reads run concurrently over
+    /// covering indexes (reusing warm `IndexState.cache` for note metadata when
+    /// populated); the O(N+E) assembly runs on the blocking pool so a 10k-note
+    /// vault never stalls a tokio worker.
     async fn graph_build(&self, id: i64, o: &GraphOpts) -> Result<GraphPayload> {
         // Validate the focus up front (cheap) so a bad `path` fails before
         // any row is read.
@@ -2652,15 +3006,37 @@ impl VaultEngine {
                 .ok_or_else(|| Error::Invalid("local graph requires `path`".into()))?;
             Self::check_rel(focus)?;
         }
-        let notes = self.store.all_notes(id).await?;
-        let edges_raw = self.store.all_edges(id).await?;
-        // Per-note tags. Loaded unconditionally: they are a filterable node
-        // ATTRIBUTE regardless of whether `tags` also draws them as nodes.
-        let tag_rows = self.store.all_note_tags(id).await?;
-        let ghost_rows = if o.ghosts {
-            self.store.all_ghost_edges(id).await?
-        } else {
-            Vec::new()
+        let cached_notes = {
+            let state = self.index_state(id);
+            let guard = state.cache.read().unwrap();
+            guard.as_ref().map(|ix| {
+                ix.records
+                    .values()
+                    .filter(|r| r.kind == "note")
+                    .map(|r| {
+                        (
+                            r.path.clone(),
+                            r.title.clone().unwrap_or_default(),
+                            r.okf_type.clone(),
+                            r.reserved,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let (notes, (edges_raw, ghost_rows), tag_rows) = match cached_notes {
+            Some(notes) => {
+                let (links, tag_rows) = tokio::try_join!(
+                    self.store.all_graph_links(id, o.ghosts),
+                    self.store.all_note_tags(id),
+                )?;
+                (notes, links, tag_rows)
+            }
+            None => tokio::try_join!(
+                self.store.all_notes(id),
+                self.store.all_graph_links(id, o.ghosts),
+                self.store.all_note_tags(id),
+            )?,
         };
         let o = o.clone();
         tokio::task::spawn_blocking(move || {
@@ -2671,10 +3047,30 @@ impl VaultEngine {
     }
 }
 
+/// Direct child directory relative paths under `parent` from a vault's scanned
+/// `disk_dirs` set.
+fn direct_child_dirs(dirs: &HashSet<String>, parent: &str) -> Vec<String> {
+    if parent.is_empty() {
+        dirs.iter()
+            .filter(|d| !d.is_empty() && !d.contains('/'))
+            .cloned()
+            .collect()
+    } else {
+        let prefix = format!("{parent}/");
+        dirs.iter()
+            .filter(|d| {
+                d.strip_prefix(&prefix)
+                    .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+            })
+            .cloned()
+            .collect()
+    }
+}
+
 /// Pure graph assembly over rows already read (see [`VaultEngine::graph_build`]).
 fn assemble_graph(
     notes: &[(String, String, Option<String>, bool)],
-    edges_raw: &[(String, String, String)],
+    edges_raw: &[(String, String)],
     tag_rows: &[(String, String)],
     ghost_rows: Vec<(String, String)>,
     o: &GraphOpts,
@@ -2711,7 +3107,7 @@ fn assemble_graph(
         }
 
         let mut edge_list: Vec<(u32, u32)> = Vec::new();
-        for (s, d, _kind) in edges_raw {
+        for (s, d) in edges_raw {
             let (Some(&si), Some(&di)) = (index.get(s), index.get(d)) else {
                 continue;
             };

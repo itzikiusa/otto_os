@@ -49,7 +49,7 @@ class WorktreeProjects {
     if (this.asked.has(repo.id)) return;
     this.asked.add(repo.id);
     void api
-      .get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees`)
+      .get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees?light=true`)
       .then((list) => {
         const main = list.find((w) => w.is_main);
         if (!main) return;

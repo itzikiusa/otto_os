@@ -272,3 +272,41 @@ test('createLimiter: a shared gate across independent callers, abortable while q
   assert.equal(peak, 2, 'never more than the limit');
   assert.equal(active, 0, 'the aborted waiter never ran');
 });
+
+test('bg global Web Locks split fast vs slow tiers and race all slots without head-of-line blocking', async () => {
+  const locks = fakeLocks();
+  const pending = new Map<string, () => void>();
+  const started: string[] = [];
+  const fetch = (url: string) =>
+    new Promise<Response>((resolve) => {
+      started.push(url);
+      pending.set(url, () => resolve(ok()));
+    });
+  const timers = manualTimers();
+  const docA = loadClient({ lane: loadLane(), fetch, locks, timers });
+  const docB = loadClient({ lane: loadLane(), fetch, locks, timers });
+  // Fill both app-wide slow bg slots (`otto-bg-slow-0..1`), then queue a third slow call.
+  const s1 = docA.api.bg.get('/usage/summary?i=1');
+  const s2 = docA.api.bg.get('/usage/summary?i=2');
+  for (let i = 0; i < 6; i++) await flush();
+  const s3 = docB.api.bg.get('/usage/summary?i=3');
+  for (let i = 0; i < 6; i++) await flush();
+  try {
+    assert.equal(started.filter((u) => u.includes('/usage/')).length, 2, 'slow tier caps at 2 app-wide');
+    assert.ok([...locks.held].every((n) => n.startsWith('otto-bg-slow-')), 'slow tier uses otto-bg-slow-*');
+    // A fast bg call starts immediately on otto-bg-fast-* without waiting on slow locks.
+    const f1 = docB.api.bg.get('/notifications?i=1');
+    for (let i = 0; i < 6; i++) await flush();
+    assert.ok(started.some((u) => u.includes('/notifications?i=1')), 'fast bg never blocked by slow bg');
+    assert.ok([...locks.held].some((n) => n.startsWith('otto-bg-fast-')), 'fast tier uses otto-bg-fast-*');
+    // Release s2 while s1 stays held: s3 races both slow locks so it wakes immediately instead of blocking on s1.
+    pending.get(`${INT}/api/v1/usage/summary?i=2`)!();
+    for (let i = 0; i < 6; i++) await flush();
+    assert.ok(started.some((u) => u.includes('/usage/summary?i=3')), 's3 woke immediately when s2 freed');
+    for (const resolve of pending.values()) resolve();
+    await Promise.all([s1, s2, s3, f1]);
+    assert.equal(locks.held.size, 0, 'no leaked locks after race');
+  } finally {
+    for (const resolve of pending.values()) resolve();
+  }
+});

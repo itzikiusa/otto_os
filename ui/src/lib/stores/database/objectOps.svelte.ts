@@ -5,7 +5,7 @@
 // façade owns one instance as `objects` and delegates its public methods here.
 
 import { api } from '../../api/client';
-import type { ObjectDetail, SchemaNode } from '../../api/types';
+import type { Id, ObjectDetail, SchemaNode } from '../../api/types';
 import { toasts } from '../../toast.svelte';
 import { tableRefFromNodeId } from '../../database/sql-dialect';
 import { copyTextOrThrow } from '../../clipboard';
@@ -13,9 +13,13 @@ import { loadErrorText } from '../../loadError';
 import { toastError } from '../../toastError';
 import type { DatabaseStore } from '../database.svelte';
 
+const OBJECT_DETAIL_TTL_MS = 90_000;
+const OBJECT_DETAIL_MAX_PER_CONN = 200;
+
 /** The DatabaseStore members this part reads and calls (its whole contract with the façade). */
 export type ObjectOpsHost = Pick<
   DatabaseStore,
+  | 'conn'
   | 'connBase'
   | 'epochs'
   | 'importDialogOpen'
@@ -37,8 +41,107 @@ export type ObjectOpsHost = Pick<
 
 export class DbObjectOpsStore {
   private readonly db: ObjectOpsHost;
+  /** Per-connection ObjectDetail cache (non-reactive; invalidated on refresh,
+   *  DDL, close/reconnect, access epoch bump, or after OBJECT_DETAIL_TTL_MS). */
+  private objectDetailCache = new Map<Id, Map<string, { detail: ObjectDetail; at: number; epoch: number }>>();
+  /** In-flight `/object` requests keyed by `${connId}\0${epoch}\0${path}` for deduplication. */
+  private objectDetailInFlight = new Map<string, Promise<ObjectDetail>>();
+
   constructor(db: ObjectOpsHost) {
     this.db = db;
+  }
+
+  /** Synchronous cache lookup for `path` on `connId` (defaults to selected).
+   *  Returns `null` on miss, TTL expiry, or epoch mismatch. */
+  peekObject(path: string, connId: Id | null = this.db.selectedConnId): ObjectDetail | null {
+    if (!connId) return null;
+    const map = this.objectDetailCache.get(connId);
+    if (!map) return null;
+    const entry = map.get(path);
+    if (!entry) return null;
+    if (entry.epoch !== this.db.epochs.of(connId) || Date.now() - entry.at >= OBJECT_DETAIL_TTL_MS) {
+      map.delete(path);
+      return null;
+    }
+    return entry.detail;
+  }
+
+  /** Invalidate cached object details: all connections when `connId` is omitted,
+   *  one connection when `prefix` is omitted, or a path + its descendants. */
+  invalidateCache(connId?: Id | null, prefix?: string): void {
+    if (!connId) {
+      this.objectDetailCache.clear();
+      this.objectDetailInFlight.clear();
+      return;
+    }
+    if (!prefix) {
+      this.objectDetailCache.delete(connId);
+      const keyPrefix = `${connId}\0`;
+      for (const k of [...this.objectDetailInFlight.keys()]) {
+        if (k.startsWith(keyPrefix)) this.objectDetailInFlight.delete(k);
+      }
+      return;
+    }
+    this.invalidatePaths(connId, [prefix]);
+  }
+
+  /** Invalidate a set of paths (and any cached descendants under them) for `connId`. */
+  invalidatePaths(connId: Id, paths: Iterable<string>): void {
+    const map = this.objectDetailCache.get(connId);
+    const prefixes = [...paths];
+    if (prefixes.length === 0) return;
+    const matches = (path: string): boolean =>
+      prefixes.some((p) => path === p || path.startsWith(`${p}/`));
+    if (map) {
+      for (const key of [...map.keys()]) {
+        if (matches(key)) map.delete(key);
+      }
+    }
+    const connPrefix = `${connId}\0`;
+    for (const key of [...this.objectDetailInFlight.keys()]) {
+      if (!key.startsWith(connPrefix)) continue;
+      const sep = key.indexOf('\0', connPrefix.length);
+      if (sep >= 0 && matches(key.slice(sep + 1))) this.objectDetailInFlight.delete(key);
+    }
+  }
+
+  /** Fetch (or reuse cached / in-flight) object detail for `(id, path)`. */
+  private loadObjectDetail(id: Id, path: string, opts?: { force?: boolean }): Promise<ObjectDetail> {
+    if (!opts?.force) {
+      const cached = this.peekObject(path, id);
+      if (cached) return Promise.resolve(cached);
+    }
+    const epoch = this.db.epochs.of(id);
+    const flightKey = `${id}\0${epoch}\0${path}`;
+    if (!opts?.force) {
+      const pending = this.objectDetailInFlight.get(flightKey);
+      if (pending) return pending;
+    }
+    const promise = api
+      .post<ObjectDetail>(`${this.db.connBase(id)}/object`, { path })
+      .then((detail) => {
+        if (this.db.epochs.live(id, epoch)) {
+          this.db.conn?.touchActivity?.(id);
+          let map = this.objectDetailCache.get(id);
+          if (!map) {
+            map = new Map();
+            this.objectDetailCache.set(id, map);
+          }
+          if (map.size >= OBJECT_DETAIL_MAX_PER_CONN && !map.has(path)) {
+            const oldest = map.keys().next().value;
+            if (oldest !== undefined) map.delete(oldest);
+          }
+          map.set(path, { detail, at: Date.now(), epoch });
+        }
+        return detail;
+      })
+      .finally(() => {
+        if (this.objectDetailInFlight.get(flightKey) === promise) {
+          this.objectDetailInFlight.delete(flightKey);
+        }
+      });
+    this.objectDetailInFlight.set(flightKey, promise);
+    return promise;
   }
 
   /** Open an object (table/view/collection/key) → detail + Structure tab. */
@@ -48,10 +151,16 @@ export class DbObjectOpsStore {
     const epoch = this.db.epochs.of(id);
     const seq = ++this.objectOpenSeq;
     this.db.selectedObjectPath = node.id;
-    this.db.objectLoading = true;
-    this.db.objectDetail = null;
     this.db.objectError = null;
     this.db.setMainTab('structure');
+    const cached = this.peekObject(node.id, id);
+    if (cached) {
+      this.db.objectDetail = cached;
+      this.db.objectLoading = false;
+      return;
+    }
+    this.db.objectLoading = true;
+    this.db.objectDetail = null;
     // Stale when the connection was closed/switched, or another object was
     // opened while this fetch was in flight — the singletons moved on.
     const stale = (): boolean =>
@@ -59,9 +168,7 @@ export class DbObjectOpsStore {
       this.db.selectedConnId !== id ||
       this.db.selectedObjectPath !== node.id;
     try {
-      const detail = await api.post<ObjectDetail>(`${this.db.connBase(id)}/object`, {
-        path: node.id,
-      });
+      const detail = await this.loadObjectDetail(id, node.id);
       if (stale()) return;
       this.db.objectDetail = detail;
     } catch (e) {
@@ -85,12 +192,14 @@ export class DbObjectOpsStore {
   /** Monotonic openObject sequence — the latest call owns `objectLoading`. */
   private objectOpenSeq = 0;
 
-  /** Fetch object detail for an arbitrary table path (used by the builder). */
-  async fetchObject(path: string): Promise<ObjectDetail | null> {
+  /** Fetch object detail for an arbitrary table path (used by the builder,
+   *  EditFlow, copyCreateStatement). Reuses per-connection cache + in-flight
+   *  deduplication unless `opts.force` is set. */
+  async fetchObject(path: string, opts?: { force?: boolean }): Promise<ObjectDetail | null> {
     const id = this.db.selectedConnId;
     if (!id) return null;
     try {
-      return await api.post<ObjectDetail>(`${this.db.connBase(id)}/object`, { path });
+      return await this.loadObjectDetail(id, path, opts);
     } catch (e) {
       toastError('Couldn’t load object', e);
       return null;
@@ -129,7 +238,7 @@ export class DbObjectOpsStore {
   async refreshObject(): Promise<void> {
     const path = this.db.selectedObjectPath;
     if (!path) return;
-    const detail = await this.fetchObject(path);
+    const detail = await this.fetchObject(path, { force: true });
     if (detail) this.db.objectDetail = detail;
   }
 

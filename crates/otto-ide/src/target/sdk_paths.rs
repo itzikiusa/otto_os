@@ -118,21 +118,29 @@ pub(crate) fn collect_base_readonly_sdk_roots(
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    type BaseCacheEntry = (Instant, Option<String>, Vec<PathBuf>);
-    static NO_SHELL_CACHE: OnceLock<Mutex<Option<BaseCacheEntry>>> = OnceLock::new();
-    let extra_env = std::env::var("OTTO_EXTRA_READONLY_ROOTS").ok();
-    if shell_env.is_none() {
-        let cache = NO_SHELL_CACHE.get_or_init(|| Mutex::new(None));
-        if let Ok(guard) = cache.lock() {
-            if let Some((at, prev_env, paths)) = guard.as_ref() {
-                if at.elapsed() < Duration::from_secs(10) && *prev_env == extra_env {
-                    return paths.clone();
-                }
-            }
-        }
-    }
+    const BASE_SDK_TTL: Duration = Duration::from_secs(45);
+    const BASE_SDK_CACHE_CAP: usize = 16;
+    const FINGERPRINT_KEYS: &[&str] = &[
+        "GOROOT",
+        "GOMODCACHE",
+        "JAVA_HOME",
+        "KOTLIN_HOME",
+        "VIRTUAL_ENV",
+        "MAVEN_REPO_LOCAL",
+        "GRADLE_USER_HOME",
+        "ZIG_LIB_DIR",
+        "ZIG_GLOBAL_CACHE_DIR",
+        "UE_ROOT",
+        "UNREAL_ENGINE_ROOT",
+        "DOTNET_ROOT",
+        "NUGET_PACKAGES",
+        "GOPATH",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "OTTO_EXTRA_READONLY_ROOTS",
+        "PATH",
+    ];
 
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(48);
     let env_val = |key: &str| -> Option<String> {
         std::env::var(key)
             .ok()
@@ -144,6 +152,50 @@ pub(crate) fn collect_base_readonly_sdk_roots(
                     .filter(|v| !v.trim().is_empty())
             })
     };
+
+    // Fast FNV-1a 128-bit fingerprint of all PATH/SDK env vars + OTTO_EXTRA_READONLY_ROOTS.
+    let mut fp: u128 = 0x6c62272e07bb0142_62b821756295c58d;
+    const FNV_PRIME: u128 = 0x0000000001000000_000000000000013b;
+    let mut env_vals: Vec<(&str, Option<String>)> = Vec::with_capacity(FINGERPRINT_KEYS.len());
+    for &key in FINGERPRINT_KEYS {
+        let val = env_val(key);
+        for &b in key.as_bytes() {
+            fp ^= u128::from(b);
+            fp = fp.wrapping_mul(FNV_PRIME);
+        }
+        if let Some(ref s) = val {
+            fp ^= 0xff;
+            fp = fp.wrapping_mul(FNV_PRIME);
+            for &b in s.as_bytes() {
+                fp ^= u128::from(b);
+                fp = fp.wrapping_mul(FNV_PRIME);
+            }
+        } else {
+            fp ^= 0xfe;
+            fp = fp.wrapping_mul(FNV_PRIME);
+        }
+        env_vals.push((key, val));
+    }
+
+    type BaseCacheEntry = (u128, Instant, Vec<PathBuf>);
+    static BASE_SDK_CACHE: OnceLock<Mutex<Vec<BaseCacheEntry>>> = OnceLock::new();
+    let cache = BASE_SDK_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((_, at, paths)) = guard.iter().find(|(k, _, _)| *k == fp) {
+            if at.elapsed() < BASE_SDK_TTL {
+                return paths.clone();
+            }
+        }
+    }
+
+    let lookup_val = |key: &str| -> Option<&str> {
+        env_vals
+            .iter()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| v.as_deref())
+    };
+
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(48);
 
     for key in [
         "GOROOT",
@@ -160,31 +212,31 @@ pub(crate) fn collect_base_readonly_sdk_roots(
         "DOTNET_ROOT",
         "NUGET_PACKAGES",
     ] {
-        if let Some(v) = env_val(key) {
+        if let Some(v) = lookup_val(key) {
             candidates.push(PathBuf::from(v));
         }
     }
-    if let Some(gopath) = env_val("GOPATH") {
+    if let Some(gopath) = lookup_val("GOPATH") {
         for part in gopath.split(':').filter(|s| !s.trim().is_empty()) {
             let gp = PathBuf::from(part);
             candidates.push(gp.join("pkg/mod"));
             candidates.push(gp.join("src"));
         }
     }
-    if let Some(cargo_home) = env_val("CARGO_HOME") {
+    if let Some(cargo_home) = lookup_val("CARGO_HOME") {
         let ch = PathBuf::from(cargo_home);
         candidates.push(ch.join("registry"));
         candidates.push(ch.join("git/checkouts"));
     }
-    if let Some(rustup_home) = env_val("RUSTUP_HOME") {
+    if let Some(rustup_home) = lookup_val("RUSTUP_HOME") {
         candidates.push(PathBuf::from(rustup_home).join("toolchains"));
     }
-    if let Some(extra) = env_val("OTTO_EXTRA_READONLY_ROOTS") {
+    if let Some(extra) = lookup_val("OTTO_EXTRA_READONLY_ROOTS") {
         for part in extra.split(':').filter(|s| !s.trim().is_empty()) {
             candidates.push(PathBuf::from(part));
         }
     }
-    if let Some(path_var) = env_val("PATH") {
+    if let Some(path_var) = lookup_val("PATH") {
         for seg in path_var.split(':').filter(|s| !s.trim().is_empty()) {
             let go_bin = Path::new(seg).join("go");
             if go_bin.is_file() {
@@ -299,12 +351,12 @@ pub(crate) fn collect_base_readonly_sdk_roots(
             out.push(canon);
         }
     }
-    if shell_env.is_none() {
-        if let Some(cache) = NO_SHELL_CACHE.get() {
-            if let Ok(mut guard) = cache.lock() {
-                *guard = Some((Instant::now(), extra_env, out.clone()));
-            }
+    if let Ok(mut guard) = cache.lock() {
+        guard.retain(|(k, at, _)| *k != fp && at.elapsed() < BASE_SDK_TTL);
+        if guard.len() >= BASE_SDK_CACHE_CAP {
+            guard.remove(0);
         }
+        guard.push((fp, Instant::now(), out.clone()));
     }
     out
 }

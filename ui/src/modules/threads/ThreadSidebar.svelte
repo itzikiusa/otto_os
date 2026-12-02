@@ -32,7 +32,7 @@
   import { openAdjacentThread, openNextNeedsYou, THREAD_KEYS, threadNav } from './threadNav.svelte';
   import { sidebarOrder } from './threadSidebarNav';
   import { originGroups, threadOrigin } from './threadOrigins';
-  import { inboxOrder } from './threadFamilies';
+  import { inboxOrder, type FamilyRow } from './threadFamilies';
   import { inboxClass, inboxScore, inboxSections } from './threadInbox';
   import { inboxLive } from './threadInbox.svelte';
   import { threadMeta } from './threadMeta.svelte';
@@ -204,21 +204,25 @@
     return out;
   });
   const isFolded = (id: string): boolean => foldedFamilies[id] !== false && !focusedParents.has(id);
-  /** The class a row shows (ThreadSidebarRow derives the same). */
+  /** The class a row shows (ThreadSidebarRow derives the same). Decoupled from `focusedSessionId` so clicking does not re-sort. */
   function classOf(s: Session): ReturnType<typeof inboxClass> {
     const st = threadRowState(s);
-    const focused = threads.focusedSessionId === s.id && !threads.newDraftMode;
-    const unread = !focused && st.key !== 'needs-you' && threadMeta.unread(s.id, ws.unread[s.id] === true || runtimeThreads.unread[s.id] === true);
-    return threadClass(s, unread);
+    return threadClass(s, st.key !== 'needs-you' && threadMeta.unread(s.id, ws.unread[s.id] === true || runtimeThreads.unread[s.id] === true));
   }
   const score = (s: Session): number => inboxScore(classOf(s));
-
+  function filterFolded(rows: readonly FamilyRow[], folded: (id: string) => boolean): FamilyRow[] {
+    const hidden = new Set<string>(), out: FamilyRow[] = [];
+    for (const row of rows) {
+      if (hidden.has(row.session.id)) { for (const k of row.kids) hidden.add(k); continue; }
+      out.push(row);
+      if (row.kids.length > 0 && folded(row.session.id)) for (const k of row.kids) hidden.add(k);
+    }
+    return out;
+  }
   const unsettledLive = $derived(filteredLive.filter((s) => !threads.isSettled(s.id) && !threads.isPinned(s.id)));
   const cameBack = (s: Session): string => threadMeta.cameBackAt(s);
-  const sections = $derived(inboxSections(unsettledLive, classOf, delegatedParentId, isFolded, cameBack));
-  /** The threads of the main list, folded rows included (grouped by project). */
-  /** Unfolded: what next / previous and "Next that needs you" walk. */
   const allSections = $derived(inboxSections(unsettledLive, classOf, delegatedParentId, undefined, cameBack));
+  const sections = $derived({ main: filterFolded(allSections.main, isFolded), working: filterFolded(allSections.working, isFolded) });
   const mainPool = $derived.by(() => {
     const workingIds = new Set(allSections.working.map((r) => r.session.id));
     return unsettledLive.filter((s) => !workingIds.has(s.id));
@@ -292,23 +296,32 @@
       .map((g) => ({ ...g, ordered: inboxOrder(g.items, score, delegatedParentId, isFolded, cameBack) }));
   });
 
-  // History combines settled threads + archived daemon threads.
-  const historyItems = $derived.by(() => {
-    const settled = filteredLive.filter((s) => threads.isSettled(s.id));
-    const archived = [
-      ...ws.archivedSessions.filter((s) => isThreadSession(s, allPool)),
-      ...runtimeThreads.rows(true),
-    ].filter(isMain);
+  // History combines settled + archived daemon threads; build full array only when expanded.
+  function visitHistory(fn: (s: Session, kind: 'settled' | 'archived') => void): void {
     const seen = new Set<string>();
+    for (const s of filteredLive) if (threads.isSettled(s.id)) { seen.add(s.id); fn(s, 'settled'); }
+    for (const s of ws.archivedSessions) if (!seen.has(s.id) && isThreadSession(s, allPool) && isMain(s)) { seen.add(s.id); fn(s, 'archived'); }
+    for (const s of runtimeThreads.rows(true)) if (!seen.has(s.id) && isMain(s)) fn(s, 'archived');
+  }
+  const historyItems = $derived.by(() => {
+    if (!historyExpanded) {
+      const fid = threads.focusedSessionId;
+      if (!fid) return [] as { session: Session; kind: 'settled' | 'archived' }[];
+      const liveHit = filteredLive.find((s) => s.id === fid && threads.isSettled(s.id));
+      if (liveHit) return [{ session: liveHit, kind: 'settled' as const }];
+      const archHit = ws.archivedSessions.find((s) => s.id === fid && isThreadSession(s, allPool) && isMain(s))
+        ?? runtimeThreads.rows(true).find((s) => s.id === fid && isMain(s));
+      return archHit ? [{ session: archHit, kind: 'archived' as const }] : [];
+    }
     const combined: { session: Session; kind: 'settled' | 'archived' }[] = [];
-    for (const s of settled) {
-      seen.add(s.id);
-      combined.push({ session: s, kind: 'settled' });
-    }
-    for (const s of archived) {
-      if (!seen.has(s.id)) combined.push({ session: s, kind: 'archived' });
-    }
+    visitHistory((session, kind) => combined.push({ session, kind }));
     return combined;
+  });
+  const historyCount = $derived.by(() => {
+    if (historyExpanded) return historyItems.length;
+    let n = 0;
+    visitHistory(() => { n++; });
+    return n;
   });
 
   // The order next / previous thread and "Next that needs you" walk (threadNav).
@@ -670,14 +683,14 @@
       </InboxFold>
     {/if}
 
-    <InboxFold label="History" ariaLabel="History and archived threads" count={historyItems.length} expanded={historyExpanded} testid="threads-history-toggle" ontoggle={() => threads.setHistoryExpanded(!historyExpanded)}>
+    <InboxFold label="History" ariaLabel="History and archived threads" count={historyCount} expanded={historyExpanded} testid="threads-history-toggle" ontoggle={() => threads.setHistoryExpanded(!historyExpanded)}>
       {#if historyExpanded && archivedError && historyItems.length === 0}
         <LoadState what="archived threads" variant="compact" error={archivedError} empty onretry={() => void loadArchived(false)} />
       {:else if historyExpanded && historyItems.length === 0 && !ws.archivedLoading}
         <p class="th-empty-row">Threads you move to History or close appear here.</p>
       {:else}
         <div class="th-list" data-testid="threads-history-list">
-          {#each historyExpanded ? historyItems : historyItems.filter((h) => h.session.id === threads.focusedSessionId) as h (h.session.id)}
+          {#each historyItems as h (h.session.id)}
             <ThreadSidebarRow
               session={h.session}
               variant="history"
@@ -731,22 +744,11 @@
 
 <style>
   /* The pane's one search row: a field with the project filter at its end. */
-  .th-on {
-    color: var(--accent-text);
-  }
+  .th-on { color: var(--accent-text); }
   .th-sel-bar { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--sp-2); }
   .th-sel-count { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; flex: 1; padding-inline-start: 8px; font-size: var(--fs-s); color: var(--text-dim); white-space: nowrap; }
   .th-sel-bar :global(.btn) { flex: none; }
-  .th-filter-note {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding-inline: 14px 8px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    flex-shrink: 0;
-  }
+  .th-filter-note { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline: 14px 8px; font-size: var(--fs-s); color: var(--text-dim); flex-shrink: 0; }
   /* The pane body scrolls nothing itself: the inbox scrolls, Working and History stay pinned. */
   .th-body { block-size: 100%; min-height: 0; display: flex; flex-direction: column; }
   /* At most ~40 % of the sidebar; an open fold scrolls inside, its header stays. */
@@ -755,33 +757,11 @@
   .th-body:has(.th-folds.fill) .th-scroll { flex: 0 1 auto; }
   .th-folds :global(.if-group) { flex: 0 1 auto; min-height: 0; }
   .th-folds .th-list { min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable; }
-  .th-scroll {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    overflow-anchor: none;
-    scrollbar-gutter: stable;
-    padding-block: var(--sp-2) var(--sp-4);
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-5);
-  }
-  .th-list {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
+  .th-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable; padding-block: var(--sp-2) var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-5); }
+  .th-list { display: flex; flex-direction: column; gap: 1px; }
   .th-empty { margin: 0; padding: 20px 8px; text-align: center; font-size: var(--fs-s); color: var(--text-dim); display: flex; flex-direction: column; align-items: center; gap: 6px; }
   .th-empty p { margin: 0; }
   .th-search-clear { flex-shrink: 0; }
-  .th-empty-row {
-    margin: 0;
-    padding-block: 4px;
-    padding-inline: 28px 8px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .th-more {
-    margin: 6px 8px;
-  }
+  .th-empty-row { margin: 0; padding-block: 4px; padding-inline: 28px 8px; font-size: var(--fs-s); color: var(--text-dim); }
+  .th-more { margin: 6px 8px; }
 </style>

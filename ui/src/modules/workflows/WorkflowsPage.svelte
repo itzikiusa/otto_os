@@ -22,7 +22,9 @@
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { router } from '../../lib/router.svelte';
+  import { events } from '../../lib/events.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
+  import { workflowRuns } from '../../lib/stores/workflowRuns.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { onTabKey } from '../../lib/tabKeys';
   import { toasts } from '../../lib/toast.svelte';
@@ -74,7 +76,11 @@
     untrack(() => {
       workflows = workflows.filter((w) => w.workspace_id === id);
       void load();
-      void ws.refreshActiveWorkflowRuns();
+      // Skip redundant `/workflow-runs/active` refetches on tab switches when
+      // live runs are already loaded for this workspace and the WS is connected.
+      if (!workflowRuns.isLoadedFor(id) || events.state !== 'connected') {
+        void ws.refreshActiveWorkflowRuns();
+      }
     });
   });
 

@@ -159,16 +159,21 @@ async fn outside_changes_reach_expanded_folders_only_and_coalesce() {
     assert_eq!(watched, vec![spelled(&root, "")]);
     assert_eq!(reg.watched_roots(), 1);
     // Let the OS stream start; drop anything arming produced.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
     drain(&mut rx).await;
 
-    // A create in an expanded folder arrives quickly, naming that folder.
+    // A create in an expanded folder arrives quickly, naming that folder
+    // (macOS FSEvents may also coalesce the tempdir root creation alongside it,
+    // so assert the expanded `src` dir is present and collapsed `target` is absent).
     let t0 = Instant::now();
     std::fs::write(root.join("src/new.rs"), b"x").unwrap();
     let dirs = next_dirs(&mut rx, Duration::from_secs(5))
         .await
         .expect("an event for the create");
-    assert_eq!(dirs, vec![spelled(&root, "src")]);
+    assert!(
+        dirs.contains(&spelled(&root, "src")) && !dirs.iter().any(|d| d.contains("target")),
+        "expected expanded src dir without collapsed target, got {dirs:?}"
+    );
     assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
     drain(&mut rx).await;
 
@@ -183,6 +188,11 @@ async fn outside_changes_reach_expanded_folders_only_and_coalesce() {
         std::fs::write(root.join(format!("src/f{i}.rs")), b"x").unwrap();
     }
     let mut events = 0;
+    let first = next_dirs(&mut rx, Duration::from_secs(5))
+        .await
+        .expect("burst produced 0 events");
+    events += 1;
+    assert_eq!(first, vec![spelled(&root, "src")]);
     while let Some(dirs) = next_dirs(&mut rx, Duration::from_millis(500)).await {
         events += 1;
         assert_eq!(dirs, vec![spelled(&root, "src")]);

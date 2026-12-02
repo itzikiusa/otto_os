@@ -72,7 +72,7 @@ impl DbViewerService {
             crate::complete::finalize(&mut resp, &ctx.prefix);
             return Ok(resp);
         }
-        if self.is_enforced(conn_id).await? {
+        if r.enforced {
             let schema = child.ok_or_else(|| {
                 Error::Forbidden(
                     "select an authorized database before requesting completion".into(),
@@ -190,7 +190,10 @@ impl DbViewerService {
             .await?;
         r.driver.invalidate_completion_cache(&r.config).await;
         self.enforced_completions.invalidate(conn_id.as_str());
-        self.graphs.invalidate_prefix(&format!("{conn_id}\0"));
+        let prefix = format!("{conn_id}\0");
+        self.graphs.invalidate_prefix(&prefix);
+        self.schema_roots.invalidate_prefix(&prefix);
+        self.object_details.invalidate_prefix(&prefix);
         Ok(())
     }
 }

@@ -1,5 +1,7 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,11 +14,33 @@ use tokio_util::sync::CancellationToken;
 
 use crate::engine::{Engine, EngineKind};
 use crate::relevance::RuntimeHints;
+use crate::routes_discovery::RouteDiscoveryReport;
 pub use crate::store::JobOutput;
 use crate::{
     governor::cancelled, store, EngineNote, EngineRun, Finding, ProjectScans, ScanDetail,
     ScanProgress, ScanSettings, ScanStage, ScanStatus, ScanSummary, SeverityCounts,
 };
+
+const ROUTES_CACHE_TTL: Duration = Duration::from_secs(120);
+const ROUTES_CACHE_CAP: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RoutesCacheKey {
+    roots: Vec<PathBuf>,
+    project_name: String,
+    settings_fingerprint: u64,
+}
+
+fn route_settings_fingerprint(settings: &ScanSettings) -> u64 {
+    let mut h = DefaultHasher::new();
+    settings.excludes.hash(&mut h);
+    settings.include_tests.hash(&mut h);
+    settings.excluded_roots.hash(&mut h);
+    settings.root_excludes.hash(&mut h);
+    h.finish()
+}
+
+type RoutesCacheEntry = (Instant, Arc<RouteDiscoveryReport>);
 
 pub struct SecurityScans {
     engine: Engine,
@@ -31,6 +55,7 @@ pub struct SecurityScans {
     init: OnceCell<()>,
     jobs: Mutex<HashMap<String, Job>>,
     live: Arc<std::sync::Mutex<HashMap<String, LiveScanState>>>,
+    routes_cache: std::sync::Mutex<HashMap<RoutesCacheKey, RoutesCacheEntry>>,
 }
 
 struct Job {
@@ -202,7 +227,58 @@ impl SecurityScans {
             init: OnceCell::new(),
             jobs: Mutex::new(HashMap::new()),
             live: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            routes_cache: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// True when `id` is currently tracked in the in-memory live scan map (queued or running).
+    pub fn is_scan_live(&self, id: &str) -> bool {
+        self.live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id)
+    }
+
+    /// Discover HTTP routes across `roots` with a 120s in-memory cache keyed by
+    /// `(canonical_roots, project_name, settings_fingerprint)`. Pass `force_refresh = true`
+    /// to bypass the cache and repopulate it.
+    pub async fn discover_routes_cached(
+        &self,
+        roots: Vec<PathBuf>,
+        project_name: String,
+        settings: ScanSettings,
+        force_refresh: bool,
+    ) -> Result<Arc<RouteDiscoveryReport>> {
+        let key = RoutesCacheKey {
+            roots: roots.clone(),
+            project_name: project_name.clone(),
+            settings_fingerprint: route_settings_fingerprint(&settings),
+        };
+        if !force_refresh {
+            let guard = self.routes_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, report)) = guard.get(&key) {
+                if at.elapsed() < ROUTES_CACHE_TTL {
+                    return Ok(Arc::clone(report));
+                }
+            }
+        }
+
+        let report = tokio::task::spawn_blocking(move || {
+            crate::routes_discovery::discover_routes(&roots, &project_name, &settings)
+        })
+        .await
+        .map_err(|_| Error::Internal("route discovery worker stopped".into()))?;
+        let arc = Arc::new(report);
+
+        let mut guard = self.routes_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= ROUTES_CACHE_CAP {
+            guard.retain(|_, (at, _)| at.elapsed() < ROUTES_CACHE_TTL);
+            if guard.len() >= ROUTES_CACHE_CAP {
+                guard.clear();
+            }
+        }
+        guard.insert(key, (Instant::now(), Arc::clone(&arc)));
+        Ok(arc)
     }
 
     /// Enable or disable optional extra scanners (`gosec`, `gitleaks`,
@@ -314,11 +390,10 @@ impl SecurityScans {
         };
         let settings_owned = settings.clone();
         let name_owned = project_name.to_owned();
-        let routes_report = tokio::task::spawn_blocking(move || {
-            crate::routes_discovery::discover_routes(&roots_owned, &name_owned, &settings_owned)
-        })
-        .await
-        .ok();
+        let routes_report = self
+            .discover_routes_cached(roots_owned, name_owned, settings_owned, false)
+            .await
+            .ok();
 
         if !active && !owasp_zap {
             let safe_routes = routes_report

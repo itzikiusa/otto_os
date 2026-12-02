@@ -51,6 +51,11 @@ struct DesktopProcess {
     start_time: u64,
 }
 
+/// Steady-state interval between whole-machine desktop/WebKit process scans.
+const DESKTOP_DISCOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+/// Shorter retry when no desktop process is currently tracked (e.g. app not yet open).
+const DESKTOP_EMPTY_DISCOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(crate) struct Sampler {
     /// `None` when sysinfo cannot open the process table (`System::new` is
     /// fallible since sysinfo 0.40): samples are then empty.
@@ -58,6 +63,7 @@ pub(crate) struct Sampler {
     sampled_pids: std::collections::BTreeSet<(u32, u64)>,
     desktop_processes: Vec<DesktopProcess>,
     last_discovery: Option<std::time::Instant>,
+    desktop_stale: bool,
 }
 impl Sampler {
     pub fn new() -> Self {
@@ -66,6 +72,7 @@ impl Sampler {
             sampled_pids: Default::default(),
             desktop_processes: Vec::new(),
             last_discovery: None,
+            desktop_stale: false,
         }
     }
     pub fn sample(
@@ -73,12 +80,19 @@ impl Sampler {
         processes: &[(String, u32)],
         collector: Option<ProcessIdentity>,
     ) -> Vec<ResourcePoint> {
-        if self
-            .last_discovery
-            .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(30))
+        let interval = if self.desktop_processes.is_empty() {
+            DESKTOP_EMPTY_DISCOVERY_INTERVAL
+        } else {
+            DESKTOP_DISCOVERY_INTERVAL
+        };
+        if self.desktop_stale
+            || self
+                .last_discovery
+                .is_none_or(|last| last.elapsed() >= interval)
         {
             self.desktop_processes = desktop_processes();
             self.last_discovery = Some(std::time::Instant::now());
+            self.desktop_stale = false;
         }
         let processes: Vec<_> = processes
             .iter()
@@ -156,6 +170,13 @@ impl Sampler {
             rss_mb: None,
             host_load: System::load_average().ok().map(|l| l.one),
         });
+        if self.desktop_processes.iter().any(|cached| {
+            system
+                .process(Pid::from_u32(cached.pid))
+                .is_none_or(|p| p.start_time() != cached.start_time)
+        }) {
+            self.desktop_stale = true;
+        }
         self.sampled_pids = processes
             .iter()
             .filter_map(|(_, pid)| {

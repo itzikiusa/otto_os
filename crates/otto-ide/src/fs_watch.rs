@@ -179,33 +179,39 @@ impl FsWatchRegistry {
             .filter_map(|(s, p)| Some((s, std::fs::canonicalize(p).ok()?)))
             .collect();
         let key = (user_id.clone(), client_id.to_string());
-        let mut g = lock(&self.inner);
-        g.events = Some(events);
-        if roots.is_empty() {
-            g.leases.remove(&key);
-        } else {
-            let lease = Lease {
-                roots: roots.iter().map(|(_, c)| c.clone()).collect(),
-                dirs: dirs
-                    .iter()
-                    .filter_map(|d| Some((canonical_dir(d, &roots)?, d.clone())))
-                    .collect(),
-                touched: Instant::now(),
-            };
-            g.leases.insert(key, lease);
-        }
-        self.reconcile(&mut g, Instant::now());
-        if !g.leases.is_empty() && !g.reaping {
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                g.reaping = true;
-                rt.spawn(reap_loop(Arc::downgrade(&self.inner)));
+        let (watched, dropped) = {
+            let mut g = lock(&self.inner);
+            g.events = Some(events);
+            if roots.is_empty() {
+                g.leases.remove(&key);
+            } else {
+                let lease = Lease {
+                    roots: roots.iter().map(|(_, c)| c.clone()).collect(),
+                    dirs: dirs
+                        .iter()
+                        .filter_map(|d| Some((canonical_dir(d, &roots)?, d.clone())))
+                        .collect(),
+                    touched: Instant::now(),
+                };
+                g.leases.insert(key, lease);
             }
-        }
-        roots
-            .into_iter()
-            .filter(|(_, c)| g.roots.contains_key(c))
-            .map(|(s, _)| s)
-            .collect()
+            let dropped = self.reconcile(&mut g, Instant::now());
+            if !g.leases.is_empty() && !g.reaping {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    g.reaping = true;
+                    rt.spawn(reap_loop(Arc::downgrade(&self.inner)));
+                }
+            }
+            let watched = roots
+                .into_iter()
+                .filter(|(_, c)| g.roots.contains_key(c))
+                .map(|(s, _)| s)
+                .collect();
+            (watched, dropped)
+        };
+        // Drop OS watchers (FSEvents/inotify teardown) AFTER releasing `Mutex<Inner>`.
+        drop(dropped);
+        watched
     }
 
     /// Number of project roots with a live OS watcher.
@@ -216,13 +222,17 @@ impl FsWatchRegistry {
     /// Drop leases silent since before `now - LEASE_TTL` and their watchers.
     #[cfg(test)]
     pub(crate) fn reap_at(&self, now: Instant) {
-        let mut g = lock(&self.inner);
-        self.reconcile(&mut g, now);
+        let dropped = {
+            let mut g = lock(&self.inner);
+            self.reconcile(&mut g, now)
+        };
+        drop(dropped);
     }
 
     /// Expire stale leases, arm/disarm roots to match the live ones, and
-    /// refresh each root's interest set.
-    fn reconcile(&self, g: &mut Inner, now: Instant) {
+    /// refresh each root's interest set. Returns disarmed watchers so callers
+    /// drop them after releasing `Mutex<Inner>`.
+    fn reconcile(&self, g: &mut Inner, now: Instant) -> Vec<RootWatch> {
         g.leases
             .retain(|_, l| now.saturating_duration_since(l.touched) < LEASE_TTL);
         let wanted: HashSet<PathBuf> = g
@@ -230,7 +240,18 @@ impl FsWatchRegistry {
             .values()
             .flat_map(|l| l.roots.iter().cloned())
             .collect();
-        g.roots.retain(|r, _| wanted.contains(r));
+        let removed_keys: Vec<PathBuf> = g
+            .roots
+            .keys()
+            .filter(|r| !wanted.contains(*r))
+            .cloned()
+            .collect();
+        let mut dropped = Vec::with_capacity(removed_keys.len());
+        for key in removed_keys {
+            if let Some(w) = g.roots.remove(&key) {
+                dropped.push(w);
+            }
+        }
         for root in wanted {
             if let Entry::Vacant(slot) = g.roots.entry(root) {
                 if let Some(w) = arm(slot.key(), Arc::downgrade(&self.inner)) {
@@ -248,6 +269,7 @@ impl FsWatchRegistry {
                 .collect();
             *w.shared.interest.write().unwrap_or_else(|e| e.into_inner()) = interest;
         }
+        dropped
     }
 }
 
@@ -256,10 +278,21 @@ async fn reap_loop(inner: Weak<Mutex<Inner>>) {
         tokio::time::sleep(REAP_EVERY).await;
         let Some(inner) = inner.upgrade() else { return };
         let reg = FsWatchRegistry { inner };
-        let mut g = lock(&reg.inner);
-        reg.reconcile(&mut g, Instant::now());
-        if g.leases.is_empty() {
-            g.reaping = false;
+        let (dropped, done) = {
+            let mut g = lock(&reg.inner);
+            let dropped = reg.reconcile(&mut g, Instant::now());
+            let done = if g.leases.is_empty() {
+                g.reaping = false;
+                true
+            } else {
+                false
+            };
+            (dropped, done)
+        };
+        if !dropped.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || drop(dropped)).await;
+        }
+        if done {
             return;
         }
     }

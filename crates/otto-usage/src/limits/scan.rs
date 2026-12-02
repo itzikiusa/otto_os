@@ -25,13 +25,16 @@ const MAX_DAY_DIRS: usize = 10;
 /// Rollouts opened per read at most, most recently written first; the walk
 /// stops at the first one holding a main snapshot.
 const MAX_FILES: usize = 64;
-/// Bytes read from the end of each rollout; token_count lines are frequent,
-/// so the newest one sits well inside this.
+/// Fast initial tail read per rollout: nearly every active rollout has a
+/// `token_count` line within the last 64 KiB. Only expands to [`TAIL_BYTES`]
+/// when the fast read was truncated and yielded no main snapshot.
+const FAST_TAIL_BYTES: u64 = 64 * 1024;
+/// Maximum tail bytes read from the end of one rollout on fallback.
 const TAIL_BYTES: u64 = 1024 * 1024;
 /// Bytes read per walk in all (refused turns' rollouts are a few KB each).
 const MAX_BYTES: u64 = 16 * TAIL_BYTES;
-/// How long one root's answer is reused.
-const CACHE_TTL: Duration = Duration::from_secs(15);
+/// How long one root's answer is reused without re-statting rollouts.
+const CACHE_TTL: Duration = Duration::from_secs(90);
 
 /// What one root's newest rollouts say.
 #[derive(Debug, Clone, Default)]
@@ -56,33 +59,79 @@ pub(crate) struct LimitHit {
     pub resets_at: Option<DateTime<Utc>>,
 }
 
-/// [`scan_root`] behind a [`CACHE_TTL`] per-root cache.
+#[derive(Clone)]
+struct CacheEntry {
+    at: Instant,
+    /// `(path, mtime, len)` of the newest rollout at scan time; on TTL expiry
+    /// we re-stat before reading any rollout bytes so an idle root hits cache.
+    newest: Option<(PathBuf, SystemTime, u64)>,
+    found: Arc<Found>,
+}
+
+/// [`scan_root`] behind a [`CACHE_TTL`] per-root cache with newest-rollout
+/// `(path, mtime, len)` revalidation on expiry.
 pub(crate) fn latest_cached(root: &Path) -> Arc<Found> {
-    type Cache = Mutex<HashMap<PathBuf, (Instant, Arc<Found>)>>;
+    type Cache = Mutex<HashMap<PathBuf, CacheEntry>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    if let Some((at, found)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(root) {
-        if at.elapsed() < CACHE_TTL {
-            return found.clone();
+    let stale_entry = {
+        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(root) {
+            if entry.at.elapsed() < CACHE_TTL {
+                return entry.found.clone();
+            }
+            Some((entry.newest.clone(), entry.found.clone()))
+        } else {
+            None
+        }
+    };
+    let files = newest_rollouts(root);
+    let newest = files.first().cloned();
+    if let Some((prev_newest, prev_found)) = stale_entry {
+        if prev_newest == newest {
+            let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(
+                root.to_path_buf(),
+                CacheEntry {
+                    at: Instant::now(),
+                    newest,
+                    found: prev_found.clone(),
+                },
+            );
+            return prev_found;
         }
     }
-    let found = Arc::new(scan_root(root));
+    let found = Arc::new(scan_rollouts(&files));
     let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
     if map.len() > 64 {
-        map.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+        map.retain(|_, entry| entry.at.elapsed() < CACHE_TTL);
     }
-    map.insert(root.to_path_buf(), (Instant::now(), found.clone()));
+    map.insert(
+        root.to_path_buf(),
+        CacheEntry {
+            at: Instant::now(),
+            newest,
+            found: found.clone(),
+        },
+    );
     found
 }
 
 /// The newest snapshot per `limit_id` under `root` (no cache).
+#[cfg(test)]
 pub(crate) fn scan_root(root: &Path) -> Found {
-    let mut found = Found::default();
     let files = newest_rollouts(root);
-    found.any_rollout = !files.is_empty();
+    scan_rollouts(&files)
+}
+
+fn scan_rollouts(files: &[(PathBuf, SystemTime, u64)]) -> Found {
+    let mut found = Found {
+        any_rollout: !files.is_empty(),
+        ..Default::default()
+    };
     let mut read = 0;
-    for file in files {
-        read += scan_file(&file, &mut found);
+    for (file, _, _) in files {
+        read += scan_file(file, &mut found);
         if found.main.is_some() || read >= MAX_BYTES {
             break;
         }
@@ -92,11 +141,27 @@ pub(crate) fn scan_root(root: &Path) -> Found {
 
 /// Fold one rollout's tail into `found`: lines newest first, the first
 /// snapshot per `limit_id` wins (an older file never overrides a newer one).
+/// Reads [`FAST_TAIL_BYTES`] first and only expands to [`TAIL_BYTES`] when the
+/// file was truncated and no main snapshot or no-limits marker was found.
 /// Returns the bytes read.
 fn scan_file(file: &Path, found: &mut Found) -> u64 {
-    let Some(text) = read_tail(file) else {
+    let Some((text, truncated)) = read_tail(file, FAST_TAIL_BYTES) else {
         return 0;
     };
+    let had_no_limits = found.saw_no_limits;
+    fold_tail_text(&text, found);
+    let mut read = text.len() as u64;
+    let saw_no_limits_here = !had_no_limits && found.saw_no_limits;
+    if truncated && found.main.is_none() && !saw_no_limits_here {
+        if let Some((full_text, _)) = read_tail(file, TAIL_BYTES) {
+            fold_tail_text(&full_text, found);
+            read += full_text.len() as u64;
+        }
+    }
+    read
+}
+
+fn fold_tail_text(text: &str, found: &mut Found) {
     for line in text.lines().rev() {
         match parse_codex_rate_limits(line) {
             Some(CodexLimitsLine::Snapshot(s)) => {
@@ -117,14 +182,14 @@ fn scan_file(file: &Path, found: &mut Found) -> u64 {
             _ => {}
         }
     }
-    text.len() as u64
 }
 
-/// The last [`TAIL_BYTES`] of `file`, starting at a line boundary.
-fn read_tail(file: &Path) -> Option<String> {
+/// The last `max_bytes` of `file`, starting at a line boundary, plus whether
+/// the file was longer than `max_bytes` (i.e. truncated at the front).
+fn read_tail(file: &Path, max_bytes: u64) -> Option<(String, bool)> {
     let mut f = std::fs::File::open(file).ok()?;
     let len = f.metadata().ok()?.len();
-    let start = len.saturating_sub(TAIL_BYTES);
+    let start = len.saturating_sub(max_bytes);
     f.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::with_capacity((len - start) as usize);
     f.read_to_end(&mut buf).ok()?;
@@ -138,13 +203,13 @@ fn read_tail(file: &Path) -> Option<String> {
     } else {
         &buf[..]
     };
-    Some(String::from_utf8_lossy(body).into_owned())
+    Some((String::from_utf8_lossy(body).into_owned(), start > 0))
 }
 
 /// Rollouts under the newest [`MAX_DAY_DIRS`] day directories, most recently
 /// written first, at most [`MAX_FILES`]. A long session started days ago
 /// still sorts first by its write time.
-fn newest_rollouts(root: &Path) -> Vec<PathBuf> {
+fn newest_rollouts(root: &Path) -> Vec<(PathBuf, SystemTime, u64)> {
     let mut days = Vec::new();
     'walk: for year in numeric_subdirs(root) {
         for month in numeric_subdirs(&year) {
@@ -158,7 +223,7 @@ fn newest_rollouts(root: &Path) -> Vec<PathBuf> {
     }
     // Flat roots (an isolated e2e fixture dir) hold rollouts directly.
     days.push(root.to_path_buf());
-    let mut files: Vec<(SystemTime, PathBuf)> = days
+    let mut files: Vec<(SystemTime, PathBuf, u64)> = days
         .iter()
         .flat_map(|d| list_dir(d.as_path()))
         .filter(|p| {
@@ -168,13 +233,18 @@ fn newest_rollouts(root: &Path) -> Vec<PathBuf> {
         })
         .filter_map(|p| {
             let meta = std::fs::metadata(&p).ok()?;
-            meta.is_file()
-                .then(|| (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), p))
+            meta.is_file().then(|| {
+                (
+                    meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    p,
+                    meta.len(),
+                )
+            })
         })
         .collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
     files.truncate(MAX_FILES);
-    files.into_iter().map(|(_, p)| p).collect()
+    files.into_iter().map(|(m, p, len)| (p, m, len)).collect()
 }
 
 /// All-digit subdirectories (`2026`, `11`, `12`), highest first.

@@ -27,15 +27,16 @@ mod logins;
 mod probes;
 mod scan;
 
-pub use claude::{claude_config_dir, record_claude_line, record_claude_rate_limit};
+pub use claude::claude_config_dir;
 pub use logins::{
     run_claude_check, run_claude_check_filtered, set_claude_check, set_claude_check_filtered,
     ClaudeCheckReq, ClaudeRunReq,
 };
 pub use probes::refresh as refresh_cli_limits;
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 use otto_core::provider_accounts::ProviderAccount;
@@ -45,6 +46,105 @@ use otto_state::DbPool;
 use otto_transcript::limits::{LimitCredits, LimitSnapshot};
 use otto_transcript::roots::{home_dir, RootKind, RootsEnv};
 use serde::Serialize;
+
+static WRITE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic generation bumped on any Claude rate-limit event or active check
+/// mutation, so HTTP-layer response caches invalidate immediately on write.
+pub fn write_generation() -> u64 {
+    WRITE_GEN.load(Ordering::Acquire)
+}
+
+pub(crate) fn bump_write_generation() {
+    WRITE_GEN.fetch_add(1, Ordering::Release);
+    invalidate_response_cache();
+}
+
+const RESPONSE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+type LimitsCacheKey = (String, bool);
+type LimitsCacheEntry = (std::time::Instant, PathBuf, u64, u64, LimitsResp);
+
+static RESPONSE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<LimitsCacheKey, LimitsCacheEntry>>,
+> = std::sync::OnceLock::new();
+
+fn response_cache() -> &'static std::sync::Mutex<HashMap<LimitsCacheKey, LimitsCacheEntry>> {
+    RESPONSE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn invalidate_response_cache() {
+    response_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+pub fn cached_response(
+    user_id: &str,
+    is_root: bool,
+    data_dir: &Path,
+    provider_rev: u64,
+) -> Option<LimitsResp> {
+    let write_gen = write_generation();
+    let guard = response_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let (at, dir, rev, gen, resp) = guard.get(&(user_id.to_string(), is_root))?;
+    (at.elapsed() < RESPONSE_CACHE_TTL
+        && dir == data_dir
+        && *rev == provider_rev
+        && *gen == write_gen)
+        .then(|| resp.clone())
+}
+
+pub fn store_cached_response(
+    user_id: &str,
+    is_root: bool,
+    data_dir: &Path,
+    provider_rev: u64,
+    write_gen: u64,
+    resp: &LimitsResp,
+) {
+    let mut guard = response_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 64 {
+        guard.retain(|_, (at, ..)| at.elapsed() < RESPONSE_CACHE_TTL);
+    }
+    guard.insert(
+        (user_id.to_string(), is_root),
+        (
+            std::time::Instant::now(),
+            data_dir.to_path_buf(),
+            provider_rev,
+            write_gen,
+            resp.clone(),
+        ),
+    );
+}
+
+/// PASSIVE capture: record one `rate_limit_event` and bump
+/// [`write_generation`] when a window was recorded.
+pub fn record_claude_rate_limit(
+    config_dir: Option<&Path>,
+    event: &serde_json::Value,
+    observed_at: DateTime<Utc>,
+) -> bool {
+    let recorded = claude::record_claude_rate_limit(config_dir, event, observed_at);
+    if recorded {
+        bump_write_generation();
+    }
+    recorded
+}
+
+/// [`record_claude_rate_limit`] from a raw stdout line.
+pub fn record_claude_line(
+    config_dir: Option<&Path>,
+    line: &str,
+    observed_at: DateTime<Utc>,
+) -> bool {
+    let recorded = claude::record_claude_line(config_dir, line, observed_at);
+    if recorded {
+        bump_write_generation();
+    }
+    recorded
+}
 
 /// A snapshot older than this is reported `stale`: Codex refreshes it on
 /// every turn, and use from elsewhere (another Mac, the web) is invisible
@@ -642,13 +742,20 @@ fn build_filtered(
     now: DateTime<Utc>,
     active: Option<&ActiveLimitProviders>,
 ) -> Vec<AccountLimits> {
-    let mut rows: Vec<AccountLimits> =
-        logins::claude_logins_filtered(accounts, is_root, data_dir, home, env, active)
-            .iter()
-            .map(|login| logins::claude_row(login, checks.contains(&login.key), now))
-            .collect();
-    if is_root {
-        let roots = env.discover(home, data_dir);
+    let roots = is_root.then(|| env.discover(home, data_dir));
+    let mut rows: Vec<AccountLimits> = logins::claude_logins_filtered(
+        accounts,
+        is_root,
+        data_dir,
+        home,
+        env,
+        active,
+        roots.as_ref(),
+    )
+    .iter()
+    .map(|login| logins::claude_row(login, checks.contains(&login.key), now))
+    .collect();
+    if let Some(roots) = roots.as_ref() {
         if active.is_none_or(|a| a.is_enabled("codex")) {
             let codex: Vec<_> = roots
                 .codex

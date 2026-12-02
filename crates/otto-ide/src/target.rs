@@ -62,8 +62,8 @@ pub(super) const DEFAULT_SEARCH_LIMIT: usize = 200;
 pub(super) const MAX_SEARCH_LIMIT: usize = 1000;
 /// Idle retention for pooled SFTP sessions.
 pub(super) const SFTP_IDLE_TTL: Duration = Duration::from_secs(90);
-/// Short TTL for resolved local target root + SDK allowlist snapshots.
-const LOCAL_RESOLVE_TTL: Duration = Duration::from_secs(5);
+/// TTL for resolved local target root + SDK allowlist snapshots.
+const LOCAL_RESOLVE_TTL: Duration = Duration::from_secs(30);
 const LOCAL_RESOLVE_CACHE_CAP: usize = 256;
 
 /// Captured output of a bounded command executed on a [`ResolvedTarget`].

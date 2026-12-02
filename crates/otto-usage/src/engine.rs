@@ -52,6 +52,12 @@ const WRITER_DRAIN: Duration = Duration::from_secs(15);
 /// How long a `session_totals` rollup is reused (see `totals_cache`). Shorter
 /// than the writer's flush interval, so it never hides a flush for long.
 const SESSION_TOTALS_TTL: Duration = Duration::from_secs(5);
+const TOTALS_CACHE_CAP: usize = 8;
+
+/// How long a `summary_scoped` rollup is reused at an unchanged `usage_gen`
+/// and calendar day.
+const SUMMARY_CACHE_TTL: Duration = Duration::from_secs(30);
+const SUMMARY_CACHE_CAP: usize = 8;
 
 /// `((days, otto_only), usage generation, computed at, rows)`.
 type SessionTotalsMemo = (
@@ -60,6 +66,122 @@ type SessionTotalsMemo = (
     std::time::Instant,
     Arc<Vec<SessionTotals>>,
 );
+
+/// Bounded multi-slot LRU for recent `session_totals` rollups so alternating
+/// windows (e.g. 7d Home widget + 30d Usage page + budgets) don't thrash a
+/// single slot.
+#[derive(Default)]
+struct TotalsCache {
+    entries: Vec<SessionTotalsMemo>,
+}
+
+impl TotalsCache {
+    fn get(&mut self, key: (u32, bool), gen: u64) -> Option<Arc<Vec<SessionTotals>>> {
+        let pos = self.entries.iter().position(|(k, _, _, _)| *k == key)?;
+        let entry = self.entries.remove(pos);
+        if entry.1 == gen && entry.2.elapsed() < SESSION_TOTALS_TTL {
+            let rows = Arc::clone(&entry.3);
+            self.entries.push(entry);
+            Some(rows)
+        } else {
+            None
+        }
+    }
+
+    fn put(&mut self, key: (u32, bool), gen: u64, rows: Arc<Vec<SessionTotals>>) {
+        if let Some(pos) = self.entries.iter().position(|(k, _, _, _)| *k == key) {
+            self.entries.remove(pos);
+        }
+        self.entries
+            .push((key, gen, std::time::Instant::now(), rows));
+        if self.entries.len() > TOTALS_CACHE_CAP {
+            self.entries.remove(0);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+#[derive(PartialEq, Eq, Clone)]
+struct SummaryCacheKey {
+    days: u32,
+    otto_only: bool,
+    scope: Option<Vec<String>>,
+}
+
+impl SummaryCacheKey {
+    fn from_scope(days: u32, otto_only: bool, scope: UsageScope<'_>) -> Self {
+        let scope = match scope {
+            UsageScope::All => None,
+            UsageScope::Sessions(ids) => Some(ids.to_vec()),
+        };
+        Self {
+            days,
+            otto_only,
+            scope,
+        }
+    }
+}
+
+struct SummaryCacheEntry {
+    key: SummaryCacheKey,
+    gen: u64,
+    day: (chrono::NaiveDate, chrono::NaiveDate),
+    at: std::time::Instant,
+    summary: UsageSummary,
+}
+
+#[derive(Default)]
+struct SummaryCache {
+    entries: Vec<SummaryCacheEntry>,
+}
+
+impl SummaryCache {
+    fn get(
+        &mut self,
+        key: &SummaryCacheKey,
+        gen: u64,
+        day: (chrono::NaiveDate, chrono::NaiveDate),
+    ) -> Option<UsageSummary> {
+        let pos = self.entries.iter().position(|e| &e.key == key)?;
+        let entry = self.entries.remove(pos);
+        if entry.gen == gen && entry.day == day && entry.at.elapsed() < SUMMARY_CACHE_TTL {
+            let out = entry.summary.clone();
+            self.entries.push(entry);
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn put(
+        &mut self,
+        key: SummaryCacheKey,
+        gen: u64,
+        day: (chrono::NaiveDate, chrono::NaiveDate),
+        summary: UsageSummary,
+    ) {
+        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
+            self.entries.remove(pos);
+        }
+        self.entries.push(SummaryCacheEntry {
+            key,
+            gen,
+            day,
+            at: std::time::Instant::now(),
+            summary,
+        });
+        if self.entries.len() > SUMMARY_CACHE_CAP {
+            self.entries.remove(0);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
 
 /// `system_metrics` samples are buffered in memory and inserted together this
 /// often (R1a): one part per 5 min instead of one per sample (+ its merges).
@@ -153,12 +275,15 @@ pub struct UsageEngine {
     recovery: Arc<recovery::Recovery>,
     /// Last measured ClickHouse on-disk size + when (see [`DISK_SIZE_TTL`]).
     disk_cache: std::sync::Mutex<Option<(std::time::Instant, u64)>>,
-    /// Last `session_totals(days, otto_only)` result for SESSION_TOTALS_TTL:
-    /// one Usage page open runs it for the summary's top sessions + feature
-    /// breakdown and again for budgets a few ms later. An async mutex held
-    /// across the uncached query makes it SINGLE-FLIGHT (R5): budgets racing
-    /// the summary wait for the one scan instead of starting a second.
-    totals_cache: tokio::sync::Mutex<Option<SessionTotalsMemo>>,
+    /// ClickHouse server version cached per server start (cleared on reinit/shutdown).
+    version_cache: std::sync::Mutex<Option<String>>,
+    /// Multi-slot LRU of recent `session_totals(days, otto_only)` results for
+    /// SESSION_TOTALS_TTL: one Usage page open runs it for the summary's top
+    /// sessions + feature breakdown and again for budgets a few ms later. An
+    /// async mutex held across the uncached query makes it SINGLE-FLIGHT (R5).
+    totals_cache: tokio::sync::Mutex<TotalsCache>,
+    /// Generation-keyed 8-slot LRU for `summary_scoped` (30 s TTL, day-checked).
+    summary_cache: std::sync::Mutex<SummaryCache>,
     /// `system_metrics` samples not yet inserted (see METRICS_FLUSH_EVERY).
     metrics_buf: std::sync::Mutex<MetricsBuf>,
     /// Unix seconds of the last `metrics()` read / `record()` — gates the
@@ -358,7 +483,9 @@ impl UsageEngine {
             heal: Arc::new(HealSignal::default()),
             recovery: Arc::new(recovery::Recovery::default()),
             disk_cache: std::sync::Mutex::new(None),
-            totals_cache: tokio::sync::Mutex::new(None),
+            version_cache: std::sync::Mutex::new(None),
+            totals_cache: tokio::sync::Mutex::new(TotalsCache::default()),
+            summary_cache: std::sync::Mutex::new(SummaryCache::default()),
             metrics_buf: std::sync::Mutex::new(MetricsBuf::default()),
             last_metrics_read: AtomicU64::new(0),
             last_record: AtomicU64::new(0),
@@ -581,6 +708,7 @@ impl UsageEngine {
             start_error,
         };
         self.clear_sidebar_totals_cache();
+        self.clear_query_caches().await;
 
         // One-time compaction + retention enforcement of a pre-existing bloated
         // dataset (e.g. the 25k-part, 1.4 GB dir from the old per-query model).
@@ -621,6 +749,7 @@ impl UsageEngine {
             ch.shutdown().await;
         }
         self.clear_sidebar_totals_cache();
+        self.clear_query_caches().await;
     }
 
     /// Detach the live handle and end its writer: dropping the sender makes
@@ -713,7 +842,6 @@ impl UsageEngine {
             if tx.send(ev).is_err() {
                 self.pending_legacy.fetch_sub(1, Ordering::SeqCst);
             }
-            self.usage_gen.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1306,6 +1434,15 @@ impl UsageEngine {
             .clear();
     }
 
+    async fn clear_query_caches(&self) {
+        *self.version_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.summary_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.totals_cache.lock().await.clear();
+    }
+
     fn store_sidebar_totals(&self, days: u32, rows: Arc<Vec<SessionTotals>>) {
         let mut map = self
             .sidebar_totals_cache
@@ -1373,10 +1510,27 @@ impl UsageEngine {
     }
 
     /// [`Self::session_totals`] without the copy: memoised for
-    /// SESSION_TOTALS_TTL and single-flight — the lock is held across the
-    /// uncached scan, so concurrent callers share ONE query.
+    /// SESSION_TOTALS_TTL and single-flight — `ch_read()` runs outside the
+    /// cache lock so flushes don't stall other readers, and callers that
+    /// already flushed via `ch_read()` can reuse that handle through
+    /// [`Self::session_totals_shared_on`].
     pub async fn session_totals_shared(
         &self,
+        days: u32,
+        otto_only: bool,
+    ) -> Result<Arc<Vec<SessionTotals>>> {
+        let Some(ch) = self.ch_read().await else {
+            return Ok(Arc::new(Vec::new()));
+        };
+        self.session_totals_shared_on(&ch, days, otto_only).await
+    }
+
+    /// [`Self::session_totals_shared`] against an already-flushed ClickHouse
+    /// handle (avoids a duplicate `ch_read()` flush round-trip when called from
+    /// [`Self::summary_scoped`]).
+    pub async fn session_totals_shared_on(
+        &self,
+        ch: &ClickHouse,
         days: u32,
         otto_only: bool,
     ) -> Result<Arc<Vec<SessionTotals>>> {
@@ -1384,12 +1538,11 @@ impl UsageEngine {
         // Read BEFORE the scan: a flush landing mid-scan leaves the memo on
         // the older generation, so the next caller re-scans.
         let gen = self.usage_generation();
-        if let Some((key, at_gen, at, rows)) = &*memo {
-            if *key == (days, otto_only) && *at_gen == gen && at.elapsed() < SESSION_TOTALS_TTL {
-                return Ok(Arc::clone(rows));
-            }
+        if let Some(rows) = memo.get((days, otto_only), gen) {
+            return Ok(rows);
         }
-        let rows = Arc::new(self.rows(&session_totals_sql(days, otto_only)).await?);
+        let raw = ch.query_rows(&session_totals_sql(days, otto_only)).await?;
+        let rows = Arc::new(decode_rows::<SessionTotals>(raw)?);
         self.remember_totals(&mut memo, (days, otto_only), gen, &rows);
         Ok(rows)
     }
@@ -1397,12 +1550,12 @@ impl UsageEngine {
     /// Store a fresh rollup in the TTL memo AND the last-known map.
     fn remember_totals(
         &self,
-        memo: &mut Option<SessionTotalsMemo>,
+        memo: &mut TotalsCache,
         key: (u32, bool),
         gen: u64,
         rows: &Arc<Vec<SessionTotals>>,
     ) {
-        *memo = Some((key, gen, std::time::Instant::now(), Arc::clone(rows)));
+        memo.put(key, gen, Arc::clone(rows));
         let mut last = self.last_totals.lock().expect("last totals lock");
         last.insert(
             key,
@@ -1475,10 +1628,8 @@ impl UsageEngine {
         }
         let mut memo = self.totals_cache.lock().await;
         let gen = self.usage_generation();
-        if let Some((k, at_gen, at, rows)) = &*memo {
-            if *k == key && *at_gen == gen && at.elapsed() < SESSION_TOTALS_TTL {
-                return Ok(Arc::clone(rows));
-            }
+        if let Some(rows) = memo.get(key, gen) {
+            return Ok(rows);
         }
         if ch.is_parked() {
             if let Some(rows) = parked_last(gen) {
@@ -1554,10 +1705,8 @@ impl UsageEngine {
         }
         let mut memo = self.totals_cache.lock().await;
         let gen = self.usage_generation();
-        if let Some((k, at_gen, at, rows)) = &*memo {
-            if *k == key && *at_gen == gen && at.elapsed() < SESSION_TOTALS_TTL {
-                return Some(Arc::clone(rows));
-            }
+        if let Some(rows) = memo.get(key, gen) {
+            return Some(rows);
         }
         match ch
             .query_rows_background(&session_totals_sql(days, otto_only), false)
@@ -1952,6 +2101,18 @@ impl UsageEngine {
             });
         };
 
+        let cache_key = SummaryCacheKey::from_scope(days, otto_only, scope);
+        let gen = self.usage_generation();
+        let day = totals_window_day();
+        if let Some(cached) = self
+            .summary_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&cache_key, gen, day)
+        {
+            return Ok(cached);
+        }
+
         let ws = format!("{} {}", ws_filter(otto_only), scope.filter());
         let since = since(days);
         // Deserialize each result set into its typed Vec (same decoding as `rows()`).
@@ -1999,7 +2160,7 @@ impl UsageEngine {
         // breakdown and budgets reuse — so a summary is 2 scans in total.
         let (totals, grouped) = if matches!(scope, UsageScope::All) {
             let (totals, grouped) = tokio::join!(
-                self.session_totals_shared(days, otto_only),
+                self.session_totals_shared_on(&ch, days, otto_only),
                 ch.query_rows(&q_daily_models)
             );
             totals.and_then(|t| Ok((t, grouped?)))
@@ -2032,7 +2193,7 @@ impl UsageEngine {
         let total_tokens: u64 = providers.iter().map(|p| p.total_tokens).sum();
         let total_cost_usd = round6(providers.iter().map(|p| p.cost_usd).sum());
 
-        Ok(UsageSummary {
+        let summary = UsageSummary {
             days,
             total_events,
             total_input_tokens,
@@ -2051,7 +2212,12 @@ impl UsageEngine {
             models,
             daily_models,
             scope: scope.label().to_string(),
-        })
+        };
+        self.summary_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .put(cache_key, gen, day, summary.clone());
+        Ok(summary)
     }
 
     /// The ccusage-style report over the window: daily, monthly, per-model,
@@ -2273,12 +2439,32 @@ impl UsageEngine {
         let journal_fill = self.journal_fill().await;
 
         if let Some(ch) = ch {
-            let version = ch.version().await.ok().filter(|s| !s.is_empty());
-            // One round-trip for both counts (was two).
+            let version = {
+                let cached = self
+                    .version_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                match cached {
+                    Some(v) => Some(v),
+                    None => {
+                        let v = ch.version().await.ok().filter(|s| !s.is_empty());
+                        if let Some(ref v) = v {
+                            *self.version_cache.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(v.clone());
+                        }
+                        v
+                    }
+                }
+            };
+            // Instant metadata read from active parts instead of scanning
+            // `usage_accounted FINAL` and `system_metrics`.
             let counts = ch
                 .query_rows(
-                    "SELECT (SELECT count() FROM usage_accounted) AS u, \
-                            (SELECT count() FROM system_metrics) AS m",
+                    "SELECT sumIf(rows, table IN ('usage_events', 'usage_events_durable')) AS u, \
+                            sumIf(rows, table = 'system_metrics') AS m \
+                     FROM system.parts \
+                     WHERE active AND database = currentDatabase()",
                 )
                 .await
                 .ok()
@@ -3308,7 +3494,7 @@ mod scope_tests {
             session_id: "fixture".into(),
             ..Default::default()
         }]);
-        let mut memo = None;
+        let mut memo = TotalsCache::default();
         for days in 1..=100 {
             engine.remember_totals(&mut memo, (days, true), 1, &rows);
         }
@@ -3341,7 +3527,7 @@ mod scope_tests {
             session_id: "fixture".into(),
             ..Default::default()
         }]);
-        engine.remember_totals(&mut None, (1, true), 1, &rows);
+        engine.remember_totals(&mut TotalsCache::default(), (1, true), 1, &rows);
         assert!(engine.session_totals_background(1, true).await.is_some());
         engine
             .last_totals
@@ -3683,7 +3869,9 @@ mod writer_policy_tests {
             heal: Arc::new(HealSignal::default()),
             recovery: Arc::new(recovery::Recovery::default()),
             disk_cache: std::sync::Mutex::new(None),
-            totals_cache: tokio::sync::Mutex::new(None),
+            version_cache: std::sync::Mutex::new(None),
+            totals_cache: tokio::sync::Mutex::new(TotalsCache::default()),
+            summary_cache: std::sync::Mutex::new(SummaryCache::default()),
             metrics_buf: std::sync::Mutex::new(MetricsBuf::default()),
             last_metrics_read: AtomicU64::new(0),
             last_record: AtomicU64::new(0),

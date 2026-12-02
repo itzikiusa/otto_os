@@ -42,7 +42,7 @@ const DEFAULT_MAX_ROWS: usize = 1000;
 const POOL_MAX_CONNECTIONS: u32 = 6;
 /// Drop idle pooled connections after this long so a long-lived cached pool
 /// doesn't pin server-side connections forever.
-const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 /// A pooled connection used this recently is handed out as is; one idle longer
 /// is pinged first (sqlx's default pings EVERY acquire: one extra round trip
 /// in front of each query, keep-alive and tree read on a remote server).
@@ -384,26 +384,23 @@ impl Driver for MysqlDriver {
             )
             .expandable(),
         ];
-        // Best-effort routine + trigger counts in parallel; on error (e.g. no
-        // privilege on information_schema.routines) we simply omit those folders
-        // rather than failing the whole database expand.
+        // Best-effort routine + trigger counts in a single UNION ALL round-trip;
+        // on error (e.g. no privilege on information_schema.routines/triggers) we
+        // simply omit those folders rather than failing the whole database expand.
         if let Ok(pool) = self.pool(cfg).await {
-            let routines_q = sqlx::query_as::<_, (String, i64)>(
-                "SELECT CAST(routine_type AS CHAR), COUNT(*) \
+            let counts = sqlx::query_as::<_, (String, i64)>(
+                "SELECT CAST(routine_type AS CHAR) AS kind, COUNT(*) AS cnt \
                  FROM information_schema.routines WHERE routine_schema = ? \
-                 GROUP BY routine_type",
+                 GROUP BY routine_type \
+                 UNION ALL \
+                 SELECT 'TRIGGER' AS kind, COUNT(*) AS cnt \
+                 FROM information_schema.triggers WHERE trigger_schema = ?",
             )
             .bind(&db)
-            .fetch_all(&pool);
-            // Triggers live in information_schema.triggers (a different catalog
-            // table); show the folder only when the database has any.
-            let triggers_q = sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema = ?",
-            )
             .bind(&db)
-            .fetch_one(&pool);
-            let (counts, trig_count) = tokio::join!(routines_q, triggers_q);
-            let counts = counts.unwrap_or_default();
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
             let count_of = |t: &str| {
                 counts
                     .iter()
@@ -432,7 +429,7 @@ impl Driver for MysqlDriver {
                     .expandable(),
                 );
             }
-            if let Some(n) = trig_count.ok().filter(|&n| n > 0) {
+            if let Some(n) = count_of("TRIGGER").filter(|&n| n > 0) {
                 folders.push(
                     SchemaNode::new(
                         parent.child("folder", "triggers").to_id(),
@@ -762,7 +759,11 @@ impl Driver for MysqlDriver {
                 "LOCAL INFILE requires authorized access to files on the Otto host".into(),
             ));
         }
-        let retire = deadline.is_some() || local_infile;
+        // Only retire upfront for request-owned LOCAL INFILE sessions; timed
+        // queries stay pooled via `SessionGuard`, which only closes the session
+        // if a timeout, cancellation, unread-row truncation, or session-state
+        // mutation actually happens.
+        let retire = local_infile;
         let execution = async {
             if cfg
                 .params
@@ -1319,8 +1320,10 @@ impl MysqlDriver {
         db: &str,
         table: &str,
     ) -> Result<Vec<ForeignKey>> {
-        // key_column_usage gives the local/ref columns; join referential_constraints
-        // to scope to actual FK constraints. Order by position for composite keys.
+        // key_column_usage already carries referenced_table_name /
+        // referenced_column_name for FK constraints (NULL for PK/UNIQUE).
+        // Skipping the unused referential_constraints join avoids a secondary
+        // data-dictionary scan. Order by position for composite keys.
         let rows: Vec<FkRow> = sqlx::query_as(
             "SELECT CAST(kcu.constraint_name AS CHAR) AS constraint_name, \
                     CAST(kcu.column_name AS CHAR) AS column_name, \
@@ -1328,9 +1331,6 @@ impl MysqlDriver {
                     CAST(kcu.referenced_table_name AS CHAR) AS referenced_table_name, \
                     CAST(kcu.referenced_column_name AS CHAR) AS referenced_column_name \
              FROM information_schema.key_column_usage kcu \
-             JOIN information_schema.referential_constraints rc \
-               ON rc.constraint_schema = kcu.table_schema \
-              AND rc.constraint_name = kcu.constraint_name \
              WHERE kcu.table_schema = ? AND kcu.table_name = ? \
                AND kcu.referenced_table_name IS NOT NULL \
              ORDER BY kcu.constraint_name, kcu.ordinal_position",
@@ -2289,6 +2289,50 @@ async fn acquire_scoped(
     ))
 }
 
+/// Holds a checked-out MySQL session and marks it `close_on_drop` unless
+/// [`Self::keep_on_drop`] is called on clean completion. That preserves pooled
+/// connections across timed queries while still discarding any session whose
+/// future was dropped mid-flight (timeout / cancellation), left unread rows, or
+/// mutated session state.
+struct SessionGuard {
+    conn: sqlx::pool::PoolConnection<sqlx::MySql>,
+    close_on_drop: bool,
+}
+
+impl SessionGuard {
+    fn new(conn: sqlx::pool::PoolConnection<sqlx::MySql>) -> Self {
+        Self {
+            conn,
+            close_on_drop: true,
+        }
+    }
+
+    fn keep_on_drop(&mut self) {
+        self.close_on_drop = false;
+    }
+}
+
+impl std::ops::Deref for SessionGuard {
+    type Target = sqlx::MySqlConnection;
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for SessionGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if self.close_on_drop {
+            self.conn.close_on_drop();
+        }
+    }
+}
+
 /// Execute on one physical session, parsing each next statement using the
 /// server's current SQL mode. SET/CALL/EXECUTE may change escaping mid-batch.
 #[allow(clippy::too_many_arguments)]
@@ -2302,10 +2346,8 @@ async fn run_script(
     retire: bool,
     local_infile_authorized: bool,
 ) -> Result<QueryResult> {
-    let mut conn = acquire_scoped(pool, active_db, Some(token)).await?;
-    if retire {
-        conn.close_on_drop();
-    }
+    let mut conn = SessionGuard::new(acquire_scoped(pool, active_db, Some(token)).await?);
+    let mut dirty = retire;
     let mut scanner = StatementScanner::new(text, SqlDialect::Mysql);
     let first = scanner.next(conn.no_backslash_escapes());
     let batch = scanner.has_more(conn.no_backslash_escapes());
@@ -2319,7 +2361,7 @@ async fn run_script(
     let mut budget = types::ByteBudget::default();
     while let Some(stmt) = statement.take() {
         if types::sql_leaves_session_state(&stmt) {
-            conn.close_on_drop();
+            dirty = true;
         }
         let started = Instant::now();
         let mut auto_limited = None;
@@ -2340,7 +2382,7 @@ async fn run_script(
             .await
             .map(|out| {
                 if out.unread {
-                    conn.close_on_drop();
+                    dirty = true;
                 }
                 out.result
             })
@@ -2359,6 +2401,9 @@ async fn run_script(
                 result.stats.duration_ms = started.elapsed().as_millis() as u64;
                 result.stats.row_count = result.rows.len();
                 if !batch {
+                    if !dirty {
+                        conn.keep_on_drop();
+                    }
                     result.auto_limited = auto_limited;
                     return Ok(result);
                 }
@@ -2371,10 +2416,12 @@ async fn run_script(
                     result
                 }));
                 if failed {
+                    dirty = true;
                     break;
                 }
             }
             Err(error) => {
+                dirty = true;
                 if !batch {
                     return Err(error);
                 }
@@ -2388,6 +2435,9 @@ async fn run_script(
         statement = scanner
             .next(conn.no_backslash_escapes())
             .map(|span| span.text);
+    }
+    if !dirty {
+        conn.keep_on_drop();
     }
     Ok(types::fold_batch_results(results))
 }
@@ -3274,15 +3324,12 @@ async fn governed_read(
         return Err(types::invalid("empty statement"));
     }
     let scope_db = req.scope_database();
-    let mut conn =
-        acquire_scoped(pool, effective_db(scope_db.as_deref(), cfg), Some(token)).await?;
-    if req.timeout_ms.is_some_and(|ms| ms > 0)
-        || spans
-            .iter()
-            .any(|span| types::sql_leaves_session_state(&span.text))
-    {
-        conn.close_on_drop();
-    }
+    let mut conn = SessionGuard::new(
+        acquire_scoped(pool, effective_db(scope_db.as_deref(), cfg), Some(token)).await?,
+    );
+    let mut dirty = spans
+        .iter()
+        .any(|span| types::sql_leaves_session_state(&span.text));
     let mut tx = conn
         .begin_with("START TRANSACTION READ ONLY")
         .await
@@ -3307,6 +3354,7 @@ async fn governed_read(
             // statement (same contract as `run_batch`); a single statement's
             // failure is the request's error.
             Err(e) if !single => {
+                dirty = true;
                 results.push(types::errored_batch_entry(
                     types::statement_preview(&span.text),
                     e.to_string(),
@@ -3331,9 +3379,12 @@ async fn governed_read(
         // (its rollback is queued) and discard the session: the server rolls
         // the read-only transaction back when the connection closes.
         drop(tx);
-        conn.close_on_drop();
+        dirty = true;
     } else {
         tx.rollback().await.map_err(types::upstream)?;
+    }
+    if !dirty {
+        conn.keep_on_drop();
     }
     Ok(types::fold_batch_results(results))
 }

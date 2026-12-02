@@ -46,11 +46,16 @@ pub(crate) async fn for_input(ctx: &ServerCtx, input: &Value) -> OriginNames {
     let (Some("slack"), Some(ws)) = (s("channel"), s("origin_workspace_id")) else {
         return OriginNames::default();
     };
+    let user = s("user").filter(|_| s(ORIGIN_USER_NAME).is_none());
+    let chat = s("chat");
+    let thread = s("thread");
+    if user.is_none() && chat.is_none() && thread.is_none() {
+        return OriginNames::default();
+    }
     let Some(api) = slack(ctx, ws).await else {
         return OriginNames::default();
     };
-    let user = s("user").filter(|_| s(ORIGIN_USER_NAME).is_none());
-    let names = slack_names::resolve(&api, ws, user, s("chat"), s("thread"));
+    let names = slack_names::resolve(&api, ws, user, chat, thread);
     tokio::time::timeout(BUDGET, names)
         .await
         .unwrap_or_default()
@@ -61,10 +66,14 @@ pub(crate) async fn for_input(ctx: &ServerCtx, input: &Value) -> OriginNames {
 /// `ts` is the triggering message, for its permalink (the run page only).
 /// Bounded by the origins given — one page — and one lookup per id.
 pub(crate) async fn fill(ctx: &ServerCtx, ws_id: &str, origins: Vec<(&mut Origin, Option<&str>)>) {
-    let api = if origins
-        .iter()
-        .any(|(o, _)| o.source.as_deref() == Some("slack"))
-    {
+    let bare = |name: &Option<String>, id: &Option<String>| id.is_some() && name == id;
+    let needs_slack = origins.iter().any(|(o, ts)| {
+        o.source.as_deref() == Some("slack")
+            && (bare(&o.user_name, &o.user_id)
+                || bare(&o.channel_name, &o.channel_id)
+                || (ts.is_some() && o.thread_url.is_none()))
+    });
+    let api = if needs_slack {
         slack(ctx, ws_id).await
     } else {
         None
@@ -90,7 +99,6 @@ pub(crate) async fn fill(ctx: &ServerCtx, ws_id: &str, origins: Vec<(&mut Origin
         else {
             continue;
         };
-        let bare = |name: &Option<String>, id: &Option<String>| id.is_some() && name == id;
         let user = bare(&o.user_name, &o.user_id)
             .then(|| o.user_id.clone())
             .flatten();

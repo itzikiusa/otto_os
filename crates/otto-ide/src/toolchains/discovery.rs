@@ -17,9 +17,34 @@ pub(super) fn empty_tool(name: &str) -> IdeToolBinaryStatus {
 }
 
 pub(super) fn collect_managed_bin_dirs(tc_root: &Path, out: &mut Vec<PathBuf>) {
-    if !tc_root.is_dir() {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant, SystemTime};
+
+    const MANAGED_BIN_DIRS_TTL: Duration = Duration::from_secs(30);
+    const MANAGED_BIN_DIRS_CAP: usize = 32;
+
+    let Some(meta) = std::fs::metadata(tc_root).ok().filter(|m| m.is_dir()) else {
         return;
+    };
+    let root_mtime = meta.modified().ok();
+
+    type CacheEntry = (PathBuf, Option<SystemTime>, Instant, Vec<PathBuf>);
+    static CACHE: OnceLock<Mutex<Vec<CacheEntry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((_, mt, at, dirs)) = guard.iter().find(|(p, _, _, _)| p == tc_root) {
+            if *mt == root_mtime && at.elapsed() < MANAGED_BIN_DIRS_TTL {
+                for d in dirs {
+                    if !out.contains(d) {
+                        out.push(d.clone());
+                    }
+                }
+                return;
+            }
+        }
     }
+
+    let mut found = Vec::new();
     for rel in [
         "java/lsp/bin",
         "java/current/bin",
@@ -52,8 +77,8 @@ pub(super) fn collect_managed_bin_dirs(tc_root: &Path, out: &mut Vec<PathBuf>) {
         "json/lsp/node_modules/.bin",
     ] {
         let c = tc_root.join(rel);
-        if c.is_dir() && !out.contains(&c) {
-            out.push(c);
+        if c.is_dir() && !found.contains(&c) {
+            found.push(c);
         }
     }
     for sub in [
@@ -67,18 +92,36 @@ pub(super) fn collect_managed_bin_dirs(tc_root: &Path, out: &mut Vec<PathBuf>) {
         "python/interpreters",
     ] {
         for p in read_subdirs(&tc_root.join(sub)) {
-            if sub == "zig/sdks" && p.join("zig").is_file() && !out.contains(&p) {
-                out.push(p.clone());
+            if sub == "zig/sdks" && p.join("zig").is_file() && !found.contains(&p) {
+                found.push(p.clone());
             }
-            if sub == "dotnet/sdks" && p.join("dotnet").is_file() && !out.contains(&p) {
-                out.push(p.clone());
+            if sub == "dotnet/sdks" && p.join("dotnet").is_file() && !found.contains(&p) {
+                found.push(p.clone());
             }
             for rel in ["bin", "Contents/Home/bin", "go/bin", "kotlinc/bin"] {
                 let b = p.join(rel);
-                if b.is_dir() && !out.contains(&b) {
-                    out.push(b);
+                if b.is_dir() && !found.contains(&b) {
+                    found.push(b);
                 }
             }
+        }
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.retain(|(p, _, at, _)| p != tc_root && at.elapsed() < MANAGED_BIN_DIRS_TTL);
+        if guard.len() >= MANAGED_BIN_DIRS_CAP {
+            guard.remove(0);
+        }
+        guard.push((
+            tc_root.to_path_buf(),
+            root_mtime,
+            Instant::now(),
+            found.clone(),
+        ));
+    }
+    for d in found {
+        if !out.contains(&d) {
+            out.push(d);
         }
     }
 }

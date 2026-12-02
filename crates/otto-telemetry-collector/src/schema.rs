@@ -31,15 +31,10 @@ pub(crate) async fn ensure(ch: &ClickHouse, c: &TelemetryConfig) -> Result<()> {
         ("otel_traces", "Timestamp", c.traces_days),
         ("otel_traces_trace_id_ts", "Start", c.traces_days),
         ("otel_logs", "Timestamp", c.logs_days),
-        ("otel_metrics_gauge", "TimeUnix", c.metrics_days),
-        ("otel_metrics_sum", "TimeUnix", c.metrics_days),
-        ("otel_metrics_histogram", "TimeUnix", c.metrics_days),
-        (
-            "otel_metrics_exponential_histogram",
-            "TimeUnix",
-            c.metrics_days,
-        ),
-        ("otel_metrics_summary", "TimeUnix", c.metrics_days),
+        // Raw gauge rows only feed `resource_minutes_mv`; keep 1 day raw and
+        // `c.metrics_days` on the rollup. Unused metric tables (sum/histogram/
+        // summary) are left untouched to avoid redundant DDL on every config change.
+        ("otel_metrics_gauge", "TimeUnix", 1),
         ("operation_minutes", "minute", c.traces_days),
         ("resource_minutes", "minute", c.metrics_days),
         ("spike_minutes", "minute", c.logs_days),
@@ -78,12 +73,29 @@ pub(crate) fn slow_operations(c: &TelemetryConfig) -> String {
     )
 }
 
+fn safe_span_name(s: &str) -> bool {
+    let base = s.strip_suffix(crate::otlp::CANCELLED_SUFFIX).unwrap_or(s);
+    crate::safe_name(base)
+}
+
 /// Exclusive time per operation: each span's duration minus the summed
 /// durations of its direct children in the same trace (clamped at zero for
-/// concurrent children). Bounded by the analysis window and memory caps.
-pub(crate) fn self_times(c: &TelemetryConfig) -> String {
+/// concurrent children). Restricted to the slow candidate `names` so the
+/// self-JOIN never scans every span in the retention window.
+pub(crate) fn self_times(c: &TelemetryConfig, names: &[&str]) -> Option<String> {
+    let mut quoted = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for &name in names {
+        if safe_span_name(name) && seen.insert(name) {
+            quoted.push(format!("'{name}'"));
+        }
+    }
+    if quoted.is_empty() {
+        return None;
+    }
+    let in_list = quoted.join(",");
     let hours = c.analysis_window_hours;
-    format!("SELECT p.SpanAttributes['otto.component'] component,p.SpanName name,sum(greatest(toFloat64(p.Duration)-toFloat64(k.child),0))/1e6 self_ms FROM otto_telemetry.otel_traces p LEFT JOIN (SELECT TraceId,ParentSpanId,sum(Duration) child FROM otto_telemetry.otel_traces WHERE Timestamp>=now()-INTERVAL {hours} HOUR AND ParentSpanId!='' GROUP BY TraceId,ParentSpanId) k ON k.TraceId=p.TraceId AND k.ParentSpanId=p.SpanId WHERE p.Timestamp>=now()-INTERVAL {hours} HOUR GROUP BY component,name LIMIT 10000 SETTINGS max_execution_time=10,max_memory_usage=268435456,join_use_nulls=0")
+    Some(format!("SELECT p.SpanAttributes['otto.component'] component,p.SpanName name,sum(greatest(toFloat64(p.Duration)-toFloat64(k.child),0))/1e6 self_ms FROM otto_telemetry.otel_traces p LEFT JOIN (SELECT TraceId,ParentSpanId,sum(Duration) child FROM otto_telemetry.otel_traces WHERE Timestamp>=now()-INTERVAL {hours} HOUR AND ParentSpanId!='' GROUP BY TraceId,ParentSpanId) k ON k.TraceId=p.TraceId AND k.ParentSpanId=p.SpanId WHERE p.Timestamp>=now()-INTERVAL {hours} HOUR AND p.SpanName IN ({in_list}) GROUP BY component,name LIMIT 10000 SETTINGS max_execution_time=10,max_memory_usage=268435456,join_use_nulls=0"))
 }
 
 /// Bound the raw-span scan with the exporter's TraceId → time-range lookup

@@ -581,45 +581,55 @@ impl AgentRuntime {
             return self.replay(id, after_sequence).await;
         }
         let live = self.live(id).await?;
-        if before_turn_ordinal.is_none() {
-            otto_telemetry::context::measure("threads.sideband_poll", async {
-                let _ = poll_driver_sideband(&self.inner, &live, None).await;
-            })
-            .await;
-        }
-        let res = otto_telemetry::context::measure_result("threads.snapshot_slice", async {
-            let mut st = live.lock();
-            flush_held(&self.inner, &live, &mut st);
-            let last_sequence = st.next_seq - 1;
-            if let Some(before) = before_turn_ordinal {
+        if let Some(before) = before_turn_ordinal {
+            let res = otto_telemetry::context::measure_result("threads.snapshot_slice", async {
+                let mut st = live.lock();
+                flush_held(&self.inner, &live, &mut st);
+                let last_sequence = st.next_seq - 1;
                 let page = st.proj.snapshot_before_with_lines(
                     before,
                     limit_turns.unwrap_or(20),
                     compact,
                     max_lines,
                 );
-                return Ok(RuntimeReplay::Snapshot {
+                Ok(RuntimeReplay::Snapshot {
                     snapshot_sequence: last_sequence,
                     snapshot: Box::new(page),
-                });
-            }
+                })
+            })
+            .await;
+            drop(live);
+            return res;
+        }
+        let _ = poll_driver_sideband(&self.inner, &live, None).await;
+        let fast = {
+            let mut st = live.lock();
+            flush_held(&self.inner, &live, &mut st);
+            let last_sequence = st.next_seq - 1;
             if after_sequence >= last_sequence {
-                return Ok(RuntimeReplay::Events {
+                Some(RuntimeReplay::Events {
                     events: Vec::new(),
                     last_sequence,
-                });
-            }
-            if after_sequence > 0 {
-                if let Some(events) =
-                    st.ring
-                        .replayable(after_sequence, MAX_REPLAY_EVENTS, MAX_REPLAY_BYTES)
-                {
-                    return Ok(RuntimeReplay::Events {
+                })
+            } else if after_sequence > 0 {
+                st.ring
+                    .replayable(after_sequence, MAX_REPLAY_EVENTS, MAX_REPLAY_BYTES)
+                    .map(|events| RuntimeReplay::Events {
                         events,
                         last_sequence,
-                    });
-                }
+                    })
+            } else {
+                None
             }
+        };
+        if let Some(replay) = fast {
+            drop(live);
+            return Ok(replay);
+        }
+        let res = otto_telemetry::context::measure_result("threads.snapshot_slice", async {
+            let mut st = live.lock();
+            flush_held(&self.inner, &live, &mut st);
+            let last_sequence = st.next_seq - 1;
             let snap = match (tail_turns, max_lines) {
                 (Some(n), _) if n > 0 => st.proj.snapshot_tail_with_lines(n, compact, max_lines),
                 (None, Some(_)) => {

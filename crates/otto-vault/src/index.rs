@@ -141,15 +141,12 @@ impl VaultIndexes {
             }
         }
     }
-    pub fn dir(&self, path: &str) -> Vec<DirEntry> {
-        let mut entries: Vec<_> = self
-            .directories
+    pub fn dir_unsorted(&self, path: &str) -> Vec<DirEntry> {
+        self.directories
             .get(path)
             .into_iter()
             .flat_map(|m| m.values().cloned())
-            .collect();
-        entries.sort_by_key(|e| (e.kind != "dir", !e.reserved, e.name.to_lowercase()));
-        entries
+            .collect()
     }
 }
 
@@ -167,8 +164,11 @@ pub(crate) struct IndexState {
     pub links_dirty: AtomicBool,
     /// Physical directories from the last complete scan, including empty
     /// ones. Watchers compare existence here rather than inferring folders
-    /// from file descendants. Listings still read one live directory level.
+    /// from file descendants, and `/dir` serves child dirs directly from here
+    /// while the FSEvents watcher is healthy and `disk_dirs_scanned` is true.
     pub disk_dirs: Mutex<std::collections::HashSet<String>>,
+    /// True once at least one complete scan has populated `disk_dirs`.
+    pub disk_dirs_scanned: AtomicBool,
     fence: Mutex<ScanFence>,
     #[cfg(test)]
     pub(crate) hydration_pause: Mutex<
@@ -198,7 +198,7 @@ impl IndexState {
         if self.cache.read().unwrap().is_some() {
             return Ok(());
         }
-        store.get_vault(vault).await?;
+        store.get_vault_metadata(vault).await?;
         #[cfg(test)]
         store.all_reads.fetch_add(1, Ordering::Relaxed);
         let mut tx = store.pool().begin_read().await.map_err(db_error)?;
@@ -298,6 +298,8 @@ impl IndexState {
     /// Caller owns publication; existing scan/read handles cannot republish.
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Release);
+        self.disk_dirs_scanned.store(false, Ordering::Release);
+        self.disk_dirs.lock().unwrap().clear();
         self.invalidate();
     }
     pub fn invalidate(&self) {

@@ -20,7 +20,7 @@ use otto_core::provider_accounts::ProviderAccount;
 use otto_core::{Error, Id};
 use otto_state::provider_accounts::ProviderAccountsRepo;
 use otto_state::{DbPool, SettingsRepo};
-use otto_transcript::roots::{home_dir, RootKind, RootsEnv};
+use otto_transcript::roots::{home_dir, RootKind, RootsEnv, TranscriptRoots};
 use serde::Deserialize;
 
 use super::{
@@ -76,12 +76,13 @@ pub(crate) fn claude_logins(
     home: &Path,
     env: &RootsEnv,
 ) -> Vec<ClaudeLogin> {
-    claude_logins_filtered(accounts, is_root, data_dir, home, env, None)
+    claude_logins_filtered(accounts, is_root, data_dir, home, env, None, None)
 }
 
 /// [`claude_logins`] scoped to the providers currently enabled in Settings
 /// (`active = Some(…)`), hiding leftover `~/.claude-*` folders whose custom
-/// provider was removed or disabled.
+/// provider was removed or disabled. Reuses `discovered` roots when the caller
+/// already ran `env.discover(home, data_dir)`.
 pub(crate) fn claude_logins_filtered(
     accounts: &[ProviderAccount],
     is_root: bool,
@@ -89,10 +90,18 @@ pub(crate) fn claude_logins_filtered(
     home: &Path,
     env: &RootsEnv,
     active: Option<&ActiveLimitProviders>,
+    discovered: Option<&TranscriptRoots>,
 ) -> Vec<ClaudeLogin> {
     let mut out = Vec::new();
     if is_root {
-        let roots = env.discover(home, data_dir);
+        let owned_roots;
+        let roots = match discovered {
+            Some(r) => r,
+            None => {
+                owned_roots = env.discover(home, data_dir);
+                &owned_roots
+            }
+        };
         for root in roots
             .claude
             .iter()
@@ -246,7 +255,15 @@ async fn login_for(
         active.cloned(),
     );
     let logins = tokio::task::spawn_blocking(move || {
-        claude_logins_filtered(&accounts, is_root, &data_dir, &home, &env, active.as_ref())
+        claude_logins_filtered(
+            &accounts,
+            is_root,
+            &data_dir,
+            &home,
+            &env,
+            active.as_ref(),
+            None,
+        )
     })
     .await
     .map_err(|e| Error::Internal(format!("list Claude logins: {e}")))?;
@@ -350,6 +367,7 @@ async fn set_with_active(
         // Off means off: the row stops showing the check's last numbers.
         claude::forget_check(&login.dir);
     }
+    super::bump_write_generation();
     Ok(())
 }
 
@@ -447,6 +465,7 @@ async fn run_with_active(
         Utc::now,
     )
     .await;
+    super::bump_write_generation();
     Ok(())
 }
 
@@ -803,7 +822,8 @@ mod tests {
             ],
             &home,
         );
-        let logins = claude_logins_filtered(&[], true, dir.path(), &home, &env, Some(&active));
+        let logins =
+            claude_logins_filtered(&[], true, dir.path(), &home, &env, Some(&active), None);
         let keys: Vec<&str> = logins.iter().map(|l| l.key.as_str()).collect();
         assert_eq!(keys, ["claude:~/.claude", "claude:~/.claude-work"]);
     }

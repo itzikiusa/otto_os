@@ -50,6 +50,7 @@ function defaultTailTurns(): number {
 const RETRY_STEPS_MS = [1_500, 3_000, 6_000, 15_000] as const;
 const ACTIVE_LIVENESS_MS = 4_000;
 const IDLE_LIVENESS_MS = 15_000;
+const CONNECTED_IDLE_LIVENESS_MS = 90_000;
 const LIVE_WS_FRESH_MS = 2_500;
 const STREAM_BATCH_MS = 32;
 /** Catch-up when the daemon announced a sequence its events endpoint does not
@@ -238,7 +239,8 @@ export class RuntimeViews {
 
   /** Keep `id`'s projection live while open; returns the release. The
    *  thread's composer draft syncs only while a view holds it too. */
-  open(id: string): () => void {
+  open(id: string, opts?: { measure?: boolean }): () => void {
+    if (this.unavailable[id] || runtimeThreads.removed(id)) return () => {};
     if (!this.stopLive) this.startListeners();
     const releaseDraft = runtimeDrafts.hold(id);
     const view = this.views.get(id);
@@ -264,7 +266,7 @@ export class RuntimeViews {
         chase: 0,
         chaseTimer: null,
         forceSnapshot: false,
-        openSpan: startMeasurement('ui.thread.open', 'threads'),
+        openSpan: opts?.measure ? startMeasurement('ui.thread.open', 'threads') : null,
       });
       void this.replay(id, false);
     }
@@ -363,6 +365,7 @@ export class RuntimeViews {
     let lastInputWakeAt = 0;
     const onWake = () => this.replayAll(true);
     const onInputWake = () => {
+      if (appLive.connected?.()) return;
       const now = Date.now();
       if (now - lastInputWakeAt < ACTIVE_LIVENESS_MS) return;
       lastInputWakeAt = now;
@@ -414,13 +417,14 @@ export class RuntimeViews {
     if (this.views.size === 0) return;
     if (typeof document !== 'undefined' && document.hidden) return;
     const now = Date.now();
+    const idleMs = appLive.connected?.() ? CONNECTED_IDLE_LIVENESS_MS : IDLE_LIVENESS_MS;
     for (const [id, view] of this.views.entries()) {
       if (view.held || view.failures) continue; // a failed read retries on its own backoff
       if (this.isViewActive(id)) {
         if (now - view.lastWsEventAt >= LIVE_WS_FRESH_MS) {
           void this.replay(id, true);
         }
-      } else if (now - view.lastLiveAt >= IDLE_LIVENESS_MS) {
+      } else if (now - view.lastLiveAt >= idleMs) {
         view.lastLiveAt = now;
         void this.replay(id, true);
       }
@@ -508,7 +512,7 @@ export class RuntimeViews {
 
   private async replay(id: string, bg = false): Promise<void> {
     const view = this.views.get(id);
-    if (!view || runtimeThreads.removed(id)) return;
+    if (!view || this.unavailable[id] || runtimeThreads.removed(id)) return;
     if (view.retryTimer) {
       clearTimeout(view.retryTimer);
       view.retryTimer = null;
@@ -588,7 +592,12 @@ export class RuntimeViews {
       else this.staleError = { ...this.staleError, [id]: loadErrorText(e) };
       // Gone or forbidden stays so: no retry (focus, a reconnect or Retry still read again).
       const status = (e as { status?: unknown } | null)?.status;
-      if (status === 403 || status === 404) this.unavailable = { ...this.unavailable, [id]: status === 404 ? 'deleted' : 'forbidden' };
+      if (status === 404) {
+        this.unavailable = { ...this.unavailable, [id]: 'deleted' };
+        runtimeThreads.markGone?.(id);
+      } else if (status === 403) {
+        this.unavailable = { ...this.unavailable, [id]: 'forbidden' };
+      }
       if (status !== 401 && status !== 403 && status !== 404) this.scheduleRetry(id, view);
     }
   }
@@ -671,6 +680,10 @@ export class RuntimeViews {
   retry(id: string): void {
     const view = this.views.get(id);
     if (view) view.failures = 0;
+    if (this.unavailable[id] === 'forbidden') {
+      const { [id]: _retry, ...rest } = this.unavailable;
+      this.unavailable = rest;
+    }
     void this.replay(id, false);
   }
 }

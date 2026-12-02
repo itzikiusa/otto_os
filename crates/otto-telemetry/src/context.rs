@@ -16,11 +16,28 @@ pub async fn scope<T>(
     parent: &SpanRecord,
     work: impl Future<Output = T>,
 ) -> T {
+    scope_with(
+        service,
+        parent.trace_id.clone(),
+        parent.span_id.clone(),
+        parent.component.clone(),
+        work,
+    )
+    .await
+}
+
+pub async fn scope_with<T>(
+    service: Arc<dyn SpanSink>,
+    trace_id: String,
+    span_id: String,
+    component: String,
+    work: impl Future<Output = T>,
+) -> T {
     let context = Context {
         service,
-        trace_id: parent.trace_id.clone(),
-        span_id: parent.span_id.clone(),
-        component: parent.component.clone(),
+        trace_id,
+        span_id,
+        component,
     };
     CURRENT.scope(context, work).await
 }
@@ -31,9 +48,12 @@ fn child(name: &'static str) -> Option<(Context, SpanRecord)> {
         .try_with(|c| c.service.enabled().then(|| c.clone()))
         .ok()
         .flatten()?;
-    let mut span = SpanRecord::new(name, &ctx.component, 0.0);
-    span.trace_id = ctx.trace_id.clone();
-    span.parent_span_id = Some(ctx.span_id.clone());
+    let span = SpanRecord::child(
+        name,
+        &ctx.component,
+        ctx.trace_id.clone(),
+        ctx.span_id.clone(),
+    );
     Some((ctx, span))
 }
 

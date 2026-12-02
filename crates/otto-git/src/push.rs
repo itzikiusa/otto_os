@@ -26,6 +26,60 @@ fn changed() -> Error {
     )
 }
 
+/// Parsed snapshot of `git config --list --null`. Git emits section and
+/// variable names ASCII-lowercased while preserving subsection case.
+struct GitConfigMap {
+    entries: Vec<(String, String)>,
+}
+
+impl GitConfigMap {
+    fn parse_null(raw: &str) -> Self {
+        let mut entries = Vec::new();
+        for rec in raw.split('\0') {
+            if rec.is_empty() {
+                continue;
+            }
+            let (k, v) = match rec.split_once('\n') {
+                Some((k, v)) => (k, v),
+                // Valueless boolean key (e.g. `[remote "origin"]\n\tmirror`) → "true".
+                None => (rec, "true"),
+            };
+            entries.push((k.to_string(), v.to_string()));
+        }
+        Self { entries }
+    }
+
+    /// Last value for `key` (matches `git config --get`). Section and variable
+    /// names in `key` must be ASCII lowercase.
+    fn get(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// All values for `key` in config order (matches `git config --get-all`).
+    fn get_all<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.entries
+            .iter()
+            .filter(move |(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Non-empty prefixes from `url.<base>.insteadOf` / `pushInsteadOf`.
+    fn url_rewrite_prefixes(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().filter_map(|(k, v)| {
+            let rest = k.strip_prefix("url.")?;
+            if rest.ends_with(".insteadof") || rest.ends_with(".pushinsteadof") {
+                (!v.is_empty()).then_some(v.as_str())
+            } else {
+                None
+            }
+        })
+    }
+}
+
 impl LocalGit {
     /// Publish only the revision covered by evidence. Branch movement while
     /// credentials are loaded cannot substitute an unverified commit. Explicit
@@ -71,19 +125,16 @@ impl LocalGit {
         }
     }
 
-    async fn push_config(&self, key: &str) -> Result<Option<String>> {
-        let (ok, out, err, code) = self
-            .run_raw_class(&["config", "--get", key], &[], SpawnClass::LocalRead)
+    async fn read_config(&self) -> Result<GitConfigMap> {
+        let (ok, out, err, _) = self
+            .run_raw_class(&["config", "--list", "--null"], &[], SpawnClass::LocalRead)
             .await?;
-        if ok {
-            Ok(Some(out.trim().to_string()))
-        } else if code == Some(1) {
-            Ok(None)
-        } else {
-            Err(Error::Upstream(format!(
+        if !ok {
+            return Err(Error::Upstream(format!(
                 "cannot read push configuration: {err}"
-            )))
+            )));
         }
+        Ok(GitConfigMap::parse_null(&out))
     }
 
     /// Read one branch's ordinary single-ref push destination. Ambiguous or
@@ -95,23 +146,9 @@ impl LocalGit {
     /// The target, its single push URL and the local tracking ref the
     /// destination maps to (if any).
     async fn push_target_with_url(&self) -> Result<(PushTarget, String, Option<String>)> {
-        // A resolved URL handed back to `git push` can be rewritten a second
-        // time. Do not offer this force flow when URL rewriting is configured.
-        let (rewrites, _, _, code) = self
-            .run_raw_class(
-                &[
-                    "config",
-                    "--get-regexp",
-                    r"^url\..*\.(insteadof|pushinsteadof)$",
-                ],
-                &[],
-                SpawnClass::LocalRead,
-            )
-            .await?;
-        if rewrites || code != Some(1) {
-            return Err(Error::Conflict("force retry cannot pin a URL with Git URL rewriting configured — review and push with your Git client".into()));
-        }
-        let branch = self.current_branch().await?;
+        let (cfg, branch) = tokio::join!(self.read_config(), self.current_branch());
+        let cfg = cfg?;
+        let branch = branch?;
         if branch == "HEAD" {
             return Err(Error::Conflict(
                 "check out a branch before force pushing".into(),
@@ -123,31 +160,28 @@ impl LocalGit {
             .await?
             .trim()
             .to_string();
-        let upstream_remote = self.push_config(&format!("branch.{branch}.remote")).await?;
-        let remote = self
-            .push_config(&format!("branch.{branch}.pushRemote"))
-            .await?
-            .or(self.push_config("remote.pushDefault").await?)
-            .or(upstream_remote.clone())
+        let upstream_remote = cfg
+            .get(&format!("branch.{branch}.remote"))
+            .map(|s| s.trim().to_string());
+        let remote = cfg
+            .get(&format!("branch.{branch}.pushremote"))
+            .or_else(|| cfg.get("remote.pushdefault"))
+            .map(|s| s.trim().to_string())
+            .or_else(|| upstream_remote.clone())
             .unwrap_or_else(|| "origin".into());
-        let mode = self
-            .push_config("push.default")
-            .await?
-            .unwrap_or_else(|| "simple".into());
-        if self
-            .push_config(&format!("remote.{remote}.push"))
-            .await?
-            .is_some()
-            || !matches!(mode.as_str(), "simple" | "current" | "upstream")
-            || self
-                .push_config(&format!("remote.{remote}.mirror"))
-                .await?
-                .is_some_and(|s| s != "false")
+        let mode = cfg.get("push.default").map(str::trim).unwrap_or("simple");
+        if cfg.get(&format!("remote.{remote}.push")).is_some()
+            || !matches!(mode, "simple" | "current" | "upstream")
+            || cfg
+                .get(&format!("remote.{remote}.mirror"))
+                .is_some_and(|s| !s.trim().eq_ignore_ascii_case("false"))
         {
             return Err(Error::Conflict("force retry requires a single branch push destination; review the remote push configuration".into()));
         }
-        let merge = self.push_config(&format!("branch.{branch}.merge")).await?;
-        let destination_ref = match mode.as_str() {
+        let merge = cfg
+            .get(&format!("branch.{branch}.merge"))
+            .map(|s| s.trim().to_string());
+        let destination_ref = match mode {
             "upstream" if upstream_remote.as_deref() == Some(&remote) => {
                 merge.clone().ok_or_else(changed)?
             }
@@ -175,36 +209,43 @@ impl LocalGit {
             ));
         }
         let url = urls[0].to_string();
+        // A resolved URL handed back to `git push` can be rewritten a second
+        // time. Refuse only when an `insteadOf` / `pushInsteadOf` rule actually
+        // matches this remote's resolved or configured URL, ignoring unrelated
+        // rewrite rules in `~/.gitconfig`.
+        let pushurl_key = format!("remote.{remote}.pushurl");
+        let url_key = format!("remote.{remote}.url");
+        let raw_urls: Vec<&str> = cfg
+            .get_all(&pushurl_key)
+            .chain(cfg.get_all(&url_key))
+            .collect();
+        let rewrite_applies = cfg.url_rewrite_prefixes().any(|prefix| {
+            url.starts_with(prefix) || raw_urls.iter().any(|raw| raw.starts_with(prefix))
+        });
+        if rewrite_applies {
+            return Err(Error::Conflict("force retry cannot pin a URL with Git URL rewriting configured — review and push with your Git client".into()));
+        }
         let destination_hash = hex::encode(Sha256::digest(url.as_bytes()));
         // Reverse the fetch mapping to locate this destination's tracking ref.
         // Custom namespaces are supported; missing/negative mappings fail closed
         // when force is requested because no observed remote OID is available.
-        let (ok, mappings, _, _) = self
-            .run_raw_class(
-                &["config", "--get-all", &format!("remote.{remote}.fetch")],
-                &[],
-                SpawnClass::LocalRead,
-            )
-            .await?;
         let mut tracking = None;
-        if ok {
-            for mapping in mappings.lines() {
-                let Some((src, dst)) = mapping.trim_start_matches('+').split_once(':') else {
-                    continue;
-                };
-                if src == destination_ref {
-                    tracking = Some(dst.to_string());
-                    break;
-                }
-                if let (Some((sp, ss)), Some((dp, ds))) = (src.split_once('*'), dst.split_once('*'))
+        let fetch_key = format!("remote.{remote}.fetch");
+        for mapping in cfg.get_all(&fetch_key) {
+            let Some((src, dst)) = mapping.trim().trim_start_matches('+').split_once(':') else {
+                continue;
+            };
+            if src == destination_ref {
+                tracking = Some(dst.to_string());
+                break;
+            }
+            if let (Some((sp, ss)), Some((dp, ds))) = (src.split_once('*'), dst.split_once('*')) {
+                if let Some(middle) = destination_ref
+                    .strip_prefix(sp)
+                    .and_then(|v| v.strip_suffix(ss))
                 {
-                    if let Some(middle) = destination_ref
-                        .strip_prefix(sp)
-                        .and_then(|v| v.strip_suffix(ss))
-                    {
-                        tracking = Some(format!("{dp}{middle}{ds}"));
-                        break;
-                    }
+                    tracking = Some(format!("{dp}{middle}{ds}"));
+                    break;
                 }
             }
         }

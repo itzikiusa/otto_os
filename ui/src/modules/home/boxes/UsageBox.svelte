@@ -45,10 +45,26 @@
     const mine = ++seq;
     const span = days;
     try {
-      const st = await api.bg.get<UsageStatus>('/usage/status');
-      const sum = st.available
-        ? await api.bg.get<UsageSummary>(`/usage/summary?days=${span}&otto_only=false`)
-        : null;
+      const fetchSummary = status === null || status.available;
+      const summaryPromise = fetchSummary
+        ? api.bg.get<UsageSummary>(`/usage/summary?days=${span}&otto_only=false`).then(
+            (value) => ({ ok: true as const, value }),
+            (err: unknown) => ({ ok: false as const, err }),
+          )
+        : Promise.resolve(null);
+      const [st, sumRes] = await Promise.all([
+        api.bg.get<UsageStatus>('/usage/status'),
+        summaryPromise,
+      ]);
+      let sum: UsageSummary | null = null;
+      if (st.available) {
+        if (sumRes) {
+          if (!sumRes.ok) throw sumRes.err;
+          sum = sumRes.value;
+        } else {
+          sum = await api.bg.get<UsageSummary>(`/usage/summary?days=${span}&otto_only=false`);
+        }
+      }
       if (mine !== seq) return true;
       status = st;
       summary = sum;

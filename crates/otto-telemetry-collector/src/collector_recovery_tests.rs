@@ -201,6 +201,7 @@ async fn live_owner_blocks_duplicate_start_without_overwriting_config() {
         "http://127.0.0.1:1",
         &TelemetryConfig::default(),
         true,
+        true,
         Default::default(),
     )
     .await
@@ -274,6 +275,7 @@ async fn relative_data_directory_launches_with_recoverable_absolute_config() {
             &relative,
             "http://127.0.0.1:1",
             &configuration,
+            true,
             true,
             sampled_process.clone(),
         );

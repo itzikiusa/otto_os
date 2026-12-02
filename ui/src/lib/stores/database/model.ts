@@ -65,8 +65,8 @@ export function loadRowLimit(): number {
 
 /** Restored tabs warmed at once (matches the bg lane's 3 app-wide sockets). */
 export const WARM_CONCURRENCY = 3;
-/** Keep-alive period: under the daemon's 5-minute pool idle timeout. */
-export const KEEP_ALIVE_MS = 4 * 60_000;
+/** Keep-alive period: under the daemon's 15-minute pool idle timeout. */
+export const KEEP_ALIVE_MS = 10 * 60_000;
 
 
 /**

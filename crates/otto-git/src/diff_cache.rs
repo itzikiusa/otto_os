@@ -42,8 +42,8 @@ struct Slot<V> {
     /// Last `get`/`put` — what [`ByteLru::sweep`]'s idle bound reads.
     last: Instant,
     /// This entry's own lifetime ([`ByteLru::put_for`]), replacing the map's
-    /// TTL AND the sweep's idle bound — content pinned to an immutable
-    /// revision may outlive both; the byte cap still evicts it.
+    /// TTL (content pinned to an immutable revision outlives the short map TTL,
+    /// while still respecting the sweep's idle bound and the byte cap).
     ttl: Option<Duration>,
 }
 
@@ -90,9 +90,8 @@ impl<V: Clone> ByteLru<V> {
         let stale: Vec<String> = self
             .entries
             .iter()
-            .filter(|(_, s)| match s.ttl {
-                Some(own) => s.at.elapsed() > own,
-                None => ttl.is_some_and(|t| s.at.elapsed() > t) || s.last.elapsed() > idle,
+            .filter(|(_, s)| {
+                s.ttl.or(ttl).is_some_and(|t| s.at.elapsed() > t) || s.last.elapsed() > idle
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -206,10 +205,10 @@ pub(crate) fn sweep_all() -> usize {
 
 fn diff_bodies_raw() -> &'static Mutex<ByteLru<Bytes>> {
     static C: OnceLock<Mutex<ByteLru<Bytes>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(ByteLru::new(64 << 20, 16 << 20, 512, None)))
+    C.get_or_init(|| Mutex::new(ByteLru::new(32 << 20, 16 << 20, 512, None)))
 }
 
-/// Serialized immutable `/diff` responses: 64 MB total, ≤ 16 MB each, and
+/// Serialized immutable `/diff` responses: 32 MB total, ≤ 16 MB each, and
 /// released after [`IDLE`] unused (they are content-addressed, so a later
 /// request just recomputes).
 fn diff_bodies() -> &'static Mutex<ByteLru<Bytes>> {
@@ -293,7 +292,7 @@ pub(crate) async fn pr_diff_ttl_for(
 
 fn pr_diffs_raw() -> &'static Mutex<ByteLru<Arc<DiffResp>>> {
     static C: OnceLock<Mutex<ByteLru<Arc<DiffResp>>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(ByteLru::new(96 << 20, 64 << 20, 32, Some(PR_DIFF_TTL))))
+    C.get_or_init(|| Mutex::new(ByteLru::new(32 << 20, 32 << 20, 32, Some(PR_DIFF_TTL))))
 }
 
 pub(crate) fn pr_diffs() -> &'static Mutex<ByteLru<Arc<DiffResp>>> {
@@ -461,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_entries_outlive_the_map_ttl_and_the_idle_sweep() {
+    fn pinned_entries_outlive_the_map_ttl_but_respect_idle_sweep() {
         let mut c: ByteLru<u32> = ByteLru::new(100, 100, 10, Some(Duration::from_millis(1)));
         c.put("short".into(), 1, 1);
         c.put_for("pinned".into(), 2, 1, Duration::from_secs(3600));
@@ -471,19 +470,29 @@ mod tests {
             None,
             "the map TTL still applies to plain puts"
         );
+        // Active pinned entry survives a sweep whose idle bound hasn't elapsed.
+        assert_eq!(c.get("pinned"), Some(2));
+        assert_eq!(
+            c.sweep(Duration::from_secs(60)),
+            0,
+            "active pinned entry outlives map TTL"
+        );
+        // Once idle past the sweep bound, even a pinned entry is freed.
+        std::thread::sleep(Duration::from_millis(20));
         assert_eq!(
             c.sweep(Duration::from_millis(1)),
-            0,
-            "pinned: not idle-swept"
+            1,
+            "idle pinned entry is swept"
         );
-        assert_eq!(c.get("pinned"), Some(2));
+        assert_eq!(c.get("pinned"), None);
         // Its own TTL does end it.
         c.put_for("brief".into(), 3, 1, Duration::from_millis(1));
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(c.get("brief"), None);
         // And the byte cap still evicts it.
+        c.put_for("pinned2".into(), 5, 1, Duration::from_secs(3600));
         c.put("big".into(), 4, 100);
-        assert_eq!(c.get("pinned"), None);
+        assert_eq!(c.get("pinned2"), None);
     }
 
     #[test]

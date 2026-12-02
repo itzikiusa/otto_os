@@ -426,17 +426,18 @@ async fn graph(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsVaultPath { ws, id }): Path<WsVaultPath>,
     Query(o): Query<GraphOpts>,
-) -> ApiResult<Json<SharedGraph>> {
+) -> ApiResult<Response> {
     require(c.as_ref(), &user, &ws, WorkspaceRole::Viewer).await?;
-    Ok(Json(SharedGraph(c.vault().graph(&ws, id, &o).await?)))
-}
-
-/// Serializes the engine's cached graph in place (no per-request clone).
-struct SharedGraph(Arc<GraphPayload>);
-impl Serialize for SharedGraph {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        self.0.as_ref().serialize(s)
-    }
+    let bytes = c.vault().graph_json(&ws, id, &o).await?;
+    Ok((
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        )],
+        bytes,
+    )
+        .into_response())
 }
 
 async fn okf_validate(

@@ -1,13 +1,12 @@
 // GET /usage/limits, shared: the Usage page's "Remaining" and the Threads
-// sidebar's meter read the same answer from ONE poller (60 s while the page is
-// visible — the cadence "Remaining" always had), which runs while either is
-// on screen.
+// sidebar's meter read the same answer from ONE poller (120 s while the page is
+// visible), which runs while either is on screen.
 import { api } from '../api/client';
 import type { LimitsResp } from '../api/types/usage-limits';
 import { loadErrorText } from '../loadError';
 import { pollWhileVisible, type Poller } from '../poll';
 
-const LIMITS_MS = 60_000;
+const LIMITS_MS = 120_000;
 /** Unfocused (the window behind other apps, the meter still drawn), the
  *  5-hour / 7-day windows are re-read once the answer is this old, not every
  *  minute all night. */

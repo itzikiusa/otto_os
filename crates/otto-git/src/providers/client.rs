@@ -71,6 +71,8 @@ struct CachedGet {
     body: String,
     /// When the body was last fetched from the network.
     fetched_at: Instant,
+    /// When the entry was last read or written — drives idle sweep.
+    last_used: Instant,
     /// The request URL — what [`invalidate_scope`] matches a write against
     /// (the map key is a hash, so it can't be prefix-matched).
     url: String,
@@ -85,7 +87,7 @@ struct CachedGet {
 /// a burst (N windows, a remount, the detail + its sub-lists) into one fetch;
 /// our OWN writes never wait it out — they clear the repo's entries
 /// ([`invalidate_scope`]).
-const SHORT_TTL: Duration = Duration::from_secs(15);
+const SHORT_TTL: Duration = Duration::from_secs(45);
 
 /// Maximum HTTP response body accepted from a forge provider (16 MiB).
 pub(crate) const MAX_PROVIDER_BODY_BYTES: usize = 16 << 20;
@@ -165,10 +167,53 @@ const CACHE_MAX_ENTRIES: usize = 512;
 /// is not worth the memory it occupies.
 const CACHE_STALE: Duration = Duration::from_secs(3600);
 
+/// Entries unused for this long are released by the janitor.
+const CACHE_IDLE: Duration = Duration::from_secs(5 * 60);
+/// How often the GET cache janitor sweeps.
+const CACHE_SWEEP_EVERY: Duration = Duration::from_secs(60);
+
 static GET_CACHE: OnceLock<Mutex<HashMap<String, CachedGet>>> = OnceLock::new();
 
 fn get_cache() -> &'static Mutex<HashMap<String, CachedGet>> {
     GET_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ensure_cache_janitor() {
+    static JANITOR: OnceLock<()> = OnceLock::new();
+    if JANITOR.get().is_some() {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    JANITOR.get_or_init(|| {
+        handle.spawn(async {
+            let mut tick = tokio::time::interval(CACHE_SWEEP_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                sweep_get_cache();
+            }
+        });
+    });
+}
+
+/// Drop entries idle past `idle` or older than [`CACHE_STALE`] and release
+/// excess table capacity.
+fn sweep_map(map: &mut HashMap<String, CachedGet>, idle: Duration) -> usize {
+    let before = map.len();
+    map.retain(|_, e| e.fetched_at.elapsed() <= CACHE_STALE && e.last_used.elapsed() <= idle);
+    let dropped = before - map.len();
+    if dropped > 0 || map.is_empty() {
+        map.shrink_to_fit();
+    }
+    dropped
+}
+
+fn sweep_get_cache() -> usize {
+    let mut guard = get_cache().lock().unwrap_or_else(|p| p.into_inner());
+    sweep_map(&mut guard, CACHE_IDLE)
 }
 
 /// Build an auth-scoped, URL-keyed cache key.
@@ -192,6 +237,7 @@ fn cache_key(url: &str, auth_value: &str) -> String {
 /// [`invalidate_scope`] also holds while it bumps, so no bump slips between
 /// the check and the insert.
 fn insert_cached(key: String, entry: CachedGet, generation: u64) {
+    ensure_cache_janitor();
     let mut guard = get_cache().lock().unwrap_or_else(|p| p.into_inner());
     if write_generation(&entry.url) != generation {
         return;
@@ -269,6 +315,7 @@ pub(crate) fn write_generation(url: &str) -> u64 {
 /// Read `key`, treating an entry older than [`CACHE_STALE`] as a miss (and
 /// dropping it). Returns `(etag, body, fetched_at)`.
 fn read_cached(key: &str) -> Option<(Option<String>, String, Instant)> {
+    ensure_cache_janitor();
     let mut guard = get_cache().lock().unwrap_or_else(|p| p.into_inner());
     read_from(&mut guard, key)
 }
@@ -380,12 +427,14 @@ pub(crate) fn memo_store(url: &str, auth: &str, body: String, generation: u64) {
     if !cache_enabled() {
         return;
     }
+    let now = Instant::now();
     insert_cached(
         cache_key(url, auth),
         CachedGet {
             etag: None,
             body,
-            fetched_at: Instant::now(),
+            fetched_at: now,
+            last_used: now,
             url: url.to_string(),
             next: None,
         },
@@ -402,7 +451,8 @@ fn read_from(
         map.remove(key);
         return None;
     }
-    let e = map.get(key)?;
+    let e = map.get_mut(key)?;
+    e.last_used = Instant::now();
     Some((e.etag.clone(), e.body.clone(), e.fetched_at))
 }
 
@@ -848,8 +898,10 @@ impl Http {
                 // newer read's entry is not ours to vouch for.)
                 let mut guard = get_cache().lock().unwrap_or_else(|p| p.into_inner());
                 let current = write_generation(&url) == generation;
+                let now = Instant::now();
                 let next = guard.get_mut(&key).filter(|_| current).and_then(|entry| {
-                    entry.fetched_at = Instant::now();
+                    entry.fetched_at = now;
+                    entry.last_used = now;
                     entry.next.clone()
                 });
                 return Ok((body, next));
@@ -874,12 +926,14 @@ impl Http {
             parse_next_link(resp.headers()).or_else(|| x_next_page_url(&url, resp.headers()));
         let new_body =
             read_response_text_capped(self.provider, resp, MAX_PROVIDER_BODY_BYTES, false).await?;
+        let now = Instant::now();
         insert_cached(
             key,
             CachedGet {
                 etag: new_etag,
                 body: new_body.clone(),
-                fetched_at: Instant::now(),
+                fetched_at: now,
+                last_used: now,
                 url,
                 next: next.clone(),
             },
@@ -1200,7 +1254,7 @@ pub(crate) fn same_origin(origin: Option<&reqwest::Url>, next: &str) -> bool {
 mod tests {
     use super::{
         cache_key, extract_auth, insert_into, rate_limit_wait, read_from, repo_scope, same_origin,
-        x_next_page_url, CachedGet, Generations, Http, CACHE_MAX_BODY, CACHE_MAX_BYTES,
+        sweep_map, x_next_page_url, CachedGet, Generations, Http, CACHE_MAX_BODY, CACHE_MAX_BYTES,
         CACHE_MAX_ENTRIES, GENERATIONS_MAX, SHORT_TTL,
     };
 
@@ -1252,6 +1306,7 @@ mod tests {
             etag: None,
             body: body.to_string(),
             fetched_at,
+            last_used: fetched_at,
             url: String::new(),
             next: None,
         }
@@ -1350,8 +1405,20 @@ mod tests {
     }
 
     #[test]
-    fn short_ttl_is_fifteen_seconds() {
-        assert_eq!(SHORT_TTL, Duration::from_secs(15));
+    fn short_ttl_is_forty_five_seconds() {
+        assert_eq!(SHORT_TTL, Duration::from_secs(45));
+    }
+
+    #[test]
+    fn sweep_drops_idle_entries() {
+        let mut map: HashMap<String, CachedGet> = HashMap::new();
+        insert_into(&mut map, "old".into(), entry("a", Instant::now()));
+        std::thread::sleep(Duration::from_millis(20));
+        insert_into(&mut map, "fresh".into(), entry("b", Instant::now()));
+        let dropped = sweep_map(&mut map, Duration::from_millis(10));
+        assert_eq!(dropped, 1);
+        assert!(!map.contains_key("old"));
+        assert!(map.contains_key("fresh"));
     }
 
     #[test]

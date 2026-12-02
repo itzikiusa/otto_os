@@ -32,6 +32,7 @@ function setup() {
     'lib/stores/dbPrefs.svelte': { dbPrefs: {}, saveFlag() {} },
     'lib/poll': { mapLimit: async () => {}, pollWhileVisible: () => ({ stop() {} }) },
     'lib/clipboard': { copyTextOrThrow: async () => {} },
+    'lib/router.svelte': { router: { module: 'database' } },
     'lib/stores/database/model': { KEEP_ALIVE_MS: 1, WARM_CONCURRENCY: 1, blankTab: () => ({}), isDbKind: () => true },
   };
   const dir = new URL('../src/lib/stores/database/', import.meta.url);

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import ProviderIcon, { hasProviderIcon } from '../../lib/components/ProviderIcon.svelte';
   import { startMouseDrag } from '../../lib/dragCursor';
@@ -7,6 +8,9 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
+  import { councilOf } from './runtime/council';
+  import { mcpServersSheet } from './runtime/mcpServersSheet.svelte';
+  import { paneMessage } from './runtime/paneMessage.svelte';
   import { addCandidates } from './runtime/paneStrip';
   import { runtimeThreads } from './runtime/runtimeThreads.svelte';
   import ThreadPane from './ThreadPane.svelte';
@@ -25,10 +29,25 @@
   const PaneMessageSheet = lazyComponent(() => import('./runtime/PaneMessageSheet.svelte'));
   const McpServersSheet = lazyComponent(() => import('./runtime/RuntimeMcpServers.svelte'));
 
+  // Register ThreadCanvas as a host for paneMessage so `paneMessage.ask(...)`
+  // opens PaneMessageSheet on demand instead of falling back to promptText.
+  onMount(() => {
+    paneMessage.hosts += 1;
+    return () => {
+      paneMessage.hosts -= 1;
+      paneMessage.done(null);
+    };
+  });
+
   let splitContainer = $state<HTMLDivElement | null>(null);
   const splitRatio = $derived(threads.splitRatio);
 
   const panes = $derived(threads.paneIds);
+  const hasCouncil = $derived(
+    panes.some((id) => councilOf(runtimeThreads.get(id)) !== null) ||
+      (threads.focusedSessionId ? councilOf(runtimeThreads.get(threads.focusedSessionId)) !== null : false),
+  );
+  const showPaneStrip = $derived(panes.length > 1 || hasCouncil);
   // Terminal and runtime threads alike: needs you first, then working, then recent.
   const availableToAdd = $derived(
     addCandidates(
@@ -70,7 +89,9 @@
 {/snippet}
 
 <div class="tc-root">
+{#if showPaneStrip}
 <LazyMount lazy={PaneStrip} what="the pane strip" quiet props={{ paneIds: viewport.isPhone ? (threads.focusedSessionId ? [threads.focusedSessionId] : panes.slice(0, 1)) : panes, focusedId: threads.focusedSessionId, phone: viewport.isPhone }} />
+{/if}
 <div
   class="tc-canvas"
   class:single={effectiveMode === 'single'}
@@ -191,8 +212,12 @@
   {/if}
 </div>
 </div>
+{#if paneMessage.req}
 <LazyMount lazy={PaneMessageSheet} what="the message sheet" quiet />
+{/if}
+{#if mcpServersSheet.id}
 <LazyMount lazy={McpServersSheet} what="the MCP server list" quiet />
+{/if}
 
 <style>
   .tc-root {

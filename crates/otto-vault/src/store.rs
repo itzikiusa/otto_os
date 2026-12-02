@@ -969,6 +969,137 @@ impl Store {
         Ok(rows.iter().map(|r| r.get("path")).collect())
     }
 
+    /// `(src, dst)` resolved links + optional `(src, raw_target)` ghost links in
+    /// ONE covering-index query (`idx_vault_links_graph`), dropping the unused
+    /// `kind` column so graph assembly touches a single index scan.
+    #[allow(clippy::type_complexity)]
+    pub async fn all_graph_links(
+        &self,
+        vault: i64,
+        include_ghosts: bool,
+    ) -> Result<(Vec<(String, String)>, Vec<(String, String)>)> {
+        if include_ghosts {
+            let rows = sqlx::query(
+                "SELECT src_path, dst_path, raw_target FROM vault_links WHERE vault_id = ?",
+            )
+            .bind(vault)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("vault.all_graph_links"))?;
+            let mut edges = Vec::with_capacity(rows.len());
+            let mut ghosts = Vec::new();
+            for r in &rows {
+                let src: String = r.get("src_path");
+                let dst: Option<String> = r.get("dst_path");
+                if let Some(d) = dst {
+                    edges.push((src, d));
+                } else {
+                    ghosts.push((src, r.get("raw_target")));
+                }
+            }
+            Ok((edges, ghosts))
+        } else {
+            let rows = sqlx::query(
+                "SELECT src_path, dst_path FROM vault_links \
+                 WHERE vault_id = ? AND dst_path IS NOT NULL",
+            )
+            .bind(vault)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("vault.all_graph_links"))?;
+            let edges = rows
+                .iter()
+                .map(|r| (r.get("src_path"), r.get("dst_path")))
+                .collect();
+            Ok((edges, Vec::new()))
+        }
+    }
+
+    /// Unresolved `(src_path, raw_target)` links emitted by any of `paths`.
+    pub async fn ghost_links_for_sources(
+        &self,
+        vault: i64,
+        paths: &[String],
+    ) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for chunk in paths.chunks(IN_CHUNK) {
+            let sql = format!(
+                "SELECT src_path, raw_target FROM vault_links \
+                 WHERE vault_id = ? AND src_path IN ({}) AND dst_path IS NULL",
+                placeholders(chunk.len())
+            );
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(vault);
+            for p in chunk {
+                q = q.bind(p);
+            }
+            for r in q
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("vault.ghost_links_for_sources"))?
+            {
+                out.push((r.get("src_path"), r.get("raw_target")));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Unresolved `(src_path, raw_target)` links whose normalized ghost key
+    /// (`lower(trim(raw_target))`) is in `keys`.
+    pub async fn ghost_sources_for_keys(
+        &self,
+        vault: i64,
+        keys: &[String],
+    ) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for chunk in keys.chunks(IN_CHUNK) {
+            let sql = format!(
+                "SELECT src_path, raw_target FROM vault_links \
+                 WHERE vault_id = ? AND dst_path IS NULL \
+                   AND lower(trim(raw_target)) IN ({})",
+                placeholders(chunk.len())
+            );
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(vault);
+            for k in chunk {
+                q = q.bind(k);
+            }
+            for r in q
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("vault.ghost_sources_for_keys"))?
+            {
+                out.push((r.get("src_path"), r.get("raw_target")));
+            }
+        }
+        Ok(out)
+    }
+
+    /// `(path, tag)` pairs for every note carrying any of `tags`.
+    pub async fn tag_notes_for(
+        &self,
+        vault: i64,
+        tags: &[String],
+    ) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for chunk in tags.chunks(IN_CHUNK) {
+            let sql = format!(
+                "SELECT path, tag FROM vault_tags WHERE vault_id = ? AND tag IN ({})",
+                placeholders(chunk.len())
+            );
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(vault);
+            for t in chunk {
+                q = q.bind(t);
+            }
+            for r in q
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("vault.tag_notes_for"))?
+            {
+                out.push((r.get("path"), r.get("tag")));
+            }
+        }
+        Ok(out)
+    }
+
     /// `(src, dst, kind)` of every RESOLVED link.
     pub async fn all_edges(&self, vault: i64) -> Result<Vec<(String, String, String)>> {
         let rows = sqlx::query(

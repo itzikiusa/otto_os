@@ -24,7 +24,7 @@ pub(crate) fn fold_workers() -> Arc<Semaphore> {
 }
 
 const MAX_ENTRIES: usize = 32;
-const MAX_BYTES: usize = 128 * 1024 * 1024;
+const MAX_BYTES: usize = 48 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(120);
 const MAX_WAITERS: usize = 8;
@@ -241,7 +241,7 @@ impl Default for TranscriptCache {
 }
 impl TranscriptCache {
     /// Release folds idle for [`IDLE`]. The idle rule used to run only inside
-    /// `get`, so after a burst of big transcripts up to 128 MiB of folds stayed
+    /// `get`, so after a burst of big transcripts up to 48 MiB of folds stayed
     /// resident until the NEXT transcript read — possibly days (r3-05-04).
     /// Returns how many entries were dropped.
     pub fn sweep(&self) -> usize {

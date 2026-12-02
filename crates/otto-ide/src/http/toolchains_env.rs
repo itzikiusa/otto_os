@@ -23,6 +23,38 @@ use crate::types::{
 };
 use crate::IdeCtx;
 
+fn merge_resolved_additional_roots(
+    target: &mut IdeTargetSpec,
+    resolved: &crate::target::ResolvedTarget,
+) {
+    target.absorb_project_folders(&[]);
+    let root_key = crate::types::root_equiv_key(target.kind, &target.root);
+    let resolved_extras: Vec<String> = match resolved {
+        crate::target::ResolvedTarget::Local {
+            additional_roots, ..
+        } => additional_roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        crate::target::ResolvedTarget::Ssh {
+            additional_roots, ..
+        } => additional_roots.clone(),
+    };
+    for r in resolved_extras {
+        let clean = crate::types::trim_root_slash(&r);
+        let ck = crate::types::root_equiv_key(target.kind, &clean);
+        if !clean.is_empty()
+            && ck != root_key
+            && !target
+                .additional_roots
+                .iter()
+                .any(|e| crate::types::root_equiv_key(target.kind, e) == ck)
+        {
+            target.additional_roots.push(clean);
+        }
+    }
+}
+
 pub(super) async fn list_toolchains(
     State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
@@ -36,12 +68,19 @@ pub(super) async fn list_toolchains(
         .resolve(&ctx, &user, &target)
         .await?
         .into_ssh_spec();
-    let active_env = ctx
+    let active_env = match ctx
         .ide()
         .environments
-        .get_project_env(&ctx.pool(), &target)
-        .await
-        .ok();
+        .cached_project_env(&target.project_key())
+    {
+        Some(env) => Some(env),
+        None => ctx
+            .ide()
+            .environments
+            .get_project_env(&ctx.pool(), &target)
+            .await
+            .ok(),
+    };
     let resp = ctx
         .ide()
         .toolchains
@@ -365,16 +404,9 @@ pub(super) async fn get_environments(
 ) -> ApiResult<Json<IdeEnvironmentsResp>> {
     let has_root_auth = otto_core::auth::root_authority(&user);
     let mut target = q.into_target_spec()?;
-    let ssh = ctx
-        .ide()
-        .targets
-        .resolve(&ctx, &user, &target)
-        .await?
-        .into_ssh_spec();
-    ctx.ide()
-        .environments
-        .enrich_target_roots_authorized(&ctx, &user, &mut target, false)
-        .await;
+    let resolved = ctx.ide().targets.resolve(&ctx, &user, &target).await?;
+    merge_resolved_additional_roots(&mut target, &resolved);
+    let ssh = resolved.into_ssh_spec();
     let resp = ctx
         .ide()
         .environments
@@ -405,7 +437,7 @@ pub(super) async fn put_environments(
     let mut req: IdeUpdateEnvironmentReq =
         serde_json::from_value(raw_body.clone()).map_err(|e| Error::Invalid(e.to_string()))?;
     req.target.validate()?;
-    let _ = ctx
+    let resolved = ctx
         .ide()
         .targets
         .resolve_write(&ctx, &user, &req.target)
@@ -420,10 +452,7 @@ pub(super) async fn put_environments(
             }
         }
     }
-    ctx.ide()
-        .environments
-        .enrich_target_roots_authorized(&ctx, &user, &mut req.target, true)
-        .await;
+    merge_resolved_additional_roots(&mut req.target, &resolved);
     let prev_env = ctx
         .ide()
         .environments

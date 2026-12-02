@@ -107,11 +107,88 @@ fn nearest_existing_ancestor(file_path: &Path) -> Option<PathBuf> {
     None
 }
 
+fn cache_toplevel(key: PathBuf, val: Option<PathBuf>) {
+    let cache = toplevel_cache();
+    if cache.len() >= TOPLEVEL_CACHE_CAP {
+        cache.retain(|_, (ts, _)| ts.elapsed() < TOPLEVEL_CACHE_TTL);
+        if cache.len() >= TOPLEVEL_CACHE_CAP {
+            if let Some(k) = cache.iter().next().map(|e| e.key().clone()) {
+                cache.remove(&k);
+            }
+        }
+    }
+    cache.insert(key, (Instant::now(), val));
+}
+
+enum FastToplevelWalk {
+    Resolved(Option<PathBuf>),
+    NeedGit,
+}
+
+#[allow(clippy::disallowed_methods)] // bounded ancestor stat walk executed inside spawn_blocking
+fn fast_walk_git_toplevel(probe_dir: &Path) -> FastToplevelWalk {
+    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some() {
+        return FastToplevelWalk::NeedGit;
+    }
+    let cache = toplevel_cache();
+    let mut cur = Some(probe_dir);
+    let mut steps = 0usize;
+    while let Some(dir) = cur {
+        if steps > 64 {
+            return FastToplevelWalk::NeedGit;
+        }
+        steps += 1;
+        if let Some(hit) = cache.get(dir) {
+            if hit.0.elapsed() < TOPLEVEL_CACHE_TTL {
+                let ans = hit.1.clone();
+                drop(hit);
+                if dir != probe_dir {
+                    cache_toplevel(probe_dir.to_path_buf(), ans.clone());
+                }
+                return FastToplevelWalk::Resolved(ans);
+            }
+        }
+        let dot_git = dir.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
+            if meta.is_dir() && dot_git.join("HEAD").exists() {
+                let resolved = if otto_core::paths::is_broad_non_project_root(dir) {
+                    None
+                } else {
+                    std::fs::canonicalize(dir)
+                        .ok()
+                        .filter(|c| !otto_core::paths::is_broad_non_project_root(c))
+                };
+                cache_toplevel(dir.to_path_buf(), resolved.clone());
+                if dir != probe_dir {
+                    cache_toplevel(probe_dir.to_path_buf(), resolved.clone());
+                }
+                return FastToplevelWalk::Resolved(resolved);
+            }
+            // `.git` file (worktree/submodule) or symlink — defer to `git rev-parse`.
+            return FastToplevelWalk::NeedGit;
+        }
+        if otto_core::paths::is_broad_non_project_root(dir) {
+            cache_toplevel(probe_dir.to_path_buf(), None);
+            return FastToplevelWalk::Resolved(None);
+        }
+        cur = dir.parent();
+    }
+    cache_toplevel(probe_dir.to_path_buf(), None);
+    FastToplevelWalk::Resolved(None)
+}
+
 async fn resolve_git_toplevel(probe_dir: &Path) -> Option<PathBuf> {
     if let Some(hit) = toplevel_cache().get(probe_dir) {
         if hit.0.elapsed() < TOPLEVEL_CACHE_TTL {
             return hit.1.clone();
         }
+    }
+
+    let probe_walk = probe_dir.to_path_buf();
+    if let Ok(FastToplevelWalk::Resolved(ans)) =
+        tokio::task::spawn_blocking(move || fast_walk_git_toplevel(&probe_walk)).await
+    {
+        return ans;
     }
 
     let mut cmd = hardened_git_ro();
@@ -169,16 +246,10 @@ async fn resolve_git_toplevel(probe_dir: &Path) -> Option<PathBuf> {
     if !definitive {
         return resolved;
     }
-    let cache = toplevel_cache();
-    if cache.len() >= TOPLEVEL_CACHE_CAP {
-        cache.retain(|_, (ts, _)| ts.elapsed() < TOPLEVEL_CACHE_TTL);
-        if cache.len() >= TOPLEVEL_CACHE_CAP {
-            if let Some(k) = cache.iter().next().map(|e| e.key().clone()) {
-                cache.remove(&k);
-            }
-        }
+    if let Some(ref top) = resolved {
+        cache_toplevel(top.clone(), Some(top.clone()));
     }
-    cache.insert(probe_dir.to_path_buf(), (Instant::now(), resolved.clone()));
+    cache_toplevel(probe_dir.to_path_buf(), resolved.clone());
     resolved
 }
 

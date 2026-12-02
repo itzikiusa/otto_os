@@ -6,7 +6,18 @@ fn resource() -> Value {
 }
 fn attributes(s: &SpanRecord) -> Vec<Value> {
     let mut out = vec![json!({"key":"otto.component","value":{"stringValue":s.component}})];
-    out.extend(s.attributes.iter().map(|(k,v)|json!({"key":k,"value":if let Some(s)=v.as_str(){json!({"stringValue":s})}else{json!({"doubleValue":v.as_f64().unwrap_or(0.0)})}})));
+    out.extend(s.attributes.iter().map(|(k, v)| {
+        let value = if let Some(s) = v.as_str() {
+            json!({"stringValue": s})
+        } else if let Some(i) = v.as_i64() {
+            json!({"intValue": i.to_string()})
+        } else if let Some(u) = v.as_u64() {
+            json!({"intValue": u.to_string()})
+        } else {
+            json!({"doubleValue": v.as_f64().unwrap_or(0.0)})
+        };
+        json!({"key": k, "value": value})
+    }));
     out
 }
 /// Suffix that files a client-cancelled span under its own operation name
@@ -29,22 +40,102 @@ pub(crate) fn traces(spans: &[SpanRecord]) -> Value {
     })}).collect::<Vec<_>>()}]}]})
 }
 pub(crate) fn errors(spans: &[SpanRecord]) -> Value {
-    json!({"resourceLogs":[{"resource":resource(),"scopeLogs":[{"scope":{"name":"otto.telemetry"},"logRecords":spans.iter().filter(|s|s.status=="error").map(|s|json!({"timeUnixNano":s.start_unix_nano.to_string(),"severityNumber":17,"severityText":"ERROR","body":{"stringValue":"operation.error"},"traceId":s.trace_id,"spanId":s.span_id,"attributes":attributes(s)})).collect::<Vec<_>>()}]}]})
+    let records: Vec<Value> = spans
+        .iter()
+        .filter(|s| s.status == "error")
+        .map(|s| {
+            let mut attrs = attributes(s);
+            attrs.push(json!({"key":"otto.operation","value":{"stringValue":s.name}}));
+            json!({
+                "timeUnixNano": s.start_unix_nano.to_string(),
+                "severityNumber": 17,
+                "severityText": "ERROR",
+                "body": {"stringValue": "operation.error"},
+                "traceId": s.trace_id,
+                "spanId": s.span_id,
+                "attributes": attrs
+            })
+        })
+        .collect();
+    json!({"resourceLogs":[{"resource":resource(),"scopeLogs":[{"scope":{"name":"otto.telemetry"},"logRecords":records}]}]})
 }
 pub(crate) fn metrics(points: &[ResourcePoint]) -> Value {
-    let mut metrics = Vec::new();
+    let mut cpu = Vec::new();
+    let mut rss = Vec::new();
+    let mut load = Vec::new();
     for point in points {
-        for (name, unit, value) in [
-            ("otto.process.cpu", "%", point.cpu_percent),
-            ("otto.process.rss", "MiBy", point.rss_mb),
-            ("otto.host.load", "1", point.host_load),
-        ] {
-            if let Some(value) = value {
-                metrics.push(json!({"name":name,"unit":unit,"gauge":{"dataPoints":[{"timeUnixNano":((point.timestamp as u64)*1_000_000_000).to_string(),"asDouble":value,"attributes":[{"key":"otto.process","value":{"stringValue":point.process}}]}]}}));
-            }
+        let time = ((point.timestamp as u64) * 1_000_000_000).to_string();
+        let dp = |value: f64| {
+            json!({
+                "timeUnixNano": &time,
+                "asDouble": value,
+                "attributes": [{"key": "otto.process", "value": {"stringValue": point.process}}]
+            })
+        };
+        if let Some(value) = point.cpu_percent {
+            cpu.push(dp(value));
+        }
+        if let Some(value) = point.rss_mb {
+            rss.push(dp(value));
+        }
+        if let Some(value) = point.host_load {
+            load.push(dp(value));
+        }
+    }
+    let mut metrics = Vec::with_capacity(3);
+    for (name, unit, data_points) in [
+        ("otto.process.cpu", "%", cpu),
+        ("otto.process.rss", "MiBy", rss),
+        ("otto.host.load", "1", load),
+    ] {
+        if !data_points.is_empty() {
+            metrics.push(json!({
+                "name": name,
+                "unit": unit,
+                "gauge": {"dataPoints": data_points}
+            }));
         }
     }
     json!({"resourceMetrics":[{"resource":resource(),"scopeMetrics":[{"scope":{"name":"otto.resources"},"metrics":metrics}]}]})
+}
+/// Merge individually built OTLP log payloads (`spike` / `profile`) into one
+/// `resourceLogs` POST, returning `(body, total_log_records)`.
+pub(crate) fn batch_logs(bodies: &[Value]) -> (Value, u64) {
+    let mut by_scope: std::collections::BTreeMap<String, Vec<Value>> =
+        std::collections::BTreeMap::new();
+    let mut count = 0u64;
+    for body in bodies {
+        let Some(rlogs) = body.get("resourceLogs").and_then(Value::as_array) else {
+            continue;
+        };
+        for rl in rlogs {
+            let Some(slogs) = rl.get("scopeLogs").and_then(Value::as_array) else {
+                continue;
+            };
+            for sl in slogs {
+                let scope = sl
+                    .pointer("/scope/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("otto.telemetry")
+                    .to_owned();
+                if let Some(records) = sl.get("logRecords").and_then(Value::as_array) {
+                    count += records.len() as u64;
+                    by_scope
+                        .entry(scope)
+                        .or_default()
+                        .extend(records.iter().cloned());
+                }
+            }
+        }
+    }
+    let scope_logs: Vec<Value> = by_scope
+        .into_iter()
+        .map(|(name, records)| json!({"scope": {"name": name}, "logRecords": records}))
+        .collect();
+    (
+        json!({"resourceLogs":[{"resource":resource(),"scopeLogs":scope_logs}]}),
+        count,
+    )
 }
 pub(crate) fn spike(point: &ResourcePoint) -> Value {
     json!({"resourceLogs":[{"resource":resource(),"scopeLogs":[{"scope":{"name":"otto.resources"},"logRecords":[{"timeUnixNano":now_nanos().to_string(),"severityNumber":13,"severityText":"WARN","body":{"stringValue":"resource.spike"},"attributes":[{"key":"otto.process","value":{"stringValue":point.process}},{"key":"otto.cpu.percent","value":{"doubleValue":point.cpu_percent.unwrap_or_default()}},{"key":"otto.rss.mb","value":{"doubleValue":point.rss_mb.unwrap_or_default()}}]}]}]}]})

@@ -33,7 +33,7 @@ export function middleEllipsis(text: string, max = 44): string {
 export async function openBranchMenu(anchor: Element, repo: Repo): Promise<void> {
   const [read, trees] = await Promise.all([
     gitApi.readRefs(repo.id),
-    api.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees`).catch(() => [] as WorktreeInfo[]),
+    api.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees?light=true`).catch(() => [] as WorktreeInfo[]),
   ]);
   if (!read.refs) {
     toasts.error('Couldn’t load branches', loadErrorText(read.error));
@@ -117,7 +117,7 @@ export async function openCheckoutMenu(
 ): Promise<void> {
   let list: WorktreeInfo[] = [];
   try {
-    list = await api.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees`);
+    list = await api.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees?light=true`);
   } catch (e) {
     toastError('Couldn’t load worktrees', e);
     return;
@@ -148,7 +148,7 @@ export async function openCheckoutMenu(
 
 /** The main checkout's branch: what a new worktree starts from. */
 export async function worktreeBase(repo: Repo): Promise<string | null> {
-  const list = await api.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees`).catch(() => [] as WorktreeInfo[]);
+  const list = await api.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees?light=true`).catch(() => [] as WorktreeInfo[]);
   return list.find((w) => w.is_main)?.branch ?? git.statusById[repo.id]?.branch ?? null;
 }
 
@@ -189,7 +189,7 @@ export async function runWorktreeSetup(repo: Repo, path: string, online: (line: 
 async function saveWorktreeSetup(repo: Repo, command: string | null): Promise<void> {
   try {
     // Keyed by the main checkout: every worktree of the repository shares it.
-    const list = await api.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees`);
+    const list = await api.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees?light=true`);
     const key = list.find((w) => w.is_main)?.path ?? repo.path;
     const all = await api.get<Record<string, unknown>>('/settings');
     const next: WorktreeSetupSetting = { ...((all.worktree_setup as WorktreeSetupSetting | undefined) ?? {}) };

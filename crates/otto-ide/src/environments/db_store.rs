@@ -1,8 +1,10 @@
 //! SQLite persistence, `.env` parsing, Python virtualenv discovery, and SDK
 //! override helpers for `EnvironmentManager`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use otto_core::{Error, Result};
@@ -704,27 +706,45 @@ pub(super) fn discover_local_dotenv_files(root: &Path) -> Vec<String> {
         .collect()
 }
 
-#[allow(clippy::disallowed_methods)] // bounded local env scan executed inside spawn_blocking
-pub(crate) fn discover_local_python_venvs(root: &Path, data_dir: &Path) -> Vec<IdePythonVenvInfo> {
-    let mut out = Vec::new();
-    let mut seen: Vec<PathBuf> = Vec::new();
-    let mut push_venv = |p: PathBuf, kind: &str, ver: Option<String>| {
-        let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-        if seen.contains(&canon) {
-            return;
-        }
-        seen.push(canon);
-        let version = ver
-            .or_else(|| read_pyvenv_version(&p))
-            .or_else(|| read_conda_python_version(&p))
-            .unwrap_or_else(|| "3".into());
-        out.push(IdePythonVenvInfo {
-            version,
-            path: p.to_string_lossy().into_owned(),
-            kind: kind.into(),
-        });
-    };
+const GLOBAL_PYTHON_VENV_TTL: Duration = Duration::from_secs(60);
+const GLOBAL_PYTHON_VENV_CACHE_CAP: usize = 8;
 
+type GlobalPythonVenvEntry = (PathBuf, bool, Instant, Vec<IdePythonVenvInfo>);
+
+fn global_python_venv_cache() -> &'static Mutex<Vec<GlobalPythonVenvEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<GlobalPythonVenvEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[allow(clippy::disallowed_methods)] // bounded local env scan executed inside spawn_blocking
+fn push_unique_venv(
+    out: &mut Vec<IdePythonVenvInfo>,
+    seen: &mut HashSet<PathBuf>,
+    p: PathBuf,
+    kind: &str,
+    ver: Option<String>,
+) {
+    let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+    if !seen.insert(canon) {
+        return;
+    }
+    let version = ver
+        .or_else(|| read_pyvenv_version(&p))
+        .or_else(|| read_conda_python_version(&p))
+        .unwrap_or_else(|| "3".into());
+    out.push(IdePythonVenvInfo {
+        version,
+        path: p.to_string_lossy().into_owned(),
+        kind: kind.into(),
+    });
+}
+
+/// Scan only per-workspace local virtualenv folders (`.venv`, `venv`, `env`, `.env`)
+/// under a single project root.
+#[allow(clippy::disallowed_methods)] // bounded local env scan executed inside spawn_blocking
+pub(crate) fn discover_root_python_venvs(root: &Path) -> Vec<IdePythonVenvInfo> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     for dir_name in [".venv", "venv", "env", ".env"] {
         let p = root.join(dir_name);
         if p.join("bin/python").is_file() {
@@ -737,9 +757,33 @@ pub(crate) fn discover_local_python_venvs(root: &Path, data_dir: &Path) -> Vec<I
             } else {
                 "venv"
             };
-            push_venv(p, kind, None);
+            push_unique_venv(&mut out, &mut seen, p, kind, None);
         }
     }
+    out
+}
+
+/// Scan global machine-level Python environments (Otto-managed `uv` interpreters,
+/// Conda registries/installations, and Poetry virtualenvs). Memoized for 60 s per
+/// `(data_dir, e2e_isolated)` so multi-root projects do not repeat global filesystem scans.
+#[allow(clippy::disallowed_methods)] // bounded local env scan executed inside spawn_blocking
+pub(crate) fn discover_global_python_venvs(data_dir: &Path) -> Vec<IdePythonVenvInfo> {
+    let isolated = otto_core::e2e::isolated();
+    let cache = global_python_venv_cache();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, at, cached)) = guard
+            .iter()
+            .find(|(dir, iso, _, _)| dir == data_dir && *iso == isolated)
+        {
+            if at.elapsed() < GLOBAL_PYTHON_VENV_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     for py_dir in read_subdirs(&data_dir.join("toolchains/python/interpreters"))
         .into_iter()
         .take(16)
@@ -749,10 +793,10 @@ pub(crate) fn discover_local_python_venvs(root: &Path, data_dir: &Path) -> Vec<I
                 .file_name()
                 .and_then(|s| s.to_str())
                 .map(str::to_string);
-            push_venv(py_dir, "uv", ver);
+            push_unique_venv(&mut out, &mut seen, py_dir, "uv", ver);
         }
     }
-    if !otto_core::e2e::isolated() {
+    if !isolated {
         if let Some(home) = dirs::home_dir() {
             // 1. Conda's own registry (`~/.conda/environments.txt`) lists every created conda env.
             if let Ok(env_list) = std::fs::read_to_string(home.join(".conda/environments.txt")) {
@@ -763,7 +807,7 @@ pub(crate) fn discover_local_python_venvs(root: &Path, data_dir: &Path) -> Vec<I
                     }
                     let p = PathBuf::from(trimmed);
                     if p.join("bin/python").is_file() {
-                        push_venv(p, "conda", None);
+                        push_unique_venv(&mut out, &mut seen, p, "conda", None);
                     }
                 }
             }
@@ -778,11 +822,11 @@ pub(crate) fn discover_local_python_venvs(root: &Path, data_dir: &Path) -> Vec<I
                 PathBuf::from("/opt/anaconda3"),
             ] {
                 if base.join("bin/python").is_file() && base.join("conda-meta").is_dir() {
-                    push_venv(base.clone(), "conda", None);
+                    push_unique_venv(&mut out, &mut seen, base.clone(), "conda", None);
                 }
                 for d in read_subdirs(&base.join("envs")).into_iter().take(12) {
                     if d.join("bin/python").is_file() {
-                        push_venv(d, "conda", None);
+                        push_unique_venv(&mut out, &mut seen, d, "conda", None);
                     }
                 }
             }
@@ -794,10 +838,46 @@ pub(crate) fn discover_local_python_venvs(root: &Path, data_dir: &Path) -> Vec<I
             ] {
                 for d in read_subdirs(&parent).into_iter().take(12) {
                     if d.join("bin/python").is_file() {
-                        push_venv(d, kind, None);
+                        push_unique_venv(&mut out, &mut seen, d, kind, None);
                     }
                 }
             }
+        }
+    }
+
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(dir, iso, at, _)| {
+            !(dir == data_dir && *iso == isolated) && at.elapsed() < GLOBAL_PYTHON_VENV_TTL
+        });
+        if guard.len() >= GLOBAL_PYTHON_VENV_CACHE_CAP {
+            guard.remove(0);
+        }
+        guard.push((
+            data_dir.to_path_buf(),
+            isolated,
+            Instant::now(),
+            out.clone(),
+        ));
+    }
+    out
+}
+
+#[allow(clippy::disallowed_methods)] // bounded local env scan executed inside spawn_blocking
+pub(crate) fn discover_local_python_venvs(root: &Path, data_dir: &Path) -> Vec<IdePythonVenvInfo> {
+    let mut out = discover_root_python_venvs(root);
+    let mut seen: HashSet<PathBuf> = out
+        .iter()
+        .map(|v| {
+            let p = PathBuf::from(&v.path);
+            std::fs::canonicalize(&p).unwrap_or(p)
+        })
+        .collect();
+    for gv in discover_global_python_venvs(data_dir) {
+        let p = PathBuf::from(&gv.path);
+        let canon = std::fs::canonicalize(&p).unwrap_or(p);
+        if seen.insert(canon) {
+            out.push(gv);
         }
     }
     out

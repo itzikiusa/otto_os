@@ -107,7 +107,9 @@ pub fn jump_args(jump: &str, identity: Option<&str>) -> Vec<String> {
     let quote = |s: &str| format!("'{}'", s.replace('%', "%%").replace('\'', r"'\''"));
     let mut cmd = format!(
         "ssh -i {} -o IdentitiesOnly=yes -o BatchMode=yes \
-         -o StrictHostKeyChecking=accept-new",
+         -o StrictHostKeyChecking=accept-new \
+         -o ConnectTimeout=10 -o GSSAPIAuthentication=no \
+         -o ControlMaster=no -o ControlPath=none",
         quote(identity)
     );
     if let Some(port) = port {
@@ -168,7 +170,8 @@ impl SshTunnelConfig {
 enum TunnelBackend {
     /// Standalone `ssh -N -L` or `ssh -N -D` child process.
     Standalone(Mutex<Child>),
-    /// Local `-L` forward multiplexed over a shared private bastion ControlMaster.
+    /// Local (`-L`) or dynamic SOCKS5 (`-D`) forward multiplexed over a shared
+    /// private bastion ControlMaster.
     Multiplexed(mux::MuxForward),
 }
 
@@ -257,12 +260,8 @@ impl SshTunnel {
                     last_stderr,
                 });
             }
-            Err(err) => {
-                // If the master itself timed out (unreachable/hung bastion),
-                // don't burn another 12 s on a second doomed handshake.
-                if err.to_string().contains("did not become ready") {
-                    return Err(err);
-                }
+            Err(mux::MuxOpenError::Fatal(err)) => return Err(err),
+            Err(mux::MuxOpenError::Fallback(err)) => {
                 tracing::debug!(
                     target: "otto_ssh",
                     host = %cfg.host,
@@ -278,21 +277,49 @@ impl SshTunnel {
 
     /// Open a dynamic SOCKS5 forward (`ssh -D`) on an ephemeral local port
     /// through the SSH server in `cfg`. A SOCKS-aware client then resolves +
-    /// dials arbitrary hosts from the SSH server's network. Returns once the
-    /// local SOCKS port accepts a TCP connection.
+    /// dials arbitrary hosts from the SSH server's network.
+    ///
+    /// First attempts to attach `-D` to Otto's private bastion-scoped
+    /// ControlMaster pool (`-O forward -D`, reusing any warm master for the
+    /// bastion). If `-O forward -D` or multiplexing is unsupported/rejected,
+    /// falls back cleanly to a standalone `ssh -N -D` process; bastion
+    /// connect/auth/timeout errors surface immediately.
     pub async fn open_socks(cfg: &SshTunnelConfig) -> Result<SshTunnel> {
         cfg.validate()?;
-        let launch = Self::launch_with_retry(|local_port| socks_forward_args(cfg, local_port));
+        let launch = Self::open_socks_via_pool(mux::MuxPool::global(), cfg, "ssh");
         otto_telemetry::context::measure_result("ssh.tunnel.open", launch).await
+    }
+
+    async fn open_socks_via_pool(
+        pool: &mux::MuxPool,
+        cfg: &SshTunnelConfig,
+        program: &str,
+    ) -> Result<SshTunnel> {
+        match pool.open_socks(cfg).await {
+            Ok((fwd, local_port)) => {
+                let last_stderr = fwd.last_stderr();
+                return Ok(SshTunnel {
+                    backend: TunnelBackend::Multiplexed(fwd),
+                    local_port,
+                    last_stderr,
+                });
+            }
+            Err(mux::MuxOpenError::Fatal(err)) => return Err(err),
+            Err(mux::MuxOpenError::Fallback(err)) => {
+                tracing::debug!(
+                    target: "otto_ssh",
+                    host = %cfg.host,
+                    "bastion ControlMaster unavailable for SOCKS ({err}); falling back to standalone ssh -D"
+                );
+            }
+        }
+        Self::launch_program_with_retry(program, |local_port| socks_forward_args(cfg, local_port))
+            .await
     }
 
     /// Reserve a port + launch, retrying (with a fresh port) when ssh loses the
     /// bind race for the reserved port — the one failure mode where trying
     /// again genuinely helps. Auth/network errors surface on the first attempt.
-    async fn launch_with_retry(build_args: impl Fn(u16) -> Vec<String>) -> Result<SshTunnel> {
-        Self::launch_program_with_retry("ssh", build_args).await
-    }
-
     async fn launch_program_with_retry(
         program: &str,
         build_args: impl Fn(u16) -> Vec<String>,
@@ -701,7 +728,7 @@ mod tests {
         assert_eq!(jump_args("bastion", None), vec!["-J", "bastion"]);
         assert_eq!(jump_args("a,b", Some("/k")), vec!["-J", "a,b"]);
         // Shell-quoted, and `%` doubled so ssh doesn't expand it.
-        let base = r"ProxyCommand=ssh -i '/my keys/it'\''s%%' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new";
+        let base = r"ProxyCommand=ssh -i '/my keys/it'\''s%%' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o GSSAPIAuthentication=no -o ControlMaster=no -o ControlPath=none";
         assert_eq!(
             jump_args("ops@bastion:2200", Some("/my keys/it's%")),
             vec![
@@ -1204,6 +1231,126 @@ exec sleep 30
         assert!(tunnel.is_alive());
         assert!(matches!(tunnel.backend, TunnelBackend::Standalone(_)));
         drop(tunnel);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn mux_fatal_master_error_does_not_fall_back_to_standalone() {
+        let base = std::env::temp_dir().join(format!(
+            "omux-fatal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let log_path = base.join("calls.log");
+        let sock_dir = base.join("s");
+        let script = format!(
+            r#"#!/bin/sh
+echo "CALL $*" >> "{}"
+echo "me@bastion.example.com: Permission denied (publickey)." >&2
+exit 255
+"#,
+            log_path.display()
+        );
+        let mock_ssh = write_mock_ssh(&base, &script);
+        let pool = mux::MuxPool::for_tests(
+            mock_ssh.clone(),
+            sock_dir,
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+        );
+        let err = SshTunnel::open_local_via_pool(
+            &pool,
+            &cfg(),
+            "db.internal",
+            3306,
+            &mock_ssh.to_string_lossy(),
+        )
+        .await
+        .err()
+        .expect("auth failure must fail immediately");
+        assert!(err.to_string().contains("Permission denied"), "{err}");
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            log.lines().count(),
+            1,
+            "fatal master failure must not invoke a second standalone ssh: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn mux_pool_supports_socks_forward_and_falls_back_when_ctl_d_rejected() {
+        let base = std::env::temp_dir().join(format!(
+            "omux-socks-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let log_path = base.join("events.log");
+        let sock_dir = base.join("s");
+        let script = format!(
+            r#"#!/bin/sh
+LOG="{}"
+IS_MASTER=0
+CTL_OP=""
+SOCK=""
+DFWD=""
+PREV=""
+for arg in "$@"; do
+  if [ "$arg" = "-M" ]; then IS_MASTER=1; fi
+  if [ "$PREV" = "-O" ]; then CTL_OP="$arg"; fi
+  if [ "$PREV" = "-S" ]; then SOCK="$arg"; fi
+  if [ "$PREV" = "-D" ]; then DFWD="$arg"; fi
+  PREV="$arg"
+done
+if [ "$IS_MASTER" = "1" ]; then
+  echo "MASTER_START $SOCK" >> "$LOG"
+  touch "$SOCK"
+  echo "debug1: Entering interactive session." >&2
+  exec sleep 30
+fi
+if [ "$CTL_OP" = "forward" ] && [ -n "$DFWD" ]; then
+  echo "SOCKS_FORWARD $SOCK $DFWD" >> "$LOG"
+  exit 0
+fi
+if [ "$CTL_OP" = "cancel" ] && [ -n "$DFWD" ]; then
+  echo "SOCKS_CANCEL $SOCK $DFWD" >> "$LOG"
+  exit 0
+fi
+exit 255
+"#,
+            log_path.display()
+        );
+        let mock_ssh = write_mock_ssh(&base, &script);
+        let pool = mux::MuxPool::for_tests(
+            mock_ssh.clone(),
+            sock_dir,
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+        );
+        let tunnel = SshTunnel::open_socks_via_pool(&pool, &cfg(), &mock_ssh.to_string_lossy())
+            .await
+            .expect("mux SOCKS forward must succeed on warm master");
+        assert!(tunnel.is_alive());
+        assert!(matches!(tunnel.backend, TunnelBackend::Multiplexed(_)));
+        drop(tunnel);
+        for _ in 0..40 {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if log.lines().any(|l| l.starts_with("SOCKS_CANCEL ")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log.contains("SOCKS_FORWARD "), "{log}");
+        assert!(log.contains("SOCKS_CANCEL "), "{log}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

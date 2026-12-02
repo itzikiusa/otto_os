@@ -627,45 +627,29 @@
     return `${p.paths.length}:${p.edges.length}:${h >>> 0}`;
   }
   let lastPayloadSig = '';
-  /** Set right before `ingest` of a refetch of the SAME vault + query. */
   let carryNext = false;
   let lastQueryKey = '';
   let lastVaultKey = '';
-  /** Bumped by the error state's Retry — the load effect below re-runs. */
+  let fetched: { vaultKey: string; queryKey: string; gen: string | null; retry: number } | null = null;
   let retryTick = $state(0);
   $effect(() => {
-    const v = vault.current;
-    void gen; // content/link changes only
-    void retryTick;
-    const wsId = vault.wsId;
+    const v = vault.current, curGen = gen, curRetry = retryTick, wsId = vault.wsId;
     const path = local ? vault.notePath : null;
-    const q: VaultGraphQuery = {
-      tags: showTags,
-      orphans: showOrphans,
-      ghosts: showGhosts,
-      reserved: showReserved,
-    };
-    if (local) {
-      q.mode = 'local';
-      q.path = path ?? undefined;
-      q.depth = depth;
-    } else {
-      q.mode = 'full';
-    }
+    const q: VaultGraphQuery = local
+      ? { tags: showTags, orphans: showOrphans, ghosts: showGhosts, reserved: showReserved, mode: 'local', path: path ?? undefined, depth }
+      : { tags: showTags, orphans: showOrphans, ghosts: showGhosts, reserved: showReserved, mode: 'full' };
     if (!v || !wsId || (local && !path)) {
-      reqSeq++;
-      lastPayloadSig = '';
-      lastVaultKey = '';
-      ingest(EMPTY_PAYLOAD);
-      return;
+      reqSeq++; lastPayloadSig = ''; lastVaultKey = ''; lastQueryKey = ''; fetched = null;
+      ingest(EMPTY_PAYLOAD); return;
+    }
+    const vaultKey = `${wsId}:${v.id}`, queryKey = JSON.stringify([wsId, v.id, q]);
+    // Skip duplicate initial fetch when `vault.status` arrives (`null -> first non-null`) for the same vault/query.
+    if (fetched && fetched.vaultKey === vaultKey && fetched.queryKey === queryKey && fetched.retry === curRetry && fetched.gen === null && curGen !== null) {
+      fetched.gen = curGen; return;
     }
     const seq = ++reqSeq;
-    const vaultKey = `${wsId}:${v.id}`;
-    const queryKey = JSON.stringify([wsId, v.id, q]);
-    if (lastVaultKey && lastVaultKey !== vaultKey) {
-      lastPayloadSig = '';
-      ingest(EMPTY_PAYLOAD);
-    }
+    fetched = { vaultKey, queryKey, gen: curGen, retry: curRetry };
+    if (lastVaultKey && lastVaultKey !== vaultKey) { lastPayloadSig = ''; ingest(EMPTY_PAYLOAD); }
     loading = true;
     errorMsg = '';
     vaultGraph(wsId, v.id, q)

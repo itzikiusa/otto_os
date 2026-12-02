@@ -71,7 +71,7 @@ pub use self::shell_env::{parse_sentinel_env_zero, probe_remote_shell_env, Shell
 
 const MAX_SYNC_PROJECT_SNAPSHOTS: usize = 128;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct SyncProjectSnapshot {
     key: String,
     owner_key: Option<String>,
@@ -102,12 +102,13 @@ fn upsert_snapshot_entry(
     }
 }
 
+/// Returns `true` when the stored snapshot(s) for `project_key` actually changed.
 fn record_snapshot_into(
     snapshots: &RwLock<Vec<SyncProjectSnapshot>>,
     project_key: &str,
     env: &IdeProjectEnvironment,
     stored_vars: &[StoredEnvVar],
-) {
+) -> bool {
     let non_secret_vars: Vec<IdeEnvVarEntry> = stored_vars
         .iter()
         .filter(|s| !s.secret)
@@ -127,9 +128,7 @@ fn record_snapshot_into(
         Some(root) => format!("local:{}", canonical_local_root(root)),
         None => project_key.to_string(),
     };
-    let mut guard = snapshots.write().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|s| s.owner_key.as_deref() != Some(project_key));
-    upsert_snapshot_entry(&mut guard, project_key.to_string(), None, base_env.clone());
+    let mut synthetic_entries: Vec<(String, IdeProjectEnvironment)> = Vec::new();
     if let Some(primary_root) = project_key.strip_prefix("local:") {
         let strip_execution_trust = |env: &mut IdeProjectEnvironment| {
             env.env_vars.retain(|v| {
@@ -153,7 +152,7 @@ fn record_snapshot_into(
                 std::slice::from_ref(mod_root),
                 true,
             );
-            upsert_snapshot_entry(&mut guard, mod_key, Some(project_key.to_string()), mod_env);
+            synthetic_entries.push((mod_key, mod_env));
         }
         for mod_root in base_env.module_go_build_tags.keys() {
             if base_env.module_sdks.contains_key(mod_root) {
@@ -171,9 +170,38 @@ fn record_snapshot_into(
                 std::slice::from_ref(mod_root),
                 true,
             );
-            upsert_snapshot_entry(&mut guard, mod_key, Some(project_key.to_string()), mod_env);
+            synthetic_entries.push((mod_key, mod_env));
         }
     }
+
+    let mut guard = snapshots.write().unwrap_or_else(|e| e.into_inner());
+    let primary_unchanged = guard
+        .iter()
+        .any(|s| s.key == project_key && s.owner_key.is_none() && s.env == base_env);
+    let effective_synthetic: Vec<&(String, IdeProjectEnvironment)> = synthetic_entries
+        .iter()
+        .filter(|(mk, _)| !guard.iter().any(|s| s.key == *mk && s.owner_key.is_none()))
+        .collect();
+    let existing_synthetic_count = guard
+        .iter()
+        .filter(|s| s.owner_key.as_deref() == Some(project_key))
+        .count();
+    let synthetic_unchanged = existing_synthetic_count == effective_synthetic.len()
+        && effective_synthetic.iter().all(|(mk, me)| {
+            guard.iter().any(|s| {
+                s.owner_key.as_deref() == Some(project_key) && s.key == *mk && s.env == *me
+            })
+        });
+    if primary_unchanged && synthetic_unchanged {
+        return false;
+    }
+
+    guard.retain(|s| s.owner_key.as_deref() != Some(project_key));
+    upsert_snapshot_entry(&mut guard, project_key.to_string(), None, base_env);
+    for (mod_key, mod_env) in synthetic_entries {
+        upsert_snapshot_entry(&mut guard, mod_key, Some(project_key.to_string()), mod_env);
+    }
+    true
 }
 
 fn lookup_snapshot_in(
@@ -449,8 +477,9 @@ impl EnvironmentManager {
         env: &IdeProjectEnvironment,
         stored_vars: &[StoredEnvVar],
     ) {
-        record_snapshot_into(&self.snapshots, project_key, env, stored_vars);
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        if record_snapshot_into(&self.snapshots, project_key, env, stored_vars) {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     #[cfg(test)]

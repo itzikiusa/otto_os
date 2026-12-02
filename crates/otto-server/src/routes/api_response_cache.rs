@@ -29,7 +29,7 @@ use crate::state::ServerCtx;
 /// How long a body stays downloadable after the response.
 pub(crate) const TTL: Duration = Duration::from_secs(10 * 60);
 /// Cap on all cached bodies together (a single body is ≤ 25 MB upstream).
-pub(crate) const MAX_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 struct Entry {
     id: String,

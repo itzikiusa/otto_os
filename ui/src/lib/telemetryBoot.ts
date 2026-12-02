@@ -1,6 +1,6 @@
 import { api, baseUrl, getToken } from './api/client';
 import type { TelemetryConfig } from './api/types';
-import { configureTelemetry, beginNavigation } from './telemetry';
+import { configureTelemetry, beginNavigation, finishNavigationPaint } from './telemetry';
 
 /** Auth-scoped lifecycle. An old config response cannot reactivate after logout. */
 export function bootTelemetry(module: string): () => void {
@@ -63,9 +63,9 @@ export function bootTelemetry(module: string): () => void {
   } catch { /* A same-window settings event still works in restricted webviews. */ }
   window.addEventListener('otto:telemetry-settings', refresh);
   void update().then(() => {
-    if (!stopped) {
+    if (!stopped && !hidden()) {
       const done = beginNavigation(module);
-      requestAnimationFrame(() => done());
+      finishNavigationPaint(module, done);
     }
   });
   return () => {

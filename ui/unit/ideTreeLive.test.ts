@@ -152,10 +152,11 @@ test('focus re-lists only what nothing watches; a resync always re-lists', async
   for (const g of h.gates.values()) g.resolve();
   await tickAll();
   h.relisted.length = 0;
-  live.onFocus(10_000); // watched: only the lease is renewed
+  live.onFocus(10_000); // watched & recently posted (<30s): skips redundant lease post
   assert.deepEqual(h.relisted, []);
-  assert.equal(p.bodies.length, 2);
+  assert.equal(p.bodies.length, 1);
   live.onResync(20_000);
+  assert.equal(p.bodies.length, 2);
   assert.deepEqual(plain(h.relisted.sort()), ['/p', '/p/src', '/q']);
 });
 

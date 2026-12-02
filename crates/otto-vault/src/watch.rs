@@ -95,8 +95,14 @@ impl VaultEngine {
         let eng = Arc::downgrade(self);
         tokio::spawn(async move {
             let Some(e) = eng.upgrade() else { return };
-            let started = match e.store().get_vault(id).await {
-                Ok(v) => e.start_watch(id, PathBuf::from(v.root_path)),
+            let started = match e.store().get_vault_metadata(id).await {
+                Ok(v) => {
+                    let e_watch = Arc::clone(&e);
+                    let root = PathBuf::from(v.root_path);
+                    tokio::task::spawn_blocking(move || e_watch.start_watch(id, root))
+                        .await
+                        .unwrap_or(false)
+                }
                 Err(_) => false,
             };
             // `unregister` deletes the row BEFORE its `stop_watch`, so a vault
@@ -317,7 +323,7 @@ impl VaultEngine {
     /// transient DB error keeps the watcher).
     async fn retired_while_starting(&self, id: i64) -> bool {
         matches!(
-            self.store().get_vault(id).await,
+            self.store().get_vault_metadata(id).await,
             Err(otto_core::Error::NotFound(_))
         )
     }

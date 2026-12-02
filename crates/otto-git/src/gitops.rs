@@ -216,6 +216,14 @@ impl LocalGit {
             })
     }
 
+    /// Porcelain-only worktree listing (1 git spawn, no per-worktree status
+    /// probes or rev-list counts). Sufficient for callers that only need
+    /// `{path, is_main, branch, prunable}`.
+    pub async fn worktree_list_light(&self) -> Result<Vec<WorktreeInfo>> {
+        let out = self.run_read(&["worktree", "list", "--porcelain"]).await?;
+        Ok(crate::parse::parse_worktree_list(&out))
+    }
+
     /// `git worktree list` + status counts + branch/commit details + risks.
     pub async fn worktree_list_detailed(&self) -> Result<Vec<WorktreeInfo>> {
         // The ref reads don't need the rows: they run beside the list + probes.
@@ -233,17 +241,44 @@ impl LocalGit {
         self.enrich_with(rows, refs).await;
     }
 
-    /// The three independent ref reads [`Self::enrich_worktrees`] needs, in
-    /// one round: local branch tracking, remote branches, the default branch.
+    /// Read `refs/remotes/origin/HEAD` directly from disk when `for-each-ref`
+    /// didn't surface a symref target (zero git spawns).
+    async fn read_origin_head_file(&self) -> Option<String> {
+        let gd = self.git_dir().await?;
+        let base_dir = match tokio::fs::read_to_string(gd.join("commondir")).await {
+            Ok(rel) if !rel.trim().is_empty() => {
+                let p = Path::new(rel.trim());
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    gd.join(p)
+                }
+            }
+            _ => gd,
+        };
+        let raw = tokio::fs::read_to_string(base_dir.join("refs/remotes/origin/HEAD"))
+            .await
+            .ok()?;
+        let target = raw.trim().strip_prefix("ref:")?.trim();
+        let branch = target.strip_prefix("refs/remotes/origin/")?;
+        (!branch.is_empty()).then(|| branch.to_string())
+    }
+
+    /// The two independent ref reads [`Self::enrich_worktrees`] needs, in
+    /// one round: local branch tracking and remote branches (including
+    /// `origin/HEAD` symref so default branch needs no extra `git` spawns).
     async fn worktree_refs(&self) -> WorktreeRefs {
-        let (heads, remotes, base_name) = tokio::join!(
+        let (heads, remotes) = tokio::join!(
             self.run_read(&[
                 "for-each-ref",
                 "--format=%(refname)%00%(upstream:short)%00%(upstream:track,nobracket)",
                 "refs/heads",
             ]),
-            self.run_read(&["for-each-ref", "--format=%(refname)", "refs/remotes"]),
-            self.default_branch(),
+            self.run_read(&[
+                "for-each-ref",
+                "--format=%(refname)%00%(symref)",
+                "refs/remotes",
+            ]),
         );
         let mut tracking: HashMap<String, (String, String)> = HashMap::new();
         for line in heads.unwrap_or_default().lines() {
@@ -255,13 +290,46 @@ impl LocalGit {
                 tracking.insert(name.to_string(), (up.to_string(), track.to_string()));
             }
         }
-        let remote_refs: Vec<String> = remotes
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.strip_prefix("refs/remotes/"))
-            .filter(|l| !l.ends_with("/HEAD"))
-            .map(str::to_string)
-            .collect();
+        let mut origin_head: Option<String> = None;
+        let mut remote_refs: Vec<String> = Vec::new();
+        for line in remotes.unwrap_or_default().lines() {
+            let mut it = line.split('\0');
+            let Some(full) = it.next() else {
+                continue;
+            };
+            let symref = it.next().unwrap_or("");
+            if full == "refs/remotes/origin/HEAD" {
+                if let Some(b) = symref
+                    .trim()
+                    .strip_prefix("refs/remotes/origin/")
+                    .filter(|b| !b.is_empty())
+                {
+                    origin_head = Some(b.to_string());
+                }
+                continue;
+            }
+            if let Some(short) = full.strip_prefix("refs/remotes/") {
+                if !short.ends_with("/HEAD") {
+                    remote_refs.push(short.to_string());
+                }
+            }
+        }
+        if origin_head.is_none() {
+            origin_head = self.read_origin_head_file().await;
+        }
+        let base_name = origin_head
+            .or_else(|| {
+                ["main", "master", "develop", "trunk"]
+                    .into_iter()
+                    .find(|cand| tracking.contains_key(*cand))
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                ["origin/main", "origin/master"]
+                    .into_iter()
+                    .find(|cand| remote_refs.iter().any(|r| r == cand))
+                    .map(|cand| cand.trim_start_matches("origin/").to_string())
+            });
         (tracking, remote_refs, base_name)
     }
 
@@ -335,14 +403,20 @@ impl LocalGit {
                 None => is_base.then_some(0),
             }
         };
-        // Commits on this HEAD nothing else holds: not on a remote, not
-        // in the base; a detached HEAD must also be off every branch.
-        let mut args = vec!["rev-list", "--count", w.head.as_str(), "--not", "--remotes"];
-        args.extend(base_ref);
-        if w.branch.is_none() {
-            args.push("--branches");
-        }
-        Some(tokio::join!(unmerged, self.count(&args)))
+        let unpushed = async {
+            if w.upstream.is_some() && !w.upstream_gone && w.ahead == 0 {
+                return Some(0);
+            }
+            // Commits on this HEAD nothing else holds: not on a remote, not
+            // in the base; a detached HEAD must also be off every branch.
+            let mut args = vec!["rev-list", "--count", w.head.as_str(), "--not", "--remotes"];
+            args.extend(base_ref);
+            if w.branch.is_none() {
+                args.push("--branches");
+            }
+            self.count(&args).await
+        };
+        Some(tokio::join!(unmerged, unpushed))
     }
 
     async fn count(&self, args: &[&str]) -> Option<u32> {

@@ -183,7 +183,7 @@ class IdeGitController {
     return best;
   }
 
-  /** Compact reactive digest of `absPath`'s git repo/branch/change/ref state for editor diff gutter refresh. */
+  /** Compact reactive digest of `absPath`'s git HEAD identity for editor diff gutter refresh. */
   fileStatusDigest(absPath: string): string {
     const clean = normSlash(absPath);
     const repo = this.findKnownRepoForPath(clean);
@@ -191,10 +191,20 @@ class IdeGitController {
     const refsGen = git.refsRev[repo.id] ?? 0;
     const st = git.statusById[repo.id];
     if (!st) return `${repo.id}:nostatus:${refsGen}`;
+    return `${repo.id}:${st.branch}:${refsGen}`;
+  }
+
+  /** True when the repo containing `absPath` has loaded status and lists no changes for this file. */
+  isFileKnownClean(absPath: string): boolean {
+    const clean = normSlash(absPath);
+    const repo = this.findKnownRepoForPath(clean);
+    if (!repo) return false;
+    const st = git.statusById[repo.id];
+    if (!st) return false;
     const repoRoot = normSlash(repo.path);
     const rel = clean === repoRoot ? '' : clean.slice(repoRoot.length + 1);
-    const ch = st.changes.find((c) => c.path.replace(/^\/+/, '').replace(/\/+$/, '') === rel);
-    return `${repo.id}:${st.branch}:${st.ahead}:${st.behind}:${refsGen}:${ch ? `${ch.kind}:${ch.staged ? 1 : 0}:${ch.unstaged ? 1 : 0}` : 'clean'}`;
+    if (!rel) return false;
+    return !st.changes.some((c) => c.path.replace(/^\/+/, '').replace(/\/+$/, '') === rel);
   }
 
   /** Active project root selected in the IDE Git tool panel (defaults to active file's root). */
@@ -589,16 +599,16 @@ class IdeGitController {
     await Promise.all([...targets.values()].map((r) => git.refreshStatus(r.id, { force: true })));
   }
 
-  /** Immediately refresh Git status for the repository containing `absPath` after an IDE save. */
+  /** Refresh Git status for the repository containing `absPath` after an IDE save. */
   onIdeFileSaved(absPath: string): void {
     if (ide.target.kind !== 'local' || !absPath || absPath.startsWith('untitled:')) return;
     const known = this.findKnownRepoForPath(absPath);
     if (known) {
-      void git.refreshStatus(known.id, { force: true });
+      void git.refreshStatus(known.id);
       return;
     }
     void this.resolveRepoForPath(absPath).then((repo) => {
-      if (repo) void git.refreshStatus(repo.id, { force: true });
+      if (repo) void git.refreshStatus(repo.id);
     });
   }
 

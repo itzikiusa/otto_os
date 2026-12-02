@@ -35,8 +35,7 @@ export function scanDetailChanged(previous: SecurityScanSummary | undefined, nex
     || prevP.total_steps !== nextP.total_steps
     || prevP.roots_completed !== nextP.roots_completed
     || prevP.findings_so_far !== nextP.findings_so_far
-    || prevP.message !== nextP.message
-    || prevP.elapsed_ms !== nextP.elapsed_ms;
+    || prevP.message !== nextP.message;
 }
 
 export async function latestSecurityDiagnostics(id: string, signal: AbortSignal): Promise<IdeDiagnostic[]> {

@@ -562,8 +562,8 @@ async fn stream_and_module_object_detail_plus_batch_run_with_more_results_and_er
     let peer_seen = seen.clone();
     let task = tokio::spawn(async move {
         let mut handles = Vec::new();
-        // 1 cached connection for object_detail + 3 operation-isolated connections for run()
-        for _ in 0..4 {
+        // 1 cached connection reused by object_detail + read-only GET, plus 2 operation-isolated connections for multi-command runs
+        for _ in 0..3 {
             let (socket, _) = listener.accept().await.unwrap();
             let s = peer_seen.clone();
             handles.push(tokio::spawn(peer(socket, s)));

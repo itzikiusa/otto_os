@@ -20,7 +20,7 @@ use super::java_diag::KNOWN_LOMBOK_CLASSES;
 const MAX_JAR_CACHE_ENTRIES: usize = 512;
 const MAX_WORKSPACE_INDEX_ENTRIES: usize = 16;
 const MAX_TRACKED_DIRS: usize = 512;
-const LARGE_TREE_DIR_TTL: Duration = Duration::from_secs(3);
+const LARGE_TREE_DIR_TTL: Duration = Duration::from_secs(30);
 
 const MANIFEST_NAMES: &[&str] = &[
     "pom.xml",

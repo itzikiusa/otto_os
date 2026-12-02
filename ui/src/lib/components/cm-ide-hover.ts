@@ -9,6 +9,7 @@ import { EditorView, hoverTooltip } from '@codemirror/view';
 import { applyConcreteEditsToView, computeDeterministicQuickFixes } from './cm-ide-quickfix.ts';
 import { isSecretIdePath } from './cm-ide-drafts.ts';
 import { applyClientQuickFix, classifySemanticTokens, detectSemanticLang, getIdeQuickFixesAtLine, type SemanticLangKind } from './cm-ide-semantic.ts';
+import { CONTROL_KW, GENERAL_KW } from './cm-ide-semantic-model.ts';
 import { readIdeEditorPreferences, type IdeEditorPreferences } from './cm-ide-theme.ts';
 
 export interface ParsedQuickDoc {
@@ -634,50 +635,31 @@ export function createIdeHoverExtension(opts: CreateIdeHoverOptions): Extension 
   const tip = hoverTooltip(async (view, pos) => {
     if (isDepManifestPath(opts.filePath)) return null;
     const isCompact = (opts.getPreferences ? opts.getPreferences() : readIdeEditorPreferences()).compactHover !== false;
-    const [{ queryPooledLspHover, tokenSpanAtPos }, { queryPooledLspCodeActions }] = await Promise.all([import('./cm-ide-lsp.ts'), import('./cm-ide-lsp-requests.ts')]);
+    const [{ hasWarmPooledLspClient, normalizeIdeLspLanguage, queryPooledLspHover, resolveIdeLspModuleRoot, toAbsoluteIdeFilePath, tokenSpanAtPos }, { queryPooledLspCodeActions }] = await Promise.all([import('./cm-ide-lsp.ts'), import('./cm-ide-lsp-requests.ts')]);
     const ln = view.state.doc.lineAt(pos), lineNo = ln.number, char0 = pos - ln.from, docText = view.state.doc.toString();
     const span = tokenSpanAtPos(view.state, pos);
     const word = span && !span.isStringPath && span.word && !/^\d+$/.test(span.word) ? span.word : '';
     const access: MemberAccessContext = span
       ? inspectMemberAccessAtOffset(docText, span.from, lang)
-      : {
-          isSelector: false,
-          qualifierChain: null,
-          enclosingReceiverIdent: null,
-          enclosingReceiverType: null,
-          enclosingFuncDeclLine: null,
-          inferredTargetType: null,
-        };
-    const pooledHover = word ? queryPooledLspHover(view, pos) : null, lineFixes = getIdeQuickFixesAtLine(view.state, lineNo); // hover in flight with the code actions
+      : { isSelector: false, qualifierChain: null, enclosingReceiverIdent: null, enclosingReceiverType: null, enclosingFuncDeclLine: null, inferredTargetType: null };
+    const hoverWord = word && !access.isSelector && (CONTROL_KW.has(word) || GENERAL_KW.has(word)) ? '' : word;
+    const serverLang = normalizeIdeLspLanguage(opts.language || lang) ?? (opts.language || lang);
+    const resolvedLspRoot = opts.root ? resolveIdeLspModuleRoot(opts.root, opts.filePath, opts.projectFolders) : '';
+    const warmLsp = Boolean(resolvedLspRoot && serverLang && hasWarmPooledLspClient(serverLang, resolvedLspRoot, opts.connectionId, toAbsoluteIdeFilePath(resolvedLspRoot, opts.filePath)));
+    const pooledHover = hoverWord ? queryPooledLspHover(view, pos) : null, lineFixes = getIdeQuickFixesAtLine(view.state, lineNo); // hover in flight with the code actions
     const detFixes = computeDeterministicQuickFixes(docText, opts.filePath, opts.language, lineNo, word || undefined);
     const lspFixes = ((await queryPooledLspCodeActions(view, lineNo)) ?? []).filter((f) => f.edits.every((e) => e.path === f.edits[0].path)); // the server's one-file fixes lead
     const primaryLspFix = lspFixes.find((f) => f.isPreferred) ?? lspFixes[0] ?? null, primaryLineFix = lineFixes[0] ?? null;
     const primaryDetFix = detFixes.find((f) => f.isPreferred) ?? null; // Otto's heuristic only when preferred (never "Prefix with _")
 
-    let parsed: ParsedQuickDoc | null = null;
-    let authoritativeDef: { path: string; line: number } | null = null;
-    if (word) {
+    let parsed: ParsedQuickDoc | null = null, authoritativeDef: { path: string; line: number } | null = null;
+    if (hoverWord) {
       const pooled = await pooledHover;
       if (pooled?.definedIn) authoritativeDef = { path: pooled.definedIn.path, line: pooled.definedIn.line };
-      if (pooled?.markdown) {
-        parsed = sanitizeAndSplitHoverDoc({
-          symbol: word,
-          rawDoc: pooled.markdown,
-          definedIn: authoritativeDef,
-          compact: isCompact,
-        });
-      }
+      if (pooled?.markdown) parsed = sanitizeAndSplitHoverDoc({ symbol: hoverWord, rawDoc: pooled.markdown, definedIn: authoritativeDef, compact: isCompact });
     }
-    if (!parsed && word) {
-      const hoverPayload = buildIdeHoverRequest({
-        root: opts.root,
-        filePath: opts.filePath,
-        content: docText,
-        line: lineNo,
-        character: char0,
-        connectionId: opts.connectionId,
-        projectFolders: opts.projectFolders,
-      });
+    if (!parsed && hoverWord && !warmLsp) {
+      const hoverPayload = buildIdeHoverRequest({ root: opts.root, filePath: opts.filePath, content: docText, line: lineNo, character: char0, connectionId: opts.connectionId, projectFolders: opts.projectFolders });
       if (hoverPayload) {
         try {
           const { api } = await import('../api/client.ts');
@@ -700,7 +682,7 @@ export function createIdeHoverExtension(opts: CreateIdeHoverOptions): Extension 
               Boolean(authoritativeDef && resp.defined_in?.path && authoritativeDef.path !== resp.defined_in.path);
             if (!mismatchedSameFile && !mismatchedAuthoritativeDef) {
               parsed = sanitizeAndSplitHoverDoc({
-                symbol: resp.symbol || word,
+                symbol: resp.symbol || hoverWord,
                 kind: resp.kind,
                 packageName: resp.package_name,
                 signature: resp.signature,
@@ -714,8 +696,8 @@ export function createIdeHoverExtension(opts: CreateIdeHoverOptions): Extension 
         } catch { /* fall through */ }
       }
     }
-    if (!parsed && word && (!authoritativeDef || authoritativeDef.path === opts.filePath)) {
-      parsed = extractCleanSymbolHoverFromSource(docText, word, lang, isCompact, span?.from);
+    if (!parsed && hoverWord && (!authoritativeDef || authoritativeDef.path === opts.filePath)) {
+      parsed = extractCleanSymbolHoverFromSource(docText, hoverWord, lang, isCompact, span?.from);
     }
     if (
       shouldShowInspectionHoverFallback({

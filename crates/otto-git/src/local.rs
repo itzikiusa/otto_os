@@ -1777,13 +1777,11 @@ impl LocalGit {
             return false;
         }
         let refname = format!("refs/heads/{branch}");
-        match self
-            .run_raw(&["rev-parse", "--verify", "--quiet", &refname], &[])
-            .await
-        {
-            Ok((ok, _, _, _)) => ok,
-            Err(_) => false,
-        }
+        let args = ["rev-parse", "--verify", "--quiet", &refname];
+        matches!(
+            self.run_raw_class(&args, &[], SpawnClass::LocalRead).await,
+            Ok((true, _, _, _))
+        )
     }
 
     /// True when `r` resolves to a commit in this checkout. `--end-of-options`
@@ -1792,22 +1790,17 @@ impl LocalGit {
     /// diff refs this verified, downstream in `git diff` too.
     pub(crate) async fn verify_commit_ref(&self, r: &str) -> bool {
         let spec = format!("{r}^{{commit}}");
-        match self
-            .run_raw(
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    "--end-of-options",
-                    &spec,
-                ],
-                &[],
-            )
-            .await
-        {
-            Ok((ok, _, _, _)) => ok,
-            Err(_) => false,
-        }
+        let args = [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ];
+        matches!(
+            self.run_raw_class(&args, &[], SpawnClass::LocalRead).await,
+            Ok((true, _, _, _))
+        )
     }
 
     /// The repository's default branch: `origin/HEAD` when set, else the first
@@ -1815,10 +1808,14 @@ impl LocalGit {
     /// `origin/main`/`origin/master`. `None` on a repo with no branches at all.
     /// Mirrors the fallback chain the bundled skill scripts already use.
     pub async fn default_branch(&self) -> Option<String> {
-        if let Ok(out) = self
-            .run(&["symbolic-ref", "refs/remotes/origin/HEAD"])
-            .await
-        {
+        let sym = self
+            .run_raw_class(
+                &["symbolic-ref", "refs/remotes/origin/HEAD"],
+                &[],
+                SpawnClass::LocalRead,
+            )
+            .await;
+        if let Ok((true, out, _, _)) = sym {
             if let Some(b) = out.trim().strip_prefix("refs/remotes/origin/") {
                 if !b.is_empty() {
                     return Some(b.to_string());
@@ -2077,18 +2074,19 @@ impl LocalGit {
             .ok()
             .map(|s| PathBuf::from(s.trim()));
         crate::worktree_probe::probe(&mut rows, admission, phase_budget, move |path| {
-            let owned = common
-                .as_deref()
-                .is_some_and(|c| worktree_round_trips(Path::new(&path), c));
-            let git = LocalGit::new(path)
-                .with_git_bin(bin.clone())
-                .with_budget(probe_budget);
+            let (common, bin) = (common.clone(), bin.clone());
             async move {
+                let c = common?;
+                let p = PathBuf::from(&path);
+                let owned = tokio::task::spawn_blocking(move || worktree_round_trips(&p, &c))
+                    .await
+                    .unwrap_or(false);
                 if !owned {
                     return None;
                 }
-                // The subprocess itself checks the worktree. Avoid a separate
-                // filesystem metadata await before this optional bounded probe.
+                let git = LocalGit::new(path)
+                    .with_git_bin(bin)
+                    .with_budget(probe_budget);
                 let mut cmd = git.base_cmd();
                 cmd.args([
                     "status",
@@ -2446,10 +2444,12 @@ impl LocalGit {
         // A failed `--merged` walk (timeout, lock) is never memoized: its
         // empty set would stick until a ref moved.
         if complete {
-            memo.lock().unwrap_or_else(|p| p.into_inner()).insert(
-                (self.repo_path.clone(), b.to_string()),
-                (state, sets.clone()),
-            );
+            let mut m = memo.lock().unwrap_or_else(|p| p.into_inner());
+            let key = (self.repo_path.clone(), b.to_string());
+            if m.len() >= 64 && !m.contains_key(&key) {
+                m.clear();
+            }
+            m.insert(key, (state, sets.clone()));
         }
         sets
     }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use otto_core::agent_runtime::RuntimeEvent;
 
-/// Ring bounds. Defaults: 4096 events / 8 MiB.
+/// Ring bounds. Defaults: 256 events / 1.5 MiB.
 #[derive(Debug, Clone, Copy)]
 pub struct RingLimits {
     pub max_events: usize,
@@ -21,8 +21,8 @@ pub struct RingLimits {
 impl Default for RingLimits {
     fn default() -> Self {
         Self {
-            max_events: 4096,
-            max_bytes: 8 * 1024 * 1024,
+            max_events: 256,
+            max_bytes: 1_572_864,
         }
     }
 }
@@ -56,6 +56,9 @@ impl EventRing {
             if let Some((_, s)) = self.events.pop_front() {
                 self.bytes -= s;
             }
+        }
+        if self.events.capacity() > 512 && self.events.len() < self.events.capacity() / 4 {
+            self.events.shrink_to_fit();
         }
     }
 

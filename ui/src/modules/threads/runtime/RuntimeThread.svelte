@@ -127,7 +127,7 @@
 
   $effect(() => {
     const id = sessionId;
-    return untrack(() => runtimeViews.open(id));
+    return untrack(() => runtimeViews.open(id, { measure: true }));
   });
 
   const session = $derived(runtimeThreads.get(sessionId));
@@ -145,7 +145,13 @@
   let optimisticMessage = $state<OptimisticMessageState | null>(null);
   const effectiveItems = $derived(p ? withOptimisticItem(p.items, optimisticMessage) : optimisticMessage ? [optimisticMessage.item] : []);
   const rows = $derived(p || optimisticMessage ? timelineRows(effectiveItems, p?.turns ?? []) : []);
-  let rowCap = $state(200);
+  let rowCap = $state(40);
+  $effect(() => {
+    void sessionId; rowCap = 40;
+    if (typeof requestAnimationFrame !== 'function') { rowCap = 200; return; }
+    const f = requestAnimationFrame(() => { if (rowCap < 200) rowCap = 200; });
+    return () => cancelAnimationFrame(f);
+  });
   let holdFrom = $state<string | null>(null);
   const visibleRows = $derived(renderWindow(rows, rowCap, holdFrom, timelineRowKey));
   let prevMsgIds: string[] = [];
@@ -697,16 +703,9 @@
     margin-inline: auto;
     padding-inline: var(--sp-6);
   }
-  .rt.compact .rt-col,
-  .rt.compact .rt-dock {
-    padding-inline: 8px;
-  }
-  .rt.compact .rt-col {
-    padding-block: 8px 12px;
-  }
-  .rt.compact .rt-dock {
-    padding-block-end: 8px;
-  }
+  .rt.compact .rt-col, .rt.compact .rt-dock { padding-inline: 8px; }
+  .rt.compact .rt-col { padding-block: 8px 12px; }
+  .rt.compact .rt-dock { padding-block-end: 8px; }
   .rt-col {
     display: flex;
     flex-direction: column;
