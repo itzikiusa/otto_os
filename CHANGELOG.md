@@ -7,6 +7,12 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.7.1
 
+#### 0.7.1-rc.10
+
+- **Faster arm64 release pipeline.** Switched macOS release runners to
+  `macos-15` to eliminate `macos-26` runner queue waits and tuned release
+  dependency optimization levels for faster cold daemon builds.
+
 #### 0.7.1-rc.9
 
 - **Dynamic Threads & Workflows concurrency controls.** Added live settings under
