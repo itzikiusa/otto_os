@@ -36,8 +36,8 @@
   let savedWfParallel = $state('');
   let savedMaxHops = $state('');
 
-  function parseCap(raw: string, min = CAP_MIN, max = CAP_MAX): { value: number | null; error: string } {
-    const trimmed = raw.trim();
+  function parseCap(raw: string | number | null | undefined, min = CAP_MIN, max = CAP_MAX): { value: number | null; error: string } {
+    const trimmed = String(raw ?? '').trim();
     if (!trimmed) return { value: null, error: '' };
     if (!/^\d+$/.test(trimmed)) return { value: null, error: `Enter a whole number between ${min} and ${max}.` };
     const n = Number(trimmed);
@@ -49,9 +49,9 @@
   const wfParallelParsed = $derived(parseCap(wfParallelInput, CAP_MIN, CAP_MAX));
   const maxHopsParsed = $derived(parseCap(maxHopsInput, HOPS_MIN, HOPS_MAX));
   const capsDirty = $derived(
-    maxLinkedInput.trim() !== savedMaxLinked
-    || wfParallelInput.trim() !== savedWfParallel
-    || maxHopsInput.trim() !== savedMaxHops,
+    String(maxLinkedInput ?? '').trim() !== savedMaxLinked
+    || String(wfParallelInput ?? '').trim() !== savedWfParallel
+    || String(maxHopsInput ?? '').trim() !== savedMaxHops,
   );
   const capsValid = $derived(!maxLinkedParsed.error && !wfParallelParsed.error && !maxHopsParsed.error);
 
@@ -219,8 +219,8 @@
               max={CAP_MAX}
               step="1"
               placeholder={String(DEFAULT_MAX_LINKED_OPEN)}
-              bind:value={maxLinkedInput}
-              oninput={() => { capsSaved = false; }}
+              value={maxLinkedInput}
+              oninput={(e) => { maxLinkedInput = e.currentTarget.value; capsSaved = false; }}
               aria-invalid={!!maxLinkedParsed.error}
               aria-describedby="th-max-linked-hint{maxLinkedParsed.error ? ' th-max-linked-err' : ''}"
               data-testid="threads-pref-max-linked"
@@ -243,8 +243,8 @@
               max={CAP_MAX}
               step="1"
               placeholder={String(DEFAULT_WF_MAX_PARALLEL_STEPS)}
-              bind:value={wfParallelInput}
-              oninput={() => { capsSaved = false; }}
+              value={wfParallelInput}
+              oninput={(e) => { wfParallelInput = e.currentTarget.value; capsSaved = false; }}
               aria-invalid={!!wfParallelParsed.error}
               aria-describedby="th-wf-parallel-hint{wfParallelParsed.error ? ' th-wf-parallel-err' : ''}"
               data-testid="threads-pref-wf-parallel"
@@ -267,8 +267,8 @@
               max={HOPS_MAX}
               step="1"
               placeholder={String(DEFAULT_MAX_AGENT_HOPS)}
-              bind:value={maxHopsInput}
-              oninput={() => { capsSaved = false; }}
+              value={maxHopsInput}
+              oninput={(e) => { maxHopsInput = e.currentTarget.value; capsSaved = false; }}
               aria-invalid={!!maxHopsParsed.error}
               aria-describedby="th-max-hops-hint{maxHopsParsed.error ? ' th-max-hops-err' : ''}"
               data-testid="threads-pref-max-hops"

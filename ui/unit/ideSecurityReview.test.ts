@@ -96,19 +96,31 @@ test('the Security overflow menu uses the selected scan and baseline state', () 
   let opened = false;
   const overview = project();
   const state = componentFunctions(security, ['securityMore'], {
-    overview, detail: { scan: running }, acting: false, passiveRunReady: false,
-    importInput: { click() { opened = true; } }, exportSarif() {}, selectBaseline() {},
+    overview, detail: { scan: running }, acting: false, showRoutes: false, passiveRunReady: false,
+    importInput: { click() { opened = true; } }, exportSarif() {}, exportReport() {}, selectBaseline() {},
   });
   const choices = state.securityMore();
-  assert.deepEqual(Array.from(choices, (item: {label: string}) => item.label), ['Import SARIF', 'Export SARIF', 'Set baseline']);
-  assert.equal(choices[1].disabled, true);
-  assert.equal(choices[2].disabled, true);
-  choices[0].action();
+  assert.deepEqual(Array.from(choices, (item: {label: string}) => item.label), [
+    'Export report (Markdown)',
+    'Export report (JSON)',
+    'Export SARIF',
+    'Import SARIF',
+    'Discover API routes / OpenAPI',
+    'Set baseline',
+  ]);
+  const byLabel = (label: string) => choices.find((item: { label: string }) => item.label === label);
+  assert.equal(byLabel('Export report (Markdown)').disabled, true);
+  assert.equal(byLabel('Export report (JSON)').disabled, true);
+  assert.equal(byLabel('Export SARIF').disabled, true);
+  assert.equal(byLabel('Set baseline').disabled, true);
+  byLabel('Import SARIF').action();
   assert.equal(opened, true);
   state.detail = { scan: completed };
   overview.baseline = completed.id;
-  assert.equal(state.securityMore()[1].disabled, false);
-  assert.equal(state.securityMore()[2].label, 'Clear baseline');
+  const completedChoices = state.securityMore();
+  assert.equal(completedChoices.find((item: { label: string }) => item.label === 'Export SARIF').disabled, false);
+  assert.equal(completedChoices.find((item: { label: string }) => item.label === 'Export report (Markdown)').disabled, false);
+  assert.ok(completedChoices.some((item: { label: string }) => item.label === 'Clear baseline'));
 });
 
 test('active DAST binds explicit confirmation to the displayed target identity and passive remains default', async () => {
@@ -135,6 +147,7 @@ test('active DAST binds explicit confirmation to the displayed target identity a
   const state = componentFunctions(security, ['runActiveDast', 'runPassive', 'confirmPassive', 'securityMore', 'action'], {
     base: '/security',
     acting: false,
+    showRoutes: false,
     error: '',
     passiveLoading: false,
     active: undefined,
@@ -146,6 +159,7 @@ test('active DAST binds explicit confirmation to the displayed target identity a
     detail: { scan: completed },
     importInput: { click() {} },
     exportSarif() {},
+    exportReport() {},
     selectBaseline() {},
     loadErrorText: String,
     refresh: async () => {},

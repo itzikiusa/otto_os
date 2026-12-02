@@ -21,6 +21,9 @@ pub struct SecurityScans {
     engine: Engine,
     sast: Engine,
     dast: Engine,
+    gosec: Engine,
+    gitleaks: Engine,
+    toolchains: PathBuf,
     queue: Semaphore,
     shutdown: CancellationToken,
     init: OnceCell<()>,
@@ -186,6 +189,9 @@ impl SecurityScans {
             engine: Engine::new(toolchains, EngineKind::Trivy),
             sast: Engine::new(toolchains, EngineKind::Opengrep),
             dast: Engine::new(toolchains, EngineKind::Nuclei),
+            gosec: Engine::new(toolchains, EngineKind::Gosec),
+            gitleaks: Engine::new(toolchains, EngineKind::Gitleaks),
+            toolchains: toolchains.to_path_buf(),
             queue: Semaphore::new(1),
             shutdown: CancellationToken::new(),
             init: OnceCell::new(),
@@ -210,6 +216,9 @@ impl SecurityScans {
         status.engine = self.engine.status().await;
         status.opengrep = self.sast.status().await;
         status.nuclei = self.dast.status().await;
+        status.gosec = self.gosec.status().await;
+        status.gitleaks = self.gitleaks.status().await;
+        status.govulncheck = crate::extra_scanners::govulncheck_status(&self.toolchains).await;
         let live_guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
         for scan in &mut status.scans {
             if matches!(scan.status, ScanStatus::Queued | ScanStatus::Running) {
@@ -472,7 +481,13 @@ impl SecurityScans {
             findings.append(&mut result);
             truncated |= engine_truncated;
         }
+        let extra_engines = crate::extra_scanners::ExtraScannerEngines {
+            gosec: &self.gosec,
+            gitleaks: &self.gitleaks,
+            toolchains: &self.toolchains,
+        };
         truncated |= crate::extra_scanners::run_extra_scanners(
+            &extra_engines,
             roots,
             settings,
             hints,

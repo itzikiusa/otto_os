@@ -64,6 +64,29 @@
   ];
 </script>
 
+{#if summary.byCheck.length > 0}
+  <div class="sec-category-pills" role="group" aria-label="Filter by check category" data-testid="security-category-pills">
+    <button
+      type="button"
+      class="chip"
+      aria-pressed={checkFilter === 'all'}
+      onclick={() => { checkFilter = 'all'; }}
+    >
+      All ({summary.total})
+    </button>
+    {#each summary.byCheck as item (item.check)}
+      <button
+        type="button"
+        class="chip"
+        aria-pressed={checkFilter === item.check}
+        onclick={() => { checkFilter = checkFilter === item.check ? 'all' : item.check; }}
+      >
+        {item.label} ({item.count})
+      </button>
+    {/each}
+  </div>
+{/if}
+
 <div class="sec-toolbar" data-testid="security-filter-bar">
   <div class="sec-search-wrap">
     <Icon name="search" size={13} />
@@ -183,6 +206,7 @@
 </div>
 
 <style>
+  .sec-category-pills,
   .sec-toolbar,
   .sec-count-row,
   .sec-relevance-hint {

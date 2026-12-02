@@ -212,6 +212,14 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
                     get(security::export),
                 )
                 .route(
+                    "/ide/projects/{id}/security/scans/{scan_id}/report",
+                    get(security::report),
+                )
+                .route(
+                    "/ide/projects/{id}/security/routes",
+                    get(security::discover_routes),
+                )
+                .route(
                     "/ide/projects/{id}/security/dast",
                     get(security_dast::config)
                         .put(security_dast::confirm)

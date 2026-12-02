@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::BASE_EXCLUDED_DIRS;
+use crate::engine::{fresh, read_json, write_json, Engine, BASE_EXCLUDED_DIRS};
 use crate::governor::cancelled;
 use crate::relevance::RuntimeHints;
 use crate::report::{
@@ -23,6 +23,34 @@ use crate::{
 
 const MAX_TOOL_TIMEOUT_SECS: u64 = 180;
 const EXTRA_DIR_SEARCH_FALLBACKS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
+const GOVULNCHECK_PACKAGE: &str = "golang.org/x/vuln/cmd/govulncheck@latest";
+
+pub(crate) struct ExtraScannerEngines<'a> {
+    pub(crate) gosec: &'a Engine,
+    pub(crate) gitleaks: &'a Engine,
+    pub(crate) toolchains: &'a Path,
+}
+
+struct ResolvedTool {
+    binary: PathBuf,
+    version: EngineVersion,
+}
+
+pub(crate) fn govulncheck_dir(toolchains: &Path) -> PathBuf {
+    toolchains.join("security-govulncheck")
+}
+
+pub(crate) fn govulncheck_managed_binary(toolchains: &Path) -> PathBuf {
+    govulncheck_dir(toolchains).join("bin").join("govulncheck")
+}
+
+pub(crate) async fn govulncheck_status(toolchains: &Path) -> Option<EngineVersion> {
+    let bin = govulncheck_managed_binary(toolchains);
+    if !is_executable_file(&bin) {
+        return None;
+    }
+    read_json(&govulncheck_dir(toolchains).join("engine.json")).await
+}
 
 /// Discover an optional locally installed scanner binary across `$PATH`,
 /// `$GOBIN`, `$GOPATH/bin`, `~/go/bin`, `/opt/homebrew/bin`, and `/usr/local/bin`.
@@ -160,21 +188,249 @@ async fn run_command_bounded(
     }
 }
 
-fn engine_run_local(name: &str, version: &str, wall_ms: u64) -> EngineRun {
-    let now = crate::store::now();
+fn engine_run_with_version(name: &str, version: EngineVersion, wall_ms: u64) -> EngineRun {
     EngineRun {
         name: name.to_owned(),
-        version: EngineVersion {
-            version: version.to_owned(),
-            updated_at: now.clone(),
-            checked_at: now,
-        },
+        version,
         metrics: ScanMetrics {
             wall_ms,
             peak_cpu_percent: 0.0,
             peak_rss_bytes: 0,
         },
         mode: ScanMode::Full,
+    }
+}
+
+fn local_engine_version(version: &str) -> EngineVersion {
+    let now = crate::store::now();
+    EngineVersion {
+        version: version.to_owned(),
+        updated_at: now.clone(),
+        checked_at: now,
+    }
+}
+
+fn find_go_binary(roots: &[&PathBuf], hints: &RuntimeHints) -> Option<PathBuf> {
+    for root in roots {
+        let root_str = root.to_string_lossy();
+        if let Some(go_root) = hints.go_roots.get(root_str.as_ref()) {
+            let candidate = PathBuf::from(go_root).join("bin").join("go");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(go_root) = hints.go_roots.get("") {
+        let candidate = PathBuf::from(go_root).join("bin").join("go");
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    find_binary("go")
+}
+
+fn parse_govulncheck_version_output(stdout: &[u8]) -> String {
+    let text_out = String::from_utf8_lossy(stdout);
+    for token in text_out.split_whitespace() {
+        if let Some(rest) = token.strip_prefix("govulncheck@v") {
+            let clean =
+                rest.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+            if !clean.is_empty() {
+                return clean.to_owned();
+            }
+        }
+    }
+    "managed".to_owned()
+}
+
+async fn resolve_managed_github_tool(
+    engine: &Engine,
+    local_name: &str,
+    timeout: Duration,
+    progress: Option<&ProgressTracker>,
+    cancel: &CancellationToken,
+) -> Result<std::result::Result<ResolvedTool, String>> {
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    if cfg!(all(target_os = "macos", not(test))) {
+        if let Some(tracker) = progress {
+            tracker.set_stage(
+                ScanStage::Preparing,
+                format!("Preparing {local_name} scanner"),
+                Some(local_name),
+                None,
+            );
+        }
+        match engine
+            .prepare_binary(timeout.min(Duration::from_secs(90)), cancel)
+            .await
+        {
+            Ok((version, binary)) => return Ok(Ok(ResolvedTool { binary, version })),
+            Err(_) if cancel.is_cancelled() => return Err(cancelled()),
+            Err(err) => {
+                tracing::warn!(scanner = local_name, %err, "auto-download failed; checking local PATH");
+                if let Some(binary) = find_binary(local_name) {
+                    return Ok(Ok(ResolvedTool {
+                        binary,
+                        version: local_engine_version("local"),
+                    }));
+                }
+                return Ok(Err(format!(
+                    "Auto-download failed ({err}) and {local_name} was not found locally."
+                )));
+            }
+        }
+    }
+    if let Some(binary) = find_binary(local_name) {
+        return Ok(Ok(ResolvedTool {
+            binary,
+            version: local_engine_version("local"),
+        }));
+    }
+    Ok(Err(format!(
+        "{local_name} is not available in this environment."
+    )))
+}
+
+async fn resolve_govulncheck(
+    toolchains: &Path,
+    go_roots: &[&PathBuf],
+    hints: &RuntimeHints,
+    timeout: Duration,
+    progress: Option<&ProgressTracker>,
+    cancel: &CancellationToken,
+) -> Result<std::result::Result<ResolvedTool, String>> {
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let managed_bin = govulncheck_managed_binary(toolchains);
+    if is_executable_file(&managed_bin) {
+        let version = govulncheck_status(toolchains)
+            .await
+            .unwrap_or_else(|| local_engine_version("managed"));
+        return Ok(Ok(ResolvedTool {
+            binary: managed_bin,
+            version,
+        }));
+    }
+    if let Some(binary) = find_binary("govulncheck") {
+        return Ok(Ok(ResolvedTool {
+            binary,
+            version: local_engine_version("local"),
+        }));
+    }
+    if cfg!(test) {
+        return Ok(Err("govulncheck is not installed.".into()));
+    }
+
+    let Some(go_bin) = find_go_binary(go_roots, hints) else {
+        return Ok(Err(
+            "Go toolchain was not found; install Go so Otto can auto-install govulncheck.".into(),
+        ));
+    };
+
+    let dir = govulncheck_dir(toolchains);
+    let attempt_path = dir.join("install-attempt.json");
+    if let Some(last_attempt) = read_json::<String>(&attempt_path).await {
+        if fresh(&last_attempt, 1) {
+            return Ok(Err(
+                "Automatic govulncheck installation failed recently; will retry later or run `go install golang.org/x/vuln/cmd/govulncheck@latest`."
+                    .into(),
+            ));
+        }
+    }
+
+    if let Some(tracker) = progress {
+        tracker.set_stage(
+            ScanStage::Preparing,
+            "Installing govulncheck (Go reachability analyzer)",
+            Some("govulncheck"),
+            None,
+        );
+    }
+
+    let bin_dir = dir.join("bin");
+    if let Err(err) = tokio::fs::create_dir_all(&bin_dir).await {
+        return Ok(Err(format!(
+            "Could not create Otto toolchain directory for govulncheck: {err}"
+        )));
+    }
+
+    let install_timeout = timeout.min(Duration::from_secs(90));
+    let mut cmd = Command::new(&go_bin);
+    cmd.args(["install", GOVULNCHECK_PACKAGE])
+        .env("GOBIN", &bin_dir)
+        .env("CGO_ENABLED", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(first_root) = go_roots.first() {
+        if let Some(path_env) = build_tool_path_env(first_root, hints) {
+            cmd.env("PATH", path_env);
+        }
+    }
+
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = write_json(&attempt_path, &crate::store::now()).await;
+            return Ok(Err(format!(
+                "Could not run go install for govulncheck: {err}"
+            )));
+        }
+    };
+
+    let output = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(cancelled()),
+        _ = tokio::time::sleep(install_timeout) => {
+            let _ = write_json(&attempt_path, &crate::store::now()).await;
+            return Ok(Err(format!("Auto-installing govulncheck timed out after {}s.", install_timeout.as_secs())));
+        }
+        res = child.wait_with_output() => res,
+    };
+
+    match output {
+        Ok(out) if out.status.success() && is_executable_file(&managed_bin) => {
+            let detected = match run_command_bounded(
+                &managed_bin,
+                &["-version".to_owned()],
+                &dir,
+                None,
+                Duration::from_secs(5),
+                cancel,
+            )
+            .await
+            {
+                Ok(Ok(ver_out)) => parse_govulncheck_version_output(&ver_out.stdout),
+                _ => "managed".to_owned(),
+            };
+            let version = local_engine_version(&detected);
+            let _ = write_json(&dir.join("engine.json"), &version).await;
+            let _ = tokio::fs::remove_file(&attempt_path).await;
+            Ok(Ok(ResolvedTool {
+                binary: managed_bin,
+                version,
+            }))
+        }
+        Ok(out) => {
+            let _ = write_json(&attempt_path, &crate::store::now()).await;
+            let stderr_msg = text(String::from_utf8_lossy(&out.stderr).trim(), 200);
+            Ok(Err(if stderr_msg.is_empty() {
+                format!(
+                    "Auto-installing govulncheck failed (exit {:?}).",
+                    out.status.code()
+                )
+            } else {
+                format!("Auto-installing govulncheck failed: {stderr_msg}")
+            }))
+        }
+        Err(err) => {
+            let _ = write_json(&attempt_path, &crate::store::now()).await;
+            Ok(Err(format!("Auto-installing govulncheck failed: {err}")))
+        }
     }
 }
 
@@ -642,6 +898,7 @@ pub(crate) fn parse_gitleaks_report(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_extra_scanners(
+    engines: &ExtraScannerEngines<'_>,
     roots: &[PathBuf],
     settings: &ScanSettings,
     hints: &RuntimeHints,
@@ -661,53 +918,75 @@ pub(crate) async fn run_extra_scanners(
     let want_gosec = settings.checks.contains(&Check::Sast) && !go_roots.is_empty();
     let want_gitleaks = settings.checks.contains(&Check::Secret) && !roots.is_empty();
 
-    let govulncheck_bin = if want_govulncheck {
-        find_binary("govulncheck")
-    } else {
-        None
-    };
-    let gosec_bin = if want_gosec {
-        find_binary("gosec")
-    } else {
-        None
-    };
-    let gitleaks_bin = if want_gitleaks {
-        find_binary("gitleaks")
+    let govulncheck_tool = if want_govulncheck {
+        match resolve_govulncheck(
+            engines.toolchains,
+            &go_roots,
+            hints,
+            timeout,
+            progress,
+            cancel,
+        )
+        .await?
+        {
+            Ok(tool) => Some(tool),
+            Err(reason) => {
+                skipped.push(EngineNote {
+                    engine: "govulncheck".into(),
+                    reason,
+                    failed: false,
+                });
+                None
+            }
+        }
     } else {
         None
     };
 
-    if want_govulncheck && govulncheck_bin.is_none() {
-        skipped.push(EngineNote {
-            engine: "govulncheck".into(),
-            reason: "Install govulncheck (go install golang.org/x/vuln/cmd/govulncheck@latest) to enable Go call-graph reachability filtering.".into(),
-            failed: false,
-        });
-    }
-    if want_gosec && gosec_bin.is_none() {
-        skipped.push(EngineNote {
-            engine: "gosec".into(),
-            reason: "Install gosec (go install github.com/securego/gosec/v2/cmd/gosec@latest) to enable Go AST security linting.".into(),
-            failed: false,
-        });
-    }
-    if want_gitleaks && gitleaks_bin.is_none() {
-        skipped.push(EngineNote {
-            engine: "gitleaks".into(),
-            reason: "Install gitleaks (brew install gitleaks) to enable deep secret & git-history scanning.".into(),
-            failed: false,
-        });
-    }
+    let gosec_tool = if want_gosec {
+        match resolve_managed_github_tool(engines.gosec, "gosec", timeout, progress, cancel).await?
+        {
+            Ok(tool) => Some(tool),
+            Err(reason) => {
+                skipped.push(EngineNote {
+                    engine: "gosec".into(),
+                    reason,
+                    failed: false,
+                });
+                None
+            }
+        }
+    } else {
+        None
+    };
 
-    let extra_steps = (if govulncheck_bin.is_some() {
+    let gitleaks_tool = if want_gitleaks {
+        match resolve_managed_github_tool(engines.gitleaks, "gitleaks", timeout, progress, cancel)
+            .await?
+        {
+            Ok(tool) => Some(tool),
+            Err(reason) => {
+                skipped.push(EngineNote {
+                    engine: "gitleaks".into(),
+                    reason,
+                    failed: false,
+                });
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let extra_steps = (if govulncheck_tool.is_some() {
         go_roots.len()
     } else {
         0
-    }) + (if gosec_bin.is_some() {
+    }) + (if gosec_tool.is_some() {
         go_roots.len()
     } else {
         0
-    }) + (if gitleaks_bin.is_some() {
+    }) + (if gitleaks_tool.is_some() {
         roots.len()
     } else {
         0
@@ -721,7 +1000,9 @@ pub(crate) async fn run_extra_scanners(
     let mut truncated = false;
 
     // 1. govulncheck reachability enrichment
-    if let Some(bin) = govulncheck_bin {
+    if let Some(tool) = govulncheck_tool {
+        let bin = tool.binary;
+        let version = tool.version;
         let mut total_wall_ms = 0u64;
         let mut any_ok = false;
         let args = vec!["-json".to_owned(), "./...".to_owned()];
@@ -784,12 +1065,18 @@ pub(crate) async fn run_extra_scanners(
             }
         }
         if any_ok {
-            runs.push(engine_run_local("govulncheck", "local", total_wall_ms));
+            runs.push(engine_run_with_version(
+                "govulncheck",
+                version,
+                total_wall_ms,
+            ));
         }
     }
 
     // 2. gosec Go AST security scanner
-    if let Some(bin) = gosec_bin {
+    if let Some(tool) = gosec_tool {
+        let bin = tool.binary;
+        let version = tool.version;
         let mut total_wall_ms = 0u64;
         let mut any_ok = false;
 
@@ -864,12 +1151,14 @@ pub(crate) async fn run_extra_scanners(
             }
         }
         if any_ok {
-            runs.push(engine_run_local("gosec", "local", total_wall_ms));
+            runs.push(engine_run_with_version("gosec", version, total_wall_ms));
         }
     }
 
     // 3. gitleaks secrets + git history scanner
-    if let Some(bin) = gitleaks_bin {
+    if let Some(tool) = gitleaks_tool {
+        let bin = tool.binary;
+        let version = tool.version;
         let mut total_wall_ms = 0u64;
         let mut any_ok = false;
 
@@ -968,7 +1257,7 @@ pub(crate) async fn run_extra_scanners(
             }
         }
         if any_ok {
-            runs.push(engine_run_local("gitleaks", "local", total_wall_ms));
+            runs.push(engine_run_with_version("gitleaks", version, total_wall_ms));
         }
     }
 
@@ -1224,5 +1513,51 @@ mod tests {
         let serialized = serde_json::to_string(&findings).unwrap();
         assert!(!serialized.contains("AKIAIOSFODNN7EXAMPLE_SUPER_SECRET"));
         assert!(!serialized.contains("sk_live_never_persist_this_token"));
+    }
+
+    #[test]
+    fn parse_govulncheck_version_extracts_semver_or_falls_back() {
+        let out = b"Go: go1.23.4\nScanner: govulncheck@v1.1.4\nDB: https://vuln.go.dev\n";
+        assert_eq!(parse_govulncheck_version_output(out), "1.1.4");
+        assert_eq!(parse_govulncheck_version_output(b""), "managed");
+    }
+
+    #[tokio::test]
+    async fn govulncheck_status_reads_managed_engine_json_when_binary_is_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(govulncheck_status(dir.path()).await.is_none());
+
+        let bin = govulncheck_managed_binary(dir.path());
+        tokio::fs::create_dir_all(bin.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&bin, b"#!/bin/sh\nexit 0\n")
+            .await
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))
+                .await
+                .unwrap();
+        }
+        let expected = local_engine_version("1.1.4");
+        write_json(&govulncheck_dir(dir.path()).join("engine.json"), &expected)
+            .await
+            .unwrap();
+
+        let status = govulncheck_status(dir.path()).await.expect("status");
+        assert_eq!(status.version, "1.1.4");
+    }
+
+    #[test]
+    fn gosec_and_gitleaks_engine_kinds_use_expected_macos_tarballs() {
+        let tools = tempfile::tempdir().unwrap();
+        let gosec = Engine::new(tools.path(), crate::engine::EngineKind::Gosec);
+        let gitleaks = Engine::new(tools.path(), crate::engine::EngineKind::Gitleaks);
+        assert!(gosec.dir().ends_with("security-gosec"));
+        assert!(gitleaks.dir().ends_with("security-gitleaks"));
+        assert_eq!(crate::engine::EngineKind::Gosec.name(), "gosec");
+        assert_eq!(crate::engine::EngineKind::Gitleaks.name(), "gitleaks");
     }
 }
