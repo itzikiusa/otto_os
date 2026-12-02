@@ -8,9 +8,9 @@ test('e2e-shard.mjs parses every entry of DESKTOP_GATE_SPECS without drift', () 
   assert.deepEqual(readDesktopGateSpecs(), [...DESKTOP_GATE_SPECS]);
 });
 
-test('e2e-shard.mjs partitions DESKTOP_GATE_SPECS into 9 disjoint non-empty shards covering 100% of specs', () => {
-  const buckets: string[][] = partitionSpecs([...DESKTOP_GATE_SPECS], 9);
-  assert.equal(buckets.length, 9);
+test('e2e-shard.mjs partitions DESKTOP_GATE_SPECS into 2 disjoint non-empty shards covering 100% of specs', () => {
+  const buckets: string[][] = partitionSpecs([...DESKTOP_GATE_SPECS], 2);
+  assert.equal(buckets.length, 2);
   for (const bucket of buckets) {
     assert.ok(bucket.length > 0);
   }
@@ -19,11 +19,11 @@ test('e2e-shard.mjs partitions DESKTOP_GATE_SPECS into 9 disjoint non-empty shar
   assert.deepEqual([...flat].sort(), [...DESKTOP_GATE_SPECS].sort());
 });
 
-test('e2e-shard.mjs separates the two heaviest thread specs onto distinct shards', () => {
-  const buckets: string[][] = partitionSpecs([...DESKTOP_GATE_SPECS], 9);
-  const routeForget = buckets.findIndex((b) => b.includes('desktop-thread-route-forget.spec.ts'));
-  const thinking = buckets.findIndex((b) => b.includes('desktop-thread-thinking-toggle.spec.ts'));
-  assert.ok(routeForget >= 0);
-  assert.ok(thinking >= 0);
-  assert.notEqual(routeForget, thinking);
+test('e2e-shard.mjs separates the two heaviest critical specs onto distinct shards', () => {
+  const buckets: string[][] = partitionSpecs([...DESKTOP_GATE_SPECS], 2);
+  const threads = buckets.findIndex((b) => b.includes('desktop-threads-clean.spec.ts'));
+  const shell = buckets.findIndex((b) => b.includes('desktop-shell.spec.ts'));
+  assert.ok(threads >= 0);
+  assert.ok(shell >= 0);
+  assert.notEqual(threads, shell);
 });
