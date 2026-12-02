@@ -187,8 +187,9 @@
           if (threads.paneIds.length === 0 && liveThreadIds.length > 0) threads.selectThread(initialThreadId(liveThreadIds) ?? liveThreadIds[0], { syncRoute: false });
         } : undefined;
         void (async () => {
-          if (!runtimeThreads.get(routeSessionId) && !(await prepareDeepLink(ws, routeSessionId, 'thread', forget))) return;
-          const s = await ws.ensureSession(routeSessionId);
+          const rt = runtimeThreads.get(routeSessionId);
+          if (!rt && !(await prepareDeepLink(ws, routeSessionId, 'thread', forget))) return;
+          const s = rt ? null : await ws.ensureSession(routeSessionId);
           if (!s && !runtimeThreads.get(routeSessionId) && ws.currentId) await runtimeThreads.load(ws.currentId).catch(() => {});
           const id = s?.id ?? runtimeThreads.get(routeSessionId)?.id;
           if (id && lastRoutedId === routeSessionId) threads.selectThread(id, { syncRoute: false });

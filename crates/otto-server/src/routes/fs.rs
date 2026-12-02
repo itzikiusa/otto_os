@@ -84,12 +84,21 @@ pub struct FsBrowse {
 /// held one of the four picker listing permits meanwhile (S14-306).
 #[derive(Debug, Clone, Serialize)]
 pub struct FsStat {
-    /// The canonical path (symlinks and `..` resolved, `~` expanded).
+    /// Whether the path exists on disk (always `true` unless `allow_missing=true`).
+    pub exists: bool,
+    /// The canonical path (symlinks and `..` resolved, `~` expanded), or the expanded path when missing.
     pub path: String,
     /// True for a directory (a symlink to one counts, as on open).
     pub is_dir: bool,
     /// True when the directory is itself a git repo (has a `.git` directory).
     pub is_git_repo: bool,
+}
+
+#[derive(Deserialize)]
+pub struct StatParams {
+    path: String,
+    #[serde(default)]
+    allow_missing: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -373,13 +382,15 @@ fn browse_sync_with(
     })
 }
 
-/// `GET /api/v1/fs/stat?path=<abs-or-~-path>` — see [`FsStat`]. A missing
-/// path is 404 (like `/fs/browse`), a file is 200 with `is_dir: false`.
+/// `GET /api/v1/fs/stat?path=<abs-or-~-path>[&allow_missing=1]` — see [`FsStat`].
+/// A missing path is 404 (like `/fs/browse`) unless `allow_missing=true|1`,
+/// in which case it returns `200 OK` with `{ exists: false, ... }`.
 pub async fn stat(
     CurrentUser(user): CurrentUser,
-    Query(params): Query<ReadParams>,
+    Query(params): Query<StatParams>,
 ) -> ApiResult<Json<FsStat>> {
     let restricted = !user.is_root;
+    let allow_missing = matches!(params.allow_missing.as_deref(), Some("1" | "true"));
     // Its own pool: a stat never waits behind (or starves) picker listings.
     static ADMISSION: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
         std::sync::OnceLock::new();
@@ -392,7 +403,7 @@ pub async fn stat(
         } else {
             None
         };
-        stat_sync_with(&params.path, verified)
+        stat_sync_with(&params.path, verified, allow_missing)
     })
     .await
     .map(Json)
@@ -401,28 +412,48 @@ pub async fn stat(
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // sync helper: stat runs it via filesystem_work (blocking pool)
 fn stat_sync(raw: &str) -> ApiResult<FsStat> {
-    stat_sync_with(raw, None)
+    stat_sync_with(raw, None, false)
 }
 
 #[allow(clippy::disallowed_methods)] // sync helper: stat runs it via filesystem_work (blocking pool)
-fn stat_sync_with(raw: &str, verified_canonical: Option<std::path::PathBuf>) -> ApiResult<FsStat> {
+fn stat_sync_with(
+    raw: &str,
+    verified_canonical: Option<std::path::PathBuf>,
+    allow_missing: bool,
+) -> ApiResult<FsStat> {
     if raw.trim().is_empty() {
         return Err(ApiError(Error::Invalid("path is required".into())));
     }
+    let missing_stat = |p: &std::path::Path| FsStat {
+        exists: false,
+        path: p.to_string_lossy().into_owned(),
+        is_dir: false,
+        is_git_repo: false,
+    };
     let canonical = match verified_canonical {
         Some(c) => c,
         None => {
             let expanded = expand_home(raw.trim())?;
             let target = std::path::Path::new(&expanded);
-            target
-                .canonicalize()
-                .map_err(|e| filesystem_error("access", target, e))?
+            match target.canonicalize() {
+                Ok(c) => c,
+                Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(missing_stat(target));
+                }
+                Err(e) => return Err(filesystem_error("access", target, e)),
+            }
         }
     };
-    let metadata =
-        std::fs::metadata(&canonical).map_err(|e| filesystem_error("access", &canonical, e))?;
+    let metadata = match std::fs::metadata(&canonical) {
+        Ok(m) => m,
+        Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(missing_stat(&canonical));
+        }
+        Err(e) => return Err(filesystem_error("access", &canonical, e)),
+    };
     let is_dir = metadata.is_dir();
     Ok(FsStat {
+        exists: true,
         path: canonical.to_string_lossy().into_owned(),
         is_dir,
         is_git_repo: is_dir && canonical.join(".git").is_dir(),
@@ -1130,6 +1161,11 @@ mod tests {
             missing,
             Err(crate::error::ApiError(otto_core::Error::NotFound(_)))
         ));
+        let allowed =
+            super::stat_sync_with(&temp.path().join("nope").display().to_string(), None, true)
+                .unwrap();
+        assert!(!allowed.exists && !allowed.is_dir && !allowed.is_git_repo);
+        assert!(dir.exists && plain.exists && f.exists);
         assert!(matches!(
             super::stat_sync("  "),
             Err(crate::error::ApiError(otto_core::Error::Invalid(_)))

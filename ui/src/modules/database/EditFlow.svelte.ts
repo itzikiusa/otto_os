@@ -242,8 +242,7 @@ export class EditFlow {
       return;
     }
     const path = `db:${dbName}/table:${table}`;
-
-    const detail = await database.fetchObject(path);
+    const detail = database.objects?.peekObject?.(path, conn) ?? (await database.fetchObject(path));
     if (gen !== this.targetGen || !detail) return;
     // Need a primary key (one or more columns), all present in the result so
     // we can target the exact row. Composite keys are supported.
@@ -805,24 +804,19 @@ export class EditFlow {
       const miss = affectedCheck(this.engine, res, batch.atomic, sql);
       if (miss?.unmatched.length) return this.reportUnmatched(miss.unmatched, miss.unmatchedStmts, sql);
       toasts.success('Applied', 'Statement ran successfully');
+      if (connId) {
+        database.conn?.touchActivity?.(connId);
+        if (/^\s*(?:CREATE|ALTER|DROP|RENAME|TRUNCATE)\b/i.test(sql)) database.objects?.invalidateCache?.(connId);
+      }
       if (miss?.multi.length) toasts.warn('An edit changed more than one row', `${plural(miss.multi.length, 'UPDATE')} matched several rows — the key may not be unique.`);
-      // The drafts this review applied are written now: clear them BEFORE the
-      // refresh, which may be skipped or fail (the per-tab stash would restore
-      // them and a second apply would rerun the UPDATE). Delete / duplicate
-      // reviews don't cover the drafts, so they leave them alone.
+      // Clear covered drafts BEFORE refresh (skipped/failed refresh must not re-apply).
       this.clearCoveredDrafts();
       this.reviewSql = null;
-      // Refresh what's ON SCREEN — the tab's ran_statement, not the live editor
-      // buffer, on the current page. Skipped when the user switched away: it
-      // would replace the OTHER tab's result with this tab's statement.
       if (database.tab?.id !== tabId || database.selectedConnId !== connId) {
         toasts.info('Applied in another tab', 'Re-run that tab to see the change.');
         return;
       }
-      await database.runQuery(this.statement ?? undefined, scope, {
-        transient: true,
-        keepOffset: true,
-      });
+      await database.runQuery(this.statement ?? undefined, scope, { transient: true, keepOffset: true });
     } catch (e) {
       toastError('Couldn’t run the statement', e);
       // keep the modal open so the user can fix the SQL and retry

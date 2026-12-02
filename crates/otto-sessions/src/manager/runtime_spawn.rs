@@ -194,7 +194,163 @@ fn apply_custom_provider_spec(
     true
 }
 
+/// One-shot snapshot of the `process_sandbox` setting for a single spawn,
+/// avoiding duplicate SQLite reads across cwd checks, CLI flag assembly, and
+/// `apply_sandbox_with`.
+pub(super) enum SandboxSetting {
+    Unsupported,
+    Loaded(Option<serde_json::Value>),
+    Error,
+}
+
+impl SandboxSetting {
+    pub(super) fn is_enabled(&self) -> bool {
+        match self {
+            Self::Loaded(Some(cfg)) => cfg.get("enabled").and_then(|v| v.as_bool()) == Some(true),
+            Self::Error => true,
+            Self::Unsupported | Self::Loaded(None) => false,
+        }
+    }
+
+    pub(super) fn decision(
+        &self,
+        kind: SessionKind,
+        provider: &str,
+    ) -> Option<otto_sandbox::NetworkPolicy> {
+        match self {
+            Self::Loaded(Some(cfg)) => sandbox_decision(cfg, kind, provider),
+            _ => None,
+        }
+    }
+}
+
+enum GitCommonDirLookup {
+    Found(std::path::PathBuf),
+    NotARepo,
+    Fallback,
+}
+
+/// Fast pure-Rust walk for `resolve_git_common_dir`: handles normal `.git/`
+/// dirs and linked worktree / submodule `.git` files (`gitdir:` + optional
+/// `commondir`) without spawning a `git` subprocess. Falls back to `git` only
+/// when git env vars, bare repos, or unusual `.git` files are encountered.
+fn resolve_git_common_dir_fast(cwd: &std::path::Path) -> GitCommonDirLookup {
+    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_COMMON_DIR").is_some() {
+        return GitCommonDirLookup::Fallback;
+    }
+    if !cwd.is_dir() {
+        return GitCommonDirLookup::NotARepo;
+    }
+    let mut dir = Some(cwd);
+    while let Some(cur) = dir {
+        let dot_git = cur.join(".git");
+        if let Ok(meta) = std::fs::metadata(&dot_git) {
+            if meta.is_dir() {
+                return GitCommonDirLookup::Found(
+                    std::fs::canonicalize(&dot_git).unwrap_or(dot_git),
+                );
+            }
+            if meta.is_file() {
+                let Ok(contents) = std::fs::read_to_string(&dot_git) else {
+                    return GitCommonDirLookup::Fallback;
+                };
+                let Some(raw) = contents.trim().strip_prefix("gitdir:").map(str::trim) else {
+                    return GitCommonDirLookup::Fallback;
+                };
+                if raw.is_empty() {
+                    return GitCommonDirLookup::Fallback;
+                }
+                let raw_path = std::path::Path::new(raw);
+                let gitdir = if raw_path.is_absolute() {
+                    raw_path.to_path_buf()
+                } else {
+                    cur.join(raw_path)
+                };
+                let commondir_file = gitdir.join("commondir");
+                if commondir_file.is_file() {
+                    let Ok(rel) = std::fs::read_to_string(&commondir_file) else {
+                        return GitCommonDirLookup::Fallback;
+                    };
+                    let rel = rel.trim();
+                    if rel.is_empty() {
+                        return GitCommonDirLookup::Fallback;
+                    }
+                    let rel_path = std::path::Path::new(rel);
+                    let common = if rel_path.is_absolute() {
+                        rel_path.to_path_buf()
+                    } else {
+                        gitdir.join(rel_path)
+                    };
+                    return GitCommonDirLookup::Found(
+                        std::fs::canonicalize(&common).unwrap_or(common),
+                    );
+                }
+                if gitdir.is_dir() {
+                    return GitCommonDirLookup::Found(
+                        std::fs::canonicalize(&gitdir).unwrap_or(gitdir),
+                    );
+                }
+                return GitCommonDirLookup::Fallback;
+            }
+            return GitCommonDirLookup::Fallback;
+        }
+        dir = cur.parent();
+    }
+    if cwd.join("HEAD").is_file() && cwd.join("objects").is_dir() {
+        return GitCommonDirLookup::Fallback;
+    }
+    GitCommonDirLookup::NotARepo
+}
+
+/// Resolve a repo's git **common dir** (absolute, canonicalized) for `cwd`, so
+/// the sandbox can grant write access to it. For a linked worktree this is the
+/// main repo's `.git` (which holds the objects + the worktree's gitdir), which
+/// lives OUTSIDE `cwd` — without it a sandboxed agent in a worktree couldn't
+/// commit. Best-effort: `None` when `cwd` isn't a git repo.
+pub(crate) async fn resolve_git_common_dir(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    match resolve_git_common_dir_fast(cwd) {
+        GitCommonDirLookup::Found(p) => return Some(p),
+        GitCommonDirLookup::NotARepo => return None,
+        GitCommonDirLookup::Fallback => {}
+    }
+    let out = otto_git_cmd::hardened_command()
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--git-common-dir"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        return None;
+    }
+    let p = std::path::Path::new(&s);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    };
+    Some(std::fs::canonicalize(&abs).unwrap_or(abs))
+}
+
 impl SessionManager {
+    pub(super) async fn load_process_sandbox(&self) -> SandboxSetting {
+        if !otto_sandbox::is_supported() {
+            return SandboxSetting::Unsupported;
+        }
+        let Some(sr) = &self.settings else {
+            return SandboxSetting::Loaded(None);
+        };
+        match sr.get("process_sandbox").await {
+            Ok(cfg) => SandboxSetting::Loaded(cfg),
+            Err(_) => SandboxSetting::Error,
+        }
+    }
+
     /// Prepare `spec` (the runtime driver's launch command) for spawning as
     /// agent session `session` in `ws`. `tail_args` go after the context
     /// hook's injected flags (e.g. `agent stdio` for `grok`). `session` is a synthetic, never
@@ -231,7 +387,13 @@ impl SessionManager {
             .await?;
         let network = self.networks.prepare(session).await?;
         let read_only = session.meta.get("read_only").and_then(|v| v.as_bool()) == Some(true);
-        let unconfined = !read_only && !self.process_sandbox_enabled().await;
+        let sandbox_cfg = if read_only {
+            None
+        } else {
+            Some(self.load_process_sandbox().await)
+        };
+        let unconfined =
+            !read_only && !sandbox_cfg.as_ref().is_some_and(SandboxSetting::is_enabled);
         self.check_session_cwd(ws, &session.cwd, unconfined)?;
         let _ = std::fs::create_dir_all(&session.cwd);
         let cli_family = self.cli_family(&session.provider);
@@ -335,7 +497,8 @@ impl SessionManager {
             spec.args = wrapped_args;
         }
         // Last, over the fully-built spec — as `create` does.
-        self.apply_sandbox(spec, session).await;
+        self.apply_sandbox_with(spec, session, sandbox_cfg.as_ref())
+            .await;
         Ok(protocol_mcp)
     }
 
@@ -539,5 +702,43 @@ mod persona_tests {
         let h = hook(false);
         let inj = context_injection(&h, &ws(), "/agents/a1", "codex", true);
         assert_eq!(inj.args, vec!["--workspace-only".to_string()]);
+    }
+
+    #[test]
+    fn fast_git_common_dir_handles_repo_worktree_and_non_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(matches!(
+            resolve_git_common_dir_fast(&plain),
+            GitCommonDirLookup::NotARepo
+        ));
+
+        let repo = dir.path().join("repo");
+        let dot_git = repo.join(".git");
+        let nested = repo.join("a/b");
+        std::fs::create_dir_all(&dot_git).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        let expected_common = std::fs::canonicalize(&dot_git).unwrap();
+        assert!(matches!(
+            resolve_git_common_dir_fast(&nested),
+            GitCommonDirLookup::Found(p) if p == expected_common
+        ));
+
+        let wt_gitdir = dot_git.join("worktrees/feat");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        let wt = dir.path().join("wt-feat");
+        let wt_sub = wt.join("src");
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        assert!(matches!(
+            resolve_git_common_dir_fast(&wt_sub),
+            GitCommonDirLookup::Found(p) if p == expected_common
+        ));
     }
 }

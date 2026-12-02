@@ -56,22 +56,39 @@ const ANALYSIS_BACKOFF: Duration = Duration::from_secs(15 * 60);
 const FIRST_ANALYSIS_AFTER: i64 = 3600;
 /// Attempts per OTLP POST before the flush gives up and re-queues its data.
 const SEND_ATTEMPTS: u32 = 3;
-/// Exporter batch flush_timeout + slack: how long a flush waits for the
-/// collector to write its last partial batch before it is stopped.
-const DRAIN_WAIT: Duration = Duration::from_secs(11);
+/// Fallback wait when a flush exported no countable records (batch
+/// `flush_timeout` is 1 s); flushes that accepted spans/logs/metrics exit
+/// `drain()` as soon as all exporter counters settle.
+const DRAIN_WAIT: Duration = Duration::from_secs(2);
 const DRAIN_DEADLINE: Duration = Duration::from_secs(25);
 /// Canceled futures still account for drained records. An unacknowledged
 /// request may have reached the collector, so this is not a claim of
 /// end-to-end loss.
+#[cfg(test)]
 struct PendingExport<'a> {
     discarded: &'a AtomicU64,
     count: u64,
     accepted: bool,
 }
+#[cfg(test)]
 impl Drop for PendingExport<'_> {
     fn drop(&mut self) {
         if !self.accepted {
             self.discarded.fetch_add(self.count, Ordering::Relaxed);
+        }
+    }
+}
+/// Log payloads drained from `pending_logs` for one batched OTLP POST. On drop
+/// (send error or config-change cancellation), unsent entries are requeued if
+/// still enabled, or dropped + counted on opt-out/shutdown.
+struct PendingLogs<'a> {
+    service: &'a TelemetryService,
+    logs: Vec<Value>,
+}
+impl Drop for PendingLogs<'_> {
+    fn drop(&mut self) {
+        if !self.logs.is_empty() {
+            self.service.requeue_logs(std::mem::take(&mut self.logs));
         }
     }
 }
@@ -169,9 +186,36 @@ fn settle(stats: Option<collector::ExporterStats>, accepted: u64) -> Settlement 
         },
     }
 }
-/// Whether a drain may stop: nothing queued and every accepted span settled.
+/// Counts of records accepted by the collector during a single flush across
+/// all three OTLP signals, used to exit `drain()` as soon as they settle.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ExportedCounts {
+    spans: u64,
+    logs: u64,
+    metric_points: u64,
+}
+impl ExportedCounts {
+    fn total(self) -> u64 {
+        self.spans + self.logs + self.metric_points
+    }
+}
+/// Whether a drain may stop: nothing queued and every accepted span, log
+/// record, and metric point has either been sent or failed.
+fn all_drained(stats: &collector::ExporterStats, exported: ExportedCounts) -> bool {
+    stats.queue_size == 0
+        && stats.sent_spans + stats.failed_spans >= exported.spans
+        && stats.sent_logs + stats.failed_logs >= exported.logs
+        && stats.sent_metrics + stats.failed_metrics >= exported.metric_points
+}
+#[cfg(test)]
 fn drained(stats: &collector::ExporterStats, accepted: u64) -> bool {
-    stats.queue_size == 0 && stats.sent_spans + stats.failed_spans >= accepted
+    all_drained(
+        stats,
+        ExportedCounts {
+            spans: accepted,
+            ..Default::default()
+        },
+    )
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Persisted {
@@ -213,7 +257,9 @@ pub struct TelemetryService {
     pending_logs: Mutex<VecDeque<Value>>,
     last_flush: Mutex<Option<Instant>>,
     last_flush_at: Mutex<Option<i64>>,
+    has_flushed: AtomicBool,
     flush_requested: AtomicBool,
+    flush_notify: Notify,
     collector_failed: AtomicU64,
     collector_queue: AtomicU64,
     /// Set once an orphan recovery succeeded (at start, or by the first
@@ -283,7 +329,9 @@ impl TelemetryService {
             pending_logs: Mutex::new(VecDeque::new()),
             last_flush: Mutex::new(None),
             last_flush_at: Mutex::new(None),
+            has_flushed: AtomicBool::new(false),
             flush_requested: AtomicBool::new(false),
+            flush_notify: Notify::new(),
             collector_failed: AtomicU64::new(0),
             collector_queue: AtomicU64::new(0),
             orphans_recovered: AtomicBool::new(recovery_error.is_none()),
@@ -414,9 +462,10 @@ impl TelemetryService {
         self.points.lock().unwrap().clear();
         self.pending_logs.lock().unwrap().clear();
     }
-    /// Ask the worker to flush on its next tick, waking ClickHouse if needed.
+    /// Ask the worker to flush promptly, waking ClickHouse if needed.
     pub fn request_flush(&self) {
         self.flush_requested.store(true, Ordering::SeqCst);
+        self.flush_notify.notify_one();
     }
     /// A telemetry READ (which queries, so wakes ClickHouse anyway) pulls the
     /// buffered data forward, so the view catches up within seconds instead
@@ -434,17 +483,40 @@ impl TelemetryService {
         }
     }
     fn push_log(&self, body: Value) {
-        let mut logs = self.pending_logs.lock().unwrap();
-        if logs.len() >= LOG_LIMIT {
-            logs.pop_front();
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut logs = self.pending_logs.lock().unwrap();
+            if logs.len() >= LOG_LIMIT {
+                logs.pop_front();
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            logs.push_back(body);
         }
-        logs.push_back(body);
+        if !self.has_flushed.load(Ordering::Relaxed) {
+            self.flush_notify.notify_one();
+        }
+    }
+    /// Put unsent log payloads back at the front on a failed/canceled flush.
+    fn requeue_logs(&self, logs: Vec<Value>) {
+        let mut pending = self.pending_logs.lock().unwrap();
+        if !self.enabled() {
+            self.dropped.fetch_add(logs.len() as u64, Ordering::Relaxed);
+            return;
+        }
+        for body in logs.into_iter().rev() {
+            if pending.len() >= LOG_LIMIT {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            pending.push_front(body);
+        }
     }
     /// Keep the per-minute maximum of each resource gauge (what the
     /// `resource_minutes` rollup stores), bounded by [`POINT_LIMIT`].
     fn buffer_point(&self, point: &ResourcePoint) {
         merge_point(&mut self.points.lock().unwrap(), point, &self.dropped);
+        if !self.has_flushed.load(Ordering::Relaxed) {
+            self.flush_notify.notify_one();
+        }
     }
     /// Put spans that a failed flush could not deliver back at the front.
     fn requeue(&self, spans: Vec<SpanRecord>) {
@@ -470,16 +542,49 @@ impl TelemetryService {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let mut queue = self.queue.lock().unwrap();
-        if !self.enabled() {
-            return false;
+        let notify = {
+            let mut queue = self.queue.lock().unwrap();
+            if !self.enabled() {
+                return false;
+            }
+            if queue.len() == QUEUE_LIMIT {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            queue.push_back(span);
+            queue.len() >= QUEUE_LIMIT / 2 || !self.has_flushed.load(Ordering::Relaxed)
+        };
+        if notify {
+            self.flush_notify.notify_one();
         }
-        if queue.len() == QUEUE_LIMIT {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        queue.push_back(span);
         true
+    }
+    /// Enqueue spans already validated by the caller (e.g. `validate_ui_batch`),
+    /// acquiring the queue lock once for the whole batch.
+    pub fn record_validated_batch(&self, spans: Vec<SpanRecord>) -> usize {
+        if !self.enabled() || spans.is_empty() {
+            return 0;
+        }
+        let (accepted, notify) = {
+            let mut queue = self.queue.lock().unwrap();
+            if !self.enabled() {
+                return 0;
+            }
+            let room = QUEUE_LIMIT.saturating_sub(queue.len());
+            let take = spans.len().min(room);
+            let dropped = spans.len() - take;
+            if dropped > 0 {
+                self.dropped.fetch_add(dropped as u64, Ordering::Relaxed);
+            }
+            queue.extend(spans.into_iter().take(take));
+            let notify = take > 0
+                && (queue.len() >= QUEUE_LIMIT / 2 || !self.has_flushed.load(Ordering::Relaxed));
+            (take, notify)
+        };
+        if notify {
+            self.flush_notify.notify_one();
+        }
+        accepted
     }
     /// Open the ingestion gate without starting a collector (tests in
     /// dependent crates; never downloads or spawns anything).
@@ -584,7 +689,6 @@ impl TelemetryService {
     /// Navigations per module and device class over the last `days` (1–30),
     /// from the daily roll-up; empty before telemetry ever ran.
     pub async fn navigation(&self, days: u32) -> Result<Vec<NavigationCount>> {
-        self.refresh_on_read();
         let exists = self.usage.query_rows("SELECT count() n FROM system.tables WHERE database='otto_telemetry' AND name='navigation_days'").await;
         if !exists.is_ok_and(|rows| rows.first().is_some_and(|row| number(row, "n") > 0.0)) {
             return Ok(Vec::new());
@@ -633,21 +737,29 @@ impl TelemetryService {
         let operations = self.operation_query(&schema::slow_operations(&c)).await?;
         // Self time is best effort: without it ranking falls back to the
         // inclusive total (still collapsing candidates that share a trace).
-        let self_ms = self
-            .usage
-            .query_rows(&schema::self_times(&c))
-            .await
-            .map(|rows| {
-                rows.iter()
-                    .map(|r| {
-                        (
-                            (string(r, "component"), string(r, "name")),
-                            number(r, "self_ms"),
-                        )
+        let self_ms = if operations.is_empty() {
+            Default::default()
+        } else {
+            let names: Vec<&str> = operations.iter().map(|op| op.name.as_str()).collect();
+            match schema::self_times(&c, &names) {
+                Some(sql) => self
+                    .usage
+                    .query_rows(&sql)
+                    .await
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|r| {
+                                (
+                                    (string(r, "component"), string(r, "name")),
+                                    number(r, "self_ms"),
+                                )
+                            })
+                            .collect()
                     })
-                    .collect()
-            })
-            .unwrap_or_default();
+                    .unwrap_or_default(),
+                None => Default::default(),
+            }
+        };
         let mut suggestions = analysis::rank(&operations, &self_ms, &c, now);
         let spike_rows=self.usage.query_rows(&format!("SELECT process,countMerge(calls) count,maxMerge(cpu) cpu,maxMerge(rss) rss FROM otto_telemetry.spike_minutes WHERE minute>=now()-INTERVAL {} HOUR GROUP BY process LIMIT 8 SETTINGS max_execution_time=5,max_memory_usage=67108864",c.analysis_window_hours.min(c.logs_days*24))).await?;
         for row in spike_rows {
@@ -867,9 +979,50 @@ impl TelemetryService {
                     }
                 }
             }
-            tokio::select! {_=self.changed.notified()=>{},_=tokio::time::sleep(Duration::from_secs(1))=>{}}
+            let sleep_for = self.next_wakeup().await;
+            tokio::select! {
+                _ = self.changed.notified() => {},
+                _ = self.flush_notify.notified() => {},
+                _ = tokio::time::sleep(sleep_for) => {},
+            }
         }
         self.runtime.lock().await.stop().await;
+    }
+    /// Compute the next deadline `run()` needs to wake for (scheduled flush,
+    /// backoff expiry, defer limit, or scheduled analysis), avoiding a 1 s poll.
+    async fn next_wakeup(&self) -> Duration {
+        let now = Instant::now();
+        let mut wait = FLUSH_INTERVAL;
+        let (next_start, analysis_retry) = {
+            let rt = self.runtime.lock().await;
+            (rt.next_start, rt.analysis_retry)
+        };
+        if let Some(when) = next_start {
+            if when > now {
+                wait = wait.min(when.saturating_duration_since(now));
+            }
+        }
+        if let Some(last) = *self.last_flush.lock().unwrap() {
+            let flush_at = last + FLUSH_INTERVAL;
+            if flush_at > now {
+                wait = wait.min(flush_at.saturating_duration_since(now));
+            } else {
+                let defer_at = last + MAX_DEFER;
+                if defer_at > now {
+                    wait = wait.min(defer_at.saturating_duration_since(now));
+                }
+            }
+        }
+        let c = self.config();
+        let analysis_secs = (self.next_analysis_at(&c) - now_seconds()).max(0) as u64;
+        let analysis_wait = match analysis_retry {
+            Some(when) if when > now => when.saturating_duration_since(now),
+            _ => Duration::from_secs(analysis_secs),
+        };
+        if !analysis_wait.is_zero() {
+            wait = wait.min(analysis_wait);
+        }
+        wait.max(Duration::from_millis(100))
     }
     #[cfg(test)]
     pub(crate) fn set_flush_backoff(&self, backoff: Duration) {
@@ -919,15 +1072,36 @@ impl TelemetryService {
                 continue;
             }
             let _ = self.sample().await;
-            #[cfg(not(test))]
-            const SAMPLE_TICK: Duration = Duration::from_secs(1);
-            #[cfg(test)]
-            const SAMPLE_TICK: Duration = Duration::from_millis(50);
+            let sleep_for = self.next_sample_delay();
             tokio::select! {
                 _ = self.sampling_changed.notified() => {},
-                _ = tokio::time::sleep(SAMPLE_TICK) => {},
+                _ = tokio::time::sleep(sleep_for) => {},
             }
         }
+    }
+    fn sample_gap(c: &TelemetryConfig) -> Duration {
+        #[cfg(not(test))]
+        {
+            Duration::from_secs(c.sample_interval_secs.into())
+        }
+        #[cfg(test)]
+        {
+            Duration::from_millis(u64::from(c.sample_interval_secs) * 100)
+        }
+    }
+    fn next_sample_delay(&self) -> Duration {
+        let gap = Self::sample_gap(&self.config());
+        let remaining = self
+            .last_sample
+            .lock()
+            .unwrap()
+            .map(|last| gap.saturating_sub(last.elapsed()))
+            .unwrap_or(gap);
+        #[cfg(not(test))]
+        let floor = Duration::from_millis(100);
+        #[cfg(test)]
+        let floor = Duration::from_millis(20);
+        remaining.max(floor)
     }
     /// Sample process resources into the per-minute buffer. Never touches
     /// ClickHouse: a parked engine has no pid and is simply not sampled.
@@ -939,10 +1113,7 @@ impl TelemetryService {
                 return Ok(());
             }
             let mut last = self.last_sample.lock().unwrap();
-            #[cfg(not(test))]
-            let min_gap = Duration::from_secs(c.sample_interval_secs.into());
-            #[cfg(test)]
-            let min_gap = Duration::from_millis(u64::from(c.sample_interval_secs) * 100);
+            let min_gap = Self::sample_gap(&c);
             if last.is_some_and(|last| last.elapsed() < min_gap) {
                 return Ok(());
             }
@@ -1009,16 +1180,6 @@ impl TelemetryService {
         self.flush_requested.store(false, Ordering::SeqCst);
         let revision = self.revision.load(Ordering::SeqCst);
         self.ensure_private_dir().await?;
-        let recover = !self.orphans_recovered.load(Ordering::Relaxed);
-        let mut collector = collector::Collector::start(
-            &self.dir,
-            &lease.endpoint,
-            c,
-            recover,
-            self.collector_process.clone(),
-        )
-        .await?;
-        self.orphans_recovered.store(true, Ordering::Relaxed);
         let fresh = self
             .runtime
             .lock()
@@ -1026,28 +1187,40 @@ impl TelemetryService {
             .schema
             .as_ref()
             .is_some_and(|(old, rev)| Arc::ptr_eq(old, &ch) && *rev == revision);
-        // Spans the collector ACCEPTED this run. They count as exported only
+        let recover = !self.orphans_recovered.load(Ordering::Relaxed);
+        let mut collector = collector::Collector::start(
+            &self.dir,
+            &lease.endpoint,
+            c,
+            recover,
+            !fresh,
+            self.collector_process.clone(),
+        )
+        .await?;
+        self.orphans_recovered.store(true, Ordering::Relaxed);
+        // Records the collector ACCEPTED this run. Spans count as exported only
         // once the drain confirms the collector wrote them (S9-03).
-        let mut accepted = 0u64;
+        let mut exported = ExportedCounts::default();
         let result = async {
             if !fresh {
                 schema::ensure(&ch, c).await?;
                 self.runtime.lock().await.schema = Some((ch.clone(), revision));
             }
-            self.export(&collector.endpoint, &mut accepted).await?;
+            self.export(&collector.endpoint, &mut exported).await?;
             Ok::<_, anyhow::Error>(())
         }
         .await;
-        let stats = self.drain(&mut collector, accepted).await;
+        let stats = self.drain(&mut collector, exported).await;
         collector.stop().await;
         drop(lease);
-        let settled = settle(stats, accepted);
+        let settled = settle(stats, exported.spans);
         self.exported.fetch_add(settled.exported, Ordering::Relaxed);
         self.collector_failed
             .fetch_add(settled.failed, Ordering::Relaxed);
         result?;
         *self.last_flush.lock().unwrap() = Some(Instant::now());
         *self.last_flush_at.lock().unwrap() = Some(now_seconds());
+        self.has_flushed.store(true, Ordering::Relaxed);
         self.ready.store(settled.error.is_none(), Ordering::Relaxed);
         match settled.error {
             // A clean, confirmed run clears an earlier error; a partial one
@@ -1059,7 +1232,7 @@ impl TelemetryService {
     }
     /// Hand every buffered signal to the collector. Undelivered data is put
     /// back so the next flush retries it.
-    async fn export(&self, endpoint: &str, accepted: &mut u64) -> Result<()> {
+    async fn export(&self, endpoint: &str, exported: &mut ExportedCounts) -> Result<()> {
         loop {
             let spans: Vec<_> = {
                 let mut queue = self.queue.lock().unwrap();
@@ -1076,12 +1249,17 @@ impl TelemetryService {
             self.send_retry(endpoint, "traces", otlp::traces(&pending.spans))
                 .await?;
             let delivered = std::mem::take(&mut pending.spans);
-            *accepted += delivered.len() as u64;
-            if delivered.iter().any(|s| s.status == "error") {
+            exported.spans += delivered.len() as u64;
+            let error_count = delivered.iter().filter(|s| s.status == "error").count() as u64;
+            if error_count > 0 {
                 // The spans are delivered; a lost error-log copy is not retried.
-                let _ = self
+                if self
                     .send_retry(endpoint, "logs", otlp::errors(&delivered))
-                    .await;
+                    .await
+                    .is_ok()
+                {
+                    exported.logs += error_count;
+                }
             }
         }
         // Points not yet acknowledged go back on failure AND on cancellation
@@ -1097,50 +1275,62 @@ impl TelemetryService {
         };
         while points.sent < points.points.len() {
             let end = (points.sent + 1024).min(points.points.len());
-            let body = otlp::metrics(&points.points[points.sent..end]);
-            self.send_retry(endpoint, "metrics", body).await?;
+            let slice = &points.points[points.sent..end];
+            let data_points: u64 = slice
+                .iter()
+                .map(|p| {
+                    u64::from(p.cpu_percent.is_some())
+                        + u64::from(p.rss_mb.is_some())
+                        + u64::from(p.host_load.is_some())
+                })
+                .sum();
+            if data_points > 0 {
+                let body = otlp::metrics(slice);
+                self.send_retry(endpoint, "metrics", body).await?;
+                exported.metric_points += data_points;
+            }
             points.sent = end;
         }
-        loop {
-            let Some(body) = self.pending_logs.lock().unwrap().pop_front() else {
-                break;
+        let logs: Vec<_> = self.pending_logs.lock().unwrap().drain(..).collect();
+        if !logs.is_empty() {
+            let mut pending = PendingLogs {
+                service: self,
+                logs,
             };
-            // A popped record lost to cancellation is counted, like a span.
-            let mut pending = PendingExport {
-                discarded: &self.dropped,
-                count: 1,
-                accepted: false,
-            };
-            if let Err(error) = self.send_retry(endpoint, "logs", body.clone()).await {
-                self.pending_logs.lock().unwrap().push_front(body);
-                pending.accepted = true;
-                return Err(error);
+            let (body, log_count) = otlp::batch_logs(&pending.logs);
+            if log_count > 0 {
+                self.send_retry(endpoint, "logs", body).await?;
+                exported.logs += log_count;
             }
-            pending.accepted = true;
+            pending.logs.clear();
         }
         Ok(())
     }
-    /// Wait for the exporter queues to empty, the last partial batch to be
-    /// written and every `accepted` span to be settled (sent or failed —
-    /// S9-307: an empty queue alone does not cover a batch mid-retry), then
-    /// return the run's exporter counters (if exposed).
+    /// Wait for the exporter queues to empty and every accepted span, log
+    /// record, and metric point to settle (sent or failed — S9-307), exiting
+    /// immediately once settled instead of waiting a fixed timer.
     async fn drain(
         &self,
         collector: &mut collector::Collector,
-        accepted: u64,
+        exported: ExportedCounts,
     ) -> Option<collector::ExporterStats> {
         let started = Instant::now();
         let mut last = None;
+        let has_exported = exported.total() > 0;
         while started.elapsed() < DRAIN_DEADLINE && collector.alive() {
             last = collector.exporter_stats(&self.http).await.or(last);
             if let Some(stats) = last {
                 self.collector_queue
                     .store(stats.queue_size, Ordering::Relaxed);
-                if drained(&stats, accepted) && started.elapsed() >= DRAIN_WAIT {
+                if all_drained(&stats, exported)
+                    && (has_exported || started.elapsed() >= DRAIN_WAIT)
+                {
                     break;
                 }
+            } else if !has_exported && started.elapsed() >= DRAIN_WAIT {
+                break;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
         last
     }

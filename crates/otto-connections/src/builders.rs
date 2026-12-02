@@ -595,7 +595,8 @@ mod tests {
                 "2222",
                 "-o",
                 "ProxyCommand=ssh -i '/home/me/.ssh/id_ed25519' -o IdentitiesOnly=yes \
-                 -o BatchMode=yes -o StrictHostKeyChecking=accept-new -W %h:%p -- \
+                 -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
+                 -o GSSAPIAuthentication=no -o ControlMaster=no -o ControlPath=none -W %h:%p -- \
                  'bastion.example.com'",
                 "--",
                 "deploy@db.example.com"

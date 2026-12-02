@@ -29,7 +29,7 @@ pub mod sql;
 /// safety net so a snapshot self-heals even if a refresh is missed — matching
 /// "cached for the connection until it is refreshed" while never serving
 /// arbitrarily stale schema.
-pub const COMPLETION_TTL: Duration = Duration::from_secs(300);
+pub const COMPLETION_TTL: Duration = Duration::from_secs(900);
 
 /// How long a FAILED snapshot build (unreachable server, no
 /// `information_schema` access, a timeout) is remembered as an empty snapshot.

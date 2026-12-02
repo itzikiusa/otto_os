@@ -74,6 +74,7 @@ fn untimed(route: &str, headers: &axum::http::HeaderMap) -> bool {
     ];
     route.contains("/telemetry/")
         || route.ends_with("/health")
+        || route == "/api/v1/ingest/claude"
         || LONG_POLLS.contains(&route)
         || route.contains("/ws/")
         || headers
@@ -161,22 +162,25 @@ pub async fn middleware(
         name.truncate(78);
         name.push_str(&format!(".{:016x}", hash.finish()));
     }
-    let mut span = SpanRecord::new(name, component, 0.0);
-    span.kind = "server".into();
-    if let Some((trace, parent)) = req
+    let mut span = if let Some((trace, parent)) = req
         .headers()
         .get("traceparent")
         .and_then(|v| v.to_str().ok())
         .and_then(parent)
     {
-        span.trace_id = trace;
-        span.parent_span_id = Some(parent);
-    }
+        SpanRecord::child(name, component, trace, parent)
+    } else {
+        SpanRecord::new(name, component, 0.0)
+    };
+    span.kind = "server".into();
     span.attributes
         .insert("http.request.method".into(), req.method().as_str().into());
     span.attributes
         .insert("http.route".into(), route.clone().into());
     let traceparent = format!("00-{}-{}-01", span.trace_id, span.span_id);
+    let trace_id = span.trace_id.clone();
+    let span_id = span.span_id.clone();
+    let span_component = span.component.clone();
     // A client that disconnects drops this future mid-request; the guard
     // still records the span (status `cancelled`, 499) so aborted slow
     // requests are not invisible in the latency data.
@@ -188,9 +192,10 @@ pub async fn middleware(
         started: Instant::now(),
         untimed,
     };
-    let parent = guard.span.clone().expect("span present until finish");
     let sink: Arc<dyn otto_telemetry::SpanSink> = service.clone();
-    let mut response = otto_telemetry::context::scope(sink, &parent, next.run(req)).await;
+    let mut response =
+        otto_telemetry::context::scope_with(sink, trace_id, span_id, span_component, next.run(req))
+            .await;
     guard.finish(response.status().as_u16());
     if let Ok(value) = traceparent.parse() {
         response.headers_mut().insert("traceparent", value);
@@ -225,7 +230,8 @@ impl RequestSpan {
         span.duration_ms = self.started.elapsed().as_secs_f64() * 1000.0;
         span.status = match status {
             499 => "cancelled",
-            s if s < 400 => "ok",
+            500..=599 => "error",
+            s if s < 500 => "ok",
             _ => "error",
         }
         .into();
@@ -284,6 +290,20 @@ mod tests {
         };
         done.finish(200);
         drop(done);
+        let mut not_found = RequestSpan {
+            service: Arc::clone(&service),
+            span: Some(SpanRecord::new("http.get.repos", "git", 0.0)),
+            started: Instant::now(),
+            untimed: UntimedMark::default(),
+        };
+        not_found.finish(404);
+        let mut failed = RequestSpan {
+            service: Arc::clone(&service),
+            span: Some(SpanRecord::new("http.get.repos", "git", 0.0)),
+            started: Instant::now(),
+            untimed: UntimedMark::default(),
+        };
+        failed.finish(500);
         // S9-304: a marked long-poll (MCP `wait_session`) records nothing,
         // whether it completes or the client gives up mid-wait.
         for completes in [true, false] {
@@ -312,9 +332,11 @@ mod tests {
             statuses,
             [
                 ("cancelled".to_string(), serde_json::json!(499)),
-                ("ok".to_string(), serde_json::json!(200))
+                ("ok".to_string(), serde_json::json!(200)),
+                ("ok".to_string(), serde_json::json!(404)),
+                ("error".to_string(), serde_json::json!(500)),
             ],
-            "abort recorded once, completed request recorded once"
+            "abort, 2xx/4xx and 5xx follow OTel server conventions"
         );
         service.shutdown().await;
         usage.shutdown().await;
@@ -329,6 +351,7 @@ mod tests {
         ));
         assert!(untimed("/api/v1/ws/events", &none));
         assert!(untimed("/api/v1/telemetry/overview", &none));
+        assert!(untimed("/api/v1/ingest/claude", &none));
         assert!(untimed("/health", &none));
         let mut upgrade = axum::http::HeaderMap::new();
         upgrade.insert(axum::http::header::UPGRADE, "websocket".parse().unwrap());

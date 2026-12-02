@@ -268,6 +268,32 @@ pub(super) fn search_external_rust_crates(
     readonly_roots: &[PathBuf],
     is_root_user: bool,
 ) -> Vec<IdeReferenceLocation> {
+    search_external_rust_crates_with_opts(
+        crate_hint,
+        symbol,
+        readonly_roots,
+        is_root_user,
+        true,
+        16,
+    )
+}
+
+/// Resolve external Rust `std`/`core`/`alloc` or `.cargo/registry` crate symbol definitions,
+/// optionally skipping the unqualified full-tree `std`/`core`/`alloc` walk (used by hover
+/// fallback to avoid scanning thousands of stdlib files on every unknown identifier).
+#[allow(clippy::disallowed_methods)]
+pub(super) fn search_external_rust_crates_with_opts(
+    crate_hint: Option<&str>,
+    symbol: &str,
+    readonly_roots: &[PathBuf],
+    is_root_user: bool,
+    allow_unqualified_std_walk: bool,
+    max_results: usize,
+) -> Vec<IdeReferenceLocation> {
+    if !allow_unqualified_std_walk && crate_hint.is_none() {
+        return Vec::new();
+    }
+    let cap = max_results.clamp(1, 16);
     let mut search_dirs = Vec::new();
     for rr in readonly_roots {
         let s = rr.to_string_lossy();
@@ -326,9 +352,10 @@ pub(super) fn search_external_rust_crates(
             is_root_user,
             0,
             4,
+            cap,
             &mut out,
         );
-        if out.len() >= 16 {
+        if out.len() >= cap {
             break;
         }
     }
@@ -365,9 +392,10 @@ fn scan_dir_for_defs(
     is_root_user: bool,
     depth: usize,
     max_depth: usize,
+    max_results: usize,
     out: &mut Vec<IdeReferenceLocation>,
 ) {
-    if depth > max_depth || out.len() >= 16 {
+    if depth > max_depth || out.len() >= max_results {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -385,6 +413,7 @@ fn scan_dir_for_defs(
                 is_root_user,
                 depth + 1,
                 max_depth,
+                max_results,
                 out,
             );
         } else if p.extension().and_then(|e| e.to_str()) == Some(ext) {
@@ -397,7 +426,7 @@ fn scan_dir_for_defs(
                 }
             }
         }
-        if out.len() >= 16 {
+        if out.len() >= max_results {
             return;
         }
     }

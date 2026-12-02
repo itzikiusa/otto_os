@@ -1773,6 +1773,8 @@
     return { target: { sessionId, cwd: session?.cwd, workspaceId: session?.workspace_id }, allowed: !shareToken && !socketFactory && session?.kind === 'agent' };
   }
   let hoveredLink: TerminalLink | null = null; // the right-click target (onLinkMenu)
+  let hoverProbeTimer: ReturnType<typeof setTimeout> | null = null;
+  const cancelHoverProbe = () => { if (hoverProbeTimer !== null) { clearTimeout(hoverProbeTimer); hoverProbeTimer = null; } };
   function activateLink(event: MouseEvent, link: TerminalLink): void {
     event.preventDefault();
     if (event.button !== 0) return; // ⌃-click opens a URL; a file link leaves it to its menu (onLinkMenu)
@@ -1795,8 +1797,8 @@
           range: hit.range,
           decorations: { pointerCursor: true, underline: true },
           activate: (event: MouseEvent) => activateLink(event, hit),
-          hover: () => { hoveredLink = hit; if (hit.path) hoverPathLink(hit, context.target, title => { if (hoveredLink === hit) term?.element?.setAttribute('title', title); }); else term?.element?.setAttribute('title', hit.text); },
-          leave: () => { hoveredLink = null; term?.element?.removeAttribute('title'); },
+          hover: () => { hoveredLink = hit; cancelHoverProbe(); if (hit.path) { term?.element?.setAttribute('title', hit.path); hoverProbeTimer = setTimeout(() => { hoverProbeTimer = null; if (hoveredLink === hit) hoverPathLink(hit, context.target, title => { if (hoveredLink === hit) term?.element?.setAttribute('title', title); }); }, 200); } else term?.element?.setAttribute('title', hit.text); },
+          leave: () => { cancelHoverProbe(); hoveredLink = null; term?.element?.removeAttribute('title'); },
         })));
       },
     };
@@ -2170,33 +2172,21 @@
       keyContext.openFind = openFind;
     }
     termBindings = () => {
-      linkProvider.dispose();
-      t.attachCustomKeyEventHandler(() => true);
+      cancelHoverProbe(); linkProvider.dispose(); t.attachCustomKeyEventHandler(() => true);
       for (const sub of subs) sub.dispose();
-      textarea?.removeEventListener('compositionstart', onCompStart);
-      textarea?.removeEventListener('compositionend', onCompEnd);
-      textarea?.removeEventListener('focus', onTermFocus);
-      textarea?.removeEventListener('blur', onTermBlur);
+      textarea?.removeEventListener('compositionstart', onCompStart); textarea?.removeEventListener('compositionend', onCompEnd);
+      textarea?.removeEventListener('focus', onTermFocus); textarea?.removeEventListener('blur', onTermBlur);
     };
   }
 
-  function unbindTerm(): void {
-    termBindings?.();
-    termBindings = null;
-  }
+  function unbindTerm(): void { termBindings?.(); termBindings = null; }
 
   /** Close the socket and dispose the xterm (the non-parking teardown). */
   function disposeEngine(): void {
-    writes.dropQueued();
-    closedByUs = true;
-    sock?.close();
-    sock = null;
-    dropWebgl();
-    touchGesture.cancel();
-    term?.dispose();
-    term = null;
-    fit = null;
-    search = null;
+    cancelHoverProbe(); writes.dropQueued(); closedByUs = true;
+    sock?.close(); sock = null;
+    dropWebgl(); touchGesture.cancel();
+    term?.dispose(); term = fit = search = null;
   }
 
   /** Worth parking: a settled, live, attached stream (its first snapshot

@@ -12,7 +12,9 @@ use crate::target::ResolvedTarget;
 use crate::types::{IdeReferencesReq, IdeReferencesResp};
 use crate::IdeCtx;
 
-use super::navigation_ext::{resolve_external_java_definition, search_external_rust_crates};
+use super::navigation_ext::{
+    resolve_external_java_definition, search_external_rust_crates_with_opts,
+};
 use super::navigation_go_recv::{
     classify_go_same_pkg_receiver, extract_go_selector_chain, is_chained_selector_on_line,
     passes_go_recv_filter, read_sibling_go_sources, GoRecvFilter,
@@ -83,26 +85,35 @@ pub async fn goto_definition(
     user: &User,
     req: IdeReferencesReq,
 ) -> Result<IdeReferencesResp> {
-    goto_definition_upto(ctx, user, req, 32).await
+    goto_definition_upto(ctx, user, req, 32, None, false).await
 }
 
 /// [`goto_definition`] that stops reading workspace candidates once it holds
-/// `max_locations` (hover shows only the first one).
+/// `max_locations` (hover shows only the first one). When `pre_resolved` is
+/// provided (e.g. from `hover`), skips redundant `targets.resolve` and path checks.
 pub(super) async fn goto_definition_upto(
     ctx: &dyn IdeCtx,
     user: &User,
     mut req: IdeReferencesReq,
     max_locations: usize,
+    pre_resolved: Option<ResolvedTarget>,
+    hover_fallback: bool,
 ) -> Result<IdeReferencesResp> {
     req.target.absorb_project_folders(&req.project_folders);
-    let resolved = ctx.ide().targets.resolve(ctx, user, &req.target).await?;
-    if !req.path.trim().is_empty() {
-        let _ = ctx
-            .ide()
-            .targets
-            .resolve_readable_or_prospective_path(&resolved, &req.path)
-            .await?;
-    }
+    let resolved = match pre_resolved {
+        Some(resolved) => resolved,
+        None => {
+            let resolved = ctx.ide().targets.resolve(ctx, user, &req.target).await?;
+            if !req.path.trim().is_empty() {
+                let _ = ctx
+                    .ide()
+                    .targets
+                    .resolve_readable_or_prospective_path(&resolved, &req.path)
+                    .await?;
+            }
+            resolved
+        }
+    };
     let col = req.effective_column().max(1);
     let content = match req.content.clone() {
         Some(c) => c,
@@ -399,8 +410,17 @@ pub(super) async fn goto_definition_upto(
             let qual_c = qualifier.clone();
             let root_c = root.clone();
             let ro_c = readonly_roots.clone();
+            let allow_unqualified_rust_std = !hover_fallback;
+            let rust_max_results = max_locations.clamp(1, 16);
             if let Ok(found) = tokio::task::spawn_blocking(move || match lang_c.as_str() {
-                "rust" => search_external_rust_crates(qual_c.as_deref(), &sym_c, &ro_c, is_root),
+                "rust" => search_external_rust_crates_with_opts(
+                    qual_c.as_deref(),
+                    &sym_c,
+                    &ro_c,
+                    is_root,
+                    allow_unqualified_rust_std,
+                    rust_max_results,
+                ),
                 "java" | "kotlin" => resolve_external_java_definition(
                     &content_c,
                     &sym_c,

@@ -174,10 +174,6 @@ pub async fn ingest(
     if !svc.enabled() {
         return Ok(Json(serde_json::json!({"accepted":0})));
     }
-    let accepted = batch
-        .spans
-        .into_iter()
-        .map(|span| usize::from(svc.record(span)))
-        .sum::<usize>();
+    let accepted = svc.record_validated_batch(batch.spans);
     Ok(Json(serde_json::json!({"accepted":accepted})))
 }

@@ -1,5 +1,6 @@
 //! `POST /ide/fs/watch` — the live project-tree lease (`crate::fs_watch`).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -8,7 +9,6 @@ use otto_core::auth::AuthUser;
 use serde::{Deserialize, Serialize};
 
 use super::ApiResult;
-use crate::target::ResolvedTarget;
 use crate::types::IdeTargetSpec;
 use crate::IdeCtx;
 
@@ -37,19 +37,30 @@ pub(super) async fn fs_watch(
     let Some(events) = ctx.events().cloned() else {
         return Ok(Json(IdeFsWatchResp { watched: vec![] }));
     };
-    // Each root goes through the same authorization as listing it; one the
-    // caller may not read is simply not watched.
-    let mut roots = Vec::new();
+    // Each root goes through lightweight local authorization + canonicalization
+    // (skipping unused SDK/go.work discovery); roots the caller may not read are not watched.
+    let mut authorized_roots = Vec::with_capacity(req.roots.len());
     for root in &req.roots {
         let spec = IdeTargetSpec::local(root);
-        if let Ok(ResolvedTarget::Local { root: path, .. }) =
-            ctx.ide().targets.resolve(&ctx, &user, &spec).await
+        if spec.validate().is_ok()
+            && ctx
+                .authorize_local_target(&user, &spec, false)
+                .await
+                .is_ok()
         {
-            roots.push((root.clone(), path));
+            authorized_roots.push(root.clone());
         }
     }
+    let is_root = otto_core::auth::root_authority(&user);
     let ide = ctx.ide().clone();
     let watched = tokio::task::spawn_blocking(move || {
+        let roots: Vec<(String, PathBuf)> = authorized_roots
+            .into_iter()
+            .filter_map(|raw| {
+                let canon = crate::target::canonicalize_local_root_dir(&raw, is_root).ok()?;
+                Some((raw, canon))
+            })
+            .collect();
         ide.fs_watch
             .set_lease(&user.id, &req.client_id, roots, &req.dirs, events)
     })

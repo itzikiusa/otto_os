@@ -471,6 +471,17 @@ export function shouldAutoFoldImportRange(range: { from: number; to: number }, s
   return Math.min(sel.anchor, sel.head) === 0 && Math.max(sel.anchor, sel.head) < range.from;
 }
 
+let cachedLspCheckMod: typeof import('./cm-ide-lsp.ts') | null = null;
+async function isWarmPooledLspPresent(lang: SemanticLangKind, opts: Pick<CreateIdeSemanticOptions, 'root' | 'filePath' | 'language' | 'connectionId' | 'projectFolders'>): Promise<boolean> {
+  if (!opts.root || !opts.filePath) return false;
+  try {
+    const mod = cachedLspCheckMod ?? (cachedLspCheckMod = await import('./cm-ide-lsp.ts'));
+    const serverLang = mod.normalizeIdeLspLanguage(opts.language || lang) ?? (opts.language || lang);
+    const resolvedRoot = mod.resolveIdeLspModuleRoot(opts.root, opts.filePath, opts.projectFolders);
+    return Boolean(serverLang && mod.hasWarmPooledLspClient(serverLang, resolvedRoot, opts.connectionId, mod.toAbsoluteIdeFilePath(resolvedRoot, opts.filePath)));
+  } catch { return false; }
+}
+
 export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Extension {
   const lang = detectSemanticLang(opts.filePath, opts.language);
   const autoFoldKey = opts.filePath || '__untitled__';
@@ -488,18 +499,28 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
       decorations: DecorationSet = Decoration.none;
       private timer: ReturnType<typeof setTimeout> | null = null;
       private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+      private initRaf: number | null = null;
       private abort: AbortController | null = null;
       private didAutoFold = false;
       private hadSemanticDiags = false;
 
       constructor(view: EditorView) {
-        this.decorations = this.compute(view);
+        if (typeof requestAnimationFrame === 'function') {
+          this.decorations = Decoration.none;
+          this.initRaf = requestAnimationFrame(() => { this.initRaf = null; if (view.dom.isConnected) view.dispatch({ effects: semanticRefreshEffect.of(null) }); });
+        } else {
+          this.decorations = this.compute(view);
+        }
         queueMicrotask(() => {
-          if (view.dom.isConnected) {
-            this.maybeAutoFoldImports(view);
-            this.scheduleDiagnostics(view, 10);
-          }
+          if (!view.dom.isConnected) return;
+          this.maybeAutoFoldImports(view);
+          void isWarmPooledLspPresent(lang, opts).then((warm) => { if (view.dom.isConnected) this.scheduleDiagnostics(view, warm ? 750 : 10); });
         });
+      }
+
+      private cancelInitRaf() {
+        if (this.initRaf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.initRaf);
+        this.initRaf = null;
       }
 
       update(u: ViewUpdate) {
@@ -509,6 +530,7 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
         if (u.docChanged) {
           // compute() rebuilds the whole-file model (doc.toString, symbols, brackets, identifier
           // counts) for every new doc: per keystroke that is O(file). Shift the marks instead.
+          this.cancelInitRaf();
           this.decorations = this.decorations.map(u.changes);
           if (this.refreshTimer) clearTimeout(this.refreshTimer);
           const view = u.view;
@@ -519,17 +541,14 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
           this.scheduleDiagnostics(u.view, 250);
         } else if (has(semanticRefreshEffect) || u.viewportChanged || has(setServerUnresolvedEffect) || (u.selectionSet && !this.refreshTimer)
           || serverHintsChanged(u)) {
+          this.cancelInitRaf();
           if (this.refreshTimer) clearTimeout(this.refreshTimer);
           this.refreshTimer = null;
           this.decorations = this.compute(u.view);
         }
       }
 
-      destroy() {
-        if (this.timer) clearTimeout(this.timer);
-        if (this.refreshTimer) clearTimeout(this.refreshTimer);
-        this.abort?.abort();
-      }
+      destroy() { this.cancelInitRaf(); if (this.timer) clearTimeout(this.timer); if (this.refreshTimer) clearTimeout(this.refreshTimer); this.abort?.abort(); }
 
       maybeAutoFoldImports(view: EditorView) {
         const prefs = opts.getPreferences();
@@ -731,24 +750,21 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
         const items: Range<Decoration>[] = [];
 
         for (const tok of classifySemanticTokensWithModel(docText, lang, model, vis)) {
-          const f = Math.max(0, Math.min(docLen, tok.from));
-          const t = Math.max(f, Math.min(docLen, tok.to));
+          const f = Math.max(0, Math.min(docLen, tok.from)), t = Math.max(f, Math.min(docLen, tok.to));
           if (t > f) items.push(Decoration.mark({ class: `cm-syn-${tok.role}` }).range(f, t));
         }
 
         if (prefs.unusedImports !== false && !hasLiveLspDiagnosticsForFile(opts.root, opts.filePath)) {
           for (const ur of model.unusedRanges) {
             if (!vis.some((r) => ur.to > r.from && ur.from < r.to)) continue;
-            const f = Math.max(0, Math.min(docLen, ur.from));
-            const t = Math.max(f, Math.min(docLen, ur.to));
+            const f = Math.max(0, Math.min(docLen, ur.from)), t = Math.max(f, Math.min(docLen, ur.to));
             if (t > f) items.push(Decoration.mark({ class: 'cm-syn-unused' }).range(f, t));
           }
         }
 
         if (wantBrackets && brackets) {
           for (const rb of visibleBracketSpansFromIndex(brackets, vis, view.state.selection.main.head)) {
-            const f = Math.max(0, Math.min(docLen, rb.from));
-            const t = Math.max(f, Math.min(docLen, rb.to));
+            const f = Math.max(0, Math.min(docLen, rb.from)), t = Math.max(f, Math.min(docLen, rb.to));
             if (t <= f) continue;
             const cls = rb.level === 'unmatched' ? 'cm-syn-rb-unmatched' : `cm-syn-rb-${rb.level}${rb.active ? ' cm-syn-rb-active' : ''}`;
             items.push(Decoration.mark({ class: cls }).range(f, t));
@@ -757,9 +773,7 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
 
         if ((wantHints || wantCv) && docText.length <= 131072 && lang !== 'csv' && lang !== 'json') {
           if (wantHints && (model.funcParams.size || model.methodDecls.length)) {
-            for (const h of computeInlayParameterHintsWithModel(docText, lang, model, vis, 24)) {
-              items.push(Decoration.widget({ widget: new InlayHintWidget(h.label), side: -1 }).range(h.pos));
-            }
+            for (const h of computeInlayParameterHintsWithModel(docText, lang, model, vis, 24)) items.push(Decoration.widget({ widget: new InlayHintWidget(h.label), side: -1 }).range(h.pos));
           }
           if (wantCv && identCounts) {
             let cvCount = 0;

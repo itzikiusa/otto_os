@@ -47,12 +47,16 @@ pub(crate) struct ExporterStats {
     pub send_failed: u64,
     /// Records still waiting in the exporters' sending queues.
     pub queue_size: u64,
-    /// Spans the traces exporter wrote / gave up on (S9-307): a batch a
-    /// consumer took off the queue and is still retrying is in NEITHER the
-    /// queue nor these counters, so only `sent + failed == accepted` proves
-    /// every accepted span was settled.
+    /// Spans, log records, and metric points the exporters wrote / gave up on
+    /// (S9-307): a batch a consumer took off the queue and is still retrying
+    /// is in NEITHER the queue nor these counters, so only `sent + failed >=
+    /// accepted` proves every accepted record was settled.
     pub sent_spans: u64,
     pub failed_spans: u64,
+    pub sent_logs: u64,
+    pub failed_logs: u64,
+    pub sent_metrics: u64,
+    pub failed_metrics: u64,
 }
 /// Sum the exporter counters out of a Prometheus text exposition. Unknown
 /// lines and malformed values are ignored, never treated as zero failures.
@@ -76,10 +80,20 @@ pub(crate) fn parse_exporter_stats(text: &str) -> Option<ExporterStats> {
             stats.send_failed += value as u64;
             if name.starts_with("otelcol_exporter_send_failed_spans") {
                 stats.failed_spans += value as u64;
+            } else if name.starts_with("otelcol_exporter_send_failed_log_records") {
+                stats.failed_logs += value as u64;
+            } else if name.starts_with("otelcol_exporter_send_failed_metric_points") {
+                stats.failed_metrics += value as u64;
             }
             seen = true;
         } else if name.starts_with("otelcol_exporter_sent_spans") {
             stats.sent_spans += value as u64;
+            seen = true;
+        } else if name.starts_with("otelcol_exporter_sent_log_records") {
+            stats.sent_logs += value as u64;
+            seen = true;
+        } else if name.starts_with("otelcol_exporter_sent_metric_points") {
+            stats.sent_metrics += value as u64;
             seen = true;
         } else if name == "otelcol_exporter_queue_size" {
             stats.queue_size += value as u64;
@@ -149,6 +163,7 @@ impl Collector {
         clickhouse: &str,
         config: &TelemetryConfig,
         recover: bool,
+        create_schema: bool,
         sampled_process: crate::resource::CollectorProcess,
     ) -> Result<Self> {
         // A previous daemon may have died without running Child::drop. Never
@@ -176,20 +191,22 @@ impl Collector {
         for (signal, days) in [
             ("traces", config.traces_days),
             ("logs", config.logs_days),
-            ("metrics", config.metrics_days),
+            // Raw metric tables only feed the 1-minute rollup (`resource_minutes`),
+            // which retains `config.metrics_days`; cap raw gauge retention at 1 day.
+            ("metrics", 1),
         ] {
             exporters.insert(format!("clickhouse/{signal}"),json!({
-                "endpoint":clickhouse,"database":"otto_telemetry","create_schema":true,
+                "endpoint":clickhouse,"database":"otto_telemetry","create_schema":create_schema,
                 // The daemon hands over minutes of buffered records at once;
-                // server-side async inserts + large batches keep part count low.
+                // server-side async inserts + compact flush timeout keep drain fast.
                 "ttl":format!("{}h",days*24),"async_insert":true,"compress":"none","timeout":"5s",
                 "connection_params":{"max_open_conns":"2","max_idle_conns":"1"},
-                "sending_queue":{"enabled":true,"num_consumers":1,"queue_size":16384,"sizer":"items","batch":{"min_size":2048,"max_size":8192,"flush_timeout":"10s","sizer":"items"}},
-                // Retries must give up before the daemon's drain deadline (S9-03):
-                // batch flush (10 s) + retries (≤ 6 s) + one 5 s attempt = 21 s,
-                // leaving DRAIN_DEADLINE (25 s) a 4 s margin for the final
-                // failure to reach the counters the drain polls every 500 ms
-                // (S9-307); anything left is reported, not lost silently.
+                "sending_queue":{"enabled":true,"num_consumers":1,"queue_size":16384,"sizer":"items","batch":{"min_size":512,"max_size":8192,"flush_timeout":"1s","sizer":"items"}},
+                // Retries must give up well before the daemon's drain deadline (S9-03):
+                // batch flush (1 s) + retries (≤ 6 s) + one 5 s attempt = 12 s,
+                // leaving DRAIN_DEADLINE (25 s) ample margin for the final
+                // failure to reach the counters the drain polls (S9-307);
+                // anything left is reported, not lost silently.
                 "retry_on_failure":{"enabled":true,"initial_interval":"1s","max_interval":"4s","max_elapsed_time":"6s"}
             }));
         }

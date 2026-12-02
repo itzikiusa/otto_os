@@ -391,6 +391,7 @@ pub(crate) async fn check(
             Err(why) => e.check_error = Some(why),
         }
     });
+    super::bump_write_generation();
 }
 
 #[cfg(test)]

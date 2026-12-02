@@ -672,13 +672,27 @@ where
     Ok((guard, true))
 }
 
-/// Forget a deleted repo's fetch marker. Its repo/remote locks need nothing:
-/// [`KeyedLocks`] prunes an entry once nobody holds or waits on it.
+/// Forget a deleted repo's fetch marker and process-wide caches. Its
+/// repo/remote locks need nothing: [`KeyedLocks`] prunes an entry once nobody
+/// holds or waits on it.
 fn forget_repo_locks(id: &Id) {
     fetch_done()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(id.as_str());
+    remote_url_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(id.as_str());
+    worktrees_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(id.as_str());
+    let prefix = format!("{id}\0");
+    mutable_summary_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|k, _| !k.starts_with(&prefix));
 }
 
 /// The fresh status a mutating route answers with, read AFTER its lock is
@@ -1624,15 +1638,88 @@ async fn update_repo(
     )))
 }
 
+/// Metadata stamp of a repo's git `config` file: changes whenever `git remote`
+/// (which atomically renames `config.lock` over `config`) or an editor writes it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ConfigStamp {
+    mtime: std::time::SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+type RemoteUrlEntry = (ConfigStamp, Option<String>, Option<GitProviderKind>);
+
+const REMOTE_URL_CACHE_MAX: usize = 256;
+
+fn remote_url_cache() -> &'static StdMutex<HashMap<String, RemoteUrlEntry>> {
+    static C: OnceLock<StdMutex<HashMap<String, RemoteUrlEntry>>> = OnceLock::new();
+    C.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+async fn git_config_stamp(repo_path: &str) -> Option<ConfigStamp> {
+    let dot = FsPath::new(repo_path).join(".git");
+    let meta = tokio::fs::metadata(&dot).await.ok()?;
+    let cfg_path = if meta.is_dir() {
+        dot.join("config")
+    } else {
+        let gd = LocalGit::new(repo_path).git_dir().await?;
+        let cfg_dir = match tokio::fs::read_to_string(gd.join("commondir")).await {
+            Ok(rel) if !rel.trim().is_empty() => {
+                let p = FsPath::new(rel.trim());
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    gd.join(p)
+                }
+            }
+            _ => gd,
+        };
+        cfg_dir.join("config")
+    };
+    let m = tokio::fs::metadata(cfg_path).await.ok()?;
+    let mtime = m.modified().ok()?;
+    Some(ConfigStamp {
+        mtime,
+        len: m.len(),
+        #[cfg(unix)]
+        ino: std::os::unix::fs::MetadataExt::ino(&m),
+    })
+}
+
 /// Re-detect the repo's `origin` from disk and persist it when it differs from
 /// the stored snapshot. Returns the (possibly updated) repo; a working tree that
 /// has gone missing is left untouched rather than having its remote wiped.
+/// Memoized per `(repo_id, mtime(.git/config))` so hot PR routes don't spawn
+/// `git remote get-url origin` on every request while `.git/config` is unchanged.
 pub(crate) async fn refresh_remote(s: &dyn GitCtx, repo: Repo) -> Result<Repo> {
     if tokio::fs::metadata(&repo.path).await.is_err() {
         return Ok(repo);
     }
-    let remote_url = LocalGit::new(&repo.path).remote_url().await;
-    let provider = remote_url.as_deref().and_then(detect).map(|(k, _)| k);
+    let stamp = git_config_stamp(&repo.path).await;
+    let cached = stamp.and_then(|st| {
+        remote_url_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(repo.id.as_str())
+            .filter(|(s0, _, _)| *s0 == st)
+            .map(|(_, url, prov)| (url.clone(), *prov))
+    });
+    let (remote_url, provider) = match cached {
+        Some(hit) => hit,
+        None => {
+            let remote_url = LocalGit::new(&repo.path).remote_url().await;
+            let provider = remote_url.as_deref().and_then(detect).map(|(k, _)| k);
+            if let Some(st) = stamp {
+                let mut m = remote_url_cache().lock().unwrap_or_else(|p| p.into_inner());
+                if m.len() >= REMOTE_URL_CACHE_MAX && !m.contains_key(repo.id.as_str()) {
+                    m.clear();
+                }
+                m.insert(repo.id.clone(), (st, remote_url.clone(), provider));
+            }
+            (remote_url, provider)
+        }
+    };
     if remote_url == repo.remote_url && provider == repo.provider {
         return Ok(repo);
     }
@@ -1689,7 +1776,7 @@ async fn repo_status(
     if q.fresh {
         crate::status_cache::bump(&id);
     }
-    // Shared across windows: one walk per change, a 1 s memo between (see
+    // Shared across windows: one walk per change, a 3 s memo between (see
     // `status_cache`). Tagged `x-otto-status-cache: hit|miss`.
     let (body, cache) = crate::status_cache::status_body(&id, &git).await?;
     Ok(json_tagged(body, "x-otto-status-cache", cache))
@@ -1712,7 +1799,7 @@ async fn repo_overview(
         crate::status_cache::status_body(&id, &git),
         git.refs_with_base(base.as_deref()),
         git.stash_list_counted(),
-        git.worktree_list_detailed(),
+        worktrees_detailed_cached(&id, &git),
         git.submodule_list(),
     );
     let status: serde_json::Value = serde_json::from_slice(&status?.0)
@@ -1989,6 +2076,39 @@ pub(crate) async fn diff_json(resp: DiffResp) -> Result<axum::body::Bytes> {
     .map_err(|e| Error::Internal(format!("diff json: {e}")))
 }
 
+fn diff_opts_mode(opts: &crate::local::DiffOpts) -> String {
+    let mut mode = match (opts.summary, opts.caps) {
+        (true, _) => "summary".to_string(),
+        (false, Some(c)) => format!("capped:{}:{}", c.file_lines, c.total_lines),
+        (false, None) => "full".to_string(),
+    };
+    if opts.ignore_whitespace {
+        mode.push_str(":ws");
+    }
+    mode
+}
+
+fn diff_target_key(target: &DiffTarget) -> String {
+    match target {
+        DiffTarget::Worktree => "worktree".into(),
+        DiffTarget::Working => "working".into(),
+        DiffTarget::Staged => "staged".into(),
+        DiffTarget::Commit(c) => format!("commit:{c}"),
+        DiffTarget::Range(a, b) => format!("range2:{a}:{b}"),
+        DiffTarget::MergeBase(a, b) => format!("range3:{a}:{b}"),
+    }
+}
+
+const MUTABLE_SUMMARY_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+const MUTABLE_SUMMARY_MAX: usize = 128;
+
+type MutableSummaryMemo = HashMap<String, (u64, std::time::Instant, axum::body::Bytes)>;
+
+fn mutable_summary_cache() -> &'static StdMutex<MutableSummaryMemo> {
+    static C: OnceLock<StdMutex<MutableSummaryMemo>> = OnceLock::new();
+    C.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
 /// The content-addressed form of an immutable `target` plus its memo key, or
 /// `None` for the worktree/index (always recomputed). Refs are resolved to
 /// full commit ids first (one `rev-parse` each; a full hex id costs nothing),
@@ -2025,14 +2145,7 @@ pub(crate) async fn immutable_diff_key(
         DiffTarget::Range(a, b) | DiffTarget::MergeBase(a, b) => format!("{a}:{b}"),
         _ => return None,
     };
-    let mut mode = match (opts.summary, opts.caps) {
-        (true, _) => "summary".to_string(),
-        (false, Some(c)) => format!("capped:{}:{}", c.file_lines, c.total_lines),
-        (false, None) => "full".to_string(),
-    };
-    if opts.ignore_whitespace {
-        mode.push_str(":ws");
-    }
+    let mode = diff_opts_mode(opts);
     let key = format!(
         "{}\0{kind}\0{oids}\0{}\0{}\0{mode}",
         git.path().display(),
@@ -2074,8 +2187,54 @@ async fn repo_diff(
             .await?;
         return Ok(json_body(body, "miss"));
     }
-    let resp = git.diff_with(&target, &opts).await?;
-    Ok(json_body(diff_json(resp).await?, "off"))
+    // Coalesce concurrent mutable diffs and memoize `summary=true` under the
+    // repo's invalidation generation so repeated clean/unchanged summary polls
+    // share one computation instead of re-spawning `git diff`.
+    let gen = crate::status_cache::generation(&id);
+    let target_k = diff_target_key(&target);
+    let mode = diff_opts_mode(&opts);
+    let path_k = opts.path.as_deref().unwrap_or("");
+    let old_path_k = opts.old_path.as_deref().unwrap_or("");
+    let memo_key = format!("{id}\0{target_k}\0{path_k}\0{old_path_k}\0{mode}");
+    if opts.summary {
+        if let Some(body) = mutable_summary_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&memo_key)
+            .filter(|(g, at, _)| *g == gen && at.elapsed() < MUTABLE_SUMMARY_TTL)
+            .map(|(_, _, b)| b.clone())
+        {
+            return Ok(json_body(body, "hit"));
+        }
+    }
+    let flight_key = format!("mut\0{id}\0{gen}\0{target_k}\0{path_k}\0{old_path_k}\0{mode}");
+    let repo_id_owned = id.clone();
+    let is_summary = opts.summary;
+    let body = crate::diff_cache::diff_flights()
+        .run(&flight_key, move || async move {
+            let body = diff_json(git.diff_with(&target, &opts).await?).await?;
+            if is_summary && crate::status_cache::generation(&repo_id_owned) == gen {
+                let mut m = mutable_summary_cache()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if m.len() >= MUTABLE_SUMMARY_MAX && !m.contains_key(&memo_key) {
+                    m.retain(|_, (_, at, _)| at.elapsed() < MUTABLE_SUMMARY_TTL);
+                    if m.len() >= MUTABLE_SUMMARY_MAX {
+                        if let Some(oldest) = m
+                            .iter()
+                            .min_by_key(|(_, (_, at, _))| *at)
+                            .map(|(k, _)| k.clone())
+                        {
+                            m.remove(&oldest);
+                        }
+                    }
+                }
+                m.insert(memo_key, (gen, std::time::Instant::now(), body.clone()));
+            }
+            Ok(body)
+        })
+        .await?;
+    Ok(json_body(body, "off"))
 }
 
 async fn repo_stage(
@@ -2712,13 +2871,81 @@ async fn repo_head_remotes(
     Ok(Json(serde_json::json!({ "remotes": remotes })))
 }
 
+#[derive(Deserialize, Default)]
+struct WorktreesQuery {
+    /// Porcelain-only worktree listing (1 git spawn, no per-worktree status
+    /// probes or rev-list counts).
+    #[serde(default)]
+    light: bool,
+}
+
+const WORKTREES_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const WORKTREES_CACHE_MAX: usize = 64;
+
+type WorktreesMemo = HashMap<String, (u64, std::time::Instant, Vec<WorktreeInfo>)>;
+
+fn worktrees_cache() -> &'static StdMutex<WorktreesMemo> {
+    static C: OnceLock<StdMutex<WorktreesMemo>> = OnceLock::new();
+    C.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn worktrees_flights() -> &'static crate::diff_cache::SingleFlight<Vec<WorktreeInfo>> {
+    static F: OnceLock<crate::diff_cache::SingleFlight<Vec<WorktreeInfo>>> = OnceLock::new();
+    F.get_or_init(crate::diff_cache::SingleFlight::new)
+}
+
+async fn worktrees_detailed_cached(repo_id: &str, git: &LocalGit) -> Result<Vec<WorktreeInfo>> {
+    let gen = crate::status_cache::generation(repo_id);
+    if let Some(hit) = worktrees_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(repo_id)
+        .filter(|(g, at, _)| *g == gen && at.elapsed() < WORKTREES_CACHE_TTL)
+        .map(|(_, _, rows)| rows.clone())
+    {
+        return Ok(hit);
+    }
+    let flight_key = format!("{repo_id}\0{gen}");
+    let git = git.clone();
+    let repo_id_owned = repo_id.to_string();
+    worktrees_flights()
+        .run(&flight_key, move || async move {
+            let rows = git.worktree_list_detailed().await?;
+            if crate::status_cache::generation(&repo_id_owned) == gen {
+                let mut m = worktrees_cache().lock().unwrap_or_else(|p| p.into_inner());
+                if m.len() >= WORKTREES_CACHE_MAX && !m.contains_key(&repo_id_owned) {
+                    m.retain(|_, (_, at, _)| at.elapsed() < WORKTREES_CACHE_TTL);
+                    if m.len() >= WORKTREES_CACHE_MAX {
+                        if let Some(oldest) = m
+                            .iter()
+                            .min_by_key(|(_, (_, at, _))| *at)
+                            .map(|(k, _)| k.clone())
+                        {
+                            m.remove(&oldest);
+                        }
+                    }
+                }
+                m.insert(
+                    repo_id_owned,
+                    (gen, std::time::Instant::now(), rows.clone()),
+                );
+            }
+            Ok(rows)
+        })
+        .await
+}
+
 async fn repo_worktrees(
     State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
+    Query(q): Query<WorktreesQuery>,
 ) -> ApiResult<Json<Vec<WorktreeInfo>>> {
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
-    Ok(Json(git.worktree_list_detailed().await?))
+    if q.light {
+        return Ok(Json(git.worktree_list_light().await?));
+    }
+    Ok(Json(worktrees_detailed_cached(&id, &git).await?))
 }
 
 async fn repo_worktree_prune(
@@ -2932,7 +3159,7 @@ struct PrListQuery {
     per_page: Option<u32>,
     /// `me`: only open PRs that ask the caller's forge account for a review.
     review: Option<String>,
-    /// Bypass the 15 s provider GET cache (explicit manual Refresh).
+    /// Bypass the 45 s provider GET cache (explicit manual Refresh).
     #[serde(default)]
     fresh: bool,
 }
@@ -3004,7 +3231,7 @@ pub async fn create_pr_for_repo(
 
 #[derive(Deserialize, Default)]
 struct PrDetailQuery {
-    /// Bypass the 15 s provider GET cache (explicit manual Refresh or
+    /// Bypass the 45 s provider GET cache (explicit manual Refresh or
     /// eventual-consistency retry right after a write).
     #[serde(default)]
     fresh: bool,

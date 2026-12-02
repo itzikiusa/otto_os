@@ -110,11 +110,11 @@ pub fn clamp_live_grid(cols: u16, rows: u16) -> (u16, u16) {
 }
 
 /// Capacity of the output broadcast channel (chunks).
-const BROADCAST_CAPACITY: usize = 1024;
+const BROADCAST_CAPACITY: usize = 256;
 /// Largest single PTY read (and the smallest block remainder worth reading into).
 const READ_CHUNK: usize = 8192;
 /// Read-buffer block the PTY reader splits chunks off (perf 01 N8).
-const READ_BLOCK: usize = 64 * 1024;
+const READ_BLOCK: usize = 16 * 1024;
 
 /// Pause between kill-escalation steps: `SIGHUP` → grace → `SIGTERM` → grace
 /// → `SIGKILL`, each step skipped once the child has exited.

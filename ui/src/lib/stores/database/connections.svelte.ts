@@ -24,6 +24,7 @@ import type { ConnPhase, ConnSnapshot, ConnStatus, DbMainTab, SshTab } from './m
 import type { DatabaseStore } from '../database.svelte';
 import { connectionList } from '../connectionList.svelte';
 import { idleMs } from '../../userIdle';
+import { router } from '../../router.svelte';
 
 /**
  * Per-connection open generation — the one stale-response guard every part
@@ -56,52 +57,16 @@ export class ConnEpochs {
 /** The DatabaseStore members this part reads and calls (its whole contract with the façade). */
 export type ConnectionsHost = Pick<
   DatabaseStore,
-  | 'accessEpoch'
-  | 'activeDb'
-  | 'activePane'
-  | 'activeTab'
-  | 'builderTablesCache'
-  | 'capabilities'
-  | 'childrenCache'
-  | 'connBase'
-  | 'connStatus'
-  | 'connView'
-  | 'connections'
-  | 'connectionsError'
-  | 'connectionsLoading'
-  | 'epochs'
-  | 'expanded'
-  | 'history'
-  | 'historyError'
-  | 'historyLimit'
-  | 'loadHistory'
-  | 'loadingNodes'
-  | 'mainTab'
-  | 'nodeFilters'
-  | 'objectDetail'
-  | 'objectError'
-  | 'objectSearchHits'
-  | 'objectSearchQuery'
-  | 'objectSearchScanned'
-  | 'objectSearchTruncated'
-  | 'objectSearching'
-  | 'openConnIds'
-  | 'otherConnections'
-  | 'persist'
-  | 'refreshCompletions'
-  | 'runs'
-  | 'savedQueries'
-  | 'schemaLoading'
-  | 'schemaRoot'
-  | 'selectedConnId'
-  | 'selectedObjectPath'
-  | 'sideTab'
-  | 'sshTabs'
-  | 'supportsBuilder'
-  | 'tabs'
-  | 'testResult'
-  | 'testing'
-  | 'tree'
+  | 'accessEpoch' | 'activeDb' | 'activePane' | 'activeTab' | 'builderTablesCache'
+  | 'capabilities' | 'childrenCache' | 'connBase' | 'connStatus' | 'connView'
+  | 'connections' | 'connectionsError' | 'connectionsLoading' | 'epochs' | 'expanded'
+  | 'history' | 'historyError' | 'historyLimit' | 'loadHistory' | 'loadingNodes'
+  | 'mainTab' | 'nodeFilters' | 'objectDetail' | 'objectError' | 'objectSearchHits'
+  | 'objectSearchQuery' | 'objectSearchScanned' | 'objectSearchTruncated'
+  | 'objectSearching' | 'objects' | 'openConnIds' | 'otherConnections' | 'persist'
+  | 'refreshCompletions' | 'runs' | 'savedQueries' | 'schemaLoading' | 'schemaRoot'
+  | 'selectedConnId' | 'selectedObjectPath' | 'sideTab' | 'sshTabs'
+  | 'supportsBuilder' | 'tabs' | 'testResult' | 'testing' | 'tree'
 >;
 
 export class DbConnectionsStore {
@@ -118,6 +83,16 @@ export class DbConnectionsStore {
    * reassigning them on restore is what drives the UI.
    */
   snapshots = new Map<Id, ConnSnapshot>();
+
+  /** Last successful DB round-trip (epoch ms) per connection — used by
+   *  `keepAliveTick` to skip pinging connections that were already active
+   *  within `KEEP_ALIVE_MS`. Non-reactive bookkeeping. */
+  lastActivityAt = new Map<Id, number>();
+
+  /** Record live DB activity for `id` (query, schema, object, completion, test). */
+  touchActivity(id: Id, at = Date.now()): void {
+    this.lastActivityAt.set(id, at);
+  }
 
   // ── Loading ───────────────────────────────────────────────────────────────
 
@@ -334,6 +309,8 @@ export class DbConnectionsStore {
     // would otherwise re-open it) AND reach localStorage past the guard.
     if (this.db.persist.restoring) this.db.persist.restoreTombstones.add(id);
     this.snapshots.delete(id);
+    this.lastActivityAt.delete(id);
+    this.db.objects?.invalidateCache?.(id);
     const cs = new Map(this.db.connStatus);
     cs.delete(id);
     this.db.connStatus = cs;
@@ -468,6 +445,7 @@ export class DbConnectionsStore {
             this.snapshots.set(id, { ...snap, capabilities: caps, schemaRoot: root });
           }
         }
+        this.touchActivity(id);
         this.mergeConnStatus(id, {
           phase: 'ready',
           error: undefined,
@@ -544,7 +522,7 @@ export class DbConnectionsStore {
   private keepAlivePoller: Poller | null = null;
   private keepAliveInFlight = false;
 
-  /** Start the 4-minute keep-alive when enabled (paused while the app is
+  /** Start the 10-minute keep-alive when enabled (paused while the app is
    *  hidden — pollWhileVisible runs one tick on return). Idempotent. */
   ensureKeepAlive(): void {
     if (!this.keepAlive || this.keepAlivePoller !== null || typeof window === 'undefined') return;
@@ -560,16 +538,26 @@ export class DbConnectionsStore {
 
   /** One keep-alive round: `db/test` (acquires from the cached pool and
    *  refreshes the tunnel's last-used) for each ready connection, 2 at a time.
-   *  A failed ping turns the dot red before the user's next query. On the
-   *  long lane: a ping over a tunnel takes ~1 s (up to 10 s), and on `bg` the
-   *  two of them held both of the window's background slots, so every poll
-   *  behind them waited. */
+   *  Skips connections that already had live activity within `KEEP_ALIVE_MS`,
+   *  and skips background/non-active tabs when the user is away from the
+   *  Database module. A failed ping turns the dot red before the user's next
+   *  query. On the long lane: a ping over a tunnel takes ~1 s (up to 10 s),
+   *  and on `bg` the two of them held both of the window's background slots,
+   *  so every poll behind them waited. */
   async keepAliveTick(): Promise<void> {
     if (!this.keepAlive || this.keepAliveInFlight || this.db.openConnIds.length === 0) return;
-    // Nobody here for half an hour: stop pinging (it ran every 4 min all
-    // night). The next query re-dials; the tab shows the last known state.
+    // Nobody here for half an hour: stop pinging (it ran all night).
+    // The next query re-dials; the tab shows the last known state.
     if (idleMs() > 30 * 60_000) return;
-    const ids = this.db.openConnIds.filter((id) => this.db.connStatus.get(id)?.phase === 'ready');
+    const onDatabaseModule = router.module === 'database';
+    const now = Date.now();
+    const ids = this.db.openConnIds.filter((id) => {
+      if (this.db.connStatus.get(id)?.phase !== 'ready') return false;
+      if (!onDatabaseModule && id !== this.db.selectedConnId) return false;
+      const last = this.lastActivityAt.get(id);
+      if (last !== undefined && now - last < KEEP_ALIVE_MS) return false;
+      return true;
+    });
     if (ids.length === 0) return;
     this.keepAliveInFlight = true;
     try {
@@ -583,11 +571,14 @@ export class DbConnectionsStore {
           if (!this.db.epochs.live(id, epoch)) return;
           if (!res.ok) {
             this.setConnStatus(id, { phase: 'error', error: res.message || 'Connection lost' });
-          } else if (res.latency_ms != null || res.server_version) {
-            this.mergeConnStatus(id, {
-              ...(res.latency_ms != null ? { latencyMs: res.latency_ms } : {}),
-              ...(res.server_version ? { serverVersion: res.server_version } : {}),
-            });
+          } else {
+            this.touchActivity(id);
+            if (res.latency_ms != null || res.server_version) {
+              this.mergeConnStatus(id, {
+                ...(res.latency_ms != null ? { latencyMs: res.latency_ms } : {}),
+                ...(res.server_version ? { serverVersion: res.server_version } : {}),
+              });
+            }
           }
         } catch (e) {
           if (!this.db.epochs.live(id, epoch)) return;
@@ -611,6 +602,8 @@ export class DbConnectionsStore {
     if (this.db.openConnIds.length === 0) return;
     for (const w of this.warming.values()) w.ctl.abort();
     this.warming.clear();
+    this.lastActivityAt.clear();
+    this.db.objects?.invalidateCache?.();
     const sel = this.db.selectedConnId;
     const cs = new Map(this.db.connStatus);
     const others: Id[] = [];
@@ -772,6 +765,7 @@ export class DbConnectionsStore {
     try {
       this.db.testResult = await api.post<DbTestResult>(`${this.db.connBase(id)}/test`, {});
       if (this.db.testResult.ok) {
+        this.touchActivity(id);
         if (this.db.connStatus.get(id)?.phase === 'ready') {
           this.mergeConnStatus(id, {
             ...(this.db.testResult.server_version ? { serverVersion: this.db.testResult.server_version } : {}),

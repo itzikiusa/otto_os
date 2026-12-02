@@ -46,7 +46,11 @@ async fn validate_local_root(
     Ok(root)
 }
 
-pub(super) async fn project_roots(ctx: &dyn IdeCtx, user: &User, id: &str) -> Result<Vec<PathBuf>> {
+async fn project_roots_with_name(
+    ctx: &dyn IdeCtx,
+    user: &User,
+    id: &str,
+) -> Result<(String, Vec<PathBuf>)> {
     let project = ctx
         .ide()
         .projects
@@ -55,6 +59,11 @@ pub(super) async fn project_roots(ctx: &dyn IdeCtx, user: &User, id: &str) -> Re
         .into_iter()
         .find(|project| project.id == id)
         .ok_or_else(|| Error::NotFound("IDE project".into()))?;
+    let project_name = if project.name.trim().is_empty() {
+        id.to_owned()
+    } else {
+        project.name
+    };
     let data_dir = tokio::fs::canonicalize(ctx.data_dir())
         .await
         .unwrap_or_else(|_| ctx.data_dir().to_path_buf());
@@ -87,7 +96,11 @@ pub(super) async fn project_roots(ctx: &dyn IdeCtx, user: &User, id: &str) -> Re
             }
         }
     }
-    Ok(roots)
+    Ok((project_name, roots))
+}
+
+pub(super) async fn project_roots(ctx: &dyn IdeCtx, user: &User, id: &str) -> Result<Vec<PathBuf>> {
+    Ok(project_roots_with_name(ctx, user, id).await?.1)
 }
 
 pub(super) async fn project_runtime_hints(ctx: &dyn IdeCtx, roots: &[PathBuf]) -> RuntimeHints {
@@ -307,7 +320,11 @@ pub(super) async fn detail(
     Path((id, scan_id)): Path<(String, String)>,
 ) -> ApiResult<Json<ScanDetail>> {
     let roots = project_roots(&ctx, &user, &id).await?;
-    let hints = project_runtime_hints(&ctx, &roots).await;
+    let hints = if ctx.ide().security.is_scan_live(&scan_id) {
+        RuntimeHints::default()
+    } else {
+        project_runtime_hints(&ctx, &roots).await
+    };
     let mut scan = ctx
         .ide()
         .security
@@ -401,30 +418,26 @@ pub(super) struct ReportQuery {
     pub(super) include_routes: Option<bool>,
 }
 
-async fn project_display_name(ctx: &dyn IdeCtx, user: &User, id: &str) -> String {
-    ctx.ide()
-        .projects
-        .list_for_user_with_ctx(ctx, user)
-        .await
-        .ok()
-        .and_then(|list| list.into_iter().find(|p| p.id == id).map(|p| p.name))
-        .unwrap_or_else(|| id.to_owned())
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct DiscoverRoutesQuery {
+    #[serde(default)]
+    pub(super) refresh: bool,
 }
 
 pub(super) async fn discover_routes(
     State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
+    Query(query): Query<DiscoverRoutesQuery>,
 ) -> ApiResult<Json<RouteDiscoveryReport>> {
-    let roots = project_roots(&ctx, &user, &id).await?;
+    let (project_name, roots) = project_roots_with_name(&*ctx, &user, &id).await?;
     let settings = ctx.ide().security.settings(&ctx.pool(), &id).await?;
-    let project_name = project_display_name(&*ctx, &user, &id).await;
-    let report = tokio::task::spawn_blocking(move || {
-        otto_security::routes_discovery::discover_routes(&roots, &project_name, &settings)
-    })
-    .await
-    .map_err(|_| Error::Internal("route discovery worker stopped".into()))?;
-    Ok(Json(report))
+    let report = ctx
+        .ide()
+        .security
+        .discover_routes_cached(roots, project_name, settings, query.refresh)
+        .await?;
+    Ok(Json((*report).clone()))
 }
 
 pub(super) async fn report(
@@ -433,8 +446,12 @@ pub(super) async fn report(
     Path((id, scan_id)): Path<(String, String)>,
     Query(query): Query<ReportQuery>,
 ) -> ApiResult<Response> {
-    let roots = project_roots(&ctx, &user, &id).await?;
-    let hints = project_runtime_hints(&ctx, &roots).await;
+    let (project_name, roots) = project_roots_with_name(&*ctx, &user, &id).await?;
+    let hints = if ctx.ide().security.is_scan_live(&scan_id) {
+        RuntimeHints::default()
+    } else {
+        project_runtime_hints(&ctx, &roots).await
+    };
     let mut scan = ctx
         .ide()
         .security
@@ -445,21 +462,14 @@ pub(super) async fn report(
             .iter()
             .any(|root| root == std::path::Path::new(&item.root))
     });
-    let project_name = project_display_name(&*ctx, &user, &id).await;
     let include_routes = query.include_routes.unwrap_or(false);
     let routes = if include_routes {
         let settings = ctx.ide().security.settings(&ctx.pool(), &id).await?;
-        let name_for_routes = project_name.clone();
         Some(
-            tokio::task::spawn_blocking(move || {
-                otto_security::routes_discovery::discover_routes(
-                    &roots,
-                    &name_for_routes,
-                    &settings,
-                )
-            })
-            .await
-            .map_err(|_| Error::Internal("route discovery worker stopped".into()))?,
+            ctx.ide()
+                .security
+                .discover_routes_cached(roots, project_name.clone(), settings, false)
+                .await?,
         )
     } else {
         None
@@ -476,7 +486,7 @@ pub(super) async fn report(
             let body = otto_security::report_export::render_markdown(
                 &project_name,
                 &scan,
-                routes.as_ref(),
+                routes.as_deref(),
             );
             Ok((
                 [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
@@ -486,7 +496,7 @@ pub(super) async fn report(
         }
         "json" => {
             let body =
-                otto_security::report_export::render_json(&project_name, &scan, routes.as_ref());
+                otto_security::report_export::render_json(&project_name, &scan, routes.as_deref());
             Ok(Json(body).into_response())
         }
         other => Err(Error::Invalid(format!(

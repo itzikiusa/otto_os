@@ -401,29 +401,33 @@ class UsageStore {
    *  (`loadMetrics`), never on open. */
   async loadAll(): Promise<void> {
     this.loading = true;
-    let mine: number | null = null;
-    // Budgets are config (not engine) data — load them whether or not the
-    // engine is available (or the summary failed) so the caps are still
-    // editable, and a skipped load never reads as "No budgets set". Started
-    // now, in parallel with status → summary, instead of after them (it was
-    // a third serial round trip on every page open). Never rejects.
     const budgets = this.loadBudgets();
+    // Fire status and summary in parallel when status is unknown or available;
+    // skip the speculative summary only when the engine is already known off.
+    let mine: number | null = null;
+    let cache: Map<string, UsageSummary> | null = null;
+    let key = '';
+    const startSummary = () => {
+      mine = ++this.summarySeq;
+      // A new map, not clear(): an earlier response writes into the old one.
+      cache = this.summaries = new Map();
+      key = this.summaryQuery();
+      return api.get<UsageSummary>(`/usage/summary?${key}`);
+    };
+    const specSummary =
+      this.status === null || this.status.available
+        ? startSummary().then((v) => ({ ok: true as const, v }), (err: unknown) => ({ ok: false as const, err }))
+        : Promise.resolve(null);
     try {
-      await this.loadStatus();
+      const [, sumRes] = await Promise.all([this.loadStatus(), specSummary]);
       if (this.status?.available) {
-        mine = ++this.summarySeq;
-        // A new map, not clear(): a response begun before this refresh still
-        // writes into the old one and never back into the refreshed cache.
-        const cache = (this.summaries = new Map());
-        const key = this.summaryQuery();
-        const summary = await api.get<UsageSummary>(`/usage/summary?${key}`);
-        cache.set(key, summary);
+        const summary = sumRes ? (sumRes.ok ? sumRes.v : (() => { throw sumRes.err; })()) : await startSummary();
+        cache!.set(key, summary);
         if (mine === this.summarySeq) {
           this.summary = summary;
           this.summaryError = null;
         }
         if (this.metricsSubscribers > 0) void this.loadMetrics();
-        // Keep an open report in step with the refreshed window.
         if (this.report) void this.loadReport();
       } else if (this.status) {
         this.summary = null;

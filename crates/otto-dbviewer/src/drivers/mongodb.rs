@@ -146,18 +146,24 @@ impl Driver for MongoDriver {
             }
         };
 
-        match client.list_database_names().await {
+        let admin = client.database("admin");
+        match admin.run_command(doc! { "ping": 1 }).await {
             Ok(_) => {
                 let latency = started.elapsed().as_millis() as u64;
-                let version = client
-                    .database("admin")
-                    .run_command(doc! { "buildInfo": 1 })
-                    .await
-                    .ok()
-                    .and_then(|d| d.get_str("version").ok().map(str::to_string));
-                if let Some(ref v) = version {
-                    self.record_version(cfg, v);
-                }
+                let version = match self.cached_server_version(cfg) {
+                    Some(v) => Some(v),
+                    None => {
+                        let v = admin
+                            .run_command(doc! { "buildInfo": 1 })
+                            .await
+                            .ok()
+                            .and_then(|d| d.get_str("version").ok().map(str::to_string));
+                        if let Some(ref ver) = v {
+                            self.record_version(cfg, ver);
+                        }
+                        v
+                    }
+                };
                 Ok(TestResult {
                     ok: true,
                     latency_ms: Some(latency),
@@ -276,16 +282,25 @@ impl Driver for MongoDriver {
         };
         let client = self.connect(cfg).await?;
         let db = client.database(db_name);
-        let mut out = Vec::with_capacity(nodes.len());
-        for node in nodes {
-            let coll: Collection<Document> = db.collection(&node.label);
-            // Metadata estimate, never a full scan; a failure just omits it.
-            match coll.estimated_document_count().await {
-                Ok(n) => out.push(node.with_detail(compact_count(n as i64))),
-                Err(_) => out.push(node),
-            }
-        }
-        Ok(out)
+        let mut indexed: Vec<(usize, SchemaNode)> =
+            futures_util::stream::iter(nodes.into_iter().enumerate())
+                .map(|(idx, node)| {
+                    let db = db.clone();
+                    async move {
+                        let coll: Collection<Document> = db.collection(&node.label);
+                        // Metadata estimate, never a full scan; a failure just omits it.
+                        let node = match coll.estimated_document_count().await {
+                            Ok(n) => node.with_detail(compact_count(n as i64)),
+                            Err(_) => node,
+                        };
+                        (idx, node)
+                    }
+                })
+                .buffer_unordered(8)
+                .collect()
+                .await;
+        indexed.sort_by_key(|(idx, _)| *idx);
+        Ok(indexed.into_iter().map(|(_, node)| node).collect())
     }
 
     async fn search_objects(
@@ -1547,9 +1562,14 @@ impl MongoDriver {
             .completions
             .snapshot_or_build(&cfg.cache_key(), db, || async {
                 let client = self.connect(cfg).await.ok()?;
-                let mut names = client.database(db).list_collection_names().await.ok()?;
+                let db_handle = client.database(db);
+                let (names_res, dbs_res) = tokio::join!(
+                    db_handle.list_collection_names(),
+                    client.list_database_names()
+                );
+                let mut names = names_res.ok()?;
                 names.sort();
-                let databases = client.list_database_names().await.unwrap_or_default();
+                let databases = dbs_res.unwrap_or_default();
                 let objects = names
                     .into_iter()
                     .map(|name| crate::complete::ObjectSnap {

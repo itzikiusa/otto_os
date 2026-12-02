@@ -1,13 +1,13 @@
-import { installTelemetryRuntime, type UiSpan, type Measurement } from './telemetry';
+import { installTelemetryRuntime, type UiSpan, type Measurement, type SpanParent } from './telemetry';
 import { pollWhileVisible, type Poller } from './poll';
 /** Bounded, opt-in application measurements. No URLs, payloads or user text. */
 
 export const TELEMETRY_COMPONENTS = [
-  'agents', 'threads', 'ide', 'workbench', 'connections', 'home', 'git', 'database', 'api', 'vault',
-  'rooms', 'workflows', 'scheduled-tasks', 'personal-agents',
-  'loops', 'product', 'design', 'canvas', 'browser',
+  'agents', 'threads', 'ide', 'workbench', 'connections', 'history', 'assistant', 'home', 'git', 'database', 'api', 'vault',
+  'mission-control', 'rooms', 'workflows', 'scheduled-tasks', 'personal-agents',
+  'loops', 'swarm', 'product', 'design', 'canvas', 'browser', 'run-with-otto',
   'mcp', 'brokers', 'kubernetes', 'containers', 'ci', 'aws', 'insights', 'usage', 'skills-eval',
-  'settings', 'walkthroughs', 'plugin', 'snip', 'shell', 'other',
+  'proof', 'settings', 'walkthroughs', 'plugin', 'snip', 'shell', 'other',
 ] as const;
 const components = new Set<string>(TELEMETRY_COMPONENTS);
 export function telemetryComponent(value: string): string {
@@ -40,6 +40,8 @@ type Sender = (spans: UiSpan[], signal: AbortSignal) => Promise<void>;
 type Context = { traceId: string; spanId: string };
 const MAX_QUEUE = 500;
 const BATCH_SIZE = 100;
+const FLUSH_INTERVAL_MS = 30_000;
+const VISIBILITY_RESUME_GRACE_MS = 1000;
 let enabled = false;
 let generation = 0;
 let queue: UiSpan[] = [];
@@ -49,8 +51,17 @@ let pending: AbortController | null = null;
 let observer: PerformanceObserver | null = null;
 let navigation: Context | null = null;
 let navGeneration = 0;
+let activeModule = 'shell';
+let lastVisibleAt = -Infinity;
+let visibilityBound = false;
 let dropped = 0;
 let flushScheduled = false;
+
+function onVisibilityResume(): void {
+  if (typeof document !== 'undefined' && !document.hidden) {
+    lastVisibleAt = performance.now();
+  }
+}
 
 function id(bytes: number): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (n) => n.toString(16).padStart(2, '0')).join('');
@@ -76,14 +87,23 @@ export function configureTelemetry(active: boolean, send?: Sender): void {
     timer = null;
     observer?.disconnect();
     observer = null;
+    if (visibilityBound && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onVisibilityResume);
+      visibilityBound = false;
+    }
+    lastVisibleAt = -Infinity;
     return;
   }
-  timer = pollWhileVisible(async (signal) => { await flushTelemetry(); await sampleFrameDelay(signal); }, { ms: 5000, immediate: false });
+  if (!visibilityBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onVisibilityResume);
+    visibilityBound = true;
+  }
+  timer = pollWhileVisible(async (signal) => { await flushTelemetry(); await sampleFrameDelay(signal); }, { ms: FLUSH_INTERVAL_MS, immediate: false });
   // WebKit does not currently implement longtask. Absence means unsupported.
   if (typeof PerformanceObserver !== 'undefined' && PerformanceObserver.supportedEntryTypes.includes('longtask')) {
     observer = new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
-        const measure = startMeasurement('ui.long_task', 'shell', 'internal', entry.startTime);
+        const measure = startMeasurement('ui.long_task', activeModule, 'internal', entry.startTime);
         measure?.finish('ok', { 'otto.duration_ms': entry.duration });
       }
     });
@@ -118,7 +138,7 @@ export async function flushTelemetry(): Promise<void> {
   }
 }
 
-const attributesAllowed = new Set(['http.request.method', 'http.response.status_code', 'otto.lane', 'otto.phase', 'otto.device']);
+const attributesAllowed = new Set(['http.request.method', 'http.response.status_code', 'otto.lane', 'otto.phase', 'otto.device', 'otto.route']);
 
 /** The device class a navigation is counted under (desktop / phone / tablet),
  *  by the same viewport tiers the shell lays out for. Nothing more specific. */
@@ -126,14 +146,23 @@ export function deviceClass(width: number, coarse: boolean): 'desktop' | 'phone'
   if (width <= 640) return 'phone';
   return coarse && width <= 1366 ? 'tablet' : 'desktop';
 }
-export function startMeasurement(name: string, component: string, kind = 'internal', start = performance.now()): Measurement | null {
+export function startMeasurement(
+  name: string,
+  component: string,
+  kind = 'internal',
+  start = performance.now(),
+  parent?: SpanParent,
+): Measurement | null {
   if (!enabled) return null;
   const epoch = generation;
-  const context = { traceId: navigation?.traceId ?? id(16), spanId: id(8) };
-  const parentId = navigation?.spanId ?? null;
+  const resolved = parent ?? navigation;
+  const context = { traceId: resolved?.traceId ?? id(16), spanId: id(8) };
+  const parentId = resolved?.spanId ?? null;
   let done = false;
   return {
     traceparent: `00-${context.traceId}-${context.spanId}-01`,
+    traceId: context.traceId,
+    spanId: context.spanId,
     finish(status = 'ok', attributes = {}, rename?: string) {
       if (done || !enabled || generation !== epoch) return;
       done = true;
@@ -141,7 +170,7 @@ export function startMeasurement(name: string, component: string, kind = 'intern
       if (queue.length >= MAX_QUEUE) { dropped++; return; }
       const safe: Record<string, string | number> = {};
       for (const [key, value] of Object.entries(attributes)) {
-        if (attributesAllowed.has(key) && (typeof value === 'number' ? Number.isFinite(value) : value.length <= 32)) safe[key] = value;
+        if (attributesAllowed.has(key) && (typeof value === 'number' ? Number.isFinite(value) : value.length <= 64)) safe[key] = value;
       }
       const duration = typeof attributes['otto.duration_ms'] === 'number'
         ? attributes['otto.duration_ms'] : performance.now() - start;
@@ -156,29 +185,33 @@ export function startMeasurement(name: string, component: string, kind = 'intern
 }
 
 /** Scope the next navigation; async API spans inherit its trace until first paint. */
-export function beginNavigation(module: string): (status?: string) => void {
+export function beginNavigation(module: string, route?: string): (status?: string) => void {
+  activeModule = telemetryComponent(module);
   if (!enabled) return () => {};
   const seq = ++navGeneration;
   navigation = null;
   const measure = startMeasurement('ui.navigation', module);
   if (measure) {
-    const [, traceId, spanId] = measure.traceparent.split('-');
-    navigation = { traceId, spanId };
+    navigation = { traceId: measure.traceId, spanId: measure.spanId };
   }
   const device = typeof window === 'undefined' ? 'desktop' : deviceClass(window.innerWidth, window.matchMedia?.('(pointer: coarse)').matches ?? false);
   return (status = 'ok') => {
-    measure?.finish(status, { 'otto.device': device });
+    const attrs: Record<string, string | number> = { 'otto.device': device };
+    if (route) attrs['otto.route'] = route;
+    measure?.finish(status, attrs);
     if (seq === navGeneration) navigation = null;
   };
 }
 
 
-/** Complete only foreground frame samples; background throttling is not latency. */
+/** Complete only foreground, focused frame samples; background/unfocused throttling is not latency. */
 function afterFrames(signal: AbortSignal | undefined, complete: (painted: boolean, frames: number[]) => void): void {
-  if (signal?.aborted || typeof requestAnimationFrame === 'undefined' || typeof document === 'undefined' || document.hidden) { complete(false, []); return; }
+  const unfocused = (): boolean => typeof document !== 'undefined' && typeof document.hasFocus === 'function' && !document.hasFocus();
+  if (signal?.aborted || typeof requestAnimationFrame === 'undefined' || typeof document === 'undefined' || document.hidden || unfocused()) { complete(false, []); return; }
   let frame = 0;
   let finished = false;
   const frames: number[] = [];
+  const hasWindow = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
   const finish = (painted: boolean) => {
     if (finished) return;
     finished = true;
@@ -186,21 +219,23 @@ function afterFrames(signal: AbortSignal | undefined, complete: (painted: boolea
     clearTimeout(timeout);
     signal?.removeEventListener('abort', canceled);
     document.removeEventListener('visibilitychange', visibility);
-    complete(painted && !document.hidden && !signal?.aborted, frames);
+    if (hasWindow) window.removeEventListener('blur', canceled);
+    complete(painted && !document.hidden && !unfocused() && !signal?.aborted, frames);
   };
   const canceled = () => finish(false);
   const visibility = () => { if (document.hidden) canceled(); };
   const timeout = setTimeout(canceled, 1000);
   signal?.addEventListener('abort', canceled, { once: true });
   document.addEventListener('visibilitychange', visibility);
+  if (hasWindow) window.addEventListener('blur', canceled, { once: true });
   frame = requestAnimationFrame(() => { frames.push(performance.now()); frame = requestAnimationFrame(() => { frames.push(performance.now()); finish(true); }); });
 }
 
-export function finishNavigationPaint(component: string, done: (status?: string) => void): void {
+export function finishNavigationPaint(component: string, done: (status?: string) => void, route?: string): void {
   if (!enabled) { done('canceled'); return; }
   const render = startMeasurement('ui.render', component);
   afterFrames(undefined, (painted) => {
-    render?.finish(painted ? 'ok' : 'canceled');
+    render?.finish(painted ? 'ok' : 'canceled', route ? { 'otto.route': route } : {});
     done(painted ? 'ok' : 'canceled');
   });
 }
@@ -227,10 +262,12 @@ export function worstFrameGap(start: number, frames: number[]): number {
 export function sampleFrameDelay(signal: AbortSignal): Promise<void> {
   if (!enabled || signal.aborted) return Promise.resolve();
   const start = performance.now();
+  if (start - lastVisibleAt < VISIBILITY_RESUME_GRACE_MS) return Promise.resolve();
   return new Promise((resolve) => afterFrames(signal, (painted, frames) => {
+    if (!painted || !enabled || performance.now() - lastVisibleAt < VISIBILITY_RESUME_GRACE_MS) { resolve(); return; }
     const worst = worstFrameGap(start, frames);
     // The span covers only the stalled gap, so its duration is the delay.
-    if (painted && enabled && worst > FRAME_DELAY_MS) startMeasurement('ui.frame_delay', 'shell', 'internal', performance.now() - worst)?.finish();
+    if (worst > FRAME_DELAY_MS) startMeasurement('ui.frame_delay', activeModule, 'internal', performance.now() - worst)?.finish();
     resolve();
   }));
 }

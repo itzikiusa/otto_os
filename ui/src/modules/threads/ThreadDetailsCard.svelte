@@ -106,33 +106,44 @@
     void git.loadAllRepos();
   });
   $effect(() => {
-    if (repo) git.ensureStatus(repo.id);
+    if (!repo) return;
+    git.ensureStatus(repo.id);
+    return git.subscribeRepo(repo.id);
   });
 
   // Working-tree totals for "Changes +N −M" — re-read whenever the repo's
   // status changes (the git store follows repo events), one summary pass only.
   $effect(() => {
     const id = repo?.id ?? null;
-    void status;
+    const st = status;
     if (!id) {
       totals = null;
       return;
     }
+    if (st && st.changes.length === 0) {
+      totals = { added: 0, deleted: 0 };
+      return;
+    }
     const ctl = new AbortController();
-    void api
-      .get<DiffResp>(`/repos/${encodeURIComponent(id)}/diff?target=working&summary=true`, ctl.signal)
-      .then((r) => {
-        if (ctl.signal.aborted) return;
-        let added = r.total_added ?? 0;
-        let deleted = r.total_deleted ?? 0;
-        if (r.total_added == null) for (const f of r.files) added += f.added ?? 0;
-        if (r.total_deleted == null) for (const f of r.files) deleted += f.deleted ?? 0;
-        totals = { added, deleted };
-      })
-      .catch((e) => {
-        if (!ctl.signal.aborted && !isAbortError(e)) totals = null;
-      });
-    return () => ctl.abort();
+    const timer = setTimeout(() => {
+      void api
+        .get<DiffResp>(`/repos/${encodeURIComponent(id)}/diff?target=working&summary=true`, ctl.signal)
+        .then((r) => {
+          if (ctl.signal.aborted) return;
+          let added = r.total_added ?? 0;
+          let deleted = r.total_deleted ?? 0;
+          if (r.total_added == null) for (const f of r.files) added += f.added ?? 0;
+          if (r.total_deleted == null) for (const f of r.files) deleted += f.deleted ?? 0;
+          totals = { added, deleted };
+        })
+        .catch((e) => {
+          if (!ctl.signal.aborted && !isAbortError(e)) totals = null;
+        });
+    }, 500);
+    return () => {
+      clearTimeout(timer);
+      ctl.abort();
+    };
   });
 
   // Everything working under this thread (runtime/childThreads.ts): a runtime

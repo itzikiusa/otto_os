@@ -974,7 +974,8 @@ async fn probe_into(
 fn probe_spec(kind: ConnectionKind, mut spec: CommandSpec) -> (CommandSpec, Option<&'static [u8]>) {
     match kind {
         ConnectionKind::Ssh => {
-            // ssh [opts] target  ->  ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new
+            // ssh [opts] target  ->  ssh -o BatchMode=yes -o GSSAPIAuthentication=no
+            //                          -o StrictHostKeyChecking=accept-new
             //                          -o ConnectTimeout=5 [opts] target exit
             // `accept-new` lets a valid first-time host succeed (and records its
             // key) instead of failing the probe with "Host key verification
@@ -983,6 +984,8 @@ fn probe_spec(kind: ConnectionKind, mut spec: CommandSpec) -> (CommandSpec, Opti
             let mut args = vec![
                 "-o".to_string(),
                 "BatchMode=yes".to_string(),
+                "-o".to_string(),
+                "GSSAPIAuthentication=no".to_string(),
                 "-o".to_string(),
                 "StrictHostKeyChecking=accept-new".to_string(),
                 "-o".to_string(),

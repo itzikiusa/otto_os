@@ -39,11 +39,12 @@ export interface PathLinkOpts {
   openFile?: (path: string, line?: number, col?: number) => void;
 }
 
-/** `/fs/stat` as a resolver answer: 404/400 = missing; 403 (a folder only a
- *  session route may read), 409/502 (busy) or offline = no answer. */
+/** `/fs/stat` as a resolver answer: `exists: false` or 404/400 = missing;
+ *  403 (a folder only a session route may read), 409/502 (busy) or offline = no answer. */
 async function statViaApi(path: string): Promise<StatAnswer> {
   try {
-    const st = await api.get<FsStat>(statPath(path));
+    const st = await api.get<FsStat & { exists?: boolean }>(`${statPath(path)}&allow_missing=1`);
+    if (st.exists === false) return 'missing';
     return { kind: st.is_dir ? 'dir' : 'file', path: st.path };
   } catch (e) {
     const status = (e as { status?: unknown } | null)?.status;
@@ -86,21 +87,31 @@ export function pathLinkRoots(target: PathLinkTarget): { roots: string[]; more: 
   return { roots, more };
 }
 
-// One answer per (link, roots) for a few seconds: a hover's lookup serves the
-// click that follows it, and a file created a moment later is still found.
+// One answer per (link, roots): hits live a few seconds so a hover serves the
+// click that follows; misses live 30 s so repeated hovers don't re-probe missing paths.
 const RESOLVE_TTL_MS = 4_000;
-const resolved = new Map<string, { at: number; res: Promise<PathResolution> }>();
+const RESOLVE_MISS_TTL_MS = 30_000;
+const resolved = new Map<string, { at: number; found?: boolean; res: Promise<PathResolution> }>();
 export function resolvePathLink(link: PathLinkRef, target: PathLinkTarget): Promise<PathResolution> {
   const ref: PathRef = { path: link.path ?? '', line: link.line, col: link.col };
   if (!ref.path) return Promise.resolve({ found: false, path: '', tried: [] });
   const { roots, more } = pathLinkRoots(target);
   const key = `${ref.path}\0${ref.line ?? ''}\0${ref.col ?? ''}\0${target.workspaceId ?? ''}\0${roots.join('\0')}`;
   const hit = resolved.get(key);
-  if (hit && Date.now() - hit.at < RESOLVE_TTL_MS) return hit.res;
+  if (hit) {
+    const ttl = hit.found === false ? RESOLVE_MISS_TTL_MS : RESOLVE_TTL_MS;
+    if (Date.now() - hit.at < ttl) return hit.res;
+  }
   if (resolved.size > 64) resolved.clear();
-  const res = resolvePathRef(ref, roots, statViaApi, more);
-  resolved.set(key, { at: Date.now(), res });
-  return res;
+  const entry: { at: number; found?: boolean; res: Promise<PathResolution> } = {
+    at: Date.now(),
+    res: resolvePathRef(ref, roots, statViaApi, more),
+  };
+  void entry.res.then((r) => {
+    entry.found = r.found;
+  });
+  resolved.set(key, entry);
+  return entry.res;
 }
 
 /** Finder exists only in the desktop app talking to THIS Mac's daemon (paths

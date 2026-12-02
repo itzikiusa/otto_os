@@ -15,9 +15,9 @@ use crate::types::{IdeDiagnostic, IdeQuickFix, IdeTextEdit};
 
 use super::code_mask_for_line;
 use super::go_mod_nav::{
-    candidate_go_import_identifiers, discover_goroot_src_dirs, parse_go_imports,
-    parse_go_mod_for_file, read_declared_go_package_name, resolve_go_package_dirs,
+    candidate_go_import_identifiers, parse_go_imports, read_declared_go_package_name,
 };
+use super::go_mod_resolve::{resolve_go_package_dirs_with_ctx, GoResolveContext};
 use super::java_diag::make_delete_line_edit;
 
 const COMMON_GO_STDLIB: &[(&str, &str)] = &[
@@ -103,8 +103,8 @@ fn analyze_go_diagnostics_sync(
     let origin_path = Path::new(path);
     let lines: Vec<&str> = content.lines().collect();
     let imports = parse_go_imports(content);
-    let import_entries =
-        collect_go_import_entries(&lines, origin_path, project_roots, readonly_roots, env_map);
+    let resolve_ctx = GoResolveContext::new(origin_path, project_roots, readonly_roots, env_map);
+    let import_entries = collect_go_import_entries(&lines, project_roots, &resolve_ctx);
     let import_line_nums: HashSet<u32> = import_entries.iter().map(|e| e.line).collect();
 
     static RE_ANY_QUAL: OnceLock<Regex> = OnceLock::new();
@@ -222,17 +222,15 @@ fn analyze_go_diagnostics_sync(
         }
     }
 
-    let stdlib_dirs = discover_goroot_src_dirs(readonly_roots, env_map);
-    let mod_info = parse_go_mod_for_file(origin_path, project_roots);
+    let stdlib_dirs = &resolve_ctx.goroot_src_dirs;
+    let mod_info = resolve_ctx.mod_infos.first();
     let mut flagged_quals = HashSet::new();
 
     for (ln, col, qual) in body_qual_sites {
         if all_imported_idents.contains(&qual) || declared_locals.contains(&qual) {
             continue;
         }
-        if let Some(pkg_path) =
-            resolve_go_auto_import_candidate(&qual, &stdlib_dirs, mod_info.as_ref())
-        {
+        if let Some(pkg_path) = resolve_go_auto_import_candidate(&qual, stdlib_dirs, mod_info) {
             if !flagged_quals.insert((ln, qual.clone())) {
                 continue;
             }
@@ -265,11 +263,14 @@ fn analyze_go_diagnostics_sync(
 
 fn collect_go_import_entries(
     lines: &[&str],
-    origin_file: &Path,
     project_roots: &[PathBuf],
-    readonly_roots: &[PathBuf],
-    env_map: &BTreeMap<String, String>,
+    resolve_ctx: &GoResolveContext,
 ) -> Vec<ParsedGoImportLine> {
+    let vendor_roots: Vec<PathBuf> = project_roots
+        .iter()
+        .map(|r| r.join("vendor"))
+        .filter(|v| v.is_dir())
+        .collect();
     let mut out = Vec::new();
     let mut in_import_block = false;
     for (idx, &raw) in lines.iter().enumerate() {
@@ -294,21 +295,15 @@ fn collect_go_import_entries(
                         vec![prefix.to_string()]
                     } else {
                         let mut cands = candidate_go_import_identifiers(imp_path);
-                        for dir in resolve_go_package_dirs(
-                            imp_path,
-                            origin_file,
-                            project_roots,
-                            readonly_roots,
-                            env_map,
-                        ) {
+                        for dir in resolve_go_package_dirs_with_ctx(imp_path, resolve_ctx) {
                             if let Some(declared) = read_declared_go_package_name(&dir) {
                                 if !cands.contains(&declared) {
                                     cands.insert(0, declared);
                                 }
                             }
                         }
-                        for root in project_roots {
-                            let vendored = root.join("vendor").join(imp_path);
+                        for vroot in &vendor_roots {
+                            let vendored = vroot.join(imp_path);
                             if let Some(declared) = read_declared_go_package_name(&vendored) {
                                 if !cands.contains(&declared) {
                                     cands.insert(0, declared);
@@ -409,9 +404,11 @@ async fn run_gofmt_syntax_check(
     content: &str,
     env_map: &BTreeMap<String, String>,
 ) -> Vec<IdeDiagnostic> {
-    let gofmt_bin =
+    static GOFMT_BIN: OnceLock<PathBuf> = OnceLock::new();
+    let gofmt_bin = GOFMT_BIN.get_or_init(|| {
         crate::toolchains::find_executable_in(&crate::toolchains::system_search_dirs(), &["gofmt"])
-            .unwrap_or_else(|| PathBuf::from("gofmt"));
+            .unwrap_or_else(|| PathBuf::from("gofmt"))
+    });
     let mut cmd = Command::new(gofmt_bin);
     cmd.arg("-e")
         .env_clear()

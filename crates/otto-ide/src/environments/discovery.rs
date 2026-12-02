@@ -6,7 +6,8 @@
 //! and Shell workspaces. Never spawns external binaries (`go list`, `cargo metadata`,
 //! `mvn`, `python --version`) and never retains stale filesystem caches.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -39,6 +40,90 @@ const SKIPPED_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
+struct CachedDirEntry {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+    is_file: bool,
+    visible: bool,
+}
+
+struct DirSnapshot {
+    raw_count: usize,
+    entries: Vec<CachedDirEntry>,
+}
+
+thread_local! {
+    static DISCOVERY_DIR_CACHE: RefCell<Option<HashMap<PathBuf, DirSnapshot>>> =
+        const { RefCell::new(None) };
+}
+
+struct DiscoveryDirCacheGuard {
+    prev: Option<HashMap<PathBuf, DirSnapshot>>,
+}
+
+impl DiscoveryDirCacheGuard {
+    fn enter() -> Self {
+        let prev = DISCOVERY_DIR_CACHE.with(|c| c.borrow_mut().replace(HashMap::new()));
+        Self { prev }
+    }
+}
+
+impl Drop for DiscoveryDirCacheGuard {
+    fn drop(&mut self) {
+        DISCOVERY_DIR_CACHE.with(|c| {
+            *c.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+#[allow(clippy::disallowed_methods)] // bounded <=128-entry scan executed inside spawn_blocking
+fn read_dir_snapshot(dir: &Path) -> DirSnapshot {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return DirSnapshot {
+            raw_count: 0,
+            entries: Vec::new(),
+        };
+    };
+    let mut raw_count = 0usize;
+    let mut entries = Vec::new();
+    for e in rd.flatten().take(MAX_DIR_ENTRIES) {
+        raw_count += 1;
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        let visible = !name.starts_with('.') && !SKIPPED_DIRS.contains(&name.as_str());
+        let (is_dir, is_file) = match e.file_type() {
+            Ok(ft) if ft.is_dir() => (true, false),
+            Ok(ft) if ft.is_file() => (false, true),
+            _ => (path.is_dir(), path.is_file()),
+        };
+        entries.push(CachedDirEntry {
+            path,
+            name,
+            is_dir,
+            is_file,
+            visible,
+        });
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    DirSnapshot { raw_count, entries }
+}
+
+fn with_dir_snapshot<R>(dir: &Path, f: impl FnOnce(&DirSnapshot) -> R) -> R {
+    DISCOVERY_DIR_CACHE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if let Some(map) = borrow.as_mut() {
+            let snap = map
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| read_dir_snapshot(dir));
+            return f(snap);
+        }
+        drop(borrow);
+        let snap = read_dir_snapshot(dir);
+        f(&snap)
+    })
+}
+
 /// Discover runnable & debuggable configurations live from disk across the
 /// primary workspace root and any attached `additional_roots`.
 pub fn discover_run_configs(
@@ -48,6 +133,7 @@ pub fn discover_run_configs(
     if target.kind != IdeTargetKind::Local {
         return Vec::new();
     }
+    let _dir_cache = DiscoveryDirCacheGuard::enter();
 
     let mut out = Vec::new();
     let mut extra_dirs: Vec<PathBuf> = Vec::new();
@@ -102,7 +188,6 @@ pub fn discover_run_configs(
     out
 }
 
-#[allow(clippy::disallowed_methods)] // bounded <=128-entry scan executed inside spawn_blocking
 fn has_project_manifest(dir: &Path) -> bool {
     const MANIFESTS: &[&str] = &[
         "go.mod",
@@ -126,34 +211,57 @@ fn has_project_manifest(dir: &Path) -> bool {
         "meson.build",
         "compile_commands.json",
     ];
-    if MANIFESTS.iter().any(|m| dir.join(m).is_file()) {
-        return true;
-    }
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten().take(MAX_DIR_ENTRIES) {
-            if let Some(name) = e.file_name().to_str() {
-                if name.ends_with(".xcodeproj")
-                    || name.ends_with(".xcworkspace")
-                    || name.ends_with(".uproject")
-                    || name.ends_with(".uplugin")
-                {
-                    return true;
+    const SOURCE_SUFFIXES: &[&str] = &[
+        ".go",
+        ".zig",
+        ".cpp",
+        ".c",
+        ".sln",
+        ".slnx",
+        ".csproj",
+        ".fsproj",
+        ".uproject",
+        ".py",
+        ".sh",
+    ];
+    let (matched, truncated) = with_dir_snapshot(dir, |snap| {
+        let mut has_assets = false;
+        let mut has_project_settings = false;
+        for e in &snap.entries {
+            if e.is_file && MANIFESTS.contains(&e.name.as_str()) {
+                return (true, false);
+            }
+            if e.name.ends_with(".xcodeproj")
+                || e.name.ends_with(".xcworkspace")
+                || e.name.ends_with(".uproject")
+                || e.name.ends_with(".uplugin")
+            {
+                return (true, false);
+            }
+            if e.visible && e.is_file && SOURCE_SUFFIXES.iter().any(|s| e.name.ends_with(s)) {
+                return (true, false);
+            }
+            if e.is_dir {
+                if e.name == "Assets" {
+                    has_assets = true;
+                } else if e.name == "ProjectSettings" {
+                    has_project_settings = true;
                 }
             }
         }
+        (
+            has_assets && has_project_settings,
+            snap.raw_count >= MAX_DIR_ENTRIES,
+        )
+    });
+    if matched {
+        return true;
     }
-    !list_files_with_suffix(dir, ".go").is_empty()
-        || !list_files_with_suffix(dir, ".zig").is_empty()
-        || !list_files_with_suffix(dir, ".cpp").is_empty()
-        || !list_files_with_suffix(dir, ".c").is_empty()
-        || !list_files_with_suffix(dir, ".sln").is_empty()
-        || !list_files_with_suffix(dir, ".slnx").is_empty()
-        || !list_files_with_suffix(dir, ".csproj").is_empty()
-        || !list_files_with_suffix(dir, ".fsproj").is_empty()
-        || !list_files_with_suffix(dir, ".uproject").is_empty()
-        || (dir.join("Assets").is_dir() && dir.join("ProjectSettings").is_dir())
-        || !list_files_with_suffix(dir, ".py").is_empty()
-        || !list_files_with_suffix(dir, ".sh").is_empty()
+    if truncated {
+        return MANIFESTS.iter().any(|m| dir.join(m).is_file())
+            || (dir.join("Assets").is_dir() && dir.join("ProjectSettings").is_dir());
+    }
+    false
 }
 
 fn scan_project_folder(root: &Path, root_badge: Option<&str>, out: &mut Vec<IdeRunConfig>) {
@@ -656,41 +764,43 @@ pub(crate) fn parse_unity_editor_version(root: &Path) -> Option<String> {
     None
 }
 
-#[allow(clippy::disallowed_methods)] // bounded <=48-entry scan executed inside spawn_blocking
 fn collect_dotnet_projects(root: &Path) -> Vec<PathBuf> {
     let mut projs = Vec::new();
     for suffix in [".csproj", ".fsproj"] {
         projs.extend(list_files_with_suffix(root, suffix));
     }
     // Check 1-level child directories (common layout: `src/App/App.csproj`, `tests/App.Tests/App.Tests.csproj`).
-    if let Ok(rd) = std::fs::read_dir(root) {
-        for entry in rd.flatten().take(48) {
-            let p = entry.path();
-            if !p.is_dir() {
-                continue;
-            }
-            let nm = entry.file_name().to_string_lossy().into_owned();
-            if nm.starts_with('.')
-                || matches!(
-                    nm.as_str(),
-                    "bin" | "obj" | "node_modules" | "Library" | "Temp" | "Logs" | "target"
-                )
-            {
-                continue;
-            }
-            for suffix in [".csproj", ".fsproj"] {
-                projs.extend(list_files_with_suffix(&p, suffix));
-            }
-            if matches!(nm.as_str(), "src" | "tests" | "test" | "Source") {
-                if let Ok(sub_rd) = std::fs::read_dir(&p) {
-                    for sub in sub_rd.flatten().take(24) {
-                        let sp = sub.path();
-                        if sp.is_dir() {
-                            for suffix in [".csproj", ".fsproj"] {
-                                projs.extend(list_files_with_suffix(&sp, suffix));
-                            }
-                        }
-                    }
+    let child_dirs: Vec<(PathBuf, String)> = with_dir_snapshot(root, |snap| {
+        snap.entries
+            .iter()
+            .take(48)
+            .filter(|e| {
+                e.is_dir
+                    && !e.name.starts_with('.')
+                    && !matches!(
+                        e.name.as_str(),
+                        "bin" | "obj" | "node_modules" | "Library" | "Temp" | "Logs" | "target"
+                    )
+            })
+            .map(|e| (e.path.clone(), e.name.clone()))
+            .collect()
+    });
+    for (p, nm) in child_dirs {
+        for suffix in [".csproj", ".fsproj"] {
+            projs.extend(list_files_with_suffix(&p, suffix));
+        }
+        if matches!(nm.as_str(), "src" | "tests" | "test" | "Source") {
+            let grand_dirs: Vec<PathBuf> = with_dir_snapshot(&p, |snap| {
+                snap.entries
+                    .iter()
+                    .take(24)
+                    .filter(|e| e.is_dir)
+                    .map(|e| e.path.clone())
+                    .collect()
+            });
+            for sp in grand_dirs {
+                for suffix in [".csproj", ".fsproj"] {
+                    projs.extend(list_files_with_suffix(&sp, suffix));
                 }
             }
         }
@@ -1327,39 +1437,32 @@ pub(super) fn read_head(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-#[allow(clippy::disallowed_methods)] // bounded <=128-entry scan executed inside spawn_blocking
 pub(super) fn list_dir_entries_bounded(dir: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut entries: Vec<PathBuf> = rd
-        .flatten()
-        .take(MAX_DIR_ENTRIES)
-        .map(|e| e.path())
-        .filter(|p| {
-            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            !name.starts_with('.') && !SKIPPED_DIRS.contains(&name)
-        })
-        .collect();
-    entries.sort();
-    entries
+    with_dir_snapshot(dir, |snap| {
+        snap.entries
+            .iter()
+            .filter(|e| e.visible)
+            .map(|e| e.path.clone())
+            .collect()
+    })
 }
 
 pub(super) fn list_subdirs_bounded(dir: &Path) -> Vec<PathBuf> {
-    list_dir_entries_bounded(dir)
-        .into_iter()
-        .filter(|p| p.is_dir())
-        .collect()
+    with_dir_snapshot(dir, |snap| {
+        snap.entries
+            .iter()
+            .filter(|e| e.visible && e.is_dir)
+            .map(|e| e.path.clone())
+            .collect()
+    })
 }
 
 pub(super) fn list_files_with_suffix(dir: &Path, suffix: &str) -> Vec<PathBuf> {
-    list_dir_entries_bounded(dir)
-        .into_iter()
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.ends_with(suffix))
-        })
-        .collect()
+    with_dir_snapshot(dir, |snap| {
+        snap.entries
+            .iter()
+            .filter(|e| e.visible && e.is_file && e.name.ends_with(suffix))
+            .map(|e| e.path.clone())
+            .collect()
+    })
 }

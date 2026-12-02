@@ -157,7 +157,7 @@ test('configuration fetch retries a temporary failure and never reactivates afte
   const boot = loadSource(new URL('../src/lib/telemetryBoot.ts', import.meta.url), {
     './telemetryRuntime': {},
     './api/client': { api: { get: async () => { if (++calls === 1) throw new Error('temporary'); return { enabled: true }; } }, baseUrl: () => '', getToken: () => 'fixture' },
-    './telemetry': { configureTelemetry: (active: boolean) => states.push(active), beginNavigation: () => () => {} },
+    './telemetry': { configureTelemetry: (active: boolean) => states.push(active), beginNavigation: () => () => {}, finishNavigationPaint: (_c: string, done: (s?: string) => void) => done() },
   }, {
     window: { addEventListener() {}, removeEventListener() {} },
     requestAnimationFrame: (fn: () => void) => fn(),
@@ -206,7 +206,7 @@ for (const pendingPhase of ['config', 'runtime'] as const) {
       './api/client': { api: { get: () => config.promise }, baseUrl: () => '', getToken: () => 'fixture' },
       // Keep the deferred module promise intact through TypeScript's __importStar.
       './telemetryRuntime': Object.assign(runtime.promise, { __esModule: true }),
-      './telemetry': { configureTelemetry: (active: boolean) => states.push(active), beginNavigation: () => () => {} },
+      './telemetry': { configureTelemetry: (active: boolean) => states.push(active), beginNavigation: () => () => {}, finishNavigationPaint: (_c: string, done: (s?: string) => void) => done() },
     }, {
       window: { addEventListener() {}, removeEventListener() {} },
       requestAnimationFrame: (fn: () => void) => fn(),
@@ -237,7 +237,7 @@ test('a newer disabled configuration wins over a pending runtime import', async 
     './api/client': { api: { get: async () => ({ enabled: ++calls === 1 }) }, baseUrl: () => '', getToken: () => 'fixture' },
     // Keep the deferred module promise intact through TypeScript's __importStar.
       './telemetryRuntime': Object.assign(runtime.promise, { __esModule: true }),
-    './telemetry': { configureTelemetry: (active: boolean) => states.push(active), beginNavigation: () => () => {} },
+    './telemetry': { configureTelemetry: (active: boolean) => states.push(active), beginNavigation: () => () => {}, finishNavigationPaint: (_c: string, done: (s?: string) => void) => done() },
   }, {
     window: { addEventListener: (_: string, fn: () => void) => { refresh = fn; }, removeEventListener() {} },
     requestAnimationFrame: (fn: () => void) => fn(),
@@ -332,7 +332,7 @@ test('the 30 s config re-check waits while the window is hidden (the tray polled
   const boot = loadSource(new URL('../src/lib/telemetryBoot.ts', import.meta.url), {
     './telemetryRuntime': {},
     './api/client': { api: { get: async () => (++calls, { enabled: true }) }, baseUrl: () => '', getToken: () => 'fixture' },
-    './telemetry': { configureTelemetry() {}, beginNavigation: () => () => {} },
+    './telemetry': { configureTelemetry() {}, beginNavigation: () => () => {}, finishNavigationPaint: (_c: string, done: (s?: string) => void) => done() },
   }, {
     document: doc,
     window: { addEventListener() {}, removeEventListener() {} },
@@ -368,7 +368,7 @@ test('a failed config read retries only once the hidden window shows', async () 
   const boot = loadSource(new URL('../src/lib/telemetryBoot.ts', import.meta.url), {
     './telemetryRuntime': {},
     './api/client': { api: { get: async () => { calls++; throw new Error('daemon down'); } }, baseUrl: () => '', getToken: () => 'fixture' },
-    './telemetry': { configureTelemetry() {}, beginNavigation: () => () => {} },
+    './telemetry': { configureTelemetry() {}, beginNavigation: () => () => {}, finishNavigationPaint: (_c: string, done: (s?: string) => void) => done() },
   }, {
     document: doc,
     window: { addEventListener() {}, removeEventListener() {} },
@@ -386,4 +386,150 @@ test('a failed config read retries only once the hidden window shows', async () 
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(calls, 2);
   stop();
+});
+
+test('unfocused window and visibility resume grace suppress false ui.frame_delay; focused stall attributes to active module', async () => {
+  let clock = 10_000;
+  let focused = false;
+  const frames: Array<() => void> = [];
+  const docListeners = new Map<string, Set<() => void>>();
+  const winListeners = new Map<string, Set<() => void>>();
+  const doc = {
+    hidden: false,
+    hasFocus: () => focused,
+    addEventListener: (name: string, fn: () => void) => {
+      if (!docListeners.has(name)) docListeners.set(name, new Set());
+      docListeners.get(name)!.add(fn);
+    },
+    removeEventListener: (name: string, fn: () => void) => { docListeners.get(name)?.delete(fn); },
+  };
+  const win = {
+    innerWidth: 1440,
+    addEventListener: (name: string, fn: () => void) => {
+      if (!winListeners.has(name)) winListeners.set(name, new Set());
+      winListeners.get(name)!.add(fn);
+    },
+    removeEventListener: (name: string, fn: () => void) => { winListeners.get(name)?.delete(fn); },
+  };
+  let pollMs = 0;
+  const t = loadSource(new URL('../src/lib/telemetryRuntime.ts', import.meta.url), {
+    './telemetry': { installTelemetryRuntime() {} },
+    './poll': { pollWhileVisible: (_fn: unknown, opts: { ms: number }) => { pollMs = opts.ms; return { stop() {} }; } },
+  }, {
+    crypto: webcrypto,
+    performance: { now: () => clock, timeOrigin: 0 },
+    document: doc,
+    window: win,
+    requestAnimationFrame: (fn: () => void) => { frames.push(fn); return frames.length; },
+    cancelAnimationFrame() {},
+    setTimeout: () => 0,
+    clearTimeout() {},
+  });
+  let spans: any[] = [];
+  t.configureTelemetry(true, async (batch: any[]) => { spans = batch; });
+  assert.equal(pollMs, 30_000);
+  // Active module attribution + route template.
+  const doneNav = t.beginNavigation('database', '/database');
+  doneNav();
+  // Unfocused: probe exits without queuing frames or spans.
+  await t.sampleFrameDelay(new AbortController().signal);
+  assert.equal(frames.length, 0);
+  // Focused, but window blurs mid-probe -> canceled.
+  focused = true;
+  const blurred = t.sampleFrameDelay(new AbortController().signal);
+  clock += 300;
+  for (const fn of [...(winListeners.get('blur') ?? [])]) fn();
+  await blurred;
+  frames.length = 0;
+  // Visibility resume within 1s grace -> ignored.
+  for (const fn of [...(docListeners.get('visibilitychange') ?? [])]) fn();
+  clock += 500;
+  await t.sampleFrameDelay(new AbortController().signal);
+  assert.equal(frames.length, 0);
+  // After grace period, a real focused stall is attributed to the active module ('database').
+  clock += 2000;
+  const real = t.sampleFrameDelay(new AbortController().signal);
+  clock += 120; frames.shift()!();
+  clock += 16; frames.shift()!();
+  await real;
+  await t.flushTelemetry();
+  const nav = spans.find((s) => s.name === 'ui.navigation');
+  assert.equal(nav.attributes['otto.route'], '/database');
+  const delay = spans.find((s) => s.name === 'ui.frame_delay');
+  assert.ok(delay);
+  assert.equal(delay.component, 'database');
+  assert.equal(delay.duration_ms, 120);
+  t.configureTelemetry(false);
+});
+
+test('telemetryBoot skips beginNavigation while document is hidden', async () => {
+  let navCalls = 0;
+  const doc = { hidden: true, addEventListener() {}, removeEventListener() {} };
+  const boot = loadSource(new URL('../src/lib/telemetryBoot.ts', import.meta.url), {
+    './telemetryRuntime': {},
+    './api/client': { api: { get: async () => ({ enabled: true }) }, baseUrl: () => '', getToken: () => 'fixture' },
+    './telemetry': {
+      configureTelemetry() {},
+      beginNavigation: () => { navCalls++; return () => {}; },
+      finishNavigationPaint: (_c: string, done: (s?: string) => void) => done(),
+    },
+  }, {
+    document: doc,
+    window: { addEventListener() {}, removeEventListener() {} },
+    setTimeout: () => 0,
+    clearTimeout() {},
+  });
+  const stop = boot.bootTelemetry('tray');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(navCalls, 0);
+  stop();
+});
+
+test('client spans treat 404 as ok, drop AbortError as canceled, and gate decode/queue spans with parent linking', async () => {
+  let clock = 100;
+  const t = loadSource(new URL('../src/lib/telemetryRuntime.ts', import.meta.url), {
+    './telemetry': { installTelemetryRuntime() {} },
+    './poll': { pollWhileVisible: () => ({ stop() {} }) },
+  }, { crypto: webcrypto, performance: { now: () => clock, timeOrigin: 0 } });
+  let spans: any[] = [];
+  t.configureTelemetry(true, async (batch: any[]) => { spans = batch; });
+  const hooks = loadSource(new URL('../src/lib/telemetry.ts', import.meta.url), {});
+  const { api } = loadSource(new URL('../src/lib/api/client.ts', import.meta.url), {
+    '../telemetry': { ...t, clientSpanName: hooks.clientSpanName },
+    '../stores/serviceHealth.svelte': { serviceHealth: { report() {} } },
+    './lane': loadSource(new URL('../src/lib/api/lane.ts', import.meta.url), {}),
+  }, {
+    location: { port: '7700', origin: 'http://localhost:7700' },
+    performance: { now: () => clock, timeOrigin: 0 },
+    fetch: async (url: string, init?: RequestInit) => {
+      if (url.includes('/abort')) throw new DOMException('aborted', 'AbortError');
+      if (url.includes('/missing')) return new Response('{"code":"not_found","message":"nope"}', { status: 404 });
+      if (url.includes('/slow-decode')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => { clock += 12; return '{"ok":true}'; },
+        } as unknown as Response;
+      }
+      if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
+      return new Response('{"fast":true}', { status: 200 });
+    },
+  });
+  await assert.rejects(api.get('/abort'));
+  await assert.rejects(api.get('/missing'));
+  await api.get('/fast-decode');
+  await api.get('/slow-decode');
+  await t.flushTelemetry();
+  // Aborted call was dropped ('canceled'); 404 is 'ok' with status 404; only slow-decode emitted ui.response.decode linked to its http.client span.
+  const clients = spans.filter((s) => s.name === 'http.client');
+  assert.equal(clients.length, 3);
+  const notFound = clients.find((s) => s.attributes['http.response.status_code'] === 404);
+  assert.equal(notFound?.status, 'ok');
+  const decodes = spans.filter((s) => s.name === 'ui.response.decode');
+  assert.equal(decodes.length, 1);
+  assert.equal(decodes[0].trace_id, clients[2].trace_id);
+  assert.equal(decodes[0].parent_span_id, clients[2].span_id);
+  assert.equal(decodes[0].duration_ms, 12);
+  t.configureTelemetry(false);
 });

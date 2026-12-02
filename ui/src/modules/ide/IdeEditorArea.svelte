@@ -127,6 +127,11 @@
       if (prev !== digest && filePath in gitBaseByPath) setPersistedIdeGitBase(filePath, gitBaseByPath[filePath], digest);
       return;
     }
+    if (!force && !tab.truncated && liveGit?.isFileKnownClean(filePath)) {
+      gitBaseCtlByPath.get(filePath)?.abort(); setPersistedIdeGitBase(filePath, tab.savedContent, digest);
+      if (gitBaseByPath[filePath] !== tab.savedContent || !(filePath in gitBaseByPath)) gitBaseByPath = { ...gitBaseByPath, [filePath]: tab.savedContent };
+      return;
+    }
     gitBaseCtlByPath.get(filePath)?.abort();
     const ctl = new AbortController();
     gitBaseCtlByPath.set(filePath, ctl);
@@ -288,7 +293,14 @@
   );
   const pathSegments = $derived(ide.activeTab ? ide.relativePath(ide.activeTab.path).split('/').filter(Boolean) : []);
   const diffBaseFor = (t: IdeOpenTab): string | null => (gitBaseByPath[t.path] !== undefined ? (gitBaseByPath[t.path] ?? null) : t.savedContent);
-  const activeGitHunks = $derived(ide.activeTab && gutterHunksMod ? gutterHunksMod.extractGutterHunks(diffBaseFor(ide.activeTab), ide.activeTab.content, ide.relativePath(ide.activeTab.path)) : []);
+  let activeGitHunks = $state<IdeGutterHunk[]>([]);
+  $effect(() => {
+    const tab = ide.activeTab, gh = gutterHunksMod, base = tab ? diffBaseFor(tab) : null;
+    if (!tab || !gh || base == null || base === tab.content) { activeGitHunks = []; return; }
+    const cur = tab.content, rel = ide.relativePath(tab.path);
+    const timer = setTimeout(() => { activeGitHunks = gh.extractGutterHunks(base, cur, rel); }, 180);
+    return () => clearTimeout(timer);
+  });
   const activeCursorHunk = $derived(gutterHunksMod ? gutterHunksMod.findGutterHunkAtLine(activeGitHunks, ide.cursorInfo.line) : null);
 
   $effect(() => {
@@ -764,29 +776,15 @@
   .ide-panes { flex: 1; min-block-size: 0; min-inline-size: 0; display: flex; }
   .ide-panes.split-down { flex-direction: column; }
   .ide-pane { flex: 1; min-inline-size: 0; min-block-size: 0; display: flex; flex-direction: column; }
-  .ide-split-resizer {
-    appearance: none; border: none; padding: 0; margin: 0;
-    inline-size: 4px; flex-shrink: 0; cursor: col-resize; background: var(--border);
-    transition: background var(--dur-fast) var(--ease-out);
-  }
+  .ide-split-resizer { appearance: none; border: none; padding: 0; margin: 0; inline-size: 4px; flex-shrink: 0; cursor: col-resize; background: var(--border); transition: background var(--dur-fast) var(--ease-out); }
   .ide-panes.split-down .ide-split-resizer { inline-size: 100%; block-size: 4px; cursor: row-resize; }
   .ide-split-resizer:hover, .ide-split-resizer:focus-visible { background: var(--accent-solid); }
-  .split-head {
-    display: flex; align-items: center; justify-content: space-between; padding: var(--sp-1) var(--sp-4);
-    block-size: 28px; flex-shrink: 0; background: var(--surface); border-block-end: 1px solid var(--border);
-    font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-dim);
-  }
+  .split-head { display: flex; align-items: center; justify-content: space-between; padding: var(--sp-1) var(--sp-4); block-size: 28px; flex-shrink: 0; background: var(--surface); border-block-end: 1px solid var(--border); font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-dim); }
   .split-secondary.pane-focused .split-head { color: var(--text); box-shadow: inset 0 -2px 0 var(--accent-solid); }
   .split-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .split-body { flex: 1; min-block-size: 0; display: flex; flex-direction: column; }
-  .ide-manifest-tabs {
-    display: flex; align-items: center; gap: 2px; block-size: 26px; padding-inline: var(--sp-3);
-    background: var(--surface); border-block-start: 1px solid var(--border); flex-shrink: 0;
-  }
-  .ide-man-tab {
-    block-size: 22px; padding-inline: var(--sp-3); background: transparent; border: none;
-    border-radius: var(--radius-s); color: var(--text-dim); font-size: var(--fs-xs); cursor: pointer;
-  }
+  .ide-manifest-tabs { display: flex; align-items: center; gap: 2px; block-size: 26px; padding-inline: var(--sp-3); background: var(--surface); border-block-start: 1px solid var(--border); flex-shrink: 0; }
+  .ide-man-tab { block-size: 22px; padding-inline: var(--sp-3); background: transparent; border: none; border-radius: var(--radius-s); color: var(--text-dim); font-size: var(--fs-xs); cursor: pointer; }
   .ide-man-tab.active { background: var(--surface-2); color: var(--text); font-weight: 500; box-shadow: inset 0 -2px 0 var(--accent-solid); }
   .ide-empty-editor { flex: 1; display: flex; align-items: center; justify-content: center; min-block-size: 0; }
   @media (max-width: 640px) { .ide-panes { flex-direction: column; } }

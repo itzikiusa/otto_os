@@ -30,6 +30,7 @@ export type SchemaTreeHost = Pick<
   | 'objectSearchScope'
   | 'objectSearchTruncated'
   | 'objectSearching'
+  | 'objects'
   | 'refreshCompletions'
   | 'schemaLoading'
   | 'schemaRoot'
@@ -71,6 +72,7 @@ export class DbSchemaTreeStore {
       // Ready — record the schema round-trip as an immediate latency figure for
       // the health chip (no extra /db/test probe on open; explicit Test adds serverVersion).
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.db.conn.touchActivity?.(id);
       this.db.conn.mergeConnStatus(id, {
         phase: 'ready',
         error: undefined,
@@ -88,12 +90,13 @@ export class DbSchemaTreeStore {
     }
   }
 
-  /** Re-fetch the schema root, clearing the children + completion caches. */
+  /** Re-fetch the schema root, clearing the children + completion + object caches. */
   async refreshSchema(): Promise<void> {
     if (!this.db.selectedConnId) return;
     this.db.childrenCache = new Map();
     this.db.builderTablesCache = new Map();
     this.db.expanded = new Set();
+    this.db.objects?.invalidateCache?.(this.db.selectedConnId);
     // Clear the daemon's smart-completion snapshot too so suggestions reflect
     // the schema the user just refreshed (fire-and-forget; non-blocking).
     void this.db.refreshCompletions(this.db.selectedConnId);
@@ -147,6 +150,13 @@ export class DbSchemaTreeStore {
     for (const k of prevExpanded) nextExpanded.delete(k);
     nextExpanded.add(node.id);
     this.db.expanded = nextExpanded;
+
+    // Folder nodes (e.g. `db:shop/folder:tables`) don't prefix table paths
+    // (`db:shop/table:orders`), so also invalidate the owning db prefix.
+    const dropObjects = new Set(toDrop);
+    const folderIdx = node.id.indexOf('/folder:');
+    if (folderIdx > 0) dropObjects.add(node.id.slice(0, folderIdx));
+    this.db.objects?.invalidatePaths?.(id, dropObjects);
 
     void this.db.refreshCompletions(id);
     await this.loadChildren(id, node.id);
@@ -265,6 +275,7 @@ export class DbSchemaTreeStore {
         ac.signal,
       );
       if (seq !== this.objectSearchSeq) return; // a newer keystroke won
+      this.db.conn.touchActivity?.(connId);
       this.db.objectSearchHits = r.hits;
       this.db.objectSearchTruncated = r.truncated;
       this.db.objectSearchScanned = r.scanned;
@@ -311,6 +322,7 @@ export class DbSchemaTreeStore {
         counts: this.db.showCounts || undefined,
       });
       if (stale()) return;
+      this.db.conn.touchActivity?.(connId);
       this.db.childrenCache.set(nodeId, children);
       this.db.childrenCache = new Map(this.db.childrenCache);
     } catch (e) {
@@ -337,10 +349,12 @@ export class DbSchemaTreeStore {
   async fetchSchemaGraph(schema: string, maxTables = 60): Promise<DbSchemaGraph | null> {
     const id = this.db.selectedConnId;
     if (!id) return null;
-    return await api.post<DbSchemaGraph>(`${this.db.connBase(id)}/schema-graph`, {
+    const graph = await api.post<DbSchemaGraph>(`${this.db.connBase(id)}/schema-graph`, {
       schema,
       max_tables: maxTables,
     });
+    this.db.conn.touchActivity?.(id);
+    return graph;
   }
 
   // ── Builder catalog (full enumeration for the visual JOIN canvas) ────────

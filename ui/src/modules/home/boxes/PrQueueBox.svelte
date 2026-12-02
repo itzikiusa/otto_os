@@ -149,7 +149,7 @@
     lastWs = wsKey;
     if (!active) return;
     poller?.stop();
-    poller = livePoll(fresh.run, POLL_MS, ['review_changed', 'repo_status_changed'], {
+    poller = livePoll(fresh.run, POLL_MS, ['review_changed'], {
       immediate: fresh.start(wsKey, POLL_MS),
     });
     return () => poller?.stop();

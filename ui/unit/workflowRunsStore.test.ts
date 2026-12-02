@@ -94,15 +94,46 @@ test('a list read in flight never resurrects a run an event settled, nor rolls b
   assert.ok(workflowRuns.list.some((r: any) => r.run_id === 'r1'));
 });
 
-test('of two list reads, the older answer arriving last is dropped (CR1-037)', async () => {
+test('concurrent same-workspace refreshes single-flight coalesce, and older cleared reads are dropped (CR1-037)', async () => {
   const { workflowRuns, calls } = fixture();
   const a = workflowRuns.refresh('A');
   const b = workflowRuns.refresh('A');
-  calls[1].result.resolve([run('new')]);
-  await b;
-  calls[0].result.resolve([run('old')]);
-  await a;
+  assert.equal(calls.length, 1, 'overlapping refreshes for the same workspace share one request');
+  calls[0].result.resolve([run('shared')]);
+  await Promise.all([a, b]);
+  assert.deepEqual(workflowRuns.list.map((r: any) => r.run_id), ['shared']);
+
+  // An in-flight read superseded by clear() + a newer refresh is dropped if it arrives last.
+  const stale = workflowRuns.refresh('A');
+  workflowRuns.clear('A');
+  const fresh = workflowRuns.refresh('A');
+  assert.equal(calls.length, 3);
+  calls[2].result.resolve([run('new')]);
+  await fresh;
+  calls[1].result.resolve([run('old')]);
+  await stale;
   assert.deepEqual(workflowRuns.list.map((r: any) => r.run_id), ['new']);
+});
+
+test('events with overview.now patch current_node_id and current_step in place without refetching', async () => {
+  const { workflowRuns, calls } = fixture();
+  const first = workflowRuns.refresh('A');
+  calls[0].result.resolve([run('r1')]);
+  await first;
+  workflowRuns.apply(
+    {
+      workspace_id: 'A',
+      run_id: 'r1',
+      status: 'running',
+      nodes_total: 3,
+      node: { node_id: 'n2', status: 'running' },
+      overview: { rev: 2, state: 'running', now: { node_ids: ['n2', 'n3'], node_names: ['Build', 'Lint'] } } as any,
+    },
+    'A',
+  );
+  assert.equal(calls.length, 1, 'overview.now patches step metadata in place without refetching');
+  assert.equal(workflowRuns.list[0].current_node_id, 'n2');
+  assert.equal(workflowRuns.list[0].current_step, 'Build');
 });
 
 test('a settled run retried in place comes back with the next list read, as after a socket reconnect (CR2-008)', async () => {

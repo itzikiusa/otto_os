@@ -3,8 +3,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+const RESOLVED_PROGRAM_TTL: Duration = Duration::from_secs(60);
 
 use otto_core::agent_runtime::MUSE_NO_AUTO_UPDATE;
 use otto_core::{Error, Result};
@@ -186,7 +189,17 @@ pub struct ProviderRegistry {
     /// `/meta.providers` and therefore every picker + the planner's available
     /// set. Lets a user hide an installed CLI they don't want to use.
     disabled: RwLock<HashSet<String>>,
+    /// Monotonic revision bumped on every mutation (`reload`,
+    /// `set_skip_permissions`, `set_disabled`) so downstream caches (like
+    /// `resolved_cache` and `/usage/limits`'s active-provider snapshot)
+    /// invalidate immediately without waiting for their TTL.
+    revision: AtomicU64,
+    /// Short TTL cache for [`Self::resolved_family_program`] so hot polling
+    /// paths don't re-walk `$PATH` and shell rc files on every request.
+    resolved_cache: ResolvedProgramCache,
 }
+
+type ResolvedProgramCache = Mutex<HashMap<String, (u64, Instant, Option<String>)>>;
 
 pub fn expand_template(template: &str, sid: &str, cwd: &str) -> String {
     template.replace("{sid}", sid).replace("{cwd}", cwd)
@@ -331,7 +344,22 @@ impl ProviderRegistry {
             map: RwLock::new(Self::build_map(overrides, true)),
             skip_permissions: AtomicBool::new(true),
             disabled: RwLock::new(HashSet::new()),
+            revision: AtomicU64::new(0),
+            resolved_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Monotonic revision bumped whenever provider specs or disabled state change.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    fn bump_revision(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
+        self.resolved_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Rebuild the registry from builtins + `overrides` (settings `providers`
@@ -340,6 +368,7 @@ impl ProviderRegistry {
     pub fn reload(&self, overrides: Option<&serde_json::Value>) {
         let skip = self.skip_permissions.load(Ordering::Relaxed);
         *self.map.write().expect("provider registry lock") = Self::build_map(overrides, skip);
+        self.bump_revision();
     }
 
     /// Set whether built-in agent CLIs launch with skip-permissions, and rebuild
@@ -349,6 +378,7 @@ impl ProviderRegistry {
     pub fn set_skip_permissions(&self, skip: bool, overrides: Option<&serde_json::Value>) {
         self.skip_permissions.store(skip, Ordering::Relaxed);
         *self.map.write().expect("provider registry lock") = Self::build_map(overrides, skip);
+        self.bump_revision();
     }
 
     /// The current skip-permissions mode (for `/meta` / the settings UI).
@@ -368,6 +398,7 @@ impl ProviderRegistry {
             .filter(|s| !s.is_empty())
             .collect();
         *self.disabled.write().expect("provider registry lock") = set;
+        self.bump_revision();
     }
 
     /// Resolve a NEW-spawn default provider from ordered `candidates`, SKIPPING
@@ -1029,25 +1060,88 @@ impl ProviderRegistry {
         out
     }
 
+    fn family_program_candidates(&self, family: &str) -> Vec<String> {
+        let enabled = self.enabled_specs();
+        let mut candidates = Vec::new();
+        if let Some((_, spec)) = enabled.iter().find(|(slug, _)| slug == family) {
+            candidates.push(spec.cmd.clone());
+        } else if self.is_enabled(family) {
+            candidates.push(family.to_string());
+        }
+        candidates.extend(
+            enabled
+                .into_iter()
+                .filter(|(slug, spec)| {
+                    slug != family && spec.model_family.as_deref() == Some(family)
+                })
+                .map(|(_, spec)| spec.cmd),
+        );
+        candidates
+    }
+
+    fn cached_family_program(&self, family: &str, rev: u64) -> Option<Option<String>> {
+        let cache = self
+            .resolved_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(family)
+            .filter(|(r, at, _)| *r == rev && at.elapsed() < RESOLVED_PROGRAM_TTL)
+            .map(|(_, _, val)| val.clone())
+    }
+
+    fn store_family_program(&self, family: &str, rev: u64, val: Option<String>) {
+        if self.revision() != rev {
+            return;
+        }
+        let mut cache = self
+            .resolved_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() > 64 {
+            cache.retain(|_, (r, at, _)| *r == rev && at.elapsed() < RESOLVED_PROGRAM_TTL);
+        }
+        cache.insert(family.to_string(), (rev, Instant::now(), val));
+    }
+
     /// Resolve an ENABLED and installed/aliased program for CLI `family`
     /// (`"claude"`, `"codex"`, `"agy"`, `"grok"`, `"opencode"`, `"pi"`, `"muse"`).
     /// Prefers the exact slug `family` when enabled and runnable on `$PATH` /
     /// filesystem / rc alias; falls back to any enabled custom provider of that
     /// family whose command resolves; returns `None` when disabled or missing.
+    /// Cached for 60 s per `(family, revision)` so hot paths don't re-scan
+    /// `$PATH` and shell rc files on every call.
     pub fn resolved_family_program(&self, family: &str) -> Option<String> {
-        let enabled = self.enabled_specs();
-        if let Some((_, spec)) = enabled.iter().find(|(slug, _)| slug == family) {
-            if crate::tool_probe::command_resolves_fast(&spec.cmd) {
-                return Some(spec.cmd.clone());
-            }
-        } else if self.is_enabled(family) && crate::tool_probe::command_resolves_fast(family) {
-            return Some(family.to_string());
+        let rev = self.revision();
+        if let Some(hit) = self.cached_family_program(family, rev) {
+            return hit;
         }
-        enabled
+        let candidates = self.family_program_candidates(family);
+        let resolved = candidates
             .into_iter()
-            .filter(|(slug, spec)| slug != family && spec.model_family.as_deref() == Some(family))
-            .map(|(_, spec)| spec.cmd)
-            .find(|cmd| crate::tool_probe::command_resolves_fast(cmd))
+            .find(|cmd| crate::tool_probe::command_resolves_fast(cmd));
+        self.store_family_program(family, rev, resolved.clone());
+        resolved
+    }
+
+    /// Async counterpart to [`Self::resolved_family_program`] that runs `$PATH`
+    /// and shell-rc probes on Tokio's blocking pool on cache miss.
+    pub async fn resolved_family_program_async(&self, family: &str) -> Option<String> {
+        let rev = self.revision();
+        if let Some(hit) = self.cached_family_program(family, rev) {
+            return hit;
+        }
+        let candidates = self.family_program_candidates(family);
+        let resolved = tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .find(|cmd| crate::tool_probe::command_resolves_fast(cmd))
+        })
+        .await
+        .ok()
+        .flatten();
+        self.store_family_program(family, rev, resolved.clone());
+        resolved
     }
 
     /// Return the resolved program binary name for `provider`, or `None` if

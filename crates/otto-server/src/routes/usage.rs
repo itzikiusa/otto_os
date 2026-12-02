@@ -9,6 +9,10 @@
 //! Otto sets on the agent PTY, so injected provider hooks can report token
 //! usage without a user bearer token.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
@@ -87,19 +91,10 @@ pub async fn status(
     Ok(Json(st))
 }
 
-/// How long the session-label projection is reused across usage requests
-/// (summary, by-kind and report open together; budgets poll).
-const USAGE_LABELS_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const USAGE_LABELS_TTL: Duration = Duration::from_secs(5);
+type UsageLabels = Arc<Vec<otto_state::UsageLabelRow>>;
+static USAGE_LABELS_CACHE: Mutex<Option<(Instant, UsageLabels)>> = Mutex::new(None);
 
-type UsageLabels = std::sync::Arc<Vec<otto_state::UsageLabelRow>>;
-
-static USAGE_LABELS_CACHE: std::sync::Mutex<Option<(std::time::Instant, UsageLabels)>> =
-    std::sync::Mutex::new(None);
-
-/// Every session's label inputs, read once per request (and memoised for
-/// USAGE_LABELS_TTL): feeds the enrichment, the per-kind rollup and
-/// (non-root) the caller's own-session scope. A narrow projection — it used
-/// to decode every full session row (meta JSON included) to label ≤50 (R4).
 async fn all_sessions(ctx: &ServerCtx) -> UsageLabels {
     if let Some((at, rows)) = USAGE_LABELS_CACHE
         .lock()
@@ -107,7 +102,7 @@ async fn all_sessions(ctx: &ServerCtx) -> UsageLabels {
         .as_ref()
     {
         if at.elapsed() < USAGE_LABELS_TTL {
-            return std::sync::Arc::clone(rows);
+            return Arc::clone(rows);
         }
     }
     match otto_state::SessionsRepo::new(ctx.pool.clone())
@@ -115,14 +110,14 @@ async fn all_sessions(ctx: &ServerCtx) -> UsageLabels {
         .await
     {
         Ok(rows) => {
-            let rows = std::sync::Arc::new(rows);
+            let rows = Arc::new(rows);
             *USAGE_LABELS_CACHE.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some((std::time::Instant::now(), std::sync::Arc::clone(&rows)));
+                Some((Instant::now(), Arc::clone(&rows)));
             rows
         }
         Err(e) => {
             tracing::warn!("usage: could not list sessions for enrichment: {e}");
-            std::sync::Arc::new(Vec::new())
+            Arc::new(Vec::new())
         }
     }
 }
@@ -170,24 +165,28 @@ pub async fn summary(
     // no scope from it, so the label read and both ClickHouse scans (the
     // grouped one + the per-session totals the by-kind rollup reuses) run
     // CONCURRENTLY (R4); a non-root scope must know its own ids first.
-    let (all_sessions, own, otto_only, summary) = if user.is_root {
+    let (all_sessions, own, otto_only, summary, active_providers) = if user.is_root {
         let otto_only = q.otto_only.unwrap_or(true);
-        let (all, summary) = tokio::join!(
+        let (all, summary, active) = tokio::join!(
             all_sessions(&ctx),
-            ctx.usage.summary_scoped(days, otto_only, UsageScope::All)
+            ctx.usage.summary_scoped(days, otto_only, UsageScope::All),
+            active_limit_providers_cached(&ctx.manager),
         );
-        (all, None, otto_only, summary)
+        (all, None, otto_only, summary, active)
     } else {
-        let all = all_sessions(&ctx).await;
+        let (all, active) = tokio::join!(
+            all_sessions(&ctx),
+            active_limit_providers_cached(&ctx.manager),
+        );
         let own = own_session_ids(&user, &all);
         // A non-root view never includes external (machine-wide) sessions.
         let otto_only = true;
         let scope = UsageScope::Sessions(own.as_deref().unwrap_or_default());
         let summary = ctx.usage.summary_scoped(days, otto_only, scope).await;
-        (all, own, otto_only, summary)
+        (all, own, otto_only, summary, active)
     };
     let mut summary = summary.map_err(ApiError)?;
-    active_limit_providers(&ctx.manager).canonicalize_summary(&mut summary);
+    active_providers.0.canonicalize_summary(&mut summary);
     enrich_sessions(&ctx, &mut summary.sessions, &all_sessions).await;
     summary.by_kind =
         by_kind_rollup_with(&ctx, days, otto_only, &all_sessions, own.as_deref()).await;
@@ -273,27 +272,16 @@ pub async fn by_kind(
     ))
 }
 
-/// Build the per-feature rollup over an already-loaded session list: pull
-/// every session's raw token/cost sums from ClickHouse, classify each session
-/// via its SQLite metadata (the same label as the session-row `kind` badge),
-/// and fold into feature buckets. Best-effort — returns empty on any engine
-/// error so the summary still renders.
 async fn by_kind_rollup_with(
     ctx: &ServerCtx,
     days: u32,
     otto_only: bool,
     all_sessions: &[otto_state::UsageLabelRow],
-    // `Some(ids)`: only these sessions count (a non-root caller's own).
     own: Option<&[String]>,
 ) -> Vec<FeatureUsage> {
     const SKIP: &str = "\u{0}skip";
-    let own: Option<std::collections::HashSet<&str>> =
-        own.map(|ids| ids.iter().map(String::as_str).collect());
-    // Resolve feature labels in one SQLite scan (list_all) instead of one GET
-    // per session (the original N+1); see [`feature_label`] for a miss.
-    // `feature_usage` issues its own `session_totals` query
-    // internally, so we skip the pre-check and go straight to building the map.
-    let labels: std::collections::HashMap<String, String> = all_sessions
+    let own: Option<HashSet<&str>> = own.map(|ids| ids.iter().map(String::as_str).collect());
+    let labels: HashMap<String, String> = all_sessions
         .iter()
         .map(|s| (s.id.clone(), session_kind_label(s)))
         .collect();
@@ -314,9 +302,7 @@ async fn by_kind_rollup_with(
         .collect()
 }
 
-/// A session's by-kind bucket: its label, else `external` (run outside Otto)
-/// or `deleted` (an Otto session or thread whose row was removed).
-fn feature_label(labels: &std::collections::HashMap<String, String>, t: &SessionTotals) -> String {
+fn feature_label(labels: &HashMap<String, String>, t: &SessionTotals) -> String {
     match labels.get(&t.session_id) {
         Some(label) => label.clone(),
         None if t.workspace_id == otto_usage::EXTERNAL_WORKSPACE => "external".to_string(),
@@ -324,59 +310,60 @@ fn feature_label(labels: &std::collections::HashMap<String, String>, t: &Session
     }
 }
 
-/// Enrich top-session rows with the Otto session title (pane name), kind
-/// (review / product / channel / agent…), and workspace name — all looked up
-/// from SQLite in one pass rather than N individual GETs.
-///
-/// Strategy: `list_all` returns every session (admin read); we filter by the
-/// set of ids we need, then walk the result building the same enrichment the
-/// old N-sequential-get path did. For the typical top-50 session leaderboard
-/// this cuts N round-trips to a single SQLite scan.
 async fn enrich_sessions(
     ctx: &ServerCtx,
     sessions: &mut [otto_usage::SessionUsage],
-    // The unfiltered cross-workspace label read; rows are already scoped by
-    // the route, so no ownership narrowing is needed here.
     all_sessions: &[otto_state::UsageLabelRow],
 ) {
     if sessions.is_empty() {
         return;
     }
-
-    let needed_ids: std::collections::HashSet<String> =
-        sessions.iter().map(|s| s.session_id.clone()).collect();
-
-    let sess_map: std::collections::HashMap<String, &otto_state::UsageLabelRow> = all_sessions
+    let needed_ids: HashSet<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+    let sess_map: HashMap<&str, &otto_state::UsageLabelRow> = all_sessions
         .iter()
-        .filter(|s| needed_ids.contains(&s.id))
-        .map(|s| (s.id.clone(), s))
+        .filter(|s| needed_ids.contains(s.id.as_str()))
+        .map(|s| (s.id.as_str(), s))
         .collect();
-
-    // Resolve workspace names in a second pass (one GET per unique workspace;
-    // most top-50 sets share a handful of workspaces so this stays cheap).
-    let mut ws_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let ws_ids: Vec<&str> = sessions
+        .iter()
+        .filter_map(|s| {
+            sess_map
+                .get(s.session_id.as_str())
+                .map(|r| r.workspace_id.as_str())
+        })
+        .filter(|id| !id.is_empty())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let ws_names: HashMap<String, String> = match (!ws_ids.is_empty())
+        .then(|| serde_json::to_string(&ws_ids).ok())
+        .flatten()
+    {
+        Some(json_ids) => sqlx::query_as::<_, (String, String)>(
+            "SELECT id, name FROM workspaces WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(json_ids)
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect(),
+        None => HashMap::new(),
+    };
     for s in sessions.iter_mut() {
-        let Some(sess) = sess_map.get(&s.session_id) else {
-            continue; // external / unknown session
+        let Some(sess) = sess_map.get(s.session_id.as_str()) else {
+            continue;
         };
         let title = sess.title.trim();
         if !title.is_empty() {
             s.title = Some(title.to_string());
         }
         s.kind = Some(session_kind_label(sess));
-        // Mark rows whose cost was estimated via the conservative FALLBACK rate
-        // card (unrecognised model). The `model` field comes from ClickHouse via
-        // `any(model)`; non-empty + not-priced → "estimated".
-        // An unpriced provider (Muse) records tokens only: nothing estimated.
         if !s.model.is_empty() && s.cost_usd > 0.0 {
             s.fallback_priced = !otto_usage::is_priced(&s.model);
         }
-        let wsid = sess.workspace_id.clone();
-        if let Some(name) = ws_names.get(&wsid) {
+        if let Some(name) = ws_names.get(&sess.workspace_id) {
             s.workspace_name = Some(name.clone());
-        } else if let Ok(w) = ctx.workspaces.get(&wsid).await {
-            ws_names.insert(wsid, w.name.clone());
-            s.workspace_name = Some(w.name);
         }
     }
 }
@@ -419,72 +406,123 @@ pub fn read_routes() -> axum::Router<ServerCtx> {
         .into_router()
 }
 
-fn active_limit_providers(
-    manager: &otto_sessions::SessionManager,
-) -> otto_usage::limits::ActiveLimitProviders {
-    let reg = manager.providers();
-    let specs = reg.enabled_specs();
-    let installed = ["claude", "codex", "agy", "grok", "muse"]
-        .into_iter()
-        .filter(|fam| reg.resolved_family_program(fam).is_some());
-    otto_usage::limits::ActiveLimitProviders::from_specs_with_env(specs.iter().map(
-        |(name, spec)| {
-            (
-                name.as_str(),
-                spec.cmd.as_str(),
-                spec.args.as_slice(),
-                spec.model_family.as_deref(),
-                Some(&spec.env),
-            )
-        },
-    ))
-    .with_installed_families(installed)
+const ACTIVE_PROVIDERS_TTL: Duration = Duration::from_secs(60);
+const LIMIT_FAMILIES: [&str; 5] = ["claude", "codex", "agy", "grok", "muse"];
+
+type ActiveProvidersSnap = (
+    Arc<otto_usage::limits::ActiveLimitProviders>,
+    Arc<HashMap<&'static str, Option<String>>>,
+);
+struct ActiveProvidersEntry(
+    Weak<otto_sessions::SessionManager>,
+    u64,
+    Instant,
+    ActiveProvidersSnap,
+);
+static ACTIVE_PROVIDERS_CACHE: Mutex<Option<ActiveProvidersEntry>> = Mutex::new(None);
+
+async fn active_limit_providers_cached(
+    manager: &Arc<otto_sessions::SessionManager>,
+) -> ActiveProvidersSnap {
+    let (rev, weak) = (manager.providers().revision(), Arc::downgrade(manager));
+    if let Some(ActiveProvidersEntry(w, r, at, val)) = ACTIVE_PROVIDERS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        if w.strong_count() > 0
+            && Weak::ptr_eq(w, &weak)
+            && *r == rev
+            && at.elapsed() < ACTIVE_PROVIDERS_TTL
+        {
+            return val.clone();
+        }
+    }
+    let mgr = Arc::clone(manager);
+    let computed = tokio::task::spawn_blocking(move || {
+        let (reg, specs) = (mgr.providers(), mgr.providers().enabled_specs());
+        let programs: HashMap<&'static str, Option<String>> = LIMIT_FAMILIES
+            .into_iter()
+            .map(|f| (f, reg.resolved_family_program(f)))
+            .collect();
+        let installed = LIMIT_FAMILIES
+            .into_iter()
+            .filter(|f| programs.get(f).is_some_and(Option::is_some));
+        let active = otto_usage::limits::ActiveLimitProviders::from_specs_with_env(
+            specs.iter().map(|(n, s)| {
+                (
+                    n.as_str(),
+                    s.cmd.as_str(),
+                    s.args.as_slice(),
+                    s.model_family.as_deref(),
+                    Some(&s.env),
+                )
+            }),
+        )
+        .with_installed_families(installed);
+        (Arc::new(active), Arc::new(programs))
+    })
+    .await
+    .unwrap_or_else(|_| (Arc::default(), Arc::default()));
+    if manager.providers().revision() == rev {
+        *ACTIVE_PROVIDERS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(ActiveProvidersEntry(
+            weak,
+            rev,
+            Instant::now(),
+            computed.clone(),
+        ));
+    }
+    computed
 }
 
-fn enabled_provider_program(manager: &otto_sessions::SessionManager, p: &str) -> Option<String> {
-    manager.providers().resolved_family_program(p)
-}
+use otto_usage::limits as ul;
+
+type Limits = ApiResult<Json<ul::LimitsResp>>;
 
 /// `GET /usage/limits` — plan allowance left per provider login (`otto_usage::limits`).
-pub async fn limits(
-    State(ctx): State<ServerCtx>,
-    CurrentUser(user): CurrentUser,
-) -> ApiResult<Json<otto_usage::limits::LimitsResp>> {
-    if user.is_root {
-        otto_usage::limits::refresh_cli_limits(&otto_transcript::roots::home_dir(), |p| {
-            enabled_provider_program(&ctx.manager, p)
+pub async fn limits(State(ctx): State<ServerCtx>, CurrentUser(u): CurrentUser) -> Limits {
+    let (rev, gen) = (ctx.manager.providers().revision(), ul::write_generation());
+    if let Some(r) = ul::cached_response(&u.id, u.is_root, &ctx.data_dir, rev) {
+        return Ok(Json(r));
+    }
+    let (active, programs) = active_limit_providers_cached(&ctx.manager).await;
+    if u.is_root {
+        let progs = Arc::clone(&programs);
+        ul::refresh_cli_limits(&otto_transcript::roots::home_dir(), move |p| {
+            progs.get(p).cloned().flatten()
         })
         .await;
     }
-    let active = active_limit_providers(&ctx.manager);
-    let l = otto_usage::limits::remaining_limits_filtered(
-        &ctx.pool,
-        &user.id,
-        user.is_root,
-        &ctx.data_dir,
-        Some(&active),
-    );
-    Ok(Json(l.await.map_err(ApiError)?))
+    let r =
+        ul::remaining_limits_filtered(&ctx.pool, &u.id, u.is_root, &ctx.data_dir, Some(&active))
+            .await
+            .map_err(ApiError)?;
+    ul::store_cached_response(&u.id, u.is_root, &ctx.data_dir, rev, gen, &r);
+    Ok(Json(r))
 }
-
-type Limits = ApiResult<Json<otto_usage::limits::LimitsResp>>;
 
 /// `PUT /usage/limits/claude-check` — the opt-in "Check with Anthropic" switch.
 pub async fn limits_claude_check(
     State(ctx): State<ServerCtx>,
     CurrentUser(u): CurrentUser,
-    Json(req): Json<otto_usage::limits::ClaudeCheckReq>,
+    Json(req): Json<ul::ClaudeCheckReq>,
 ) -> Limits {
-    let active = active_limit_providers(&ctx.manager);
-    let l = otto_usage::limits::set_claude_check_filtered(
+    ul::invalidate_response_cache();
+    let (active, _) = active_limit_providers_cached(&ctx.manager).await;
+    let r = ul::set_claude_check_filtered(
         &ctx.pool,
         &u.id,
         u.is_root,
         &ctx.data_dir,
         &req,
         Some(&active),
-    );
-    Ok(Json(l.await.map_err(ApiError)?))
+    )
+    .await
+    .map_err(ApiError)?;
+    ul::invalidate_response_cache();
+    Ok(Json(r))
 }
 
 /// `POST /usage/limits/claude-check/run` — run the opted-in check now (the login's own CLI).
@@ -493,20 +531,26 @@ pub async fn limits_claude_run(
     CurrentUser(u): CurrentUser,
     Json(req): Json<otto_usage::limits::ClaudeRunReq>,
 ) -> Limits {
-    let (pool, dir) = (&ctx.pool, &ctx.data_dir);
-    let cli = enabled_provider_program(&ctx.manager, "claude")
+    otto_usage::limits::invalidate_response_cache();
+    let (active, programs) = active_limit_providers_cached(&ctx.manager).await;
+    let cli = programs
+        .get("claude")
+        .cloned()
+        .flatten()
         .or_else(|| ctx.manager.provider_program("claude"));
-    let active = active_limit_providers(&ctx.manager);
-    let l = otto_usage::limits::run_claude_check_filtered(
-        pool,
+    let res = otto_usage::limits::run_claude_check_filtered(
+        &ctx.pool,
         &u.id,
         u.is_root,
-        dir,
+        &ctx.data_dir,
         &req.key,
         cli,
         Some(&active),
-    );
-    Ok(Json(l.await.map_err(ApiError)?))
+    )
+    .await
+    .map_err(ApiError)?;
+    otto_usage::limits::invalidate_response_cache();
+    Ok(Json(res))
 }
 
 #[derive(Debug, Deserialize)]

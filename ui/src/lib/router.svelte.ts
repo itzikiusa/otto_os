@@ -13,7 +13,36 @@ import { isEmbedded } from './desktop';
 import { captureRoomInvite } from './rooms/invites';
 import { parsePairRoute, savePairState } from './phonePair';
 import { activeNavId, moduleHome } from './sidebar';
-import { ephemeralHash as ephemeralRoute, knownHash, parseResumePoints, renamedRoute } from './routeKeys';
+import { ephemeralHash as ephemeralRoute, knownHash, knownRoute, parseResumePoints, renamedRoute } from './routeKeys';
+
+/** Static allowlist of non-ID subtabs per module for sanitized `otto.route` telemetry. */
+const KNOWN_SUBTABS: Readonly<Record<string, ReadonlySet<string>>> = {
+  settings: new Set([
+    'appearance', 'session-names', 'notifications', 'snipping', 'clipboard', 'keep-awake',
+    'threads', 'browser', 'tokens', 'git-accounts', 'jira', 'channels', 'mcp-servers',
+    'language-servers', 'phone-access', 'sharing', 'providers', 'context-soul',
+    'self-improvement', 'insights', 'skills', 'skill-eval', 'context-library', 'daemon',
+    'updates', 'plugins', 'trust-safety', 'logs', 'backup', 'users', 'access-groups', 'sessions',
+  ]),
+  usage: new Set(['overview', 'report', 'otto']),
+  insights: new Set(['reports', 'health']),
+  mcp: new Set(['otto', 'profiles', 'servers', 'activity']),
+  'skills-eval': new Set(['skills', 'review', 'evaluator', 'bundled']),
+  'scheduled-tasks': new Set(['agents', 'rooms']),
+  'personal-agents': new Set(['rooms']),
+  product: new Set(['design']),
+  design: new Set(['create', 'brand']),
+  rooms: new Set(['recaps']),
+};
+
+/** Static sanitized route template (`/${module}` or `/${module}/${knownSubtab}`); never dynamic IDs. */
+function telemetryRoute(parts: readonly string[]): string {
+  const rawMod = (parts[0] ?? 'agents').split('?')[0] || 'agents';
+  const mod = knownRoute(rawMod) && /^[a-z][a-z0-9_-]{0,23}$/.test(rawMod) ? rawMod : 'other';
+  const rawSub = parts[1]?.split('?')[0];
+  if (rawSub && KNOWN_SUBTABS[mod]?.has(rawSub)) return `/${mod}/${rawSub}`;
+  return `/${mod}`;
+}
 
 // ---------------------------------------------------------------------------
 // Share-token in-memory store (Task 3.1)
@@ -213,8 +242,10 @@ class Router {
     if (this.resumed !== this.currentHash()) this.resumed = null;
     const next = this.read();
     const seq = ++this.commitSeq;
-    const finish = beginNavigation(next[0] ?? 'agents');
-    const painted = (): void => finishNavigationPaint(next[0] ?? 'agents', finish);
+    const mod = (next[0] ?? 'agents').split('?')[0] || 'agents';
+    const route = telemetryRoute(next);
+    const finish = beginNavigation(mod, route);
+    const painted = (): void => finishNavigationPaint(mod, finish, route);
     const wait = this.prepare?.(next) ?? null;
     if (!wait) {
       this.parts = next;

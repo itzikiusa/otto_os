@@ -12,8 +12,12 @@ export interface UiSpan {
   attributes: Record<string, string | number>;
 }
 
+export type SpanParent = { traceId: string; spanId: string };
+
 export interface Measurement {
   traceparent: string;
+  traceId: string;
+  spanId: string;
   /** `name` optionally refines the operation at finish; callers must use
    * the fixed browser ingestion operations, never a URL or identifier. */
   finish(status?: string, attributes?: Record<string, string | number>, name?: string): void;
@@ -24,9 +28,9 @@ interface Runtime {
   isTelemetryEnabled(): boolean;
   telemetryState(): { enabled: boolean; queued: number; dropped: number };
   apiComponent(path: string): string;
-  startMeasurement(name: string, component: string, kind?: string, start?: number): Measurement | null;
-  beginNavigation(module: string): (status?: string) => void;
-  finishNavigationPaint(component: string, done: (status?: string) => void): void;
+  startMeasurement(name: string, component: string, kind?: string, start?: number, parent?: SpanParent): Measurement | null;
+  beginNavigation(module: string, route?: string): (status?: string) => void;
+  finishNavigationPaint(component: string, done: (status?: string) => void, route?: string): void;
   flushTelemetry(): Promise<void>;
 }
 let runtime: Runtime | undefined;
@@ -36,9 +40,9 @@ export function configureTelemetry(active: boolean, send?: Sender): void { runti
 export function isTelemetryEnabled(): boolean { return runtime?.isTelemetryEnabled() ?? false; }
 export function telemetryState(): { enabled: boolean; queued: number; dropped: number } { return runtime?.telemetryState() ?? { enabled: false, queued: 0, dropped: 0 }; }
 export function apiComponent(path: string): string { return runtime?.isTelemetryEnabled() ? runtime.apiComponent(path) : 'other'; }
-export function startMeasurement(name: string, component: string, kind?: string, start?: number): Measurement | null { return runtime?.startMeasurement(name, component, kind, start) ?? null; }
-export function beginNavigation(module: string): (status?: string) => void { return runtime?.beginNavigation(module) ?? noop; }
-export function finishNavigationPaint(component: string, done: (status?: string) => void): void { if (runtime) runtime.finishNavigationPaint(component, done); else done('canceled'); }
+export function startMeasurement(name: string, component: string, kind?: string, start?: number, parent?: SpanParent): Measurement | null { return runtime?.startMeasurement(name, component, kind, start, parent) ?? null; }
+export function beginNavigation(module: string, route?: string): (status?: string) => void { return runtime?.beginNavigation(module, route) ?? noop; }
+export function finishNavigationPaint(component: string, done: (status?: string) => void, route?: string): void { if (runtime) runtime.finishNavigationPaint(component, done, route); else done('canceled'); }
 export async function flushTelemetry(): Promise<void> { await runtime?.flushTelemetry(); }
 
 /** Browser ingest accepts fixed operation names only. Route headers can contain

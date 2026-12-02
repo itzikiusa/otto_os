@@ -1,4 +1,4 @@
-import type { SecurityFinding } from '../../../lib/api/types';
+import type { RouteDiscoveryReport, SecurityFinding } from '../../../lib/api/types';
 import type { IdeDiagnostic } from '../store/ideTypes';
 
 export type SecurityGroupBy = 'issue' | 'cve' | 'cwe' | 'package' | 'repo' | 'flat';
@@ -61,8 +61,28 @@ export function setSecurityUiState(projectId: string, patch: Partial<SecurityUiS
   return next;
 }
 
+/** Last RouteDiscoveryReport per project base/id so reopening the API routes panel is instant. */
+export const securityRoutesCache = new Map<string, RouteDiscoveryReport>();
+
+export function getCachedSecurityRoutes(key: string): RouteDiscoveryReport | null {
+  return securityRoutesCache.get(key) ?? null;
+}
+
+export function setCachedSecurityRoutes(key: string, report: RouteDiscoveryReport): void {
+  if (!securityRoutesCache.has(key) && securityRoutesCache.size >= 16) {
+    const oldest = securityRoutesCache.keys().next().value;
+    if (oldest !== undefined) securityRoutesCache.delete(oldest);
+  }
+  securityRoutesCache.set(key, report);
+}
+
+/** Memoized latest security diagnostics per projectId across IdePage effects/remounts. */
+export const securityDiagnosticsCache = new Map<string, IdeDiagnostic[]>();
+
 export function resetSecurityUiStateForTests(): void {
   securityUiState.clear();
+  securityRoutesCache.clear();
+  securityDiagnosticsCache.clear();
 }
 
 /** Problems from project-wide sources beside the language servers', shown in Problems, the

@@ -426,6 +426,7 @@ async fn real_collector_delivers_all_signals_and_recovers() {
     let expected_ttl = |name: &str| match name {
         "otel_traces" | "operation_minutes" => "toIntervalDay(2)",
         "otel_logs" => "toIntervalDay(3)",
+        "otel_metrics_gauge" => "toIntervalDay(1)",
         _ => "toIntervalDay(8)",
     };
     let start = Instant::now();
@@ -612,14 +613,21 @@ otelcol_exporter_queue_size{exporter=\"clickhouse/traces\",data_type=\"traces\"}
 otelcol_exporter_queue_size{exporter=\"clickhouse/logs\",data_type=\"logs\"} 3\n\
 otelcol_exporter_send_failed_spans_total{exporter=\"clickhouse/traces\"} 7\n\
 otelcol_exporter_send_failed_log_records_total{exporter=\"clickhouse/logs\"} 1\n\
-otelcol_exporter_sent_spans_total{exporter=\"clickhouse/traces\"} 900\n";
+otelcol_exporter_send_failed_metric_points_total{exporter=\"clickhouse/metrics\"} 2\n\
+otelcol_exporter_sent_spans_total{exporter=\"clickhouse/traces\"} 900\n\
+otelcol_exporter_sent_log_records_total{exporter=\"clickhouse/logs\"} 14\n\
+otelcol_exporter_sent_metric_points_total{exporter=\"clickhouse/metrics\"} 48\n";
     assert_eq!(
         collector::parse_exporter_stats(text),
         Some(collector::ExporterStats {
-            send_failed: 8,
+            send_failed: 10,
             queue_size: 15,
             sent_spans: 900,
             failed_spans: 7,
+            sent_logs: 14,
+            failed_logs: 1,
+            sent_metrics: 48,
+            failed_metrics: 2,
         })
     );
     assert_eq!(collector::parse_exporter_stats("# nothing yet\n"), None);
@@ -771,6 +779,7 @@ fn drain_settlement_never_claims_unconfirmed_exports() {
             failed_spans: 3,
             sent_spans: 7,
             queue_size: 0,
+            ..Default::default()
         }),
         10,
     );
@@ -989,6 +998,201 @@ async fn resource_sample_from_revoked_consent_cannot_publish_after_reenable() {
         !service.points.lock().unwrap().is_empty(),
         "new consent cannot sample"
     );
+    service.shutdown().await;
+    usage.shutdown().await;
+}
+
+#[test]
+fn otlp_encodes_integers_error_operation_grouped_metrics_and_batched_logs() {
+    let mut s = SpanRecord::new("http.get.repos", "git", 12.5);
+    s.status = "error".into();
+    s.attributes
+        .insert("http.response.status_code".into(), json!(502));
+    s.attributes.insert("otto.cpu.percent".into(), json!(12.5));
+    let trace_attrs = otlp::traces(&[s.clone()])["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+        ["attributes"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(trace_attrs.iter().any(
+        |a| a["key"] == "http.response.status_code" && a["value"] == json!({"intValue": "502"})
+    ));
+    assert!(trace_attrs
+        .iter()
+        .any(|a| a["key"] == "otto.cpu.percent" && a["value"] == json!({"doubleValue": 12.5})));
+
+    let err_attrs = otlp::errors(&[s])["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]
+        ["attributes"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(err_attrs
+        .iter()
+        .any(|a| a["key"] == "otto.operation" && a["value"]["stringValue"] == "http.get.repos"));
+
+    let p1 = ResourcePoint {
+        timestamp: 120,
+        process: "daemon".into(),
+        cpu_percent: Some(5.0),
+        rss_mb: Some(100.0),
+        host_load: None,
+    };
+    let p2 = ResourcePoint {
+        timestamp: 180,
+        process: "host".into(),
+        cpu_percent: None,
+        rss_mb: None,
+        host_load: Some(1.5),
+    };
+    let p3 = ResourcePoint {
+        timestamp: 180,
+        process: "daemon".into(),
+        cpu_percent: Some(10.0),
+        rss_mb: Some(110.0),
+        host_load: None,
+    };
+    let m = otlp::metrics(&[p1.clone(), p2, p3.clone()]);
+    let metrics = m["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        metrics.len(),
+        3,
+        "grouped into at most 3 Metric descriptors"
+    );
+    assert_eq!(
+        metrics[0]["gauge"]["dataPoints"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        metrics[1]["gauge"]["dataPoints"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        metrics[2]["gauge"]["dataPoints"].as_array().unwrap().len(),
+        1
+    );
+
+    let (batched, count) = otlp::batch_logs(&[otlp::spike(&p1), otlp::spike(&p3)]);
+    assert_eq!(count, 2);
+    assert_eq!(batched["resourceLogs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        batched["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn self_times_filters_candidate_names_and_skips_empty() {
+    let c = TelemetryConfig::default();
+    assert!(schema::self_times(&c, &[]).is_none());
+    assert!(schema::self_times(&c, &["bad'; DROP TABLE"]).is_none());
+    let sql = schema::self_times(
+        &c,
+        &[
+            "http.get.repos",
+            "git.fetch [cancelled]",
+            "http.get.repos",
+            "bad'; DROP TABLE",
+        ],
+    )
+    .unwrap();
+    assert!(sql.contains("AND p.SpanName IN ('http.get.repos','git.fetch [cancelled]')"));
+    assert!(!sql.contains("DROP TABLE"));
+}
+
+#[test]
+fn span_child_and_otto_route_validation() {
+    let parent = SpanRecord::new("http.get.repos", "git", 10.0);
+    let mut child = SpanRecord::child("git.status", "git", &parent.trace_id, &parent.span_id);
+    assert_eq!(child.trace_id, parent.trace_id);
+    assert_eq!(
+        child.parent_span_id.as_deref(),
+        Some(parent.span_id.as_str())
+    );
+    assert!(valid_id(&child.span_id, 16));
+    assert!(child.validate().is_ok());
+
+    for good in [
+        "/agents",
+        "/settings/self-improvement",
+        "/skills-eval/bundled",
+    ] {
+        child.attributes.insert("otto.route".into(), json!(good));
+        assert!(child.validate().is_ok(), "{good}");
+    }
+    for bad in [
+        "/",
+        "agents",
+        "/agents/",
+        "/agents//sub",
+        "/git?foo=1",
+        "/git#frag",
+        "/Git/Repo",
+        "/git/0195f7a0-1234-7000-8000-abcdef123456",
+        "/git/deadbeef",
+        "/git/12345",
+        "/a/b/c/d",
+    ] {
+        child.attributes.insert("otto.route".into(), json!(bad));
+        assert!(child.validate().is_err(), "accepted {bad}");
+    }
+}
+
+#[test]
+fn all_drained_waits_for_logs_and_metric_points() {
+    let exported = ExportedCounts {
+        spans: 5,
+        logs: 2,
+        metric_points: 6,
+    };
+    let mut stats = collector::ExporterStats {
+        sent_spans: 5,
+        sent_logs: 1,
+        sent_metrics: 6,
+        ..Default::default()
+    };
+    assert!(!all_drained(&stats, exported));
+    stats.failed_logs = 1;
+    assert!(all_drained(&stats, exported));
+    stats.sent_metrics = 4;
+    assert!(!all_drained(&stats, exported));
+    stats.failed_metrics = 2;
+    assert!(all_drained(&stats, exported));
+}
+
+#[tokio::test]
+async fn record_validated_batch_enqueues_once_and_respects_queue_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let usage = UsageEngine::start(
+        otto_usage::UsageConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        temp.path().join("usage"),
+    )
+    .await;
+    let service = TelemetryService::start(
+        usage.clone(),
+        temp.path().join("telemetry"),
+        TelemetryConfig::default(),
+    )
+    .await;
+    service.enable_ingestion_for_tests();
+    let batch: Vec<_> = (0..10)
+        .map(|_| SpanRecord::new("ui.render", "agents", 2.0))
+        .collect();
+    assert_eq!(service.record_validated_batch(batch), 10);
+    assert_eq!(service.status().queued, 10);
+    let overflow: Vec<_> = (0..QUEUE_LIMIT)
+        .map(|_| SpanRecord::new("ui.render", "agents", 2.0))
+        .collect();
+    assert_eq!(service.record_validated_batch(overflow), QUEUE_LIMIT - 10);
+    assert_eq!(service.status().queued, QUEUE_LIMIT);
+    assert_eq!(service.status().dropped, 10);
     service.shutdown().await;
     usage.shutdown().await;
 }

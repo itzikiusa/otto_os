@@ -339,6 +339,16 @@ test('keepAliveTick pings only ready tabs, skips idle/error tabs, and ignores ov
   assert.equal(db.connStatus.get('b')?.phase, 'idle');
   assert.equal(db.connStatus.get('c')?.phase, 'error');
 
+  // Recently active connection a is skipped while within KEEP_ALIVE_MS.
+  await db.keepAliveTick();
+  assert.deepEqual(
+    calls.filter((c) => c.path.endsWith('/db/test')),
+    [],
+    'recently active connection a is skipped by keepAliveTick',
+  );
+  // Age lastActivityAt past KEEP_ALIVE_MS so keepAliveTick pings a.
+  db.conn.lastActivityAt.set('a', Date.now() - 11 * 60_000);
+
   const tick1 = db.keepAliveTick();
   const tick2 = db.keepAliveTick(); // overlapping tick must be skipped
   await flush();

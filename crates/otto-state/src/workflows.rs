@@ -180,14 +180,35 @@ fn row_to_active_run(r: &sqlx::sqlite::SqliteRow) -> Result<ActiveWorkflowRun> {
         })
         .map(|n| n.node_id.clone())
         .filter(|id| !id.is_empty());
+    let overview = fresh_overview(
+        r.try_get::<Option<String>, _>("overview_json")
+            .ok()
+            .flatten()
+            .as_deref(),
+        r.try_get("rev").unwrap_or(0),
+    );
     let current_step = current.as_ref().and_then(|id| {
-        let graph = parse_graph(&r.try_get::<String, _>("graph_json").ok()?).ok()?;
-        let node = graph.nodes.into_iter().find(|n| &n.id == id)?;
-        Some(if node.name.trim().is_empty() {
-            node.kind
-        } else {
-            node.name
-        })
+        overview
+            .as_ref()
+            .and_then(|o| o.now.as_ref())
+            .and_then(|now| {
+                now.node_ids
+                    .iter()
+                    .position(|nid| nid == id)
+                    .and_then(|i| now.node_names.get(i))
+                    .or_else(|| now.node_names.first())
+            })
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .or_else(|| {
+                let graph = parse_graph(&r.try_get::<String, _>("graph_json").ok()?).ok()?;
+                let node = graph.nodes.into_iter().find(|n| &n.id == id)?;
+                Some(if node.name.trim().is_empty() {
+                    node.kind
+                } else {
+                    node.name
+                })
+            })
     });
     Ok(ActiveWorkflowRun {
         run_id: r.get("run_id"),
@@ -202,13 +223,7 @@ fn row_to_active_run(r: &sqlx::sqlite::SqliteRow) -> Result<ActiveWorkflowRun> {
         waiting_approval: waiting != 0,
         current_node_id: current,
         current_step,
-        overview: fresh_overview(
-            r.try_get::<Option<String>, _>("overview_json")
-                .ok()
-                .flatten()
-                .as_deref(),
-            r.try_get("rev").unwrap_or(0),
-        ),
+        overview,
         origin: r
             .try_get::<Option<String>, _>("input_json")
             .ok()
@@ -219,6 +234,15 @@ fn row_to_active_run(r: &sqlx::sqlite::SqliteRow) -> Result<ActiveWorkflowRun> {
                 otto_core::workflows::Origin::from_input(&input, by.as_deref())
             }),
     })
+}
+
+static CHECKPOINT_WRITE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic generation bumped on every committed `workflow_checkpoints`
+/// mutation so in-memory caches (`RunBoard`'s `goal_checkpoints`) invalidate
+/// immediately on write.
+pub fn checkpoint_write_generation() -> u64 {
+    CHECKPOINT_WRITE_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
 impl WorkflowsRepo {
@@ -405,6 +429,7 @@ impl WorkflowsRepo {
         tx.commit()
             .await
             .map_err(dberr("commit checkpoint write"))?;
+        CHECKPOINT_WRITE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -470,6 +495,7 @@ impl WorkflowsRepo {
             }
         }
         tx.commit().await.map_err(dberr("commit workflow retry"))?;
+        CHECKPOINT_WRITE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 

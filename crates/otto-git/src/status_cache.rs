@@ -1,5 +1,5 @@
 //! Process-wide dedupe for `GET /repos/{id}/status`: one `git status` walk per
-//! repo no matter how many windows ask, plus a 1 s memo of the SERIALIZED
+//! repo no matter how many windows ask, plus a 3 s memo of the SERIALIZED
 //! response.
 //!
 //! Every Otto window re-reads status on each `repo_status_changed`; with N
@@ -31,7 +31,7 @@ use crate::diff_cache::SingleFlight;
 use crate::local::LocalGit;
 
 /// How long a status body may be reused while no change was signalled.
-pub(crate) const MEMO_TTL: Duration = Duration::from_secs(1);
+pub(crate) const MEMO_TTL: Duration = Duration::from_secs(3);
 /// Repos tracked at once; past this, idle slots are dropped.
 const MAX_SLOTS: usize = 256;
 
@@ -74,6 +74,15 @@ pub(crate) fn bump(key: &str) {
         s.gen = s.gen.wrapping_add(1);
         s.memo = None;
     });
+}
+
+/// Current invalidation generation for `key` (0 before the first bump).
+pub(crate) fn generation(key: &str) -> u64 {
+    slots()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(key)
+        .map_or(0, |s| s.gen)
 }
 
 /// How long the repo's last full status took (`None` before the first).

@@ -93,17 +93,48 @@ fn deserialize_nano<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Res
             serde::de::Error::custom("nanoseconds must be a nonnegative integer or decimal string")
         })
 }
+fn random_span_id() -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = *uuid::Uuid::new_v4().as_bytes();
+    let mut out = String::with_capacity(16);
+    for &b in &bytes[..8] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
 impl SpanRecord {
     pub fn new(name: impl Into<String>, component: impl Into<String>, duration_ms: f64) -> Self {
         Self {
             trace_id: uuid::Uuid::new_v4().simple().to_string(),
-            span_id: uuid::Uuid::new_v4().simple().to_string()[..16].to_string(),
+            span_id: random_span_id(),
             parent_span_id: None,
             name: name.into(),
             component: component.into(),
             kind: "internal".into(),
             start_unix_nano: now_nanos().saturating_sub((duration_ms * 1e6) as u64),
             duration_ms,
+            status: "ok".into(),
+            attributes: BTreeMap::new(),
+        }
+    }
+    /// Construct a child span under an existing trace/parent without allocating
+    /// and discarding a random `trace_id` UUID.
+    pub fn child(
+        name: impl Into<String>,
+        component: impl Into<String>,
+        trace_id: impl Into<String>,
+        parent_span_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            trace_id: trace_id.into(),
+            span_id: random_span_id(),
+            parent_span_id: Some(parent_span_id.into()),
+            name: name.into(),
+            component: component.into(),
+            kind: "internal".into(),
+            start_unix_nano: now_nanos(),
+            duration_ms: 0.0,
             status: "ok".into(),
             attributes: BTreeMap::new(),
         }
@@ -152,6 +183,7 @@ impl SpanRecord {
                     val.as_u64().is_some_and(|n| (100..=599).contains(&n))
                 }
                 "http.route" => val.as_str().is_some_and(safe_route),
+                "otto.route" => val.as_str().is_some_and(safe_ui_route),
                 "otto.lane" => val.as_str().is_some_and(|s| {
                     matches!(
                         s,
@@ -210,6 +242,31 @@ fn safe_route(s: &str) -> bool {
         && s.len() <= 192
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"/_-{}:*".contains(&c))
+}
+fn safe_ui_route(s: &str) -> bool {
+    if !s.starts_with('/') || s.len() < 2 || s.len() > 64 || s.ends_with('/') {
+        return false;
+    }
+    if !s
+        .bytes()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'/' | b'-' | b'_'))
+    {
+        return false;
+    }
+    let mut segs = 0usize;
+    for seg in s[1..].split('/') {
+        segs += 1;
+        if seg.is_empty()
+            || seg.len() > 24
+            || segs > 3
+            || !seg.as_bytes()[0].is_ascii_lowercase()
+            || (seg.len() >= 8 && seg.bytes().all(|c| c.is_ascii_hexdigit()))
+            || seg.bytes().filter(|c| c.is_ascii_digit()).count() > 4
+        {
+            return false;
+        }
+    }
+    true
 }
 pub fn now_nanos() -> u64 {
     std::time::SystemTime::now()

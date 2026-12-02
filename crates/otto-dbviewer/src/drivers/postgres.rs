@@ -42,7 +42,7 @@ use crate::types::{
 
 const DEFAULT_MAX_ROWS: usize = 1000;
 const POOL_MAX_CONNECTIONS: u32 = 4;
-const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 /// A pooled connection used this recently is handed out as is; one idle longer
 /// is pinged first (sqlx's default pings EVERY acquire: one extra round trip
 /// in front of each query, keep-alive and tree read on a remote server).
@@ -437,9 +437,9 @@ impl Driver for PostgresDriver {
         let pool = self.pool(cfg).await?;
 
         // The independent catalog reads run concurrently (pool of 4): over an
-        // SSH tunnel they used to cost one RTT each, back to back. The PK flag
-        // is folded into the columns after the join; only the synthesized
-        // table DDL depends on the columns, so it runs last.
+        // SSH tunnel they used to cost one RTT each, back to back. Table DDL's
+        // constraint and secondary-index reads also depend only on (schema, name),
+        // so they ride the same join wave and DDL assembly is pure string formatting.
         let cols_q = sqlx::query_as::<_, PgColumnRow>(
             "SELECT a.attname AS name, \
                     pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, \
@@ -476,12 +476,52 @@ impl Driver for PostgresDriver {
                 None
             }
         };
-        let (col_rows, primary_key, indexes, foreign_keys, view_ddl) = tokio::join!(
+        let table_cons_q = async {
+            if is_view {
+                Vec::new()
+            } else {
+                sqlx::query_as::<_, (String, String)>(
+                    "SELECT conname, pg_get_constraintdef(oid) \
+                     FROM pg_catalog.pg_constraint \
+                     WHERE conrelid = (quote_ident($1) || '.' || quote_ident($2))::regclass \
+                     ORDER BY contype DESC, conname",
+                )
+                .bind(&schema)
+                .bind(&name)
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default()
+            }
+        };
+        let table_idx_q = async {
+            if is_view {
+                Vec::new()
+            } else {
+                sqlx::query_as::<_, (String,)>(
+                    "SELECT pg_get_indexdef(ix.indexrelid) \
+                     FROM pg_catalog.pg_index ix \
+                     JOIN pg_catalog.pg_class tc ON tc.oid = ix.indrelid \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = tc.relnamespace \
+                     WHERE n.nspname = $1 AND tc.relname = $2 \
+                       AND NOT ix.indisprimary \
+                       AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con \
+                                       WHERE con.conindid = ix.indexrelid)",
+                )
+                .bind(&schema)
+                .bind(&name)
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default()
+            }
+        };
+        let (col_rows, primary_key, indexes, foreign_keys, view_ddl, table_cons, table_idx) = tokio::join!(
             cols_q,
             pk_q,
             self.indexes_of(&pool, &schema, &name),
             self.foreign_keys_of(&pool, &schema, &name),
             view_ddl,
+            table_cons_q,
+            table_idx_q,
         );
         let col_rows = col_rows.map_err(types::upstream)?;
         let primary_key = primary_key.unwrap_or_default();
@@ -507,7 +547,13 @@ impl Driver for PostgresDriver {
         let ddl = if is_view {
             view_ddl
         } else {
-            self.table_ddl(&pool, &schema, &name, &columns).await.ok()
+            Some(format_table_ddl(
+                &schema,
+                &name,
+                &columns,
+                &table_cons,
+                &table_idx,
+            ))
         };
 
         let mut detail = ObjectDetail::new(name, kind);
@@ -1215,74 +1261,6 @@ impl PostgresDriver {
             .collect())
     }
 
-    /// Synthesize a `CREATE TABLE` from the catalog: columns + every constraint
-    /// (`pg_get_constraintdef`) + secondary index defs (`pg_get_indexdef`).
-    async fn table_ddl(
-        &self,
-        pool: &sqlx::PgPool,
-        schema: &str,
-        table: &str,
-        columns: &[ColumnDef],
-    ) -> Result<String> {
-        let mut out = format!(
-            "CREATE TABLE {}.{} (\n",
-            quote_ident(schema),
-            quote_ident(table)
-        );
-        let col_lines: Vec<String> = columns
-            .iter()
-            .map(|c| {
-                let mut line = format!("    {} {}", quote_ident(&c.name), c.data_type);
-                if !c.nullable {
-                    line.push_str(" NOT NULL");
-                }
-                if let Some(d) = &c.default {
-                    line.push_str(&format!(" DEFAULT {d}"));
-                }
-                line
-            })
-            .collect();
-        out.push_str(&col_lines.join(",\n"));
-
-        // Table constraints (PK/FK/unique/check), verbatim from the catalog.
-        let cons: Vec<(String, String)> = sqlx::query_as(
-            "SELECT conname, pg_get_constraintdef(oid) \
-             FROM pg_catalog.pg_constraint \
-             WHERE conrelid = (quote_ident($1) || '.' || quote_ident($2))::regclass \
-             ORDER BY contype DESC, conname",
-        )
-        .bind(schema)
-        .bind(table)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
-        for (name, def) in &cons {
-            out.push_str(&format!(",\n    CONSTRAINT {} {}", quote_ident(name), def));
-        }
-        out.push_str("\n);");
-
-        // Secondary indexes not backing a constraint.
-        let idx: Vec<(String,)> = sqlx::query_as(
-            "SELECT pg_get_indexdef(ix.indexrelid) \
-             FROM pg_catalog.pg_index ix \
-             JOIN pg_catalog.pg_class tc ON tc.oid = ix.indrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = tc.relnamespace \
-             WHERE n.nspname = $1 AND tc.relname = $2 \
-               AND NOT ix.indisprimary \
-               AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con \
-                               WHERE con.conindid = ix.indexrelid)",
-        )
-        .bind(schema)
-        .bind(table)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
-        for (def,) in idx {
-            out.push_str(&format!("\n{def};"));
-        }
-        Ok(out)
-    }
-
     /// `CREATE [MATERIALIZED] VIEW … AS <pg_get_viewdef>`.
     async fn view_ddl(
         &self,
@@ -1661,6 +1639,44 @@ fn is_read_statement(statement: &str) -> bool {
 /// schema-tree-sourced identifiers (DDL synthesis / `SET search_path`).
 fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+/// Synthesize a `CREATE TABLE` statement from pre-fetched columns, constraints
+/// (`pg_get_constraintdef`), and secondary index definitions (`pg_get_indexdef`).
+fn format_table_ddl(
+    schema: &str,
+    table: &str,
+    columns: &[ColumnDef],
+    cons: &[(String, String)],
+    idx: &[(String,)],
+) -> String {
+    let mut out = format!(
+        "CREATE TABLE {}.{} (\n",
+        quote_ident(schema),
+        quote_ident(table)
+    );
+    let col_lines: Vec<String> = columns
+        .iter()
+        .map(|c| {
+            let mut line = format!("    {} {}", quote_ident(&c.name), c.data_type);
+            if !c.nullable {
+                line.push_str(" NOT NULL");
+            }
+            if let Some(d) = &c.default {
+                line.push_str(&format!(" DEFAULT {d}"));
+            }
+            line
+        })
+        .collect();
+    out.push_str(&col_lines.join(",\n"));
+    for (name, def) in cons {
+        out.push_str(&format!(",\n    CONSTRAINT {} {}", quote_ident(name), def));
+    }
+    out.push_str("\n);");
+    for (def,) in idx {
+        out.push_str(&format!("\n{def};"));
+    }
+    out
 }
 
 /// `SET search_path TO "<schema>"` — the Postgres analogue of MySQL's `USE`.

@@ -55,12 +55,9 @@ export async function runPush(
     body.force_with_lease = true;
     body.expected_target = opts.target;
   }
-  // Capture before the first request. An unsupported multi-ref configuration
-  // can still do a normal push, but cannot offer an unbound force retry.
-  const target = opts?.target ?? await gitApi.pushTarget(repoId).catch(() => null);
   try {
     if (!opts?.skipPreflight && typeof runPushPreflight === 'function') {
-      const remote = target?.remote ?? (status.upstream?.includes('/') ? status.upstream.split('/')[0] : undefined);
+      const remote = opts?.target?.remote ?? (status.upstream?.includes('/') ? status.upstream.split('/')[0] : undefined);
       const gate = await runPushPreflight(repoId, {
         remote,
         branch: status.branch,
@@ -85,6 +82,8 @@ export async function runPush(
       return false;
     }
     if (refusal === 'rejected' && !opts?.forceWithLease) {
+      // Fetch push target lazily only when force-with-lease fallback is needed.
+      const target = opts?.target ?? await gitApi.pushTarget(repoId).catch(() => null);
       const canForce = target !== null && target.branch === status.branch;
       const destination = target ? `${target.remote}/${target.destination_ref.replace(/^refs\/heads\//, '')}` : status.upstream;
       const choice = await askRejectedPush(status.branch, destination, canForce, target?.source_sha);

@@ -7,10 +7,12 @@
 //! extra_options)` under a `0700` temp directory with a short hashed socket
 //! filename (well under macOS's 104-byte Unix domain socket `sun_path` limit).
 //!
-//! Local forwards (`-L`) attach via `ssh -S <sock> -O forward -L ...` (~10–30 ms)
-//! and detach on `Drop` via `ssh -S <sock> -O cancel -L ...`. Unused masters
-//! are cleanly shut down via `-O exit` once idle. Any failure starting a master
-//! or adding a forward falls back transparently to a standalone `ssh -N -L`.
+//! Local (`-L`) and dynamic SOCKS5 (`-D`) forwards attach via
+//! `ssh -S <sock> -O forward -L/-D ...` (~10–30 ms) and detach on `Drop` via
+//! `ssh -S <sock> -O cancel -L/-D ...`. Unused masters are cleanly shut down
+//! via `-O exit` once idle. Only multiplexing/control-forwarding rejections
+//! fall back to a standalone `ssh -N -L`/`-D`; bastion connect/auth/timeout
+//! failures surface immediately without a second handshake.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,13 +29,52 @@ use crate::{forward_host, free_local_port, jump_args, ssh_target, SshTunnelConfi
 
 /// How long an unused bastion ControlMaster (zero active forwards) stays warm
 /// before the idle reaper shuts it down cleanly with `ssh -O exit`.
-const MUX_IDLE_TTL: Duration = Duration::from_secs(120);
+const MUX_IDLE_TTL: Duration = Duration::from_secs(600);
 /// Startup timeout for a new bastion ControlMaster.
 const MASTER_START_TIMEOUT: Duration = Duration::from_secs(12);
 /// Timeout for a control command (`-O forward`, `-O cancel`, `-O exit`).
 const CTL_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for `-O cancel` / `-O exit` during drop/teardown.
 const TEARDOWN_CMD_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Categorized error from opening a forward through the bastion ControlMaster pool.
+pub(crate) enum MuxOpenError {
+    /// Multiplexing or control forwarding itself was unsupported/rejected —
+    /// caller should fall back transparently to standalone `ssh -N -L`/`-D`.
+    Fallback(Error),
+    /// Fatal bastion connection/auth/DNS/host-key/timeout error during master
+    /// startup — a standalone `ssh` to the same bastion would fail identically
+    /// after burning a second timeout.
+    Fatal(Error),
+}
+
+/// True only when an error from master startup indicates ControlMaster /
+/// ControlPath / multiplexing itself is rejected or unsupported (not a bastion
+/// network, DNS, host-key, auth, or timeout failure).
+fn is_mux_unsupported_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("did not become ready")
+        || lower.contains("permission denied")
+        || lower.contains("could not resolve")
+        || lower.contains("connection refused")
+        || lower.contains("host key")
+        || lower.contains("no route to host")
+        || lower.contains("network is unreachable")
+        || lower.contains("timed out")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed")
+    {
+        return false;
+    }
+    lower.contains("controlmaster")
+        || lower.contains("controlpath")
+        || lower.contains("controlpersist")
+        || lower.contains("control socket")
+        || lower.contains("multiplex")
+        || lower.contains("unix domain socket")
+        || lower.contains("too long for unix")
+        || lower.contains("bad configuration option")
+}
 
 /// Unique identity of a bastion SSH connection for ControlMaster sharing.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -222,9 +263,10 @@ impl Drop for MuxLease {
     }
 }
 
-/// A live `-L` forward attached to a shared [`MuxMaster`].
+/// A live `-L` or `-D` forward attached to a shared [`MuxMaster`].
 pub(crate) struct MuxForward {
     lease: MuxLease,
+    forward_flag: &'static str,
     forward_spec: String,
     target: String,
 }
@@ -242,6 +284,7 @@ impl MuxForward {
 struct CancelJob {
     program: PathBuf,
     ctl_path: PathBuf,
+    forward_flag: &'static str,
     forward_spec: String,
     target: String,
     _lease: MuxLease,
@@ -256,7 +299,7 @@ fn cancel_forward_sync(job: CancelJob) {
                 &ctl,
                 "-O",
                 "cancel",
-                "-L",
+                job.forward_flag,
                 &job.forward_spec,
                 "--",
                 &job.target,
@@ -307,6 +350,7 @@ impl Drop for MuxForward {
         let job = CancelJob {
             program: master.program.clone(),
             ctl_path: master.ctl_path.clone(),
+            forward_flag: self.forward_flag,
             forward_spec: self.forward_spec.clone(),
             target: self.target.clone(),
             _lease: held_lease,
@@ -321,7 +365,7 @@ impl Drop for MuxForward {
                             &ctl,
                             "-O",
                             "cancel",
-                            "-L",
+                            job.forward_flag,
                             &job.forward_spec,
                             "--",
                             &job.target,
@@ -384,8 +428,13 @@ pub(crate) fn master_args(cfg: &SshTunnelConfig, ctl_path: &Path) -> Vec<String>
     args
 }
 
-/// Build `ssh` arguments to add a `-L` forward on a running ControlMaster.
-pub(crate) fn ctl_forward_args(ctl_path: &Path, forward_spec: &str, target: &str) -> Vec<String> {
+/// Build `ssh` arguments to add a `-L` or `-D` forward on a running ControlMaster.
+pub(crate) fn ctl_forward_args(
+    ctl_path: &Path,
+    forward_flag: &str,
+    forward_spec: &str,
+    target: &str,
+) -> Vec<String> {
     vec![
         "-S".into(),
         ctl_path.to_string_lossy().into_owned(),
@@ -395,7 +444,7 @@ pub(crate) fn ctl_forward_args(ctl_path: &Path, forward_spec: &str, target: &str
         "BatchMode=yes".into(),
         "-o".into(),
         "ExitOnForwardFailure=yes".into(),
-        "-L".into(),
+        forward_flag.into(),
         forward_spec.into(),
         "--".into(),
         target.into(),
@@ -474,7 +523,10 @@ impl MuxPool {
 
     /// Acquire a refcounted lease on a live ControlMaster for `cfg`, starting
     /// one with single-flight coordination per [`BastionKey`] if needed.
-    async fn lease_master(&self, cfg: &SshTunnelConfig) -> Result<MuxLease> {
+    async fn lease_master(
+        &self,
+        cfg: &SshTunnelConfig,
+    ) -> std::result::Result<MuxLease, MuxOpenError> {
         let key = BastionKey::from_config(cfg);
 
         // Fast path: reuse live master without holding lock across `.await`.
@@ -525,8 +577,12 @@ impl MuxPool {
         }
     }
 
-    async fn start_master(&self, cfg: &SshTunnelConfig, key: &BastionKey) -> Result<MuxMaster> {
-        let dir = ensure_mux_dir(self.dir_override.as_deref())?;
+    async fn start_master(
+        &self,
+        cfg: &SshTunnelConfig,
+        key: &BastionKey,
+    ) -> std::result::Result<MuxMaster, MuxOpenError> {
+        let dir = ensure_mux_dir(self.dir_override.as_deref()).map_err(MuxOpenError::Fallback)?;
         let ctl_path = next_socket_path(&dir, key);
         let target = ssh_target(cfg);
         let args = master_args(cfg, &ctl_path);
@@ -538,18 +594,30 @@ impl MuxPool {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| Error::Upstream(format!("failed to start ssh control master: {e}")))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            MuxOpenError::Fatal(Error::Upstream(format!(
+                "failed to start ssh control master: {e}"
+            )))
+        })?;
         let mut tap = StderrTap::spawn_master(child.stderr.take());
         let deadline = tokio::time::Instant::now() + self.start_timeout;
         let mut saw_ready = false;
+        let mut stderr_closed = false;
+
+        let classify_exit = |err: Error| {
+            if is_mux_unsupported_error(&err.to_string()) {
+                MuxOpenError::Fallback(err)
+            } else {
+                MuxOpenError::Fatal(err)
+            }
+        };
 
         loop {
-            if tokio::fs::try_exists(&ctl_path).await.unwrap_or(false) {
+            if saw_ready && tokio::fs::try_exists(&ctl_path).await.unwrap_or(false) {
                 if let Ok(Some(status)) = child.try_wait() {
                     let _ = tokio::fs::remove_file(&ctl_path).await;
-                    return Err(tap.exit_error(&format!("exited early ({status})")).await);
+                    let err = tap.exit_error(&format!("exited early ({status})")).await;
+                    return Err(classify_exit(err));
                 }
                 return Ok(MuxMaster {
                     program: self.program.clone(),
@@ -566,12 +634,13 @@ impl MuxPool {
             if now >= deadline {
                 let _ = child.start_kill();
                 let _ = tokio::fs::remove_file(&ctl_path).await;
-                return Err(tap
+                let err = tap
                     .exit_error(&format!(
                         "control master did not become ready within {}s",
                         self.start_timeout.as_secs()
                     ))
-                    .await);
+                    .await;
+                return Err(MuxOpenError::Fatal(err));
             }
 
             let poll = tokio::time::sleep(Duration::from_millis(15).min(deadline - now));
@@ -582,10 +651,15 @@ impl MuxPool {
                         Err(e) => format!("exited early ({e})"),
                     };
                     let _ = tokio::fs::remove_file(&ctl_path).await;
-                    return Err(tap.exit_error(&reason).await);
+                    let err = tap.exit_error(&reason).await;
+                    return Err(classify_exit(err));
                 }
-                _ = tap.wait_ready(), if !saw_ready => {
-                    saw_ready = true;
+                ready = tap.wait_ready(), if !saw_ready && !stderr_closed => {
+                    if ready {
+                        saw_ready = true;
+                    } else {
+                        stderr_closed = true;
+                    }
                 }
                 _ = poll => {}
             }
@@ -593,24 +667,48 @@ impl MuxPool {
     }
 
     /// Open a local `-L` forward through a pooled bastion ControlMaster.
-    /// Returns `(MuxForward, local_port)` on success, or an error so the caller
-    /// can fall back gracefully to standalone `ssh -N -L`.
     pub(crate) async fn open_local(
         &self,
         cfg: &SshTunnelConfig,
         remote_host: &str,
         remote_port: u16,
-    ) -> Result<(MuxForward, u16)> {
+    ) -> std::result::Result<(MuxForward, u16), MuxOpenError> {
+        let remote = forward_host(remote_host);
+        self.open_forward(cfg, "-L", |local_port| {
+            format!("127.0.0.1:{local_port}:{remote}:{remote_port}")
+        })
+        .await
+    }
+
+    /// Open a dynamic SOCKS5 `-D` forward through a pooled bastion ControlMaster.
+    pub(crate) async fn open_socks(
+        &self,
+        cfg: &SshTunnelConfig,
+    ) -> std::result::Result<(MuxForward, u16), MuxOpenError> {
+        self.open_forward(cfg, "-D", |local_port| format!("127.0.0.1:{local_port}"))
+            .await
+    }
+
+    async fn open_forward(
+        &self,
+        cfg: &SshTunnelConfig,
+        forward_flag: &'static str,
+        build_spec: impl Fn(u16) -> String,
+    ) -> std::result::Result<(MuxForward, u16), MuxOpenError> {
         let lease = self.lease_master(cfg).await?;
         let target = ssh_target(cfg);
-        let remote = forward_host(remote_host);
 
         const ATTEMPTS: usize = 3;
         let mut last_err = None;
         for _ in 0..ATTEMPTS {
-            let local_port = free_local_port().await?;
-            let forward_spec = format!("127.0.0.1:{local_port}:{remote}:{remote_port}");
-            let args = ctl_forward_args(&lease.master().ctl_path, &forward_spec, &target);
+            let local_port = free_local_port().await.map_err(MuxOpenError::Fatal)?;
+            let forward_spec = build_spec(local_port);
+            let args = ctl_forward_args(
+                &lease.master().ctl_path,
+                forward_flag,
+                &forward_spec,
+                &target,
+            );
             let output = tokio::time::timeout(
                 CTL_CMD_TIMEOUT,
                 Command::new(&self.program)
@@ -628,6 +726,7 @@ impl MuxPool {
                     return Ok((
                         MuxForward {
                             lease,
+                            forward_flag,
                             forward_spec,
                             target,
                         },
@@ -666,7 +765,9 @@ impl MuxPool {
             let key = BastionKey::from_config(cfg);
             self.evict_if_same(&key, lease.master());
         }
-        Err(last_err.unwrap_or_else(|| Error::Upstream("ssh mux forward failed".into())))
+        Err(MuxOpenError::Fallback(last_err.unwrap_or_else(|| {
+            Error::Upstream("ssh mux forward failed".into())
+        })))
     }
 }
 

@@ -7,6 +7,7 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import { getCachedSecurityRoutes, setCachedSecurityRoutes } from './projectSecurity.svelte';
   import { downloadDiscoveredOpenApi } from './securityReportExport';
 
   interface Props {
@@ -42,12 +43,16 @@
     });
   });
 
-  async function discover() {
+  async function discover(refresh = false) {
     loading = true;
     error = '';
     try {
-      const next = await api.long.get<RouteDiscoveryReport>(`${base}/routes`);
-      if (alive) report = next;
+      const url = refresh ? `${base}/routes?refresh=true` : `${base}/routes`;
+      const next = await api.long.get<RouteDiscoveryReport>(url);
+      if (alive) {
+        report = next;
+        setCachedSecurityRoutes(base, next);
+      }
     } catch (e) {
       if (alive) error = loadErrorText(e);
     } finally {
@@ -56,7 +61,13 @@
   }
 
   onMount(() => {
-    void discover();
+    const cached = getCachedSecurityRoutes(base);
+    if (cached) {
+      report = cached;
+      loading = false;
+    } else {
+      void discover(false);
+    }
     return () => { alive = false; };
   });
 
@@ -95,7 +106,7 @@
           Download OpenAPI JSON
         </button>
       {/if}
-      <button type="button" class="btn small ghost" disabled={loading} onclick={() => void discover()}>
+      <button type="button" class="btn small ghost" disabled={loading} onclick={() => void discover(true)}>
         Refresh
       </button>
       <button type="button" class="icon-btn" aria-label="Close API routes panel" title="Close" onclick={onClose}>

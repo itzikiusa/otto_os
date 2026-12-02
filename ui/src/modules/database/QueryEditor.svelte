@@ -400,7 +400,7 @@
   const TOKEN_RE = /[\w$.]*$/;
   /** Quiet time after the last keystroke before a completion request goes out
    *  (on top of CodeMirror's own activate-on-typing delay). */
-  const COMPLETION_DELAY_MS = 60;
+  const COMPLETION_DELAY_MS = 120;
   /** The completion request carries at most this much text around the cursor
    *  — the daemon only analyses the statement the cursor is in. */
   const CTX_BEFORE = 8192;
@@ -512,6 +512,7 @@
           resolve(null);
           return;
         }
+        if (database.selectedConnId) database.conn?.touchActivity?.(database.selectedConnId);
         const options: Completion[] = items.map((it) => ({
           label: it.label,
           type: cmType(it.kind),
@@ -532,30 +533,27 @@
     });
   }
 
-  // Substitute query-level variables into `base` and execute it (transient — the
-  // tab's text is never overwritten by the rendered SQL). Shared by Run
-  // (selection / statement-at-cursor) and Run all (the whole buffer as a batch).
+  const DDL_STMT_RE = /^\s*(?:CREATE|ALTER|DROP|RENAME|TRUNCATE)\b/i;
+  function runAndTrack(sql?: string, transient = false): void {
+    const connId = database.selectedConnId;
+    const p = sql === undefined ? database.runQuery() : database.runQuery(sql, undefined, { transient });
+    void p.then((res) => {
+      if (!res || !connId) return;
+      database.conn?.touchActivity?.(connId);
+      if (DDL_STMT_RE.test(sql ?? tab.statement)) database.objects?.invalidateCache?.(connId);
+    });
+  }
+
+  // Substitute query-level variables into `base` and execute it (transient — never overwrites the tab).
   function execBase(base: string): void {
     if (!canQuery) return;
-    if (!base.trim()) {
-      void database.runQuery();
-      return;
-    }
-    // Query-level variables: every :name / {name} in the chosen statement needs
-    // a value before it can run.
-    const names = extractVars(base, splitMode).filter((n) => !tab.vars[n]?.skip); // "skip" = left as written
+    if (!base.trim()) { runAndTrack(); return; }
+    const names = extractVars(base, splitMode).filter((n) => !tab.vars[n]?.skip);
     const missing = names.filter((n) => !(tab.vars[n]?.value ?? '').trim());
-    if (missing.length > 0) {
-      varsPrompt = { names: missing, base };
-      return;
-    }
-    // Render each variable per its type/escape (string → quoted+escaped, number →
-    // raw, raw → verbatim), then substitute.
-    const rendered = Object.fromEntries(
-      names.map((n) => [n, renderVar(tab.vars[n] ?? defaultVarSpec(), splitMode)]),
-    );
+    if (missing.length > 0) { varsPrompt = { names: missing, base }; return; }
+    const rendered = Object.fromEntries(names.map((n) => [n, renderVar(tab.vars[n] ?? defaultVarSpec(), splitMode)]));
     const finalSql = names.length > 0 ? substituteVars(base, rendered, splitMode) : base;
-    void confirmRun(finalSql).then((ok) => { if (ok) void database.runQuery(finalSql, undefined, { transient: true }); }); // an open-ended transaction / unguarded DELETE-without-WHERE, DROP, … ask first
+    void confirmRun(finalSql).then((ok) => { if (ok) runAndTrack(finalSql, true); });
   }
 
   const canQuery = $derived(!!database.selectedConnId && ['db_query','db_data','db_schema'].some(op=>resourceAccess.can('connection',database.selectedConnId!,op,'database','edit',databaseAccessChild(database.activeDb))));

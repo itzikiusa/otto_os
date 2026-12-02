@@ -2171,10 +2171,7 @@ impl AgentRuntime {
     pub async fn replay(&self, id: &Id, after_sequence: u64) -> Result<RuntimeReplay> {
         let out = {
             let live = self.live(id).await?;
-            otto_telemetry::context::measure("threads.sideband_poll", async {
-                let _ = poll_driver_sideband(&self.inner, &live, None).await;
-            })
-            .await;
+            let _ = poll_driver_sideband(&self.inner, &live, None).await;
             let fast = {
                 let mut st = live.lock();
                 flush_held(&self.inner, &live, &mut st);
@@ -3615,24 +3612,27 @@ async fn poll_driver_sideband(inner: &Inner, live: &Live, expected_epoch: Option
         (proc.epoch, poll)
     };
 
-    let (Some(payload), has_more) = crate::acp_sideband::io::fetch_sideband(&poll).await else {
-        return false;
-    };
+    otto_telemetry::context::measure("threads.sideband_poll", async {
+        let (Some(payload), has_more) = crate::acp_sideband::io::fetch_sideband(&poll).await else {
+            return false;
+        };
 
-    let mut st = live.lock();
-    let Some(proc) = st.proc.as_mut() else {
-        return false;
-    };
-    if proc.epoch != epoch {
-        return false;
-    }
-    let step = proc.driver.on_sideband(payload);
-    if !step.events.is_empty() || !step.writes.is_empty() || step.signal.is_some() {
-        apply_step(inner, live, &mut st, step);
-    } else {
-        held_proc::sync_holder_checkpoint(&mut st, false);
-    }
-    has_more
+        let mut st = live.lock();
+        let Some(proc) = st.proc.as_mut() else {
+            return false;
+        };
+        if proc.epoch != epoch {
+            return false;
+        }
+        let step = proc.driver.on_sideband(payload);
+        if !step.events.is_empty() || !step.writes.is_empty() || step.signal.is_some() {
+            apply_step(inner, live, &mut st, step);
+        } else {
+            held_proc::sync_holder_checkpoint(&mut st, false);
+        }
+        has_more
+    })
+    .await
 }
 
 pub(super) fn record_claude_stdout_line(claude_login: &Option<Option<PathBuf>>, line: &str) {
@@ -3669,18 +3669,17 @@ pub(super) fn dispatch_child_stdout(
 }
 
 /// Whether a loaded thread may leave memory: nothing runs, starts, waits on
-/// the person, streams or is queued, no secret is masked, and it is closed,
-/// released or failed — or, with `quiet` (the minute's sweep), any entry
-/// with no agent process that emitted nothing for that long: one no process
-/// ran for in this daemon life (a read or a rename after a restart) or whose
-/// agent exited cleanly. Never one holding a secret to mask.
+/// the person, streams or is queued, and it is closed, released or failed — or,
+/// with `quiet` (the minute's sweep), any entry with no agent process that
+/// emitted nothing for that long: one no process ran for in this daemon life
+/// (a read or a rename after a restart) or whose agent exited cleanly. Secrets
+/// are only needed while a live process is running and are cleared on eviction.
 fn evictable(st: &State, quiet: Option<Duration>) -> bool {
     if st.proc.is_some()
         || st.turn.is_some()
         || st.starting > 0
         || !st.held.is_empty()
         || has_pending(st)
-        || !st.secrets.is_empty()
     {
         return false;
     }
@@ -3726,6 +3725,7 @@ pub(super) async fn evict_after_flush(inner: &Arc<Inner>, id: &Id, quiet: Option
     if let Some((_, live)) = inner.live.remove_if(id, |_, l| {
         Arc::strong_count(l) == 1 && evictable(&l.lock(), quiet)
     }) {
+        live.lock().secrets.clear();
         flush(&live.persist).await; // what was queued since
     }
 }

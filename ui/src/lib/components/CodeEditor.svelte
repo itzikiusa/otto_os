@@ -39,7 +39,7 @@
   import type * as CmIdeDepsMod from './cm-ide-deps';
   import {
     applyLinePrefixSuffixSync, applySavedSelectionIfDefault, buildEditorFindProviderSpec,
-    buildReadOnlyExtension, cancelPendingReveal, clampSelectionToDoc, computeCursorChangeInfo, computeMinimalTextUpdate,
+    buildReadOnlyExtension, cancelPendingReveal, computeCursorChangeInfo, computeMinimalTextUpdate,
     createCompletionExtension, createCopyRecorder, createEditorStateCache, createIdeColdGutterPlaceholders, createPlainLineWatch,
     foldMarkerGutter, hasLongLine, langExtOf, langGutters,
     lightEditorTheme, parkEditorHistory, placeholderEditorTheme,
@@ -549,18 +549,14 @@
     langCompartment = new Compartment();
     sel = null; skipDestroyPark = false; livePath = filePath; liveSavedContent = savedContent;
 
-    view = new EditorView({ state: createState(filePath, fileContent), parent: el });
-    detachScrollTracker = coreSmartMod ? coreSmartMod.attachScrollPositionTracker(view, () => ({ root: rootPath, filePath: livePath })) : null;
-    if (gotoLine == null) {
-      const savedPos = coreSmartMod?.getIdeViewPosition(rootPath, filePath) ?? null;
-      if (savedPos) {
-        if (pendingScrollTop == null) pendingScrollTop = savedPos.scrollTop;
-        const curSel = view.state.selection.main;
-        if (curSel.anchor === 0 && curSel.head === 0 && (savedPos.anchor > 0 || savedPos.head > 0)) {
-          view.dispatch({ selection: clampSelectionToDoc(view.state.doc.length, savedPos.anchor, savedPos.head) });
-        }
-      }
+    const savedPos = gotoLine == null ? (coreSmartMod?.getIdeViewPosition(rootPath, filePath) ?? null) : null;
+    let initialState = createState(filePath, fileContent);
+    if (savedPos) {
+      if (pendingScrollTop == null) pendingScrollTop = savedPos.scrollTop;
+      initialState = applySavedSelectionIfDefault(initialState, savedPos);
     }
+    view = new EditorView({ state: initialState, parent: el });
+    detachScrollTracker = coreSmartMod ? coreSmartMod.attachScrollPositionTracker(view, () => ({ root: rootPath, filePath: livePath })) : null;
     applyPendingScroll();
     ensureLang(filePath);
     mountIdeExtensions(view, filePath);

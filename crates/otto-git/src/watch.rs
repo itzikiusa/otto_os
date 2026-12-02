@@ -35,9 +35,9 @@ use otto_core::Id;
 use tokio::sync::{broadcast, mpsc};
 
 /// Trailing debounce after the first change of a burst.
-const DEBOUNCE: Duration = Duration::from_millis(150);
+const DEBOUNCE: Duration = Duration::from_millis(300);
 /// Minimum spacing between two events for the same repo.
-const MIN_GAP: Duration = Duration::from_millis(400);
+const MIN_GAP: Duration = Duration::from_millis(1000);
 /// Ceiling of the adaptive spacing ([`event_gap`]).
 const MAX_GAP: Duration = Duration::from_secs(5);
 
@@ -388,21 +388,51 @@ fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Top-level `.gitignore`, one level of sub-directory `.gitignore` files (the
-/// usual home of `node_modules`/`dist`/`target` rules), and `info/exclude`.
+/// Global gitignore (`core.excludesFile` / `~/.config/git/ignore`),
+/// `info/exclude`, top-level `.gitignore`, and nested `.gitignore` files up to
+/// depth 4 (skipping `.git`, `node_modules`, and `target`).
 #[allow(clippy::disallowed_methods)] // sync: runs in `touch` (spawn_blocking) and the notify thread
 fn build_ignore(root: &Path, git_dir: &Path) -> Gitignore {
+    const MAX_DEPTH: usize = 4;
+    const MAX_DIRS: usize = 1024;
     let mut b = GitignoreBuilder::new(root);
-    let _ = b.add(root.join(".gitignore"));
+    if let Some(global) = ignore::gitignore::gitconfig_excludes_path() {
+        if global.is_file() {
+            let _ = b.add(global);
+        }
+    }
     let _ = b.add(git_dir.join("info").join("exclude"));
-    if let Ok(rd) = std::fs::read_dir(root) {
+    let _ = b.add(root.join(".gitignore"));
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth >= MAX_DEPTH || visited >= MAX_DIRS {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for e in rd.flatten().take(512) {
             let p = e.path();
-            if p.is_dir() && p.file_name().is_some_and(|n| n != ".git") {
-                let gi = p.join(".gitignore");
-                if gi.is_file() {
-                    let _ = b.add(gi);
-                }
+            let Some(name) = p.file_name() else {
+                continue;
+            };
+            if name == ".git" || name == "node_modules" || name == "target" {
+                continue;
+            }
+            let Ok(ft) = e.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            visited += 1;
+            let gi = p.join(".gitignore");
+            if gi.is_file() {
+                let _ = b.add(gi);
+            }
+            if depth + 1 < MAX_DEPTH && visited < MAX_DIRS {
+                stack.push((p, depth + 1));
             }
         }
     }
@@ -421,10 +451,10 @@ fn relevant(root: &Path, git_dir: &Path, path: &Path, ignore: &Gitignore) -> boo
     let Ok(rel) = path.strip_prefix(root) else {
         return false;
     };
-    if rel
-        .components()
-        .any(|c| c.as_os_str() == ".git" || c.as_os_str() == "node_modules")
-    {
+    if rel.components().any(|c| {
+        let s = c.as_os_str();
+        s == ".git" || s == "node_modules" || s == "target" || s == ".DS_Store"
+    }) {
         return false;
     }
     if rel.as_os_str().is_empty() {
@@ -481,11 +511,32 @@ mod tests {
         assert!(!rel("build.log"));
         assert!(!rel("ui/dist/index.html"));
         assert!(!rel("ui/node_modules/x/index.js"));
+        assert!(!rel(".DS_Store"));
+        assert!(!rel("src/.DS_Store"));
         assert!(!relevant(
             &root,
             &git_dir,
             Path::new("/elsewhere/file"),
             &ig
+        ));
+
+        // Nested `.gitignore` up to depth 4 and built-in `target/` ignore.
+        let (_d2, root2) = repo_with_ignore("");
+        std::fs::create_dir_all(root2.join("a/b/c/d/gen")).unwrap();
+        std::fs::write(root2.join("a/b/c/d/.gitignore"), "gen/\n").unwrap();
+        let git_dir2 = root2.join(".git");
+        let ig2 = build_ignore(&root2, &git_dir2);
+        assert!(!relevant(
+            &root2,
+            &git_dir2,
+            &root2.join("a/b/c/d/gen/out.ts"),
+            &ig2
+        ));
+        assert!(!relevant(
+            &root2,
+            &git_dir2,
+            &root2.join("target/debug/bin"),
+            &ig2
         ));
     }
 

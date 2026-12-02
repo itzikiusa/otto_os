@@ -20,7 +20,7 @@ import type {
   ReviewProofPack,
   ReviewProofPackExport,
 } from './types';
-import { apiComponent, clientSpanName, startMeasurement } from '../telemetry';
+import { apiComponent, clientSpanName, startMeasurement, type SpanParent } from '../telemetry';
 import { serviceHealth } from '../stores/serviceHealth.svelte';
 import { inheritedLane, type Lane } from './lane';
 
@@ -126,28 +126,12 @@ export function setToken(token: string | null): void {
  *  page failing with scattered error toasts instead of returning to login. */
 export const UNAUTHORIZED_EVENT = 'otto:unauthorized';
 
-// ---------------------------------------------------------------------------
-// Request lanes (TRANSPORT_PLAN §3d/§4). The webview reaches the daemon over
-// HTTP/1.1 and the engine keeps ~6 sockets per HOST, shared by EVERY Otto
-// window (one network process). A poll or a 20 s git fetch holding those
-// sockets made a click wait for seconds ("barely usable while agents work").
-//
-//  - `int`  — what the user just did; always on the interactive base.
-//  - `bg`   — poll ticks, live-query refetches and reconnect / lag resyncs:
-//             `api.bg.*`, or ANY call made inside a poll tick (ambient, see
-//             ./lane.ts). ≤ BG_MAX per document and ≤ BG_GLOBAL app-wide.
-//  - `long` — calls known to hold a socket for seconds (remote git, provider
-//             PRs, CLI auth checks, kubectl/Kafka/AWS, DB queries, Jira,
-//             usage, the API client's Send, SSH dials, `/wait`):
-//             `api.long.*`, any path in LONG_PATHS, and the raw streams
-//             (`laneFetch('long', …)`: k8s follow, DB export/import, S3).
-//
-// When the daemon advertises `alt_loopback_base` (`/meta`; it binds BOTH
-// loopback addresses) `bg`/`long` go to that second host — a physically
-// separate socket pool, across all windows — and `127.0.0.1` stays free for
-// `int`. Without it (remote mode, IPv6 off, older daemon) every lane uses the
-// one base, exactly as before.
-// ---------------------------------------------------------------------------
+// Request lanes (TRANSPORT_PLAN §3d/§4): HTTP/1.1 keeps ~6 sockets per host
+// shared across all windows, so `bg`/`long` ride `alt_loopback_base` when
+// advertised, leaving `127.0.0.1` free for `int` (interactive user actions).
+//  - `bg`: poll ticks & resyncs (`api.bg.*` or ambient `inLane('bg')`), capped
+//    per document (`BG_MAX`) and app-wide (`otto-bg-fast-0..2` / `otto-bg-slow-0..1`).
+//  - `long`: multi-second calls (`api.long.*`, `LONG_PATHS`, raw streams).
 
 export type { Lane } from './lane';
 
@@ -299,21 +283,29 @@ export function laneBase(lane: Lane): string {
   return lane !== 'int' && altBase && !altSuspended ? altBase : baseUrl();
 }
 
-/** `fetch(<lane base>/api/v1<path>)` with the alias's fail-soft rule: a
- *  NETWORK-level failure on the alias (not an HTTP error, not an abort)
- *  suspends it and — for a GET/HEAD only, since a write may have reached the
- *  daemon before the connection broke — retries on the interactive base.
- *  Streams (k8s follow, DB export/import, S3 downloads) use it directly. */
-export async function laneFetch(lane: Lane, path: string, init: RequestInit = {}): Promise<Response> {
+type SpanCtx = { parent?: SpanParent; queue?: { start: number; elapsed: number } };
+const isTimeoutReason = (s?: AbortSignal | null): boolean => s?.reason instanceof DOMException && s.reason.name === 'TimeoutError';
+
+/** `fetch(<lane base>/api/v1<path>)` with fail-soft alias fallback on network
+ *  errors (GET/HEAD only) and OTel client span tracking. */
+export async function laneFetch(lane: Lane, path: string, init: RequestInit = {}, spanCtx?: SpanCtx): Promise<Response> {
   const base = laneBase(lane);
-  const measured = !path.startsWith('/telemetry') ? startMeasurement('http.client', apiComponent(path), 'client') : null;
+  const comp = !path.startsWith('/telemetry') ? apiComponent(path) : '';
+  const measured = comp ? startMeasurement('http.client', comp, 'client') : null;
   if (measured) {
+    const parent: SpanParent = { traceId: measured.traceId, spanId: measured.spanId };
+    if (spanCtx) spanCtx.parent = parent;
+    if (spanCtx?.queue) {
+      startMeasurement('ui.request.queue', comp, 'internal', spanCtx.queue.start, parent)
+        ?.finish('ok', { 'otto.duration_ms': spanCtx.queue.elapsed });
+    }
     const headers = new Headers(init.headers);
     headers.set('traceparent', measured.traceparent);
     init = { ...init, headers };
   }
   let status = 0;
   let route: string | null = null;
+  let aborted = false;
   try {
     const resp = await fetch(`${base}/api/v1${path}`, init);
     if (base !== baseUrl()) altRetryMs = ALT_RETRY_MIN_MS;
@@ -321,17 +313,27 @@ export async function laneFetch(lane: Lane, path: string, init: RequestInit = {}
     route = resp.headers.get('x-otto-route');
     return resp;
   } catch (e) {
-    if (base === baseUrl() || isAbortError(e)) throw e;
+    if (isAbortError(e)) {
+      if (!isTimeoutReason(init.signal)) aborted = true;
+      throw e;
+    }
+    if (base === baseUrl()) throw e;
     altNetworkFailure(base);
     const method = (init.method ?? 'GET').toUpperCase();
     if (method !== 'GET' && method !== 'HEAD') throw e;
-    const resp = await fetch(`${baseUrl()}/api/v1${path}`, init);
-    status = resp.status;
-    route = resp.headers.get('x-otto-route');
-    return resp;
+    try {
+      const resp = await fetch(`${baseUrl()}/api/v1${path}`, init);
+      status = resp.status;
+      route = resp.headers.get('x-otto-route');
+      return resp;
+    } catch (retryErr) {
+      if (isAbortError(retryErr) && !isTimeoutReason(init.signal)) aborted = true;
+      throw retryErr;
+    }
   } finally {
     const method = (init.method ?? 'GET').toUpperCase();
-    measured?.finish(status > 0 && status < 400 ? 'ok' : 'error', { 'http.request.method': method, ...(status ? { 'http.response.status_code': status } : {}), 'otto.lane': lane }, clientSpanName(method, route));
+    const spanStatus = aborted ? 'canceled' : status > 0 && (status < 400 || status === 404) ? 'ok' : 'error';
+    measured?.finish(spanStatus, { 'http.request.method': method, ...(status ? { 'http.response.status_code': status } : {}), 'otto.lane': lane }, clientSpanName(method, route));
   }
 }
 
@@ -385,12 +387,13 @@ async function request<T>(
   signal: AbortSignal | undefined,
   lane: Lane,
   cond?: ConditionalOpts,
+  queue?: { start: number; elapsed: number },
 ): Promise<T> {
   const isRead = method === 'GET' || method === 'HEAD';
-  if (!isRead || lane === 'long') return requestOnce<T>(method, path, body, signal, lane, cond);
+  if (!isRead || lane === 'long') return requestOnce<T>(method, path, body, signal, lane, cond, queue);
   const deadline = withDeadline(READ_DEADLINE_MS, signal);
   try {
-    return await requestOnce<T>(method, path, body, deadline.signal, lane, cond);
+    return await requestOnce<T>(method, path, body, deadline.signal, lane, cond, queue);
   } catch (e) {
     if (deadline.timedOut()) throw timeoutError();
     throw e;
@@ -459,71 +462,58 @@ async function requestOnce<T>(
   signal: AbortSignal | undefined,
   lane: Lane,
   cond?: ConditionalOpts,
+  queue?: { start: number; elapsed: number },
 ): Promise<T> {
   const headers: Record<string, string> = {};
   const token = getToken();
   if (token) headers['Authorization'] = `Bearer ${token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (cond?.ifNoneMatch) headers['If-None-Match'] = cond.ifNoneMatch;
-
+  const spanCtx: SpanCtx = queue ? { queue } : {};
   const resp = await laneFetch(lane, path, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
     signal,
-  });
-
-  // Surface git-provider outages (the daemon maps provider failures to a 502)
-  // — but ONLY from provider-backed endpoints. A 5xx anywhere else (local git,
-  // Kafka/DB infra, agent endpoints) is that call's own failure, reported by
-  // its caller's error toast, never a GitHub/Bitbucket outage.
+  }, spanCtx);
   if (isProviderPath(path)) serviceHealth.report(resp.status);
-
   if (resp.status === 401 && token && typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT, { detail: { token } }));
   }
-
   if (cond) {
     cond.status = resp.status;
     cond.etag = resp.headers.get('ETag');
-    // 304 to a conditional GET: no body to read — the caller keeps its copy.
     if (resp.status === 304) return undefined as T;
   }
-
   if (!resp.ok) throw await problemOf(resp);
-
-  // Accepted responses may carry a job/review object. Only an actually empty
-  // successful body is void; an empty error must still reject above.
   if (resp.status === 204) return undefined as T;
-  const decode = !path.startsWith('/telemetry') ? startMeasurement('ui.response.decode', apiComponent(path)) : null;
+  const decodeStart = performance.now();
   try {
     const text = await resp.text();
     const result = text.trim() === '' ? undefined as T : JSON.parse(text) as T;
-    decode?.finish();
+    const decodeElapsed = performance.now() - decodeStart;
+    if (!path.startsWith('/telemetry') && decodeElapsed >= 5) {
+      startMeasurement('ui.response.decode', apiComponent(path), 'internal', decodeStart, spanCtx.parent)
+        ?.finish('ok', { 'otto.duration_ms': decodeElapsed });
+    }
     return result;
   } catch (error) {
-    decode?.finish('error');
+    if (!path.startsWith('/telemetry') && !isAbortError(error)) {
+      startMeasurement('ui.response.decode', apiComponent(path), 'internal', decodeStart, spanCtx.parent)
+        ?.finish('error', { 'otto.duration_ms': performance.now() - decodeStart });
+    }
     throw error;
   }
 }
 
-// Background-request lane. Poll ticks, live-query refetches and reconnect /
-// lag resyncs land here (ambiently — see ./lane.ts — or via `api.bg.*`). Two
-// caps, so background work can never take a whole six-socket pool:
-//  - BG_MAX per document (JS queue below), and
-//  - BG_GLOBAL across EVERY document (main window, side pane, popouts, tray),
-//    via Web Locks (one lock name per slot): per-document budgets add up (main +
-//    pane + 2 popouts + tray = 10 > 6), so at most 3 bg sockets app-wide:
-//    on the alias host that leaves 3 for `long` calls; without an alias, 3
-//    for interactive ones. No Web Locks (or a wait over BG_GLOBAL_WAIT_MS — a
-//    frozen document holding a slot) → the per-document cap alone.
-// Interactive calls (`api.get` & co.) never wait on this lane.
+// Background-request lane: BG_MAX per document (separate fast/slow pools) and
+// app-wide Web Locks split into fast (`otto-bg-fast-0..2`) vs slow
+// (`otto-bg-slow-0..1`), racing available locks to avoid head-of-line blocking.
 const BG_MAX = 2;
-const BG_GLOBAL = 3;
+const BG_GLOBAL_FAST = 3;
+const BG_GLOBAL_SLOW = 2;
 const BG_GLOBAL_WAIT_MS = 5_000;
 const bgPool = { active: 0, waiters: [] as (() => void)[] };
-// bg on a LONG path (polled usage summary, k8s/AWS/Kafka read, repo status): its
-// own BG_MAX slots here, never the fast polls' two; still inside BG_GLOBAL.
 const slowBgPool = { active: 0, waiters: [] as (() => void)[] };
 
 function abortError(): DOMException {
@@ -539,51 +529,63 @@ function webLocks(): LockManagerLike | null {
   return n?.locks && typeof n.locks.request === 'function' ? n.locks : null;
 }
 
-/** Hold lock `name`; resolves with its release, or `null` when `ifAvailable`
- *  found it taken. */
-function holdLock(
-  locks: LockManagerLike,
-  name: string,
-  opts: { ifAvailable?: boolean; signal?: AbortSignal },
-): Promise<(() => void) | null> {
+function holdLock(locks: LockManagerLike, name: string, opts: { ifAvailable?: boolean; signal?: AbortSignal }): Promise<(() => void) | null> {
   return new Promise((resolve, reject) => {
     let release!: () => void;
     const held = new Promise<void>((r) => (release = r));
-    locks
-      .request(name, opts, (lock) => {
-        if (!lock) {
-          resolve(null);
-          return undefined;
-        }
-        resolve(release);
-        return held;
-      })
-      .catch(reject);
+    locks.request(name, opts, (lock) => {
+      if (!lock) { resolve(null); return undefined; }
+      resolve(release);
+      return held;
+    }).catch(reject);
   });
 }
 
 const noop = (): void => {};
 
-/** One of the BG_GLOBAL app-wide slots; its release. */
-async function globalBgSlot(signal?: AbortSignal): Promise<() => void> {
+/** One app-wide slot from the fast or slow Web Lock tier; races all slots when busy. */
+async function globalBgSlot(signal: AbortSignal | undefined, slow: boolean): Promise<{ release: () => void; waited: boolean }> {
+  if (signal?.aborted) throw abortError();
   const locks = webLocks();
-  if (!locks) return noop;
-  const first = Math.floor(Math.random() * BG_GLOBAL);
+  if (!locks) return { release: noop, waited: false };
+  const count = slow ? BG_GLOBAL_SLOW : BG_GLOBAL_FAST;
+  const prefix = slow ? 'otto-bg-slow' : 'otto-bg-fast';
+  const first = Math.floor(Math.random() * count);
   try {
-    for (let k = 0; k < BG_GLOBAL; k++) {
-      const rel = await holdLock(locks, `otto-bg-${(first + k) % BG_GLOBAL}`, { ifAvailable: true });
-      if (rel) return rel;
+    for (let k = 0; k < count; k++) {
+      const rel = await holdLock(locks, `${prefix}-${(first + k) % count}`, { ifAvailable: true });
+      if (rel) return { release: rel, waited: false };
     }
-    // All taken: wait for one (bounded — see BG_GLOBAL_WAIT_MS).
     const ctl = new AbortController();
     const onAbort = (): void => ctl.abort();
     signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => ctl.abort(), BG_GLOBAL_WAIT_MS);
     try {
-      return (await holdLock(locks, `otto-bg-${first}`, { signal: ctl.signal })) ?? noop;
+      const release = await new Promise<() => void>((resolve, reject) => {
+        let settled = false;
+        let remaining = count;
+        const finish = (rel: () => void): void => {
+          if (settled) { rel(); return; }
+          settled = true;
+          ctl.abort();
+          resolve(rel);
+        };
+        const fail = (err: unknown): void => {
+          remaining -= 1;
+          if (!settled && remaining === 0) { settled = true; reject(err); }
+        };
+        for (let k = 0; k < count; k++) {
+          if (settled) break;
+          holdLock(locks, `${prefix}-${(first + k) % count}`, { signal: ctl.signal }).then(
+            (rel) => (rel ? finish(rel) : fail(abortError())),
+            fail,
+          );
+        }
+      });
+      return { release, waited: true };
     } catch (e) {
       if (signal?.aborted) throw abortError();
-      if (isAbortError(e)) return noop; // waited long enough: per-document cap only
+      if (isAbortError(e)) return { release: noop, waited: true };
       throw e;
     } finally {
       clearTimeout(timer);
@@ -591,22 +593,19 @@ async function globalBgSlot(signal?: AbortSignal): Promise<() => void> {
     }
   } catch (e) {
     if (signal?.aborted) throw abortError();
-    return noop; // Web Locks misbehaving: never fail a request over it
+    return { release: noop, waited: false };
   }
 }
 
-async function withBgSlot<T>(run: () => Promise<T>, signal?: AbortSignal, pool = bgPool): Promise<T> {
+async function withBgSlot<T>(run: (waited: boolean) => Promise<T>, signal?: AbortSignal, pool = bgPool, slow = false): Promise<T> {
   if (signal?.aborted) throw abortError();
+  let waited = false;
   if (pool.active < BG_MAX) {
     pool.active += 1;
   } else {
-    // Wait for a finishing request to hand its slot over (no re-count, so a
-    // newcomer can never slip in between the release and this resume).
+    waited = true;
     await new Promise<void>((resolve, reject) => {
-      const go = (): void => {
-        signal?.removeEventListener('abort', onAbort);
-        resolve();
-      };
+      const go = (): void => { signal?.removeEventListener('abort', onAbort); resolve(); };
       const onAbort = (): void => {
         const i = pool.waiters.indexOf(go);
         if (i >= 0) pool.waiters.splice(i, 1);
@@ -618,8 +617,9 @@ async function withBgSlot<T>(run: () => Promise<T>, signal?: AbortSignal, pool =
   }
   let releaseGlobal = noop;
   try {
-    releaseGlobal = await globalBgSlot(signal);
-    return await run();
+    const slot = await globalBgSlot(signal, slow);
+    releaseGlobal = slot.release;
+    return await run(waited || slot.waited);
   } finally {
     releaseGlobal();
     const next = pool.waiters.shift();
@@ -628,40 +628,34 @@ async function withBgSlot<T>(run: () => Promise<T>, signal?: AbortSignal, pool =
   }
 }
 
-/** Issue a request on its effective lane (resolved NOW, synchronously, so an
- *  ambient `inLane` scope applies); `bg` goes through the slot caps. */
+/** Issue a request on its effective lane (resolved synchronously for `inLane`); `bg` uses slot caps. */
 function send<T>(method: string, path: string, body: unknown, signal: AbortSignal | undefined, lane?: Lane): Promise<T> {
   const eff = resolveLane(path, signal, lane);
   if (eff === 'bg') {
-    const slow = isLongPath(path), queued = !path.startsWith('/telemetry') ? startMeasurement('ui.request.queue', apiComponent(path)) : null;
-    return withBgSlot(() => { queued?.finish(); return request<T>(method, path, body, signal, 'bg'); }, signal, slow ? slowBgPool : bgPool).catch((error: unknown) => { queued?.finish('error'); throw error; });
+    const slow = isLongPath(path);
+    const queueStart = performance.now();
+    return withBgSlot((waited) => {
+      const elapsed = performance.now() - queueStart;
+      return request<T>(method, path, body, signal, 'bg', undefined, waited || elapsed >= 5 ? { start: queueStart, elapsed } : undefined);
+    }, signal, slow ? slowBgPool : bgPool, slow);
   }
   return request<T>(method, path, body, signal, eff);
 }
 
 // --- perf K8s: conditional GET (If-None-Match → 304) -------------------------
-/** In/out bag for a conditional `request` (internal): the validator to send,
- *  and the status + `ETag` the response carried. */
-interface ConditionalOpts {
-  ifNoneMatch?: string | null;
-  status?: number;
-  etag?: string | null;
-}
+interface ConditionalOpts { ifNoneMatch?: string | null; status?: number; etag?: string | null }
+export type Conditional<T> = { notModified: true; etag: string | null } | { notModified: false; etag: string | null; data: T };
 
-/** A conditional GET's outcome ({@link api.getConditional}): `notModified`
- *  on a 304 (no body was read — keep what you have), else the parsed body.
- *  `etag` is the response's `ETag` when the daemon exposes it (CORS), or null. */
-export type Conditional<T> =
-  | { notModified: true; etag: string | null }
-  | { notModified: false; etag: string | null; data: T };
-
-/** `send` for a conditional GET: the same lane resolution + bg slot caps, so
- *  it rides exactly the socket pool a plain `api.get` of `path` would. */
 function sendConditional<T>(path: string, ifNoneMatch: string | null | undefined, signal: AbortSignal | undefined, lane?: Lane): Promise<Conditional<T>> {
   const eff = resolveLane(path, signal, lane);
   const cond: ConditionalOpts = { ifNoneMatch };
-  const slow = eff === 'bg' && isLongPath(path), run = (): Promise<T> => request<T>('GET', path, undefined, signal, eff, cond);
-  return (eff === 'bg' ? withBgSlot(run, signal, slow ? slowBgPool : bgPool) : run()).then((data) =>
+  const slow = eff === 'bg' && isLongPath(path);
+  const queueStart = eff === 'bg' ? performance.now() : 0;
+  const run = (waited = false): Promise<T> => {
+    const elapsed = eff === 'bg' ? performance.now() - queueStart : 0;
+    return request<T>('GET', path, undefined, signal, eff, cond, eff === 'bg' && (waited || elapsed >= 5) ? { start: queueStart, elapsed } : undefined);
+  };
+  return (eff === 'bg' ? withBgSlot(run, signal, slow ? slowBgPool : bgPool, slow) : run()).then((data) =>
     cond.status === 304
       ? { notModified: true as const, etag: cond.etag ?? ifNoneMatch ?? null }
       : { notModified: false as const, etag: cond.etag ?? null, data },

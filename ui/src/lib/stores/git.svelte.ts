@@ -464,33 +464,35 @@ class GitStore {
     }
   }
 
-  // ── Live working-tree changes ──────────────────────────────────────────────
-  // The daemon watches every repo whose status/fetch we asked for and sends
-  // `repo_status_changed` ~150–400 ms after an edit, a CLI `git add`, commit or
-  // checkout (otto-git watch.rs). Before, local edits only surfaced with the
-  // next auto-fetch round — up to 30 s, and a network fetch to notice them.
-
-  /** Bumped per applied change, so views showing file CONTENT (the open diff)
-   *  can re-read it even when the change list itself is unchanged. */
+  // ── Live working-tree changes (otto-git watch.rs) ──────────────────────────
+  /** Bumped per applied change so open diffs re-read content even when the file list is unchanged. */
   liveRev: Record<string, number> = $state({});
-  /** The repo-relative paths the latest `liveRev` bump covers (`null` =
-   *  unknown: re-read anything). Set BEFORE the bump; see `liveTouches`. */
+  /** Repo-relative paths covered by the latest `liveRev` bump (`null` = unknown). */
   liveChanged: Record<string, string[] | null> = $state({});
-  /** Paths of events not yet taken by a refresh (union; `null` = unknown). */
   private livePending = new Map<string, TouchedPaths>();
   private liveInFlight = new Set<string>();
   private liveDirty = new Set<string>();
+  private liveSubs = new Map<string, number>();
   private liveHiddenWait = false;
 
-  /** A watched repo changed on disk: re-read its local status if we show it.
-   *  `paths` (absent = unknown) is what the burst touched, so the open diff
-   *  re-reads only when its file is among them (`liveTouches`). */
+  /** Subscribe a mounted view (outside Git tabs / primary) to live status updates. */
+  subscribeRepo(repoId: string): () => void {
+    this.liveSubs.set(repoId, (this.liveSubs.get(repoId) ?? 0) + 1);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      const next = (this.liveSubs.get(repoId) ?? 1) - 1;
+      if (next <= 0) this.liveSubs.delete(repoId); else this.liveSubs.set(repoId, next);
+    };
+  }
+
+  /** A watched repo changed on disk: re-read its local status if we show it. */
   applyRepoChanged(repoId: string, paths?: string[] | null): void {
-    const shown = this.openRepoIds.includes(repoId) || this.primary?.id === repoId || repoId in this.statusById;
+    const shown = this.openRepoIds.includes(repoId) || this.primary?.id === repoId || (this.liveSubs.get(repoId) ?? 0) > 0;
     if (!shown) return;
     this.livePending.set(repoId, mergeTouched(this.livePending.get(repoId), paths));
     if (typeof document !== 'undefined' && document.hidden) {
-      // Hidden window: remember it, read once when it's visible again.
       this.liveDirty.add(repoId);
       if (!this.liveHiddenWait) {
         this.liveHiddenWait = true;
@@ -498,10 +500,7 @@ class GitStore {
           if (document.hidden) return;
           document.removeEventListener('visibilitychange', onVisible);
           this.liveHiddenWait = false;
-          for (const id of [...this.liveDirty]) {
-            this.liveDirty.delete(id);
-            void this.liveRefresh(id);
-          }
+          for (const id of [...this.liveDirty]) { this.liveDirty.delete(id); void this.liveRefresh(id); }
         };
         document.addEventListener('visibilitychange', onVisible);
       }
@@ -510,27 +509,18 @@ class GitStore {
     void this.liveRefresh(repoId);
   }
 
-  /** One status read per repo at a time; a change landing meanwhile re-reads
-   *  once more afterwards, so a burst never queues N requests. */
+  /** One status read per repo at a time; a burst queues at most one follow-up. */
   private async liveRefresh(repoId: string): Promise<void> {
-    if (this.liveInFlight.has(repoId)) {
-      this.liveDirty.add(repoId);
-      return;
-    }
+    if (this.liveInFlight.has(repoId)) { this.liveDirty.add(repoId); return; }
     this.liveInFlight.add(repoId);
-    // Taken BEFORE the read: a change landing during it stays pending for the
-    // dirty re-run (whose diff read then comes after it).
     const had = this.livePending.has(repoId);
     const taken = had ? this.livePending.get(repoId) : new Set<string>();
     this.livePending.delete(repoId);
     try {
-      await this.refreshStatus(repoId);
-      // A ref change made OUTSIDE Otto (a terminal commit, an agent's session,
-      // another git client fetching on its own timer) arrives only here:
-      // `[]` = remote refs / tags only, `null` = HEAD / branch refs / unknown.
-      // Re-sync the graph too — graphSync reads the cheap `/refs` first and
-      // re-reads history only when something actually moved.
-      if (had && (taken == null || taken.size === 0)) this.bumpRefs(repoId);
+      // Remote-ref-only change right after our own fetch already has fresh status.
+      const skipGet = had && taken != null && taken.size === 0 && this.freshFetchStatus(repoId) != null;
+      if (!skipGet) await this.refreshStatus(repoId);
+      if (had && (taken == null || taken.size === 0) && !skipGet) this.bumpRefs(repoId);
       this.liveChanged = { ...this.liveChanged, [repoId]: taken == null ? null : [...taken] };
       this.liveRev = { ...this.liveRev, [repoId]: (this.liveRev[repoId] ?? 0) + 1 };
     } finally {

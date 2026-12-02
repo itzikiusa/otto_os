@@ -45,8 +45,8 @@ class DbPrefs {
    * connected yet" until the user opens one. Persisted.
    */
   warmRestored: WarmMode = $state(loadFlag(WARM_ON_CLICK_KEY, false) ? 'on-click' : 'background');
-  /** Ping open, ready connections every 4 min so pools/tunnels don't idle out
-   *  and a dropped one turns red BEFORE the next query. Persisted, default on. */
+  /** Ping open, ready connections every 10 min when idle so pools/tunnels don't
+   *  idle out and a dropped one turns red BEFORE the next query. Persisted, default on. */
   keepAlive: boolean = $state(loadFlag(KEEP_ALIVE_KEY, true));
 
   private keepAliveListeners: ((on: boolean) => void)[] = [];

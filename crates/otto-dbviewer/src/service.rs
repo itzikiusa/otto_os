@@ -15,12 +15,15 @@
 mod changes;
 mod completion;
 pub mod ide_watch;
+mod meta_cache;
 mod metadata;
 mod multirun;
 mod persistence;
 pub mod process_list;
 mod read_only_guard;
 mod validation;
+
+use meta_cache::{GraphCache, TtlCache};
 
 #[cfg(test)]
 use persistence::{ensure_widget_statement, widget_request};
@@ -370,7 +373,7 @@ const FINISHED_MAX: usize = 50;
 /// Cap on the parked outcomes' estimated size together. One result may reach
 /// `RESULT_BYTE_BUDGET` (32 MB), so the count cap alone allowed 50 × 32 MB =
 /// 1.6 GB resident (r3-05-04); the oldest are evicted past this budget.
-const FINISHED_MAX_BYTES: usize = 128 * 1024 * 1024;
+const FINISHED_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// How often the janitor expires parked outcomes nobody came back for.
 const FINISHED_SWEEP_EVERY: Duration = Duration::from_secs(60);
 
@@ -554,6 +557,12 @@ pub struct DbViewerService {
     multi_runs: Arc<std::sync::Mutex<multirun::MultiRunStore>>,
     /// Built schema graphs with single-flight builds (see [`GraphCache`]).
     graphs: Arc<GraphCache>,
+    /// Short-TTL cache for raw `schema_root_with_version` results (filtered per
+    /// caller on every read; invalidated on refresh and connection close).
+    schema_roots: Arc<TtlCache<(Vec<SchemaNode>, Option<String>)>>,
+    /// Short-TTL cache for raw `object_detail` results (filtered per caller on
+    /// every read; invalidated on refresh and connection close).
+    object_details: Arc<TtlCache<ObjectDetail>>,
 }
 
 /// How long an enforced connection's completion snapshot is reused. Short: it
@@ -561,6 +570,9 @@ pub struct DbViewerService {
 const ENFORCED_COMPLETION_TTL: Duration = Duration::from_secs(60);
 /// Tables introspected for an enforced connection's completion snapshot.
 const ENFORCED_COMPLETION_MAX_TABLES: usize = 300;
+/// Short TTL for server-side metadata caches (`schema_root_with_version`,
+/// `object_detail`). Refresh and connection close clear them immediately.
+const METADATA_CACHE_TTL: Duration = Duration::from_secs(90);
 
 /// Cadence of the eligibility re-check while a query runs (revocation, policy
 /// switch, credential change). Each tick is one access snapshot (2 indexed
@@ -587,55 +599,6 @@ struct AccessSnapshot {
 impl AccessSnapshot {
     fn enforced(&self) -> bool {
         self.policy.mode == otto_core::access::AccessMode::Enforced
-    }
-}
-
-/// Built schema graphs, keyed `{conn_id}\0{cache_key}\0{schema}\0{max}`,
-/// with a per-key single-flight gate so concurrent diagram / assistant /
-/// completion requests build one graph, not one each. Graphs are stored
-/// BEFORE the per-caller edge filter (that runs on every request).
-#[derive(Default)]
-struct GraphCache {
-    entries: std::sync::Mutex<HashMap<String, (Instant, Arc<SchemaGraph>)>>,
-    gates: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-}
-
-impl GraphCache {
-    fn get(&self, key: &str) -> Option<Arc<SchemaGraph>> {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.retain(|_, (at, _)| at.elapsed() < SCHEMA_GRAPH_TTL);
-        entries.get(key).map(|(_, g)| Arc::clone(g))
-    }
-    fn put(&self, key: String, graph: Arc<SchemaGraph>) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, (Instant::now(), graph));
-    }
-    fn gate(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(gates.entry(key.to_string()).or_default())
-    }
-    fn release_gate(&self, key: &str) {
-        self.gates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
-    }
-    fn invalidate_prefix(&self, prefix: &str) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|k, _| !k.starts_with(prefix));
-    }
-    /// Drop expired graphs. `get` only purges when a diagram is requested, so
-    /// a multi-MB graph used to linger until the next one (DB2-07); the
-    /// 5-minute reaper calls this.
-    fn sweep(&self) -> usize {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let before = entries.len();
-        entries.retain(|_, (at, _)| at.elapsed() < SCHEMA_GRAPH_TTL);
-        before - entries.len()
     }
 }
 
@@ -720,20 +683,39 @@ struct Resolved {
     /// Credential profile selected for this call. Equal to the logical
     /// connection id when the rule uses that connection's own account.
     profile_id: Id,
+    /// Whether the connection's access policy was `Enforced` in the snapshot
+    /// loaded by `resolve_with` / `resolve_snap`.
+    enforced: bool,
+    /// Handle to evict this connection's cached SSH tunnel entry on a transport
+    /// socket failure (`connection reset`, `broken pipe`, `unexpected eof`).
+    tunnel_evict: Option<(Arc<ResourceCache<CachedTunnel>>, String)>,
     _tunnel: Option<Arc<SshTunnel>>,
 }
 
-/// sqlx's text for an I/O failure on an open session (`Error::Io`): a proxy,
-/// load balancer or restarted server dropped a pooled session that was handed
-/// out without a ping (the MySQL/Postgres drivers' `PING_IF_IDLE_FOR`).
+/// Transport-level socket failures indicating the underlying TCP stream or SSH
+/// tunnel forward broke (not an application-level SQL error).
+fn is_transport_socket_failure(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+}
+
+/// Driver I/O failure on an open session (`sqlx::Error::Io` or a dropped/reset
+/// transport socket): a proxy, load balancer, SSH tunnel, or restarted server
+/// dropped a pooled session that was handed out without a ping.
 fn dead_session(message: &str) -> bool {
-    message.contains("error communicating with database")
+    message
+        .to_ascii_lowercase()
+        .contains("error communicating with database")
+        || is_transport_socket_failure(message)
 }
 
 impl Resolved {
     /// Run driver work under the connection's lifecycle. A dead pooled session
-    /// drops this profile's pool: the sessions idle beside it died with it, and
-    /// each would otherwise fail one more request.
+    /// drops this profile's pool (and evicts the connection's cached SSH tunnel
+    /// on a transport socket failure): the sessions idle beside it died with it,
+    /// and each would otherwise fail one more request.
     async fn with_lifecycle<T>(
         &self,
         work: impl std::future::Future<Output = Result<T>>,
@@ -742,14 +724,22 @@ impl Resolved {
             Some(token) => token.run(work).await,
             None => work.await,
         };
-        if result.as_ref().is_err_and(|e| dead_session(&e.to_string())) {
-            self.drop_sessions();
+        if let Err(ref e) = result {
+            let msg = e.to_string();
+            if dead_session(&msg) {
+                self.drop_sessions(is_transport_socket_failure(&msg));
+            }
         }
         result
     }
 
-    fn drop_sessions(&self) {
+    fn drop_sessions(&self, evict_tunnel: bool) {
         drop(self.driver.detach(&self.config.cache_key()));
+        if evict_tunnel {
+            if let Some((tunnels, prefix)) = &self.tunnel_evict {
+                tunnels.remove_where(|key| key.starts_with(prefix));
+            }
+        }
     }
 
     /// [`Self::with_lifecycle`] for an idempotent read (tree, object detail,
@@ -807,6 +797,8 @@ impl DbViewerService {
             ),
             multi_runs: Arc::new(std::sync::Mutex::new(multirun::MultiRunStore::default())),
             graphs: Arc::new(GraphCache::default()),
+            schema_roots: Arc::new(TtlCache::new(METADATA_CACHE_TTL, 128)),
+            object_details: Arc::new(TtlCache::new(METADATA_CACHE_TTL, 512)),
         }
     }
 
@@ -1609,10 +1601,15 @@ impl DbViewerService {
                     tokio::time::timeout(Duration::from_secs(5), captured.close(&old_key)).await;
             });
         }
+        let tunnel_evict = tunnel
+            .is_some()
+            .then(|| (Arc::clone(&self.tunnels), format!("{conn_id}\0")));
         Ok(Resolved {
             driver,
             config,
             profile_id,
+            enforced: snap.enforced(),
+            tunnel_evict,
             _tunnel: tunnel,
         })
     }
@@ -1690,6 +1687,10 @@ impl DbViewerService {
                     })
                     .collect();
                 let tunnels = self.tunnels.remove_where(|key| key.starts_with(&prefix));
+                self.schema_roots.invalidate_prefix(&prefix);
+                self.object_details.invalidate_prefix(&prefix);
+                self.graphs.invalidate_prefix(&prefix);
+                self.enforced_completions.invalidate(conn_id.as_str());
                 let phase_timeout = self.close_phase_timeout;
                 tokio::spawn(async move {
                     let _completion = completion;
@@ -1775,6 +1776,8 @@ impl DbViewerService {
         // and the enforced-completion snapshots (drivers sweep their own in
         // `evict_idle`).
         self.graphs.sweep();
+        self.schema_roots.sweep();
+        self.object_details.sweep();
         self.enforced_completions.sweep();
         let mut evicted = 0;
         for engine in [
@@ -1848,7 +1851,7 @@ impl DbViewerService {
             return Ok(first);
         }
         // test() reports a failure as `ok: false`, not an error.
-        r.drop_sessions();
+        r.drop_sessions(is_transport_socket_failure(&first.message));
         r.with_lifecycle(r.driver.test(&r.config)).await
     }
 
@@ -1956,7 +1959,12 @@ impl DbViewerService {
             }
             None => None,
         };
-        driver.test(&config).await
+        let res = driver.test(&config).await;
+        // Tear down the ephemeral pool/client before dropping `_tunnel` so it
+        // cannot leak or keep heartbeating to a dead local forward port.
+        driver.close(&config.cache_key()).await;
+        drop(_tunnel);
+        res
     }
 
     pub async fn schema_root(&self, conn_id: &Id, user_id: &Id) -> Result<Vec<SchemaNode>> {
@@ -1976,8 +1984,17 @@ impl DbViewerService {
         let r = self
             .resolve(conn_id, user_id, child.as_deref(), "discover")
             .await?;
-        let nodes = r.read(|| r.driver.schema_root(&r.config)).await?;
-        let server_version = r.driver.cached_server_version(&r.config);
+        let cache_key = format!("{conn_id}\0{}", r.config.cache_key());
+        let (nodes, server_version) = match self.schema_roots.get(&cache_key) {
+            Some(hit) => hit,
+            None => {
+                let nodes = r.read(|| r.driver.schema_root(&r.config)).await?;
+                let server_version = r.driver.cached_server_version(&r.config);
+                self.schema_roots
+                    .put(cache_key, (nodes.clone(), server_version.clone()));
+                (nodes, server_version)
+            }
+        };
         // One snapshot + one membership load for every root, not 2+ state
         // reads per database (500 databases used to cost ~1,000 reads).
         let snap = self.access_snapshot(conn_id).await?;
@@ -2091,13 +2108,25 @@ impl DbViewerService {
         let r = self
             .resolve(conn_id, user_id, child.as_deref(), "db_browse")
             .await?;
-        let node = NodePath::parse(path);
-        let mut result = r
-            .read(|| {
-                r.driver
-                    .object_detail_with_opts(&r.config, &node, approx_row_count)
-            })
-            .await?;
+        let cache_key = format!(
+            "{conn_id}\0{}\0{path}\0{}",
+            r.config.cache_key(),
+            u8::from(approx_row_count)
+        );
+        let mut result = match self.object_details.get(&cache_key) {
+            Some(hit) => hit,
+            None => {
+                let node = NodePath::parse(path);
+                let detail = r
+                    .read(|| {
+                        r.driver
+                            .object_detail_with_opts(&r.config, &node, approx_row_count)
+                    })
+                    .await?;
+                self.object_details.put(cache_key, detail.clone());
+                detail
+            }
+        };
         let snap = self.access_snapshot(conn_id).await?;
         if snap.enforced() {
             // Many keys usually reference the same database. Load membership
@@ -2687,6 +2716,45 @@ impl DbViewerService {
             .map_err(|_| Error::Conflict("query was stopped before it returned a result".into()))?
     }
 
+    /// Execute one driver attempt while periodically re-checking caller
+    /// eligibility. Returns `Err(access_err)` if eligibility is revoked
+    /// mid-flight (after cancelling the query), or `Ok(driver_result)` when the
+    /// driver finishes.
+    async fn run_with_eligibility(
+        &self,
+        r: &Resolved,
+        conn_id: &Id,
+        user_id: &Id,
+        req: &QueryRequest,
+        token: &CancelToken,
+    ) -> Result<Result<QueryResult>> {
+        let execution = otto_telemetry::context::measure_result(
+            "db.driver.execute",
+            r.with_lifecycle(r.driver.run_tracked(&r.config, req, token)),
+        );
+        tokio::pin!(execution);
+        // The check above just ran: the first re-check is one tick away (a
+        // plain `interval` fires immediately and re-read everything at t=0).
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + ELIGIBILITY_TICK,
+            ELIGIBILITY_TICK,
+        );
+        loop {
+            tokio::select! {
+                result = &mut execution => return Ok(result),
+                _ = interval.tick() => {
+                    let eligibility = self.query_eligible(conn_id, user_id, req, r).await;
+                    if let Err(error) = eligibility {
+                        if let Some(handle) = token.handle() {
+                            let _ = r.driver.cancel(&r.config, &handle).await;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+
     /// Drive the resolved driver, apply opt-in masking, and record history —
     /// the shared tail of [`Self::run`] for both inline and detached execution.
     ///
@@ -2721,31 +2789,40 @@ impl DbViewerService {
             .await?;
         self.prepare_mongosh_access(user_id, &req.statement, &mut r.config)
             .await?;
-        let execution = otto_telemetry::context::measure_result(
-            "db.driver.execute",
-            r.with_lifecycle(r.driver.run_tracked(&r.config, req, token)),
-        );
-        tokio::pin!(execution);
-        // The check above just ran: the first re-check is one tick away (a
-        // plain `interval` fires immediately and re-read everything at t=0).
-        let mut interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + ELIGIBILITY_TICK,
-            ELIGIBILITY_TICK,
-        );
-        let result = loop {
-            tokio::select! {
-                result = &mut execution => break result,
-                _ = interval.tick() => {
-                    let eligibility = self.query_eligible(conn_id, user_id, req, &r).await;
-                    if let Err(error) = eligibility {
-                        if let Some(handle) = token.handle() {
-                            let _ = r.driver.cancel(&r.config, &handle).await;
-                        }
-                        return Err(error);
-                    }
+        let is_read_only = req.read_only
+            || r.config
+                .params
+                .get("__read_only_execution")
+                .and_then(Value::as_bool)
+                == Some(true);
+        let mut result = self
+            .run_with_eligibility(&r, conn_id, user_id, req, token)
+            .await?;
+        if is_read_only && result.as_ref().is_err_and(|e| dead_session(&e.to_string())) {
+            // First attempt already dropped the dead pool (and evicted the
+            // cached tunnel on transport socket failure). If the tunnel died or
+            // was evicted, re-resolve so the single retry gets a fresh port.
+            let needs_fresh_tunnel = r._tunnel.as_ref().is_some_and(|t| {
+                !t.is_alive()
+                    || result
+                        .as_ref()
+                        .err()
+                        .is_some_and(|e| is_transport_socket_failure(&e.to_string()))
+            });
+            if needs_fresh_tunnel {
+                let child = crate::access::child(req.node.as_deref());
+                if let Ok(mut fresh) = self
+                    .resolve(conn_id, user_id, child.as_deref(), "db_query")
+                    .await
+                {
+                    force_read_only_execution(&mut fresh.config.params);
+                    r = fresh;
                 }
             }
-        };
+            result = self
+                .run_with_eligibility(&r, conn_id, user_id, req, token)
+                .await?;
+        }
         otto_telemetry::context::measure_result(
             "db.access.check",
             self.query_eligible(conn_id, user_id, req, &r),
@@ -4335,12 +4412,12 @@ mod tests {
         };
         let mut store = FinishedStore::default();
         let base = Instant::now();
-        // 3 × ~60 MB > 128 MB: the oldest goes even though the count cap is far.
+        // 3 × ~16 MB > 32 MB: the oldest goes even though the count cap is far.
         for i in 0..3u64 {
             store.park(
                 format!("q{i}"),
                 "c".into(),
-                Ok(big(60)),
+                Ok(big(16)),
                 base + Duration::from_millis(i),
             );
         }

@@ -9,6 +9,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
@@ -82,138 +84,283 @@ struct GoPackageFile {
     content: String,
 }
 
-/// Discover HTTP routes and OpenAPI specs across all provided local roots.
-pub fn discover_routes(
-    roots: &[PathBuf],
-    project_name: &str,
-    settings: &ScanSettings,
-) -> RouteDiscoveryReport {
-    let mut roots_scanned = Vec::with_capacity(roots.len());
+struct RootScanResult {
+    root_str: String,
+    files_scanned: u32,
+    openapi_files: Vec<DiscoveredOpenApiFile>,
+    endpoints: Vec<DiscoveredEndpoint>,
+    truncated: bool,
+}
+
+fn scan_single_root(root: &Path, settings: &ScanSettings) -> RootScanResult {
+    let root_str = root.to_string_lossy().into_owned();
+    let repo = repo_name(root);
     let mut files_scanned = 0u32;
     let mut openapi_files = Vec::new();
     let mut endpoints = Vec::new();
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
     let mut truncated = false;
 
-    for root in roots {
-        if settings.is_root_excluded(root) {
+    let excludes = settings.effective_excludes_for_root(root);
+    let exclude_set = exclude_globs_for_patterns(&excludes).ok();
+
+    let mut walker = WalkBuilder::new(root);
+    walker
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                if let Some(name) = entry.file_name().to_str() {
+                    let lower = name.to_ascii_lowercase();
+                    if BASE_EXCLUDED_DIRS.contains(&name)
+                        || EXTRA_EXCLUDED_DIRS.contains(&lower.as_str())
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+
+    // Group Go files by their parent directory so package-level constants
+    // and local route-registration helpers resolve across files in a package.
+    let mut go_packages: BTreeMap<PathBuf, Vec<GoPackageFile>> = BTreeMap::new();
+
+    let mut root_files = 0usize;
+    for entry in walker.build().flatten() {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        let root_str = root.to_string_lossy().into_owned();
-        let repo = repo_name(root);
-        roots_scanned.push(root_str.clone());
+        if root_files >= MAX_FILES_PER_ROOT || endpoints.len() >= MAX_ENDPOINTS {
+            truncated = true;
+            break;
+        }
+        let path = entry.path();
+        let Ok(rel_path) = path.strip_prefix(root) else {
+            continue;
+        };
+        if is_test_path(rel_path) {
+            continue;
+        }
+        if exclude_set
+            .as_ref()
+            .is_some_and(|set| set.is_match(rel_path))
+        {
+            continue;
+        }
+        let Some(kind) = classify_file(path) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        root_files += 1;
+        files_scanned = files_scanned.saturating_add(1);
+        let rel_str = rel_path.to_string_lossy().replace('\\', "/");
 
-        let excludes = settings.effective_excludes_for_root(root);
-        let exclude_set = exclude_globs_for_patterns(&excludes).ok();
-
-        let mut walker = WalkBuilder::new(root);
-        walker
-            .hidden(false)
-            .git_ignore(true)
-            .git_global(false)
-            .git_exclude(true)
-            .filter_entry(|entry| {
-                if entry.depth() == 0 {
-                    return true;
-                }
-                if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                    if let Some(name) = entry.file_name().to_str() {
-                        let lower = name.to_ascii_lowercase();
-                        if BASE_EXCLUDED_DIRS.contains(&name)
-                            || EXTRA_EXCLUDED_DIRS.contains(&lower.as_str())
-                        {
-                            return false;
-                        }
+        match kind {
+            FileKind::YamlOrJson => {
+                if let Some((spec_info, spec_endpoints)) =
+                    extract_openapi_spec(&content, &root_str, &repo, &rel_str)
+                {
+                    openapi_files.push(spec_info);
+                    for ep in spec_endpoints {
+                        push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
                     }
                 }
-                true
-            });
-
-        // Group Go files by their parent directory so package-level constants
-        // and local route-registration helpers resolve across files in a package.
-        let mut go_packages: BTreeMap<PathBuf, Vec<GoPackageFile>> = BTreeMap::new();
-
-        let mut root_files = 0usize;
-        for entry in walker.build().flatten() {
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                continue;
             }
-            if root_files >= MAX_FILES_PER_ROOT || endpoints.len() >= MAX_ENDPOINTS {
-                truncated = true;
-                break;
+            FileKind::Go => {
+                let pkg_dir = rel_path.parent().map(Path::to_path_buf).unwrap_or_default();
+                go_packages
+                    .entry(pkg_dir)
+                    .or_default()
+                    .push(GoPackageFile { rel_str, content });
             }
-            let path = entry.path();
-            let Ok(rel_path) = path.strip_prefix(root) else {
-                continue;
-            };
-            if is_test_path(rel_path) {
-                continue;
-            }
-            if exclude_set
-                .as_ref()
-                .is_some_and(|set| set.is_match(rel_path))
-            {
-                continue;
-            }
-            let Some(kind) = classify_file(path) else {
-                continue;
-            };
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
-                continue;
-            }
-            let Ok(content) = std::fs::read_to_string(path) else {
-                continue;
-            };
-            root_files += 1;
-            files_scanned = files_scanned.saturating_add(1);
-            let rel_str = rel_path.to_string_lossy().replace('\\', "/");
-
-            match kind {
-                FileKind::YamlOrJson => {
-                    if let Some((spec_info, spec_endpoints)) =
-                        extract_openapi_spec(&content, &root_str, &repo, &rel_str)
-                    {
-                        openapi_files.push(spec_info);
-                        for ep in spec_endpoints {
-                            push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
-                        }
-                    }
-                }
-                FileKind::Go => {
-                    let pkg_dir = rel_path.parent().map(Path::to_path_buf).unwrap_or_default();
-                    go_packages
-                        .entry(pkg_dir)
-                        .or_default()
-                        .push(GoPackageFile { rel_str, content });
-                }
-                FileKind::JsTs => {
+            FileKind::JsTs => {
+                if has_js_route_token(&content) {
                     let extracted = extract_js_routes(&content, &root_str, &repo, &rel_str);
                     for ep in collapse_any_middleware(extracted) {
                         push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
                     }
                 }
-                FileKind::Rust => {
+            }
+            FileKind::Rust => {
+                if has_rust_route_token(&content) {
                     for ep in extract_rust_routes(&content, &root_str, &repo, &rel_str) {
                         push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
                     }
                 }
-                FileKind::Jvm => {
+            }
+            FileKind::Jvm => {
+                if has_jvm_route_token(&content) {
                     for ep in extract_jvm_routes(&content, &root_str, &repo, &rel_str) {
                         push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
                     }
                 }
             }
         }
+    }
 
-        for (_pkg_dir, mut files) in go_packages {
-            files.sort_by(|a, b| a.rel_str.cmp(&b.rel_str));
-            let pkg_endpoints = extract_go_package_routes(&files, &root_str, &repo);
-            for ep in collapse_any_middleware(pkg_endpoints) {
-                push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
+    for (_pkg_dir, mut files) in go_packages {
+        if !files.iter().any(|f| has_go_route_token(&f.content)) {
+            continue;
+        }
+        files.sort_by(|a, b| a.rel_str.cmp(&b.rel_str));
+        let pkg_endpoints = extract_go_package_routes(&files, &root_str, &repo);
+        for ep in collapse_any_middleware(pkg_endpoints) {
+            push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
+        }
+    }
+
+    RootScanResult {
+        root_str,
+        files_scanned,
+        openapi_files,
+        endpoints,
+        truncated,
+    }
+}
+
+/// Fast byte/substring pre-filters to skip full multi-pass parsing on files/packages
+/// containing zero framework router registration tokens.
+fn has_go_route_token(content: &str) -> bool {
+    const TOKENS: &[&str] = &[
+        ".Get(",
+        ".Post(",
+        ".Put(",
+        ".Delete(",
+        ".Patch(",
+        ".Head(",
+        ".Options(",
+        ".All(",
+        ".GET(",
+        ".POST(",
+        ".PUT(",
+        ".DELETE(",
+        ".PATCH(",
+        ".HEAD(",
+        ".OPTIONS(",
+        ".Any(",
+        ".Add(",
+        ".HandleFunc(",
+        ".Handle(",
+    ];
+    TOKENS.iter().any(|tok| content.contains(tok))
+}
+
+fn has_js_route_token(content: &str) -> bool {
+    const TOKENS: &[&str] = &[
+        ".get(",
+        ".post(",
+        ".put(",
+        ".delete(",
+        ".patch(",
+        ".head(",
+        ".options(",
+        ".all(",
+    ];
+    TOKENS.iter().any(|tok| content.contains(tok))
+}
+
+fn has_rust_route_token(content: &str) -> bool {
+    const TOKENS: &[&str] = &[
+        ".route(",
+        "#[get(",
+        "#[post(",
+        "#[put(",
+        "#[delete(",
+        "#[patch(",
+        "#[head(",
+    ];
+    TOKENS.iter().any(|tok| content.contains(tok))
+}
+
+fn has_jvm_route_token(content: &str) -> bool {
+    const TOKENS: &[&str] = &[
+        "@GetMapping",
+        "@PostMapping",
+        "@PutMapping",
+        "@DeleteMapping",
+        "@PatchMapping",
+        "@RequestMapping",
+        "@Path(",
+    ];
+    TOKENS.iter().any(|tok| content.contains(tok))
+}
+
+/// Discover HTTP routes and OpenAPI specs across all provided local roots.
+pub fn discover_routes(
+    roots: &[PathBuf],
+    project_name: &str,
+    settings: &ScanSettings,
+) -> RouteDiscoveryReport {
+    let active_roots: Vec<&PathBuf> = roots
+        .iter()
+        .filter(|root| !settings.is_root_excluded(root))
+        .collect();
+
+    let per_root: Vec<RootScanResult> = if active_roots.len() <= 1 {
+        active_roots
+            .into_iter()
+            .map(|root| scan_single_root(root, settings))
+            .collect()
+    } else {
+        let slots: Mutex<Vec<Option<RootScanResult>>> = Mutex::new(
+            (0..active_roots.len())
+                .map(|_| None)
+                .collect::<Vec<Option<RootScanResult>>>(),
+        );
+        let next_idx = AtomicUsize::new(0);
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
+        let worker_count = active_roots.len().min(max_workers);
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= active_roots.len() {
+                        break;
+                    }
+                    let res = scan_single_root(active_roots[idx], settings);
+                    slots.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(res);
+                });
             }
+        });
+        slots
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+
+    let mut roots_scanned = Vec::with_capacity(per_root.len());
+    let mut files_scanned = 0u32;
+    let mut openapi_files = Vec::new();
+    let mut endpoints = Vec::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut truncated = false;
+
+    for res in per_root {
+        roots_scanned.push(res.root_str);
+        files_scanned = files_scanned.saturating_add(res.files_scanned);
+        openapi_files.extend(res.openapi_files);
+        truncated |= res.truncated;
+        for ep in res.endpoints {
+            push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
         }
     }
 
@@ -1197,6 +1344,11 @@ fn extract_go_package_routes(
     let mut out = Vec::new();
 
     for file in files {
+        if !has_go_route_token(&file.content)
+            && !helpers.iter().any(|h| file.content.contains(&h.name))
+        {
+            continue;
+        }
         out.extend(extract_go_file_routes(
             &file.content,
             root,

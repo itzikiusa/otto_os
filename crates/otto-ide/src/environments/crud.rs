@@ -10,10 +10,10 @@ use otto_state::DbPool;
 
 use super::crud_folders::redact_stored_vars;
 use super::db_store::{
-    clean_opt, discover_local_dotenv_files, discover_local_python_venvs,
-    is_dangerous_loader_env_key, is_reserved_internal_env_key, is_valid_env_key,
-    load_stored_project_env, secret_key_ref, validate_attached_folder_path, StoredEnvVar,
-    StoredMobileSdks, RESERVED_GO_BUILD_TAGS_KEY, RESERVED_MOBILE_SDKS_KEY,
+    clean_opt, discover_global_python_venvs, discover_local_dotenv_files,
+    discover_root_python_venvs, is_dangerous_loader_env_key, is_reserved_internal_env_key,
+    is_valid_env_key, load_stored_project_env, secret_key_ref, validate_attached_folder_path,
+    StoredEnvVar, StoredMobileSdks, RESERVED_GO_BUILD_TAGS_KEY, RESERVED_MOBILE_SDKS_KEY,
     RESERVED_MODULE_GO_BUILD_TAGS_KEY, RESERVED_MODULE_SDKS_KEY, RESERVED_NETBRIDGE_KEY,
 };
 use super::discovery::discover_run_configs;
@@ -308,12 +308,28 @@ impl EnvironmentManager {
                 tokio::task::spawn_blocking(move || {
                     let root = PathBuf::from(&target_clone.root);
                     let dotenvs = discover_local_dotenv_files(&root);
-                    let mut venvs = discover_local_python_venvs(&root, &data_dir);
+                    let mut venvs = discover_root_python_venvs(&root);
+                    let mut seen_paths: HashSet<PathBuf> = venvs
+                        .iter()
+                        .map(|v| {
+                            let p = PathBuf::from(&v.path);
+                            std::fs::canonicalize(&p).unwrap_or(p)
+                        })
+                        .collect();
                     for er in &extra_roots {
-                        for mv in discover_local_python_venvs(Path::new(er), &data_dir) {
-                            if !venvs.iter().any(|v| v.path == mv.path) {
+                        for mv in discover_root_python_venvs(Path::new(er)) {
+                            let p = PathBuf::from(&mv.path);
+                            let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                            if seen_paths.insert(canon) {
                                 venvs.push(mv);
                             }
+                        }
+                    }
+                    for gv in discover_global_python_venvs(&data_dir) {
+                        let p = PathBuf::from(&gv.path);
+                        let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                        if seen_paths.insert(canon) {
+                            venvs.push(gv);
                         }
                     }
                     let detected = discover_run_configs(&target_clone, &extra_roots);

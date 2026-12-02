@@ -762,7 +762,7 @@ const STATUS_TICK: Duration = Duration::from_secs(2);
 /// perf F9): with 12 live agents the full 4000-row histories were the
 /// biggest steady memory term. The next attach restores the full cap (older
 /// rows dropped meanwhile are gone; history regrows from there).
-const UNVIEWED_HISTORY_AFTER: Duration = Duration::from_secs(10 * 60);
+const UNVIEWED_HISTORY_AFTER: Duration = Duration::from_secs(180);
 
 /// How long a LIVE resumable session must be idle (no output) AND unattached
 /// (no WS viewer) before its PTY is suspended to free RAM. The conversation
@@ -1808,23 +1808,6 @@ impl SessionManager {
         ]
     }
 
-    /// Whether the opt-in `process_sandbox` setting is on at all (any provider
-    /// may then be confined). Unreadable ⇒ `true`: callers use this to RELAX a
-    /// check, so an error must keep the strict path.
-    async fn process_sandbox_enabled(&self) -> bool {
-        if !otto_sandbox::is_supported() {
-            return false;
-        }
-        let Some(sr) = &self.settings else {
-            return false;
-        };
-        match sr.get("process_sandbox").await {
-            Ok(Some(cfg)) => cfg.get("enabled").and_then(|v| v.as_bool()) == Some(true),
-            Ok(None) => false,
-            Err(_) => true,
-        }
-    }
-
     /// Wrap `spec` in an OS-level sandbox when the `process_sandbox` setting is
     /// enabled. Confines an agent CLI's filesystem **writes** to the workspace
     /// (+ the resolved git dir so commits in a worktree still work + the agent
@@ -1833,7 +1816,17 @@ impl SessionManager {
     /// reaches its model API). No-op for connection sessions, on non-macOS, or
     /// when the setting is absent/disabled. Mirrors how Claude Code / Codex CLI
     /// wrap their tools in Apple Seatbelt.
+    #[cfg(test)]
     async fn apply_sandbox(&self, spec: &mut CommandSpec, session: &Session) {
+        self.apply_sandbox_with(spec, session, None).await;
+    }
+
+    async fn apply_sandbox_with(
+        &self,
+        spec: &mut CommandSpec,
+        session: &Session,
+        cached: Option<&runtime_spawn::SandboxSetting>,
+    ) {
         if session.kind != SessionKind::Agent || session.cwd.trim().is_empty() {
             return;
         }
@@ -1848,14 +1841,15 @@ impl SessionManager {
         let network = if forced {
             otto_sandbox::NetworkPolicy::Full
         } else {
-            let Some(sr) = &self.settings else {
-                return;
+            let loaded;
+            let cfg = match cached {
+                Some(c) => c,
+                None => {
+                    loaded = self.load_process_sandbox().await;
+                    &loaded
+                }
             };
-            let cfg = match sr.get("process_sandbox").await {
-                Ok(Some(v)) => v,
-                _ => return,
-            };
-            let Some(network) = sandbox_decision(&cfg, session.kind, &session.provider) else {
+            let Some(network) = cfg.decision(session.kind, &session.provider) else {
                 return;
             };
             network
@@ -2292,6 +2286,11 @@ impl SessionManager {
             }
         }
         let cwd = req.cwd.clone().unwrap_or_else(|| ws.root_path.clone());
+        let sandbox_cfg = if req.kind == SessionKind::Agent {
+            Some(self.load_process_sandbox().await)
+        } else {
+            None
+        };
         if req.kind == SessionKind::Agent {
             let read_only = req
                 .meta
@@ -2299,7 +2298,10 @@ impl SessionManager {
                 .and_then(|m| m.get("read_only"))
                 .and_then(serde_json::Value::as_bool)
                 == Some(true);
-            let unconfined = !read_only && !self.process_sandbox_enabled().await;
+            let unconfined = !read_only
+                && !sandbox_cfg
+                    .as_ref()
+                    .is_some_and(runtime_spawn::SandboxSetting::is_enabled);
             self.check_session_cwd(ws, &cwd, unconfined)?;
         }
 
@@ -2336,9 +2338,9 @@ impl SessionManager {
                     &meta_val,
                 ));
                 spec.args.extend(effort_args(&cli_prov, &meta_val));
-                let external_sandbox = self
-                    .has_process_sandbox(SessionKind::Agent, &provider)
-                    .await;
+                let external_sandbox = sandbox_cfg
+                    .as_ref()
+                    .is_some_and(|s| s.decision(SessionKind::Agent, &provider).is_some());
                 interaction_mode_apply(&cli_prov, &meta_val, external_sandbox, &mut spec.args);
                 spec.args
                     .extend(nested_sandbox_args(&cli_prov, external_sandbox));
@@ -2543,7 +2545,8 @@ impl SessionManager {
                 .retain(|(key, _)| !network.env.iter().any(|(mapped, _)| mapped == key));
             spec.env.extend(network.env.clone());
         }
-        self.apply_sandbox(&mut spec, &session).await;
+        self.apply_sandbox_with(&mut spec, &session, sandbox_cfg.as_ref())
+            .await;
 
         // fork/exec of the agent CLI is a synchronous syscall path that can take
         // tens-hundreds of ms — `spawn_session_pty` keeps it off the async
@@ -5048,6 +5051,11 @@ impl SessionManager {
                 return Err(Error::Conflict(msg));
             }
         }
+        let sandbox_cfg = if session.kind == SessionKind::Agent {
+            Some(self.load_process_sandbox().await)
+        } else {
+            None
+        };
         let mut assigned_provider_id = None;
         let mut spec = match spec_override {
             Some(s) => s,
@@ -5078,9 +5086,9 @@ impl SessionManager {
                     &session.meta,
                 ));
                 spec.args.extend(effort_args(&cli_prov, &session.meta));
-                let external_sandbox = self
-                    .has_process_sandbox(SessionKind::Agent, &session.provider)
-                    .await;
+                let external_sandbox = sandbox_cfg
+                    .as_ref()
+                    .is_some_and(|s| s.decision(SessionKind::Agent, &session.provider).is_some());
                 interaction_mode_apply(&cli_prov, &session.meta, external_sandbox, &mut spec.args);
                 spec.args
                     .extend(nested_sandbox_args(&cli_prov, external_sandbox));
@@ -5208,7 +5216,8 @@ impl SessionManager {
                 .retain(|(key, _)| !network.env.iter().any(|(mapped, _)| mapped == key));
             spec.env.extend(network.env.clone());
         }
-        self.apply_sandbox(&mut spec, &session).await;
+        self.apply_sandbox_with(&mut spec, &session, sandbox_cfg.as_ref())
+            .await;
         // Blocking-pool fork/exec, mirroring create(): idle-resume runs on the
         // terminal-attach path, so a blocked async worker here is user-visible.
         // Shutdown has begun (review S1-15): a respawn completing now would
@@ -6109,35 +6118,7 @@ fn agent_cache_dir(session_id: &Id) -> std::path::PathBuf {
         .join(session_id.as_str())
 }
 
-/// Resolve a repo's git **common dir** (absolute, canonicalized) for `cwd`, so
-/// the sandbox can grant write access to it. For a linked worktree this is the
-/// main repo's `.git` (which holds the objects + the worktree's gitdir), which
-/// lives OUTSIDE `cwd` — without it a sandboxed agent in a worktree couldn't
-/// commit. Best-effort: `None` when `cwd` isn't a git repo.
-pub(crate) async fn resolve_git_common_dir(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
-    let out = otto_git_cmd::hardened_command()
-        .arg("-C")
-        .arg(cwd)
-        .args(["rev-parse", "--git-common-dir"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        return None;
-    }
-    let p = std::path::Path::new(&s);
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        cwd.join(p)
-    };
-    Some(std::fs::canonicalize(&abs).unwrap_or(abs))
-}
+pub(crate) use runtime_spawn::resolve_git_common_dir;
 
 /// Resume refuses an agent whose folder is gone (S20-04). The respawn used to
 /// `create_dir_all` it: the agent then woke in an EMPTY folder, believed the
