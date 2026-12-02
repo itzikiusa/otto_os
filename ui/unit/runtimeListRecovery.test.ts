@@ -48,3 +48,60 @@ test('loadAll adds threads of every workspace (one started on the phone) without
   assert.equal(runtimeThreads.byId.here, held);
   assert.equal(runtimeThreads.byId.phone.workspace_id, 'other');
 });
+
+test('live session.deleted, session.closed, and turn.terminal update the Threads list immediately', () => {
+  const listeners: Array<(ev: { event: unknown }) => void> = [];
+  const closedPanes: string[] = [];
+  const waitingCalls: Array<[string, boolean]> = [];
+  const { runtimeThreads } = loadSource(new URL('../src/modules/threads/runtime/runtimeThreads.svelte.ts', import.meta.url), {
+    '../../../lib/api/client': { api: { get: async () => [] } },
+    '../../../lib/stores/runtimeDraftRecovery.svelte': { installRuntimeDraftRecovery: () => {} },
+    '../../../lib/live': {
+      onLive: (_types: string[], fn: (ev: { event: unknown }) => void) => { listeners.push(fn); return () => {}; },
+      appLive: { onResync: () => () => {} },
+    },
+    '../../../lib/router.svelte': { router: { module: 'threads' } },
+    '../../../lib/stores/runtimeAttention.svelte': {
+      noteRuntimeWaiting: (id: string, w: boolean) => { waitingCalls.push([id, w]); },
+      syncRuntimeWaiting: () => {},
+    },
+    '../../../lib/stores/uiControl.svelte': { uiControl: { addSource: () => {} } },
+    '../threadsStore.svelte': {
+      threads: {
+        paneIds: ['t-del'],
+        focusedSessionId: 't-other',
+        closePane: (id: string) => { closedPanes.push(id); },
+      },
+    },
+    '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: { forget: () => () => {} } },
+    './childThreads': { inWatchedFamily: () => false, isEngineThread: () => false },
+    '../../../lib/providers': { isRuntimeProvider: () => true, RUNTIME_PROVIDERS: ['claude', 'codex'] },
+  });
+
+  const unmount = runtimeThreads.mount();
+  assert.equal(listeners.length, 1);
+  const emit = listeners[0];
+  runtimeThreads.byId = {
+    't-stop': { id: 't-stop', workspace_id: 'ws', status: 'working', last_active_at: '2026-12-02T12:00:00Z', background_tasks: [] },
+    't-close': { id: 't-close', workspace_id: 'ws', status: 'working', last_active_at: '2026-12-02T12:00:00Z', background_tasks: [{ id: 'bg1' }] },
+    't-del': { id: 't-del', workspace_id: 'ws', status: 'idle', last_active_at: '2026-12-02T12:00:00Z', background_tasks: [] },
+  };
+
+  // Stopped/interrupted turn clears Working status immediately.
+  emit({ event: { session_id: 't-stop', sequence: 2, ts: '2026-12-02T12:01:00Z', type: 'turn.terminal', turn_id: 'turn-1', status: 'interrupted' } });
+  assert.equal(runtimeThreads.byId['t-stop'].status, 'idle');
+  assert.equal(runtimeThreads.byId['t-stop'].last_turn_status, 'interrupted');
+
+  // session.closed moves thread to closed and clears background tasks.
+  emit({ event: { session_id: 't-close', sequence: 3, ts: '2026-12-02T12:02:00Z', type: 'session.closed' } });
+  assert.equal(runtimeThreads.byId['t-close'].status, 'closed');
+  assert.equal(runtimeThreads.byId['t-close'].background_tasks.length, 0);
+
+  // session.deleted removes thread from byId and closes open pane.
+  emit({ event: { session_id: 't-del', sequence: 4, ts: '2026-12-02T12:03:00Z', type: 'session.deleted' } });
+  assert.equal(runtimeThreads.byId['t-del'], undefined);
+  assert.equal(runtimeThreads.removed('t-del'), true);
+  assert.deepEqual(closedPanes, ['t-del']);
+  assert.ok(waitingCalls.some(([id, w]) => id === 't-del' && w === false));
+  unmount();
+});

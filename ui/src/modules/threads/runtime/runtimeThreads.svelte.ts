@@ -223,6 +223,7 @@ class RuntimeThreads {
         const next = { ...this.byId };
         const seenWs = new Set<string>(wids);
         for (const r of rows) {
+          if (this.gone.has(r.id)) continue;
           next[r.id] = keepOutcome(r, this.byId[r.id]);
           seenWs.add(r.workspace_id);
           this.emitSequence(r.id, r.last_sequence);
@@ -426,8 +427,37 @@ class RuntimeThreads {
   }
 
   private onEvent(ev: RuntimeEvent): void {
+    if (ev.type === 'session.deleted') {
+      this.gone.add(ev.session_id);
+      this.releaseQueued(ev.session_id, null);
+      this.markRead(ev.session_id);
+      noteRuntimeWaiting(ev.session_id, false);
+      delete this.seen[ev.session_id];
+      if (this.byId[ev.session_id]) {
+        const { [ev.session_id]: _removed, ...rest } = this.byId;
+        this.byId = rest;
+      }
+      if (threads.paneIds.includes(ev.session_id)) threads.closePane(ev.session_id);
+      return;
+    }
+    if (ev.type === 'session.closed') {
+      this.seen[ev.session_id] = { status: 'closed', ts: ev.ts, outcome: this.seen[ev.session_id]?.outcome };
+      this.markRead(ev.session_id);
+      noteRuntimeWaiting(ev.session_id, false);
+      const cur = this.byId[ev.session_id];
+      if (cur && cur.status !== 'closed') {
+        this.byId[ev.session_id] = { ...cur, status: 'closed', background_tasks: [], last_active_at: ev.ts };
+      }
+      return;
+    }
     if (ev.type === 'provider_session.updated') this.seen[ev.session_id] = { status: SESSION_STATUS[ev.provider_session.status], ts: ev.ts, outcome: this.seen[ev.session_id]?.outcome };
-    else if (ev.type === 'turn.terminal' && this.seen[ev.session_id]) this.seen[ev.session_id].outcome = turnOutcomeOf(ev.status, ev.failure);
+    else if (ev.type === 'turn.terminal') {
+      const outcome = turnOutcomeOf(ev.status, ev.failure);
+      const prevSeen = this.seen[ev.session_id];
+      const nextStatus: RuntimeSessionStatus =
+        prevSeen?.status === 'closed' || prevSeen?.status === 'dormant' ? prevSeen.status : 'idle';
+      this.seen[ev.session_id] = { status: nextStatus, ts: ev.ts, outcome };
+    }
     if (!this.byId[ev.session_id]) this.adopt(ev.session_id);
     if (ev.type === 'queue.updated') this.releaseQueued(ev.session_id, ev.queued_prompts ?? []);
     // A model / access switch was recorded — the agent's own too (ACP
@@ -453,10 +483,17 @@ class RuntimeThreads {
     }
     // How the turn ended stays on the row until the next one starts — live,
     // so an older daemon (no `last_turn_status` on the row) still shows it
-    // until a reload.
+    // until a reload. Also clear stale working/starting/awaiting status so
+    // stopped or completed subagents immediately leave "Working" in the list.
     if (row && row.status !== 'closed' && ev.type === 'turn.terminal') {
       const cur = this.byId[ev.session_id] ?? row;
-      this.byId[ev.session_id] = { ...cur, ...turnOutcomeOf(ev.status, ev.failure) };
+      const stoppedWorking = cur.status === 'working' || cur.status === 'starting' || cur.status === 'awaiting_permission';
+      this.byId[ev.session_id] = {
+        ...cur,
+        ...(stoppedWorking ? { status: 'idle' as const } : {}),
+        ...turnOutcomeOf(ev.status, ev.failure),
+        last_active_at: ev.ts,
+      };
     }
   }
 

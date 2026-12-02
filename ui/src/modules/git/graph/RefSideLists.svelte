@@ -35,8 +35,11 @@
   let { stashes, worktrees, submodules, currentRepoPath, openWtBusy, actions, menus, selection, picked = $bindable(), filtering = false }: Props = $props();
 
   let stashesOpen = $state(false);
-  let worktreesOpen = $state(false);
+  let worktreesOpen = $state<boolean | null>(null);
   let submodulesOpen = $state(false);
+  const effectiveWorktreesOpen = $derived(
+    filtering ? worktrees.length > 0 : (worktreesOpen ?? (worktrees.length > 1 || worktrees.some((w) => w.prunable))),
+  );
 </script>
 
 <!-- STASHES — `git stash list`; a click opens the stash browser (files +
@@ -78,7 +81,7 @@
 <!-- WORKTREES — `git worktree list`; click opens as a git tab (never
      branch-switch). Right-click to remove/prune. Shows agent-created
      trees (swarm, Run-with-Otto, goal loops) too. -->
-<SideSection title="Worktrees" count={worktrees.length} bind:open={() => (filtering ? worktrees.length > 0 : worktreesOpen), (v) => { if (!filtering) worktreesOpen = v; }}>
+<SideSection title="Worktrees" count={worktrees.length} bind:open={() => effectiveWorktreesOpen, (v) => { if (!filtering) worktreesOpen = v; }}>
   {#if worktrees.length === 0}
     <div class="dim ref-empty">No worktrees</div>
   {:else}
@@ -133,6 +136,17 @@
             {/if}
             {#if openWtBusy === w.path}<span class="dim">…</span>{/if}
           </button>
+          {#if !w.is_main}
+            <button
+              type="button"
+              class="icon-btn side-row-more ref-action"
+              tabindex="-1"
+              disabled={openWtBusy !== ''}
+              title={w.prunable ? `Remove stale worktree entry ${actions.wtName(w)}` : `Remove worktree ${actions.wtName(w)}`}
+              aria-label={w.prunable ? `Remove stale worktree entry ${actions.wtName(w)}` : `Remove worktree ${actions.wtName(w)}`}
+              onclick={() => void (w.prunable ? actions.wtPrune() : actions.wtRemove(w))}
+            ><Icon name="trash" size={13} /></button>
+          {/if}
           <button class="icon-btn side-row-more ref-action" tabindex="-1" title="Actions for worktree {w.path}" aria-label="Actions for worktree {w.path}" aria-haspopup="menu" onclick={(e) => menus.wtMenu(e, w)}><Icon name="more" size={14} /></button>
         </div>
       {/each}

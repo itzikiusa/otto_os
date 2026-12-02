@@ -1164,6 +1164,70 @@ async fn delete_remote_branch_prunes_local_tracking_ref() {
     );
 }
 
+/// Deleting a remote branch whose name is also used by a remote tag (e.g.
+/// `refs/heads/release/HF-1` AND `refs/tags/release/HF-1`) must disambiguate
+/// via `refs/heads/<name>` instead of failing with "dst refspec matches more
+/// than one", and must leave the tag untouched.
+#[tokio::test]
+async fn delete_remote_branch_disambiguates_when_same_named_tag_exists() {
+    let (_tmp, dir) = fixture();
+    sh_git(&dir, &["add", "-A"]);
+    sh_git(&dir, &["commit", "-m", "tidy"]);
+    let parent = dir.parent().unwrap();
+    sh_git(parent, &["init", "--bare", "origin.git"]);
+    let bare = parent.join("origin.git");
+    sh_git(&dir, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    sh_git(&dir, &["branch", "release/HF-1"]);
+    sh_git(&dir, &["branch", "release/HF-2"]);
+    sh_git(&dir, &["tag", "release/HF-1"]);
+    sh_git(&dir, &["tag", "release/HF-2"]);
+    sh_git(
+        &dir,
+        &[
+            "push",
+            "origin",
+            "main",
+            "refs/heads/release/HF-1",
+            "refs/heads/release/HF-2",
+            "refs/tags/release/HF-1",
+            "refs/tags/release/HF-2",
+        ],
+    );
+    sh_git(&dir, &["fetch", "origin"]);
+
+    let git = LocalGit::new(&dir);
+    git.delete_remote_branch_on("origin", "release/HF-1", None)
+        .await
+        .unwrap();
+    git.delete_remote_branches_on("origin", &["release/HF-2".to_string()], None)
+        .await
+        .unwrap();
+
+    let remote = git.refs().await.unwrap().remote;
+    assert!(!remote.iter().any(|b| b.name == "origin/release/HF-1"));
+    assert!(!remote.iter().any(|b| b.name == "origin/release/HF-2"));
+
+    let bare_refs = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .args(["show-ref"])
+            .current_dir(&bare)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .into_owned();
+    assert!(
+        !bare_refs.contains("refs/heads/release/HF-1"),
+        "{bare_refs}"
+    );
+    assert!(
+        !bare_refs.contains("refs/heads/release/HF-2"),
+        "{bare_refs}"
+    );
+    assert!(bare_refs.contains("refs/tags/release/HF-1"), "{bare_refs}");
+    assert!(bare_refs.contains("refs/tags/release/HF-2"), "{bare_refs}");
+}
+
 /// One `git branch -d` deletes several locals (a bulk delete paid a process
 /// per branch); the ones git refuses — unmerged, not found — come back with
 /// their own error, in order, and stay.

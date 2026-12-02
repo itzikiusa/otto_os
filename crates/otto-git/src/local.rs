@@ -3898,14 +3898,12 @@ impl LocalGit {
         if !self.remotes().await?.iter().any(|r| r.name == remote) {
             return Err(Error::Invalid(format!("no remote named '{remote}'")));
         }
-        // A ref already gone on the remote fails the WHOLE push before any
-        // delete is sent, and the caller's fallback then paid one ~3 s push
-        // per branch (23 s). git names every absent ref: drop them (the end
-        // state already holds) and push the rest once more.
+        // Qualify `refs/heads/<name>` so same-named remote tags never collide.
         let mut left: Vec<&str> = names.iter().map(String::as_str).collect();
         for retry in [false, true] {
+            let refspecs: Vec<String> = left.iter().map(|n| format!("refs/heads/{n}")).collect();
             let mut args = vec!["push", remote, "--delete"];
-            args.extend(&left);
+            args.extend(refspecs.iter().map(String::as_str));
             let (ok, stdout, stderr, code) = self.run_remote_raw(&args, token.clone()).await?;
             if ok {
                 break;
@@ -3944,18 +3942,18 @@ impl LocalGit {
         if !self.remotes().await?.iter().any(|r| r.name == remote) {
             return Err(Error::Invalid(format!("no remote named '{remote}'")));
         }
+        // Qualify `refs/heads/<name>` so same-named remote tags never collide.
+        let refspec = format!("refs/heads/{name}");
         let (ok, stdout, stderr, code) = self
-            .run_remote_raw(&["push", remote, "--delete", name], token)
+            .run_remote_raw(&["push", remote, "--delete", &refspec], token)
             .await?;
         let already_gone = !ok && remote_ref_absent(&stderr);
         if !ok && !already_gone {
-            return Err(upstream_err(&stderr, &stdout, code));
+            let err = upstream_err(&stderr, &stdout, code);
+            tracing::warn!(repo = %self.repo_path.display(), remote, branch = name, "delete_remote_branch_on: {err}");
+            return Err(err);
         }
-        // `git push --delete` doesn't reliably prune the LOCAL remote-tracking ref
-        // (`refs/remotes/origin/<name>`), so the branch lingers in the UI's REMOTE
-        // list until the next `fetch --prune`. Remove it explicitly so the deletion
-        // shows up immediately. Best-effort: if push already pruned it (or it never
-        // existed), the delete is a no-op error we ignore.
+        // Explicitly prune the local remote-tracking ref so deletion appears immediately.
         let _ = self
             .run(&["update-ref", "-d", &format!("refs/remotes/{remote}/{name}")])
             .await;
@@ -5075,11 +5073,12 @@ fn remote_ref_absent(stderr: &str) -> bool {
     stderr.contains("remote ref does not exist")
 }
 
-/// The branch an `error: unable to delete '<name>': remote ref does not
-/// exist` line of `git push --delete` names.
+/// The branch an `error: unable to delete '<name>': remote ref does not exist` line names.
 fn absent_delete_ref(line: &str) -> Option<&str> {
-    line.strip_prefix("error: unable to delete '")?
-        .strip_suffix("': remote ref does not exist")
+    let raw = line
+        .strip_prefix("error: unable to delete '")?
+        .strip_suffix("': remote ref does not exist")?;
+    Some(raw.strip_prefix("refs/heads/").unwrap_or(raw))
 }
 
 /// The private ref [`LocalGit::fetch_pr_head`] fetches a PR head into:

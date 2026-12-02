@@ -17,6 +17,7 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const CommitCard = lazyComponent(() => import('./CommitCard.svelte'));
+  const GitPanelWorktrees = lazyComponent(() => import('./GitPanelWorktrees.svelte'));
   const repoRoute = (id: string): string => `git/${encodeURIComponent(id)}`;
 
   // When the panel's folder changes (focused session, picked folder), detect
@@ -66,7 +67,10 @@
       </div>
       {/if}
       {#key primary.id}
-        <LazyMount lazy={CommitCard} what="the changes" variant="panel" props={{ repo: primary, layout: 'sheet', onopenpr: (n: number) => router.go(`${repoRoute(primary.id)}/pr/${n}`), onresolve: () => router.go(repoRoute(primary.id)) }} />
+        <div class="gp-body">
+          <LazyMount lazy={CommitCard} what="the changes" variant="panel" props={{ repo: primary, layout: 'sheet', onopenpr: (n: number) => router.go(`${repoRoute(primary.id)}/pr/${n}`), onresolve: () => router.go(repoRoute(primary.id)) }} />
+        </div>
+        <LazyMount lazy={GitPanelWorktrees} what="worktrees" variant="compact" props={{ repoId: primary.id, repoPath: primary.path }} />
       {/key}
     {/if}
   {/if}
@@ -89,7 +93,13 @@
     color: var(--text-dim);
     flex-shrink: 0;
   }
-  .gpanel > :global(:last-child) {
+  .gp-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .gp-body > :global(:last-child) {
     flex: 1;
     min-height: 0;
   }

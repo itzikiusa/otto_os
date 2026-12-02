@@ -46,6 +46,11 @@ export const shellRoutes: EventRoutes = {
   session_attention: toWorkspace,
   // Runtime threads raise / lower "needs you" like a PTY session's prompt.
   agent_runtime_event: ({ event: e }) => {
+    if (e.type === 'session.closed' || e.type === 'session.deleted') {
+      noteRuntimeWaiting(e.session_id, false);
+      if (ws.needsYou[e.session_id]) ws.clearNeedsYou(e.session_id);
+      return;
+    }
     if (e.type !== 'provider_session.updated') return;
     const waiting = e.provider_session.status === 'waiting';
     noteRuntimeWaiting(e.session_id, waiting);
