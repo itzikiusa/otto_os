@@ -7,6 +7,34 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.7.1
 
+#### 0.7.1-rc.11
+
+- **Automatic security scanner downloads (`gosec`, `gitleaks`, `govulncheck`).**
+  Otto now automatically downloads SHA-256-verified macOS releases of `gosec`
+  (Go AST security linter) and `gitleaks` (deep secret & git-history scanner)
+  and auto-installs `govulncheck` (Go call-graph reachability analyzer) into
+  Otto's managed toolchains directory whenever a project is scanned — no manual
+  `brew` or `go install` commands required. Installed versions are shown in the
+  IDE Security header alongside Trivy, Opengrep, and Nuclei.
+- **Multi-repo static API route & OpenAPI discovery.** Added an **API Routes**
+  panel (`GET /ide/projects/{id}/security/routes`) that statically discovers
+  HTTP endpoints across one or multiple project repositories (Go Fiber/Gin/Chi/
+  Echo/`net/http`, Express/Fastify/Hono, Rust Axum/Actix, Java Spring/JAX-RS,
+  and existing OpenAPI/Swagger specs), surfaces auth hints and clickable
+  `file:line` jump links, and synthesizes a downloadable **OpenAPI 3.0.3 JSON**
+  specification even when repositories have no `openapi.yaml`.
+- **Security check category pills & Markdown/JSON report exports.** Added
+  one-click category filter pills (**Source analysis**, **Dependencies**,
+  **Secrets**, **Misconfiguration**, **DAST**, **Edge / WAF**) with live counts
+  above the findings list so static source-analysis findings are never buried
+  under dependency CVEs, fixed skipped-engine labels, and added consolidated
+  **Markdown** and **JSON** scan report exports (`GET .../scans/{scan_id}/report`,
+  alongside SARIF) with CWE summaries and discovered routes.
+- **Fixed `Save limits` button in Settings ▸ Threads.** Resolved a Svelte 5
+  numeric-input coercion bug that prevented the **Save limits** button under
+  **Settings ▸ Threads ▸ Sub-threads & workflows** from enabling when editing
+  concurrency limits.
+
 #### 0.7.1-rc.10
 
 - **Faster arm64 release pipeline.** Switched macOS release runners to

@@ -6,7 +6,7 @@
   import { announceShown } from '../../../lib/announce.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import type {
-    ConfirmPassiveAudit, PassiveAuditTarget, ProjectPassiveAudit, ProjectScans, RunDastRequest,
+    ConfirmPassiveAudit, DiscoveredEndpoint, PassiveAuditTarget, ProjectPassiveAudit, ProjectScans, RunDastRequest,
     ScanSettings, SecurityCheck, SecurityFinding, SecurityManageAction,
     SecurityScanDetail, SecurityScanSummary, SecuritySchedule, SecuritySeverity,
     StartSecurityScanRequest,
@@ -21,8 +21,10 @@
   import { getSecurityUiState, setSecurityUiState, type SecurityGroupBy, type SecurityRelevanceFilter } from './projectSecurity.svelte';
   import { buildScannedScopeSummary, countActiveSecondaryFilters, engineLabel, filterFindings, groupFindings, summarizeFindings } from './securityViewModel';
   import { clearSnippetCache } from './securitySnippet';
+  import { downloadJsonReport, downloadMarkdownReport, downloadSarifReport } from './securityReportExport';
   import SecurityFindingGroup from './SecurityFindingGroup.svelte';
   import SecurityFindingsToolbar from './SecurityFindingsToolbar.svelte';
+  import SecurityRoutesPanel from './SecurityRoutesPanel.svelte';
   import SecurityScanScopePicker from './SecurityScanScopePicker.svelte';
   import SecurityScanStatus from './SecurityScanStatus.svelte';
   import SecuritySettingsPanel from './SecuritySettingsPanel.svelte';
@@ -55,6 +57,7 @@
   let error = $state('');
   let acting = $state(false);
   let showSettings = $state(initialUi.showSettings);
+  let showRoutes = $state(false);
   let showFilters = $state(initialUi.showFilters);
   let showSuppressed = $state(initialUi.showSuppressed);
   let severity = $state(initialUi.severity);
@@ -474,14 +477,28 @@
   function exportSarif() {
     if (detail?.scan.status !== 'completed') return;
     const id = detail.scan.id;
-    void action(async () => {
-      const sarif = await api.get<unknown>(`${base}/scans/${id}/sarif`);
-      const url = URL.createObjectURL(new Blob([JSON.stringify(sarif, null, 2)], { type: 'application/sarif+json' }));
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `otto-security-${id}.sarif`;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    void action(() => downloadSarifReport(base, id));
+  }
+
+  function exportReport(format: 'markdown' | 'json') {
+    if (detail?.scan.status !== 'completed') return;
+    const id = detail.scan.id;
+    void action(() => (format === 'markdown' ? downloadMarkdownReport(base, id, true) : downloadJsonReport(base, id, true)));
+  }
+
+  function openDiscoveredEndpoint(endpoint: DiscoveredEndpoint) {
+    onOpen({
+      fingerprint: `route:${endpoint.root}:${endpoint.method}:${endpoint.path}`,
+      engine: endpoint.framework,
+      check: 'sast',
+      severity: 'low',
+      root: endpoint.root,
+      path: endpoint.file,
+      line: endpoint.line ?? 1,
+      rule: `${endpoint.method} ${endpoint.path}`,
+      title: `${endpoint.method} ${endpoint.path}`,
+      description: '',
+      fix: '',
     });
   }
 
@@ -519,8 +536,11 @@
   function securityMore(): MenuItem[] {
     const completed = detail?.scan.status === 'completed';
     const items: MenuItem[] = [
-      { label: 'Import SARIF', disabled: acting, action: () => importInput?.click() },
+      { label: 'Export report (Markdown)', disabled: acting || !completed, action: () => exportReport('markdown') },
+      { label: 'Export report (JSON)', disabled: acting || !completed, action: () => exportReport('json') },
       { label: 'Export SARIF', disabled: acting || !completed, action: exportSarif },
+      { label: 'Import SARIF', disabled: acting, action: () => importInput?.click() },
+      { label: showRoutes ? 'Hide API routes / OpenAPI' : 'Discover API routes / OpenAPI', disabled: acting, action: () => { showRoutes = !showRoutes; } },
       { label: overview?.baseline && overview.baseline === detail?.scan.id ? 'Clear baseline' : 'Set baseline',
         disabled: acting || !completed, action: selectBaseline },
     ];
@@ -597,6 +617,8 @@
     <button type="button" class="btn small ghost" onclick={onBack}>Back to IDE</button>
   {/snippet}
   {#snippet actions()}
+    <button type="button" class="btn small ghost" onclick={() => { showRoutes = !showRoutes; }}
+      disabled={acting} aria-expanded={showRoutes}>API Routes</button>
     <button type="button" class="btn small ghost" onclick={toggleSettings}
       disabled={!settings || acting} aria-expanded={showSettings}>Settings</button>
     {#if onAudit}
@@ -647,12 +669,21 @@
         />
       {/if}
 
+      {#if showRoutes}
+        <SecurityRoutesPanel
+          {base}
+          {projectName}
+          onOpenEndpoint={openDiscoveredEndpoint}
+          onClose={() => { showRoutes = false; }}
+        />
+      {/if}
+
       {#if overview?.schedule && !showSettings}
         <p class="sec-muted">Next scan {overview.schedule.next_runs[0] ? when(overview.schedule.next_runs[0], overview.schedule.timezone) : 'unavailable'} · {overview.schedule.timezone}</p>
       {/if}
-      {#if overview?.engine || overview?.opengrep || overview?.nuclei}
+      {#if overview?.engine || overview?.opengrep || overview?.gosec || overview?.gitleaks || overview?.govulncheck || overview?.nuclei}
         <div class="sec-engine-list">
-          {#each [['Trivy', overview.engine], ['Opengrep', overview.opengrep], ['Nuclei', overview.nuclei]] as [name, metadata] (name)}
+          {#each [['Trivy', overview.engine], ['Opengrep', overview.opengrep], ['gosec', overview.gosec], ['Gitleaks', overview.gitleaks], ['govulncheck', overview.govulncheck], ['Nuclei', overview.nuclei]] as [name, metadata] (name)}
             {#if typeof metadata === 'object' && metadata}
               <span>{name} {metadata.version} · updated {when(metadata.updated_at)}</span>
             {/if}
@@ -712,7 +743,7 @@
               `${engineLabel(run.name)} · ${run.mode} · ${(run.metrics.wall_ms / 1000).toFixed(1)} s`).join(' / ')}</p>
           {/if}
           {#each detail.scan.skipped ?? [] as note (note.engine)}
-            <p class={note.failed ? 'sec-error' : 'sec-muted'}>{note.failed ? note.reason : `Active checks skipped: ${note.reason}`}</p>
+            <p class={note.failed ? 'sec-error' : 'sec-muted'}>{note.failed ? note.reason : `${engineLabel(note.engine)} skipped: ${note.reason}`}</p>
           {/each}
           {@render findingsSection()}
         {/if}

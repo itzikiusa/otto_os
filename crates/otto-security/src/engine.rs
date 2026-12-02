@@ -30,6 +30,8 @@ pub(crate) enum EngineKind {
     Trivy,
     Opengrep,
     Nuclei,
+    Gosec,
+    Gitleaks,
 }
 
 impl EngineKind {
@@ -38,6 +40,8 @@ impl EngineKind {
             Self::Trivy => "trivy",
             Self::Opengrep => "opengrep",
             Self::Nuclei => "nuclei",
+            Self::Gosec => "gosec",
+            Self::Gitleaks => "gitleaks",
         }
     }
 
@@ -46,6 +50,8 @@ impl EngineKind {
             Self::Trivy => "aquasecurity/trivy",
             Self::Opengrep => "opengrep/opengrep",
             Self::Nuclei => "projectdiscovery/nuclei",
+            Self::Gosec => "securego/gosec",
+            Self::Gitleaks => "gitleaks/gitleaks",
         }
     }
 
@@ -57,6 +63,10 @@ impl EngineKind {
             (Self::Opengrep, "x86_64") => Ok("opengrep_osx_x86".into()),
             (Self::Nuclei, "aarch64") => Ok(format!("nuclei_{version}_macOS_arm64.zip")),
             (Self::Nuclei, "x86_64") => Ok(format!("nuclei_{version}_macOS_amd64.zip")),
+            (Self::Gosec, "aarch64") => Ok(format!("gosec_{version}_darwin_arm64.tar.gz")),
+            (Self::Gosec, "x86_64") => Ok(format!("gosec_{version}_darwin_amd64.tar.gz")),
+            (Self::Gitleaks, "aarch64") => Ok(format!("gitleaks_{version}_darwin_arm64.tar.gz")),
+            (Self::Gitleaks, "x86_64") => Ok(format!("gitleaks_{version}_darwin_x64.tar.gz")),
             _ => Err(Error::Invalid(
                 "This scanner is unavailable on this architecture.".into(),
             )),
@@ -345,6 +355,9 @@ impl Engine {
                 rules.as_ref().expect("prepared Opengrep rules"),
             ),
             EngineKind::Nuclei => unreachable!("Nuclei runs through dast::run"),
+            EngineKind::Gosec | EngineKind::Gitleaks => {
+                unreachable!("gosec and gitleaks run through extra_scanners")
+            }
         })
         .await
         .map_err(|_| Error::Internal("security report worker stopped".into()))??;
@@ -481,11 +494,17 @@ impl Engine {
             EngineKind::Nuclei => {
                 unpack_zip(stage, payload, &["nuclei"], 512 * MIB, cancel).await?
             }
+            EngineKind::Gosec => unpack(stage, payload, &["gosec"], 256 * MIB, cancel).await?,
+            EngineKind::Gitleaks => {
+                unpack(stage, payload, &["gitleaks"], 256 * MIB, cancel).await?
+            }
             EngineKind::Opengrep => stage,
         };
         let executable = stage.path().join(match self.kind {
             EngineKind::Trivy => "trivy",
             EngineKind::Nuclei => "nuclei",
+            EngineKind::Gosec => "gosec",
+            EngineKind::Gitleaks => "gitleaks",
             EngineKind::Opengrep => "release",
         });
         #[cfg(unix)]

@@ -88,6 +88,12 @@ export interface EngineCount {
   count: number;
 }
 
+export interface CheckCount {
+  check: SecurityCheck;
+  label: string;
+  count: number;
+}
+
 export interface FindingsSummary {
   total: number;
   actionableCount: number;
@@ -96,6 +102,7 @@ export interface FindingsSummary {
   unreachableCount: number;
   hiddenByRelevanceCount: number;
   bySeverity: SecuritySeverityCounts;
+  byCheck: CheckCount[];
   byEngine: EngineCount[];
   uniqueEngines: string[];
   uniqueRepos: RepoCount[];
@@ -353,6 +360,7 @@ export function summarizeFindings(
   relevanceFilter: SecurityRelevanceFilter,
 ): FindingsSummary {
   const bySeverity: SecuritySeverityCounts = { critical: 0, high: 0, medium: 0, low: 0, unknown: 0 };
+  const checkCounts = new Map<SecurityCheck, number>();
   const engineCounts = new Map<string, number>();
   const repoCounts = new Map<string, number>();
   let actionableCount = 0;
@@ -384,10 +392,24 @@ export function summarizeFindings(
       if (matchesRelevance(finding, relevanceFilter)) {
         total += 1;
         bySeverity[finding.severity] = (bySeverity[finding.severity] ?? 0) + 1;
+        checkCounts.set(finding.check, (checkCounts.get(finding.check) ?? 0) + 1);
         engineCounts.set(finding.engine, (engineCounts.get(finding.engine) ?? 0) + 1);
       }
     }
   }
+
+  const checkOrder: readonly SecurityCheck[] = [
+    'sast',
+    'vulnerability',
+    'secret',
+    'misconfiguration',
+    'dast',
+    'edge',
+    'license',
+  ];
+  const byCheck: CheckCount[] = checkOrder
+    .filter((check) => (checkCounts.get(check) ?? 0) > 0)
+    .map((check) => ({ check, label: checkLabel(check), count: checkCounts.get(check) ?? 0 }));
 
   const byEngine: EngineCount[] = [...engineCounts.entries()]
     .map(([engine, count]) => ({ engine, label: engineLabel(engine), count }))
@@ -405,6 +427,7 @@ export function summarizeFindings(
     unreachableCount,
     hiddenByRelevanceCount: relevanceFilter === 'actionable' ? mitigatedCount + lowConfidenceCount + unreachableCount : 0,
     bySeverity,
+    byCheck,
     byEngine,
     uniqueEngines: byEngine.map((e) => e.engine),
     uniqueRepos,

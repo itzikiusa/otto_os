@@ -609,8 +609,9 @@ test('engineLabel formats gosec/gitleaks/govulncheck/cloudflare and Edge posture
   assert.equal(apiCalls[3].path, '/ide/projects/p1/security/edge/cloudflare');
   assert.equal(edgeHandlers.edge.providers.length, 0);
 
-  // IdeSecurityPage ⋯ menu exposes defensive security audit when onAudit is passed.
+  // IdeSecurityPage ⋯ menu exposes report exports, route discovery, and defensive security audit when onAudit is passed.
   let auditClicks = 0;
+  const exportedFormats: string[] = [];
   const secMenu = componentFunctions(
     new URL('../src/modules/ide/security/IdeSecurityPage.svelte', import.meta.url),
     ['securityMore'],
@@ -618,21 +619,64 @@ test('engineLabel formats gosec/gitleaks/govulncheck/cloudflare and Edge posture
       detail: { scan: { id: 's1', status: 'completed' } },
       overview: { baseline: null },
       acting: false,
+      showRoutes: false,
       passiveRunReady: false,
       passiveLoading: false,
       active: null,
       importInput: null,
       exportSarif() {},
+      exportReport(fmt: string) { exportedFormats.push(fmt); },
       selectBaseline() {},
       runActiveDast() {},
       onAudit: () => { auditClicks += 1; },
     },
   );
   const moreItems = secMenu.securityMore();
+  const mdItem = moreItems.find((item: { label: string }) => item.label === 'Export report (Markdown)');
+  const jsonItem = moreItems.find((item: { label: string }) => item.label === 'Export report (JSON)');
+  const routesItem = moreItems.find((item: { label: string }) => item.label === 'Discover API routes / OpenAPI');
+  assert.ok(mdItem);
+  assert.ok(jsonItem);
+  assert.ok(routesItem);
+  mdItem.action();
+  jsonItem.action();
+  assert.deepEqual(exportedFormats, ['markdown', 'json']);
   const auditItem = moreItems.find((item: { label: string }) => item.label === 'Run defensive security audit (Thread)…');
   assert.ok(auditItem);
   auditItem.action();
   assert.equal(auditClicks, 1);
+
+  // summarizeFindings reports byCheck counts prioritizing Source analysis first.
+  const checkSummary = summarizeFindings(
+    {
+      scan: {
+        id: 's-checks',
+        status: 'completed',
+        created_at: '2026-12-02T12:00:00Z',
+        started_at: null,
+        finished_at: null,
+        engine: null,
+        metrics: null,
+        error: null,
+        count: 3,
+        engines: [],
+        trigger: 'manual',
+        skipped: [],
+      } as SecurityScanSummary,
+      findings: [
+        makeFinding({ fingerprint: 'c1', check: 'vulnerability', engine: 'trivy' }),
+        makeFinding({ fingerprint: 'c2', check: 'sast', engine: 'gosec' }),
+        makeFinding({ fingerprint: 'c3', check: 'secret', engine: 'gitleaks' }),
+      ],
+      annotations: { existing: [], baseline: [], suppressions: {} },
+    } as SecurityScanDetail,
+    false,
+    'actionable',
+  );
+  assert.deepEqual(
+    checkSummary.byCheck.map((item) => [item.check, item.count]),
+    [['sast', 1], ['vulnerability', 1], ['secret', 1]],
+  );
 
   // IdePage launchSecurityAudit closes Security, pre-fills security-audit prompt, opens panel, focuses composer.
   const routes: string[] = [];

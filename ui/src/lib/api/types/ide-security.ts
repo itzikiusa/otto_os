@@ -124,9 +124,42 @@ export interface ProjectScans {
   scans: SecurityScanSummary[];
   opengrep: SecurityEngineVersion | null;
   nuclei: SecurityEngineVersion | null;
+  gosec?: SecurityEngineVersion | null;
+  gitleaks?: SecurityEngineVersion | null;
+  govulncheck?: SecurityEngineVersion | null;
   schedule: SecuritySchedule | null;
   baseline: string | null;
   roots?: string[];
+}
+
+export interface DiscoveredEndpoint {
+  method: string;
+  path: string;
+  root: string;
+  repo: string;
+  file: string;
+  line?: number | null;
+  framework: string;
+  auth_hint?: string | null;
+}
+
+export interface DiscoveredOpenApiFile {
+  root: string;
+  repo: string;
+  file: string;
+  title?: string | null;
+  version?: string | null;
+  endpoint_count: number;
+}
+
+export interface RouteDiscoveryReport {
+  generated_at: string;
+  roots_scanned: string[];
+  files_scanned: number;
+  openapi_files: DiscoveredOpenApiFile[];
+  endpoints: DiscoveredEndpoint[];
+  truncated: boolean;
+  openapi_spec: Record<string, unknown>;
 }
 
 export type SecurityOverview = ProjectScans;

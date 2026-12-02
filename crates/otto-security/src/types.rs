@@ -353,6 +353,12 @@ pub struct ProjectScans {
     pub scans: Vec<ScanSummary>,
     pub opengrep: Option<EngineVersion>,
     pub nuclei: Option<EngineVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gosec: Option<EngineVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitleaks: Option<EngineVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub govulncheck: Option<EngineVersion>,
     pub schedule: Option<Schedule>,
     pub baseline: Option<String>,
     #[serde(default)]

@@ -2,16 +2,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use otto_core::auth::AuthUser;
 use otto_core::domain::User;
 use otto_core::{Error, Result};
+use otto_security::routes_discovery::RouteDiscoveryReport;
 use otto_security::{
     ManageScan, ProjectScans, RuntimeHints, ScanDetail, ScanSettings, ScanSummary, SeverityCounts,
     StartScanRequest,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::ApiResult;
@@ -390,6 +393,109 @@ pub(super) async fn export(
     Ok(Json(otto_security::sarif::export(&scan, &roots)))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct ReportQuery {
+    #[serde(default)]
+    pub(super) format: Option<String>,
+    #[serde(default)]
+    pub(super) include_routes: Option<bool>,
+}
+
+async fn project_display_name(ctx: &dyn IdeCtx, user: &User, id: &str) -> String {
+    ctx.ide()
+        .projects
+        .list_for_user_with_ctx(ctx, user)
+        .await
+        .ok()
+        .and_then(|list| list.into_iter().find(|p| p.id == id).map(|p| p.name))
+        .unwrap_or_else(|| id.to_owned())
+}
+
+pub(super) async fn discover_routes(
+    State(ctx): State<Arc<dyn IdeCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<RouteDiscoveryReport>> {
+    let roots = project_roots(&ctx, &user, &id).await?;
+    let settings = ctx.ide().security.settings(&ctx.pool(), &id).await?;
+    let project_name = project_display_name(&*ctx, &user, &id).await;
+    let report = tokio::task::spawn_blocking(move || {
+        otto_security::routes_discovery::discover_routes(&roots, &project_name, &settings)
+    })
+    .await
+    .map_err(|_| Error::Internal("route discovery worker stopped".into()))?;
+    Ok(Json(report))
+}
+
+pub(super) async fn report(
+    State(ctx): State<Arc<dyn IdeCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path((id, scan_id)): Path<(String, String)>,
+    Query(query): Query<ReportQuery>,
+) -> ApiResult<Response> {
+    let roots = project_roots(&ctx, &user, &id).await?;
+    let hints = project_runtime_hints(&ctx, &roots).await;
+    let mut scan = ctx
+        .ide()
+        .security
+        .detail_with_hints(&ctx.pool(), &id, &scan_id, &hints)
+        .await?;
+    scan.findings.retain(|item| {
+        roots
+            .iter()
+            .any(|root| root == std::path::Path::new(&item.root))
+    });
+    let project_name = project_display_name(&*ctx, &user, &id).await;
+    let include_routes = query.include_routes.unwrap_or(false);
+    let routes = if include_routes {
+        let settings = ctx.ide().security.settings(&ctx.pool(), &id).await?;
+        let name_for_routes = project_name.clone();
+        Some(
+            tokio::task::spawn_blocking(move || {
+                otto_security::routes_discovery::discover_routes(
+                    &roots,
+                    &name_for_routes,
+                    &settings,
+                )
+            })
+            .await
+            .map_err(|_| Error::Internal("route discovery worker stopped".into()))?,
+        )
+    } else {
+        None
+    };
+
+    match query
+        .format
+        .as_deref()
+        .unwrap_or("markdown")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "markdown" | "md" => {
+            let body = otto_security::report_export::render_markdown(
+                &project_name,
+                &scan,
+                routes.as_ref(),
+            );
+            Ok((
+                [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+                body,
+            )
+                .into_response())
+        }
+        "json" => {
+            let body =
+                otto_security::report_export::render_json(&project_name, &scan, routes.as_ref());
+            Ok(Json(body).into_response())
+        }
+        other => Err(Error::Invalid(format!(
+            "Unsupported report format '{other}'. Use 'markdown' or 'json'."
+        ))
+        .into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use axum::http::{Method, StatusCode};
@@ -516,6 +622,60 @@ mod tests {
             .security
             .cancel(&ctx.pool(), &project_id, &scan_id)
             .await;
+        ctx.ide().security.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn discover_routes_aggregates_multi_repo_endpoints_and_synthesizes_openapi() {
+        let (_tmp, ws, ctx, app, user) = setup_fixture().await;
+        let sibling = ws.parent().unwrap().join("service-b");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(
+            ws.join("routes.go"),
+            "package main\nfunc init() { app.Get(\"/v1/users/:id\", getUser) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sibling.join("router.rs"),
+            "fn r() { Router::new().route(\"/v1/payments\", post(pay)); }\n",
+        )
+        .unwrap();
+
+        let (status, created) = send_json(
+            &app,
+            &user,
+            Method::POST,
+            "/ide/projects",
+            Some(json!({
+                "name": "Platform",
+                "primary_root": ws.to_string_lossy(),
+                "folders": [sibling.to_string_lossy()],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "create project: {created}");
+        let project_id = created["project"]["id"].as_str().unwrap().to_string();
+
+        let (status, routes) = send_json(
+            &app,
+            &user,
+            Method::GET,
+            &format!("/ide/projects/{project_id}/security/routes"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "routes: {routes}");
+        assert_eq!(routes["roots_scanned"].as_array().unwrap().len(), 2);
+        let endpoints = routes["endpoints"].as_array().unwrap();
+        assert!(endpoints
+            .iter()
+            .any(|e| e["method"] == "GET" && e["path"] == "/v1/users/:id"));
+        assert!(endpoints
+            .iter()
+            .any(|e| e["method"] == "POST" && e["path"] == "/v1/payments"));
+        assert_eq!(routes["openapi_spec"]["openapi"], "3.0.3");
+        assert!(routes["openapi_spec"]["paths"]["/v1/users/{id}"]["get"].is_object());
+
         ctx.ide().security.shutdown().await;
     }
 }
