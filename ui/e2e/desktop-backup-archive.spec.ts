@@ -41,14 +41,27 @@ test('data archives include feature records and Vault files with reviewed additi
     await expect(card.getByText('This archive cannot be restored with the selected policy.', { exact: false })).toBeVisible({ timeout: 30_000 });
     await expect(card.getByRole('button', { name: 'Restore new items', exact: true })).toBeDisabled();
     await card.getByLabel('When an item already exists').selectOption('skip_existing');
-    await card.getByRole('button', { name: 'Preview restore', exact: true }).click();
+    // Parallel Playwright workers share the throwaway daemon, so another spec can
+    // legitimately mutate state between preview and apply and trigger the
+    // optimistic-concurrency guard ("Restore target changed after preview;
+    // preview again"). Follow the UI's own "Preview it again to retry" path.
     const reviewed = card.getByLabel('I reviewed the contents, conflicts, and reconnect requirements.');
-    await expect(reviewed).toBeEnabled({ timeout: 30_000 });
-    await reviewed.check();
-    await card.getByRole('button', { name: 'Restore new items', exact: true }).click();
-    // Full-daemon archive restore fsyncs every staged file on disk; under
-    // parallel E2E load on CI runners this can take >10s even when files skip.
-    await expect(card.getByText(/^Restored \d+ records and \d+ files/)).toBeVisible({ timeout: 45_000 });
+    const restored = card.getByText(/^Restored \d+ records and \d+ files/);
+    const conflict = card.getByText('Restore target changed after preview', { exact: false });
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await card.getByRole('button', { name: 'Preview restore', exact: true }).click();
+      await expect(reviewed).toBeEnabled({ timeout: 30_000 });
+      await reviewed.check();
+      await card.getByRole('button', { name: 'Restore new items', exact: true }).click();
+      // Full-daemon archive restore fsyncs every staged file on disk; under
+      // parallel E2E load on CI runners this can take >10s even when files skip.
+      const outcome = await Promise.race([
+        restored.waitFor({ state: 'visible', timeout: 45_000 }).then(() => 'restored' as const),
+        conflict.waitFor({ state: 'visible', timeout: 45_000 }).then(() => 'conflict' as const),
+      ]);
+      if (outcome === 'restored') break;
+    }
+    await expect(restored).toBeVisible({ timeout: 5_000 });
     expect((await ctx.get(`${base}/api/v1/workflows/${workflow.id}`)).ok()).toBeTruthy();
     const connections = await (await ctx.get(`${base}/api/v1/workspaces/${ws}/connections`)).json();
     expect(connections.find((row: { id: string }) => row.id === connection.id).secret_ref).toBe(connection.secret_ref);
