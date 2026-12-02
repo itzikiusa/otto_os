@@ -127,9 +127,18 @@ function runWorker(label, args) {
   });
 }
 
-async function runAll() {
+/** Critical startup, auth, routing, shell, workspace & E2E-gate unit suites
+ *  run by fast PR/main CI (`--critical`). Full unit coverage stays in
+ *  `npm run test:unit` (default) and `ci-full.yml`. */
+const CRITICAL_UNIT_RE =
+  /^unit\/(?:auth|boot|deepLink|e2e|events|nav|router|shell|sidebar|storage|workspace)/i;
+
+async function runAll({ critical = false } = {}) {
   const started = performance.now();
-  const allFiles = discoverTests('unit').sort();
+  const discovered = discoverTests('unit').sort();
+  const allFiles = critical
+    ? discovered.filter((f) => CRITICAL_UNIT_RE.test(f) && !PERF_FILES.has(f))
+    : discovered;
   const isolated = [];
   const dedicated = [];
   const perf = [];
@@ -218,7 +227,9 @@ async function runAll() {
   process.exit(ok ? 0 : 1);
 }
 
-if (EXTRA_ARGS.length > 0) {
+if (EXTRA_ARGS.length === 1 && EXTRA_ARGS[0] === '--critical') {
+  await runAll({ critical: true });
+} else if (EXTRA_ARGS.length > 0) {
   const child = spawn(process.execPath, ['--test', ...EXTRA_ARGS], {
     cwd: UI_ROOT,
     stdio: 'inherit',
