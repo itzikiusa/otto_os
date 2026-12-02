@@ -164,6 +164,9 @@ export default defineConfig({
       clientFiles: [
         './src/modules/threads/ThreadsPage.svelte',
         './src/modules/threads/runtime/RuntimeThread.svelte',
+        './src/modules/product/ProductPage.svelte',
+        './src/modules/product/OverviewTab.svelte',
+        './src/modules/product/DraftEditor.svelte',
       ],
     },
   },

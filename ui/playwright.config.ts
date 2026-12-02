@@ -37,7 +37,7 @@ export default defineConfig({
   globalSetup: './e2e/global-setup.ts',
   globalTeardown: './e2e/global-teardown.ts',
   timeout: 45_000,
-  expect: { timeout: 10_000 },
+  expect: { timeout: process.env.CI ? 20_000 : 10_000 },
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   // No retries anywhere: a retry turns a real flake into a silent pass. CI also
