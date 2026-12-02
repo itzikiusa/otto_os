@@ -1817,10 +1817,22 @@ async fn bulk_branch_delete_reports_per_branch_outcomes() {
     ]));
     let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut first).await;
     assert!(early.is_err(), "the push ran while a fetch held the remote");
-    assert!(
-        repo_lock(&repo.id).try_lock().is_ok(),
-        "the repo lock was held across the network"
-    );
+    // Under heavy CI CPU contention the local git check may still be finishing
+    // at 300ms; poll up to 3s while driving `first` so we prove `repo_lock` is
+    // released before blocking on `remote_lock` (and still fail if held across
+    // the network).
+    let lock_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if repo_lock(&repo.id).try_lock().is_ok() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < lock_deadline,
+            "the repo lock was held across the network"
+        );
+        let step = tokio::time::timeout(std::time::Duration::from_millis(25), &mut first).await;
+        assert!(step.is_err(), "the push ran while a fetch held the remote");
+    }
     drop(held);
     let Json(resp) = first.await.unwrap();
     let r = &resp.results;

@@ -1497,6 +1497,26 @@ impl SessionManager {
         }
     }
 
+    /// Dynamic open sub-threads limit per group (interactive & workflow steps),
+    /// read live from `settings.thread_max_linked_open` (default 20, range 1..=100).
+    pub async fn thread_max_linked_open(&self) -> usize {
+        let (lo, hi) = (
+            *otto_core::agent_runtime::MAX_LINKED_OPEN_RANGE.start(),
+            *otto_core::agent_runtime::MAX_LINKED_OPEN_RANGE.end(),
+        );
+        match &self.settings {
+            Some(sr) => sr
+                .get(otto_core::agent_runtime::THREAD_MAX_LINKED_OPEN_SETTING)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(lo, hi))
+                .unwrap_or(otto_core::agent_runtime::DEFAULT_MAX_LINKED_OPEN),
+            None => otto_core::agent_runtime::DEFAULT_MAX_LINKED_OPEN,
+        }
+    }
+
     /// Is session persistence active right now? Needs a holder config AND the
     /// [`SESSION_PERSISTENCE_SETTING`] (default on).
     pub async fn persistence_enabled(&self) -> bool {

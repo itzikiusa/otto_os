@@ -42,6 +42,7 @@ struct Host {
     /// Each registered process's exit watch (`register_runtime`).
     registered: Mutex<Vec<tokio::sync::watch::Receiver<Option<i32>>>>,
     critical: std::sync::atomic::AtomicBool,
+    max_linked: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -86,6 +87,9 @@ impl RuntimeHost for Host {
     }
     async fn memory_critical(&self) -> bool {
         self.critical.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    async fn max_linked_open(&self) -> usize {
+        self.max_linked.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -137,6 +141,9 @@ impl Rig {
             spawns: Mutex::default(),
             registered: Mutex::default(),
             critical: Default::default(),
+            max_linked: std::sync::atomic::AtomicUsize::new(
+                otto_agent_protocol::runtime::MAX_LINKED_OPEN,
+            ),
         });
         let drivers: Arc<dyn DriverFactory> = if binaries {
             Arc::new(|p: RuntimeProvider| -> Option<Box<dyn StructuredDriver>> {
@@ -956,6 +963,10 @@ async fn resume_after_a_restart_finishes_the_step_on_the_same_thread() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_steps_sub_threads_inherit_its_run_and_are_capped() {
     let rig = Rig::new(false).await;
+    // Verify the cap is enforced dynamically (4 → blocks 5th, raising to 6 → allows 5th & 6th).
+    rig.host
+        .max_linked
+        .store(4, std::sync::atomic::Ordering::SeqCst);
     let step = rig.thread(RuntimeProvider::Claude).await;
     let open = || OpenPeerReq {
         provider: RuntimeProvider::Codex,
@@ -977,6 +988,18 @@ async fn a_steps_sub_threads_inherit_its_run_and_are_capped() {
     );
     let fifth = rig.rt.open_peer(&step, open()).await.unwrap_err();
     assert!(fifth.to_string().contains("4 open sub-threads"), "{fifth}");
+    // Raising the dynamic limit takes effect immediately without restarting.
+    rig.host
+        .max_linked
+        .store(6, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..2 {
+        subs.push(rig.rt.open_peer(&step, open()).await.unwrap());
+    }
+    let seventh = rig.rt.open_peer(&step, open()).await.unwrap_err();
+    assert!(
+        seventh.to_string().contains("6 open sub-threads"),
+        "{seventh}"
+    );
     let listed = rig.rt.list(&"w1".into(), None).await.unwrap();
     assert!(
         listed.is_empty(),

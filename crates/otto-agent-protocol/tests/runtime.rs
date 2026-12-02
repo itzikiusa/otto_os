@@ -3954,7 +3954,7 @@ async fn synthesis_waits_for_every_seat_and_respects_the_group_cap() {
         assert!(!rt.latest_reply(&s.id, WAIT).await.unwrap().busy);
     }
     let mut extra = Vec::new();
-    for i in 0..7 {
+    for i in 0..(otto_agent_protocol::runtime::MAX_LINKED_OPEN - 1) {
         extra.push(
             rt.open_peer(
                 &seats[0].id,

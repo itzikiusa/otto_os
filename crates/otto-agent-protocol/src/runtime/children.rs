@@ -416,12 +416,13 @@ impl AgentRuntime {
                 c.access_mode.as_str()
             )));
         }
+        let cap = self.inner.host.max_linked_open().await;
         let open = self.group(&c).await?.len();
-        if open + n > MAX_LINKED_OPEN + 1 {
-            let room = (MAX_LINKED_OPEN + 1).saturating_sub(open);
+        if open + n > cap + 1 {
+            let room = (cap + 1).saturating_sub(open);
             return Err(Error::Conflict(format!(
-                "this thread already has {} open threads beside it (at most {MAX_LINKED_OPEN}); \
-                 there is room for {room} more — close one before asking another agent",
+                "this thread already has {} open threads beside it (at most {cap}); \
+                 there is room for {room} more — close one or raise the limit in Settings → Threads",
                 open.saturating_sub(1)
             )));
         }

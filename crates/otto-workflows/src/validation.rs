@@ -542,7 +542,14 @@ pub fn engine_setting(key: &str, v: &serde_json::Value) -> Result<(), String> {
     let int_in = |lo: u64, hi: u64| v.as_u64().is_some_and(|n| (lo..=hi).contains(&n));
     let ok = match key {
         "wf_step_runner" => matches!(v.as_str(), Some("threads" | "pty")),
-        "wf_max_parallel_steps" => int_in(1, 8),
+        "wf_max_parallel_steps" => int_in(
+            *crate::schedule::MAX_PARALLEL_STEPS_RANGE.start() as u64,
+            *crate::schedule::MAX_PARALLEL_STEPS_RANGE.end() as u64,
+        ),
+        otto_core::agent_runtime::THREAD_MAX_LINKED_OPEN_SETTING => int_in(
+            *otto_core::agent_runtime::MAX_LINKED_OPEN_RANGE.start() as u64,
+            *otto_core::agent_runtime::MAX_LINKED_OPEN_RANGE.end() as u64,
+        ),
         "workflow_thread_retention_success_hours" | "workflow_thread_retention_failed_hours" => {
             int_in(0, 24 * 365)
         }

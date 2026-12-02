@@ -82,14 +82,15 @@ fn blocking(g: &WorkflowGraph) -> Vec<String> {
         .collect()
 }
 
-/// `wf_max_parallel_steps` as the engine reads it (default 4, 1–8).
+/// `wf_max_parallel_steps` as the engine reads it (default 4, 1–100).
 async fn max_parallel(ctx: &ServerCtx) -> usize {
     let settings = otto_state::SettingsRepo::new(ctx.pool.clone());
     let v = settings.get("wf_max_parallel_steps").await.ok().flatten();
     let n = v
         .and_then(|v| v.as_u64())
         .unwrap_or(otto_workflows::schedule::DEFAULT_MAX_PARALLEL_STEPS as u64);
-    n.clamp(1, 8) as usize
+    let range = otto_workflows::schedule::MAX_PARALLEL_STEPS_RANGE;
+    n.clamp(*range.start() as u64, *range.end() as u64) as usize
 }
 
 async fn draft(

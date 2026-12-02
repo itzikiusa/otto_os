@@ -89,8 +89,9 @@ use crate::ring::{EventRing, RingLimits};
 /// T3 Code `THREAD_RESUME_MAX_REPLAY_EVENTS` / `…_ENCODED_BYTES`.
 pub const MAX_REPLAY_EVENTS: usize = 128;
 pub const MAX_REPLAY_BYTES: usize = 1_048_576;
-/// Open linked threads one group may hold besides its root (`open_peer`).
-pub const MAX_LINKED_OPEN: usize = 8;
+/// Default open linked threads one group may hold besides its root (`open_peer`).
+/// Overridable live via `settings.thread_max_linked_open` (1..=100).
+pub const MAX_LINKED_OPEN: usize = otto_core::agent_runtime::DEFAULT_MAX_LINKED_OPEN;
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {

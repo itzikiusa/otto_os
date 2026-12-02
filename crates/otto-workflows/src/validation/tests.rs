@@ -325,7 +325,11 @@ fn engine_settings_out_of_range_are_refused() {
         ("wf_step_runner", json!("threads")),
         ("wf_step_runner", json!("pty")),
         ("wf_max_parallel_steps", json!(1)),
-        ("wf_max_parallel_steps", json!(8)),
+        ("wf_max_parallel_steps", json!(100)),
+        ("thread_max_linked_open", json!(1)),
+        ("thread_max_linked_open", json!(20)),
+        ("thread_max_linked_open", json!(100)),
+        ("thread_max_linked_open", Value::Null),
         ("workflow_thread_retention_success_hours", json!(24)),
         ("wf_max_parallel_steps", Value::Null),
         ("theme", json!("anything")),
@@ -335,8 +339,11 @@ fn engine_settings_out_of_range_are_refused() {
     for (k, v) in [
         ("wf_step_runner", json!("tmux")),
         ("wf_max_parallel_steps", json!(0)),
-        ("wf_max_parallel_steps", json!(9)),
+        ("wf_max_parallel_steps", json!(101)),
         ("wf_max_parallel_steps", json!("4")),
+        ("thread_max_linked_open", json!(0)),
+        ("thread_max_linked_open", json!(101)),
+        ("thread_max_linked_open", json!("20")),
         ("workflow_thread_retention_failed_hours", json!(-1)),
     ] {
         assert!(engine_setting(k, &v).is_err(), "{k}={v}");

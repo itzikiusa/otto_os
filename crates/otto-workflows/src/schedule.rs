@@ -31,7 +31,7 @@ use crate::graph::{decide_node, dependency_is_relevant, outgoing_edges, EdgeView
 /// Default per-run step slots (`wf_max_parallel_steps`).
 pub const DEFAULT_MAX_PARALLEL_STEPS: usize = 4;
 /// Range of `wf_max_parallel_steps`; 1 runs one slotted step at a time.
-pub const MAX_PARALLEL_STEPS_RANGE: std::ops::RangeInclusive<usize> = 1..=8;
+pub const MAX_PARALLEL_STEPS_RANGE: std::ops::RangeInclusive<usize> = 1..=100;
 
 /// Whether a node holds a process or an agent while it runs and therefore
 /// takes one of the run's step slots (engine.md §3.4). Pure kinds run without.

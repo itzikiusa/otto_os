@@ -1386,8 +1386,17 @@ pub fn is_engine_thread(meta: Option<&serde_json::Value>) -> bool {
         .is_some_and(|s| ENGINE_THREAD_SOURCES.contains(&s))
 }
 
-/// Open sub-threads one engine thread's agent may have at once.
-pub const ENGINE_SUB_THREADS_MAX: usize = 4;
+/// Daemon setting key for open sub-threads allowed per thread group (shared by
+/// interactive threads and workflow step threads).
+pub const THREAD_MAX_LINKED_OPEN_SETTING: &str = "thread_max_linked_open";
+/// Default open sub-threads per group when [`THREAD_MAX_LINKED_OPEN_SETTING`] is unset.
+pub const DEFAULT_MAX_LINKED_OPEN: usize = 20;
+/// Allowed range for [`THREAD_MAX_LINKED_OPEN_SETTING`] in `PUT /api/v1/settings`.
+pub const MAX_LINKED_OPEN_RANGE: std::ops::RangeInclusive<usize> = 1..=100;
+
+/// Default open sub-threads one engine thread's agent may have at once (same
+/// dynamic setting as interactive groups, [`THREAD_MAX_LINKED_OPEN_SETTING`]).
+pub const ENGINE_SUB_THREADS_MAX: usize = DEFAULT_MAX_LINKED_OPEN;
 
 /// The `origin.kind` each embedded source must carry.
 fn embedded_origin_kind(source: &str) -> Option<&'static str> {

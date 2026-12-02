@@ -97,6 +97,12 @@ pub trait RuntimeHost: Send + Sync + 'static {
         true
     }
 
+    /// Dynamic open sub-threads limit per linked group (interactive and
+    /// workflow step threads). Defaults to [`crate::runtime::MAX_LINKED_OPEN`].
+    async fn max_linked_open(&self) -> usize {
+        crate::runtime::MAX_LINKED_OPEN
+    }
+
     /// Confine an agent-requested `cwd` for linked peer creation to
     /// `ws.root_path`, the calling thread's own `caller_cwd`, or (on
     /// `SessionManagerHost`) registered workspace repos / git worktrees.
@@ -344,6 +350,10 @@ impl RuntimeHost for SessionManagerHost {
 
     async fn session_persistence_enabled(&self) -> bool {
         self.manager.session_persistence_enabled().await
+    }
+
+    async fn max_linked_open(&self) -> usize {
+        self.manager.thread_max_linked_open().await
     }
 
     async fn check_agent_cwd(
