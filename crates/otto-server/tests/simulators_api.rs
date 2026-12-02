@@ -27,7 +27,10 @@ async fn mem_pool(dir: &std::path::Path) -> DbPool {
     let opts = SqliteConnectOptions::new()
         .filename(dir.join("sim.db"))
         .create_if_missing(true)
-        .foreign_keys(true);
+        .foreign_keys(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .busy_timeout(std::time::Duration::from_secs(30));
     let pool = SqlitePoolOptions::new()
         .max_connections(4)
         .connect_with(opts)

@@ -1522,52 +1522,56 @@ jobs:
         include:
           - project: desktop-browser
             shard: 1
-            total: 9
+            total: 10
             slot: 1
           - project: desktop-browser
             shard: 2
-            total: 9
+            total: 10
             slot: 2
           - project: desktop-browser
             shard: 3
-            total: 9
+            total: 10
             slot: 3
           - project: desktop-browser
             shard: 4
-            total: 9
+            total: 10
             slot: 4
           - project: desktop-browser
             shard: 5
-            total: 9
+            total: 10
             slot: 5
           - project: desktop-browser
             shard: 6
-            total: 9
+            total: 10
             slot: 6
           - project: desktop-browser
             shard: 7
-            total: 9
+            total: 10
             slot: 7
           - project: desktop-browser
             shard: 8
-            total: 9
+            total: 10
             slot: 8
           - project: desktop-browser
             shard: 9
-            total: 9
+            total: 10
             slot: 9
+          - project: desktop-browser
+            shard: 10
+            total: 10
+            slot: 10
           - project: iphone-portrait
             shard: 1
             total: 3
-            slot: 10
+            slot: 11
           - project: iphone-portrait
             shard: 2
             total: 3
-            slot: 11
+            slot: 12
           - project: iphone-portrait
             shard: 3
             total: 3
-            slot: 12
+            slot: 13
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1627,7 +1631,13 @@ jobs:
           OTTO_E2E_SLOT: '${{ matrix.slot }}'
           OTTO_E2E_FUNCTIONAL_ONLY: '1'
           OTTO_E2E_GATE: '1'
-        run: npx playwright test --project=${{ matrix.project }} --shard=${{ matrix.shard }}/${{ matrix.total }} --retries=0
+        run: |
+          if [ "${{ matrix.project }}" = "desktop-browser" ]; then
+            mapfile -t specs < <(node scripts/e2e-shard.mjs --shard=${{ matrix.shard }}/${{ matrix.total }})
+            npx playwright test --project=${{ matrix.project }} --retries=0 "${specs[@]}"
+          else
+            npx playwright test --project=${{ matrix.project }} --shard=${{ matrix.shard }}/${{ matrix.total }} --retries=0
+          fi
 
       - name: Upload shard JSON result
         if: always()
@@ -1677,8 +1687,8 @@ jobs:
         run: |
           shopt -s globstar nullglob
           files=(../shard-results/**/\.results-*.json)
-          if [ "${#files[@]}" -lt 12 ]; then
-            echo "::error::Expected 12 E2E gate shard JSON reports, found ${#files[@]}"
+          if [ "${#files[@]}" -lt 13 ]; then
+            echo "::error::Expected 13 E2E gate shard JSON reports, found ${#files[@]}"
             exit 1
           fi
           node scripts/e2e-flaky-check.mjs --gate --summary "${files[@]}"
