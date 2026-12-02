@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ProjectScans, RunDastRequest, SecurityScanSummary } from '../src/lib/api/types/ide-security.ts';
+import {
+  activeDastPrompt, confirmPassivePrompt, owaspZapPrompt, scheduledActivePrompt,
+} from '../src/modules/ide/security/securityDastPrompts.ts';
 import { componentFunctions } from './componentFunctions.ts';
 import { loadSource } from './sourceHarness.ts';
 
@@ -144,7 +147,7 @@ test('active DAST binds explicit confirmation to the displayed target identity a
     confirmed_at: '2026-11-27T12:05:00.000Z',
   };
   const candidateA = { run_config_id: 'cfg-1', run_config_name: 'Dev', url: confirmedA.url, public: false };
-  const state = componentFunctions(security, ['runActiveDast', 'runPassive', 'confirmPassive', 'securityMore', 'action'], {
+  const state = componentFunctions(security, ['runActiveDast', 'runOwaspZap', 'runPassive', 'confirmPassive', 'securityMore', 'action'], {
     base: '/security',
     acting: false,
     showRoutes: false,
@@ -161,6 +164,9 @@ test('active DAST binds explicit confirmation to the displayed target identity a
     exportSarif() {},
     exportReport() {},
     selectBaseline() {},
+    activeDastPrompt,
+    confirmPassivePrompt,
+    owaspZapPrompt,
     loadErrorText: String,
     refresh: async () => {},
     refreshPassive: async () => {},
@@ -186,8 +192,9 @@ test('active DAST binds explicit confirmation to the displayed target identity a
     },
   });
 
-  // Overflow menu includes active scan only when target is confirmed and ready.
+  // Overflow menu includes active scan and OWASP ZAP baseline when target is confirmed and ready.
   assert.ok(state.securityMore().some((item: { label: string }) => item.label === 'Run active scan (Nuclei)…'));
+  assert.ok(state.securityMore().some((item: { label: string }) => item.label === 'Run OWASP ZAP baseline…'));
 
   // Declining confirmation sends nothing.
   await state.runActiveDast();
@@ -277,7 +284,7 @@ test('scheduled active checks are allowed only with the exact offer the confirm 
   const prompts: Array<{ message: string; title?: string }> = [];
   let accept = false;
   const state = componentFunctions(security, ['toggleScheduledActive', 'action'], {
-    base: '/security', acting: false, error: '', loadErrorText: String,
+    base: '/security', acting: false, error: '', loadErrorText: String, scheduledActivePrompt,
     overview: project(), when: (date: string) => date, day: (date: string) => date.slice(0, 10),
     passive: {
       confirmed: { run_config_id: 'cfg-1', url: offer.url, allow_public: false, scheduled: true, confirmed_at: offer.confirmed_at },

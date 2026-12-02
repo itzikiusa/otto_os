@@ -178,6 +178,10 @@ pub(super) async fn start(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<ScanSummary>)> {
+    const MAX_DAST_RUN_BODY_BYTES: usize = 4 * 1024;
+    if body.len() > MAX_DAST_RUN_BODY_BYTES {
+        return Err(Error::Invalid("DAST run options payload is too large.".into()).into());
+    }
     let request: RunDastRequest = if body.is_empty() {
         RunDastRequest::default()
     } else {
@@ -185,6 +189,7 @@ pub(super) async fn start(
             .map_err(|_| Error::Invalid("Invalid DAST run options.".into()))?
     };
     let active = request.active;
+    let owasp_zap = request.owasp_zap;
     let (expected, _) = verify_dast_consent(&ctx, &user, &id, &request, None).await?;
     let service = ctx.ide().security.clone();
     let runner = service.clone();
@@ -203,40 +208,53 @@ pub(super) async fn start(
                 let (target, root) =
                     verify_dast_consent(&job_ctx, &user, &project, &request, Some(&expected))
                         .await?;
+                let all_roots = project_roots(&job_ctx, &user, &project)
+                    .await
+                    .unwrap_or_else(|_| vec![root.clone()]);
                 let verify_ctx = job_ctx.clone();
                 let verify_user = user.clone();
                 let verify_project = project.clone();
                 let verify_request = request.clone();
                 let verify_expected = expected.clone();
                 let verify_root = root.clone();
-                let (run, findings) = runner
-                    .run_dast(&target, &root, &settings, active, &cancel, move |_| {
-                        let ctx = verify_ctx.clone();
-                        let user = verify_user.clone();
-                        let project = verify_project.clone();
-                        let request = verify_request.clone();
-                        let expected = verify_expected.clone();
-                        let expected_root = verify_root.clone();
-                        async move {
-                            let (_, current_root) = verify_dast_consent(
-                                &ctx,
-                                &user,
-                                &project,
-                                &request,
-                                Some(&expected),
-                            )
-                            .await?;
-                            if current_root != expected_root {
-                                return Err(Error::Conflict(
-                                    "The confirmed target or its running configuration changed."
-                                        .into(),
-                                ));
+                let (runs, findings) = runner
+                    .run_dast_suite(
+                        &target,
+                        &root,
+                        &all_roots,
+                        &project,
+                        &settings,
+                        active,
+                        owasp_zap,
+                        &cancel,
+                        move |_| {
+                            let ctx = verify_ctx.clone();
+                            let user = verify_user.clone();
+                            let project = verify_project.clone();
+                            let request = verify_request.clone();
+                            let expected = verify_expected.clone();
+                            let expected_root = verify_root.clone();
+                            async move {
+                                let (_, current_root) = verify_dast_consent(
+                                    &ctx,
+                                    &user,
+                                    &project,
+                                    &request,
+                                    Some(&expected),
+                                )
+                                .await?;
+                                if current_root != expected_root {
+                                    return Err(Error::Conflict(
+                                        "The confirmed target or its running configuration changed."
+                                            .into(),
+                                    ));
+                                }
+                                Ok(())
                             }
-                            Ok(())
-                        }
-                    })
+                        },
+                    )
                     .await?;
-                Ok((vec![run], findings))
+                Ok((runs, findings))
             },
         )
         .await?;

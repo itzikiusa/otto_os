@@ -155,21 +155,34 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
+          SHA: ${{ github.sha }}
         run: |
-          if [ "$EVENT" != pull_request ] || [ "${CHANGED:-0}" -ge 3000 ]; then
+          if [ "$EVENT" != pull_request ] && [ "$EVENT" != push ]; then
             { python3 scripts/ci-route.py --all; echo mac_tests=true; } | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
-          if ! gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' > "$RUNNER_TEMP/changed.txt" \
-            || [ "$(wc -l < "$RUNNER_TEMP/changed.txt")" -ne "$CHANGED" ]; then
-            echo "::warning::could not list the PR's files; running every job"
-            { python3 scripts/ci-route.py --all; echo mac_tests=true; } | tee -a "$GITHUB_OUTPUT"
-            exit 0
+          if [ "$EVENT" = pull_request ]; then
+            if [ "${CHANGED:-0}" -ge 3000 ]; then
+              { python3 scripts/ci-route.py --all; echo mac_tests=true; } | tee -a "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if ! gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' > "$RUNNER_TEMP/changed.txt" \
+              || [ "$(wc -l < "$RUNNER_TEMP/changed.txt")" -ne "$CHANGED" ]; then
+              echo "::warning::could not list the PR's files; running every job"
+              { python3 scripts/ci-route.py --all; echo mac_tests=true; } | tee -a "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            if ! gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$SHA" --jq '.files[].filename' > "$RUNNER_TEMP/changed.txt" \
+              || [ ! -s "$RUNNER_TEMP/changed.txt" ]; then
+              echo "::warning::could not list the push's files; running minimal Darwin scope"
+              { python3 scripts/ci-route.py --all; echo mac_tests=true; } | tee -a "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
           python3 scripts/ci-route.py < "$RUNNER_TEMP/changed.txt" | tee -a "$GITHUB_OUTPUT"
-          # The macOS clippy + TEST run (10–25 min on a 3-core runner) on a
-          # PR only when a crate whose Darwin behaviour it covers changed;
-          # pushes to main + the nightly always run both.
+          # Minimal/critical macOS clippy + tests on PR and push to main: only
+          # run when a Darwin-behaviour crate changed; nightly runs the full set.
           if grep -qE '^(crates/(otto-sandbox|otto-pty|otto-keychain|otto-sessions|otto-ssh)/|Cargo\.lock$|\.config/nextest\.toml$|\.github/workflows/macos\.yml$)' "$RUNNER_TEMP/changed.txt"; then
             echo mac_tests=true | tee -a "$GITHUB_OUTPUT"
           else
@@ -179,9 +192,9 @@ jobs:
   daemon:
     name: macOS · daemon crates & desktop app
     needs: changes
-    if: (needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_tests == 'true')) || needs.changes.outputs.desktop == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 60
+    if: (needs.changes.outputs.daemon == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.mac_tests == 'true')) || needs.changes.outputs.desktop == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
     permissions:
       contents: read
       actions: write
@@ -229,7 +242,7 @@ jobs:
 
       - name: Install stable toolchain
         if: >-
-          (needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || (needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true')))
+          (needs.changes.outputs.daemon == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'push') || (needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true')))
           || (needs.changes.outputs.desktop == 'true' && (github.event_name != 'pull_request' || steps.desktop-nx-cache.outputs.cache-hit != 'true'))
         uses: dtolnay/rust-toolchain@1.99.1
         with:
@@ -240,24 +253,24 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
 
-      # Scope. PR: only the low-level crates whose behaviour is Darwin-only
-      # (Seatbelt, Keychain, PTY, session spawn, SSH) — compiling otto-server,
-      # ottod and librdkafka for macOS was ~20 of the job's ~30 min, and Linux
-      # CI already tests those crates in full. Main pushes + the nightly run
-      # the full set, which catches macOS-only breakage in the upper crates.
+      # Scope. PR and push to main: only the low-level crates whose behaviour is
+      # Darwin-only (Seatbelt, Keychain, PTY, session spawn, SSH) — compiling
+      # otto-server, ottod and librdkafka for macOS was ~20 of the job's ~30 min,
+      # and Linux CI already tests those crates. Nightly / manual dispatch runs
+      # the full set to catch macOS-only breakage in upper crates.
       - name: Pick macOS scope
-        if: needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_tests == 'true')
+        if: needs.changes.outputs.daemon == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.mac_tests == 'true')
         env:
           EVENT: ${{ github.event_name }}
         run: |
-          if [ "$EVENT" = pull_request ]; then
+          if [ "$EVENT" = pull_request ] || [ "$EVENT" = push ]; then
             echo "MAC_SCOPE=-p otto-keychain -p otto-pty -p otto-sandbox -p otto-sessions -p otto-ssh --lib --bins" >> "$GITHUB_ENV"
           else
             echo "MAC_SCOPE=-p otto-agent-protocol -p otto-apiclient -p otto-automation -p otto-browser -p otto-containers -p otto-ide -p otto-keychain -p otto-media -p otto-pty -p otto-rooms -p otto-sandbox -p otto-security -p otto-server -p otto-sessions -p otto-ssh -p otto-telemetry-collector -p ottod --features otto-server/test-util --lib --bins --test holder --test ring_allocation --test seatbelt_exec --test agent_messaging --test broadcast_e2e --test folder_trust_overcome --test isolation --test persist_restart --test terminal_latency --test lightpanda --test lightpanda_login --test snips --test profile_lock" >> "$GITHUB_ENV"
           fi
 
       - name: Cache Cargo registry & git checkouts
-        if: needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || (needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true'))
+        if: needs.changes.outputs.daemon == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'push') || (needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true'))
         uses: actions/cache@v6.1.0
         with:
           path: |
@@ -271,7 +284,7 @@ jobs:
 
       - name: Restore cargo + workspace targets
         id: cargo-cache
-        if: needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || (needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true'))
+        if: needs.changes.outputs.daemon == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'push') || (needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true'))
         uses: actions/cache/restore@v6.1.0
         with:
           path: |
@@ -279,21 +292,22 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-daemon-${{ github.event_name == 'pull_request' && 'pr-v2' || 'v2' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-full-${{ runner.os }}-daemon-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && 'pr-v2' || 'v2' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
           restore-keys: |
-            cargo-full-${{ runner.os }}-daemon-${{ github.event_name == 'pull_request' && 'pr-v2' || 'v2' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
-            cargo-full-${{ runner.os }}-daemon-${{ github.event_name == 'pull_request' && 'pr-v2' || 'v2' }}-
+            cargo-full-${{ runner.os }}-daemon-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && 'pr-v2' || 'v2' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-
+            cargo-full-${{ runner.os }}-daemon-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && 'pr-v2' || 'v2' }}-
             cargo-full-${{ runner.os }}-daemon-v2-
 
       - name: Restore cached source mtimes
-        if: needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || (needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true'))
+        if: needs.changes.outputs.daemon == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'push') || (needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true'))
         run: python3 scripts/ci-cargo-cache.py restore
 
       # otto-server links otto-brokers → rdkafka-sys, which builds librdkafka
-      # with CMake and links Homebrew's static openssl@3 archives (zero OpenSSL
-      # C build time on 3-vCPU macOS).
+      # with CMake and links Homebrew's static openssl@3 archives. Only needed
+      # on nightly/manual full-scope runs (PR and push to main stay on the 5
+      # Darwin-only crates and never link librdkafka).
       - name: Ensure cmake & static openssl@3
-        if: github.event_name != 'pull_request' && needs.changes.outputs.daemon == 'true'
+        if: github.event_name != 'pull_request' && github.event_name != 'push' && needs.changes.outputs.daemon == 'true'
         run: |
           command -v cmake || brew install cmake
           openssl_dir="$(brew --prefix openssl@3 2>/dev/null || true)"
@@ -308,7 +322,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: cargo clippy (macOS cfg)
-        if: needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || (needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true'))
+        if: needs.changes.outputs.daemon == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'push') || (needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true'))
         run: >-
           cargo clippy
           $MAC_SCOPE
@@ -326,7 +340,7 @@ jobs:
           fi
 
       - name: Build test binaries (main/nightly)
-        if: github.event_name != 'pull_request' && needs.changes.outputs.daemon == 'true' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.daemon == 'true' && (github.event_name != 'push' || needs.changes.outputs.mac_tests == 'true') && steps.cargo-cache.outputs.cache-hit != 'true'
         run: >-
           cargo nextest run --no-run
           $MAC_SCOPE
@@ -348,7 +362,7 @@ jobs:
 
       - name: Prepare cargo cache manifest
         id: prep-cache
-        if: needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || (needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true')) && steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: needs.changes.outputs.daemon == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'push') || (needs.changes.outputs.mac_tests == 'true' && steps.nx-cache.outputs.cache-hit != 'true')) && steps.cargo-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         run: python3 scripts/ci-cargo-cache.py prepare-save
 
       - name: Save cargo cache
@@ -360,7 +374,7 @@ jobs:
             target/debug/build
             target/debug/deps
             target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-daemon-${{ github.event_name == 'pull_request' && 'pr-v2' || 'v2' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
+          key: cargo-full-${{ runner.os }}-daemon-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && 'pr-v2' || 'v2' }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}-${{ hashFiles('crates/**', 'vendor/**') }}
 
       - name: Prune superseded macOS daemon caches
         if: steps.prep-cache.outputs.dirty == 'true'
@@ -368,7 +382,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
+          if [ "${{ github.event_name }}" = "pull_request" ] || [ "${{ github.event_name }}" = "push" ]; then
             python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-daemon-pr-v2-" --keep 1
           else
             python3 scripts/ci-prune-caches.py --prefix "cargo-full-${{ runner.os }}-daemon-v2-" --keep 1
@@ -376,7 +390,7 @@ jobs:
           fi
 
       - name: cargo nextest
-        if: needs.changes.outputs.daemon == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_tests == 'true')
+        if: needs.changes.outputs.daemon == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.mac_tests == 'true')
         env:
           EVENT: ${{ github.event_name }}
           RUN_DESKTOP_PARALLEL: ${{ github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true' && steps.desktop-nx-cache.outputs.cache-hit == 'true' }}
@@ -527,4 +541,4 @@ jobs:
       - name: Desktop · run tests (main/nightly)
         if: github.event_name != 'pull_request' && needs.changes.outputs.desktop == 'true'
         working-directory: apps/desktop/src-tauri
-        run: cargo test
+        run: cargo test -- --test-threads=2

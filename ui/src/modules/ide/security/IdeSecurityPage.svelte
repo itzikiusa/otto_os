@@ -22,6 +22,7 @@
   import { buildScannedScopeSummary, countActiveSecondaryFilters, engineLabel, filterFindings, groupFindings, summarizeFindings } from './securityViewModel';
   import { clearSnippetCache } from './securitySnippet';
   import { downloadJsonReport, downloadMarkdownReport, downloadSarifReport } from './securityReportExport';
+  import { activeDastPrompt, confirmPassivePrompt, owaspZapPrompt, scheduledActivePrompt } from './securityDastPrompts';
   import SecurityFindingGroup from './SecurityFindingGroup.svelte';
   import SecurityFindingsToolbar from './SecurityFindingsToolbar.svelte';
   import SecurityRoutesPanel from './SecurityRoutesPanel.svelte';
@@ -252,15 +253,8 @@
     const candidate = passiveCandidate;
     if (!candidate) return;
     const scheduled = passiveScheduled;
-    const accepted = await confirmer.ask([
-      `Audit destination ${candidate.url}`,
-      'Default audits are passive: Otto sends one HTTP HEAD request without credentials, cookies, or a request body. Redirects are disabled.',
-      candidate.public ? 'This is a public destination.' : '',
-      scheduled ? 'Also allow scheduled passive audits while the saved run configuration is running.' : '',
-    ].filter(Boolean).join('\n\n'), {
-      title: candidate.public ? 'Confirm public audit target' : 'Confirm audit target',
-      confirmLabel: candidate.public ? 'Confirm public URL' : 'Confirm URL',
-    });
+    const prompt = confirmPassivePrompt(candidate, scheduled);
+    const accepted = await confirmer.ask(prompt.message, { title: prompt.title, confirmLabel: prompt.confirmLabel });
     if (!accepted) return;
     const command: ConfirmPassiveAudit = {
       run_config_id: candidate.run_config_id, url: candidate.url,
@@ -327,17 +321,8 @@
     const config = passive?.candidates.find((candidate) => candidate.run_config_id === offer.run_config_id);
     const runs = overview?.schedule?.cron === offer.cron ? overview.schedule.next_runs.slice(0, 3) : [];
     const until = day(new Date(Date.now() + 30 * 86_400_000).toISOString());
-    const accepted = await confirmer.ask([
-      `Target: ${offer.url}${config ? ` · run configuration “${config.run_config_name}”` : ''} · confirmed ${when(offer.confirmed_at)}`,
-      `Resolves to: ${offer.addresses.join(', ')}`,
-      `How often: on the schedule ${offer.cron} (${offer.timezone})${runs.length ? `, next ${runs.map((run) => when(run, offer.timezone)).join(', ')}` : ''}`,
-      'Checks: Nuclei exposure templates (configs, files, APIs, logs). DoS, fuzzing, intrusive and brute-force templates are excluded. At most 20 requests per second. No external callbacks.',
-      `Runs as you until ${until}.`,
-      'Each run sends test HTTP requests to this target while it is running in Otto. Any change to the target, its addresses or the schedule stops scheduled active checks until you allow them again.',
-    ].join('\n\n'), {
-      title: 'Allow scheduled active checks?',
-      confirmLabel: 'Allow scheduled active checks',
-    });
+    const prompt = scheduledActivePrompt(offer, config?.run_config_name, runs, until, when);
+    const accepted = await confirmer.ask(prompt.message, { title: prompt.title, confirmLabel: prompt.confirmLabel });
     if (!accepted) return;
     await action(async () => {
       await api.put(`${base}/dast/schedule`, offer);
@@ -355,17 +340,30 @@
   async function runActiveDast() {
     const confirmed = passive?.confirmed;
     if (!confirmed || !passiveRunReady) return;
-    const accepted = await confirmer.ask([
-      `Active DAST target: ${confirmed.url}`,
-      'Active checks run Nuclei and send rate-limited test HTTP requests to this target to detect exposures and misconfigurations. Safe development defaults apply (DoS and fuzzing templates are excluded), but active requests still exercise live endpoints.',
-      confirmed.allow_public ? 'This is a public destination. Confirm that you are authorized to send active test requests to it.' : '',
-    ].filter(Boolean).join('\n\n'), {
-      title: 'Run active DAST scan?',
-      confirmLabel: 'Run active scan',
-    });
+    const prompt = activeDastPrompt(confirmed);
+    const accepted = await confirmer.ask(prompt.message, { title: prompt.title, confirmLabel: prompt.confirmLabel });
     if (!accepted) return;
     const body: RunDastRequest = {
       active: true,
+      run_config_id: confirmed.run_config_id,
+      url: confirmed.url,
+      confirmed_at: confirmed.confirmed_at,
+    };
+    await action(async () => {
+      const scan = await api.post<{ id: string }>(`${base}/dast/run`, body);
+      await refresh(scan.id);
+    });
+  }
+
+  async function runOwaspZap() {
+    const confirmed = passive?.confirmed;
+    if (!confirmed || !passiveRunReady) return;
+    const prompt = owaspZapPrompt(confirmed, overview?.zap ?? null);
+    const accepted = await confirmer.ask(prompt.message, { title: prompt.title, confirmLabel: prompt.confirmLabel });
+    if (!accepted) return;
+    const body: RunDastRequest = {
+      active: false,
+      owasp_zap: true,
       run_config_id: confirmed.run_config_id,
       url: confirmed.url,
       confirmed_at: confirmed.confirmed_at,
@@ -550,6 +548,11 @@
         disabled: acting || passiveLoading || !!active,
         action: () => void runActiveDast(),
       });
+      items.push({
+        label: 'Run OWASP ZAP baseline…',
+        disabled: acting || passiveLoading || !!active,
+        action: () => void runOwaspZap(),
+      });
     }
     if (typeof onAudit === 'function') {
       items.push({
@@ -658,12 +661,13 @@
           {acting} active={!!active} {passive} bind:passiveConfig bind:passiveScheduled
           {passiveError} {passiveLoading} {passiveCandidate} {confirmedHere}
           {scheduledActiveOn} {scheduledActiveLine} {editingUrl} {auditTarget}
-          runConfigs={ide.runConfigs} bind:auditUrl {auditError} {when}
+          runConfigs={ide.runConfigs} bind:auditUrl {auditError} zapVersion={overview?.zap ?? null} {when}
           onChangeCheck={changeCheck} onPreviewSchedule={preview} onSaveSettings={saveSettings}
           onRefreshPassive={() => void refreshPassive()} onEditAuditUrl={editAuditUrl}
           onCancelEditAuditUrl={() => { editingUrl = false; auditError = ''; }}
           onSaveAuditUrl={() => void saveAuditUrl()} onAuditConfigChange={(id) => { auditConfig = id; }}
-          onConfirmPassive={() => void confirmPassive()} onRunActiveDast={() => void runActiveDast()}
+          onConfirmPassive={() => void confirmPassive()} onRunPassive={runPassive}
+          onRunActiveDast={() => void runActiveDast()} onRunOwaspZap={() => void runOwaspZap()}
           onRevokePassive={revokePassive} onToggleScheduledActive={(input) => void toggleScheduledActive(input)}
           onEdgeAuditDone={(scanId) => refresh(scanId)}
         />
@@ -681,9 +685,9 @@
       {#if overview?.schedule && !showSettings}
         <p class="sec-muted">Next scan {overview.schedule.next_runs[0] ? when(overview.schedule.next_runs[0], overview.schedule.timezone) : 'unavailable'} · {overview.schedule.timezone}</p>
       {/if}
-      {#if overview?.engine || overview?.opengrep || overview?.gosec || overview?.gitleaks || overview?.govulncheck || overview?.nuclei}
+      {#if overview?.engine || overview?.opengrep || overview?.gosec || overview?.gitleaks || overview?.govulncheck || overview?.nuclei || overview?.zap}
         <div class="sec-engine-list">
-          {#each [['Trivy', overview.engine], ['Opengrep', overview.opengrep], ['gosec', overview.gosec], ['Gitleaks', overview.gitleaks], ['govulncheck', overview.govulncheck], ['Nuclei', overview.nuclei]] as [name, metadata] (name)}
+          {#each [['Trivy', overview.engine], ['Opengrep', overview.opengrep], ['gosec', overview.gosec], ['Gitleaks', overview.gitleaks], ['govulncheck', overview.govulncheck], ['Nuclei', overview.nuclei], ['OWASP ZAP', overview.zap]] as [name, metadata] (name)}
             {#if typeof metadata === 'object' && metadata}
               <span>{name} {metadata.version} · updated {when(metadata.updated_at)}</span>
             {/if}
@@ -712,7 +716,7 @@
             <select value={selected} onchange={(event) => { limit = 100; void refresh(event.currentTarget.value); }}>
               {#each overview.scans as scan (scan.id)}
                 <option value={scan.id}>
-                  {when(scan.created_at)}{scan.trigger === 'scheduled' ? ' · scheduled' : ''}{scan.engines.some((run) => run.name === 'nuclei') ? ' · active' : ''} · {scan.status} · {scan.count} findings
+                  {when(scan.created_at)}{scan.trigger === 'scheduled' ? ' · scheduled' : ''}{scan.engines.some((run) => run.name === 'nuclei') ? ' · active' : ''}{scan.engines.some((run) => run.name === 'owasp-zap') ? ' · OWASP ZAP' : ''} · {scan.status} · {scan.count} findings
                 </option>
               {/each}
             </select>

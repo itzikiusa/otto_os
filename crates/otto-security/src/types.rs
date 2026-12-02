@@ -359,6 +359,8 @@ pub struct ProjectScans {
     pub gitleaks: Option<EngineVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub govulncheck: Option<EngineVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zap: Option<EngineVersion>,
     pub schedule: Option<Schedule>,
     pub baseline: Option<String>,
     #[serde(default)]

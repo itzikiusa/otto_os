@@ -66,10 +66,36 @@ where
     V: Fn(Vec<SocketAddr>) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    run_with_resolver(
+    run_with_routes(
         engine,
         target,
         root,
+        &[],
+        settings,
+        cancel,
+        verify_before_spawn,
+    )
+    .await
+}
+
+pub(crate) async fn run_with_routes<V, Fut>(
+    engine: &Engine,
+    target: &Target,
+    root: &Path,
+    extra_paths: &[String],
+    settings: &ScanSettings,
+    cancel: &CancellationToken,
+    verify_before_spawn: V,
+) -> Result<(EngineRun, Vec<Finding>)>
+where
+    V: Fn(Vec<SocketAddr>) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    run_with_resolver_and_routes(
+        engine,
+        target,
+        root,
+        extra_paths,
         settings,
         cancel,
         verify_before_spawn,
@@ -78,10 +104,41 @@ where
     .await
 }
 
+#[cfg(all(test, target_os = "macos"))]
 async fn run_with_resolver<V, Fut, R, RFut>(
     engine: &Engine,
     target: &Target,
     root: &Path,
+    settings: &ScanSettings,
+    cancel: &CancellationToken,
+    verify_before_spawn: V,
+    resolve: R,
+) -> Result<(EngineRun, Vec<Finding>)>
+where
+    V: Fn(Vec<SocketAddr>) -> Fut,
+    Fut: Future<Output = Result<()>>,
+    R: Fn(String, bool) -> RFut,
+    RFut: Future<Output = std::result::Result<(String, Vec<SocketAddr>), String>>,
+{
+    run_with_resolver_and_routes(
+        engine,
+        target,
+        root,
+        &[],
+        settings,
+        cancel,
+        verify_before_spawn,
+        resolve,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_with_resolver_and_routes<V, Fut, R, RFut>(
+    engine: &Engine,
+    target: &Target,
+    root: &Path,
+    extra_paths: &[String],
     settings: &ScanSettings,
     cancel: &CancellationToken,
     verify_before_spawn: V,
@@ -142,7 +199,41 @@ where
     }
 
     let proxy = PinnedTargetProxy::start(host, port, addrs, cancel.child_token()).await?;
-    let args = nuclei_args(&url, &template_dirs, proxy.port(), settings);
+    let targets_file = if !extra_paths.is_empty() {
+        let origin = format!(
+            "{}://{}{}",
+            url.scheme(),
+            url.host_str().unwrap_or_default(),
+            url.port().map(|p| format!(":{p}")).unwrap_or_default()
+        );
+        let mut urls = vec![url.to_string()];
+        for path in extra_paths.iter().take(20) {
+            if let Ok(full) = Url::parse(&format!("{origin}{path}")) {
+                let s = full.to_string();
+                if !urls.iter().any(|existing| existing == &s) {
+                    urls.push(s);
+                }
+            }
+        }
+        if urls.len() > 1 {
+            let list_path = output.join("targets.txt");
+            tokio::fs::write(&list_path, urls.join("\n"))
+                .await
+                .map_err(io_error)?;
+            Some(list_path)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let args = nuclei_args_with_list(
+        &url,
+        targets_file.as_deref(),
+        &template_dirs,
+        proxy.port(),
+        settings,
+    );
 
     let findings = Arc::new(Mutex::new(Vec::new()));
     let sink = findings.clone();
@@ -333,17 +424,41 @@ async fn allowlisted_template_dirs(templates: &Path) -> Result<Vec<PathBuf>> {
         }
         selected_dirs.push(candidate);
     }
+    // Optionally include safe misconfiguration templates when present in cache.
+    let misconfig = templates.join("http/misconfiguration");
+    if tokio::fs::metadata(&misconfig)
+        .await
+        .is_ok_and(|meta| meta.is_dir())
+        && dir_has_yaml(&misconfig).await
+    {
+        selected_dirs.push(misconfig);
+    }
     Ok(selected_dirs)
 }
 
+#[cfg(test)]
 fn nuclei_args(
     url: &Url,
     template_dirs: &[PathBuf],
     proxy_port: u16,
     settings: &ScanSettings,
 ) -> Vec<String> {
+    nuclei_args_with_list(url, None, template_dirs, proxy_port, settings)
+}
+
+fn nuclei_args_with_list(
+    url: &Url,
+    targets_file: Option<&Path>,
+    template_dirs: &[PathBuf],
+    proxy_port: u16,
+    settings: &ScanSettings,
+) -> Vec<String> {
     let concurrency = u32::from(settings.parallelism).clamp(1, 2) * 4;
-    let mut args = vec!["-u".into(), url.to_string()];
+    let mut args = if let Some(list) = targets_file {
+        vec!["-l".into(), list.to_string_lossy().into_owned()]
+    } else {
+        vec!["-u".into(), url.to_string()]
+    };
     for dir in template_dirs {
         args.extend(["-t".into(), dir.to_string_lossy().into_owned()]);
     }

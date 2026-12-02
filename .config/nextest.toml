@@ -8,10 +8,9 @@ test-threads = 8
 retries = 0
 
 [profile.ci]
-# Match runner vCPUs (4 on ubuntu-latest, 3 on macOS) so process-per-test fan-out
-# never oversubscribes shared VMs; PTY/ClickHouse/timing suites remain bounded
-# by their explicit `test-groups` overrides below.
-test-threads = "num-cpus"
+# Cap CI concurrency to 2 workers across PR and main runs so shared VMs never
+# oversubscribe CPU, SQLite locks, or macOS Seatbelt sandboxes.
+test-threads = 2
 slow-timeout = { period = "30s", terminate-after = 4 }
 
 # The real-collector telemetry gate (#[ignore], nightly perf workflow) starts
@@ -28,9 +27,9 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # that exclusion across processes; temp directories/ephemeral ports alone
 # do not prevent concurrent server startup from exceeding readiness deadlines.
 clickhouse = { max-threads = 1 }
-# PTY/session tests spawn real shells and use short readiness/kill deadlines.
-# Keep their system process pressure bounded across all test binaries.
-processes = { max-threads = 4 }
+# PTY/session/sandbox tests spawn real shells or macOS Seatbelt children and use
+# short readiness/kill deadlines. Keep their system process pressure bounded.
+processes = { max-threads = 2 }
 # Wall-clock gates (otto-server tests/runtime_lag.rs: worst ticker lag under a
 # 20 ms budget). One at a time, and each runs ALONE (`threads-required` in the
 # override below) — on main's CI (d6207941) they shared the 4 vCPUs with three
@@ -80,9 +79,18 @@ filter = '''
 test-group = 'timing'
 threads-required = 'num-test-threads'
 
-# Crates whose tests spawn real shells / PTYs / git children (goal-loop
-# verification commands, agent-run session drives, the structured runtime's
-# fake agent).
+# Crates whose tests spawn real shells / PTYs / git children / macOS Seatbelt
+# sandboxes (goal-loop verification commands, agent-run session drives, the
+# structured runtime's fake agent, IDE security DAST fixtures).
 [[profile.default.overrides]]
-filter = 'package(otto-pty) | package(otto-sessions) | package(otto-sandbox) | package(otto-automation) | package(otto-agent-run) | package(otto-agent-protocol)'
+filter = '''
+package(otto-pty)
+| package(otto-sessions)
+| package(otto-sandbox)
+| package(otto-automation)
+| package(otto-agent-run)
+| package(otto-agent-protocol)
+| (package(otto-ide) & test(/^http::security_active::/))
+| (package(otto-ide) & test(/^http::security_dast::/))
+'''
 test-group = 'processes'

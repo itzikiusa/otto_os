@@ -7,6 +7,7 @@
     ProjectPassiveAudit,
     ScanSettings,
     SecurityCheck,
+    SecurityEngineVersion,
     SecuritySchedule,
   } from '../../../lib/api/types';
   import { repoDisplayName } from './securityViewModel';
@@ -42,6 +43,7 @@
     runConfigs: readonly RunConfigLite[];
     auditUrl: string;
     auditError: string;
+    zapVersion: SecurityEngineVersion | null;
     when: (date: string, timeZone?: string) => string;
     onChangeCheck: (check: SecurityCheck, checked: boolean) => void;
     onPreviewSchedule: () => void;
@@ -52,7 +54,9 @@
     onSaveAuditUrl: () => void;
     onAuditConfigChange: (id: string) => void;
     onConfirmPassive: () => void;
+    onRunPassive: () => void;
     onRunActiveDast: () => void;
+    onRunOwaspZap: () => void;
     onRevokePassive: () => void;
     onToggleScheduledActive: (input: HTMLInputElement) => void;
     onEdgeAuditDone: (scanId: string) => Promise<void>;
@@ -83,6 +87,7 @@
     runConfigs,
     auditUrl = $bindable(),
     auditError,
+    zapVersion,
     when,
     onChangeCheck,
     onPreviewSchedule,
@@ -93,7 +98,9 @@
     onSaveAuditUrl,
     onAuditConfigChange,
     onConfirmPassive,
+    onRunPassive,
     onRunActiveDast,
+    onRunOwaspZap,
     onRevokePassive,
     onToggleScheduledActive,
     onEdgeAuditDone,
@@ -290,7 +297,15 @@
     </summary>
     <section class="sec-settings-body" aria-label="HTTP audit and DAST">
       <h2>HTTP audit &amp; DAST</h2>
-      <p class="sec-muted">Checks the running app’s security headers and cookies with one request. Code and dependency scans don’t need this.</p>
+      <p class="sec-muted">Audits a running service against your confirmed URL and statically discovered API routes. Code and dependency scans don’t need this.</p>
+      <ul class="sec-dast-engines" aria-label="Available DAST engines">
+        <li><strong>Passive HTTP &amp; API audit</strong> — OWASP headers, CORS, cookies, version banners, and unauthenticated protected-route checks over discovered routes.</li>
+        <li><strong>Nuclei</strong> — Auto-downloaded safe exposure &amp; misconfiguration templates (DoS, fuzzing, intrusive, and brute-force excluded).</li>
+        <li>
+          <strong>OWASP ZAP Baseline / Safe API</strong> — Non-destructive passive &amp; OpenAPI baseline audit
+          ({zapVersion ? `ready via ${zapVersion.version}` : 'start Docker or install ZAP.app to enable'}).
+        </li>
+      </ul>
       {#if !passiveLoading && passiveError}
         <LoadState what="audit targets" variant="compact" error={passiveError} empty onretry={onRefreshPassive} />
       {:else if passiveLoading || !passive}
@@ -332,8 +347,14 @@
             {confirmedHere ? 'Update confirmation' : 'Review and confirm'}
           </button>
           {#if confirmedHere}
+            <button type="button" class="btn small ghost" onclick={onRunPassive} disabled={acting || passiveLoading || active}>
+              Run passive audit
+            </button>
             <button type="button" class="btn small ghost" onclick={onRunActiveDast} disabled={acting || passiveLoading || active}>
               Run active scan (Nuclei)…
+            </button>
+            <button type="button" class="btn small ghost" onclick={onRunOwaspZap} disabled={acting || passiveLoading || active}>
+              Run OWASP ZAP baseline…
             </button>
             <button type="button" class="btn small ghost" onclick={onRevokePassive} disabled={acting}>
               Revoke confirmation
@@ -373,7 +394,7 @@
         {:else}
           <p class="sec-muted">Add a run configuration that starts the app, then give its URL here.</p>
         {/if}
-        <p class="sec-muted">Active scanning (Nuclei) runs only when you start it: Run active scan, here or under ⋯, once the URL is confirmed and the app is running.</p>
+        <p class="sec-muted">Save and confirm the URL above while the run configuration is running to enable Passive HTTP &amp; API audit, Nuclei, and OWASP ZAP Baseline.</p>
       {/if}
     </section>
   </details>
@@ -407,9 +428,19 @@
   .sec-settings-body {
     display: grid;
     gap: var(--sp-5);
-    padding: 0 var(--sp-5) var(--sp-5);
+    padding: var(--sp-5) var(--sp-5) var(--sp-6);
     border-block-start: 1px solid var(--border);
-    padding-block-start: var(--sp-5);
+  }
+  .sec-dast-engines {
+    margin: 0;
+    padding-inline-start: var(--sp-5);
+    display: grid;
+    gap: var(--sp-2);
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .sec-dast-engines strong {
+    color: var(--text);
   }
   .sec-settings-body h2 {
     margin: 0;

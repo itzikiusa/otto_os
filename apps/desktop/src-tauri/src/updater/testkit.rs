@@ -371,8 +371,10 @@ impl Kit {
         // the search list, even with --keychain. On CI only (an ephemeral
         // runner), retry with the temp keychain added to it, then restore
         // the exact previous list. A developer's Mac is never touched.
+        let err = stderr(&out);
         if !out.status.success()
-            && stderr(&out).contains("no identity found")
+            && (err.contains("no identity found")
+                || err.contains("could not be found in the keychain"))
             && std::env::var_os("GITHUB_ACTIONS").is_some()
         {
             let _one = SEARCH_LIST.lock().unwrap_or_else(|p| p.into_inner());

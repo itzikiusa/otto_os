@@ -1,7 +1,7 @@
 ---
 description: Use when creating or editing a 3D SCENE for an Otto Product story from an agent session — the Design tab's `scene3d` format (a `scene.json` file the arena's three.js viewport renders and the inspector round-trips) — or when asked for a game-level blockout, a product shot, a kiosk/booth/room layout, a 3D concept for a story. Covers the exact `otto-scene3d` v1 schema with a full example, blockout conventions (metres, y-up, floor at y=0), lighting recipes, naming/grouping rules, the validation limits, how GLB models are referenced (attachment_id, never a URL), and when to prefer the Blender MCP tools / the server-side Blender render+script export instead of editing the file.
 category: development
-version: 1
+version: 2
 ---
 
 # Otto Design — 3D scenes (`scene3d`) — in-place agent
@@ -146,10 +146,15 @@ primitives cannot do — real meshes, materials/UVs, a photoreal render:
 
 - **Blender MCP tools present** in your session (an MCP server named *Blender*,
   tools like `execute_blender_code`, `get_scene_info`, `import/export`)? Prefer
-  them for modelling/rendering work: build the scene there, **export a `.glb`**,
-  have it uploaded as an attachment, and reference it from `scene.json` as a
-  `gltf` object so the arena keeps a live, editable view. Keep `scene.json` the
-  source of truth for layout; the GLB is an asset inside it.
+  them for modelling/rendering work: follow the embedded **`blender-core`** skill
+  and the 27 specialized `blender-*` workflow skills staged in `./skills/blender-*/`
+  and `./.claude/skills/blender-*/` (modeling, UVs, PBR materials, texturing,
+  baking, Geometry Nodes, rigging, animation, lighting, rendering, export, and QA;
+  also installable globally from **Skills Lab → Bundled** under `design`). Build
+  the scene there, **export a `.glb`**, have it uploaded as an attachment, and
+  reference it from `scene.json` as a `gltf` object so the arena keeps a live,
+  editable view. Keep `scene.json` the source of truth for layout; the GLB is an
+  asset inside it.
 - **No MCP** (the usual case): edit `scene.json`. Otto can then, on the user's
   request, **generate a Blender script from the validated file** (the server does
   this — `…/design/{aid}/blender-script` download, or `…/blender-render` when a

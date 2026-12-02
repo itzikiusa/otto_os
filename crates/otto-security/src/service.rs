@@ -232,6 +232,11 @@ impl SecurityScans {
         status.gosec = self.gosec.status().await;
         status.gitleaks = self.gitleaks.status().await;
         status.govulncheck = crate::extra_scanners::govulncheck_status(&self.toolchains).await;
+        status.zap = if self.extra_scanners_enabled.load(Ordering::Relaxed) {
+            crate::zap::status().await
+        } else {
+            None
+        };
         let live_guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
         for scan in &mut status.scans {
             if matches!(scan.status, ScanStatus::Queued | ScanStatus::Running) {
@@ -276,6 +281,105 @@ impl SecurityScans {
         } else {
             crate::passive::run(target, root, cancel).await
         }
+    }
+
+    /// Runs the confirmed route-aware DAST suite:
+    /// - Passive OWASP HTTP & API audit (default when `!active && !owasp_zap`),
+    /// - Nuclei safe exposures/misconfigurations (`active == true`),
+    /// - OWASP ZAP Baseline / Safe OpenAPI passive scan (`owasp_zap == true`).
+    ///
+    /// Discovers static routes across `project_roots` to feed concrete paths /
+    /// synthesized OpenAPI 3.0.3 specs into the selected DAST engine(s).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_dast_suite<V, Fut>(
+        &self,
+        target: &crate::passive::Target,
+        root: &Path,
+        project_roots: &[PathBuf],
+        project_name: &str,
+        settings: &ScanSettings,
+        active: bool,
+        owasp_zap: bool,
+        cancel: &CancellationToken,
+        verify_before_spawn: V,
+    ) -> Result<(Vec<EngineRun>, Vec<Finding>)>
+    where
+        V: Fn(Vec<std::net::SocketAddr>) -> Fut + Clone,
+        Fut: Future<Output = Result<()>>,
+    {
+        let roots_owned: Vec<PathBuf> = if project_roots.is_empty() {
+            vec![root.to_path_buf()]
+        } else {
+            project_roots.to_vec()
+        };
+        let settings_owned = settings.clone();
+        let name_owned = project_name.to_owned();
+        let routes_report = tokio::task::spawn_blocking(move || {
+            crate::routes_discovery::discover_routes(&roots_owned, &name_owned, &settings_owned)
+        })
+        .await
+        .ok();
+
+        if !active && !owasp_zap {
+            let safe_routes = routes_report
+                .as_ref()
+                .map(|r| crate::routes_discovery::safe_audit_paths(r, 15))
+                .unwrap_or_default();
+            let (run, findings) =
+                crate::passive::run_with_routes(target, root, &safe_routes, cancel).await?;
+            return Ok((vec![run], findings));
+        }
+
+        let mut runs = Vec::new();
+        let mut findings = Vec::new();
+
+        if active {
+            let extra_paths: Vec<String> = routes_report
+                .as_ref()
+                .map(|r| {
+                    crate::routes_discovery::safe_audit_paths(r, 20)
+                        .into_iter()
+                        .map(|ep| ep.path.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (run, mut extra) = crate::dast::run_with_routes(
+                &self.dast,
+                target,
+                root,
+                &extra_paths,
+                settings,
+                cancel,
+                verify_before_spawn.clone(),
+            )
+            .await?;
+            runs.push(run);
+            findings.append(&mut extra);
+        }
+
+        if owasp_zap {
+            let spec = routes_report.as_ref().map(|r| &r.openapi_spec);
+            let (run, mut extra) = crate::zap::run(
+                &self.toolchains,
+                target,
+                root,
+                spec,
+                settings,
+                cancel,
+                verify_before_spawn,
+            )
+            .await?;
+            runs.push(run);
+            findings.append(&mut extra);
+        }
+
+        findings.sort_unstable_by(|a, b| {
+            a.severity
+                .cmp(&b.severity)
+                .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+        });
+        findings.dedup_by(|a, b| a.fingerprint == b.fingerprint);
+        Ok((runs, findings))
     }
 
     pub async fn configure(

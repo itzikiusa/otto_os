@@ -127,6 +127,7 @@ export interface ProjectScans {
   gosec?: SecurityEngineVersion | null;
   gitleaks?: SecurityEngineVersion | null;
   govulncheck?: SecurityEngineVersion | null;
+  zap?: SecurityEngineVersion | null;
   schedule: SecuritySchedule | null;
   baseline: string | null;
   roots?: string[];
@@ -245,12 +246,21 @@ export type ConfirmPassiveAudit = Omit<PassiveAuditTarget, 'confirmed_at'>;
 export type RunDastRequest =
   | {
       active: true;
+      owasp_zap?: boolean;
       run_config_id: string;
       url: string;
       confirmed_at: string;
     }
   | {
       active?: false;
+      owasp_zap: true;
+      run_config_id: string;
+      url: string;
+      confirmed_at: string;
+    }
+  | {
+      active?: false;
+      owasp_zap?: false;
       run_config_id?: string;
       url?: string;
       confirmed_at?: string;

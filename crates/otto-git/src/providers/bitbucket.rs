@@ -379,11 +379,20 @@ impl Bitbucket {
     /// past the first page used to be dropped, so a failing build there read
     /// as green.
     pub async fn fetch_ci_status(&self, r: &RemoteRef, number: u64) -> CiStatus {
+        self.fetch_ci_status_with_cache(r, number, false).await
+    }
+
+    async fn fetch_ci_status_with_cache(
+        &self,
+        r: &RemoteRef,
+        number: u64,
+        cached: bool,
+    ) -> CiStatus {
         let path = format!(
             "{}?pagelen=100",
             Self::pr_path(r, &format!("/{number}/statuses"))
         );
-        let items = match self.paginate_values_with(&path, false).await {
+        let items = match self.paginate_values_with(&path, cached).await {
             Ok(v) => v,
             Err(_) => return CiStatus::none(),
         };
@@ -867,7 +876,7 @@ impl super::GitProvider for Bitbucket {
             self.get_json_cached(&pr_path),
             self.paginate_values(&comments_path),
             self.me(),
-            self.fetch_ci_status(r, number),
+            self.fetch_ci_status_with_cache(r, number, true),
             self.merge_rules(r),
             self.pr_tasks(r, number),
         );
