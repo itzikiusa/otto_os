@@ -230,6 +230,7 @@ debug = false
 [profile.release]
 opt-level = 0
 lto = false
+codegen-units = 256
 # Keep the symbol table (a few MB): ottod's panic hook force-captures a
 # backtrace, and a fully stripped binary symbolizes every frame to a bare
 # address — useless without the ASLR slide. DWARF debuginfo still goes.

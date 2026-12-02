@@ -87,17 +87,15 @@ jobs:
           echo "::error::timed out waiting for CI on $SHA"
           exit 1
 
-  # Runs in parallel with ci-gate (zero secrets, publishes nothing); `sign`
-  # gates on BOTH `ci-gate` and `build`, so nothing is ever signed or released
-  # unless CI on main succeeded.
-  build:
-    name: Build Otto.app (arm64, unsigned)
+  # Runs in parallel with ci-gate and build-app (zero secrets, publishes nothing);
+  # `sign` gates on BOTH `ci-gate` and `build`, so nothing is ever signed or
+  # released unless CI on main succeeded.
+  build-ottod:
+    name: Build ottod (arm64, release)
     runs-on: macos-latest # Apple Silicon
-    timeout-minutes: 120
+    timeout-minutes: 60
     permissions:
       contents: read
-    outputs:
-      version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,14 +110,6 @@ jobs:
 
       - name: Release config is not the TEST one
         run: python3 packaging/release-manifest.py check-release-config
-
-      - name: Tag matches the version files
-        id: ver
-        run: echo "version=$(python3 packaging/release-manifest.py check-version "$TAG")" >> "$GITHUB_OUTPUT"
-
-      # A candidate needs its own "#### X.Y.Z-rc.N" part (docs/RELEASE.md).
-      - name: Release notes exist
-        run: python3 packaging/release-manifest.py notes "${{ steps.ver.outputs.version }}" > /dev/null
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
@@ -160,11 +150,54 @@ jobs:
             exit 1
           fi
 
-      - name: Stage sidecar (target-triple name)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: otto-ottod-release
+          path: target/release/ottod
+          retention-days: 1
+
+  # Runs in parallel with build-ottod so the Tauri compile is 100% hidden behind
+  # ottod. Bundles Otto.app with a temporary placeholder sidecar, removes the
+  # placeholder, and hands the app skeleton to `build` to drop in the real ottod.
+  build-app:
+    name: Build desktop shell (Tauri, arm64)
+    runs-on: macos-latest # Apple Silicon
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/marketing/
+            !/docs/reviews/
+            !/docs/testing/room-games/
+
+      - name: Release config is not the TEST one
+        run: python3 packaging/release-manifest.py check-release-config
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+        with:
+          toolchain: 1.99.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26.13.0
+
+      - name: Build UI
+        run: cd ui && npm ci && npm run build
+
+      - name: Stage placeholder sidecar for Tauri bundle layout
         run: |
           triple=$(rustc -vV | sed -n 's/host: //p')
           mkdir -p apps/desktop/src-tauri/binaries
-          cp target/release/ottod "apps/desktop/src-tauri/binaries/ottod-${triple}"
+          printf '#!/bin/sh\nexit 1\n' > "apps/desktop/src-tauri/binaries/ottod-${triple}"
+          chmod +x "apps/desktop/src-tauri/binaries/ottod-${triple}"
 
       # App only: the sign job signs it and makes the DMG from the signed app.
       - name: Build desktop app (Tauri)
@@ -176,10 +209,69 @@ jobs:
         run: |
           npm ci --ignore-scripts --prefix ../../../packaging/signer
           ../../../packaging/signer/node_modules/.bin/tauri build --bundles app
+          rm -f target/release/bundle/macos/Otto.app/Contents/MacOS/ottod
+
+      - name: Pack app skeleton
+        run: tar -czf "$RUNNER_TEMP/otto-app-skeleton.tar.gz" -C apps/desktop/src-tauri/target/release/bundle/macos Otto.app
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: otto-app-skeleton
+          path: ${{ runner.temp }}/otto-app-skeleton.tar.gz
+          retention-days: 1
+
+  build:
+    name: Build Otto.app (arm64, unsigned)
+    needs: [build-ottod, build-app]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /CHANGELOG.md
+            /packaging/
+            /crates/ottod/Cargo.toml
+            /apps/desktop/src-tauri/Cargo.toml
+            /apps/desktop/src-tauri/tauri.conf.json
+            /apps/desktop/src-tauri/release-identity.json
+
+      - name: Release config is not the TEST one
+        run: python3 packaging/release-manifest.py check-release-config
+
+      - name: Tag matches the version files
+        id: ver
+        run: echo "version=$(python3 packaging/release-manifest.py check-version "$TAG")" >> "$GITHUB_OUTPUT"
+
+      # A candidate needs its own "#### X.Y.Z-rc.N" part (docs/RELEASE.md).
+      - name: Release notes exist
+        run: python3 packaging/release-manifest.py notes "${{ steps.ver.outputs.version }}" > /dev/null
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: otto-ottod-release
+          path: ${{ runner.temp }}/ottod
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: otto-app-skeleton
+          path: ${{ runner.temp }}/skeleton
 
       # A tarball keeps the bundle's modes and symlinks through the artifact store.
-      - name: Pack the unsigned app
-        run: tar -czf "$RUNNER_TEMP/otto-unsigned.tar.gz" -C apps/desktop/src-tauri/target/release/bundle/macos Otto.app
+      - name: Assemble and pack the unsigned app
+        run: |
+          mkdir -p "$RUNNER_TEMP/stage"
+          tar -xzf "$RUNNER_TEMP/skeleton/otto-app-skeleton.tar.gz" -C "$RUNNER_TEMP/stage"
+          install -m 0755 "$RUNNER_TEMP/ottod/ottod" "$RUNNER_TEMP/stage/Otto.app/Contents/MacOS/ottod"
+          file "$RUNNER_TEMP/stage/Otto.app/Contents/MacOS/ottod" | grep -q "Mach-O 64-bit"
+          tar -czf "$RUNNER_TEMP/otto-unsigned.tar.gz" -C "$RUNNER_TEMP/stage" Otto.app
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
