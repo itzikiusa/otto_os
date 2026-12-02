@@ -482,7 +482,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     base_dest = Path(args.path)
-    for artifact in matched:
+
+    def _run_one(artifact: dict[str, Any]) -> None:
         dest = base_dest if args.name is not None else base_dest / artifact["name"]
         download_single_artifact(
             artifact,
@@ -495,6 +496,16 @@ def main(argv: list[str] | None = None) -> int:
             speed_limit=args.speed_limit,
             max_time=args.max_time,
         )
+
+    if len(matched) == 1:
+        _run_one(matched[0])
+    else:
+        with ThreadPoolExecutor(
+            max_workers=min(len(matched), 16)
+        ) as pool:
+            futs = [pool.submit(_run_one, artifact) for artifact in matched]
+            for fut in as_completed(futs):
+                fut.result()
     return 0
 
 
