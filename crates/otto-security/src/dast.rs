@@ -104,7 +104,7 @@ where
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 async fn run_with_resolver<V, Fut, R, RFut>(
     engine: &Engine,
     target: &Target,
