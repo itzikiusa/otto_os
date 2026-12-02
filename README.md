@@ -7,7 +7,7 @@ multi-agent code review, Jira/Confluence product workflows, SSH/database
 connections, an HTTP API client, real token-usage tracking, and Slack/Telegram
 bridges so an agent can work a ticket from a chat thread.
 
-**Version 0.7.1-rc.5** · macOS (Apple Silicon; Intel from source) · actively developed, so
+**Version 0.7.1** · macOS (Apple Silicon; Intel from source) · actively developed, so
 expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 🎬 **[Watch the product tour](https://github.com/itzikiusa/otto_os/releases/download/walkthroughs/otto-tour-20261128.mp4)**
@@ -15,7 +15,7 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 ## Latest release
 
-**0.7.1-rc.5** (pre-release) — download it from
+**0.7.1** — download it from
 [Releases](https://github.com/itzikiusa/otto_os/releases). What changed in this
 and every earlier version: **[CHANGELOG.md](./CHANGELOG.md)**.
 
@@ -51,7 +51,9 @@ and every earlier version: **[CHANGELOG.md](./CHANGELOG.md)**.
     `_close`). See `docs/features/threads-structured-runtime.md`.
   - **Inbox & project rail:** `Pinned` threads, `Active` ("needs you" / running)
     threads, `Projects` grouped by workspace/repo with `delegated_by` sub-worker
-    nesting and branch chips, and `History`.
+    nesting and branch chips, live sidebar updates on stop/close/delete,
+    scroll-position restoration across module switches, live sub-thread &
+    workflow concurrency limits (**Settings ▸ Threads**), and `History`.
   - **Multi-session Split & Grid:** watch and drive 1, 2 (`Split`), or up to 4
     (`Grid`) live agent conversations at once, with an on-demand **Terminal**
     drawer attached to the same underlying PTY.
@@ -107,6 +109,23 @@ and every earlier version: **[CHANGELOG.md](./CHANGELOG.md)**.
   run configurations (CMake/CTest, Meson, Make, Unreal, Go, Cargo, Zig, .NET, Maven/Gradle, pytest, npm/Vitest/Jest/Playwright/Karma) with live output and test trees, a DAP debugger with
   breakpoints, watches, variable editing, PID/core attach, and an agent dock that proposes diffs
   you apply or undo. See `docs/features/ide.md`.
+- **IDE Security & DAST** — whole-project, multi-repo security scanning built
+  into the IDE (`#/ide/security`) with **automatic scanner downloads** into
+  Otto's managed toolchains directory:
+  - **SAST, dependencies, secrets & misconfiguration:** **Trivy**, **Opengrep**
+    (`p/default`, `p/owasp-top-ten`, `p/golang`), **gosec** (Go AST), **gitleaks**
+    (secrets & git history), and **govulncheck** (call-graph reachability), with
+    category filter pills, multi-repo grouping (**Issue / Repository / CVE / CWE
+    / Package**), smart runtime-version mitigation, and on-demand code snippets.
+  - **API Route & OpenAPI 3.0.3 discovery:** statically discovers HTTP endpoints
+    across one or multiple project repositories (Go Fiber/Gin/Chi/Echo/`net/http`,
+    Express/Fastify/Hono, Rust Axum/Actix, Java Spring/JAX-RS, and existing
+    OpenAPI/Swagger specs) and synthesizes a downloadable OpenAPI 3.0.3 spec.
+  - **Passive & opt-in active DAST + Edge posture:** header/cookie checks,
+    opt-in **Nuclei**, **ffuf**, and **sqlmap** scans against confirmed targets,
+    read-only **Cloudflare Edge / WAF** posture audits (Keychain-only tokens),
+    SARIF / **Markdown** / **JSON** report exports, and 1-click **AI Audit**.
+    See [`docs/features/security-scans.md`](./docs/features/security-scans.md).
 - **Git & Pull Requests** — a GitKraken-style **commit graph** with a WIP row +
   staging panel, per-file diffs, folder-level stage/discard, an interactive
   **conflict resolver** (A/B line picking with live output) that covers merge,
@@ -115,7 +134,8 @@ and every earlier version: **[CHANGELOG.md](./CHANGELOG.md)**.
   tree blocking a pull or branch switch offers a one-click
   **stash → pull/switch → restore** instead of a raw git error — check out any
   branch from the graph (Pull is a separate, explicit action),
-  **worktrees & submodules** as first-class tabs, auto-fetch, and a **Focus tab** (your PRs across repos +
+  **worktrees & submodules** as first-class tabs (with safe one-click worktree
+  removal from the Git panel, sidebar, and branch menus), auto-fetch, and a **Focus tab** (your PRs across repos +
   your Jira work). **Create PRs** (draft toggle, reviewers at creation) with an
   **agent-drafted title + description** (it reads your branch diff — watch
   the drafting agent live inside the PR dialog), pushing the branch
@@ -399,8 +419,9 @@ Otto is a Tauri 2 desktop app with a Rust backend daemon and a Svelte 5 frontend
   library), `otto-context`, `otto-rbac`, `otto-netguard` (SSRF guard),
   `otto-sandbox` (macOS Seatbelt confinement for spawned agent/shell sessions),
   `otto-keychain` (macOS Keychain secret storage), `otto-canvas` (Canvas
-  scenes), `otto-mcp` (MCP control plane + governance), `otto-workflows`,
-  `otto-server` (routes), `ottod` (binary).
+  scenes), `otto-ide` (multi-language IDE), `otto-security` (SAST, DAST,
+  OpenAPI route discovery, and Edge posture), `otto-mcp` (MCP control plane +
+  governance), `otto-workflows`, `otto-server` (routes), `ottod` (binary).
 
 ## Download (prebuilt DMG)
 
@@ -455,8 +476,9 @@ The DMG does not bundle the in-app walkthrough videos; they stream from the
   all of them.
 - **Optional tools install on demand from inside the app** — ClickHouse
   (Usage & cost), Lightpanda (JS-rendered Browser pages), the `aws` CLI v2
-  (AWS console) and `kubectl` / `k9s` (Kubernetes console). None are needed to
-  build or to launch Otto.
+  (AWS console), `kubectl` / `k9s` (Kubernetes console), and IDE security
+  scanners (`trivy`, `opengrep`, `gosec`, `gitleaks`, `govulncheck`, `nuclei`,
+  `ffuf`, `sqlmap`). None are needed to build or to launch Otto.
 
 ## Build from source
 
