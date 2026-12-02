@@ -416,12 +416,13 @@ impl AgentRuntime {
                 c.access_mode.as_str()
             )));
         }
+        let cap = self.inner.host.max_linked_open().await;
         let open = self.group(&c).await?.len();
-        if open + n > MAX_LINKED_OPEN + 1 {
-            let room = (MAX_LINKED_OPEN + 1).saturating_sub(open);
+        if open + n > cap + 1 {
+            let room = (cap + 1).saturating_sub(open);
             return Err(Error::Conflict(format!(
-                "this thread already has {} open threads beside it (at most {MAX_LINKED_OPEN}); \
-                 there is room for {room} more — close one before asking another agent",
+                "this thread already has {} open threads beside it (at most {cap}); \
+                 there is room for {room} more — close one or raise the limit in Settings → Threads",
                 open.saturating_sub(1)
             )));
         }
@@ -671,11 +672,13 @@ impl AgentRuntime {
         };
         // A reply to an agent is an agent-to-agent message: past the group's
         // cap it is held in the queue (kept, not sent) until the person sends it.
-        let error = self
-            .admit_agent_prompt(&parent_row)
-            .await
-            .err()
-            .map(|_| loop_guard::PAUSED_QUEUED.to_string());
+        let error = match self.admit_agent_prompt(&parent_row).await {
+            Ok(()) => None,
+            Err(_) => {
+                let limit = self.inner.host.max_agent_hops().await;
+                Some(loop_guard::paused_queued(limit))
+            }
+        };
         let kick = {
             let mut st = live.lock();
             if st.session.status == RuntimeSessionStatus::Closed {

@@ -166,25 +166,42 @@ export class RuntimeViews {
   itemError = $state<Record<string, string>>({});
 
   private views = new Map<string, View>();
-  /** LRU cache of recently closed views: retains projection + scrollTop while
+  /** LRU cache of recently closed views: retains projection + scroll state while
    *  timers/pollers are stopped; oldest entries beyond MAX_CACHED_PROJECTIONS are evicted. */
-  private parked = new Map<string, { projection: RuntimeProjection; scrollTop: number | null }>();
+  private parked = new Map<string, { projection: RuntimeProjection; scrollTop: number | null; atBottom: boolean }>();
   private scrollTops = new Map<string, number>();
+  private scrollAtBottom = new Map<string, boolean>();
   private inFlightItems = new Map<string, Promise<TurnItem | null>>();
   private stopLive: (() => void) | null = null;
   private activeProbe: ((id: string) => boolean) | null = null;
 
-  /** Record the latest scroll offset of a thread's timeline for instant restore. */
-  saveScroll(id: string, top: number): void {
+  /** Record the latest scroll offset (and whether the reader was pinned to the
+   *  bottom) of a thread's timeline for instant restore across page switches. */
+  saveScroll(id: string, top: number, atBottom?: boolean): void {
     const clamped = Math.max(0, Math.round(top));
     this.scrollTops.set(id, clamped);
+    if (atBottom !== undefined) this.scrollAtBottom.set(id, atBottom);
     const cached = this.parked.get(id);
-    if (cached) cached.scrollTop = clamped;
+    if (cached) {
+      cached.scrollTop = clamped;
+      if (atBottom !== undefined) cached.atBottom = atBottom;
+    }
   }
 
   /** Saved scroll offset for `id`, or null if never recorded / evicted. */
   getSavedScroll(id: string): number | null {
     return this.parked.get(id)?.scrollTop ?? this.scrollTops.get(id) ?? null;
+  }
+
+  /** Saved scroll offset + bottom-pin flag for `id`, or null if never recorded / evicted. */
+  getSavedScrollState(id: string): { scrollTop: number; atBottom: boolean } | null {
+    const cached = this.parked.get(id);
+    if (cached && cached.scrollTop !== null) {
+      return { scrollTop: cached.scrollTop, atBottom: cached.atBottom };
+    }
+    const top = this.scrollTops.get(id);
+    if (top === undefined) return null;
+    return { scrollTop: top, atBottom: this.scrollAtBottom.get(id) ?? false };
   }
 
   /** Number of parked projections currently held in the LRU cache (tests/diagnostics). */
@@ -196,6 +213,7 @@ export class RuntimeViews {
   evict(id: string): void {
     this.parked.delete(id);
     this.scrollTops.delete(id);
+    this.scrollAtBottom.delete(id);
     if (!this.views.has(id)) delete this.projections[id];
   }
 
@@ -266,7 +284,11 @@ export class RuntimeViews {
       const proj = this.projections[id];
       if (proj && !runtimeThreads.removed(id) && !this.unavailable[id]) {
         this.parked.delete(id);
-        this.parked.set(id, { projection: proj, scrollTop: this.scrollTops.get(id) ?? null });
+        this.parked.set(id, {
+          projection: proj,
+          scrollTop: this.scrollTops.get(id) ?? null,
+          atBottom: this.scrollAtBottom.get(id) ?? true,
+        });
         while (this.parked.size > MAX_CACHED_PROJECTIONS) {
           const oldest = this.parked.keys().next().value;
           if (!oldest) break;
@@ -274,11 +296,13 @@ export class RuntimeViews {
           if (!this.views.has(oldest)) {
             delete this.projections[oldest];
             this.scrollTops.delete(oldest);
+            this.scrollAtBottom.delete(oldest);
           }
         }
       } else {
         this.parked.delete(id);
         this.scrollTops.delete(id);
+        this.scrollAtBottom.delete(id);
         delete this.projections[id];
       }
       if (this.loadError[id]) {

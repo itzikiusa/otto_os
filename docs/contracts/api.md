@@ -142,7 +142,7 @@ connection library unusable for every non-root account.)
 | 56b | GET /api/v1/repos/{id}/prs/{number}/checks | ws viewer | — | `PrChecksResp {ci: CiStatus, checks: PrCheck[] {name, state, url?, started_at?, completed_at?}}` |
 | 56c | GET /api/v1/repos/{id}/prs/{number}/readiness | ws viewer | — | `PrReadiness {ci_status, approvals, mergeable, conflicts, review?, unpushed, branch_freshness}` — PR-keyed twin of `/reviews/{id}/merge-readiness`; `unpushed`/`branch_freshness` computed from the local checkout when the source branch exists locally |
 | 57 | GET /api/v1/settings | root | — | `{ "<key>": <value_json>, ... }` |
-| 58 | PUT /api/v1/settings | root | same shape | same shape. `trusted_client_ip_header` (string): which forwarded-client header the Host guard trusts for a loopback request that named a non-loopback DNS host (a tunnel on this Mac) — e.g. `"CF-Connecting-IP"` trusts it for every allowed tunnel host; `""`/`"none"` trusts none; **unset** = `CF-Connecting-IP` only for the `share_base_url` host and never when that host is a Tailscale Funnel `*.ts.net` name. Comma lists use the last entry. The workflow engine's keys are range-checked (**400** otherwise; `null` clears): `wf_step_runner` `"threads"\|"pty"`, `wf_max_parallel_steps` 1–8 (default 4), `workflow_thread_retention_success_hours` / `workflow_thread_retention_failed_hours` 0–8760 (defaults 24 / 168). |
+| 58 | PUT /api/v1/settings | root | same shape | same shape. `trusted_client_ip_header` (string): which forwarded-client header the Host guard trusts for a loopback request that named a non-loopback DNS host (a tunnel on this Mac) — e.g. `"CF-Connecting-IP"` trusts it for every allowed tunnel host; `""`/`"none"` trusts none; **unset** = `CF-Connecting-IP` only for the `share_base_url` host and never when that host is a Tailscale Funnel `*.ts.net` name. Comma lists use the last entry. The workflow & thread concurrency keys are range-checked (**400** otherwise; `null` clears): `wf_step_runner` `"threads"\|"pty"`, `wf_max_parallel_steps` 1–100 (default 4), `thread_max_linked_open` 1–100 (default 20, shared by interactive thread groups and workflow step sub-threads), `thread_max_agent_hops` 0–10000 (default 200; 0 = unlimited), `workflow_thread_retention_success_hours` / `workflow_thread_retention_failed_hours` 0–8760 (defaults 24 / 168). |
 
 Usage & metrics (embedded ClickHouse; types in `crates/otto-usage`). Reads need
 `Usage:View`: **root sees every session (`scope:"all"`); a non-root caller sees only the
@@ -1172,7 +1172,7 @@ attachments.
 | GET /runtime-sessions/{id}/peers/{peer}/reply?wait_secs= | same | `wait_secs` 0..25 (default 20) | `PeerReply {peer, busy, background_tasks, turn_status?, text}` — waits for `{peer}` to settle (no turn — its own included — and no background work), then the assistant text of its last turn that has any (a subagent's own text excluded); `busy: true` when the wait ran out |
 | POST /runtime-sessions/{id}/peers/{peer}/close | same | optional `{remove: true}` (the MCP tool sends it only when true) | `RuntimeSession` — closes linked thread `{peer}` of `{id}`'s group (stops its agent; it stays in History). `400` for `{id}` itself, `403` for the group's lead (`parent_id` null — a person closes it), `404` outside the group. With `remove: true` it also **deletes** `{peer}` (closed ones included): only a subagent `{id}`'s own agent opened (`meta.child_of = {id: {id}, by: agent}`, else **403** `only the thread that opened it can remove it — close it instead`); **409** while it works (`it is still working — …`) or has open subagents (`close its subagents first`). Its answer reaches `{id}` first (the ended notice and the queued reply), then `{id}` keeps a compact record in `meta.removed_children` (newest last, at most 20: `{id, provider, model, title, status, usage: TurnTokenUsage}` summed over its turns) and its timeline gets `<Provider> removed <title> [otto-thread:<peer>:removed]`; no "was stopped" reply follows. The response is `{peer}` as closed, before the delete. MCP: `otto.thread_close` (`remove`) |
 | POST /workspaces/{id}/runtime-sessions/council | ws editor, person | `CreateCouncilReq {prompt, title?, cwd?, seats: [{provider, provider_slug?, model?, effort?}], images?}` — 2–4 seats (`provider` accepts enabled built-in or custom provider slugs; the same provider may sit more than once) | **201** `CouncilResp {seats: RuntimeSession[]}`, seat 1 first. One linked group: seat 1 is the root, seats 2–4 have `parent_id` = seat 1. Every seat carries `meta.council {id, seat, role: "seat", effort?, provider?, model?}` (`seat` 1-based; `provider` = the custom slug picked, else the built-in id; `model` / `effort` only when picked — rows made before these keys existed lack `provider`) and `meta.read_only: true`, and is titled `<council title> · Seat <n> · <Provider>[ <model>][ <Effort>]` (`Provider` = `Claude`, `Codex`, `Gemini`, … or the custom slug; the effort's first letter upper-cased: `Cache choice · Seat 3 · Claude High`) (read-only Seatbelt profile and tool list; `access_mode` `approval-required`), so parallel seats never write the same files. All seats are created or none: a seat that fails to start (refused folder, missing CLI, disabled/unknown provider) removes the seats already made, and so does a refused prompt (an image a provider cannot take); the error names it — `seat N (provider [model]): …`, same status. The prompt then goes to every seat at once (`effort` per seat). **400** fewer than 2 / more than 4 seats or an empty prompt. A council is started and watched by a person: it takes no background-admission slot. No new WS events — each seat streams on its own `agent_runtime_event` channel |
-| POST /runtime-sessions/{id}/council/synthesize | ws editor + owner-or-admin, person | `SynthesizeCouncilReq {provider, provider_slug?, model?, effort?, stop_background?}` — the judge (enabled built-in or custom provider slug); `{id}` = any thread of the council | **201** `RuntimeSession` — the judge of each seat's LATEST exchange: a thread linked to seat 1 (`meta.council {id, seat: 0, role: "synthesis", effort?, provider?, model?}`, read-only like the seats), titled `<council title> · synthesis`. Its first prompt is built by the daemon — for every seat its last top-level user message and the answer after it (a follow-up typed in that seat's own composer counts like any other; ≤ 24 000 characters each; a cut-off answer is marked as possibly incomplete); one shared question is shown once, differing questions are shown per seat; a line names every seat without an answer — never silently dropped — and the task: where they agree, where they disagree and who is right, a pick or a merge, open questions — and is sent without the "Opened by …" header. Counts against the group's open-thread cap (`MAX_LINKED_OPEN`, 8 besides the root). **400** `{id}` is not in a council; **409** while a seat or an earlier synthesis is still working, while seat 1 is closed, before any seat has answered, or when the group is full |
+| POST /runtime-sessions/{id}/council/synthesize | ws editor + owner-or-admin, person | `SynthesizeCouncilReq {provider, provider_slug?, model?, effort?, stop_background?}` — the judge (enabled built-in or custom provider slug); `{id}` = any thread of the council | **201** `RuntimeSession` — the judge of each seat's LATEST exchange: a thread linked to seat 1 (`meta.council {id, seat: 0, role: "synthesis", effort?, provider?, model?}`, read-only like the seats), titled `<council title> · synthesis`. Its first prompt is built by the daemon — for every seat its last top-level user message and the answer after it (a follow-up typed in that seat's own composer counts like any other; ≤ 24 000 characters each; a cut-off answer is marked as possibly incomplete); one shared question is shown once, differing questions are shown per seat; a line names every seat without an answer — never silently dropped — and the task: where they agree, where they disagree and who is right, a pick or a merge, open questions — and is sent without the "Opened by …" header. Counts against the group's dynamic open-thread cap (`thread_max_linked_open`, default `MAX_LINKED_OPEN` = 20 besides the root). **400** `{id}` is not in a council; **409** while a seat or an earlier synthesis is still working, while seat 1 is closed, before any seat has answered, or when the group is full |
 
 **Delegation rules.** A top-level thread's first turn (and the first after a fresh context — a provider switch's handoff turn included, so the new provider gets them too) reaches its agent with a short `<otto_instructions>…</otto_instructions>` block ahead of the person's words (`crates/otto-agent-protocol/src/runtime/delegation.rs`): delegate with `otto.thread_open`, check `otto.thread_capabilities` first, completion wakes you — never poll. Subagents, council threads and slash commands go without it; the timeline keeps the person's own text.
 
@@ -1182,18 +1182,20 @@ originated since a person last prompted any member: `…/peers/{peer}/message`
 sent with the thread's own agent credential (`otto.thread_message`),
 `…/peers` with a `prompt` (`otto.thread_open`; the council judge's daemon-built
 prompt does not count) and a child's reply queued for the agent that asked it
-(the `[Reply from subagent …]` wake). After 16 the next one is refused with
-**409** `these linked threads have exchanged 16 agent-to-agent messages without
-the person — stop here and ask the person to continue (their next message in any
-linked thread resumes)`; a held wake stays in the asker's queue with
-`QueuedPrompt.error` = `Held: these linked threads exchanged 16 agent-to-agent
-messages without you. Send it to continue.` (sent by the person's Retry). The
-first refusal writes ONE `system_notice` item into the root's timeline (the
-refusing thread's when the root is closed): `Linked threads paused after 16
-agent-to-agent messages. Send a message in any of them to continue.` A
-person's `…/prompt`, `…/queue/{queued_id}`, `…/children`, a person's
-`…/peers` / `…/peers/{peer}/message` on any member resets the count; so does a
-daemon restart.
+(the `[Reply from subagent …]` wake). Controlled live by `thread_max_agent_hops`
+(default 200, range 0–10000; 0 disables the pause). After `<limit>` the next one
+is refused with **409** `these linked threads have exchanged <limit>
+agent-to-agent messages without the person — stop here and ask the person to
+continue (their next message in any linked thread resumes, or raise the limit in
+Settings → Threads)`; a held wake stays in the asker's queue with
+`QueuedPrompt.error` = `Held: these linked threads exchanged <limit>
+agent-to-agent messages without you. Send it to continue.` (sent by the person's
+Retry). The first refusal writes ONE `system_notice` item into the root's
+timeline (the refusing thread's when the root is closed): `Linked threads paused
+after <limit> agent-to-agent messages. Send a message in any of them to
+continue.` A person's `…/prompt`, `…/queue/{queued_id}`, `…/children`, a
+person's `…/peers` / `…/peers/{peer}/message` on any member resets the count; so
+does a daemon restart.
 
 **Waiting notice.** A thread that starts waiting on its person — an approval
 or a question (`provider_session.status` → `waiting`) or a private secret
@@ -6771,7 +6773,7 @@ Transcript session GETs reuse bounded immutable folds (32 retained entries / 128
   run order (a step starts only after every step before it in run order has
   started or been skipped), so each step keeps the number the one-at-a-time
   engine gave it (`NodeRunState.step_no` / `step_file`, stored once
-  numbered). Setting `wf_max_parallel_steps` (default 4, 1–8; 1 = one at a
+  numbered). Setting `wf_max_parallel_steps` (default 4, 1–100; 1 = one at a
   time) caps the running steps that hold an agent or a process; a step over
   the cap is `running` with `phase: "queued"` and the log line "waiting for a
   step slot (N of M in use)".
@@ -7191,7 +7193,7 @@ watching:
 - It is left out of every Threads list (above); a sub-thread its agent opens
   (`…/peers`) inherits `source, run_id, node_id, wf_name, review_id, work`.
   At most **4** sub-threads of one engine thread's group are open at once
-  (**409** "a workflow step may have 4 open sub-threads at once …").
+  (**409** "a workflow step may have <cap> open sub-threads at once …", controlled live by `thread_max_linked_open`, default 20, range 1–100).
 - `otto.request_secret` from it is refused at once (**400** "an unattended
   workflow step cannot ask for a secret …").
 - A respawn whose provider cannot resume the conversation fails (the step

@@ -354,11 +354,11 @@ class WorkspaceStore {
     for (const id of staleStatusIds(this.statusMap, known)) delete this.statusMap[id];
   }
 
-  /** Open a session that lives in another workspace: switch there, then focus
-   *  it (the sidebar's grouped rows route through this). */
-  async openInWorkspace(wsId: Id, sessionId: Id): Promise<void> {
+  /** Open a session or thread in another workspace: switch first, then focus. */
+  async openInWorkspace(wsId: Id, sessionId: Id, kind?: 'thread'): Promise<void> {
     if (wsId !== this.currentId && !(await this.select(wsId))) return;
     if (this.currentId !== wsId) return;
+    if (kind === 'thread') this.openSession(sessionId, 'thread');
     this.navigateToSession(sessionId);
   }
 

@@ -17,7 +17,7 @@
   import { sessionState } from '../../lib/status';
   import { sessionWord } from '../../lib/statusWords';
   import { cwdLabel } from '../../lib/paneHeader';
-  import { ws } from '../../lib/stores/workspace.svelte';
+  import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { rightPanel } from '../../lib/stores/rightPanel.svelte';
   import PanePhoneRow from './PanePhoneRow.svelte';
@@ -65,12 +65,24 @@
   let headEl = $state<HTMLElement | null>(null);
   const gripOn = $derived(showGrip && dragKey != null && !viewport.isPhone);
 
-  // A thread that is gone leaves the canvas: deleted while shown, or a stored
-  // pane whose thread no longer exists (one read, only when no list has it).
+  // A thread that is gone (or belongs to another workspace, e.g. persisted in
+  // tabs before cross-workspace clicks switched workspaces) leaves the canvas.
   let seen = false;
   $effect(() => {
-    if (row) seen = true;
-    else if (seen) untrack(() => ws.closeTab(threadId));
+    if (row) {
+      seen = true;
+      if (
+        ws.layoutReady &&
+        ws.currentId &&
+        row.workspace_id &&
+        row.workspace_id !== ws.currentId &&
+        row.workspace_id !== SCRATCH_WORKSPACE_ID
+      ) {
+        untrack(() => ws.closeTab(threadId));
+      }
+    } else if (seen) {
+      untrack(() => ws.closeTab(threadId));
+    }
   });
   onMount(() => {
     if (runtimeThreads.get(threadId)) return;

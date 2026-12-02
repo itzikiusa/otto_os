@@ -11,9 +11,7 @@ use otto_core::agent_runtime::{
 };
 use otto_core::{Error, Id, Result};
 
-use super::{
-    children, delegation, inherit_embedded_origin, is_busy, AgentRuntime, MAX_LINKED_OPEN,
-};
+use super::{children, delegation, inherit_embedded_origin, is_busy, AgentRuntime};
 
 impl AgentRuntime {
     /// Resolve a custom provider slug (e.g. `"claudework"`) via the host's
@@ -95,17 +93,17 @@ impl AgentRuntime {
                 "the machine is short of memory — do this part yourself".into(),
             ));
         }
-        if engine && open > otto_core::agent_runtime::ENGINE_SUB_THREADS_MAX {
+        let cap = self.inner.host.max_linked_open().await;
+        if open > cap {
+            if engine {
+                return Err(Error::Conflict(format!(
+                    "a workflow step may have {cap} open sub-threads at once — close one \
+                     (otto_thread_close) or raise the limit in Settings → Threads"
+                )));
+            }
             return Err(Error::Conflict(format!(
-                "a workflow step may have {} open sub-threads at once — close one \
-                 (otto_thread_close) or do this part yourself",
-                otto_core::agent_runtime::ENGINE_SUB_THREADS_MAX
-            )));
-        }
-        if open > MAX_LINKED_OPEN {
-            return Err(Error::Conflict(format!(
-                "this thread group already has {MAX_LINKED_OPEN} open linked threads — close \
-                 one (otto_thread_close) before opening another"
+                "this thread group already has {cap} open linked threads — close \
+                 one (otto_thread_close) or raise the limit in Settings → Threads"
             )));
         }
         Ok(())
