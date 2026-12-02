@@ -241,25 +241,25 @@ opt-level = 3
 [profile.release.package.vt100]
 opt-level = 3
 [profile.release.package.libsqlite3-sys]
-opt-level = 2
+opt-level = 1
 [profile.release.package.argon2]
 opt-level = 2
 [profile.release.package.ring]
 opt-level = 2
 [profile.release.package.zstd-sys]
-opt-level = 2
+opt-level = 1
 [profile.release.package.libz-sys]
-opt-level = 2
+opt-level = 1
 [profile.release.package.flate2]
-opt-level = 2
+opt-level = 1
 [profile.release.package.serde_json]
-opt-level = 2
+opt-level = 1
 [profile.release.package.tokio]
-opt-level = 2
+opt-level = 1
 [profile.release.package.sqlx-sqlite]
-opt-level = 2
+opt-level = 1
 [profile.release.package.regex-automata]
-opt-level = 2
+opt-level = 1
 
 # Vendored vt100 fork (upstream 0.18.1): reflow-on-resize, full-width
 # reflowable scrollback replay, compact shared scrollback rows + runtime cap.
