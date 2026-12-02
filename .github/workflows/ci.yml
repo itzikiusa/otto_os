@@ -633,8 +633,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-prune-caches.py --prefix "cargo-core-${{ runner.os }}-${{ runner.arch }}-v3-" --keep 1
 
-  rust-build-server-unit:
-    name: Rust · build server unit tests
+  rust-test-server-unit:
+    name: Rust · server unit tests
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -740,21 +740,12 @@ jobs:
             fi
           fi
 
-      - name: Build & archive otto-server --lib unit tests
+      - name: Build & run otto-server --lib unit tests
         run: |
-          cargo nextest archive \
+          mkdir -p target/tmp
+          cargo nextest run \
             -p otto-server --lib \
-            --profile ci \
-            --archive-file "$RUNNER_TEMP/nextest-server-unit.tar.zst"
-
-      - name: Upload nextest server-unit archive
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: nextest-server-unit
-          path: ${{ runner.temp }}/nextest-server-unit.tar.zst
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
+            --profile ci --no-fail-fast
 
       - name: Prepare & save server-unit cache (main only)
         if: needs.changes.outputs.no_cache != 'true' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
@@ -1350,56 +1341,6 @@ jobs:
             --profile ci --no-fail-fast --no-tests=pass \
             --partition "hash:${{ matrix.shard }}/3"
 
-  rust-test-server-unit:
-    name: Rust · server unit tests (${{ matrix.shard }}/2)
-    needs: [changes, rust-build-server-unit]
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          filter: blob:none
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /Cargo.toml
-            /Cargo.lock
-            /.config/
-            /crates/
-            /vendor/
-            /scripts/
-            /docs/contracts/
-            /ui/src/modules/workflows/triggerForm.ts
-            /ui/src/lib/sidebar.ts
-            /ui/src/lib/sidePane.ts
-            /ui/src/lib/uiCommands/
-            /ui/src/lib/telemetryRuntime.ts
-            /examples/ide-plugins/
-            /dev/jenkins-sandbox/
-
-      - name: Download nextest server-unit archive
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/ci-download-artifact.py --name nextest-server-unit --path "${{ runner.temp }}"
-
-      - name: Install nextest
-        uses: taiki-e/install-action@v2.88.1
-        with:
-          tool: cargo-nextest@0.9.150
-
-      - name: Run otto-server --lib unit tests (shard ${{ matrix.shard }}/2)
-        run: |
-          mkdir -p target/tmp
-          cargo-nextest nextest run \
-            --archive-file "$RUNNER_TEMP/nextest-server-unit.tar.zst" \
-            --workspace-remap . \
-            --profile ci --no-fail-fast --no-tests=pass \
-            --partition "hash:${{ matrix.shard }}/2"
-
   rust-test-server-it:
     name: Rust · server integration tests (${{ matrix.label }})
     needs: [changes, rust-build-server-it]
@@ -1581,72 +1522,52 @@ jobs:
         include:
           - project: desktop-browser
             shard: 1
-            total: 12
+            total: 9
             slot: 1
           - project: desktop-browser
             shard: 2
-            total: 12
+            total: 9
             slot: 2
           - project: desktop-browser
             shard: 3
-            total: 12
+            total: 9
             slot: 3
           - project: desktop-browser
             shard: 4
-            total: 12
+            total: 9
             slot: 4
           - project: desktop-browser
             shard: 5
-            total: 12
+            total: 9
             slot: 5
           - project: desktop-browser
             shard: 6
-            total: 12
+            total: 9
             slot: 6
           - project: desktop-browser
             shard: 7
-            total: 12
+            total: 9
             slot: 7
           - project: desktop-browser
             shard: 8
-            total: 12
+            total: 9
             slot: 8
           - project: desktop-browser
             shard: 9
-            total: 12
+            total: 9
             slot: 9
-          - project: desktop-browser
-            shard: 10
-            total: 12
-            slot: 10
-          - project: desktop-browser
-            shard: 11
-            total: 12
-            slot: 11
-          - project: desktop-browser
-            shard: 12
-            total: 12
-            slot: 12
           - project: iphone-portrait
             shard: 1
-            total: 5
-            slot: 13
+            total: 3
+            slot: 10
           - project: iphone-portrait
             shard: 2
-            total: 5
-            slot: 14
+            total: 3
+            slot: 11
           - project: iphone-portrait
             shard: 3
-            total: 5
-            slot: 15
-          - project: iphone-portrait
-            shard: 4
-            total: 5
-            slot: 16
-          - project: iphone-portrait
-            shard: 5
-            total: 5
-            slot: 17
+            total: 3
+            slot: 12
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1756,8 +1677,8 @@ jobs:
         run: |
           shopt -s globstar nullglob
           files=(../shard-results/**/\.results-*.json)
-          if [ "${#files[@]}" -lt 17 ]; then
-            echo "::error::Expected 17 E2E gate shard JSON reports, found ${#files[@]}"
+          if [ "${#files[@]}" -lt 12 ]; then
+            echo "::error::Expected 12 E2E gate shard JSON reports, found ${#files[@]}"
             exit 1
           fi
           node scripts/e2e-flaky-check.mjs --gate --summary "${files[@]}"
