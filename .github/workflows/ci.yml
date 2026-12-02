@@ -1624,6 +1624,7 @@ jobs:
 
       - name: E2E smoke shard (container browsers)
         working-directory: ui
+        shell: bash
         env:
           SHELL: /bin/bash
           OTTO_E2E_BIN: ${{ github.workspace }}/target/debug/ottod
@@ -1633,8 +1634,8 @@ jobs:
           OTTO_E2E_GATE: '1'
         run: |
           if [ "${{ matrix.project }}" = "desktop-browser" ]; then
-            mapfile -t specs < <(node scripts/e2e-shard.mjs --shard=${{ matrix.shard }}/${{ matrix.total }})
-            npx playwright test --project=${{ matrix.project }} --retries=0 "${specs[@]}"
+            specs="$(node scripts/e2e-shard.mjs --shard=${{ matrix.shard }}/${{ matrix.total }})"
+            npx playwright test --project=${{ matrix.project }} --retries=0 $specs
           else
             npx playwright test --project=${{ matrix.project }} --shard=${{ matrix.shard }}/${{ matrix.total }} --retries=0
           fi
