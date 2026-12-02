@@ -55,3 +55,14 @@ tauri = { version = "2.12.5", features = ["test"] }
 minisign = "0.10.0"
 # Isolated native probes compare child bounds to actual AppKit content bounds.
 objc2-foundation = "0.3.2"
+
+# Thin WKWebView/tray launcher: match the root workspace's slim release profile
+# so cold macOS release builds stay fast and low-RSS without -O3 on objc2/tauri.
+[profile.release]
+opt-level = 0
+lto = false
+codegen-units = 256
+strip = "debuginfo"
+
+[profile.release.package.flate2]
+opt-level = 2
