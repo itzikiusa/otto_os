@@ -178,6 +178,10 @@ pub(super) async fn start(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<ScanSummary>)> {
+    const MAX_DAST_RUN_BODY_BYTES: usize = 4 * 1024;
+    if body.len() > MAX_DAST_RUN_BODY_BYTES {
+        return Err(Error::Invalid("DAST run options payload is too large.".into()).into());
+    }
     let request: RunDastRequest = if body.is_empty() {
         RunDastRequest::default()
     } else {

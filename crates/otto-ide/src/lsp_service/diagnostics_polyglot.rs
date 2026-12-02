@@ -321,12 +321,17 @@ pub(super) async fn analyze_cpp_diagnostics(
     if !is_c {
         cmd.arg("-std=c++20");
     }
-    if let Some(parent) = Path::new(path).parent().filter(|p| p.is_dir()) {
-        cmd.arg("-I").arg(parent);
+    if let Some(parent) = Path::new(path)
+        .parent()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .filter(|p| p.is_dir() && !p.to_string_lossy().starts_with('-'))
+    {
+        cmd.arg("-I").arg(&parent);
         if let Some(grand) = parent.parent().filter(|p| p.is_dir()) {
-            let inc = grand.join("include");
-            if inc.is_dir() {
-                cmd.arg("-I").arg(inc);
+            if let Ok(inc) = std::fs::canonicalize(grand.join("include")) {
+                if inc.is_dir() && !inc.to_string_lossy().starts_with('-') {
+                    cmd.arg("-I").arg(inc);
+                }
             }
         }
     }
