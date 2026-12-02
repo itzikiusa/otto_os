@@ -164,6 +164,31 @@ class TestCiDownloadArtifact(unittest.TestCase):
             self.assertTrue(failed_once["done"])
             self.assertEqual((dest / "bin.dat").read_bytes(), payload)
 
+    def test_pattern_downloads_artifacts_in_parallel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifacts = [
+                {"id": i, "name": f"e2e-gate-json-{i}", "archive_download_url": f"https://api.invalid/{i}"}
+                for i in range(1, 5)
+            ]
+            seen: list[tuple[str, Path]] = []
+
+            def fake_dl(artifact, dest, token, **kwargs):
+                dest.mkdir(parents=True, exist_ok=True)
+                (dest / "ok.json").write_text(artifact["name"])
+                seen.append((artifact["name"], dest))
+
+            with (
+                mock.patch.dict(MOD.os.environ, {"GITHUB_TOKEN": "tok", "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "1"}),
+                mock.patch.object(MOD, "list_run_artifacts", return_value=artifacts),
+                mock.patch.object(MOD, "download_single_artifact", side_effect=fake_dl),
+            ):
+                rc = MOD.main(["--pattern", "e2e-gate-json-*", "--path", str(root / "out")])
+            self.assertEqual(rc, 0)
+            self.assertEqual(sorted(n for n, _ in seen), [f"e2e-gate-json-{i}" for i in range(1, 5)])
+            for i in range(1, 5):
+                self.assertEqual((root / "out" / f"e2e-gate-json-{i}" / "ok.json").read_text(), f"e2e-gate-json-{i}")
+
 
 if __name__ == "__main__":
     unittest.main()

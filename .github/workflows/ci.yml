@@ -1528,60 +1528,68 @@ jobs:
         include:
           - project: desktop-browser
             shard: 1
-            total: 10
+            total: 12
             slot: 1
           - project: desktop-browser
             shard: 2
-            total: 10
+            total: 12
             slot: 2
           - project: desktop-browser
             shard: 3
-            total: 10
+            total: 12
             slot: 3
           - project: desktop-browser
             shard: 4
-            total: 10
+            total: 12
             slot: 4
           - project: desktop-browser
             shard: 5
-            total: 10
+            total: 12
             slot: 5
           - project: desktop-browser
             shard: 6
-            total: 10
+            total: 12
             slot: 6
           - project: desktop-browser
             shard: 7
-            total: 10
+            total: 12
             slot: 7
           - project: desktop-browser
             shard: 8
-            total: 10
+            total: 12
             slot: 8
           - project: desktop-browser
             shard: 9
-            total: 10
+            total: 12
             slot: 9
           - project: desktop-browser
             shard: 10
-            total: 10
+            total: 12
             slot: 10
+          - project: desktop-browser
+            shard: 11
+            total: 12
+            slot: 11
+          - project: desktop-browser
+            shard: 12
+            total: 12
+            slot: 12
           - project: iphone-portrait
             shard: 1
             total: 4
-            slot: 11
+            slot: 13
           - project: iphone-portrait
             shard: 2
             total: 4
-            slot: 12
+            slot: 14
           - project: iphone-portrait
             shard: 3
             total: 4
-            slot: 13
+            slot: 15
           - project: iphone-portrait
             shard: 4
             total: 4
-            slot: 14
+            slot: 16
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1681,8 +1689,8 @@ jobs:
         run: |
           shopt -s globstar nullglob
           files=(../shard-results/**/\.results-*.json)
-          if [ "${#files[@]}" -lt 14 ]; then
-            echo "::error::Expected 14 E2E gate shard JSON reports, found ${#files[@]}"
+          if [ "${#files[@]}" -lt 16 ]; then
+            echo "::error::Expected 16 E2E gate shard JSON reports, found ${#files[@]}"
             exit 1
           fi
           node scripts/e2e-flaky-check.mjs --gate --summary "${files[@]}"
