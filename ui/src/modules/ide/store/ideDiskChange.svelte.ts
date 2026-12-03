@@ -45,7 +45,7 @@ const dirOf = (p: string): string => { const i = p.lastIndexOf('/'); return i > 
 export class IdeDiskChangeWatch {
   notices = $state<Record<string, IdeDiskNotice>>({});
   private checking = false;
-  private metaByPath = new Map<string, { sha: string; size: number; mtime: number }>();
+  private metaByPath = new Map<string, { sha: string; size: number; mtime: string }>();
 
   has(path: string): boolean { return path in this.notices; }
 
@@ -99,7 +99,9 @@ export class IdeDiskChangeWatch {
       for (const p of Object.keys(this.notices)) if (!keep.has(p)) this.set(p, null, conflicts);
       for (const p of [...this.metaByPath.keys()]) if (!keep.has(p)) this.metaByPath.delete(p);
       if (watched.length === 0) return;
-      const metaEntries = !read && !opts.force ? await this.probeMetaBatch(host, watched) : null;
+      // Size + mtime may skip a re-read only locally: a Remote SSH listing's mtime is `ls`
+      // minutes ("Jun 20 12:00"), so a same-size save within the minute would be missed.
+      const metaEntries = !read && !opts.force && host.target.kind === 'local' ? await this.probeMetaBatch(host, watched) : null;
       const doRead = read ?? ((url: string) => api.bg.get<IdeFileReadResp>(url));
       // `I13`: Check dirty tabs in bounded concurrent waves instead of serially.
       const CONCURRENCY = 4;

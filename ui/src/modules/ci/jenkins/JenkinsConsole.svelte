@@ -25,8 +25,8 @@
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { jenkinsApi } from '../../../lib/api/jenkins';
-  import type { JenkinsController } from '../../../lib/api/types';
-  import { jenkinsExtApi, type JenkinsJobExt, type JenkinsJobViewExt } from './jenkinsExtApi';
+  import type { JenkinsController, JenkinsJobExt, JenkinsJobViewExt } from '../../../lib/api/types';
+  import { jenkinsExtApi } from './jenkinsExtApi';
   import { JenkinsBuildStore } from './jenkinsBuildStore.svelte';
   import { JenkinsStatusStore } from './jenkinsStatusStore.svelte';
   import { JenkinsTreeStore } from './jenkinsTreeStore.svelte';
@@ -407,14 +407,13 @@
     const full = selected;
     const n = buildStore.number;
     if (!full || n === null) return;
-    const before = jobView?.builds[0]?.number ?? n;
     await runRebuild({
       targetCtrl,
       full,
       number: n,
-      beforeBuild: before,
+      latestBuild: () => Math.max(n, jobView?.builds[0]?.number ?? n),
       stillTarget: () => mounted && ctrl.id === targetCtrl.id && selected === full,
-      onQueued: (queueId) => {
+      onQueued: (queueId, before) => {
         void statusStore.load(targetCtrl.id, !!popAnchor, isCtrl(targetCtrl.id));
         if (queueId !== undefined) follow(full, queueId, targetCtrl.id);
         else {

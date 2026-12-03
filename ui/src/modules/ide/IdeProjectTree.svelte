@@ -42,6 +42,7 @@
   import { IdeTreeLive, LEASE_HEARTBEAT_MS } from './store/ideTreeLive';
   import { treeScroll } from './store/ideProjectSwitch';
   import { pollWhileVisible } from '../../lib/poll';
+  import { announceShown } from '../../lib/announce.svelte';
   import { appLive } from '../../lib/live';
 
   const FolderPickerLazy = lazyComponent(() => import('../../lib/components/FolderPicker.svelte'));
@@ -182,7 +183,8 @@
     }
     const validationErr = validateInlineRename(renameDraft);
     if (validationErr) {
-      if (fromBlur && !nextName) { cancelInlineRename(entry.path); return; }
+      // Leaving an invalid name cancels the rename and restores the row.
+      if (fromBlur) { cancelInlineRename(); return; }
       renameError = validationErr;
       queueMicrotask(() => renameInputEl?.focus());
       return;
@@ -624,7 +626,6 @@
             {/if}
           {/snippet}
 
-          <span class="sr-only" role="alert">{renameError ?? ''}</span>
           <div class="tree-list" class:is-virtual={treeWin.virtual} role="tree" aria-label="Project files" style:--tree-row-h="{ROW_H}px">
             {#if treeWin.topPx > 0}<div style:block-size="{treeWin.topPx}px" aria-hidden="true"></div>{/if}
             {#each treeWin.items as node, localIdx (rowKey(node))}
@@ -638,6 +639,7 @@
                   <span class="tree-chevron" aria-hidden="true"></span>
                   <span class="tree-kind" class:is-dir={node.entry.kind === 'dir'}><Icon name={node.entry.kind === 'dir' ? 'folder' : 'file'} size={13} /></span>
                   <input bind:this={renameInputEl} class="input tree-rename-input" class:is-invalid={Boolean(renameError)} type="text" dir="ltr" aria-label="Rename {node.entry.name}" aria-invalid={renameError ? 'true' : undefined} title={renameError ?? undefined} bind:value={renameDraft} disabled={renameBusy} use:selectRenameStem oninput={() => { if (renameError) renameError = validateInlineRename(renameDraft); }} onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void commitInlineRename(node.entry); } else if (e.key === 'Escape') { e.preventDefault(); cancelInlineRename(rowKey(node)); } }} onblur={() => void commitInlineRename(node.entry, true)} data-testid="ide-tree-inline-rename" />
+                  {#if renameError}<div class="tree-rename-error" use:announceShown={{ text: renameError, assertive: true }} data-testid="ide-tree-inline-rename-error">{renameError}</div>{/if}
                 </div>
               {:else}
               {@const isExpanded = rowExpanded(node)}
@@ -697,14 +699,16 @@
   .tree-filter-wrap { position: relative; display: flex; align-items: center; inline-size: 100%; }
   .tree-filter { inline-size: 100%; }
   .tree-filter-count { position: absolute; inset-inline-end: 24px; padding: 0 6px; border-radius: var(--radius-s); background: var(--accent-soft); color: var(--accent-text); font-size: var(--fs-xs); pointer-events: none; }
-  .tree-rename-row { align-items: center; gap: 4px; padding-inline-start: calc(6px + var(--tree-depth) * 14px); padding-inline-end: 6px; }
+  .tree-rename-row { z-index: var(--z-sticky); align-items: center; gap: 4px; padding-inline-start: calc(6px + var(--tree-depth) * 14px); padding-inline-end: 6px; }
   .tree-rename-input { flex: 1; min-inline-size: 0; block-size: 20px; padding-inline: 4px; font-size: var(--fs-s); }
   .tree-rename-input.is-invalid { border-color: var(--danger); box-shadow: 0 0 0 1px var(--danger); }
+  /* Over the next row, so the virtualized rows keep their height. */
+  .tree-rename-error { position: absolute; inset-block-start: 100%; inset-inline: calc(38px + var(--tree-depth) * 14px) 6px; padding: 2px 6px; border: 1px solid var(--danger); border-radius: var(--radius-s); background: var(--surface); color: var(--danger); font-size: var(--fs-xs); line-height: 1.3; }
   .tree-scroll { flex: 1; min-block-size: 0; overflow-y: auto; overflow-x: hidden; }
   /* GoLand-compact project tree: 22 px rows, 14 px depth steps, left-side chevrons on roots & folders,
      and subtle vertical indent guides (zero extra DOM nodes per row). */
   .tree-list { display: flex; flex-direction: column; --tree-row-h: 22px; --tree-depth: 0; }
-  .tree-row { position: relative; block-size: var(--tree-row-h); box-sizing: border-box; border-radius: 2px; }
+  .tree-row { position: relative; block-size: var(--tree-row-h); box-sizing: border-box; border-radius: var(--radius-s); }
   .tree-row::before {
     content: '';
     position: absolute;
@@ -730,7 +734,7 @@
     padding-block: 1px;
     padding-inline-start: calc(6px + var(--tree-depth) * 14px);
     padding-inline-end: 6px;
-    border-radius: 2px;
+    border-radius: var(--radius-s);
     font-size: var(--fs-s);
     line-height: 1.2;
   }

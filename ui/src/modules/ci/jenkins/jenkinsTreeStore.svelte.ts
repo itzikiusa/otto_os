@@ -52,6 +52,9 @@ export class JenkinsTreeStore {
             seen.add(old.full_name);
           }
         }
+        // Keep the old cursor; an exhausted one (null) is revived at the loaded
+        // count so jobs added since stay reachable via "Load more" (deduped).
+        this.rootNextOffset ??= merged.length;
       } else {
         this.rootNextOffset = page.has_more ? (page.next_offset ?? merged.length) : null;
       }

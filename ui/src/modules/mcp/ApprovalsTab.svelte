@@ -28,7 +28,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { rel } from '../../lib/stores/now.svelte';
-  import type { McpApproval, McpAutoApproveList } from '../../lib/api/types';
+  import type { McpApproval, McpApprovalCursor, McpAutoApproveList } from '../../lib/api/types';
   import McpPill from './McpPill.svelte';
   import AutoApproveForm from './AutoApproveForm.svelte';
   import { mcpCpExtraApi } from './cp-api';
@@ -44,6 +44,7 @@
     pendingTotalCount,
     pendingHasMore,
     pendingNextOffset,
+    pendingNextCursor,
     ondecided,
   }: {
     pendingApprovals?: McpApproval[] | null;
@@ -51,6 +52,7 @@
     pendingTotalCount?: number;
     pendingHasMore?: boolean;
     pendingNextOffset?: number;
+    pendingNextCursor?: McpApprovalCursor | null;
     ondecided?: () => void;
   } = $props();
 
@@ -60,9 +62,21 @@
   let ownLoadError = $state<string | null>(null);
   let extraPending = $state<McpApproval[]>([]);
   let extraOffset = $state<number | null>(null);
+  let extraCursor = $state<McpApprovalCursor | null>(null);
   let extraHasMore = $state<boolean | null>(null);
   let ownHasMore = $state(false);
   let ownNextOffset = $state(0);
+  let ownCursor = $state<McpApprovalCursor | null>(null);
+  /** Bumped whenever the paged list is reset (filter flip, shared reload): a
+   *  "Load more" page still in flight from before belongs to another list. */
+  let pageGen = 0;
+  function resetExtra(): void {
+    pageGen++;
+    extraPending = [];
+    extraOffset = null;
+    extraCursor = null;
+    extraHasMore = null;
+  }
   let loadingMore = $state(false);
   let busy = $state<Record<string, 'approve' | 'deny'>>({});
   let notes = $state<Record<string, string>>({});
@@ -159,9 +173,7 @@
   let loadSeq = 0;
   async function load(): Promise<boolean> {
     if (useSharedPending) {
-      extraPending = [];
-      extraOffset = null;
-      extraHasMore = null;
+      resetExtra();
       ondecided?.();
       return true;
     }
@@ -176,6 +188,7 @@
       if (seq !== loadSeq) return true; // a newer load (filter flip) owns the view
       ownApprovals = page.rows;
       ownNextOffset = page.next_offset;
+      ownCursor = page.next_cursor ?? null;
       ownHasMore = page.has_more;
       ownLoadError = null;
       return true;
@@ -190,24 +203,30 @@
   async function loadMore(): Promise<void> {
     if (loadingMore || !hasMore) return;
     loadingMore = true;
+    // The list this page is for: a filter flip / reset meanwhile drops it.
+    const shared = useSharedPending, gen = pageGen;
     try {
-      const offset = useSharedPending
-        ? (extraOffset ?? pendingNextOffset ?? 200)
-        : ownNextOffset;
+      // Keyset cursor when the server sends one (decided/expired rows can't
+      // shift it); offset paging otherwise.
       const page = await mcpCpExtraApi.approvalsPaged({
         status: showAll ? undefined : 'pending',
         limit: 200,
-        offset,
+        ...(shared
+          ? { offset: extraOffset ?? pendingNextOffset ?? 200, cursor: extraOffset === null ? pendingNextCursor : extraCursor }
+          : { offset: ownNextOffset, cursor: ownCursor }),
       });
-      if (useSharedPending) {
+      if (gen !== pageGen || shared !== useSharedPending) return;
+      if (shared) {
         const seen = new Set([...(pendingApprovals ?? []), ...extraPending].map((a) => a.id));
         extraPending = [...extraPending, ...page.rows.filter((r) => !seen.has(r.id))];
         extraOffset = page.next_offset;
+        extraCursor = page.next_cursor ?? null;
         extraHasMore = page.has_more;
       } else {
         const seen = new Set(ownApprovals.map((a) => a.id));
         ownApprovals = [...ownApprovals, ...page.rows.filter((r) => !seen.has(r.id))];
         ownNextOffset = page.next_offset;
+        ownCursor = page.next_cursor ?? null;
         ownHasMore = page.has_more;
       }
     } catch (e) {
@@ -220,11 +239,10 @@
   // Event-fed when `showAll` is active or no shared pending feed is passed.
   $effect(() => {
     if (useSharedPending) {
-      extraPending = [];
-      extraOffset = null;
-      extraHasMore = null;
+      resetExtra();
       return;
     }
+    pageGen++;
     void showAll; // re-load when the filter flips
     const p = liveQuery({ run: () => load(), on: ['mcp_approval_changed'], fallbackMs: 5000, safetyMs: EVENT_COMPLETE_SAFETY_MS });
     const onFocus = (): void => p.now();
@@ -262,6 +280,9 @@
       delete nextNotes[a.id];
       notes = nextNotes;
       toasts.success(approved ? 'Approved' : 'Denied', a.title);
+      // The shared reload refreshes only the first page: a decided card from a
+      // "Load more" page must not stay pending with live buttons.
+      extraPending = extraPending.filter((x) => x.id !== a.id);
       ondecided?.();
       if (!useSharedPending) await load();
       await restoreFocusAfterDecision(wasFocused, oldIdx);

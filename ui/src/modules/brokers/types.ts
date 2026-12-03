@@ -16,13 +16,8 @@ export interface SchemaSubjectsPage {
   limit: number;
 }
 
-export interface BrokersConsumeReq extends ConsumeReq {
-  exact_offsets?: { partition: number; offset: number }[] | null;
-}
-
-export interface BrokersConsumeResp extends ConsumeResp {
-  next_offsets?: { partition: number; offset: number }[];
-}
+export type BrokersConsumeReq = ConsumeReq;
+export type BrokersConsumeResp = ConsumeResp;
 
 export interface GroupCatalogResp {
   generation: number;

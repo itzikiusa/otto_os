@@ -697,12 +697,16 @@
       (view) => { asyncFiltered = { key, rows, view }; filteringBusy = false; },
     );
   });
+  // A large-result filter for the CURRENT key hasn't landed: viewRows is the unfiltered stand-in, so row actions wait.
+  const filterStale = $derived(!!filterKey && liveRows.length > SEARCH_DEBOUNCE_ROWS && (filtering || activeColFilters.length > 0)
+    && !(asyncFiltered && asyncFiltered.rows === liveRows && asyncFiltered.key === filterKey));
   const filteredRows = $derived.by<ViewRow[]>(() => {
     const rows = liveRows;
     const key = filterKey;
     if (!key) return unfilteredView(rows);
     if (rows.length > SEARCH_DEBOUNCE_ROWS && (filtering || activeColFilters.length > 0)) {
-      if (asyncFiltered && asyncFiltered.rows === rows) return asyncFiltered.view;
+      // Only a result for THIS rows array AND filter key may stand in (else rows from an older filter show).
+      if (asyncFiltered && asyncFiltered.rows === rows && asyncFiltered.key === key) return asyncFiltered.view;
       return unfilteredView(rows);
     }
     const hasChips = activeChips.length > 0;
@@ -1274,6 +1278,7 @@
   });
 
   async function copyTsv(): Promise<void> {
+    if (filterStale) return;
     try {
       await withProgress('TSV', () => copyBuilt(tsvParts));
       toasts.success('Copied', `Result copied as TSV${exportScope}`);
@@ -1401,12 +1406,12 @@
   // buttons that re-flowed when the editability probe added items. 
   function copyItems(): MenuItem[] {
     const items: MenuItem[] = [
-      { label: `Copy ${copyScopeLabel} as TSV`, icon: 'copy', action: () => void copyTsv() },
-      { label: `Copy ${copyScopeLabel} as CSV`, icon: 'copy', action: () => void copyAs('csv') },
-      { label: `Copy ${copyScopeLabel} as JSON`, icon: 'copy', action: () => void copyAs('json') },
-      { label: `Copy ${copyScopeLabel} as Markdown table`, icon: 'copy', action: () => void copyAs('markdown') },
+      { label: `Copy ${copyScopeLabel} as TSV`, icon: 'copy', disabled: filterStale, action: () => void copyTsv() },
+      { label: `Copy ${copyScopeLabel} as CSV`, icon: 'copy', disabled: filterStale, action: () => void copyAs('csv') },
+      { label: `Copy ${copyScopeLabel} as JSON`, icon: 'copy', disabled: filterStale, action: () => void copyAs('json') },
+      { label: `Copy ${copyScopeLabel} as Markdown table`, icon: 'copy', disabled: filterStale, action: () => void copyAs('markdown') },
       ...(activeStatsCol !== null && result?.columns[activeStatsCol]
-        ? [{ label: `Copy ${result.columns[activeStatsCol].name} as IN (…)`, icon: 'copy' as const, action: () => copyColumnAsIn(activeStatsCol) }]
+        ? [{ label: `Copy ${result.columns[activeStatsCol].name} as IN (…)`, icon: 'copy' as const, disabled: filterStale, action: () => copyColumnAsIn(activeStatsCol) }]
         : []),
       { label: 'Copy column names', icon: 'file', action: () => void copyAs('columns') },
     ];
@@ -1419,6 +1424,7 @@
             ? `Open ${flow.selected.size > 0 ? 'selected' : 'all'} as insertMany(…)`
             : `Open ${flow.selected.size > 0 ? 'selected' : 'all'} as INSERT statements`,
           icon: 'external',
+          disabled: filterStale,
           action: () => flow.copyRowsAsInsert(rows),
         },
       );
@@ -1429,8 +1435,8 @@
     const items: MenuItem[] = [
       ...copyItems(),
       { separator: true },
-      { label: `Download ${copyScopeLabel} as CSV`, icon: 'download', disabled: !canExport, action: exportCsv },
-      { label: `Download ${copyScopeLabel} as JSON`, icon: 'download', disabled: !canExport, action: exportJson },
+      { label: `Download ${copyScopeLabel} as CSV`, icon: 'download', disabled: !canExport || filterStale, action: exportCsv },
+      { label: `Download ${copyScopeLabel} as JSON`, icon: 'download', disabled: !canExport || filterStale, action: exportJson },
     ];
     if (connectionId && statement) {
       // Export RE-RUNS the statement uncapped — for an obvious write
@@ -1504,6 +1510,7 @@
       toasts.error('No result to send', 'Run a query first');
       return;
     }
+    if (filterStale) return;
     const cols = result.columns.map((c) => c.name);
     const cap = 50;
     const rowsObj = viewRows.slice(0, cap).map(({ row }) => {
@@ -1769,7 +1776,7 @@
           <button class="sel-gen" onclick={() => (compare = [...flow.selected] as [number, number])} title="Compare the two selected records side by side"><Icon name="split" size={12} />Compare</button>
         {/if}
         {#if flow.editable}
-        <button class="sel-del" onclick={() => flow.deleteSelected(filtering || chipFiltering ? new Set(viewRows.map((r) => r.idx)) : undefined)} title="Delete selected rows (you review before it runs)">
+        <button class="sel-del" onclick={() => flow.deleteSelected(filtering || chipFiltering ? new Set(viewRows.map((r) => r.idx)) : undefined)} disabled={filterStale} title={filterStale ? 'Still filtering…' : 'Delete selected rows (you review before it runs)'}>
           <Icon name="trash" size={12} />Delete…
         </button>
         {/if}
@@ -1953,6 +1960,7 @@
       <div class="grid-foot">
         {#if (filtering || chipFiltering) && showPager && pageRowCount > 0}
           <span><strong>{viewRows.length.toLocaleString()}</strong> shown from rows {pageFrom.toLocaleString()}–{pageTo.toLocaleString()}</span>
+        {:else if filterStale}<span>Filtering {liveRows.length.toLocaleString()} {pluralNoun(liveRows.length, 'row')}…</span>
         {:else if filtering || chipFiltering}
           <span><strong>{viewRows.length.toLocaleString()}</strong> of {liveRows.length.toLocaleString()} {pluralNoun(liveRows.length, 'row')}{filteringBusy ? ' (filtering…)' : ''}</span>
         {:else}

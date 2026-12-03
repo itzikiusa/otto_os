@@ -28,42 +28,37 @@ export function attachDebugSessionStream(
   const key = host.target ? ideTargetKey(host.target) : null;
   const stale = (): boolean => key !== null && Boolean(host.target) && ideTargetKey(host.target) !== key;
   host.debugStreamActive = false;
-  void streamIdeSse(`/ide/debug/sessions/${encodeURIComponent(sessionId)}/events?deltas=1`, {}, ctl.signal, (raw) => {
+  void streamIdeSse(`/ide/debug/sessions/${encodeURIComponent(sessionId)}/events?deltas=true`, {}, ctl.signal, (raw) => {
     if (stale()) { ctl.abort(); return; }
     try {
-      const parsed = JSON.parse(raw) as {
-        kind?: string;
-        session?: IdeDebugSessionSnapshot;
-        output_append?: IdeDebugSessionSnapshot['output'];
-        output_delta?: boolean;
-        output_omitted?: boolean;
-        output_seq?: number;
-      } & Partial<IdeDebugSessionSnapshot>;
-      if (parsed.kind === 'output_delta' && host.activeDebug?.id === sessionId && Array.isArray(parsed.output_append)) {
-        const mergedOut = [...(host.activeDebug.output ?? []), ...parsed.output_append];
-        onSnapshot({
-          ...host.activeDebug,
-          output: mergedOut.length > 1000 ? mergedOut.slice(-1000) : mergedOut,
-          ...(typeof parsed.revision === 'number' ? { revision: parsed.revision } : {}),
-        });
-        return;
-      }
-      const snap = (parsed.session ?? parsed) as IdeDebugSessionSnapshot & { output_delta?: boolean; output_omitted?: boolean };
-      if (snap?.id) {
-        if (snap.output_delta && host.activeDebug?.id === snap.id && Array.isArray(snap.output)) {
-          const mergedOut = [...(host.activeDebug.output ?? []), ...snap.output];
-          snap.output = mergedOut.length > 1000 ? mergedOut.slice(-1000) : mergedOut;
-        } else if (snap.output_omitted && host.activeDebug?.id === snap.id) {
-          snap.output = host.activeDebug.output ?? [];
-        }
-        onSnapshot(snap);
-      }
+      const parsed = JSON.parse(raw) as IdeDebugSessionSnapshot & { session?: IdeDebugSessionSnapshot };
+      const snap = mergeDebugStreamFrame(host.activeDebug, parsed.session ?? parsed);
+      if (snap) onSnapshot(snap);
     } catch { /* heartbeat */ }
   }, () => {
     if (stale()) { ctl.abort(); return; }
     host.debugStreamActive = true;
   }).catch(() => {}).finally(() => { if (!stale()) host.debugStreamActive = false; });
   return ctl;
+}
+
+/** Merge a frame of `/ide/debug/sessions/{id}/events?deltas=true` into `cur`. Entries at or
+ *  below `cur.output_seq` are already shown (the first snapshot can hold lines a pending
+ *  flush sends again); an `output_omitted` frame keeps the shown output and its `output_seq`. */
+export function mergeDebugStreamFrame(
+  cur: IdeDebugSessionSnapshot | null | undefined,
+  frame: IdeDebugSessionSnapshot,
+): IdeDebugSessionSnapshot | null {
+  if (!frame?.id) return null;
+  if (cur?.id !== frame.id) return frame;
+  if (frame.output_delta) {
+    const last = cur.output_seq ?? cur.output.at(-1)?.seq ?? 0;
+    const fresh = frame.output.filter((e) => !(e.seq && e.seq <= last));
+    const merged = fresh.length ? [...cur.output, ...fresh] : cur.output;
+    return { ...frame, output: merged.length > 1000 ? merged.slice(-1000) : merged };
+  }
+  if (frame.output_omitted) return { ...frame, output: cur.output, output_seq: cur.output_seq };
+  return frame;
 }
 
 const watchEvalCache = new WeakMap<object, { evaluatedKey: string | null; inFlightKey: string | null }>();
@@ -73,7 +68,8 @@ function watchEvalKey(dbg: IdeDebugSessionSnapshot, watches: readonly IdeWatch[]
   return `${dbg.id}|${dbg.stop_seq ?? 0}|${dbg.active_thread_id ?? ''}|${dbg.active_frame_id ?? ''}|${sig}`;
 }
 
-export async function refreshWatchValues(host: DebugAndEnvHost): Promise<void> {
+/** `force`: re-evaluate at the same stop (a variable was edited, Refresh was pressed). */
+export async function refreshWatchValues(host: DebugAndEnvHost, force = false): Promise<void> {
   const dbg = host.activeDebug;
   if (!dbg || dbg.state !== 'paused' || host.watches.length === 0) return;
   const evalKey = watchEvalKey(dbg, host.watches);
@@ -82,7 +78,7 @@ export async function refreshWatchValues(host: DebugAndEnvHost): Promise<void> {
     slot = { evaluatedKey: null, inFlightKey: null };
     watchEvalCache.set(host, slot);
   }
-  if (slot.evaluatedKey === evalKey || slot.inFlightKey === evalKey) return;
+  if (!force && (slot.evaluatedKey === evalKey || slot.inFlightKey === evalKey)) return;
   slot.inFlightKey = evalKey;
   const snapshotWatches = host.watches.slice();
   const sessionId = encodeURIComponent(dbg.id);
@@ -258,44 +254,19 @@ export function runOutputSeqBase(run: Pick<IdeRunState, 'output' | 'output_seq'>
   return Math.max(1, (run.output_seq ?? run.output.length) - run.output.length + 1);
 }
 
-/** Merge a snapshot or delta event from `/ide/runs/{id}/events` into `base`. */
-export function mergeRunStreamEvent(
-  base: IdeRunState | null | undefined,
-  runId: string,
-  parsed: {
-    kind?: string;
-    run?: IdeRunState;
-    output_append?: string[];
-    output_delta?: string[];
-    output_from_seq?: number;
-    output_seq?: number;
-    tests_append?: IdeRunState['tests'];
-    tests_delta?: IdeRunState['tests'];
-    tests_omitted?: boolean;
-  } & Partial<IdeRunState>,
-): IdeRunState | null {
-  const outDelta = Array.isArray(parsed.output_delta) ? parsed.output_delta : Array.isArray(parsed.output_append) ? parsed.output_append : null;
-  const extraTests = parsed.tests_delta ?? parsed.tests_append;
-  if (
-    (parsed.kind === 'delta' || parsed.kind === 'output_delta' || outDelta || extraTests || parsed.tests_omitted)
-    && base?.id === runId
-  ) {
-    const nextOut = outDelta ? [...base.output, ...outDelta] : (parsed.output ?? base.output);
-    const nextTests = Array.isArray(extraTests)
-      ? [...base.tests, ...extraTests]
-      : parsed.tests_omitted
-        ? base.tests
-        : (parsed.tests ?? base.tests);
-    return {
-      ...base,
-      ...(parsed.status ? { status: parsed.status } : {}),
-      ...(parsed.exit_code !== undefined ? { exit_code: parsed.exit_code } : {}),
-      ...(parsed.duration_ms !== undefined ? { duration_ms: parsed.duration_ms } : {}),
-      ...(parsed.output_seq !== undefined ? { output_seq: parsed.output_seq } : {}),
-      output: nextOut,
-      tests: nextTests,
-    };
+/** Merge a frame of `/ide/runs/{id}/events?deltas=true` into `base`: the first frame is a full
+ *  snapshot; later ones append the lines from `output_from_seq` on (`output_delta`, lines
+ *  already held are skipped) and new tests (`tests_delta`), or keep unchanged tests
+ *  (`tests_omitted`). A frame without either flag replaces the window. */
+export function mergeRunStreamEvent(base: IdeRunState | null | undefined, runId: string, frame: IdeRunState): IdeRunState | null {
+  if (!frame?.id) return null;
+  if (base?.id !== runId || frame.id !== runId) return frame;
+  let output = frame.output;
+  if (frame.output_delta) {
+    const held = base.output_seq ?? base.output.length;
+    const skip = frame.output_from_seq ? Math.max(0, held - frame.output_from_seq + 1) : 0;
+    output = skip >= frame.output.length ? base.output : [...base.output, ...frame.output.slice(skip)];
   }
-  const snap = (parsed.run ?? parsed) as IdeRunState;
-  return snap?.id ? snap : null;
+  const tests = frame.tests_delta ? [...base.tests, ...frame.tests] : frame.tests_omitted ? base.tests : frame.tests;
+  return { ...frame, output, tests };
 }

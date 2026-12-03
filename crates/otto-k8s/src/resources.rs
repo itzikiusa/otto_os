@@ -1668,10 +1668,26 @@ fn put_cached_pod_metrics(key: String, pods: Vec<PodMetrics>) {
     );
 }
 
+/// Store a freshly fetched sample. A sample that *came from* the cache is
+/// never written back: that would re-stamp it as fresh and, with the UI
+/// polling, keep an old sample alive forever.
+fn remember_pod_metrics(key: &str, pods: &[PodMetrics], from_cache: bool) {
+    if !from_cache {
+        put_cached_pod_metrics(key.to_string(), pods.to_vec());
+    }
+}
+
 pub(crate) fn clear_pod_metrics_cache() {
     if let Ok(mut m) = pod_metrics_cache().lock() {
         m.clear();
     }
+}
+
+/// Upstream `limit` for the next page: never more rows than still fit under
+/// `row_cap`. The continue token advances past the *whole* fetched page, so
+/// over-fetching then truncating would silently drop rows from the listing.
+fn next_page_limit(upstream_page: usize, row_cap: usize, have: usize) -> usize {
+    upstream_page.min(row_cap.saturating_sub(have)).max(1)
 }
 
 /// Page a collection straight off the API server through the console's
@@ -1708,7 +1724,8 @@ async fn list_via_gateway(
             }
             return Ok((rows, (!cont.is_empty()).then_some(cont), true));
         }
-        let mut url = format!("{path}?limit={upstream_page}");
+        let requested = next_page_limit(upstream_page, row_cap, rows.len());
+        let mut url = format!("{path}?limit={requested}");
         if let Some(l) = label.map(str::trim).filter(|l| !l.is_empty()) {
             url.push_str("&labelSelector=");
             url.push_str(&encode_query(l));
@@ -1753,14 +1770,14 @@ async fn list_via_gateway(
         .await
         .map_err(|e| Error::Internal(format!("k8s list task: {e}")))??;
         pages += 1;
-        rows.extend(page);
-        let mut truncated = false;
-        if rows.len() > row_cap {
-            rows.truncate(row_cap);
-            truncated = true;
+        if rows.len().saturating_add(page.len()) > row_cap {
+            return Err(Error::Upstream(
+                "Kubernetes server exceeded the requested page size".into(),
+            ));
         }
+        rows.extend(page);
         if next.is_empty() {
-            return Ok((rows, None, truncated));
+            return Ok((rows, None, false));
         }
         if limit.is_some() || rows.len() >= row_cap || pages >= MAX_INVENTORY_PAGES {
             return Ok((rows, Some(next), true));
@@ -1869,6 +1886,9 @@ pub async fn list_page(
         if let (Some(gw), Some(path)) = (gw, api_collection_path(kind, ns)) {
             match list_via_gateway(gw, &path, kind, label, q, limit, continue_token).await {
                 Ok(page) => return Ok::<_, otto_core::Error>(page),
+                Err(e) if continue_token.is_some_and(|token| !token.trim().is_empty()) => {
+                    return Err(e)
+                }
                 Err(e) => tracing::debug!("k8s list gateway failed, using kubectl: {e}"),
             }
         }
@@ -1935,8 +1955,8 @@ pub async fn list_page(
         (rows_res, metrics_opt)
     };
 
-    if let (Some(key), Some(fresh)) = (mkey.as_ref(), metrics_opt.as_ref()) {
-        put_cached_pod_metrics(key.clone(), fresh.clone());
+    if let (Some(key), Some(m)) = (mkey.as_ref(), metrics_opt.as_ref()) {
+        remember_pod_metrics(key, m, has_cached_fresh);
     } else if metrics_opt.is_none() {
         // If metrics timed out / hiccuped, reuse a recent sample if available.
         metrics_opt = mkey
@@ -2332,10 +2352,7 @@ async fn fetch_events_for(
     name: &str,
     uid: Option<&str>,
 ) -> Result<Vec<EventRow>> {
-    let selector = match uid {
-        Some(u) => format!("involvedObject.uid={u}"),
-        None => format!("involvedObject.name={name}"),
-    };
+    let selector = events_selector(kind, name, uid)?;
     if let Some(gw) = gw {
         if let Some(base) =
             api_collection_path(Kind::Events, if kind.namespaced() { ns } else { None })
@@ -2355,6 +2372,27 @@ async fn fetch_events_for(
     events_args.push("--field-selector".into());
     events_args.push(selector);
     k.json(events_args).await.map(|v| parse_events(&v))
+}
+
+/// The events field selector. The UID must come from the *authorized*
+/// manifest (never a caller hint). Without one, namespaced kinds fall back to
+/// the namespace-scoped name selector; a cluster-scoped kind has no namespace
+/// to confine a name match to (the query is cluster-wide), so it is refused.
+fn events_selector(kind: Kind, name: &str, uid: Option<&str>) -> Result<String> {
+    match uid {
+        Some(u) if valid_uid(u) => Ok(format!("involvedObject.uid={u}")),
+        _ if kind.namespaced() => Ok(format!("involvedObject.name={name}")),
+        _ => Err(Error::Invalid(
+            "object uid unavailable; cluster-scoped events need the manifest uid".into(),
+        )),
+    }
+}
+
+/// The UID to query events by: the authorized manifest's own `metadata.uid`.
+/// A caller-supplied hint is only validated (shape) — it is never trusted, so
+/// it cannot widen the event query to another object.
+fn event_uid(manifest: Option<&Value>) -> Option<String> {
+    manifest.and_then(|m| s(m, "/metadata/uid").map(str::to_string))
 }
 
 fn valid_uid(u: &str) -> bool {
@@ -2378,9 +2416,8 @@ pub async fn detail(
 /// `GET /k8s/clusters/{id}/resource` with selective section loading:
 /// - `sections=manifest` fetches only the object (fast Overview/Manifest open);
 /// - `sections=describe` runs only `kubectl describe`;
-/// - `sections=events[&uid=...]` runs only the events lookup (no manifest
-///   round-trip when `uid` is supplied) and reports fetch failures in
-///   `events_error` instead of returning an empty event list silently.
+/// - `sections=events` derives the UID from the authorized object manifest
+///   and reports event fetch failures in `events_error`.
 ///
 /// When all sections are requested, events start as soon as manifest arrives
 /// without waiting for `kubectl describe` to finish.
@@ -2402,7 +2439,10 @@ pub async fn detail_sections(
         }
     }
 
-    let need_manifest = sections.manifest || (sections.events && uid_hint.is_none());
+    // Events always derive their UID from the authorized manifest, so the
+    // manifest is fetched whenever events are requested; `uid_hint` is never
+    // trusted for the query.
+    let need_manifest = sections.manifest || sections.events;
     let manifest_and_events_fut = async {
         let manifest = if need_manifest {
             let m = if let (Some(gw), Some(path)) = (gw, api_object_path(kind, ns, name)) {
@@ -2418,11 +2458,7 @@ pub async fn detail_sections(
             None
         };
         let events_res = if sections.events {
-            let uid = uid_hint.map(str::to_string).or_else(|| {
-                manifest
-                    .as_ref()
-                    .and_then(|m| s(m, "/metadata/uid").map(str::to_string))
-            });
+            let uid = event_uid(manifest.as_ref());
             Some(fetch_events_for(k, gw, kind, ns, &ns_args, name, uid.as_deref()).await)
         } else {
             None
@@ -2523,6 +2559,66 @@ mod tests {
         DateTime::parse_from_rfc3339("2026-09-01T12:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn events_uid_comes_from_manifest_never_hint() {
+        let manifest = json!({"metadata": {"uid": "uid-own", "name": "n"}});
+        assert_eq!(event_uid(Some(&manifest)).as_deref(), Some("uid-own"));
+        assert_eq!(event_uid(None), None);
+        assert_eq!(event_uid(Some(&json!({"metadata": {}}))), None);
+        assert_eq!(
+            events_selector(Kind::Pods, "p", Some("uid-own")).unwrap(),
+            "involvedObject.uid=uid-own"
+        );
+        // Namespaced + no uid: namespace-scoped name fallback.
+        assert_eq!(
+            events_selector(Kind::Pods, "p", None).unwrap(),
+            "involvedObject.name=p"
+        );
+        // Cluster-scoped + no uid would be a cluster-wide name match: refused.
+        assert!(events_selector(Kind::Nodes, "n", None).is_err());
+        assert!(events_selector(Kind::Nodes, "n", Some("bad uid;")).is_err());
+    }
+
+    #[test]
+    fn page_limit_never_overfetches_past_row_cap() {
+        // 2000 cap, 500/page: the 5th page asks for 0 more -> clamped to 1,
+        // and mid-way pages shrink to exactly what still fits.
+        assert_eq!(next_page_limit(500, 2000, 0), 500);
+        assert_eq!(next_page_limit(500, 2000, 1800), 200);
+        assert_eq!(next_page_limit(500, 2000, 1999), 1);
+        assert_eq!(next_page_limit(500, 2000, 2000), 1);
+        assert_eq!(next_page_limit(500, 300, 0), 300);
+    }
+
+    #[test]
+    fn metrics_cache_hit_does_not_refresh_timestamp() {
+        let key = "test-metrics-cache-hit\u{1f}ns";
+        let sample = vec![PodMetrics {
+            name: "p".into(),
+            namespace: "ns".into(),
+            cpu_millicores: 1,
+            mem_bytes: 1,
+            containers: vec![],
+        }];
+        let old = Instant::now()
+            .checked_sub(Duration::from_secs(40))
+            .expect("monotonic clock far enough from boot");
+        pod_metrics_cache().lock().unwrap().insert(
+            key.to_string(),
+            CachedPodMetrics {
+                at: old,
+                pods: sample.clone(),
+            },
+        );
+        remember_pod_metrics(key, &sample, true);
+        let at = pod_metrics_cache().lock().unwrap().get(key).unwrap().at;
+        assert_eq!(at, old, "cache hit must not re-stamp the entry");
+        assert!(get_cached_pod_metrics(key, POD_METRICS_CACHE_TTL).is_none());
+        remember_pod_metrics(key, &sample, false);
+        assert!(get_cached_pod_metrics(key, POD_METRICS_CACHE_TTL).is_some());
+        pod_metrics_cache().lock().unwrap().remove(key);
     }
 
     #[test]

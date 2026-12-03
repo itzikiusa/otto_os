@@ -16,8 +16,6 @@ pub const PENDING_TTL: Duration = Duration::from_secs(120);
 pub const GRACE: Duration = Duration::from_secs(30);
 /// Keep full snapshots comfortably below the client's 1 MiB frame ceiling even
 /// when messages contain heavy JSON escaping (quotes, backslashes, control chars).
-const MAX_SNAPSHOT_BYTES: usize = 900 * 1024;
-const MAX_SNAPSHOT_MSG_BYTES: usize = 650 * 1024;
 pub type SharedRoom = Arc<Mutex<Room>>;
 #[derive(Default)]
 struct RoomIndex {
@@ -538,23 +536,6 @@ impl Room {
         members
     }
 
-    fn bounded_messages(&self) -> Vec<RoomMessage> {
-        let mut kept = Vec::new();
-        let mut used = 0usize;
-        for m in self.messages.iter().rev() {
-            let encoded_len = serde_json::to_string(m)
-                .map(|s| s.len() + 1)
-                .unwrap_or(m.text.len() + 128);
-            if !kept.is_empty() && used.saturating_add(encoded_len) > MAX_SNAPSHOT_MSG_BYTES {
-                break;
-            }
-            used = used.saturating_add(encoded_len);
-            kept.push(m.clone());
-        }
-        kept.reverse();
-        kept
-    }
-
     /// Lightweight summary projection for the lobby listing (`/rooms`) that avoids
     /// cloning and serializing chat history, annotations, and presentations.
     pub fn summary_snapshot(&self, id: &str) -> Result<RoomSnapshot> {
@@ -586,7 +567,7 @@ impl Room {
     pub fn snapshot(&self, id: &str) -> Result<RoomSnapshot> {
         let member = self.member(id)?;
         let admitted = member.view.admission == RoomAdmission::Admitted;
-        let mut snap = RoomSnapshot {
+        let snap = RoomSnapshot {
             recap: if admitted {
                 self.recap.as_ref().map(|r| r.view.clone())
             } else {
@@ -603,7 +584,7 @@ impl Room {
             grant_epoch: admitted.then_some(self.grant_epoch),
             expires_at: admitted.then(|| self.expires.to_rfc3339()),
             members: admitted.then(|| self.visible_members(id)),
-            messages: admitted.then(|| self.bounded_messages()),
+            messages: admitted.then(|| self.messages.iter().cloned().collect()),
             presentations: admitted.then(|| self.presentations.clone()),
             annotation_grants: admitted.then(|| self.grants.clone()),
             annotations: admitted.then(|| {
@@ -628,13 +609,6 @@ impl Room {
             audio_epoch: admitted.then_some(self.audio_epoch),
             audio_enforced_epoch: admitted.then_some(self.audio_enforced_epoch),
         };
-        while snap.messages.as_ref().is_some_and(|m| !m.is_empty())
-            && serde_json::to_vec(&snap).is_ok_and(|v| v.len() > MAX_SNAPSHOT_BYTES)
-        {
-            if let Some(msgs) = snap.messages.as_mut() {
-                msgs.remove(0);
-            }
-        }
         Ok(snap)
     }
     pub fn stop_source(&mut self, id: &str) {

@@ -232,20 +232,8 @@ impl Evaluator {
         }
     }
 
-    /// Every enforced Kubernetes cluster policy in one batched query; `None`
-    /// when the caller lacks the Kubernetes tier. Any existing cluster absent
-    /// from the returned map uses [`AccessPolicy::legacy`].
-    pub async fn enforced_policies(
-        &self,
-        pool: &DbPool,
-    ) -> Result<Option<std::collections::HashMap<Id, AccessPolicy>>> {
-        if !self.has_tier {
-            return Ok(None);
-        }
-        let policies = otto_state::resource_access::ResourceAccessRepo::new(pool.clone())
-            .enforced_policies(ResourceKind::K8sCluster)
-            .await?;
-        Ok(Some(policies))
+    pub(crate) fn has_tier(&self) -> bool {
+        self.has_tier
     }
 
     /// [`allowed`] against an already-loaded `policy`; an invalid namespace

@@ -268,7 +268,7 @@ while the viewport is scrolled up (a rebuild yanks it to the bottom).
 - **JSON text frames**:
 
 ```json
-{"type":"credit","window":1048576}                  // grant for a client `credit` offer; binary frames after it count against `window`
+{"type":"credit","window":1048576}                  // one grant per socket; subsequent live output bytes count against the window
 {"type":"scrollback","data":"<base64 bytes>","epoch":3}  // response to scrollback request; send BEFORE live bytes resume.
 {"type":"scrollback","epoch":3,"binary":true,"len":1834012}  // binary form (perf 01 N3), only to a client whose `credit`
                                                     // offer carried "binary_snapshots":true and only for a non-empty
@@ -294,15 +294,20 @@ while the viewport is scrolled up (a rebuild yanks it to the bottom).
 {"type":"terminated"}                               // session force-terminated (admin terminate / share-link revoke); socket closes immediately after
 {"type":"error","code":"forbidden","message":"..."}
 {"type":"error","code":"input_failed","message":"..."} // input not delivered: no live process, or the process is not reading
-                                                    // its terminal (not drained in 15 s — already-queued bytes are still
-                                                    // delivered in order). Sent once per failing stretch. Input is never
-                                                    // dropped for volume: past 1 MiB queued per socket the server stops
+                                                    // its terminal (not drained in 15 s). Timeout cancels a write only
+                                                    // before its first chunk starts. A started write drains in order
+                                                    // while the PTY and input authorization remain valid. Sent once per
+                                                    // failing stretch. Past 1 MiB queued per socket the server stops
                                                     // reading client frames until the PTY drains (TCP backpressure), and
                                                     // consecutive queued frames are coalesced into one PTY write.
 {"type":"search_result","query":"foo","matches":[{"line":42,"text":"foo bar baz"},...]}  // up to 200 matches; always valid JSON
                                                     // (text is ANSI-stripped but may contain tabs/C0 bytes, JSON-escaped)
 {"type":"probe_ack","id":7,"echo":{"last_ms":3.2,"avg_ms":4.1,"max_ms":48.0,"samples":120}}  // reply to `probe`; `echo` null with no live PTY
 ```
+
+A viewer acknowledges cumulative live bytes it received under the grant.
+Dropping queued frames superseded by a snapshot returns their bytes to the
+window. The viewer keeps its cumulative acknowledgment counter across snapshots.
 
 #### Latency probe (`probe` / `probe_ack`)
 
@@ -553,12 +558,13 @@ Query: `?fps=1..10` (default `2`), `?format=png|jpeg` (default `png`).
   - `{"type":"hello","device":SimDevice,"fps":2,"can_drive":true}`
   - `{"type":"state","device":SimDevice}`
   - `{"type":"error","code":"...","message":"..."}`
+  - `{"type":"warning","code":"busy","message":"Input queue is full. Try the action again."}` is transient. The next drive action can still be accepted.
   - `{"type":"closed","reason":"revoked"}`
 - **Server → Client (binary frames)**: identical envelope to `/ws/browser/{tab_id}/live`:
   `[version: u8 = 1][header_len: u32 BE][UTF-8 JSON SimFrameHeader][image bytes]`
   where `SimFrameHeader` is `{"seq":u64,"mime":"image/png","width":u32,"height":u32,"orientation":"portrait"|"landscape"|...,"timestamp_ms":i64}`.
 - **Client → Server (text JSON, max 64 KiB)**:
-  - Viewer controls: `ack { seq }`, `set_fps { fps }`, `pause`, `resume`, `snapshot`.
+  - Viewer controls: `ack { seq }`, `set_fps { fps }`, `pause`, `resume`, `snapshot`. A snapshot requests a fresh capture even while paused and follows the normal frame credit window.
   - Drive actions (require `Browser:Edit`): `tap`, `swipe`, `text`, `key_event` (Android: `HOME`, `BACK`, `APP_SWITCH`, `ENTER`, `DEL`, `FORWARD_DEL`, `TAB`, `SPACE`, `ESCAPE`, `POWER`, `MENU`, `VOLUME_*`, `DPAD_*`, `CAMERA`, `SEARCH`, `MEDIA_PLAY_PAUSE`, `WAKEUP`, `SLEEP`, or `0..=320`; iOS with `idb`: `HOME`, `LOCK`/`POWER`, `SIRI`, `APPLE_PAY`), `open_url`, `orientation`, `appearance`.
 
 ## 1e. Mobile Simulators logs — `WS /ws/simulators/{id}/logs`
@@ -1791,7 +1797,7 @@ published on the streaming path, never through the internal bus.
   `RuntimeSnapshot.mcp_servers`), `command_output.delta {item_id, chunk}`,
   `turn.terminal {turn_id, status: completed|interrupted|cancelled|failed,
   failure?, reason?}` (`reason: "stalled"` = the stall watchdog stopped it),
-  `session.closed {}` (thread closed and moved to History), and
+  `session.closed {}` (thread closed and moved to History, including automatic close of a cold session), and
   `session.deleted {}` (thread permanently deleted).
   Entities are sent WHOLE (replace by id); `turn_item.type` ∈ `user_message |
   assistant_message | reasoning | todo_list | file_change |

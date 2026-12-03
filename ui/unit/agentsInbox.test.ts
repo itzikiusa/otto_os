@@ -158,6 +158,28 @@ for (const [name, query, needsYouFilter] of [
   });
 }
 
+test('visibleInboxThreads returns the same array when not hiding (no per-render copy)', () => {
+  const list = [{ id: 'a' }, { id: 'b' }];
+  assert.equal(visibleInboxThreads(list, false), list);
+  assert.deepEqual(visibleInboxThreads(list, true), []);
+});
+
+test('agentsInboxState reads localStorage once per key, not on every preferences read', () => {
+  let reads = 0;
+  const store = new Map<string, string>([['otto_agents_inbox:user-a', JSON.stringify({ hideThreads: true })]]);
+  const inbox = loadSource(
+    new URL('../src/modules/agents/agentsInboxState.svelte.ts', import.meta.url),
+    {
+      '../../lib/storage': { lsGet: (k: string) => { reads++; return store.get(k) ?? null; }, lsSet: (k: string, v: string) => void store.set(k, v) },
+      '../../lib/stores/auth.svelte': { auth: { me: { id: 'user-a' } } },
+    },
+    {},
+    { relative: true },
+  ).agentsInboxState;
+  for (let i = 0; i < 5; i++) assert.equal(inbox.hideThreads, true);
+  assert.equal(reads, 1);
+});
+
 test('parseAgentsInboxPreferences defaults hideThreads to false and preserves legacy preferences', () => {
   assert.deepEqual(parseAgentsInboxPreferences(null), { groupBy: 'workspace', collapsed: [], hideThreads: false });
   assert.deepEqual(parseAgentsInboxPreferences('{not-json'), { groupBy: 'workspace', collapsed: [], hideThreads: false });

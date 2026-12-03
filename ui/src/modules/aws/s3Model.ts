@@ -130,15 +130,3 @@ export async function downloadS3BlobCapped(
   }
   return { blob: new Blob(chunks, { type: contentType }), filename, contentType };
 }
-
-/** Hand a presigned URL straight to the desktop/browser download manager so
- *  large View-only downloads stream directly to disk with zero JS heap buffer. */
-export function triggerDirectUrlDownload(url: string, filename: string): void {
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.rel = 'noopener noreferrer';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-}

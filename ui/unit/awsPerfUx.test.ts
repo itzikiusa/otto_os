@@ -100,13 +100,15 @@ test('Athena result pages bound retained memory and support Prev/Next navigation
   assert.equal(hasNextAthenaPage(st), true);
 });
 
+const ev = (id: string, timestamp: number) => ({ id, timestamp });
+
 test('CloudWatch live tail drains equal-timestamp bursts by token before advancing watermark', () => {
   const cursor = new LogsTailCursor(1000);
   const r1 = cursor.nextRequest(2000)!;
   assert.deepEqual(plain(r1), { start: 1000, end: 2000, token: null });
 
-  // Page 1 of a burst: 500 events all at timestamp 1000 with continuation token.
-  const o1 = cursor.recordPage(r1, [1000, 1000, 1000], 'tok-page-2');
+  // Page 1 of a burst: events all at timestamp 1000 with continuation token.
+  const o1 = cursor.recordPage(r1, [ev('a', 1000), ev('b', 1000), ev('c', 1000)], 'tok-page-2');
   assert.equal(o1.draining, true);
   assert.equal(o1.watermark, 1000);
 
@@ -114,13 +116,33 @@ test('CloudWatch live tail drains equal-timestamp bursts by token before advanci
   const r2 = cursor.nextRequest(4000)!;
   assert.deepEqual(plain(r2), { start: 1000, end: 2000, token: 'tok-page-2' });
 
-  // Final page of the burst: token exhausted → watermark advances past 1000 so it never stalls.
-  const o2 = cursor.recordPage(r2, [1000, 1000], null);
+  // Final page: token exhausted; watermark stays AT the newest ms (late same-ms events).
+  const o2 = cursor.recordPage(r2, [ev('d', 1000), ev('e', 1000)], null);
   assert.equal(o2.draining, false);
-  assert.equal(o2.watermark, 1001);
+  assert.equal(o2.watermark, 1000);
 
   const r3 = cursor.nextRequest(5000)!;
-  assert.deepEqual(plain(r3), { start: 1001, end: 5000, token: null });
+  assert.deepEqual(plain(r3), { start: 1000, end: 5000, token: null });
+});
+
+test('CloudWatch live tail keeps late same-millisecond events and drops only already-seen ids', () => {
+  const cursor = new LogsTailCursor(500);
+  const r1 = cursor.nextRequest(1000)!;
+  const o1 = cursor.recordPage(r1, [ev('a', 900), ev('b', 900)], null);
+  assert.equal(o1.watermark, 900);
+  assert.equal(o1.fresh.length, 2);
+
+  // A late event at the SAME millisecond appears next to the re-delivered ones.
+  const r2 = cursor.nextRequest(2000)!;
+  assert.equal(r2.start, 900);
+  const o2 = cursor.recordPage(r2, [ev('a', 900), ev('b', 900), ev('late', 900), ev('n', 950)], null);
+  assert.deepEqual(plain(o2.fresh.map((e: { id: string }) => e.id)), ['late', 'n']);
+  assert.equal(o2.watermark, 950);
+
+  // Events at the old ms are not tracked once the watermark moved on; only the new ms ids are.
+  const r3 = cursor.nextRequest(3000)!;
+  const o3 = cursor.recordPage(r3, [ev('n', 950), ev('n2', 950)], null);
+  assert.deepEqual(plain(o3.fresh.map((e: { id: string }) => e.id)), ['n2']);
 });
 
 test('SQS attribute manager coalesces concurrent fetches, reports per-queue errors, and cancels on dispose', async () => {

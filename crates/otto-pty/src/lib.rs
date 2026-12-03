@@ -293,6 +293,7 @@ struct InputQueueState {
     queued_bytes: usize,
     closed: bool,
     next_group: u64,
+    started_group: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -412,6 +413,9 @@ impl InputQueue {
     fn cancel_group(&self, group_id: u64) {
         let mut st = lock_unpoisoned(&self.inner.0);
         st.waiters.remove(&group_id);
+        if st.started_group == Some(group_id) {
+            return;
+        }
         let mut freed = 0usize;
         st.jobs.retain(|job| {
             if job.group_id == group_id {
@@ -422,6 +426,23 @@ impl InputQueue {
             }
         });
         st.queued_bytes = st.queued_bytes.saturating_sub(freed);
+    }
+
+    fn close(&self) {
+        let waiters = {
+            let mut st = lock_unpoisoned(&self.inner.0);
+            st.closed = true;
+            st.jobs.clear();
+            st.queued_bytes = 0;
+            self.inner.1.notify_all();
+            std::mem::take(&mut st.waiters)
+        };
+        for (_, waiter) in waiters {
+            waiter.send(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "input closed",
+            )));
+        }
     }
 }
 
@@ -659,10 +680,21 @@ impl Mirror {
     /// the whole history again to every open xterm (and to search) on every
     /// resync (review S1-18).
     pub(crate) fn reset_to(&self, cols: u16, rows: u16, snapshot: Bytes, initial: bool) {
+        self.install_snapshot(cols, rows, snapshot, initial, self.scrollback_cap);
+    }
+
+    pub(crate) fn install_snapshot(
+        &self,
+        cols: u16,
+        rows: u16,
+        snapshot: Bytes,
+        initial: bool,
+        scrollback_cap: usize,
+    ) {
         let (cols, rows) = clamp_live_grid(cols, rows);
         // Parse snapshot and format any repaint off the parser mutex so
         // concurrent readers / snapshotters are not stalled for multi-MB walks.
-        let mut fresh = vt100::Parser::new(nz(rows), nz(cols), self.scrollback_cap);
+        let mut fresh = vt100::Parser::new(nz(rows), nz(cols), scrollback_cap);
         fresh.process(&snapshot);
         let broadcast_payload = if initial {
             snapshot.clone()
@@ -1024,16 +1056,16 @@ impl PtyHandle {
     /// order (one queue per PTY, shared with [`Self::write`]).
     ///
     /// Errors: `Conflict` when the child is not accepting input — the queue is
-    /// full, or the bytes weren't drained within `timeout` (unstarted chunks
-    /// are cancelled immediately so large pastes never stay resident); `Internal`
+    /// full, or the bytes weren't drained within `timeout` (groups whose first
+    /// chunk hasn't started are cancelled immediately); `Internal`
     /// when the PTY is gone.
     pub async fn write_async(&self, data: &[u8], timeout: Duration) -> Result<()> {
         self.write_async_authorized(data, timeout, None).await
     }
 
     /// Carry revocable room authority through the queue to the actual writer.
-    /// An epoch change or caller timeout/cancellation discards any unstarted
-    /// chunks so large pastes do not stay resident or land after expiry.
+    /// A caller timeout or cancellation drops a group only before it starts.
+    /// Each chunk still checks room authority before writing.
     pub async fn write_async_authorized(
         &self,
         data: &[u8],
@@ -1163,7 +1195,12 @@ impl PtyHandle {
                 }
                 lines
             }
-            Backend::Held(_) => lines.min(self.mirror.scrollback_cap),
+            Backend::Held(conn) => {
+                if conn.has_exited() {
+                    return;
+                }
+                lines.min(self.mirror.scrollback_cap)
+            }
         };
         if prev != lines {
             let mut parser = lock_unpoisoned(&self.mirror.parser);
@@ -1326,7 +1363,7 @@ impl PtyHandle {
     pub fn snapshot_with_history(&self, lines: usize) -> Vec<u8> {
         if lines > self.mirror.scrollback_cap {
             if let Backend::Held(conn) = &self.backend {
-                if let Some((_, _, data, _)) = conn.request_snapshot(lines, &self.mirror) {
+                if let Some((_, _, data, _)) = conn.request_snapshot(lines) {
                     return data;
                 }
             }
@@ -1359,7 +1396,7 @@ impl PtyHandle {
     ) -> (ScreenCapture, broadcast::Receiver<Bytes>) {
         if lines > self.mirror.scrollback_cap {
             if let Backend::Held(conn) = &self.backend {
-                if let Some((cols, rows, data, rx)) = conn.request_snapshot(lines, &self.mirror) {
+                if let Some((cols, rows, data, rx)) = conn.request_snapshot(lines) {
                     return (ScreenCapture::preformatted(data, cols, rows), rx);
                 }
             }
@@ -1367,6 +1404,20 @@ impl PtyHandle {
         let parser = lock_unpoisoned(&self.mirror.parser);
         let capture = ScreenCapture::from_screen(parser.screen().clone());
         (capture, self.mirror.tx.subscribe())
+    }
+
+    /// Capture an existing subscriber's boundary under the output publication
+    /// lock. The holder forwards this many pending chunks before replying with
+    /// the snapshot, so the daemon can subscribe the requester at that boundary.
+    fn capture_with_pending_output(
+        &self,
+        output: &broadcast::Receiver<Bytes>,
+    ) -> (ScreenCapture, usize) {
+        let parser = lock_unpoisoned(&self.mirror.parser);
+        (
+            ScreenCapture::from_screen(parser.screen().clone()),
+            output.len(),
+        )
     }
 
     /// Atomically replace a viewer's backlog with emulator state and a new
@@ -1538,15 +1589,16 @@ fn next_spawn_seq() -> u64 {
 /// again.
 fn spawn_writer(writer: Box<dyn std::io::Write + Send>, echo: Arc<echo::EchoClock>) -> InputQueue {
     let queue = InputQueue::new();
-    let shared = Arc::clone(&queue.inner);
+    let shared_queue = queue.clone();
     std::thread::spawn(move || {
         let mut writer = writer;
-        let (lock, cv) = &*shared;
+        let (lock, cv) = &*shared_queue.inner;
         loop {
             let job = {
                 let mut st = lock_unpoisoned(lock);
                 loop {
                     if let Some(job) = st.jobs.pop_front() {
+                        st.started_group = Some(job.group_id);
                         st.queued_bytes = st.queued_bytes.saturating_sub(job.data.len());
                         break Some(job);
                     }
@@ -1575,6 +1627,7 @@ fn spawn_writer(writer: Box<dyn std::io::Write + Send>, echo: Arc<echo::EchoCloc
             });
             if res.is_err() || job.is_last {
                 let mut st = lock_unpoisoned(lock);
+                st.started_group = None;
                 let waiter = st.waiters.remove(&job.group_id);
                 if res.is_err() {
                     let mut freed = 0usize;
@@ -1588,25 +1641,12 @@ fn spawn_writer(writer: Box<dyn std::io::Write + Send>, echo: Arc<echo::EchoCloc
                     });
                     st.queued_bytes = st.queued_bytes.saturating_sub(freed);
                 }
-                let fatal_waiters = if failed {
-                    st.closed = true;
-                    st.jobs.clear();
-                    st.queued_bytes = 0;
-                    std::mem::take(&mut st.waiters)
-                } else {
-                    HashMap::new()
-                };
                 drop(st);
                 if let Some(w) = waiter {
                     w.send(res);
                 }
-                for (_, w) in fatal_waiters {
-                    w.send(Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "input closed",
-                    )));
-                }
                 if failed {
+                    shared_queue.close();
                     break;
                 }
             }
@@ -1653,6 +1693,7 @@ fn input_closed() -> Error {
 /// keep running for the next daemon run to adopt.
 impl Drop for PtyHandle {
     fn drop(&mut self) {
+        self.input_tx.close();
         match &self.backend {
             Backend::Local { .. } => {
                 let _ = self.kill();
@@ -2900,5 +2941,61 @@ mod tests {
         assert!(st.jobs.is_empty());
         assert_eq!(st.queued_bytes, 0);
         assert!(st.waiters.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_only_unstarted_pastes_and_close_reaps_writer() {
+        struct GatedWriter {
+            started: Option<tokio::sync::oneshot::Sender<()>>,
+            proceed: std::sync::mpsc::Receiver<()>,
+            chunks: std::sync::mpsc::Sender<Vec<u8>>,
+        }
+        impl std::io::Write for GatedWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if let Some(started) = self.started.take() {
+                    let _ = started.send(());
+                    self.proceed.recv().unwrap();
+                }
+                self.chunks.send(buf.to_vec()).unwrap();
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (started, wrote_first) = tokio::sync::oneshot::channel();
+        let (proceed, proceed_rx) = std::sync::mpsc::channel();
+        let (chunks, chunks_rx) = std::sync::mpsc::channel();
+        let q = spawn_writer(
+            Box::new(GatedWriter {
+                started: Some(started),
+                proceed: proceed_rx,
+                chunks,
+            }),
+            Arc::new(echo::EchoClock::new()),
+        );
+        let mut paste = vec![b'a'; INPUT_CHUNK_BYTES];
+        paste.extend_from_slice(b"\x1b[201~");
+        let (group, _) = q.try_enqueue_async(&paste, None).unwrap();
+        wrote_first.await.unwrap();
+        let (unstarted, _) = q.try_enqueue_async(b"must not arrive", None).unwrap();
+        q.cancel_group(unstarted);
+        q.cancel_group(group);
+        proceed.send(()).unwrap();
+        tokio::task::spawn_blocking(move || {
+            let first = chunks_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(first.len(), INPUT_CHUNK_BYTES);
+            let last = chunks_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(last, b"\x1b[201~");
+            q.close();
+            assert_eq!(
+                chunks_rx.recv_timeout(Duration::from_secs(1)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            );
+        })
+        .await
+        .unwrap();
     }
 }

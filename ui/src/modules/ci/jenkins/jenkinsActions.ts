@@ -43,9 +43,11 @@ export async function runRebuild(opts: {
   targetCtrl: JenkinsController;
   full: string;
   number: number;
-  beforeBuild: number;
   stillTarget: () => boolean;
-  onQueued: (queueId?: number) => void;
+  /** Fresh build-number floor, read right before the POST (not before the
+   *  confirm dialog) so a run started meanwhile isn't taken for ours. */
+  onQueued: (queueId: number | undefined, beforeBuild: number) => void;
+  latestBuild: () => number;
 }): Promise<void> {
   const { targetCtrl, full, number: n } = opts;
   const ok = await confirmProd({
@@ -57,10 +59,11 @@ export async function runRebuild(opts: {
   });
   if (!ok || !opts.stillTarget()) return;
   try {
+    const before = opts.latestBuild();
     const res = await jenkinsExtApi.rebuild(targetCtrl.id, full, n, full);
     toasts.success('Rebuild queued', whereText(full, targetCtrl.name, n));
     if (!opts.stillTarget()) return;
-    opts.onQueued(res?.queue_id);
+    opts.onQueued(res?.queue_id, before);
   } catch (e) {
     toastError(`Couldn’t rebuild ${full} #${n}`, e);
   }

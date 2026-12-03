@@ -14,8 +14,7 @@
   import { now } from '../../../lib/stores/now.svelte';
   import { toastError } from '../../../lib/toastError';
   import { jenkinsApi } from '../../../lib/api/jenkins';
-  import type { JenkinsBuildSummary, JenkinsStage } from '../../../lib/api/types';
-  import type { JenkinsBuildViewExt } from './jenkinsExtApi';
+  import type { JenkinsBuildSummary, JenkinsBuildViewExt, JenkinsStage } from '../../../lib/api/types';
   import { formatBytes, streamArtifactDownload } from './artifactDownload';
   import StageGraph from './StageGraph.svelte';
   import BuildLog from './BuildLog.svelte';

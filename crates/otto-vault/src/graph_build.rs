@@ -263,6 +263,8 @@ pub(crate) fn graph_sig(note: &crate::prepare::PreparedNote) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let row = &note.row;
     (&row.title, &row.okf_type, row.reserved, &row.tags_json).hash(&mut h);
+    // Quick Switcher uses the same generation for its searchable strings.
+    note.aliases.hash(&mut h);
     // Raw targets only: a destination changes solely when the resolver does
     // (a note added/removed or links reconciled), and those bump the graph
     // generation themselves. A scan-time row may also hold a destination

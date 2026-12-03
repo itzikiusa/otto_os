@@ -4700,15 +4700,32 @@ impl SessionManager {
                     &mut claude_indexes,
                     home,
                     psid,
-                    claude_dir,
+                    claude_dir.clone(),
                 )
                 .await
             } else {
                 crate::lifecycle::check_resumability_with_claude_dir_async(
-                    home, &family, &s.cwd, psid, claude_dir,
+                    home,
+                    &family,
+                    &s.cwd,
+                    psid,
+                    claude_dir.clone(),
                 )
                 .await
             };
+            if family == "claude"
+                && verdict == crate::lifecycle::Resumability::Gone
+                && crate::lifecycle::check_resumability_with_claude_dir_async(
+                    home, &family, &s.cwd, psid, claude_dir,
+                )
+                .await
+                    != crate::lifecycle::Resumability::Gone
+            {
+                continue;
+            }
+            if self.is_live(&s.id) {
+                continue;
+            }
             match verdict {
                 crate::lifecycle::Resumability::Gone => match self.remove(&s.id).await {
                     Ok(()) => {

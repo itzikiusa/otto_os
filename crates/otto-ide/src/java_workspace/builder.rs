@@ -1527,9 +1527,22 @@ mod javac_process_tests {
         fs::create_dir_all(&out_dir).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let setter = Arc::clone(&cancel);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
+        let set_cancel = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let pid = loop {
+                if let Some(pid) = fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|contents| contents.trim().parse::<u32>().ok())
+                {
+                    break Some(pid);
+                }
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
             setter.store(true, Ordering::Release);
+            pid
         });
         JAVAC_CANCEL.with(|c| *c.borrow_mut() = Some(cancel));
         let started = Instant::now();
@@ -1541,11 +1554,7 @@ mod javac_process_tests {
         JAVAC_CANCEL.with(|c| *c.borrow_mut() = None);
         assert!(err.to_string().contains("cancelled"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
-        let pid: u32 = fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let pid = set_cancel.join().unwrap().expect("javac child started");
         assert!(wait_pid_gone(pid), "javac child {pid} survived the cancel");
     }
 

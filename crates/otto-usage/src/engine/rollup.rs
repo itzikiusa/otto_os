@@ -392,42 +392,24 @@ impl UsageEngine {
 
         let retention_days = self.config().retention_days.max(1);
         let raw_ttl_cutoff =
-            chrono::Utc::now().date_naive() - chrono::Duration::days(i64::from(retention_days));
+            chrono::Local::now().date_naive() - chrono::Duration::days(i64::from(retention_days));
 
         for chunk in dirty_snap.chunks(ROLLUP_REFRESH_CHUNK) {
-            let mut purged_dates = Vec::new();
-            let mut within_ttl_dates = Vec::new();
+            let mut replace_dates = Vec::new();
             let mut expired_ttl_dates = Vec::new();
-
-            for (d, _) in chunk {
-                if !is_valid_ymd(d) {
-                    continue;
-                }
-                if purged_snap.contains(d) {
-                    purged_dates.push(d.clone());
-                } else if chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
-                    .ok()
-                    .is_some_and(|nd| nd < raw_ttl_cutoff)
-                {
-                    expired_ttl_dates.push(d.clone());
-                } else {
-                    within_ttl_dates.push(d.clone());
-                }
-            }
-
-            // For non-purged dates within raw TTL, live-written dates already
-            // confirmed raw rows exist (skip the extra `usage_accounted` FINAL
-            // scan). Unconfirmed dates (e.g., reloaded from disk after restart)
-            // still verify `usage_accounted` before issuing `DELETE`, so
-            // historical rollup rows whose raw data was already expired/removed
-            // are never erased.
-            let mut replace_dates = purged_dates;
             let mut unconfirmed_dates = Vec::new();
-            for d in within_ttl_dates {
-                if confirmed_snap.contains(&d) {
-                    replace_dates.push(d);
-                } else {
-                    unconfirmed_dates.push(d);
+
+            // Purged dates rebuild unconditionally; expired (<= cutoff) dates
+            // are insert-only; near-cutoff or unconfirmed dates (e.g. reloaded
+            // from disk after restart) verify `usage_accounted` before issuing
+            // `DELETE`, so rollup rows whose raw data was already expired or
+            // removed are never erased.
+            for (d, _) in chunk {
+                match classify_rollup_date(d, &purged_snap, &confirmed_snap, raw_ttl_cutoff) {
+                    RollupDateClass::Skip => {}
+                    RollupDateClass::Replace => replace_dates.push(d.clone()),
+                    RollupDateClass::InsertOnly => expired_ttl_dates.push(d.clone()),
+                    RollupDateClass::VerifyRaw => unconfirmed_dates.push(d.clone()),
                 }
             }
             if !unconfirmed_dates.is_empty() {
@@ -496,6 +478,42 @@ impl UsageEngine {
                 .clear_chunk(chunk);
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RollupDateClass {
+    Skip,
+    Replace,
+    InsertOnly,
+    VerifyRaw,
+}
+
+/// Decide how a dirty rollup date is refreshed. The cutoff day itself counts
+/// as expired (`<=`), and any date within one day of the cutoff always
+/// re-checks raw presence even when live-confirmed: its raw rows may be
+/// partially TTL-deleted, so a blind DELETE+rebuild would erase retained totals.
+fn classify_rollup_date(
+    d: &str,
+    purged: &BTreeSet<String>,
+    confirmed: &BTreeSet<String>,
+    raw_ttl_cutoff: chrono::NaiveDate,
+) -> RollupDateClass {
+    if !is_valid_ymd(d) {
+        return RollupDateClass::Skip;
+    }
+    if purged.contains(d) {
+        return RollupDateClass::Replace;
+    }
+    let Ok(nd) = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d") else {
+        return RollupDateClass::Skip;
+    };
+    if nd <= raw_ttl_cutoff {
+        RollupDateClass::InsertOnly
+    } else if nd <= raw_ttl_cutoff + chrono::Duration::days(1) || !confirmed.contains(d) {
+        RollupDateClass::VerifyRaw
+    } else {
+        RollupDateClass::Replace
     }
 }
 
@@ -628,33 +646,36 @@ pub(super) fn is_valid_ymd(s: &str) -> bool {
         && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
-/// Extract the canonical UTC `YYYY-MM-DD` event date from an RFC3339 or SQL
-/// timestamp string, falling back to today UTC when absent or unparseable.
+/// `event_date DEFAULT toDate(ts)` in the embedded server uses the host
+/// timezone. Match it when selecting partitions to refresh, including calls
+/// whose RFC3339 timestamp crosses a calendar boundary in the host zone.
 pub(super) fn event_date_from_ts(ts: Option<&str>) -> String {
+    event_date_in(ts, &chrono::Local)
+}
+
+fn event_date_in<Tz: chrono::TimeZone>(ts: Option<&str>, zone: &Tz) -> String {
     if let Some(raw) = ts.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
-            return dt
-                .with_timezone(&chrono::Utc)
-                .format("%Y-%m-%d")
-                .to_string();
+            return dt.with_timezone(zone).date_naive().to_string();
         }
-        if raw.len() >= 10 && is_valid_ymd(&raw[..10]) {
+        if raw.len() >= 10 && raw.is_char_boundary(10) && is_valid_ymd(&raw[..10]) {
             return raw[..10].to_string();
         }
     }
-    chrono::Utc::now().format("%Y-%m-%d").to_string()
+    chrono::Utc::now()
+        .with_timezone(zone)
+        .date_naive()
+        .to_string()
 }
 
-/// Record only ClickHouse's canonical UTC `YYYY-MM-DD` `event_date` (never
-/// blindly marking a neighboring local-timezone date that may already be past
-/// raw-table TTL).
+/// Mark only the date of the ClickHouse partition touched by the event.
 fn push_dates_from_ts(out: &mut BTreeSet<String>, ts: Option<&str>) {
     out.insert(event_date_from_ts(ts));
 }
 
 /// Fast zero-DOM scan of a `JSONEachRow` payload for `"event_date"` / `"ts"`
-/// values, returning the distinct canonical UTC `YYYY-MM-DD` dates touched by
-/// the batch (falling back to today UTC when a line carries neither).
+/// values, returning the distinct `YYYY-MM-DD` dates touched by the batch
+/// (falling back to today in the host timezone when a line carries neither).
 pub(super) fn extract_dates_from_ndjson(payload: &str) -> Vec<String> {
     let mut dates = BTreeSet::new();
     for line in payload.lines() {
@@ -821,21 +842,45 @@ mod tests {
     }
 
     #[test]
-    fn push_dates_from_ts_uses_single_canonical_utc_date() {
-        let mut dates = BTreeSet::new();
-        // Timestamp right at UTC midnight boundary (+02:00 would be next day locally).
-        push_dates_from_ts(&mut dates, Some("2026-11-15T23:30:00.000Z"));
+    fn event_date_matches_embedded_host_zone_at_midnight() {
+        let east = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        let west = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
+        let ts = Some("2026-11-15T23:30:00.000Z");
+        assert_eq!(event_date_in(ts, &east), "2026-11-16");
+        assert_eq!(event_date_in(ts, &west), "2026-11-15");
         assert_eq!(
-            dates.len(),
-            1,
-            "must not mark neighboring local date: {dates:?}"
+            event_date_in(Some("2026-11-16T01:30:00+03:00"), &west),
+            "2026-11-15"
         );
-        assert!(dates.contains("2026-11-15"));
+        let mut dates = BTreeSet::new();
+        push_dates_from_ts(&mut dates, ts);
+        assert_eq!(dates, [event_date_from_ts(ts)].into());
+    }
 
-        // Non-Z offset normalizes to UTC date.
-        let mut dates2 = BTreeSet::new();
-        push_dates_from_ts(&mut dates2, Some("2026-11-16T01:30:00+03:00"));
-        assert_eq!(dates2.len(), 1);
-        assert!(dates2.contains("2026-11-15"));
+    #[test]
+    fn cutoff_day_is_insert_only_and_near_cutoff_reverifies_raw() {
+        use chrono::NaiveDate;
+        let cutoff = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let none = BTreeSet::new();
+        let confirmed: BTreeSet<String> = ["2026-05-31", "2026-06-01", "2026-06-02", "2026-06-10"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let purged: BTreeSet<String> = ["2026-06-20".to_string()].into();
+        let c = |d: &str| classify_rollup_date(d, &purged, &confirmed, cutoff);
+        // The cutoff day itself is NOT within TTL: never DELETE+rebuild it.
+        assert_eq!(c("2026-06-01"), RollupDateClass::InsertOnly);
+        assert_eq!(c("2026-05-31"), RollupDateClass::InsertOnly);
+        // Day after the cutoff: confirmed or not, raw presence is re-checked.
+        assert_eq!(c("2026-06-02"), RollupDateClass::VerifyRaw);
+        assert_eq!(
+            classify_rollup_date("2026-06-02", &purged, &none, cutoff),
+            RollupDateClass::VerifyRaw
+        );
+        // Well inside TTL: confirmed skips the scan, unconfirmed verifies.
+        assert_eq!(c("2026-06-10"), RollupDateClass::Replace);
+        assert_eq!(c("2026-06-11"), RollupDateClass::VerifyRaw);
+        assert_eq!(c("2026-06-20"), RollupDateClass::Replace);
+        assert_eq!(c("garbage"), RollupDateClass::Skip);
     }
 }

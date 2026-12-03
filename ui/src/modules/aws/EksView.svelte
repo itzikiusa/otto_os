@@ -36,12 +36,6 @@
   import { findMatchingK8sCluster } from './crossLinks';
   import type { AwsAccount, AwsRegionError, EksClusterDetail, EksClusterSummary, K8sCluster } from '../../lib/api/types';
 
-  type EksClusterExt = EksClusterSummary & { details_pending?: boolean };
-  type EksNodegroupError = { name: string; message: string };
-  type EksClusterDetailExt = EksClusterDetail & {
-    nodegroup_errors?: EksNodegroupError[];
-    nodegroups_truncated?: boolean;
-  };
 
   interface Props {
     account: AwsAccount;
@@ -68,7 +62,7 @@
   let error = $state('');
   let moreError = $state('');
   $effect(() => { awsRegional.syncRevision(aws.accessRevision); });
-  const clusters = $derived((aws.eks[`${account.id}:${region}`] as EksClusterExt[] | undefined) ?? null);
+  const clusters = $derived(aws.eks[`${account.id}:${region}`] ?? null);
   const allRegions = $derived(region === ALL_REGIONS);
   const regionErrors = $derived(awsRegional.getErrors('eks', account.id, region));
   const nextToken = $derived(awsRegional.getNextToken('eks', account.id, region));
@@ -98,13 +92,13 @@
         if (tok) qs.set('token', tok);
       }
       const r = await api.get<{
-        clusters: EksClusterExt[];
+        clusters: EksClusterSummary[];
         region_errors?: AwsRegionError[];
         next_token?: string | null;
       }>(`/aws/accounts/${encodeURIComponent(account.id)}/eks/clusters?${qs}`);
       if (seq !== loadSeq || rev !== aws.accessRevision) return;
       const key = `${account.id}:${rg}`;
-      const prev = more ? ((aws.eks[key] as EksClusterExt[] | undefined) ?? []) : [];
+      const prev = more ? (aws.eks[key] ?? []) : [];
       aws.eks = { ...aws.eks, [key]: more ? prev.concat(r.clusters) : r.clusters };
       awsRegional.setErrors('eks', account.id, rg, r.region_errors);
       awsRegional.setNextToken('eks', account.id, rg, r.next_token ?? null);
@@ -124,7 +118,7 @@
     const rec = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
     if (!rec) return;
     const key = `${account.id}:${region}`;
-    const list = aws.eks[key] as EksClusterExt[] | undefined;
+    const list = aws.eks[key];
     if (!list) return;
     let changed = false;
     const next = list.map((item) => {
@@ -144,13 +138,13 @@
   }
 
   let enriching = $state<Record<string, boolean>>({});
-  async function enrichCluster(c: EksClusterExt): Promise<void> {
+  async function enrichCluster(c: EksClusterSummary): Promise<void> {
     const targetRegion = rowRegion(c);
     const k = `${targetRegion}/${c.name}`;
     if (enriching[k]) return;
     enriching = { ...enriching, [k]: true };
     try {
-      const d = (await awsApi.eksCluster(account.id, c.name, targetRegion)) as EksClusterDetailExt;
+      const d = (await awsApi.eksCluster(account.id, c.name, targetRegion));
       hydrateRow(c.name, targetRegion, d.cluster);
     } catch (e) {
       toastError(`Couldn’t load details for ${c.name}`, e);
@@ -167,18 +161,18 @@
     });
   });
 
-  let detail = $state<{ c: EksClusterExt; d: EksClusterDetailExt | null; error: string } | null>(null);
+  let detail = $state<{ c: EksClusterSummary; d: EksClusterDetail | null; error: string } | null>(null);
   let detailRequest = 0;
-  async function openDetail(c: EksClusterExt): Promise<void> {
+  async function openDetail(c: EksClusterSummary): Promise<void> {
     const request = ++detailRequest;
     const target = { ...c, region: rowRegion(c) };
     detail = { c: target, d: null, error: '' };
     try {
-      const d = (await awsApi.eksCluster(account.id, target.name, target.region)) as EksClusterDetailExt;
+      const d = (await awsApi.eksCluster(account.id, target.name, target.region));
       if (request === detailRequest && detail) {
         hydrateRow(target.name, target.region, d.cluster);
         const rec = d.cluster && typeof d.cluster === 'object' ? (d.cluster as Record<string, unknown>) : null;
-        const enrichedTarget: EksClusterExt = rec
+        const enrichedTarget: EksClusterSummary = rec
           ? {
               ...target,
               status: typeof rec.status === 'string' ? rec.status : target.status,
@@ -267,7 +261,16 @@
   {:else if error}
     <LoadState what="EKS clusters" error={awsErrorText(error)} empty onretry={() => void load()}>{#snippet errorActions()}{#if loginNeeded}<button class="btn primary" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
   {:else if shown.length === 0}
-    <EmptyState icon="helm" title={filter ? 'No matching clusters' : allRegions ? 'No EKS clusters in any enabled region' : `No EKS clusters in ${region}`} />
+    {@const more = !!nextToken && !allRegions && !!filter}
+    <!-- The filter searches the loaded pages only: say so and offer the next page. -->
+    <EmptyState
+      icon="helm"
+      title={filter ? 'No matching clusters' : allRegions ? 'No EKS clusters in any enabled region' : `No EKS clusters in ${region}`}
+      body={more ? 'The filter searches loaded clusters only — more exist.' : undefined}
+      actionLabel={more ? (loading ? 'Loading more clusters…' : 'Load more clusters') : undefined}
+      onaction={more ? () => void load(true) : undefined}
+      actionKind="secondary"
+    />
   {:else}
     <table class="tbl">
       <thead><tr><th>Cluster</th>{#if allRegions}<th>Region</th>{/if}<th>Status</th><th>Version</th><th class="hide-sm">Endpoint</th><th class="hide-sm">Created</th><th class="act"></th></tr></thead>

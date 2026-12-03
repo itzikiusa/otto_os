@@ -1245,31 +1245,11 @@ pub fn spawn_run(
             }
             Err(e) => {
                 tracing::warn!(%run_id, "queued workflow run unavailable — failing it: {e}");
-                let fallback_nodes = payload.take().and_then(|(_, _, p)| p).unwrap_or_default();
-                let rev = pinned_repo
-                    .update_run_if(
-                        &run_id,
-                        &[RunStatus::Pending],
-                        RunStatus::Error,
-                        &fallback_nodes,
-                        Some(&format!("could not start the queued run: {e}")),
-                        true,
-                    )
+                if let Ok(Some(rev)) = pinned_repo
+                    .fail_pending_run(&run_id, &format!("could not start the queued run: {e}"))
                     .await
-                    .ok()
-                    .flatten();
-                if let Some(rev) = rev {
-                    emit_run_updated(
-                        &ctx,
-                        &ws_id,
-                        &run_id,
-                        "error",
-                        None,
-                        rev,
-                        None,
-                        &fallback_nodes,
-                        false,
-                    );
+                {
+                    emit_run_updated(&ctx, &ws_id, &run_id, "error", None, rev, None, &[], false);
                 }
                 return;
             }

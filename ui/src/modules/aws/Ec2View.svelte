@@ -288,7 +288,16 @@
   {:else if error}
     <LoadState what="instances" error={awsErrorText(error)} empty onretry={() => void load()}>{#snippet errorActions()}{#if loginNeeded}<button class="btn primary" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
   {:else if shown.length === 0}
-    <EmptyState icon="box" title={filter || stateFilter ? 'No matching instances' : allRegions ? 'No instances in any enabled region' : `No instances in ${region}`} />
+    {@const more = !!nextToken && !allRegions && !!(filter || stateFilter)}
+    <!-- Filters search the loaded pages only: say so and offer the next page. -->
+    <EmptyState
+      icon="box"
+      title={filter || stateFilter ? 'No matching instances' : allRegions ? 'No instances in any enabled region' : `No instances in ${region}`}
+      body={more ? 'The filter searches loaded instances only — more exist.' : undefined}
+      actionLabel={more ? (loading ? 'Loading more instances…' : 'Load more instances') : undefined}
+      onaction={more ? () => void load(true) : undefined}
+      actionKind="secondary"
+    />
   {:else}
     <table class="tbl">
       <thead>

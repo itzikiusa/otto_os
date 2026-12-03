@@ -1818,6 +1818,7 @@ def main():
 
     # --- collect every provider (each is isolated; a failure in one never blocks others)
     by_provider = {}
+    failed_providers = []
     for name, fn in (("claude", collect_claude), ("codex", collect_codex),
                      ("agy", collect_agy)):
         try:
@@ -1825,6 +1826,7 @@ def main():
         except Exception as e:  # never let one provider crash the whole run
             sys.stderr.write(f"[insights] {name} collector failed: {e}\n")
             by_provider[name] = []
+            failed_providers.append(name)
 
     all_sessions = [s for lst in by_provider.values() for s in lst]
     providers_present = [p for p, lst in by_provider.items() if lst]
@@ -1835,9 +1837,18 @@ def main():
         "offset": args.offset or 0,
     }
 
+    if failed_providers:
+        print(json.dumps({
+            "error": "Could not collect activity for " + ", ".join(failed_providers),
+            "collection_failed": True,
+            "period": period_block,
+            "providers_present": providers_present,
+        }))
+        raise SystemExit(1)
+
     if not all_sessions:
         print(json.dumps({
-            "error": f"No sessions found for {label} "
+            "message": f"No sessions found for {label} "
                      f"({start.date()}..{end.date()}) in any provider "
                      f"(claude/codex/agy).",
             "no_activity": True,

@@ -634,10 +634,11 @@ test('ideDebugSnapshotSync: refreshWatchValues deduplicates repeated paused snap
   await mod.refreshWatchValues(host);
   assert.equal(evalCalls, 2);
 
+  // The daemon's delta frame: flags + the new items in `output` / `tests`.
   const merged = mod.mergeRunStreamEvent(
-    { id: 'run-1', status: 'running', output: ['l1'], tests: [{ name: 't1', status: 'passed' }] },
+    { id: 'run-1', status: 'running', output: ['l1'], output_seq: 1, tests: [{ name: 't1', status: 'passed' }] },
     'run-1',
-    { kind: 'delta', output_append: ['l2', 'l3'], output_seq: 3, tests_delta: [{ name: 't2', status: 'failed' }] },
+    { id: 'run-1', status: 'running', output_delta: true, output: ['l2', 'l3'], output_from_seq: 2, output_seq: 3, tests_delta: true, tests: [{ name: 't2', status: 'failed' }] },
   );
   assert.deepEqual([...(merged?.output as string[])], ['l1', 'l2', 'l3']);
   assert.equal((merged?.tests as unknown[])?.length, 2);
@@ -645,7 +646,7 @@ test('ideDebugSnapshotSync: refreshWatchValues deduplicates repeated paused snap
   const backendDelta = mod.mergeRunStreamEvent(
     merged!,
     'run-1',
-    { output_delta: ['l4'], output_seq: 4, tests_omitted: true },
+    { id: 'run-1', status: 'running', output_delta: true, output: ['l4'], output_from_seq: 4, output_seq: 4, tests_omitted: true, tests: [] },
   );
   assert.deepEqual([...(backendDelta?.output as string[])], ['l1', 'l2', 'l3', 'l4']);
   assert.equal((backendDelta?.tests as unknown[])?.length, 2);

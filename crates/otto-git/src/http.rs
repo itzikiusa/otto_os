@@ -475,7 +475,7 @@ async fn provider_ctx_with_account(
     s: &dyn GitCtx,
     user: &AuthUser,
     repo: &Repo,
-) -> Result<(Arc<dyn GitProvider>, RemoteRef, Id)> {
+) -> Result<(Arc<dyn GitProvider>, RemoteRef, GitAccount)> {
     // Origin can change through Otto or an external CLI. The registration
     // snapshot is never authority for a hosted action's destination.
     let refreshed = refresh_remote(s, repo.clone()).await?;
@@ -512,7 +512,7 @@ async fn provider_for_bound_account(
     s: &dyn GitCtx,
     repo: &Repo,
     account: &GitAccount,
-) -> Result<(Arc<dyn GitProvider>, RemoteRef, Id)> {
+) -> Result<(Arc<dyn GitProvider>, RemoteRef, GitAccount)> {
     let kind = repo
         .provider
         .ok_or_else(|| Error::Invalid("repo has no git provider".into()))?;
@@ -537,11 +537,7 @@ async fn provider_for_bound_account(
     // it to api.github.com.
     crate::providers::check_remote_reachable(kind, remote, account.api_base_url.as_deref())?;
     let token = account_token(s, account).await?;
-    Ok((
-        make_provider(account, token),
-        remote_ref,
-        account.id.clone(),
-    ))
+    Ok((make_provider(account, token), remote_ref, account.clone()))
 }
 
 /// Bind an unbound repo to the caller's account for `kind` and persist it.
@@ -1100,15 +1096,14 @@ async fn repo_collaborators(
     let all = match cached {
         Some(list) => list,
         None => {
-            let (provider, remote, account_id) =
-                provider_ctx_with_account(&s, &user, &repo).await?;
+            let (provider, remote, account) = provider_ctx_with_account(&s, &user, &repo).await?;
             // Fetch unfiltered so one provider call serves every keystroke.
             let list = provider.list_collaborators(&remote, "").await?;
             collaborators_cache()
                 .lock()
                 .expect("collaborators cache poisoned")
                 .insert(
-                    collaborators_key(&id, &account_id),
+                    collaborators_key(&id, &account.id),
                     (std::time::Instant::now(), list.clone()),
                 );
             list
@@ -3668,8 +3663,12 @@ async fn pr_diff(
     let rev_owned = rev.to_string();
     let ttl_for = crate::diff_cache::pr_diff_ttl_for;
     let key = format!(
-        "{}\0{}/{}\0{number}\0{account}\0{rev}{}",
+        "{}\0{}\0{}\0{}\0{}\0{}/{}\0{number}\0{rev}{}",
         repo.id,
+        account.provider.as_str(),
+        account.api_base_url.as_deref().unwrap_or(""),
+        account.id,
+        account.token_ref,
         remote.owner,
         remote.repo,
         if ws_applied { "\0ws" } else { "" }
@@ -3707,7 +3706,7 @@ async fn pr_diff(
                         (q.path.clone(), q.old_path.clone(), rev_owned.clone());
                     crate::diff_cache::pr_narrow_flights()
                         .run(&nk, || {
-                            let nk = nk.clone();
+                            let (nk, ttl_key) = (nk.clone(), key.clone());
                             async move {
                                 let got = match path.as_deref().filter(|p| !p.is_empty()) {
                                     Some(p) => {
@@ -3720,7 +3719,8 @@ async fn pr_diff(
                                 // path reads the TTL. Bitbucket, the one forge with
                                 // narrow APIs, answers the TTL without a request.
                                 let Some(mut d) = got else { return Ok(None) };
-                                let ttl = ttl_for(&*provider, &remote, number, &rev).await;
+                                let ttl =
+                                    ttl_for(&*provider, &remote, number, &rev, &ttl_key).await;
                                 Ok(Some({
                                     for f in &mut d.files {
                                         crate::parse::fill_counts(f);
@@ -3751,7 +3751,7 @@ async fn pr_diff(
                     async move {
                         let (d, ttl) = tokio::join!(
                             provider.get_pr_diff(&remote, number),
-                            ttl_for(&*provider, &remote, number, &rev_owned)
+                            ttl_for(&*provider, &remote, number, &rev_owned, &key)
                         );
                         let mut d = d?;
                         for f in &mut d.files {

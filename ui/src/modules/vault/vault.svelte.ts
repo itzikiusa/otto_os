@@ -403,7 +403,7 @@ class VaultStore {
         if (this.leftMode === 'search' && this.searchQuery) void this.runSearch();
         return;
       }
-      if (countsChanged || (graphChanged && this.leftMode === 'files')) void this.refreshTree();
+      void this.refreshTree(); // a rename/move keeps the counts; only expanded levels re-list
       if (prev.tags !== next.tags || (graphChanged && (this.leftMode === 'tags' || this.tags.length > 0))) void this.loadTags();
       await this.refreshOpenNote();
       if (this.notePath && (graphChanged || prev.links !== next.links)) void this.reloadBacklinks();

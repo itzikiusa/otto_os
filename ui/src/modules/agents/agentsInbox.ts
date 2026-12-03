@@ -30,7 +30,7 @@ export function parseAgentsInboxPreferences(raw: string | null): AgentsInboxPref
 /** Return structured runtime threads for the Agents inbox, or an empty list
  *  when the user has enabled "Hide threads". */
 export function visibleInboxThreads<T>(threads: readonly T[], hideThreads: boolean): T[] {
-  return hideThreads ? [] : [...threads];
+  return hideThreads ? [] : (threads as T[]);
 }
 
 export const SESSION_LIST_STATUS_LABELS = { needs: 'Needs you', working: 'Working', idle: 'Idle', done: 'Done' } as const;

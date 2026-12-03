@@ -32,6 +32,28 @@ use super::{
 /// response (primary directory + `paths` batch).
 const MAX_TREE_BATCH_ENTRIES: usize = 5_000;
 const MAX_TREE_BATCH_BYTES: usize = 2 * 1024 * 1024;
+/// Raw `ls -la` lines one SSH tree read buffers. Paging (`offset`/`limit`) applies to the
+/// sorted FULL listing, so the cap must sit far above one page or every page past the
+/// first [`MAX_TREE_BATCH_ENTRIES`] raw lines would come back empty.
+const MAX_SSH_TREE_RAW_ENTRIES: usize = 100_000;
+
+/// Filter + sort a raw SFTP listing and cut the requested page from the FULL result.
+/// Returns `(page, total_entries, entries_truncated)`; `entries_truncated` is also set
+/// when the raw listing itself hit [`MAX_SSH_TREE_RAW_ENTRIES`] (`sftp_truncated`).
+fn page_remote_tree_listing(
+    remote_dir: &str,
+    raw_entries: Vec<otto_ssh::SftpEntry>,
+    sftp_truncated: bool,
+    show_hidden: bool,
+    offset: usize,
+    limit: usize,
+) -> (Vec<crate::types::IdeFsEntry>, usize, bool) {
+    let all_entries = build_remote_tree_entries(remote_dir, raw_entries, show_hidden);
+    let total_entries = all_entries.len();
+    let (entries, _, page_truncated) =
+        take_paged_entries(&all_entries, offset, limit, MAX_TREE_BATCH_BYTES);
+    (entries, total_entries, sftp_truncated || page_truncated)
+}
 
 fn take_paged_entries(
     all: &[crate::types::IdeFsEntry],
@@ -210,6 +232,7 @@ impl TargetManager {
                     total_entries: Some(total_entries),
                     truncated,
                     deferred_paths: Vec::new(),
+                    entries_truncated: truncated,
                 })
             }
             ResolvedTarget::Ssh {
@@ -221,11 +244,17 @@ impl TargetManager {
                 let (remote_dir, matched_root) =
                     resolve_remote_in_roots(root, additional_roots, path.unwrap_or(""))?;
                 let sftp = self.acquire_sftp(actor_id, spec)?;
-                let (raw_entries, sftp_truncated) = sftp.list_capped(&remote_dir, 5_000).await?;
-                let all_entries = build_remote_tree_entries(&remote_dir, raw_entries, show_hidden);
-                let total_entries = all_entries.len();
-                let (entries, _, page_truncated) =
-                    take_paged_entries(&all_entries, req_offset, req_limit, MAX_TREE_BATCH_BYTES);
+                let (raw_entries, sftp_truncated) = sftp
+                    .list_capped(&remote_dir, MAX_SSH_TREE_RAW_ENTRIES)
+                    .await?;
+                let (entries, total_entries, entries_truncated) = page_remote_tree_listing(
+                    &remote_dir,
+                    raw_entries,
+                    sftp_truncated,
+                    show_hidden,
+                    req_offset,
+                    req_limit,
+                );
                 let parent = if remote_dir == matched_root {
                     None
                 } else {
@@ -240,8 +269,9 @@ impl TargetManager {
                     entries,
                     listings: Vec::new(),
                     total_entries: Some(total_entries),
-                    truncated: sftp_truncated || page_truncated,
+                    truncated: entries_truncated,
                     deferred_paths: Vec::new(),
+                    entries_truncated,
                 })
             }
         }
@@ -302,6 +332,7 @@ impl TargetManager {
                     matched_root,
                     total_entries,
                     truncated,
+                    primary_truncated,
                     deferred_paths,
                     req_paths,
                     mut batch,
@@ -317,17 +348,19 @@ impl TargetManager {
                     let primary_arc =
                         list_local_dir_canonical_sync(&resolved_dir, show_hidden, restricted)?;
                     let total_entries = primary_arc.len();
-                    let (primary, primary_bytes, mut truncated) = take_paged_entries(
+                    let (primary, primary_bytes, primary_truncated) = take_paged_entries(
                         &primary_arc,
                         req_offset,
                         req_limit,
                         MAX_TREE_BATCH_BYTES,
                     );
+                    let mut truncated = primary_truncated;
                     let mut agg_entries = primary.len();
                     let mut agg_bytes = primary_bytes;
                     let mut batch: Vec<(std::path::PathBuf, Vec<crate::types::IdeFsEntry>)> =
                         Vec::with_capacity(1 + more.len().min(64));
-                    let mut req_paths: Vec<String> = Vec::with_capacity(more.len().min(64));
+                    // `(requested path, listing cut short)` per extra `batch` slot.
+                    let mut req_paths: Vec<(String, bool)> = Vec::with_capacity(more.len().min(64));
                     let mut deferred_paths: Vec<String> = Vec::new();
                     batch.push((resolved_dir.clone(), primary));
 
@@ -443,7 +476,7 @@ impl TargetManager {
                             }
                             agg_entries = agg_entries.saturating_add(taken.len());
                             agg_bytes = agg_bytes.saturating_add(taken_bytes);
-                            req_paths.push(raw.clone());
+                            req_paths.push((raw.clone(), dir_truncated));
                             batch.push((dir, taken));
                         }
                     }
@@ -454,6 +487,7 @@ impl TargetManager {
                         matched_root,
                         total_entries,
                         truncated,
+                        primary_truncated,
                         deferred_paths,
                         req_paths,
                         batch,
@@ -483,9 +517,10 @@ impl TargetManager {
                 let listings: Vec<IdeFsTreeListing> = req_paths
                     .into_iter()
                     .zip(batch_iter)
-                    .map(|(req_path, (_, dir_entries))| IdeFsTreeListing {
+                    .map(|((req_path, cut), (_, dir_entries))| IdeFsTreeListing {
                         path: req_path,
                         entries: dir_entries,
+                        truncated: cut,
                     })
                     .collect();
 
@@ -508,6 +543,7 @@ impl TargetManager {
                     total_entries: Some(total_entries),
                     truncated,
                     deferred_paths,
+                    entries_truncated: primary_truncated,
                 })
             }
             ResolvedTarget::Ssh { .. } => {
@@ -547,14 +583,20 @@ impl TargetManager {
                         let rem_bytes = MAX_TREE_BATCH_BYTES - agg_bytes;
                         let (taken, taken_bytes, dir_truncated) =
                             take_paged_entries(&l.entries, 0, rem_entries, rem_bytes);
-                        if dir_truncated || l.truncated {
+                        let cut = dir_truncated || l.entries_truncated;
+                        if cut {
                             resp.truncated = true;
+                        }
+                        if cut && taken.is_empty() && !l.entries.is_empty() {
+                            resp.deferred_paths.push(p);
+                            continue;
                         }
                         agg_entries = agg_entries.saturating_add(taken.len());
                         agg_bytes = agg_bytes.saturating_add(taken_bytes);
                         resp.listings.push(IdeFsTreeListing {
                             path: p,
                             entries: taken,
+                            truncated: cut,
                         });
                     }
                 }

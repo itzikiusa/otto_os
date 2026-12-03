@@ -581,7 +581,9 @@ pub async fn workgroup_detail(
         output_location: workgroup_output_location(&d),
         details_loaded: true,
     };
-    remember_workgroup(a, region, &wg);
+    if wg.output_location.is_some() {
+        remember_workgroup(a, region, &wg);
+    }
     Ok(wg)
 }
 
@@ -830,11 +832,11 @@ pub async fn status(
                 async move { crate::native::json_call(&t, "athena", "AmazonAthena", op, &input).await }
             };
             let native = async {
-                let mut st = if token.is_some() {
+                let mut st = if let Some(stats) = cached_stats.clone() {
                     AthenaQueryStatus {
                         state: "SUCCEEDED".into(),
                         reason: None,
-                        stats: cached_stats.clone().unwrap_or_default(),
+                        stats,
                         result: None,
                         next_token: None,
                     }
@@ -881,11 +883,11 @@ pub async fn status(
     if token.is_some_and(|t| crate::native::native_token(t).is_some()) {
         return Err(crate::native::foreign_token_error());
     }
-    let mut st = if token.is_some() {
+    let mut st = if let Some(stats) = cached_stats {
         AthenaQueryStatus {
             state: "SUCCEEDED".into(),
             reason: None,
-            stats: cached_stats.unwrap_or_default(),
+            stats,
             result: None,
             next_token: None,
         }

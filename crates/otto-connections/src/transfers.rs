@@ -252,12 +252,7 @@ async fn start_with_overwrite(
     };
     let transfer_id = otto_core::new_id();
     let stage_local = local.with_file_name(format!(".otto-transfer-{transfer_id}.part"));
-    let remote_parent = req
-        .remote_path
-        .rsplit_once('/')
-        .map(|(p, _)| if p.is_empty() { "/" } else { p })
-        .unwrap_or(".");
-    let stage_remote = format!("{remote_parent}/.otto-transfer-{transfer_id}.part");
+    let stage_remote = staging_path(&req.remote_path, &transfer_id);
     let snapshot = SftpTransfer {
         id: transfer_id,
         direction: req.direction,
@@ -340,7 +335,12 @@ async fn start_with_overwrite(
                                 .into(),
                         ));
                     }
-                    if let Err(error) = sftp.rename(&stage_remote, &snapshot.remote_path).await {
+                    let published = if overwrite {
+                        sftp.rename(&stage_remote, &snapshot.remote_path).await
+                    } else {
+                        sftp.publish_no_replace(&stage_remote, &snapshot.remote_path).await
+                    };
+                    if let Err(error) = published {
                         outcome_unknown = true;
                         return Err(Error::Upstream(format!("could not confirm remote publication; inspect the destination before retrying: {error}")));
                     }
@@ -364,7 +364,7 @@ async fn start_with_overwrite(
         .into();
         snapshot.error = result.err().map(|e| e.to_string());
         ctx.connections().transfers.update(&snapshot);
-        if upload && snapshot.status != "completed" {
+        if upload && (!overwrite || snapshot.status != "completed") {
             let _ = tokio::time::timeout(Duration::from_secs(5), sftp.remove(&stage_remote)).await;
         }
         if !upload {
@@ -372,6 +372,11 @@ async fn start_with_overwrite(
         }
     });
     Ok((StatusCode::ACCEPTED, Json(initial)))
+}
+
+pub(crate) fn staging_path(remote_path: &str, id: &str) -> String {
+    let parent = remote_path.rsplit_once('/').map_or(".", |(p, _)| p);
+    format!("{parent}/.otto-transfer-{id}.part")
 }
 
 /// Metadata probes may back off; authorization continues on its independent1s tick.
@@ -559,9 +564,14 @@ for line in sys.stdin:
         entries=list(target.iterdir()) if target.is_dir() else [target]
         for entry in entries:
             print('-rw-r--r-- 1 1000 1000 %d Sep 13 12:00 %s' % (entry.stat().st_size, str(entry)), flush=True)
-    elif cmd == 'rename':
+    elif cmd in ('rename', 'ln'):
         src, dst = map(pathlib.Path, args[-2:])
-        src.replace(dst)
+        if cmd == 'ln':
+            if dst.name == "racepublish":
+                dst.write_bytes(b"concurrent writer")
+            os.link(src, dst)
+        else:
+            src.replace(dst)
         if dst.name == "slowpublish": time.sleep(1)
     elif cmd == 'rm': pathlib.Path(args[-1]).unlink(missing_ok=True)
     elif cmd == 'pwd': print('Remote working directory: /fixture')
@@ -955,6 +965,23 @@ for line in sys.stdin:
             );
         }
     }
+    #[tokio::test]
+    async fn no_overwrite_preserves_a_destination_created_at_publication() {
+        let fixture = Fixture::new().await;
+        std::fs::write(fixture.root.join("source"), b"requested upload").unwrap();
+        let job = fixture.start("upload", "source", "racepublish", 15).await;
+        let terminal = fixture
+            .wait(&job.id, |j| {
+                !matches!(j.status.as_str(), "running" | "finalizing")
+            })
+            .await;
+        assert_ne!(terminal.status, "completed");
+        assert_eq!(
+            std::fs::read(fixture.root.join("racepublish")).unwrap(),
+            b"concurrent writer"
+        );
+    }
+
     #[tokio::test]
     async fn cancellation_during_publication_does_not_misreport_a_completed_remote_file() {
         let fixture = Fixture::new().await;

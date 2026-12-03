@@ -336,3 +336,51 @@ test('TriageStore surfaces failed session reads, coalesces concurrent refreshes,
   mod.triage.close();
   assert.equal(mod.triage.fetchedSessions.length, 0);
 });
+
+test('TriageStore runs one trailing refresh for an approval event inside the coalesce window / an in-flight read', async () => {
+  let apprCalls = 0;
+  let gate: Promise<unknown> | null = null;
+  const mod = loadSource(
+    new URL('../src/shell/triage.svelte.ts', import.meta.url),
+    {
+      '../lib/api/client': { api: { get: async () => [] } },
+      '../lib/api/mcp': {
+        mcpCpApi: {
+          invalidatePendingApprovals: () => {},
+          cpPendingApprovals: async () => { apprCalls++; await gate; return []; },
+        },
+      },
+      '../lib/latest': { latestOnly: () => ({ begin: () => ({ current: true, signal: new AbortController().signal }) }) },
+      '../lib/router.svelte': { router: { go: () => {} } },
+      '../lib/poll': { pollWhileVisible: () => ({ stop: () => {}, now: () => {} }) },
+      '../lib/stores/auth.svelte': { auth: { me: { id: 'u1' }, can: () => true } },
+      '../lib/stores/resource-access.svelte': { resourceAccess: { can: () => true, load: async () => {} } },
+      '../lib/stores/runtimeAttention.svelte': { runtimeWaiting: () => [] },
+      '../lib/stores/workspace.svelte': { ws: { currentId: 'ws-a', sessions: [], otherWsSessions: [], needsYou: {}, workspaces: [] } },
+      '../lib/toast.svelte': { toasts: { success() {} } },
+      './triageModel': { buildTriageItems, canDecideTriageApproval, compactTriageSession, triageBlockedReason },
+    },
+  );
+  mod.triage.open = true;
+  await mod.triage.refresh();
+  assert.equal(apprCalls, 1);
+  // Inside the coalesce window: a plain refresh is absorbed, an approval event is not.
+  await mod.triage.refresh();
+  assert.equal(apprCalls, 1);
+  mod.triage.noteApprovalsChanged();
+  await mod.triage.refresh(); // TriageBar's liveQuery for the same event: no second read
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(apprCalls, 2);
+  // An event during an in-flight read trails it exactly once.
+  let open!: (v?: unknown) => void;
+  gate = new Promise((r) => (open = r));
+  const first = mod.triage.refresh({ force: true });
+  mod.triage.noteApprovalsChanged();
+  const sibling = mod.triage.refresh();
+  assert.equal(apprCalls, 3);
+  gate = null;
+  open();
+  await Promise.all([first, sibling]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(apprCalls, 4);
+});

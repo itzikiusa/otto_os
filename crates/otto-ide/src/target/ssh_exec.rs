@@ -55,10 +55,20 @@ impl Drop for ProcessGroupKillGuard {
 /// Read up to `cap` bytes from `reader`, draining any excess to EOF so the
 /// child process never blocks on a full pipe while keeping memory bounded.
 pub(crate) async fn read_pipe_capped<R: AsyncRead + Unpin>(
-    mut reader: R,
+    reader: R,
     cap: usize,
 ) -> std::io::Result<Vec<u8>> {
+    read_pipe_with_truncation(reader, cap)
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+async fn read_pipe_with_truncation<R: AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
     let mut out = Vec::new();
+    let mut truncated = false;
     let mut chunk = [0u8; 8192];
     loop {
         let n = reader.read(&mut chunk).await?;
@@ -66,11 +76,12 @@ pub(crate) async fn read_pipe_capped<R: AsyncRead + Unpin>(
             break;
         }
         let room = cap.saturating_sub(out.len());
+        truncated |= n > room;
         if room > 0 {
             out.extend_from_slice(&chunk[..n.min(room)]);
         }
     }
-    Ok(out)
+    Ok((out, truncated))
 }
 
 /// Atomically create a private `0o700` directory under `base` (`O_EXCL`-like:
@@ -802,8 +813,8 @@ pub(crate) async fn run_command_bounded_with_caps(
         };
         let read_out = async move {
             match stdout {
-                Some(r) => read_pipe_capped(r, stdout_cap).await,
-                None => Ok(Vec::new()),
+                Some(r) => read_pipe_with_truncation(r, stdout_cap).await,
+                None => Ok((Vec::new(), false)),
             }
         };
         let read_err = async move {
@@ -814,7 +825,7 @@ pub(crate) async fn run_command_bounded_with_caps(
         };
         let (fed, out_res, err_res) = tokio::join!(feed, read_out, read_err);
         fed?;
-        let stdout_bytes =
+        let (stdout_bytes, stdout_truncated) =
             out_res.map_err(|e| Error::Upstream(format!("read process stdout: {e}")))?;
         let stderr_bytes =
             err_res.map_err(|e| Error::Upstream(format!("read process stderr: {e}")))?;
@@ -825,6 +836,7 @@ pub(crate) async fn run_command_bounded_with_caps(
         Ok(ExecOutput {
             exit_code: status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stdout_truncated,
             stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         })
     };

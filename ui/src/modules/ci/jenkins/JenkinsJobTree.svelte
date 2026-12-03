@@ -251,7 +251,7 @@
   {:else}
     <VirtualList
       {items}
-      estimateHeight={40}
+      estimateHeight={48}
       overscan={10}
       class="tree-vlist"
       pinnedIndex={focusedIndex}
@@ -345,6 +345,15 @@
     padding: 8px 16px;
     font-size: var(--fs-s);
     color: var(--text-dim);
+  }
+  /* Fixed row height: VirtualList positions rows at index × estimateHeight,
+     so jobs (title + meta line) and folders (title only) share one height. */
+  .tree-item {
+    height: 48px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    overflow: hidden;
   }
   .folder-state {
     display: flex;

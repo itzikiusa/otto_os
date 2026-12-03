@@ -627,10 +627,7 @@ pub async fn recent_logs_ring(
         }
         ring
     };
-    let (cmd_res, ring) = tokio::join!(
-        runner.stream_stdout_lines(spec, 32 * 1024 * 1024, tx),
-        consumer
-    );
+    let (cmd_res, ring) = tokio::join!(runner.stream_stdout_lines(spec, usize::MAX, tx), consumer);
     let out = cmd_res?;
     if !out.success() {
         return Err(otto_core::Error::Upstream(format!(

@@ -633,19 +633,25 @@
     return { type: 'latest' };
   }
 
-  /** Update tailOffsets from a batch of returned messages (and optional high watermarks when not truncated). */
+  /** Update tailOffsets from a batch of returned messages (and optional high
+   *  watermarks when not truncated). `next` = the server's continuation
+   *  cursors: a scan that stopped early resumes there, and every other scanned
+   *  partition was read to its high watermark — so a filtered tail that matched
+   *  nothing in a capped range still moves on instead of rescanning it. */
   function updateTailOffsets(
     msgs: KafkaMessage[],
     partitions?: ConsumeResp['partitions'],
     advanceEmptyToHigh = false,
+    next?: ConsumeResp['next_offsets'],
   ) {
     for (const m of msgs) {
       const prev = tailOffsets.get(m.partition) ?? -1;
       if (m.offset > prev) tailOffsets.set(m.partition, m.offset);
     }
-    if (advanceEmptyToHigh && partitions) {
+    const resume = next?.length ? new Map(next.map((s) => [s.partition, s.offset])) : null;
+    if ((advanceEmptyToHigh || resume) && partitions) {
       for (const p of partitions) {
-        const latestExisting = p.high - 1;
+        const latestExisting = (resume?.get(p.partition) ?? p.high) - 1;
         const prev = tailOffsets.get(p.partition) ?? -1;
         if (latestExisting > prev) tailOffsets.set(p.partition, latestExisting);
       }
@@ -716,7 +722,7 @@
       tailError = null;
       tailLastSuccess = Date.now();
       // Advance cursors even when filters match 0 rows so non-matching messages aren't re-scanned.
-      updateTailOffsets(r.messages, r.partitions, !r.truncated && !r.scan_capped && !r.next_offsets?.length && r.messages.length < reqLimit);
+      updateTailOffsets(r.messages, r.partitions, !r.truncated && !r.scan_capped && !r.next_offsets?.length && r.messages.length < reqLimit, r.next_offsets);
       tailAdded = r.messages.length;
       if (r.messages.length > 0) {
         tailSeq += 1;

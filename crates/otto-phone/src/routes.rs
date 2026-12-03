@@ -563,15 +563,13 @@ async fn claim(
     let well_formed = code.len() == 64 && code.bytes().all(|b| b.is_ascii_hexdigit());
     if well_formed {
         if let Some(nonce) = claim_nonce {
+            // Replay of the same (peer, code, nonce): hand back the same
+            // pairing. Never `poll` here — a poll of an approved pairing
+            // consumes it and mints the device token, which this response
+            // would discard; the phone's own poll reports the true state
+            // (pending / approved / denied / expired).
             if let Some(cached) = lookup_cached_claim(peer.ip, code, nonce) {
-                if matches!(
-                    DevicesRepo::new(ctx.pool())
-                        .poll(&cached.pairing_id, &cached.poll_secret)
-                        .await,
-                    Ok(PollOutcome::Pending)
-                ) {
-                    return Ok(Json(cached));
-                }
+                return Ok(Json(cached));
             }
         }
     }
@@ -1147,6 +1145,62 @@ mod tests {
         )
         .await;
         assert_eq!(s3, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn claim_retry_after_approval_does_not_consume_the_token() {
+        let (ctx, u) = setup(SERVED).await;
+        let (_, created) = call(
+            &ctx,
+            Some(person(&u)),
+            local(),
+            "POST",
+            "/phone/pairings",
+            json!({}),
+        )
+        .await;
+        let code = created["code"].as_str().unwrap().to_string();
+        let id = created["id"].as_str().unwrap().to_string();
+        let phone = Some(peer(PeerKind::Tailnet, "100.111.7.127"));
+        let nonce = "nonce-retry-after-approve-1";
+        let body = json!({"code": code, "claim_nonce": nonce});
+        let (s1, c1) = call(
+            &ctx,
+            None,
+            phone.clone(),
+            "POST",
+            "/phone/pair/claim",
+            body.clone(),
+        )
+        .await;
+        assert_eq!(s1, StatusCode::OK);
+        let (s, _) = call(
+            &ctx,
+            Some(person(&u)),
+            local(),
+            "POST",
+            &format!("/phone/pairings/{id}/approve"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        // Lost-response retry of the claim after approval.
+        let (s2, c2) = call(&ctx, None, phone.clone(), "POST", "/phone/pair/claim", body).await;
+        assert_eq!(s2, StatusCode::OK, "{c2}");
+        assert_eq!(c1["pairing_id"], c2["pairing_id"]);
+        assert_eq!(c1["poll_secret"], c2["poll_secret"]);
+        // The approval is still there for the phone's own poll.
+        let (_, p) = call(
+            &ctx,
+            None,
+            phone,
+            "POST",
+            "/phone/pair/poll",
+            json!({"pairing_id": c2["pairing_id"], "poll_secret": c2["poll_secret"]}),
+        )
+        .await;
+        assert_eq!(p["status"], "approved", "{p}");
+        assert_eq!(p["token"].as_str().unwrap().len(), 64);
     }
 
     #[tokio::test]

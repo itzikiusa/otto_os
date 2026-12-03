@@ -44,6 +44,9 @@ class TriageStore {
   private lastApprovalSyncAt = 0;
   private inFlight: Promise<boolean> | null = null;
   private lastRefreshAt = 0;
+  /** A live `mcp_approval_changed` arrived after the last refresh began: the next
+   *  `refresh()` must not be absorbed by the coalesce window / an older in-flight read. */
+  private approvalsDirty = false;
 
   items: TriageItem[] = $derived(
     buildTriageItems({
@@ -79,8 +82,19 @@ class TriageStore {
     // Single-flight + brief coalesce so show() + TriageBar's liveQuery mount
     // (or rapid WS events) never issue duplicate all-workspace session catalogs.
     if (!opts.force) {
-      if (this.inFlight) return this.inFlight;
-      if (this.lastRefreshAt > 0 && Date.now() - this.lastRefreshAt < REFRESH_COALESCE_MS && !this.error) {
+      const prior = this.inFlight;
+      if (prior) {
+        if (!this.approvalsDirty) return prior;
+        // The read in flight began before this approval event: run one trailing read after it.
+        await prior;
+        if (this.inFlight && this.inFlight !== prior) return this.inFlight; // a sibling already trails
+        if (!this.approvalsDirty) return !this.error;
+      } else if (
+        !this.approvalsDirty &&
+        this.lastRefreshAt > 0 &&
+        Date.now() - this.lastRefreshAt < REFRESH_COALESCE_MS &&
+        !this.error
+      ) {
         return true;
       }
     }
@@ -94,6 +108,7 @@ class TriageStore {
   }
 
   private async runRefresh(force: boolean): Promise<boolean> {
+    this.approvalsDirty = false;
     const t = this.seq.begin();
     this.loading = true;
     this.sessionsLoading = true;
@@ -175,6 +190,15 @@ class TriageStore {
     }
   }
 
+  /** A live approval event: mark the cached list stale and, while the bar is open, read
+   *  again (trailing past the coalesce window / an in-flight read, never dropped). */
+  noteApprovalsChanged(): void {
+    mcpCpApi.invalidatePendingApprovals?.();
+    this.approvalsDirty = true;
+    if (this.open) void this.refresh();
+    else void this.refreshApprovals(undefined, { force: true });
+  }
+
   /** Start the Now block's approvals watcher ONCE per app: subscribes to live
    *  `mcp_approval_changed` events for instant updates and keeps a low-rate
    *  safety-net poller paused while hidden or idle. */
@@ -184,16 +208,8 @@ class TriageStore {
       void import('../lib/live')
         .then(({ appLive }) => {
           this.liveConnected = () => appLive.connected();
-          appLive.on(['mcp_approval_changed'], () => {
-            mcpCpApi.invalidatePendingApprovals?.();
-            // When TriageBar is open, its liveQuery owns the refresh — avoid
-            // hitting both refresh paths on the same approval event.
-            if (!this.open) void this.refreshApprovals(undefined, { force: true });
-          });
-          appLive.onResync(() => {
-            mcpCpApi.invalidatePendingApprovals?.();
-            if (!this.open) void this.refreshApprovals(undefined, { force: true });
-          });
+          appLive.on(['mcp_approval_changed'], () => this.noteApprovalsChanged());
+          appLive.onResync(() => this.noteApprovalsChanged());
         })
         .catch(() => {
           /* fallback to poller only */

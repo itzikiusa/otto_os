@@ -65,17 +65,29 @@
   // Identify the active connection epoch (first `open` item timestamp) so
   // production confirmation applies once per open WebSocket connection.
   const openEvent = $derived(apiStream.items.find((it) => it.kind === 'open') ?? null);
+  // The `open` item's data is status text ("connected"), not a URL — so the
+  // destination is the draft URL captured when this connection epoch opened
+  // (editing the draft afterwards must not re-target the prod check).
+  let openUrl = $state('');
+  let openEpoch = -1;
+  $effect(() => {
+    const t = openEvent?.t ?? 0;
+    if (t !== openEpoch) {
+      openEpoch = t;
+      openUrl = t ? untrack(() => apiClient.draft.url) : '';
+    }
+  });
   const prodTarget = $derived.by(() => {
     const plainVars = { ...apiClient.activeEnv?.variables, ...apiClient.runtimeVars };
     return classifyProdTarget({
       envName: apiClient.activeEnv?.name,
-      url: openEvent?.data?.trim() || apiClient.draft.url,
+      url: openUrl || apiClient.draft.url,
       vars: plainVars,
       kind: streamKind,
       method: 'GET',
     });
   });
-  const connectedDest = $derived(prodTarget.resolvedUrl || apiClient.draft.url.trim());
+  const connectedDest = $derived(prodTarget.resolvedUrl || (openUrl || apiClient.draft.url).trim());
   const connKey = $derived(`${draftKey}:${openEvent?.t ?? 0}:${connectedDest}`);
   let confirmedConnKey = $state('');
   let confirmingWsSend = $state(false);

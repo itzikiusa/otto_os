@@ -1511,6 +1511,8 @@ struct ApprovalQuery {
     status: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
+    before_created_at: Option<String>,
+    before_id: Option<String>,
     #[serde(default)]
     paged: bool,
 }
@@ -1520,6 +1522,13 @@ struct ApprovalPage {
     rows: Vec<otto_state::McpApproval>,
     next_offset: i64,
     has_more: bool,
+    next_cursor: Option<ApprovalCursor>,
+}
+
+#[derive(serde::Serialize)]
+struct ApprovalCursor {
+    before_created_at: String,
+    before_id: String,
 }
 
 async fn list_approvals(
@@ -1530,6 +1539,18 @@ async fn list_approvals(
     let ws = accessible_ws(&ctx, &user).await?;
     let limit = q.limit.unwrap_or(200).clamp(1, 500);
     let mut cur_offset = q.offset.unwrap_or(0).max(0);
+    let mut cursor = match (q.before_created_at, q.before_id) {
+        (Some(before_created_at), Some(before_id)) => Some(ApprovalCursor {
+            before_created_at,
+            before_id,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(ApiErr(Error::Invalid(
+                "both approval cursor fields are required".into(),
+            )))
+        }
+    };
     let mut visible = Vec::new();
     let mut memo = VisibilityMemo::default();
     let mut has_more = false;
@@ -1538,12 +1559,24 @@ async fn list_approvals(
         let batch = ctx
             .mcp()
             .approvals()
-            .list_page(ws.as_deref(), q.status.as_deref(), limit, cur_offset)
+            .list_page(
+                ws.as_deref(),
+                q.status.as_deref(),
+                limit,
+                cur_offset,
+                cursor
+                    .as_ref()
+                    .map(|c| (c.before_created_at.as_str(), c.before_id.as_str())),
+            )
             .await?;
         let batch_len = batch.len() as i64;
-        cur_offset += batch_len;
-        let more_in_db = batch_len >= limit;
-        for row in batch {
+        has_more = batch_len >= limit;
+        for (index, row) in batch.into_iter().enumerate() {
+            cur_offset += 1;
+            cursor = Some(ApprovalCursor {
+                before_created_at: row.created_at.clone(),
+                before_id: row.id.to_string(),
+            });
             if visible_record_memo(
                 &ctx,
                 &user,
@@ -1554,10 +1587,13 @@ async fn list_approvals(
             .await?
             {
                 visible.push(row);
+                if visible.len() == limit as usize {
+                    has_more |= index + 1 < batch_len as usize;
+                    break;
+                }
             }
         }
-        has_more = more_in_db;
-        if !more_in_db || visible.len() >= limit as usize {
+        if !has_more || visible.len() >= limit as usize {
             break;
         }
     }
@@ -1566,6 +1602,7 @@ async fn list_approvals(
             rows: visible,
             next_offset: cur_offset,
             has_more,
+            next_cursor: if has_more { cursor } else { None },
         })
         .into_response());
     }

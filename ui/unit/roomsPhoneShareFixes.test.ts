@@ -201,14 +201,19 @@ test('RoomConversation loadEarlier prepends older turns and preserves scroll off
   assert.equal(scroller.scrollTop, 10 + (950 - 400));
 });
 
-test('PairPage poll forces recovery past stalled pollInFlight and handles 429 throttle', async () => {
+// A hung poll can no longer stall `pollInFlight`: its timeout aborts the request
+// (phonePair.test.ts covers that and the forced re-run after an in-flight poll).
+test('PairPage poll handles 429 throttle', async () => {
   class FakeApiError extends Error {
     status: number;
     constructor(status: number, msg: string) { super(msg); this.status = status; }
   }
   const s = componentFunctions(new URL('../src/modules/phone/PairPage.svelte', import.meta.url), ['poll'], {
     stopped: false,
-    pollInFlight: true,
+    pollInFlight: false,
+    pollAgain: false,
+    pollAbort: null,
+    AbortController,
     pollFailures: 0,
     reconnecting: true,
     phase: 'waiting',

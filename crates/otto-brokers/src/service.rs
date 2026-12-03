@@ -941,6 +941,9 @@ impl BrokersService {
             .map_err(join)?;
         let mut groups = self.note_group_result(id, res)?;
         let generation = self.group_lags.store_catalog(id, &groups);
+        // Capture the cursor before projecting cached or in-flight results.
+        // Any update published while this response builds remains pollable.
+        let seq = self.group_lags.current_seq();
         let (meta, commits, wms) = (client.clone(), client.clone(), client);
         self.group_lags
             .fill_batched(
@@ -952,7 +955,6 @@ impl BrokersService {
                 LAG_WAIT,
             )
             .await;
-        let seq = self.group_lags.current_seq();
         let lag_pending = groups.iter().any(|g| g.lag_pending);
         Ok(GroupCatalogResp {
             generation,

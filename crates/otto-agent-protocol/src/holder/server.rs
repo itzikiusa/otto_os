@@ -30,8 +30,11 @@ use crate::holder::protocol::{
 use crate::process::signal_group;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Bound the holder's live outbound client queue so a stalled daemon socket
-/// disconnects cleanly instead of pinning unbounded lines in RAM.
+/// Bound the holder's live outbound client queue. A full queue is backpressure,
+/// never a disconnect: the serve loop stops pulling child pipe events until the
+/// writer drains (see [`next_pipe_wake`]), so the bounded pipe channel and then
+/// the child's stdout pipe absorb the burst while the loop keeps serving client
+/// frames (stdin, checkpoint, detach, a superseding reconnect).
 const HOLDER_OUT_QUEUE_DEPTH: usize = 1024;
 
 enum ClientIn {
@@ -57,6 +60,8 @@ struct ActiveClient {
 }
 
 impl ActiveClient {
+    /// Best-effort, non-blocking send for the one frame sent to a client being
+    /// replaced (`Superseded`); live output goes through a reserved permit.
     fn send(&self, frame: HolderFrame) -> bool {
         self.out_tx.try_send(frame).is_ok()
     }
@@ -65,6 +70,39 @@ impl ActiveClient {
         self.reader_task.abort();
         drop(self.out_tx);
         drop(self.writer_task);
+    }
+}
+
+/// What the serve loop's pipe branch woke for.
+enum PipeWake {
+    /// A child pipe event, with a slot already reserved in the active client's
+    /// outbound queue (`None` when no client was attached).
+    Event(ChildPipeEvent, Option<mpsc::OwnedPermit<HolderFrame>>),
+    /// The active client's writer is gone (socket write failed / closed).
+    ClientGone,
+    /// Every child pipe sender dropped.
+    Closed,
+}
+
+/// Await room in the active client's outbound queue BEFORE taking the next
+/// child pipe event, so a full queue backpressures the pipe readers instead of
+/// dropping the client (which `held_proc` would read as a transport failure and
+/// fail a healthy turn). Both awaits are cancel-safe: losing the `select!` race
+/// drops the reservation and leaves the event queued.
+async fn next_pipe_wake(
+    pipe_rx: &mut mpsc::Receiver<ChildPipeEvent>,
+    out_tx: Option<mpsc::Sender<HolderFrame>>,
+) -> PipeWake {
+    let permit = match out_tx {
+        Some(tx) => match tx.reserve_owned().await {
+            Ok(permit) => Some(permit),
+            Err(_) => return PipeWake::ClientGone,
+        },
+        None => None,
+    };
+    match pipe_rx.recv().await {
+        Some(ev) => PipeWake::Event(ev, permit),
+        None => PipeWake::Closed,
     }
 }
 
@@ -256,6 +294,7 @@ async fn serve_holder(socket_path: &Path, spec: HolderSpawnSpec) -> Result<(), S
     let (client_in_tx, mut client_in_rx) = mpsc::unbounded_channel::<ClientIn>();
     let mut linger_deadline: Option<Instant> = None;
     let mut orphan_deadline: Option<Instant> = Some(Instant::now() + orphan_dur);
+    let mut pipe_closed = false;
 
     loop {
         let linger_sleep = async {
@@ -291,28 +330,41 @@ async fn serve_holder(socket_path: &Path, spec: HolderSpawnSpec) -> Result<(), S
                     });
                 }
             }
-            Some(pipe_ev) = pipe_rx.recv() => {
+            wake = next_pipe_wake(&mut pipe_rx, active_client.as_ref().map(|c| c.out_tx.clone())),
+                if !pipe_closed =>
+            {
+                let (pipe_ev, permit) = match wake {
+                    PipeWake::Event(ev, permit) => (ev, permit),
+                    PipeWake::Closed => {
+                        pipe_closed = true;
+                        continue;
+                    }
+                    PipeWake::ClientGone => {
+                        // Same as a reader-side disconnect; the ring keeps
+                        // every unacked line for the next attach's replay.
+                        if let Some(prev) = active_client.take() {
+                            prev.close();
+                        }
+                        if exited.is_some() {
+                            linger_deadline = Some(Instant::now() + linger_dur);
+                            orphan_deadline = None;
+                        } else {
+                            orphan_deadline = Some(Instant::now() + orphan_dur);
+                        }
+                        continue;
+                    }
+                };
                 match pipe_ev {
                     ChildPipeEvent::Line { stream, text } => {
                         let entry = ring.push_line(stream, text);
-                        if let Some(client) = &active_client {
-                            if !client.send(HolderFrame::Line { entry }) {
-                                if let Some(prev) = active_client.take() {
-                                    prev.close();
-                                }
-                                orphan_deadline = Some(Instant::now() + orphan_dur);
-                            }
+                        if let Some(permit) = permit {
+                            permit.send(HolderFrame::Line { entry });
                         }
                     }
                     ChildPipeEvent::Overlong { stream, bytes } => {
                         let entry = ring.push_overlong(stream, bytes);
-                        if let Some(client) = &active_client {
-                            if !client.send(HolderFrame::Line { entry }) {
-                                if let Some(prev) = active_client.take() {
-                                    prev.close();
-                                }
-                                orphan_deadline = Some(Instant::now() + orphan_dur);
-                            }
+                        if let Some(permit) = permit {
+                            permit.send(HolderFrame::Line { entry });
                         }
                     }
                     ChildPipeEvent::Exited { code } => {
@@ -324,13 +376,8 @@ async fn serve_holder(socket_path: &Path, spec: HolderSpawnSpec) -> Result<(), S
                         exited = Some(status.clone());
                         stdin_tx = None;
                         orphan_deadline = None;
-                        if let Some(client) = &active_client {
-                            if !client.send(HolderFrame::Exit { status }) {
-                                if let Some(prev) = active_client.take() {
-                                    prev.close();
-                                }
-                                linger_deadline = Some(Instant::now() + linger_dur);
-                            }
+                        if let Some(permit) = permit {
+                            permit.send(HolderFrame::Exit { status });
                         } else {
                             linger_deadline = Some(Instant::now() + linger_dur);
                         }

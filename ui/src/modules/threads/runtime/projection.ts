@@ -644,6 +644,18 @@ export function applyEvents(
   return foldEventBatch(p, events, true);
 }
 
+/** Fold the latest buffered streaming-overlay event per item. Superseded
+ *  full-text revisions were dropped, so sequences are not contiguous: fold
+ *  non-strictly, then advance `lastSequence` to the overlay watermark. */
+export function applyOverlayEvents(
+  p: RuntimeProjection,
+  latestPerItem: readonly RuntimeEvent[],
+  upToSequence: number,
+): RuntimeProjection {
+  const cur = foldEventBatch(p, latestPerItem, false).projection;
+  return cur.lastSequence < upToSequence ? { ...cur, lastSequence: upToSequence } : cur;
+}
+
 /** A snapshot carries no live command output (it is never persisted): keep
  *  what was streamed so far for commands the snapshot says still run without
  *  a settled `output`, so a reconnect mid-command does not blank its output. */

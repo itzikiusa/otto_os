@@ -108,10 +108,9 @@
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   const running = $derived(qstate === 'QUEUED' || qstate === 'RUNNING' || submitting);
   /** Lazily loaded workgroup details (`${rq}:${wgName}`) so catalog startup skips 20 GetWorkGroup calls. */
-  type WorkgroupExt = AthenaWorkgroup & { details_loaded?: boolean };
   let wgDetails = $state<Record<string, { output_location?: string | null; loaded: boolean }>>({});
   const wgDetailKey = (name: string): string => `${rq}:${name}`;
-  function workgroupLabel(w: WorkgroupExt): string {
+  function workgroupLabel(w: AthenaWorkgroup): string {
     const d = wgDetails[wgDetailKey(w.name)];
     const loaded = d?.loaded ?? Boolean(w.details_loaded || w.output_location);
     const outLoc = d?.loaded ? d.output_location : w.output_location;
@@ -122,7 +121,7 @@
     const key = `${targetRegion}:${name}`;
     if (wgDetails[key]?.loaded) return;
     try {
-      const r = await api.get<WorkgroupExt>(
+      const r = await api.get<AthenaWorkgroup>(
         `/aws/accounts/${encodeURIComponent(account.id)}/athena/workgroups/${encodeURIComponent(name)}${targetRegion ? `?region=${encodeURIComponent(targetRegion)}` : ''}`,
       );
       wgDetails = { ...wgDetails, [key]: { output_location: r.output_location ?? null, loaded: true } };

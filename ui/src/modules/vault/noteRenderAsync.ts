@@ -66,19 +66,19 @@ class NoteRenderError extends Error {
   }
 }
 
-/** Kill the worker and fail every waiter; the waiter whose budget ran out
- *  gets `timeout`, the others (queued behind it) `recycled`, a worker that
- *  failed to load fails everyone with `load`. The next call starts a fresh
- *  worker. */
+/** Kill the worker and fail every in-flight waiter; the waiter whose budget
+ *  ran out gets `timeout`, the others `recycled`, a worker that failed to
+ *  load fails everyone with `load`. Lane jobs still queued never reached the
+ *  worker: they start on a fresh one (with the usual retry/fallback) instead
+ *  of being rejected with nothing to catch them. */
 function resetWorker(kind: 'load' | 'timeout', hungId?: number): void {
   clearIdleTimer();
   for (const [id, p] of pending) p.reject(new NoteRenderError(kind === 'load' ? 'load' : id === hungId ? 'timeout' : 'recycled'));
   pending.clear();
   activeByLane.clear();
-  for (const [, q] of queuedByLane) q.reject(new NoteRenderError(kind === 'load' ? 'load' : 'recycled'));
-  queuedByLane.clear();
   worker?.terminate();
   worker = null;
+  for (const lane of [...queuedByLane.keys()]) flushLaneQueue(lane);
 }
 
 function flushLaneQueue(lane: string | undefined): void {
@@ -109,7 +109,10 @@ function getWorker(): Worker | null {
     pending.delete(e.data.id);
     if (p.lane && activeByLane.get(p.lane) === e.data.id) activeByLane.delete(p.lane);
     if (pending.size === 0 && queuedByLane.size === 0) scheduleIdleTerminate();
-    const superseded = p.lane ? (latestSeqByLane.get(p.lane) !== e.data.id || queuedByLane.has(p.lane)) : false;
+    // Superseded only by a newer job STARTED on the lane; a queued job is a
+    // separate request (judged by its own isStale on flush), and treating it as
+    // superseding left a still-current note on its plain preview forever.
+    const superseded = p.lane ? latestSeqByLane.get(p.lane) !== e.data.id : false;
     if ('html' in e.data) {
       if (superseded || p.isStale?.()) {
         p.resolve({ html: '', timedOut: false, stale: true });
@@ -195,7 +198,7 @@ export function renderNoteOffThread(
   }).then(
     (res) => res,
     (e: unknown) => {
-      if (isStale?.() || (lane && (latestSeqByLane.get(lane) !== id || queuedByLane.has(lane)))) {
+      if (isStale?.() || (lane && latestSeqByLane.get(lane) !== id)) {
         return { html: '', timedOut: false, stale: true };
       }
       // A worker-side parse error (`{error}` reply) is not a hang: render here.

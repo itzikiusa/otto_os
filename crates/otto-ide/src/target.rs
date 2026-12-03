@@ -76,6 +76,7 @@ const LOCAL_RESOLVE_CACHE_CAP: usize = 256;
 pub struct ExecOutput {
     pub exit_code: i32,
     pub stdout: String,
+    pub stdout_truncated: bool,
     pub stderr: String,
 }
 

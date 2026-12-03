@@ -2,6 +2,9 @@ import { api } from '../../lib/api/client';
 import type {
   CreateMcpAutoApproveReq,
   Id,
+  McpApproval,
+  McpApprovalCursor,
+  McpApprovalPage,
   McpAutoApproveList,
   McpAutoApproveRule,
   McpSessionAttach,
@@ -19,21 +22,20 @@ export interface McpGatewayToolRow {
   tool?: string;
 }
 
-export interface McpApprovalPage {
-  rows: import('../../lib/api/types').McpApproval[];
-  next_offset: number;
-  has_more: boolean;
-}
-
 export const mcpCpExtraApi = {
   /** A workspace's members — names for the approval "requested/decided by" labels. */
   members: (wsId: Id) => api.get<MemberEntry[]>(`/workspaces/${encodeURIComponent(wsId)}/members`),
-  approvalsPaged: async (opts: { status?: string; limit?: number; offset?: number } = {}): Promise<McpApprovalPage> => {
+  approvalsPaged: async (
+    opts: { status?: string; limit?: number; offset?: number; cursor?: McpApprovalCursor | null } = {},
+  ): Promise<McpApprovalPage> => {
     const params = new URLSearchParams({ paged: 'true' });
     if (opts.status) params.set('status', opts.status);
     if (opts.limit != null) params.set('limit', String(opts.limit));
-    if (opts.offset != null) params.set('offset', String(opts.offset));
-    const res = await api.get<McpApprovalPage | import('../../lib/api/types').McpApproval[]>(`/mcp/approvals?${params.toString()}`);
+    if (opts.cursor) {
+      params.set('before_created_at', opts.cursor.before_created_at);
+      params.set('before_id', opts.cursor.before_id);
+    } else if (opts.offset != null) params.set('offset', String(opts.offset));
+    const res = await api.get<McpApprovalPage | McpApproval[]>(`/mcp/approvals?${params.toString()}`);
     if (Array.isArray(res)) {
       return { rows: res, next_offset: (opts.offset ?? 0) + res.length, has_more: false };
     }

@@ -89,7 +89,7 @@ export interface IdeNavLocation {
 
 export interface IdeFsEntry {
   name: string; path: string; kind: 'dir' | 'file' | 'symlink';
-  size?: number; mtime?: number; git_status?: 'M' | 'A' | 'D' | '?' | string | null; language?: string | null;
+  size?: number; /** RFC 3339 locally; `ls` text ("Jun 20 12:00") on Remote SSH. */ mtime?: string | null; git_status?: 'M' | 'A' | 'D' | '?' | string | null; language?: string | null;
   /** Git ignores it (local listings; absent = not ignored). */
   ignored?: boolean;
 }
@@ -370,6 +370,8 @@ export interface IdeTestResult {
 export interface IdeRunState {
   id: string; title: string; runner: string; status: 'running' | 'passed' | 'failed' | 'stopped';
   exit_code?: number | null; started_at?: string; duration_ms?: number | null; output_seq?: number; output: string[]; tests: IdeTestResult[];
+  /** Delta stream frames (see lib/api/types/ide.ts `IdeRunState`). */
+  output_from_seq?: number; output_delta?: boolean; tests_seq?: number; tests_delta?: boolean; tests_omitted?: boolean;
   coverage_pct?: number | null; coverage_summary?: string | null; coverage_report?: boolean;
 }
 
@@ -401,6 +403,8 @@ export interface IdeDebugSessionSnapshot {
   stopped_file?: string | null; stopped_line?: number | null;
   threads: IdeThread[]; stack_frames: IdeStackFrame[]; scopes: IdeScope[];
   inline_values: IdeInlineValue[]; breakpoints: IdeBreakpoint[]; output: IdeDebugOutputEntry[]; error?: string | null;
+  /** Delta stream frames: `output` holds only entries after the previous frame (`output_delta`) or is omitted. */
+  output_seq?: number; output_delta?: boolean; output_omitted?: boolean;
   error_kind?: 'adapter_missing' | 'toolchain_missing' | 'build_failed' | null; error_ecosystem?: string | null;
   target_root?: string | null; supports_set_variable?: boolean;
   /** The adapter can apply code changes to the running program (`hot_swap`, Java). */

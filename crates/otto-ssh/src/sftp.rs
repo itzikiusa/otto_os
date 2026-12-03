@@ -549,6 +549,18 @@ impl SftpSession {
         self.run(&batch).await.map(|_| ())
     }
 
+    /// Atomically publish a staged file at an unused destination. OpenSSH's
+    /// hardlink extension fails if `to` already exists. Unsupported servers
+    /// fail the operation without replacing the destination.
+    pub async fn publish_no_replace(&self, from: &str, to: &str) -> Result<()> {
+        let batch = format!(
+            "ln {} {}",
+            quote_path_checked(from)?,
+            quote_path_checked(to)?
+        );
+        self.run(&batch).await.map(|_| ())
+    }
+
     /// Rename/move a remote path.
     pub async fn rename(&self, from: &str, to: &str) -> Result<()> {
         let batch = format!(
@@ -1568,11 +1580,7 @@ mod file_size_tests {
                  open({quoted}, 'w').write(str(os.getpid()))\n\
                  sys.stdin.read()\n\
                  i = 0\n\
-                 while True:\n\
-                     print(f'-rw-r--r-- 1 me staff {{i}} Jun 20 12:00 f{{i}}', flush=True)\n\
-                     i += 1\n\
-                     if i > 25:\n\
-                         time.sleep(0.05)\n"
+                 while True:\n    print(f'-rw-r--r-- 1 me staff {{i}} Jun 20 12:00 f{{i}}', flush=True)\n    i += 1\n    if i > 25:\n        time.sleep(0.05)\n"
             ),
         )
         .unwrap();

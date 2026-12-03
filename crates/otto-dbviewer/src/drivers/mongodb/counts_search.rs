@@ -202,7 +202,7 @@ impl MongoDriver {
         }
 
         let client = self.connect(cfg).await?;
-        let dbs: Vec<String> = if req.all_schemas() {
+        let (dbs, databases_omitted) = if req.all_schemas() {
             let mut names = client
                 .list_database_names()
                 .await
@@ -211,10 +211,11 @@ impl MongoDriver {
                 let rank = |n: &str| SYSTEM_DBS.iter().position(|s| *s == n).map_or(0, |i| i + 1);
                 rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
             });
+            let omitted = names.len() > SEARCH_MAX_DBS;
             names.truncate(SEARCH_MAX_DBS);
-            names
+            (names, omitted)
         } else {
-            req.schema.clone().into_iter().collect()
+            (req.schema.clone().into_iter().collect(), false)
         };
 
         let regex_filter = (!needle.is_empty())
@@ -268,7 +269,8 @@ impl MongoDriver {
         }
         hits.sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.name.cmp(&b.name)));
 
-        if !needle.is_empty() {
+        truncated |= databases_omitted;
+        if !needle.is_empty() && !truncated {
             let mut cache = self.search_cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() >= 128 {
                 cache.clear();

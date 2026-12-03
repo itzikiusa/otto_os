@@ -6,7 +6,7 @@ import { loadErrorText } from '../../../lib/loadError';
 import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
 import { ideCollabNotices } from './ideCollabNotices.svelte';
-import { mergeText } from './ideCollabSync';
+import { applyCollabPatches, mergeText, resyncCollabRoom } from './ideCollabSync';
 import {
   collabGuestPost,
   ideBasename,
@@ -97,31 +97,25 @@ export function attachCollabEventStream(
             void store.openFile(c.path, { line: c.active_line || 1, preview: true });
           }
         }
-      } else if (ev.type === 'buffer_updated' || ev.kind === 'edit' || ev.type === 'edit') {
+      } else if (ev.type === 'buffer_updated' || ev.type === 'buffer_patched' || ev.kind === 'edit' || ev.kind === 'patch' || ev.type === 'edit') {
         const editPath = String(ev.path ?? '');
-        const content = String(ev.content ?? '');
-        if (editPath && ev.peer_id !== store.collabPeerId) {
-          const tab = store.tabs.find((t) => t.path === editPath);
-          // Text typed here and not yet in the room is merged with the peer's, not overwritten.
-          const base = store.sharedBuffers[editPath]?.content;
-          const mine = tab ? (store.getBuffer?.(editPath) ?? tab.content) : content;
-          const merged = base === undefined ? content : mergeText(base, mine, content);
-          store.sharedBuffers = { ...store.sharedBuffers, [editPath]: { content, version: Number(ev.version ?? 0) } };
-          store.clearLiveBuffer?.(editPath);
-          if (tab) {
-            tab.content = merged ?? content;
-            if (merged === null) toasts.info(`A peer edited the same lines of ${ideBasename(editPath)}: their version is kept`);
-            else if (merged !== content) void store.sendCollabEdit?.(editPath, merged);
-            if (ev.saved) {
-              tab.savedContent = content;
-              tab.sha256 = typeof ev.sha256 === 'string' ? ev.sha256 : undefined;
-              tab.diskEols = undefined; // a peer's save: its per-line endings are unknown here
-            }
-            tab.dirty = tab.content !== tab.savedContent;
-          } else if (store.collabIsGuest && store.tabs.length === 0) {
-            void store.openFile(editPath);
-          }
+        if (!editPath || ev.peer_id === store.collabPeerId) return;
+        const base = store.sharedBuffers[editPath];
+        const content = ev.content;
+        if (typeof content === 'string') {
+          applyPeerEdit(store, ev, editPath, content, Number(ev.version ?? 0), base?.content);
+          return;
         }
+        // A patch (`edits` on `base_version`): applied to the room text this tab holds, else
+        // the room is re-read. A frame with neither never blanks the buffer.
+        const patched = Array.isArray(ev.edits) && base && base.version === Number(ev.base_version)
+          ? applyCollabPatches(base.content, ev.edits as { from: number; to: number; insert: string }[])
+          : null;
+        if (patched !== null) applyPeerEdit(store, ev, editPath, patched, Number(ev.version ?? 0), base?.content);
+        else void resyncCollabRoom(store).then((ok) => {
+          const fresh = store.sharedBuffers[editPath];
+          if (ok && fresh) applyPeerEdit(store, ev, editPath, fresh.content, fresh.version, base?.content);
+        });
       } else if (ev.type === 'debug_updated' || ev.active_debug || ev.session) {
         store.applyDebugSnapshot((ev.active_debug ?? ev.session) as IdeDebugSessionSnapshot);
       }
@@ -130,6 +124,30 @@ export function attachCollabEventStream(
     }
   });
   return ctl;
+}
+
+/** A peer's text for `editPath` is in the room: merge it into the open tab with the unsent
+ *  local text (`prevRoom`: the room text before it). */
+function applyPeerEdit(store: CollabHostState, ev: Record<string, unknown>, editPath: string, content: string, version: number, prevRoom: string | undefined): void {
+  const tab = store.tabs.find((t) => t.path === editPath);
+  // Text typed here and not yet in the room is merged with the peer's, not overwritten.
+  const mine = tab ? (store.getBuffer?.(editPath) ?? tab.content) : content;
+  const merged = prevRoom === undefined ? content : mergeText(prevRoom, mine, content);
+  store.sharedBuffers = { ...store.sharedBuffers, [editPath]: { content, version } };
+  store.clearLiveBuffer?.(editPath);
+  if (tab) {
+    tab.content = merged ?? content;
+    if (merged === null) toasts.info(`A peer edited the same lines of ${ideBasename(editPath)}: their version is kept`);
+    else if (merged !== content) void store.sendCollabEdit?.(editPath, merged);
+    if (ev.saved) {
+      tab.savedContent = content;
+      tab.sha256 = typeof ev.sha256 === 'string' ? ev.sha256 : undefined;
+      tab.diskEols = undefined; // a peer's save: its per-line endings are unknown here
+    }
+    tab.dirty = tab.content !== tab.savedContent;
+  } else if (store.collabIsGuest && store.tabs.length === 0) {
+    void store.openFile(editPath);
+  }
 }
 
 export async function startCollabSession(

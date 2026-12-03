@@ -42,7 +42,6 @@
   import { readSavedQueries, writeSavedQueries, type SavedInsightsQuery as SavedQuery } from './logsSaved';
   import { LogsTailCursor } from './logsTail';
   import type { AwsAccount, AwsLogEvent, AwsLogGroup, AwsLogsInsightsResults } from '../../lib/api/types';
-  type InsightsResultsExt = AwsLogsInsightsResults & { truncation_reason?: string | null };
 
   interface Props {
     account: AwsAccount;
@@ -295,8 +294,8 @@
           if (selected === g && stream === st && appliedPattern === pat && region === rg) {
             tailFails = 0;
             tailError = '';
-            const fresh = pushEvents(r.events);
-            const step = cursor.recordPage(req, r.events.map((ev) => ev.timestamp), r.next_token);
+            const step = cursor.recordPage(req, r.events, r.next_token);
+            const fresh = pushEvents(step.fresh);
             cadence.record(fresh > 0 || step.draining);
           }
         } catch (e) {
@@ -402,7 +401,7 @@
   let qid = $state<string | null>(null);
   let iRunning = $state(false);
   let iStopping = $state(false);
-  let iResult = $state<InsightsResultsExt | null>(null);
+  let iResult = $state<AwsLogsInsightsResults | null>(null);
   let iError = $state('');
   let iPollFails = $state(0);
   const MAX_INSIGHTS_POLL_FAILS = 5;

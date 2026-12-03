@@ -19,6 +19,7 @@
 //! source advancement until retry succeeds; corrupt journals stop ingestion.
 
 mod native;
+mod oversized;
 mod owner;
 
 use std::collections::{HashMap, HashSet};
@@ -953,8 +954,14 @@ impl UsageTailer {
     async fn tail_claude_file(&mut self, file: &Path, size: u64) -> Result<bool, String> {
         let mut any = false;
         loop {
-            let Some((lines, new_offset, more)) =
-                self.read_new_lines(file, size, parse_claude_line).await?
+            let Some((lines, new_offset, more)) = self
+                .read_new_lines(
+                    file,
+                    size,
+                    parse_claude_line,
+                    Some(oversized::parse_claude_oversized),
+                )
+                .await?
             else {
                 return Ok(any);
             };
@@ -1089,8 +1096,9 @@ impl UsageTailer {
 
         let mut consumed = false;
         loop {
-            let Some((totals, new_offset, more)) =
-                self.read_new_lines(file, size, parse_codex_record).await?
+            let Some((totals, new_offset, more)) = self
+                .read_new_lines(file, size, parse_codex_record, None)
+                .await?
             else {
                 return Ok(());
             };
@@ -1166,6 +1174,7 @@ impl UsageTailer {
         file: &Path,
         size: u64,
         parse: impl Fn(&str) -> Option<T> + Send + 'static,
+        oversized: Option<OversizedParse<T>>,
     ) -> Result<Option<(Vec<(u64, T)>, u64, bool)>, String> {
         let mut cursor = self.cursors.get(file).unwrap_or(0);
         if cursor > size {
@@ -1178,7 +1187,7 @@ impl UsageTailer {
         self.stats.range_reads += 1;
         let path = file.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            read_lines_window(&path, cursor, size, READ_WINDOW, parse)
+            read_lines_window(&path, cursor, size, READ_WINDOW, parse, oversized)
         })
         .await
         .map_err(|e| format!("join: {e}"))?
@@ -1342,6 +1351,10 @@ const MAX_LINE_BYTES: u64 = READ_WINDOW;
 /// Streaming scan chunk size when skipping an oversized single line.
 const OVERSIZED_SCAN_CHUNK: usize = 64 * 1024;
 
+/// Streams a line longer than `MAX_LINE_BYTES` (the line's bytes only) into a
+/// `T`, so its fields are not lost to the oversized-line skip.
+type OversizedParse<T> = fn(&mut dyn std::io::Read) -> Option<T>;
+
 /// One bounded window of `file[cursor..size]`: complete lines only, parsed.
 /// Widens up to `MAX_LINE_BYTES` when a line exceeds `window`; a single line
 /// longer than `MAX_LINE_BYTES` drops its buffer and streams forward in fixed
@@ -1353,6 +1366,7 @@ fn read_lines_window<T>(
     size: u64,
     window: u64,
     parse: impl Fn(&str) -> Option<T>,
+    oversized: Option<OversizedParse<T>>,
 ) -> Result<Option<(Vec<(u64, T)>, u64, bool)>, String> {
     read_lines_window_with_cap(
         path,
@@ -1361,6 +1375,7 @@ fn read_lines_window<T>(
         window,
         MAX_LINE_BYTES.max(window),
         parse,
+        oversized,
     )
 }
 
@@ -1372,6 +1387,7 @@ fn read_lines_window_with_cap<T>(
     mut window: u64,
     max_line: u64,
     parse: impl Fn(&str) -> Option<T>,
+    oversized: Option<OversizedParse<T>>,
 ) -> Result<Option<(Vec<(u64, T)>, u64, bool)>, String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -1403,12 +1419,25 @@ fn read_lines_window_with_cap<T>(
                 if let Some(rel) = chunk[..to_read].iter().position(|&b| b == b'\n') {
                     let consumed = pos + rel as u64 + 1;
                     let more = consumed < size;
+                    // The line is complete: stream-parse just the usage fields
+                    // (bounded memory) instead of dropping the response.
+                    let parsed = oversized.and_then(|p| {
+                        let mut f = std::fs::File::open(path).ok()?;
+                        f.seek(SeekFrom::Start(cursor)).ok()?;
+                        let mut r = std::io::BufReader::with_capacity(
+                            OVERSIZED_SCAN_CHUNK,
+                            f.take(consumed - cursor),
+                        );
+                        p(&mut r)
+                    });
                     tracing::debug!(
                         path = %path.display(),
                         bytes = consumed - cursor,
-                        "usage tailer: skipped oversized transcript line"
+                        parsed = parsed.is_some(),
+                        "usage tailer: oversized transcript line"
                     );
-                    return Ok(Some((Vec::new(), consumed, more)));
+                    let lines = parsed.map(|t| vec![(cursor, t)]).unwrap_or_default();
+                    return Ok(Some((lines, consumed, more)));
                 }
                 pos += to_read as u64;
             }
@@ -1901,17 +1930,23 @@ mod tests {
         let size = std::fs::metadata(&f).unwrap().len();
         let parse = |l: &str| Some(l.trim_end().len());
         // Window 4: "a\nbb" → only "a\n" is complete; more remains.
-        let (lines, off, more) = read_lines_window(&f, 0, size, 4, parse).unwrap().unwrap();
+        let (lines, off, more) = read_lines_window(&f, 0, size, 4, parse, None)
+            .unwrap()
+            .unwrap();
         assert_eq!((lines, off, more), (vec![(0, 1)], 2, true));
         // From 2 the window holds "bb\n" then the giant line forces widening.
-        let (lines, off, more) = read_lines_window(&f, off, size, 4, parse).unwrap().unwrap();
+        let (lines, off, more) = read_lines_window(&f, off, size, 4, parse, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(lines, vec![(2, 2)]);
-        let (lines, off2, _) = read_lines_window(&f, off, size, 4, parse).unwrap().unwrap();
+        let (lines, off2, _) = read_lines_window(&f, off, size, 4, parse, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(lines, vec![(5, 50)]);
         assert_eq!(off2, 56);
         assert!(more);
         // Only a partial trailing line left → nothing to consume.
-        assert!(read_lines_window(&f, off2, size, 4, parse)
+        assert!(read_lines_window(&f, off2, size, 4, parse, None)
             .unwrap()
             .is_none());
         std::fs::remove_dir_all(root).unwrap();
@@ -1927,7 +1962,7 @@ mod tests {
         let size_partial = std::fs::metadata(&f).unwrap().len();
         let parse = |l: &str| Some(l.trim_end().to_string());
         assert!(
-            read_lines_window_with_cap(&f, 0, size_partial, 8, 16, parse)
+            read_lines_window_with_cap(&f, 0, size_partial, 8, 16, parse, None)
                 .unwrap()
                 .is_none(),
             "incomplete oversized line must wait for terminating newline"
@@ -1937,18 +1972,50 @@ mod tests {
         // yields the next normal line on the following step.
         std::fs::write(&f, format!("{oversized}\nok\n")).unwrap();
         let size_full = std::fs::metadata(&f).unwrap().len();
-        let (lines, off, more) = read_lines_window_with_cap(&f, 0, size_full, 8, 16, parse)
+        let (lines, off, more) = read_lines_window_with_cap(&f, 0, size_full, 8, 16, parse, None)
             .unwrap()
             .unwrap();
         assert!(lines.is_empty(), "oversized line skipped without parsing");
         assert_eq!(off, 121);
         assert!(more);
-        let (lines2, off2, more2) = read_lines_window_with_cap(&f, off, size_full, 8, 16, parse)
-            .unwrap()
-            .unwrap();
+        let (lines2, off2, more2) =
+            read_lines_window_with_cap(&f, off, size_full, 8, 16, parse, None)
+                .unwrap()
+                .unwrap();
         assert_eq!(lines2, vec![(121, "ok".to_string())]);
         assert_eq!(off2, size_full);
         assert!(!more2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn oversized_claude_line_keeps_its_final_usage() {
+        let root = tmp_root("oversized-claude");
+        let f = root.join("t.jsonl");
+        let big = "y".repeat(4096);
+        let line = format!(
+            r#"{{"type":"assistant","requestId":"r","message":{{"id":"m","content":"{big}","stop_reason":"end_turn","usage":{{"output_tokens":42}}}}}}"#
+        );
+        std::fs::write(&f, format!("{line}\n")).unwrap();
+        let size = std::fs::metadata(&f).unwrap().len();
+        // Cap far below the line length: the streaming path must run.
+        let (lines, off, more) = read_lines_window_with_cap(
+            &f,
+            0,
+            size,
+            8,
+            16,
+            parse_claude_line,
+            Some(oversized::parse_claude_oversized),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(off, size);
+        assert!(!more);
+        assert_eq!(lines.len(), 1, "oversized response must not be dropped");
+        assert_eq!(lines[0].0, 0);
+        assert_eq!(lines[0].1.usage.output, 42);
+        assert!(lines[0].1.complete);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -4,8 +4,8 @@
 // - Tests failures, artefacts, and change sets load lazily on tab open with
 //   independent targeted retry that preserves the build, tab, and log position.
 import { loadErrorText } from '../../../lib/loadError';
-import type { JenkinsStage } from '../../../lib/api/types';
-import { jenkinsExtApi, type JenkinsBuildViewExt } from './jenkinsExtApi';
+import type { JenkinsBuildViewExt, JenkinsStage } from '../../../lib/api/types';
+import { jenkinsExtApi } from './jenkinsExtApi';
 import { landingStage } from './jenkinsModel';
 import { setJenkinsViewState, type JenkinsBuildTab } from './jenkinsViewState';
 

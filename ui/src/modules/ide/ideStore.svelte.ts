@@ -772,7 +772,7 @@ class IdeStore {
     void this.refreshWatches();
   }
   removeWatch(id: string): void { this.watches = this.watches.filter((w) => w.id !== id); }
-  async refreshWatches(): Promise<void> { await (await loadDebugEnvMod()).refreshWatchValues(this); }
+  async refreshWatches(force = false): Promise<void> { await (await loadDebugEnvMod()).refreshWatchValues(this, force); }
   async loadCollabRooms(): Promise<void> {
     if (!this.collabIsGuest) try { this.collabRooms = (await api.get<{ rooms: IdeCollabRoom[] }>('/ide/collab/rooms')).rooms ?? []; } catch { /* ignore */ }
   }

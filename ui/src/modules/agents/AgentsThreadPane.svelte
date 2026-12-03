@@ -20,6 +20,7 @@
   import { router } from '../../lib/router.svelte';
   import { sessionState } from '../../lib/status';
   import { sessionWord } from '../../lib/statusWords';
+  import StatusDot from '../../lib/components/StatusDot.svelte';
   import { cwdLabel } from '../../lib/paneHeader';
   import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -171,7 +172,8 @@
 >
   <header class="tpane-head" class:touch={!viewport.isDesktop} bind:this={headEl}>
     <PanePhoneRow part="lead" />
-    {#if !tight}<span class="tpane-word {word.tone}" data-testid="pane-status" data-state={st.key} title={st.hint ?? st.label}>{word.word}</span>{/if}
+    {#if !tight}<span class="tpane-word {word.tone}" data-testid="pane-status" data-state={st.key} title={st.hint ?? st.label}>{word.word}</span>
+    {:else}<StatusDot state={st} />{/if}
     {#if renaming}
       <input
         dir="auto"

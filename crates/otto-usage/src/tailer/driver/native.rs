@@ -239,7 +239,7 @@ impl super::UsageTailer {
             };
             loop {
                 let chunk = self
-                    .read_new_lines(&path, size, parse_model_completed_line)
+                    .read_new_lines(&path, size, parse_model_completed_line, None)
                     .await;
                 let Some((calls, offset, more)) = (match chunk {
                     Ok(chunk) => chunk,
@@ -302,9 +302,12 @@ impl super::UsageTailer {
             loop {
                 let fallback = fallback.clone();
                 let chunk = self
-                    .read_new_lines(&path, size, move |line| {
-                        Some(parse_turn_completed_line(line, &fallback))
-                    })
+                    .read_new_lines(
+                        &path,
+                        size,
+                        move |line| Some(parse_turn_completed_line(line, &fallback)),
+                        None,
+                    )
                     .await;
                 let Some((rows, offset, more)) = (match chunk {
                     Ok(chunk) => chunk,

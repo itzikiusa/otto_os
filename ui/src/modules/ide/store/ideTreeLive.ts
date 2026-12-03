@@ -17,7 +17,6 @@ import { newId } from '../../../lib/id';
 export interface IdeTreeLiveHost {
   readonly target: { kind: string; root: string };
   readonly projectRoots: readonly { path: string }[];
-  readonly additionalRoots: readonly string[];
   readonly expandedDirs: Readonly<Record<string, boolean>>;
   readonly childrenByDir: Readonly<Record<string, unknown>>;
   readonly collabIsGuest: boolean;
@@ -53,14 +52,12 @@ function wasRecentlyListed(dir: string, now: number): boolean {
   return ts !== undefined && now - ts < RECENTLY_LISTED_MS;
 }
 
-/** Folders the tree shows a listing of: the primary root, expanded folders, and attached
- *  roots that are open (an unset flag on a loaded root means its default-open state). */
-export function shownDirs(host: IdeTreeLiveHost): string[] {
-  const out = new Set<string>();
-  if (host.target.root) out.add(trimSlash(host.target.root));
-  for (const [dir, open] of Object.entries(host.expandedDirs)) if (open) out.add(dir);
-  for (const r of host.additionalRoots) if (host.expandedDirs[r] === undefined && host.childrenByDir[r]) out.add(r);
-  return [...out].sort();
+/** Folders the tree shows a listing of: the expanded ones. Project roots too are collapsed
+ *  unless `expandedDirs` says open (unset = collapsed, as in the tree view model). */
+export function shownDirs(host: Pick<IdeTreeLiveHost, 'expandedDirs'>): string[] {
+  const out: string[] = [];
+  for (const [dir, open] of Object.entries(host.expandedDirs)) if (open) out.push(dir);
+  return out.sort();
 }
 
 export class IdeTreeLive {

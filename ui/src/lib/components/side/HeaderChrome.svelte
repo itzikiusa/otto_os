@@ -9,6 +9,7 @@
   import { ui } from '../../stores/ui.svelte';
   import { viewport } from '../../stores/viewport.svelte';
   import { SIDE_PANEL } from '../../rightTabs';
+  import { sidePanelChrome } from '../../stores/sidePanelChrome.svelte';
 
   interface Props {
     part: 'lead' | 'trail';
@@ -19,6 +20,10 @@
   }
   let { part, drawer = false, back = null, show = null }: Props = $props();
   const touch = $derived(!viewport.isDesktop);
+  // This header hosts the toggle: the status bar drops its duplicate.
+  $effect(() => (part === 'trail' ? sidePanelChrome.claimHeaderToggle() : undefined));
+  // The tabs' live badges, aggregated while the panel is closed.
+  const attention = $derived(ui.rightOpenNow ? null : (sidePanelChrome.badges?.attention ?? null));
 </script>
 
 {#if part === 'trail'}
@@ -28,13 +33,15 @@
     class:desktop={!touch}
     class:on={ui.rightOpenNow}
     onclick={() => ui.toggleRight()}
-    title={ui.rightOpenNow ? `Hide ${SIDE_PANEL} (⌘J)` : `Show ${SIDE_PANEL} (⌘J)`}
+    title={ui.rightOpenNow ? `Hide ${SIDE_PANEL} (⌘J)` : `Show ${SIDE_PANEL} (⌘J)${attention ? ` · ${attention.text}` : ''}`}
     aria-label={SIDE_PANEL}
     aria-expanded={ui.rightOpenNow}
+    aria-controls="side-panel-content"
     aria-keyshortcuts="Meta+J"
     data-testid="open-side-panel"
   >
     <Icon name="panel" size={touch ? 20 : 16} />
+    {#if attention}<span class="hc-dot tone-{attention.tone}" aria-hidden="true"></span>{/if}
   </button>
 {:else}
   {#if back}
@@ -63,6 +70,7 @@
 <style>
   /* 44 px targets on touch; 28 px unified toolbar size on desktop. */
   .hc-btn {
+    position: relative;
     flex: none;
     inline-size: 38px;
     block-size: min(44px, var(--ph-h, 44px));
@@ -76,6 +84,19 @@
     color: var(--accent-text);
     background: var(--accent-soft);
   }
+  .hc-dot {
+    position: absolute;
+    inset-block-start: 3px;
+    inset-inline-end: 3px;
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 50%;
+    box-shadow: 0 0 0 1.5px var(--bg);
+  }
+  .hc-dot.tone-error { background: var(--badge-solid-fail); }
+  .hc-dot.tone-working { background: var(--status-working); }
+  .hc-dot.tone-warn { background: var(--badge-solid-needs); }
+  .hc-dot.tone-subtle { background: var(--accent); }
   /* "Show <pane>": the header row's 28 px icon button (PageHeader's ⋯ size). */
   .hc-show {
     inline-size: 28px;

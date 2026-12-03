@@ -1007,7 +1007,7 @@ fn probe_source_path(home_dir: &Path, source: ImportSource) -> Option<String> {
                     return Some(xml.to_string_lossy().into_owned());
                 }
             }
-            find_idea_datasources_in(home_dir, 1, MAX_IDEA_PROBE_DIRS)
+            find_idea_datasources_in(home_dir, 1, MAX_IDEA_SCAN_DIRS)
                 .into_iter()
                 .next()
                 .map(|p| p.to_string_lossy().into_owned())
@@ -1185,9 +1185,6 @@ const MAX_IDEA_FILES: usize = 50;
 /// Max directories to visit during the bounded project-level DataGrip scan so
 /// a miss on a large home directory cannot walk unbounded subtrees.
 const MAX_IDEA_SCAN_DIRS: usize = 2_000;
-/// Tighter directory budget for the chooser's availability probe.
-const MAX_IDEA_PROBE_DIRS: usize = 300;
-
 /// Bounded BFS of `$HOME` (maxdepth 4) for `.idea/dataSources.xml`, skipping
 /// the heavy/system dirs in [`SKIP_DIRS`]. Capped at [`MAX_IDEA_FILES`] and
 /// [`MAX_IDEA_SCAN_DIRS`].

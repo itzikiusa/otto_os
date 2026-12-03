@@ -64,6 +64,7 @@ where
         rx,
         move || latest_snapshot().into_iter().collect(),
         stop_after,
+        |_| None,
     )
 }
 
@@ -72,6 +73,7 @@ fn build_json_sse_response_many<T, F>(
     rx: broadcast::Receiver<T>,
     latest_snapshots: F,
     stop_after: fn(&T) -> bool,
+    output_seq: fn(&T) -> Option<u64>,
 ) -> Response
 where
     T: Serialize + Clone + Send + 'static,
@@ -83,6 +85,8 @@ where
         latest_snapshots: F,
         stop_after: fn(&T) -> bool,
         done: bool,
+        output_seq: fn(&T) -> Option<u64>,
+        snapshot_seq: u64,
     }
 
     let stream = stream::unfold(
@@ -92,6 +96,8 @@ where
             latest_snapshots,
             stop_after,
             done: false,
+            output_seq,
+            snapshot_seq: 0,
         },
         |mut st| async move {
             if st.done {
@@ -103,36 +109,44 @@ where
                 }
                 return Some((Ok::<Bytes, Infallible>(format_sse_data(&first)), st));
             }
-            match tokio::time::timeout(SSE_KEEPALIVE_INTERVAL, st.rx.recv()).await {
-                Ok(Ok(item)) => {
-                    if (st.stop_after)(&item) {
-                        st.done = true;
-                    }
-                    Some((Ok(format_sse_data(&item)), st))
-                }
-                Ok(Err(RecvError::Lagged(skipped))) => {
-                    let lag_frame = format!(
-                        "event: lagged\ndata: {{\"lagged\":true,\"skipped\":{skipped}}}\n\n"
-                    );
-                    let snapshots = (st.latest_snapshots)();
-                    if !snapshots.is_empty() {
-                        let mut combined =
-                            Vec::with_capacity(lag_frame.len() + snapshots.len() * 128);
-                        combined.extend_from_slice(lag_frame.as_bytes());
-                        for latest in &snapshots {
-                            if (st.stop_after)(latest) {
-                                st.done = true;
-                            }
-                            combined.extend_from_slice(&format_sse_data(latest));
+            loop {
+                return match tokio::time::timeout(SSE_KEEPALIVE_INTERVAL, st.rx.recv()).await {
+                    Ok(Ok(item)) => {
+                        if (st.output_seq)(&item).is_some_and(|seq| seq <= st.snapshot_seq) {
+                            continue;
                         }
-                        Some((Ok(Bytes::from(combined)), st))
-                    } else {
-                        st.done = true;
-                        Some((Ok(Bytes::from(lag_frame)), st))
+                        if (st.stop_after)(&item) {
+                            st.done = true;
+                        }
+                        Some((Ok(format_sse_data(&item)), st))
                     }
-                }
-                Ok(Err(RecvError::Closed)) => None,
-                Err(_) => Some((Ok(Bytes::from_static(b": keepalive\n\n")), st)),
+                    Ok(Err(RecvError::Lagged(skipped))) => {
+                        let lag_frame = format!(
+                            "event: lagged\ndata: {{\"lagged\":true,\"skipped\":{skipped}}}\n\n"
+                        );
+                        let snapshots = (st.latest_snapshots)();
+                        if !snapshots.is_empty() {
+                            let mut combined =
+                                Vec::with_capacity(lag_frame.len() + snapshots.len() * 128);
+                            combined.extend_from_slice(lag_frame.as_bytes());
+                            for latest in &snapshots {
+                                if let Some(seq) = (st.output_seq)(latest) {
+                                    st.snapshot_seq = st.snapshot_seq.max(seq);
+                                }
+                                if (st.stop_after)(latest) {
+                                    st.done = true;
+                                }
+                                combined.extend_from_slice(&format_sse_data(latest));
+                            }
+                            Some((Ok(Bytes::from(combined)), st))
+                        } else {
+                            st.done = true;
+                            Some((Ok(Bytes::from(lag_frame)), st))
+                        }
+                    }
+                    Ok(Err(RecvError::Closed)) => None,
+                    Err(_) => Some((Ok(Bytes::from_static(b": keepalive\n\n")), st)),
+                };
             }
         },
     );
@@ -166,10 +180,12 @@ where
         rx: broadcast::Receiver<Arc<IdeDebugSessionSnapshot>>,
         latest_snapshot: F,
         done: bool,
+        output_seq: u64,
     }
 
     let stream = stream::unfold(
         StreamState {
+            output_seq: initial.output_seq,
             initial: Some(initial),
             rx,
             latest_snapshot,
@@ -193,7 +209,22 @@ where
                     if matches!(item.state, IdeDebugState::Terminated | IdeDebugState::Error) {
                         st.done = true;
                     }
-                    Some((Ok(format_sse_data(&*item)), st))
+                    let frame = if item.output_delta
+                        && item
+                            .output
+                            .first()
+                            .is_some_and(|entry| entry.seq <= st.output_seq)
+                    {
+                        let mut filtered = (*item).clone();
+                        filtered.output.retain(|entry| entry.seq > st.output_seq);
+                        format_sse_data(&filtered)
+                    } else {
+                        format_sse_data(&*item)
+                    };
+                    if !item.output_omitted {
+                        st.output_seq = st.output_seq.max(item.output_seq);
+                    }
+                    Some((Ok(frame), st))
                 }
                 Ok(Err(RecvError::Lagged(skipped))) => {
                     let lag_frame = format!(
@@ -206,6 +237,7 @@ where
                         ) {
                             st.done = true;
                         }
+                        st.output_seq = latest.output_seq;
                         let snap_frame = format_sse_data(&latest);
                         let mut combined = Vec::with_capacity(lag_frame.len() + snap_frame.len());
                         combined.extend_from_slice(lag_frame.as_bytes());
@@ -247,6 +279,7 @@ where
             events
         },
         |_| false,
+        |event| event.get("output_seq").and_then(Value::as_u64),
     )
 }
 
@@ -340,7 +373,8 @@ where
 pub(crate) fn format_collab_event_frame(ev: &IdeCollabEvent) -> Bytes {
     let extra_kind = match ev {
         IdeCollabEvent::CursorMoved { .. } => Some("cursor"),
-        IdeCollabEvent::BufferUpdated { .. } | IdeCollabEvent::BufferPatched { .. } => Some("edit"),
+        IdeCollabEvent::BufferUpdated { .. } => Some("edit"),
+        IdeCollabEvent::BufferPatched { .. } => Some("patch"),
         _ => None,
     };
     let mut buf = Vec::with_capacity(256);

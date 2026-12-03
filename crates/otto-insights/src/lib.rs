@@ -1441,7 +1441,8 @@ pub async fn run_insights(
     let no_activity_completion =
         serde_json::json!({"run_id":sid,"complete":true,"no_activity":true});
     prompt.push_str(&format!(
-        "\n\nIf the collector returns `\"no_activity\": true` (zero sessions across all providers), \
+        "\n\nIf the collector fails or returns an error, report it and leave the pending manifest in place \
+         so the scheduler can retry. Only if the command succeeds and explicitly returns `\"no_activity\": true`, \
          write {no_activity_completion} to {manifest_temp} and atomically rename it to {manifest_final} \
          instead of creating empty report artifacts, then stop. \
          Otherwise, update `index.json` atomically via a temp file + rename (`os.replace`), and after \

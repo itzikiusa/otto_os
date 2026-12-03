@@ -59,6 +59,7 @@ const WS_OUT_QUEUE_CAP: usize = 64;
 
 enum WriterItem {
     Frame(Message),
+    StartCredit(String),
     Snapshot {
         gen: u64,
         status: Option<&'static str>,
@@ -77,21 +78,72 @@ where
     }
 }
 
+/// One live-output frame on its way to the writer: the snapshot generation it
+/// was queued under and whether its bytes were charged to a credit window.
+struct OutFrame {
+    gen: u64,
+    bytes: Bytes,
+    credited: bool,
+}
+
+/// Credited bytes the writer threw away (a snapshot superseded them) and so
+/// never reached the client. The client acks only what it receives, so the
+/// socket loop must hand these back to its [`CreditGate`] or the window leaks
+/// a little per resync until the viewer freezes (R2 P0). `notify` wakes the
+/// loop: once the client is idle no ack would ever arrive to do it.
+#[derive(Default)]
+struct CreditRefund {
+    bytes: std::sync::atomic::AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+impl CreditRefund {
+    fn add(&self, n: u64) {
+        self.bytes.fetch_add(n, Ordering::AcqRel);
+        self.notify.notify_one();
+    }
+
+    fn take(&self) -> u64 {
+        self.bytes.swap(0, Ordering::AcqRel)
+    }
+}
+
 async fn run_ws_writer<S>(
     mut sink: S,
     mut ctrl_rx: mpsc::Receiver<WriterItem>,
-    mut out_rx: mpsc::Receiver<(u64, Bytes)>,
+    mut out_rx: mpsc::Receiver<OutFrame>,
+    refund: Arc<CreditRefund>,
 ) where
     S: futures_util::Sink<Message> + Unpin,
 {
     let mut min_gen = 0u64;
-    loop {
+    let mut pending = None;
+    'writer: loop {
         tokio::select! {
             biased;
             item = ctrl_rx.recv() => match item {
                 Some(WriterItem::Frame(msg)) => {
                     let closing = matches!(msg, Message::Close(_));
                     if send_sink(&mut sink, msg).await.is_err() || closing {
+                        break;
+                    }
+                }
+                Some(WriterItem::StartCredit(grant)) => {
+                    // The grant is the byte-counting boundary on the wire.
+                    // Flush queued legacy frames before the client starts
+                    // acknowledging bytes, retaining the first credited one.
+                    while let Ok(frame) = out_rx.try_recv() {
+                        if frame.credited {
+                            pending = Some(frame);
+                            break;
+                        }
+                        if frame.gen >= min_gen
+                            && send_sink(&mut sink, Message::Binary(frame.bytes)).await.is_err()
+                        {
+                            break 'writer;
+                        }
+                    }
+                    if send_sink(&mut sink, Message::Text(grant.into())).await.is_err() {
                         break;
                     }
                 }
@@ -113,9 +165,17 @@ async fn run_ws_writer<S>(
                 }
                 None => break,
             },
-            chunk = out_rx.recv() => match chunk {
-                Some((gen, bytes)) => {
+            chunk = async {
+                match pending.take() {
+                    Some(frame) => Some(frame),
+                    None => out_rx.recv().await,
+                }
+            } => match chunk {
+                Some(OutFrame { gen, bytes, credited }) => {
                     if gen < min_gen {
+                        if credited {
+                            refund.add(bytes.len() as u64);
+                        }
                         continue;
                     }
                     if send_sink(&mut sink, Message::Binary(bytes)).await.is_err() {
@@ -774,6 +834,17 @@ impl CreditGate {
         step
     }
 
+    /// `n` credited bytes will never reach the client (the writer dropped
+    /// them, or they never made it into its queue): un-charge them, then
+    /// carry on as for an ack — the window may have just reopened.
+    pub fn refund(&mut self, n: u64, now: tokio::time::Instant) -> CreditStep {
+        // Never below what the client acked: it only acks delivered bytes.
+        self.sent -= n.min(self.unacked());
+        let step = self.reopen();
+        self.track_stall(now);
+        step
+    }
+
     /// The user typed while this viewer is more than a window behind: they
     /// want the present, not the held backlog (the server-side twin of the
     /// client's `resync` on input). The held output becomes a snapshot.
@@ -830,9 +901,18 @@ async fn apply_credit_step(
 ) -> std::result::Result<(), ()> {
     match step {
         CreditStep::Idle => Ok(()),
-        CreditStep::Send(bytes) => match conn.out_tx.try_send((conn.snap_gen, bytes)) {
+        CreditStep::Send(bytes) => match conn.out_tx.try_send(OutFrame {
+            gen: conn.snap_gen,
+            bytes,
+            credited: conn.credit.is_some(),
+        }) {
             Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
+            Err(mpsc::error::TrySendError::Full(frame)) => {
+                // Charged but never queued: hand the credit back (the
+                // snapshot below supersedes these bytes for the client).
+                if frame.credited {
+                    conn.refund.add(frame.bytes.len() as u64);
+                }
                 if let Some(h) = conn.handle.as_ref().cloned() {
                     conn.start_snapshot_with_handle(h, conn.history, false, None);
                 }
@@ -1889,7 +1969,9 @@ fn spawn_input_writer(
 /// must close (a failed send) and `Ok(())` to keep the loop running.
 struct TerminalConn {
     ctrl_tx: mpsc::Sender<WriterItem>,
-    out_tx: mpsc::Sender<(u64, Bytes)>,
+    out_tx: mpsc::Sender<OutFrame>,
+    /// Credited bytes dropped before delivery (see [`CreditRefund`]).
+    refund: Arc<CreditRefund>,
     snap_gen: u64,
     snap_task: Option<tokio::task::JoinHandle<BuiltSnapshot>>,
     ctx: Arc<dyn SessionsCtx>,
@@ -1942,6 +2024,20 @@ impl Drop for TerminalConn {
 }
 
 impl TerminalConn {
+    /// Hand credited bytes the writer dropped back to the gate (see
+    /// [`CreditRefund`]) and act on whatever that reopens.
+    async fn apply_refund(&mut self) -> std::result::Result<(), ()> {
+        let n = self.refund.take();
+        let Some(c) = self.credit.as_mut() else {
+            return Ok(());
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        let step = c.refund(n, tokio::time::Instant::now());
+        apply_credit_step(step, self).await
+    }
+
     /// Output held for credit is already in the snapshot just sent.
     fn superseded(&mut self) {
         if let Some(c) = self.credit.as_mut() {
@@ -2099,10 +2195,13 @@ impl TerminalConn {
                 window,
                 binary_snapshots,
             } => {
-                self.binary_snapshots = binary_snapshots;
-                let gate = CreditGate::new(window);
-                self.send_text(gate.grant_frame()).await?;
-                self.credit = Some(gate);
+                if self.credit.is_none() {
+                    self.binary_snapshots = binary_snapshots;
+                    let gate = CreditGate::new(window);
+                    self.send_ctrl(WriterItem::StartCredit(gate.grant_frame()))
+                        .await?;
+                    self.credit = Some(gate);
+                }
                 Ok(())
             }
             ClientFrame::Ack { bytes } => {
@@ -2375,8 +2474,9 @@ async fn serve_terminal(
 
     let (sink, mut stream) = socket.split();
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<WriterItem>(WS_CTRL_QUEUE_CAP);
-    let (out_tx, out_rx_writer) = mpsc::channel::<(u64, Bytes)>(WS_OUT_QUEUE_CAP);
-    let writer = tokio::spawn(run_ws_writer(sink, ctrl_rx, out_rx_writer));
+    let (out_tx, out_rx_writer) = mpsc::channel::<OutFrame>(WS_OUT_QUEUE_CAP);
+    let refund = Arc::new(CreditRefund::default());
+    let writer = tokio::spawn(run_ws_writer(sink, ctrl_rx, out_rx_writer, refund.clone()));
 
     // Auto-resume: if the session is an exited-but-resumable agent session,
     // spawn it now so the reconnect yields a live terminal instead of a black
@@ -2434,11 +2534,14 @@ async fn serve_terminal(
         }
     }
 
+    // Subscribe to respawns BEFORE capturing the handle: a respawn landing
+    // between the two then stays pending on `spawn_rx` (and revives this
+    // socket once the captured handle exits) instead of being marked seen.
+    let mut spawn_rx = ctx.manager().spawn_watch(&session_id);
+    spawn_rx.borrow_and_update();
     let handle: Option<Arc<PtyHandle>> = ctx.manager().live_handle(&session_id);
     let out_rx = handle.as_ref().map(|h| h.subscribe());
     let exit_rx = handle.as_ref().map(|h| h.on_exit());
-    let mut spawn_rx = ctx.manager().spawn_watch(&session_id);
-    spawn_rx.borrow_and_update();
     // Forced-disconnect signal: admin terminate / share-link revoke fire this
     // (via SessionManager::evict) to immediately kick attached viewers, even
     // before the PTY broadcast closes.
@@ -2475,6 +2578,7 @@ async fn serve_terminal(
     let mut conn = TerminalConn {
         ctrl_tx,
         out_tx,
+        refund,
         snap_gen: 0,
         snap_task: None,
         ctx,
@@ -2500,6 +2604,7 @@ async fn serve_terminal(
     };
 
     loop {
+        let writer_full = conn.out_tx.capacity() == 0;
         tokio::select! {
             // Capability / revocation verdict from the re-auth task. `None` =
             // the task returned: access was revoked (or the session row is
@@ -2560,6 +2665,24 @@ async fn serve_terminal(
                 c.forgive();
             }
 
+            // The writer dropped credited bytes the client will never see:
+            // un-charge them (may reopen the window / release the owed
+            // snapshot — no ack is coming for bytes that were never sent).
+            _ = conn.refund.notify.notified() => {
+                if conn.apply_refund().await.is_err() {
+                    break;
+                }
+            }
+
+            // The writer's output queue was full and now has room: wake so
+            // parked live output flows again (the output branch below is
+            // gated on capacity and nothing else would re-poll it).
+            ready = async { conn.out_tx.reserve().await.is_ok() }, if writer_full => {
+                if !ready {
+                    break; // writer gone: the socket is closed
+                }
+            }
+
             // Completed off-loop snapshot build → queue header + payload atomically.
             snap_res = next_snapshot_task(&mut conn.snap_task), if conn.snap_task.is_some() => {
                 conn.snap_task = None;
@@ -2572,7 +2695,7 @@ async fn serve_terminal(
 
             // Live PTY output → bounded writer channel. Paused while a snapshot
             // is building or the writer's output queue is full (never blocks input).
-            chunk = next_output(&mut conn.out_rx), if !conn.flow.is_paused() && conn.snap_task.is_none() && conn.out_tx.capacity() > 0 => {
+            chunk = next_output(&mut conn.out_rx), if !conn.flow.is_paused() && conn.snap_task.is_none() && !writer_full => {
                 match chunk {
                     Ok(first) => {
                         let idle_before = last_output_sent
@@ -4028,6 +4151,83 @@ mod tests {
         assert_eq!(g.acked, 64 * KB, "clamped to what was sent");
         assert_eq!(g.ack(5, now), CreditStep::Idle, "a regression is ignored");
         assert_eq!(g.acked, 64 * KB);
+    }
+
+    /// R2 P0: bytes charged to the window but dropped before delivery (the
+    /// writer discarding a superseded generation, a full writer queue) are
+    /// refunded, so repeated resyncs never leak the window shut. Before the
+    /// fix `unacked` stayed above `window / 4` forever and the owed snapshot
+    /// never went out.
+    #[test]
+    fn credit_refund_of_undelivered_bytes_reopens_the_window() {
+        let now = tokio::time::Instant::now();
+        let mut g = CreditGate::new(64 * KB);
+        // A full window charged; the client only ever receives 16 KB of it
+        // (the rest is discarded by the writer after a snapshot).
+        assert_eq!(sent_len(&g.push(vec![0; 64 * 1024], now)), 64 * 1024);
+        assert_eq!(g.ack(16 * KB, now), CreditStep::Idle);
+        g.forgive(); // stall: owes one snapshot once ≤ window/4 unacked
+        assert_eq!(g.ack(16 * KB, now), CreditStep::Idle, "no ack can help");
+        // The writer reports the 48 KB it threw away → the snapshot is due.
+        assert_eq!(g.refund(48 * KB, now), CreditStep::Resync);
+        assert_eq!(g.unacked(), 0);
+        // …and live output streams again at full window.
+        assert_eq!(sent_len(&g.push(vec![1; 64 * 1024], now)), 64 * 1024);
+        // A refund can never drop below what the client already acked.
+        assert_eq!(g.ack(64 * KB, now), CreditStep::Idle);
+        g.refund(u64::MAX, now);
+        assert_eq!(g.sent, g.acked);
+    }
+
+    /// R2 P0: the writer discards frames of a superseded generation and
+    /// reports exactly the credited ones back (uncredited frames are not
+    /// counted by the client either).
+    #[tokio::test]
+    async fn writer_refunds_credited_frames_it_discards() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Message>::new()));
+        let sink_seen = seen.clone();
+        let sink = Box::pin(futures_util::sink::unfold((), move |(), m: Message| {
+            let s = sink_seen.clone();
+            async move {
+                s.lock().unwrap().push(m);
+                Ok::<_, std::convert::Infallible>(())
+            }
+        }));
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
+        let (out_tx, out_rx) = mpsc::channel(8);
+        let refund = Arc::new(CreditRefund::default());
+        let frame = |gen, n: usize, credited| OutFrame {
+            gen,
+            bytes: Bytes::from(vec![b'x'; n]),
+            credited,
+        };
+        // Queued before the snapshot (gen 0) — superseded once gen 1 lands.
+        out_tx.send(frame(0, 100, true)).await.unwrap();
+        out_tx.send(frame(0, 7, false)).await.unwrap();
+        ctrl_tx
+            .send(WriterItem::Snapshot {
+                gen: 1,
+                status: None,
+                grid: None,
+                snap: Snap::build(Vec::new(), 1, false),
+            })
+            .await
+            .unwrap();
+        out_tx.send(frame(1, 5, true)).await.unwrap();
+        drop(out_tx);
+        run_ws_writer(sink, ctrl_rx, out_rx, refund.clone()).await;
+        drop(ctrl_tx);
+        assert_eq!(refund.take(), 100, "only the credited, discarded frame");
+        let binaries: Vec<usize> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|m| match m {
+                Message::Binary(b) => Some(b.len()),
+                _ => None,
+            })
+            .collect();
+        assert!(binaries.contains(&5) && !binaries.contains(&100));
     }
 
     /// A stalled client is never sent more than the window: the stall

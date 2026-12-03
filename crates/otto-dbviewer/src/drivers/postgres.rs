@@ -1070,11 +1070,11 @@ impl Driver for PostgresDriver {
                     .map(|c| pg_cell_decoder(c.type_info().name()))
                     .collect();
             }
-            let mut _cells_truncated = false;
+            // Exports carry every byte of a cell: no MAX_CELL_CHARS cap here.
             let cells: Vec<Value> = decoders
                 .iter()
                 .enumerate()
-                .map(|(i, dec)| pg_cell(&row, i, *dec, &mut _cells_truncated))
+                .map(|(i, dec)| pg_cell_full(&row, i, *dec))
                 .collect();
             sink.write_row(&cells)
                 .map_err(|e| otto_core::Error::Internal(format!("write export row: {e}")))?;
@@ -2136,7 +2136,7 @@ fn decode_pg_rows(rows: &[PgRow], decoders: &[PgCell]) -> (Vec<Vec<Value>>, bool
                 .enumerate()
                 .map(|(i, dec)| {
                     types::cap_cell_tracked(
-                        pg_cell(row, i, *dec, &mut cells_truncated),
+                        pg_cell(row, i, *dec, types::MAX_CELL_CHARS, &mut cells_truncated),
                         &mut cells_truncated,
                     )
                 })
@@ -2234,9 +2234,20 @@ fn pg_cell_decoder(type_name: &str) -> PgCell {
     }
 }
 
+/// Streamed exports preserve the complete cell, independent of preview limits.
+fn pg_cell_full(row: &PgRow, idx: usize, dec: PgCell) -> Value {
+    pg_cell(row, idx, dec, usize::MAX, &mut false)
+}
+
 /// Decode one cell with its column's decoder — the same shaping the cascade
 /// applies to that type; a rejected value falls back to the cascade.
-fn pg_cell(row: &PgRow, idx: usize, dec: PgCell, cells_truncated: &mut bool) -> Value {
+fn pg_cell(
+    row: &PgRow,
+    idx: usize,
+    dec: PgCell,
+    limit: usize,
+    cells_truncated: &mut bool,
+) -> Value {
     use sqlx::types::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
     use sqlx::types::Uuid;
     fn text<T: ToString>(v: Option<T>) -> Value {
@@ -2269,12 +2280,12 @@ fn pg_cell(row: &PgRow, idx: usize, dec: PgCell, cells_truncated: &mut bool) -> 
             .try_get::<Option<Value>, _>(idx)
             .map(|v| v.unwrap_or(Value::Null))
             .ok(),
-        PgCell::Numeric => Some(raw_text_cell(row.try_get_raw(idx), numeric_text)),
-        PgCell::Bit => Some(raw_text_cell(row.try_get_raw(idx), bit_text)),
+        PgCell::Numeric => Some(raw_text_cell(row.try_get_raw(idx), numeric_text, limit)),
+        PgCell::Bit => Some(raw_text_cell(row.try_get_raw(idx), bit_text, limit)),
         PgCell::Text => row
             .try_get::<Option<&str>, _>(idx)
             .map(|v| {
-                v.map(|s| types::cap_str_borrowed(s, cells_truncated))
+                v.map(|s| types::cap_str_limited(s, limit, cells_truncated))
                     .unwrap_or(Value::Null)
             })
             .ok(),
@@ -2291,7 +2302,7 @@ fn pg_cell(row: &PgRow, idx: usize, dec: PgCell, cells_truncated: &mut bool) -> 
         PgCell::Uuid => row.try_get::<Option<Uuid>, _>(idx).map(text).ok(),
         PgCell::Cascade => None,
     };
-    hit.unwrap_or_else(|| pg_value_to_json(row, idx, cells_truncated))
+    hit.unwrap_or_else(|| pg_value_to_json(row, idx, limit, cells_truncated))
 }
 
 async fn exec_write_conn(conn: &mut sqlx::PgConnection, statement: &str) -> Result<QueryResult> {
@@ -2309,7 +2320,7 @@ async fn exec_write_conn(conn: &mut sqlx::PgConnection, statement: &str) -> Resu
 /// strongly typed, so we try each supported type in turn (sqlx rejects an
 /// incompatible `try_get`), formatting temporal/decimal/uuid types as strings and
 /// falling back to base64 bytes then Null.
-fn pg_value_to_json(row: &PgRow, idx: usize, cells_truncated: &mut bool) -> Value {
+fn pg_value_to_json(row: &PgRow, idx: usize, limit: usize, cells_truncated: &mut bool) -> Value {
     use sqlx::types::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
     use sqlx::types::{BigDecimal, Uuid};
 
@@ -2344,7 +2355,7 @@ fn pg_value_to_json(row: &PgRow, idx: usize, cells_truncated: &mut bool) -> Valu
     }
     if let Ok(v) = row.try_get::<Option<&str>, _>(idx) {
         return v
-            .map(|s| types::cap_str_borrowed(s, cells_truncated))
+            .map(|s| types::cap_str_limited(s, limit, cells_truncated))
             .unwrap_or(Value::Null);
     }
     // Temporal types → ISO-ish strings (chrono formats without extra features).
@@ -2435,14 +2446,14 @@ fn pg_value_to_json(row: &PgRow, idx: usize, cells_truncated: &mut bool) -> Valu
     }
     if let Ok(v) = row.try_get::<Option<&[u8]>, _>(idx) {
         return match v {
-            Some(bytes) => types::cap_bytes_b64_borrowed(bytes, cells_truncated),
+            Some(bytes) => types::cap_bytes_b64_limited(bytes, limit, cells_truncated),
             None => Value::Null,
         };
     }
     // Last resort — NEVER silently render a non-NULL cell as Null. User-defined
     // enums (binary encoding = the label text), citext, and future types render
     // as text when UTF-8, else base64. Only a true SQL NULL stays Null.
-    raw_cell_fallback(row.try_get_raw(idx), cells_truncated)
+    raw_cell_fallback(row.try_get_raw(idx), limit, cells_truncated)
 }
 
 /// A cell Postgres sends as text in the text format and as `binary` bytes
@@ -2451,6 +2462,7 @@ fn pg_value_to_json(row: &PgRow, idx: usize, cells_truncated: &mut bool) -> Valu
 fn raw_text_cell(
     raw: std::result::Result<sqlx::postgres::PgValueRef<'_>, sqlx::Error>,
     binary: fn(&[u8]) -> Option<String>,
+    limit: usize,
 ) -> Value {
     use sqlx::postgres::PgValueFormat;
     use sqlx::ValueRef as _;
@@ -2463,7 +2475,7 @@ fn raw_text_cell(
         PgValueFormat::Binary => raw.as_bytes().ok().and_then(binary),
     };
     text.map(Value::String)
-        .unwrap_or_else(|| raw_cell_fallback(Ok(raw), &mut false))
+        .unwrap_or_else(|| raw_cell_fallback(Ok(raw), limit, &mut false))
 }
 
 /// Binary NUMERIC as Postgres prints it: the column's display scale (`1.10`,
@@ -2537,6 +2549,7 @@ fn bit_text(b: &[u8]) -> Option<String> {
 /// that routed us here. Errors (no such column) → Null.
 fn raw_cell_fallback(
     raw: std::result::Result<sqlx::postgres::PgValueRef<'_>, sqlx::Error>,
+    limit: usize,
     cells_truncated: &mut bool,
 ) -> Value {
     use sqlx::ValueRef as _;
@@ -2545,9 +2558,9 @@ fn raw_cell_fallback(
         return Value::Null;
     }
     match raw.as_str() {
-        Ok(s) => types::cap_str_borrowed(s, cells_truncated),
+        Ok(s) => types::cap_str_limited(s, limit, cells_truncated),
         Err(_) => match raw.as_bytes() {
-            Ok(b) => types::cap_bytes_b64_borrowed(b, cells_truncated),
+            Ok(b) => types::cap_bytes_b64_limited(b, limit, cells_truncated),
             Err(_) => Value::Null,
         },
     }

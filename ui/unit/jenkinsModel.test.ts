@@ -197,6 +197,21 @@ test('keepLoaded preserves folder pagination metadata and loaded extra pages', (
   assert.equal(merged[0].children_next_offset, 600);
 });
 
+test('keepLoaded revives an exhausted folder cursor when the fresh read reports more', () => {
+  const kid = (n: string): PagedJenkinsJob => ({ name: n, full_name: `team/${n}`, kind: 'pipeline', class: 'x' });
+  // Every page was loaded before (cursor exhausted); jobs were added since.
+  const prev: PagedJenkinsJob[] = [
+    { name: 'team', full_name: 'team', kind: 'folder', class: 'x', children_has_more: false, children: [kid('a'), kid('b'), kid('c')] },
+  ];
+  const next: PagedJenkinsJob[] = [
+    { name: 'team', full_name: 'team', kind: 'folder', class: 'x', children_has_more: true, children_next_offset: 1, children: [kid('a')] },
+  ];
+  const merged = keepLoaded(next, prev);
+  assert.deepEqual(merged[0].children?.map((c) => c.name), ['a', 'b', 'c']);
+  assert.equal(merged[0].children_has_more, true, 'Load more stays offered');
+  assert.equal(merged[0].children_next_offset, 3, 'resumes after the loaded rows');
+});
+
 test('matrix stage accessible labels include full branch ancestry', () => {
   assert.equal(
     stageAccessibleLabel(['Matrix', 'OS=linux'], 'Build', 'Failed', '2 s'),

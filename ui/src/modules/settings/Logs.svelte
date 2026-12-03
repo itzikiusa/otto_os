@@ -63,14 +63,15 @@
 
   const esc = escapeHtml;
   const LEVEL_RE = /(^|\s)(ERROR|WARN|WARNING)(?=\s)/g;
-  function makeLogLine(rawInput: string, id = nextLineId++): { entry: LogLine; lineClipped: boolean } {
-    const lineClipped = rawInput.length > MAX_LINE_CHARS;
-    const raw = lineClipped ? `${rawInput.slice(0, MAX_LINE_CHARS)} … [line truncated]` : rawInput;
-    const html = esc(raw).replace(
+  /** `raw` (search, Copy) keeps the whole line; only the rendered html is
+   *  clipped at MAX_LINE_CHARS. The byte budget bounds the total. */
+  function makeLogLine(raw: string, id = nextLineId++): LogLine {
+    const shown = raw.length > MAX_LINE_CHARS ? `${raw.slice(0, MAX_LINE_CHARS)} … [line truncated]` : raw;
+    const html = esc(shown).replace(
       LEVEL_RE,
       (_m, pre: string, lvl: string) => `${pre}<span class="lvl ${lvl === 'ERROR' ? 'err' : 'warn'}">${lvl}</span>`,
     );
-    return { entry: { id, raw, lower: raw.toLowerCase(), html }, lineClipped };
+    return { id, raw, lower: raw.toLowerCase(), html };
   }
 
   function enforceByteBudget(entries: LogLine[]): { kept: LogLine[]; cut: boolean } {
@@ -154,20 +155,12 @@
     return mode === 'tail' && selected !== ALL_FILES ? Math.min(Math.max(1, tailLines), MAX_LINES) : MAX_LINES;
   }
 
-  function splitIntoLogLines(s: string): { entries: LogLine[]; trailingNewline: boolean; lineClipped: boolean } {
-    if (!s) return { entries: [], trailingNewline: false, lineClipped: false };
+  function splitIntoLogLines(s: string): { entries: LogLine[]; trailingNewline: boolean } {
+    if (!s) return { entries: [], trailingNewline: false };
     const trailingNewline = s.endsWith('\n');
     const trimmed = trailingNewline ? s.slice(0, -1) : s;
-    if (!trimmed) return { entries: [], trailingNewline, lineClipped: false };
-    const parts = trimmed.split('\n');
-    const entries = new Array<LogLine>(parts.length);
-    let lineClipped = false;
-    for (let i = 0; i < parts.length; i++) {
-      const res = makeLogLine(parts[i]);
-      entries[i] = res.entry;
-      if (res.lineClipped) lineClipped = true;
-    }
-    return { entries, trailingNewline, lineClipped };
+    if (!trimmed) return { entries: [], trailingNewline };
+    return { entries: trimmed.split('\n').map((p) => makeLogLine(p)), trailingNewline };
   }
 
   function setContent(next: string, serverTruncated: boolean): void {
@@ -177,7 +170,7 @@
     lines = budgeted.kept;
     endsWithNewline = parsed.trailingNewline;
     winStart = Math.max(0, lines.length - RENDER_WINDOW);
-    const c = cut || serverTruncated || parsed.lineClipped || budgeted.cut;
+    const c = cut || serverTruncated || budgeted.cut;
     if (c !== clipped) clipped = c;
   }
 
@@ -193,17 +186,10 @@
     let cut = clipped;
     if (!endsWithNewline && nextLines.length > 0 && parts.length > 0) {
       const tail = nextLines[nextLines.length - 1];
-      const combined = tail.raw.length >= MAX_LINE_CHARS ? tail.raw : tail.raw + parts[0];
-      const res = makeLogLine(combined, tail.id);
-      nextLines[nextLines.length - 1] = res.entry;
-      if (res.lineClipped || tail.raw.length >= MAX_LINE_CHARS) cut = true;
+      nextLines[nextLines.length - 1] = makeLogLine(tail.raw + parts[0], tail.id);
       startIdx = 1;
     }
-    for (let i = startIdx; i < parts.length; i++) {
-      const res = makeLogLine(parts[i]);
-      nextLines.push(res.entry);
-      if (res.lineClipped) cut = true;
-    }
+    for (let i = startIdx; i < parts.length; i++) nextLines.push(makeLogLine(parts[i]));
     if (nextLines.length > cap) {
       nextLines.splice(0, nextLines.length - cap);
       cut = true;

@@ -515,35 +515,38 @@ pub(super) fn go_preview_has_receiver_type(preview: &str, recv_type: &str) -> bo
     ty_base == recv_type
 }
 
+fn go_qualifier_patterns(qualifier: &str) -> Option<(regex::Regex, regex::Regex)> {
+    let esc = regex::escape(qualifier);
+    let decl = regex::Regex::new(&format!(
+        r"\b{esc}\s+\*?([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b"
+    ))
+    .ok()?;
+    let assign = regex::Regex::new(&format!(
+        r"\b{esc}(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)?\s*:?=\s*&?([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b"
+    )).ok()?;
+    Some((decl, assign))
+}
+
 fn infer_go_var_or_field_pkg_in_source(
     src: &str,
-    qualifier: &str,
+    (decl_re, assign_re): &(regex::Regex, regex::Regex),
     imports: &BTreeMap<String, String>,
 ) -> Option<(String, Option<String>)> {
-    let esc = regex::escape(qualifier);
-    if let Ok(decl_re) = regex::Regex::new(&format!(
-        r"\b{esc}\s+\*?([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b"
-    )) {
-        for line in src.lines() {
-            let code = line.split("//").next().unwrap_or("");
-            if let Some(cap) = decl_re.captures(code) {
-                if let Some(imp) = imports.get(&cap[1]) {
-                    return Some((imp.clone(), Some(cap[2].to_string())));
-                }
+    for line in src.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        if let Some(cap) = decl_re.captures(code) {
+            if let Some(imp) = imports.get(&cap[1]) {
+                return Some((imp.clone(), Some(cap[2].to_string())));
             }
         }
     }
-    if let Ok(assign_re) = regex::Regex::new(&format!(
-        r"\b{esc}(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)?\s*:?=\s*&?([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b"
-    )) {
-        for line in src.lines() {
-            let code = line.split("//").next().unwrap_or("");
-            if let Some(cap) = assign_re.captures(code) {
-                if let Some(imp) = imports.get(&cap[1]) {
-                    let sym = &cap[2];
-                    let ty = (!sym.starts_with("New")).then(|| sym.to_string());
-                    return Some((imp.clone(), ty));
-                }
+    for line in src.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        if let Some(cap) = assign_re.captures(code) {
+            if let Some(imp) = imports.get(&cap[1]) {
+                let sym = &cap[2];
+                let ty = (!sym.starts_with("New")).then(|| sym.to_string());
+                return Some((imp.clone(), ty));
             }
         }
     }
@@ -560,7 +563,8 @@ fn resolve_go_field_or_var_import(
     readonly_roots: &[PathBuf],
     is_root_user: bool,
 ) -> Option<(String, Option<String>)> {
-    if let Some(hit) = infer_go_var_or_field_pkg_in_source(content, qualifier, imports) {
+    let patterns = go_qualifier_patterns(qualifier)?;
+    if let Some(hit) = infer_go_var_or_field_pkg_in_source(content, &patterns, imports) {
         return Some(hit);
     }
     let dir = origin_abs.parent()?;
@@ -582,7 +586,7 @@ fn resolve_go_field_or_var_import(
             continue;
         };
         let sib_imports = parse_go_imports(&sib_text);
-        if let Some(hit) = infer_go_var_or_field_pkg_in_source(&sib_text, qualifier, &sib_imports) {
+        if let Some(hit) = infer_go_var_or_field_pkg_in_source(&sib_text, &patterns, &sib_imports) {
             return Some(hit);
         }
     }

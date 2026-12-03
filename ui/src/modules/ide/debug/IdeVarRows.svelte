@@ -68,7 +68,7 @@
     if (next === v.value) return;
     editingBusy = true;
     try {
-      if (await ide.setDebugVariable(containerRef, v.name, next)) void ide.refreshWatches();
+      if (await ide.setDebugVariable(containerRef, v.name, next)) void ide.refreshWatches(true);
     } finally {
       editingBusy = false;
     }
@@ -94,7 +94,7 @@
       placeholder: v.value,
     });
     if (next == null) return;
-    if (await ide.setDebugVariable(containerRef, v.name, next)) void ide.refreshWatches();
+    if (await ide.setDebugVariable(containerRef, v.name, next)) void ide.refreshWatches(true);
   }
 
   function openMenu(e: MouseEvent, v: IdeVariable, ancestors: readonly IdeVariable[], containerRef: number): void {

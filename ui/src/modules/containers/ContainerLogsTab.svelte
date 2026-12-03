@@ -148,11 +148,10 @@
         signal,
       );
       if (seq !== loadSeq || signal?.aborted || containerId !== targetId) return true;
-      const meta = resp as { next_since?: number | null; boundary_unknown?: boolean };
-      const unknownBoundary = Boolean(meta.boundary_unknown);
+      const unknownBoundary = Boolean(resp.boundary_unknown);
       boundaryUnknown = unknownBoundary;
       if (!unknownBoundary) {
-        const nextCursor = meta.next_since ?? lastLogSinceSeconds(resp.lines);
+        const nextCursor = resp.next_since ?? lastLogSinceSeconds(resp.lines);
         if (nextCursor !== null) lastKnownSince = nextCursor;
       }
       const shouldPin = pinnedToBottom;

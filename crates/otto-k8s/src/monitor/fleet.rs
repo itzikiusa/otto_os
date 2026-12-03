@@ -739,15 +739,15 @@ async fn resolve_fleet_context(
     HashMap<String, Value>,
 )> {
     q.scope = None;
-    let clusters = Clusters::new(ctx).list().await?;
-    let mut names = cluster_names_from(&clusters);
     if user.is_root && !user.disabled {
+        let clusters = Clusters::new(ctx).list().await?;
+        let names = cluster_names_from(&clusters);
         return Ok((q, clusters, names));
     }
     let pool = ctx.pool();
     let ev = crate::access::Evaluator::load(&pool, user).await?;
-    let ids: Vec<otto_core::Id> = clusters.iter().map(|c| c.id.clone()).collect();
-    let scopes = super::http::metrics_scopes_for_clusters(&ev, &pool, &ids).await?;
+    let (clusters, scopes) = super::http::clusters_with_scopes(&ev, &pool).await?;
+    let mut names = cluster_names_from(&clusters);
     let mut scope: FleetScope = Vec::new();
     for c in &clusters {
         match scopes.get(&c.id) {

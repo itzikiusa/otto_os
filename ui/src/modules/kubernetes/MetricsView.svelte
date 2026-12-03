@@ -15,7 +15,6 @@
   import { loadErrorText, providerErrorText } from '../../lib/loadError';
   import { isAbortError } from '../../lib/api/client';
   import { k8sApi } from '../../lib/api/k8s';
-  import type { K8sMetricsRespExt } from '../../lib/k8s/extApi';
   import type { K8sMonitorSeries, K8sPodMetrics } from '../../lib/api/types';
   import { formatBytes, formatMillicores } from './k8s-util';
 
@@ -92,7 +91,7 @@
     const seq = ++metricsSeq;
     const [c, n, p] = [clusterId, ns, pod];
     try {
-      const r = (await k8sApi.metrics(c, n, signal, p)) as K8sMetricsRespExt;
+      const r = await k8sApi.metrics(c, n, signal, p);
       if (seq !== metricsSeq || signal?.aborted) return;
       // Distinguish transient upstream failures ("unavailable") from a cluster
       // without metrics-server ("unsupported"): keep the last valid sample and

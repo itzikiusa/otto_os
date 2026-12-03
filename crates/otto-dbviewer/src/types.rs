@@ -1773,10 +1773,17 @@ pub fn cap_cell(v: serde_json::Value) -> serde_json::Value {
 
 /// Cap a borrowed string BEFORE allocating a full owned copy for oversized cells.
 pub fn cap_str_borrowed(s: &str, truncated: &mut bool) -> serde_json::Value {
-    if s.len() <= MAX_CELL_CHARS {
+    cap_str_limited(s, MAX_CELL_CHARS, truncated)
+}
+
+/// [`cap_str_borrowed`] with an explicit char `limit`. Exports pass
+/// `usize::MAX` (no cap): a streamed export must carry every byte of a cell,
+/// only interactive results are clipped to [`MAX_CELL_CHARS`].
+pub fn cap_str_limited(s: &str, limit: usize, truncated: &mut bool) -> serde_json::Value {
+    if s.len() <= limit {
         return serde_json::Value::String(s.to_owned());
     }
-    if let Some((at, _)) = s.char_indices().nth(MAX_CELL_CHARS) {
+    if let Some((at, _)) = s.char_indices().nth(limit) {
         *truncated = true;
         let rest_chars = s[at..].chars().count();
         serde_json::Value::String(format!("{}…[truncated {} chars]", &s[..at], rest_chars))
@@ -1788,20 +1795,28 @@ pub fn cap_str_borrowed(s: &str, truncated: &mut bool) -> serde_json::Value {
 /// Base64-encode a borrowed byte slice, clipping to `MAX_CELL_CHARS` base64
 /// characters BEFORE encoding the full payload.
 pub fn cap_bytes_b64_borrowed(bytes: &[u8], truncated: &mut bool) -> serde_json::Value {
+    cap_bytes_b64_limited(bytes, MAX_CELL_CHARS, truncated)
+}
+
+/// [`cap_bytes_b64_borrowed`] with an explicit base64-char `limit` (rounded
+/// down to a multiple of 4 so the kept prefix carries no `=` padding).
+/// Exports pass `usize::MAX` (no cap).
+pub fn cap_bytes_b64_limited(
+    bytes: &[u8],
+    limit: usize,
+    truncated: &mut bool,
+) -> serde_json::Value {
     use base64::Engine as _;
     let b64_len = bytes.len().div_ceil(3) * 4;
-    if b64_len <= MAX_CELL_CHARS {
+    if b64_len <= limit {
         return serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
     }
     *truncated = true;
     // MAX_CELL_CHARS (1_048_576) is divisible by 4, so prefix_bytes is an exact
     // multiple of 3 and encodes without trailing `=` padding.
-    let prefix_bytes = (MAX_CELL_CHARS / 4) * 3;
+    let prefix_bytes = (limit / 4) * 3;
     let kept = base64::engine::general_purpose::STANDARD.encode(&bytes[..prefix_bytes]);
-    serde_json::Value::String(format!(
-        "{kept}…[truncated {} chars]",
-        b64_len - MAX_CELL_CHARS
-    ))
+    serde_json::Value::String(format!("{kept}…[truncated {} chars]", b64_len - limit))
 }
 
 /// Cap a cell and retain explicit provenance for result mutation guards.
@@ -2286,6 +2301,37 @@ mod tests {
         };
         let v = serde_json::to_value(clipped).unwrap();
         assert_eq!(v["truncated_reason"], "bytes");
+    }
+
+    #[test]
+    fn limited_cap_helpers_with_no_limit_keep_every_byte_of_a_2_mib_cell() {
+        // Streamed exports decode with `usize::MAX`: a 2 MiB text cell and a
+        // 2 MiB blob must come through whole, with no truncation marker.
+        let text = "é".repeat(2 * 1024 * 1024 / 2);
+        let mut truncated = false;
+        let v = cap_str_limited(&text, usize::MAX, &mut truncated);
+        assert!(!truncated);
+        assert_eq!(v.as_str().unwrap(), text);
+
+        let blob = vec![0xABu8; 2 * 1024 * 1024];
+        let v = cap_bytes_b64_limited(&blob, usize::MAX, &mut truncated);
+        assert!(!truncated);
+        let s = v.as_str().unwrap();
+        assert!(!s.contains("truncated"));
+        use base64::Engine as _;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.decode(s).unwrap(),
+            blob
+        );
+
+        // The interactive (capped) path is unchanged.
+        let mut capped = false;
+        let v = cap_bytes_b64_borrowed(&blob, &mut capped);
+        assert!(capped && v.as_str().unwrap().contains("…[truncated"));
+        let mut capped = false;
+        let big = "x".repeat(MAX_CELL_CHARS + 3);
+        let v = cap_str_borrowed(&big, &mut capped);
+        assert!(capped && v.as_str().unwrap().ends_with("…[truncated 3 chars]"));
     }
 
     #[test]

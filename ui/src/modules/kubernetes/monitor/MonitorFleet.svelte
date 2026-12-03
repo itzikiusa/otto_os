@@ -209,6 +209,9 @@
   let tableScrollVersion = $state(0);
   let tAbort: AbortController | null = null;
   let tAppendCtrl: AbortController | null = null;
+  /** Selection that produced `rows`/`summary`: a failed load under a
+   *  different selection must not keep showing the old cluster's numbers. */
+  let tableKey = '';
   async function loadTable(quiet = false, append = false): Promise<void> {
     // A live (quiet) refresh must not throw away the user's "Load more"
     // pages or abort one in flight (r3-02-04): it re-reads as many rows as
@@ -219,6 +222,7 @@
     const ctrl = (tAbort = new AbortController());
     if (!quiet && !append) tableLoading = true;
     if (append) tAppendCtrl = ctrl;
+    const key = JSON.stringify({ ...sel, group });
     try {
       const qParam = activeTab === 'table' && quickQuery ? quickQuery : undefined;
       const r = await fetchFleetTableExt({ ...sel, group, sort, dir, q: qParam, limit: refreshLimit, offset: append ? rows.length : 0 }, ctrl.signal);
@@ -228,6 +232,7 @@
       total = r.total;
       unfilteredTotal = typeof r.unfiltered_total === 'number' ? r.unfiltered_total : null;
       if (r.summary) summary = r.summary;
+      tableKey = key;
       tableLoadedAt = Date.now();
       tableError = '';
       // "Load more": bring the first new row into view (the list is windowed).
@@ -235,6 +240,11 @@
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') return;
       tableError = loadErrorText(e);
+      if (key !== tableKey) {
+        rows = [];
+        total = 0;
+        summary = null;
+      }
     } finally {
       tableLoading = false;
       if (tAppendCtrl === ctrl) tAppendCtrl = null;
@@ -272,10 +282,13 @@
   let chartsLoading = $state(true);
   let chartsError = $state('');
   let sAbort: AbortController | null = null;
+  /** Selection that produced `charts` (see `tableKey`). */
+  let chartsKey = '';
   async function loadSeries(quiet = false): Promise<void> {
     sAbort?.abort();
     sAbort = new AbortController();
     if (!quiet) chartsLoading = true;
+    const key = JSON.stringify({ ...sel, by });
     try {
       const fresh = await fetchSeries(sAbort.signal);
       const next: Partial<Record<K8sFleetMetric, K8sFleetSeries>> = {};
@@ -285,11 +298,13 @@
         next[m.id] = p && f && sameFleetSeries(p, f) ? p : f;
       }
       charts = next;
+      chartsKey = key;
       chartsLoadedAt = Date.now();
       chartsError = '';
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') return;
       chartsError = loadErrorText(e);
+      if (key !== chartsKey) charts = {};
     } finally {
       chartsLoading = false;
     }

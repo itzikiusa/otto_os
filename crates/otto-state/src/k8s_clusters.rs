@@ -232,6 +232,40 @@ impl K8sClustersRepo {
         row_to_cluster(&r)
     }
 
+    /// Cluster rows and the policy that governs each row in one SQLite read.
+    pub async fn list_with_policies(
+        &self,
+    ) -> Result<Vec<(K8sCluster, Option<otto_core::access::AccessPolicy>)>> {
+        use otto_core::access::{AccessMode, AccessPolicy, ResourceKind};
+        let rows = sqlx::query(
+            "SELECT c.*, v.policy_json AS live_policy
+               FROM k8s_clusters c
+               LEFT JOIN resource_access_policies p
+                 ON p.resource_kind = ? AND p.resource_id = c.id
+               LEFT JOIN resource_access_policy_versions v
+                 ON v.resource_kind = p.resource_kind AND v.resource_id = p.resource_id
+                AND v.revision = p.revision
+              ORDER BY c.name COLLATE NOCASE, c.id",
+        )
+        .bind(ResourceKind::K8sCluster.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list k8s clusters with policies"))?;
+        rows.iter()
+            .map(|row| {
+                let cluster = row_to_cluster(row)?;
+                let raw: Option<String> = row.get("live_policy");
+                let policy = raw
+                    .as_deref()
+                    .map(serde_json::from_str::<AccessPolicy>)
+                    .transpose()
+                    .map_err(|e| Error::Internal(format!("decode cluster policy: {e}")))?
+                    .filter(|policy| policy.mode == AccessMode::Enforced);
+                Ok((cluster, policy))
+            })
+            .collect()
+    }
+
     /// Every cluster (the registry is a global library), name-sorted.
     pub async fn list(&self) -> Result<Vec<K8sCluster>> {
         let rows = sqlx::query("SELECT * FROM k8s_clusters ORDER BY name COLLATE NOCASE, id")

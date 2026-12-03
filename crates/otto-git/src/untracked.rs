@@ -127,6 +127,7 @@ fn summarize_one(root: &Path, f: &str) -> FileDiff {
                 if let Some(hit) = cached {
                     hit
                 } else {
+                    let mut read_failed = false;
                     let computed = if len == 0 {
                         (false, Some(0), None)
                     } else if len > SUMMARY_MAX_READ_BYTES {
@@ -140,7 +141,11 @@ fn summarize_one(root: &Path, f: &str) -> FileDiff {
                                 let mut binary = false;
                                 loop {
                                     let k = match fh.read(&mut buf) {
-                                        Ok(0) | Err(_) => break,
+                                        Ok(0) => break,
+                                        Err(_) => {
+                                            read_failed = true;
+                                            break;
+                                        }
                                         Ok(k) => k,
                                     };
                                     if first {
@@ -155,7 +160,9 @@ fn summarize_one(root: &Path, f: &str) -> FileDiff {
                                     );
                                     last = buf[k - 1];
                                 }
-                                if binary {
+                                if read_failed {
+                                    (false, None, None)
+                                } else if binary {
                                     (true, None, None)
                                 } else {
                                     (
@@ -165,10 +172,13 @@ fn summarize_one(root: &Path, f: &str) -> FileDiff {
                                     )
                                 }
                             }
-                            Err(_) => (false, Some(0), None),
+                            Err(_) => {
+                                read_failed = true;
+                                (false, None, None)
+                            }
                         }
                     };
-                    if mtime_ns > 0 {
+                    if mtime_ns > 0 && !read_failed {
                         let mut c = summary_stat_cache()
                             .lock()
                             .unwrap_or_else(|p| p.into_inner());

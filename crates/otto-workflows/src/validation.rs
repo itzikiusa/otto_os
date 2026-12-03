@@ -47,6 +47,16 @@ pub fn validate(graph: &WorkflowGraph) -> Vec<Issue> {
             class,
         })
     };
+    if graph.nodes.len() > 512 || graph.edges.len() > 2048 {
+        push(
+            None,
+            None,
+            "graph",
+            "A workflow can have at most 512 steps and 2,048 edges.".into(),
+            IssueClass::Save,
+        );
+        return issues;
+    }
     if graph.nodes.is_empty() {
         push(
             None,
@@ -70,6 +80,7 @@ pub fn validate(graph: &WorkflowGraph) -> Vec<Issue> {
         validate_node(node, &node.id, 0, &mut push);
     }
     let mut edge_ids = HashSet::new();
+    let mut successors: Adjacency<'_> = HashMap::new();
     let mut indegree: HashMap<&str, usize> = ids.iter().map(|id| (id.as_str(), 0)).collect();
     for edge in &graph.edges {
         let problem = if edge.id.trim().is_empty() || !edge_ids.insert(&edge.id) {
@@ -95,6 +106,10 @@ pub fn validate(graph: &WorkflowGraph) -> Vec<Issue> {
         if ids.contains(&edge.source) {
             if let Some(degree) = indegree.get_mut(edge.target.as_str()) {
                 *degree += 1;
+                successors
+                    .entry(&edge.source)
+                    .or_default()
+                    .push(&edge.target);
             }
         }
     }
@@ -106,12 +121,11 @@ pub fn validate(graph: &WorkflowGraph) -> Vec<Issue> {
     let mut visited = 0;
     while let Some(id) = queue.pop() {
         visited += 1;
-        for edge in graph.edges.iter().filter(|e| e.source == id) {
-            if let Some(degree) = indegree.get_mut(edge.target.as_str()) {
-                *degree = degree.saturating_sub(1);
-                if *degree == 0 {
-                    queue.push(&edge.target);
-                }
+        for &target in successors.get(id).into_iter().flatten() {
+            let degree = indegree.get_mut(target).expect("validated edge target");
+            *degree -= 1;
+            if *degree == 0 {
+                queue.push(target);
             }
         }
     }
@@ -131,79 +145,47 @@ pub fn validate(graph: &WorkflowGraph) -> Vec<Issue> {
         }
     }
     if acyclic {
-        graph_rules(graph, &mut push);
+        graph_rules(graph, &successors, &mut push);
     }
     issues
 }
 
 type Push<'a> = dyn FnMut(Option<&str>, Option<&str>, &str, String, IssueClass) + 'a;
 
-/// Precompute transitive ancestors once per DAG so `graph_rules` performs
-/// O(1) reachability checks instead of rebuilding reverse-edge maps per pair.
-fn all_ancestors(graph: &WorkflowGraph) -> HashMap<&str, HashSet<&str>> {
-    let mut preds: HashMap<&str, Vec<&str>> = HashMap::with_capacity(graph.nodes.len());
-    let mut indegree: HashMap<&str, usize> = HashMap::with_capacity(graph.nodes.len());
-    let mut succs: HashMap<&str, Vec<&str>> = HashMap::with_capacity(graph.nodes.len());
-    for n in &graph.nodes {
-        indegree.insert(n.id.as_str(), 0);
-    }
-    for e in &graph.edges {
-        if indegree.contains_key(e.source.as_str()) && indegree.contains_key(e.target.as_str()) {
-            preds
-                .entry(e.target.as_str())
-                .or_default()
-                .push(e.source.as_str());
-            succs
-                .entry(e.source.as_str())
-                .or_default()
-                .push(e.target.as_str());
-            *indegree.get_mut(e.target.as_str()).unwrap() += 1;
-        }
-    }
-    let mut queue: std::collections::VecDeque<&str> = indegree
-        .iter()
-        .filter(|(_, &d)| d == 0)
-        .map(|(&id, _)| id)
-        .collect();
-    let mut ancestors_map: HashMap<&str, HashSet<&str>> = HashMap::with_capacity(graph.nodes.len());
-    while let Some(u) = queue.pop_front() {
-        let mut set = HashSet::new();
-        if let Some(ps) = preds.get(u) {
-            for &p in ps {
-                set.insert(p);
-                if let Some(p_anc) = ancestors_map.get(p) {
-                    set.extend(p_anc.iter().copied());
-                }
-            }
-        }
-        ancestors_map.insert(u, set);
-        if let Some(ss) = succs.get(u) {
-            for &v in ss {
-                if let Some(d) = indegree.get_mut(v) {
-                    *d -= 1;
-                    if *d == 0 {
-                        queue.push_back(v);
-                    }
-                }
+type Adjacency<'a> = HashMap<&'a str, Vec<&'a str>>;
+
+fn reachable<'a>(start: &'a str, adjacency: &Adjacency<'a>) -> HashSet<&'a str> {
+    let mut visited = HashSet::new();
+    let mut work = vec![start];
+    while let Some(id) = work.pop() {
+        for &next in adjacency.get(id).into_iter().flatten() {
+            if visited.insert(next) {
+                work.push(next);
             }
         }
     }
-    ancestors_map
+    visited
 }
 
 /// Rules over the graph's shape: `continue_from`, the review a posting step
 /// reads, and conditions on `run.repos` beside a repos writer.
-fn graph_rules(graph: &WorkflowGraph, push: &mut Push<'_>) {
+fn graph_rules<'a>(graph: &'a WorkflowGraph, successors: &Adjacency<'a>, push: &mut Push<'_>) {
     let by_id: HashMap<&str, &WorkflowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let ancestors_map = all_ancestors(graph);
-    let empty_set: HashSet<&str> = HashSet::new();
-    let up_of = |id: &str| ancestors_map.get(id).unwrap_or(&empty_set);
-    let related = |a: &str, b: &str| up_of(a).contains(b) || up_of(b).contains(a);
+    let mut predecessors: Adjacency<'_> = HashMap::new();
+    for (&source, targets) in successors {
+        for &target in targets {
+            predecessors.entry(target).or_default().push(source);
+        }
+    }
     let mut continuers: HashMap<&str, Vec<&str>> = HashMap::new();
     for n in &graph.nodes {
-        let up = up_of(&n.id);
-        if let Some(from) = str_param(&n.params, "continue_from") {
+        let continuing = str_param(&n.params, "continue_from");
+        if continuing.is_none() && n.kind != "post_review_comments" {
+            continue;
+        }
+        let up = reachable(&n.id, &predecessors);
+        if let Some(from) = continuing {
             let message = match by_id.get(from).copied() {
                 _ if n.kind != "agent_prompt" => Some("continue_from is only for Agent steps.".to_string()),
                 Some(src) if !up.contains(from) || src.kind != "agent_prompt" => {
@@ -256,7 +238,12 @@ fn graph_rules(graph: &WorkflowGraph, push: &mut Push<'_>) {
     }
     for (from, steps) in continuers {
         for (j, &b) in steps.iter().enumerate().skip(1) {
-            if let Some(&a) = steps[..j].iter().find(|&&a| !related(a, b)) {
+            let up = reachable(b, &predecessors);
+            let down = reachable(b, successors);
+            if let Some(&a) = steps[..j]
+                .iter()
+                .find(|&&a| !up.contains(a) && !down.contains(a))
+            {
                 push(
                     Some(b),
                     None,
@@ -270,6 +257,9 @@ fn graph_rules(graph: &WorkflowGraph, push: &mut Push<'_>) {
     // A condition reads run.repos when its source settles: a step that
     // rewrites repos.json must not run beside it (engine.md §3.3, DR-013).
     let writers: Vec<&WorkflowNode> = graph.nodes.iter().filter(|n| writes_repos(n)).collect();
+    if writers.is_empty() {
+        return;
+    }
     let mut readers: Vec<(&str, Option<&str>)> = graph
         .edges
         .iter()
@@ -285,9 +275,17 @@ fn graph_rules(graph: &WorkflowGraph, push: &mut Push<'_>) {
             })
             .map(|n| (n.id.as_str(), None)),
     );
+    readers.sort_unstable();
+    let mut last_reader = None;
+    let mut related = HashSet::new();
     for (reader, edge) in readers {
+        if last_reader != Some(reader) {
+            related = reachable(reader, &predecessors);
+            related.extend(reachable(reader, successors));
+            last_reader = Some(reader);
+        }
         for w in &writers {
-            if w.id != reader && !related(&w.id, reader) {
+            if w.id != reader && !related.contains(w.id.as_str()) {
                 push(
                     Some(reader),
                     edge,

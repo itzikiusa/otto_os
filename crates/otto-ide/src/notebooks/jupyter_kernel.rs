@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -77,7 +77,14 @@ pub struct KernelStatus {
     pub exit_code: Option<i32>,
 }
 
-type ActiveOutputsCell = Arc<StdMutex<Option<(String, Vec<Value>)>>>;
+struct ActiveOutputs {
+    run_id: String,
+    items: Vec<Value>,
+    seq: u64,
+}
+
+type ActiveOutputsCell = Arc<StdMutex<Option<ActiveOutputs>>>;
+static OUTPUT_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// State shared by the channel reader tasks and the kernel handle.
 struct Core {
@@ -143,11 +150,12 @@ impl Core {
 
     fn output_snapshot_event(&self) -> Option<Value> {
         let guard = lock(&self.active_outputs);
-        let (run_id, items) = guard.as_ref()?;
+        let snapshot = guard.as_ref()?;
         Some(json!({
             "kind": "output_snapshot",
-            "run_id": run_id,
-            "outputs": items,
+            "run_id": snapshot.run_id,
+            "outputs": snapshot.items,
+            "output_seq": snapshot.seq,
         }))
     }
 
@@ -228,7 +236,7 @@ struct PendingStream {
     first_at: Instant,
 }
 
-struct ActiveOutputsGuard<'a>(&'a StdMutex<Option<(String, Vec<Value>)>>);
+struct ActiveOutputsGuard<'a>(&'a StdMutex<Option<ActiveOutputs>>);
 
 impl Drop for ActiveOutputsGuard<'_> {
     fn drop(&mut self) {
@@ -266,14 +274,21 @@ fn count_limit_notice() -> Value {
 
 impl Outputs {
     fn emit_set(&self, index: usize) {
-        let _ = self.events.send(json!({
+        self.publish_output(json!({
             "kind": "output", "run_id": self.run_id, "index": index, "output": self.items[index],
         }));
     }
 
-    fn sync_active(&self) {
+    fn publish_output(&self, mut event: Value) {
         let mut guard = lock(&self.active_outputs);
-        *guard = Some((self.run_id.clone(), self.items.clone()));
+        let seq = OUTPUT_EVENT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        event["output_seq"] = json!(seq);
+        *guard = Some(ActiveOutputs {
+            run_id: self.run_id.clone(),
+            items: self.items.clone(),
+            seq,
+        });
+        let _ = self.events.send(event);
     }
 
     fn flush_stream(&mut self) {
@@ -281,7 +296,7 @@ impl Outputs {
             return;
         };
         if !pending.buf.is_empty() {
-            let _ = self.events.send(json!({
+            self.publish_output(json!({
                 "kind": "output_append",
                 "run_id": self.run_id,
                 "index": pending.index,
@@ -289,7 +304,6 @@ impl Outputs {
                 "text": pending.buf,
             }));
         }
-        self.sync_active();
     }
 
     fn next_flush_at(&self) -> Option<Instant> {
@@ -304,10 +318,7 @@ impl Outputs {
         self.display_ids.clear();
         self.bytes = 0;
         self.truncated = false;
-        let _ = self
-            .events
-            .send(json!({ "kind": "clear_output", "run_id": self.run_id }));
-        self.sync_active();
+        self.publish_output(json!({ "kind": "clear_output", "run_id": self.run_id }));
     }
 
     fn flush_pending_clear(&mut self) {
@@ -329,7 +340,6 @@ impl Outputs {
         self.items.push(notice);
         self.display_ids.push(None);
         self.emit_set(self.items.len() - 1);
-        self.sync_active();
     }
 
     fn push(&mut self, out: Value, display_id: Option<String>) {
@@ -351,7 +361,6 @@ impl Outputs {
         self.items.push(out);
         self.display_ids.push(display_id);
         self.emit_set(self.items.len() - 1);
-        self.sync_active();
     }
 
     fn stream(&mut self, content: &Value) {
@@ -471,7 +480,6 @@ impl Outputs {
                 self.bytes = next_total;
                 self.items[i] = out;
                 self.emit_set(i);
-                self.sync_active();
             }
         }
     }
@@ -978,7 +986,11 @@ impl JupyterKernel {
             self.core.unregister(&id);
             return Err(Error::Upstream(format!("send execute_request: {e}")));
         }
-        *lock(&self.core.active_outputs) = Some((run_id.to_string(), Vec::new()));
+        *lock(&self.core.active_outputs) = Some(ActiveOutputs {
+            run_id: run_id.to_string(),
+            items: Vec::new(),
+            seq: OUTPUT_EVENT_SEQ.load(Ordering::Relaxed),
+        });
         let _active_guard = ActiveOutputsGuard(&self.core.active_outputs);
         let mut out = Outputs {
             run_id: run_id.to_string(),

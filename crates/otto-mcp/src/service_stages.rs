@@ -192,21 +192,24 @@ impl Stages for ServerStages<'_> {
                         expires_at: Some(expires),
                     })
                     .await?;
-                if created_new {
-                    self.svc
-                        .audit_terminal(
-                            server,
-                            tool_name,
-                            self.args,
-                            risk_label,
-                            self.injection_risk,
-                            ctx,
-                            "pending_approval",
-                            Some(&format!("awaiting approval for {risk_label} tool")),
-                            Some(&appr.id),
-                        )
-                        .await?;
-                }
+                let detail = if created_new {
+                    format!("awaiting approval for {risk_label} tool")
+                } else {
+                    format!("reusing pending approval for {risk_label} tool")
+                };
+                self.svc
+                    .audit_terminal(
+                        server,
+                        tool_name,
+                        self.args,
+                        risk_label,
+                        self.injection_risk,
+                        ctx,
+                        "pending_approval",
+                        Some(&detail),
+                        Some(&appr.id),
+                    )
+                    .await?;
                 Ok(Approval::Stop(InvokeOutcome::Pending {
                     approval_id: appr.id,
                     title: format!("{} → {}", server.name, tool_name),

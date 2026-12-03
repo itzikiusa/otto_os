@@ -70,6 +70,7 @@
   import { ui } from '../lib/stores/ui.svelte';
   import { FULL_PAGE_ROUTES, SIDE_PANEL } from '../lib/rightTabs';
   import { rightPanel, LS_PICKS, type RailTab } from '../lib/stores/rightPanel.svelte';
+  import { sidePanelBadges } from './sidePanelBadges.svelte';
   import { getToken } from '../lib/api/client';
   import { startMouseDrag } from '../lib/dragCursor';
 
@@ -77,7 +78,6 @@
   import { router } from '../lib/router.svelte';
   import { ws } from '../lib/stores/workspace.svelte';
   import { git } from '../lib/stores/git.svelte';
-  import { activity } from '../lib/stores/activity.svelte';
   import { browser } from '../lib/stores/browser.svelte';
   import { ctxMenu } from '../lib/contextmenu.svelte';
   import { loadErrorText } from '../lib/loadError';
@@ -316,15 +316,24 @@
     return '';
   });
 
-  const activeSid = $derived(rightPanel.session ? (ws.activeSession?.id ?? null) : null);
-  const gitDirtyCount = $derived(git.primaryStatus?.changes.length ?? 0);
-  const outputsCount = $derived(activeSid ? activity.artifacts(activeSid).length : 0);
   const browserTabCount = $derived(browser.tabs.length);
-  const activityTone = $derived.by((): 'error' | 'working' | null => {
-    if (!activeSid) return null;
-    if (activity.trail(activeSid).some((e) => e.level === 'error')) return 'error';
-    if (ws.statusMap[activeSid] === 'working' || activity.tasks(activeSid).some((t) => t.status === 'in_progress')) return 'working';
-    return null;
+
+  // Edge fade while the tab strip still hides tabs past its end.
+  let tabsFade = $state(false);
+  $effect(() => {
+    const el = tabsEl;
+    void openTabs.length;
+    void contextSub;
+    if (!el) return;
+    const update = () => (tabsFade = el.scrollWidth - el.clientWidth - Math.abs(el.scrollLeft) > 1);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    el.addEventListener('scroll', update, { passive: true });
+    return () => {
+      ro.disconnect();
+      el.removeEventListener('scroll', update);
+    };
   });
 
   // ── notes ────────────────────────────────────────────────────────────────
@@ -417,9 +426,9 @@
   onDestroy(() => void flushNotes());
 
   function tabBadge(id: string): { kind: 'count'; n: number; tone?: 'warn' } | { kind: 'dot'; tone: 'working' | 'error' | 'subtle' } | null {
-    if (id === 'git' && gitDirtyCount > 0) return { kind: 'count', n: gitDirtyCount, tone: 'warn' };
-    if (id === 'activity' && activityTone) return { kind: 'dot', tone: activityTone };
-    if (id === 'outputs' && outputsCount > 0) return { kind: 'count', n: outputsCount };
+    if (id === 'git' && sidePanelBadges.gitDirtyCount > 0) return { kind: 'count', n: sidePanelBadges.gitDirtyCount, tone: 'warn' };
+    if (id === 'activity' && sidePanelBadges.activityTone) return { kind: 'dot', tone: sidePanelBadges.activityTone };
+    if (id === 'outputs' && sidePanelBadges.outputsCount > 0) return { kind: 'count', n: sidePanelBadges.outputsCount };
     if (id === 'notes' && hasNotes) return { kind: 'dot', tone: 'subtle' };
     if (id === 'browser' && browserTabCount > 0) return { kind: 'count', n: browserTabCount };
     return null;
@@ -476,7 +485,7 @@
       ></div>
     {/if}
     <header class="rpanel-head sidebar-material" class:compact-head={compactHead}>
-      <div class="rp-tabs" bind:this={tabsEl} role="tablist" aria-label="Open panels" data-testid="rpanel-tabs"><!-- ui-guards: allow — closable side panel tabs with sibling × buttons -->
+      <div class="rp-tabs" class:fade={tabsFade} bind:this={tabsEl} role="tablist" aria-label="Open panels" data-testid="rpanel-tabs"><!-- ui-guards: allow — closable side panel tabs with sibling × buttons -->
         {#each openTabs as t (t.id)}
           {@const selected = shown === t.id}
           {@const b = tabBadge(t.id)}
@@ -486,7 +495,7 @@
               role="tab"
               id="rpanel-tab-{t.id}"
               aria-selected={selected}
-              aria-controls="side-panel-content"
+              aria-controls="side-panel-tabpanel"
               tabindex={selected ? 0 : -1}
               class="rp-tab-btn"
               data-tab={t.id}
@@ -500,6 +509,7 @@
             >
               <Icon name={t.icon} size={13} />
               <span class="ellipsis">{t.label}</span>
+              {#if selected && contextSub}<span class="rp-sub ellipsis">{contextSub}</span>{/if}
               {#if b?.kind === 'count'}
                 <span class="rp-cnt" class:warn={b.tone === 'warn'} aria-hidden="true">{b.n > 99 ? '99+' : b.n}</span>
               {:else if b?.kind === 'dot'}
@@ -511,6 +521,7 @@
               class="icon-btn rp-tab-x"
               aria-label="Close {t.label}"
               title="Close {t.label}"
+              tabindex={selected ? 0 : -1}
               data-testid="rpanel-tab-close-{t.id}"
               onclick={() => closeTab(t.id)}
             >
@@ -538,7 +549,7 @@
             class="icon-btn"
             aria-haspopup="menu"
             aria-label="{SIDE_PANEL} actions"
-            title="More actions"
+            title="{SIDE_PANEL} actions"
             data-testid="rpanel-more"
             onclick={openPanelMenu}
           >
@@ -549,12 +560,12 @@
           type="button"
           class="icon-btn"
           onclick={collapse}
-          title="Close {SIDE_PANEL} (⌘J)"
+          title="Hide {SIDE_PANEL} (⌘J)"
           aria-keyshortcuts="Meta+J"
-          aria-label="Collapse panel"
+          aria-label="Hide {SIDE_PANEL}"
           data-testid="rpanel-close"
         >
-          <Icon name="x" size={14} />
+          <Icon name="panel" size={14} />
         </button>
       </div>
     </header>
@@ -563,7 +574,7 @@
       <LazyMount lazy={FolderBarLazy} what="folder bar" quiet />
     {/if}
 
-    <div class="rpanel-body">
+    <div class="rpanel-body" id="side-panel-tabpanel" role="tabpanel" aria-labelledby={shown ? `rpanel-tab-${shown}` : undefined}>
       {#if pageTab}
         {@const PagePanel = pageTab.component}
         <PagePanel {...pageTab.props ?? {}} />
@@ -628,12 +639,16 @@
   .rp-tabs { display: flex; align-items: stretch; gap: 2px; flex: 1; min-inline-size: 0; overflow-x: auto; scrollbar-width: none; }
   .rp-tabs::-webkit-scrollbar { display: none; }
   .rp-tab { display: inline-flex; align-items: center; flex: none; max-inline-size: 156px; border-block-end: 2px solid transparent; border-radius: var(--radius-s) var(--radius-s) 0 0; }
-  .rp-tab.selected { border-block-end-color: var(--accent-text); }
+  .rp-tab.selected { border-block-end-color: var(--accent-text); max-inline-size: 240px; }
+  .rp-sub { min-inline-size: 0; max-inline-size: 96px; color: var(--text-dim); font-size: var(--fs-xs); font-weight: 400; }
+  .rp-tabs.fade { mask-image: linear-gradient(to right, var(--bg) calc(100% - 24px), transparent); }
+  :global([dir='rtl']) .rp-tabs.fade { mask-image: linear-gradient(to left, var(--bg) calc(100% - 24px), transparent); }
   .rp-tab-btn { display: inline-flex; align-items: center; gap: 4px; min-inline-size: 0; block-size: 100%; padding-block: 0; padding-inline: 8px 2px; border: 0; background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-s); font-weight: 500; cursor: pointer; white-space: nowrap; }
   .rp-tab.selected .rp-tab-btn, .rp-tab-btn:hover { color: var(--text); }
   .rp-tab-btn:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; border-radius: var(--radius-s); }
   .rp-tab-x { flex: none; inline-size: 18px; block-size: 18px; margin-inline-end: 2px; color: var(--text-dim); }
   .rp-tab-x:hover { color: var(--text); }
+  @media (pointer: coarse) { .rp-tab-x { inline-size: var(--hit-min); block-size: var(--hit-min); } }
   .rp-head-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
   .rp-head-actions > :global(.icon-btn) { inline-size: 28px; block-size: 28px; flex-shrink: 0; }
   .rp-cnt { padding-inline: 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-dim); font-size: var(--fs-xs); font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.4; }

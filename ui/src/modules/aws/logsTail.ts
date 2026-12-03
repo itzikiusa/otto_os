@@ -8,16 +8,34 @@ export interface TailRequestWindow {
   token: string | null;
 }
 
+export interface TailEvent {
+  id: string;
+  timestamp: number;
+}
+
 export interface TailStepOutcome {
   /** True while more continuation pages remain in the active bounded window. */
   draining: boolean;
   /** Updated watermark timestamp (ms). */
   watermark: number;
+  /** Events of this page not already delivered at the watermark millisecond. */
+  fresh: TailEvent[];
 }
 
 export class LogsTailCursor {
   private watermark: number;
-  private activeWindow: { start: number; end: number; token: string; maxTs: number; sawEvents: boolean } | null = null;
+  /** Ids already delivered whose timestamp equals the watermark: the next
+   *  window restarts AT the watermark (CloudWatch ingests late events with an
+   *  equal timestamp), so these are the only rows it may legitimately repeat. */
+  private seenAtWatermark = new Set<string>();
+  private activeWindow: {
+    start: number;
+    end: number;
+    token: string;
+    maxTs: number;
+    sawEvents: boolean;
+    idsAtMax: Set<string>;
+  } | null = null;
 
   constructor(initialWatermark: number) {
     this.watermark = initialWatermark;
@@ -39,16 +57,24 @@ export class LogsTailCursor {
 
   /** Record a page returned for `req` and decide whether to keep draining or
    *  advance the watermark past the completed window. */
-  recordPage(
+  recordPage<E extends TailEvent>(
     req: TailRequestWindow,
-    timestamps: readonly number[],
+    events: readonly E[],
     nextToken: string | null | undefined,
-  ): TailStepOutcome {
+  ): TailStepOutcome & { fresh: E[] } {
     let maxTs = this.activeWindow?.maxTs ?? -1;
     let sawEvents = this.activeWindow?.sawEvents ?? false;
-    for (const ts of timestamps) {
+    const idsAtMax = this.activeWindow?.idsAtMax ?? new Set<string>();
+    const fresh: E[] = [];
+    for (const ev of events) {
+      if (ev.timestamp === this.watermark && this.seenAtWatermark.has(ev.id)) continue;
+      fresh.push(ev);
       sawEvents = true;
-      if (ts > maxTs) maxTs = ts;
+      if (ev.timestamp > maxTs) {
+        maxTs = ev.timestamp;
+        idsAtMax.clear();
+      }
+      if (ev.timestamp === maxTs) idsAtMax.add(ev.id);
     }
     const tok = nextToken && nextToken.length > 0 ? nextToken : null;
     if (tok) {
@@ -58,19 +84,28 @@ export class LogsTailCursor {
         token: tok,
         maxTs,
         sawEvents,
+        idsAtMax,
       };
-      return { draining: true, watermark: this.watermark };
+      return { draining: true, watermark: this.watermark, fresh };
     }
-    // Window fully drained: advance watermark safely past equal-timestamp bursts.
+    // Window fully drained: resume AT the newest timestamp (not maxTs + 1) so a
+    // late event ingested with the same millisecond is still fetched; the ids
+    // already delivered at that millisecond are skipped on the next window.
     this.activeWindow = null;
     if (sawEvents && maxTs >= this.watermark) {
-      this.watermark = maxTs + 1;
-    } else {
-      // No events matched in this window: keep a 5 s ingestion-lag cushion
-      // without ever moving the watermark backwards.
-      this.watermark = Math.max(this.watermark, req.end - 5_000);
+      if (maxTs === this.watermark) {
+        for (const id of idsAtMax) this.seenAtWatermark.add(id);
+      } else {
+        this.watermark = maxTs;
+        this.seenAtWatermark = new Set(idsAtMax);
+      }
+    } else if (req.end - 5_000 > this.watermark) {
+      // No new events matched: keep a 5 s ingestion-lag cushion without ever
+      // moving the watermark backwards.
+      this.watermark = req.end - 5_000;
+      this.seenAtWatermark = new Set();
     }
-    return { draining: false, watermark: this.watermark };
+    return { draining: false, watermark: this.watermark, fresh };
   }
 
   /** Abandon a stale/expired continuation token without losing the watermark. */

@@ -69,9 +69,13 @@ python3 <skill-dir>/scripts/collect_insights.py --period week --offset 1
 python3 -c "from datetime import datetime; print(round(datetime.now().astimezone().utcoffset().total_seconds()/3600))"
 ```
 
-Parse the first command's JSON. If it has an `"error"` key (or `"no_activity": true`), tell the user (e.g. "no
-sessions in that period for any provider") and, if the run prompt asked for a completion manifest, write `{"run_id": "<run_id>", "complete": true, "no_activity": true}` atomically via temp file + rename before stopping so the scheduler records the period as no-activity instead of retrying it. The second command gives
-`LOCAL_UTC_OFFSET` (whole hours east of UTC, e.g. 2 or -5) — the default for the Time-of-Day chart.
+Parse the first command's JSON. If the command fails or returns an `error` key, report the
+collection failure and leave the pending completion manifest in place for retry. Only an explicit
+`"no_activity": true` from a successful command means all collectors completed and found zero
+sessions. In that case, if the run prompt asked for a completion manifest, write
+`{"run_id": "<run_id>", "complete": true, "no_activity": true}` atomically via temp file + rename
+before stopping. The second command gives `LOCAL_UTC_OFFSET` (whole hours east of UTC, e.g. 2 or -5),
+the default for the Time-of-Day chart.
 
 The JSON shape:
 - `period` — kind/start/end/label.

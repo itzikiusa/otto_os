@@ -95,6 +95,11 @@ fn compact_checkpoint_output(value: &Value) -> Value {
             }
             let mut m = serde_json::Map::new();
             m.insert("verdict".into(), verdict.clone());
+            for k in ["all_met", "met", "total"] {
+                if let Some(v) = out.get(k) {
+                    m.insert(k.into(), v.clone());
+                }
+            }
             if let Some(summary) = out.get("summary") {
                 m.insert("summary".into(), clip(Some(summary), 1024));
             }
@@ -1062,6 +1067,9 @@ mod tests {
                 input: Value::Null,
                 output: Some(json!({
                     "verdict": "continue",
+                    "all_met": false,
+                    "met": 1,
+                    "total": 2,
                     "summary": "1 of 2 met",
                     "criteria": [
                         {"id": "c1", "text": "tests pass", "met": true, "verify": "command", "evidence": "ok"},
@@ -1081,6 +1089,9 @@ mod tests {
         assert!(items[0]["output"].get("findings").is_none());
         assert!(items[0]["output"]["reviews"][0].get("markdown").is_none());
         assert_eq!(items[1]["output"]["verdict"], "continue");
+        assert_eq!(items[1]["output"]["all_met"], false);
+        assert_eq!(items[1]["output"]["met"], 1);
+        assert_eq!(items[1]["output"]["total"], 2);
         assert_eq!(items[1]["output"]["criteria"][0]["id"], "c1");
         assert!(
             items[1]["output"]["criteria"][1]["evidence"]

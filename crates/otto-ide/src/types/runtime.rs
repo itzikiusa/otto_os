@@ -658,8 +658,8 @@ pub struct IdeCollabEditReq {
     pub peer_id: String,
     pub peer_secret: String,
     pub path: String,
-    #[serde(default)]
-    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
     #[serde(default)]
     pub base_version: Option<u64>,
     #[serde(default)]

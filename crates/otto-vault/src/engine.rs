@@ -622,7 +622,7 @@ impl VaultEngine {
             state,
             last_scan: self.last_scan_cell(id),
             graph: self.graph_generation(id),
-            complete: false,
+            complete: true,
         };
         self.store
             .index_note_delta(
@@ -631,6 +631,7 @@ impl VaultEngine {
                 &incoming,
                 self.fts_indexing().await,
                 rewrite_tags_links,
+                || repair.complete = false,
             )
             .await?;
         #[cfg(test)]

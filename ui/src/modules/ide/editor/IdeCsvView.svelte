@@ -70,6 +70,7 @@
 
   let cachedTable: SparseCsvTable | null = null;
   let cachedModeKey = '';
+  let cachedRev = 0;
   let lastLocalContent: string | null = null;
 
   let undoStack = $state<GridUndoEntry[]>([]);
@@ -107,11 +108,15 @@
     void tableRev;
     const modeKey = `${isJsonl ? 1 : 0}:${delimiter}:${firstRowHeader ? 1 : 0}`;
     if (cachedTable && cachedModeKey === modeKey && lastLocalContent === content) {
+      // Edits and undo patch the cached table in place: a new object per `tableRev` lets the
+      // rows, sort, filter and stats that read it recompute.
+      if (cachedRev !== tableRev) { cachedTable = { ...cachedTable }; cachedRev = tableRev; }
       return cachedTable;
     }
     const parsed = parseSparseTable(content, { isJsonl, delimiter, firstRowHeader });
     cachedTable = parsed;
     cachedModeKey = modeKey;
+    cachedRev = tableRev;
     lastLocalContent = content;
     return parsed;
   });
@@ -309,8 +314,9 @@
     if (readOnly || count === 0) return;
     const idx = Math.max(0, Math.min(count - 1, selectedRow));
     const removed = getTableRow(table, idx);
+    const record = table.isJsonl ? table.jsonlRecords[idx] : undefined;
     removeRowInTable(table, idx);
-    pushUndo(makeUndoEntry({ kind: 'deleteRow', rowIdx: idx, row: removed }));
+    pushUndo(makeUndoEntry({ kind: 'deleteRow', rowIdx: idx, row: removed, record }));
     emitStructuralChange();
   }
 

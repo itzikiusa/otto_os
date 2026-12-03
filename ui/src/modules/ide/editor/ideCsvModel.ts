@@ -25,7 +25,7 @@ export interface SparseCsvTable {
 export type GridUndoEntry =
   | { kind: 'cell'; rowIdx: number; colIdx: number; prev: string; next: string; bytes: number }
   | { kind: 'addRow'; rowIdx: number; row: string[]; bytes: number }
-  | { kind: 'deleteRow'; rowIdx: number; row: string[]; bytes: number }
+  | { kind: 'deleteRow'; rowIdx: number; row: string[]; bytes: number; /** JSONL: the record as parsed, restored as-is. */ record?: Record<string, unknown> | null }
   | { kind: 'addCol'; colIdx: number; header: string; bytes: number };
 
 export function formatRfc4180Cell(val: string, delim: CsvDelimiter): string {
@@ -284,8 +284,8 @@ export function patchCellLocally(
     const cs = cellSpans[colIdx];
     nextRec = `${rawRec.slice(0, cs.from)}${formatRfc4180Cell(nextVal, table.delimiter)}${rawRec.slice(cs.to)}`;
   } else {
-    const missing = colIdx - cellSpans.length + (rawRec.endsWith(table.delimiter) ? 0 : 1);
-    nextRec = `${rawRec}${table.delimiter.repeat(Math.max(0, missing))}${formatRfc4180Cell(nextVal, table.delimiter)}`;
+    // `x,` already parses to two cells: one delimiter per missing cell before `colIdx`.
+    nextRec = `${rawRec}${table.delimiter.repeat(colIdx - cellSpans.length + 1)}${formatRfc4180Cell(nextVal, table.delimiter)}`;
   }
   const delta = nextRec.length - (span.to - span.from);
   const nextContent = `${content.slice(0, span.from)}${nextRec}${content.slice(span.to)}`;
@@ -300,7 +300,7 @@ export function patchCellLocally(
 export function estimateUndoEntryBytes(entry: GridUndoEntry): number {
   if (entry.kind === 'cell') return (entry.prev.length + entry.next.length) * 2 + 64;
   if (entry.kind === 'addCol') return entry.header.length * 2 + 48;
-  let sum = 64;
+  let sum = entry.kind === 'deleteRow' && entry.record ? 64 + JSON.stringify(entry.record).length * 2 : 64;
   for (let i = 0; i < entry.row.length; i++) sum += entry.row[i].length * 2 + 16;
   return sum;
 }
@@ -368,8 +368,9 @@ export function applyGridUndoEntry(
     if (dir === 'undo') removeRowInTable(table, entry.rowIdx);
     else insertRowInTable(table, entry.rowIdx, entry.row);
   } else if (entry.kind === 'deleteRow') {
-    if (dir === 'undo') insertRowInTable(table, entry.rowIdx, entry.row);
-    else removeRowInTable(table, entry.rowIdx);
+    if (dir === 'redo') removeRowInTable(table, entry.rowIdx);
+    else if (table.isJsonl && entry.record !== undefined) table.jsonlRecords.splice(entry.rowIdx, 0, entry.record);
+    else insertRowInTable(table, entry.rowIdx, entry.row);
   } else if (entry.kind === 'addCol') {
     if (dir === 'undo') {
       table.headers.splice(entry.colIdx, 1);

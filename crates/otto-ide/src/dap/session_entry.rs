@@ -836,7 +836,7 @@ impl SessionEntry {
             .clone();
         snap.output = self.snapshot_output();
         snap.state_version = self.state_version.load(Ordering::Acquire);
-        snap.output_seq = self.output_seq.load(Ordering::Acquire);
+        snap.output_seq = snap.output.last().map_or(0, |entry| entry.seq);
         snap.output_delta = false;
         snap.output_omitted = false;
         snap
@@ -876,15 +876,19 @@ impl SessionEntry {
         };
         self.stops_tx
             .send_if_modified(|s| std::mem::replace(s, signal) != signal);
-        if self.delta_events_tx.receiver_count() > 0 {
-            let mut delta = base.clone();
-            delta.output.clear();
-            delta.output_delta = false;
-            delta.output_omitted = true;
-            let _ = self.delta_events_tx.send(Arc::new(delta));
-        }
         let mut updated = base;
         updated.output = self.snapshot_output();
+        updated.output_seq = updated.output.last().map_or(0, |entry| entry.seq);
+        if self.delta_events_tx.receiver_count() > 0 {
+            let mut delta = updated.clone();
+            // The SSE stream closes on this frame. Include the final output
+            // even if a coalesced delta is still waiting to flush.
+            if !signal.ended {
+                delta.output.clear();
+                delta.output_omitted = true;
+            }
+            let _ = self.delta_events_tx.send(Arc::new(delta));
+        }
         if self.events_tx.receiver_count() > 0 {
             let _ = self.events_tx.send(updated.clone());
         }
@@ -960,7 +964,7 @@ impl SessionEntry {
         if max_seq > prev {
             buf.last_flushed_seq = max_seq;
         }
-        (tail, self.output_seq.load(Ordering::Acquire).max(max_seq))
+        (tail, max_seq)
     }
 
     fn flush_output_to_watchers(&self) {

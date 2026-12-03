@@ -357,6 +357,22 @@ impl DevicesRepo {
     /// secret within [`POLL_GRACE_TTL`] (before the device authenticates or is
     /// revoked) recovers a lost response without creating a second device.
     pub async fn poll(&self, pairing_id: &Id, poll_secret: &str) -> Result<PollOutcome> {
+        let repo = self.clone();
+        let pairing_id = pairing_id.clone();
+        let poll_secret = poll_secret.to_owned();
+        // A cancelled HTTP response must not strand a committed device without
+        // its retry receipt. Keep the commit and receipt publication in one task.
+        tokio::spawn(async move {
+            static POLL_LOCKS: otto_core::keyed_lock::KeyedLocks<Id> =
+                otto_core::keyed_lock::KeyedLocks::new();
+            let _guard = POLL_LOCKS.lock(&pairing_id).await;
+            repo.poll_locked(&pairing_id, &poll_secret).await
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("phone pairing poll: {e}")))?
+    }
+
+    async fn poll_locked(&self, pairing_id: &Id, poll_secret: &str) -> Result<PollOutcome> {
         let secret_hash = token_hash(poll_secret);
         let r = sqlx::query(
             "SELECT user_id, status, expires_at, next_route, device_label, user_agent, peer_ip \

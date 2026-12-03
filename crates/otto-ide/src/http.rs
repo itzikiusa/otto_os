@@ -377,6 +377,7 @@ fn extra_listing(
     listing.ok().map(|l| crate::types::IdeFsTreeListing {
         path,
         entries: l.entries,
+        truncated: l.entries_truncated,
     })
 }
 

@@ -142,7 +142,14 @@ pub(crate) fn take_force_refresh_profiles() -> bool {
 
 /// Snapshot of every cached live Codex reading, keyed by `CODEX_HOME`.
 pub(crate) fn readings() -> CodexReadings {
-    cache().lock().unwrap_or_else(|e| e.into_inner()).clone()
+    let current = CACHE_EPOCH.load(Ordering::Acquire);
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, r)| r.epoch >= current)
+        .map(|(k, r)| (k.clone(), r.clone()))
+        .collect()
 }
 
 pub(crate) fn reading(codex_home: &Path) -> Option<CodexReading> {
@@ -150,6 +157,7 @@ pub(crate) fn reading(codex_home: &Path) -> Option<CodexReading> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(codex_home)
+        .filter(|r| r.epoch >= CACHE_EPOCH.load(Ordering::Acquire))
         .cloned()
 }
 
@@ -264,27 +272,41 @@ async fn probe_home(program: String, codex_home: PathBuf) {
     let raw = query_codex(&program, &codex_home, CODEX_PROBE_TIMEOUT).await;
     let taken_at = Utc::now();
     let answer = raw.map(|v| parse_rate_limits(&v, taken_at));
-    {
-        let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() > 64 {
-            map.retain(|_, r| {
-                (taken_at - r.taken_at)
-                    .to_std()
-                    .is_ok_and(|age| age < CODEX_PROBE_TTL)
-            });
-        }
-        map.insert(
-            codex_home,
-            CodexReading {
-                taken_at,
-                epoch: start_epoch,
-                answer,
-            },
-        );
-    }
+    store_reading(codex_home, taken_at, start_epoch, answer);
     // Evict any 15s HTTP response cache entry that served a stale fallback while
     // this probe was running in the background.
     super::bump_write_generation();
+}
+
+/// Insert a probe answer unless an [`invalidate_cache`] ran since the probe
+/// started (its epoch is stale): a pre-invalidation probe must never repopulate
+/// the cache the caller just cleared. Returns whether it was stored.
+fn store_reading(
+    codex_home: PathBuf,
+    taken_at: DateTime<Utc>,
+    epoch: u64,
+    answer: Result<ParsedCodexLimits, String>,
+) -> bool {
+    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if epoch < CACHE_EPOCH.load(Ordering::Acquire) {
+        return false;
+    }
+    if map.len() > 64 {
+        map.retain(|_, r| {
+            (taken_at - r.taken_at)
+                .to_std()
+                .is_ok_and(|age| age < CODEX_PROBE_TTL)
+        });
+    }
+    map.insert(
+        codex_home,
+        CodexReading {
+            taken_at,
+            epoch,
+            answer,
+        },
+    );
+    true
 }
 
 /// Spawn `codex app-server` with `CODEX_HOME=<codex_home>`, send `initialize`
@@ -732,6 +754,34 @@ done"#,
             .await
             .unwrap_err();
         assert!(err.contains("didn’t answer"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn probe_started_before_invalidation_cannot_repopulate_cache() {
+        let _g = CACHE_TEST_LOCK.lock().await;
+        let home = PathBuf::from("/tmp/otto-usage-stale-epoch-home");
+        let started = CACHE_EPOCH.load(Ordering::Acquire);
+        let now = Utc::now();
+        // Invalidation lands while the probe is in flight.
+        invalidate_cache();
+        assert!(
+            !store_reading(home.clone(), now, started, Ok(Default::default())),
+            "stale-epoch probe answer must be rejected"
+        );
+        assert!(reading(&home).is_none());
+        assert!(!readings().contains_key(&home));
+        // A probe that started after the invalidation is accepted.
+        let fresh = CACHE_EPOCH.load(Ordering::Acquire);
+        assert!(store_reading(
+            home.clone(),
+            now,
+            fresh,
+            Ok(Default::default())
+        ));
+        assert!(reading(&home).is_some());
+        // An entry that predates a later invalidation is hidden even if present.
+        invalidate_cache();
+        assert!(reading(&home).is_none());
     }
 
     #[tokio::test]

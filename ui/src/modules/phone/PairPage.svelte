@@ -9,8 +9,8 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { announce } from '../../lib/announce.svelte';
   import { phoneApi } from '../../lib/api/phone';
-  import { api, ApiError, setToken } from '../../lib/api/client';
-  import { newId } from '../../lib/id';
+  import { ApiError, setToken } from '../../lib/api/client';
+  import { claimNonceFor, clearClaimNonce } from './claimNonce';
   import { loadPairState, savePairState, secondsLeft, validNext, type PairState } from '../../lib/phonePair';
   import { loadErrorText } from '../../lib/loadError';
   import { now } from '../../lib/stores/now.svelte';
@@ -25,6 +25,8 @@
   let reconnecting = $state(false);
   let stopped = false;
   let pollInFlight = false;
+  let pollAgain = false;
+  let pollAbort: AbortController | null = null;
   let deadlinePolled = false;
   let pollFailures = 0;
   let flowGen = 0;
@@ -67,20 +69,14 @@
       phase = 'invalid';
       return;
     }
-    if (activeCode !== s.code || !claimNonce) {
-      activeCode = s.code;
-      claimNonce = newId();
-    }
+    // Persisted per code: a reload / lost response retries the same idempotent claim.
+    activeCode = s.code;
+    claimNonce = claimNonceFor(s.code);
     const nonce = claimNonce;
     phase = 'claiming';
     errorText = '';
     try {
-      const r = await api.post<{
-        pairing_id: string;
-        poll_secret: string;
-        confirm_code: string;
-        expires_at: string;
-      }>('/phone/pair/claim', { code: s.code, claim_nonce: nonce });
+      const r = await phoneApi.claim(s.code, nonce);
       if (stopped || myFlow !== flowGen) return;
       // The code is spent: keep only the poll handle.
       persist({
@@ -92,6 +88,7 @@
         expiresAt: r.expires_at,
       });
       claimNonce = '';
+      clearClaimNonce();
       pollFailures = 0;
       deadlinePolled = false;
       reconnecting = false;
@@ -105,6 +102,7 @@
       if (e instanceof ApiError && (e.status === 404 || e.status === 410 || e.status === 409)) {
         persist(null);
         claimNonce = '';
+        clearClaimNonce();
         phase = 'invalid';
       } else if (e instanceof ApiError && e.status === 403) {
         phase = 'not-tailnet';
@@ -119,7 +117,14 @@
   }
 
   async function poll(opts: { force?: boolean } = {}): Promise<void> {
-    if (stopped || (pollInFlight && !opts.force)) return;
+    if (stopped) return;
+    // One poll at a time: a second poll racing the first would invalidate it and
+    // drop its (possibly approved, single-use) result. A forced request made
+    // while one is in flight is re-run right after it settles instead.
+    if (pollInFlight) {
+      if (opts.force) pollAgain = true;
+      return;
+    }
     if (typeof document !== 'undefined' && document.hidden && !opts.force) return;
     const s = pairState;
     if (!s?.pairingId || !s.pollSecret) return;
@@ -127,14 +132,15 @@
     const myPoll = typeof pollGen === 'number' ? ++pollGen : 0;
     const timeoutMs = typeof POLL_TIMEOUT_MS === 'number' ? POLL_TIMEOUT_MS : 10_000;
     pollInFlight = true;
-    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    pollAgain = false;
+    // The timeout aborts the request itself (not just the wait), so a hung poll
+    // can't linger and consume an approval whose token nobody will receive.
+    const ctl = new AbortController();
+    pollAbort = ctl;
+    const pollTimer = setTimeout(() => ctl.abort(new Error('Poll timed out')), timeoutMs);
+    let rerun = false;
     try {
-      const r = await Promise.race([
-        phoneApi.poll(s.pairingId, s.pollSecret),
-        new Promise<never>((_, reject) => {
-          pollTimer = setTimeout(() => reject(new Error('Poll timed out')), timeoutMs);
-        }),
-      ]);
+      const r = await phoneApi.poll(s.pairingId, s.pollSecret, ctl.signal);
       if (stopped) return;
       if (typeof flowGen === 'number' && myFlow !== flowGen) return;
       if (typeof pollGen === 'number' && myPoll !== pollGen) return;
@@ -189,10 +195,17 @@
       pollFailures++;
       reconnecting = true;
     } finally {
-      if (pollTimer) clearTimeout(pollTimer);
+      clearTimeout(pollTimer);
+      if (pollAbort === ctl) pollAbort = null;
       if (typeof pollGen !== 'number' || myPoll === pollGen) {
         pollInFlight = false;
+        rerun = pollAgain;
+        pollAgain = false;
       }
+    }
+    if (rerun && !stopped) {
+      void poll({ force: true });
+      return;
     }
     schedulePoll();
   }
@@ -233,7 +246,10 @@
     flowGen++;
     pollGen++;
     clearPollTimer();
+    pollAbort?.abort();
+    pollAbort = null;
     pollInFlight = false;
+    pollAgain = false;
     pollFailures = 0;
     deadlinePolled = false;
     reconnecting = false;
@@ -265,6 +281,7 @@
       stopped = true;
       flowGen++;
       pollGen++;
+      pollAbort?.abort();
       window.removeEventListener('hashchange', onHash);
       window.removeEventListener('focus', checkReplacementCode);
       document.removeEventListener('visibilitychange', onVis);

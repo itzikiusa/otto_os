@@ -978,16 +978,16 @@ async fn wait_healthy(budget: Duration) -> (bool, Option<String>) {
 /// Wait until `target`'s running PID is no longer `old_pid` (up to `budget`),
 /// so a subsequent `/health` probe never accidentally hits the old daemon right
 /// before `launchctl kickstart -k` finishes stopping it.
-fn wait_pid_changed(target: &str, old_pid: u32, budget: Duration) {
+fn wait_pid_changed(target: &str, old_pid: u32, budget: Duration) -> bool {
     let deadline = std::time::Instant::now() + budget;
     let mut attempt = 0_usize;
     loop {
         if service_state(target).1 != Some(old_pid) {
-            return;
+            return true;
         }
         let now = std::time::Instant::now();
         if now >= deadline {
-            return;
+            return false;
         }
         let delay =
             backoff_delay(WAIT_GONE_STEPS_MS, attempt).min(deadline.saturating_duration_since(now));
@@ -1086,10 +1086,11 @@ fn last_unhealthy_detail() -> String {
 /// another supervisor operation is already in flight, answers the current
 /// status instead of starting a second install.
 pub async fn ensure_and_publish(app: &tauri::AppHandle) -> DaemonReport {
+    let start_gen = RESTART_PREEMPT_GEN.load(std::sync::atomic::Ordering::Acquire);
     let Ok(_guard) = SUPERVISOR_OP.try_lock() else {
         return daemon_status().await;
     };
-    let report = ensure_daemon(|interim| publish(app, interim)).await;
+    let report = ensure_daemon(start_gen, |interim| publish(app, interim)).await;
     publish(app, &report);
     // Readiness handshakes on fast `/health`; fill in `daemon_version` from
     // `/meta` asynchronously so first paint never waits on cold tool probes.
@@ -1111,7 +1112,7 @@ pub async fn ensure_and_publish(app: &tauri::AppHandle) -> DaemonReport {
 /// before a long wait (up to [`BOOT_WAIT`] + 10 s for a booting daemon) or
 /// before an out-of-stamp binary inspection on an already-healthy daemon, so
 /// the UI connects immediately without blocking on a full binary compare.
-pub async fn ensure_daemon(progress: impl Fn(&DaemonReport)) -> DaemonReport {
+async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> DaemonReport {
     let app_version = env!("CARGO_PKG_VERSION").to_string();
     let (healthy, daemon_version) = probe_health().await;
     let fast_check = daemon_needs_install_fast();
@@ -1163,7 +1164,6 @@ pub async fn ensure_daemon(progress: impl Fn(&DaemonReport)) -> DaemonReport {
             };
         }
         Recovery::WaitForBoot => {
-            let start_gen = RESTART_PREEMPT_GEN.load(std::sync::atomic::Ordering::Acquire);
             progress(&DaemonReport {
                 healthy: false,
                 installed: installed_bin().exists(),
@@ -1234,7 +1234,17 @@ pub async fn ensure_daemon(progress: impl Fn(&DaemonReport)) -> DaemonReport {
     };
 
     // Give launchd + ottod enough room to finish DB startup/compaction.
-    let (healthy, daemon_version) = wait_healthy(POST_INSTALL_WAIT).await;
+    let Some((healthy, daemon_version)) =
+        wait_healthy_or_preempt(POST_INSTALL_WAIT, start_gen).await
+    else {
+        return DaemonReport {
+            healthy: false,
+            installed: installed_bin().exists(),
+            daemon_version: None,
+            app_version,
+            detail: "boot wait preempted by restart".into(),
+        };
+    };
     if healthy {
         return DaemonReport {
             healthy: true,
@@ -1310,8 +1320,13 @@ pub async fn daemon_restart(app: tauri::AppHandle) -> Result<String, String> {
                 .args(["kickstart", "-k", &kick_target])
                 .output();
             if let (Ok(ref o), Some(pid)) = (&out, old_pid) {
-                if o.status.success() {
-                    wait_pid_changed(&kick_target, pid, Duration::from_secs(4));
+                if o.status.success()
+                    && !wait_pid_changed(&kick_target, pid, Duration::from_secs(4))
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "previous daemon process did not stop",
+                    ));
                 }
             }
             out
@@ -1341,7 +1356,10 @@ pub async fn daemon_restart(app: tauri::AppHandle) -> Result<String, String> {
         },
     };
     publish(&app, &report);
-    if report.healthy && report.daemon_version.is_none() {
+    if !report.healthy {
+        return Err(report.detail);
+    }
+    if report.daemon_version.is_none() {
         let handle = app.clone();
         let mut updated = report;
         tauri::async_runtime::spawn(async move {

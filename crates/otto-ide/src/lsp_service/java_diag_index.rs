@@ -115,7 +115,9 @@ fn dir_mtime_ns(path: &Path) -> Option<u128> {
 impl CachedJavaProjectIndex {
     fn is_fresh(&self) -> bool {
         if let Some(cached_gen) = self.watch_generation {
-            if crate::fs_watch::watched_roots_generation(&self.norm_roots) == Some(cached_gen) {
+            if self.built_at.elapsed() < LARGE_TREE_DIR_TTL
+                && crate::fs_watch::watched_roots_generation(&self.norm_roots) == Some(cached_gen)
+            {
                 return true;
             }
         }

@@ -26,7 +26,7 @@
   import McpHome from './McpHome.svelte';
   import { mcpCpExtraApi } from './cp-api';
   import { pendingOf } from './mcpHome';
-  import type { McpApproval } from '../../lib/api/types';
+  import type { McpApproval, McpApprovalCursor } from '../../lib/api/types';
   import { EVENT_COMPLETE_SAFETY_MS } from '../../lib/live';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -90,6 +90,7 @@
   let approvalsCount = $state<number | null>(null);
   let approvalsHasMore = $state(false);
   let approvalsNextOffset = $state(0);
+  let approvalsNextCursor = $state<McpApprovalCursor | null>(null);
   const pending = $derived(approvalsCount ?? pendingOf(approvals ?? []).length);
 
   async function loadServers(background = false): Promise<void> {
@@ -131,6 +132,7 @@
       approvals = page.rows;
       approvalsHasMore = page.has_more;
       approvalsNextOffset = page.next_offset;
+      approvalsNextCursor = page.next_cursor ?? null;
       approvalsCount = countRes?.count ?? null;
       approvalsError = null;
       return true;
@@ -260,7 +262,7 @@
         {/if}
       {:else}
         <div class="activity">
-          <LazyMount lazy={ApprovalsTab} what="approvals" variant="panel" props={{ pendingApprovals: approvals, pendingApprovalsError: approvalsError, pendingTotalCount: pending, pendingHasMore: approvalsHasMore, pendingNextOffset: approvalsNextOffset, ondecided: reloadApprovals }} />
+          <LazyMount lazy={ApprovalsTab} what="approvals" variant="panel" props={{ pendingApprovals: approvals, pendingApprovalsError: approvalsError, pendingTotalCount: pending, pendingHasMore: approvalsHasMore, pendingNextOffset: approvalsNextOffset, pendingNextCursor: approvalsNextCursor, ondecided: reloadApprovals }} />
           <LazyMount lazy={AuditTab} what="the audit log" variant="panel" props={{ servers: scopedServers }} />
         </div>
       {/if}

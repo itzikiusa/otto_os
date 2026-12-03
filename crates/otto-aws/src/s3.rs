@@ -886,9 +886,9 @@ pub async fn download_with_cap(
 
 /// Stream `stdout` in 64 KiB chunks, ending with an error once more than
 /// `cap` bytes arrived or if the child stalls past `idle_timeout` / exceeds
-/// `overall_timeout`. The child and transfer permit ride along in the unfold
-/// state so dropping the stream kills the child (`kill_on_drop`) and releases
-/// the transfer slot immediately.
+/// `overall_timeout`. A pump task owns the child and the transfer permit and
+/// races the whole request (read + hand-off) against the deadline and the
+/// receiver going away, so a paused or dropped client releases the slot.
 #[cfg_attr(not(test), allow(dead_code))]
 fn capped_child_stream(
     child: tokio::process::Child,
@@ -913,50 +913,84 @@ fn capped_child_stream_with_limits(
     idle_timeout: std::time::Duration,
     overall_timeout: std::time::Duration,
 ) -> impl futures_util::Stream<Item = std::result::Result<bytes::Bytes, std::io::Error>> {
+    use std::io::{Error as IoError, ErrorKind};
     let deadline = tokio::time::Instant::now() + overall_timeout;
-    futures_util::stream::unfold(
-        Some((child, stdout, permit, 0u64)),
-        move |state| async move {
-            use tokio::io::AsyncReadExt;
-            let (child, mut stdout, permit, sent) = state?;
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                let e = std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "download exceeded overall transfer deadline",
-                );
-                return Some((Err(e), None));
-            }
-            let step_deadline = (now + idle_timeout).min(deadline);
-            let mut buf = vec![0u8; 64 * 1024];
-            match tokio::time::timeout_at(step_deadline, stdout.read(&mut buf)).await {
-                Err(_) => {
-                    let e = std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "download stalled before completing",
-                    );
-                    Some((Err(e), None))
-                }
-                Ok(Ok(0)) | Ok(Err(_)) => None,
-                Ok(Ok(n)) => {
-                    let sent = sent + n as u64;
-                    if sent > cap {
-                        // Abort the body (the client sees a truncated
-                        // transfer, never a silently short file).
-                        let e = std::io::Error::other(format!(
-                            "object grew past the {cap}-byte cap during the transfer"
-                        ));
-                        return Some((Err(e), None));
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<bytes::Bytes, IoError>>(2);
+    // The pump owns the child + permit and races the WHOLE transfer (read AND
+    // the hand-off to the client) against the overall deadline and the
+    // receiver going away. A paused/stalled reader never polls the body, so a
+    // poll-driven stream would hold the transfer slot past the deadline.
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut child = child;
+        let mut stdout = stdout;
+        let tx_err = tx.clone();
+        let pump = async {
+            let mut sent = 0u64;
+            loop {
+                let mut buf = vec![0u8; 64 * 1024];
+                let n = match tokio::time::timeout(idle_timeout, stdout.read(&mut buf)).await {
+                    Err(_) => {
+                        return Some(IoError::new(
+                            ErrorKind::TimedOut,
+                            "download stalled before completing",
+                        ))
                     }
-                    buf.truncate(n);
-                    Some((
-                        Ok(bytes::Bytes::from(buf)),
-                        Some((child, stdout, permit, sent)),
-                    ))
+                    Ok(Ok(0)) => break,
+                    Ok(Err(e)) => return Some(e),
+                    Ok(Ok(n)) => n,
+                };
+                sent += n as u64;
+                if sent > cap {
+                    // Abort the body (the client sees a truncated transfer,
+                    // never a silently short file).
+                    return Some(IoError::other(format!(
+                        "object grew past the {cap}-byte cap during the transfer"
+                    )));
+                }
+                buf.truncate(n);
+                match tokio::time::timeout(idle_timeout, tx.send(Ok(bytes::Bytes::from(buf)))).await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return None, // receiver dropped
+                    Err(_) => {
+                        return Some(IoError::new(
+                            ErrorKind::TimedOut,
+                            "download client stopped reading",
+                        ))
+                    }
                 }
             }
-        },
-    )
+            match child.wait().await {
+                Ok(status) if status.success() => None,
+                Ok(status) => Some(IoError::other(format!("S3 download exited with {status}"))),
+                Err(error) => Some(error),
+            }
+        };
+        let failure = tokio::select! {
+            () = tx_err.closed() => None,
+            () = tokio::time::sleep_until(deadline) => Some(IoError::new(
+                ErrorKind::TimedOut,
+                "download exceeded overall transfer deadline",
+            )),
+            f = pump => f,
+        };
+        // Release the child and the transfer slot BEFORE (possibly) waiting
+        // for a paused client to collect the terminal error.
+        let _ = child.start_kill();
+        drop(child);
+        drop(permit);
+        if let Some(e) = failure {
+            tokio::select! {
+                () = tx_err.closed() => {}
+                _ = tx_err.send(Err(e)) => {}
+            }
+        }
+    });
+    futures_util::stream::unfold(rx, |mut rx| async move {
+        let item = rx.recv().await?;
+        Some((item, rx))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1487,6 +1521,71 @@ mod tests {
                 .sum::<usize>(),
             300_000
         );
+    }
+
+    #[tokio::test]
+    async fn paused_download_reader_releases_the_transfer_permit_at_the_deadline() {
+        use futures_util::StreamExt;
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "yes"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let out = child.stdout.take().unwrap();
+        // The body is never polled (a paused reader): the slot must still come
+        // back once the overall deadline passes.
+        let stream = capped_child_stream_with_limits(
+            child,
+            out,
+            u64::MAX,
+            Some(permit),
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(150),
+        );
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sem.clone().acquire_owned(),
+        )
+        .await;
+        assert!(
+            got.is_ok(),
+            "permit held past the deadline by a paused reader"
+        );
+        drop(got);
+        // The late reader then sees the buffered data followed by the deadline error.
+        let items: Vec<_> = stream.collect().await;
+        assert!(items.last().unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn dropped_download_reader_releases_the_transfer_permit() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "yes"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let out = child.stdout.take().unwrap();
+        let stream = capped_child_stream_with_limits(
+            child,
+            out,
+            u64::MAX,
+            Some(permit),
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(300),
+        );
+        drop(stream);
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sem.clone().acquire_owned(),
+        )
+        .await;
+        assert!(got.is_ok(), "permit held after the client disconnected");
     }
 
     #[test]

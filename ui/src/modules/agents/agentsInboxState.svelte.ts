@@ -14,15 +14,28 @@ class AgentsInboxState {
   slackOpen = $state(false);
 
   private edit = $state.raw<{ key: string; value: AgentsInboxPreferences } | null>(null);
-  private cache: { key: string; raw: string | null; value: AgentsInboxPreferences } | null = null;
+  /** Parsed prefs of the last key read; localStorage is re-read only when the
+   *  key changes (another user) or another window writes it (storage event). */
+  private cache: { key: string; value: AgentsInboxPreferences } | null = null;
+  private storageRev = $state(0);
+
+  constructor() {
+    if (typeof window === 'undefined') return;
+    window.addEventListener('storage', (e) => {
+      if (e.key !== null && e.key !== this.cache?.key) return;
+      this.cache = null;
+      this.edit = null;
+      this.storageRev++;
+    });
+  }
 
   get preferences(): AgentsInboxPreferences {
+    void this.storageRev;
     const key = agentsInboxPrefsKey(auth.me?.id);
     if (this.edit?.key === key) return this.edit.value;
-    const raw = lsGet(key);
-    if (this.cache?.key === key && this.cache.raw === raw) return this.cache.value;
-    const value = parseAgentsInboxPreferences(raw);
-    this.cache = { key, raw, value };
+    if (this.cache?.key === key) return this.cache.value;
+    const value = parseAgentsInboxPreferences(lsGet(key));
+    this.cache = { key, value };
     return value;
   }
 
@@ -33,10 +46,9 @@ class AgentsInboxState {
   patchPreferences(patch: Partial<AgentsInboxPreferences>): void {
     const key = agentsInboxPrefsKey(auth.me?.id);
     const value: AgentsInboxPreferences = { ...this.preferences, ...patch };
-    const raw = JSON.stringify(value);
     this.edit = { key, value };
-    this.cache = { key, raw, value };
-    lsSet(key, raw);
+    this.cache = { key, value };
+    lsSet(key, JSON.stringify(value));
   }
 
   setHideThreads(hideThreads: boolean): void {

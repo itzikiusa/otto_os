@@ -3,9 +3,12 @@
 // paged detail inventories on demand when the popover opens.
 import { isAbortError } from '../../../lib/api/client';
 import { loadErrorText } from '../../../lib/loadError';
-import { jenkinsExtApi, type JenkinsStatusExt } from './jenkinsExtApi';
+import { jenkinsExtApi } from './jenkinsExtApi';
+import type { JenkinsStatusExt } from '../../../lib/api/types';
 
 const PAGE_SIZE = 100;
+/** The daemon clamps `queue_limit` / `agent_limit` to this. */
+const MAX_PAGE = 500;
 
 export class JenkinsStatusStore {
   status = $state<JenkinsStatusExt | null>(null);
@@ -37,8 +40,16 @@ export class JenkinsStatusStore {
   async load(ctrlId: string, detailed: boolean, isCurrent: () => boolean, signal?: AbortSignal): Promise<void> {
     if (detailed) this.loading = true;
     try {
+      // A detailed refresh re-reads as many rows as "More" has loaded, so the
+      // popover's 15 s refresh doesn't drop them back to the first page.
+      const prev = this.status && !this.status.summary_only ? this.status : null;
+      const limit = (n: number) => Math.min(MAX_PAGE, Math.max(PAGE_SIZE, n));
       const s = detailed
-        ? await jenkinsExtApi.statusDetails(ctrlId, { queue_limit: PAGE_SIZE, agent_limit: PAGE_SIZE, signal })
+        ? await jenkinsExtApi.statusDetails(ctrlId, {
+            queue_limit: limit(prev?.queue.length ?? 0),
+            agent_limit: limit(prev?.agents.agents.length ?? 0),
+            signal,
+          })
         : await jenkinsExtApi.statusSummary(ctrlId, signal);
       if (!isCurrent() || signal?.aborted) return;
       if (!detailed && this.status && !this.status.summary_only) {

@@ -96,6 +96,19 @@ export function renderWindowRange<R>(
   return { start, end };
 }
 
+/** The window "Show newer" pages from: the explicit jump window, else the
+ *  mounted window of a reader-held tail (`holdFrom`), which still has newer
+ *  rows past `end`. `null` only when nothing newer is hidden. */
+export function newerPagingBase(
+  jump: { start: number; end: number } | null,
+  start: number,
+  end: number,
+  total: number,
+): { start: number; end: number } | null {
+  if (jump) return jump;
+  return end < total ? { start, end } : null;
+}
+
 export function renderWindow<R>(rows: R[], cap: number, holdFrom: string | null, key: (r: R) => string, maxMounted = Infinity): R[] {
   const { start, end } = renderWindowRange(rows, cap, holdFrom, key, maxMounted);
   return start > 0 || end < rows.length ? rows.slice(start, end) : rows;

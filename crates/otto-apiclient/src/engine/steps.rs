@@ -508,10 +508,21 @@ pub fn request_to_execute(request: &ApiRequest) -> ExecuteApiReq {
 
 /// Select the minimal [`BodyCapture`] needed for an automation step.
 fn step_body_capture(step: &Value, post_code: &str) -> BodyCapture {
-    if !post_code.trim().is_empty() || step_needs_json_body(step) || step_needs_text_body(step) {
-        BodyCapture::PreviewOnly
-    } else {
-        BodyCapture::DrainOnly
+    let needs_body =
+        !post_code.trim().is_empty() || step_needs_json_body(step) || step_needs_text_body(step);
+    let needs_duration = step
+        .get("assertions")
+        .and_then(Value::as_array)
+        .is_some_and(|assertions| {
+            assertions
+                .iter()
+                .any(|assertion| assertion["kind"] == "duration_ms")
+        });
+    match (needs_body, needs_duration) {
+        (true, true) => BodyCapture::PreviewComplete,
+        (true, false) => BodyCapture::PreviewOnly,
+        (false, true) => BodyCapture::DrainComplete,
+        (false, false) => BodyCapture::DrainOnly,
     }
 }
 

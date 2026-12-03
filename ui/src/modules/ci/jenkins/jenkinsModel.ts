@@ -136,8 +136,8 @@ export function keepLoaded(next: PagedJenkinsJob[], prev: readonly PagedJenkinsJ
             seen.add(extra.full_name);
           }
         }
-        j.children_has_more = o.children_has_more;
-        j.children_next_offset = o.children_next_offset;
+        // An exhausted old cursor is revived at the loaded count (see the root).
+        j.children_next_offset = o.children_next_offset ?? merged.length;
       }
       j.children = merged;
     }

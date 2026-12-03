@@ -553,9 +553,13 @@ fn read_cached_sync(path: &Path) -> Option<Arc<Catalog>> {
     Some(cat)
 }
 
-static INFLIGHT_REFRESHES: LazyLock<
-    Mutex<HashMap<PathBuf, tokio::sync::watch::Receiver<Option<CatalogMeta>>>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
+type CatalogFlight = (
+    String,
+    String,
+    tokio::sync::watch::Receiver<Option<CatalogMeta>>,
+);
+static INFLIGHT_REFRESHES: LazyLock<Mutex<HashMap<PathBuf, CatalogFlight>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 struct InflightGuard {
     path: PathBuf,
@@ -578,6 +582,7 @@ async fn ensure_leader(
     now: i64,
 ) -> CatalogMeta {
     let old = read_cached_async(path).await;
+    let old = old.filter(|o| o.origin.url == controller_url);
     if let Some(old) = old.as_deref().filter(|o| {
         !refresh
             && now - o.checked_at < CHECK_EVERY.as_secs() as i64
@@ -621,7 +626,7 @@ enum InflightSlot {
         tokio::sync::watch::Sender<Option<CatalogMeta>>,
         InflightGuard,
     ),
-    Join(tokio::sync::watch::Receiver<Option<CatalogMeta>>),
+    Join(tokio::sync::watch::Receiver<Option<CatalogMeta>>, bool),
 }
 
 /// Make sure the controller's catalogue is cached and at most [`CHECK_EVERY`]
@@ -643,6 +648,7 @@ pub async fn ensure(
         return meta(baseline(), false, Some("Invalid controller id.".into()));
     };
     let old = read_cached_async(&path).await;
+    let old = old.filter(|o| o.origin.url == controller_url);
     if let Some(old) = old.as_deref().filter(|o| {
         !refresh
             && now - o.checked_at < CHECK_EVERY.as_secs() as i64
@@ -659,11 +665,14 @@ pub async fn ensure(
     loop {
         let slot = {
             let mut map = INFLIGHT_REFRESHES.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(rx) = map.get(&path) {
-                InflightSlot::Join(rx.clone())
+            if let Some((name, url, rx)) = map.get(&path) {
+                InflightSlot::Join(rx.clone(), name == controller_name && url == controller_url)
             } else {
                 let (tx, rx) = tokio::sync::watch::channel(None);
-                map.insert(path.clone(), rx);
+                map.insert(
+                    path.clone(),
+                    (controller_name.into(), controller_url.into(), rx),
+                );
                 InflightSlot::Lead(tx, InflightGuard { path: path.clone() })
             }
         };
@@ -675,8 +684,12 @@ pub async fn ensure(
                 let _ = tx.send(Some(out.clone()));
                 return out;
             }
-            InflightSlot::Join(mut rx) => {
-                if rx.wait_for(|v| v.is_some()).await.is_ok() {
+            InflightSlot::Join(mut rx, same_origin) => {
+                if !same_origin {
+                    // Wait for the previous origin's publication and slot drop
+                    // before starting a read against the new URL.
+                    while rx.changed().await.is_ok() {}
+                } else if rx.wait_for(|v| v.is_some()).await.is_ok() {
                     if let Some(out) = rx.borrow().clone() {
                         return out;
                     }

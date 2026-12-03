@@ -63,18 +63,20 @@ export function computeNotebookWindow(
     if (idx >= 0) pinSet.add(idx);
   }
 
+  // Pinned cells outside the window are rendered, so the spacers leave out their height.
   const mountedSet = new Set<number>();
+  let pinnedAbove = 0;
+  let pinnedBelow = 0;
   for (const idx of pinSet) {
-    if (idx < startIdx) mountedSet.add(idx);
+    const h = heights.get(cellIds[idx]) ?? NB_DEFAULT_CELL_HEIGHT;
+    if (idx < startIdx) { mountedSet.add(idx); pinnedAbove += h; }
+    else if (idx >= endIdx) { mountedSet.add(idx); pinnedBelow += h; }
   }
   for (let i = startIdx; i < endIdx; i++) mountedSet.add(i);
-  for (const idx of pinSet) {
-    if (idx >= endIdx) mountedSet.add(idx);
-  }
 
-  const topPadPx = tops[startIdx] ?? 0;
+  const topPadPx = Math.max(0, (tops[startIdx] ?? 0) - pinnedAbove);
   const renderedBottom = endIdx < n ? tops[endIdx] : totalHeight;
-  const bottomPadPx = Math.max(0, totalHeight - renderedBottom);
+  const bottomPadPx = Math.max(0, totalHeight - renderedBottom - pinnedBelow);
 
   return {
     windowed: true,

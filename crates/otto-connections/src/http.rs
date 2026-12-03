@@ -932,9 +932,20 @@ async fn sftp_upload(
             "upload destination already exists; confirm overwrite to replace it".into(),
         )));
     }
-    sftp.upload(&local.to_string_lossy(), &req.remote_path)
-        .await
-        .map_err(ApiErr)?;
+    if q.overwrite {
+        sftp.upload(&local.to_string_lossy(), &req.remote_path)
+            .await
+            .map_err(ApiErr)?;
+    } else {
+        let stage = crate::transfers::staging_path(&req.remote_path, &otto_core::new_id());
+        let result = async {
+            sftp.upload(&local.to_string_lossy(), &stage).await?;
+            sftp.publish_no_replace(&stage, &req.remote_path).await
+        }
+        .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), sftp.remove(&stage)).await;
+        result.map_err(ApiErr)?;
+    }
     Ok(StatusCode::OK)
 }
 

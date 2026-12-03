@@ -1549,6 +1549,23 @@ impl WorkflowsRepo {
         Ok(rev)
     }
 
+    /// Fail an admitted queue entry when its body cannot be read. Preserve
+    /// the recovery JSON and progress projection so a later read can retry.
+    pub async fn fail_pending_run(&self, id: &Id, error: &str) -> Result<Option<i64>> {
+        sqlx::query_scalar(
+            "UPDATE workflow_runs SET status='error', error=?, finished_at=?,
+             attention=0, overview_json=NULL, hold_json=NULL, resume_scope_json=NULL,
+             waiting_approval=0, approval_node_id=NULL, rev=rev+1
+             WHERE id=? AND status='pending' RETURNING rev",
+        )
+        .bind(error)
+        .bind(fmt(Utc::now()))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("fail pending workflow run"))
+    }
+
     /// Request a cancel: flip an in-flight (`pending`/`running`) run to
     /// `canceled` WITHOUT touching `nodes_json`. The API/chat cancel used to
     /// write back the node snapshot it had read, so a run the engine finished

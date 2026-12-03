@@ -479,6 +479,7 @@ impl Store {
         incoming: &[(i64, Option<String>)],
         fts: FtsIndexing,
         rewrite_tags_links: bool,
+        before_commit: impl FnOnce(),
     ) -> Result<()> {
         let mut tx = self
             .pool
@@ -486,6 +487,9 @@ impl Store {
             .await
             .map_err(dberr("vault.index.begin"))?;
         Self::index_note_conn(&mut tx, vault, note, incoming, fts, rewrite_tags_links).await?;
+        // An error before this point rolls back without changing the index.
+        // Once commit starts, cancellation can leave SQLite ahead of the cache.
+        before_commit();
         tx.commit().await.map_err(dberr("vault.index.commit"))?;
         #[cfg(test)]
         self.index_commits

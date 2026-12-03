@@ -2610,3 +2610,55 @@ async fn pull_image_stream_emits_ndjson_progress_and_done_events() {
     assert_eq!(done.phase, "done");
     assert_eq!(done.digest.as_deref(), Some("sha256:deadbeef"));
 }
+
+/// A pull whose registry goes silent after one progress line must release the
+/// Docker connection as soon as the consumer drops the stream — not when the
+/// next progress line (or the 180 s watchdog) arrives.
+#[tokio::test]
+async fn cancelled_pull_stream_closes_upstream_request_without_waiting_for_next_line() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = TempDir::new().unwrap();
+    let sock = tmp.path().join("stalled-pull.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf).await;
+        let line = b"{\"status\":\"Pulling fs layer\",\"id\":\"abc\"}\n";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            line.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(line).await.unwrap();
+        stream.write_all(b"\r\n").await.unwrap();
+        // Then stay silent; EOF on read == the client dropped the connection.
+        let n = stream.read(&mut buf).await.unwrap_or(0);
+        if n == 0 {
+            let _ = closed_tx.send(());
+        }
+    });
+
+    let client = crate::client::DockerClient::new(sock.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let req = crate::types::PullImageReq {
+        reference: "alpine:3.20".into(),
+        platform: None,
+    };
+    let pull = tokio::spawn(async move { client.pull_image_stream(&req, tx).await });
+    let first = rx.recv().await.expect("first progress event");
+    assert_eq!(first.phase, "progress");
+    drop(rx);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), closed_rx)
+        .await
+        .expect("upstream connection must close promptly after cancel")
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), pull)
+        .await
+        .expect("pull task must finish promptly after cancel")
+        .unwrap();
+    srv.abort();
+}

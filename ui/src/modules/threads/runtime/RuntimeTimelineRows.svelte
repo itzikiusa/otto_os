@@ -73,7 +73,7 @@
     sessionId: string;
     projection: RuntimeProjection;
     rows?: TimelineRow[];
-    /** Keyed streaming message overlay (`itemId -> TurnItem`) from `runtimeViews.liveItems[sessionId]`. */
+    /** Keyed streaming message overlay (`itemId -> TurnItem`) from `runtimeViews.liveItems.get(sessionId)`. */
     liveItems?: Record<string, TurnItem>;
     agentName: string;
     agentChatId?: string | null;

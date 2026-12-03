@@ -7,8 +7,11 @@ import type {
   ContainerLogLine,
   ContainerSummary,
   ImageSummary,
+  PullStreamEvent,
   VolumeSummary,
 } from '../../lib/api/types/containers';
+
+export type { PullStreamEvent };
 import {
   composeProjectOf,
   composeServiceOf,
@@ -70,18 +73,6 @@ export interface ImagePullJob {
   digest: string | null;
   error: string | null;
   events: string[];
-}
-
-export interface PullStreamEvent {
-  phase: 'progress' | 'done' | 'error' | string;
-  reference: string;
-  id?: string | null;
-  status: string;
-  progress?: string | null;
-  current?: number | null;
-  total?: number | null;
-  digest?: string | null;
-  error?: string | null;
 }
 
 /** Pre-index searchable fields, state buckets, compose metadata, and formatted
@@ -279,14 +270,14 @@ export function findLongestOverlapLinear(
 }
 
 /** Classify an image's container usage state, distinguishing unknown usage. */
-export function imageUsageState(img: ImageSummary & { usage_unknown?: boolean }): ResourceUsageState {
+export function imageUsageState(img: ImageSummary): ResourceUsageState {
   if (img.in_use) return 'in_use';
   if (img.usage_unknown) return 'unknown';
   return 'unused';
 }
 
 /** Classify a volume's container usage state, distinguishing unreported/unknown usage. */
-export function volumeUsageState(v: VolumeSummary & { usage_unknown?: boolean }): ResourceUsageState {
+export function volumeUsageState(v: VolumeSummary): ResourceUsageState {
   if (v.in_use) return 'in_use';
   if (v.usage_unknown || v.ref_count === -1) return 'unknown';
   return 'unused';

@@ -93,6 +93,11 @@ pub struct IdeFsTreeResp {
     /// Requested `paths` deferred because the batch entry/byte budget was exhausted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred_paths: Vec<String>,
+    /// True when `entries` is NOT the primary directory's complete listing (a later
+    /// `offset` page exists, the byte budget cut it, or the SSH raw-listing cap was hit);
+    /// a client must not install it as the folder's full children. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub entries_truncated: bool,
 }
 
 /// One extra folder listing of a batched tree read; `path` echoes the requested path.
@@ -100,6 +105,10 @@ pub struct IdeFsTreeResp {
 pub struct IdeFsTreeListing {
     pub path: String,
     pub entries: Vec<IdeFsEntry>,
+    /// True when `entries` is only a prefix of the folder (the batch budget or a listing
+    /// cap cut it); a client must re-read the folder on its own. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

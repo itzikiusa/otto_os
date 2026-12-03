@@ -597,7 +597,9 @@
         fitView(); emitTopology(); syncSelection(); invalidate();
       },
       (err: unknown) => {
-        if (destroyed) return;
+        // Only release the lease this load took: a replacement asset acquired
+        // for the same object since (or a removal) owns the id now.
+        if (destroyed || !gltfTemplates.hasInstance(o.id, ref)) return;
         gltfTemplates.release(o.id);
         (placeholder.material as THREE_NS.MeshBasicMaterial).color.set('#ef4444');
         gltfErrors = { ...gltfErrors, [ref]: err instanceof Error ? err.message : String(err) };

@@ -148,36 +148,32 @@ pub async fn metrics_scope_with(
         .and_then(|policy| metrics_scope_in(ev, &policy, id)))
 }
 
-/// Batched [`metrics_scope_with`] across many existing clusters: loads every
-/// enforced cluster policy in ONE query instead of serially per cluster.
-pub async fn metrics_scopes_for_clusters(
+/// Read the registry and its policies in one statement so additions, removals,
+/// and policy changes cannot turn a restricted cluster into a legacy grant.
+pub(crate) async fn clusters_with_scopes(
     ev: &crate::access::Evaluator,
     pool: &DbPool,
-    ids: &[Id],
-) -> otto_core::Result<std::collections::HashMap<Id, NsScope>> {
-    let mut out = std::collections::HashMap::new();
-    let Some(enforced) = ev.enforced_policies(pool).await? else {
-        return Ok(out);
-    };
-    for id in ids {
-        let scope = match enforced.get(id) {
-            Some(policy) => metrics_scope_in(ev, policy, id),
-            None => {
-                let legacy = otto_core::access::AccessPolicy::legacy(
-                    otto_core::access::ResourceKind::K8sCluster,
-                    id.clone(),
-                );
-                metrics_scope_in(ev, &legacy, id)
+) -> otto_core::Result<(Vec<K8sCluster>, std::collections::HashMap<Id, NsScope>)> {
+    use otto_core::access::{AccessPolicy, ResourceKind};
+    let mut clusters = Vec::new();
+    let mut scopes = std::collections::HashMap::new();
+    if ev.has_tier() {
+        for (cluster, policy) in otto_state::K8sClustersRepo::new(pool.clone())
+            .list_with_policies()
+            .await?
+        {
+            let policy = policy.unwrap_or_else(|| {
+                AccessPolicy::legacy(ResourceKind::K8sCluster, cluster.id.clone())
+            });
+            if let Some(scope) = metrics_scope_in(ev, &policy, &cluster.id) {
+                scopes.insert(cluster.id.clone(), scope);
             }
-        };
-        if let Some(scope) = scope {
-            out.insert(id.clone(), scope);
+            clusters.push(cluster);
         }
     }
-    Ok(out)
+    Ok((clusters, scopes))
 }
 
-/// Pure half of [`metrics_scope_with`].
 fn metrics_scope_in(
     ev: &crate::access::Evaluator,
     policy: &otto_core::access::AccessPolicy,
@@ -601,9 +597,7 @@ async fn overview(
     // error figures) — the cached full row is cluster-wide data.
     let pool = ctx.pool();
     let ev = crate::access::Evaluator::load(&pool, &user).await?;
-    let clusters = Clusters::new(&ctx).list().await?;
-    let ids: Vec<Id> = clusters.iter().map(|c| c.id.clone()).collect();
-    let scopes = metrics_scopes_for_clusters(&ev, &pool, &ids).await?;
+    let (clusters, scopes) = clusters_with_scopes(&ev, &pool).await?;
     let mut visible = Vec::new();
     for cluster in clusters {
         if let Some(scope) = scopes.get(&cluster.id) {

@@ -62,6 +62,7 @@ pub(super) fn replace_local_sync(
     let mut total_replacements = 0usize;
     let mut total_generated_bytes = 0usize;
     let mut previews = Vec::new();
+    let mut staged = Vec::new();
     let mut scratch: Vec<u8> = Vec::with_capacity(64 * 1024);
 
     for full_path in candidates {
@@ -133,11 +134,7 @@ pub(super) fn replace_local_sync(
                 .map_err(|e| map_io_err("write replace temp", tmp.path(), e))?;
             let _ = tmp.as_file().sync_all();
             let _ = std::fs::set_permissions(tmp.path(), existing_perms);
-            tmp.persist(&canon_p)
-                .map_err(|e| map_io_err("commit replace", &canon_p, e.error))?;
-            if let Some(pool) = lsp_pool {
-                pool.notify_watched_file(&canon_p, 2);
-            }
+            staged.push((tmp, canon_p));
             (count, sample_before, sample_after)
         };
 
@@ -149,6 +146,15 @@ pub(super) fn replace_local_sync(
             sample_before,
             sample_after,
         });
+    }
+
+    // All replacements have passed the output budgets before any publication.
+    for (tmp, path) in staged {
+        tmp.persist(&path)
+            .map_err(|e| map_io_err("commit replace", &path, e.error))?;
+        if let Some(pool) = lsp_pool {
+            pool.notify_watched_file(&path, 2);
+        }
     }
 
     Ok(IdeReplaceResp {
@@ -199,6 +205,7 @@ pub(super) async fn replace_remote_ssh(
     let mut total_replacements = 0usize;
     let mut total_generated_bytes = 0usize;
     let mut previews = Vec::new();
+    let mut staged = Vec::new();
 
     for remote_path in candidates {
         let Ok(file) = mgr.read_file(target, &remote_path).await else {
@@ -228,14 +235,7 @@ pub(super) async fn replace_remote_ssh(
                 continue;
             };
             total_generated_bytes = total_generated_bytes.saturating_add(replaced_text.len());
-            mgr.write_file(
-                target,
-                &remote_path,
-                &replaced_text,
-                Some(&file.sha256),
-                false,
-            )
-            .await?;
+            staged.push((remote_path.clone(), replaced_text, file.sha256));
             (count, sample_before, sample_after)
         };
         files_changed += 1;
@@ -246,6 +246,11 @@ pub(super) async fn replace_remote_ssh(
             sample_before,
             sample_after,
         });
+    }
+
+    for (path, content, sha256) in staged {
+        mgr.write_file(target, &path, &content, Some(&sha256), false)
+            .await?;
     }
 
     Ok(IdeReplaceResp {
@@ -598,7 +603,14 @@ pub(super) async fn search_remote_ssh(
                 )
                 .await
             {
-                for raw_line in out.stdout.lines() {
+                let stdout = if out.stdout_truncated {
+                    out.stdout
+                        .rsplit_once('\n')
+                        .map_or("", |(complete, _)| complete)
+                } else {
+                    &out.stdout
+                };
+                for raw_line in stdout.lines() {
                     if items.len() >= limit {
                         truncated = true;
                         break;
@@ -610,6 +622,12 @@ pub(super) async fn search_remote_ssh(
                         }
                     }
                 }
+                if out.stdout_truncated {
+                    truncated = true;
+                    break;
+                }
+            } else {
+                truncated = true;
             }
         }
     }

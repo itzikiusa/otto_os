@@ -82,7 +82,7 @@
   import RuntimeUiControl from './RuntimeUiControl.svelte';
   import { runtimeViews } from './runtimeView.svelte';
   import { formatLiveElapsed } from './liveStatus';
-  import { renderWindowRange, timelineRowKey } from './follow';
+  import { newerPagingBase, renderWindowRange, timelineRowKey } from './follow';
   import { sendRefusal } from './queueRows';
   import { isRunning, latestTurn, pendingApprovals, timelineRows, turnOutcome } from './timeline';
   import { composerStopKey, isStopChord } from './stopKeys';
@@ -182,7 +182,8 @@
   };
   let pagingNewer = false;
   function showNewerWindow(): void {
-    const next = shiftWindowNewer(jumpWindow, rows.length, rowCap), el = scroller;
+    // A reader-held tail window (no jump window) still has newer rows past `windowEnd`: page from the mounted window.
+    const next = shiftWindowNewer(newerPagingBase(jumpWindow, windowStart, windowEnd, rows.length), rows.length, rowCap), el = scroller;
     let anchorId: string | null = null, anchorOffset = 0;
     if (el) {
       const nextStart = next.window ? next.window.start : Math.max(0, rows.length - next.nextCap);
@@ -200,6 +201,7 @@
       if (!anchorId && fb?.dataset.rtMsg) { anchorId = fb.dataset.rtMsg; anchorOffset = fb.getBoundingClientRect().top - top; }
     }
     pagingNewer = true;
+    holdFrom = null; // the explicit window (or the live tail) replaces the reader hold
     applyWindow(next);
     void tick().then(() => {
       if (el?.isConnected && anchorId) {
@@ -228,9 +230,9 @@
   };
   $effect(() => {
     const el = scroller;
-    if (!el || !jumpWindow || hiddenNewerRows <= 0) return;
+    if (!el || hiddenNewerRows <= 0) return;
     const onScroll = () => {
-      if (!pagingNewer && el.scrollHeight - el.scrollTop - el.clientHeight <= 180 && jumpWindow && hiddenNewerRows > 0) showNewerWindow();
+      if (!pagingNewer && el.scrollHeight - el.scrollTop - el.clientHeight <= 180 && hiddenNewerRows > 0) showNewerWindow();
     };
     el.addEventListener('scroll', onScroll, { passive: true });
     return () => el.removeEventListener('scroll', onScroll);
@@ -585,7 +587,7 @@
               onshowearlier={showEarlierWindow} onjumptostart={jumpToStartWindow} bind:rowCap
             />
             <RuntimeTimelineRows
-              {sessionId} projection={p} rows={visibleRows} liveItems={runtimeViews.liveItems[sessionId]} {agentName} {agentChatId} cwd={effectiveCwd}
+              {sessionId} projection={p} rows={visibleRows} liveItems={runtimeViews.liveItems.get(sessionId)} {agentName} {agentChatId} cwd={effectiveCwd}
               workspaceId={session?.workspace_id} onrespond={respond} hideItemId={failedError?.id ?? null}
               onedituser={closed || readOnly ? undefined : (m) => void restoreFailedTurnToDraft({ sessionId, draft, text: m.text, attachments: m.attachments, transformText: transformRestoredQueuedText, focusComposer })}
               {onopenpath} onopendiff={hostCommands?.openDiff ? (path) => hostCommands.openDiff!(sessionId, path) : undefined}

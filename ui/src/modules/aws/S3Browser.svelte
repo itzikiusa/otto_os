@@ -25,6 +25,7 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
+  import { openExternal } from '../../lib/external';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -41,7 +42,6 @@
     downloadS3BlobCapped,
     mergeS3SearchRows,
     s3Leaf,
-    triggerDirectUrlDownload,
   } from './s3Model';
   import type { AwsAccount, S3Bucket, S3Object, S3PreviewResp } from '../../lib/api/types';
 
@@ -92,10 +92,23 @@
   const bucketsWindow = $derived(bucketsShown.slice(bwin.start, bwin.end));
   $effect(() => { void bucketsWindow; btw.measure(bucketWrap); });
   $effect(() => { void bucketFilter; btw.reset(bucketWrap); });
+  // Revoked access drops the paged copy too (it would otherwise outlive the cleared cache).
+  $effect(() => {
+    void aws.accessRevision;
+    untrack(() => {
+      bucketsReq++;
+      pagedBuckets = null;
+      bucketsNextToken = null;
+      bucketsLoading = false;
+    });
+  });
 
   async function loadBuckets(more = false): Promise<void> {
     const req = ++bucketsReq;
     const acctId = account.id;
+    // Access revocation bumps the revision: an in-flight page that lands after
+    // it must neither repopulate the (just-cleared) cache nor the local list.
+    const revision = aws.accessRevision;
     bucketsLoading = true;
     try {
       const qs = new URLSearchParams({ max: '200' });
@@ -103,7 +116,7 @@
       const r = await api.get<{ buckets: S3Bucket[]; next_token?: string | null }>(
         `/aws/accounts/${encodeURIComponent(acctId)}/s3/buckets?${qs}`,
       );
-      if (req !== bucketsReq || account.id !== acctId) return;
+      if (req !== bucketsReq || account.id !== acctId || revision !== aws.accessRevision) return;
       const merged = more ? (buckets ?? []).concat(r.buckets) : r.buckets;
       pagedBuckets = merged;
       aws.s3Buckets = { ...aws.s3Buckets, [acctId]: merged };
@@ -111,7 +124,7 @@
       bucketsError = '';
       bucketsMoreError = '';
     } catch (e) {
-      if (req !== bucketsReq || account.id !== acctId) return;
+      if (req !== bucketsReq || account.id !== acctId || revision !== aws.accessRevision) return;
       if (more) bucketsMoreError = awsLoadText(e);
       else bucketsError = awsLoadText(e);
     } finally {
@@ -432,12 +445,13 @@
         return;
       }
       // View-only or non-root: never buffer up to 2 GiB in WKWebView RAM.
-      // Stream directly through the browser/desktop download manager via a
-      // short-lived presigned URL (View-authorized + audited).
+      // Hand a short-lived presigned URL (View-authorized + audited) to the
+      // system browser: an <a download> to that cross-origin URL ignores
+      // `download` and navigates the webview away from the app instead.
       try {
         const r = await awsApi.s3Presign(account.id, bucket, o.key, 300);
-        triggerDirectUrlDownload(r.url, leaf(o.key));
-        toasts.success('Download started', `${leaf(o.key)} (${fmtBytes(o.size)})`);
+        await openExternal(r.url);
+        toasts.success('Download opened in your browser', `${leaf(o.key)} (${fmtBytes(o.size)})`);
       } catch (e) {
         toastError('Couldn’t start large download', e);
       }
@@ -685,7 +699,14 @@
   {:else if bucketsError}
     <LoadState what="buckets" error={awsErrorText(bucketsError)} empty onretry={() => void loadBuckets()}>{#snippet errorActions()}{#if loginNeeded}<button class="btn primary" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
   {:else if bucketsShown.length === 0}
-    <EmptyState icon="archive" title={bucketFilter ? 'No matching buckets' : 'No buckets'} body={bucketFilter ? '' : 'This account has no S3 buckets (or s3:ListAllMyBuckets is denied).'} />
+    <EmptyState
+      icon="archive"
+      title={bucketFilter ? 'No matching buckets' : 'No buckets'}
+      body={bucketsNextToken ? 'None in the loaded buckets — more exist.' : bucketFilter ? '' : 'This account has no S3 buckets (or s3:ListAllMyBuckets is denied).'}
+      actionLabel={bucketsNextToken ? (bucketsLoading ? 'Loading more buckets…' : 'Load more buckets') : undefined}
+      onaction={bucketsNextToken ? () => void loadBuckets(true) : undefined}
+      actionKind="secondary"
+    />
   {:else}
     <div class="tbl-wrap" bind:this={bucketWrap} bind:clientHeight={btw.viewH} onscroll={btw.onscroll}>
       <table class="tbl">
@@ -787,7 +808,14 @@
           {/if}
         </div>
       {:else if rowsShown.length === 0}
-        <EmptyState icon="folder" title="Empty" body={objFilter ? 'Nothing matches the filter.' : canWrite ? 'No objects under this prefix. Drop files here or use Upload.' : 'No objects under this prefix.'} />
+        <EmptyState
+          icon="folder"
+          title="Empty"
+          body={nextToken ? 'Nothing in the loaded page — more objects exist.' : objFilter ? 'Nothing matches the filter.' : canWrite ? 'No objects under this prefix. Drop files here or use Upload.' : 'No objects under this prefix.'}
+          actionLabel={nextToken ? (objLoading ? 'Loading more objects…' : 'Load more') : undefined}
+          onaction={nextToken ? () => void loadObjects(true) : undefined}
+          actionKind="secondary"
+        />
       {:else}
         {#if objFilter.trim() && (nextToken || search)}
           <div class="s3-search-row">

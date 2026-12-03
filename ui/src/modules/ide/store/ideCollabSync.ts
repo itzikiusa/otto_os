@@ -79,6 +79,17 @@ export async function recoverRefusedEdit(
   return false;
 }
 
+/** A peer's `buffer_patched` edits (UTF-16 `[from, to)` ranges, applied in order like the
+ *  daemon does) on `base`; null when one does not fit (the caller re-reads the room). */
+export function applyCollabPatches(base: string, edits: readonly { from: number; to: number; insert: string }[]): string | null {
+  let text = base;
+  for (const e of edits) {
+    if (!(e.from >= 0 && e.from <= e.to && e.to <= text.length)) return null;
+    text = text.slice(0, e.from) + e.insert + text.slice(e.to);
+  }
+  return text;
+}
+
 /** The one region `next` changed in `base`: common prefix and suffix trimmed. */
 function changeOf(base: string, next: string): { start: number; end: number; text: string } {
   let p = 0;

@@ -87,10 +87,14 @@
   }
 
   const range = $derived.by(() => {
-    const n = items.length;
+    // Count from the (version-tracked) offsets, not `items.length`: callers
+    // grow `items` in place, so an early return on an empty list must still
+    // subscribe to `version` or the first matching line never renders.
+    const offs = offsets;
+    const n = offs.length - 1;
     if (n === 0) return { start: 0, end: 0 };
-    const first = findRowAtY(offsets, n, Math.max(0, scrollTop));
-    const last = findRowAtY(offsets, n, Math.max(0, scrollTop + (clientH || 600)));
+    const first = findRowAtY(offs, n, Math.max(0, scrollTop));
+    const last = findRowAtY(offs, n, Math.max(0, scrollTop + (clientH || 600)));
     return {
       start: Math.max(0, first - overscan),
       end: Math.min(n, last + overscan + 1),

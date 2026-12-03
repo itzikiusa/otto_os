@@ -4,7 +4,7 @@
 // when provided on checkpoint pages, and requests full checkpoint detail ONLY for
 // `check` and `review_run` rows whose display fields are still missing.
 // Pure; unit-tested in ui/unit/workflowLoopRounds.test.ts.
-import type { WorkflowCheckpoint, WorkflowCheckpointPage, WorkflowRun } from '../../lib/api/types';
+import type { WorkflowCheckpoint, WorkflowRun } from '../../lib/api/types';
 import { isCheckOutput } from './goal/goalCheck.ts';
 
 export interface CheckpointStamp {
@@ -17,13 +17,6 @@ export type EnrichedCheckpoint = WorkflowCheckpoint & {
   summary?: Record<string, unknown> | null;
   check_summary?: Record<string, unknown> | null;
   review_summary?: Record<string, unknown> | null;
-};
-
-export type EnrichedCheckpointPage = WorkflowCheckpointPage & {
-  incremental?: boolean;
-  changed_since_cursor?: string | null;
-  since_cursor?: string | null;
-  delta_cursor?: string | null;
 };
 
 export function checkpointStamp(run: Pick<WorkflowRun, 'id' | 'checkpoint_rev' | 'checkpoint_generation'>): CheckpointStamp {
@@ -115,12 +108,6 @@ export function needsCheckpointDetail(cp: WorkflowCheckpoint): boolean {
   return false;
 }
 
-/** Extract an incremental changed-since cursor from a checkpoint page if the server supplies one. */
-export function pageSinceCursor(page: WorkflowCheckpointPage): string | null {
-  const p = page as EnrichedCheckpointPage;
-  return p.changed_since_cursor ?? p.delta_cursor ?? p.since_cursor ?? null;
-}
-
 /** Merge newly paged summary checkpoints with previously loaded full bodies for
  *  the same generation, returning the merged array and ONLY the rows that still
  *  need `workflowCheckpointDetail`. */
@@ -149,17 +136,4 @@ export function mergeCheckpointDetails(
     }
   }
   return { merged, toFetch };
-}
-
-/** Merge an incremental checkpoint delta page onto existing generation rows by `node_id`. */
-export function mergeIncrementalCheckpointList(
-  existing: readonly WorkflowCheckpoint[],
-  incoming: readonly WorkflowCheckpoint[],
-  cached: ReadonlyMap<string, WorkflowCheckpoint>,
-): { merged: WorkflowCheckpoint[]; toFetch: WorkflowCheckpoint[] } {
-  const { merged: incomingMerged, toFetch } = mergeCheckpointDetails(incoming, cached);
-  const byNode = new Map<string, WorkflowCheckpoint>();
-  for (const cp of existing) byNode.set(cp.node_id, cp);
-  for (const cp of incomingMerged) byNode.set(cp.node_id, cp);
-  return { merged: [...byNode.values()], toFetch };
 }

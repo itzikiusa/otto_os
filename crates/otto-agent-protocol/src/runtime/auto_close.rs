@@ -29,9 +29,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use otto_core::agent_runtime::{
-    embedded_auto_close_hours, thread_idle_release_minutes, ProviderSessionStatus,
-    RuntimeSessionStatus, CHILD_THREAD_IDLE_RELEASE_MINUTES, EMBEDDED_THREAD_AUTO_CLOSE_KEY,
-    EMBEDDED_THREAD_SOURCES, THREAD_IDLE_RELEASE_KEY,
+    embedded_auto_close_hours, thread_idle_release_minutes, ProviderSessionStatus, RuntimeEvent,
+    RuntimeEventBody, RuntimeSessionStatus, CHILD_THREAD_IDLE_RELEASE_MINUTES,
+    EMBEDDED_THREAD_AUTO_CLOSE_KEY, EMBEDDED_THREAD_SOURCES, THREAD_IDLE_RELEASE_KEY,
 };
 use otto_core::{Id, Result};
 
@@ -219,8 +219,25 @@ impl AgentRuntime {
                     .open_entities_for_recovery(std::slice::from_ref(id))
                     .await?;
                 if open.is_empty() {
+                    // Cold close without hydrating, but with the same
+                    // sequenced `session.closed` a hot `close_locked` emits
+                    // (the Threads inbox drops the row on it). Its sequence
+                    // is the one the next load would hand out; reserving it
+                    // first keeps a later load from reusing it.
+                    let seq = rec.seq_reserved.max(rec.session.last_sequence) + 1;
+                    self.inner.repo.reserve_seq(id, seq).await?;
                     self.inner.repo.set_closed(id).await?;
                     retire(&self.inner, &rec.session);
+                    let mut session = rec.session;
+                    session.status = RuntimeSessionStatus::Closed;
+                    session.last_sequence = seq;
+                    let ev = Arc::new(RuntimeEvent {
+                        session_id: session.id.clone(),
+                        sequence: seq,
+                        ts: Utc::now(),
+                        body: RuntimeEventBody::SessionClosed,
+                    });
+                    self.inner.host.publish(&session, ev);
                     return Ok(true);
                 }
                 drop(_loading);

@@ -54,7 +54,9 @@
 //!   `HELLO_ACK`, `KILL` and `RELEASE`. A daemon can therefore always tell an
 //!   older or newer holder to end its child and exit ([`terminate`]).
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+
+use bytes::Bytes;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1082,6 +1084,37 @@ async fn wait_exit(rx: &mut watch::Receiver<Option<i32>>) -> i32 {
     }
 }
 
+enum ClientSnapshot {
+    Requested {
+        seq: u32,
+        grid: [u8; 4],
+        data: Vec<u8>,
+        pending: usize,
+    },
+    Resync(crate::OutputSnapshot),
+}
+
+async fn capture_resync(
+    handle: Arc<PtyHandle>,
+) -> std::result::Result<crate::OutputSnapshot, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || handle.snapshot_and_subscribe(EMULATOR_SCROLLBACK_LINES))
+        .await
+}
+
+async fn forward_snapshot_prefix(
+    wr: &mut tokio::net::unix::OwnedWriteHalf,
+    out: &mut tokio::sync::broadcast::Receiver<Bytes>,
+    pending: usize,
+) -> io::Result<bool> {
+    for _ in 0..pending {
+        match out.try_recv() {
+            Ok(bytes) => write_frame(wr, frame::OUTPUT, &bytes).await?,
+            Err(_) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
     let (mut rd, mut wr) = stream.into_split();
     let hello = match tokio::time::timeout(HANDSHAKE_TIMEOUT, frame::read_async(&mut rd)).await {
@@ -1143,11 +1176,7 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
         Arc::clone(&superseded),
     ));
 
-    let init_handle = Arc::clone(&sh.handle);
-    let snap = tokio::task::spawn_blocking(move || {
-        init_handle.snapshot_and_subscribe(EMULATOR_SCROLLBACK_LINES)
-    })
-    .await;
+    let snap = capture_resync(Arc::clone(&sh.handle)).await;
     let Ok(snap) = snap else {
         superseded.store(true, Ordering::SeqCst);
         input_task.abort();
@@ -1162,8 +1191,7 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
     let mut out = snap.output;
     let mut exit_rx = sh.handle.on_exit();
     let mut exit_sent = false;
-    let mut snap_pending: Option<tokio::task::JoinHandle<(Option<u32>, crate::OutputSnapshot)>> =
-        None;
+    let mut snap_pending: Option<tokio::task::JoinHandle<ClientSnapshot>> = None;
 
     if snapshot_sent {
         loop {
@@ -1177,9 +1205,15 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
                         }
                         _ = &mut eof_rx => break,
                         Some((seq, lines)) = snap_req_rx.recv(), if snap_pending.is_none() => {
-                            let h = Arc::clone(&sh.handle);
+                            let (capture, pending) = sh.handle.capture_with_pending_output(&out);
                             snap_pending = Some(tokio::task::spawn_blocking(move || {
-                                (Some(seq), h.snapshot_and_subscribe(lines))
+                                let (cols, rows) = capture.size();
+                                ClientSnapshot::Requested {
+                                    seq,
+                                    grid: frame::grid(cols, rows),
+                                    data: capture.format(lines),
+                                    pending,
+                                }
                             }));
                         }
                         res = async {
@@ -1189,32 +1223,39 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
                             }
                         }, if snap_pending.is_some() => {
                             snap_pending = None;
-                            let Ok((req_seq, snap)) = res else {
+                            let Ok(snap) = res else {
                                 break;
                             };
-                            out = snap.output;
-                            let grid = frame::grid(snap.cols, snap.rows);
-                            let write_res = match req_seq {
-                                Some(seq) => {
-                                    let seq_bytes = seq.to_be_bytes();
-                                    frame::write_parts_async(
-                                        &mut wr,
-                                        frame::SNAPSHOT_RESP,
-                                        &[&seq_bytes, &grid, &snap.data],
-                                    )
-                                    .await
+                            match snap {
+                                ClientSnapshot::Requested { seq, mut grid, mut data, pending } => {
+                                    match forward_snapshot_prefix(&mut wr, &mut out, pending).await {
+                                        Ok(true) => {}
+                                        Err(_) => break,
+                                        Ok(false) => {
+                                            // The broadcast actually lagged. Repair the shared mirror
+                                            // before returning a snapshot at that same new boundary.
+                                            let Ok(fresh) = capture_resync(Arc::clone(&sh.handle)).await else {
+                                                break;
+                                            };
+                                            out = fresh.output;
+                                            grid = frame::grid(fresh.cols, fresh.rows);
+                                            data = fresh.data;
+                                            if frame::write_parts_async(&mut wr, frame::SNAPSHOT, &[&grid, &data]).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if frame::write_parts_async(&mut wr, frame::SNAPSHOT_RESP, &[&seq.to_be_bytes(), &grid, &data]).await.is_err() {
+                                        break;
+                                    }
                                 }
-                                None => {
-                                    frame::write_parts_async(
-                                        &mut wr,
-                                        frame::SNAPSHOT,
-                                        &[&grid, &snap.data],
-                                    )
-                                    .await
+                                ClientSnapshot::Resync(snap) => {
+                                    out = snap.output;
+                                    let grid = frame::grid(snap.cols, snap.rows);
+                                    if frame::write_parts_async(&mut wr, frame::SNAPSHOT, &[&grid, &snap.data]).await.is_err() {
+                                        break;
+                                    }
                                 }
-                            };
-                            if write_res.is_err() {
-                                break;
                             }
                         }
                         chunk = out.recv(), if snap_pending.is_none() => {
@@ -1229,7 +1270,7 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
                                     // with one fresh snapshot off the executor.
                                     let h = Arc::clone(&sh.handle);
                                     snap_pending = Some(tokio::task::spawn_blocking(move || {
-                                        (None, h.snapshot_and_subscribe(EMULATOR_SCROLLBACK_LINES))
+                                        ClientSnapshot::Resync(h.snapshot_and_subscribe(EMULATOR_SCROLLBACK_LINES))
                                     }));
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -1241,7 +1282,7 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
                                 break;
                             }
                         }
-                        code = wait_exit(&mut exit_rx), if !exit_sent => {
+                        code = wait_exit(&mut exit_rx), if !exit_sent && snap_pending.is_none() => {
                             // The child can exit after consuming input but before
                             // input_loop resumes to enqueue its ACK. A queue barrier
                             // covers all input already accepted by client_reader;
@@ -1440,6 +1481,27 @@ async fn input_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deep_snapshot_forwards_queued_bytes_up_to_the_boundary() {
+        let (source, mut viewer) = tokio::net::UnixStream::pair().unwrap();
+        let (_, mut writer) = source.into_split();
+        let (tx, mut out) = tokio::sync::broadcast::channel(16);
+        tx.send(Bytes::from_static(b"old-a")).unwrap();
+        tx.send(Bytes::from_static(b"old-b")).unwrap();
+        let pending = out.len();
+        tx.send(Bytes::from_static(b"new")).unwrap();
+
+        assert!(forward_snapshot_prefix(&mut writer, &mut out, pending)
+            .await
+            .unwrap());
+        for expected in [b"old-a", b"old-b"] {
+            let (kind, body) = frame::read_async(&mut viewer).await.unwrap();
+            assert_eq!(kind, frame::OUTPUT);
+            assert_eq!(&body, expected);
+        }
+        assert_eq!(out.try_recv().unwrap(), Bytes::from_static(b"new"));
+    }
 
     /// Deliver to a real PTY, but hold the writer's completion until the test
     /// releases it. This forces the child-exit / input-ack scheduling race.

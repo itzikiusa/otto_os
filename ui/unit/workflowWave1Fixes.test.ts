@@ -6,7 +6,7 @@ import { panToRevealBox, worldViewportBounds, isNodeInBounds } from '../src/modu
 import { formatWorkflowText } from '../src/modules/workflows/editor/versionCompare.ts';
 import { isPreviewSynced } from '../src/modules/workflows/optimize/optimizeView.ts';
 import { applyLiveNode } from '../src/modules/workflows/runProgress.ts';
-import { mergeIncrementalCheckpointList, needsCheckpointDetail, normalizeCheckpointSummary } from '../src/modules/workflows/runCheckpoints.ts';
+import { mergeCheckpointDetails, needsCheckpointDetail, normalizeCheckpointSummary } from '../src/modules/workflows/runCheckpoints.ts';
 import { StepDetailCache } from '../src/modules/workflows/runs/stepDetailCache.ts';
 import { matchesRunFilter } from '../src/modules/workflows/runs/inboxFilter.ts';
 import type { InboxRun } from '../src/modules/workflows/runs/runWords.ts';
@@ -182,7 +182,7 @@ test('applyLiveNode applies contiguous updates on checkpointed runs when checkpo
   assert.equal(run.nodes[0].detail_version, 'v2');
 });
 
-test('runCheckpoints consumes compact summary fields without detail GETs and merges incremental pages', () => {
+test('runCheckpoints consumes compact summary fields without detail GETs', () => {
   const checkSummaryCp = {
     node_id: 'lp#1.1',
     loop_id: 'lp',
@@ -220,16 +220,15 @@ test('runCheckpoints consumes compact summary fields without detail GETs and mer
   const norm = normalizeCheckpointSummary(checkSummaryCp);
   assert.equal((norm.output as { all_met: boolean }).all_met, true);
 
-  const { merged, toFetch } = mergeIncrementalCheckpointList([norm], [reviewSummaryCp], new Map());
+  const { merged, toFetch } = mergeCheckpointDetails([checkSummaryCp, reviewSummaryCp], new Map());
   assert.equal(merged.length, 2);
   assert.equal(toFetch.length, 0);
 });
 
-test('RunSync aborts superseded checkpoint traversals and tracks finalOutput loading vs confirmed absence', async () => {
+test('RunSync drops superseded checkpoint traversals and tracks finalOutput loading vs confirmed absence', async () => {
   const firstPage = deferred<any>();
   const secondPage = deferred<any>();
   let pageCalls = 0;
-  let abortedCount = 0;
   const effects: (() => (() => void) | void)[] = [];
   class FakeApiError extends Error {
     status: number;
@@ -241,9 +240,8 @@ test('RunSync aborts superseded checkpoint traversals and tracks finalOutput loa
     '../../lib/api/workflows': {
       workflowProgress: async () => ({ changed: false, rev: 1 }),
       workflowNodeDetail: async () => ({ rev: 1, detail_version: 'v1', body: {} }),
-      workflowCheckpointPage: (_id: string, _cursor?: string, signal?: AbortSignal) => {
+      workflowCheckpointPage: () => {
         pageCalls++;
-        signal?.addEventListener('abort', () => abortedCount++);
         return pageCalls === 1 ? firstPage.promise : secondPage.promise;
       },
       workflowCheckpointDetail: async () => ({ rev: 1, detail_version: 'v1', body: {} }),
@@ -285,19 +283,20 @@ test('RunSync aborts superseded checkpoint traversals and tracks finalOutput loa
   effects.forEach((fn) => fn());
   assert.equal(pageCalls, 1);
 
-  // Trigger a newer checkpoint_rev before page 1 resolves -> aborts traversal 1!
+  // Trigger a newer checkpoint_rev before page 1 resolves -> traversal 2 supersedes 1.
   mon.applyRunSnapshot({
     ...successRun,
     rev: 2,
     checkpoint_rev: 2,
   });
   effects.forEach((fn) => fn());
-  assert.equal(abortedCount, 1);
   assert.equal(pageCalls, 2);
 
   firstPage.resolve({ checkpoint_rev: 1, generation: 0, items: [], next_cursor: 'p2' });
   secondPage.resolve({ checkpoint_rev: 2, generation: 0, items: [], next_cursor: null });
   await new Promise((r) => setImmediate(r));
+  // The superseded traversal never follows its `p2` cursor.
+  assert.equal(pageCalls, 2);
   // After 404 from readRunContext settled, confirmed missing is true.
   assert.equal(mon.isFinalOutputLoading(successRun), false);
   assert.equal(mon.isFinalOutputMissing(successRun), true);

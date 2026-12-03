@@ -584,7 +584,7 @@
     {/if}
     {#if hideThreads}
       <div class="ai-filter-note muted" data-testid="agents-hide-threads-note">
-        <span>{hiddenThreadCount > 0 ? `${plural(hiddenThreadCount, 'thread')} hidden` : 'Threads hidden'}</span>
+        <span>{hiddenThreadCount > 0 ? `${plural(hiddenThreadCount, 'thread')} hidden` : 'Threads hidden'} · History filtered too</span>
         <button type="button" class="btn small ghost" data-testid="agents-show-threads" onclick={() => agentsInboxState.setHideThreads(false)}>Show</button>
       </div>
     {/if}

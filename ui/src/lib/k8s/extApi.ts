@@ -6,7 +6,7 @@
 import { api } from '../api/client';
 import type {
   K8sFleetTable,
-  K8sMetricsResp,
+  K8sDetailSection,
   K8sResourceDetail,
   K8sResourceKind,
 } from '../api/types';
@@ -21,19 +21,6 @@ function qs(params: Record<string, string | number | boolean | undefined | null>
   }
   const s = u.toString();
   return s ? `?${s}` : '';
-}
-
-export type K8sDetailSection = 'manifest' | 'describe' | 'events';
-
-export interface K8sResourceDetailExt extends K8sResourceDetail {
-  sections?: K8sDetailSection[];
-  events_error?: string;
-  describe_error?: string;
-}
-
-export interface K8sMetricsRespExt extends K8sMetricsResp {
-  status?: 'ok' | 'unsupported' | 'unavailable';
-  error?: string;
 }
 
 export interface K8sFleetSummary {
@@ -63,8 +50,8 @@ export function fetchResourceSections(
   sections: K8sDetailSection[],
   uid?: string,
   signal?: AbortSignal,
-): Promise<K8sResourceDetailExt> {
-  return api.get<K8sResourceDetailExt>(
+): Promise<K8sResourceDetail> {
+  return api.get<K8sResourceDetail>(
     `/k8s/clusters/${enc(clusterId)}/resource${qs({
       kind,
       ns,

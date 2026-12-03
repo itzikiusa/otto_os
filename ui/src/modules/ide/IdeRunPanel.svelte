@@ -138,30 +138,24 @@
     return today ? when.toLocaleTimeString(undefined, { timeStyle: 'short' }) : when.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
   }
 
-  type CompactTestSession = IdeTestSession & {
-    failed_count?: number;
-    passed_count?: number;
-    total_count?: number;
-  };
-
-  function sessionResult(s: CompactTestSession): string {
-    const failed = typeof s.failed_count === 'number' ? s.failed_count : s.tests.filter((t) => t.status === 'failed').length;
-    const total = typeof s.total_count === 'number' ? s.total_count : s.tests.length;
+  function sessionResult(s: IdeTestSession): string {
+    const failed = s.failed_count ?? s.tests.filter((t) => t.status === 'failed').length;
+    const total = s.total_tests ?? s.tests.length;
     return `${failed > 0 ? `${failed} failed` : 'passed'} · ${total} tests`;
   }
 
-  async function selectHistorySession(s: CompactTestSession, parentRunId: string): Promise<void> {
+  async function selectHistorySession(s: IdeTestSession, parentRunId: string): Promise<void> {
     if (allRuns.some((r) => r.id === s.run_id)) {
       selectedRunId = s.run_id;
       historySession = null;
       listMode = 'tests';
       return;
     }
-    if (s.tests.length === 0 && (s.total_count ?? 0) > 0) {
+    if (s.details_omitted || (s.tests.length === 0 && (s.total_tests ?? 0) > 0)) {
       try {
-        const detail = await api.get<{ run?: IdeRunState; session?: IdeTestSession }>(`/ide/runs/${encodeURIComponent(parentRunId)}/history/${encodeURIComponent(s.run_id)}`);
-        if (detail.session?.tests) { historySession = detail.session; listMode = 'tests'; return; }
-        if (detail.run?.tests) { historySession = { ...s, tests: detail.run.tests }; listMode = 'tests'; return; }
+        historySession = await api.get<IdeTestSession>(`/ide/runs/${encodeURIComponent(parentRunId)}/history/${encodeURIComponent(s.run_id)}`);
+        listMode = 'tests';
+        return;
       } catch { /* fall back to summary */ }
     }
     historySession = s;
@@ -172,7 +166,7 @@
     if (!shownRun) return;
     const parentId = shownRun.id;
     const anchor = e.currentTarget as HTMLElement;
-    let sessions: CompactTestSession[];
+    let sessions: IdeTestSession[];
     try {
       sessions = (await api.get<IdeTestHistoryResp>(`/ide/runs/${encodeURIComponent(parentId)}/history`)).sessions;
     } catch (err) {

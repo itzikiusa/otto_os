@@ -98,6 +98,23 @@ fn validate_and_apply_patches(buf: &mut String, edits: &[IdeCollabTextPatch]) ->
     Ok(())
 }
 
+fn validate_edit_payload(req: &IdeCollabEditReq) -> Result<usize> {
+    let bytes = if req.edits.is_empty() {
+        req.content
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("content or edits is required".into()))?
+            .len()
+    } else {
+        req.edits.iter().map(|edit| edit.insert.len()).sum()
+    };
+    if bytes > MAX_SHARED_BUFFER_BYTES {
+        return Err(Error::PayloadTooLarge(
+            "shared buffer exceeds 8 MiB limit".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
 impl CollabHub {
     /// Subscribe to real-time `IdeCollabEvent`s for an invited peer (used by SSE route).
     pub fn subscribe(
@@ -260,11 +277,7 @@ impl CollabHub {
         room_id: &str,
         req: &IdeCollabEditReq,
     ) -> Result<(IdeTargetSpec, User)> {
-        if req.content.len() > MAX_SHARED_BUFFER_BYTES {
-            return Err(Error::PayloadTooLarge(
-                "shared buffer exceeds 8 MiB limit".into(),
-            ));
-        }
+        validate_edit_payload(req)?;
         if req.path.trim().is_empty() {
             return Err(Error::Invalid("buffer path must not be empty".into()));
         }
@@ -379,20 +392,8 @@ impl CollabHub {
         saved_to_target: bool,
         need_content: bool,
     ) -> Result<(u64, Option<String>)> {
+        let edit_event_bytes = validate_edit_payload(req)?;
         let is_incremental = !req.edits.is_empty();
-        if !is_incremental && req.content.len() > MAX_SHARED_BUFFER_BYTES {
-            return Err(Error::PayloadTooLarge(
-                "shared buffer exceeds 8 MiB limit".into(),
-            ));
-        }
-        if is_incremental {
-            let insert_bytes: usize = req.edits.iter().map(|e| e.insert.len()).sum();
-            if insert_bytes > MAX_SHARED_BUFFER_BYTES {
-                return Err(Error::PayloadTooLarge(
-                    "shared buffer exceeds 8 MiB limit".into(),
-                ));
-            }
-        }
         if req.path.trim().is_empty() {
             return Err(Error::Invalid("buffer path must not be empty".into()));
         }
@@ -419,11 +420,6 @@ impl CollabHub {
 
         let next_version =
             Self::check_base_version(room.shared_buffers.get(&req.path), req.base_version)?;
-        let edit_event_bytes = if is_incremental {
-            req.edits.iter().map(|e| e.insert.len()).sum()
-        } else {
-            req.content.len()
-        };
         if room.pinned_event_bytes() + edit_event_bytes > MAX_ROOM_EVENT_BYTES {
             return Err(Error::Conflict(
                 "a collaborator's connection is not keeping up with edits; try again shortly"
@@ -459,13 +455,14 @@ impl CollabHub {
             return Ok((next_version, out_content));
         }
 
+        let content = req.content.as_ref().expect("validated full edit");
         room.buffer_seq = room.buffer_seq.saturating_add(1);
         let touched_seq = room.buffer_seq;
         room.shared_buffers.insert(
             req.path.clone(),
             SharedBufferRecord {
                 buf: IdeSharedBuffer {
-                    content: req.content.clone(),
+                    content: content.clone(),
                     version: next_version,
                 },
                 clean: saved_to_target,
@@ -474,11 +471,11 @@ impl CollabHub {
         );
         room.enforce_buffer_caps(&req.path);
 
-        let sha256 = saved_to_target.then(|| hex::encode(Sha256::digest(req.content.as_bytes())));
+        let sha256 = saved_to_target.then(|| hex::encode(Sha256::digest(content.as_bytes())));
         room.send_event(IdeCollabEvent::BufferUpdated {
             peer_id: req.peer_id.clone(),
             path: req.path.clone(),
-            content: req.content.clone(),
+            content: content.clone(),
             version: next_version,
             saved: saved_to_target,
             sha256,

@@ -28,10 +28,10 @@
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { isAbortError } from '../../lib/api/client';
-  import { fetchResourceSections, type K8sResourceDetailExt } from '../../lib/k8s/extApi';
+  import { fetchResourceSections } from '../../lib/k8s/extApi';
   import { resolveDrawerTab } from '../../lib/k8s/viewState';
   import { k8s, type K8sDrawerTab } from '../../lib/stores/k8s.svelte';
-  import type { K8sContainer, K8sEvent, K8sResourceKind, K8sRow } from '../../lib/api/types';
+  import type { K8sContainer, K8sEvent, K8sResourceDetail, K8sResourceKind, K8sRow } from '../../lib/api/types';
   import type { ActionDef } from './actions';
   import { actionsFor } from './actions';
   import { isPending, pendingActionLabel } from './actionPending.svelte';
@@ -158,7 +158,7 @@
   });
 
   let current: AbortController | null = null;
-  let detail = $state<K8sResourceDetailExt | null>(null);
+  let detail = $state<K8sResourceDetail | null>(null);
   let detailError = $state('');
   let detailLoading = $state(false);
   // Lazy section state: Describe & Events only fetch when their tabs open
@@ -180,7 +180,7 @@
   const containers = $derived<K8sContainer[]>(isPod && detail ? podContainers(detail.manifest) : []);
   const objectUid = $derived((detail?.manifest as { metadata?: { uid?: string } } | null)?.metadata?.uid ?? '');
 
-  function applyLegacySections(d: K8sResourceDetailExt): void {
+  function applyLegacySections(d: K8sResourceDetail): void {
     // Backwards-compatible with older daemons that ignore `?sections=` and return all three.
     if (!d.sections) {
       describeText = d.describe ?? '';

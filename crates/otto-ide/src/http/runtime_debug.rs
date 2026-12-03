@@ -291,8 +291,18 @@ pub(super) async fn get_run(
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct StreamDeltaQuery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_delta_flag")]
     pub deltas: bool,
+}
+
+fn deserialize_delta_flag<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<bool, D::Error> {
+    match String::deserialize(de)?.as_str() {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        _ => Err(serde::de::Error::custom("expected 1, 0, true or false")),
+    }
 }
 
 pub(super) async fn stream_run_events(
@@ -698,4 +708,30 @@ pub(super) async fn debug_processes(
     super::require_root_user(&user)?;
     let processes = crate::dap::processes::list_own_processes().await?;
     Ok(Json(IdeProcessListResp { processes }))
+}
+
+#[cfg(test)]
+mod stream_delta_query_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_boolean_and_numeric_query_values() {
+        for (suffix, expected) in [
+            ("", false),
+            ("?deltas=0", false),
+            ("?deltas=false", false),
+            ("?deltas=1", true),
+            ("?deltas=true", true),
+        ] {
+            let uri = format!("/events{suffix}").parse().unwrap();
+            assert_eq!(
+                Query::<StreamDeltaQuery>::try_from_uri(&uri)
+                    .unwrap()
+                    .deltas,
+                expected
+            );
+        }
+        let uri = "/events?deltas=2".parse().unwrap();
+        assert!(Query::<StreamDeltaQuery>::try_from_uri(&uri).is_err());
+    }
 }

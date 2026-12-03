@@ -689,7 +689,7 @@ pub async fn progressive_log(
 
 /// Rolling tail byte budget retained in memory when streaming a stage log.
 pub const STAGE_LOG_KEEP_BYTES: usize = 512 * 1024;
-/// Hard byte budget read from Jenkins per stage-log request.
+/// Hard byte budget for newly appended content on a stage-log follow.
 pub const STAGE_LOG_MAX_READ_BYTES: usize = 8 * 1024 * 1024;
 /// Per-request time budget for a stage-log read.
 pub const STAGE_LOG_TIMEOUT: Duration = Duration::from_secs(10);

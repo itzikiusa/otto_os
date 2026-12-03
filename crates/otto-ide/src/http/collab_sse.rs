@@ -355,10 +355,13 @@ pub(super) async fn collab_guest_edit(
             .apply_edit_for_save(&room_id, &req, false, need_save_content)?;
 
     if let Some(resolved) = resolved_for_save {
-        let to_write = assembled_content.as_deref().unwrap_or(&req.content);
+        let to_write = assembled_content
+            .as_deref()
+            .or(req.content.as_deref())
+            .ok_or_else(|| Error::Invalid("content or edits is required".into()));
         ctx.ide()
             .targets
-            .write_file(&resolved, &req.path, to_write, None, false)
+            .write_file(&resolved, &req.path, to_write?, None, false)
             .await?;
         ctx.ide()
             .collab

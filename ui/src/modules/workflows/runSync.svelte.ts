@@ -20,7 +20,7 @@ import { toasts } from '../../lib/toast.svelte';
 import { toastError } from '../../lib/toastError';
 import type { ProductPublicationPreview } from '../product/types';
 import { runContextPath } from './runContext';
-import { checkpointStamp, mergeCheckpointDetails, mergeIncrementalCheckpointList, needsCheckpointDetail, needsCheckpointRefresh, pageSinceCursor, type EnrichedCheckpointPage, type CheckpointStamp } from './runCheckpoints';
+import { checkpointStamp, mergeCheckpointDetails, needsCheckpointDetail, needsCheckpointRefresh, type CheckpointStamp } from './runCheckpoints';
 import { applyLiveNode, mergeRunProgress } from './runProgress';
 
 // ── final-output panel ──────────────────────────────────────────────────
@@ -87,8 +87,6 @@ export class RunSync {
   private cpHydrating = false;
   private cpLoadSeq = 0;
   private cpLoadingKey = '';
-  private cpAc: AbortController | null = null;
-  private cpSinceCursor: string | null = null;
 
   // ── live run sync ──────────────────────────────────────────────────────────
   // ONE path keeps the viewed run live, whatever started it. Updates are
@@ -158,8 +156,6 @@ export class RunSync {
   track(): void {
     $effect(() => () => {
       this.destroyed = true;
-      this.cpAc?.abort();
-      this.cpAc = null;
     });
 
     $effect(() => {
@@ -254,9 +250,6 @@ export class RunSync {
 
   private resetCheckpoints(): void {
     this.cpLoadSeq++;
-    this.cpAc?.abort();
-    this.cpAc = null;
-    this.cpSinceCursor = null;
     this.cpStamp = null;
     this.cpObservedGen = null;
     this.cpCache.clear();
@@ -276,9 +269,7 @@ export class RunSync {
     if (this.cpObservedGen !== genKey) {
       const prevRunId = this.cpObservedGen?.split(':')[0] ?? null;
       this.cpObservedGen = genKey;
-      this.cpAc?.abort();
-      this.cpAc = null;
-      this.cpSinceCursor = null;
+      this.cpLoadSeq++; // drop any traversal/hydration of the previous generation
       this.cpCache.clear();
       this.cpPendingDetails.clear();
       this.cpHydrating = false;
@@ -309,42 +300,29 @@ export class RunSync {
     const key = `${stamp.runId}:${stamp.generation}:${stamp.rev}`;
     if (this.cpLoadingKey === key) return;
     this.cpLoadingKey = key;
-    this.cpAc?.abort();
-    const ac = new AbortController();
-    this.cpAc = ac;
+    // A newer load (or a reset) bumps cpLoadSeq: this traversal then stops.
     const seq = ++this.cpLoadSeq;
-    const startCursor = sameRun && !genChanged ? (this.cpSinceCursor ?? undefined) : undefined;
-    const readPage = workflowCheckpointPage as (id: string, c?: string, signal?: AbortSignal) => Promise<EnrichedCheckpointPage>;
+    const stale = () => this.destroyed || seq !== this.cpLoadSeq || this.run?.id !== cur.id;
     void (async () => {
       try {
         const all: WorkflowCheckpoint[] = [];
-        let cursor: string | undefined = startCursor;
+        let cursor: string | undefined;
         let pageRev = stamp.rev;
         let pageGen = stamp.generation;
-        let sawIncremental = false;
-        let nextSince: string | null = null;
         do {
-          if (this.destroyed || ac.signal.aborted || seq !== this.cpLoadSeq || this.run?.id !== cur.id) return;
-          const page = await readPage(cur.id, cursor, ac.signal);
-          if (this.destroyed || ac.signal.aborted || seq !== this.cpLoadSeq || this.run?.id !== cur.id) return;
+          if (stale()) return;
+          const page = await workflowCheckpointPage(cur.id, cursor);
+          if (stale()) return;
           if (typeof page.checkpoint_rev === 'number') pageRev = page.checkpoint_rev;
           if (typeof page.generation === 'number') pageGen = page.generation;
-          if (page.incremental || startCursor !== undefined) sawIncremental = true;
-          const sc = pageSinceCursor(page);
-          if (sc) nextSince = sc;
           all.push(...page.items);
           cursor = page.next_cursor ?? undefined;
         } while (cursor);
         if (pageGen !== stamp.generation) {
           this.cpCache.clear();
           this.cpPendingDetails.clear();
-          this.cpSinceCursor = null;
-          sawIncremental = false;
         }
-        const { merged, toFetch } =
-          sawIncremental && !genChanged && this.checkpoints.length > 0
-            ? mergeIncrementalCheckpointList(this.checkpoints, all, this.cpCache)
-            : mergeCheckpointDetails(all, this.cpCache);
+        const { merged, toFetch } = mergeCheckpointDetails(all, this.cpCache);
         for (const cp of merged) {
           if (cp.output != null) {
             this.cpCache.set(cp.node_id, cp);
@@ -354,14 +332,12 @@ export class RunSync {
         const finalStamp: CheckpointStamp = { runId: cur.id, rev: pageRev, generation: pageGen };
         this.cpStamp = finalStamp;
         this.cpObservedGen = `${cur.id}:${pageGen}`;
-        if (nextSince) this.cpSinceCursor = nextSince;
         this.checkpoints = merged;
-        if (toFetch.length > 0) await this.hydrateCheckpointDetails(cur.id, finalStamp, merged, toFetch, seq, ac.signal);
+        if (toFetch.length > 0) await this.hydrateCheckpointDetails(cur.id, finalStamp, merged, toFetch, seq);
       } catch {
         /* transient read or aborted traversal — next progress tick retries if still needed */
       } finally {
         if (this.cpLoadingKey === key) this.cpLoadingKey = '';
-        if (this.cpAc === ac) this.cpAc = null;
       }
     })();
   }
@@ -383,7 +359,6 @@ export class RunSync {
     base: WorkflowCheckpoint[],
     toFetch: WorkflowCheckpoint[],
     seq = ++this.cpLoadSeq,
-    signal?: AbortSignal,
   ): Promise<void> {
     this.cpHydrating = true;
     const updated = base.slice();
@@ -392,15 +367,14 @@ export class RunSync {
     let changed = false;
     let cursor = 0;
     const CONCURRENCY = 4;
-    const readDetail = workflowCheckpointDetail as (rId: string, nId: string, sig?: AbortSignal) => ReturnType<typeof workflowCheckpointDetail>;
-    const isStale = () => this.destroyed || !!signal?.aborted || seq !== this.cpLoadSeq || this.run?.id !== runId;
+    const isStale = () => this.destroyed || seq !== this.cpLoadSeq || this.run?.id !== runId;
     const worker = async (): Promise<void> => {
       while (!isStale()) {
         const i = cursor++;
         if (i >= toFetch.length) return;
         const target = toFetch[i];
         try {
-          const detail = (await readDetail(runId, target.node_id, signal)).body;
+          const detail = (await workflowCheckpointDetail(runId, target.node_id)).body;
           if (isStale()) return;
           this.cpCache.set(detail.node_id, detail);
           this.cpPendingDetails.delete(detail.node_id);

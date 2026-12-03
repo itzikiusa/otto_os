@@ -287,6 +287,22 @@ async fn inspect_container(
     .await
 }
 
+/// A supplied-but-blank reveal key is a client bug, not "reveal everything":
+/// only an absent key means reveal-all (backwards-compatible body-less call).
+fn parse_reveal_key(key: Option<String>) -> Result<Option<String>> {
+    match key {
+        None => Ok(None),
+        Some(k) => {
+            let k = k.trim();
+            if k.is_empty() {
+                Err(Error::Invalid("secret key cannot be blank".into()))
+            } else {
+                Ok(Some(k.to_string()))
+            }
+        }
+    }
+}
+
 async fn reveal_container_secrets(
     State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
@@ -299,10 +315,7 @@ async fn reveal_container_secrets(
         )
         .into());
     }
-    let key = body
-        .and_then(|Json(req)| req.key)
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty());
+    let key = parse_reveal_key(body.and_then(|Json(req)| req.key))?;
     with_client(&ctx, |c| async move {
         match key {
             Some(ref k) => {
@@ -693,4 +706,31 @@ async fn system_prune(
 ) -> ApiResult<Json<SystemPruneResp>> {
     let req = body.map(|Json(r)| r).unwrap_or_default();
     with_client(&ctx, |c| async move { c.system_prune(&req).await }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_reveal_key;
+
+    #[test]
+    fn reveal_key_absent_means_reveal_all() {
+        assert!(matches!(parse_reveal_key(None), Ok(None)));
+    }
+
+    #[test]
+    fn reveal_key_blank_is_rejected() {
+        assert!(parse_reveal_key(Some(String::new())).is_err());
+        assert!(parse_reveal_key(Some("   ".into())).is_err());
+    }
+
+    #[test]
+    fn reveal_key_is_trimmed() {
+        assert_eq!(
+            parse_reveal_key(Some(" DB_PASS ".into()))
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("DB_PASS")
+        );
+    }
 }

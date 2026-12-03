@@ -299,11 +299,12 @@ pub(crate) async fn pr_diff_ttl_for(
     remote: &crate::providers::RemoteRef,
     number: u64,
     rev: &str,
+    key: &str,
 ) -> Duration {
     if rev.trim().is_empty() {
         return PR_DIFF_TTL;
     }
-    let key = format!("{}/{}\0{number}\0{rev}", remote.owner, remote.repo);
+    let key = key.to_owned();
     if let Some((at, ttl)) = ttl_memo()
         .lock()
         .unwrap_or_else(|p| p.into_inner())

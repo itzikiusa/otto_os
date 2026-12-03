@@ -114,3 +114,13 @@ test('formatForDiff and summarizeResponseDelta preserve distinct 64-bit JSON IDs
   assert.ok(fmt.text.includes('9007199254740993'));
   assert.ok(fmt.text.includes('1.10'));
 });
+
+
+test('formatForDiff treats semantically equal JSON strings and duplicate keys as equal', () => {
+  const snap = (body: string) => ({ status: 200, status_text: 'OK', duration_ms: 1, size_bytes: body.length, content_type: 'application/json', body, label: 'x', capturedAt: 0 });
+  // Escaped vs literal characters in values and keys.
+  assert.equal(summarizeResponseDelta(snap('{"n":"\\u0041\\/b","\\u006b":1}'), snap('{"k":1,"n":"A/b"}')).identical, true);
+  // A duplicate key keeps its last value, as JSON.parse does.
+  assert.equal(summarizeResponseDelta(snap('{"a":1,"a":2}'), snap('{"a":2}')).identical, true);
+  assert.equal(summarizeResponseDelta(snap('{"a":1,"a":2}'), snap('{"a":1}')).identical, false);
+});

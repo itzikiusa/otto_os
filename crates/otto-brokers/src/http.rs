@@ -597,7 +597,7 @@ async fn schema_subjects(
     Query(q): Query<SchemaSubjectsQuery>,
 ) -> ApiResult<Response> {
     authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
-    if q.offset.is_some() || q.limit.is_some() || q.summary {
+    if q.offset.is_some() || q.limit.is_some() || q.q.is_some() || q.summary {
         let page = ctx
             .brokers()
             .schema_subjects_page(

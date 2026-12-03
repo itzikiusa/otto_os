@@ -464,6 +464,69 @@ impl SchemaRegistry {
         Ok(names)
     }
 
+    async fn fetch_latest_subjects(
+        &self,
+        names: Vec<String>,
+        summary_only: bool,
+    ) -> Vec<SchemaSubject> {
+        use futures_util::stream::{self, StreamExt};
+        #[derive(serde::Deserialize)]
+        struct Version {
+            subject: String,
+            version: i32,
+            id: i32,
+            schema: String,
+            #[serde(rename = "schemaType")]
+            schema_type: Option<String>,
+        }
+
+        stream::iter(names)
+            .map(|subject| async move {
+                let url = format!(
+                    "{}/subjects/{}/versions/latest",
+                    self.base,
+                    urlenc(&subject)
+                );
+                let resp = self.get(url).send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let v = resp.json::<Version>().await.ok()?;
+                let schema_type = v.schema_type.unwrap_or_else(|| "AVRO".into());
+                if self.subject_meta_cache.len() >= MAX_CACHED_SUBJECT_SUMMARIES
+                    && !self.subject_meta_cache.contains_key(&v.subject)
+                {
+                    self.subject_meta_cache.clear();
+                }
+                self.subject_meta_cache.insert(
+                    v.subject.clone(),
+                    (
+                        std::time::Instant::now(),
+                        SubjectSummaryMeta {
+                            version: v.version,
+                            id: v.id,
+                            schema_type: schema_type.clone(),
+                        },
+                    ),
+                );
+                Some(SchemaSubject {
+                    subject: v.subject,
+                    version: v.version,
+                    id: v.id,
+                    schema_type,
+                    schema: if summary_only {
+                        String::new()
+                    } else {
+                        v.schema
+                    },
+                })
+            })
+            .buffer_unordered(SUBJECTS_CONCURRENCY)
+            .filter_map(|s| async move { s })
+            .collect()
+            .await
+    }
+
     /// Page subject summaries (or full subjects when `summary_only` is false).
     /// Fetches `/subjects/{s}/versions/latest` ONLY for subjects in the requested
     /// page that are not already cached, and omits `schema` bodies in summary
@@ -475,41 +538,48 @@ impl SchemaRegistry {
         query: Option<&str>,
         summary_only: bool,
     ) -> Result<SchemaSubjectsPage> {
-        use futures_util::stream::{self, StreamExt};
         let names = self.subject_names().await?;
         let q = query
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase);
-        let matched: Vec<String> = match q {
-            None => names,
-            Some(ref needle) => names
-                .into_iter()
-                .filter(|name| {
-                    if name.to_lowercase().contains(needle) {
-                        return true;
+        let matched: Vec<String> = if let Some(needle) = q {
+            let mut matched = std::collections::HashSet::new();
+            let mut misses = Vec::new();
+            for name in &names {
+                if name.to_lowercase().contains(&needle) {
+                    matched.insert(name.clone());
+                } else if let Some(meta) = self
+                    .subject_meta_cache
+                    .get(name)
+                    .filter(|meta| meta.0.elapsed() < SUBJECTS_TTL)
+                {
+                    if meta.1.schema_type.to_lowercase().contains(&needle) {
+                        matched.insert(name.clone());
                     }
-                    self.subject_meta_cache
-                        .get(name)
-                        .is_some_and(|e| e.1.schema_type.to_lowercase().contains(needle))
-                })
-                .collect(),
+                } else {
+                    misses.push(name.clone());
+                }
+            }
+            // Use the returned summaries for this request even when the bounded
+            // shared cache evicts entries during a large scan.
+            for subject in self.fetch_latest_subjects(misses, true).await {
+                if subject.schema_type.to_lowercase().contains(&needle) {
+                    matched.insert(subject.subject);
+                }
+            }
+            names
+                .into_iter()
+                .filter(|name| matched.contains(name))
+                .collect()
+        } else {
+            names
         };
         let total = matched.len();
         let limit = limit.clamp(1, 200);
         let start = offset.min(total);
         let end = start.saturating_add(limit).min(total);
         let page_names = &matched[start..end];
-
-        #[derive(serde::Deserialize)]
-        struct Version {
-            subject: String,
-            version: i32,
-            id: i32,
-            schema: String,
-            #[serde(rename = "schemaType")]
-            schema_type: Option<String>,
-        }
 
         let mut resolved: std::collections::HashMap<String, SchemaSubject> =
             std::collections::HashMap::with_capacity(page_names.len());
@@ -536,51 +606,7 @@ impl SchemaRegistry {
         }
 
         if !misses.is_empty() {
-            let fetched: Vec<SchemaSubject> = stream::iter(misses)
-                .map(|subject| async move {
-                    let url = format!(
-                        "{}/subjects/{}/versions/latest",
-                        self.base,
-                        urlenc(&subject)
-                    );
-                    let resp = self.get(url).send().await.ok()?;
-                    if !resp.status().is_success() {
-                        return None;
-                    }
-                    let v = resp.json::<Version>().await.ok()?;
-                    let schema_type = v.schema_type.unwrap_or_else(|| "AVRO".into());
-                    if self.subject_meta_cache.len() >= MAX_CACHED_SUBJECT_SUMMARIES
-                        && !self.subject_meta_cache.contains_key(&v.subject)
-                    {
-                        self.subject_meta_cache.clear();
-                    }
-                    self.subject_meta_cache.insert(
-                        v.subject.clone(),
-                        (
-                            std::time::Instant::now(),
-                            SubjectSummaryMeta {
-                                version: v.version,
-                                id: v.id,
-                                schema_type: schema_type.clone(),
-                            },
-                        ),
-                    );
-                    Some(SchemaSubject {
-                        subject: v.subject,
-                        version: v.version,
-                        id: v.id,
-                        schema_type,
-                        schema: if summary_only {
-                            String::new()
-                        } else {
-                            v.schema
-                        },
-                    })
-                })
-                .buffer_unordered(SUBJECTS_CONCURRENCY)
-                .filter_map(|s| async move { s })
-                .collect()
-                .await;
+            let fetched = self.fetch_latest_subjects(misses, summary_only).await;
             for item in fetched {
                 resolved.insert(item.subject.clone(), item);
             }

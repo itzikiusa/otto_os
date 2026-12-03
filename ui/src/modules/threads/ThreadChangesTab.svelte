@@ -3,7 +3,8 @@
   // upstream — the local commits a Create PR would send (T3 0.1.6 "review
   // local commits in the Diff pane"): all of them as one range, or one commit.
   import { focusRow, focusSettled } from './changesFocus';
-  import { buildSplitRows, indexNotesByLine, kindLabel, kindTone, notesForLine } from './changesHelpers';
+  import { tick } from 'svelte';
+  import { indexNotesByLine, kindLabel, kindTone, notesForLine, windowHunks } from './changesHelpers';
   import { api, isAbortError } from '../../lib/api/client';
   import { copyWithToast } from '../../lib/clipboard';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -50,6 +51,8 @@
   }
 
   const MAX_COMMITS = 50;
+  /** Diff lines rendered (and highlighted) per step of a long file. */
+  const LINE_STEP = 1000;
 
   let status = $state.raw<RepoStatusResp | null>(null);
   let summaryByPath = $state.raw<Record<string, { added: number; deleted: number }>>({});
@@ -75,6 +78,9 @@
   let diffMode = $state<'unified' | 'split'>('unified');
   let diffPaneEl = $state<HTMLDivElement | null>(null);
   let hunkCursor = $state(0);
+  /** `target\0path` whose per-file cap (`too_large`) the person lifted with "Load full". */
+  let fullFor = $state<string | null>(null);
+  let lineBudget = $state(LINE_STEP);
   let hlReady = $state(false);
   $effect(() => { void ensureHljs().then(() => (hlReady = true)); });
 
@@ -116,7 +122,9 @@
     const total = activeFileDiff?.hunks.length ?? 0;
     if (total === 0) return;
     hunkCursor = (hunkCursor + delta + total) % total;
-    diffPaneEl?.querySelector<HTMLElement>(`[data-hunk-idx="${hunkCursor}"]`)?.scrollIntoView({ block: 'start' });
+    const idx = hunkCursor;
+    if (idx >= shownDiff.shown.length) lineBudget = activeFileDiff!.hunks.slice(0, idx + 1).reduce((n, h) => n + h.lines.length, 0);
+    void tick().then(() => diffPaneEl?.querySelector<HTMLElement>(`[data-hunk-idx="${idx}"]`)?.scrollIntoView({ block: 'start' }));
   }
   async function stageFile(path: string): Promise<void> {
     if (!repo) return;
@@ -275,7 +283,9 @@
     const path = selectedPath;
     const target = diffTarget;
     const oldPath = selectedRow?.oldPath ?? null;
+    const full = fullFor === `${target}\0${path}`;
     hunkCursor = 0;
+    lineBudget = LINE_STEP;
     if (!repoId || !path || !target) {
       diffResp = null;
       diffError = null;
@@ -288,7 +298,7 @@
     diffError = null;
     const q = `target=${encodeURIComponent(target)}&path=${encodeURIComponent(path)}${
       oldPath && oldPath !== path && target !== 'working' ? `&old_path=${encodeURIComponent(oldPath)}` : ''
-    }`;
+    }${full ? '&full=true' : ''}`;
     void api
       .get<DiffResp>(`/repos/${repoId}/diff?${q}`, ctl.signal)
       .then((res) => {
@@ -307,6 +317,7 @@
 
   const activeFileDiff = $derived(diffResp?.files[0] ?? null);
   const activeLang = $derived(hlReady && activeFileDiff ? langFromPath(activeFileDiff.path) : null);
+  const shownDiff = $derived(activeFileDiff ? windowHunks(activeFileDiff.hunks, lineBudget, diffMode === 'split') : { shown: [], hidden: 0 });
 
   const notes = $derived(reviewNotes.for(threadId));
   const fileNotes = $derived(repo && activeFileDiff ? notes.filter((n) => n.repoId === repo.id && n.target === (diffTarget ?? 'working') && n.path === activeFileDiff.path) : []);
@@ -653,9 +664,15 @@
             onretry={() => diffRetry++}
           >
             {#snippet emptyView()}
-              <p class="tch-diff-empty">
-                {activeFileDiff?.is_binary ? 'Binary file changed.' : 'Select a changed file to inspect its hunks.'}
-              </p>
+              {#if activeFileDiff?.too_large}
+                <p class="tch-diff-empty">Too large to show.
+                  <button type="button" class="btn small" data-testid="diff-load-full" onclick={() => (fullFor = `${diffTarget}\0${selectedPath}`)}>Load full</button>
+                </p>
+              {:else}
+                <p class="tch-diff-empty">
+                  {activeFileDiff?.is_binary ? 'Binary file changed.' : 'Select a changed file to inspect its hunks.'}
+                </p>
+              {/if}
             {/snippet}
 
             {#if activeFileDiff}
@@ -673,12 +690,12 @@
                 {/if}
               </div>
               <div class="tch-hunks mono hljs" dir="ltr">
-                {#each activeFileDiff.hunks as hunk, hIdx (hIdx)}
+                {#each shownDiff.shown as { hunk, hIdx, lines, split } (hIdx)}
                   <div class="tch-hunk-head" data-hunk-idx={hIdx}><span>{hunk.header}</span>
                     {#if oncontext && threadId}<button type="button" class="btn small ghost" data-testid="diff-hunk-context-{hIdx}" onclick={() => addDiff({ hunk: hIdx })}>Add hunk to chat</button>{/if}
                   </div>
-                  {#if diffMode === 'unified'}
-                    {#each hunk.lines as ln, lIdx (lIdx)}
+                  {#if !split}
+                    {#each lines as ln, lIdx (lIdx)}
                       <div class="tch-line {ln.origin}" class:picked={picked(hIdx, lIdx)}>
                         <span class="tch-ln">{ln.old_line ?? ''}</span>
                         {#if oncontext && threadId}
@@ -691,7 +708,7 @@
                       {#if editorAt(hIdx, lIdx)}<DiffNoteEditor where={pendingWhere} initial={pendingKey ? (noteDrafts.get(pendingKey) ?? '') : ''} onchange={(v) => { if (pendingKey) noteDrafts.set(pendingKey, v); }} onsave={saveNote} oncancel={cancelNote} onplain={oncontext ? plainLines : undefined} />{/if}
                     {/each}
                   {:else}
-                    {#each buildSplitRows(hunk.lines) as pair, pIdx (pIdx)}
+                    {#each split as pair, pIdx (pIdx)}
                       {@const endIdx = pair.right ? pair.rightIdx : pair.leftIdx}
                       <div class="tch-split-row" class:picked={(pair.leftIdx >= 0 && picked(hIdx, pair.leftIdx)) || (pair.rightIdx >= 0 && picked(hIdx, pair.rightIdx))}>
                         <div class="tch-half {pair.left?.origin ?? 'empty'}">
@@ -713,6 +730,11 @@
                   {/if}
                 {/each}
               </div>
+              {#if shownDiff.hidden > 0}
+                <p class="tch-diff-empty">
+                  <button type="button" class="btn small" data-testid="diff-show-more" onclick={() => (lineBudget += LINE_STEP)}>Show {Math.min(LINE_STEP, shownDiff.hidden)} more of {plural(shownDiff.hidden, 'hidden line')}</button>
+                </p>
+              {/if}
             {/if}
           </LoadState>
         </div>

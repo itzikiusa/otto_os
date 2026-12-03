@@ -284,57 +284,65 @@ impl DockerClient {
         let mut last_status = "Pulled".to_string();
         let mut cancelled = false;
 
-        let res = self
-            .stream_ndjson(Method::POST, &path, false, PULL_TIMEOUT, |line| {
-                if tx.is_closed() {
-                    cancelled = true;
-                    return Err(Error::Upstream("image pull cancelled".into()));
+        // Race the WHOLE upstream request (admission wait + connect + body read)
+        // against the receiver going away: a cancelled pull must release the
+        // admission permit and the Docker connection immediately, not at the
+        // next progress line (a stalled registry can sit silent for minutes).
+        let pull = self.stream_ndjson(Method::POST, &path, false, PULL_TIMEOUT, |line| {
+            if tx.is_closed() {
+                cancelled = true;
+                return Err(Error::Upstream("image pull cancelled".into()));
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(line) {
+                if let Some(err) = val.get("error").and_then(|e| e.as_str()) {
+                    return Err(Error::Upstream(format!("image pull failed: {err}")));
                 }
-                if let Ok(val) = serde_json::from_str::<Value>(line) {
-                    if let Some(err) = val.get("error").and_then(|e| e.as_str()) {
-                        return Err(Error::Upstream(format!("image pull failed: {err}")));
+                if let Some(status) = val.get("status").and_then(|s| s.as_str()) {
+                    last_status = status.to_string();
+                    if let Some(d) = status.strip_prefix("Digest: ") {
+                        digest = Some(d.trim().to_string());
                     }
-                    if let Some(status) = val.get("status").and_then(|s| s.as_str()) {
-                        last_status = status.to_string();
-                        if let Some(d) = status.strip_prefix("Digest: ") {
-                            digest = Some(d.trim().to_string());
-                        }
-                        let id = val.get("id").and_then(|s| s.as_str()).map(str::to_string);
-                        let progress = val
-                            .get("progress")
-                            .and_then(|s| s.as_str())
-                            .map(str::to_string);
-                        let current = val
-                            .pointer("/progressDetail/current")
-                            .and_then(|n| n.as_u64());
-                        let total = val
-                            .pointer("/progressDetail/total")
-                            .and_then(|n| n.as_u64());
-                        let ev = PullProgressEvent {
-                            phase: "progress".into(),
-                            reference: reference.clone(),
-                            id,
-                            status: status.to_string(),
-                            progress,
-                            current,
-                            total,
-                            digest: digest.clone(),
-                            error: None,
-                        };
-                        match tx.try_send(ev) {
-                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                cancelled = true;
-                                return Err(Error::Upstream("image pull cancelled".into()));
-                            }
+                    let id = val.get("id").and_then(|s| s.as_str()).map(str::to_string);
+                    let progress = val
+                        .get("progress")
+                        .and_then(|s| s.as_str())
+                        .map(str::to_string);
+                    let current = val
+                        .pointer("/progressDetail/current")
+                        .and_then(|n| n.as_u64());
+                    let total = val
+                        .pointer("/progressDetail/total")
+                        .and_then(|n| n.as_u64());
+                    let ev = PullProgressEvent {
+                        phase: "progress".into(),
+                        reference: reference.clone(),
+                        id,
+                        status: status.to_string(),
+                        progress,
+                        current,
+                        total,
+                        digest: digest.clone(),
+                        error: None,
+                    };
+                    match tx.try_send(ev) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            cancelled = true;
+                            return Err(Error::Upstream("image pull cancelled".into()));
                         }
                     }
                 }
-                Ok(())
-            })
-            .await;
-
+            }
+            Ok(())
+        });
+        let res = tokio::select! {
+            r = pull => Some(r),
+            () = tx.closed() => None,
+        };
         invalidate_info_cache(&self.socket_path);
+        let Some(res) = res else {
+            return;
+        };
         if cancelled {
             return;
         }

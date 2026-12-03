@@ -11,7 +11,7 @@ use dashmap::DashMap;
 use otto_core::{Id, Result};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a computed lag (or "unknown") is served before recomputing.
@@ -47,7 +47,7 @@ pub(crate) struct GroupLagCache {
     /// Per-cluster discovered group catalog so lag-completion polls don't
     /// re-run `fetch_group_list` or re-serialize unchanged metadata.
     catalogs: DashMap<Id, CachedCatalog>,
-    seq: AtomicU64,
+    seq: Mutex<u64>,
     catalog_gen: AtomicU64,
 }
 
@@ -72,8 +72,9 @@ impl GroupLagCache {
     }
 
     fn record_entry(&self, id: &Id, group: String, now: Instant, lag: Option<i64>) {
-        let s = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        self.entries.insert((id.clone(), group), (now, lag, s));
+        let mut seq = self.seq.lock().unwrap_or_else(|p| p.into_inner());
+        *seq += 1;
+        self.entries.insert((id.clone(), group), (now, lag, *seq));
     }
 
     /// Store a freshly discovered group catalog and return its new generation.
@@ -102,7 +103,7 @@ impl GroupLagCache {
     }
 
     pub(crate) fn current_seq(&self) -> u64 {
-        self.seq.load(Ordering::Relaxed)
+        *self.seq.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Incremental lag updates landed since `since_seq` for `id`, reusing the
@@ -134,23 +135,26 @@ impl GroupLagCache {
                 deltas: Vec::new(),
             };
         }
+        // Take the high-water mark before reading entries. Concurrent writes
+        // beyond it will be returned on the next page, even if we see some now.
+        let through = self.current_seq();
         let now = Instant::now();
         let running = self.running.contains_key(id);
         let mut deltas = Vec::new();
         let mut any_pending = false;
-        let mut max_seq = since_seq;
         for g in cat.groups.iter().filter(|g| has_consumer_offsets(g)) {
             let key = (id.clone(), g.group_id.clone());
             if let Some(e) = self.entries.get(&key) {
                 let (at, val, eseq) = (e.0, e.1, e.2);
                 if now.saturating_duration_since(at) < LAG_TTL {
-                    if eseq > since_seq {
+                    if eseq > through {
+                        any_pending = true;
+                    } else if eseq > since_seq {
                         deltas.push(GroupLagDelta {
                             group_id: g.group_id.clone(),
                             total_lag: val,
                             lag_pending: false,
                         });
-                        max_seq = max_seq.max(eseq);
                     }
                     continue;
                 }
@@ -161,7 +165,7 @@ impl GroupLagCache {
         }
         GroupLagDeltasResp {
             generation: cat.generation,
-            seq: max_seq.max(self.current_seq()),
+            seq: since_seq.max(through),
             lag_pending: any_pending,
             resync: false,
             deltas,

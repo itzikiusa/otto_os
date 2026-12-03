@@ -167,6 +167,8 @@ export interface ComposeStackSummary {
 export interface ContainersListResp {
   containers: ContainerSummary[];
   stacks: ComposeStackSummary[];
+  /** The inventory exceeded the response cap; only the leading entries are listed. */
+  truncated?: boolean;
 }
 
 /** One environment variable on a container detail view. */
@@ -292,6 +294,10 @@ export interface ContainerLogsResp {
   container_id: string;
   lines: ContainerLogLine[];
   truncated: boolean;
+  /** Unix-second Follow cursor at the end of a completed response. */
+  next_since?: number | null;
+  /** The read ceiling hit before EOF: don't advance the Follow cursor blindly. */
+  boundary_unknown?: boolean;
 }
 
 /** `GET /containers/{id}/stats` one-shot snapshot response. */
@@ -328,11 +334,15 @@ export interface ImageSummary {
   containers: number;
   dangling: boolean;
   in_use: boolean;
+  /** Container usage unresolved: `in_use: false` doesn't guarantee unused. */
+  usage_unknown?: boolean;
 }
 
 /** `GET /containers/images` response. */
 export interface ImagesListResp {
   images: ImageSummary[];
+  /** Container usage could not be resolved during this refresh. */
+  usage_unknown?: boolean;
 }
 
 /** `GET /containers/images/{id}` response: what a local image declares (never its env). */
@@ -367,6 +377,8 @@ export interface VolumeSummary {
   size_bytes?: number | null;
   ref_count?: number | null;
   in_use: boolean;
+  /** Mount references unresolved: unused status is uncertain. */
+  usage_unknown?: boolean;
 }
 
 /** `GET /containers/volumes` response. */
@@ -423,4 +435,25 @@ export interface SystemPruneResp {
   networks_deleted: string[];
   volumes_deleted: string[];
   space_reclaimed_bytes: number;
+  /** Phases that failed while others succeeded (omitted when none). */
+  errors?: PrunePhaseError[];
+}
+
+/** One failed phase of `POST /containers/system/prune`. */
+export interface PrunePhaseError {
+  phase: string;
+  error: string;
+}
+
+/** One NDJSON line of `POST /containers/images/pull/stream`. */
+export interface PullStreamEvent {
+  phase: 'progress' | 'done' | 'error' | string;
+  reference: string;
+  id?: string | null;
+  status: string;
+  progress?: string | null;
+  current?: number | null;
+  total?: number | null;
+  digest?: string | null;
+  error?: string | null;
 }

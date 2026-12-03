@@ -644,3 +644,51 @@ async fn postgres_numeric_float_and_bit_render_as_postgres_prints_them() {
         ]
     );
 }
+
+#[derive(Clone, Default)]
+struct BigExportBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for BigExportBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streaming exports must carry a 2 MiB cell whole (the interactive grid clips
+/// at `MAX_CELL_CHARS`; an export that did the same reported success on
+/// truncated data).
+#[tokio::test]
+#[ignore = "requires an isolated SQL fixture (OTTO_DBV_E2E)"]
+async fn postgres_streaming_export_does_not_truncate_2_mib_cells() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    use otto_dbviewer::export::ExportFormat;
+    let driver = PostgresDriver::default();
+    let buffer = BigExportBuffer::default();
+    driver
+        .export_to_writer(
+            &cfg(),
+            "SELECT repeat('a', 2097152) AS big_text, decode(repeat('ab', 2097152), 'hex') AS big_blob",
+            None,
+            ExportFormat::CsvWithNames,
+            None,
+            otto_dbviewer::export::ExportWriter::Direct(Box::new(buffer.clone())),
+        )
+        .await
+        .unwrap();
+    let out = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    let body = out.lines().nth(1).expect("CSV data row");
+    let (text, blob) = body.split_once(',').expect("two CSV columns");
+    assert_eq!(text, "a".repeat(2_097_152));
+    use base64::Engine as _;
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(blob)
+            .unwrap(),
+        vec![0xab; 2_097_152],
+    );
+}

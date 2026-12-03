@@ -9,7 +9,7 @@
   import { ui } from '../../../lib/stores/ui.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
-  import type { JenkinsStatusExt } from './jenkinsExtApi';
+  import type { JenkinsStatusExt } from '../../../lib/api/types';
   import { computePopoverPlacement } from './jenkinsModel';
   import { plural } from '../../../lib/plural';
 

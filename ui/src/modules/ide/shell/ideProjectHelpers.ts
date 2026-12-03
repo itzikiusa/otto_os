@@ -482,26 +482,17 @@ export async function createTemplatedFile(
     return false;
   }
   try {
-    let expectedSha = EMPTY_FILE_SHA256;
-    try {
-      const q = containingRoot && !containingRoot.isPrimary && host.target.kind === 'local'
-        ? host.targetQuery({ root: containingRoot.path, path: createdPath })
-        : host.targetQuery({ path: createdPath });
-      const created = await api.get<{ content?: string; sha256?: string }>(`/ide/fs/file?${q}`);
-      if (created?.sha256) expectedSha = created.sha256;
-      if (created?.content === template) expectedSha = '';
-    } catch { /* use EMPTY_FILE_SHA256 */ }
-    if (expectedSha) {
-      await api.put('/ide/fs/file', {
-        target: targetSpec,
-        path: createdPath,
-        content: template,
-        expected_sha256: expectedSha,
-        create_dirs: false,
-        local_history_enabled: prefs.localHistoryEnabled,
-        local_history_retention_days: prefs.localHistoryRetentionDays,
-      });
-    }
+    // Only into the file still empty as created: a concurrent writer's text fails the hash
+    // check instead of being adopted and overwritten.
+    await api.put('/ide/fs/file', {
+      target: targetSpec,
+      path: createdPath,
+      content: template,
+      expected_sha256: EMPTY_FILE_SHA256,
+      create_dirs: false,
+      local_history_enabled: prefs.localHistoryEnabled,
+      local_history_retention_days: prefs.localHistoryRetentionDays,
+    });
   } catch (e) {
     toastError('Created file, but couldn’t write starter template', e);
   }

@@ -104,6 +104,10 @@ pub enum ServerStreamMsg {
         code: String,
         message: String,
     },
+    Warning {
+        code: String,
+        message: String,
+    },
     Closed {
         reason: String,
     },
@@ -464,6 +468,7 @@ fn encode_screenshot_bytes(
 #[derive(Clone)]
 struct ProducedFrame {
     seq: u64,
+    snapshot_request: u64,
     encoded: Bytes,
     byte_len: usize,
 }
@@ -481,7 +486,7 @@ pub(crate) struct SharedProducer {
     frame_tx: watch::Sender<Option<Arc<ProducedFrame>>>,
     error_tx: broadcast::Sender<String>,
     wake: Arc<Notify>,
-    snap_requested: AtomicBool,
+    snapshot_request: AtomicU64,
     task: StdMutex<Option<tokio::task::AbortHandle>>,
 }
 
@@ -496,9 +501,13 @@ impl Drop for SharedProducer {
 impl SharedProducer {
     fn effective_demand(&self) -> (u8, bool) {
         let guard = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
+        Self::aggregate_demand(&guard)
+    }
+
+    fn aggregate_demand(viewers: &HashMap<u64, ViewerDemand>) -> (u8, bool) {
         let mut max_fps = 0u8;
         let mut any_ready = false;
-        for v in guard.values() {
+        for v in viewers.values() {
             if !v.paused && v.credits_available {
                 any_ready = true;
                 max_fps = max_fps.max(v.fps);
@@ -509,46 +518,52 @@ impl SharedProducer {
 
     fn register_viewer(&self, fps: u8) -> u64 {
         let id = self.next_viewer_id.fetch_add(1, Ordering::Relaxed) + 1;
-        self.viewers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                id,
-                ViewerDemand {
-                    fps: fps.clamp(1, 10),
-                    paused: false,
-                    credits_available: true,
-                },
-            );
-        self.wake.notify_one();
+        self.set_viewer(
+            id,
+            Some(ViewerDemand {
+                fps: fps.clamp(1, 10),
+                paused: false,
+                credits_available: true,
+            }),
+        );
         id
     }
 
     fn update_viewer(&self, id: u64, fps: u8, paused: bool, credits_available: bool) {
-        if let Some(v) = self
-            .viewers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&id)
-        {
-            v.fps = fps.clamp(1, 10);
-            v.paused = paused;
-            v.credits_available = credits_available;
-        }
-        self.wake.notify_one();
+        self.set_viewer(
+            id,
+            Some(ViewerDemand {
+                fps: fps.clamp(1, 10),
+                paused,
+                credits_available,
+            }),
+        );
     }
 
     fn unregister_viewer(&self, id: u64) {
-        self.viewers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-        self.wake.notify_one();
+        self.set_viewer(id, None);
     }
 
-    fn request_snapshot(&self) {
-        self.snap_requested.store(true, Ordering::Release);
+    fn set_viewer(&self, id: u64, demand: Option<ViewerDemand>) {
+        let changed = {
+            let mut viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
+            let before = Self::aggregate_demand(&viewers);
+            if let Some(demand) = demand {
+                viewers.insert(id, demand);
+            } else {
+                viewers.remove(&id);
+            }
+            before != Self::aggregate_demand(&viewers)
+        };
+        if changed {
+            self.wake.notify_one();
+        }
+    }
+
+    fn request_snapshot(&self) -> u64 {
+        let request = self.snapshot_request.fetch_add(1, Ordering::AcqRel) + 1;
         self.wake.notify_one();
+        request
     }
 }
 
@@ -604,7 +619,7 @@ impl StreamHub {
                 frame_tx,
                 error_tx,
                 wake: Arc::new(Notify::new()),
-                snap_requested: AtomicBool::new(false),
+                snapshot_request: AtomicU64::new(0),
                 task: StdMutex::new(None),
             });
             let abort = spawn_shared_producer(
@@ -641,6 +656,8 @@ fn spawn_shared_producer(
 ) -> tokio::task::AbortHandle {
     let task = tokio::spawn(async move {
         let mut seq = 0u64;
+        let mut attempted_snapshot = 0u64;
+        let mut completed_snapshot = 0u64;
         let mut last_orientation = initial_orientation;
         let mut last_fp: Option<FrameFingerprint> = None;
         let mut unchanged_streak = 0u32;
@@ -654,7 +671,7 @@ fn spawn_shared_producer(
             let Some(prod) = weak_prod.upgrade() else {
                 break;
             };
-            let snap_due = prod.snap_requested.swap(false, Ordering::AcqRel);
+            let snap_due = prod.snapshot_request.load(Ordering::Acquire) > attempted_snapshot;
             let (_eff_fps, any_ready) = prod.effective_demand();
 
             if !snap_due && !any_ready {
@@ -678,11 +695,7 @@ fn spawn_shared_producer(
                     drop(prod);
                     tokio::select! {
                         _ = tokio::time::sleep_until(next_tick) => {}
-                        _ = wake.notified() => {
-                            unchanged_streak = 0;
-                            next_tick = tokio::time::Instant::now();
-                            continue;
-                        }
+                        _ = wake.notified() => continue,
                         _ = activity.notified() => {
                             unchanged_streak = 0;
                             next_tick = tokio::time::Instant::now();
@@ -695,7 +708,9 @@ fn spawn_shared_producer(
             let Some(prod) = weak_prod.upgrade() else {
                 break;
             };
-            let force_emit = snap_due || prod.snap_requested.swap(false, Ordering::AcqRel);
+            let requested = prod.snapshot_request.load(Ordering::Acquire);
+            let force_emit = requested > attempted_snapshot;
+            attempted_snapshot = requested;
             let (eff_fps, any_ready) = prod.effective_demand();
             if !force_emit && !any_ready {
                 continue;
@@ -707,6 +722,9 @@ fn spawn_shared_producer(
                     let Some(prod) = weak_prod.upgrade() else {
                         break;
                     };
+                    if force_emit {
+                        completed_snapshot = attempted_snapshot;
+                    }
                     let fp = frame_fingerprint(&shot);
                     if !force_emit && last_fp == Some(fp) {
                         unchanged_streak = unchanged_streak.saturating_add(1);
@@ -718,6 +736,7 @@ fn spawn_shared_producer(
                         let byte_len = encoded.len();
                         let _ = prod.frame_tx.send(Some(Arc::new(ProducedFrame {
                             seq,
+                            snapshot_request: completed_snapshot,
                             encoded,
                             byte_len,
                         })));
@@ -951,7 +970,7 @@ fn spawn_viewer_delivery_task(
     mut cfg_rx: watch::Receiver<CaptureConfig>,
     acked_seq: Arc<AtomicU64>,
     ack_notify: Arc<Notify>,
-    snap_notify: Arc<Notify>,
+    mut snap_rx: watch::Receiver<u64>,
     out_tx: mpsc::Sender<Message>,
 ) -> tokio::task::AbortHandle {
     let task = tokio::spawn(async move {
@@ -960,7 +979,7 @@ fn spawn_viewer_delivery_task(
         let mut last_sent_at: Option<tokio::time::Instant> = None;
         let mut in_flight: VecDeque<(u64, usize)> = VecDeque::new();
         let mut in_flight_bytes = 0usize;
-        let mut force_snapshot = false;
+        let mut last_snapshot = 0u64;
 
         loop {
             // Reap acked frames from the viewer's credit window.
@@ -977,7 +996,13 @@ fn spawn_viewer_delivery_task(
                 && in_flight_bytes < MAX_IN_FLIGHT_BYTES;
             ticket.update(cfg.fps, cfg.paused, has_credits);
 
+            let requested = *snap_rx.borrow_and_update();
+            let waiting_for_snapshot = requested > last_snapshot;
             let pending_frame = ticket.frame_rx.borrow_and_update().clone();
+            let force_snapshot = waiting_for_snapshot
+                && pending_frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.snapshot_request >= requested);
             let pacing_wait = if force_snapshot {
                 None
             } else if let Some(at) = last_sent_at {
@@ -992,8 +1017,9 @@ fn spawn_viewer_delivery_task(
                 None
             };
 
+            let mut waiting_for_writer = false;
             if let Some(frame) = pending_frame {
-                let is_fresh = frame.seq > last_sent_seq || force_snapshot;
+                let is_fresh = frame.seq > last_sent_seq;
                 if is_fresh
                     && (!cfg.paused || force_snapshot)
                     && has_credits
@@ -1002,12 +1028,15 @@ fn spawn_viewer_delivery_task(
                     if let Ok(permit) = out_tx.try_reserve() {
                         last_sent_seq = frame.seq;
                         last_sent_at = Some(tokio::time::Instant::now());
-                        force_snapshot = false;
+                        if force_snapshot {
+                            last_snapshot = requested;
+                        }
                         in_flight.push_back((frame.seq, frame.byte_len));
                         in_flight_bytes = in_flight_bytes.saturating_add(frame.byte_len);
                         permit.send(Message::Binary(frame.encoded.clone()));
                         continue;
                     }
+                    waiting_for_writer = true;
                 }
             }
 
@@ -1022,8 +1051,11 @@ fn spawn_viewer_delivery_task(
                     }
                 }
                 _ = ack_notify.notified() => {}
-                _ = snap_notify.notified() => {
-                    force_snapshot = true;
+                changed = snap_rx.changed() => {
+                    if changed.is_err() { break; }
+                }
+                ready = async { out_tx.reserve().await.is_ok() }, if waiting_for_writer => {
+                    if !ready { break; }
                 }
                 res = ticket.frame_rx.changed() => {
                     if res.is_err() {
@@ -1167,7 +1199,7 @@ pub async fn serve_stream_socket(
     let can_drive_flag = Arc::new(AtomicBool::new(can_drive));
     let acked_seq = Arc::new(AtomicU64::new(0));
     let ack_notify = Arc::new(Notify::new());
-    let snap_notify = Arc::new(Notify::new());
+    let (snap_tx, snap_rx) = watch::channel(0);
 
     let (in_tx, input_abort) = spawn_input_task(
         service.clone(),
@@ -1194,7 +1226,7 @@ pub async fn serve_stream_socket(
         cfg_rx,
         acked_seq.clone(),
         ack_notify.clone(),
-        snap_notify.clone(),
+        snap_rx,
         out_tx.clone(),
     );
     let (mut recheck_rx, recheck_abort) = spawn_recheck_task(recheck);
@@ -1237,7 +1269,7 @@ pub async fn serve_stream_socket(
                             can_drive,
                             &acked_seq,
                             &ack_notify,
-                            &snap_notify,
+                            &snap_tx,
                             &cfg_tx,
                             &snap_prod,
                             &in_tx,
@@ -1266,7 +1298,7 @@ async fn handle_client_text(
     can_drive: bool,
     acked_seq: &AtomicU64,
     ack_notify: &Notify,
-    snap_notify: &Notify,
+    snap_tx: &watch::Sender<u64>,
     cfg_tx: &watch::Sender<CaptureConfig>,
     snap_prod: &SharedProducer,
     in_tx: &mpsc::Sender<ClientStreamMsg>,
@@ -1288,8 +1320,7 @@ async fn handle_client_text(
             cfg_tx.send_modify(|c| c.fps = clamped);
         }
         Ok(ClientStreamMsg::Control(StreamControlMsg::Snapshot)) => {
-            snap_notify.notify_one();
-            snap_prod.request_snapshot();
+            snap_tx.send_replace(snap_prod.request_snapshot());
         }
         Ok(drive_msg) if drive_msg.is_drive() => {
             if !can_drive {
@@ -1302,9 +1333,12 @@ async fn handle_client_text(
                     .await;
             } else if let Err(mpsc::error::TrySendError::Full(_)) = in_tx.try_send(drive_msg) {
                 let _ = out_tx.try_send(Message::Text(
-                    ServerStreamMsg::error("busy", "input queue is full; action dropped")
-                        .to_json()
-                        .into(),
+                    ServerStreamMsg::Warning {
+                        code: "busy".into(),
+                        message: "Input queue is full. Try the action again.".into(),
+                    }
+                    .to_json()
+                    .into(),
                 ));
             }
         }
@@ -1824,7 +1858,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn saturating_input_queue_emits_busy_error_instead_of_dropping_silently() {
+    async fn saturating_input_queue_emits_transient_busy_warning() {
         let (_runner, svc) = setup_ws_ios_service();
         let target = svc.resolve_booted_target("ios:IOS-WS-1").await.unwrap();
         let cached = Arc::new(RwLock::new(Some(target)));
@@ -1854,7 +1888,7 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::channel(4);
         let acked_seq = AtomicU64::new(0);
         let ack_notify = Notify::new();
-        let snap_notify = Notify::new();
+        let (snap_tx, _snap_rx) = watch::channel(0);
         drop(cfg_rx);
 
         handle_client_text(
@@ -1862,7 +1896,7 @@ mod tests {
             true,
             &acked_seq,
             &ack_notify,
-            &snap_notify,
+            &snap_tx,
             &_cfg_tx,
             &ticket.producer,
             &in_tx,
@@ -1872,8 +1906,11 @@ mod tests {
 
         let msg = out_rx.recv().await.unwrap();
         let Message::Text(txt) = msg else {
-            panic!("expected text busy error");
+            panic!("expected text busy warning");
         };
-        assert!(txt.contains("\"code\":\"busy\""), "{txt}");
+        assert!(
+            txt.contains("\"code\":\"busy\"") && txt.contains("\"type\":\"warning\""),
+            "{txt}"
+        );
     }
 }

@@ -512,7 +512,7 @@ export async function launchIdeRun(
         stopBoth();
       }
     };
-    void streamIdeSse(`/ide/runs/${encodeURIComponent(resp.run.id)}/events?deltas=1`, {}, sseCtl.signal, (raw) => {
+    void streamIdeSse(`/ide/runs/${encodeURIComponent(resp.run.id)}/events?deltas=true`, {}, sseCtl.signal, (raw) => {
       if (stale()) { stopBoth(); return; }
       try {
         const nextSnap = mergeRunStreamEvent(host.activeRun, resp.run.id, JSON.parse(raw));

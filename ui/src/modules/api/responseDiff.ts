@@ -29,13 +29,16 @@ export function canonicalizeJson(value: unknown): unknown {
   return value;
 }
 
-/** Lossless JSON AST so object keys can be canonicalized without losing 64-bit
- *  integer IDs (`9007199254740993` vs `9007199254740992`) or decimal formatting
- *  (`1.10` vs `1.1`) through IEEE-754 `JSON.parse`. */
+/** Lossless-number JSON AST so object keys can be canonicalized without losing
+ *  64-bit integer IDs (`9007199254740993` vs `9007199254740992`) or decimal
+ *  formatting (`1.10` vs `1.1`) through IEEE-754 `JSON.parse`. Strings and
+ *  keys are re-encoded from their decoded value and a duplicate key keeps its
+ *  last value (as `JSON.parse` does), so semantically equal bodies (`"\u0041"`
+ *  vs `"A"`) don't diff. */
 type JsonNode =
   | { kind: 'raw'; raw: string }
   | { kind: 'array'; items: JsonNode[] }
-  | { kind: 'object'; entries: [string, string, JsonNode][] }; // [decodedKey, rawKeyToken, val]
+  | { kind: 'object'; entries: [string, JsonNode][] }; // [decodedKey, val]
 
 const MAX_DIFF_JSON_DEPTH = 64;
 const MAX_DIFF_FORMAT_CHARS = 2 * 1024 * 1024;
@@ -46,7 +49,7 @@ function parseJsonLossless(src: string): JsonNode | null {
   const skipWs = (): void => {
     while (i < len && (src[i] === ' ' || src[i] === '\t' || src[i] === '\r' || src[i] === '\n')) i++;
   };
-  const parseStringToken = (): { decoded: string; raw: string } | null => {
+  const parseStringToken = (): string | null => {
     if (src[i] !== '"') return null;
     const start = i++;
     while (i < len) {
@@ -60,9 +63,8 @@ function parseJsonLossless(src: string): JsonNode | null {
           i++;
         }
       } else if (c === '"') {
-        const raw = src.slice(start, i);
         try {
-          return { decoded: JSON.parse(raw) as string, raw };
+          return JSON.parse(src.slice(start, i)) as string;
         } catch {
           return null;
         }
@@ -78,23 +80,26 @@ function parseJsonLossless(src: string): JsonNode | null {
     const ch = src[i];
     if (ch === '"') {
       const s = parseStringToken();
-      return s ? { kind: 'raw', raw: s.raw } : null;
+      return s === null ? null : { kind: 'raw', raw: JSON.stringify(s) };
     }
     if (ch === '{') {
       i++;
       skipWs();
-      const entries: [string, string, JsonNode][] = [];
+      const entries: [string, JsonNode][] = [];
+      const at = new Map<string, number>();
       if (src[i] === '}') { i++; return { kind: 'object', entries }; }
       while (i < len) {
         skipWs();
         const k = parseStringToken();
-        if (!k) return null;
+        if (k === null) return null;
         skipWs();
         if (src[i] !== ':') return null;
         i++;
         const v = parseValue(depth + 1);
         if (!v) return null;
-        entries.push([k.decoded, k.raw, v]);
+        const dup = at.get(k);
+        if (dup === undefined) { at.set(k, entries.length); entries.push([k, v]); }
+        else entries[dup] = [k, v];
         skipWs();
         if (src[i] === ',') { i++; continue; }
         if (src[i] === '}') { i++; return { kind: 'object', entries }; }
@@ -163,8 +168,8 @@ function formatJsonNode(node: JsonNode, canonicalJson: boolean, maxOut = MAX_DIF
     if (!push('{\n')) return false;
     const pad = '  '.repeat(depth + 1);
     for (let idx = 0; idx < entries.length; idx++) {
-      const [, rawKey, val] = entries[idx];
-      if (!push(`${pad}${rawKey}: `) || !emit(val, depth + 1)) return false;
+      const [key, val] = entries[idx];
+      if (!push(`${pad}${JSON.stringify(key)}: `) || !emit(val, depth + 1)) return false;
       if (!push(idx + 1 < entries.length ? ',\n' : '\n')) return false;
     }
     return push(`${'  '.repeat(depth)}}`);

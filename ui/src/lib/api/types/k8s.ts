@@ -214,10 +214,16 @@ export interface K8sEvent {
 
 /** `GET /k8s/clusters/{id}/resource` — manifest has `managedFields` stripped
  *  and Secret data replaced by `<redacted>`. */
+export type K8sDetailSection = 'manifest' | 'describe' | 'events';
+
 export interface K8sResourceDetail {
   manifest: unknown;
   describe: string;
   events: K8sEvent[];
+  /** `?sections=` reads: which sections this response carries, and per-section failures. */
+  sections?: K8sDetailSection[];
+  events_error?: string;
+  describe_error?: string;
 }
 
 export interface K8sContainer {
@@ -265,6 +271,8 @@ export interface K8sPodMetrics {
 export interface K8sMetricsResp {
   pods: K8sPodMetrics[];
   available: boolean;
+  status?: 'ok' | 'unsupported' | 'unavailable';
+  error?: string;
 }
 
 /** `POST /k8s/clusters/{id}/exec` → `Session` (PTY running `kubectl exec -it`). */

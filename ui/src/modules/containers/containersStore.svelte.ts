@@ -288,7 +288,7 @@ export class ContainersController {
       const resp = await containersApi.list({ all: true }, ac.signal);
       if (seq !== this.containersSeq || epoch !== this.contextEpoch || ac.signal.aborted) return;
       this.containers = resp.containers;
-      this.containersTruncated = Boolean((resp as { truncated?: boolean }).truncated);
+      this.containersTruncated = Boolean(resp.truncated);
       const picked = pickInitialContainer(resp.containers, this.selectedId ?? recallSelection(SELECTION_KEY));
       this.selectedId = picked;
       savedViewState.selectedId = picked;
@@ -316,7 +316,7 @@ export class ContainersController {
       const resp = await containersApi.listImages(ac.signal);
       if (seq !== this.imagesSeq || epoch !== this.contextEpoch || ac.signal.aborted) return;
       this.images = resp.images;
-      this.imagesUsageUnknown = Boolean((resp as { usage_unknown?: boolean }).usage_unknown);
+      this.imagesUsageUnknown = Boolean(resp.usage_unknown);
       this.imagesLoaded = true;
     } catch (e) {
       if (seq !== this.imagesSeq || epoch !== this.contextEpoch || ac.signal.aborted) return;
@@ -663,7 +663,7 @@ export class ContainersController {
         res.images_deleted.length +
         res.networks_deleted.length +
         res.volumes_deleted.length;
-      const errors = (res as { errors?: Array<{ phase: string; error: string }> }).errors ?? [];
+      const errors = res.errors ?? [];
       if (errors.length > 0) {
         const deletedNote =
           total > 0

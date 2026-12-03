@@ -1095,11 +1095,11 @@ impl Driver for MysqlDriver {
                     break;
                 }
             }
-            let mut _cells_truncated = false;
+            // Exports carry every byte of a cell: no MAX_CELL_CHARS cap here.
             let cells: Vec<Value> = decoders
                 .iter()
                 .enumerate()
-                .map(|(i, dec)| mysql_cell(&row, i, *dec, &mut _cells_truncated))
+                .map(|(i, dec)| mysql_cell_full(&row, i, *dec))
                 .collect();
             sink.write_row(&cells)
                 .map_err(|e| otto_core::Error::Internal(format!("write export row: {e}")))?;
@@ -2840,7 +2840,10 @@ fn decode_row(row: &MySqlRow, decoders: &[CellDecoder], cells_truncated: &mut bo
         .iter()
         .enumerate()
         .map(|(i, dec)| {
-            types::cap_cell_tracked(mysql_cell(row, i, *dec, cells_truncated), cells_truncated)
+            types::cap_cell_tracked(
+                mysql_cell(row, i, *dec, types::MAX_CELL_CHARS, cells_truncated),
+                cells_truncated,
+            )
         })
         .collect()
 }
@@ -3025,9 +3028,20 @@ fn column_decoders(row: &MySqlRow) -> Vec<CellDecoder> {
         .collect()
 }
 
+/// Streamed exports preserve the complete cell, independent of preview limits.
+fn mysql_cell_full(row: &MySqlRow, idx: usize, dec: CellDecoder) -> Value {
+    mysql_cell(row, idx, dec, usize::MAX, &mut false)
+}
+
 /// Decode one cell with its column's decoder. A decoder that unexpectedly
 /// rejects the value falls back to the typed cascade — never to Null.
-fn mysql_cell(row: &MySqlRow, idx: usize, dec: CellDecoder, cells_truncated: &mut bool) -> Value {
+fn mysql_cell(
+    row: &MySqlRow,
+    idx: usize,
+    dec: CellDecoder,
+    limit: usize,
+    cells_truncated: &mut bool,
+) -> Value {
     use sqlx::types::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
     let hit = match dec {
         CellDecoder::Int => row.try_get::<Option<i64>, _>(idx).map(int_to_json).ok(),
@@ -3066,7 +3080,7 @@ fn mysql_cell(row: &MySqlRow, idx: usize, dec: CellDecoder, cells_truncated: &mu
         CellDecoder::Text => row
             .try_get::<Option<&str>, _>(idx)
             .map(|v| {
-                v.map(|s| types::cap_str_borrowed(s, cells_truncated))
+                v.map(|s| types::cap_str_limited(s, limit, cells_truncated))
                     .unwrap_or(Value::Null)
             })
             .ok(),
@@ -3076,20 +3090,24 @@ fn mysql_cell(row: &MySqlRow, idx: usize, dec: CellDecoder, cells_truncated: &mu
         CellDecoder::Bytes => row
             .try_get::<Option<&str>, _>(idx)
             .map(|v| {
-                v.map(|s| types::cap_str_borrowed(s, cells_truncated))
+                v.map(|s| types::cap_str_limited(s, limit, cells_truncated))
                     .unwrap_or(Value::Null)
             })
             .or_else(|_| {
                 row.try_get::<Option<&[u8]>, _>(idx).map(|v| {
-                    v.map(|b| types::cap_bytes_b64_borrowed(b, cells_truncated))
+                    v.map(|b| types::cap_bytes_b64_limited(b, limit, cells_truncated))
                         .unwrap_or(Value::Null)
                 })
             })
             .ok(),
-        CellDecoder::Geometry => Some(geometry_to_json(row.try_get_raw(idx), cells_truncated)),
+        CellDecoder::Geometry => Some(geometry_to_json(
+            row.try_get_raw(idx),
+            limit,
+            cells_truncated,
+        )),
         CellDecoder::Fallback => None,
     };
-    hit.unwrap_or_else(|| mysql_value_to_json(row, idx, cells_truncated))
+    hit.unwrap_or_else(|| mysql_value_to_json(row, idx, limit, cells_truncated))
 }
 
 /// Decode a single cell of a MySQL row to a `serde_json::Value`, trying a
@@ -3099,7 +3117,12 @@ fn mysql_cell(row: &MySqlRow, idx: usize, dec: CellDecoder, cells_truncated: &mu
 /// type accepts EVERY string/blob column, so a VARCHAR holding `null`, `123`,
 /// `true` or a 30-digit id came back as JSON null/number/bool (SH-02) — only a
 /// native `JSON` column ([`CellDecoder::Json`]) is parsed.
-fn mysql_value_to_json(row: &MySqlRow, idx: usize, cells_truncated: &mut bool) -> Value {
+fn mysql_value_to_json(
+    row: &MySqlRow,
+    idx: usize,
+    limit: usize,
+    cells_truncated: &mut bool,
+) -> Value {
     // Integers (covers TINYINT..BIGINT, signed). Try i64 first.
     if let Ok(v) = row.try_get::<Option<i64>, _>(idx) {
         return int_to_json(v);
@@ -3178,13 +3201,13 @@ fn mysql_value_to_json(row: &MySqlRow, idx: usize, cells_truncated: &mut bool) -
     // Text (covers VARCHAR/TEXT/ENUM and the CAST-to-CHAR helper queries).
     if let Ok(v) = row.try_get::<Option<&str>, _>(idx) {
         return v
-            .map(|s| types::cap_str_borrowed(s, cells_truncated))
+            .map(|s| types::cap_str_limited(s, limit, cells_truncated))
             .unwrap_or(Value::Null);
     }
     // Raw bytes -> base64 string.
     if let Ok(v) = row.try_get::<Option<&[u8]>, _>(idx) {
         return match v {
-            Some(bytes) => types::cap_bytes_b64_borrowed(bytes, cells_truncated),
+            Some(bytes) => types::cap_bytes_b64_limited(bytes, limit, cells_truncated),
             None => Value::Null,
         };
     }
@@ -3223,6 +3246,7 @@ fn raw_cell_fallback(
 /// marked `binary` (types::is_binary_type_name). SQL NULL stays Null.
 fn geometry_to_json(
     raw: std::result::Result<sqlx::mysql::MySqlValueRef<'_>, sqlx::Error>,
+    limit: usize,
     cells_truncated: &mut bool,
 ) -> Value {
     use sqlx::{Value as _, ValueRef as _};
@@ -3231,7 +3255,7 @@ fn geometry_to_json(
         return Value::Null;
     }
     match sqlx::ValueRef::to_owned(&raw).try_decode_unchecked::<Vec<u8>>() {
-        Ok(bytes) => types::cap_bytes_b64_borrowed(&bytes, cells_truncated),
+        Ok(bytes) => types::cap_bytes_b64_limited(&bytes, limit, cells_truncated),
         Err(_) => raw_cell_fallback(Ok(raw)),
     }
 }

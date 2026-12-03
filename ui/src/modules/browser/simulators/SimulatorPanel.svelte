@@ -32,6 +32,8 @@
   let status = $state<SimulatorsStatus | null>(null);
   let loading = $state(true);
   let error = $state('');
+  /** Per-platform listing failures: those devices are missing, not absent. */
+  let platformErrors = $state<Partial<Record<SimPlatform, string>>>({});
   let busyId = $state<string | null>(null);
 
   let showCreate = $state(false);
@@ -69,6 +71,7 @@
       const resp = await simulatorsApi.devices({ refresh });
       devices = resp.devices;
       status = resp.status;
+      platformErrors = { ios: resp.ios_error ?? undefined, android: resp.android_error ?? undefined };
     } catch (e) {
       error = loadErrorText(e);
     } finally {
@@ -230,7 +233,7 @@
       { key: 'ios' as const, label: 'iOS Simulator', r: status.ios, list: iosDevices },
       { key: 'android' as const, label: 'Android Emulator', r: status.android, list: androidDevices },
     ] as section (section.key)}
-      {#if section.r.state === 'ready' || section.list.length > 0}
+      {#if section.r.state === 'ready' || section.list.length > 0 || platformErrors[section.key]}
         <div class="simp-sec">
           <div class="simp-sec-head">
             <span class="simp-dot {readinessTone(section.r)}" aria-hidden="true"></span>
@@ -303,6 +306,8 @@
                 </li>
               {/each}
             </ul>
+          {:else if platformErrors[section.key]}
+            <LoadState what="{section.label} devices" variant="compact" error={platformErrors[section.key]} onretry={() => void load(true)} />
           {:else}
             <p class="simp-none">
               {normalizedQuery || bootedOnly ? 'No devices match the current filter.' : 'No devices found yet.'}

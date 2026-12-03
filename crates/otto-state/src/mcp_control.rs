@@ -1604,7 +1604,7 @@ impl McpApprovalRepo {
         status: Option<&str>,
         limit: i64,
     ) -> Result<Vec<McpApproval>> {
-        self.list_page(workspace_ids, status, limit, 0).await
+        self.list_page(workspace_ids, status, limit, 0, None).await
     }
 
     pub async fn list_page(
@@ -1613,6 +1613,7 @@ impl McpApprovalRepo {
         status: Option<&str>,
         limit: i64,
         offset: i64,
+        before: Option<(&str, &str)>,
     ) -> Result<Vec<McpApproval>> {
         if status == Some("expired") {
             let _ = self.expire_stale().await;
@@ -1634,6 +1635,9 @@ impl McpApprovalRepo {
         if status == Some("pending") {
             sql.push_str(" AND (expires_at IS NULL OR expires_at > ?)");
         }
+        if before.is_some() {
+            sql.push_str(" AND (created_at, id) < (?, ?)");
+        }
         sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?");
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         if let Some(ids) = workspace_ids {
@@ -1647,9 +1651,12 @@ impl McpApprovalRepo {
         if status == Some("pending") {
             query = query.bind(&now);
         }
+        if let Some((created_at, id)) = before {
+            query = query.bind(created_at).bind(id);
+        }
         query = query
             .bind(if limit <= 0 { 200 } else { limit.min(1000) })
-            .bind(offset.max(0));
+            .bind(if before.is_some() { 0 } else { offset.max(0) });
         let rows = query
             .fetch_all(&self.pool)
             .await

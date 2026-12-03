@@ -59,7 +59,9 @@
       const resp = await api.get<AllHistoryPageResp>(path, ac.signal);
       if (seq !== loadSeq || ac.signal.aborted) return;
       rows = append ? [...rows, ...resp.items] : resp.items;
-      if (!append) connList = resp.connections;
+      // A one-connection query answers with just that connection: keep the
+      // dropdown listing every readable connection from the unscoped load.
+      if (!append && !connId) connList = resp.connections;
       nextCursor = resp.next_cursor;
       skipped = resp.skipped;
       if (conns.length > 0 && resp.connections.length === 0 && rows.length === 0) {

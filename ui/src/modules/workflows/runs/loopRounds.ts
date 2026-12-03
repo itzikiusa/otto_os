@@ -122,21 +122,26 @@ function roundScoreFromCheck(cp: WorkflowCheckpoint | undefined): string {
   return '';
 }
 
+/** met / total / all_met of a check output. The compact checkpoint shape may
+ *  omit the totals (older rows), so they are derived from `criteria` then —
+ *  a passed check must never read "not met". */
+function checkCounts(cp: WorkflowCheckpoint | undefined): { met: number; total: number; allMet: boolean } | null {
+  const out = cp?.output as { met?: unknown; total?: unknown; all_met?: unknown; criteria?: { met?: unknown }[] } | null | undefined;
+  if (!out || typeof out !== 'object') return null;
+  const criteria = Array.isArray(out.criteria) ? out.criteria : [];
+  const met = typeof out.met === 'number' ? out.met : criteria.filter((c) => c?.met === true).length;
+  const total = typeof out.total === 'number' ? out.total : criteria.length;
+  const allMet = typeof out.all_met === 'boolean' ? out.all_met : total > 0 && met >= total;
+  return { met, total, allMet };
+}
+
 function checkSummaryFromCp(cp: WorkflowCheckpoint | undefined): string {
-  const out = cp?.output as {
-    met?: number;
-    total?: number;
-    all_met?: boolean;
-    criteria?: { met?: boolean; progress?: { value?: number; target?: number; unit?: string } }[];
-  } | null | undefined;
-  if (!out || typeof out !== 'object') return '';
+  const counts = checkCounts(cp);
+  if (!counts) return '';
   const ratio = roundScoreFromCheck(cp);
-  if (out.all_met === true) return ratio ? `${ratio} · met` : 'met';
+  if (counts.allMet) return ratio ? `${ratio} · met` : 'met';
   if (ratio) return `${ratio} · not met`;
-  if (typeof out.met === 'number' && typeof out.total === 'number' && out.total > 0) {
-    return `${out.met} of ${out.total} met`;
-  }
-  return '';
+  return counts.total > 0 ? `${counts.met} of ${counts.total} met` : '';
 }
 
 function reviewFindingsCount(
@@ -437,8 +442,7 @@ export function groupLoopRounds(
       } else if (kind === 'check') {
         checkScoreFallback = roundScoreFromCheck(cp) || checkScoreFallback;
         summary = checkSummaryFromCp(cp);
-        const out = cp?.output as { all_met?: unknown } | null | undefined;
-        if (out?.all_met === true) checkPassed = true;
+        if (checkCounts(cp)?.allMet) checkPassed = true;
       } else if (name.toLowerCase().startsWith('fix')) {
         fixStatus = status;
       }
