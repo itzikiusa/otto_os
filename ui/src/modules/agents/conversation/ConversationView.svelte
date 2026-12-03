@@ -126,6 +126,7 @@
     })),
   );
   setContext(CONV_CTX, ctx);
+  let lastQueuedTurns: Turn[] | null = null;
   $effect(() => {
     ctx.conv = conv;
     ctx.sessionId = sessionId ?? null;
@@ -133,16 +134,14 @@
     ctx.provider =
       conv.transcript?.provider ??
       ((sessionId ? (ws.getSession(sessionId)?.provider as TranscriptProvider | undefined) : undefined) ?? 'claude');
-    // Where the agent actually ran (the transcript's own cwd) resolves its
-    // relative file references; the session's launch dir is the fallback.
     ctx.cwd = conv.transcript?.cwd || (sessionId ? ws.getSession(sessionId)?.cwd : null) || null;
     ctx.reusePrompt = canCompose && sessionId ? reusePrompt : null;
-    // "Queued: …" chips survive only until a later dequeue/remove of that text.
-    // Compare before assigning: a fresh array on every delta would re-run
-    // every mounted TurnItem's `visibleBlocks`.
-    const queued = activeQueued(conv.turns).map((q) => q.text);
-    const prevQueued = untrack(() => ctx.queuedLive);
-    if (queued.length !== prevQueued.length || queued.some((q, i) => q !== prevQueued[i])) ctx.queuedLive = queued;
+    const curTurns = conv.turns;
+    if (curTurns !== lastQueuedTurns) {
+      lastQueuedTurns = curTurns;
+      const queued = activeQueued(curTurns).map((q) => q.text), prev = untrack(() => ctx.queuedLive);
+      if (queued.length !== prev.length || queued.some((q, i) => q !== prev[i])) ctx.queuedLive = queued;
+    }
   });
 
   // The lease owns initial/reconnect reads and releases them on source change.
@@ -164,17 +163,11 @@
   });
 
   const t = $derived(conv.transcript);
-  // Mounted window: at most MAX_MOUNTED turns in the DOM. Turns are variable
-  // height (VirtualList assumes uniform rows), so instead of pixel windowing
-  // the list keeps a bounded slice — following the tail by default; after
-  // "Load earlier" the window pins to the oldest loaded turns and a "Load
-  // later" affordance walks it back toward the tail.
-  const MAX_MOUNTED = 300;
-  const STEP = 60;
-  /** Opening a chat mounts only the newest FIRST_MOUNT turns; the window
-   *  widens to MAX_MOUNTED two frames later, pinned to the bottom. Mounting a
-   *  whole 60-turn page was the longest frame of opening a big chat (~50 ms
-   *  warm, 125–160 ms cold in WebKit). Re-armed per conversation. */
+  // Mounted window: sized to the viewport height (bounded 24–80 turns) so long
+  // variable-height chats never mount 300+ Markdown trees into the DOM at once.
+  let listH = $state(0);
+  const mountedLimit = $derived(Math.max(24, Math.min(80, Math.ceil(((listH || 720) / 48) * 3))));
+  const stepSize = $derived(Math.max(12, Math.floor(mountedLimit / 2)));
   const FIRST_MOUNT = 12;
   let mountAll = $state(false);
   let mountedFor = '';
@@ -210,10 +203,10 @@
   let manualStart = $state(0);
   const winStart = $derived(
     followTail
-      ? Math.max(0, conv.turns.length - (mountAll ? MAX_MOUNTED : FIRST_MOUNT))
-      : Math.min(manualStart, Math.max(0, conv.turns.length - MAX_MOUNTED)),
+      ? Math.max(0, conv.turns.length - (mountAll ? mountedLimit : FIRST_MOUNT))
+      : Math.min(manualStart, Math.max(0, conv.turns.length - mountedLimit)),
   );
-  const winEnd = $derived(Math.min(conv.turns.length, winStart + MAX_MOUNTED));
+  const winEnd = $derived(Math.min(conv.turns.length, winStart + mountedLimit));
   const hasLater = $derived(winEnd < conv.turns.length);
   // Stable items: unchanged responses keep their object across live deltas; clear on session switch.
   const itemCache = new Map<string, RenderItem>();
@@ -236,22 +229,30 @@
     if (prev.key !== key || n <= prev.n) return;
     if (!untrack(() => followTail)) manualStart = Math.max(0, untrack(() => manualStart) - (n - prev.n));
   });
-  function loadLater(): void {
-    const next = manualStart + STEP;
-    if (next + MAX_MOUNTED >= conv.turns.length) {
-      conv.followLive();
-      followTail = true;
+  async function loadLater(): Promise<void> {
+    if (steppingWindow || !hasLater) return;
+    steppingWindow = true;
+    const el = listEl, next = manualStart + stepSize, toTail = next + mountedLimit >= conv.turns.length;
+    const nextStart = toTail ? Math.max(0, conv.turns.length - mountedLimit) : next;
+    let anchorEl: HTMLElement | null = null, anchorOffset = 0;
+    if (el) {
+      const keepIds = new Set(conv.turns.slice(nextStart, winEnd).map((t) => t.id)), top = el.getBoundingClientRect().top;
+      for (const n of el.querySelectorAll<HTMLElement>('.turn[data-turn-id]')) {
+        if (!n.dataset.turnId || !keepIds.has(n.dataset.turnId)) continue;
+        anchorEl = n; anchorOffset = n.getBoundingClientRect().top - top;
+        if (n.getBoundingClientRect().bottom >= top) break;
+      }
     }
-    else manualStart = next;
+    try {
+      if (toTail) { conv.followLive(); followTail = true; } else manualStart = next;
+      await tick();
+      if (el?.isConnected && anchorEl?.isConnected) { const d = anchorEl.getBoundingClientRect().top - el.getBoundingClientRect().top - anchorOffset; if (Math.abs(d) >= 0.5) el.scrollTop += d; }
+    } finally { steppingWindow = false; }
   }
-  const status = $derived<SessionStatus>(
-    sessionId ? (ws.statusMap[sessionId] ?? ws.getSession(sessionId)?.status ?? 'idle') : 'exited',
-  );
+  const status = $derived<SessionStatus>(sessionId ? (ws.statusMap[sessionId] ?? ws.getSession(sessionId)?.status ?? 'idle') : 'exited');
   const live = $derived(!!sessionId && (status === 'working' || status === 'running'));
   const canCompose = $derived(!!sessionId && !readonly && ws.myRole !== 'viewer');
   const showSystem = $derived(transcript.showSystem);
-
-  // Width of the whole pane (bound on `.conv`; see "Header chrome" below).
   let convW = $state(0);
 
   // ---- side panel: file / code / diff previews --------------------------------
@@ -307,16 +308,15 @@
       alive = false;
     };
   });
-  /** `#123` → `https://github.com/<owner>/<repo>/pull/123` for the repo the
-   *  session runs in (GitHub redirects /pull/ to /issues/ when it is one). */
-  function issueUrl(n: number): string | null {
+  const GITHUB_REMOTE_RE = /github\.com[:/]([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i;
+  const issueBaseUrl = $derived.by((): string | null => {
     const cwd = ctx.cwd ?? '';
-    const repo = repos
-      .filter((r) => r.remote_url && (cwd === r.path || cwd.startsWith(`${r.path.replace(/\/$/, '')}/`)))
-      .sort((a, b) => b.path.length - a.path.length)[0];
-    const m = repo?.remote_url ? /github\.com[:/]([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(repo.remote_url) : null;
-    return m ? `https://github.com/${m[1]}/${m[2]}/pull/${n}` : null;
-  }
+    let best: Repo | null = null;
+    for (const r of repos) if (r.remote_url && (cwd === r.path || cwd.startsWith(`${r.path.replace(/\/$/, '')}/`)) && (!best || r.path.length > best.path.length)) best = r;
+    const m = best?.remote_url ? GITHUB_REMOTE_RE.exec(best.remote_url) : null;
+    return m ? `https://github.com/${m[1]}/${m[2]}/pull/` : null;
+  });
+  const issueUrl = (n: number): string | null => (issueBaseUrl ? `${issueBaseUrl}${n}` : null);
   function reusePrompt(text: string): void {
     if (!sessionId) return;
     const sid = sessionId;
@@ -519,7 +519,7 @@
     const at = conv.turns.findIndex((turn) => turn.id === id);
     if (at >= 0 && (at < winStart || at >= winEnd)) {
       followTail = false;
-      manualStart = Math.max(0, at - Math.floor(MAX_MOUNTED / 2));
+      manualStart = Math.max(0, at - Math.floor(mountedLimit / 2));
     }
     void tick().then(() => {
       const el = listEl?.querySelector(`[data-turn-id="${CSS.escape(id)}"]`);
@@ -555,7 +555,7 @@
   $effect(() =>
     registerFindProvider({
       root: () => listEl,
-      active: () => conv.turns.length > MAX_MOUNTED,
+      active: () => conv.turns.length > mountedLimit,
       count: () => allGroups().length,
       text: (i) => allGroups()[i]?.turns.map(turnText).join('\n') ?? '',
       reveal: async (i) => {
@@ -565,7 +565,7 @@
         ctx.revealId = allGroups()[i]?.id ?? null;
         if (at >= 0 && (at < winStart || at >= winEnd)) {
           followTail = false;
-          manualStart = Math.max(0, at - Math.floor(MAX_MOUNTED / 2));
+          manualStart = Math.max(0, at - Math.floor(mountedLimit / 2));
         }
         await tick();
         atBottom = false;
@@ -685,6 +685,8 @@
     if (mountAll && !atBottom && el.scrollTop < 220) {
       if (winStart > 0) void stepEarlierWindow();
       else if (t?.has_earlier && !conv.loadingEarlier) void loadEarlier();
+    } else if (mountAll && hasLater && gap < 220) {
+      void loadLater();
     }
   }
   function onScroll(): void {
@@ -743,7 +745,7 @@
     const anchor = captureFirstTurnAnchor(el);
     try {
       followTail = false;
-      manualStart = Math.max(0, winStart - STEP);
+      manualStart = Math.max(0, winStart - stepSize);
       await tick();
       restoreFirstTurnAnchor(el, anchor, beforeH, beforeTop);
     } finally {
@@ -905,13 +907,7 @@
   <div class="conv-frame">
   <!-- The wheel/touch/key listeners only record that the reader scrolled (so
        the first-mount settle stops re-pinning); they never act on the input. -->
-  <div
-    class="conv-list"
-    bind:this={listEl}
-    use:bindScrollTouch
-    role="region"
-    aria-label="Conversation with {agentName}"
-  >
+  <div class="conv-list" bind:this={listEl} bind:clientHeight={listH} use:bindScrollTouch role="region" aria-label="Conversation with {agentName}">
     <div class="conv-col" bind:this={colEl}>
     {#if conv.error && !t && !displayItems.length}
       <LoadState what="the conversation" error={conv.error} empty onretry={() => void conv.load()} />

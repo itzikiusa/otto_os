@@ -174,3 +174,68 @@ test('duplicateDraft(source) duplicates an inactive tab without mutating the act
   assert.equal(v.draft.url, 'https://alpha.test');
   assert.equal(v.draft.method, 'POST');
 });
+
+test('oversized (>200 KB) tab bodies never silently restore as runnable empty bodies (UX #75)', () => {
+  const storage = new Map<string, string>();
+  const ws = { currentId: 'A' };
+  const parts = apiClientParts();
+  const makeStore = () => {
+    const context = {
+      exports: {} as Record<string, any>,
+      $state: Object.assign((v: unknown) => v, { snapshot: (v: unknown) => v, raw: (v: unknown) => v }),
+      $derived: (v: unknown) => v,
+      crypto: { randomUUID },
+      URL,
+      URLSearchParams,
+      AbortController,
+      DOMException,
+      setTimeout,
+      clearTimeout,
+      performance,
+      encodeURIComponent,
+      localStorage: {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, val: string) => void storage.set(k, val),
+      },
+      require: strictRequire([
+        ...parts.entries,
+        ['/announce.svelte', { announce() {} }],
+        ['/api/client', { api: { get: async () => [], patch: async () => ({}), post: async () => ({}), long: { post: async () => ({}), get: async () => ({}) } }, isAbortError: () => false, newHostConfirmHost: () => null }],
+        ['/workspace.svelte', { ws }],
+        ['/toast.svelte', { toasts: { error() {}, success() {}, info() {} } }],
+        ['/confirm.svelte', { confirmer: { ask: async () => true } }],
+        ['/apiHistory', { HistoryRefresh, HistoryDetail }],
+        ['/apiSecretShapes', secretShapes],
+        ['/scriptRunner', { runScript: async () => ({}) }],
+        ['/graphqlVars', graphqlVars],
+        ['/lazyModule', { announceModule() {} }],
+        ['/plural', { plural: (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}` }],
+        ['/api/scripts', scriptRuntime],
+        ['/importers', { isImportedEnvironment: () => false }],
+        ['/api/types', { isSecretRef: (v: any) => !!v?.$secret }],
+        ['/loadError', loadError],
+      ]),
+    };
+    parts.load(context);
+    transpileFileCached(new URL('../src/lib/stores/apiClient.svelte.ts', import.meta.url)).runInNewContext(context);
+    return context.exports.apiClient;
+  };
+
+  const bigBody = 'x'.repeat(210_000);
+  const store1 = makeStore();
+  store1.tabSet.swapTo('A');
+  store1.draft = { ...store1.draft, method: 'POST', url: 'https://big.test', body_mode: 'raw', body: bigBody };
+  // Same-session workspace swap A -> B -> A preserves the full body seamlessly.
+  ws.currentId = 'B';
+  store1.tabSet.swapTo('B');
+  ws.currentId = 'A';
+  store1.tabSet.swapTo('A');
+  assert.equal(store1.draft.body.length, bigBody.length);
+  assert.equal(store1.replayIssue(), null);
+
+  // Cold restart (fresh store reading localStorage only): never silently runnable with empty body.
+  const store2 = makeStore();
+  store2.tabSet.swapTo('A');
+  assert.equal(store2.draft.body, '');
+  assert.match(store2.replayIssue() ?? '', /200 KB/);
+});

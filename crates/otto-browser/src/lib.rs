@@ -209,10 +209,10 @@ impl BrowserEngine for FallbackEngine {
     }
 }
 
-/// Turn fetched HTML into a [`Page`]. The title, readability and markdown
-/// passes are three full html5ever parses of up to [`PAGE_BYTE_CAP`] (2 MB),
-/// tens of ms of CPU — run on the blocking pool, not a tokio worker, so a big
-/// page never stalls the daemon's async tasks (perf SB-15).
+/// Turn fetched HTML into a [`Page`]. Parse the HTML once on the blocking pool
+/// and extract both `<title>` and reader markdown from that single `Html` tree,
+/// so a big page never stalls the daemon's async tasks or pays for duplicate
+/// html5ever parses (perf SB-15 / Codex #126).
 pub(crate) async fn build_page(
     url: &str,
     html: String,
@@ -221,9 +221,10 @@ pub(crate) async fn build_page(
 ) -> Result<Page, EngineError> {
     let url = url.to_string();
     tokio::task::spawn_blocking(move || {
-        let title = extract_title(&html);
+        let document = Html::parse_document(&html);
+        let title = extract_title_from_doc(&document);
         // Links stay clickable in the reader (resolved against the page).
-        let markdown = page_markdown(&html, &url);
+        let markdown = extract::page_markdown_from_doc(&document, &url);
         Page {
             url,
             title,
@@ -245,15 +246,28 @@ pub(crate) async fn build_page(
 /// `build_summarize_prompt`, `build_vault_note`) — collapsing newlines here
 /// kills the line-break breakout at the source, before it ever leaves this
 /// crate.
+#[cfg(test)]
 pub(crate) fn extract_title(html: &str) -> String {
     let document = Html::parse_document(html);
-    let sel = Selector::parse("title").expect("static selector");
-    let raw = document
-        .select(&sel)
-        .next()
-        .map(|el| el.text().collect::<String>())
-        .unwrap_or_default();
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+    extract_title_from_doc(&document)
+}
+
+fn extract_title_from_doc(document: &Html) -> String {
+    static TITLE_SEL: std::sync::OnceLock<Selector> = std::sync::OnceLock::new();
+    let sel = TITLE_SEL.get_or_init(|| Selector::parse("title").expect("static selector"));
+    let Some(el) = document.select(sel).next() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for chunk in el.text() {
+        for word in chunk.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+    }
+    out
 }
 
 /// Fronts a primary [`BrowserEngine`] with the plain-fetch [`FallbackEngine`].
@@ -360,7 +374,8 @@ impl BrowserService {
     /// missing/broken lightpanda degrades gracefully rather than blocking
     /// startup.
     pub async fn autodetect(configured_bin: Option<&str>, data_dir: std::path::PathBuf) -> Self {
-        if let Some(bin) = Lightpanda::locate(configured_bin) {
+        let configured = configured_bin.map(str::to_string);
+        if let Some(bin) = Lightpanda::locate_async(configured).await {
             match Lightpanda::start(bin, data_dir).await {
                 Ok(sidecar) => {
                     let engine = LightpandaEngine::new(sidecar.cdp_url());

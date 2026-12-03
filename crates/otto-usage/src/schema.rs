@@ -136,8 +136,49 @@ ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS origin        LowCardinality(S
     .to_string()
 }
 
-/// `ALTER TABLE ... MODIFY TTL` for both tables — applies a new retention
-/// window to existing tables without recreating them.
+/// Minimum retention window for the daily rollup table (6 months), even when
+/// raw event tables expire sooner.
+pub const MIN_ROLLUP_RETENTION_DAYS: u32 = 180;
+
+/// Effective retention window for `usage_rollup_daily`: at least 6 months
+/// ([`MIN_ROLLUP_RETENTION_DAYS`]), or `retention_days` when longer.
+pub fn rollup_retention_days(retention_days: u32) -> u32 {
+    retention_days.max(MIN_ROLLUP_RETENTION_DAYS)
+}
+
+/// Pre-aggregated daily rollup table over `usage_accounted` (zero `FINAL` on
+/// dashboard/budget/report reads), with a 6-month minimum TTL so historical
+/// aggregates survive shorter raw-event retention windows.
+pub fn rollup_schema_sql(retention_days: u32) -> String {
+    let rollup_ttl = rollup_retention_days(retention_days);
+    format!(
+        "CREATE TABLE IF NOT EXISTS usage_rollup_daily (
+    event_date         Date,
+    workspace_id       String,
+    session_id         String,
+    provider           LowCardinality(String),
+    model              LowCardinality(String),
+    events             UInt64,
+    input_tokens       UInt64,
+    output_tokens      UInt64,
+    cache_read_tokens  UInt64,
+    cache_write_tokens UInt64,
+    cost_usd           Float64,
+    duration_ms        UInt64,
+    last_ts            DateTime64(3)
+) ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (event_date, provider, session_id, model, workspace_id)
+TTL event_date + INTERVAL {rollup_ttl} DAY
+SETTINGS ttl_only_drop_parts = 1, old_parts_lifetime = 60;"
+    )
+}
+
+/// `ALTER TABLE ... MODIFY TTL` for all usage + metrics tables — applies a new
+/// retention window to existing tables without recreating them.
+///
+/// `usage_rollup_daily` always retains at least [`MIN_ROLLUP_RETENTION_DAYS`]
+/// (6 months) so pre-aggregated history outlives shorter raw-event windows.
 ///
 /// `materialize_ttl_after_modify=0`: by default every `MODIFY TTL` queues a
 /// `MATERIALIZE TTL` mutation that rewrites every part (the live usage part
@@ -146,20 +187,23 @@ ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS origin        LowCardinality(S
 /// the alter entirely when the window is unchanged ([`parse_ttl_days`]).
 pub fn alter_ttl_sql(retention_days: u32) -> String {
     let ttl = retention_days.max(1);
+    let rollup_ttl = rollup_retention_days(retention_days);
     format!(
         "ALTER TABLE usage_events MODIFY TTL event_date + INTERVAL {ttl} DAY \
 SETTINGS materialize_ttl_after_modify = 0;
 ALTER TABLE system_metrics MODIFY TTL metric_date + INTERVAL {ttl} DAY \
 SETTINGS materialize_ttl_after_modify = 0;
 ALTER TABLE usage_events_durable MODIFY TTL event_date + INTERVAL {ttl} DAY \
+SETTINGS materialize_ttl_after_modify = 0;
+ALTER TABLE usage_rollup_daily MODIFY TTL event_date + INTERVAL {rollup_ttl} DAY \
 SETTINGS materialize_ttl_after_modify = 0;"
     )
 }
 
-/// `SELECT name, engine_full FROM system.tables` for the two usage tables —
-/// read before an alter to learn the TTL each table already has.
+/// `SELECT name, engine_full FROM system.tables` for the usage, metrics, and
+/// rollup tables — read before an alter to learn the TTL each table already has.
 pub const TABLE_TTLS_SQL: &str = "SELECT name, engine_full FROM system.tables \
-WHERE database = currentDatabase() AND name IN ('usage_events', 'system_metrics', 'usage_events_durable')";
+WHERE database = currentDatabase() AND name IN ('usage_events', 'system_metrics', 'usage_events_durable', 'usage_rollup_daily')";
 
 /// The day count of a table's `TTL <col> + toIntervalDay(N)` clause, from its
 /// `system.tables.engine_full`. `None` when there is no (day-interval) TTL.
@@ -206,10 +250,47 @@ mod tests {
     #[test]
     fn alter_ttl_skips_the_materialize_rewrite() {
         let sql = alter_ttl_sql(90);
-        assert_eq!(sql.matches("materialize_ttl_after_modify = 0").count(), 3);
-        assert!(sql.contains("event_date + INTERVAL 90 DAY"));
+        assert_eq!(sql.matches("materialize_ttl_after_modify = 0").count(), 4);
+        assert!(sql.contains("ALTER TABLE usage_events MODIFY TTL event_date + INTERVAL 90 DAY"));
         assert!(sql.contains("metric_date + INTERVAL 90 DAY"));
+        assert!(
+            sql.contains("ALTER TABLE usage_rollup_daily MODIFY TTL event_date + INTERVAL 180 DAY"),
+            "rollup keeps at least 180-day TTL when raw retention is 90"
+        );
+        let sql30 = alter_ttl_sql(30);
+        assert!(
+            sql30.contains(
+                "ALTER TABLE usage_rollup_daily MODIFY TTL event_date + INTERVAL 180 DAY"
+            ),
+            "rollup keeps at least 180-day TTL when raw retention is 30"
+        );
+        let sql365 = alter_ttl_sql(365);
+        assert!(
+            sql365.contains(
+                "ALTER TABLE usage_rollup_daily MODIFY TTL event_date + INTERVAL 365 DAY"
+            ),
+            "rollup extends beyond 180 days when raw retention is larger"
+        );
         assert!(alter_ttl_sql(0).contains("INTERVAL 1 DAY"), "floored at 1");
+    }
+
+    #[test]
+    fn rollup_schema_defines_daily_mergetree_with_min_180_day_ttl() {
+        assert_eq!(MIN_ROLLUP_RETENTION_DAYS, 180);
+        assert_eq!(rollup_retention_days(0), 180);
+        assert_eq!(rollup_retention_days(30), 180);
+        assert_eq!(rollup_retention_days(180), 180);
+        assert_eq!(rollup_retention_days(365), 365);
+
+        let ddl = rollup_schema_sql(30);
+        assert!(ddl.contains("CREATE TABLE IF NOT EXISTS usage_rollup_daily"));
+        assert!(ddl.contains("ENGINE = MergeTree"));
+        assert!(ddl.contains("PARTITION BY toYYYYMM(event_date)"));
+        assert!(ddl.contains("ORDER BY (event_date, provider, session_id, model, workspace_id)"));
+        assert!(ddl.contains("TTL event_date + INTERVAL 180 DAY"));
+        assert!(ddl.contains("ttl_only_drop_parts = 1"));
+        assert!(ddl.contains("old_parts_lifetime = 60"));
+        assert!(TABLE_TTLS_SQL.contains("'usage_rollup_daily'"));
     }
 
     #[test]

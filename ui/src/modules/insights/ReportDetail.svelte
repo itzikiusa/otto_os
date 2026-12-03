@@ -20,6 +20,7 @@
 <svelte:window onmessage={onFrameMessage} />
 
 <script lang="ts">
+  import { copyWithToast } from '../../lib/clipboard';
   import { announce } from '../../lib/announce.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { plural } from '../../lib/plural';
@@ -110,33 +111,35 @@
     open: (url) => void openExternal(url),
   });
 
+  /** Cache key includes revision (`created_at`) so regenerating a report for
+   *  the same period invalidates the cached HTML (Codex UX #143). */
+  const htmlKey = $derived(report.html_path ? `${report.html_path}|${report.created_at ?? ''}` : null);
   let html = $state<string | null>(null);
   let htmlFor = $state<string | null>(null);
   let htmlError = $state<string | null>(null);
   let htmlLoading = $state(false);
   let htmlLoadingFor = $state<string | null>(null);
   let htmlSeq = 0;
-  /** The path whose last load FAILED: the auto-load skips it (a missing or
-   *  mid-write file used to re-fire the GET back to back forever, flickering
-   *  skeleton ↔ error); Retry clears it. */
+  /** The (path, revision) whose last load FAILED: the auto-load skips it;
+   *  Retry clears it. */
   let htmlFailedFor = $state<string | null>(null);
 
-  async function loadHtml(path: string): Promise<void> {
+  async function loadHtml(path: string, key: string): Promise<void> {
     const seq = ++htmlSeq;
     htmlLoading = true;
-    htmlLoadingFor = path;
+    htmlLoadingFor = key;
     htmlError = null;
     htmlFailedFor = null;
     try {
       const text = await insightsApi.readText(path);
-      if (seq === htmlSeq && report.html_path === path) {
+      if (seq === htmlSeq && htmlKey === key) {
         html = text;
-        htmlFor = path;
+        htmlFor = key;
       }
     } catch (e) {
-      if (seq === htmlSeq && report.html_path === path) {
+      if (seq === htmlSeq && htmlKey === key) {
         htmlError = loadErrorText(e);
-        htmlFailedFor = path;
+        htmlFailedFor = key;
       }
     } finally {
       if (seq === htmlSeq) {
@@ -147,8 +150,9 @@
   }
   $effect(() => {
     const p = report.html_path;
-    if (effectiveMode === 'html' && p && htmlFor !== p && htmlFailedFor !== p && htmlLoadingFor !== p) {
-      void loadHtml(p);
+    const key = htmlKey;
+    if (effectiveMode === 'html' && p && key && htmlFor !== key && htmlFailedFor !== key && htmlLoadingFor !== key) {
+      void loadHtml(p, key);
     }
   });
 
@@ -263,11 +267,11 @@
           class:active={effectiveMode === 'html'}
           disabled={!hasHtml}
           title={hasHtml ? 'The full HTML report' : 'This period has no HTML report yet'}
-          onclick={() => onmode('html')}>HTML</button
-        >
+          onclick={() => onmode('html')}>HTML</button>
       </div>
       <!-- Rare actions in ⋯: the view switch and the report share the meta row. -->
       <button class="icon-btn" aria-haspopup="menu" aria-label="More report actions" title="More report actions" onclick={(e) => ctxMenu.showAt(e.currentTarget, [
+        { label: 'Copy Markdown', icon: 'copy', action: () => void copyWithToast(markdown, 'summary markdown') },
         { label: 'Export .md', icon: 'download', action: onexportmd },
         ...(hasHtml ? [{ label: 'Download HTML report', icon: 'file' as const, action: ondownloadhtml }, { label: 'Open in new window', icon: 'external' as const, action: onopenwindow }] : []),
       ], { align: 'end' })}><Icon name="more" size={14} /></button>
@@ -281,15 +285,15 @@
 
   {#if effectiveMode === 'html'}
     <div class="r-html">
-      {#if (htmlError && htmlFailedFor === report.html_path) || html == null || htmlFor !== report.html_path || htmlLoading}
+      {#if (htmlError && htmlFailedFor === htmlKey) || html == null || htmlFor !== htmlKey || htmlLoading}
         <div class="r-loading">
           <LoadState
             what="the HTML report"
-            loading={htmlLoading || (htmlFor !== report.html_path && !htmlError)}
-            error={htmlFailedFor === report.html_path ? htmlError : null}
+            loading={htmlLoading || (htmlFor !== htmlKey && !htmlError)}
+            error={htmlFailedFor === htmlKey ? htmlError : null}
             empty
             rows={6}
-            onretry={() => report.html_path && void loadHtml(report.html_path)}
+            onretry={() => report.html_path && htmlKey && void loadHtml(report.html_path, htmlKey)}
           />
         </div>
       {:else}

@@ -56,6 +56,34 @@
   let hlReady = $state(false);
   let scrollEl = $state<HTMLDivElement | undefined>(undefined);
   let unifiedWrapEl = $state<HTMLDivElement | undefined>(undefined);
+  const CMP_VIRTUAL_MIN = 250;
+  const CMP_ROW_H = 20;
+  const CMP_OVERSCAN = 30;
+  let cmpScrollTop = $state(0);
+  let cmpViewportH = $state(480);
+  let cmpScrollRaf = 0;
+
+  function onCmpScroll(e: Event): void {
+    const el = e.currentTarget as HTMLDivElement;
+    if (cmpScrollRaf) return;
+    cmpScrollRaf = requestAnimationFrame(() => {
+      cmpScrollRaf = 0;
+      cmpScrollTop = el.scrollTop;
+    });
+  }
+
+  $effect(() => {
+    const el = scrollEl;
+    if (!el) return;
+    cmpViewportH = el.clientHeight || 480;
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      cmpViewportH = el.clientHeight || 480;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
   const editDebouncer = new CompareEditDebouncer((text, reason, destPath) => {
     void onApplyRight?.(text, reason, destPath);
   });
@@ -104,6 +132,7 @@
   });
 
   onDestroy(() => {
+    if (cmpScrollRaf) cancelAnimationFrame(cmpScrollRaf);
     editDebouncer.flush();
   });
 
@@ -129,6 +158,56 @@
     return highlightLines(shownRightText.replace(/\r\n/g, '\n'), lang);
   });
 
+  const cmpWindow = $derived.by(() => {
+    const rows = cmp.rows;
+    const total = rows.length;
+    if (total <= CMP_VIRTUAL_MIN) {
+      return { virtual: false, start: 0, end: total, topPx: 0, bottomPx: 0 };
+    }
+    const viewH = Math.max(cmpViewportH, 240);
+    const maxTop = Math.max(0, total * CMP_ROW_H - viewH);
+    const top = Math.max(0, Math.min(cmpScrollTop, maxTop));
+    const start = Math.max(0, Math.floor(top / CMP_ROW_H) - CMP_OVERSCAN);
+    const end = Math.min(total, Math.ceil((top + viewH) / CMP_ROW_H) + CMP_OVERSCAN);
+    return {
+      virtual: true,
+      start,
+      end,
+      topPx: start * CMP_ROW_H,
+      bottomPx: Math.max(0, (total - end) * CMP_ROW_H),
+    };
+  });
+
+  // Memoize word-diff HTML spans per (cmp, leftHl, rightHl) and only compute for the
+  // currently visible window so hunk navigation & scrolling never recompute untouched rows.
+  let rowHtmlCacheKey: { cmp: typeof cmp; leftHl: readonly string[]; rightHl: readonly string[] } | null = null;
+  let rowHtmlCache = new Map<number, { lHtml: string; rHtml: string }>();
+
+  const renderedRows = $derived.by(() => {
+    const curCmp = cmp;
+    const lHl = leftHl;
+    const rHl = rightHl;
+    if (!rowHtmlCacheKey || rowHtmlCacheKey.cmp !== curCmp || rowHtmlCacheKey.leftHl !== lHl || rowHtmlCacheKey.rightHl !== rHl) {
+      rowHtmlCacheKey = { cmp: curCmp, leftHl: lHl, rightHl: rHl };
+      rowHtmlCache = new Map();
+    }
+    const { start, end } = cmpWindow;
+    const out: Array<{ row: (typeof curCmp.rows)[number]; lHtml: string; rHtml: string }> = [];
+    for (let i = start; i < end; i++) {
+      const row = curCmp.rows[i];
+      let cached = rowHtmlCache.get(row.index);
+      if (!cached) {
+        cached = {
+          lHtml: row.leftLineNo !== null ? markWords(lHl[row.leftLineNo - 1] ?? escapeHtml(row.leftText ?? ''), row.leftWords) : '',
+          rHtml: row.rightLineNo !== null ? markWords(rHl[row.rightLineNo - 1] ?? escapeHtml(row.rightText ?? ''), row.rightWords) : '',
+        };
+        rowHtmlCache.set(row.index, cached);
+      }
+      out.push({ row, lHtml: cached.lHtml, rHtml: cached.rHtml });
+    }
+    return out;
+  });
+
   const unifiedDiff = $derived.by(() => {
     if (viewMode !== 'unified') return null;
     return buildLocalHistoryDiff(filePath, shownRightText, shownLeftText, true);
@@ -151,7 +230,18 @@
       return;
     }
     const el = scrollEl?.querySelector<HTMLElement>(`[data-hunk-start="${clamped}"]`);
-    el?.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
+    if (el) {
+      el.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
+      return;
+    }
+    if (scrollEl) {
+      const rowPos = cmp.rows.findIndex((r) => r.isHunkStart && r.hunkIndex === clamped);
+      if (rowPos >= 0) {
+        const targetTop = Math.max(0, rowPos * CMP_ROW_H - Math.floor(cmpViewportH / 2));
+        scrollEl.scrollTo({ top: targetTop, behavior: scrollBehavior() });
+        cmpScrollTop = targetTop;
+      }
+    }
   }
 
   function revertHunk(idx: number): void {
@@ -377,10 +467,9 @@
         ></textarea>
       </div>
     {:else}
-      <div class="cmp-scroll" bind:this={scrollEl} dir="ltr">
-        {#each cmp.rows as row (row.index)}
-          {@const lHtml = row.leftLineNo !== null ? markWords(leftHl[row.leftLineNo - 1] ?? escapeHtml(row.leftText ?? ''), row.leftWords) : ''}
-          {@const rHtml = row.rightLineNo !== null ? markWords(rightHl[row.rightLineNo - 1] ?? escapeHtml(row.rightText ?? ''), row.rightWords) : ''}
+      <div class="cmp-scroll" class:is-virtual={cmpWindow.virtual} bind:this={scrollEl} onscroll={onCmpScroll} dir="ltr">
+        {#if cmpWindow.topPx > 0}<div style:block-size="{cmpWindow.topPx}px" aria-hidden="true"></div>{/if}
+        {#each renderedRows as { row, lHtml, rHtml } (row.index)}
           <div
             class="cmp-row is-{row.kind}"
             class:is-active-hunk={row.hunkIndex !== null && row.hunkIndex === activeHunkIdx}
@@ -414,6 +503,7 @@
             </div>
           </div>
         {/each}
+        {#if cmpWindow.bottomPx > 0}<div style:block-size="{cmpWindow.bottomPx}px" aria-hidden="true"></div>{/if}
       </div>
     {/if}
   {/if}
@@ -457,6 +547,7 @@
   .cmp-unified-wrap { flex: 1; min-block-size: 0; overflow: auto; }
   .cmp-scroll { flex: 1; min-block-size: 0; overflow: auto; font-size: var(--fs-xs); line-height: 1.45; }
   .cmp-row { display: grid; grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr); min-block-size: 20px; }
+  .cmp-scroll.is-virtual .cmp-row { block-size: 20px; overflow: hidden; }
   .cmp-cell { display: flex; align-items: flex-start; min-inline-size: 0; overflow-x: auto; scrollbar-width: none; }
   .cmp-cell::-webkit-scrollbar { display: none; }
   .cmp-cell.is-empty { background: var(--surface-2); opacity: 0.55; }

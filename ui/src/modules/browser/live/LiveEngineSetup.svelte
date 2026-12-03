@@ -99,6 +99,9 @@
         {#if phase}{formatBytes(total)} downloaded{:else}{formatBytes(received)} of {formatBytes(total)} · {pct}%{/if}
       </p>
       <p class="hint">It downloads once and stays on this Mac. You can keep using Otto meanwhile.</p>
+      {#if onreader}
+        <button class="btn ghost" onclick={onreader}>Use Reader view meanwhile</button>
+      {/if}
     </div>
   {:else if engine === 'failed'}
     <EmptyState
@@ -110,7 +113,11 @@
       actionLabel={canInstall && !browserLive.starting ? 'Retry' : undefined}
       actionIcon="refresh"
       onaction={() => void browserLive.install(job?.build ?? 'chrome')}
-    />
+    >
+      {#if onreader}
+        <button class="btn ghost" onclick={onreader}>Use Reader view instead</button>
+      {/if}
+    </EmptyState>
   {:else if engine === 'unsupported'}
     <EmptyState
       variant="page"

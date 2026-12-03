@@ -15,13 +15,13 @@
   // frame; a skeleton covers the frame until it fires `load`.
   import { untrack } from 'svelte';
   import { api, baseUrl, getToken } from '../../lib/api/client';
+  import { pollWhileVisible } from '../../lib/poll';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { reducedMotion } from '../../lib/motion';
   import { agentProviders } from '../../lib/providers';
   import { plugins } from '../../lib/stores/plugins.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
-  import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { router } from '../../lib/router.svelte';
@@ -50,27 +50,42 @@
   let frameLoaded = $state(false);
   let probeSeq = 0;
 
-  async function check(): Promise<void> {
+  async function probeUrl(url: string): Promise<Response> {
+    // HEAD (V8): the probe only needs the status; a GET downloaded the whole
+    // entry once here and again when the iframe loaded it. Axum answers HEAD
+    // on GET routes; anything that refuses it (405) falls back to a GET.
+    const r = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+    if (r.status === 405 || r.status === 501) return fetch(url, { cache: 'no-store' });
+    return r;
+  }
+
+  async function check(forceRefresh = false): Promise<void> {
     const seq = ++probeSeq;
     const url = src;
-    probe = 'loading';
     frameLoaded = false;
     if (!slugOk) {
       probeError = null;
       probe = 'missing';
       return;
     }
+    const cached = plugins.get(slug);
+    // A06: when runtime status is already cached and running, revalidate the
+    // plugin list in the background instead of serializing first paint behind
+    // both a list fetch and an asset probe.
+    const statusPromise = plugins.load();
+    if (!forceRefresh && cached?.running === false) {
+      probeError = null;
+      probe = 'stopped';
+      void statusPromise;
+      return;
+    }
+    probe = 'loading';
     try {
-      // HEAD (V8): the probe only needs the status; a GET downloaded the whole
-      // entry once here and again when the iframe loaded it. Axum answers HEAD
-      // on GET routes; anything that refuses it (405) falls back to a GET.
-      let r = await fetch(url, { method: 'HEAD', cache: 'no-store' });
-      if (r.status === 405 || r.status === 501) r = await fetch(url, { cache: 'no-store' });
+      const r = cached && !forceRefresh
+        ? await probeUrl(url)
+        : (await Promise.all([probeUrl(url), statusPromise]))[0];
       if (seq !== probeSeq) return;
       if (r.ok) {
-        // Fresh nav state: the page is static, the service may have died.
-        await plugins.load();
-        if (seq !== probeSeq) return;
         probeError = null;
         probe = plugins.get(slug)?.running === false ? 'stopped' : 'ok';
         return;
@@ -94,13 +109,38 @@
     untrack(() => void check());
   });
 
+  // Observe helper process exit independently while the plugin page is open:
+  // both reactively from `plugins.list` and via a light visibility-aware check.
+  const pluginEntry = $derived(plugins.get(slug));
+  $effect(() => {
+    if (probe === 'ok' && pluginEntry && pluginEntry.running === false) {
+      probe = 'stopped';
+      probeError = null;
+    }
+  });
+  $effect(() => {
+    if (!slugOk || (probe !== 'ok' && probe !== 'stopped')) return;
+    const p = pollWhileVisible(
+      async () => {
+        await plugins.load();
+        const cur = plugins.get(slug);
+        if (probe === 'ok' && cur && cur.running === false) {
+          probe = 'stopped';
+        }
+        return true;
+      },
+      { ms: 15_000, immediate: false },
+    );
+    return () => p.stop();
+  });
+
   /** Admin: start the stopped service again (re-runs enable), then re-probe. */
   async function startAgain(): Promise<void> {
     if (starting) return;
     starting = true;
     try {
       await api.post(`/plugin-admin/${encodeURIComponent(slug)}/enable`);
-      await check();
+      await check(true);
     } catch (e) {
       probeError = loadErrorText(e);
     } finally {
@@ -108,13 +148,69 @@
     }
   }
 
+  const emptyMeta = $derived.by(() => {
+    if (probe === 'stopped') {
+      return auth.isRoot
+        ? {
+            title: `${name}’s service stopped`,
+            body: probeError ?? 'Its page is here, but the service behind it isn’t running, so nothing in it would work. Restart it, or check its logs in Settings → Plugins.',
+            actionLabel: starting ? 'Restarting…' : 'Restart service',
+            actionIcon: 'refresh' as const,
+            onaction: () => void startAgain(),
+            showCheckAgain: true,
+          }
+        : {
+            title: `${name}’s service stopped`,
+            body: 'Its page is here, but the service behind it isn’t running. Ask an Otto admin to restart it in Settings → Plugins.',
+            actionLabel: 'Check again',
+            actionIcon: 'refresh' as const,
+            onaction: () => void check(true),
+            showCheckAgain: false,
+          };
+    }
+    if (probe === 'missing') {
+      return auth.isRoot
+        ? {
+            title: `${name} isn’t available`,
+            body: 'It’s disabled, uninstalled, or ships no page of its own. Enable or reinstall it in Settings → Plugins.',
+            actionLabel: 'Open plugin settings',
+            actionIcon: 'gear' as const,
+            onaction: () => router.go('settings/plugins'),
+            showCheckAgain: false,
+          }
+        : {
+            title: `${name} isn’t available`,
+            body: 'It’s disabled, uninstalled, or ships no page of its own. Ask an Otto admin to enable it.',
+            actionLabel: undefined,
+            actionIcon: undefined,
+            onaction: undefined,
+            showCheckAgain: false,
+          };
+    }
+    return null;
+  });
+
+  const THEME_KEYS = [
+    'bg', 'surface', 'surface-2', 'surface-3', 'hover', 'text', 'text-dim', 'border',
+    'accent', 'accent-solid', 'accent-contrast', 'accent-text', 'accent-soft',
+    'danger', 'danger-soft', 'warning', 'warning-soft', 'success', 'success-soft',
+    'info', 'info-soft', 'radius-s', 'radius-m', 'font-ui', 'font-mono',
+    'fs-xs', 'fs-s', 'fs-m', 'fs-l',
+  ] as const;
+  let cachedThemeKey = '';
+  let cachedThemeVars: Record<string, string> = {};
+
   function themeVars(): Record<string, string> {
+    const key = `${ui.theme}|${ui.resolvedScheme}|${ui.accent}`;
+    if (key === cachedThemeKey) return cachedThemeVars;
     const cs = getComputedStyle(document.documentElement);
     const out: Record<string, string> = {};
-    for (const k of 'bg surface surface-2 surface-3 hover text text-dim border accent accent-solid accent-contrast accent-text accent-soft danger danger-soft warning warning-soft success success-soft info info-soft radius-s radius-m font-ui font-mono fs-xs fs-s fs-m fs-l'.split(' ')) {
-      const v = `--${k}`;
+    for (let i = 0; i < THEME_KEYS.length; i++) {
+      const v = `--${THEME_KEYS[i]}`;
       out[v] = cs.getPropertyValue(v).trim();
     }
+    cachedThemeKey = key;
+    cachedThemeVars = out;
     return out;
   }
 
@@ -200,7 +296,7 @@
       {#if probe === 'ok'}
         <!-- A plugin page can wedge or go stale like any web page: restart it
              in place (re-probes, reloads the frame, re-sends otto:init). -->
-        <button class="icon-btn" data-icon="refresh" onclick={() => void check()} aria-label="Reload {name} page" title="Reload {name} page">
+        <button class="icon-btn" data-icon="refresh" onclick={() => void check(true)} aria-label="Reload {name} page" title="Reload {name} page">
           <Icon name="refresh" size={14} />
         </button>
       {/if}
@@ -226,44 +322,26 @@
         <div class="pf-loading"><LoadState what={name} variant="page" loading empty /></div>
       {/if}
     </div>
-  {:else if probe === 'stopped'}
-    {#if auth.isRoot}
+  {:else if emptyMeta}
+    {#await import('../../lib/components/EmptyState.svelte')}
+      <LoadState what={name} variant="page" loading empty />
+    {:then { default: EmptyState }}
       <EmptyState
         variant="page"
         icon="box"
-        title="{name}’s service stopped"
-        body={probeError ?? 'Its page is here, but the service behind it isn’t running, so nothing in it would work. Start it again, or see why in Settings → Plugins.'}
-        actionLabel={starting ? 'Starting…' : 'Start again'}
-        actionIcon="refresh"
-        onaction={() => void startAgain()}
-      />
-    {:else}
-      <EmptyState
-        variant="page"
-        icon="box"
-        title="{name}’s service stopped"
-        body="Its page is here, but the service behind it isn’t running. Ask an Otto admin to start it again in Settings → Plugins."
-      />
-    {/if}
-  {:else if probe === 'missing'}
-    {#if auth.isRoot}
-      <EmptyState
-        variant="page"
-        icon="box"
-        title="{name} isn’t available"
-        body="It’s disabled, uninstalled, or ships no page of its own. Enable or reinstall it in Settings → Plugins."
-        actionLabel="Open plugin settings"
-        actionIcon="gear"
-        onaction={() => router.go('settings/plugins')}
-      />
-    {:else}
-      <EmptyState
-        variant="page"
-        icon="box"
-        title="{name} isn’t available"
-        body="It’s disabled, uninstalled, or ships no page of its own. Ask an Otto admin to enable it."
-      />
-    {/if}
+        title={emptyMeta.title}
+        body={emptyMeta.body}
+        actionLabel={emptyMeta.actionLabel}
+        actionIcon={emptyMeta.actionIcon}
+        onaction={emptyMeta.onaction}
+      >
+        {#if emptyMeta.showCheckAgain}
+          <button class="btn ghost" disabled={starting} onclick={() => void check(true)}>Check again</button>
+        {/if}
+      </EmptyState>
+    {:catch}
+      <LoadState what={name} variant="page" error={emptyMeta.body} empty onretry={() => void check(true)} />
+    {/await}
   {:else}
     <LoadState
       what={name}
@@ -271,7 +349,7 @@
       loading={probe === 'loading'}
       error={probeError}
       empty
-      onretry={() => void check()}
+      onretry={() => void check(true)}
     />
   {/if}
 </div>

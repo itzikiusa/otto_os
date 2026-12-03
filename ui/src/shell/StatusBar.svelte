@@ -37,7 +37,8 @@
   });
   const listener = $derived(listenerIndicator(auth.meta?.network_listener, daemonStatus.posture));
 
-  const agentsWorking = $derived(ws.workingCount + agentRunsWorking.count);
+  const sessionsWorking = $derived(ws.workingCount);
+  const personalAgentsWorking = $derived(agentRunsWorking.count);
   const threadsWorking = $derived(ws.threadsWorkingCount);
   const wfWorking = $derived(
     ws.activeWorkflowRuns.filter(
@@ -46,11 +47,12 @@
         !(r.overview ? ['needs_you', 'blocked', 'exhausted'].includes(r.overview.state) : r.waiting_approval),
     ).length,
   );
-  const totalWorking = $derived(agentsWorking + threadsWorking + wfWorking);
+  const totalWorking = $derived(sessionsWorking + personalAgentsWorking + threadsWorking + wfWorking);
 
   function onWorkingClick(e: MouseEvent): void {
     const active: { label: string; icon: string; count: number; route: string }[] = [];
-    if (agentsWorking > 0) active.push({ label: 'Agents', icon: 'terminal', count: agentsWorking, route: 'agents' });
+    if (sessionsWorking > 0) active.push({ label: 'Agents', icon: 'terminal', count: sessionsWorking, route: 'agents' });
+    if (personalAgentsWorking > 0) active.push({ label: 'Personal Agents', icon: 'sparkle', count: personalAgentsWorking, route: 'personal-agents' });
     if (threadsWorking > 0) active.push({ label: 'Threads', icon: 'threads', count: threadsWorking, route: 'threads' });
     if (wfWorking > 0) active.push({ label: 'Workflows', icon: 'split', count: wfWorking, route: 'workflows' });
     if (active.length <= 1) {
@@ -66,9 +68,20 @@
     ctxMenu.showAt(e.currentTarget as HTMLElement, items);
   }
 
+  function openPrimaryRepo(): void {
+    const repo = git.primary;
+    if (repo) {
+      git.openRepoTab(repo.id);
+      router.go(`git/${encodeURIComponent(repo.id)}`);
+    } else {
+      router.go('git');
+    }
+  }
+
   function onBranchMenu(e: MouseEvent): void {
     const branch = git.primaryStatus?.branch;
     if (!branch) return;
+    const repoName = git.primary?.name;
     ctxMenu.show(e, [
       {
         label: 'Copy branch',
@@ -80,7 +93,7 @@
         },
       },
       { label: 'Open Git panel', icon: 'panel', action: () => ui.openRight('git') },
-      { label: 'Open Git', icon: 'branch', action: () => router.go('git') },
+      { label: repoName ? `Open ${repoName} in Git` : 'Open Git', icon: 'branch', action: openPrimaryRepo },
     ]);
   }
 
@@ -92,7 +105,7 @@
 <!-- A page may trim the bar (Threads); a lost connection always shows it. -->
 {#if !pageChrome.hideStatusBar || events.state !== 'connected'}
 <footer class="statusbar chrome-material">
-  <div class="sb-group">
+  <div class="sb-group sb-left">
     <button
       type="button"
       class="sb-item sb-btn"
@@ -123,16 +136,20 @@
     {/if}
   </div>
 
-  <div class="sb-group">
+  <div class="sb-group sb-right">
     {#if git.primaryStatus}
+      {@const repoName = git.primary?.name}
       <button
         type="button"
         class="sb-item sb-btn sb-branch"
-        onclick={() => router.go('git')}
+        onclick={openPrimaryRepo}
         oncontextmenu={onBranchMenu}
-        title={`Current branch: ${git.primaryStatus.branch} — click to open Git, right-click for actions`}
+        title={repoName
+          ? `${repoName} (${git.primaryStatus.branch}) — click to open in Git, right-click for actions`
+          : `Current branch: ${git.primaryStatus.branch} — click to open Git, right-click for actions`}
       >
         <Icon name="branch" size={12} />
+        {#if repoName}<span class="sb-repo-name">{repoName}</span><span class="dim sb-sep" aria-hidden="true">/</span>{/if}
         <span class="sb-branch-name">{git.primaryStatus.branch}</span>
         {#if git.primaryStatus.ahead > 0}<span class="dim">↑{git.primaryStatus.ahead}</span>{/if}
         {#if git.primaryStatus.behind > 0}<span class="dim">↓{git.primaryStatus.behind}</span>{/if}
@@ -152,9 +169,9 @@
         <span class="sb-warn-text">Secrets not encrypted</span>
       </button>
     {/if}
-    <span class="sb-item dim" class:pending={listener.pending} title={listener.title} data-testid="statusbar-listener">
+    <span class="sb-item dim sb-listener" class:pending={listener.pending} title={listener.title} data-testid="statusbar-listener">
       <Icon name="globe" size={12} />
-      {listener.text}
+      <span class="sb-truncate">{listener.text}</span>
     </span>
     {#if keepAwake.state.active}
       {@const left = timeLeft(keepAwake.state, nowMinute())}
@@ -165,22 +182,22 @@
       </button>
     {/if}
     <span class="sb-item dim sb-clock" title={fullDate}>{clock}</span>
-    {#if !viewport.isPhone}
-      <button
-        type="button"
-        class="sb-item sb-btn sb-panel"
-        class:on={ui.rightOpenNow}
-        aria-pressed={ui.rightOpenNow}
-        aria-keyshortcuts="Meta+J"
-        aria-label={ui.rightOpenNow ? 'Hide Side panel' : 'Show Side panel'}
-        title={ui.rightOpenNow ? 'Hide Side panel (⌘J)' : 'Show Side panel (⌘J)'}
-        data-testid="statusbar-side-panel"
-        onclick={() => ui.toggleRight()}
-      >
-        <Icon name="panel" size={12} />
-      </button>
-    {/if}
   </div>
+  {#if !viewport.isPhone}
+    <button
+      type="button"
+      class="sb-item sb-btn sb-panel"
+      class:on={ui.rightOpenNow}
+      aria-pressed={ui.rightOpenNow}
+      aria-keyshortcuts="Meta+J"
+      aria-label={ui.rightOpenNow ? 'Hide Side panel' : 'Show Side panel'}
+      title={ui.rightOpenNow ? 'Hide Side panel (⌘J)' : 'Show Side panel (⌘J)'}
+      data-testid="statusbar-side-panel"
+      onclick={() => ui.toggleRight()}
+    >
+      <Icon name="panel" size={12} />
+    </button>
+  {/if}
 </footer>
 {/if}
 
@@ -203,9 +220,16 @@
   .sb-group {
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 12px;
     min-inline-size: 0;
     overflow: hidden;
+  }
+  .sb-left {
+    flex: 0 1 auto;
+  }
+  .sb-right {
+    flex: 1 1 0;
+    justify-content: flex-end;
   }
   .sb-item {
     display: inline-flex;
@@ -227,15 +251,40 @@
   }
   .sb-btn:hover { background: var(--hover); }
   .sb-btn:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
-  .sb-branch { min-inline-size: 0; }
+  .sb-branch {
+    flex-shrink: 1;
+    min-inline-size: 0;
+    overflow: hidden;
+  }
+  .sb-repo-name {
+    max-inline-size: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-dim);
+  }
+  .sb-sep { flex-shrink: 0; }
   .sb-branch-name {
-    max-inline-size: 220px;
+    max-inline-size: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .sb-listener {
+    flex-shrink: 1;
+    min-inline-size: 0;
+    overflow: hidden;
+  }
+  .sb-truncate {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
   .sb-clock { font-variant-numeric: tabular-nums; }
-  .sb-panel { color: var(--text-dim); }
+  .sb-panel {
+    flex-shrink: 0;
+    color: var(--text-dim);
+  }
   .sb-panel:hover,
   .sb-panel.on { color: var(--text); }
   .sb-panel.on { background: var(--hover); }

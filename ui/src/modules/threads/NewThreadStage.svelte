@@ -5,7 +5,7 @@
   // project / workspace choice and what a start does in Threads.
   import { onMount, untrack } from 'svelte';
   import { api } from '../../lib/api/client';
-  import type { Repo, RuntimeAccessMode } from '../../lib/api/types';
+  import type { Repo, RuntimeAccessMode, Session } from '../../lib/api/types';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { checkFolder } from '../../lib/folderCheck';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -69,7 +69,10 @@
   const targetWs = $derived(scratchActive ? SCRATCH_WORKSPACE_ID : (ws.currentId ?? SCRATCH_WORKSPACE_ID));
   const wsRepos = $derived(scratchActive ? [] : git.repos.filter((r) => r.workspace_id === ws.currentId));
   const recentCwds = $derived(
-    [...Object.values(runtimeThreads.byId), ...ws.sessions.filter((s) => isThreadSession(s))]
+    [
+      ...Object.values(runtimeThreads.byId).filter((r) => r.workspace_id === targetWs),
+      ...ws.sessions.filter((s) => isThreadSession(s) && s.workspace_id === targetWs),
+    ]
       .sort((a, b) => b.last_active_at.localeCompare(a.last_active_at))
       .map((s) => s.cwd ?? '')
       .filter(Boolean),
@@ -79,22 +82,22 @@
       workspace: scratchActive ? null : ws.current,
       repos: wsRepos,
       recentCwds,
-      lastProject: threadsChrome.lastProjectByWs[targetWs] ?? (scratchActive ? null : threads.lastProject),
+      lastProject: threadsChrome.lastProjectByWs[targetWs] ?? null,
       homePath,
     }),
   );
   const cwd = $derived(pickedCwd ?? fallback.path);
   const cleanCwd = $derived(cwd.trim().replace(/\/+$/, ''));
-  const stageDraftKey = $derived(`threads-stage:${cleanCwd || targetWs}`);
+  const stageDraftKey = $derived(`threads-stage:${targetWs}:${cleanCwd}`);
   const onWorktree = $derived(worktree !== null && worktree.path.replace(/\/+$/, '') === cleanCwd);
-  const repo = $derived(onWorktree ? worktree!.repo : threadRepos.repoFor(cleanCwd, scratchActive ? null : ws.currentId));
+  const repo = $derived(onWorktree ? worktree!.repo : threadRepos.repoFor(cleanCwd, targetWs));
   const branch = $derived(onWorktree ? worktree!.branch : repo ? (git.statusById[repo.id]?.branch ?? null) : null);
   const isHome = $derived(!cleanCwd || cleanCwd === '~' || canonicalPath(cleanCwd) === canonicalPath(homePath));
   const folderName = $derived(folderLabel(cleanCwd, { homePath, repos: [...wsRepos, ...(repo ? [repo] : [])], workspaces: ws.workspaces }));
   const projectName = $derived(isHome ? null : folderName);
   // What the first turn runs with, shown on the chip and sent with the start.
   const accessMode = $derived(stageAccess(pickedAccess, threadAccessDefault.skipPermissions));
-  const caution = $derived(accessCaution(accessMode, { home: isHome, repo: repo ? true : threadRepos.checked(cleanCwd) ? false : null }));
+  const caution = $derived(accessCaution(accessMode, { home: isHome, repo: repo ? true : threadRepos.checked(cleanCwd, targetWs) ? false : null }));
   // Another live, writable thread in this checkout (T2-17).
   const checkoutRoot = $derived(onWorktree ? worktree!.path : (repo?.path ?? cleanCwd));
   const busyHere = $derived(isHome ? [] : threadsInCheckout(runtimeThreads.live(), checkoutRoot));
@@ -107,6 +110,18 @@
             : null))
       : null,
   );
+  const resolvedTargetLabel = $derived.by(() => {
+    const wsLabel = scratchActive ? 'No workspace' : (ws.current?.name ?? '');
+    if (newWt) {
+      const br = wtPreviewBranch ?? newWt.base ?? 'new branch';
+      return `${newWt.repo.name} · new worktree (${br})`;
+    }
+    const base = onWorktree
+      ? `${folderName}${worktree?.branch ? ` · ${worktree.branch}` : ''} (worktree)`
+      : `${folderName}${branch ? ` · ${branch}` : ''}`;
+    return wsLabel && wsLabel !== folderName ? `${wsLabel} · ${base}` : base;
+  });
+  const resolvedTargetTitle = $derived(cleanCwd || homePath);
   const recentProjectChips = $derived.by(() => {
     const seen = new Set<string>([canonicalPath(cleanCwd), canonicalPath(homePath)]);
     const out: { path: string; label: string }[] = [];
@@ -123,19 +138,46 @@
 
   onMount(() => threadAccessDefault.ensure());
 
+  /** Clear all project-scoped worktree and folder launch state atomically when
+   *  switching workspace or scratch scope so stale worktree choices never leak. */
+  function resetProjectTarget(nextCwd: string | null): void {
+    pickedCwd = nextCwd;
+    worktree = null;
+    newWt = null;
+    pendingSetup = null;
+    wtError = null;
+    wtProgress = null;
+    cwdError = '';
+  }
+
   $effect(() => {
     const seeded = threads.draftCwd;
-    if (seeded) {
-      pickedCwd = seeded;
+    const seedWs = threads.draftWorkspaceId;
+    if (!seeded) return;
+    if (seedWs === SCRATCH_WORKSPACE_ID) {
+      useScratch = true;
+      resetProjectTarget(seeded);
+    } else if (!seedWs || seedWs === ws.currentId) {
       useScratch = false;
+      resetProjectTarget(seeded);
     }
   });
 
-  // Another workspace opened (the shell's switcher): its own default applies.
+  // Another workspace opened (the shell's switcher): clear project-scoped
+  // worktree options atomically and drop any seed that belonged to the prior workspace.
   let seenWs: string | null = null;
   $effect(() => {
     const id = ws.currentId;
-    if (seenWs !== null && id !== seenWs) untrack(() => (pickedCwd = threads.draftCwd));
+    if (seenWs !== null && id !== seenWs) {
+      untrack(() => {
+        const keepSeed = threads.draftCwd && threads.draftWorkspaceId === id ? threads.draftCwd : null;
+        if (!keepSeed) {
+          threads.draftCwd = null;
+          threads.draftWorkspaceId = null;
+        }
+        resetProjectTarget(keepSeed);
+      });
+    }
     seenWs = id;
   });
 
@@ -148,10 +190,14 @@
   });
 
   function setCwd(path: string): void {
+    const norm = path.trim().replace(/\/+$/, '');
+    if (worktree && worktree.path.replace(/\/+$/, '') !== norm) worktree = null;
     pickedCwd = path;
     cwdError = '';
     newWt = null;
+    pendingSetup = null;
     wtError = null;
+    wtProgress = null;
   }
 
   function chooseNewWorktree(r: Repo, base: string | null): void {
@@ -182,7 +228,7 @@
 
   /** Make the chosen new worktree (and run the repo's setup in it); its path,
    *  or null (the error is shown). */
-  async function makeWorktree(req: StartLaunch): Promise<string | null> {
+  async function makeWorktree(req: StartLaunch, launchWs: string): Promise<string | null> {
     const wt = newWt!;
     wtError = null;
     try {
@@ -203,7 +249,7 @@
         if (!r.ok) throw new Error(setupFailure(r));
       }
       pendingSetup = null;
-      pickWorktree(ps.path, ps.branch, wt.repo);
+      if (targetWs === launchWs) pickWorktree(ps.path, ps.branch, wt.repo);
       return ps.path;
     } catch (e) {
       wtError = loadErrorText(e);
@@ -250,17 +296,20 @@
         currentId: ws.currentId,
         scratchActive,
         homePath,
-        // The chosen workspace's default (its last project or repo) applies.
+        // The chosen workspace's default (its last project or repo) applies,
+        // and any project-scoped worktree launch options clear atomically.
         onSelectWorkspace: (w) => {
+          threads.draftCwd = null;
+          threads.draftWorkspaceId = null;
           useScratch = false;
-          pickedCwd = null;
-          cwdError = '';
+          resetProjectTarget(null);
           void ws.select(w.id);
         },
         onSelectScratch: () => {
+          threads.draftCwd = null;
+          threads.draftWorkspaceId = null;
           useScratch = true;
-          pickedCwd = null;
-          cwdError = '';
+          resetProjectTarget(null);
         },
       }),
     );
@@ -268,13 +317,17 @@
 
   async function launch(req: StartLaunch): Promise<boolean> {
     const { provider } = req;
-    // A new worktree moves the stage (and its draft key) to the worktree's folder.
-    const draftKeyBefore = stageDraftKey;
+    // Capture destination workspace, folder, and draft key BEFORE any await so
+    // switching workspaces during worktree creation or folder check cannot retarget
+    // the launch or wipe another workspace's draft.
+    const launchWs = targetWs;
+    const launchScratch = scratchActive;
+    const submittedDraftKey = stageDraftKey;
     let dir = cwd.trim();
     if (homePath !== '~' && (dir === '~' || dir.startsWith('~/'))) dir = homePath + dir.slice(1);
     // Every provider starts after this: the worktree comes first.
     if (newWt) {
-      const made = await makeWorktree(req);
+      const made = await makeWorktree(req, launchWs);
       if (!made) return false;
       dir = made;
     }
@@ -282,7 +335,7 @@
       cwdError = '';
       const check = await checkFolder(dir, (url) => api.get(url));
       if (!check.ok) {
-        cwdError = check.message;
+        if (targetWs === launchWs) cwdError = check.message;
         return false;
       }
     }
@@ -295,11 +348,11 @@
         ...(req.effort ? { effort: req.effort } : {}),
       };
       const title = placeholderTitle(req.titleSeed, `${harnessLabel(provider)} thread`);
-      const opts = { scratch: scratchActive && ws.currentId !== SCRATCH_WORKSPACE_ID };
+      const opts = { scratch: launchScratch };
       const created = req.council
-        ? (await council.start(targetWs, { prompt: firstMsg, title, cwd: dir || null }, req.background ? 'background' : 'panes'))[0]
+        ? (await council.start(launchWs, { prompt: firstMsg, title, cwd: dir || null }, req.background ? 'background' : 'panes'))[0]
         : req.runtime && isRuntimeProvider(provider, auth.meta)
-          ? await runtimeThreads.start(targetWs, {
+          ? await runtimeThreads.start(launchWs, {
               provider,
               title,
               titleAuto: !!req.titleSeed,
@@ -311,16 +364,23 @@
               prompt: firstMsg,
               attachments: req.attachments,
             })
-          : firstMsg
-            ? await ws.openSessionWithPrompt({ provider, title, cwd: dir || null, prompt: firstMsg, meta }, opts)
-            : await ws.createSessionQuiet({ kind: 'agent', provider, title, cwd: dir || null, meta }, opts);
+          : !launchScratch && ws.currentId !== launchWs
+            ? firstMsg
+              ? (await api.post<{ session: Session }>(`/workspaces/${launchWs}/sessions/open`, { provider, title, cwd: dir || null, prompt: firstMsg, meta: { ...meta, work: { origin: 'manual' } } })).session
+              : await api.post<Session>(`/workspaces/${launchWs}/sessions`, { kind: 'agent', provider, title, cwd: dir || null, meta })
+            : firstMsg
+              ? await ws.openSessionWithPrompt({ provider, title, cwd: dir || null, prompt: firstMsg, meta }, opts)
+              : await ws.createSessionQuiet({ kind: 'agent', provider, title, cwd: dir || null, meta }, opts);
       if (firstMsg && !req.runtime && !req.council) transcript.recordOptimisticPrompt(created.id, firstMsg);
-      threads.draftCwd = null;
-      threads.rememberProject(dir || null);
-      threadsChrome.rememberProject(targetWs, dir || null);
+      if (!threads.draftWorkspaceId || threads.draftWorkspaceId === launchWs) {
+        threads.draftCwd = null;
+        threads.draftWorkspaceId = null;
+      }
+      if (!launchScratch) threads.rememberProject(dir || null);
+      threadsChrome.rememberProject(launchWs, dir || null);
       if (openInBeside && threads.paneIds.length > 0 && !req.council) threads.openBeside(created.id);
       else if (!req.council) threads.selectThread(created.id);
-      if (stageDraftKey !== draftKeyBefore) saveTransientComposerDraft(draftKeyBefore, '');
+      if (stageDraftKey !== submittedDraftKey) saveTransientComposerDraft(submittedDraftKey, '');
       return true;
     } catch (e) {
       toastError('Couldn’t start thread', e);
@@ -355,9 +415,9 @@
           type="button"
           class="nt-project"
           aria-haspopup="menu"
-          title="Change project ({cleanCwd})"
+          title="Switch folder or workspace ({cleanCwd})"
           data-testid="new-thread-project"
-          onclick={() => projectEl && openProjectMenu(projectEl)}>{projectName}</button>?
+          onclick={() => projectEl && openProjectMenu(projectEl)}><span class="nt-project-name">{projectName}</span><Icon name="chevronDown" size={14} /></button>?
       {:else}
         What should we work on?
       {/if}
@@ -368,6 +428,9 @@
       cwd={cleanCwd}
       pickerStart={homePath}
       draftKey={stageDraftKey}
+      targetLabel={resolvedTargetLabel}
+      targetTitle={resolvedTargetTitle}
+      ontargetclick={openProjectMenu}
       hideCalmAccess
       rememberScope="threads:{targetWs}"
       error={cwdError}
@@ -514,18 +577,38 @@
     text-align: center;
   }
   .nt-project {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    vertical-align: baseline;
     max-inline-size: 100%;
-    padding-inline: 2px;
-    border: 0;
-    border-radius: var(--radius-s);
-    background: transparent;
+    padding-block: 1px;
+    padding-inline: 8px 6px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-m);
+    background: var(--surface);
     color: var(--text);
     font: inherit;
     font-weight: 500;
+    line-height: 1.2;
     cursor: pointer;
+    transition: background var(--dur-fast) ease-out, border-color var(--dur-fast) ease-out;
   }
   .nt-project:hover {
     background: var(--hover);
+    border-color: var(--border-strong);
+  }
+  .nt-project :global(svg) {
+    color: var(--text-dim);
+  }
+  .nt-project:hover :global(svg) {
+    color: var(--text);
+  }
+  .nt-project-name {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .nt-note {
     margin: -8px 0 0;

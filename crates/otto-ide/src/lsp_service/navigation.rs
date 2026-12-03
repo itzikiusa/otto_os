@@ -9,7 +9,7 @@ use otto_core::domain::User;
 use otto_core::{Error, Result};
 
 use crate::target::ResolvedTarget;
-use crate::types::{IdeReferencesReq, IdeReferencesResp};
+use crate::types::{IdeReferenceLocation, IdeReferencesReq, IdeReferencesResp, IdeTargetSpec};
 use crate::IdeCtx;
 
 use super::navigation_ext::{
@@ -189,8 +189,12 @@ pub(super) async fn goto_definition_upto(
 
     let mut locations = Vec::new();
     let keep_abs = req.path.starts_with('/') || req.path.starts_with("file://");
+    let mut cached_env_map: Option<BTreeMap<String, String>> = None;
 
-    // 3. Language-aware external & cross-module resolution when qualified or imported.
+    // 3. Language-aware cross-module resolution over workspace `project_roots` FIRST
+    //    (passing empty `readonly_roots` so local workspace definitions never pay for
+    //    walking external SDK / crate / GOROOT caches unless workspace resolution misses).
+    let mut deferred_readonly_imports = false;
     if let ResolvedTarget::Local {
         root,
         readonly_roots,
@@ -200,33 +204,57 @@ pub(super) async fn goto_definition_upto(
     {
         let project_roots = resolved.local_project_roots();
         let origin_abs = resolve_origin_abs(&req.path, &project_roots, root);
-        let env_map = build_formatter_env(ctx, user, &resolved, &req.target).await;
         let is_root = *is_root_user;
 
-        let lang_c = lang.clone();
-        let content_c = content.clone();
-        let sym_c = symbol.clone();
-        let qual_c = qualifier.clone();
-        let root_c = root.clone();
-        let ro_c = readonly_roots.clone();
-        if let Ok(found) = tokio::task::spawn_blocking(move || {
-            resolve_local_language_imports(
-                &lang_c,
-                &content_c,
-                &sym_c,
-                qual_c.as_deref(),
-                &origin_abs,
-                &root_c,
-                keep_abs,
-                &project_roots,
-                ro_c.as_slice(),
-                &env_map,
-                is_root,
-            )
-        })
-        .await
-        {
-            locations.extend(found);
+        // Only build formatter env when the language import resolver actually consults it (Go).
+        let env_map = if lang == "go" {
+            let m = build_formatter_env(ctx, user, &resolved, &req.target).await;
+            cached_env_map = Some(m.clone());
+            m
+        } else {
+            BTreeMap::new()
+        };
+
+        // Search workspace roots first and defer `readonly_roots` to step 6 if still empty
+        // (except Rust `std::`/`core::`/`alloc::`, which always live in readonly stdlib roots).
+        let force_ro_now = lang == "rust"
+            && qualifier
+                .as_deref()
+                .is_some_and(|q| matches!(q, "std" | "core" | "alloc"));
+        if force_ro_now || lang != "rust" {
+            let lang_c = lang.clone();
+            let content_c = content.clone();
+            let sym_c = symbol.clone();
+            let qual_c = qualifier.clone();
+            let root_c = root.clone();
+            let ro_opt = if force_ro_now {
+                Some(readonly_roots.clone())
+            } else {
+                deferred_readonly_imports = true;
+                None
+            };
+            if let Ok(found) = tokio::task::spawn_blocking(move || {
+                let ro_slice = ro_opt.as_ref().map(|r| r.as_slice()).unwrap_or(&[]);
+                resolve_local_language_imports(
+                    &lang_c,
+                    &content_c,
+                    &sym_c,
+                    qual_c.as_deref(),
+                    &origin_abs,
+                    &root_c,
+                    keep_abs,
+                    &project_roots,
+                    ro_slice,
+                    &env_map,
+                    is_root,
+                )
+            })
+            .await
+            {
+                locations.extend(found);
+            }
+        } else {
+            deferred_readonly_imports = true;
         }
     }
 
@@ -412,77 +440,135 @@ pub(super) async fn goto_definition_upto(
         }
     }
 
-    // 6. External stdlib/JAR/crate fallback (Rust `std`, Java `.m2`/`src.zip`, Shell sourced scripts).
+    // 6. External `readonly_roots` imports + stdlib/JAR/crate fallback (only after
+    //    same-file and workspace root searches found nothing).
     if locations.is_empty() {
-        if let ResolvedTarget::Local {
-            root,
-            readonly_roots,
-            is_root_user,
-            ..
-        } = &resolved
-        {
-            let env_map = build_formatter_env(ctx, user, &resolved, &req.target).await;
-            let project_roots = resolved.local_project_roots();
-            let origin_abs = resolve_origin_abs(&req.path, &project_roots, root);
-            let is_root = *is_root_user;
-            let lang_c = lang.clone();
-            let content_c = content.clone();
-            let sym_c = symbol.clone();
-            let qual_c = qualifier.clone();
-            let root_c = root.clone();
-            let ro_c = readonly_roots.clone();
-            let allow_unqualified_rust_std = !hover_fallback;
-            let rust_max_results = max_locations.clamp(1, 16);
-            if let Ok(found) = tokio::task::spawn_blocking(move || {
-                let ro_slice = ro_c.as_slice();
-                match lang_c.as_str() {
-                    "rust" => search_external_rust_crates_with_opts(
-                        qual_c.as_deref(),
-                        &sym_c,
-                        ro_slice,
-                        is_root,
-                        allow_unqualified_rust_std,
-                        rust_max_results,
-                    ),
-                    "java" | "kotlin" => resolve_external_java_definition(
-                        &content_c,
-                        &sym_c,
-                        qual_c.as_deref(),
-                        &project_roots,
-                        ro_slice,
-                        &env_map,
-                        is_root,
-                    ),
-                    "shell" => {
-                        let mut out = Vec::new();
-                        for sourced in collect_shell_sourced_files(
-                            &content_c,
-                            &origin_abs,
-                            &project_roots,
-                            is_root,
-                        ) {
-                            if let Some((canon_src, text)) =
-                                read_confined_nav_file(&sourced, &project_roots, ro_slice, is_root)
-                            {
-                                let p = format_result_path(&canon_src, &root_c, keep_abs);
-                                out.extend(find_definitions_in_content(&p, "shell", &text, &sym_c));
-                            }
-                        }
-                        out
-                    }
-                    _ => Vec::new(),
-                }
-            })
-            .await
-            {
-                for loc in found {
-                    push_unique_loc(&mut locations, loc);
-                }
-            }
-        }
+        search_external_readonly_definitions(
+            ctx,
+            user,
+            &resolved,
+            &req.target,
+            &req.path,
+            &lang,
+            &content,
+            &symbol,
+            qualifier.as_deref(),
+            keep_abs,
+            deferred_readonly_imports,
+            hover_fallback,
+            max_locations,
+            cached_env_map.take(),
+            &mut locations,
+        )
+        .await;
     }
 
     Ok(IdeReferencesResp { symbol, locations })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_external_readonly_definitions(
+    ctx: &dyn IdeCtx,
+    user: &User,
+    resolved: &ResolvedTarget,
+    target: &IdeTargetSpec,
+    req_path: &str,
+    lang: &str,
+    content: &str,
+    symbol: &str,
+    qualifier: Option<&str>,
+    keep_abs: bool,
+    deferred_readonly_imports: bool,
+    hover_fallback: bool,
+    max_locations: usize,
+    cached_env_map: Option<BTreeMap<String, String>>,
+    locations: &mut Vec<IdeReferenceLocation>,
+) {
+    let ResolvedTarget::Local {
+        root,
+        readonly_roots,
+        is_root_user,
+        ..
+    } = resolved
+    else {
+        return;
+    };
+    let env_map = match cached_env_map {
+        Some(m) => m,
+        None => build_formatter_env(ctx, user, resolved, target).await,
+    };
+    let project_roots = resolved.local_project_roots();
+    let origin_abs = resolve_origin_abs(req_path, &project_roots, root);
+    let is_root = *is_root_user;
+    let lang_c = lang.to_string();
+    let content_c = content.to_string();
+    let sym_c = symbol.to_string();
+    let qual_c = qualifier.map(str::to_string);
+    let root_c = root.clone();
+    let ro_c = readonly_roots.clone();
+    let allow_unqualified_rust_std = !hover_fallback;
+    let rust_max_results = max_locations.clamp(1, 16);
+    if let Ok(found) = tokio::task::spawn_blocking(move || {
+        let ro_slice = ro_c.as_slice();
+        if deferred_readonly_imports {
+            let ro_imports = resolve_local_language_imports(
+                &lang_c,
+                &content_c,
+                &sym_c,
+                qual_c.as_deref(),
+                &origin_abs,
+                &root_c,
+                keep_abs,
+                &project_roots,
+                ro_slice,
+                &env_map,
+                is_root,
+            );
+            if !ro_imports.is_empty() {
+                return ro_imports;
+            }
+        }
+        match lang_c.as_str() {
+            "rust" => search_external_rust_crates_with_opts(
+                qual_c.as_deref(),
+                &sym_c,
+                ro_slice,
+                is_root,
+                allow_unqualified_rust_std,
+                rust_max_results,
+            ),
+            "java" | "kotlin" => resolve_external_java_definition(
+                &content_c,
+                &sym_c,
+                qual_c.as_deref(),
+                &project_roots,
+                ro_slice,
+                &env_map,
+                is_root,
+            ),
+            "shell" => {
+                let mut out = Vec::new();
+                for sourced in
+                    collect_shell_sourced_files(&content_c, &origin_abs, &project_roots, is_root)
+                {
+                    if let Some((canon_src, text)) =
+                        read_confined_nav_file(&sourced, &project_roots, ro_slice, is_root)
+                    {
+                        let p = format_result_path(&canon_src, &root_c, keep_abs);
+                        out.extend(find_definitions_in_content(&p, "shell", &text, &sym_c));
+                    }
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    })
+    .await
+    {
+        for loc in found {
+            push_unique_loc(locations, loc);
+        }
+    }
 }
 
 /// `POST /ide/lsp/implementation` — Concrete implementations of interfaces, traits, & base classes.

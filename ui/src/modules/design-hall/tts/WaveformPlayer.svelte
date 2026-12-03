@@ -26,34 +26,66 @@
   let decodeError = $state<string | null>(null);
   let rafId = 0;
 
+  // Cached canvas layout & theme colours so 60Hz playhead ticks never force
+  // layout (`getBoundingClientRect`) or style recomputation (`getComputedStyle`).
+  let cachedW = 0;
+  let cachedH = 0;
+  let cachedDpr = 1;
+  let cachedPlayedColor = '';
+  let cachedRestColor = '';
+
+  function refreshCanvasMetrics(): void {
+    const canvas = canvasEl;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    cachedW = Math.max(1, Math.floor(rect.width));
+    cachedH = Math.max(1, Math.floor(rect.height));
+    cachedDpr = Math.min(window.devicePixelRatio || 1, 2);
+    const style = getComputedStyle(canvas);
+    cachedPlayedColor = style.getPropertyValue('--accent-solid').trim() || style.color;
+    cachedRestColor = style.getPropertyValue('--border-strong').trim() || style.color;
+  }
+
   const progress = $derived(durationSec > 0 ? Math.min(1, Math.max(0, currentSec / durationSec)) : 0);
 
-  // Decode audio peaks whenever `src` changes.
+  // Decode audio peaks whenever `src` changes; abort any stale in-flight fetch.
   let decodeSeq = 0;
+  let decodeCtl: AbortController | null = null;
   $effect(() => {
     const url = src;
     const my = ++decodeSeq;
+    decodeCtl?.abort();
+    decodeCtl = null;
     playing = false;
+    cancelAnimationFrame(rafId);
     currentSec = 0;
     durationSec = 0;
     peaks = [];
     decodeError = null;
-    if (!url) return;
+    if (!url) {
+      decoding = false;
+      return;
+    }
     decoding = true;
-    void decodePeaks(url, my);
+    const ctl = (decodeCtl = new AbortController());
+    void decodePeaks(url, my, ctl.signal);
+    return () => {
+      ctl.abort();
+      if (decodeCtl === ctl) decodeCtl = null;
+    };
   });
 
-  async function decodePeaks(url: string, seq: number): Promise<void> {
+  async function decodePeaks(url: string, seq: number, signal: AbortSignal): Promise<void> {
     let ctx: AudioContext | null = null;
     try {
-      const resp = await fetch(url);
+      const resp = await fetch(url, { signal });
       if (!resp.ok) throw new Error('Audio stream unavailable');
       const buf = await resp.arrayBuffer();
-      if (seq !== decodeSeq) return;
+      if (seq !== decodeSeq || signal.aborted) return;
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       ctx = new AudioCtx();
       const decoded = await ctx.decodeAudioData(buf.slice(0));
-      if (seq !== decodeSeq) return;
+      if (seq !== decodeSeq || signal.aborted) return;
       durationSec = decoded.duration;
       const ch = decoded.getChannelData(0);
       const bars = 96;
@@ -73,7 +105,7 @@
       }
       peaks = out.map((v) => Math.max(0.08, v / max));
     } catch {
-      if (seq === decodeSeq) {
+      if (seq === decodeSeq && !signal.aborted) {
         // Fallback flat waveform if codec isn't decodable by WebAudio (still playable by <audio>).
         peaks = Array.from({ length: 64 }, (_, i) => 0.25 + 0.45 * Math.abs(Math.sin(i * 0.42)));
         decodeError = null;
@@ -87,10 +119,11 @@
   function draw(): void {
     const canvas = canvasEl;
     if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const w = Math.max(1, Math.floor(rect.width));
-    const h = Math.max(1, Math.floor(rect.height));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (cachedW <= 0 || cachedH <= 0 || !cachedPlayedColor) refreshCanvasMetrics();
+    const w = cachedW;
+    const h = cachedH;
+    const dpr = cachedDpr;
+    if (w <= 0 || h <= 0) return;
     if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
       canvas.width = w * dpr;
       canvas.height = h * dpr;
@@ -100,16 +133,23 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    const style = getComputedStyle(canvas);
-    const playedColor = style.getPropertyValue('--accent-solid').trim() || style.color;
-    const restColor = style.getPropertyValue('--border-strong').trim() || style.color;
-    const bars = peaks.length || 64;
+    const playedColor = cachedPlayedColor;
+    const restColor = cachedRestColor;
+    const srcPeaks = peaks.length ? peaks : Array.from({ length: 64 }, () => 0.2);
     const gap = 2;
-    const barW = Math.max(2, (w - gap * (bars - 1)) / bars);
+    const minBarW = 2;
+    const maxFit = Math.max(1, Math.floor((w + gap) / (minBarW + gap)));
+    const bars = Math.min(srcPeaks.length, maxFit);
+    const barW = (w - gap * (bars - 1)) / bars;
     const midY = h / 2;
 
     for (let i = 0; i < bars; i++) {
-      const amp = peaks[i] ?? 0.2;
+      const start = Math.floor((i * srcPeaks.length) / bars);
+      const end = Math.max(start + 1, Math.floor(((i + 1) * srcPeaks.length) / bars));
+      let amp = 0;
+      for (let j = start; j < end; j++) {
+        if (srcPeaks[j] > amp) amp = srcPeaks[j];
+      }
       const barH = Math.max(4, amp * (h - 10));
       const x = i * (barW + gap);
       const frac = bars > 1 ? i / (bars - 1) : 0;
@@ -128,15 +168,35 @@
 
   $effect(() => {
     const el = canvasEl;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => draw());
-    ro.observe(el);
-    return () => ro.disconnect();
+    if (!el) return;
+    refreshCanvasMetrics();
+    draw();
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            refreshCanvasMetrics();
+            draw();
+          })
+        : null;
+    ro?.observe(el);
+    // Re-read CSS tokens if the document theme/accent changes.
+    const mo =
+      typeof MutationObserver !== 'undefined'
+        ? new MutationObserver(() => {
+            refreshCanvasMetrics();
+            draw();
+          })
+        : null;
+    mo?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class', 'style'] });
+    return () => {
+      ro?.disconnect();
+      mo?.disconnect();
+    };
   });
 
   function tickPlayhead(): void {
+    // Updating `currentSec` reactively drives `progress` → single draw() per frame.
     if (audioEl) currentSec = audioEl.currentTime;
-    draw();
     if (playing) rafId = requestAnimationFrame(tickPlayhead);
   }
 
@@ -156,7 +216,6 @@
     const clamped = Math.min(1, Math.max(0, frac));
     a.currentTime = clamped * durationSec;
     currentSec = a.currentTime;
-    draw();
   }
 
   function onWaveClick(e: MouseEvent): void {
@@ -182,6 +241,8 @@
 
   onDestroy(() => {
     decodeSeq++;
+    decodeCtl?.abort();
+    decodeCtl = null;
     cancelAnimationFrame(rafId);
   });
 </script>
@@ -269,13 +330,11 @@
       playing = false;
       cancelAnimationFrame(rafId);
       if (audioEl) currentSec = audioEl.currentTime;
-      draw();
     }}
     onended={() => {
       playing = false;
       cancelAnimationFrame(rafId);
       currentSec = 0;
-      draw();
     }}
   ></audio>
 </div>

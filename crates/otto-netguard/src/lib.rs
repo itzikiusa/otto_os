@@ -26,9 +26,13 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
 
 /// Short-lived cache of strictly vetted public IPs per hostname. Eliminates
 /// double `getaddrinfo` calls across pre-flight `check_url` + `GuardedResolver`
@@ -37,10 +41,177 @@ const DNS_CACHE_TTL: Duration = Duration::from_secs(10);
 const DNS_CACHE_CAP: usize = 256;
 
 type DnsCacheMap = HashMap<String, (Instant, Vec<IpAddr>)>;
+type LookupOutcome = Result<Vec<IpAddr>, String>;
+type FlightRx = watch::Receiver<Option<LookupOutcome>>;
 
-fn vetted_dns_cache() -> &'static RwLock<DnsCacheMap> {
-    static CACHE: OnceLock<RwLock<DnsCacheMap>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+/// Coalesces concurrent in-flight DNS lookups for the same normalized hostname
+/// while caching strictly vetted public IP sets for `ttl` (Codex #19).
+struct DnsSingleFlight {
+    ttl: Duration,
+    cap: usize,
+    cache: RwLock<DnsCacheMap>,
+    in_flight: Mutex<HashMap<String, (u64, FlightRx)>>,
+    next_flight_id: AtomicU64,
+}
+
+struct InFlightGuard<'a> {
+    owner: &'a DnsSingleFlight,
+    key: String,
+    flight_id: u64,
+    armed: bool,
+}
+
+impl InFlightGuard<'_> {
+    fn finish(mut self) {
+        self.owner.remove_in_flight(&self.key, self.flight_id);
+        self.armed = false;
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.owner.remove_in_flight(&self.key, self.flight_id);
+        }
+    }
+}
+
+impl DnsSingleFlight {
+    fn new(ttl: Duration, cap: usize) -> Self {
+        Self {
+            ttl,
+            cap,
+            cache: RwLock::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
+            next_flight_id: AtomicU64::new(1),
+        }
+    }
+
+    fn cache_get(&self, key: &str) -> Option<Vec<IpAddr>> {
+        let guard = self.cache.read().ok()?;
+        let (at, ips) = guard.get(key)?;
+        (at.elapsed() < self.ttl).then(|| ips.clone())
+    }
+
+    fn cache_put(&self, key: String, ips: Vec<IpAddr>) {
+        if let Ok(mut guard) = self.cache.write() {
+            if guard.len() >= self.cap {
+                let ttl = self.ttl;
+                guard.retain(|_, (at, _)| at.elapsed() < ttl);
+                if guard.len() >= self.cap {
+                    guard.clear();
+                }
+            }
+            guard.insert(key, (Instant::now(), ips));
+        }
+    }
+
+    fn remove_in_flight(&self, key: &str, flight_id: u64) {
+        let mut flights = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if flights.get(key).is_some_and(|(id, _)| *id == flight_id) {
+            flights.remove(key);
+        }
+    }
+
+    async fn resolve_with<F, Fut>(
+        &self,
+        host: &str,
+        port: u16,
+        lookup: F,
+    ) -> Result<Vec<SocketAddr>, String>
+    where
+        F: Fn(&str, u16) -> Fut,
+        Fut: Future<Output = Result<Vec<SocketAddr>, String>>,
+    {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return if is_blocked_ip(ip) {
+                Err(format!("blocked address {ip} (SSRF guard)"))
+            } else {
+                Ok(vec![SocketAddr::new(ip, port)])
+            };
+        }
+        let key = host_cache_key(host);
+        loop {
+            if let Some(ips) = self.cache_get(key.as_ref()) {
+                return Ok(ips
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect());
+            }
+
+            let role = {
+                let mut flights = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, rx)) = flights.get(key.as_ref()) {
+                    Err(rx.clone())
+                } else if let Some(ips) = self.cache_get(key.as_ref()) {
+                    return Ok(ips
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect());
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    let flight_id = self.next_flight_id.fetch_add(1, Ordering::Relaxed);
+                    flights.insert(key.as_ref().to_owned(), (flight_id, rx));
+                    Ok((flight_id, tx))
+                }
+            };
+
+            match role {
+                Err(mut rx) => loop {
+                    if let Some(outcome) = rx.borrow().clone() {
+                        return outcome.map(|ips| {
+                            ips.into_iter()
+                                .map(|ip| SocketAddr::new(ip, port))
+                                .collect()
+                        });
+                    }
+                    if rx.changed().await.is_err() {
+                        // Leader was cancelled before publishing a result; retry
+                        // so a surviving waiter takes over cleanly.
+                        break;
+                    }
+                },
+                Ok((flight_id, tx)) => {
+                    let guard = InFlightGuard {
+                        owner: self,
+                        key: key.as_ref().to_owned(),
+                        flight_id,
+                        armed: true,
+                    };
+                    let outcome: LookupOutcome = match lookup(host, port).await {
+                        Err(e) => Err(e),
+                        Ok(addrs) if addrs.is_empty() => {
+                            Err(format!("host {host} did not resolve"))
+                        }
+                        Ok(addrs) => {
+                            if let Some(bad) = addrs.iter().find(|a| is_blocked_ip(a.ip())) {
+                                Err(format!(
+                                    "blocked address {} for host {host} (SSRF guard)",
+                                    bad.ip()
+                                ))
+                            } else {
+                                let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+                                self.cache_put(key.as_ref().to_owned(), ips.clone());
+                                Ok(ips)
+                            }
+                        }
+                    };
+                    guard.finish();
+                    let _ = tx.send(Some(outcome.clone()));
+                    return outcome.map(|ips| {
+                        ips.into_iter()
+                            .map(|ip| SocketAddr::new(ip, port))
+                            .collect()
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn dns_single_flight() -> &'static DnsSingleFlight {
+    static FLIGHT: OnceLock<DnsSingleFlight> = OnceLock::new();
+    FLIGHT.get_or_init(|| DnsSingleFlight::new(DNS_CACHE_TTL, DNS_CACHE_CAP))
 }
 
 fn host_cache_key(host: &str) -> Cow<'_, str> {
@@ -258,45 +429,18 @@ fn host_port(url: &str) -> Result<(String, u16), String> {
 /// addresses are the ones to dial — never re-resolve the name afterwards. An
 /// IP literal (bare, no brackets) is vetted directly, without DNS.
 pub async fn resolve_host_checked(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return if is_blocked_ip(ip) {
-            Err(format!("blocked address {ip} (SSRF guard)"))
-        } else {
-            Ok(vec![SocketAddr::new(ip, port)])
-        };
-    }
-    let key = host_cache_key(host);
-    if let Ok(guard) = vetted_dns_cache().read() {
-        if let Some((at, ips)) = guard.get(key.as_ref()) {
-            if at.elapsed() < DNS_CACHE_TTL {
-                return Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect());
+    dns_single_flight()
+        .resolve_with(host, port, |h, p| {
+            let h = h.to_owned();
+            async move {
+                let addrs: Vec<SocketAddr> = tokio::net::lookup_host((h.as_str(), p))
+                    .await
+                    .map_err(|e| format!("dns resolution failed for {h}: {e}"))?
+                    .collect();
+                Ok(addrs)
             }
-        }
-    }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        })
         .await
-        .map_err(|e| format!("dns resolution failed for {host}: {e}"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("host {host} did not resolve"));
-    }
-    if let Some(bad) = addrs.iter().find(|a| is_blocked_ip(a.ip())) {
-        return Err(format!(
-            "blocked address {} for host {host} (SSRF guard)",
-            bad.ip()
-        ));
-    }
-    let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
-    if let Ok(mut guard) = vetted_dns_cache().write() {
-        if guard.len() >= DNS_CACHE_CAP {
-            guard.retain(|_, (at, _)| at.elapsed() < DNS_CACHE_TTL);
-            if guard.len() >= DNS_CACHE_CAP {
-                guard.clear();
-            }
-        }
-        guard.insert(key.into_owned(), (Instant::now(), ips));
-    }
-    Ok(addrs)
 }
 
 /// Resolve + vet a target URL once (see [`resolve_host_checked`]) and return
@@ -1233,5 +1377,210 @@ mod tests {
         assert!(require_tls_or_loopback("http://10.0.0.5").is_err());
         // Non-http(s) schemes stay blocked.
         assert!(require_tls_or_loopback("file:///etc/passwd").is_err());
+    }
+
+    #[tokio::test]
+    async fn single_flight_dns_coalesces_concurrent_lookups_and_respects_ttl_and_vetting() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        // 1. Concurrent cold-cache lookups with mixed-case hostnames share ONE lookup.
+        let sf = Arc::new(DnsSingleFlight::new(Duration::from_millis(60), 16));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let mut handles = Vec::new();
+        for i in 0..8u16 {
+            let sf = Arc::clone(&sf);
+            let calls = Arc::clone(&calls);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            let host = if i % 2 == 0 {
+                "API.Example.Test"
+            } else {
+                "api.example.test"
+            };
+            let port = 8000 + i;
+            handles.push(tokio::spawn(async move {
+                sf.resolve_with(host, port, |_, p| {
+                    let calls = Arc::clone(&calls);
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        entered.notify_waiters();
+                        release.notified().await;
+                        Ok(vec![
+                            SocketAddr::new("1.1.1.1".parse().unwrap(), p),
+                            SocketAddr::new("8.8.8.8".parse().unwrap(), p),
+                        ])
+                    }
+                })
+                .await
+            }));
+        }
+
+        entered.notified().await;
+        // Let the other tasks park behind the in-flight leader.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        release.notify_waiters();
+
+        for (i, h) in handles.into_iter().enumerate() {
+            let addrs = h.await.unwrap().unwrap();
+            let port = 8000 + i as u16;
+            assert_eq!(
+                addrs,
+                vec![
+                    SocketAddr::new("1.1.1.1".parse().unwrap(), port),
+                    SocketAddr::new("8.8.8.8".parse().unwrap(), port),
+                ]
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Warm cache hit does not invoke the resolver.
+        let warm = sf
+            .resolve_with("API.EXAMPLE.TEST", 443, |_, _| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![SocketAddr::new("9.9.9.9".parse().unwrap(), 443)])
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(warm[0], SocketAddr::new("1.1.1.1".parse().unwrap(), 443));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. TTL expiry triggers ONE coalesced fresh lookup returning updated IPs.
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let fresh = sf
+            .resolve_with("api.example.test", 443, |_, p| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![SocketAddr::new("9.9.9.9".parse().unwrap(), p)])
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            fresh,
+            vec![SocketAddr::new("9.9.9.9".parse().unwrap(), 443)]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 3. Mixed-answer rejection fails every concurrent waiter and is never cached.
+        let bad_calls = Arc::new(AtomicUsize::new(0));
+        let bad_entered = Arc::new(Notify::new());
+        let bad_release = Arc::new(Notify::new());
+        let mut bad_handles = Vec::new();
+        for _ in 0..4 {
+            let sf = Arc::clone(&sf);
+            let bad_calls = Arc::clone(&bad_calls);
+            let bad_entered = Arc::clone(&bad_entered);
+            let bad_release = Arc::clone(&bad_release);
+            bad_handles.push(tokio::spawn(async move {
+                sf.resolve_with("mixed.example.test", 443, |_, p| {
+                    let bad_calls = Arc::clone(&bad_calls);
+                    let bad_entered = Arc::clone(&bad_entered);
+                    let bad_release = Arc::clone(&bad_release);
+                    async move {
+                        bad_calls.fetch_add(1, Ordering::SeqCst);
+                        bad_entered.notify_waiters();
+                        bad_release.notified().await;
+                        Ok(vec![
+                            SocketAddr::new("1.1.1.1".parse().unwrap(), p),
+                            SocketAddr::new("127.0.0.1".parse().unwrap(), p),
+                        ])
+                    }
+                })
+                .await
+            }));
+        }
+        bad_entered.notified().await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        bad_release.notify_waiters();
+        for h in bad_handles {
+            let err = h.await.unwrap().expect_err("mixed answer must be rejected");
+            assert!(err.contains("blocked address"), "{err}");
+        }
+        assert_eq!(bad_calls.load(Ordering::SeqCst), 1);
+
+        // Rejected host was not cached — next lookup runs the resolver again.
+        let clean = sf
+            .resolve_with("mixed.example.test", 443, |_, p| {
+                let bad_calls = Arc::clone(&bad_calls);
+                async move {
+                    bad_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![SocketAddr::new("1.1.1.1".parse().unwrap(), p)])
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            clean,
+            vec![SocketAddr::new("1.1.1.1".parse().unwrap(), 443)]
+        );
+        assert_eq!(bad_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn single_flight_dns_follower_recovers_if_leader_is_cancelled() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let sf = Arc::new(DnsSingleFlight::new(Duration::from_secs(10), 16));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+
+        let sf1 = Arc::clone(&sf);
+        let calls1 = Arc::clone(&calls);
+        let entered1 = Arc::clone(&entered);
+        let leader = tokio::spawn(async move {
+            sf1.resolve_with("cancel.example.test", 443, |_, _| {
+                let calls1 = Arc::clone(&calls1);
+                let entered1 = Arc::clone(&entered1);
+                async move {
+                    calls1.fetch_add(1, Ordering::SeqCst);
+                    entered1.notify_waiters();
+                    std::future::pending::<Result<Vec<SocketAddr>, String>>().await
+                }
+            })
+            .await
+        });
+
+        entered.notified().await;
+
+        let sf2 = Arc::clone(&sf);
+        let calls2 = Arc::clone(&calls);
+        let follower = tokio::spawn(async move {
+            sf2.resolve_with("cancel.example.test", 443, |_, p| {
+                let calls2 = Arc::clone(&calls2);
+                async move {
+                    calls2.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![SocketAddr::new("8.8.8.8".parse().unwrap(), p)])
+                }
+            })
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        leader.abort();
+
+        let addrs = tokio::time::timeout(Duration::from_secs(2), follower)
+            .await
+            .expect("follower must not hang")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            addrs,
+            vec![SocketAddr::new("8.8.8.8".parse().unwrap(), 443)]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

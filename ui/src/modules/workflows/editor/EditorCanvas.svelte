@@ -246,18 +246,51 @@
 
   type Drag = { mode: 'pan'; sx: number; sy: number; ox: number; oy: number } | { mode: 'connect'; from: string; mx: number; my: number; moved: boolean };
   let drag = $state<Drag | null>(null);
+  let dragRect: DOMRect | null = null;
+  let connectForbidden: Set<string> | null = null;
   const toWorld = (cx: number, cy: number): { x: number; y: number } => {
-    const r = surface!.getBoundingClientRect();
+    const r = dragRect ?? surface!.getBoundingClientRect();
     return { x: (cx - r.left - tx) / zoom, y: (cy - r.top - ty) / zoom };
   };
-  const dropTargetId = $derived.by(() => {
+  /** Precompute every target node that `fromId` cannot connect to (self, trigger, duplicate, or cycle ancestor). */
+  function computeForbiddenTargets(fromId: string): Set<string> {
+    const forbidden = new Set<string>([fromId]);
+    for (const n of graph.nodes) {
+      if (n.kind === 'manual_trigger') forbidden.add(n.id);
+    }
+    const rev = new Map<string, string[]>();
+    for (const e of graph.edges) {
+      if (e.source === fromId) forbidden.add(e.target);
+      let parents = rev.get(e.target);
+      if (!parents) { parents = []; rev.set(e.target, parents); }
+      parents.push(e.source);
+    }
+    // Reverse BFS from `fromId`: any ancestor `anc` can already reach `fromId`, so `fromId -> anc` forms a cycle.
+    const seen = new Set<string>([fromId]);
+    const queue: string[] = [fromId];
+    for (let q = 0; q < queue.length; q++) {
+      const parents = rev.get(queue[q]);
+      if (!parents) continue;
+      for (const p of parents) {
+        if (!seen.has(p)) {
+          seen.add(p);
+          forbidden.add(p);
+          queue.push(p);
+        }
+      }
+    }
+    return forbidden;
+  }
+  const dropTarget = $derived.by(() => {
     if (drag?.mode !== 'connect' || !drag.moved) return null;
     const d = drag;
     const hit = graph.nodes.find((n) => {
       const p = layout.pos[n.id];
-      return n.id !== d.from && n.kind !== 'manual_trigger' && p && d.mx >= p.x && d.mx <= p.x + CARD_W && d.my >= p.y - 12 && d.my <= p.y + CARD_H;
+      return n.id !== d.from && p && d.mx >= p.x && d.mx <= p.x + CARD_W && d.my >= p.y - 12 && d.my <= p.y + CARD_H;
     });
-    return hit?.id ?? null;
+    if (!hit) return null;
+    const valid = byId.has(hit.id) && !(connectForbidden?.has(hit.id) ?? true);
+    return { id: hit.id, valid };
   });
 
   const moveFrame = rafCoalesce<{ x: number; y: number }>((pt) => {
@@ -281,12 +314,15 @@
     surface?.focus();
     onselect(null);
     onedgeselect(null);
+    dragRect = surface?.getBoundingClientRect() ?? null;
     drag = { mode: 'pan', sx: e.clientX, sy: e.clientY, ox: tx, oy: ty };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
   function startConnect(e: PointerEvent, id: string): void {
     if (e.button !== 0) return;
     e.stopPropagation();
+    dragRect = surface?.getBoundingClientRect() ?? null;
+    connectForbidden = computeForbiddenTargets(id);
     const w = toWorld(e.clientX, e.clientY);
     drag = { mode: 'connect', from: id, mx: w.x, my: w.y, moved: false };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -298,11 +334,13 @@
   function endDrag(): void {
     moveFrame.flush();
     const d = drag;
-    const target = dropTargetId;
+    const target = dropTarget;
     drag = null;
+    dragRect = null;
+    connectForbidden = null;
     if (d?.mode !== 'connect' || !d.moved) return;
     connectDragged = true;
-    if (target) onconnect(d.from, target);
+    if (target?.valid) onconnect(d.from, target.id);
   }
 
   let connectDragged = false;
@@ -349,13 +387,13 @@
   }
 
   function nodeContextMenu(e: MouseEvent, n: WorkflowNode): void {
-    if (readOnly) return;
+    if (readOnly || n.kind === 'manual_trigger') return;
     e.preventDefault();
     e.stopPropagation();
     onselect(n.id);
     onedgeselect(null);
     const items: MenuItem[] = [];
-    if (onduplicatenode && n.kind !== 'manual_trigger') {
+    if (onduplicatenode) {
       items.push({ label: 'Duplicate step', icon: 'copy', action: () => onduplicatenode(n.id) });
     }
     // Instant & undoable (⌘Z) — no confirm dialog.
@@ -369,7 +407,7 @@
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     if (e.key === 'Escape') {
-      if (drag) { drag = null; return; }
+      if (drag) { drag = null; dragRect = null; connectForbidden = null; return; }
       onselect(null);
       onedgeselect(null);
     } else if (e.key === '+' || e.key === '=') {
@@ -388,14 +426,21 @@
       e.preventDefault();
       showQuickAddMenu(surface);
     } else if (!readOnly && (e.key === 'Delete' || e.key === 'Backspace')) {
-      if (selectedId) { e.preventDefault(); ondeletenode(selectedId); }
-      else if (selectedEdgeId) { e.preventDefault(); ondeleteedge(selectedEdgeId); }
+      if (selectedId) {
+        if (byId.get(selectedId)?.kind === 'manual_trigger') return;
+        e.preventDefault();
+        ondeletenode(selectedId);
+      } else if (selectedEdgeId) {
+        e.preventDefault();
+        ondeleteedge(selectedEdgeId);
+      }
     }
   }
 
   function onNodeKey(e: KeyboardEvent, id: string): void {
     if (readOnly) return;
     if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (byId.get(id)?.kind === 'manual_trigger') return;
       e.preventDefault();
       e.stopPropagation();
       ondeletenode(id);
@@ -490,7 +535,7 @@
       {@const p = item.pos}
       {@const se = item.sideEffect}
       {@const bad = invalid[n.id]}
-      <div class="ec-node" class:selected={selectedId === n.id} class:invalid={!!bad} class:outward={!!se} class:marked={!!marks[n.id]} class:drop-target={dropTargetId === n.id}
+      <div class="ec-node" class:selected={selectedId === n.id} class:invalid={!!bad} class:outward={!!se} class:marked={!!marks[n.id]} class:drop-target={dropTarget?.id === n.id && dropTarget.valid} class:drop-invalid={dropTarget?.id === n.id && !dropTarget.valid}
         style="inset-inline-start: {p.x}px; inset-block-start: {p.y}px;" data-testid="wf-node" data-node-id={n.id} data-kind={n.kind}>
         <button type="button" class="ec-main" aria-pressed={selectedId === n.id} aria-describedby="{hintId}-node"
           aria-label="{label(n)}: {item.summary}{bad ? `. Problem: ${bad}` : ''}"
@@ -609,6 +654,7 @@
   .ec-main:hover { border-color: var(--border-strong); }
   .ec-node.selected .ec-main { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-line); }
   .ec-node.drop-target .ec-main { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 3px var(--accent-line); }
+  .ec-node.drop-invalid .ec-main { border-color: var(--danger); background: var(--danger-soft); box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 35%, transparent); }
   .ec-node.invalid .ec-main { border-color: var(--danger); }
   .ec-node.marked .ec-main { border-color: var(--warning); background: var(--warning-soft); }
   .ec-mark {

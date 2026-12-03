@@ -181,20 +181,21 @@ async fn ws_from_scene(
 }
 
 /// Role-check against a scene's workspace WITHOUT loading its document (PUT /
-/// DELETE only need the owner; SD-22).
+/// DELETE only need the owner; SD-22). Returns the resolved workspace id so
+/// callers don't repeat `workspace_of` when emitting `scene_changed`.
 async fn check_scene_role(
     ctx: &dyn CanvasAssistCtx,
     user: &otto_core::domain::User,
     id: &Id,
     role: WorkspaceRole,
-) -> ApiResult<()> {
+) -> ApiResult<Id> {
     let ws = ctx
         .canvas_repo()
         .workspace_of(id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("canvas scene {id}")))?;
     ctx.roles().check(user, &ws, role).await?;
-    Ok(())
+    Ok(ws)
 }
 
 #[derive(Deserialize, Default)]
@@ -305,7 +306,7 @@ async fn create_scene(
             created_by: user.id,
         })
         .await?;
-    scene_changed(ctx.as_ref(), &scene.id, None).await;
+    scene_changed(ctx.as_ref(), &scene.id, Some(scene.workspace_id.clone())).await;
     let scene = scene_out(ctx.as_ref(), scene, &fq).await?;
     Ok((StatusCode::CREATED, Json(scene)).into_response())
 }
@@ -334,7 +335,7 @@ async fn update_scene(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
-    check_scene_role(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
+    let workspace = check_scene_role(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     let req: UpdateSceneReq = json_body(&headers, body).await?;
     let expect_updated_at = req
         .expect_updated_at
@@ -366,11 +367,11 @@ async fn update_scene(
     };
     if q.summary {
         let row = ctx.canvas_repo().update_summary(&id, patch).await?;
-        scene_changed(ctx.as_ref(), &id, None).await;
+        scene_changed(ctx.as_ref(), &id, Some(workspace)).await;
         return Ok(Json(row).into_response());
     }
     let updated = ctx.canvas_repo().update(&id, patch).await?;
-    scene_changed(ctx.as_ref(), &id, None).await;
+    scene_changed(ctx.as_ref(), &id, Some(workspace)).await;
     let updated = scene_out(ctx.as_ref(), updated, &fq).await?;
     Ok(Json(updated).into_response())
 }
@@ -407,10 +408,9 @@ async fn delete_scene(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(SceneIdPath { id }): Path<SceneIdPath>,
 ) -> ApiResult<Response> {
-    check_scene_role(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
-    let workspace = ctx.canvas_repo().workspace_of(&id).await?;
+    let workspace = check_scene_role(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     ctx.canvas_repo().delete(&id).await?;
-    scene_changed(ctx.as_ref(), &id, workspace).await;
+    scene_changed(ctx.as_ref(), &id, Some(workspace)).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -436,7 +436,7 @@ async fn restore_version(
     Path(VersionPath { id, vid }): Path<VersionPath>,
     Query(fq): Query<FilesQ>,
 ) -> ApiResult<Response> {
-    check_scene_role(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
+    let workspace = check_scene_role(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
     let doc = ctx
         .canvas_repo()
         .version_doc(&id, &vid)
@@ -455,7 +455,7 @@ async fn restore_version(
             },
         )
         .await?;
-    scene_changed(ctx.as_ref(), &id, None).await;
+    scene_changed(ctx.as_ref(), &id, Some(workspace)).await;
     let updated = scene_out(ctx.as_ref(), updated, &fq).await?;
     Ok(Json(updated).into_response())
 }
@@ -473,6 +473,29 @@ async fn get_file(
 ) -> ApiResult<Response> {
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::Invalid("file id must be a sha256 hex digest".into()).into());
+    }
+    let etag = format!("\"{sha}\"");
+    let cache = (
+        header::CACHE_CONTROL,
+        "private, max-age=31536000, immutable",
+    );
+    // Content-addressed & immutable: a client presenting matching `If-None-Match`
+    // already holds the exact bytes for `sha`, and answering 304 without hitting
+    // SQLite reveals nothing about whether any workspace stores `sha` while
+    // skipping the multi-MB blob read.
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|t| t.trim().strip_prefix("W/").unwrap_or(t.trim()) == etag)
+        })
+    {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [(header::ETAG, etag), (cache.0, cache.1.to_string())],
+        )
+            .into_response());
     }
     let not_found = || ApiErr(Error::NotFound(format!("canvas file {sha}")));
     let (_mime, data_url, workspaces) = ctx
@@ -496,22 +519,6 @@ async fn get_file(
         // Same answer as a missing file: a hash alone must not reveal that
         // some other workspace holds this image.
         return Err(not_found());
-    }
-    let etag = format!("\"{sha}\"");
-    let cache = (
-        header::CACHE_CONTROL,
-        "private, max-age=31536000, immutable",
-    );
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|t| t.trim() == etag))
-    {
-        return Ok((
-            StatusCode::NOT_MODIFIED,
-            [(header::ETAG, etag.clone()), (cache.0, cache.1.to_string())],
-        )
-            .into_response());
     }
     Ok((
         [

@@ -42,9 +42,17 @@
   let tileQuery = $state('');
   let needsOnly = $state(false);
   const allOrdered = $derived(applyTileOrder([...ws.mainSessions, ...ws.threadPanes.map((id) => ({ id, thread: true as const }))], layout.tileOrder));
-  const needsCount = $derived(allOrdered.filter((s) => !('thread' in s) && ws.needsYou[s.id] === true).length);
+  const needsCount = $derived.by(() => {
+    let count = 0;
+    for (let i = 0; i < allOrdered.length; i++) {
+      const s = allOrdered[i];
+      if (!('thread' in s) && ws.needsYou[s.id] === true) count++;
+    }
+    return count;
+  });
   const ordered = $derived.by(() => {
     const q = tileQuery.trim().toLowerCase();
+    if (!needsOnly && !q) return allOrdered;
     return allOrdered.filter((s) => {
       if (needsOnly && ('thread' in s || ws.needsYou[s.id] !== true)) return false;
       if (!q) return true;
@@ -482,13 +490,16 @@
   </div>
 {:else}
   <div class="tiled-wrap">
-  {#if allOrdered.length >= 2}
+  {#if allOrdered.length >= 2 || needsOnly || tileQuery.trim() !== ''}
     <div class="tiled-bar">
       <span class="tiled-stat">{liveIds.size}/{allOrdered.length} live</span>
       {#if needsCount > 0 || needsOnly}
         <button type="button" class="btn small ghost" class:active={needsOnly} aria-pressed={needsOnly} onclick={() => (needsOnly = !needsOnly)}>Needs you ({needsCount})</button>
       {/if}
       <input type="search" class="input tiled-search" dir="auto" aria-label="Filter tiles" placeholder="Filter tiles…" bind:value={tileQuery} />
+      {#if needsOnly || tileQuery.trim() !== ''}
+        <button type="button" class="btn small ghost" onclick={() => { needsOnly = false; tileQuery = ''; }}>Clear filter</button>
+      {/if}
       {#if tracks[shapeKey]}
         <button type="button" class="btn small ghost" title="Reset tile sizes to equal shares" onclick={resetTracks}>Equalize</button>
       {/if}

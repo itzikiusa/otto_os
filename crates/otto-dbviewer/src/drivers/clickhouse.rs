@@ -3053,9 +3053,17 @@ impl Driver for ClickhouseDriver {
             .readonly_refused
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut versions = self
+            .server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for (key, _) in &http {
             self.map_arrays.remove(key);
             memo.remove(key);
+            versions.remove(key);
+        }
+        for (key, _) in &native {
+            versions.remove(key);
         }
         http.len() + native.len()
     }

@@ -65,6 +65,16 @@
   let compatSchema = $state('');
   let compatLoading = $state(false);
   let compatResult = $state<CompatCheckResp | null>(null);
+  let checkedSchema = $state<string | null>(null);
+  let compatSeq = 0;
+  const activeCompatResult = $derived(
+    compatResult && checkedSchema === compatSchema ? compatResult : null,
+  );
+  function onCompatInput(): void {
+    compatSeq++;
+    compatResult = null;
+    checkedSchema = null;
+  }
 
   $effect(() => {
     void cluster.id;
@@ -84,7 +94,10 @@
     diffA = null; diffB = null;
     selectedA = null; selectedB = null;
     showDiff = false;
+    compatSeq++;
     compatResult = null;
+    checkedSchema = null;
+    compatLoading = false;
     api.get<SchemaVersion[]>(versionBase(), controller.signal)
       .then((v) => {
         if (gen !== generation || controller.signal.aborted) return;
@@ -106,17 +119,26 @@
 
   async function checkCompat() {
     if (!compatSchema.trim()) return;
+    const seq = ++compatSeq;
+    const gen = generation;
+    const candidate = compatSchema;
     compatLoading = true;
     compatResult = null;
+    checkedSchema = null;
     try {
-      compatResult = await api.post<CompatCheckResp>(
+      const res = await api.post<CompatCheckResp>(
         `/brokers/clusters/${cluster.id}/schema-registry/subjects/${encodeURIComponent(subject)}/compatibility`,
-        { schema: compatSchema },
+        { schema: candidate },
       );
+      if (seq !== compatSeq || gen !== generation || candidate !== compatSchema) return;
+      compatResult = res;
+      checkedSchema = candidate;
     } catch (e) {
-      toastError('Couldn’t check compatibility', e);
+      if (seq === compatSeq && gen === generation) {
+        toastError('Couldn’t check compatibility', e);
+      }
     } finally {
-      compatLoading = false;
+      if (seq === compatSeq && gen === generation) compatLoading = false;
     }
   }
 </script>
@@ -188,6 +210,7 @@
         aria-label="Candidate schema"
         dir="ltr"
         bind:value={compatSchema}
+        oninput={onCompatInput}
         placeholder={'{"type":"record","name":"...","fields":[...]}'}
         rows="5"
       ></textarea>
@@ -195,13 +218,13 @@
         <button class="btn small" onclick={checkCompat} disabled={compatLoading || !compatSchema.trim()}>
           {compatLoading ? 'Checking…' : 'Check'}
         </button>
-        {#if compatResult}
-          <span class="compat-result" class:ok={compatResult.compatible} class:fail={!compatResult.compatible}>
-            {compatResult.compatible ? 'Compatible' : 'Incompatible'}
+        {#if activeCompatResult}
+          <span class="compat-result" class:ok={activeCompatResult.compatible} class:fail={!activeCompatResult.compatible}>
+            {activeCompatResult.compatible ? 'Compatible' : 'Incompatible'}
           </span>
-          {#if compatResult.messages.length > 0}
+          {#if activeCompatResult.messages.length > 0}
             <ul class="compat-msgs">
-              {#each compatResult.messages as m, i (i)}<li>{m}</li>{/each}
+              {#each activeCompatResult.messages as m, i (i)}<li>{m}</li>{/each}
             </ul>
           {/if}
         {/if}

@@ -552,7 +552,7 @@ async function main() {
     );
   }
 
-  // --- Connections / Workflows / Runtime Threads lists ---
+  // --- Connections / Workflows / Runtime Threads / API Client / Rest of Otto ---
   metrics.connections_list = await bench('connections_list', 10, () =>
     api(token, 'GET', `/workspaces/${wsId}/connections`),
   );
@@ -565,8 +565,68 @@ async function main() {
   metrics.runtime_sessions_list = await bench('runtime_sessions_list', 10, () =>
     api(token, 'GET', `/runtime-sessions`),
   );
+  metrics.sessions_list = await bench('sessions_list', 10, () =>
+    api(token, 'GET', `/sessions`),
+  );
+  metrics.api_collections_list = await bench('api_collections_list', 10, () =>
+    api(token, 'GET', `/workspaces/${wsId}/api-client/collections`),
+  );
+  metrics.api_environments_list = await bench('api_environments_list', 10, () =>
+    api(token, 'GET', `/workspaces/${wsId}/api-client/environments`),
+  );
+  metrics.api_history_list = await bench('api_history_list', 10, () =>
+    api(token, 'GET', `/workspaces/${wsId}/api-client/history`),
+  );
+  metrics.fs_resolve_batch = await bench('fs_resolve_batch', 10, () =>
+    api(token, 'POST', '/fs/resolve', {
+      cwd: repoPath,
+      candidates: [
+        'Cargo.toml',
+        'README.md',
+        'crates/otto-server/src/lib.rs',
+        'ui/src/App.svelte',
+        'Icon.svelte/VirtualList/Modal',
+        'PRAGMA/WAL/statement-cache',
+        'a/crates/otto-git/src/local.rs',
+        'nonexistent/file.rs',
+      ],
+    }),
+  );
+  metrics.workspace_search = await bench('workspace_search', 5, () =>
+    api(token, 'GET', `/workspaces/${wsId}/search?q=alpha`),
+  );
+  metrics.product_stories_list = await bench('product_stories_list', 10, () =>
+    api(token, 'GET', `/workspaces/${wsId}/product/stories`),
+  );
+  metrics.design_projects_list = await bench('design_projects_list', 10, () =>
+    api(token, 'GET', `/design/projects`),
+  );
+  metrics.scheduled_tasks_list = await bench('scheduled_tasks_list', 10, () =>
+    api(token, 'GET', `/workspaces/${wsId}/scheduled-tasks`),
+  );
+  metrics.personal_agents_list = await bench('personal_agents_list', 10, () =>
+    api(token, 'GET', `/workspaces/${wsId}/personal-agents`),
+  );
+  metrics.brokers_clusters_list = await bench('brokers_clusters_list', 10, () =>
+    api(token, 'GET', `/workspaces/${wsId}/brokers/clusters`),
+  );
+  metrics.k8s_clusters_list = await bench('k8s_clusters_list', 10, () =>
+    api(token, 'GET', `/k8s/clusters`),
+  );
+  metrics.aws_accounts_list = await bench('aws_accounts_list', 10, () =>
+    api(token, 'GET', `/aws/accounts`),
+  );
+  metrics.skills_bundled_list = await bench('skills_bundled_list', 10, () =>
+    api(token, 'GET', `/library/bundled`),
+  );
+  metrics.security_posture = await bench('security_posture', 5, () =>
+    api(token, 'GET', `/security-posture`),
+  );
+  metrics.capabilities = await bench('capabilities', 5, () =>
+    api(token, 'GET', `/capabilities`),
+  );
 
-  // --- Concurrent mixed burst (16 parallel requests) ---
+  // --- Concurrent mixed burst (32 parallel requests across all domains) ---
   const tBurst0 = performance.now();
   const burstTasks = [];
   for (let i = 0; i < 4; i++) {
@@ -574,11 +634,15 @@ async function main() {
     burstTasks.push(api(token, 'POST', '/ide/search', { target: targetLocal, mode: 'files', query: 'Ide', limit: 30 }));
     if (repoId) burstTasks.push(api(token, 'GET', `/repos/${repoId}/log?limit=50`));
     if (vaultId) burstTasks.push(api(token, 'GET', `/workspaces/${wsId}/vault/vaults/${vaultId}/graph`));
+    burstTasks.push(api(token, 'GET', `/workspaces/${wsId}/api-client/collections`));
+    burstTasks.push(api(token, 'GET', `/workspaces/${wsId}/connections`));
+    burstTasks.push(api(token, 'GET', `/workspaces/${wsId}/workflows`));
+    burstTasks.push(api(token, 'GET', `/runtime-sessions`));
   }
   const burstRes = await Promise.all(burstTasks);
   const burstWallMs = Number((performance.now() - tBurst0).toFixed(2));
-  metrics.concurrent_burst_16 = {
-    name: 'concurrent_burst_16',
+  metrics.concurrent_burst_32 = {
+    name: 'concurrent_burst_32',
     ok: `${burstRes.filter((r) => r.ok).length}/${burstRes.length}`,
     wall_ms: burstWallMs,
     ...stats(burstRes.map((r) => r.ms)),

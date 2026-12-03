@@ -1,29 +1,81 @@
 <script lang="ts">
   // Collapsible live device log tail drawer for Browser's embedded SimulatorView.
   import Icon from '../../../lib/components/Icon.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
+  import { announceShown } from '../../../lib/announce.svelte';
   import type { SimLogServerMsg } from '../../../lib/api/types';
 
   export type SimLogEntry = Extract<SimLogServerMsg, { type: 'log' }> & { id: number };
+  export type SimLogStatus = 'idle' | 'connecting' | 'live' | 'disconnected' | 'error';
 
   interface Props {
     deviceName: string;
     logs: readonly SimLogEntry[];
+    status?: SimLogStatus;
+    error?: string;
+    onretry?: () => void;
     onclear: () => void;
   }
-  let { deviceName, logs, onclear }: Props = $props();
+  let { deviceName, logs, status = 'live', error = '', onretry, onclear }: Props = $props();
+
+  const statusLabel = $derived.by(() => {
+    switch (status) {
+      case 'connecting':
+        return 'Connecting…';
+      case 'live':
+        return 'Live';
+      case 'disconnected':
+        return 'Disconnected';
+      case 'error':
+        return 'Error';
+      default:
+        return 'Idle';
+    }
+  });
 </script>
 
 <div class="simv-logs">
   <div class="simv-logs-head">
-    <span>Device logs ({logs.length})</span>
-    <button class="icon-btn simv-icon" onclick={onclear} aria-label="Clear device logs" title="Clear logs">
-      <Icon name="trash" size={12} />
-    </button>
+    <div class="simv-logs-title">
+      <span>Device logs ({logs.length})</span>
+      <span
+        class="simv-logs-status"
+        class:live={status === 'live'}
+        class:warn={status === 'disconnected' || status === 'connecting'}
+        class:err={status === 'error'}
+      >
+        {statusLabel}
+      </span>
+    </div>
+    <div class="simv-logs-acts">
+      <button class="icon-btn simv-icon" onclick={onclear} aria-label="Clear device logs" title="Clear logs">
+        <Icon name="trash" size={12} />
+      </button>
+    </div>
   </div>
   <div class="simv-logs-body scroll-thin" dir="ltr">
-    {#if logs.length === 0}
-      <p class="simv-logs-empty">Streaming logs from {deviceName}…</p>
+    {#if logs.length === 0 && (status === 'error' || status === 'disconnected')}
+      <LoadState
+        what="device logs"
+        error={error || (status === 'disconnected' ? `Log stream from ${deviceName} disconnected.` : `Couldn’t stream logs from ${deviceName}.`)}
+        onretry={onretry}
+      />
+    {:else if logs.length === 0}
+      <p class="simv-logs-empty">
+        {status === 'connecting' ? `Connecting to ${deviceName} logs…` : `Streaming logs from ${deviceName}…`}
+      </p>
     {:else}
+      {#if status === 'error' || status === 'disconnected'}
+        <div class="simv-logs-note" use:announceShown={error || `Log stream from ${deviceName} disconnected.`}>
+          <LoadState
+            what="device logs"
+            variant="compact"
+            error={error || `Log stream from ${deviceName} disconnected.`}
+            empty={false}
+            onretry={onretry}
+          />
+        </div>
+      {/if}
       {#each logs as line (line.id)}
         <div class="simv-logline" class:err={line.level === 'error' || line.level === 'fatal'} class:warn={line.level === 'warn'}>
           <span class="simv-ltag">{line.tag || line.level}</span>
@@ -52,11 +104,44 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
     padding: 4px 10px;
     border-bottom: 1px solid var(--border);
     font-size: var(--fs-xs);
     font-weight: 600;
     color: var(--text-dim);
+  }
+  .simv-logs-title,
+  .simv-logs-acts {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .simv-logs-status {
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--text-dim);
+    font-weight: 500;
+  }
+  .simv-logs-status.live {
+    background: var(--success-soft);
+    color: var(--success);
+  }
+  .simv-logs-status.warn {
+    background: var(--warning-soft);
+    color: var(--warning);
+  }
+  .simv-logs-status.err {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+  .simv-logs-note {
+    padding: 4px 6px;
+    margin-bottom: 4px;
+    border-radius: var(--radius-s);
+    background: var(--warning-soft);
+    color: var(--warning);
   }
   .simv-logs-body {
     flex: 1;

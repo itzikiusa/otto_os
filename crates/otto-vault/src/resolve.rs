@@ -23,11 +23,31 @@ pub struct ResolveIndex {
 
 impl ResolveIndex {
     pub fn new(paths: impl IntoIterator<Item = String>) -> Self {
-        let mut ix = Self::default();
-        for p in paths {
-            ix.insert(p);
+        let iter = paths.into_iter();
+        let cap = iter.size_hint().0;
+        let mut ix = Self {
+            by_path: HashMap::with_capacity(cap),
+            by_basename: HashMap::with_capacity(cap),
+        };
+        for p in iter {
+            ix.insert_fresh(p);
         }
         ix
+    }
+
+    fn insert_fresh(&mut self, path: String) {
+        let lower = path.to_lowercase();
+        if self.by_path.contains_key(&lower) {
+            self.insert(path);
+            return;
+        }
+        if let Some(base) = lower.rsplit('/').next() {
+            self.by_basename
+                .entry(base.to_string())
+                .or_default()
+                .push(path.clone());
+        }
+        self.by_path.insert(lower, path);
     }
 
     pub fn insert(&mut self, path: String) {
@@ -139,7 +159,7 @@ impl ResolveIndex {
         // other dotted names try the exact file first (attachments), then
         // the note.
         let base = raw.rsplit('/').next().unwrap_or(raw);
-        let candidates: &[String] = &if base.to_ascii_lowercase().ends_with(".md") {
+        let candidates: &[String] = &if crate::scan::is_markdown_path(base) {
             vec![raw.to_string()]
         } else if base.contains('.') {
             vec![raw.to_string(), format!("{raw}.md")]

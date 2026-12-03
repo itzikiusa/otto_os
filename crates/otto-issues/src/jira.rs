@@ -394,26 +394,26 @@ impl JiraClient {
                     .header("Accept", "application/json")
                     .query(&[("orderBy", "name")]);
                 let r = self.t.send_raw(req, "jira project list fallback").await?;
-                let body = self.project_body(r).await?;
-                all = body.as_array().cloned().unwrap_or_default();
+                let mut body = self.project_body(r).await?;
+                all = body.as_array_mut().map(std::mem::take).unwrap_or_default();
                 complete = true;
                 break;
             }
 
-            let body = self.project_body(resp).await?;
+            let mut body = self.project_body(resp).await?;
+            let is_last_flag = body.get("isLast").and_then(|v| v.as_bool());
+            let total_opt = body.get("total").and_then(|v| v.as_u64());
             let page = body
-                .get("values")
-                .and_then(|v| v.as_array())
-                .cloned()
+                .get_mut("values")
+                .and_then(|v| v.as_array_mut())
+                .map(std::mem::take)
                 .unwrap_or_default();
             let got = page.len();
             all.extend(page);
             start_at += got;
-            let is_last = body
-                .get("isLast")
-                .and_then(|v| v.as_bool())
+            let is_last = is_last_flag
                 // No `isLast`: fall back to the total, else a short page.
-                .unwrap_or_else(|| match body.get("total").and_then(|v| v.as_u64()) {
+                .unwrap_or(match total_opt {
                     Some(total) => start_at as u64 >= total,
                     None => got < PAGE,
                 });
@@ -664,24 +664,25 @@ impl JiraClient {
             .map(|a| a.as_slice())
             .unwrap_or(&[]);
         let mut results = Vec::with_capacity(issues.len());
+        let empty = serde_json::Value::Null;
         for issue in issues {
             let Some(key) = issue.get("key").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let f = issue.get("fields").cloned().unwrap_or_default();
+            let f = issue.get("fields").unwrap_or(&empty);
             results.push(MyWorkIssue {
                 key: key.to_string(),
-                summary: s(&f, &["summary"]).unwrap_or_default(),
-                status: s(&f, &["status", "name"]).unwrap_or_default(),
-                issue_type: s(&f, &["issuetype", "name"]).unwrap_or_default(),
+                summary: s(f, &["summary"]).unwrap_or_default(),
+                status: s(f, &["status", "name"]).unwrap_or_default(),
+                issue_type: s(f, &["issuetype", "name"]).unwrap_or_default(),
                 url: format!("{}/browse/{}", self.t.base, key),
-                project_key: s(&f, &["project", "key"]).unwrap_or_default(),
-                project_name: s(&f, &["project", "name"]).unwrap_or_default(),
-                parent_key: s(&f, &["parent", "key"]),
-                parent_summary: s(&f, &["parent", "fields", "summary"]),
-                parent_type: s(&f, &["parent", "fields", "issuetype", "name"]),
-                priority: s(&f, &["priority", "name"]),
-                updated_at: s(&f, &["updated"]),
+                project_key: s(f, &["project", "key"]).unwrap_or_default(),
+                project_name: s(f, &["project", "name"]).unwrap_or_default(),
+                parent_key: s(f, &["parent", "key"]),
+                parent_summary: s(f, &["parent", "fields", "summary"]),
+                parent_type: s(f, &["parent", "fields", "issuetype", "name"]),
+                priority: s(f, &["priority", "name"]),
+                updated_at: s(f, &["updated"]),
             });
         }
         results
@@ -727,13 +728,14 @@ impl JiraClient {
             .map(|a| a.as_slice())
             .unwrap_or(&[]);
         let mut results = Vec::with_capacity(issues.len());
+        let empty = serde_json::Value::Null;
         for issue in issues {
             let key = issue
                 .get("key")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let fields = issue.get("fields").cloned().unwrap_or_default();
+            let fields = issue.get("fields").unwrap_or(&empty);
             let summary = fields
                 .get("summary")
                 .and_then(|v| v.as_str())
@@ -753,7 +755,7 @@ impl JiraClient {
                 .to_string();
             let url = format!("{}/browse/{}", self.t.base, key);
             let text_at = |path: &[&str]| -> Option<String> {
-                let mut cur = &fields;
+                let mut cur = fields;
                 for p in path {
                     cur = cur.get(p)?;
                 }
@@ -801,7 +803,8 @@ impl JiraClient {
             .await
             .map_err(|e| Error::Upstream(format!("jira issue parse: {e}")))?;
 
-        let fields = body.get("fields").cloned().unwrap_or_default();
+        let empty = serde_json::Value::Null;
+        let fields = body.get("fields").unwrap_or(&empty);
 
         let summary = fields
             .get("summary")
@@ -938,17 +941,17 @@ impl JiraClient {
                 .send(req, &format!("jira list_comments {key}"))
                 .await?;
 
-            let body: serde_json::Value = resp
+            let mut body: serde_json::Value = resp
                 .json()
                 .await
                 .map_err(|e| Error::Upstream(format!("jira list_comments parse: {e}")))?;
+            let total = body.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
             let page: Vec<serde_json::Value> = body
-                .get("comments")
-                .and_then(|v| v.as_array())
-                .cloned()
+                .get_mut("comments")
+                .and_then(|v| v.as_array_mut())
+                .map(std::mem::take)
                 .unwrap_or_default();
             let got = page.len() as u64;
-            let total = body.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
             start_at += got;
             let reached_cursor = match since {
                 Some(ts) => {
@@ -1014,7 +1017,7 @@ impl JiraClient {
     /// Fetch the full issue detail: description, comments, changelog, attachments, links,
     /// all non-empty fields with display names.
     ///
-    /// Uses `GET /rest/api/3/issue/{key}?expand=changelog,names,renderedFields&fields=*all`
+    /// Uses `GET /rest/api/3/issue/{key}?expand=changelog,names&fields=*all`
     pub async fn get_issue_full(&self, key: &str) -> Result<IssueFull> {
         let url = format!("{}/rest/api/3/issue/{}", self.t.base, path_seg(key));
         let req = self
@@ -1023,10 +1026,7 @@ impl JiraClient {
             .get(&url)
             .header("Authorization", &self.t.auth_header)
             .header("Accept", "application/json")
-            .query(&[
-                ("expand", "changelog,names,renderedFields"),
-                ("fields", "*all"),
-            ]);
+            .query(&[("expand", "changelog,names"), ("fields", "*all")]);
         let resp = self.t.send(req, &format!("jira issue full {key}")).await?;
 
         let body: serde_json::Value = resp
@@ -1034,8 +1034,46 @@ impl JiraClient {
             .await
             .map_err(|e| Error::Upstream(format!("jira get_issue_full parse: {e}")))?;
 
-        let names = body.get("names").cloned().unwrap_or_default();
-        Ok(parse_issue_full(&body, &names, &self.t.base))
+        let empty = serde_json::Value::Null;
+        let names = body.get("names").unwrap_or(&empty);
+        Ok(parse_issue_full(&body, names, &self.t.base))
+    }
+
+    /// Lightweight fetch of just the attachment IDs belonging to an issue.
+    ///
+    /// Used by `GET /issue/{account_id}/{key}/attachment/{attachment_id}` to
+    /// verify membership without downloading `*all` fields, changelog, or names.
+    ///
+    /// Uses `GET /rest/api/3/issue/{key}?fields=attachment`.
+    pub async fn get_attachment_ids(&self, key: &str) -> Result<Vec<String>> {
+        let url = format!("{}/rest/api/3/issue/{}", self.t.base, path_seg(key));
+        let req = self
+            .t
+            .http()?
+            .get(&url)
+            .header("Authorization", &self.t.auth_header)
+            .header("Accept", "application/json")
+            .query(&[("fields", "attachment")]);
+        let resp = self
+            .t
+            .send(req, &format!("jira issue attachments {key}"))
+            .await?;
+
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| Error::Upstream(format!("jira get_attachment_ids parse: {e}")))?;
+
+        Ok(body
+            .get("fields")
+            .and_then(|f| f.get("attachment"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.get("id").and_then(|v| v.as_str()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     /// Resolve an issue key to its numeric Jira id with a lightweight fetch.
@@ -1795,7 +1833,8 @@ pub fn parse_issue_full(
         .to_string();
     let url = format!("{}/browse/{}", base_url, key);
 
-    let fields = body.get("fields").cloned().unwrap_or_default();
+    let empty = serde_json::Value::Null;
+    let fields = body.get("fields").unwrap_or(&empty);
 
     let summary = fields
         .get("summary")
@@ -2052,83 +2091,7 @@ pub fn parse_issue_full(
         .unwrap_or_default();
 
     // ── Estimate (story points first, then time tracking) ────────────────────
-    let estimate: Option<String> = {
-        // 1. Story points: scan all fields whose display name (from `names`) contains
-        //    "story point" (case-insensitive), and take the first numeric value.
-        let mut sp: Option<String> = None;
-        if let Some(fields_obj) = fields.as_object() {
-            for (fkey, fval) in fields_obj {
-                let display_name = names
-                    .get(fkey)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                if display_name.contains("story point") {
-                    if let Some(n) = fval.as_f64() {
-                        // Drop trailing ".0" for whole numbers.
-                        let formatted = if n.fract() == 0.0 {
-                            format!("{} pts", n as i64)
-                        } else {
-                            format!("{} pts", n)
-                        };
-                        sp = Some(formatted);
-                        break;
-                    }
-                }
-            }
-        }
-
-        if sp.is_some() {
-            sp
-        } else {
-            // 2. timetracking.originalEstimate (human-readable string, e.g. "2d 4h")
-            let tt_orig = fields
-                .get("timetracking")
-                .and_then(|tt| tt.get("originalEstimate"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-
-            if tt_orig.is_some() {
-                tt_orig
-            } else {
-                // 3. timeoriginalestimate (seconds integer)
-                let secs_opt = fields
-                    .get("timeoriginalestimate")
-                    .and_then(|v| v.as_i64())
-                    .filter(|&s| s > 0)
-                    .or_else(|| {
-                        fields
-                            .get("aggregatetimeoriginalestimate")
-                            .and_then(|v| v.as_i64())
-                            .filter(|&s| s > 0)
-                    });
-
-                secs_opt.map(|secs| {
-                    // 8h work day = 28800 seconds
-                    let days = secs / 28800;
-                    let rem = secs % 28800;
-                    let hours = rem / 3600;
-                    let mins = (rem % 3600) / 60;
-                    let mut parts = Vec::new();
-                    if days > 0 {
-                        parts.push(format!("{}d", days));
-                    }
-                    if hours > 0 {
-                        parts.push(format!("{}h", hours));
-                    }
-                    if mins > 0 {
-                        parts.push(format!("{}m", mins));
-                    }
-                    if parts.is_empty() {
-                        format!("{}s", secs)
-                    } else {
-                        parts.join(" ")
-                    }
-                })
-            }
-        }
-    };
+    let estimate = parse_issue_estimate(fields, names);
 
     // ── Generic fields (all non-empty, with display name from `names`) ───────
     let skip_keys: std::collections::HashSet<&str> = [
@@ -2204,10 +2167,83 @@ pub fn parse_issue_full(
     }
 }
 
+/// Extract the best available estimate (story points first, then time tracking).
+fn parse_issue_estimate(fields: &serde_json::Value, names: &serde_json::Value) -> Option<String> {
+    // 1. Story points: scan all fields whose display name (from `names`) contains
+    //    "story point" (case-insensitive), and take the first numeric value.
+    if let Some(fields_obj) = fields.as_object() {
+        for (fkey, fval) in fields_obj {
+            let display_name = names
+                .get(fkey)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if display_name.contains("story point") {
+                if let Some(n) = fval.as_f64() {
+                    // Drop trailing ".0" for whole numbers.
+                    let formatted = if n.fract() == 0.0 {
+                        format!("{} pts", n as i64)
+                    } else {
+                        format!("{} pts", n)
+                    };
+                    return Some(formatted);
+                }
+            }
+        }
+    }
+
+    // 2. timetracking.originalEstimate (human-readable string, e.g. "2d 4h")
+    if let Some(tt_orig) = fields
+        .get("timetracking")
+        .and_then(|tt| tt.get("originalEstimate"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    {
+        return Some(tt_orig);
+    }
+
+    // 3. timeoriginalestimate (seconds integer)
+    let secs_opt = fields
+        .get("timeoriginalestimate")
+        .and_then(|v| v.as_i64())
+        .filter(|&s| s > 0)
+        .or_else(|| {
+            fields
+                .get("aggregatetimeoriginalestimate")
+                .and_then(|v| v.as_i64())
+                .filter(|&s| s > 0)
+        });
+
+    secs_opt.map(|secs| {
+        // 8h work day = 28800 seconds
+        let days = secs / 28800;
+        let rem = secs % 28800;
+        let hours = rem / 3600;
+        let mins = (rem % 3600) / 60;
+        let mut parts = Vec::new();
+        if days > 0 {
+            parts.push(format!("{}d", days));
+        }
+        if hours > 0 {
+            parts.push(format!("{}h", hours));
+        }
+        if mins > 0 {
+            parts.push(format!("{}m", mins));
+        }
+        if parts.is_empty() {
+            format!("{}s", secs)
+        } else {
+            parts.join(" ")
+        }
+    })
+}
+
 /// Extract a [`JiraLink`] from a linked-issue sub-object.
 fn extract_linked_issue(issue: &serde_json::Value, rel: &str) -> Option<JiraLink> {
     let key = issue.get("key")?.as_str()?.to_string();
-    let f = issue.get("fields").cloned().unwrap_or_default();
+    let empty = serde_json::Value::Null;
+    let f = issue.get("fields").unwrap_or(&empty);
     let summary = f
         .get("summary")
         .and_then(|v| v.as_str())

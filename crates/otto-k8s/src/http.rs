@@ -551,7 +551,10 @@ async fn pod_containers(
     resources::validate_name("pod", &name)?;
     let mut allowed = false;
     for operation in ["logs", "exec", "workloads_view"] {
-        allowed |= crate::access::allowed(&ctx.pool(), &user, &id, operation, Some(&ns)).await?;
+        if crate::access::allowed(&ctx.pool(), &user, &id, operation, Some(&ns)).await? {
+            allowed = true;
+            break;
+        }
     }
     if !allowed {
         return Err(Error::Forbidden("pod container access is not granted".into()).into());

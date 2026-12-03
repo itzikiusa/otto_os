@@ -15,7 +15,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import RelTime from '../../lib/components/RelTime.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { confirmOutward, confirmRunAndDeliver, destWho } from '../../lib/confirmOutward';
+  import { confirmOutward, confirmRunAndDeliver, destWho, savedDestWhere } from '../../lib/confirmOutward';
   import { cadenceLabel, runAtLocal } from '../../lib/cadence';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
@@ -67,12 +67,27 @@
     }
     untrack(() => { if (id !== expandedId) void expandLinked(id); });
   });
+  /** Cold-link scroll target waiting for the workspace task list to settle. */
+  let pendingScrollId = $state<string | null>(null);
+  let listSettledWs = $state<string | null>(null);
   async function expandLinked(id: string): Promise<void> {
     expandedId = id;
+    pendingScrollId = id;
     void scheduledTasks.loadRuns(id);
     await tick();
-    document.querySelector(`[data-task-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest' });
+    const el = document.querySelector(`[data-task-id="${CSS.escape(id)}"]`);
+    if (el) { el.scrollIntoView({ block: 'nearest' }); pendingScrollId = null; }
   }
+  $effect(() => {
+    const id = pendingScrollId;
+    if (!id || scheduledTasks.loadingList) return;
+    if (!list.some((t) => t.id === id)) { if (listSettledWs === ws.currentId) pendingScrollId = null; return; }
+    void tick().then(() => {
+      if (pendingScrollId !== id) return;
+      document.querySelector(`[data-task-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest' });
+      pendingScrollId = null;
+    });
+  });
   let routedId: string | null = null;
   $effect(() => {
     const id = expandedId;
@@ -242,9 +257,17 @@
   // load that silently replaced a failed load's "Couldn’t load" + Retry.
   $effect(() => {
     const id = ws.currentId;
-    if (!id) return;
+    // UX #124: reset workflow-picker load state on workspace switch so an
+    // aborted/superseded request never strands `wfLoading = true`.
+    wfSeq++;
+    wfLoading = false;
+    wfLoaded = false;
+    wfOptions = [];
+    wfError = '';
+    if (!id) { listSettledWs = null; return; }
     untrack(() => {
-      void scheduledTasks.loadList(id);
+      listSettledWs = null;
+      void scheduledTasks.loadList(id).finally(() => { if (ws.currentId === id) listSettledWs = id; });
       void scheduledTasks.loadPresets();
       const draft = takeStagedTaskDraft();
       if (draft) { startCreate(); fName = draft.title; fPrompt = draft.prompt; }
@@ -252,6 +275,9 @@
   });
 
   const list = $derived(scheduledTasks.list);
+  const linkedMissing = $derived(
+    !!expandedId && !creating && !editId && listSettledWs === ws.currentId && !scheduledTasks.loadingList && !scheduledTasks.listError && !list.some((t) => t.id === expandedId),
+  );
   const presets = $derived(scheduledTasks.presets);
 
   // ⌘K: create, plus Run / Pause / Edit for the expanded task (or the only one)
@@ -299,6 +325,7 @@
     fWeekday = 0;
     fCronExpr = '0 9 * * 1';
     fRunAt = '';
+    origRunAtRaw = origRunAtLocal = origRunAtTz = '';
     fTimezone = browserTz;
     fSandbox = 'none';
     fMaxRetries = 0;
@@ -354,20 +381,26 @@
     await canLeaveForm();
   }
 
+  let wfSeq = 0;
+  let origRunAtRaw = '';
+  let origRunAtLocal = '';
+  let origRunAtTz = '';
+
   async function loadWorkflowOptions(): Promise<void> {
     const wsId = ws.currentId;
     if (!wsId) return;
+    const seq = ++wfSeq;
     wfLoading = true;
     wfError = '';
     try {
       const list = await api.get<Workflow[]>(`/workspaces/${wsId}/workflows`);
-      if (ws.currentId !== wsId) return;
+      if (seq !== wfSeq || ws.currentId !== wsId) return;
       wfOptions = list;
       wfLoaded = true;
     } catch (e) {
-      if (ws.currentId === wsId) wfError = loadErrorText(e);
+      if (seq === wfSeq && ws.currentId === wsId) wfError = loadErrorText(e);
     } finally {
-      if (ws.currentId === wsId) wfLoading = false;
+      if (seq === wfSeq) wfLoading = false;
     }
   }
   // Load the workflow picker the first time the form needs it.
@@ -400,7 +433,14 @@
     // `once` (the Assistant and MCP create them) used to load as an interval
     // and silently became "every 60 min" on the next save.
     fCadence = ['daily', 'weekly', 'cron', 'once'].includes(cad) ? (cad as typeof fCadence) : 'interval';
-    fRunAt = typeof s.run_at === 'string' ? runAtLocal(s.run_at, tz ?? fTimezone) : '';
+    const rawRunAt = typeof s.run_at === 'string' ? s.run_at : '';
+    const effectiveTz = tz ?? fTimezone;
+    fRunAt = rawRunAt ? runAtLocal(rawRunAt, effectiveTz) : '';
+    // UX #122: remember the untouched raw `run_at` so renaming a completed
+    // one-shot task preserves its exact stored timestamp.
+    origRunAtRaw = rawRunAt;
+    origRunAtLocal = fRunAt;
+    origRunAtTz = effectiveTz;
     fEveryMin = (s.every_min as number) ?? 60;
     fAt = (s.at as string) ?? '03:00';
     fWeekday = (s.weekday as number) ?? 0;
@@ -441,7 +481,10 @@
     if (fCadence === 'interval') return { cadence: 'interval', every_min: Number(fEveryMin) };
     if (fCadence === 'daily') return { cadence: 'daily', at: fAt };
     if (fCadence === 'cron') return { cadence: 'cron', expr: fCronExpr.trim() };
-    if (fCadence === 'once') return { cadence: 'once', run_at: fRunAt };
+    if (fCadence === 'once') {
+      const runAt = origRunAtRaw && fRunAt === origRunAtLocal && fTimezone === origRunAtTz ? origRunAtRaw : fRunAt;
+      return { cadence: 'once', run_at: runAt };
+    }
     return { cadence: 'weekly', at: fAt, weekday: fWeekday };
   }
 
@@ -647,11 +690,15 @@
   }
 
   async function toggle(t: ScheduledTask): Promise<void> {
-    try {
-      await scheduledTasks.setEnabled(t.id, !t.enabled);
-    } catch (e) {
-      toastError(t.enabled ? `Couldn’t pause “${t.name}”` : `Couldn’t resume “${t.name}”`, e);
+    if (!t.enabled) {
+      const where = savedDestWhere(t.destination);
+      if (where && !(await confirmOutward({
+        verb: 'Resume and deliver', title: 'Resume scheduled delivery?', where,
+        what: `The report of every run of “${t.name}” on its schedule, starting with the next run.`, who: destWho(t.destination),
+      }))) return;
     }
+    try { await scheduledTasks.setEnabled(t.id, !t.enabled); }
+    catch (e) { toastError(t.enabled ? `Couldn’t pause “${t.name}”` : `Couldn’t resume “${t.name}”`, e); }
   }
 
   async function runNow(t: ScheduledTask): Promise<void> {
@@ -881,7 +928,7 @@
 
 <div class="sched-page">
 <PageHeader
-  title={creating || editId ? (editId ? `Edit “${list.find((t) => t.id === editId)?.name ?? 'task'}”` : 'New scheduled task') : 'Personal Agents'}
+  title={creating || editId ? (editId ? `Edit “${list.find((t) => t.id === editId)?.name ?? 'task'}”` : 'New scheduled task') : 'Scheduled Tasks'}
 >
   {#snippet leading()}
     {#if creating || editId}
@@ -948,10 +995,11 @@
       <div class="frow">
         <label class="field">
           <span>Type</span>
-          <select class="input" bind:value={fKind}>
+          <select class="input" bind:value={fKind} disabled={!!editId} title={editId ? 'Task type is fixed when created' : undefined}>
             <option value="agent_prompt">Run an agent</option>
             <option value="workflow">Hand off to a workflow</option>
           </select>
+          {#if editId}<small class="field-hint">Type is set at creation — create a new task to switch.</small>{/if}
         </label>
         {#if fKind === 'agent_prompt'}
           <label class="field">
@@ -1210,25 +1258,14 @@
       </div>
     {/if}
 
+    {#if linkedMissing}
+      <EmptyState variant="panel" icon="calendar" title="Scheduled task not found" body="The linked task may have been deleted, or it belongs to another workspace." actionLabel="Show all tasks" onaction={() => { expandedId = null; router.replace('scheduled-tasks'); }} />
+    {/if}
+
     <FiresNextRadar wsId={ws.currentId} tasks={list} onopentask={(id) => void expandLinked(id)} />
-    <LoadState
-      what="scheduled tasks"
-      variant="page"
-      loading={scheduledTasks.loadingList}
-      error={scheduledTasks.listError}
-      empty={list.length === 0}
-      onretry={() => ws.currentId && void scheduledTasks.loadList(ws.currentId)}
-    >
+    <LoadState what="scheduled tasks" variant="page" loading={scheduledTasks.loadingList} error={scheduledTasks.listError} empty={list.length === 0} onretry={() => ws.currentId && void scheduledTasks.loadList(ws.currentId)}>
       {#snippet emptyView()}
-        <EmptyState
-          variant="page"
-          icon="calendar"
-          title="No scheduled tasks yet"
-          body="A workspace task runs a prompt on a cadence and delivers its report. Agent routines live with each agent under Agents."
-          actionLabel="New task"
-          actionIcon="plus"
-          onaction={startCreate}
-        >
+        <EmptyState variant="page" icon="calendar" title="No scheduled tasks yet" body="A workspace task runs a prompt on a cadence and delivers its report. Agent routines live with each agent under Agents." actionLabel="New task" actionIcon="plus" onaction={startCreate}>
           <AutomateGuide current="scheduled-tasks" open />
         </EmptyState>
       {/snippet}
@@ -1241,95 +1278,53 @@
               <div class="task-info">
                 <div class="task-title">
                   <strong class="name" title={t.name}>{t.name}</strong>
-                  {#if !t.enabled}
-                    <StatusBadge tone="neutral" label="Paused" />
-                  {/if}
+                  {#if !t.enabled}<StatusBadge tone="neutral" label="Paused" />{/if}
                   {#if live}
                     <StatusBadge status={runStatus('running')} />
                   {:else}
-                    {#if t.last_status}
-                      <!-- Shared run vocabulary (lib/status.ts): ok → Succeeded, error → Failed.
-                           A paused task still shows its last run. -->
-                      <StatusBadge status={runStatus(t.last_status)} />
-                    {/if}
-                    {#if newest?.delivery_error}
-                      <StatusBadge tone="warning" label="Not delivered" title={newest.delivery_error} />
-                    {/if}
+                    {#if t.last_status}<StatusBadge status={runStatus(t.last_status)} />{/if}
+                    {#if newest?.delivery_error}<StatusBadge tone="warning" label="Not delivered" title={newest.delivery_error} />{/if}
                   {/if}
                 </div>
                 <div class="meta">
                   <span title={(t.schedule?.cadence as string) === 'cron' ? `cron ${t.schedule?.expr as string}` : undefined}>{cadenceLabel(t.schedule, t.timezone, { cronWords: true })}</span>
                   <span aria-hidden="true">·</span>
                   <span class="dest" title={destTitle(t)}>{destLabel(t)}</span>
-                  <!-- When it fires next (ticks via RelTime; exact time on hover). -->
                   {#if t.enabled && t.next_run_at}<span aria-hidden="true">·</span><span>Next <RelTime iso={t.next_run_at} /></span>{/if}
                 </div>
               </div>
               <div class="task-actions">
-                {#if !t.enabled}
-                  <button class="btn small" onclick={() => void toggle(t)} title="Resume this schedule">
-                    <Icon name="play" size={12} /> Resume
-                  </button>
-                {/if}
-                <button class="btn small" onclick={() => runNow(t)} disabled={live}
-                  title={destLabel(t) === 'Report kept in Otto' ? 'Run once now' : `Run once now — ${destLabel(t).toLowerCase()}`}>
+                {#if !t.enabled}<button class="btn small" onclick={() => void toggle(t)} title="Resume this schedule"><Icon name="play" size={12} /> Resume</button>{/if}
+                <button class="btn small" onclick={() => runNow(t)} disabled={live} title={destLabel(t) === 'Report kept in Otto' ? 'Run once now' : `Run once now — ${destLabel(t).toLowerCase()}`}>
                   <Icon name="play" size={12} /> {runningIds[t.id] ? 'Starting…' : live ? 'Running…' : t.enabled ? 'Run now' : 'Run once'}
                 </button>
                 <button class="btn small ghost" onclick={() => toggleRuns(t)} aria-expanded={expandedId === t.id} aria-controls="runs-{t.id}">
                   <Icon name={expandedId === t.id ? 'chevronUp' : 'chevronDown'} size={12} /> Runs
                 </button>
-                <button class="icon-btn" onclick={(e) => rowMenu(e, t)} aria-label="More actions for {t.name}" title="More actions" aria-haspopup="menu">
-                  <Icon name="more" size={14} />
-                </button>
+                <button class="icon-btn" onclick={(e) => rowMenu(e, t)} aria-label="More actions for {t.name}" title="More actions" aria-haspopup="menu"><Icon name="more" size={14} /></button>
               </div>
             </div>
-            {#if live && events.state !== 'connected'}
-              <p class="reconnect">Reconnecting — this run’s status may be stale.</p>
-            {/if}
+            {#if live && events.state !== 'connected'}<p class="reconnect">Reconnecting — this run’s status may be stale.</p>{/if}
             {#if expandedId === t.id}
               <div class="runs" id="runs-{t.id}">
-                <LoadState
-                  what="runs"
-                  variant="compact"
-                  loading={!scheduledTasks.runsByTask[t.id] && !scheduledTasks.runsError[t.id]}
-                  error={scheduledTasks.runsError[t.id]}
-                  empty={(scheduledTasks.runsByTask[t.id] ?? []).length === 0}
-                  onretry={() => void scheduledTasks.loadRuns(t.id)}
-                >
+                <LoadState what="runs" variant="compact" loading={!scheduledTasks.runsByTask[t.id] && !scheduledTasks.runsError[t.id]} error={scheduledTasks.runsError[t.id]} empty={(scheduledTasks.runsByTask[t.id] ?? []).length === 0} onretry={() => void scheduledTasks.loadRuns(t.id)}>
                   {#snippet emptyView()}<div class="muted">No runs yet — Run now starts one.</div>{/snippet}
                 {#each scheduledTasks.runsByTask[t.id] ?? [] as r (r.id)}
                   <div class="run">
                     <StatusBadge status={runStatus(r.status)} />
                     <span class="run-when"><RelTime iso={r.started_at} /></span>
                     <span class="run-sum" class:none={!r.summary} title={r.summary || undefined}>{runSummary(r)}</span>
-                    {#if r.report_rel}
-                      <button class="btn small" onclick={() => viewReport(r, t.name)}>View report</button>
-                    {/if}
-                    {#if r.session_id}
-                      <button class="btn small" title="Open the agent session this run drove" onclick={() => openSession(r.session_id)}>Open session</button>
-                    {/if}
-                    {#if r.status === 'running'}
-                      <button class="btn small danger" title="Stop this run (its agent session, shell command or workflow run is stopped)" onclick={() => void stopRun(r, t)}>Stop…</button>
-                    {/if}
+                    {#if r.report_rel}<button class="btn small" onclick={() => viewReport(r, t.name)}>View report</button>{/if}
+                    {#if r.session_id}<button class="btn small" title="Open the agent session this run drove" onclick={() => openSession(r.session_id)}>Open session</button>{/if}
+                    {#if r.status === 'running'}<button class="btn small danger" title="Stop this run (its agent session, shell command or workflow run is stopped)" onclick={() => void stopRun(r, t)}>Stop…</button>{/if}
                     {#if (r.attempts ?? 1) > 1}<Badge tone="warn" label={plural(r.attempts ?? 1, 'attempt')} />{/if}
                     {#if r.delivered}<Badge tone="ok" label="Delivered" />{/if}
                     {#if r.skipped_delivery}<Badge label="No change" title="Not delivered: the report is unchanged since the last run" />{/if}
                     {#if r.delivery_error}<Badge tone="warn" label="Delivery failed" title={r.delivery_error ?? undefined} />{/if}
-                    {#if r.workflow_run_id}
-                      <button class="btn small" title={`Open the workflow this run launched (run ${r.workflow_run_id})`} onclick={() => void openWorkflowRun(r.workflow_run_id!, t.workflow_id)}>Workflow run</button>
-                    {/if}
-                    <!-- Why it failed / why it wasn't delivered, readable without
-                         hovering (a failed run used to say only "No summary"). -->
-                    {#if r.status === 'error' && r.error}
-                      <p class="run-err" role="note"><Icon name="warning" size={12} /> {runReason(r.error)}</p>
-                    {:else if (r.status === 'skipped' || r.status === 'canceled') && r.error}
-                      <!-- Why it was skipped (e.g. the workflow was still busy) —
-                           neutral, not a failure (S3-306). -->
-                      <p class="run-err note" role="note">{runReason(r.error)}</p>
-                    {/if}
-                    {#if r.delivery_error}
-                      <p class="run-err warn" role="note">Not delivered: {r.delivery_error}</p>
-                    {/if}
+                    {#if r.workflow_run_id}<button class="btn small" title={`Open the workflow this run launched (run ${r.workflow_run_id})`} onclick={() => void openWorkflowRun(r.workflow_run_id!, t.workflow_id)}>Workflow run</button>{/if}
+                    {#if r.status === 'error' && r.error}<p class="run-err" role="note"><Icon name="warning" size={12} /> {runReason(r.error)}</p>
+                    {:else if (r.status === 'skipped' || r.status === 'canceled') && r.error}<p class="run-err note" role="note">{runReason(r.error)}</p>{/if}
+                    {#if r.delivery_error}<p class="run-err warn" role="note">Not delivered: {r.delivery_error}</p>{/if}
                   </div>
                 {/each}
                 </LoadState>

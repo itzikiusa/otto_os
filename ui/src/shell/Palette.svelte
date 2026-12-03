@@ -52,8 +52,14 @@
   let aiFallback = $state(lsGet('otto_orch_fallback') !== '0');
   let selected = $state(0);
   let busy = $state(false);
+  let executing = $state(false);
   let plan: Action[] | null = $state(null);
+  let planPrompt: string | null = $state(null);
   let optimizedText: string | null = $state(null);
+  const planMatchesPrompt = $derived(plan !== null && planPrompt !== null && englishText.trim() === planPrompt);
+  /** Monotonic counters guarding async planner completion against reopen / mode switch / superseded request. */
+  let paletteInstanceId = 0;
+  let plannerRequestSeq = 0;
   let inputEl: HTMLInputElement | null = $state(null);
   /** The element focused when the palette opened (restored on close). */
   let returnFocus: HTMLElement | null = null;
@@ -119,13 +125,24 @@
 
   /** Run a search hit's action. `open` navigates the way the floating bar
    *  does (`openHitInApp`); copy-context copies the hit's description; send-to-
-   *  agent hands it to the plain-English box as a draft. */
+   *  agent hands it to the plain-English box as a draft and focuses it at end. */
   async function hitAction(hit: SearchHit, action: HitAction): Promise<void> {
     if (action === 'send-to-agent') {
+      const instanceId = paletteInstanceId;
+      plannerRequestSeq++;
+      busy = false;
       englishText = `${hitContext(hit)}\n\n`;
       mode = 'english';
+      ui.paletteMode = 'english';
       plan = null;
+      planPrompt = null;
       optimizedText = null;
+      await tick();
+      if (ui.paletteOpen && paletteInstanceId === instanceId && mode === 'english' && textareaEl) {
+        textareaEl.focus();
+        const len = englishText.length;
+        textareaEl.setSelectionRange(len, len);
+      }
       return;
     }
     close();
@@ -190,38 +207,48 @@
     }
   });
 
+  function focusModeInput(): void {
+    void tick().then(() => {
+      if (!ui.paletteOpen) return;
+      if (mode === 'commands') {
+        inputEl?.focus();
+      } else {
+        textareaEl?.focus();
+        const len = englishText.length;
+        textareaEl?.setSelectionRange(len, len);
+      }
+    });
+  }
+
   $effect(() => {
-    // Reset on open + focus, honoring the requested mode + prefill. Track ONLY
-    // `ui.paletteOpen`: the body reads `mode` after writing it, so without the
-    // untrack a Commands↔English toggle (or askOtto) re-ran this effect, which
-    // flipped `mode` back and wiped `query` / `plan`.
     const open = ui.paletteOpen;
     untrack(() => {
+      paletteInstanceId++;
+      plannerRequestSeq++;
+      busy = false;
+      executing = false;
       if (open) {
         registry.want();
-        // Hand focus back to whatever had it (a terminal, a list row) on close.
         returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         mode = ui.paletteMode;
         threadPick.freeze();
         query = '';
         selected = 0;
         plan = null;
+        planPrompt = null;
         optimizedText = null;
         searchHits = [];
         searchBusy = false;
         if (mode === 'english') englishText = ui.palettePrefill;
         ui.palettePrefill = '';
-        queueMicrotask(() => {
-          if (mode === 'commands') inputEl?.focus();
-          else {
-            textareaEl?.focus();
-            const len = englishText.length;
-            textareaEl?.setSelectionRange(len, len);
-          }
-        });
+        focusModeInput();
       }
     });
     return () => {
+      paletteInstanceId++;
+      plannerRequestSeq++;
+      busy = false;
+      executing = false;
       const back = returnFocus;
       returnFocus = null;
       queueMicrotask(() => {
@@ -231,6 +258,33 @@
       searchAbort?.abort();
       searchAbort = null;
     };
+  });
+
+  // React to external mode switches (e.g. ⌘I) while the palette is already open.
+  $effect(() => {
+    const open = ui.paletteOpen;
+    const requested = ui.paletteMode;
+    const prefill = ui.palettePrefill;
+    if (!open) return;
+    untrack(() => {
+      if (executing) return;
+      if (requested !== mode) {
+        plannerRequestSeq++;
+        busy = false;
+        mode = requested;
+        plan = null;
+        planPrompt = null;
+        optimizedText = null;
+        if (mode === 'english' && prefill) {
+          englishText = prefill;
+          ui.palettePrefill = '';
+        }
+        focusModeInput();
+      } else if (mode === 'english' && prefill) {
+        englishText = prefill;
+        ui.palettePrefill = '';
+      }
+    });
   });
 
   // Free text in commands mode is always offered as an orchestrator ask, so
@@ -271,30 +325,72 @@
   }
 
   function askOtto(): void {
+    if (executing) return;
     englishText = query;
     mode = 'english';
+    ui.paletteMode = 'english';
     plan = null;
+    planPrompt = null;
     optimizedText = null;
     void submitEnglish();
-    queueMicrotask(() => textareaEl?.focus());
+    void tick().then(() => {
+      if (ui.paletteOpen && mode === 'english' && !plan) textareaEl?.focus();
+    });
   }
 
   function close(): void {
+    if (executing) return;
     ui.paletteOpen = false;
   }
 
   /** Drop the proposed plan and put focus back in the request box (the plan
    *  block — and the focused Cancel inside it — is unmounted). */
   function cancelPlan(): void {
+    if (executing) return;
+    plannerRequestSeq++;
+    busy = false;
     plan = null;
-    queueMicrotask(() => textareaEl?.focus());
+    planPrompt = null;
+    void tick().then(() => {
+      if (ui.paletteOpen && mode === 'english') textareaEl?.focus();
+    });
   }
 
   function toggleMode(): void {
+    if (executing) return;
+    plannerRequestSeq++;
+    busy = false;
     mode = mode === 'commands' ? 'english' : 'commands';
+    ui.paletteMode = mode;
     plan = null;
+    planPrompt = null;
     optimizedText = null;
-    queueMicrotask(() => (mode === 'commands' ? inputEl?.focus() : textareaEl?.focus()));
+    focusModeInput();
+  }
+
+  function onEnglishInput(): void {
+    if (executing) return;
+    const trimmed = englishText.trim();
+    if (plan && trimmed !== planPrompt) {
+      plan = null;
+      planPrompt = null;
+      optimizedText = null;
+    }
+    if (busy) {
+      plannerRequestSeq++;
+      busy = false;
+    }
+  }
+
+  /** Dedicated mode-switch chord (`⌘.` or `⌥⇥`) that never hijacks Tab/Shift+Tab
+   *  so keyboard users can tab to Clear, Retry, and planning options normally. */
+  function onPaletteKey(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === '.') || (e.altKey && !e.metaKey && !e.ctrlKey && e.key === 'Tab')) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleMode();
+    }
   }
 
   function setOptimize(v: boolean): void {
@@ -324,10 +420,7 @@
     // to the list — confirming a composition must not run the top command.
     if (e.isComposing || e.keyCode === 229) return;
     const ctrlOnly = e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      toggleMode();
-    } else if (e.key === 'ArrowDown' || (ctrlOnly && e.key.toLowerCase() === 'n')) {
+    if (e.key === 'ArrowDown' || (ctrlOnly && e.key.toLowerCase() === 'n')) {
       e.preventDefault();
       selected = totalRows > 0 ? (selected + 1) % totalRows : 0;
     } else if (e.key === 'ArrowUp' || (ctrlOnly && e.key.toLowerCase() === 'p')) {
@@ -350,30 +443,39 @@
 
   function onEnglishKey(e: KeyboardEvent): void {
     if (e.isComposing || e.keyCode === 229) return; // IME composition (see onCommandsKey)
-    if (e.key === 'Tab' && englishText === '') {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      toggleMode();
-    } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-      e.preventDefault();
-      // When a proposed plan is ready, ⌘↵ executes it instead of re-planning.
-      if (plan && plan.length > 0 && !busy) void executePlan();
+      if (executing) return;
+      // Only execute a proposed plan when it still matches the current prompt.
+      if (plan && plan.length > 0 && planMatchesPrompt && !busy) void executePlan();
       else void submitEnglish();
     } else if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
+      if (executing) return;
       if (plan) cancelPlan();
       else close();
     }
   }
 
   async function submitEnglish(): Promise<void> {
-    if (englishText.trim() === '' || busy) return;
+    const promptSnapshot = englishText.trim();
+    if (promptSnapshot === '' || busy || executing) return;
     if (!ws.currentId) {
       toasts.error(NO_WORKSPACE, 'Pick one in the navigator, then try again.');
       return;
     }
+    const instanceId = paletteInstanceId;
+    const requestSeq = ++plannerRequestSeq;
+    const isCurrent = (): boolean =>
+      ui.paletteOpen
+      && paletteInstanceId === instanceId
+      && mode === 'english'
+      && plannerRequestSeq === requestSeq
+      && englishText.trim() === promptSnapshot;
     busy = true;
     plan = null;
+    planPrompt = null;
     // Remember which sessions exist now, so we can OPEN whatever gets spawned.
     const before = new Set(ws.sessions.map((s) => s.id));
     try {
@@ -381,44 +483,47 @@
       // deterministic plan (runs at once) → AI planner (confirm below).
       // A permanent delete comes back as `confirm-close` and asks first — the
       // same guard the floating bar has (⌘I lands here).
-      const out = await runEnglish(englishText, {
+      const out = await runEnglish(promptSnapshot, {
         ...storeContext(ws.currentId),
         optimize,
         aiFallback,
         confirmDestructive: true,
       });
-      await applyOutcome(out, before);
+      if (!isCurrent()) return;
+      await applyOutcome(out, before, isCurrent, promptSnapshot);
     } catch (e) {
-      toastError('Couldn’t build the plan', e);
+      if (isCurrent()) toastError('Couldn’t build the plan', e);
     } finally {
-      busy = false;
+      if (paletteInstanceId === instanceId && plannerRequestSeq === requestSeq) busy = false;
     }
   }
 
   /** Render an engine outcome: toast + close, or show the plan to confirm. */
-  async function applyOutcome(out: EnglishOutcome, before: Set<string>): Promise<void> {
+  async function applyOutcome(
+    out: EnglishOutcome,
+    before: Set<string>,
+    isCurrent: () => boolean,
+    promptSnapshot?: string,
+  ): Promise<void> {
     const done = (): void => {
-      close();
+      if (!isCurrent()) return;
+      executing = false;
+      ui.paletteOpen = false;
       englishText = '';
     };
     switch (out.kind) {
       case 'empty':
         return;
       case 'confirm-close': {
+        if (!isCurrent()) return;
         const { message, ...opts } = closeConfirm(out);
         if (!(await confirmer.ask(message, opts)) || !ws.currentId) return;
         const count = await applyClose(storeContext(ws.currentId), out.ids, out.permanent);
-        toasts.success(
-          out.permanent ? 'Sessions deleted' : 'Sessions closed',
-          `${plural(count, 'session')} ${out.permanent ? 'removed' : 'archived'}`,
-        );
+        toasts.success(out.permanent ? 'Sessions deleted' : 'Sessions closed', `${plural(count, 'session')} ${out.permanent ? 'removed' : 'archived'}`);
         return done();
       }
       case 'closed':
-        toasts.success(
-          out.permanent ? 'Sessions deleted' : 'Sessions closed',
-          `${plural(out.count, 'session')} ${out.permanent ? 'removed' : 'archived'}`,
-        );
+        toasts.success(out.permanent ? 'Sessions deleted' : 'Sessions closed', `${plural(out.count, 'session')} ${out.permanent ? 'removed' : 'archived'}`);
         return done();
       case 'nothing-to-close':
         toasts.warn('Nothing to close', 'No matching open session.');
@@ -430,52 +535,53 @@
         toasts.warn('Not delivered', 'No running session accepted the message.');
         return done();
       case 'sent':
-        toasts.success(
-          `${out.broadcast ? 'Broadcast to' : 'Sent to'} ${plural(out.count, 'session')}`,
-          out.message,
-        );
+        toasts.success(`${out.broadcast ? 'Broadcast to' : 'Sent to'} ${plural(out.count, 'session')}`, out.message);
         return done();
       case 'unparsed':
-        toasts.warn(
-          "Couldn’t parse that",
-          'Try e.g. "open 2 claude sessions", or enable AI fallback for free-form requests.',
-        );
+        toasts.warn("Couldn’t parse that", 'Try e.g. "open 2 claude sessions", or enable AI fallback for free-form requests.');
         return;
       case 'plan':
+        if (!isCurrent()) return;
         plan = out.plan;
+        planPrompt = promptSnapshot ?? englishText.trim();
         optimizedText = out.optimizedText;
-        // Move to the plan's heading so it is read ("Proposed plan…, N steps").
         await tick();
+        if (!isCurrent()) return;
         planTitleEl?.focus();
         return;
       case 'executed': {
         if (out.fail === 0) toasts.success('Plan executed', `${plural(out.ok, 'action')} completed`);
         else toasts.warn('Plan partially executed', `${out.ok} ok, ${out.fail} failed`);
         await ws.refreshSessions();
-        // Foreground the freshly-spawned sessions so they're immediately workable
-        // (not left running in the background). Multiple → tile them all.
         const created = ws.sessions.filter((s) => !before.has(s.id) && !s.archived);
         if (created.length > 1) ws.setViewMode('tiled');
-        // Open all sessions in the store; navigate the route to the last one so
-        // Back/Forward can return to it. Store-only openSession for all but last.
         for (const s of created.slice(0, -1)) ws.openSession(s.id);
         if (created.length > 0) ws.navigateToSession(created[created.length - 1].id);
-        plan = null;
+        if (isCurrent()) { plan = null; planPrompt = null; }
         return done();
       }
     }
   }
 
   async function executePlan(): Promise<void> {
-    if (!ws.currentId || !plan || busy) return;
+    if (!ws.currentId || !plan || !planMatchesPrompt || busy || executing) return;
+    const planToRun = plan;
+    const instanceId = paletteInstanceId;
+    const requestSeq = ++plannerRequestSeq;
+    const isCurrent = (): boolean =>
+      ui.paletteOpen && paletteInstanceId === instanceId && mode === 'english' && plannerRequestSeq === requestSeq;
     busy = true;
+    executing = true;
     const before = new Set(ws.sessions.map((s) => s.id));
     try {
-      await applyOutcome(await runPlan(ws.currentId, plan), before);
+      await applyOutcome(await runPlan(ws.currentId, planToRun), before, isCurrent);
     } catch (e) {
-      toastError('Couldn’t run the plan', e);
+      if (isCurrent()) toastError('Couldn’t run the plan', e);
     } finally {
-      busy = false;
+      if (paletteInstanceId === instanceId && plannerRequestSeq === requestSeq) {
+        busy = false;
+        executing = false;
+      }
     }
   }
 </script>
@@ -492,17 +598,17 @@
       downOnBackdrop = false;
     }}
   >
-    <div class="palette glass-raised" use:dialogFocus={() => { if (plan) cancelPlan(); else close(); }} role="dialog" aria-modal="true" aria-label="Command palette">
+    <div class="palette glass-raised" use:dialogFocus={() => { if (plan) cancelPlan(); else close(); }} onkeydown={onPaletteKey} role="dialog" aria-modal="true" aria-label="Command palette" tabindex="-1">
       <div class="pal-mode-row">
         <div class="segmented" role="group" aria-label="Palette mode">
-          <button class:active={mode === 'commands'} aria-pressed={mode === 'commands'} onclick={() => mode !== 'commands' && toggleMode()}>
+          <button type="button" class:active={mode === 'commands'} aria-pressed={mode === 'commands'} aria-keyshortcuts="Meta+. Alt+Tab" disabled={executing} onclick={() => mode !== 'commands' && toggleMode()}>
             Commands
           </button>
-          <button class:active={mode === 'english'} aria-pressed={mode === 'english'} onclick={() => mode !== 'english' && toggleMode()}>
+          <button type="button" class:active={mode === 'english'} aria-pressed={mode === 'english'} aria-keyshortcuts="Meta+. Alt+Tab" disabled={executing} onclick={() => mode !== 'english' && toggleMode()}>
             Plain English
           </button>
         </div>
-        <span class="pal-hint">⇥ to switch</span>
+        <span class="pal-hint" title="Switch mode with ⌘. or ⌥⇥" aria-label="Switch mode with Command Period or Option Tab">⌘. to switch</span>
       </div>
 
       {#if mode === 'commands'}
@@ -623,6 +729,8 @@
             aria-label="Describe what you want Otto to do"
             bind:this={textareaEl}
             bind:value={englishText}
+            oninput={onEnglishInput}
+            disabled={executing}
             placeholder="Describe what you want… e.g. 'spawn 3 claude agents and tell them to fix the failing tests'"
             onkeydown={onEnglishKey}
             rows="3"
@@ -633,6 +741,7 @@
               class="pill-toggle"
               class:on={optimize}
               aria-pressed={optimize}
+              disabled={executing}
               title="Rewrite your request into a clearer prompt before planning (remembered on this Mac)"
               onclick={() => setOptimize(!optimize)}
             >
@@ -642,13 +751,14 @@
               class="pill-toggle"
               class:on={aiFallback}
               aria-pressed={aiFallback}
+              disabled={executing}
               title="When the request isn’t a known command, ask the AI planner for a plan (you still confirm it)"
               onclick={() => setFallback(!aiFallback)}
             >
               <Icon name="sparkle" size={12} /> AI planner fallback
             </button>
             <span class="grow"></span>
-            <button class="btn primary" disabled={busy || englishText.trim() === ''} onclick={submitEnglish}>
+            <button class="btn primary" disabled={busy || executing || englishText.trim() === ''} onclick={submitEnglish}>
               {busy && !plan ? 'Planning…' : 'Plan it'}
               {#if !(busy && !plan)}<kbd class="pal-kbd-in">⌘↵</kbd>{/if}
             </button>
@@ -664,7 +774,7 @@
           {#if plan}
             <div class="pal-plan">
               <h3 class="pal-plan-title" tabindex="-1" bind:this={planTitleEl}>
-                Proposed plan — confirm to execute<span class="sr-only">, {plural(plan.length, 'step')}</span>
+                {executing ? 'Executing plan…' : 'Proposed plan — confirm to execute'}<span class="sr-only">, {plural(plan.length, 'step')}</span>
               </h3>
               {#if plan.length > 0}
                 <ol class="pal-plan-steps">
@@ -676,10 +786,10 @@
                 <div class="pal-empty">The planner found nothing to do. Try rephrasing the request.</div>
               {/if}
               <div class="pal-plan-actions">
-                <button class="btn" onclick={cancelPlan}>Cancel</button>
-                <button class="btn primary" disabled={busy || plan.length === 0} onclick={executePlan}>
-                  {busy ? 'Executing…' : 'Execute plan'}
-                  {#if !busy && plan.length > 0}<kbd class="pal-kbd-in">⌘↵</kbd>{/if}
+                <button class="btn" disabled={executing} onclick={cancelPlan}>Cancel</button>
+                <button class="btn primary" disabled={busy || executing || !planMatchesPrompt || plan.length === 0} onclick={executePlan}>
+                  {executing ? 'Executing…' : 'Execute plan'}
+                  {#if !busy && !executing && planMatchesPrompt && plan.length > 0}<kbd class="pal-kbd-in">⌘↵</kbd>{/if}
                 </button>
               </div>
             </div>
@@ -691,145 +801,31 @@
 {/if}
 
 <style>
-  .pal-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: var(--z-command);
-    background: var(--scrim-soft);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    animation: otto-fade-in var(--dur-fast) var(--ease-out);
-  }
-  /* The 12% top gap and the 60% height cap are percentages of the inset:0
-     backdrop (= the window), never vh — in the WKWebView vh resolves to the
-     SCREEN height, so a vh-sized palette overflowed short windows. */
-  .pal-backdrop::before {
-    content: '';
-    flex: 0 0 12%;
-  }
-  .palette {
-    width: 560px;
-    max-width: calc(100% - 48px);
-    max-height: 60%;
-    min-height: 0;
-    flex: 0 1 auto;
-    display: flex;
-    flex-direction: column;
-    /* Raised glass (tokens.css .glass-raised), like Spotlight. */
-    border-radius: var(--radius-l);
-    overflow: hidden;
-    animation: otto-pop-in var(--dur-enter) var(--ease-out);
-  }
-  .pal-mode-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 12px 0;
-  }
-  .pal-hint {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .pal-input-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 14px;
-    border-bottom: 1px solid var(--border);
-    color: var(--text-dim);
-  }
-  .pal-input-row input {
-    flex: 1;
-    border: none;
-    background: transparent;
-    font-size: var(--fs-l);
-    color: var(--text);
-    outline: none;
-  }
-  /* The input has no ring of its own (it sits in a row): the row shows focus. */
-  .pal-input-row:focus-within {
-    box-shadow: inset 0 -2px 0 var(--accent-text);
-  }
-  .pal-list {
-    overflow-y: auto;
-    padding: 6px;
-  }
-  .pal-item {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    width: 100%;
-    height: 30px;
-    padding: 0 10px;
-    border: none;
-    background: transparent;
-    border-radius: var(--radius-s);
-    font-size: var(--fs-m);
-    color: var(--text);
-    cursor: pointer;
-    text-align: start;
-  }
-  .pal-item.selected {
-    background: var(--accent-soft);
-  }
-  .pal-item.disabled {
-    opacity: var(--disabled-opacity);
-    cursor: default;
-  }
-  .pal-hl {
-    color: var(--accent-text);
-    font-weight: 600;
-    background: transparent;
-    padding: 0;
-  }
-  .pal-clear {
-    flex-shrink: 0;
-  }
-  /* One line per row (30px): a long "Focus session: …" title ellipsizes
-     instead of wrapping out of the row and shoving the group / shortcut. */
-  .pal-item-title {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .pal-group,
-  .pal-item > kbd {
-    flex-shrink: 0;
-    white-space: nowrap;
-  }
-  .pal-group {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
+  .pal-backdrop { position: fixed; inset: 0; z-index: var(--z-command); background: var(--scrim-soft); display: flex; flex-direction: column; align-items: center; animation: otto-fade-in var(--dur-fast) var(--ease-out); }
+  .pal-backdrop::before { content: ''; flex: 0 0 12%; }
+  .palette { width: 560px; max-width: calc(100% - 48px); max-height: 60%; min-height: 0; flex: 0 1 auto; display: flex; flex-direction: column; border-radius: var(--radius-l); overflow: hidden; animation: otto-pop-in var(--dur-enter) var(--ease-out); }
+  .pal-mode-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px 0; }
+  .pal-hint { font-size: var(--fs-xs); color: var(--text-dim); }
+  .pal-input-row { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--border); color: var(--text-dim); }
+  .pal-input-row input { flex: 1; border: none; background: transparent; font-size: var(--fs-l); color: var(--text); outline: none; }
+  .pal-input-row:focus-within { box-shadow: inset 0 -2px 0 var(--accent-text); }
+  .pal-list { overflow-y: auto; padding: 6px; }
+  .pal-item { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 10px; border: none; background: transparent; border-radius: var(--radius-s); font-size: var(--fs-m); color: var(--text); cursor: pointer; text-align: start; }
+  .pal-item.selected { background: var(--accent-soft); }
+  .pal-item.disabled { opacity: var(--disabled-opacity); cursor: default; }
+  .pal-hl { color: var(--accent-text); font-weight: 600; background: transparent; padding: 0; }
+  .pal-clear { flex-shrink: 0; }
+  .pal-item-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pal-group, .pal-item > kbd { flex-shrink: 0; white-space: nowrap; }
+  .pal-group { font-size: var(--fs-xs); color: var(--text-dim); }
   .pal-group[data-tone='warning'] { color: var(--warning); font-weight: 600; }
   .pal-group[data-tone='danger'] { color: var(--danger); font-weight: 600; }
   .pal-group[data-tone='success'] { color: var(--success); }
   .pal-section-header.pal-first { border-top: 0; margin-top: 0; }
-  @media (pointer: coarse) { .pal-item { height: auto; min-height: 44px; } } /* finger-sized rows */
-  .pal-detail {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    min-width: 0;
-  }
-  kbd {
-    font-family: var(--font-ui);
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    padding: 1px 4px;
-  }
-  .pal-ask {
-    border-top: 1px solid var(--border);
-    border-radius: 0 0 var(--radius-s) var(--radius-s);
-    color: var(--accent-text);
-  }
+  @media (pointer: coarse) { .pal-item { height: auto; min-height: 44px; } }
+  .pal-detail { font-size: var(--fs-s); color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  kbd { font-family: var(--font-ui); font-size: var(--fs-xs); color: var(--text-dim); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); padding: 1px 4px; }
+  .pal-ask { border-top: 1px solid var(--border); border-radius: 0 0 var(--radius-s) var(--radius-s); color: var(--accent-text); }
   .pal-kbd-in { margin-inline-start: 6px; background: transparent; color: inherit; border-color: color-mix(in srgb, currentColor 45%, transparent); }
   .pal-status { padding: 0 14px 6px; font-size: var(--fs-xs); color: var(--text-dim); }
   .pal-status:empty { display: none; }

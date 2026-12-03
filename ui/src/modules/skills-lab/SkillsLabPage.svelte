@@ -102,8 +102,7 @@
               tabindex={tab === t.id ? 0 : -1}
               class:active={tab === t.id}
               onclick={() => go(t.id)}
-              data-testid="tab-{t.id}">{t.label}</button
-            >
+              data-testid="tab-{t.id}">{t.label}</button>
           {/each}
         </div>
         {#if tab === 'evaluator'}

@@ -6,30 +6,12 @@ import { openFile } from '../../lib/stores/openfile.svelte';
 import { ws } from '../../lib/stores/workspace.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { toastError } from '../../lib/toastError';
-import type { TrailEvent } from '../../lib/api/types';
+import type { Session, TrailEvent } from '../../lib/api/types';
 import { threadsChrome } from './threadsChrome.svelte';
 import { offerUndo } from './threadUndo';
 import { threadMeta } from './threadMeta.svelte';
-import type {
-  McpDbActivity,
-  OpenFileTab,
-  PeerTimelineItem,
-  PersistedThreadsPrefs,
-  ProjectScript,
-  ThreadsInspectorTab,
-  ThreadsLayoutMode,
-  WorkspaceFileTabs,
-} from './threadsStoreTypes';
-
-export type {
-  McpDbActivity,
-  OpenFileTab,
-  PeerTimelineItem,
-  ProjectScript,
-  ThreadsInspectorTab,
-  ThreadsLayoutMode,
-  WorkspaceFileTabs,
-};
+import type { McpDbActivity, OpenFileTab, PeerTimelineItem, PersistedThreadsPrefs, ProjectScript, ThreadsInspectorTab, ThreadsLayoutMode, WorkspaceFileTabs } from './threadsStoreTypes';
+export type { McpDbActivity, OpenFileTab, PeerTimelineItem, ProjectScript, ThreadsInspectorTab, ThreadsLayoutMode, WorkspaceFileTabs };
 
 const THREADS_STORAGE_KEY = 'otto_threads_v1';
 const MAX_PANES = 4;
@@ -118,6 +100,19 @@ class ThreadsStore {
   private liveRefs = 0;
   private stopLive: (() => void) | null = null;
   private seededTrailWs: string | null = null;
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private saveFlushHooked = false;
+  /** O(1) index of non-archived thread terminal drawers (`meta.terminal_of -> Session`). */
+  private terminalByThread = $derived.by((): Record<string, Session> => {
+    const out: Record<string, Session> = {}, list = ws.sessions;
+    if (!Array.isArray(list)) return out;
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i], of = s.meta?.terminal_of;
+      if (!s.archived && typeof of === 'string' && of) out[of] = s;
+    }
+    return out;
+  });
+  terminalOf(paneId: string): Session | null { return this.terminalByThread[paneId] ?? null; }
 
   constructor() {
     const p = readThreadsPrefs();
@@ -179,32 +174,38 @@ class ThreadsStore {
   save(): void {
     ws.activeThreadId = this.newDraftMode ? null : this.focusedSessionId;
     if (typeof localStorage === 'undefined') return;
+    // Debounce localStorage JSON.stringify by 250ms in browsers; flush on pagehide/beforeunload.
+    if (typeof window !== 'undefined' && typeof setTimeout === 'function') {
+      if (!this.saveFlushHooked && typeof window.addEventListener === 'function') {
+        this.saveFlushHooked = true;
+        const onLeave = (): void => this.flushSave();
+        window.addEventListener('pagehide', onLeave);
+        window.addEventListener('beforeunload', onLeave);
+      }
+      if (this.saveTimer !== null) clearTimeout(this.saveTimer);
+      this.saveTimer = setTimeout(() => { this.saveTimer = null; this.writePrefsNow(); }, 250);
+      return;
+    }
+    this.writePrefsNow();
+  }
+  flushSave(): void {
+    if (this.saveTimer !== null) { clearTimeout(this.saveTimer); this.saveTimer = null; this.writePrefsNow(); }
+  }
+  private writePrefsNow(): void {
+    if (typeof localStorage === 'undefined') return;
     try {
       const payload: PersistedThreadsPrefs = {
         ...(this.legacyPins.length || this.legacyHistory.length ? { pinnedIds: this.legacyPins, settledIds: this.legacyHistory } : {}),
-        paneIds: this.paneIds,
-        focusedSessionId: this.focusedSessionId,
-        layoutMode: this.layoutMode,
-        sidebarOpen: this.sidebarOpen,
-        rightOpen: this.inspectorOpen,
-        collapseNav: this.collapseNav,
-        inspectorTab: this.inspectorTab,
-        openFilesByWorkspace: this.openFilesByWorkspace,
-        extraProjects: this.extraProjects,
-        scriptsByProject: this.scriptsByProject,
-        pinnedProjects: this.pinnedProjects,
-        lastProject: this.lastProject,
-        groupByProject: this.groupByProject,
-        sidebarSearch: this.sidebarSearch,
-        historyExpanded: this.historyExpanded,
-        workingExpanded: this.workingExpanded,
-        foldedFamilies: this.foldedFamilies,
-        splitRatio: this.splitRatio,
+        paneIds: this.paneIds, focusedSessionId: this.focusedSessionId, layoutMode: this.layoutMode,
+        sidebarOpen: this.sidebarOpen, rightOpen: this.inspectorOpen, collapseNav: this.collapseNav,
+        inspectorTab: this.inspectorTab, openFilesByWorkspace: this.openFilesByWorkspace,
+        extraProjects: this.extraProjects, scriptsByProject: this.scriptsByProject, pinnedProjects: this.pinnedProjects,
+        lastProject: this.lastProject, groupByProject: this.groupByProject, sidebarSearch: this.sidebarSearch,
+        historyExpanded: this.historyExpanded, workingExpanded: this.workingExpanded,
+        foldedFamilies: this.foldedFamilies, splitRatio: this.splitRatio,
       };
       localStorage.setItem(THREADS_STORAGE_KEY, JSON.stringify(payload));
-    } catch {
-      /* ignore quota / private mode */
-    }
+    } catch { /* ignore quota / private mode */ }
   }
 
   /** Subscribe to live cross-session messages and MCP DB query telemetry while Threads is mounted. */

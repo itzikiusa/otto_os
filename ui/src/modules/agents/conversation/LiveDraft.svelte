@@ -14,22 +14,29 @@
   }
   let { text, lastText }: Props = $props();
 
+  const BULLET_RE = /^\s*[⏺•]\s?/gm;
+  const MD_PUNCT_RE = /[*_`~]+/g;
+  const WS_RE = /\s+/g;
+  const CR_RE = /\r/g;
+
   function plainFlat(s: string): string {
     return s
-      .replace(/^\s*[⏺•]\s?/gm, '')
-      .replace(/[*_`~]+/g, '')
-      .replace(/\s+/g, ' ')
+      .replace(BULLET_RE, '')
+      .replace(MD_PUNCT_RE, '')
+      .replace(WS_RE, ' ')
       .trim();
   }
+
+  // Memoize flattened last folded turn so 700ms streaming draft updates don't re-normalize it.
+  const flatLast = $derived(plainFlat(lastText));
 
   /** Strip a leading part already covered by the folded turn: normalize
    *  bullets + inline markdown so plain terminal output matches folded markdown,
    *  and hide completely when the folded turn already covers the draft. */
   const visible = $derived.by(() => {
-    const draft = text.replace(/\r/g, '').replace(/^\s*[⏺•]\s?/gm, '');
+    const draft = text.replace(CR_RE, '').replace(BULLET_RE, '');
     const flatDraft = plainFlat(draft);
     if (!flatDraft) return '';
-    const flatLast = plainFlat(lastText);
     if (flatLast && (flatLast.endsWith(flatDraft) || flatLast.includes(flatDraft))) return '';
     const probe = flatLast.slice(-48);
     if (probe.length >= 8) {

@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
@@ -229,20 +229,57 @@ struct CachedSsoDir {
     tokens: HashMap<String, (DateTime<Utc>, bool)>,
 }
 
+/// Debounce filesystem stat/readdir checks for `SsoIndex::load` so bursts of
+/// `/aws/accounts` requests reuse the cached `Arc<SsoIndex>` with zero I/O.
+const SSO_INDEX_DEBOUNCE: Duration = Duration::from_secs(5);
+
 struct CachedSsoIndex {
+    checked_at: Instant,
     config_stamp: FileStamp,
     creds_stamp: FileStamp,
     sso_dir_fp: Option<SsoDirFingerprint>,
-    index: SsoIndex,
+    index: Arc<SsoIndex>,
+}
+
+fn sso_index_cache() -> &'static Mutex<Option<CachedSsoIndex>> {
+    static INDEX_CACHE: OnceLock<Mutex<Option<CachedSsoIndex>>> = OnceLock::new();
+    INDEX_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn sso_load_lock() -> &'static Mutex<()> {
+    static LOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOAD_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn sso_async_refresh_lock() -> &'static tokio::sync::Mutex<()> {
+    static REFRESH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    REFRESH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 impl SsoIndex {
+    /// Fast-path cached `Arc<SsoIndex>` within the 5-second debounce window (no FS I/O).
+    fn cached_fresh() -> Option<Arc<Self>> {
+        let guard = sso_index_cache().lock().ok()?;
+        let hit = guard.as_ref()?;
+        (hit.checked_at.elapsed() < SSO_INDEX_DEBOUNCE).then(|| Arc::clone(&hit.index))
+    }
+
     /// Blocking: reads the ini files + the SSO cache dir, reusing the cached
-    /// index whenever `~/.aws/config`, `~/.aws/credentials`, and `~/.aws/sso/cache`
-    /// file mtimes/sizes are unchanged.
+    /// `Arc<SsoIndex>` within the 5s debounce window or whenever `~/.aws/config`,
+    /// `~/.aws/credentials`, and `~/.aws/sso/cache` file mtimes/sizes are unchanged.
+    /// Concurrent expiry refreshes coalesce behind [`sso_load_lock`] so only one
+    /// caller scans the filesystem.
     #[allow(clippy::disallowed_methods)]
-    pub fn load() -> Self {
-        static INDEX_CACHE: OnceLock<Mutex<Option<CachedSsoIndex>>> = OnceLock::new();
+    pub fn load() -> Arc<Self> {
+        if let Some(hit) = Self::cached_fresh() {
+            return hit;
+        }
+        let _refresh_guard = sso_load_lock()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(hit) = Self::cached_fresh() {
+            return hit;
+        }
         let home = dirs::home_dir();
         let aws_dir = home.as_ref().map(|h| h.join(".aws"));
         let config_path = std::env::var_os("AWS_CONFIG_FILE")
@@ -257,14 +294,15 @@ impl SsoIndex {
         let creds_stamp = creds_path.as_deref().and_then(file_stamp);
         let sso_dir_fp = sso_dir.as_deref().map(sso_dir_fingerprint);
 
-        let cache = INDEX_CACHE.get_or_init(|| Mutex::new(None));
-        if let Ok(guard) = cache.lock() {
-            if let Some(hit) = guard.as_ref() {
+        let cache = sso_index_cache();
+        if let Ok(mut guard) = cache.lock() {
+            if let Some(hit) = guard.as_mut() {
                 if hit.config_stamp == config_stamp
                     && hit.creds_stamp == creds_stamp
                     && hit.sso_dir_fp == sso_dir_fp
                 {
-                    return hit.index.clone();
+                    hit.checked_at = Instant::now();
+                    return Arc::clone(&hit.index);
                 }
             }
         }
@@ -274,20 +312,29 @@ impl SsoIndex {
             .filter_map(|d| Some((d.name, d.sso_start_url?)))
             .collect();
         let tokens = sso_dir.as_deref().map(sso_tokens_in).unwrap_or_default();
-        let index = Self { start_urls, tokens };
+        let index = Arc::new(Self { start_urls, tokens });
         if let Ok(mut guard) = cache.lock() {
             *guard = Some(CachedSsoIndex {
+                checked_at: Instant::now(),
                 config_stamp,
                 creds_stamp,
                 sso_dir_fp,
-                index: index.clone(),
+                index: Arc::clone(&index),
             });
         }
         index
     }
 
-    /// [`Self::load`] off the async workers.
-    pub async fn load_async() -> Self {
+    /// [`Self::load`] off the async workers (returns immediately on 5s debounce
+    /// hit, and coalesces concurrent refreshes so only one blocking scan runs).
+    pub async fn load_async() -> Arc<Self> {
+        if let Some(hit) = Self::cached_fresh() {
+            return hit;
+        }
+        let _guard = sso_async_refresh_lock().lock().await;
+        if let Some(hit) = Self::cached_fresh() {
+            return hit;
+        }
         tokio::task::spawn_blocking(Self::load)
             .await
             .unwrap_or_default()
@@ -474,5 +521,20 @@ mod tests {
         );
         assert_eq!(combine(None, Some(t2)).unwrap().source, "credentials");
         assert!(combine(None, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_sso_index_loads_coalesce_to_shared_arc() {
+        // Clear any cached index so concurrent callers all miss cached_fresh().
+        if let Ok(mut guard) = sso_index_cache().lock() {
+            *guard = None;
+        }
+        let (a, b, c) = tokio::join!(
+            SsoIndex::load_async(),
+            SsoIndex::load_async(),
+            SsoIndex::load_async(),
+        );
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&b, &c));
     }
 }

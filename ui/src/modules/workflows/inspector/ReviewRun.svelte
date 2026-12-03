@@ -21,11 +21,12 @@
     pickModels?: boolean;
   } = $props();
   const p = $derived((node.params ?? {}) as { picks?: Record<string, ModelPick>; summarizer?: Record<string, string>; reviewer_time_box_secs?: number; scope_assessment?: string });
+  const reviewerRows = $derived(reviewersOf(node));
   /** Providers any reviewer runs on: one review-wide default each. */
-  const usedProviders = $derived([...new Set(reviewers().flatMap((r) => r.providers ?? []))]);
+  const usedProviders = $derived([...new Set(reviewerRows.flatMap((r) => r.providers ?? []))]);
   const pickOf = (v: ModelPick): { provider: string; model: string; effort: string } => ({ provider: '', model: v.model ?? '', effort: v.effort ?? '' });
   function setRowPick(i: number, prov: string, v: { model: string; effort: string }): void {
-    setReviewers(reviewers().map((r, k) => (k === i ? (withReviewerPick(r as ReviewerParams, prov, v) as ReviewerRow) : r)));
+    setReviewers(reviewerRows.map((r, k) => (k === i ? (withReviewerPick(r as ReviewerParams, prov, v) as ReviewerRow) : r)));
   }
   function setSummarizer(v: { provider: string; model: string; effort: string }): void {
     const next = { ...(p.summarizer ?? {}) };
@@ -37,23 +38,20 @@
   }
   // Reviewer providers come from the live registry (built-ins + custom).
   const REVIEW_PROVIDERS = $derived(agentProviders());
-  function reviewers(): ReviewerRow[] {
-    return reviewersOf(node);
-  }
   function setReviewers(rows: ReviewerRow[]): void {
     set('reviewers', rows.length ? rows : undefined);
   }
   function addReviewer(): void {
-    setReviewers([...reviewers(), { lens: '', providers: [defaultAgentProvider()] }]);
+    setReviewers([...reviewerRows, { lens: '', providers: [defaultAgentProvider()] }]);
   }
   function removeReviewer(i: number): void {
-    setReviewers(reviewers().filter((_, idx) => idx !== i));
+    setReviewers(reviewerRows.filter((_, idx) => idx !== i));
   }
   function updateReviewer(i: number, patch: Partial<ReviewerRow>): void {
-    setReviewers(reviewers().map((r, idx) => (idx === i ? { ...r, ...patch } : r)));
+    setReviewers(reviewerRows.map((r, idx) => (idx === i ? { ...r, ...patch } : r)));
   }
   function toggleReviewerProvider(i: number, prov: string): void {
-    const next = toggled(reviewers()[i]?.providers ?? [], prov);
+    const next = toggled(reviewerRows[i]?.providers ?? [], prov);
     updateReviewer(i, { providers: next.length ? next : [defaultAgentProvider()] });
   }
   const summarizerField = (field: 'provider' | 'instructions'): string => summarizerOf(node, field);
@@ -110,14 +108,14 @@
     <Icon name="plus" size={12} /> Add
   </button>
 </div>
-{#if reviewers().length === 0}
+{#if reviewerRows.length === 0}
   <p class="insp-note">
     No reviewers — leave empty to use the default PR-review config, or add one
     (e.g. <code>correctness-review</code> on claude + codex).
   </p>
 {/if}
 <div class="rv-list">
-{#each reviewers() as r, i (i)}
+{#each reviewerRows as r, i (i)}
   <div class="rv-row">
     <div class="rv-top">
       <input dir="auto" aria-label="Reviewer lens / skill"

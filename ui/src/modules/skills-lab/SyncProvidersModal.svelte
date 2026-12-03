@@ -4,8 +4,11 @@
   // library copy triggers `refresh_provider_copies` on the daemon, backing up
   // hand-edited Otto-managed copies to `provider-skills-backup/` first.
   import { onDestroy } from 'svelte';
+  import { ApiError } from '../../lib/api/client';
   import { skillLabApi } from '../../lib/api/skillLab';
+  import { sha256Hex } from './sha256';
   import { loadErrorText } from '../../lib/loadError';
+  import { announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
   import { toasts } from '../../lib/toast.svelte';
   import { plural } from '../../lib/plural';
@@ -27,9 +30,11 @@
 
   let activeProvider = $state('');
   let libraryBody = $state<string | null>(null);
+  let libraryHash = $state<string | null>(null);
   let providerBodies = $state<Record<string, string>>({});
   let loading = $state(true);
   let loadError = $state<string | null>(null);
+  let conflictNotice = $state<string | null>(null);
   let syncing = $state(false);
   let seq = 0;
   let disposed = false;
@@ -46,10 +51,11 @@
     return `~/.${p}/skills/${name}`;
   }
 
-  async function loadDiffs(): Promise<void> {
+  async function loadDiffs(keepConflictNotice = false): Promise<void> {
     const my = ++seq;
     loading = true;
     loadError = null;
+    if (!keepConflictNotice && typeof conflictNotice !== 'undefined') conflictNotice = null;
     try {
       const [lib, ...provResults] = await Promise.all([
         skillLabApi.getFile(name, 'SKILL.md'),
@@ -57,6 +63,9 @@
       ]);
       if (disposed || my !== seq) return;
       libraryBody = lib.content;
+      if (typeof libraryHash !== 'undefined') {
+        libraryHash = lib.hash ?? (typeof sha256Hex === 'function' ? sha256Hex(lib.content) : null);
+      }
       const map: Record<string, string> = {};
       for (const [p, body] of provResults) map[p] = body;
       providerBodies = map;
@@ -80,8 +89,14 @@
   async function syncAll(): Promise<void> {
     if (syncing || libraryBody == null) return;
     syncing = true;
+    if (typeof conflictNotice !== 'undefined') conflictNotice = null;
+    const hash = typeof libraryHash !== 'undefined' ? libraryHash : null;
     try {
-      const res = await skillLabApi.putFile(name, { path: 'SKILL.md', content: libraryBody });
+      const res = await skillLabApi.putFile(name, {
+        path: 'SKILL.md',
+        content: libraryBody,
+        ...(hash ? { if_hash: hash } : {}),
+      });
       noteKeptCopies(res.kept_copies);
       if (disposed) return;
       const labels = providers.map(sourceLabel).join(', ');
@@ -89,7 +104,15 @@
       onsynced();
       onclose();
     } catch (e) {
-      toastError(`Couldn’t sync ${name} to providers`, e);
+      if (disposed) return;
+      if (typeof ApiError !== 'undefined' && e instanceof ApiError && e.status === 409) {
+        if (typeof conflictNotice !== 'undefined') {
+          conflictNotice = 'The Library copy changed since this preview loaded. Reloaded the latest diff — review it before syncing.';
+        }
+        await loadDiffs(true);
+      } else {
+        toastError(`Couldn’t sync ${name} to providers`, e);
+      }
     } finally {
       syncing = false;
     }
@@ -119,6 +142,12 @@
         </button>
       {/each}
     </div>
+    {#if conflictNotice}
+      <p class="sp-conflict" data-testid="sync-providers-conflict" use:announceShown={{ text: conflictNotice, assertive: true }}>
+        <Icon name="warning" size={14} />
+        <span>{conflictNotice}</span>
+      </p>
+    {/if}
     <LoadState what="provider diffs" variant="compact" {loading} error={loadError} empty={libraryBody == null} onretry={() => void loadDiffs()}>
       {#if activeProvider && libraryBody != null}
         <div class="sp-diff-head">
@@ -182,6 +211,22 @@
   }
   .sp-diff-head {
     margin-block-end: 4px;
+  }
+  .sp-conflict {
+    margin: 0 0 10px;
+    padding: 8px 10px;
+    border-radius: var(--radius-s);
+    border: 1px solid var(--border);
+    background: var(--warning-soft);
+    color: var(--text);
+    font-size: var(--fs-s);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .sp-conflict > :global(svg) {
+    flex: none;
+    color: var(--warning);
   }
   .sp-diff {
     max-block-size: 320px;

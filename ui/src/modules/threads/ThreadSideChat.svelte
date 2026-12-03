@@ -27,9 +27,25 @@
     return (mainId ? ws.getSession(mainId) : null) ?? (rt ? asThreadSession(rt) : null);
   });
   const side = $derived(sideChatFor(mainId));
+  // Keep unsent side-chat drafts scoped per thread so switching threads never
+  // submits thread A's unsent question against thread B's context (#35).
+  const questionByThread = new Map<string, string>();
+  let activeThreadKey = $state<string | null>(null);
   let question = $state('');
   let busy = $state(false);
   let acting = $state(false);
+
+  $effect(() => {
+    const nextKey = mainId ?? null;
+    if (nextKey !== activeThreadKey) {
+      if (activeThreadKey) {
+        if (question.trim()) questionByThread.set(activeThreadKey, question);
+        else questionByThread.delete(activeThreadKey);
+      }
+      activeThreadKey = nextKey;
+      question = nextKey ? (questionByThread.get(nextKey) ?? '') : '';
+    }
+  });
 
   const STARTER_CHIPS = [
     'Summarize what this thread has done so far',
@@ -68,11 +84,16 @@
   }
 
   async function ask(q: string): Promise<void> {
-    if (!main || busy || !q.trim()) return;
+    const targetMain = main;
+    if (!targetMain || busy || !q.trim()) return;
+    const targetId = targetMain.id;
     busy = true;
     try {
-      const created = await startSideChat(main, q);
-      if (created) question = '';
+      const created = await startSideChat(targetMain, q);
+      if (created) {
+        questionByThread.delete(targetId);
+        if (mainId === targetId && question === q) question = '';
+      }
     } finally {
       busy = false;
     }

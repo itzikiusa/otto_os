@@ -161,11 +161,11 @@ impl Store {
     }
     fn load(&self, id: &str) -> Result<Arc<Archive>> {
         valid_id(id)?;
-        let mut all = self.archives.lock().unwrap();
-        if let Some(a) = all.get(id) {
+        let cached = self.archives.lock().unwrap().get(id).cloned();
+        if let Some(a) = cached {
             regular(&self.root)?;
             regular(&a.path)?;
-            return Ok(a.clone());
+            return Ok(a);
         }
         let path = self.root.join(id);
         regular(&path)?;
@@ -194,8 +194,8 @@ impl Store {
                 summary_generation: 0,
             }),
         });
-        all.insert(id.into(), a.clone());
-        Ok(a)
+        let mut all = self.archives.lock().unwrap();
+        Ok(all.entry(id.into()).or_insert(a).clone())
     }
     /// Deliberately bypass get/ensure_index: polling a cold archive must remain
     /// independent of its transcript size and must not read the draft body.
@@ -244,11 +244,9 @@ impl Store {
         Ok(a)
     }
     pub fn list(&self, owner: &str) -> Vec<RecapMetadata> {
-        let mut result: Vec<_> = self
-            .archives
-            .lock()
-            .unwrap()
-            .values()
+        let archives: Vec<Arc<Archive>> = self.archives.lock().unwrap().values().cloned().collect();
+        let mut result: Vec<_> = archives
+            .into_iter()
             .filter_map(|a| {
                 let m = a.state.lock().unwrap().metadata.clone();
                 (m.owner_id == owner).then_some(m)

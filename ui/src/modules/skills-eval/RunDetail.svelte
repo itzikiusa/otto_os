@@ -32,6 +32,7 @@
   import Scorecard from './Scorecard.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { latestOnly } from '../../lib/latest';
+  import { pollWhileVisible } from '../../lib/poll';
 
   // Run / iteration / validator status → the shared run vocabulary
   // (lib/status.ts). The eval's in-flight phases read as "running" (info,
@@ -55,12 +56,19 @@
   // First-load failure: shown inline with Retry (a toast over a blank pane
   // left nothing to act on).
   let loadError: string | null = $state(null);
-  let pollTimer: ReturnType<typeof setTimeout> | null = null;
-  /** JSON of the last run the poll applied (skip identical ticks). */
-  let lastPolled = '';
-  let pollCount = $state(0);
+  /** Compact structural signature of the last run applied (avoids full JSON.stringify). */
+  let lastSig = '';
   // A read started before a rating write must not replace its newer result.
   let scoreRevision = 0;
+
+  function runSignature(r: SkillEval): string {
+    const parts = [r.status, `${r.best_score ?? ''}`, `${r.best_iteration ?? ''}`, r.error ?? '', r.summary ?? '', r.promoted_at ?? '', `${r.iterations.length}`];
+    for (const it of r.iterations) {
+      parts.push(`${it.id}|${it.status}|${it.score}|${it.human_rating ?? ''}|${it.human_note ?? ''}|${it.scoring?.proof_status ?? ''}|${it.scoring?.composite ?? ''}|${it.impl_summary?.length ?? 0}|${it.improvement_summary?.length ?? 0}|${it.skill_after?.length ?? 0}|${it.skill_diff?.length ?? 0}|${it.worktree_path ?? ''}|${it.impl_session_id ?? ''}`);
+      for (const a of it.agents) parts.push(`${a.status}|${a.passed}|${a.score}|${a.findings.length}|${a.note ?? ''}|${a.session_id ?? ''}`);
+    }
+    return parts.join('\u0001');
+  }
 
   // Expansion / busy state (keyed by stable ids).
   let openTerminals = $state<Set<string>>(new Set());
@@ -94,12 +102,18 @@
     void load(id);
     return () => {
       seq.cancel();
-      if (pollTimer !== null) clearTimeout(pollTimer);
-      pollTimer = null;
     };
   });
   $effect(() => () => {
     disposed = true;
+  });
+
+  const pollKey = $derived.by(() => (run && isActive(run) ? run.id : null));
+  $effect(() => {
+    const id = pollKey;
+    if (!id) return;
+    const p = pollWhileVisible(() => poll(id), { ms: 2000, immediate: false });
+    return () => p.stop();
   });
 
   // Live refresh: a `skill_eval_updated` WS event for this run triggers an
@@ -111,23 +125,20 @@
     if (t === lastEvalTick) return;
     lastEvalTick = t;
     untrack(() => {
-      if (skillEvalBus.runId === evalId && run && isActive(run)) void poll();
+      if (skillEvalBus.runId === evalId && run && isActive(run)) void poll(evalId);
     });
   });
 
   async function load(id: string): Promise<void> {
     loading = true;
     loadError = null;
-    if (pollTimer !== null) clearTimeout(pollTimer);
-    pollCount = 0;
     const t = seq.begin();
     try {
       const r = await skillsEvalApi.get(id);
       if (!t.current || disposed) return;
       run = r;
-      lastPolled = '';
+      lastSig = runSignature(r);
       onupdate?.(r);
-      if (isActive(r)) schedulePoll();
     } catch (e) {
       if (!t.current || disposed) return;
       const msg = loadErrorText(e);
@@ -147,38 +158,26 @@
     );
   }
 
-  function schedulePoll(delay = 2000): void {
-    if (disposed) return;
-    if (pollTimer !== null) clearTimeout(pollTimer);
-    pollTimer = setTimeout(() => void poll(), delay);
-  }
-
-  // The poll result is compared before it lands: an unchanged run (most
-  // ticks while an agent works) must not replace — and re-render — the
-  // whole report. A hidden window skips the fetch and checks back later.
-  async function poll(): Promise<void> {
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      schedulePoll(5000);
-      return;
-    }
-    pollCount++;
+  // The poll result is compared via a compact signature before it lands: an
+  // unchanged run (most ticks while an agent works) must not replace — and
+  // re-render — the whole report.
+  async function poll(id = evalId): Promise<boolean> {
     // A poll never supersedes a load; a load (or unmount) supersedes the poll.
     const gen = seq.gen;
-    const id = evalId;
     const revision = scoreRevision;
     const stale = () => seq.gen !== gen || disposed || id !== evalId || revision !== scoreRevision;
     try {
       const r = await skillsEvalApi.get(id);
-      if (stale()) return;
-      const sig = JSON.stringify(r);
-      if (sig !== lastPolled) {
-        lastPolled = sig;
+      if (stale()) return true;
+      const sig = runSignature(r);
+      if (sig !== lastSig) {
+        lastSig = sig;
         run = r;
         onupdate?.(r);
       }
-      if (isActive(r)) schedulePoll(pollCount > 600 ? 5000 : 2000);
+      return true;
     } catch {
-      if (!stale()) schedulePoll();
+      return false;
     }
   }
 
@@ -251,7 +250,7 @@
     try {
       const r = await skillsEvalApi.cancel(run.id);
       run = r;
-      lastPolled = '';
+      lastSig = runSignature(r);
       onupdate?.(r);
       toasts.info('Evaluation stopped');
     } catch (e) {
@@ -266,6 +265,8 @@
     if (
       !(await confirmer.ask(`Delete the evaluation of ${run.source_skill}? Its report, scores and iteration worktrees are removed. Skills you promoted to the library are kept.`, {
         title: 'Delete evaluation',
+        confirmLabel: 'Delete',
+        danger: true,
       }))
     )
       return;
@@ -290,9 +291,8 @@
     try {
       const r = await skillsEvalApi.retryValidation(run.id, it.id, index);
       run = r;
-      lastPolled = '';
+      lastSig = runSignature(r);
       onupdate?.(r);
-      if (isActive(r)) schedulePoll();
       toasts.info('Re-running validation…');
     } catch (e) {
       toastError('Couldn’t re-run the validation', e);
@@ -432,7 +432,6 @@
       const next = new Set(rating);
       next.delete(it.id);
       rating = next;
-      if (!disposed && id === evalId && run && isActive(run)) schedulePoll();
     }
   }
 

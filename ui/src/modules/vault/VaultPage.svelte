@@ -204,11 +204,13 @@
 
   function toggleGraph(): void {
     vault.centerMode = vault.centerMode === 'graph' ? (vault.note ? 'note' : 'empty') : 'graph';
+    if (vault.centerMode !== 'empty') vault.openIntentSeq += 1;
     vault.persistView();
   }
   function toggleDocsAgents(): void {
     if (vault.centerMode === 'docs-agents') {
       vault.centerMode = vault.note ? 'note' : 'empty';
+      if (vault.centerMode !== 'empty') vault.openIntentSeq += 1;
       vault.persistView();
     } else {
       vault.openDocsAgents('');
@@ -228,16 +230,13 @@
     return null;
   });
   // Phone push (ListDetail): whatever the content shows is the page; Back
-  // returns to the list with the open note still marked. Opening anything
-  // (a row, a tab, a view) pushes again.
+  // returns to the list with the open note still marked. Only explicit open
+  // intents (openIntentSeq) push again so background autosave never undoes Back.
   let phoneBack = $state(false);
   const phoneOpen = $derived(vault.centerMode !== 'empty' && !phoneBack);
   $effect(() => {
-    void vault.note;
-    void vault.filePath;
-    void vault.activeTab;
-    void vault.centerMode;
-    untrack(() => (phoneBack = false));
+    const seq = vault.openIntentSeq;
+    if (seq > 0) untrack(() => (phoneBack = false));
   });
   // The empty rule: a vault with nothing in it has no list pane; the
   // content's "This vault is empty" owns the page.
@@ -515,7 +514,7 @@
         {:else if vault.centerMode === 'file' && vault.filePath}
           <LazyMount lazy={FileViewerLazy} what="the file" variant="panel" />
         {:else if vault.centerMode === 'note' && vault.note}
-          <NoteView refineShown={detailsShown && detailView === 'refine'} ontogglerefine={toggleRefine} />
+          <NoteView refineShown={detailsShown && detailView === 'refine'} ontogglerefine={toggleRefine} stats={footerStats} />
         {:else}
           {@const emptyVault = (vault.status?.notes ?? vault.current.notes) === 0}
           <div class="center-empty">

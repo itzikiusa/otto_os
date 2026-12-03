@@ -47,8 +47,8 @@
   const POLL_INTERVAL_MS = 3000;
   const POLL_MAX_MS = 120_000;
   let pollStartedAt = 0;
-  // Count of versions when we triggered a rewrite — to detect a new one appearing.
-  let versionsCountAtStart = 0;
+  // Highest suggested version_no when we triggered a rewrite — to detect a NEW one appearing.
+  let startVersionNo = 0;
   // Consecutive failed reads while waiting (same as PlanTab): after
   // POLL_FAIL_SHOWN the waiting state says why (with Check again), and a
   // timeout after failed reads blames the read — not the agent, which may
@@ -82,8 +82,12 @@
       pollFailures = 0;
       lastPollError = null;
       const suggested = latestSuggested();
-      if (suggested) {
-        clearPoll();
+      if (polling) {
+        if (suggested && suggested.version_no > startVersionNo) {
+          clearPoll();
+          await loadVersionBodies(suggested);
+        }
+      } else if (suggested && (!suggestedVersion || suggested.version_no > suggestedVersion.version_no)) {
         await loadVersionBodies(suggested);
       }
       return true;
@@ -104,7 +108,7 @@
 
   function startPolling(): void {
     clearPoll();
-    versionsCountAtStart = product.versions.length;
+    startVersionNo = latestSuggested()?.version_no ?? 0;
     pollStartedAt = Date.now();
     pollFailures = 0;
     lastPollError = null;

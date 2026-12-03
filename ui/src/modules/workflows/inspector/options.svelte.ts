@@ -81,9 +81,19 @@ export class InspectorOptions {
   );
   /** Issue accounts are per user, not per workspace: one key. */
   readonly accounts = new OptionCache<IssueAccount>(() => listIssueAccounts());
-  /** Skills installed for each provider (~/.claude/skills, $CODEX_HOME/skills…), per provider. */
+  #providerSkillsPromise: Promise<ProviderSkillInfo[]> | null = null;
+  #loadProviderSkills(): Promise<ProviderSkillInfo[]> {
+    if (!this.#providerSkillsPromise) {
+      this.#providerSkillsPromise = api.get<ProviderSkillInfo[]>('/library/provider-skills').catch((e) => {
+        this.#providerSkillsPromise = null;
+        throw e;
+      });
+    }
+    return this.#providerSkillsPromise;
+  }
+  /** Skills installed for each provider (~/.claude/skills, $CODEX_HOME/skills…), single-flight across providers. */
   readonly skills = new OptionCache<ProviderSkillInfo>((provider) =>
-    api.get<ProviderSkillInfo[]>('/library/provider-skills').then((all) => all.filter((s) => s.provider === provider)),
+    this.#loadProviderSkills().then((all) => all.filter((s) => s.provider === provider)),
   );
 }
 

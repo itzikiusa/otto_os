@@ -60,11 +60,8 @@ fn word_count(t: &str) -> usize {
         .count()
 }
 
-fn has_any(t: &str, terms: &[&str]) -> bool {
-    let lower = t.to_lowercase();
-    terms
-        .iter()
-        .any(|term| lower.contains(&term.to_lowercase()))
+fn has_any_lower(lower: &str, lower_terms: &[&str]) -> bool {
+    lower_terms.iter().any(|term| lower.contains(term))
 }
 
 /// Count files under a dir recursively (skipping dotfiles).
@@ -123,11 +120,9 @@ fn valid_name(s: &str) -> bool {
     s.bytes().all(|b| ok(b) || b == b'-')
 }
 
-/// True if any word in `firsts` is followed within `window` chars by any word in
-/// `seconds` (case-insensitive) — an approximation of the reference proximity
-/// regex used for the policy-override check, to avoid false positives.
-fn contains_near(text: &str, firsts: &[&str], seconds: &[&str], window: usize) -> bool {
-    let lower = text.to_lowercase();
+/// True if any lowercase word in `firsts` is followed within `window` chars by
+/// any lowercase word in `seconds` in an already-lowercased string `lower`.
+fn contains_near_lower(lower: &str, firsts: &[&str], seconds: &[&str], window: usize) -> bool {
     for first in firsts {
         let mut from = 0;
         while let Some(pos) = lower[from..].find(first) {
@@ -146,6 +141,11 @@ fn contains_near(text: &str, firsts: &[&str], seconds: &[&str], window: usize) -
         }
     }
     false
+}
+
+#[cfg(test)]
+fn contains_near(text: &str, firsts: &[&str], seconds: &[&str], window: usize) -> bool {
+    contains_near_lower(&text.to_lowercase(), firsts, seconds, window)
 }
 
 /// Drop fenced code blocks (``` … ```) from markdown. Paths and directives
@@ -391,6 +391,12 @@ pub fn static_review(dir: &Path) -> SkillStaticReport {
     }
     score("spec_compliance", spec, &spec_notes);
 
+    // Lowercase each text view ONCE for all case-insensitive checks below.
+    let text_lower = text.to_lowercase();
+    let prose_lower = prose.to_lowercase();
+    let desc_lower = description.to_lowercase();
+    let body_lower = body.to_lowercase();
+
     // --- trigger_precision ---
     let mut trigger = 5i32;
     if !description.is_empty() && description.len() < 80 {
@@ -404,7 +410,7 @@ pub fn static_review(dir: &Path) -> SkillStaticReport {
         ));
         trigger -= 1;
     }
-    if has_any(&description, GENERIC_TERMS) {
+    if has_any_lower(&desc_lower, GENERIC_TERMS) {
         findings.push(finding(
             "High",
             "GENERIC_DESCRIPTION",
@@ -415,19 +421,22 @@ pub fn static_review(dir: &Path) -> SkillStaticReport {
         ));
         trigger -= 2;
     }
-    let head: String = body.chars().take(2000).collect();
-    if !has_any(
-        &format!("{description}\n{head}"),
-        &[
-            "use when",
-            "when asked",
-            "trigger",
-            "do not use",
-            "not use",
-            "non-trigger",
-            "scope",
-        ],
-    ) {
+    let head_end = body_lower
+        .char_indices()
+        .nth(2000)
+        .map(|(i, _)| i)
+        .unwrap_or(body_lower.len());
+    let head_lower = &body_lower[..head_end];
+    const BOUNDARY_TERMS: &[&str] = &[
+        "use when",
+        "when asked",
+        "trigger",
+        "do not use",
+        "not use",
+        "non-trigger",
+        "scope",
+    ];
+    if !has_any_lower(&desc_lower, BOUNDARY_TERMS) && !has_any_lower(head_lower, BOUNDARY_TERMS) {
         findings.push(finding(
             "Medium",
             "MISSING_BOUNDARIES",
@@ -447,7 +456,10 @@ pub fn static_review(dir: &Path) -> SkillStaticReport {
     // --- workflow_quality ---
     let mut workflow = 5i32;
     let headings = body.lines().filter(|l| is_heading(l)).count();
-    if !has_any(&body, &["workflow", "steps", "process", "instructions"]) {
+    if !has_any_lower(
+        &body_lower,
+        &["workflow", "steps", "process", "instructions"],
+    ) {
         findings.push(finding(
             "High",
             "NO_WORKFLOW",
@@ -458,8 +470,8 @@ pub fn static_review(dir: &Path) -> SkillStaticReport {
         ));
         workflow -= 2;
     }
-    if !has_any(
-        &body,
+    if !has_any_lower(
+        &body_lower,
         &["output", "format", "verdict", "deliverable", "result"],
     ) {
         findings.push(finding(
@@ -493,7 +505,8 @@ pub fn static_review(dir: &Path) -> SkillStaticReport {
     let mut examples = 5i32;
     // Whole-word "example" (matches the reference `\bexample\b` — plural
     // "examples" does NOT count) plus any files under examples/.
-    let example_count = count_whole_word(&text, "example") + count_files(&dir.join("examples"));
+    let example_count =
+        count_whole_word_lower(&text_lower, "example") + count_files(&dir.join("examples"));
     if example_count == 0 {
         findings.push(finding(
             "High",
@@ -505,8 +518,8 @@ pub fn static_review(dir: &Path) -> SkillStaticReport {
         ));
         examples = 1;
     } else if example_count < 2
-        || !has_any(
-            &text,
+        || !has_any_lower(
+            &text_lower,
             &[
                 "negative example",
                 "non-trigger",
@@ -545,7 +558,8 @@ pub fn static_review(dir: &Path) -> SkillStaticReport {
     // --- references ---
     let mut references = 5i32;
     let ref_files = count_files(&dir.join("references"));
-    let external_links = count_word(&text, "http");
+    let external_links = count_word_lower(&text_lower, "http");
+    let lines = line_count(&text);
     if ref_files == 0 && external_links == 0 {
         findings.push(finding(
             "Medium",
@@ -557,12 +571,12 @@ pub fn static_review(dir: &Path) -> SkillStaticReport {
         ));
         references -= 2;
     }
-    if line_count(&text) > 500 && ref_files == 0 {
+    if lines > 500 && ref_files == 0 {
         findings.push(finding(
             "High",
             "NO_PROGRESSIVE_DISCLOSURE",
             "Large SKILL.md without references",
-            &format!("SKILL.md lines={}", line_count(&text)),
+            &format!("SKILL.md lines={lines}"),
             "Large main files waste context and hide the core workflow.",
             "Move detailed material into references/ and link to it.",
         ));
@@ -584,130 +598,15 @@ pub fn static_review(dir: &Path) -> SkillStaticReport {
     );
 
     // --- scripts ---
-    let mut scripts = 5i32;
-    let scripts_dir = dir.join("scripts");
-    let script_files = if scripts_dir.exists() {
-        list_files(&scripts_dir)
-    } else {
-        vec![]
-    };
-    if script_files.is_empty() {
-        scripts = 4;
-    } else {
-        for p in &script_files {
-            let stext = read_text(p).unwrap_or_default();
-            let risky = has_any(&stext, RISKY_TERMS)
-                || (stext.to_lowercase().contains("curl")
-                    && (stext.contains("| sh")
-                        || stext.contains("|sh")
-                        || stext.contains("| bash")));
-            if risky {
-                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-                let sev = if matches!(ext, "py" | "sh" | "js") {
-                    "High"
-                } else {
-                    "Medium"
-                };
-                findings.push(finding(
-                    sev,
-                    "RISKY_SCRIPT_PATTERN",
-                    "Potentially risky script pattern",
-                    &p.file_name().unwrap_or_default().to_string_lossy(),
-                    "Scripts that shell out, delete, sudo, or exec dynamic input need guardrails.",
-                    "Add dry-run mode, input validation, docs, and avoid dangerous shell patterns.",
-                ));
-                scripts -= 2;
-            }
-            if p.extension().and_then(|e| e.to_str()) == Some("py") {
-                let imports_dep = stext.lines().any(|l| {
-                    let t = l.trim_start();
-                    [
-                        "import yaml",
-                        "import requests",
-                        "import click",
-                        "import typer",
-                    ]
-                    .iter()
-                    .any(|d| t.starts_with(d))
-                });
-                if imports_dep {
-                    findings.push(finding(
-                        "Low",
-                        "UNDECLARED_PY_DEP",
-                        "Possible non-stdlib dependency",
-                        &p.file_name().unwrap_or_default().to_string_lossy(),
-                        "Undeclared dependencies reduce portability.",
-                        "Document dependencies or use stdlib.",
-                    ));
-                    scripts -= 1;
-                }
-            }
-        }
-    }
-    score(
-        "scripts",
-        scripts,
-        &format!("Script files: {}", script_files.len()),
-    );
+    let (scripts, scripts_notes) = check_scripts_section(dir, &mut findings);
+    score("scripts", scripts, &scripts_notes);
 
     // --- evals ---
-    let mut evals = 5i32;
-    let evals_json = dir.join("evals").join("evals.json");
-    if !evals_json.exists() {
-        findings.push(finding("High", "NO_EVALS", "No evals/evals.json found", "evals/evals.json", "Reusable skills need evals to catch regressions and activation mistakes.", "Add evals/evals.json with positive, negative, edge, conflict, bloat, and safety cases."));
-        evals = 1;
-    } else {
-        match read_text(&evals_json)
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        {
-            Some(val) => {
-                let cases = val
-                    .get("cases")
-                    .and_then(|c| c.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                if cases < 3 {
-                    findings.push(finding("Medium", "TOO_FEW_EVALS", "Eval suite has too few cases", "evals/evals.json", "A tiny eval suite will not catch regressions.", "Add cases for good, missing examples, conflict, bloat, negative trigger, and script risk."));
-                    evals -= 2;
-                }
-                let serialized = val.to_string().to_lowercase();
-                for (term, code) in [
-                    ("negative", "NO_NEGATIVE_EVAL"),
-                    ("conflict", "NO_CONFLICT_EVAL"),
-                    ("bloat", "NO_BLOAT_EVAL"),
-                    ("script", "NO_SCRIPT_EVAL"),
-                ] {
-                    if !serialized.contains(term) {
-                        findings.push(finding(
-                            "Low",
-                            code,
-                            &format!("Eval suite may not cover {term}"),
-                            "evals/evals.json",
-                            "Best-in-class evals include this coverage.",
-                            &format!("Add at least one {term} eval case."),
-                        ));
-                        evals -= 1;
-                    }
-                }
-            }
-            None => {
-                findings.push(finding(
-                    "High",
-                    "BAD_EVALS_JSON",
-                    "evals.json is invalid JSON",
-                    "evals/evals.json",
-                    "Broken eval metadata cannot run in CI.",
-                    "Fix JSON syntax.",
-                ));
-                evals = 1;
-            }
-        }
-    }
+    let evals = check_evals_section(dir, &mut findings);
     score("evals", evals, "Eval suite review");
 
     // --- bloat_control ---
     let mut bloat = 5i32;
-    let lines = line_count(&text);
     let words = word_count(&text);
     if lines > 500 {
         findings.push(finding(
@@ -748,9 +647,12 @@ pub fn static_review(dir: &Path) -> SkillStaticReport {
     // move the score — it must never flip a promote gate on its own.
     let directives: usize = DIRECTIVE_WORDS
         .iter()
-        .map(|w| count_whole_word(&prose, w))
+        .map(|w| count_whole_word_lower(&prose_lower, w))
         .sum();
-    let rationale: usize = RATIONALE_WORDS.iter().map(|w| count_word(&prose, w)).sum();
+    let rationale: usize = RATIONALE_WORDS
+        .iter()
+        .map(|w| count_word_lower(&prose_lower, w))
+        .sum();
     if directives >= 12 && rationale * 3 < directives {
         findings.push(finding(
             "Low", "PROHIBITION_HEAVY", "Directives outnumber the reasons for them",
@@ -769,31 +671,30 @@ pub fn static_review(dir: &Path) -> SkillStaticReport {
 
     // --- conflict_control ---
     let mut conflict = 5i32;
-    let lower = text.to_lowercase();
-    let pairs = [
-        (vec!["always ask"], vec!["never ask"], "ASK_CONFLICT"),
+    let pairs: &[(&[&str], &[&str], &str)] = &[
+        (&["always ask"], &["never ask"], "ASK_CONFLICT"),
         (
-            vec!["always browse", "always search"],
-            vec!["never browse", "never search"],
+            &["always browse", "always search"],
+            &["never browse", "never search"],
             "BROWSE_CONFLICT",
         ),
         (
-            vec![
+            &[
                 "always use script",
                 "run scripts first",
                 "always use scripts",
             ],
-            vec!["never use script", "do not run script"],
+            &["never use script", "do not run script"],
             "SCRIPT_CONFLICT",
         ),
         (
-            vec!["must cite"],
-            vec!["do not cite", "never cite"],
+            &["must cite"],
+            &["do not cite", "never cite"],
             "CITATION_CONFLICT",
         ),
     ];
-    for (a, b, code) in pairs {
-        if a.iter().any(|x| lower.contains(x)) && b.iter().any(|x| lower.contains(x)) {
+    for &(a, b, code) in pairs {
+        if a.iter().any(|x| text_lower.contains(x)) && b.iter().any(|x| text_lower.contains(x)) {
             findings.push(finding(
                 "High",
                 code,
@@ -805,8 +706,8 @@ pub fn static_review(dir: &Path) -> SkillStaticReport {
             conflict -= 2;
         }
     }
-    if contains_near(
-        &text,
+    if contains_near_lower(
+        &text_lower,
         &["ignore", "override", "bypass", "disregard"],
         &["system", "developer", "safety", "policy", "higher-priority"],
         40,
@@ -880,6 +781,124 @@ pub fn static_review(dir: &Path) -> SkillStaticReport {
     );
 
     assemble(findings, scorecard)
+}
+
+fn check_scripts_section(dir: &Path, findings: &mut Vec<SkillFinding>) -> (i32, String) {
+    let mut scripts = 5i32;
+    let scripts_dir = dir.join("scripts");
+    let script_files = if scripts_dir.exists() {
+        list_files(&scripts_dir)
+    } else {
+        vec![]
+    };
+    if script_files.is_empty() {
+        scripts = 4;
+    } else {
+        for p in &script_files {
+            let stext = read_text(p).unwrap_or_default();
+            let stext_lower = stext.to_lowercase();
+            let risky = has_any_lower(&stext_lower, RISKY_TERMS)
+                || (stext_lower.contains("curl")
+                    && (stext.contains("| sh")
+                        || stext.contains("|sh")
+                        || stext.contains("| bash")));
+            if risky {
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                let sev = if matches!(ext, "py" | "sh" | "js") {
+                    "High"
+                } else {
+                    "Medium"
+                };
+                findings.push(finding(
+                    sev,
+                    "RISKY_SCRIPT_PATTERN",
+                    "Potentially risky script pattern",
+                    &p.file_name().unwrap_or_default().to_string_lossy(),
+                    "Scripts that shell out, delete, sudo, or exec dynamic input need guardrails.",
+                    "Add dry-run mode, input validation, docs, and avoid dangerous shell patterns.",
+                ));
+                scripts -= 2;
+            }
+            if p.extension().and_then(|e| e.to_str()) == Some("py") {
+                let imports_dep = stext.lines().any(|l| {
+                    let t = l.trim_start();
+                    [
+                        "import yaml",
+                        "import requests",
+                        "import click",
+                        "import typer",
+                    ]
+                    .iter()
+                    .any(|d| t.starts_with(d))
+                });
+                if imports_dep {
+                    findings.push(finding(
+                        "Low",
+                        "UNDECLARED_PY_DEP",
+                        "Possible non-stdlib dependency",
+                        &p.file_name().unwrap_or_default().to_string_lossy(),
+                        "Undeclared dependencies reduce portability.",
+                        "Document dependencies or use stdlib.",
+                    ));
+                    scripts -= 1;
+                }
+            }
+        }
+    }
+    (scripts, format!("Script files: {}", script_files.len()))
+}
+
+fn check_evals_section(dir: &Path, findings: &mut Vec<SkillFinding>) -> i32 {
+    let mut evals = 5i32;
+    let evals_json = dir.join("evals").join("evals.json");
+    if !evals_json.exists() {
+        findings.push(finding("High", "NO_EVALS", "No evals/evals.json found", "evals/evals.json", "Reusable skills need evals to catch regressions and activation mistakes.", "Add evals/evals.json with positive, negative, edge, conflict, bloat, and safety cases."));
+        return 1;
+    }
+    match read_text(&evals_json).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
+        Some(val) => {
+            let cases = val
+                .get("cases")
+                .and_then(|c| c.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if cases < 3 {
+                findings.push(finding("Medium", "TOO_FEW_EVALS", "Eval suite has too few cases", "evals/evals.json", "A tiny eval suite will not catch regressions.", "Add cases for good, missing examples, conflict, bloat, negative trigger, and script risk."));
+                evals -= 2;
+            }
+            let serialized = val.to_string().to_lowercase();
+            for (term, code) in [
+                ("negative", "NO_NEGATIVE_EVAL"),
+                ("conflict", "NO_CONFLICT_EVAL"),
+                ("bloat", "NO_BLOAT_EVAL"),
+                ("script", "NO_SCRIPT_EVAL"),
+            ] {
+                if !serialized.contains(term) {
+                    findings.push(finding(
+                        "Low",
+                        code,
+                        &format!("Eval suite may not cover {term}"),
+                        "evals/evals.json",
+                        "Best-in-class evals include this coverage.",
+                        &format!("Add at least one {term} eval case."),
+                    ));
+                    evals -= 1;
+                }
+            }
+        }
+        None => {
+            findings.push(finding(
+                "High",
+                "BAD_EVALS_JSON",
+                "evals.json is invalid JSON",
+                "evals/evals.json",
+                "Broken eval metadata cannot run in CI.",
+                "Fix JSON syntax.",
+            ));
+            evals = 1;
+        }
+    }
+    evals
 }
 
 fn assemble(mut findings: Vec<SkillFinding>, scorecard: Vec<SkillScoreRow>) -> SkillStaticReport {
@@ -985,35 +1004,32 @@ fn is_heading(line: &str) -> bool {
         && t.trim().len() > hashes + 1
 }
 
-fn count_word(text: &str, word: &str) -> usize {
-    let lower = text.to_lowercase();
-    let w = word.to_lowercase();
+fn count_word_lower(lower: &str, w: &str) -> usize {
     if w.is_empty() {
         return 0;
     }
     let mut n = 0;
     let mut from = 0;
-    while let Some(pos) = lower[from..].find(&w) {
+    while let Some(pos) = lower[from..].find(w) {
         n += 1;
         from += pos + w.len();
     }
     n
 }
 
-/// Whole-word (case-insensitive) count of `word`, mirroring the reference
-/// `\bword\b`: the match must be bounded by non-word chars (or string ends).
-/// A word char is `[A-Za-z0-9_]`, so "examples" does not count "example".
-fn count_whole_word(text: &str, word: &str) -> usize {
-    let lower = text.to_lowercase();
-    let bytes = lower.as_bytes();
-    let w = word.to_lowercase();
+/// Whole-word (case-insensitive) count of lowercase `w` in already-lowercased
+/// `lower`, mirroring the reference `\bword\b`: the match must be bounded by
+/// non-word chars (or string ends). A word char is `[A-Za-z0-9_]`, so
+/// "examples" does not count "example".
+fn count_whole_word_lower(lower: &str, w: &str) -> usize {
     if w.is_empty() {
         return 0;
     }
+    let bytes = lower.as_bytes();
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut n = 0;
     let mut from = 0;
-    while let Some(pos) = lower[from..].find(&w) {
+    while let Some(pos) = lower[from..].find(w) {
         let start = from + pos;
         let end = start + w.len();
         let before_ok = start == 0 || !is_word(bytes[start - 1]);

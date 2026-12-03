@@ -69,7 +69,6 @@
   // live in the step list the moment they are created (before the step settles).
   let rtPort = $state<RuntimeSessionPort | null>(null);
   onMount(() => {
-    markRunOpened(runId);
     let active = true;
     let unmountRt: (() => void) | null = null;
     void loadIdeRuntimeSessionPort()
@@ -86,10 +85,14 @@
   });
 
   const currentRunId = $derived(runId);
+  let loadSeq = 0;
   $effect(() => {
     const id = currentRunId;
     const wfId = workflowId;
     void reload;
+    if (id) markRunOpened(id);
+    const seq = ++loadSeq;
+    const ac = new AbortController();
     loading = true;
     error = null;
     missing = false;
@@ -97,37 +100,40 @@
       try {
         // Kick off workflow fetch in parallel with get_run when workflowId is known.
         const wfPromise = wfId
-          ? api.get<Workflow>(`/workflows/${encodeURIComponent(wfId)}`).catch(() => null)
+          ? api.get<Workflow>(`/workflows/${encodeURIComponent(wfId)}`, ac.signal).catch(() => null)
           : Promise.resolve(null);
         const [run, prefetchedWf] = await Promise.all([
-          api.get<WorkflowRun>(`/workflow-runs/${encodeURIComponent(id)}`),
+          api.get<WorkflowRun>(`/workflow-runs/${encodeURIComponent(id)}`, ac.signal),
           wfPromise,
         ]);
+        if (seq !== loadSeq || ac.signal.aborted || id !== currentRunId) return;
         const matchedWf = prefetchedWf && prefetchedWf.id === run.workflow_id ? prefetchedWf : null;
         let g: Pick<Workflow, 'graph' | 'name'> | null = matchedWf;
         let fellBack = false;
         if (run.workflow_version && matchedWf?.version !== run.workflow_version) {
           g = await api
-            .get<WorkflowVersion>(`/workflows/${encodeURIComponent(run.workflow_id)}/versions/${run.workflow_version}`)
+            .get<WorkflowVersion>(`/workflows/${encodeURIComponent(run.workflow_id)}/versions/${run.workflow_version}`, ac.signal)
             .catch(() => {
               fellBack = true;
-              return matchedWf ?? api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`).catch(() => null);
+              return matchedWf ?? api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`, ac.signal).catch(() => null);
             });
         } else if (!g) {
-          g = await api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`).catch(() => null);
+          g = await api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`, ac.signal).catch(() => null);
         }
-        if (id !== currentRunId) return;
+        if (seq !== loadSeq || ac.signal.aborted || id !== currentRunId) return;
         graph = g?.graph ?? { nodes: [], edges: [] };
         workflowName = g?.name ?? '';
         fellBackToCurrentDef = fellBack && !!g;
         sync.run = run;
       } catch (e) {
+        if (seq !== loadSeq || ac.signal.aborted) return;
         if (e instanceof ApiError && e.status === 404) missing = true;
         else error = loadErrorText(e);
       } finally {
-        loading = false;
+        if (seq === loadSeq && !ac.signal.aborted) loading = false;
       }
     })();
+    return () => ac.abort();
   });
 
   const run = $derived(sync.run?.id === runId ? sync.run : null);

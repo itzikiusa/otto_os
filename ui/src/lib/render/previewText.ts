@@ -47,40 +47,91 @@ export function svgDataUrl(svg: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
-/** Lightweight CSV/TSV parser for the structured table preview. */
-export function parseDelimitedTable(raw: string, delimiter = ',', maxRows = 120): { headers: string[]; rows: string[][] } {
-  const lines = raw
-    .split(/\r?\n/)
-    .map((l) => l.trimEnd())
-    .filter((l) => l.length > 0)
-    .slice(0, maxRows + 1);
-  if (lines.length === 0) return { headers: [], rows: [] };
-  const splitLine = (line: string): string[] => {
-    const out: string[] = [];
-    let cur = '';
-    let quoted = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
+export interface DelimitedTable {
+  headers: string[];
+  rows: string[][];
+  truncated?: boolean;
+}
+
+/** RFC-4180 CSV/TSV parser for the structured table preview. Parses quoted
+ *  multiline records BEFORE applying `maxRows`, and sets `truncated: true`
+ *  only when at least one non-empty data record exists past `maxRows`. */
+export function parseDelimitedTable(raw: string, delimiter = ',', maxRows = 120): DelimitedTable {
+  const limit = Math.max(0, maxRows);
+  let headers: string[] | null = null;
+  const rows: string[][] = [];
+  let truncated = false;
+
+  let row: string[] = [];
+  let cell = '';
+  let quoted = false;
+  let cellStarted = false;
+  let rowHasContent = false;
+
+  const commitRecord = (): boolean => {
+    row.push(cell);
+    const nonEmpty = rowHasContent;
+    const finished = row;
+    row = [];
+    cell = '';
+    cellStarted = false;
+    rowHasContent = false;
+    if (!nonEmpty) return false;
+    if (headers === null) {
+      headers = finished;
+      return false;
+    }
+    if (rows.length < limit) {
+      rows.push(finished);
+      return false;
+    }
+    truncated = true;
+    return true;
+  };
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quoted) {
       if (ch === '"') {
-        if (quoted && line[i + 1] === '"') {
-          cur += '"';
+        if (raw[i + 1] === '"') {
+          cell += '"';
           i++;
         } else {
-          quoted = !quoted;
+          quoted = false;
         }
-      } else if (ch === delimiter && !quoted) {
-        out.push(cur);
-        cur = '';
+      } else if (ch === '\r' && raw[i + 1] === '\n') {
+        cell += '\n';
+        i++;
       } else {
-        cur += ch;
+        cell += ch;
       }
+      continue;
     }
-    out.push(cur);
-    return out;
-  };
-  const headers = splitLine(lines[0]);
-  const rows = lines.slice(1).map(splitLine);
-  return { headers, rows };
+    if (ch === '"' && !cellStarted) {
+      quoted = true;
+      cellStarted = true;
+      rowHasContent = true;
+    } else if (ch === delimiter) {
+      row.push(cell);
+      cell = '';
+      cellStarted = false;
+      rowHasContent = true;
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && raw[i + 1] === '\n') i++;
+      if (commitRecord()) break;
+    } else {
+      cell += ch;
+      cellStarted = true;
+      if (ch !== ' ' && ch !== '\t') rowHasContent = true;
+    }
+  }
+
+  if (!truncated && (row.length > 0 || cell.length > 0 || rowHasContent)) {
+    commitRecord();
+  }
+
+  if (!headers) return { headers: [], rows: [] };
+  return truncated ? { headers, rows, truncated: true } : { headers, rows };
 }
 
 /** No network beyond inline/data images, https styles and fonts. With scripts

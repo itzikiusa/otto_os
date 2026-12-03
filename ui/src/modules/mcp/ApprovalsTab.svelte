@@ -179,6 +179,7 @@
     }
   }
 
+  let queueEl = $state<HTMLDivElement | null>(null);
   let focusedId = $state<string | null>(null);
   const pendingIds = $derived(approvals.filter((a) => a.status === 'pending').map((a) => a.id));
   $effect(() => {
@@ -189,7 +190,11 @@
     }
   });
 
+  // Codex UX #124: scope J/K/A/D triage shortcuts strictly to when focus is
+  // inside the ApprovalsTab queue container (never global window listeners
+  // that could approve/deny while typing or interacting elsewhere).
   function onTriageKey(ev: KeyboardEvent): void {
+    if (!queueEl || !queueEl.contains(document.activeElement)) return;
     const action = approvalTriageAction(ev, pendingIds, focusedId, {
       modalOpen: !!allowFor,
       canDecideId: (id) => {
@@ -202,26 +207,37 @@
     if (action.kind === 'select') {
       focusedId = action.id;
       const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(action.id) : action.id;
-      document
-        .querySelector<HTMLElement>(`[data-approval-id="${escaped}"]`)
-        ?.scrollIntoView({ block: 'nearest', behavior: scrollBehavior() });
+      const el = queueEl.querySelector<HTMLElement>(`[data-approval-id="${escaped}"]`);
+      el?.scrollIntoView({ block: 'nearest', behavior: scrollBehavior() });
+      el?.focus({ preventScroll: true });
       return;
     }
     const row = approvals.find((x) => x.id === action.id);
     if (!row) return;
     void decide(row, action.kind === 'approve');
   }
+  $effect(() => {
+    const el = queueEl;
+    if (!el) return;
+    el.addEventListener('keydown', onTriageKey);
+    return () => el.removeEventListener('keydown', onTriageKey);
+  });
 </script>
 
-<svelte:window onkeydown={onTriageKey} />
-
-<div class="appr" data-testid="mcp-approvals">
+<div
+  class="appr"
+  data-testid="mcp-approvals"
+  role="region"
+  aria-label="Approvals queue"
+  tabindex="-1"
+  bind:this={queueEl}
+>
   <div class="bar">
     <h2>Approvals</h2>
     <span class="count chip" class:warn={!showAll && approvals.length > 0}>{approvals.length} {showAll ? 'total' : 'pending'}</span>
     {#if pendingIds.length > 0}
-      <span class="kbd-hint" data-testid="mcp-approvals-kbd" aria-label="Keyboard shortcuts: J and K select, A approves, D denies">
-        <kbd>J</kbd>/<kbd>K</kbd> select · <kbd>A</kbd> approve · <kbd>D</kbd> deny
+      <span class="kbd-hint" data-testid="mcp-approvals-kbd" aria-label="Keyboard shortcuts when queue is focused: J and K select, A approves, D denies">
+        <kbd>J</kbd>/<kbd>K</kbd> select · <kbd>A</kbd> approve · <kbd>D</kbd> deny (when focused)
       </span>
     {/if}
     <span class="grow"></span>
@@ -250,6 +266,7 @@
           class="card"
           class:triage-focus={a.status === 'pending' && a.id === focusedId}
           data-approval-id={a.id}
+          tabindex="-1"
           onfocusin={() => { if (a.status === 'pending') focusedId = a.id; }}
         >
           <div class="chead">

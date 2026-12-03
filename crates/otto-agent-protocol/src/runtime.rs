@@ -39,6 +39,7 @@ mod mask;
 mod outcome;
 mod paging;
 mod peers;
+mod persister;
 mod projection;
 mod provider_lists;
 mod reopen;
@@ -56,6 +57,7 @@ pub use loop_guard::{
     paused_error, paused_notice, paused_queued, AGENT_HOPS_MAX, PAUSED_ERROR, PAUSED_NOTICE,
     PAUSED_QUEUED,
 };
+use persister::{channel as persist_channel, persister, PersistOp, PersistSender};
 use request_ids::RequestIds;
 pub use retention::{retain_stamp, RETAIN_UNTIL_KEY};
 pub use selection::check_effort;
@@ -76,12 +78,11 @@ use otto_core::agent_runtime::{
     CreateRuntimeSessionReq, PlanArtifact, PromptDelivery, ProviderFailure, ProviderSession,
     ProviderSessionStatus, ProviderThread, ProviderTurn, ProviderTurnStatus, QueuedPrompt,
     ResponseCapability, RuntimeEvent, RuntimeEventBody, RuntimePromptReq, RuntimePromptResp,
-    RuntimeProvider, RuntimeReplay, RuntimeRequest, RuntimeRequestStatus, RuntimeSession,
-    RuntimeSessionStatus, TurnItem, TurnItemKind, TurnItemStatus, TurnOrigin, TurnTerminalStatus,
-    TurnTokenUsage,
+    RuntimeReplay, RuntimeRequest, RuntimeRequestStatus, RuntimeSession, RuntimeSessionStatus,
+    TurnItem, TurnItemKind, TurnItemStatus, TurnOrigin, TurnTerminalStatus, TurnTokenUsage,
 };
 use otto_core::{new_id, Error, Id, Result};
-use otto_state::{AgentRuntimeRepo, NewRuntimeSession, RuntimeEntityRow};
+use otto_state::{AgentRuntimeRepo, NewRuntimeSession};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::driver::{
@@ -205,30 +206,6 @@ impl QueuedRecord {
     }
 }
 
-enum PersistOp {
-    Event {
-        kind: &'static str,
-        entity_id: String,
-        ev: Arc<RuntimeEvent>,
-    },
-    Reserve(u64),
-    NativeThreadId(String),
-    /// The agent's own name for the conversation (the title stays auto).
-    Title(String),
-    ClearNativeThreadId,
-    /// A provider switch took effect: the provider and its account slug.
-    Provider(RuntimeProvider, Option<String>),
-    /// The thread's model / effort / access, in the order they took effect.
-    Model(Option<String>),
-    Effort(Option<String>),
-    Access(otto_core::agent_runtime::RuntimeAccessMode),
-    /// The whole queue row, serialized by the persister (off the session lock).
-    Queue(u64, Vec<QueuedRecord>),
-    Closed,
-    Opened,
-    Flush(oneshot::Sender<()>),
-}
-
 pub(crate) use projection::Projection;
 
 pub(super) enum ProcTransport {
@@ -313,6 +290,10 @@ pub(super) struct State {
     pub(super) proc: Option<Proc>,
     /// Streaming upserts waiting out their coalescing window (latest per id).
     pub(super) held: Vec<TurnItem>,
+    /// Item IDs whose streaming text deltas were appended directly into
+    /// `proj.items` during their coalescing window (zero full-string clones
+    /// until flush; Codex #51).
+    held_delta_ids: Vec<Id>,
     /// When each streaming item was last emitted.
     stream_emitted: HashMap<Id, Instant>,
     /// When the session last emitted anything (the stall watchdog's clock).
@@ -344,7 +325,9 @@ impl State {
     fn held_deadline(&self, window: Duration) -> Option<Instant> {
         self.held
             .iter()
-            .filter_map(|i| self.stream_emitted.get(&i.id))
+            .map(|i| &i.id)
+            .chain(self.held_delta_ids.iter())
+            .filter_map(|id| self.stream_emitted.get(id))
             .min()
             .map(|t| *t + window)
     }
@@ -361,7 +344,7 @@ pub(super) struct Live {
     deadline_changed: tokio::sync::Notify,
     /// Wakes `descendants::watch` immediately when `st.proc` ends or detaches.
     pub(super) proc_ended: tokio::sync::Notify,
-    persist: mpsc::UnboundedSender<PersistOp>,
+    persist: PersistSender,
     /// Set during `shutdown_for_restart` so `descendants::watch` does not kill
     /// Claude background processes when `st.proc` is detached.
     pub(super) detaching_for_restart: std::sync::atomic::AtomicBool,
@@ -912,6 +895,21 @@ impl AgentRuntime {
         Ok(self.with_live(recs))
     }
 
+    /// Sessions across an explicit set of viewable workspaces (pushes
+    /// membership filtering into SQL before `LIMIT 500`).
+    pub async fn list_all_in_workspaces(
+        &self,
+        owner: Option<&Id>,
+        workspace_ids: &[Id],
+    ) -> Result<Vec<RuntimeSession>> {
+        let recs = self
+            .inner
+            .repo
+            .list_all_in_workspaces(owner, workspace_ids)
+            .await?;
+        Ok(self.with_live(recs))
+    }
+
     pub(crate) async fn viewable_workspace_ids(
         &self,
         user_id: &Id,
@@ -977,7 +975,7 @@ impl AgentRuntime {
             let proj = tokio::task::spawn_blocking(move || Projection::load_raw(raw_rows))
                 .await
                 .map_err(|e| Error::Internal(format!("projection load join error: {e}")))?;
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = persist_channel();
             let next_seq = rec.seq_reserved.max(rec.session.last_sequence) + 1;
             let live = Arc::new(Live {
                 prompt_lock: tokio::sync::Mutex::new(()),
@@ -997,6 +995,7 @@ impl AgentRuntime {
                     turn: None,
                     proc: None,
                     held: Vec::new(),
+                    held_delta_ids: Vec::new(),
                     stream_emitted: HashMap::new(),
                     last_activity: Instant::now(),
                     starting: 0,
@@ -1331,8 +1330,8 @@ impl AgentRuntime {
             }
         }
         let attachments = self.store_attachments(id, req).await?;
-        let req = &self.with_paths(id, req, &attachments);
-        let res = self.start_turn(&live, req, attachments.clone());
+        let req = self.with_paths(id, req, &attachments);
+        let res = self.start_turn(&live, req.as_ref(), attachments.clone());
         if res.is_err() {
             for a in &attachments {
                 let _ = tokio::fs::remove_file(self.attachments(id).join(&a.id)).await;
@@ -1445,8 +1444,10 @@ impl AgentRuntime {
         let clears = selection::clear_needs_restart(&live.lock(), req);
         if delivery == PromptDelivery::Steer && !clears {
             let attachments = self.store_attachments(id, req).await?;
-            let stored = self.with_paths(id, &selection::for_driver(req), &attachments);
-            if let Some(resp) = steer_turn(&self.inner, live, &stored, attachments.clone()) {
+            let for_driver = selection::for_driver(req);
+            let stored = self.with_paths(id, &for_driver, &attachments);
+            if let Some(resp) = steer_turn(&self.inner, live, stored.as_ref(), attachments.clone())
+            {
                 return Ok(resp);
             }
             for a in &attachments {
@@ -1591,16 +1592,21 @@ impl AgentRuntime {
     }
 
     /// `req` with each file's stored path (in order), for an agent that
-    /// takes a file only as a path to read.
-    fn with_paths(
+    /// takes a file only as a path to read. Borrows `req` without cloning
+    /// when there are no file attachments (avoids cloning up to 32 MiB of
+    /// base64 image payloads).
+    fn with_paths<'a>(
         &self,
         id: &Id,
-        req: &RuntimePromptReq,
+        req: &'a RuntimePromptReq,
         stored: &[Attachment],
-    ) -> RuntimePromptReq {
-        let mut req = req.clone();
+    ) -> std::borrow::Cow<'a, RuntimePromptReq> {
+        if req.files.is_empty() || !stored.iter().any(|a| a.kind == AttachmentKind::File) {
+            return std::borrow::Cow::Borrowed(req);
+        }
+        let mut owned = req.clone();
         let files = stored.iter().filter(|a| a.kind == AttachmentKind::File);
-        for (f, a) in req.files.iter_mut().zip(files) {
+        for (f, a) in owned.files.iter_mut().zip(files) {
             f.path = Some(
                 self.attachments(id)
                     .join(&a.id)
@@ -1608,7 +1614,7 @@ impl AgentRuntime {
                     .into_owned(),
             );
         }
-        req
+        std::borrow::Cow::Owned(owned)
     }
 
     /// Write the prompt's images and files under the session's folder. A
@@ -1616,6 +1622,14 @@ impl AgentRuntime {
     /// what it is.
     async fn store_attachments(&self, id: &Id, req: &RuntimePromptReq) -> Result<Vec<Attachment>> {
         use base64::Engine;
+        let total = req.images.len() + req.files.len();
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let dir = self.attachments(id);
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| Error::Internal(format!("could not store an attachment: {e}")))?;
         let images = req.images.iter().map(|i| {
             (
                 AttachmentKind::Image,
@@ -1628,7 +1642,7 @@ impl AgentRuntime {
             .files
             .iter()
             .map(|f| (AttachmentKind::File, &f.mime, Some(&f.name), &f.data_base64));
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(total);
         for (kind, mime, name, data) in images.chain(files) {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(data)
@@ -1643,10 +1657,8 @@ impl AgentRuntime {
                 mime: mime.clone(),
                 name: name.cloned(),
             };
-            let dir = self.attachments(id);
-            tokio::fs::create_dir_all(&dir)
+            tokio::fs::write(dir.join(&a.id), bytes)
                 .await
-                .and(tokio::fs::write(dir.join(&a.id), bytes).await)
                 .map_err(|e| Error::Internal(format!("could not store an attachment: {e}")))?;
             out.push(a);
         }
@@ -2058,16 +2070,17 @@ impl AgentRuntime {
                 } else {
                     // Under the same lock as `last_sequence`: an event emitted
                     // in between would sit in the snapshot AND be replayed
-                    // after it (a doubled `command_output.delta`).
-                    Err((last_sequence, Box::new(st.proj.snapshot())))
+                    // after it (a doubled `command_output.delta`). Capture
+                    // under the lock, then sort/shape outside it (Codex #50).
+                    Err((last_sequence, st.proj.capture_full(false)))
                 }
             };
             match fast {
                 Ok(Some(r)) => r,
                 Ok(None) => unreachable!(),
-                Err((last_sequence, snapshot)) => RuntimeReplay::Snapshot {
+                Err((last_sequence, raw)) => RuntimeReplay::Snapshot {
                     snapshot_sequence: last_sequence,
-                    snapshot,
+                    snapshot: Box::new(raw.into_snapshot()),
                 },
             }
         };
@@ -2076,11 +2089,26 @@ impl AgentRuntime {
 
     /// Wait until every queued DB write of `id` landed (tests, shutdown).
     pub async fn flush(&self, id: &Id) {
+        if let Err(e) = self.flush_result(id).await {
+            tracing::warn!(session = %id, "agent runtime flush failed: {e}");
+        }
+    }
+
+    /// Wait until every queued DB write of `id` landed, propagating any
+    /// persistence failure observed before the flush barrier.
+    pub async fn flush_result(&self, id: &Id) -> Result<()> {
         if let Some(live) = self.inner.live.get(id).map(|l| Arc::clone(l.value())) {
             let (tx, rx) = oneshot::channel();
-            let _ = live.persist.send(PersistOp::Flush(tx));
-            let _ = rx.await;
+            live.persist
+                .send(PersistOp::Flush(tx))
+                .map_err(|_| Error::Internal("agent runtime persister stopped".into()))?;
+            match rx.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(Error::Internal(err)),
+                Err(_) => return Err(Error::Internal("agent runtime persister stopped".into())),
+            }
         }
+        Ok(())
     }
 }
 
@@ -2626,10 +2654,21 @@ fn stop_child(p: Proc, grace: Duration) {
 fn emit(inner: &Inner, live: &Live, st: &mut State, body: RuntimeEventBody) -> u64 {
     // Held streaming text goes out before anything that follows it.
     flush_held(inner, live, st);
-    let body = if st.secrets.is_empty() {
-        body
-    } else {
+    emit_inner(inner, live, st, body, false)
+}
+
+fn emit_inner(
+    inner: &Inner,
+    live: &Live,
+    st: &mut State,
+    body: RuntimeEventBody,
+    already_projected: bool,
+) -> u64 {
+    let masked = !st.secrets.is_empty();
+    let body = if masked {
         mask_secrets(body, &st.secrets)
+    } else {
+        body
     };
     let seq = st.next_seq;
     st.next_seq += 1;
@@ -2637,7 +2676,11 @@ fn emit(inner: &Inner, live: &Live, st: &mut State, body: RuntimeEventBody) -> u
         st.reserved = seq + inner.config.seq_reserve;
         let _ = live.persist.send(PersistOp::Reserve(st.reserved));
     }
-    let persist_target = st.proj.apply(&body, seq);
+    let persist_target = if already_projected && !masked {
+        None
+    } else {
+        st.proj.apply(&body, seq)
+    };
     outcome::on_event(&mut st.session, &st.proj, &body);
     // A provider retry is not progress (`RETRY_NOTICE_SUFFIX`).
     let retry = matches!(&body, RuntimeEventBody::TurnItemUpdated { turn_item }
@@ -2763,6 +2806,40 @@ fn apply_text_delta(
         }
     }
     let window = inner.config.stream_coalesce;
+    // Fast path (Codex #51): when no secret masking is active and the item is
+    // already projected as a streaming assistant/reasoning message, append
+    // directly into `st.proj.items` in place with incremental byte/newline
+    // accounting — zero full-string clones while coalescing, and only a single
+    // clone for the outbound event on flush (no re-apply / line rescan).
+    if st.secrets.is_empty() && st.proj.append_streaming_text(&item_id, &delta, now_utc) {
+        let now = Instant::now();
+        if !window.is_zero() {
+            let recent = st
+                .stream_emitted
+                .get(&item_id)
+                .is_some_and(|t| now.duration_since(*t) < window);
+            if recent {
+                if !st.held_delta_ids.iter().any(|id| id == &item_id) {
+                    st.held_delta_ids.push(item_id);
+                }
+                live.deadline_changed.notify_waiters();
+                return;
+            }
+        }
+        st.held_delta_ids.retain(|id| id != &item_id);
+        flush_held(inner, live, st);
+        st.stream_emitted.insert(item_id.clone(), now);
+        if let Some(turn_item) = st.proj.items.get(&item_id).cloned() {
+            emit_inner(
+                inner,
+                live,
+                st,
+                RuntimeEventBody::TurnItemUpdated { turn_item },
+                true,
+            );
+        }
+        return;
+    }
     if let Some(existing) = st.proj.items.get(&item_id) {
         let mut next = existing.clone();
         match &mut next.kind {
@@ -2827,17 +2904,30 @@ fn apply_text_delta(
 /// Upsert a turn item: new items get the next ordinal, known ones keep theirs.
 /// Emit every held streaming upsert now (in the order first held).
 fn flush_held(inner: &Inner, live: &Live, st: &mut State) {
-    if st.held.is_empty() {
+    if st.held.is_empty() && st.held_delta_ids.is_empty() {
         return;
     }
     let now = Instant::now();
+    for id in std::mem::take(&mut st.held_delta_ids) {
+        if let Some(turn_item) = st.proj.items.get(&id).cloned() {
+            st.stream_emitted.insert(id, now);
+            emit_inner(
+                inner,
+                live,
+                st,
+                RuntimeEventBody::TurnItemUpdated { turn_item },
+                true,
+            );
+        }
+    }
     for item in std::mem::take(&mut st.held) {
         st.stream_emitted.insert(item.id.clone(), now);
-        emit(
+        emit_inner(
             inner,
             live,
             st,
             RuntimeEventBody::TurnItemUpdated { turn_item: item },
+            false,
         );
     }
 }
@@ -2874,6 +2964,7 @@ fn upsert_item(inner: &Inner, live: &Live, st: &mut State, mut item: TurnItem) {
     }
     // Superseded: the newer state of a held item replaces it.
     st.held.retain(|h| h.id != item.id);
+    st.held_delta_ids.retain(|id| id != &item.id);
     let window = inner.config.stream_coalesce;
     let coalesce_eligible = item.is_streaming()
         || (item.status.is_open()
@@ -3137,6 +3228,9 @@ fn finish_turn(
             reason,
         },
     );
+    if st.held.is_empty() && st.held_delta_ids.is_empty() {
+        st.stream_emitted.clear();
+    }
     children::on_turn_end(inner, st, &active.id, status);
     if active.stalled {
         let mins = inner.config.stall_after.as_secs().div_ceil(60);
@@ -3642,6 +3736,7 @@ fn evictable(st: &State, quiet: Option<Duration>) -> bool {
         || st.turn.is_some()
         || st.starting > 0
         || !st.held.is_empty()
+        || !st.held_delta_ids.is_empty()
         || has_pending(st)
     {
         return false;
@@ -3667,7 +3762,7 @@ pub(super) async fn evict_if_dead_after_flush(inner: &Arc<Inner>, id: &Id) {
 /// its load lock: nobody loads it again (with a second DB writer) before
 /// they landed. The one way an entry leaves the live map.
 pub(super) async fn evict_after_flush(inner: &Arc<Inner>, id: &Id, quiet: Option<Duration>) {
-    async fn flush(persist: &mpsc::UnboundedSender<PersistOp>) {
+    async fn flush(persist: &PersistSender) {
         let (tx, rx) = oneshot::channel();
         if persist.send(PersistOp::Flush(tx)).is_ok() {
             let _ = rx.await;
@@ -3823,149 +3918,6 @@ async fn pump_inner(
                 let proc = st.proc.take().expect("checked above");
                 held_proc::finalize_child_exit(inner, live, &mut st, proc, code, stderr_tail);
                 return;
-            }
-        }
-    }
-}
-
-async fn persister(repo: AgentRuntimeRepo, id: Id, mut rx: mpsc::UnboundedReceiver<PersistOp>) {
-    enum PendingRow {
-        Event {
-            kind: &'static str,
-            entity_id: String,
-            ev: Arc<RuntimeEvent>,
-        },
-        Queue {
-            sequence: u64,
-            queue: Vec<QueuedRecord>,
-        },
-    }
-    impl PendingRow {
-        fn sequence(&self) -> u64 {
-            match self {
-                Self::Event { ev, .. } => ev.sequence,
-                Self::Queue { sequence, .. } => *sequence,
-            }
-        }
-        fn into_row(self) -> Option<RuntimeEntityRow> {
-            match self {
-                Self::Event {
-                    kind,
-                    entity_id,
-                    ev,
-                } => projection::entity_row_from_event(kind, entity_id, &ev),
-                Self::Queue { sequence, queue } => Some(RuntimeEntityRow {
-                    kind: K_QUEUE.into(),
-                    entity_id: "queue".into(),
-                    sequence,
-                    payload: serde_json::to_value(&queue).unwrap_or(serde_json::Value::Null),
-                }),
-            }
-        }
-    }
-
-    let mut ops: Vec<PersistOp> = Vec::new();
-    while let Some(first) = rx.recv().await {
-        ops.clear();
-        ops.push(first);
-        while let Ok(next) = rx.try_recv() {
-            ops.push(next);
-        }
-        let mut upsert_batch: Vec<PendingRow> = Vec::new();
-        let mut upsert_pos: HashMap<(&'static str, String), usize> = HashMap::new();
-        let flush_upserts = |batch: &mut Vec<PendingRow>,
-                             pos: &mut HashMap<(&'static str, String), usize>|
-         -> Option<Vec<RuntimeEntityRow>> {
-            if batch.is_empty() {
-                return None;
-            }
-            pos.clear();
-            let rows: Vec<RuntimeEntityRow> =
-                batch.drain(..).filter_map(PendingRow::into_row).collect();
-            (!rows.is_empty()).then_some(rows)
-        };
-        let push_row = |batch: &mut Vec<PendingRow>,
-                        pos: &mut HashMap<(&'static str, String), usize>,
-                        kind: &'static str,
-                        entity_id: String,
-                        row: PendingRow| {
-            let key = (kind, entity_id);
-            if let Some(&idx) = pos.get(&key) {
-                if row.sequence() >= batch[idx].sequence() {
-                    batch[idx] = row;
-                }
-            } else {
-                pos.insert(key, batch.len());
-                batch.push(row);
-            }
-        };
-
-        for op in ops.drain(..) {
-            match op {
-                PersistOp::Event {
-                    kind,
-                    entity_id,
-                    ev,
-                } => {
-                    let key_id = entity_id.clone();
-                    push_row(
-                        &mut upsert_batch,
-                        &mut upsert_pos,
-                        kind,
-                        key_id,
-                        PendingRow::Event {
-                            kind,
-                            entity_id,
-                            ev,
-                        },
-                    );
-                    continue;
-                }
-                PersistOp::Queue(sequence, queue) => {
-                    push_row(
-                        &mut upsert_batch,
-                        &mut upsert_pos,
-                        K_QUEUE,
-                        "queue".into(),
-                        PendingRow::Queue { sequence, queue },
-                    );
-                    continue;
-                }
-                other => {
-                    if let Some(batch) = flush_upserts(&mut upsert_batch, &mut upsert_pos) {
-                        if let Err(e) = repo.upsert_entities(&id, &batch).await {
-                            tracing::warn!(session = %id, "agent runtime persistence failed: {e}");
-                        }
-                    }
-                    let res = match other {
-                        PersistOp::Reserve(upto) => repo.reserve_seq(&id, upto).await,
-                        PersistOp::NativeThreadId(n) => repo.set_native_thread_id(&id, &n).await,
-                        PersistOp::Title(t) => repo.set_title(&id, &t, true).await,
-                        PersistOp::ClearNativeThreadId => repo.clear_native_thread_id(&id).await,
-                        PersistOp::Provider(p, slug) => {
-                            repo.set_provider(&id, p, slug.as_deref()).await
-                        }
-                        PersistOp::Model(Some(m)) => repo.set_model(&id, &m).await,
-                        PersistOp::Model(None) => repo.clear_model(&id).await,
-                        PersistOp::Effort(e) => repo.set_effort(&id, e.as_deref()).await,
-                        PersistOp::Access(m) => repo.set_access_mode(&id, m).await,
-                        PersistOp::Closed => repo.set_closed(&id).await,
-                        PersistOp::Opened => repo.set_open(&id).await,
-                        PersistOp::Flush(done) => {
-                            let _ = done.send(());
-                            Ok(())
-                        }
-                        PersistOp::Event { .. } | PersistOp::Queue(_, _) => unreachable!(),
-                    };
-                    if let Err(e) = res {
-                        tracing::warn!(session = %id, "agent runtime persistence failed: {e}");
-                    }
-                }
-            }
-        }
-        if let Some(batch) = flush_upserts(&mut upsert_batch, &mut upsert_pos) {
-            if let Err(e) = repo.upsert_entities(&id, &batch).await {
-                tracing::warn!(session = %id, "agent runtime persistence failed: {e}");
             }
         }
     }

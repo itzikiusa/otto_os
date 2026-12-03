@@ -65,20 +65,49 @@ pub async fn compute_delta(
         return None;
     }
 
-    let resolved_head = rev_parse_commit(repo_path, head).await?;
-    let Some(resolved_prev) = rev_parse_commit(repo_path, prev).await else {
-        // The previous reviewed commit is no longer reachable in local objects
-        // (common after a force-push + fetch): report rebase/force-push fallback.
-        return Some(DeltaReviewContext {
-            prev_head_sha: prev.to_string(),
-            head_sha: resolved_head,
-            fast_forward: false,
-            commits: Vec::new(),
-            delta_stat: String::new(),
-            delta_diff: String::new(),
-            truncated: false,
-        });
-    };
+    let (resolved_head, resolved_prev, fast_forward) =
+        match otto_git::plumbing::delta_commits_check(
+            repo_path.to_path_buf(),
+            prev.to_string(),
+            head.to_string(),
+        )
+        .await
+        {
+            Some(Err(())) => return None,
+            Some(Ok((h, None))) => {
+                return Some(DeltaReviewContext {
+                    prev_head_sha: prev.to_string(),
+                    head_sha: h,
+                    fast_forward: false,
+                    commits: Vec::new(),
+                    delta_stat: String::new(),
+                    delta_diff: String::new(),
+                    truncated: false,
+                });
+            }
+            Some(Ok((h, Some((p, ff))))) => (h, p, ff),
+            None => {
+                // Fallback for non-SHA-1 / non-libgit2 repos.
+                let resolved_head = rev_parse_commit(repo_path, head).await?;
+                let Some(resolved_prev) = rev_parse_commit(repo_path, prev).await else {
+                    return Some(DeltaReviewContext {
+                        prev_head_sha: prev.to_string(),
+                        head_sha: resolved_head,
+                        fast_forward: false,
+                        commits: Vec::new(),
+                        delta_stat: String::new(),
+                        delta_diff: String::new(),
+                        truncated: false,
+                    });
+                };
+                if resolved_prev.eq_ignore_ascii_case(&resolved_head) {
+                    (resolved_head, resolved_prev, true)
+                } else {
+                    let ff = is_ancestor(repo_path, &resolved_prev, &resolved_head).await?;
+                    (resolved_head, resolved_prev, ff)
+                }
+            }
+        };
 
     if resolved_prev.eq_ignore_ascii_case(&resolved_head) {
         return Some(DeltaReviewContext {
@@ -92,7 +121,6 @@ pub async fn compute_delta(
         });
     }
 
-    let fast_forward = is_ancestor(repo_path, &resolved_prev, &resolved_head).await?;
     if !fast_forward {
         return Some(DeltaReviewContext {
             prev_head_sha: resolved_prev,
@@ -322,6 +350,15 @@ fn short_sha(sha: &str) -> String {
 }
 
 async fn rev_parse_head(repo_path: &Path) -> Option<String> {
+    if let Ok(mut v) =
+        otto_git::plumbing::resolve_commits(repo_path.to_path_buf(), vec!["HEAD".to_string()]).await
+    {
+        if let Some(Some(sha)) = v.pop() {
+            if is_valid_git_sha(&sha) {
+                return Some(sha);
+            }
+        }
+    }
     rev_parse_commit(repo_path, "HEAD").await
 }
 

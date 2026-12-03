@@ -24,6 +24,8 @@
     canShowMarksRail?: boolean;
     showMarksRail?: boolean;
     showAgent?: boolean;
+    readerCanBack?: boolean;
+    readerCanForward?: boolean;
   }
 
   export interface BrowserUrlBarActions {
@@ -31,6 +33,7 @@
     onUrlFocus: (focused: boolean) => void;
     go: () => void;
     liveNav: (nav: LiveNav) => void;
+    readerNav?: (nav: 'back' | 'forward' | 'reload') => void;
     toggleMode: (mode: 'reader' | 'live') => void;
     chooseRenderer: (e: MouseEvent) => void;
     setGuard?: (on: boolean) => boolean;
@@ -83,9 +86,14 @@
     marksBtnEl?.focus();
   }
 
-  function onkeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter') actions.go();
+  function onSubmit(e: SubmitEvent): void {
+    e.preventDefault();
+    actions.go();
   }
+
+  const isReaderMode = $derived(
+    !!browser.activeTab && !((live.activeRemote && browserLive.ready) || live.activeLive),
+  );
 
   function openBookmarksMenu(e: MouseEvent): void {
     const tab = browser.activeTab;
@@ -144,6 +152,27 @@
           action: () => actions.liveNav('stop'),
         });
       }
+    } else if (isReaderMode && actions.readerNav) {
+      items.push(
+        {
+          label: 'Back',
+          icon: 'chevronLeft',
+          disabled: !tools.readerCanBack,
+          action: () => actions.readerNav?.('back'),
+        },
+        {
+          label: 'Forward',
+          icon: 'chevronRight',
+          disabled: !tools.readerCanForward,
+          action: () => actions.readerNav?.('forward'),
+        },
+        {
+          label: 'Reload page',
+          icon: 'refresh',
+          disabled: !tab?.url || browser.loadingPage,
+          action: () => actions.readerNav?.('reload'),
+        },
+      );
     }
     if (live.activeRemote && browserLive.ready) {
       items.push(
@@ -231,28 +260,37 @@
         <Icon name="stop" size={14} />
       </button>
     {/if}
+  {:else if isReaderMode && actions.readerNav}
+    <button class="icon-btn tool desktop-tool" onclick={() => actions.readerNav?.('back')} disabled={!tools.readerCanBack} aria-label="Back" title="Back">
+      <Icon name="chevronLeft" size={14} />
+    </button>
+    <button class="icon-btn tool desktop-tool" onclick={() => actions.readerNav?.('forward')} disabled={!tools.readerCanForward} aria-label="Forward" title="Forward">
+      <Icon name="chevronRight" size={14} />
+    </button>
+    <button class="icon-btn tool" onclick={() => actions.readerNav?.('reload')} disabled={!browser.activeTab?.url || browser.loadingPage} aria-label="Reload page" title="Reload page">
+      <Icon name="refresh" size={14} />
+    </button>
   {/if}
-  <input
-    type="text"
-    dir="ltr"
-    placeholder="e.g. https://example.com"
-    aria-label="Address"
-    enterkeyhint="go"
-    inputmode="url"
-    autocapitalize="off"
-    spellcheck="false"
-    bind:this={urlEl}
-    value={urlInput}
-    oninput={(e) => actions.onUrlInput((e.currentTarget as HTMLInputElement).value)}
-    {onkeydown}
-    onfocus={() => actions.onUrlFocus(true)}
-    onblur={() => actions.onUrlFocus(false)}
-  />
-  <!-- Go keeps the field focused (mousedown): a blur first would re-sync the
-       bar to the tab's URL and Go would reload that instead of the typed one. -->
-  <button class="icon-btn tool go-btn" onmousedown={(e) => e.preventDefault()} onclick={actions.go} title="Go" aria-label="Go" disabled={!urlInput.trim()}>
-    <Icon name="chevronRight" size={14} />
-  </button>
+  <form class="url-form" onsubmit={onSubmit}>
+    <input
+      type="text"
+      dir="ltr"
+      placeholder="e.g. https://example.com"
+      aria-label="Address"
+      enterkeyhint="go"
+      inputmode="url"
+      autocapitalize="off"
+      spellcheck="false"
+      bind:this={urlEl}
+      value={urlInput}
+      oninput={(e) => actions.onUrlInput((e.currentTarget as HTMLInputElement).value)}
+      onfocus={() => actions.onUrlFocus(true)}
+      onblur={() => actions.onUrlFocus(false)}
+    />
+    <button type="submit" class="icon-btn tool go-btn" title="Go" aria-label="Go" disabled={!urlInput.trim()}>
+      <Icon name="chevronRight" size={14} />
+    </button>
+  </form>
   {#if browser.activeTab}
     <div class="mode-toggle" role="group" aria-label="Tab mode">
       <button
@@ -421,6 +459,13 @@
     padding: 8px 12px;
     border-bottom: 1px solid var(--border);
     min-width: 0;
+  }
+  .url-form {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
   .urlbar input {
     flex: 1;

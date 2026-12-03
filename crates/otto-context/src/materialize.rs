@@ -442,16 +442,21 @@ fn injection_for_home(provider: &str, dir: &Path, provider_home: Option<&Path>) 
     }
 }
 
-/// Write the bundle's `opencode.json` (rewritten every time, so a resume
-/// heals a deleted one) and point `OPENCODE_CONFIG` at it. A failed write
-/// injects nothing rather than a config path that does not exist.
+/// Ensure the bundle's `opencode.json` matches the expected config (skipping
+/// the write when already identical, healing a deleted/drifted one) and point
+/// `OPENCODE_CONFIG` at it. A failed write injects nothing rather than a config
+/// path that does not exist.
 fn opencode_injection(dir: &Path, ctx: &Path) -> SpawnInjection {
     let config = dir.join(OPENCODE_CONFIG_FILE);
     let body = json!({
         "$schema": "https://opencode.ai/config.json",
         "instructions": [ctx.to_string_lossy()],
-    });
-    if !write_file(&config, &body.to_string()) {
+    })
+    .to_string();
+    let unchanged = fs::read_to_string(&config)
+        .ok()
+        .is_some_and(|existing| existing == body);
+    if !unchanged && !write_file(&config, &body) {
         tracing::warn!(path = %config.display(), "write opencode config failed");
         return SpawnInjection::default();
     }

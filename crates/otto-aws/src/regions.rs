@@ -209,14 +209,106 @@ where
     Ok((ok, errs))
 }
 
-/// cache key → (computed at, answer).
-type AllCache = Mutex<HashMap<String, (Instant, serde_json::Value)>>;
+const MAX_ALL_CACHE_ENTRIES: usize = 64;
+const MAX_ALL_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+struct AllCacheEntry {
+    created_at: Instant,
+    last_used: Instant,
+    bytes: usize,
+    value: Arc<serde_json::Value>,
+}
+
+#[derive(Default)]
+struct AllCacheState {
+    entries: HashMap<String, AllCacheEntry>,
+    total_bytes: usize,
+}
+
+fn estimate_json_bytes(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => 8,
+        serde_json::Value::Number(_) => 16,
+        serde_json::Value::String(s) => std::mem::size_of::<String>() + s.len(),
+        serde_json::Value::Array(items) => {
+            std::mem::size_of::<Vec<serde_json::Value>>()
+                + items.iter().map(estimate_json_bytes).sum::<usize>()
+        }
+        serde_json::Value::Object(map) => {
+            std::mem::size_of::<serde_json::Map<String, serde_json::Value>>()
+                + map
+                    .iter()
+                    .map(|(k, val)| k.len() + 24 + estimate_json_bytes(val))
+                    .sum::<usize>()
+        }
+    }
+}
+
+impl AllCacheState {
+    fn prune_expired(&mut self) {
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, e| e.created_at.elapsed() < ALL_REGIONS_TTL);
+        if self.entries.len() != before {
+            self.total_bytes = self.entries.values().map(|e| e.bytes).sum();
+        }
+    }
+
+    fn remove_key(&mut self, key: &str) {
+        if let Some(old) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+    }
+
+    fn insert_capped(
+        &mut self,
+        key: String,
+        value: Arc<serde_json::Value>,
+        cap: usize,
+        max_bytes: usize,
+    ) {
+        self.prune_expired();
+        self.remove_key(&key);
+        let bytes = key.len() + estimate_json_bytes(&value);
+        if bytes > max_bytes {
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= cap || self.total_bytes.saturating_add(bytes) > max_bytes)
+        {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.remove_key(&lru_key);
+            } else {
+                break;
+            }
+        }
+        let now = Instant::now();
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(
+            key,
+            AllCacheEntry {
+                created_at: now,
+                last_used: now,
+                bytes,
+                value,
+            },
+        );
+    }
+}
+
+/// cache key → bounded all-regions answer cache.
+type AllCache = Mutex<AllCacheState>;
 /// cache key → in-flight lock (single-flight per key).
 type AllLocks = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
 
 fn all_cache() -> &'static AllCache {
     static C: OnceLock<AllCache> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(HashMap::new()))
+    C.get_or_init(|| Mutex::new(AllCacheState::default()))
 }
 
 fn all_locks() -> &'static AllLocks {
@@ -224,11 +316,19 @@ fn all_locks() -> &'static AllLocks {
     L.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn all_cache_get(key: &str) -> Option<serde_json::Value> {
-    let map = all_cache().lock().unwrap_or_else(|p| p.into_inner());
-    map.get(key)
-        .filter(|(at, _)| at.elapsed() < ALL_REGIONS_TTL)
-        .map(|(_, v)| v.clone())
+fn all_cache_get(key: &str) -> Option<Arc<serde_json::Value>> {
+    let mut state = all_cache().lock().unwrap_or_else(|p| p.into_inner());
+    let expired = state
+        .entries
+        .get(key)
+        .is_some_and(|e| e.created_at.elapsed() >= ALL_REGIONS_TTL);
+    if expired {
+        state.remove_key(key);
+        return None;
+    }
+    let entry = state.entries.get_mut(key)?;
+    entry.last_used = Instant::now();
+    Some(Arc::clone(&entry.value))
 }
 
 /// The cache key for one all-regions view: account + service + the
@@ -240,7 +340,7 @@ pub fn all_key(account: &Id, service: &str, query: &impl std::fmt::Debug) -> Str
 /// Serve a `?region=all` answer from the [`ALL_REGIONS_TTL`] cache, or compute
 /// it once — concurrent callers for the same key wait for the first one
 /// instead of starting their own fan-out. Errors are never cached.
-pub async fn cached_all<F, Fut>(key: String, compute: F) -> Result<serde_json::Value>
+pub async fn cached_all<F, Fut>(key: String, compute: F) -> Result<Arc<serde_json::Value>>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<serde_json::Value>>,
@@ -258,10 +358,14 @@ where
     if let Some(v) = all_cache_get(&key) {
         return Ok(v);
     }
-    let v = compute().await?;
-    let mut map = all_cache().lock().unwrap_or_else(|p| p.into_inner());
-    map.retain(|_, (at, _)| at.elapsed() < ALL_REGIONS_TTL);
-    map.insert(key, (Instant::now(), v.clone()));
+    let v = Arc::new(compute().await?);
+    let mut state = all_cache().lock().unwrap_or_else(|p| p.into_inner());
+    state.insert_capped(
+        key,
+        Arc::clone(&v),
+        MAX_ALL_CACHE_ENTRIES,
+        MAX_ALL_CACHE_BYTES,
+    );
     Ok(v)
 }
 
@@ -269,10 +373,9 @@ where
 /// such as an EC2 start/stop, so the next refresh shows it).
 pub fn invalidate(account: &Id) {
     let prefix = format!("{account}|");
-    all_cache()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .retain(|k, _| !k.starts_with(&prefix));
+    let mut state = all_cache().lock().unwrap_or_else(|p| p.into_inner());
+    state.entries.retain(|k, _| !k.starts_with(&prefix));
+    state.total_bytes = state.entries.values().map(|e| e.bytes).sum();
     // An account edit (credentials, home region) can change the region list.
     cache()
         .lock()
@@ -399,7 +502,7 @@ mod tests {
         let ok = cached_all(k2, || async { Ok(serde_json::json!(1)) })
             .await
             .unwrap();
-        assert_eq!(ok, 1);
+        assert_eq!(*ok, 1);
     }
 
     #[test]
@@ -454,5 +557,21 @@ mod tests {
         })
         .await;
         assert!(matches!(r, Err(Error::Invalid(m)) if m.starts_with("login required")));
+    }
+
+    #[test]
+    fn all_regions_cache_enforces_byte_budget() {
+        let mut state = AllCacheState::default();
+        let big = Arc::new(serde_json::json!({ "blob": "a".repeat(512) }));
+        let one = "k1".len() + estimate_json_bytes(&big);
+        let budget = one * 2 + 16;
+        state.insert_capped("k1".into(), big.clone(), 16, budget);
+        state.entries.get_mut("k1").unwrap().last_used = Instant::now() - Duration::from_secs(5);
+        state.insert_capped("k2".into(), big.clone(), 16, budget);
+        state.insert_capped("k3".into(), big, 16, budget);
+        assert!(!state.entries.contains_key("k1"), "LRU entry evicted");
+        assert!(state.entries.contains_key("k2"));
+        assert!(state.entries.contains_key("k3"));
+        assert!(state.total_bytes <= budget);
     }
 }

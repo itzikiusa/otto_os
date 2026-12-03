@@ -218,6 +218,36 @@ impl ProductRefinementRepo {
         .map_err(dberr("list refinement messages"))?;
         rows.iter().map(row_to_message).collect()
     }
+
+    /// Bounded tail query: fetch at most the last `limit` messages of a thread
+    /// (optionally excluding `exclude_id`, e.g. the just-persisted user message)
+    /// in chronological (oldest-first) order without reading the full history.
+    pub async fn list_recent_messages(
+        &self,
+        thread_id: &Id,
+        exclude_id: Option<&Id>,
+        limit: usize,
+    ) -> Result<Vec<RefinementMessage>> {
+        let limit = limit.min(i64::MAX as usize) as i64;
+        let rows = sqlx::query(
+            "SELECT * FROM product_refinement_messages
+             WHERE thread_id = ?1 AND (?2 IS NULL OR id != ?2)
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?3",
+        )
+        .bind(thread_id)
+        .bind(exclude_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list recent refinement messages"))?;
+        let mut msgs: Vec<RefinementMessage> = rows
+            .iter()
+            .map(row_to_message)
+            .collect::<Result<Vec<_>>>()?;
+        msgs.reverse();
+        Ok(msgs)
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -107,8 +107,9 @@
   $effect.pre(() => {
     const f = fields;
     const id = wf?.id;
-    if (fromRun && prefill) {
-      form = prefillState(f, prefill.input);
+    const p = prefill;
+    if (untrack(() => fromRun) && p) {
+      form = prefillState(f, p.input);
     } else if (id) {
       form = loadDraft(id) ?? { values: {}, extra: {} };
     } else {
@@ -128,6 +129,7 @@
       icon: 'clock',
       action: () => {
         fromRun = false;
+        sendTo = 'page';
         jsonDraft = null;
         jsonError = '';
         form = prefillState(fields, r.input);
@@ -143,8 +145,16 @@
     router.go(`workflows/${wf.id}`);
   }
 
+  let formEl = $state<HTMLFormElement | null>(null);
+
   function onFormKeydown(e: KeyboardEvent): void {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      // Never steal ⌘↵ if another modal/dialog (e.g. confirmer) is stacked above us.
+      if (typeof document !== 'undefined') {
+        const dialogs = document.querySelectorAll('[role="dialog"]');
+        const mine = formEl?.closest('[role="dialog"]');
+        if (dialogs.length > 0 && mine && dialogs[dialogs.length - 1] !== mine) return;
+      }
       e.preventDefault();
       void run();
     }
@@ -187,29 +197,35 @@
     tried = true;
     validationFailed = false;
     if (!wf || problem || jsonError || busy) return;
-    const target = wf;
+    // Snapshot workflow id, graph, and form payload atomically BEFORE awaiting
+    // save/validation so mid-flight picker or field edits cannot cause a mismatch.
+    const targetId = wf.id;
+    const targetGraph = $state.snapshot(wf.graph);
+    const snapForm = structuredClone($state.snapshot(form));
+    const snapInput = structuredClone($state.snapshot(input));
+    const snapReviewMode = reviewMode;
     busy = true;
     error = '';
     try {
       if (beforeRun && !(await beforeRun())) return;
       const check = await api.post<{ valid: boolean; issues?: WorkflowValidationIssue[]; problems?: WorkflowValidationIssue[] }>(
-        `/workflows/${target.id}/validate`, { graph: target.graph });
+        `/workflows/${targetId}/validate`, { graph: targetGraph });
       // A warning never stops a run (DR-028): count and quote only what does.
       const found = [...(check.problems ?? []), ...(check.issues ?? []).filter((i) => issueBlocks(i, 'run'))];
       if (!check.valid || found.length > 0) {
         const n = Math.max(1, found.length);
-        saveDraft(target.id, form);
+        saveDraft(targetId, snapForm);
         validationFailed = true;
         error = `Couldn’t start the run. The workflow has ${n} ${n === 1 ? 'problem' : 'problems'}${found[0] ? `: ${found[0].message}` : ''}.`;
         return;
       }
-      const body: RunWorkflowReq = { input, ...(reviewMode ? { review_mode: reviewMode } : {}) };
-      const started = await api.post<WorkflowRun>(`/workflows/${target.id}/run`, body);
-      saveRecentInput(target.id, input);
-      clearDraft(target.id);
+      const body: RunWorkflowReq = { input: snapInput, ...(snapReviewMode ? { review_mode: snapReviewMode } : {}) };
+      const started = await api.post<WorkflowRun>(`/workflows/${targetId}/run`, body);
+      saveRecentInput(targetId, snapInput);
+      clearDraft(targetId);
       onclose();
       if (onstarted) onstarted(started);
-      else router.go(`workflows/${target.id}/runs/${started.id}`);
+      else router.go(`workflows/${targetId}/runs/${started.id}`);
     } catch (e) {
       error = `Couldn’t start the run. ${loadErrorText(e)}`;
     } finally {
@@ -221,7 +237,7 @@
 <svelte:window onkeydown={onFormKeydown} />
 
 <Modal title={workflow ? `Run ${workflow.name}` : 'Run a workflow'} width={520} bottom dismissable={!busy} {onclose}>
-  <form class="sr" data-testid="wf-start-form" onsubmit={(e) => { e.preventDefault(); void run(); }}>
+  <form bind:this={formEl} class="sr" data-testid="wf-start-form" onsubmit={(e) => { e.preventDefault(); void run(); }}>
     {#if recentInputs.length}
       <div class="sr-top-tools">
         <button type="button" class="btn small" onclick={openRecentMenu}>Recent inputs ▾</button>
@@ -230,7 +246,7 @@
     {#if !workflow}
       <label class="sr-field">
         <span class="sr-label">Workflow</span>
-        <select value={pickedId} data-testid="wf-start-workflow" onchange={(e) => {
+        <select value={pickedId} disabled={busy} data-testid="wf-start-workflow" onchange={(e) => {
           if (e.currentTarget.value === '__goal') { onclose(); ongoal?.(); return; }
           pickedId = e.currentTarget.value;
           clear();

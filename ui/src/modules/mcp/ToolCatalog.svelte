@@ -27,11 +27,30 @@
   }
   let { tools, patch, reload, disabled, approvalsOn }: Props = $props();
 
+  let filterInput = $state('');
   let filter = $state('');
+  $effect(() => {
+    const raw = filterInput;
+    if (!raw.trim()) {
+      filter = '';
+      return;
+    }
+    const timer = setTimeout(() => {
+      filter = raw;
+    }, 120);
+    return () => clearTimeout(timer);
+  });
   let open = $state(new Set<string>());
   let busy = $state(false);
   let detailName = $state<string | null>(null);
   const detail = $derived(detailName ? (tools.find((t) => t.name === detailName) ?? null) : null);
+
+  // Precompute first-sentence descriptions once per tools list rather than per rendered row.
+  const shortDescByName = $derived.by(() => {
+    const map = new Map<string, string>();
+    for (const t of tools) map.set(t.name, firstSentence(t.description));
+    return map;
+  });
 
   const rows = $derived(catalogRows(tools, open, filter));
   const enabledNames = $derived(new Set(tools.filter((t) => t.enabled).map((t) => t.name)));
@@ -149,7 +168,7 @@
       <h3 id="mcp-tools-title">Otto tools</h3>
       <span class="dim small" data-testid="mcp-tool-counts">{enabledNames.size} of {tools.length} on · {changing} can change things</span>
     </div>
-    <input dir="ltr" class="input filter" type="search" placeholder="Search tools…" bind:value={filter} aria-label="Search tools" />
+    <input dir="ltr" class="input filter" type="search" placeholder="Search tools…" bind:value={filterInput} aria-label="Search tools" />
   </div>
   <p class="dim small note">
     Agents and external clients may call the tools that are on. A tool that can change things asks a person first unless an
@@ -182,7 +201,7 @@
           <input type="checkbox" checked={t.enabled} disabled={off} aria-label="Agents may use {t.name}" onchange={(event) => void toggleTool(t.name, event.currentTarget)} />
           <span class="t-meta">
             <span class="t-name"><span class="mono">{t.name}</span>{#if t.mutating}<span class="mut">can change things</span>{/if}</span>
-            <span class="t-desc">{firstSentence(t.description)}</span>
+            <span class="t-desc">{shortDescByName.get(t.name) ?? ''}</span>
           </span>
           <span class="t-state {stateTone(state)}">{state}</span>
           <button class="icon-btn" aria-label="Details for {t.name}" title="Details" data-testid="mcp-tool-details-{t.name}" onclick={() => (detailName = t.name)}>

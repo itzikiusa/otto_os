@@ -16,12 +16,31 @@
   import SectionIntro from './SectionIntro.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
 
-  // Load once on mount if the store hasn't fetched yet.
+  // UX #130: share the store's single preferences loader and `prefsLoaded`
+  // readiness flag so controls never unlock before `saveSettings()` accepts writes.
   $effect(() => {
-    void notifications.ensureLoaded();
+    void notifications.loadSettings();
   });
 
+  const prefsError = $derived(notifications.prefsLoadError);
+  const prefsReady = $derived(notifications.prefsLoaded && !notifications.prefsLoading && !notifications.prefsLoadError);
+  const prefsDisabled = $derived(!auth.isRoot || !prefsReady);
+  const prefsDisabledTitle = $derived(
+    !auth.isRoot
+      ? 'These settings apply to the whole Otto daemon — only the root user can change them'
+      : prefsError
+        ? 'Couldn’t read current preferences — retry above before editing'
+        : !prefsReady
+          ? 'Loading current preferences…'
+          : undefined,
+  );
+
+  async function retryPrefs(): Promise<void> {
+    await notifications.loadSettings({ force: true });
+  }
+
   function save(patch: Partial<NotificationSettings>): void {
+    if (!prefsReady) return;
     void notifications.saveSettings({ ...notifications.settings, ...patch });
   }
 
@@ -128,33 +147,34 @@
   <SectionIntro><strong>These settings apply to everyone using this Otto</strong>, not only you{auth.isRoot ? ': a change here changes them for every user' : ''}. Only the root account can change them.</SectionIntro>
 
   <div class="section-title">Alerts</div>
+  {#if prefsError}
+    <div class="flags-error">
+      <LoadState variant="compact" what="notification preferences" error={prefsError} empty onretry={() => void retryPrefs()} />
+    </div>
+  {/if}
   <div class="card s-card">
     <SettingToggle
       label="Native macOS notifications for important alerts"
       hint="Show system notifications for warnings and errors."
       checked={notifications.settings.native_enabled}
-      disabled={!auth.isRoot}
-      title={auth.isRoot ? undefined : 'These settings apply to the whole Otto daemon — only the root user can change them'}
+      disabled={prefsDisabled}
+      title={prefsDisabledTitle}
       onchange={(v) => save({ native_enabled: v })}
     />
     <SettingToggle
       label="Banner when a session is waiting on you"
       hint="A native notification when an agent finishes its turn and waits for input — only for sessions you are not looking at."
       checked={notifications.settings.native_on_waiting !== false}
-      disabled={!auth.isRoot || !notifications.settings.native_enabled}
-      title={!auth.isRoot
-        ? 'These settings apply to the whole Otto daemon — only the root user can change them'
-        : notifications.settings.native_enabled
-          ? undefined
-          : 'Turn on native macOS notifications first'}
+      disabled={prefsDisabled || !notifications.settings.native_enabled}
+      title={prefsDisabledTitle ?? (notifications.settings.native_enabled ? undefined : 'Turn on native macOS notifications first')}
       onchange={(v) => save({ native_on_waiting: v })}
     />
     <SettingToggle
       label="Notify on session events"
       hint="A heads-up when a session finishes or is waiting for your input."
       checked={notifications.settings.session_events}
-      disabled={!auth.isRoot}
-      title={auth.isRoot ? undefined : 'These settings apply to the whole Otto daemon — only the root user can change them'}
+      disabled={prefsDisabled}
+      title={prefsDisabledTitle}
       onchange={(v) => save({ session_events: v })}
     />
   </div>
@@ -170,7 +190,8 @@
         min="1"
         max="30"
         value={notifications.settings.expiry_threshold_days}
-        disabled={!auth.isRoot}
+        disabled={prefsDisabled}
+        title={prefsDisabledTitle}
         onchange={onThreshold}
       />
       <span class="hint">1–30 days (default 3). Covers Git and Jira account tokens and agent CLI sign-ins.</span>

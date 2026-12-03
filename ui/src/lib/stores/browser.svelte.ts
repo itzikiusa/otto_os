@@ -61,6 +61,11 @@ class BrowserStore {
   pageError = $state('');
   /** Annotations for the active tab's URL. */
   annotations: BrowserAnnotation[] = $state([]);
+  /** Inline error when fetching annotations fails without wiping matching marks (#105). */
+  annotationsError = $state('');
+  /** Identity of the page that `annotations` belongs to, so a marks-load error
+   *  after navigating to another page never leaves the previous page's marks editable. */
+  private annotationsOwner: { wsId: string; url: string } | null = null;
   /** The agent session the Browser page's dock is attached to (embedded
    *  terminal + ask bar), or null when none. Persisted per workspace; the
    *  view validates it against the live session list on attach. */
@@ -73,6 +78,7 @@ class BrowserStore {
    *  not land over tab B's page — or another workspace's — after a switch. */
   private pageSeq = 0;
   private annotationSeq = 0;
+  private selectionSeq = 0;
   private workspaceGeneration = 0;
   private tabsSequence = 0;
   private navigationSequence = new Map<string, number>();
@@ -109,7 +115,10 @@ class BrowserStore {
       this.page = null;
       this.pageError = '';
       this.annotations = [];
+      this.annotationsOwner = null;
+      this.annotationsError = '';
       this.loadingPage = false;
+      this.selectionSeq++;
       this.clearSummary();
     }
     const generation = this.workspaceGeneration, sequence = ++this.tabsSequence;
@@ -133,6 +142,7 @@ class BrowserStore {
 
   async openTab(url: string): Promise<BrowserTab> {
     const generation = this.workspaceGeneration;
+    const selSeq = this.selectionSeq;
     const tab = await browserApi.createTab(this.wsId, url);
     if (generation !== this.workspaceGeneration) return tab;
     // The server's own `browser_tab_updated` broadcast for this exact create
@@ -142,29 +152,41 @@ class BrowserStore {
     this.tabs = this.tabs.some((t) => t.id === tab.id)
       ? this.tabs.map((t) => (t.id === tab.id ? tab : t))
       : [...this.tabs, tab];
-    this.activeId = tab.id;
-    this.clearSummary();
-    await this.loadPage(url);
+    // Do not hijack a newer user tab selection made while tab creation was in flight (#104).
+    if (selSeq === this.selectionSeq) {
+      this.selectionSeq++;
+      this.activeId = tab.id;
+      this.clearSummary();
+      await this.loadPage(url);
+    }
     return tab;
   }
 
   /** Deselect the active tab (the URL bar clears for a fresh "new tab" entry;
    *  nothing is closed or navigated until the user submits a URL). */
   deselect(): void {
+    this.selectionSeq++;
     this.pageSeq++; // an in-flight reader load must not repopulate the blank tab
     this.activeId = null;
     this.page = null;
     this.annotations = [];
+    this.annotationsOwner = null;
+    this.annotationsError = '';
     this.pageError = '';
     this.loadingPage = false;
     this.clearSummary();
   }
 
   select(id: string): void {
+    this.selectionSeq++;
     // The summary panel belongs to the page it summarized.
-    if (id !== this.activeId) this.clearSummary();
+    if (id !== this.activeId) {
+      this.clearSummary();
+      this.annotations = [];
+      this.annotationsOwner = null;
+    }
     this.activeId = id;
-    this.annotations = [];
+    this.annotationsError = '';
     const tab = this.activeTab;
     // A live tab that's actually rendered natively skips the reader fetch —
     // off Tauri it still falls back to reader (isNativeLive is false there).
@@ -241,7 +263,12 @@ class BrowserStore {
   async closeTab(id: string): Promise<void> {
     this.navigationSequence.delete(id);
     const wasActive = this.activeId === id;
-    const previous = { page: this.page, annotations: this.annotations, error: this.pageError };
+    const previous = {
+      page: this.page,
+      annotations: this.annotations,
+      annotationsOwner: this.annotationsOwner,
+      error: this.pageError,
+    };
     const workspace = this.workspaceGeneration;
     if (wasActive) {
       this.clearSummary();
@@ -251,6 +278,7 @@ class BrowserStore {
       this.annotationSeq++;
       this.page = null;
       this.annotations = [];
+      this.annotationsOwner = null;
       this.pageError = '';
       this.loadingPage = false;
     }
@@ -262,6 +290,7 @@ class BrowserStore {
       if (wasActive && this.activeId === id && this.workspaceGeneration === workspace && this.pageSeq === sequence) {
         this.page = previous.page;
         this.annotations = previous.annotations;
+        this.annotationsOwner = previous.annotationsOwner;
         this.pageError = previous.error;
         const tab = this.activeTab;
         if (!this.page && tab && !isNativeLive(tab)) void this.loadPage(tab.url);
@@ -285,6 +314,7 @@ class BrowserStore {
       } else {
         this.page = null;
         this.annotations = [];
+        this.annotationsOwner = null;
       }
     }
   }
@@ -340,6 +370,10 @@ class BrowserStore {
     }
   }
 
+  private annotationsMatch(wsId: string, url: string): boolean {
+    return this.annotationsOwner !== null && this.annotationsOwner.wsId === wsId && this.annotationsOwner.url === url;
+  }
+
   /** Fetch `url` into the reader. `fresh` bypasses both the per-tab cache and
    *  the daemon's one-minute page cache (Retry); `background` keeps the page
    *  that's on screen (no spinner, no error swap) while revalidating. */
@@ -353,18 +387,38 @@ class BrowserStore {
     }
     try {
       // Page + annotations in parallel — they're independent reads.
-      const [page, annotations] = await Promise.all([
+      // Keep cached marks on listAnnotations failure ONLY when they belong to
+      // the same (workspaceId, url); otherwise clear stale marks from the
+      // previous page and surface the error for Retry.
+      const [page, marksRes] = await Promise.all([
         browserApi.getPage(ws, url, { fresh: opts.fresh }),
-        browserApi.listAnnotations(ws, url).catch(() => [] as BrowserAnnotation[]),
+        browserApi.listAnnotations(ws, url).then(
+          (items) => ({ ok: true as const, items }),
+          (err) => ({ ok: false as const, err }),
+        ),
       ]);
       this.rememberPage(ws, url, page);
       if (!current()) return page;
       this.page = page;
-      this.annotations = annotations;
+      if (marksRes.ok) {
+        this.annotations = marksRes.items;
+        this.annotationsOwner = { wsId: ws, url };
+        this.annotationsError = '';
+      } else {
+        if (!this.annotationsMatch(ws, url)) {
+          this.annotations = [];
+          this.annotationsOwner = null;
+        }
+        this.annotationsError = loadErrorText(marksRes.err);
+      }
       return page;
     } catch (e) {
       if (!current() || opts.background) return;
       this.page = null;
+      if (!this.annotationsMatch(ws, url)) {
+        this.annotations = [];
+        this.annotationsOwner = null;
+      }
       this.pageError = e instanceof Error ? e.message : 'Couldn’t load the page.';
     } finally {
       if (current() && !opts.background) this.loadingPage = false;
@@ -374,13 +428,22 @@ class BrowserStore {
   async loadAnnotations(url: string): Promise<void> {
     const ws = this.wsId, tab = this.activeId, page = this.pageSeq;
     const request = ++this.annotationSeq;
-    let next: BrowserAnnotation[];
     try {
-      next = await browserApi.listAnnotations(ws, url);
-    } catch {
-      next = [];
+      const next = await browserApi.listAnnotations(ws, url);
+      if (ws === this.wsId && tab === this.activeId && page === this.pageSeq && request === this.annotationSeq && this.activeTab?.url === url) {
+        this.annotations = next;
+        this.annotationsOwner = { wsId: ws, url };
+        this.annotationsError = '';
+      }
+    } catch (e) {
+      if (ws === this.wsId && tab === this.activeId && page === this.pageSeq && request === this.annotationSeq && this.activeTab?.url === url) {
+        if (!this.annotationsMatch(ws, url)) {
+          this.annotations = [];
+          this.annotationsOwner = null;
+        }
+        this.annotationsError = loadErrorText(e);
+      }
     }
-    if (ws === this.wsId && tab === this.activeId && page === this.pageSeq && request === this.annotationSeq && this.activeTab?.url === url) this.annotations = next;
   }
 
   async summarize(url: string, signal?: AbortSignal) {
@@ -458,7 +521,10 @@ class BrowserStore {
       tab_id: tab ?? undefined,
     });
     if (ws !== this.wsId || tab !== this.activeId || page !== this.pageSeq || this.activeTab?.url !== body.url) return ann;
-    if (!this.annotations.some((a) => a.id === ann.id)) {
+    if (!this.annotationsMatch(ws, body.url)) {
+      this.annotations = [ann];
+      this.annotationsOwner = { wsId: ws, url: body.url };
+    } else if (!this.annotations.some((a) => a.id === ann.id)) {
       this.annotations = [...this.annotations, ann];
     }
     this.markTick++;
@@ -510,10 +576,15 @@ class BrowserStore {
     } else {
       const ann = ev.annotation as BrowserAnnotation;
       if (this.activeTab && ann.url === this.activeTab.url) {
-        const exists = this.annotations.some((a) => a.id === ann.id);
-        this.annotations = exists
-          ? this.annotations.map((a) => (a.id === ann.id ? ann : a))
-          : [...this.annotations, ann];
+        if (!this.annotationsMatch(this.wsId, ann.url)) {
+          this.annotations = [ann];
+          this.annotationsOwner = { wsId: this.wsId, url: ann.url };
+        } else {
+          const exists = this.annotations.some((a) => a.id === ann.id);
+          this.annotations = exists
+            ? this.annotations.map((a) => (a.id === ann.id ? ann : a))
+            : [...this.annotations, ann];
+        }
       }
     }
   }

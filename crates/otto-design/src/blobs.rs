@@ -23,14 +23,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{OnceCell, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 use otto_core::{Error, Result};
 use sha2::{Digest, Sha256};
 
+/// Payloads larger than this compute SHA-256 on the blocking pool so a multi-MB
+/// save never stalls an async runtime worker.
+const HASH_OFF_RUNTIME_ABOVE: usize = 256 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct BlobStore {
     root: PathBuf,
+    cached_fence: Arc<OnceCell<Arc<RwLock<()>>>>,
 }
 
 /// Lowercase hex SHA-256 of `bytes`.
@@ -48,7 +53,10 @@ pub fn is_sha(s: &str) -> bool {
 
 impl BlobStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            cached_fence: Arc::new(OnceCell::new()),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -64,8 +72,17 @@ impl BlobStore {
 
     /// Store `bytes`, returning their sha256. Idempotent: an existing blob with
     /// the same name is left untouched (its content is identical by definition).
+    /// Blobs larger than 256 KiB are hashed on the blocking pool.
     pub async fn put(&self, bytes: &[u8]) -> Result<String> {
-        self.put_hashed(bytes, sha256_hex(bytes)).await
+        let sha = if bytes.len() > HASH_OFF_RUNTIME_ABOVE {
+            let owned = bytes.to_vec();
+            tokio::task::spawn_blocking(move || sha256_hex(&owned))
+                .await
+                .map_err(|e| Error::Internal(format!("blob sha256 worker: {e}")))?
+        } else {
+            sha256_hex(bytes)
+        };
+        self.put_hashed(bytes, sha).await
     }
 
     /// [`Self::put`] with the sha256 the caller already computed (off the
@@ -206,22 +223,30 @@ impl BlobStore {
         .unwrap_or((0, 0))
     }
 
-    /// The GC fence of this store's root (see the module docs).
+    /// The GC fence of this store's root (see the module docs), cached per
+    /// `BlobStore` instance after first canonical lookup so saves never contend
+    /// on the global `FENCES` map.
     async fn fence(&self) -> Result<Arc<RwLock<()>>> {
-        let root = canonical_blob_root(&self.root).await?;
-        type Fences = HashMap<PathBuf, Weak<RwLock<()>>>;
-        static FENCES: OnceLock<Mutex<Fences>> = OnceLock::new();
-        let mut fences = FENCES
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        fences.retain(|_, f| f.strong_count() > 0);
-        if let Some(f) = fences.get(&root).and_then(Weak::upgrade) {
-            return Ok(f);
-        }
-        let f = Arc::new(RwLock::new(()));
-        fences.insert(root, Arc::downgrade(&f));
-        Ok(f)
+        let f = self
+            .cached_fence
+            .get_or_try_init(|| async {
+                let root = canonical_blob_root(&self.root).await?;
+                type Fences = HashMap<PathBuf, Weak<RwLock<()>>>;
+                static FENCES: OnceLock<Mutex<Fences>> = OnceLock::new();
+                let mut fences = FENCES
+                    .get_or_init(|| Mutex::new(HashMap::new()))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                fences.retain(|_, f| f.strong_count() > 0);
+                if let Some(f) = fences.get(&root).and_then(Weak::upgrade) {
+                    return Ok(f);
+                }
+                let f = Arc::new(RwLock::new(()));
+                fences.insert(root, Arc::downgrade(&f));
+                Ok::<_, Error>(f)
+            })
+            .await?;
+        Ok(Arc::clone(f))
     }
 
     /// Hold (shared) from `put` until the DB row referencing the blob is

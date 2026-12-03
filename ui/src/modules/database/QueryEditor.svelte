@@ -277,6 +277,8 @@
     mask: boolean;
     savedQueryId?: string;
     viewMode: QueryTab['viewMode'];
+    agent: QueryTab['agent'];
+    uid: string;
   }
   const MAX_CLOSED = 10;
   let closedTabs = $state<ClosedTabPayload[]>([]);
@@ -287,11 +289,13 @@
       .map((t) => ({
         name: t.name,
         statement: t.statement,
-        vars: { ...t.vars },
+        vars: Object.fromEntries(Object.entries(t.vars ?? {}).map(([k, v]) => [k, { ...v }])),
         timeout_ms: t.timeout_ms ?? null,
         mask: !!t.mask,
         savedQueryId: t.savedQueryId,
         viewMode: t.viewMode ?? null,
+        agent: t.agent ? { ...t.agent } : null,
+        uid: t.uid,
       }));
     if (worth.length) closedTabs = [...closedTabs, ...worth].slice(-MAX_CLOSED);
   }
@@ -350,11 +354,13 @@
     database.newTab(payload.statement);
     const nt = database.tab;
     nt.name = payload.name;
-    nt.vars = payload.vars;
+    nt.vars = Object.fromEntries(Object.entries(payload.vars ?? {}).map(([k, v]) => [k, { ...v }]));
     nt.timeout_ms = payload.timeout_ms;
     nt.mask = payload.mask;
     nt.savedQueryId = payload.savedQueryId;
     nt.viewMode = payload.viewMode;
+    nt.agent = payload.agent ? { ...payload.agent } : null;
+    if (payload.uid) nt.uid = payload.uid;
     database.switchTab(database.activeTab); // same-index no-op → persists tabs
   }
 
@@ -1997,26 +2003,10 @@
       color: var(--danger);
       background: color-mix(in srgb, var(--status-exited) 16%, transparent);
     }
-    /* A collapsed block is removed from flow. */
-    .qe-collapsed {
-      display: none !important;
-    }
-    /* The drag splitter has no role on touch (we resize via the editor's fixed
-       height + accordion) — hide it. */
-    .qe-splitter {
-      display: none;
-    }
-    /* Results: the rest of the screen, down to the bottom bar (the grid
-       scrolls inside it); with the editor open too, never squeezed under a
-       few rows — the view scrolls instead. */
-    .qe-results {
-      min-height: 240px;
-    }
-    .qe-tabs {
-      scrollbar-width: none;
-    }
-    .qe-tabs::-webkit-scrollbar {
-      display: none;
-    }
+    .qe-collapsed { display: none !important; }
+    .qe-splitter { display: none; }
+    .qe-results { min-height: 240px; }
+    .qe-tabs { scrollbar-width: none; }
+    .qe-tabs::-webkit-scrollbar { display: none; }
   }
 </style>

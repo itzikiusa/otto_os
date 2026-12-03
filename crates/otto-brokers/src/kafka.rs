@@ -195,11 +195,13 @@ pub struct KafkaClient {
     /// build — and then drop — a second handle).
     lazy_init: std::sync::Mutex<()>,
     base_config: ClientConfig,
-    /// Idle pooled peek consumer (manual assignment, never commits). A peek
-    /// takes it (or builds a fresh one when another peek holds it) and puts it
-    /// back unassigned — one client per cluster instead of a new
-    /// bootstrap/TLS/SASL handshake on every peek or live-tail tick.
-    peek_pool: std::sync::Mutex<Option<BaseConsumer<QuietContext>>>,
+    /// Idle pooled peek consumers (manual assignment, never commits), up to
+    /// [`PEEK_POOL_MAX`]. Access is gated by [`peek_gate`] so concurrent peeks
+    /// wait for a slot instead of spawning unbounded native consumers.
+    peek_pool: std::sync::Mutex<Vec<BaseConsumer<QuietContext>>>,
+    /// Admission gate capping in-flight peek consumers at [`PEEK_POOL_MAX`]
+    /// BEFORE any new native consumer is constructed.
+    peek_gate: PeekGate,
     /// Idle consumers carrying a `group.id` (committed-offset reads and
     /// offset resets need one), most recently used last, at most
     /// [`GROUP_POOL_MAX`]. Clicking through a group's describe → dry-run →
@@ -212,6 +214,10 @@ pub struct KafkaClient {
     /// (that response is the whole cluster — MBs on a 10k-partition cluster).
     partition_cache: std::sync::Mutex<PartitionCache>,
 }
+
+/// Idle peek consumers kept per cluster so concurrent peeks / live-tail ticks
+/// reuse warm broker connections instead of re-handshaking TLS/SASL.
+const PEEK_POOL_MAX: usize = 4;
 
 /// Idle group-scoped consumers kept per cluster (pooled LRU so group lag sweeps
 /// and describe/reset flows reuse established broker connections).
@@ -341,10 +347,65 @@ fn partition_targets_with<S: TopicMetaSource>(
     Ok(targets)
 }
 
-/// A leased peek consumer; unassigns and returns it to the pool on drop.
+/// Bounded synchronous admission gate for peek consumers.
+struct PeekGate {
+    active: std::sync::Mutex<usize>,
+    ready: std::sync::Condvar,
+    limit: usize,
+}
+
+impl PeekGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            active: std::sync::Mutex::new(0),
+            ready: std::sync::Condvar::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    fn acquire(&self, timeout: Duration) -> Result<PeekPermit<'_>> {
+        let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        let deadline = Instant::now() + timeout;
+        while *active >= self.limit {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(Error::Conflict(
+                    "too many concurrent topic peeks; try again shortly".into(),
+                ));
+            };
+            let (guard, wait_res) = self
+                .ready
+                .wait_timeout(active, rem)
+                .unwrap_or_else(|p| p.into_inner());
+            active = guard;
+            if wait_res.timed_out() && *active >= self.limit {
+                return Err(Error::Conflict(
+                    "too many concurrent topic peeks; try again shortly".into(),
+                ));
+            }
+        }
+        *active += 1;
+        Ok(PeekPermit { gate: self })
+    }
+}
+
+struct PeekPermit<'a> {
+    gate: &'a PeekGate,
+}
+
+impl Drop for PeekPermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self.gate.active.lock().unwrap_or_else(|p| p.into_inner());
+        *active = active.saturating_sub(1);
+        self.gate.ready.notify_one();
+    }
+}
+
+/// A leased peek consumer; unassigns and returns it to the pool on drop BEFORE
+/// releasing the admission permit so the next waiter reuses the warm handle.
 struct PeekLease<'a> {
-    pool: &'a std::sync::Mutex<Option<BaseConsumer<QuietContext>>>,
+    pool: &'a std::sync::Mutex<Vec<BaseConsumer<QuietContext>>>,
     consumer: Option<BaseConsumer<QuietContext>>,
+    _permit: PeekPermit<'a>,
 }
 
 impl PeekLease<'_> {
@@ -362,9 +423,9 @@ impl Drop for PeekLease<'_> {
         };
         // Only a cleanly unassigned consumer goes back; otherwise drop it.
         if c.unassign().is_ok() {
-            let mut slot = self.pool.lock().unwrap_or_else(|p| p.into_inner());
-            if slot.is_none() {
-                *slot = Some(c);
+            let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+            if pool.len() < PEEK_POOL_MAX {
+                pool.push(c);
             }
         }
     }
@@ -700,7 +761,8 @@ impl KafkaClient {
             producer: std::sync::OnceLock::new(),
             lazy_init: std::sync::Mutex::new(()),
             base_config: base,
-            peek_pool: std::sync::Mutex::new(None),
+            peek_pool: std::sync::Mutex::new(Vec::new()),
+            peek_gate: PeekGate::new(PEEK_POOL_MAX),
             group_pool: std::sync::Mutex::new(Vec::new()),
             partition_cache: std::sync::Mutex::new(PartitionCache::default()),
         })
@@ -762,13 +824,16 @@ impl KafkaClient {
         out
     }
 
-    /// Lease the pooled peek consumer, or build a fresh one if it's in use.
+    /// Lease a pooled peek consumer under the bounded concurrency gate; waits
+    /// for a permit BEFORE creating a new native consumer so concurrent bursts
+    /// never exceed [`PEEK_POOL_MAX`] active consumers.
     fn peek_lease(&self) -> Result<PeekLease<'_>> {
+        let permit = self.peek_gate.acquire(META_TIMEOUT)?;
         let pooled = self
             .peek_pool
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .take();
+            .pop();
         let consumer = match pooled {
             Some(c) => c,
             None => {
@@ -792,6 +857,7 @@ impl KafkaClient {
         Ok(PeekLease {
             pool: &self.peek_pool,
             consumer: Some(consumer),
+            _permit: permit,
         })
     }
 
@@ -1264,7 +1330,13 @@ impl KafkaClient {
             && Instant::now() < deadline
             && done.len() < parts.len()
         {
-            match consumer.poll(Duration::from_millis(250)) {
+            let poll_wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250));
+            if poll_wait.is_zero() {
+                break;
+            }
+            match consumer.poll(poll_wait) {
                 Some(Ok(m)) => {
                     let part = m.partition();
                     let offset = m.offset();
@@ -2313,6 +2385,40 @@ mod tests {
         // The lowered per-partition prefetch bounds must still build a client.
         let client = offline_client();
         assert!(client.peek_lease().is_ok());
+    }
+
+    #[test]
+    fn peek_lease_gates_concurrency_and_reuses_released_consumer() {
+        let client = std::sync::Arc::new(offline_client());
+        let mut leases = Vec::new();
+        let mut ptrs = std::collections::HashSet::new();
+        for _ in 0..PEEK_POOL_MAX {
+            let l = client.peek_lease().unwrap();
+            ptrs.insert(l.consumer().client().native_ptr() as usize);
+            leases.push(l);
+        }
+        // A 5th caller must block until one lease returns, then reuse a pooled handle.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c2 = std::sync::Arc::clone(&client);
+        let waiter = std::thread::spawn(move || {
+            let l = c2.peek_lease().unwrap();
+            let ptr = l.consumer().client().native_ptr() as usize;
+            let _ = tx.send(ptr);
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "5th peek must wait while all PEEK_POOL_MAX permits are held"
+        );
+        // Dropping one lease pushes its consumer back BEFORE waking the waiter.
+        leases.pop();
+        let reused_ptr = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter should wake as soon as a permit is released");
+        waiter.join().unwrap();
+        assert!(
+            ptrs.contains(&reused_ptr),
+            "released consumer must be reused without creating a 5th native consumer"
+        );
     }
 
     #[test]

@@ -2,18 +2,16 @@
 
 use super::*;
 
-/// Shared HTTP request preparation for long-lived transports. Secrets and
-/// environment selection stay workspace-checked exactly as in execute.
-///
-/// `confirm_allowed` is `false` for a managed agent credential, which can
-/// never confirm a new-host secret send (`request.confirm_new_host`).
-pub async fn prepare_stream(
+/// Shared HTTP request preparation for long-lived transports, returning the
+/// leased SOCKS5 tunnel alongside the builder so long-lived SSE streams keep
+/// their SSH tunnel alive past the 10-minute idle TTL.
+pub async fn prepare_stream_leased(
     ctx: &dyn ApiClientCtx,
     wid: &Id,
     request: &ExecuteApiReq,
     actor: &Id,
     confirm_allowed: bool,
-) -> Result<reqwest::RequestBuilder, String> {
+) -> Result<(reqwest::RequestBuilder, Option<LeasedSocksProxy>), String> {
     let repo = ctx.repo();
     let (mut vars, environment, env_blob) =
         resolve_environment(ctx, &repo, wid, request.environment_id.as_ref())
@@ -26,7 +24,7 @@ pub async fn prepare_stream(
     // Same secret ↔ host binding as ad-hoc execute. The stream socket only
     // admits Editor credentials that are not MCP-restricted; a managed agent
     // still can't self-confirm (checked by the caller's token at upgrade).
-    if let Some(unbound) = find_unbound_secret_as(
+    let checked = inspect_secret_bindings(
         !confirm_allowed,
         &repo,
         Some(ctx.secrets()),
@@ -42,15 +40,25 @@ pub async fn prepare_stream(
         None,
     )
     .await
-    .map_err(|e| e.to_string())?
-    {
+    .map_err(|e| e.to_string())?;
+    if let Some(unbound) = &checked.unbound {
         if !request.confirm_new_host || !confirm_allowed {
-            return Err(unbound_secret_conflict(&unbound, !confirm_allowed).to_string());
+            return Err(unbound_secret_conflict(unbound, !confirm_allowed).to_string());
         }
     }
-    let req = resolve_exec_auth(&repo, ctx.secrets(), wid, request).await?;
-    let proxy = resolve_socks_proxy(ctx, wid, req.ssh_connection_id.as_ref(), actor).await?;
-    let allow_local = workspace_allows_local(ctx, wid).await;
+    let req = resolve_exec_auth_with_prefetched(
+        &repo,
+        ctx.secrets(),
+        wid,
+        request,
+        &checked.marker_owners,
+    )
+    .await?;
+    let (proxy_res, allow_local) = tokio::join!(
+        resolve_socks_proxy_leased(ctx, wid, req.ssh_connection_id.as_ref(), actor),
+        workspace_allows_local(ctx, wid),
+    );
+    let proxy = proxy_res?;
     let values: Vec<String> = vars
         .values()
         .filter_map(Value::as_str)
@@ -66,17 +74,36 @@ pub async fn prepare_stream(
         .collect();
     // No whole-body timeout: a stream's body never "finishes" — the caller
     // bounds only the time to the response head.
-    prepare_request(
+    let builder = prepare_request_with(
         &jar_scope(wid, actor),
         &req,
         &vars,
-        proxy.as_deref(),
+        proxy.as_ref().map(LeasedSocksProxy::url),
         allow_local,
         false,
+        checked.uses_env_secret,
     )
     .await
     .map(|p| p.0)
-    .map_err(|e| api_secrets::scrub_str(&e, &values))
+    .map_err(|e| api_secrets::scrub_str(&e, &values))?;
+    Ok((builder, proxy))
+}
+
+/// Shared HTTP request preparation for long-lived transports. Secrets and
+/// environment selection stay workspace-checked exactly as in execute.
+///
+/// `confirm_allowed` is `false` for a managed agent credential, which can
+/// never confirm a new-host secret send (`request.confirm_new_host`).
+pub async fn prepare_stream(
+    ctx: &dyn ApiClientCtx,
+    wid: &Id,
+    request: &ExecuteApiReq,
+    actor: &Id,
+    confirm_allowed: bool,
+) -> Result<reqwest::RequestBuilder, String> {
+    prepare_stream_leased(ctx, wid, request, actor, confirm_allowed)
+        .await
+        .map(|(builder, _lease)| builder)
 }
 
 /// Build the outbound request. `wid` is the cookie-jar scope
@@ -244,6 +271,17 @@ pub async fn prepare_request_with(
     Ok((builder, url, header_count))
 }
 
+/// How much of the HTTP response body to retain while streaming chunks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyCapture {
+    /// Retain up to `MAX_INLINE` (25 MiB) raw bytes for interactive preview / download parking.
+    Full,
+    /// Retain only the UTF-8 display prefix (512 KiB) and return an empty raw byte vector;
+    /// drains small remainders without storing them so keep-alive connections can be reused,
+    /// and drops oversized streams early instead of buffering 25 MiB that will be discarded.
+    PreviewOnly,
+}
+
 /// Build the outbound request and send it, returning an `ApiResponse` plus
 /// the raw body bytes, or an error message string (never panics).
 pub async fn build_and_send(
@@ -266,6 +304,30 @@ pub async fn build_and_send_with(
     proxy: Option<&str>,
     allow_local: bool,
     credentialed: bool,
+) -> Result<(ApiResponse, Vec<u8>), String> {
+    build_and_send_captured(
+        wid,
+        req,
+        vars,
+        proxy,
+        allow_local,
+        credentialed,
+        BodyCapture::Full,
+    )
+    .await
+}
+
+/// [`build_and_send_with`] with an explicit [`BodyCapture`] mode so preview-only
+/// callers (e.g. agent ad-hoc execution) cap body retention early instead of
+/// buffering up to 25 MiB of raw bytes only to discard them.
+pub async fn build_and_send_captured(
+    wid: &Id,
+    req: &ExecuteApiReq,
+    vars: &serde_json::Map<String, Value>,
+    proxy: Option<&str>,
+    allow_local: bool,
+    credentialed: bool,
+    capture: BodyCapture,
 ) -> Result<(ApiResponse, Vec<u8>), String> {
     let credentialed = credentialed || api_key_header_set(&req.auth);
     let guarded = otto_netguard::Guard::for_fetch(proxy.is_some(), allow_local);
@@ -354,29 +416,94 @@ pub async fn build_and_send_with(
     // Body: the UTF-8 (lossy) text capped for display goes in the response;
     // the raw bytes go back to the caller, which decides whether the UI gets
     // them (`attach_body`) — never base64 by default. Beyond MAX_INLINE we
-    // keep neither.
+    // keep neither. In `PreviewOnly` mode we only buffer the display prefix
+    // and drain small remainders without storing them so keep-alive pools stay
+    // warm while huge bodies are cut off early.
     const MAX_INLINE: usize = 25 * 1024 * 1024; // 25 MB raw
     const MAX_TEXT_DISPLAY: usize = 512 * 1024; // 512 KB rendered as text
+    const PREVIEW_BUF_MAX: usize = MAX_TEXT_DISPLAY + 4;
+    const PREVIEW_DRAIN_MAX: u64 = 1024 * 1024; // drain up to 1 MiB for keep-alive reuse
     let dl_start = Instant::now();
     let mut response = resp;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| describe_reqwest_error(&e, timeout))?
-    {
-        let remaining = (MAX_INLINE + 1).saturating_sub(bytes.len());
-        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-        if bytes.len() > MAX_INLINE {
-            break;
-        }
-    }
+    let declared_len = response.content_length();
+    let (mut bytes, size_bytes, skipped_too_large, preview_truncated, downloaded_bytes) =
+        if let Some(cl) = declared_len.filter(|&cl| cl > MAX_INLINE as u64) {
+            // Skip downloading bodies whose Content-Length already exceeds MAX_INLINE.
+            drop(response);
+            (Vec::new(), cl.min(i64::MAX as u64) as i64, true, false, 0)
+        } else if capture == BodyCapture::PreviewOnly {
+            let cap = declared_len
+                .map(|cl| (cl as usize).min(PREVIEW_BUF_MAX))
+                .unwrap_or(0);
+            let mut buf = Vec::with_capacity(cap);
+            let mut total_read: u64 = 0;
+            let mut stopped_early = false;
+            let drain_for_reuse = declared_len.is_none_or(|cl| cl <= PREVIEW_DRAIN_MAX);
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| describe_reqwest_error(&e, timeout))?
+            {
+                total_read = total_read.saturating_add(chunk.len() as u64);
+                if buf.len() < PREVIEW_BUF_MAX {
+                    let take = (PREVIEW_BUF_MAX - buf.len()).min(chunk.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                if buf.len() >= PREVIEW_BUF_MAX
+                    && (!drain_for_reuse || total_read > PREVIEW_DRAIN_MAX)
+                {
+                    stopped_early = true;
+                    drop(response);
+                    break;
+                }
+            }
+            let unknown_oversized = declared_len.is_none() && stopped_early;
+            let reported_size = declared_len.unwrap_or(total_read).min(i64::MAX as u64) as i64;
+            let more_bytes = stopped_early
+                || total_read > buf.len() as u64
+                || declared_len.is_some_and(|cl| cl > buf.len() as u64);
+            (
+                buf,
+                reported_size,
+                unknown_oversized,
+                more_bytes,
+                total_read.min(usize::MAX as u64) as usize,
+            )
+        } else {
+            let cap = declared_len
+                .map(|cl| (cl as usize).min(MAX_INLINE))
+                .unwrap_or(0);
+            let mut buf = Vec::with_capacity(cap);
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| describe_reqwest_error(&e, timeout))?
+            {
+                let remaining = (MAX_INLINE + 1).saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                if buf.len() > MAX_INLINE {
+                    break;
+                }
+            }
+            let len = buf.len();
+            (buf, len as i64, false, false, len)
+        };
     let download_ms = dl_start.elapsed().as_millis() as i64;
-    let size_bytes = bytes.len() as i64;
     let duration_ms = started.elapsed().as_millis() as i64;
     trace.push(trace_step(
         "Downloaded",
-        &human_bytes(bytes.len()),
+        &if skipped_too_large {
+            if downloaded_bytes == 0 {
+                format!("skipped (> {})", human_bytes(MAX_INLINE))
+            } else {
+                format!(
+                    "stopped at {} (unknown length > preview cap)",
+                    human_bytes(downloaded_bytes)
+                )
+            }
+        } else {
+            human_bytes(downloaded_bytes)
+        },
         Some(download_ms),
         "timing",
     ));
@@ -391,23 +518,28 @@ pub async fn build_and_send_with(
         },
     ));
 
-    let (body, truncated, too_large) = if bytes.len() > MAX_INLINE {
+    let (body, truncated, too_large) = if skipped_too_large || bytes.len() > MAX_INLINE {
         bytes = Vec::new();
         (String::new(), false, true)
     } else {
         // Decode only the displayed prefix (+ one char's worth of slack) —
         // not the whole body — then cut on a char boundary.
-        let prefix = &bytes[..bytes.len().min(MAX_TEXT_DISPLAY + 4)];
+        let prefix = &bytes[..bytes.len().min(PREVIEW_BUF_MAX)];
         let text = body_text(prefix, content_type.as_deref());
-        if bytes.len() > prefix.len() || text.len() > MAX_TEXT_DISPLAY {
-            let mut end = MAX_TEXT_DISPLAY.min(text.len());
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            (text[..end].to_string(), true, false)
-        } else {
-            (text.into_owned(), false, false)
+        let out =
+            if preview_truncated || bytes.len() > prefix.len() || text.len() > MAX_TEXT_DISPLAY {
+                let mut end = MAX_TEXT_DISPLAY.min(text.len());
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                (text[..end].to_string(), true, false)
+            } else {
+                (text.into_owned(), false, false)
+            };
+        if capture == BodyCapture::PreviewOnly {
+            bytes = Vec::new();
         }
+        out
     };
 
     Ok((
@@ -478,7 +610,9 @@ pub fn attach_body(resp: &mut ApiResponse, raw: Vec<u8>, park: Option<BodyParker
     let Some(park) = park else {
         return;
     };
-    if !resp.truncated && std::str::from_utf8(&raw).is_ok_and(|t| t == resp.body) {
+    // `resp.body` is already valid UTF-8, so byte equality proves `raw` is
+    // exact UTF-8 matching `resp.body` without a redundant 512 KB UTF-8 scan.
+    if !resp.truncated && raw.as_slice() == resp.body.as_bytes() {
         return;
     }
     resp.body_id = Some(park(resp.content_type.clone(), raw));
@@ -688,4 +822,137 @@ pub(crate) fn unfollowed_redirect_note(
         ));
     }
     None
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn preview_only_caps_body_and_drops_raw_bytes_early() {
+        // Serve a 2 MiB body (> 512 KiB preview, > 1 MiB drain limit, < 25 MiB MAX_INLINE).
+        const TOTAL: usize = 2 * 1024 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {TOTAL}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut sent = 0;
+            while sent < TOTAL {
+                if sock.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                sent += chunk.len();
+            }
+        });
+        let exec = ExecuteApiReq {
+            method: "GET".into(),
+            url: format!("http://{addr}/big"),
+            headers: Value::Array(vec![]),
+            query: Value::Array(vec![]),
+            body_mode: "none".into(),
+            body: String::new(),
+            auth: json!({"type": "none"}),
+            environment_id: None,
+            timeout_ms: Some(5_000),
+            follow_redirects: Some(true),
+            verify_ssl: Some(true),
+            vars: None,
+            ssh_connection_id: None,
+            confirm_new_host: false,
+            debug_session_id: None,
+        };
+        let (resp, raw) = build_and_send_captured(
+            &"preview-test".into(),
+            &exec,
+            &serde_json::Map::new(),
+            None,
+            true,
+            false,
+            BodyCapture::PreviewOnly,
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(resp.status, 200);
+        assert!(
+            raw.is_empty(),
+            "preview-only mode must not retain raw bytes"
+        );
+        assert!(resp.truncated, "body > 512 KiB must be marked truncated");
+        assert!(!resp.too_large);
+        assert_eq!(resp.body.len(), 512 * 1024);
+        assert_eq!(resp.size_bytes, TOTAL as i64);
+    }
+
+    #[tokio::test]
+    async fn preview_only_marks_chunked_response_exceeding_cap_as_too_large() {
+        // Serve a chunked (unknown-length) body > 1 MiB PREVIEW_DRAIN_MAX.
+        const TOTAL: usize = 2 * 1024 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            let payload = vec![b'z'; 64 * 1024];
+            let chunk_hdr = format!("{:x}\r\n", payload.len());
+            let mut sent = 0;
+            while sent < TOTAL {
+                if sock.write_all(chunk_hdr.as_bytes()).await.is_err()
+                    || sock.write_all(&payload).await.is_err()
+                    || sock.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+                sent += payload.len();
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        });
+        let exec = ExecuteApiReq {
+            method: "GET".into(),
+            url: format!("http://{addr}/chunked-big"),
+            headers: Value::Array(vec![]),
+            query: Value::Array(vec![]),
+            body_mode: "none".into(),
+            body: String::new(),
+            auth: json!({"type": "none"}),
+            environment_id: None,
+            timeout_ms: Some(5_000),
+            follow_redirects: Some(true),
+            verify_ssl: Some(true),
+            vars: None,
+            ssh_connection_id: None,
+            confirm_new_host: false,
+            debug_session_id: None,
+        };
+        let (resp, raw) = build_and_send_captured(
+            &"preview-chunked-test".into(),
+            &exec,
+            &serde_json::Map::new(),
+            None,
+            true,
+            false,
+            BodyCapture::PreviewOnly,
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(resp.status, 200);
+        assert!(raw.is_empty());
+        assert!(
+            resp.too_large,
+            "unknown-length preview hitting cap must report too_large=true"
+        );
+        assert!(resp.body.is_empty());
+    }
 }

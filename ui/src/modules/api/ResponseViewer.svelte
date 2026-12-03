@@ -1,20 +1,63 @@
 <script lang="ts" module>
+  import type { ApiResponse } from '../../lib/api/types';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { ResponseDiffHistory } from './responseDiff';
+  const LazyResponseDiffView = lazyComponent(() => import('./ResponseDiffView.svelte'));
   const diffHistory = new ResponseDiffHistory();
-  const lastRespByTab = new Map<string, object>();
+  const lastRespByTab = new Map<string, ApiResponse>();
+  const filterByTab = new Map<string, string>();
+  interface ParsedBodyEntry {
+    parsed?: unknown;
+    parsedOk?: boolean;
+    pretty?: string;
+    xmlPretty?: string;
+    bytes: number;
+  }
+  const PARSED_BODY_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+  const parsedBodyCache = new Map<ApiResponse, ParsedBodyEntry>();
+  let parsedBodyCacheBytes = 0;
+  function estimateEntryBytes(r: ApiResponse, e: ParsedBodyEntry): number {
+    return (
+      (e.pretty ? e.pretty.length * 2 : 0) +
+      (e.xmlPretty ? e.xmlPretty.length * 2 : 0) +
+      (e.parsed !== undefined ? r.body.length * 4 : 0)
+    );
+  }
+  function touchBodyCache(r: ApiResponse, e: ParsedBodyEntry): void {
+    const nextBytes = estimateEntryBytes(r, e);
+    parsedBodyCacheBytes = Math.max(0, parsedBodyCacheBytes - e.bytes) + nextBytes;
+    e.bytes = nextBytes;
+    parsedBodyCache.delete(r);
+    parsedBodyCache.set(r, e);
+    for (const [k, v] of parsedBodyCache) {
+      if (parsedBodyCacheBytes <= PARSED_BODY_CACHE_MAX_BYTES) break;
+      if (k === r) continue;
+      parsedBodyCache.delete(k);
+      parsedBodyCacheBytes = Math.max(0, parsedBodyCacheBytes - v.bytes);
+    }
+  }
+  function pruneParsedBodyCache(live: Set<ApiResponse>): void {
+    for (const [k, v] of parsedBodyCache) {
+      if (!live.has(k)) {
+        parsedBodyCache.delete(k);
+        parsedBodyCacheBytes = Math.max(0, parsedBodyCacheBytes - v.bytes);
+      }
+    }
+  }
 </script>
 
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
   import { plural } from '../../lib/plural';
   import Icon from '../../lib/components/Icon.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
   import ContextPacketDialog from '../../lib/components/ContextPacketDialog.svelte';
   import StatusChip from './StatusChip.svelte';
   import JsonTree from './JsonTree.svelte';
-  import ResponseDiffView from './ResponseDiffView.svelte';
   import StreamConsole from './StreamConsole.svelte';
   import { snapshotFromResponse } from './responseDiff';
   import { looksBinary, mimeOf } from './responseKind';
@@ -36,7 +79,9 @@
     filterTextMatches,
     isJsonPathQuery,
     isJsonResponse,
+    isXmlOrHtmlResponse,
     PRETTY_SIZE_LIMIT,
+    prettyXmlOrHtml,
     respExt,
   } from './responseSearch';
 
@@ -44,8 +89,10 @@
     compact?: boolean;
     /** Open the request's Settings tab (from the error hints). */
     onsettings?: () => void;
+    /** Open the request's Scripts tab (from a pre-request script failure). */
+    onscripts?: () => void;
   }
-  let { compact = false, onsettings }: Props = $props();
+  let { compact = false, onsettings, onscripts }: Props = $props();
 
   let sendToAgentOpen = $state(false);
   const resp = $derived(apiClient.lastResponse);
@@ -80,22 +127,37 @@
   let tab: Tab = $state('body');
 
   type BodyView = 'pretty' | 'raw' | 'tree' | 'preview';
-  let bodyView: BodyView = $state('pretty');
+  let bodyView = $state<BodyView>('pretty');
 
   const needsJsonFormat = $derived(tab === 'body' && (bodyView === 'pretty' || bodyView === 'tree'));
 
-  // Memoize the parsed JSON so filters / the tree don't re-parse each time.
-  let _parsedCache: { body: string; parsed: unknown } | null = null;
-  function getCachedParsed(body: string): unknown {
-    if (_parsedCache?.body !== body) {
-      try { _parsedCache = { body, parsed: JSON.parse(body) }; }
-      catch { _parsedCache = null; }
+  // Byte-budgeted LRU cache per ApiResponse so tab switches / filters / tree
+  // reuse parsed/formatted text without retaining unbounded RAM across open tabs.
+  function getBodyCache(r: ApiResponse): ParsedBodyEntry {
+    let entry = parsedBodyCache.get(r);
+    if (!entry) {
+      entry = { bytes: 0 };
+      parsedBodyCache.set(r, entry);
+    } else {
+      // Refresh LRU recency.
+      parsedBodyCache.delete(r);
+      parsedBodyCache.set(r, entry);
     }
-    return _parsedCache?.parsed;
+    return entry;
+  }
+  function getCachedParsed(r: ApiResponse): unknown {
+    const entry = getBodyCache(r);
+    if (!entry.parsedOk) {
+      entry.parsedOk = true;
+      try { entry.parsed = JSON.parse(r.body); }
+      catch { entry.parsed = undefined; }
+      touchBodyCache(r, entry);
+    }
+    return entry.parsed;
   }
   const parsed = $derived.by(() => {
     if (!resp || !isJsonResp || !needsJsonFormat) return undefined;
-    if (resp.body.length <= PRETTY_SIZE_LIMIT) return getCachedParsed(resp.body);
+    if (resp.body.length <= PRETTY_SIZE_LIMIT) return getCachedParsed(resp);
     return manualFormatted?.body === resp.body ? manualFormatted.parsed : undefined;
   });
 
@@ -124,19 +186,53 @@
     if (isImage && bodyView !== 'preview') bodyView = 'preview';
   });
 
+  const diffTabKey = $derived(apiClient.draft.tabId ?? apiClient.draft.requestId ?? 'default');
   let filter = $state(''), filterDebounced = $state(''), _filterTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastFilterTabKey = '';
+  // Scope search filter per tab so switching tabs preserves each tab's query (U34).
   $effect(() => {
-    const v = filter; clearTimeout(_filterTimer);
+    const k = diffTabKey;
+    if (k !== lastFilterTabKey) {
+      lastFilterTabKey = k;
+      const saved = filterByTab.get(k) ?? '';
+      untrack(() => {
+        filter = saved;
+        filterDebounced = saved;
+      });
+    }
+  });
+  $effect(() => {
+    const v = filter;
+    filterByTab.set(untrack(() => diffTabKey), v);
+    clearTimeout(_filterTimer);
+    if (!v) { filterDebounced = ''; return; }
     _filterTimer = setTimeout(() => { filterDebounced = v; }, 150);
     return () => clearTimeout(_filterTimer);
   });
 
+  const isXmlOrHtml = $derived(!!resp && !isJsonResp && isXmlOrHtmlResponse(resp.content_type, resp.body));
   const prettyBody = $derived.by(() => {
     if (!resp || !needsJsonFormat) return '';
     if (manualFormatted?.body === resp.body) return manualFormatted.pretty;
     if (resp.body.length > PRETTY_SIZE_LIMIT) return resp.body;
-    // Valid JSON: re-indent the text, so big ints and `1.10` read as sent.
-    return parsed !== undefined ? reindentJson(resp.body) : resp.body;
+    const cache = getBodyCache(resp);
+    // Valid JSON: re-indent the text once, so big ints and `1.10` read as sent.
+    if (parsed !== undefined) {
+      if (cache.pretty === undefined) {
+        cache.pretty = reindentJson(resp.body);
+        touchBodyCache(resp, cache);
+      }
+      return cache.pretty;
+    }
+    // XML / HTML pretty-print on Pretty view (U33).
+    if (isXmlOrHtml) {
+      if (cache.xmlPretty === undefined) {
+        cache.xmlPretty = prettyXmlOrHtml(resp.body);
+        touchBodyCache(resp, cache);
+      }
+      return cache.xmlPretty;
+    }
+    return resp.body;
   });
   const searchResult = $derived.by(() => {
     if (!resp) return { output: '', badge: '' };
@@ -157,6 +253,9 @@
     };
   });
   const displayBody = $derived(searchResult.output);
+  const isBodyFiltered = $derived(
+    tab === 'body' && (bodyView === 'raw' || bodyView === 'pretty') && filterDebounced.trim() !== '',
+  );
 
   // The text editor exists whenever the body is showable as text; it is only
   // VISIBLE on the Body tab in Pretty/Raw (see the template).
@@ -172,9 +271,27 @@
 
   // Soft-wrap whenever the shown text may be one huge line (raw / minified /
   // unformatted large JSON / not JSON). Pretty-printed JSON reads better unwrapped.
+  // Users can override per session with the Wrap toggle (U39).
+  let wrapOverride = $state<boolean | null>(null);
   const respWrap = $derived.by(
     () => !!resp && (respLang !== 'json' || bodyView === 'raw' || parsed === undefined || isLargeUnformattedJson),
   );
+  const effectiveWrap = $derived(wrapOverride ?? respWrap);
+
+  // Live elapsed timer while a request is in flight (U39).
+  let sendingElapsedMs = $state(0);
+  $effect(() => {
+    if (!apiClient.sending) { sendingElapsedMs = 0; return; }
+    const startedAt = Date.now();
+    sendingElapsedMs = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = (): void => {
+      sendingElapsedMs = Date.now() - startedAt;
+      timer = setTimeout(tick, 100);
+    };
+    timer = setTimeout(tick, 100);
+    return () => clearTimeout(timer);
+  });
 
   // ── Streams ─────────────────────────────────────────────────────────────────
   const streamKind = $derived(apiClient.draft.kind);
@@ -182,7 +299,6 @@
 
   // ── Response Diffing ────────────────────────────────────────────────────────
   let diffTick = $state(0);
-  const diffTabKey = $derived(apiClient.draft.tabId ?? apiClient.draft.requestId ?? 'default');
   $effect(() => {
     const k = diffTabKey;
     const r = resp;
@@ -190,6 +306,19 @@
     lastRespByTab.set(k, r);
     diffHistory.observe(k, snapshotFromResponse(r, 'Current'));
     diffTick++;
+  });
+  // Prune per-tab maps when tabs close so old responses aren't retained in memory.
+  $effect(() => {
+    const openKeys = new Set(apiClient.tabs.map((t) => t.tabId ?? t.requestId ?? 'default'));
+    openKeys.add(diffTabKey);
+    untrack(() => {
+      for (const k of lastRespByTab.keys()) if (!openKeys.has(k)) lastRespByTab.delete(k);
+      for (const k of filterByTab.keys()) if (!openKeys.has(k)) filterByTab.delete(k);
+      diffHistory.prune(openKeys);
+      const liveResponses = new Set<ApiResponse>(lastRespByTab.values());
+      if (resp) liveResponses.add(resp);
+      pruneParsedBodyCache(liveResponses);
+    });
   });
   const diffState = $derived((void diffTick, diffHistory.get(diffTabKey)));
   const currentSnap = $derived(resp ? (diffState.latest ?? snapshotFromResponse(resp, 'Current')) : null);
@@ -264,11 +393,18 @@
   }
   const canDownload = $derived(!!resp && (!!resp.body_id || !!resp.body_base64 || (!!resp.body && !resp.too_large)));
 
-  async function copyBody(): Promise<void> {
+  async function copyBody(full = false): Promise<void> {
     if (!resp) return;
     try {
-      await copyTextOrThrow(bodyView === 'raw' ? resp.body : displayBody);
-      toasts.success('Response body copied');
+      const text = full
+        ? resp.body
+        : isBodyFiltered
+          ? displayBody
+          : bodyView === 'raw'
+            ? resp.body
+            : displayBody;
+      await copyTextOrThrow(text);
+      toasts.success(full ? 'Full response body copied' : isBodyFiltered ? 'Shown text copied' : 'Response body copied');
     } catch {
       toasts.error('Couldn’t copy', 'The clipboard isn’t available here. Select the text and copy it manually.');
     }
@@ -283,7 +419,7 @@
       prettyBody ||
       (manualFormatted?.body === resp.body
         ? manualFormatted.pretty
-        : isJsonResp && resp.body.length <= PRETTY_SIZE_LIMIT && getCachedParsed(resp.body) !== undefined
+        : isJsonResp && resp.body.length <= PRETTY_SIZE_LIMIT && getCachedParsed(resp) !== undefined
           ? reindentJson(resp.body)
           : resp.body);
     const body = formatted.length > MAX ? `${formatted.slice(0, MAX)}\n… (truncated)` : formatted;
@@ -310,10 +446,11 @@
   // ── Failure hints ("always blocked" = metadata / Otto's own port: allowing private can't help)
   const blockedPrivate = $derived(!!failure && !/always blocked/i.test(failure) && /ssrf|blocked address|private|loopback/i.test(failure));
   const timedOut = $derived(!!failure && /timed? ?out/i.test(failure));
+  const isScriptFailure = $derived(!!failure && /script/i.test(failure));
   const failureTitle = $derived(
     blockedPrivate ? 'Blocked: this address is on a private network'
       : timedOut ? 'The request timed out'
-      : failure && /script/i.test(failure) ? 'A script failed, so nothing was sent'
+      : isScriptFailure ? 'A script failed, so nothing was sent'
       : 'The request didn’t get a response',
   );
   async function allowPrivate(): Promise<void> {
@@ -339,7 +476,7 @@
 
 <div class="viewer" class:compact>
   {#if isStream}
-    <StreamConsole streamKind={streamKind as 'sse' | 'websocket'} />
+    <StreamConsole streamKind={streamKind as 'sse' | 'websocket'} tabId={apiClient.draft.tabId} />
   {:else if failure}
     {#if fromHistory}{@render historyBanner(fromHistory)}{/if}
     <div class="failure" use:announceShown={{ text: `${failureTitle}. ${failure}`, assertive: true }}>
@@ -353,6 +490,12 @@
         {:else if timedOut}
           <p class="f-hint">Requests give up after 60 seconds unless you set a timeout.</p>
           {#if onsettings}<div class="f-actions"><button class="btn small" onclick={onsettings}>Set a timeout</button></div>{/if}
+        {:else if isScriptFailure}
+          <p class="f-hint">Fix the pre-request script and send again.</p>
+          {#if scriptLogs.length > 0}
+            <pre class="console-log mono">{scriptLogs.join('\n')}</pre>
+          {/if}
+          {#if onscripts}<div class="f-actions"><button class="btn small" onclick={onscripts}>Open Scripts</button></div>{/if}
         {:else}
           <p class="f-hint">Check the URL and the active environment, then send again. The request is recorded in History.</p>
         {/if}
@@ -361,7 +504,7 @@
   {:else if !resp}
     <div class="empty">
       {#if apiClient.sending}
-        <p class="empty-title" use:announceShown={'Sending…'}>Sending…</p>
+        <p class="empty-title" use:announceShown={'Sending…'}>Sending… <span class="elapsed mono">{(sendingElapsedMs / 1000).toFixed(1)}s</span></p>
       {:else}
         <Icon name="send" size={compact ? 24 : 24} />
         <p class="empty-title">Send the request to see the response here</p>
@@ -375,14 +518,23 @@
       <span class="chip" title="Total time">{formatSeconds(resp.duration_ms / 1000)}</span>
       <span class="chip" title="Response size">{formatBytes(resp.size_bytes)}</span>
       {#if resp.content_type}<span class="meta mono ct" title={resp.content_type}>{resp.content_type}</span>{/if}
-      {#if apiClient.sending}<span class="meta">Sending again…</span>{/if}
+      {#if apiClient.sending}<span class="meta mono">Sending again… {(sendingElapsedMs / 1000).toFixed(1)}s</span>{/if}
       <span class="grow"></span>
       <button class="btn small ghost" onclick={hasDiff && tab !== 'diff' ? () => (tab = 'diff') : pinBaseline} disabled={resp.too_large || isImage} title={hasDiff && tab !== 'diff' ? 'Open response diff vs baseline / previous' : 'Pin this response as a diff baseline'}>
         <Icon name={hasDiff && tab !== 'diff' ? 'columns' : 'pin'} size={12} />{hasDiff && tab !== 'diff' ? 'Diff' : 'Pin'}
       </button>
-      <button class="btn small ghost" onclick={copyBody} disabled={resp.too_large || isImage} title={resp.too_large ? 'Too large to copy — download it from More response actions' : isImage ? 'Images can’t be copied as text — download it from More response actions' : 'Copy the body as shown'}>
-        <Icon name="copy" size={12} />Copy
-      </button>
+      {#if isBodyFiltered}
+        <button class="btn small ghost" onclick={() => void copyBody(false)} disabled={resp.too_large || isImage} title="Copy only the filtered lines currently shown">
+          <Icon name="copy" size={12} />Copy shown
+        </button>
+        <button class="btn small ghost" onclick={() => void copyBody(true)} disabled={resp.too_large || isImage} title="Copy the full unfiltered response body">
+          Copy full body
+        </button>
+      {:else}
+        <button class="btn small ghost" onclick={() => void copyBody(false)} disabled={resp.too_large || isImage} title={resp.too_large ? 'Too large to copy — download it from More response actions' : isImage ? 'Images can’t be copied as text — download it from More response actions' : 'Copy the body as shown'}>
+          <Icon name="copy" size={12} />Copy
+        </button>
+      {/if}
       <button class="icon-btn" onclick={moreMenu} aria-label="More response actions" title="More response actions"><Icon name="more" size={14} /></button>
     </div>
 
@@ -391,17 +543,29 @@
     <Tabs label="Response" {tabs} value={tab} onchange={(id) => (tab = id)} idBase="api-resp">
       {#snippet trailing()}
         {#if tab === 'body' && resp && !resp.too_large && !isBinary}
-          <div class="segmented view" role="group" aria-label="Body view">
-            {#if !isImage}
-              <button class:active={bodyView === 'pretty'} aria-pressed={bodyView === 'pretty'} onclick={() => (bodyView = 'pretty')}>Pretty</button>
-              <button class:active={bodyView === 'raw'} aria-pressed={bodyView === 'raw'} onclick={() => (bodyView = 'raw')}>Raw</button>
+          <div class="body-tools">
+            {#if showEditor}
+              <button
+                type="button"
+                class="pill-toggle small"
+                class:on={effectiveWrap}
+                aria-pressed={effectiveWrap}
+                onclick={() => (wrapOverride = !effectiveWrap)}
+                title="Toggle line wrapping"
+              >Wrap</button>
             {/if}
-            {#if parsed !== undefined}
-              <button class:active={bodyView === 'tree'} aria-pressed={bodyView === 'tree'} onclick={() => (bodyView = 'tree')}>Tree</button>
-            {/if}
-            {#if isHtml || isImage}
-              <button class:active={bodyView === 'preview'} aria-pressed={bodyView === 'preview'} onclick={() => (bodyView = 'preview')}>Preview</button>
-            {/if}
+            <div class="segmented view" role="group" aria-label="Body view">
+              {#if !isImage}
+                <button class:active={bodyView === 'pretty'} aria-pressed={bodyView === 'pretty'} onclick={() => (bodyView = 'pretty')}>Pretty</button>
+                <button class:active={bodyView === 'raw'} aria-pressed={bodyView === 'raw'} onclick={() => (bodyView = 'raw')}>Raw</button>
+              {/if}
+              {#if parsed !== undefined}
+                <button class:active={bodyView === 'tree'} aria-pressed={bodyView === 'tree'} onclick={() => (bodyView = 'tree')}>Tree</button>
+              {/if}
+              {#if isHtml || isImage}
+                <button class:active={bodyView === 'preview'} aria-pressed={bodyView === 'preview'} onclick={() => (bodyView = 'preview')}>Preview</button>
+              {/if}
+            </div>
           </div>
         {/if}
       {/snippet}
@@ -504,7 +668,18 @@
           {/each}
         </ol>
       {:else if tab === 'diff' && currentSnap}
-        <ResponseDiffView current={currentSnap} pinned={diffState.pinned} previous={diffState.previous} onpin={pinBaseline} onunpin={unpinBaseline} />
+        <LazyMount
+          lazy={LazyResponseDiffView}
+          what="the response diff"
+          variant="panel"
+          props={{
+            current: currentSnap,
+            pinned: diffState.pinned,
+            previous: diffState.previous,
+            onpin: pinBaseline,
+            onunpin: unpinBaseline,
+          }}
+        />
       {:else}
         <div class="tests-pane">
           {#if tests.length === 0}
@@ -532,7 +707,7 @@
            It sits after the body tab's notices/filter, so the order is kept. -->
       {#if editorEligible}
         <div class="resp-editor" style:display={showEditor ? null : 'none'}>
-          <LazyCodeEditor lsp={false} wrap={respWrap} path={respPath} content={displayBody} root={ws.current?.root_path ?? ''} language={respLang} readOnly={true} />
+          <LazyCodeEditor lsp={false} wrap={effectiveWrap} path={respPath} content={displayBody} root={ws.current?.root_path ?? ''} language={respLang} readOnly={true} />
         </div>
       {/if}
     </div>
@@ -550,310 +725,63 @@
 {/if}
 
 <style>
-  .viewer {
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-    height: 100%;
-  }
-  .empty {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    color: var(--text-dim);
-    text-align: center;
-    padding: 16px;
-  }
-  .empty-title {
-    margin: 0;
-    font-size: var(--fs-m);
-    color: var(--text);
-  }
-  .empty-sub {
-    margin: 0;
-    font-size: var(--fs-s);
-  }
-  kbd {
-    font-family: var(--font-ui);
-    font-size: var(--fs-xs);
-    padding: 1px 4px;
-    border: 1px solid var(--border);
-    border-bottom-width: 2px;
-    border-radius: var(--radius-s);
-    background: var(--surface);
-    color: var(--text);
-  }
-  .empty-line {
-    margin: 0;
-    padding: 8px 2px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .failure {
-    display: flex;
-    gap: 10px;
-    padding: 14px;
-    margin-top: 4px;
-    border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
-    border-radius: var(--radius-m);
-    background: var(--danger-soft);
-  }
-  .failure > :global(svg) {
-    color: var(--danger);
-    flex-shrink: 0;
-    margin-top: 1px;
-  }
-  .f-body {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .f-title {
-    font-weight: 600;
-    color: var(--text);
-  }
-  .f-detail {
-    margin: 0;
-    color: var(--text);
-    overflow-wrap: anywhere;
-  }
-  .f-hint {
-    margin: 0;
-    font-size: var(--fs-s);
-    color: var(--text);
-  }
-  .f-actions {
-    display: flex;
-    gap: 6px;
-  }
-  .history-banner {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 6px 10px;
-    margin-block-end: 8px;
-    border-radius: var(--radius-s);
-    background: var(--info-soft);
-    color: var(--text);
-    font-size: var(--fs-xs);
-  }
-  .history-banner :global(svg) {
-    color: var(--info);
-    flex-shrink: 0;
-  }
-  .head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 2px 0 8px;
-    flex-wrap: wrap;
-  }
-  .meta {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  @media (max-width: 640px) {
-    .ct {
-      display: none;
-    }
-  }
-  .ct {
-    max-width: 240px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .segmented.view {
-    align-self: center;
-  }
-  .rbody {
-    flex: 1;
-    min-height: 0;
-    overflow: auto;
-    padding-top: 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .filter {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    height: 27px;
-    padding-block: 0; padding-inline: 8px 4px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text-dim);
-    flex-shrink: 0;
-  }
-  .filter:focus-within {
-    border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong)
-  }
-  .filter input {
-    flex: 1;
-    min-width: 0;
-    border: none;
-    background: transparent;
-    color: var(--text);
-    outline: none;
-  }
-  .filter-badge {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-  .large-json {
-    align-items: center;
-  }
-  .clear {
-    width: 20px;
-    height: 20px;
-  }
-  @media (pointer: coarse), (max-width: 640px) {
-    .clear {
-      width: var(--hit-min);
-      height: var(--hit-min);
-    }
-  }
-  .resp-editor,
-  .tree-wrap {
-    flex: 1;
-    min-height: 160px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    overflow: auto;
-  }
+  .viewer { display: flex; flex-direction: column; min-height: 0; height: 100%; }
+  .empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--text-dim); text-align: center; padding: 16px; }
+  .empty-title { margin: 0; font-size: var(--fs-m); color: var(--text); }
+  .empty-sub { margin: 0; font-size: var(--fs-s); }
+  kbd { font-family: var(--font-ui); font-size: var(--fs-xs); padding: 1px 4px; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: var(--radius-s); background: var(--surface); color: var(--text); }
+  .empty-line { margin: 0; padding: 8px 2px; font-size: var(--fs-s); color: var(--text-dim); }
+  .failure { display: flex; gap: 10px; padding: 14px; margin-top: 4px; border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent); border-radius: var(--radius-m); background: var(--danger-soft); }
+  .failure > :global(svg) { color: var(--danger); flex-shrink: 0; margin-top: 1px; }
+  .f-body { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+  .f-title { font-weight: 600; color: var(--text); }
+  .f-detail { margin: 0; color: var(--text); overflow-wrap: anywhere; }
+  .f-hint { margin: 0; font-size: var(--fs-s); color: var(--text); }
+  .f-actions { display: flex; gap: 6px; }
+  .history-banner { display: flex; align-items: center; gap: 6px; padding: 6px 10px; margin-block-end: 8px; border-radius: var(--radius-s); background: var(--info-soft); color: var(--text); font-size: var(--fs-xs); }
+  .history-banner :global(svg) { color: var(--info); flex-shrink: 0; }
+  .head { display: flex; align-items: center; gap: 8px; padding: 2px 0 8px; flex-wrap: wrap; }
+  .meta { font-size: var(--fs-xs); color: var(--text-dim); }
+  @media (max-width: 640px) { .ct { display: none; } }
+  .ct { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .segmented.view { align-self: center; }
+  .body-tools { display: inline-flex; align-items: center; gap: 6px; }
+  .elapsed { font-variant-numeric: tabular-nums; color: var(--text-dim); font-size: var(--fs-s); }
+  .rbody { flex: 1; min-height: 0; overflow: auto; padding-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+  .filter { display: flex; align-items: center; gap: 6px; height: 27px; padding-block: 0; padding-inline: 8px 4px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-dim); flex-shrink: 0; }
+  .filter:focus-within { border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
+  .filter input { flex: 1; min-width: 0; border: none; background: transparent; color: var(--text); outline: none; }
+  .filter-badge { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; flex-shrink: 0; }
+  .large-json { align-items: center; }
+  .clear { width: 20px; height: 20px; }
+  @media (pointer: coarse), (max-width: 640px) { .clear { width: var(--hit-min); height: var(--hit-min); } }
+  .resp-editor, .tree-wrap { flex: 1; min-height: 160px; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: auto; }
   .resp-editor { overflow: hidden; }
   .resp-editor :global(.code-editor-wrap .cm-editor) { font-size: var(--fs-s); } /* the response reads at 12 px */
-  .html-preview {
-    flex: 1;
-    min-height: 240px;
-    width: 100%;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface);
-  }
-  .htable {
-    width: 100%;
-    border-collapse: collapse;
-    user-select: text;
-    font-size: var(--fs-s);
-  }
-  .htable th {
-    position: sticky;
-    top: 0;
-    text-align: start;
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    color: var(--text-dim);
-    background: var(--bg);
-    padding: 4px 8px;
-    border-bottom: 1px solid var(--border);
-  }
-  .htable td {
-    padding: 4px 8px;
-    border-bottom: 1px solid var(--border);
-    vertical-align: top;
-    overflow-wrap: anywhere;
-  }
-  .hkey {
-    width: 32%;
-    color: var(--text);
-    font-weight: 500;
-  }
-  .hval {
-    color: var(--text);
-  }
-  .hval.dim {
-    color: var(--text-dim);
-  }
-  .tab-lead {
-    margin: 0;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .notice {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    padding: 10px 12px;
-    border-radius: var(--radius-m);
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    font-size: var(--fs-s);
-    color: var(--text);
-  }
-  .notice.warn {
-    background: var(--warning-soft);
-    border-color: color-mix(in srgb, var(--warning) 30%, transparent);
-  }
-  .n-title {
-    font-weight: 600;
-  }
-  .n-action {
-    margin-block-start: 8px;
-  }
-  .n-sub {
-    color: var(--text-dim);
-  }
-  .img-wrap {
-    padding: 4px 0;
-  }
-  .img-preview {
-    max-width: 100%;
-    max-height: 420px;
-    object-fit: contain;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: repeating-conic-gradient(var(--surface-2) 0% 25%, transparent 0% 50%) 50% / 18px 18px;
-  }
-  .trace {
-    list-style: none;
-    margin: 0;
-    padding-block: 4px; padding-inline: 2px 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .trace-step {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 4px 8px;
-    border-inline-start: 2px solid var(--border);
-    margin-inline-start: 4px;
-    font-size: var(--fs-s);
-  }
-  .trace-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--text-dim);
-    margin-inline-start: -12px;
-    flex-shrink: 0;
-  }
+  .html-preview { flex: 1; min-height: 240px; width: 100%; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface); }
+  .htable { width: 100%; border-collapse: collapse; user-select: text; font-size: var(--fs-s); }
+  .htable th { position: sticky; top: 0; text-align: start; font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); background: var(--bg); padding: 4px 8px; border-bottom: 1px solid var(--border); }
+  .htable td { padding: 4px 8px; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
+  .hkey { width: 32%; color: var(--text); font-weight: 500; }
+  .hval { color: var(--text); }
+  .hval.dim { color: var(--text-dim); }
+  .tab-lead { margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
+  .notice { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: var(--radius-m); border: 1px solid var(--border); background: var(--surface-2); font-size: var(--fs-s); color: var(--text); }
+  .notice.warn { background: var(--warning-soft); border-color: color-mix(in srgb, var(--warning) 30%, transparent); }
+  .n-title { font-weight: 600; }
+  .n-action { margin-block-start: 8px; }
+  .n-sub { color: var(--text-dim); }
+  .img-wrap { padding: 4px 0; }
+  .img-preview { max-width: 100%; max-height: 420px; object-fit: contain; border: 1px solid var(--border); border-radius: var(--radius-s); background: repeating-conic-gradient(var(--surface-2) 0% 25%, transparent 0% 50%) 50% / 18px 18px; }
+  .trace { list-style: none; margin: 0; padding-block: 4px; padding-inline: 2px 0; display: flex; flex-direction: column; gap: 2px; }
+  .trace-step { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-inline-start: 2px solid var(--border); margin-inline-start: 4px; font-size: var(--fs-s); }
+  .trace-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-dim); margin-inline-start: -12px; flex-shrink: 0; }
   .trace-step.timing .trace-dot { background: var(--accent); }
   .trace-step.success .trace-dot { background: var(--success); }
   .trace-step.error .trace-dot { background: var(--danger); }
   .trace-step.redirect .trace-dot { background: var(--warning); }
-  .trace-label {
-    font-weight: 600;
-    color: var(--text);
-    min-width: 110px;
-  }
-  .trace-detail {
-    flex: 1;
-    color: var(--text-dim);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
+  .trace-label { font-weight: 600; color: var(--text); min-width: 110px; }
+  .trace-detail { flex: 1; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .trace-ms { font-variant-numeric: tabular-nums; color: var(--text); font-weight: 600; font-size: var(--fs-xs); }
   .tests-pane { display: flex; flex-direction: column; gap: 8px; }
   .tests-pane .section-title { margin: 4px 0 0; }

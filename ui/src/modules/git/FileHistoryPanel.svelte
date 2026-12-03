@@ -142,31 +142,33 @@
       <div class="fh-pad"><LoadState what="this file’s history" {error} empty onretry={() => retryRev++} variant="compact" /></div>
     {:else if commits.length === 0}
       <p class="fh-msg">No commits touch this file.</p>
-    {:else if filteredCommits.length === 0}
-      <p class="fh-msg">No commits match “{filter}”.</p>
     {:else}
-      <ul class="fh-list">
-        {#each filteredCommits as c (c.sha)}
-          <li class="fh-item">
-            <button type="button" class="fh-row" onclick={() => gitBridge.focusCommit(repoId, c.sha)}>
-              <span class="fh-subject" title={c.subject}>{c.subject}</span>
-              <span class="fh-meta">
-                <span class="mono">{c.short_sha}</span>
-                · {c.author} · <span title={when(c.date)}>{rel(c.date, { compact: true })}</span>
-              </span>
-            </button>
-            <button
-              type="button"
-              class="icon-btn fh-copy"
-              onclick={(e) => copySha(e, c)}
-              title="Copy SHA ({c.short_sha}) — Shift-click for full SHA"
-              aria-label="Copy commit SHA {c.short_sha}"
-            >
-              <Icon name="copy" size={12} />
-            </button>
-          </li>
-        {/each}
-      </ul>
+      {#if filteredCommits.length === 0}
+        <p class="fh-msg">No loaded commits match “{filter}”.</p>
+      {:else}
+        <ul class="fh-list">
+          {#each filteredCommits as c (c.sha)}
+            <li class="fh-item">
+              <button type="button" class="fh-row" onclick={() => gitBridge.focusCommit(repoId, c.sha)}>
+                <span class="fh-subject" title={c.subject}>{c.subject}</span>
+                <span class="fh-meta">
+                  <span class="mono">{c.short_sha}</span>
+                  · {c.author} · <span title={when(c.date)}>{rel(c.date, { compact: true })}</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                class="icon-btn fh-copy"
+                onclick={(e) => copySha(e, c)}
+                title="Copy SHA ({c.short_sha}) — Shift-click for full SHA"
+                aria-label="Copy commit SHA {c.short_sha}"
+              >
+                <Icon name="copy" size={12} />
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
       {#if hasMore}
         <div class="fh-pad fh-more">
           <span class="dim">Showing the latest {commits.length} commits.</span>

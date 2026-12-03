@@ -44,6 +44,7 @@ enum DiffOp<'a> {
 }
 
 fn diff_slice<'a>(old_mid: &[&'a str], new_mid: &[&'a str]) -> Vec<DiffOp<'a>> {
+    use std::collections::HashMap;
     let total_mid = old_mid.len() + new_mid.len();
     let lookahead = if total_mid <= FULL_RESYNC_BUDGET_LINES {
         LOOKAHEAD_LINES
@@ -51,6 +52,18 @@ fn diff_slice<'a>(old_mid: &[&'a str], new_mid: &[&'a str]) -> Vec<DiffOp<'a>> {
         FAST_LOOKAHEAD_LINES
     } else {
         0
+    };
+    // Pre-index `new_mid` line → sorted indices so resync probes do O(1) hash
+    // lookups instead of O(lookahead²) string comparisons per mismatched line.
+    let new_positions: Option<HashMap<&'a str, Vec<usize>>> = if lookahead > 0 && new_mid.len() > 8
+    {
+        let mut map: HashMap<&'a str, Vec<usize>> = HashMap::with_capacity(new_mid.len());
+        for (idx, &line) in new_mid.iter().enumerate() {
+            map.entry(line).or_default().push(idx);
+        }
+        Some(map)
+    } else {
+        None
     };
     let mut ops = Vec::with_capacity(total_mid);
     let mut i = 0;
@@ -73,28 +86,62 @@ fn diff_slice<'a>(old_mid: &[&'a str], new_mid: &[&'a str]) -> Vec<DiffOp<'a>> {
         // 2-line anchor match (or 1-line at slice end) to split separate hunks.
         let max_o = (i + lookahead).min(old_mid.len());
         let max_n = (j + lookahead).min(new_mid.len());
-        let mut best: Option<(usize, usize)> = None;
-        'search: for dist in 1..=(lookahead * 2) {
-            for doff in 0..=dist {
-                let noff = dist - doff;
-                let oi = i + doff;
-                let nj = j + noff;
-                if oi >= max_o || nj >= max_n {
-                    continue;
+        let mut best: Option<(usize, usize, usize)> = None; // (dist, oi, nj)
+        if let Some(ref map) = new_positions {
+            for oi in i..max_o {
+                let doff = oi - i;
+                if let Some((best_dist, _, _)) = best {
+                    if doff >= best_dist {
+                        break;
+                    }
                 }
-                if old_mid[oi] == new_mid[nj] {
+                let Some(positions) = map.get(old_mid[oi]) else {
+                    continue;
+                };
+                let start_idx = positions.partition_point(|&nj| nj < j);
+                for &nj in &positions[start_idx..] {
+                    if nj >= max_n {
+                        break;
+                    }
+                    let dist = doff + (nj - j);
+                    if let Some((best_dist, _, _)) = best {
+                        if dist >= best_dist {
+                            break;
+                        }
+                    }
                     let next_matches = (oi + 1 < old_mid.len()
                         && nj + 1 < new_mid.len()
                         && old_mid[oi + 1] == new_mid[nj + 1])
                         || (oi + 1 == old_mid.len() && nj + 1 == new_mid.len());
                     if next_matches {
-                        best = Some((oi, nj));
-                        break 'search;
+                        best = Some((dist, oi, nj));
+                        break;
+                    }
+                }
+            }
+        } else {
+            'search: for dist in 1..=(lookahead * 2) {
+                for doff in 0..=dist {
+                    let noff = dist - doff;
+                    let oi = i + doff;
+                    let nj = j + noff;
+                    if oi >= max_o || nj >= max_n {
+                        continue;
+                    }
+                    if old_mid[oi] == new_mid[nj] {
+                        let next_matches = (oi + 1 < old_mid.len()
+                            && nj + 1 < new_mid.len()
+                            && old_mid[oi + 1] == new_mid[nj + 1])
+                            || (oi + 1 == old_mid.len() && nj + 1 == new_mid.len());
+                        if next_matches {
+                            best = Some((dist, oi, nj));
+                            break 'search;
+                        }
                     }
                 }
             }
         }
-        if let Some((oi, nj)) = best {
+        if let Some((_, oi, nj)) = best {
             while i < oi {
                 ops.push(DiffOp::Delete(old_mid[i]));
                 i += 1;

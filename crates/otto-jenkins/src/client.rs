@@ -124,6 +124,11 @@ impl Reply {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
+    /// Zero-copy conversion to `String` when the response body is valid UTF-8.
+    pub fn into_text(self) -> String {
+        String::from_utf8(self.body)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name).and_then(|v| v.to_str().ok())
     }
@@ -358,7 +363,11 @@ impl JenkinsClient {
         let mut resp = self.begin(method, path, form, TIMEOUT).await?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        let mut body = Vec::new();
+        let cap_hint = resp
+            .content_length()
+            .map(|n| (n as usize).min(cap))
+            .unwrap_or(0);
+        let mut body = Vec::with_capacity(cap_hint);
         let mut cut = false;
         while let Some(chunk) = resp.chunk().await.map_err(|e| self.transport_error(&e))? {
             if body.len() + chunk.len() > cap && cut_at_cap {
@@ -502,12 +511,13 @@ pub fn job_path(full_name: &str) -> String {
 
 /// Percent-encode one URL path segment (RFC 3986 unreserved kept).
 pub fn encode_segment(seg: &str) -> String {
+    use std::fmt::Write;
     let mut out = String::with_capacity(seg.len());
     for b in seg.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(&mut out, "%{b:02X}");
         }
     }
     out

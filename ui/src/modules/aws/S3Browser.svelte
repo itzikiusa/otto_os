@@ -16,7 +16,7 @@
   import { aws } from '../../lib/stores/aws.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { awsApi, awsDownloadBlob, awsS3Upload, isLoginRequired, saveBlob } from '../../lib/api/aws';
-  import { ApiError } from '../../lib/api/client';
+  import { api, ApiError, isAbortError } from '../../lib/api/client';
   import { confirmer } from '../../lib/confirm.svelte';
   import { confirmProd } from '../../lib/confirmProd';
   import S3Preview from './S3Preview.svelte';
@@ -98,22 +98,30 @@
   let objError = $state('');
   let objectRequest = 0;
   let objFilter = $state('');
-  const rowsShown = $derived.by(() => {
-    const q = objFilter.trim().toLowerCase();
+  const scopeKey = $derived(`${account.id}/${bucket}/${prefix}`);
+  // Split row-building (data-driven) from substring filtering (keystroke-driven)
+  // so typing in the filter box never re-deduplicates 100k objects.
+  const allRows = $derived.by(() => {
     // Server prefix-search hits for the current filter join the loaded rows.
-    const s = search && search.q === objFilter.trim() ? search : null;
+    const s = search && search.scope === scopeKey && search.q === objFilter.trim() ? search : null;
     const seen = new Set<string>();
     const allPrefixes = s ? prefixes.concat(s.prefixes) : prefixes;
     const allObjects = s ? objects.concat(s.objects) : objects;
     const folders = allPrefixes
       .filter((p) => !seen.has(p) && (seen.add(p), true))
-      .map((p) => ({ kind: 'folder' as const, name: leaf(p), key: p }));
+      .map((p) => ({ kind: 'folder' as const, name: leaf(p), lower: leaf(p).toLowerCase(), key: p }));
     const files = allObjects
       .filter((o) => o.key !== prefix) // the "directory marker" object itself
       .filter((o) => !seen.has(o.key) && (seen.add(o.key), true))
-      .map((o) => ({ kind: 'file' as const, name: leaf(o.key), key: o.key, obj: o }));
-    const all = [...folders, ...files];
-    return q ? all.filter((r) => r.name.toLowerCase().includes(q)) : all;
+      .map((o) => {
+        const name = leaf(o.key);
+        return { kind: 'file' as const, name, lower: name.toLowerCase(), key: o.key, obj: o };
+      });
+    return [...folders, ...files];
+  });
+  const rowsShown = $derived.by(() => {
+    const q = objFilter.trim().toLowerCase();
+    return q ? allRows.filter((r) => r.lower.includes(q)) : allRows;
   });
 
   // ── server-side search (A-2) ──
@@ -122,6 +130,7 @@
   // S3 has no substring search): automatically 400 ms after typing (unless
   // the query has a `*`), or via the explicit "Search the bucket" row.
   let search = $state<{
+    scope: string;
     q: string;
     prefixes: string[];
     objects: S3Object[];
@@ -133,15 +142,20 @@
 
   async function runSearch(q: string, more = false): Promise<void> {
     if (!bucket || !q) return;
+    const acctId = account.id;
+    const bkt = bucket;
+    const pfx = prefix;
+    const sc = `${acctId}/${bkt}/${pfx}`;
     searchCtrl?.abort();
     const ctrl = new AbortController();
     searchCtrl = ctrl;
-    const prev = more && search?.q === q ? search : null;
-    search = { q, prefixes: prev?.prefixes ?? [], objects: prev?.objects ?? [], next: prev?.next ?? null, loading: true, error: '' };
+    const prev = more && search?.scope === sc && search?.q === q ? search : null;
+    search = { scope: sc, q, prefixes: prev?.prefixes ?? [], objects: prev?.objects ?? [], next: prev?.next ?? null, loading: true, error: '' };
     try {
-      const r = await awsApi.s3Objects(account.id, bucket, prefix + q, prev?.next ?? undefined, undefined, ctrl.signal);
-      if (ctrl.signal.aborted) return;
+      const r = await awsApi.s3Objects(acctId, bkt, pfx + q, prev?.next ?? undefined, undefined, ctrl.signal);
+      if (ctrl.signal.aborted || scopeKey !== sc) return;
       search = {
+        scope: sc,
         q,
         prefixes: (prev?.prefixes ?? []).concat(r.prefixes),
         objects: (prev?.objects ?? []).concat(r.objects),
@@ -150,8 +164,8 @@
         error: '',
       };
     } catch (e) {
-      if (ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
-      search = { q, prefixes: prev?.prefixes ?? [], objects: prev?.objects ?? [], next: prev?.next ?? null, loading: false, error: awsLoadText(e) };
+      if (ctrl.signal.aborted || scopeKey !== sc || (e instanceof DOMException && e.name === 'AbortError')) return;
+      search = { scope: sc, q, prefixes: prev?.prefixes ?? [], objects: prev?.objects ?? [], next: prev?.next ?? null, loading: false, error: awsLoadText(e) };
     }
   }
 
@@ -204,11 +218,15 @@
 
   async function loadObjects(more = false, keepScroll = false): Promise<void> {
     if (!bucket) return;
+    const acctId = account.id;
+    const bkt = bucket;
+    const pfx = prefix;
+    const sc = `${acctId}/${bkt}/${pfx}`;
     objLoading = true;
     const request = ++objectRequest;
     try {
-      const r = await awsApi.s3Objects(account.id, bucket, prefix, more ? nextToken : undefined);
-      if (request !== objectRequest) return;
+      const r = await awsApi.s3Objects(acctId, bkt, pfx, more ? nextToken : undefined);
+      if (request !== objectRequest || scopeKey !== sc) return;
       prefixes = more ? prefixes.concat(r.prefixes) : r.prefixes;
       objects = more ? objects.concat(r.objects) : r.objects;
       pagesLoaded = more ? pagesLoaded + 1 : 1;
@@ -216,7 +234,7 @@
       nextToken = r.is_truncated ? (r.next_token ?? null) : null;
       objError = '';
     } catch (e) {
-      if (request !== objectRequest) return;
+      if (request !== objectRequest || scopeKey !== sc) return;
       objError = awsLoadText(e);
     } finally {
       if (request === objectRequest) objLoading = false;
@@ -229,11 +247,15 @@
   async function refreshObjects(): Promise<void> {
     if (!bucket) return;
     if (pagesLoaded <= 1) return loadObjects(false, true);
+    const acctId = account.id;
+    const bkt = bucket;
+    const pfx = prefix;
+    const sc = `${acctId}/${bkt}/${pfx}`;
     objLoading = true;
     const request = ++objectRequest;
     try {
-      const r = await awsApi.s3Objects(account.id, bucket, prefix);
-      if (request !== objectRequest) return;
+      const r = await awsApi.s3Objects(acctId, bkt, pfx);
+      if (request !== objectRequest || scopeKey !== sc) return;
       const merged = mergeS3Head({ prefixes, objects }, r);
       prefixes = merged.prefixes;
       objects = merged.objects;
@@ -244,25 +266,33 @@
       }
       objError = '';
     } catch (e) {
-      if (request !== objectRequest) return;
+      if (request !== objectRequest || scopeKey !== sc) return;
       objError = awsLoadText(e);
     } finally {
       if (request === objectRequest) objLoading = false;
     }
   }
 
-  // Load on mount + whenever the route bucket/prefix changes. Reads
-  // bucket/prefix (deps); the loaders' own writes are untracked.
+  // Load on mount + whenever account/bucket/prefix changes.
   $effect(() => {
     const b = bucket;
-    void prefix;
+    void scopeKey;
     untrack(() => {
       if (!buckets && !bucketsLoading) void loadBuckets();
       objectRequest++;
       searchCtrl?.abort();
+      previewCtrl?.abort();
+      previewCtrl = null;
       search = null;
+      prefixes = [];
+      objects = [];
+      nextToken = null;
+      pagesLoaded = 0;
+      objError = '';
+      writeDenied = '';
+      deleteDenied = '';
+      preview = null;
       if (b) {
-        preview = null;
         void loadObjects();
       }
     });
@@ -278,21 +308,33 @@
     const p = preview;
     if (!p) return [];
     return [
-      { label: 'Copy S3 URI', icon: 'copy', action: () => void copy(`s3://${bucket}/${p.obj.key}`, 'S3 URI') },
+      { label: 'Copy S3 URI', icon: 'copy', action: () => void copy(`s3://${p.bucket}/${p.obj.key}`, 'S3 URI') },
       { label: 'Copy presigned link', icon: 'link', disabled: !canRead, action: () => void presign(p.obj) },
     ];
   }
-  let preview = $state<{ obj: S3Object; data: S3PreviewResp | null; loading: boolean; error: string } | null>(null);
-  const selKey = $derived(preview?.obj.key ?? '');
+  let preview = $state<{ scope: string; bucket: string; obj: S3Object; data: S3PreviewResp | null; loading: boolean; error: string } | null>(null);
+  let previewCtrl: AbortController | null = null;
+  const selKey = $derived(preview?.scope === scopeKey ? preview.obj.key : '');
   async function openPreview(o: S3Object): Promise<void> {
     if (!canRead) return;
-    preview = { obj: o, data: null, loading: true, error: '' };
+    const acctId = account.id;
+    const bkt = bucket;
+    const sc = scopeKey;
+    previewCtrl?.abort();
+    const ac = new AbortController();
+    previewCtrl = ac;
+    preview = { scope: sc, bucket: bkt, obj: o, data: null, loading: true, error: '' };
     try {
-      const d = await awsApi.s3Preview(account.id, bucket, o.key);
-      if (preview?.obj.key === o.key) preview = { obj: o, data: d, loading: false, error: '' };
+      const url = `/aws/accounts/${encodeURIComponent(acctId)}/s3/buckets/${encodeURIComponent(bkt)}/preview?key=${encodeURIComponent(o.key)}`;
+      const d = await api.get<S3PreviewResp>(url, ac.signal);
+      if (ac.signal.aborted || preview?.scope !== sc || preview?.obj.key !== o.key) return;
+      preview = { scope: sc, bucket: bkt, obj: o, data: d, loading: false, error: '' };
     } catch (e) {
-      if (preview?.obj.key === o.key)
-        preview = { obj: o, data: null, loading: false, error: awsLoadText(e) };
+      if (ac.signal.aborted || isAbortError(e)) return;
+      if (preview?.scope === sc && preview?.obj.key === o.key)
+        preview = { scope: sc, bucket: bkt, obj: o, data: null, loading: false, error: awsLoadText(e) };
+    } finally {
+      if (previewCtrl === ac) previewCtrl = null;
     }
   }
 
@@ -313,7 +355,7 @@
   }
 
   let destroyed = false;
-  onDestroy(() => { destroyed = true; dl?.ctrl.abort(); searchCtrl?.abort(); });
+  onDestroy(() => { destroyed = true; dl?.ctrl.abort(); searchCtrl?.abort(); previewCtrl?.abort(); });
 
   async function downloadToDir(o: S3Object, dir: string): Promise<void> {
     pickDirFor = null;
@@ -438,7 +480,10 @@
   }
 
   async function deleteObject(o: S3Object): Promise<void> {
-    const where = `s3://${bucket}/${o.key}`;
+    const acctId = account.id;
+    const bkt = bucket;
+    const sc = scopeKey;
+    const where = `s3://${bkt}/${o.key}`;
     // Prod asks the user to type the object key (and the server re-checks it).
     const ok = await confirmProd({
       env: account.environment,
@@ -452,10 +497,12 @@
     if (!ok) return;
     const confirm: string | undefined = isProd ? o.key : undefined;
     try {
-      await awsApi.s3Delete(account.id, bucket, o.key, confirm);
-      if (preview?.obj.key === o.key) preview = null;
-      objects = objects.filter((x) => x.key !== o.key);
-      if (search) search = { ...search, objects: search.objects.filter((x) => x.key !== o.key) };
+      await awsApi.s3Delete(acctId, bkt, o.key, confirm);
+      if (scopeKey === sc) {
+        if (preview?.obj.key === o.key) preview = null;
+        objects = objects.filter((x) => x.key !== o.key);
+        if (search) search = { ...search, objects: search.objects.filter((x) => x.key !== o.key) };
+      }
       toasts.success('Deleted', where);
     } catch (e) {
       toasts.error('Couldn’t delete', writeError(e, 'delete'));
@@ -475,7 +522,11 @@
       toasts.warn('Can’t upload', uploadBlocked);
       return;
     }
-    const dest = `s3://${bucket}/${prefix}`;
+    const acctId = account.id;
+    const bkt = bucket;
+    const pfx = prefix;
+    const sc = scopeKey;
+    const dest = `s3://${bkt}/${pfx}`;
     const what = files.length === 1 ? files[0].name : `${files.length} files`;
     if (isProd) {
       const ok = await confirmProd({
@@ -490,9 +541,9 @@
     try {
       for (const [i, f] of files.entries()) {
         uploading = { done: i, total: files.length, name: f.name };
-        const key = prefix + f.name;
+        const key = pfx + f.name;
         try {
-          await awsS3Upload(account.id, bucket, key, f);
+          await awsS3Upload(acctId, bkt, key, f);
           okCount++;
         } catch (e) {
           if (e instanceof ApiError && e.status === 409) {
@@ -500,13 +551,13 @@
               env: account.environment,
               verb: 'Replace',
               title: isProd ? 'Replace existing object on production?' : 'Replace existing object?',
-              where: `s3://${bucket}/${key} · ${account.name}`,
+              where: `s3://${bkt}/${key} · ${account.name}`,
               what: `Already exists — replace it with the file you picked (${fmtBytes(f.size)}).`,
               danger: true,
             });
             if (!replace) continue;
             try {
-              await awsS3Upload(account.id, bucket, key, f, { overwrite: true });
+              await awsS3Upload(acctId, bkt, key, f, { overwrite: true });
               okCount++;
             } catch (e2) {
               toasts.error(`Couldn’t upload ${f.name}`, writeError(e2, 'upload'));
@@ -523,7 +574,7 @@
     }
     if (okCount) {
       toasts.success(okCount === 1 ? 'Uploaded' : `Uploaded ${okCount} files`, dest);
-      void refreshObjects();
+      if (scopeKey === sc) void refreshObjects();
     }
   }
 
@@ -710,7 +761,7 @@
           <thead><tr><th>Name</th><th class="num">Size</th><th class="hide-sm">Modified</th><th class="hide-sm">Class</th><th class="act"></th></tr></thead>
           <tbody>
             {#if win.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="5" style="height:{win.top}px"></td></tr>{/if}
-            {#each rowsWindow as r (r.key)}
+            {#each rowsWindow as r (`${scopeKey}/${r.key}`)}
               <tr use:rowMenuKeys
                 class="trow"
                 class:sel={selKey === r.key}
@@ -804,190 +855,38 @@
 {/snippet}
 
 <style>
-  .load-note {
-    margin: 0 0 10px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .pad {
-    padding: 12px;
-  }
-  .tbl-wrap {
-    flex: 1;
-    min-height: 0;
-    min-width: 0;
-    overflow: auto;
-  }
-  .tbl {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--fs-m);
-  }
-  .tbl th {
-    position: sticky;
-    top: 0;
-    z-index: 1;
-    background: var(--surface);
-    text-align: start;
-    font-weight: 600;
-    font-size: var(--fs-xs);
-    text-transform: uppercase;
-    letter-spacing: .06em;
-    color: var(--text-dim);
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
-    white-space: nowrap;
-  }
-  .tbl td {
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 420px;
-  }
-  .tbl .num {
-    text-align: end;
-  }
-  .tbl .act {
-    width: 60px;
-    text-align: end;
-  }
-  .trow {
-    cursor: pointer;
-  }
-  .tbl .tw-spacer td {
-    padding: 0;
-    border: 0;
-  }
-  .trow:hover,
-  .trow:focus-visible {
-    background: var(--hover);
-    outline: none;
-  }
-  .trow.sel {
-    background: var(--accent-soft);
-  }
-  .name :global(svg) {
-    vertical-align: -2px;
-    margin-inline-end: 6px;
-  }
-  .dim {
-    color: var(--text-dim);
-  }
-  .crumbs {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    flex-wrap: wrap;
-    font-size: var(--fs-m);
-  }
-  .crumb {
-    border: 0;
-    background: transparent;
-    color: var(--accent-text);
-    cursor: pointer;
-    padding: 2px 4px;
-    border-radius: var(--radius-s);
-    font: inherit;
-    font-size: var(--fs-m);
-    display: inline-flex;
-    align-items: center;
-  }
-  .crumb:hover {
-    background: var(--hover);
-  }
-  .crumb.cur {
-    color: var(--text);
-    font-weight: 600;
-    cursor: default;
-  }
-  .sep {
-    color: var(--text-dim);
-  }
+  .load-note { margin: 0 0 10px; font-size: var(--fs-s); color: var(--text-dim); }
+  .pad { padding: 12px; }
+  .tbl-wrap { flex: 1; min-height: 0; min-width: 0; overflow: auto; }
+  .tbl { width: 100%; border-collapse: collapse; font-size: var(--fs-m); }
+  .tbl th { position: sticky; top: 0; z-index: 1; background: var(--surface); text-align: start; font-weight: 600; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .06em; color: var(--text-dim); padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  .tbl td { padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 420px; }
+  .tbl .num { text-align: end; }
+  .tbl .act { width: 60px; text-align: end; }
+  .trow { cursor: pointer; }
+  .tbl .tw-spacer td { padding: 0; border: 0; }
+  .trow:hover, .trow:focus-visible { background: var(--hover); outline: none; }
+  .trow.sel { background: var(--accent-soft); }
+  .name :global(svg) { vertical-align: -2px; margin-inline-end: 6px; }
+  .dim { color: var(--text-dim); }
+  .crumbs { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; font-size: var(--fs-m); }
+  .crumb { border: 0; background: transparent; color: var(--accent-text); cursor: pointer; padding: 2px 4px; border-radius: var(--radius-s); font: inherit; font-size: var(--fs-m); display: inline-flex; align-items: center; }
+  .crumb:hover { background: var(--hover); }
+  .crumb.cur { color: var(--text); font-weight: 600; cursor: default; }
+  .sep { color: var(--text-dim); }
   /* The listing | the preview (Detail pane), one row. */
-  .split {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-  }
-  .split > .tbl-wrap {
-    flex: 1;
-    min-width: 0;
-  }
-  .pv-head {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding: 10px 16px 4px;
-    font-size: var(--fs-m);
-  }
-  .pv-head strong {
-    word-break: break-all;
-  }
-  .pv-wrap {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 4px 16px 12px;
-  }
-  .split {
-    position: relative;
-  }
-  .split.drag-over .tbl-wrap {
-    outline: 2px dashed var(--accent-text);
-    outline-offset: -4px;
-  }
-  .s3-drop {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    pointer-events: none;
-    background: var(--accent-faint);
-    color: var(--accent-text);
-    font-size: var(--fs-m);
-    font-weight: 600;
-  }
-  .s3-file {
-    display: none;
-  }
-  .s3-acts {
-    display: inline-flex;
-    gap: 4px;
-  }
-  .s3-search-row {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
-    font-size: var(--fs-s);
-  }
-  .s3-search-empty {
-    padding: 24px 16px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 8px;
-    text-align: center;
-    font-size: var(--fs-m);
-  }
-  .s3-search-actions {
-    display: flex;
-    gap: 8px;
-  }
-  .more-row {
-    display: flex;
-    justify-content: center;
-    padding: 10px;
-  }
-  @media (max-width: 640px) {
-    .hide-sm {
-      display: none;
-    }
-  }
+  .split { flex: 1; min-height: 0; display: flex; position: relative; }
+  .split > .tbl-wrap { flex: 1; min-width: 0; }
+  .pv-head { display: flex; flex-direction: column; gap: 4px; padding: 10px 16px 4px; font-size: var(--fs-m); }
+  .pv-head strong { word-break: break-all; }
+  .pv-wrap { display: flex; flex-direction: column; gap: 8px; padding: 4px 16px 12px; }
+  .split.drag-over .tbl-wrap { outline: 2px dashed var(--accent-text); outline-offset: -4px; }
+  .s3-drop { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px; pointer-events: none; background: var(--accent-faint); color: var(--accent-text); font-size: var(--fs-m); font-weight: 600; }
+  .s3-file { display: none; }
+  .s3-acts { display: inline-flex; gap: 4px; }
+  .s3-search-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); font-size: var(--fs-s); }
+  .s3-search-empty { padding: 24px 16px; display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; font-size: var(--fs-m); }
+  .s3-search-actions { display: flex; gap: 8px; }
+  .more-row { display: flex; justify-content: center; padding: 10px; }
+  @media (max-width: 640px) { .hide-sm { display: none; } }
 </style>

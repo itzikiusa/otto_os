@@ -222,8 +222,25 @@ pub fn dirs_home() -> PathBuf {
 }
 
 pub fn list(provider: &str, cwd: &Path, home: &Path, codex_home: &Path) -> Vec<SlashCommand> {
+    list_shared(provider, cwd, home, codex_home)
+        .as_ref()
+        .clone()
+}
+
+pub fn list_shared(
+    provider: &str,
+    cwd: &Path,
+    home: &Path,
+    codex_home: &Path,
+) -> std::sync::Arc<Vec<SlashCommand>> {
+    use std::sync::Arc;
     type CacheKey = (String, PathBuf, PathBuf, PathBuf);
-    type CacheVal = (std::time::Instant, Vec<SlashCommand>);
+    // (created_at, last_used_at, shared commands)
+    type CacheVal = (
+        std::time::Instant,
+        std::time::Instant,
+        Arc<Vec<SlashCommand>>,
+    );
     static CACHE: std::sync::OnceLock<dashmap::DashMap<CacheKey, CacheVal>> =
         std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(dashmap::DashMap::new);
@@ -233,9 +250,11 @@ pub fn list(provider: &str, cwd: &Path, home: &Path, codex_home: &Path) -> Vec<S
         home.to_path_buf(),
         codex_home.to_path_buf(),
     );
-    if let Some(hit) = cache.get(&key) {
+    let now = std::time::Instant::now();
+    if let Some(mut hit) = cache.get_mut(&key) {
         if hit.0.elapsed() < SLASH_CACHE_TTL {
-            return hit.1.clone();
+            hit.1 = now;
+            return Arc::clone(&hit.2);
         }
     }
     let mut custom: BTreeMap<String, SlashCommand> = BTreeMap::new();
@@ -268,11 +287,22 @@ pub fn list(provider: &str, cwd: &Path, home: &Path, codex_home: &Path) -> Vec<S
         })
         .collect();
     out.extend(custom.into_values());
+    let shared = Arc::new(out);
     if cache.len() >= SLASH_CACHE_CAP && !cache.contains_key(&key) {
-        cache.clear();
+        // Evict expired entries first, then LRU entry instead of clearing all.
+        cache.retain(|_, v| v.0.elapsed() < SLASH_CACHE_TTL);
+        if cache.len() >= SLASH_CACHE_CAP {
+            let lru_key = cache
+                .iter()
+                .min_by_key(|e| e.value().1)
+                .map(|e| e.key().clone());
+            if let Some(k) = lru_key {
+                cache.remove(&k);
+            }
+        }
     }
-    cache.insert(key, (std::time::Instant::now(), out.clone()));
-    out
+    cache.insert(key, (now, now, Arc::clone(&shared)));
+    shared
 }
 
 #[cfg(test)]

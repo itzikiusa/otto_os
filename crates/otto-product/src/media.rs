@@ -363,18 +363,48 @@ pub async fn list_attachments(
 }
 
 /// `GET /product/attachments/{aid}` — Viewer. Serves the bytes with the stored
-/// content-type, `Content-Disposition: inline`, and `X-Content-Type-Options:
-/// nosniff`. Canonicalizes the resolved path and asserts containment under the
-/// attachments root before reading (defense in depth — paths are daemon-managed).
+/// content-type, `Content-Disposition: inline`, `ETag` + `Cache-Control`, and
+/// `X-Content-Type-Options: nosniff`. Canonicalizes the resolved path and
+/// asserts containment under the attachments root before reading (defense in
+/// depth — paths are daemon-managed).
 pub async fn serve_attachment(
     AxPath(aid): AxPath<Id>,
     State(ctx): State<Arc<dyn ProductStudioHost>>,
     CurrentUser(user): CurrentUser,
+    headers: axum::http::HeaderMap,
 ) -> ApiResult<Response> {
     let att = load_attachment(&ctx, &aid).await?;
     ctx.roles()
         .check(&user, &att.workspace_id, WorkspaceRole::Viewer)
         .await?;
+
+    let etag = match att.sha256.as_deref().filter(|s| !s.is_empty()) {
+        Some(sha) => format!("\"{sha}\""),
+        None => format!(
+            "\"att-{}-{}-{}\"",
+            att.id,
+            att.updated_at.timestamp_micros(),
+            att.size_bytes
+        ),
+    };
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',').any(|t| {
+                let s = t.trim().strip_prefix("W/").unwrap_or(t.trim());
+                s == "*" || s == etag
+            })
+        })
+    {
+        let resp = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, &etag)
+            .header(header::CACHE_CONTROL, "private, no-cache")
+            .body(Body::empty())
+            .map_err(|e| ApiError(Error::Internal(format!("build 304 response: {e}"))))?;
+        return Ok(resp);
+    }
 
     let root = ctx.data_dir().join(ATTACH_ROOT);
     // Confine the stored path's join under the data dir (rust/path-injection)…
@@ -402,6 +432,8 @@ pub async fn serve_attachment(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, att.mime.as_str())
         .header(header::CONTENT_DISPOSITION, disposition)
+        .header(header::ETAG, &etag)
+        .header(header::CACHE_CONTROL, "private, no-cache")
         .header("x-content-type-options", "nosniff");
     // An uploaded HTML/SVG (or any active type) rendered inline from the
     // daemon origin could script the API with the viewer's cookie (S4-22):
@@ -586,12 +618,20 @@ pub async fn publish_content(
         let _ = tokio::fs::remove_file(&full).await;
         return Err(Error::Internal(format!("stage attachment: {e}")));
     }
+    let sha = if bytes.len() > DECODE_OFF_RUNTIME_ABOVE {
+        let owned = bytes.to_vec();
+        tokio::task::spawn_blocking(move || otto_core::text::bytes_sha256(&owned))
+            .await
+            .map_err(|e| Error::Internal(format!("attachment sha256 worker: {e}")))?
+    } else {
+        otto_core::text::bytes_sha256(bytes)
+    };
     let result = repo
         .publish_content(
             previous,
             &relative,
             bytes.len() as i64,
-            &otto_core::text::bytes_sha256(bytes),
+            &sha,
             conditional,
             meta_json,
         )

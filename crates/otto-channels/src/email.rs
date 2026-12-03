@@ -21,15 +21,37 @@
 //! probe in lettre; the self-send is the cleanest reliable validation and lands
 //! in the owner's own inbox.)
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use lettre::message::header::ContentType;
 use lettre::message::{Attachment, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::PoolConfig;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use otto_core::{Error, Result};
 
 /// Gmail SMTP submission host. Port 587 + STARTTLS is selected by
 /// [`AsyncSmtpTransport::starttls_relay`].
 const GMAIL_SMTP_HOST: &str = "smtp.gmail.com";
+/// Hard per-send timeout for SMTP connect/STARTTLS/AUTH/DATA.
+const SMTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Keep pooled SMTP transports cached for 10 minutes per credential hash so
+/// back-to-back OTPs / report emails reuse TLS connections instead of re-handshaking.
+const TRANSPORT_CACHE_TTL: Duration = Duration::from_secs(600);
+const TRANSPORT_CACHE_CAP: usize = 8;
+
+type TransportCache = Mutex<HashMap<String, (Instant, AsyncSmtpTransport<Tokio1Executor>)>>;
+
+fn transport_cache() -> &'static TransportCache {
+    static C: OnceLock<TransportCache> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+fn transport_key(from_address: &str, app_password: &str) -> String {
+    otto_core::text::content_sha256(&format!("{from_address}\0{app_password}"))
+}
 
 /// A configured Gmail sender. Holds the from-address and the app password in
 /// memory only for the lifetime of the call chain that built it; the password
@@ -50,14 +72,43 @@ impl GmailSender {
         }
     }
 
-    /// Build the async STARTTLS transport to `smtp.gmail.com:587` authenticated
-    /// with the configured address + app password.
+    /// Build or reuse a pooled async STARTTLS transport to `smtp.gmail.com:587`
+    /// authenticated with the configured address + app password and bounded by
+    /// [`SMTP_TIMEOUT`].
     fn transport(&self) -> Result<AsyncSmtpTransport<Tokio1Executor>> {
+        let key = transport_key(&self.from_address, &self.app_password);
+        if let Ok(mut cache) = transport_cache().lock() {
+            if let Some((at, mailer)) = cache.get_mut(&key) {
+                if at.elapsed() < TRANSPORT_CACHE_TTL {
+                    *at = Instant::now();
+                    return Ok(mailer.clone());
+                }
+            }
+        }
         let creds = Credentials::new(self.from_address.clone(), self.app_password.clone());
         let mailer = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(GMAIL_SMTP_HOST)
             .map_err(|e| Error::Upstream(format!("gmail smtp transport: {e}")))?
             .credentials(creds)
+            .timeout(Some(SMTP_TIMEOUT))
+            .pool_config(
+                PoolConfig::new()
+                    .max_size(4)
+                    .idle_timeout(Duration::from_secs(60)),
+            )
             .build();
+        if let Ok(mut cache) = transport_cache().lock() {
+            cache.retain(|_, (at, _)| at.elapsed() < TRANSPORT_CACHE_TTL);
+            if cache.len() >= TRANSPORT_CACHE_CAP {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(key, (Instant::now(), mailer.clone()));
+        }
         Ok(mailer)
     }
 
@@ -117,9 +168,9 @@ impl GmailSender {
     pub async fn send(&self, to: &str, subject: &str, body: &str) -> Result<()> {
         let message = self.build(to, subject, body)?;
         let mailer = self.transport()?;
-        mailer
-            .send(message)
+        tokio::time::timeout(SMTP_TIMEOUT, mailer.send(message))
             .await
+            .map_err(|_| Error::Upstream("gmail send timed out after 30s".into()))?
             .map_err(|e| Error::Upstream(format!("gmail send: {e}")))?;
         Ok(())
     }
@@ -136,9 +187,9 @@ impl GmailSender {
     ) -> Result<()> {
         let message = self.build_with_attachment(to, subject, body, filename, bytes)?;
         let mailer = self.transport()?;
-        mailer
-            .send(message)
+        tokio::time::timeout(SMTP_TIMEOUT, mailer.send(message))
             .await
+            .map_err(|_| Error::Upstream("gmail send (attachment) timed out after 30s".into()))?
             .map_err(|e| Error::Upstream(format!("gmail send (attachment): {e}")))?;
         Ok(())
     }

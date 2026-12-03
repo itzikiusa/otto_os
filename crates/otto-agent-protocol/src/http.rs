@@ -429,17 +429,21 @@ async fn list_all(
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<RuntimeSession>>> {
     let owner = (!user.is_root).then_some(&user.id);
-    let rows = ctx.agent_runtime().list_all(owner).await?;
     if user.is_root {
-        return Ok(Json(rows));
+        return Ok(Json(ctx.agent_runtime().list_all(owner).await?));
     }
     if let Some(allowed) = ctx.agent_runtime().viewable_workspace_ids(&user.id).await {
-        let out = rows
-            .into_iter()
-            .filter(|s| allowed.contains(&s.workspace_id))
-            .collect();
-        return Ok(Json(out));
+        if allowed.is_empty() {
+            return Ok(Json(Vec::new()));
+        }
+        let ids: Vec<Id> = allowed.into_iter().collect();
+        return Ok(Json(
+            ctx.agent_runtime()
+                .list_all_in_workspaces(owner, &ids)
+                .await?,
+        ));
     }
+    let rows = ctx.agent_runtime().list_all(owner).await?;
     let mut viewable = std::collections::HashMap::<Id, bool>::new();
     let mut out = Vec::with_capacity(rows.len());
     for s in rows {
@@ -543,7 +547,7 @@ async fn prompt(
     authorized(&ctx, &user, &id).await?;
     ctx.agent_runtime().person_prompted(&id).await;
     // Runs to its end even if the client goes away mid-handshake.
-    let r = ctx.agent_runtime().prompt_to_end(&id, &req).await?;
+    let r = ctx.agent_runtime().prompt_owned_to_end(&id, req).await?;
     Ok((StatusCode::ACCEPTED, Json(r)))
 }
 

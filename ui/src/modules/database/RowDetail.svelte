@@ -38,19 +38,30 @@
 
   let fieldFilter = $state('');
   let hideNulls = $state(false);
-  const fields = $derived.by(() => {
-    const q = fieldFilter.trim().toLowerCase();
-    return result.columns
-      .map((c, ci) => ({ c, ci }))
-      .filter(({ c, ci }) => {
-        if (hideNulls && row && (row[ci] === null || row[ci] === undefined)) return false;
-        return !q || c.name.toLowerCase().includes(q);
-      });
-  });
-  function text(v: unknown): string {
+  function formatVal(v: unknown): string {
     if (v === null || v === undefined) return '';
     return isComplex(v) ? prettyJson(v) : cellStr(v);
   }
+  const fields = $derived.by(() => {
+    const q = fieldFilter.trim().toLowerCase();
+    const out: { c: QueryResult['columns'][number]; ci: number; v: unknown; kind: ReturnType<typeof columnKind>; complex: boolean; formatted: string }[] = [];
+    for (let ci = 0; ci < result.columns.length; ci++) {
+      const c = result.columns[ci];
+      const v = row ? row[ci] : undefined;
+      if (hideNulls && row && (v === null || v === undefined)) continue;
+      if (q && !c.name.toLowerCase().includes(q)) continue;
+      const complex = v !== null && v !== undefined && isComplex(v);
+      out.push({
+        c,
+        ci,
+        v,
+        kind: columnKind(c.type_hint, [v]),
+        complex,
+        formatted: formatVal(v),
+      });
+    }
+    return out;
+  });
   function copyRowJson(): void {
     if (!row) return;
     const obj: Record<string, unknown> = {};
@@ -128,9 +139,7 @@
       <p class="rd-empty">Click a row in the grid to see all of its fields here.</p>
     {:else}
       <dl class="rd-fields">
-        {#each fields as { c, ci } (ci)}
-          {@const v = row[ci]}
-          {@const kind = columnKind(c.type_hint, [v])}
+        {#each fields as { c, ci, v, kind, complex, formatted } (ci)}
           <div class="rd-field">
             <dt>
               <span class="rd-name mono" title={c.name}>{c.name}</span>
@@ -158,10 +167,10 @@
             <dd class="mono" class:num={kind === 'num'}>
               {#if v === null || v === undefined}
                 <span class="rd-null">NULL</span>
-              {:else if isComplex(v)}
-                <pre class="rd-json">{text(v)}</pre>
+              {:else if complex}
+                <pre class="rd-json">{formatted}</pre>
               {:else}
-                {text(v)}
+                {formatted}
               {/if}
             </dd>
           </div>

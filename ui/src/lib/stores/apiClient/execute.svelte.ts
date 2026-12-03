@@ -6,6 +6,7 @@
 // still in front, and a newer send or a closed tab makes it stale.
 
 import { api, isAbortError, newHostConfirmHost } from '../../api/client';
+import { appLive } from '../../live';
 import { toasts } from '../../toast.svelte';
 import { loadErrorText, providerErrorText } from '../../loadError';
 import { mergeVariableWrites, type PreRequestReq } from '../../api/scripts';
@@ -21,15 +22,20 @@ export type ExecuteHost = Pick<
   | 'activeEnv'
   | 'base'
   | 'draft'
+  | 'ensureRequest'
   | 'environments'
   | 'loadHistory'
   | 'openRequest'
   | 'tabSet'
   | 'workspaceOwner'
   | 'wsId'
->;
+> & {
+  /** True when the daemon WS has already delivered live history updates. */
+  isHistoryWsLive?: () => boolean;
+};
 
 export class ApiExecute {
+  private replayIssueCache = new WeakMap<ApiDraft, string | null>();
   constructor(private readonly host: ExecuteHost) {}
 
   /** Runtime/session variables (set by scripts or by hand) sent as overrides. */
@@ -55,25 +61,46 @@ export class ApiExecute {
     delete next[key];
     this.runtimeVars = next;
   }
-  /** Explain why a history snapshot cannot be sent as a complete request. */
+  /** Explain why a history snapshot cannot be sent as a complete request.
+   *  Memoized per draft reference so repeated template reads stay O(1). */
   replayIssue(draft: ApiDraft = this.host.draft): string | null {
+    if (draft && typeof draft === 'object' && this.replayIssueCache.has(draft)) {
+      return this.replayIssueCache.get(draft)!;
+    }
+    let issue: string | null = null;
     const replay = draft.historyReplay;
-    if (replay && (replay.body === undefined || replay.body === draft.body)) return replay.reason;
-    if (draft.body_mode === 'multipart') {
+    if (replay && (replay.body === undefined || replay.body === draft.body)) {
+      issue = replay.reason;
+    } else if (draft.body_mode === 'multipart') {
       try {
         const rows = JSON.parse(draft.body);
         if (Array.isArray(rows) && rows.some(r => r.type === 'file' && (r.missing_content || (r.size !== undefined && !r.value)))) {
-          return 'History does not retain uploaded files. Reselect each missing file before sending or saving.';
+          issue = 'History does not retain uploaded files. Reselect each missing file before sending or saving.';
         }
       } catch { /* Request validation reports malformed input. */ }
     }
-    return null;
+    if (draft && typeof draft === 'object') this.replayIssueCache.set(draft, issue);
+    return issue;
   }
 
   /** Load today's saved request explicitly, never label it as the historical send. */
   async openHistorySavedRequest(): Promise<void> {
-    const id = this.host.draft.historyReplay?.requestId;
-    if (id) await this.host.openRequest(id);
+    const draft = this.host.draft;
+    const id = draft.historyReplay?.requestId;
+    if (!id) return;
+    if (draft.requestId === id) {
+      const tabId = draft.tabId;
+      const wid = this.host.wsId();
+      const full = await this.host.ensureRequest(id);
+      if (!full || this.host.wsId() !== wid) return;
+      const idx = this.host.tabSet.tabs.findIndex((t) => t.tabId === tabId);
+      if (idx >= 0) {
+        this.host.tabSet.tabs[idx] = { ...this.host.tabSet.tabs[idx], body: full.body, historyReplay: undefined };
+        this.host.tabSet.persist();
+      }
+      return;
+    }
+    await this.host.openRequest(id);
   }
 
   /** gRPC shares HTTP's per-tab cancellation and replacement ownership. */
@@ -152,7 +179,7 @@ export class ApiExecute {
       // Bad variables JSON fails the send here, inline, before any script runs.
       const gqlVariables = draft.body_mode === 'graphql' ? parseGraphqlVariables(draft.graphql_variables) : null;
       if (draft.pre_request_script?.trim()) {
-        const pre = await runScript({ kind:'pre', code:draft.pre_request_script, request:reqCtx, vars:scriptVars }, signal);
+        const pre = await runScript({ kind:'pre', code:draft.pre_request_script, request:reqCtx, vars:scriptVars }, signal, undefined, { reuse: true });
         checkCurrent();
         logs.push(...pre.run.logs.map(l => `[pre] ${l}`));
         if (pre.run.error) throw new Error(`Pre-request script failed: ${pre.run.error}`);
@@ -197,17 +224,31 @@ export class ApiExecute {
       }
       checkCurrent();
       if (ownsView()) this.host.tabSet.patchSlot(tabId, { resp, error: null });
-      void this.host.loadHistory();
+      // Skip redundant history fetch ONLY while the live WS is actively connected
+      // and delivering `api_history_appended` updates (reconciled on reconnect).
+      if (!(appLive.connected() && this.host.isHistoryWsLive?.())) void this.host.loadHistory();
       if (draft.post_response_script?.trim()) {
         const headers: Record<string, string> = {};
         for (const h of resp.headers) headers[h.key.toLowerCase()] = h.value;
-        const post = await runScript({kind:'post', code:draft.post_response_script,
-          response:{code:resp.status,status:resp.status_text,responseTime:resp.duration_ms,headers,bodyText:resp.body}, vars:scriptVars}, signal);
-        checkCurrent();
-        logs.push(...post.run.logs.map(l => `[test] ${l}`));
-        if (ownsView()) this.host.tabSet.patchSlot(tabId, { tests: post.run.tests });
-        if (post.run.error) logs.push(`[test] error: ${post.run.error}`);
-        else this.runtimeScopes = {...this.runtimeScopes, [wid]: mergeVariableWrites(this.runtimeScopes[wid] ?? {}, post.run.writes ?? {})};
+        try {
+          const post = await runScript({kind:'post', code:draft.post_response_script,
+            response:{code:resp.status,status:resp.status_text,responseTime:resp.duration_ms,headers,bodyText:resp.body}, vars:scriptVars}, signal, undefined, { reuse: true });
+          checkCurrent();
+          logs.push(...post.run.logs.map(l => `[test] ${l}`));
+          if (ownsView()) this.host.tabSet.patchSlot(tabId, { tests: post.run.tests });
+          if (post.run.error) logs.push(`[test] error: ${post.run.error}`);
+          else this.runtimeScopes = {...this.runtimeScopes, [wid]: mergeVariableWrites(this.runtimeScopes[wid] ?? {}, post.run.writes ?? {})};
+        } catch (postErr) {
+          if (isAbortError(postErr) || !ownsExecution()) throw postErr;
+          // Preserve the already-received HTTP response when post-response script throws (UX #75).
+          const msg = providerErrorText(postErr);
+          logs.push(`[test] error: ${msg}`);
+          if (ownsView()) {
+            this.host.tabSet.patchSlot(tabId, {
+              tests: [{ name: 'Post-response script', passed: false, error: msg }],
+            });
+          }
+        }
       }
       if (ownsView()) this.host.tabSet.patchSlot(tabId, { logs });
       return resp;
@@ -256,15 +297,57 @@ export class ApiExecute {
     const q = `query{__schema{queryType{name}mutationType{name}types{name kind fields{name}}}}`;
     this.graphqlIntrospecting = true;
     try {
+      // Forward the draft's live headers, query params, runtime vars, settings,
+      // and SSH tunnel so authenticated / private GraphQL endpoints introspect (UX #73).
+      const headers = liveKv(draft.headers);
+      if (!headers.some((h) => h.key.toLowerCase() === 'content-type')) {
+        headers.push({ key: 'Content-Type', value: 'application/json', enabled: true });
+      }
+      const settings = draft.settings;
+      const runtimeVars = this.runtimeVars;
       const resp = await api.long.post<ApiResponse>(`${base}/execute`, {
         method: 'POST', url: draft.url,
-        headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
-        query: [], body_mode: 'json', body: JSON.stringify({ query: q }),
+        headers,
+        query: liveKv(draft.query),
+        body_mode: 'json', body: JSON.stringify({ query: q }),
         auth: draft.auth, environment_id: environmentId,
+        timeout_ms: settings?.timeout_ms ?? null,
+        follow_redirects: settings?.follow_redirects ?? true,
+        verify_ssl: settings?.verify_ssl ?? true,
+        vars: Object.keys(runtimeVars).length ? runtimeVars : undefined,
+        ssh_connection_id: draft.ssh_connection_id ?? null,
       });
       if (!current()) return;
-      const data = JSON.parse(resp.body) as { data?: { __schema?: { types?: { name: string; kind: string; fields?: { name: string }[] }[] } } };
-      const types = (data.data?.__schema?.types ?? [])
+      let data: {
+        data?: { __schema?: { types?: { name: string; kind: string; fields?: { name: string }[] }[] } | null } | null;
+        errors?: { message?: string }[];
+      };
+      try {
+        data = JSON.parse(resp.body);
+      } catch {
+        toasts.error(
+          'Couldn’t introspect the schema',
+          resp.status >= 400
+            ? `HTTP ${resp.status}${resp.status_text ? ` ${resp.status_text}` : ''}`
+            : 'The server didn’t return valid JSON.',
+        );
+        return;
+      }
+      const gqlErrors = Array.isArray(data?.errors) ? data.errors : [];
+      if (gqlErrors.length > 0) {
+        const msg = gqlErrors.map((err) => err?.message).filter(Boolean).join('; ') || 'GraphQL returned an error.';
+        toasts.error('Couldn’t introspect the schema', msg);
+        return;
+      }
+      const schemaTypes = data?.data?.__schema?.types;
+      if (resp.status >= 400 || !Array.isArray(schemaTypes)) {
+        const detail = resp.status >= 400
+          ? `HTTP ${resp.status}${resp.status_text ? ` ${resp.status_text}` : ''}`
+          : 'The response didn’t include a GraphQL __schema.';
+        toasts.error('Couldn’t introspect the schema', detail);
+        return;
+      }
+      const types = schemaTypes
         .filter((t) => !t.name.startsWith('__') && (t.kind === 'OBJECT' || t.kind === 'INPUT_OBJECT' || t.kind === 'ENUM' || t.kind === 'INTERFACE'))
         .map((t) => ({ name: t.name, kind: t.kind, fields: (t.fields ?? []).map((f) => f.name) }));
       this.graphqlLoaded = {wid: this.host.wsId(), tabId: draft.tabId, url: draft.url, auth: draft.auth, environmentId, types};

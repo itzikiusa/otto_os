@@ -127,18 +127,17 @@ fn path_key(path: Option<&str>) -> &str {
     normalize_finding_path(path.unwrap_or(""))
 }
 
-/// How well a finding's text matches a comment on the same anchor: the
-/// summarizer promotes each comment with its body (and a title taken from
-/// it), so the finding created from THIS comment scores highest.
-fn affinity(c: &ReviewComment, f: &Finding) -> u8 {
-    let body = body_key(&c.body);
-    let title = normalize_anchor_text(&f.title);
-    if body == body_key(&f.body) {
+/// How well a pre-normalized finding's text matches a pre-normalized comment
+/// body on the same anchor: the summarizer promotes each comment with its body
+/// (and a title taken from it), so the finding created from THIS comment scores
+/// highest.
+fn affinity_norm(comment_body: &str, finding_body: &str, finding_title: &str) -> u8 {
+    if comment_body == finding_body {
         3
-    } else if !title.is_empty() && body.starts_with(&title) {
+    } else if !finding_title.is_empty() && comment_body.starts_with(finding_title) {
         2
     } else {
-        u8::from(!title.is_empty() && body.contains(&title))
+        u8::from(!finding_title.is_empty() && comment_body.contains(finding_title))
     }
 }
 
@@ -152,32 +151,56 @@ pub fn link_comments(
     findings: &[Finding],
     created: &HashMap<String, String>,
 ) -> HashMap<Id, Id> {
-    let mut out: HashMap<Id, Id> = HashMap::new();
-    let mut taken: HashSet<&str> = HashSet::new();
+    let mut out: HashMap<Id, Id> = HashMap::with_capacity(comments.len());
+    let mut taken: HashSet<&str> = HashSet::with_capacity(findings.len());
+    let comment_ids: HashSet<&str> = comments.iter().map(|c| c.id.as_str()).collect();
     for f in findings {
         if let Some(cid) = created.get(&f.id) {
-            if !out.contains_key(cid) && comments.iter().any(|c| &c.id == cid) {
+            if !out.contains_key(cid) && comment_ids.contains(cid.as_str()) {
                 out.insert(cid.clone(), f.id.clone());
                 taken.insert(&f.id);
             }
         }
     }
+    if out.len() == comments.len() {
+        return out;
+    }
+    // Group remaining findings by `(review_id, normalized_path, line)` and
+    // pre-normalize their title/body once instead of re-normalizing inside an
+    // O(C × F) loop.
+    struct NormFinding<'a> {
+        id: &'a str,
+        body: String,
+        title: String,
+    }
+    let mut by_anchor: HashMap<(&str, &str, Option<u32>), Vec<NormFinding<'_>>> = HashMap::new();
+    for f in findings {
+        if taken.contains(f.id.as_str()) {
+            continue;
+        }
+        let anchor = (f.review_id.as_str(), path_key(f.path.as_deref()), f.line);
+        by_anchor.entry(anchor).or_default().push(NormFinding {
+            id: f.id.as_str(),
+            body: body_key(&f.body),
+            title: normalize_anchor_text(&f.title),
+        });
+    }
     for c in comments {
         if out.contains_key(&c.id) {
             continue;
         }
-        let best = findings
+        let anchor = (c.review_id.as_str(), path_key(c.path.as_deref()), c.line);
+        let Some(bucket) = by_anchor.get(&anchor) else {
+            continue;
+        };
+        let c_body = body_key(&c.body);
+        let best = bucket
             .iter()
-            .filter(|f| {
-                !taken.contains(f.id.as_str())
-                    && f.review_id == c.review_id
-                    && path_key(f.path.as_deref()) == path_key(c.path.as_deref())
-                    && f.line == c.line
-            })
-            .max_by_key(|f| affinity(c, f));
+            .filter(|f| !taken.contains(f.id))
+            .max_by_key(|f| affinity_norm(&c_body, &f.body, &f.title));
         if let Some(f) = best {
-            taken.insert(&f.id);
-            out.insert(c.id.clone(), f.id.clone());
+            taken.insert(f.id);
+            out.insert(c.id.clone(), f.id.to_string());
         }
     }
     out
@@ -381,28 +404,47 @@ pub fn posted_copies(
     links: &HashMap<Id, Id>,
     posted: &[(ReviewComment, Option<Id>)],
 ) -> HashMap<Id, PostedCopy> {
-    let same_text = |a: &ReviewComment, b: &ReviewComment| {
-        let key = body_key(&a.body);
-        !key.is_empty()
-            && path_key(a.path.as_deref()) == path_key(b.path.as_deref())
-            && a.line == b.line
-            && key == body_key(&b.body)
-    };
+    // Pre-index posted comments by finding id and by `(path, line, body_key)`
+    // so matching is O(C + P) instead of O(C × P) with repeated normalization.
+    let mut by_finding: HashMap<&str, Vec<&ReviewComment>> = HashMap::new();
+    let mut by_anchor: HashMap<(&str, Option<u32>, String), Vec<&ReviewComment>> = HashMap::new();
+    for (p, pf) in posted {
+        if !p.posted {
+            continue;
+        }
+        if let Some(fid) = pf.as_deref() {
+            by_finding.entry(fid).or_default().push(p);
+        }
+        let key = body_key(&p.body);
+        if !key.is_empty() {
+            by_anchor
+                .entry((path_key(p.path.as_deref()), p.line, key))
+                .or_default()
+                .push(p);
+        }
+    }
     comments
         .iter()
         .filter(|c| !c.posted)
         .filter_map(|c| {
-            let fid = links.get(&c.id);
-            let (p, _) = posted.iter().find(|(p, pf)| {
-                p.posted
-                    && p.review_id != c.review_id
-                    && ((fid.is_some() && pf.as_ref() == fid) || same_text(c, p))
-            })?;
+            let hit = links
+                .get(&c.id)
+                .and_then(|fid| by_finding.get(fid.as_str()))
+                .and_then(|v| v.iter().copied().find(|p| p.review_id != c.review_id))
+                .or_else(|| {
+                    let key = body_key(&c.body);
+                    if key.is_empty() {
+                        return None;
+                    }
+                    by_anchor
+                        .get(&(path_key(c.path.as_deref()), c.line, key))
+                        .and_then(|v| v.iter().copied().find(|p| p.review_id != c.review_id))
+                })?;
             Some((
                 c.id.clone(),
                 PostedCopy {
-                    review_id: p.review_id.clone(),
-                    comment_id: p.id.clone(),
+                    review_id: hit.review_id.clone(),
+                    comment_id: hit.id.clone(),
                 },
             ))
         })
@@ -445,32 +487,35 @@ pub async fn triage(l: &Links<'_>, review: &Review) -> Result<ReviewTriage> {
     // A local review (PR #0) posts nowhere.
     let mut posted: Vec<(ReviewComment, Option<Id>)> = Vec::new();
     if review.pr_number != 0 {
-        for other in l
+        let others: Vec<Review> = l
             .reviews
             .list_for_pr(&review.repo_id, review.pr_number as i64)
             .await?
-        {
-            if other.id == review.id || !other.comments.iter().any(|c| c.posted) {
-                continue;
-            }
-            let (_, ol) = review_links(l.findings, l.events, &other).await?;
-            posted.extend(
-                other
-                    .comments
-                    .iter()
-                    .filter(|c| c.posted)
-                    .map(|c| (c.clone(), ol.get(&c.id).cloned())),
-            );
+            .into_iter()
+            .filter(|other| other.id != review.id && other.comments.iter().any(|c| c.posted))
+            .collect();
+        let other_links = futures_util::future::try_join_all(
+            others
+                .iter()
+                .map(|other| review_links(l.findings, l.events, other)),
+        )
+        .await?;
+        for (other, (_, ol)) in others.into_iter().zip(other_links) {
+            posted.extend(other.comments.into_iter().filter(|c| c.posted).map(|c| {
+                let fid = ol.get(&c.id).cloned();
+                (c, fid)
+            }));
         }
     }
     let copies = posted_copies(&review.comments, &links, &posted);
+    let seen_by_id: HashMap<&str, &Finding> = seen.iter().map(|f| (f.id.as_str(), f)).collect();
     let comments = review
         .comments
         .iter()
         .map(|c| {
             let finding = links
                 .get(&c.id)
-                .and_then(|id| seen.iter().find(|f| &f.id == id));
+                .and_then(|id| seen_by_id.get(id.as_str()).copied());
             CommentTriage {
                 comment_id: c.id.clone(),
                 finding_id: finding.map(|f| f.id.clone()),
@@ -480,10 +525,21 @@ pub async fn triage(l: &Links<'_>, review: &Review) -> Result<ReviewTriage> {
             }
         })
         .collect();
+    let prior_refs: Vec<_> = review
+        .scope_plan
+        .iter()
+        .flat_map(|s| &s.prior_findings)
+        .collect();
+    let prior_loaded = futures_util::future::join_all(
+        prior_refs
+            .iter()
+            .map(|p| l.findings.get_full(&p.finding_id)),
+    )
+    .await;
     let mut prior = Vec::new();
-    for p in review.scope_plan.iter().flat_map(|s| &s.prior_findings) {
+    for (p, res) in prior_refs.into_iter().zip(prior_loaded) {
         // A finding this run raised again is on the board already.
-        match l.findings.get_full(&p.finding_id).await {
+        match res {
             Ok(f) if f.review_id != review.id => prior.push(PriorFinding {
                 finding: f,
                 disposition: p.disposition.clone(),

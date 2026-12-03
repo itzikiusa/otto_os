@@ -30,6 +30,11 @@
   const ROW_HEIGHT = 28;
   const OVERSCAN = 8;
   const MAX_UNDO = 24;
+  const CSV_COLLATOR = new Intl.Collator(undefined, { numeric: false, sensitivity: 'variant' });
+
+  type GridUndoEntry =
+    | { kind: 'cell'; rowIdx: number; colIdx: number; prev: string; next: string }
+    | { kind: 'full'; prevContent: string; nextContent: string };
 
   let filterQuery = $state('');
   let stickyHeader = $state(true);
@@ -42,9 +47,20 @@
   let viewportHeight = $state(420);
   let rootEl = $state<HTMLDivElement | undefined>(undefined);
   let scrollerEl = $state<HTMLDivElement | undefined>(undefined);
+  let scrollRaf = 0;
 
-  let undoStack = $state<string[]>([]);
-  let redoStack = $state<string[]>([]);
+  let undoStack = $state<GridUndoEntry[]>([]);
+  let redoStack = $state<GridUndoEntry[]>([]);
+
+  function onCsvScroll(e: Event): void {
+    const el = e.currentTarget as HTMLDivElement;
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      scrollTop = el.scrollTop;
+    });
+  }
+  $effect(() => () => { if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; } });
 
   const delimiter = $derived<CsvDelimiter>(
     resolveCsvDelimiter(content.slice(0, 8192), path, idePreferences.current.csvDelimiter),
@@ -67,7 +83,7 @@
     parseCsvOrJsonlTable(content, { isJsonl, delimiter, firstRowHeader }),
   );
 
-  // Filtered + sorted row index mapping into `table.rows` (zero full-string copies).
+  // Filtered + sorted row index mapping into `table.rows` (Schwartzian transform + hoisted Collator).
   const visibleRowIndices = $derived.by((): number[] => {
     const { rows } = table;
     const q = filterQuery.trim().toLowerCase();
@@ -78,14 +94,18 @@
     if (sortCol !== null) {
       const col = sortCol;
       const mult = sortDir === 'asc' ? 1 : -1;
-      indices.sort((a, b) => {
-        const va = rows[a]?.[col] ?? '';
-        const vb = rows[b]?.[col] ?? '';
-        const na = Number(va);
-        const nb = Number(vb);
-        if (va !== '' && vb !== '' && Number.isFinite(na) && Number.isFinite(nb)) return (na - nb) * mult;
-        return va.localeCompare(vb) * mult;
+      const keyed = new Array<{ idx: number; str: string; num: number; isNum: boolean }>(indices.length);
+      for (let i = 0; i < indices.length; i++) {
+        const idx = indices[i];
+        const str = rows[idx]?.[col] ?? '';
+        const num = str !== '' ? Number(str) : NaN;
+        keyed[i] = { idx, str, num, isNum: str !== '' && Number.isFinite(num) };
+      }
+      keyed.sort((a, b) => {
+        if (a.isNum && b.isNum) return (a.num - b.num) * mult;
+        return CSV_COLLATOR.compare(a.str, b.str) * mult;
       });
+      for (let i = 0; i < keyed.length; i++) indices[i] = keyed[i].idx;
     }
     return indices;
   });
@@ -180,27 +200,45 @@
     return lines.length > 0 ? `${lines.join('\n')}\n` : '';
   }
 
+  function patchCellAndSerialize(rowIdx: number, colIdx: number, val: string): string {
+    const nextRows = table.rows.slice();
+    const rowCopy = [...(nextRows[rowIdx] ?? [])];
+    while (rowCopy.length <= colIdx) rowCopy.push('');
+    rowCopy[colIdx] = val;
+    nextRows[rowIdx] = rowCopy;
+    return serializeTable(table.headers, nextRows);
+  }
+
   function commitTableMutation(nextHeaders: string[], nextRows: string[][]): void {
     if (readOnly || !onchange) return;
-    undoStack = [...undoStack.slice(-(MAX_UNDO - 1)), content];
+    const nextContent = serializeTable(nextHeaders, nextRows);
+    undoStack = [...undoStack.slice(-(MAX_UNDO - 1)), { kind: 'full', prevContent: content, nextContent }];
     redoStack = [];
-    onchange(serializeTable(nextHeaders, nextRows));
+    onchange(nextContent);
   }
 
   function undoGrid(): void {
     if (readOnly || !onchange || undoStack.length === 0) return;
-    const prev = undoStack[undoStack.length - 1];
+    const entry = undoStack[undoStack.length - 1];
     undoStack = undoStack.slice(0, -1);
-    redoStack = [...redoStack.slice(-(MAX_UNDO - 1)), content];
-    onchange(prev);
+    redoStack = [...redoStack.slice(-(MAX_UNDO - 1)), entry];
+    if (entry.kind === 'cell') {
+      onchange(patchCellAndSerialize(entry.rowIdx, entry.colIdx, entry.prev));
+    } else {
+      onchange(entry.prevContent);
+    }
   }
 
   function redoGrid(): void {
     if (readOnly || !onchange || redoStack.length === 0) return;
-    const next = redoStack[redoStack.length - 1];
+    const entry = redoStack[redoStack.length - 1];
     redoStack = redoStack.slice(0, -1);
-    undoStack = [...undoStack.slice(-(MAX_UNDO - 1)), content];
-    onchange(next);
+    undoStack = [...undoStack.slice(-(MAX_UNDO - 1)), entry];
+    if (entry.kind === 'cell') {
+      onchange(patchCellAndSerialize(entry.rowIdx, entry.colIdx, entry.next));
+    } else {
+      onchange(entry.nextContent);
+    }
   }
 
   function toggleSort(colIdx: number): void {
@@ -226,14 +264,12 @@
     const ed = editingCell;
     if (!ed) return;
     editingCell = null;
+    if (readOnly || !onchange) return;
     const prevVal = table.rows[ed.rowIdx]?.[ed.colIdx] ?? '';
     if (ed.draft === prevVal) return;
-    const nextRows = table.rows.slice();
-    const rowCopy = [...(nextRows[ed.rowIdx] ?? [])];
-    while (rowCopy.length <= ed.colIdx) rowCopy.push('');
-    rowCopy[ed.colIdx] = ed.draft;
-    nextRows[ed.rowIdx] = rowCopy;
-    commitTableMutation(table.headers, nextRows);
+    undoStack = [...undoStack.slice(-(MAX_UNDO - 1)), { kind: 'cell', rowIdx: ed.rowIdx, colIdx: ed.colIdx, prev: prevVal, next: ed.draft }];
+    redoStack = [];
+    onchange(patchCellAndSerialize(ed.rowIdx, ed.colIdx, ed.draft));
   }
 
   function addRow(): void {
@@ -361,7 +397,7 @@
   <div
     class="csv-scroller"
     bind:this={scrollerEl}
-    onscroll={(e) => (scrollTop = (e.currentTarget as HTMLDivElement).scrollTop)}
+    onscroll={onCsvScroll}
   >
     {#if table.headers.length === 0}
       <EmptyState icon="grid" title="Empty table" body="Add rows or switch to Text view to paste data." />

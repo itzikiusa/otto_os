@@ -29,7 +29,10 @@
   const word = $derived((doc.name || 'Brand').replace(/\s*brand kit\s*$/i, '').trim().slice(0, 18) || 'Brand');
 
   // Object URLs of uploaded logo images, by artifact id.
+  // Use `id in urls` + `inFlight` set so an empty/failed entry never triggers duplicate fetches.
   let urls = $state<Record<string, string>>({});
+  const inFlight = new Set<string>();
+  let alive = true;
   const wanted = $derived(
     (doc.logos ?? []).map((l) => (l.asset ? parseOttoUri(l.asset)?.artifactId : null)).filter((x): x is string => !!x),
   );
@@ -37,19 +40,27 @@
     const ids = wanted;
     untrack(() => {
       for (const id of ids) {
-        if (urls[id]) continue;
-        urls[id] = '';
+        if (id in urls || inFlight.has(id)) continue;
+        inFlight.add(id);
         fetchContent(id, { asText: false })
           .then((c) => {
-            if (c.blobUrl) urls[id] = c.blobUrl;
+            if (!alive) {
+              if (c.blobUrl) URL.revokeObjectURL(c.blobUrl);
+              return;
+            }
+            urls[id] = c.blobUrl ?? '';
           })
           .catch(() => {
-            /* a missing / unreadable asset keeps the placeholder */
+            if (alive) urls[id] = '';
+          })
+          .finally(() => {
+            inFlight.delete(id);
           });
       }
     });
   });
   $effect(() => () => {
+    alive = false;
     for (const u of Object.values(urls)) if (u) URL.revokeObjectURL(u);
   });
 
@@ -98,7 +109,7 @@
   </div>
 
   <div class="logos" data-testid="brand-logos">
-    {#each doc.logos ?? [] as logo, i (i)}
+    {#each doc.logos ?? [] as logo, i (logo)}
       {@const aid = logo.asset ? parseOttoUri(logo.asset)?.artifactId : null}
       <figure class="ltile" class:mono={logo.kind === 'mono'}>
         <div class="lt-in" style:background={logo.kind === 'mono' ? undefined : pal.surface}>

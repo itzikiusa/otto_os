@@ -1,6 +1,6 @@
 //! Local filesystem SDK/LSP/DAP discovery helpers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::toolchains_catalog::{EcosystemKind, JAVA_DEBUG_JAR_NAME};
@@ -34,8 +34,9 @@ pub(super) fn collect_managed_bin_dirs(tc_root: &Path, out: &mut Vec<PathBuf>) {
     if let Ok(guard) = cache.lock() {
         if let Some((_, mt, at, dirs)) = guard.iter().find(|(p, _, _, _)| p == tc_root) {
             if *mt == root_mtime && at.elapsed() < MANAGED_BIN_DIRS_TTL {
+                let mut seen: HashSet<PathBuf> = out.iter().cloned().collect();
                 for d in dirs {
-                    if !out.contains(d) {
+                    if seen.insert(d.clone()) {
                         out.push(d.clone());
                     }
                 }
@@ -45,6 +46,7 @@ pub(super) fn collect_managed_bin_dirs(tc_root: &Path, out: &mut Vec<PathBuf>) {
     }
 
     let mut found = Vec::new();
+    let mut found_set: HashSet<PathBuf> = HashSet::new();
     for rel in [
         "java/lsp/bin",
         "java/current/bin",
@@ -77,7 +79,7 @@ pub(super) fn collect_managed_bin_dirs(tc_root: &Path, out: &mut Vec<PathBuf>) {
         "json/lsp/node_modules/.bin",
     ] {
         let c = tc_root.join(rel);
-        if c.is_dir() && !found.contains(&c) {
+        if c.is_dir() && found_set.insert(c.clone()) {
             found.push(c);
         }
     }
@@ -92,15 +94,15 @@ pub(super) fn collect_managed_bin_dirs(tc_root: &Path, out: &mut Vec<PathBuf>) {
         "python/interpreters",
     ] {
         for p in read_subdirs(&tc_root.join(sub)) {
-            if sub == "zig/sdks" && p.join("zig").is_file() && !found.contains(&p) {
+            if sub == "zig/sdks" && p.join("zig").is_file() && found_set.insert(p.clone()) {
                 found.push(p.clone());
             }
-            if sub == "dotnet/sdks" && p.join("dotnet").is_file() && !found.contains(&p) {
+            if sub == "dotnet/sdks" && p.join("dotnet").is_file() && found_set.insert(p.clone()) {
                 found.push(p.clone());
             }
             for rel in ["bin", "Contents/Home/bin", "go/bin", "kotlinc/bin"] {
                 let b = p.join(rel);
-                if b.is_dir() && !found.contains(&b) {
+                if b.is_dir() && found_set.insert(b.clone()) {
                     found.push(b);
                 }
             }
@@ -119,8 +121,9 @@ pub(super) fn collect_managed_bin_dirs(tc_root: &Path, out: &mut Vec<PathBuf>) {
             found.clone(),
         ));
     }
+    let mut out_set: HashSet<PathBuf> = out.iter().cloned().collect();
     for d in found {
-        if !out.contains(&d) {
+        if out_set.insert(d.clone()) {
             out.push(d);
         }
     }
@@ -134,9 +137,10 @@ pub(crate) fn system_search_dirs_with_shell(shell_path: Option<&str>) -> Vec<Pat
     let mut dirs = std::env::var_os("PATH")
         .map(|v| std::env::split_paths(&v).collect::<Vec<_>>())
         .unwrap_or_default();
+    let mut seen: HashSet<PathBuf> = dirs.iter().cloned().collect();
     if let Some(sp) = shell_path {
         for p in std::env::split_paths(sp) {
-            if !dirs.contains(&p) {
+            if seen.insert(p.clone()) {
                 dirs.push(p);
             }
         }
@@ -150,7 +154,7 @@ pub(crate) fn system_search_dirs_with_shell(shell_path: Option<&str>) -> Vec<Pat
         "/bin",
     ] {
         let p = PathBuf::from(extra);
-        if !dirs.contains(&p) {
+        if seen.insert(p.clone()) {
             dirs.push(p);
         }
     }
@@ -165,7 +169,7 @@ pub(crate) fn system_search_dirs_with_shell(shell_path: Option<&str>) -> Vec<Pat
                 ".dotnet/tools",
             ] {
                 let p = home.join(rel);
-                if !dirs.contains(&p) {
+                if seen.insert(p.clone()) {
                     dirs.push(p);
                 }
             }

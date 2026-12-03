@@ -45,6 +45,12 @@ impl Cell {
     }
 
     pub(crate) fn set(&mut self, c: char, a: crate::attrs::Attrs) {
+        if c.is_ascii() {
+            self.contents[0] = c as u8;
+            self.len = 1;
+            self.attrs = a;
+            return;
+        }
         self.len = 0;
         self.append_char(0, c);
         // if we're setting a single character, we can just look at that one

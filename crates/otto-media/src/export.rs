@@ -119,13 +119,34 @@ pub async fn export_bytes_to_workspace(
     bytes: &[u8],
     overwrite: bool,
 ) -> Result<ExportWorkspaceResp> {
+    export_owned_bytes_to_workspace(
+        workspace_root,
+        data_dir,
+        relative_path,
+        allowed_exts,
+        bytes.to_vec(),
+        overwrite,
+    )
+    .await
+}
+
+/// Zero-copy variant of [`export_bytes_to_workspace`] that takes ownership of
+/// `bytes` so multi-MB 3D meshes / audio buffers are moved straight into the
+/// blocking write task without an extra heap clone.
+pub async fn export_owned_bytes_to_workspace(
+    workspace_root: &Path,
+    data_dir: &Path,
+    relative_path: &str,
+    allowed_exts: &[&str],
+    bytes: Vec<u8>,
+    overwrite: bool,
+) -> Result<ExportWorkspaceResp> {
     let (rel, ext) = parse_safe_relative(relative_path, allowed_exts)?;
     let ws_root = workspace_root.to_path_buf();
     let data_dir = data_dir.to_path_buf();
-    let payload = bytes.to_vec();
 
     tokio::task::spawn_blocking(move || {
-        export_blocking(&ws_root, &data_dir, &rel, &ext, &payload, overwrite)
+        export_blocking(&ws_root, &data_dir, &rel, &ext, &bytes, overwrite)
     })
     .await
     .map_err(|e| Error::Internal(format!("workspace export task failed: {e}")))?

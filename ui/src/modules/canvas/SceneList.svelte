@@ -47,7 +47,9 @@
           (s) => s.title.toLowerCase().includes(q) || (s.section ?? '').toLowerCase().includes(q),
         )
       : canvas.scenes;
-    return [...list].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    return [...list].sort((a, b) =>
+      b.updated_at > a.updated_at ? 1 : b.updated_at < a.updated_at ? -1 : 0,
+    );
   });
 
   // Group by section path. Root (no section) first, then sections alphabetically.
@@ -118,7 +120,7 @@
   async function duplicate(e: MouseEvent | null, s: CanvasSceneSummary): Promise<void> {
     e?.stopPropagation();
     try {
-      const row = await api.get<CanvasScene>(`/canvas/scenes/${s.id}`);
+      const row = await api.get<CanvasScene>(`/canvas/scenes/${s.id}?files=ref`);
       let doc: unknown;
       try {
         doc = JSON.parse(row.doc_json);
@@ -180,10 +182,14 @@
       <LoadState what="scenes" variant="compact" loading={canvas.listLoading} error={canvas.listError} onretry={() => void canvas.loadScenes().catch(() => {})} />
     {/if}
     {#if !rows.length}
-      <div class="hint">
-        No scenes match “{filter.trim()}”.
-        <button type="button" class="btn small" onclick={clearFilter}>Clear search</button>
-      </div>
+      {#if filter.trim()}
+        <div class="hint">
+          No scenes match “{filter.trim()}”.
+          <button type="button" class="btn small" onclick={clearFilter}>Clear search</button>
+        </div>
+      {:else}
+        <div class="hint">No scenes yet.</div>
+      {/if}
     {:else}
       {#each groups as [section, items] (section)}
         {#if section === ''}

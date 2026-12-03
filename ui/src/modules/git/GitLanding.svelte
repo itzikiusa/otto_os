@@ -45,9 +45,22 @@
   }
 
   let accounts: GitAccount[] | null = null;
-  async function loadAccounts(): Promise<GitAccount[]> {
-    accounts ??= await api.get<GitAccount[]>('/git/accounts').catch(() => []);
-    return accounts;
+  let accountsPromise: Promise<GitAccount[] | null> | null = null;
+  function loadAccounts(): Promise<GitAccount[] | null> {
+    if (accounts !== null) return Promise.resolve(accounts);
+    if (!accountsPromise) {
+      accountsPromise = api
+        .get<GitAccount[]>('/git/accounts')
+        .then((list) => {
+          accounts = list;
+          return list;
+        })
+        .catch(() => null)
+        .finally(() => {
+          accountsPromise = null;
+        });
+    }
+    return accountsPromise;
   }
 
   /** (Re)bind a repo to a hosting account. Registration resolves the account
@@ -76,12 +89,10 @@
     }
   }
 
-  async function rowMenu(e: MouseEvent, r: Repo): Promise<void> {
-    e.preventDefault();
-    const target = e.currentTarget as HTMLElement;
+  function buildRowMenuItems(r: Repo, accs: GitAccount[] | null): MenuItem[] {
     const forge = forgeLabel(r);
-    const accs = r.provider ? (await loadAccounts()).filter((a) => a.provider === r.provider) : [];
-    const items: MenuItem[] = [
+    const matching = r.provider && accs ? accs.filter((a) => a.provider === r.provider) : [];
+    return [
       { label: 'Open', icon: 'branch', action: () => onopen(r.id) },
       { label: 'Open pull requests', icon: 'pr', disabled: !forge, title: forge ? undefined : 'This repository has no supported remote', action: () => onopen(r.id, 'prs') },
       ...(r.provider
@@ -90,7 +101,9 @@
             icon: 'key',
             children: [
               { label: 'No account', checked: !r.git_account_id, action: () => void setRepoAccount(r, null) },
-              ...accs.map((a): MenuItem => ({ label: a.label, checked: r.git_account_id === a.id, action: () => void setRepoAccount(r, a.id) })),
+              ...(accs === null
+                ? [{ label: 'Loading accounts…', disabled: true, action: () => {} } satisfies MenuItem]
+                : matching.map((a): MenuItem => ({ label: a.label, checked: r.git_account_id === a.id, action: () => void setRepoAccount(r, a.id) }))),
             ],
           } satisfies MenuItem]
         : []),
@@ -98,8 +111,23 @@
       { separator: true },
       { label: 'Remove from Otto…', icon: 'trash', danger: true, action: () => void removeRepo(r) },
     ];
-    if (target?.isConnected) ctxMenu.showAt(target, items, { align: 'end' });
-    else ctxMenu.show(e, items);
+  }
+
+  function rowMenu(e: MouseEvent, r: Repo): void {
+    e.preventDefault();
+    const target = e.currentTarget as HTMLElement;
+    const show = (accs: GitAccount[] | null) => {
+      const items = buildRowMenuItems(r, accs);
+      if (target?.isConnected) ctxMenu.showAt(target, items, { align: 'end' });
+      else ctxMenu.show(e, items);
+    };
+    // Open immediately so slow or failing `/git/accounts` never blocks the menu.
+    show(accounts);
+    if (r.provider && accounts === null) {
+      void loadAccounts().then((loaded) => {
+        if (loaded && ctxMenu.open && target?.isConnected) show(loaded);
+      });
+    }
   }
 </script>
 

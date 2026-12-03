@@ -66,6 +66,20 @@ pub async fn end_room(ctx: &dyn RoomsCtx, room: &mut Room, reason: &str) {
     room.end(reason);
     audit(ctx, &room.id, None, None, "closed").await;
 }
+
+/// End a room while holding its lock, then release the lock BEFORE writing the
+/// closing audit row so other readers/waiters aren't blocked on audit I/O.
+async fn end_room_and_unlock(
+    ctx: &dyn RoomsCtx,
+    mut room: tokio::sync::MutexGuard<'_, Room>,
+    reason: &str,
+) {
+    let room_id = room.id.clone();
+    ctx.end_authority(&room.session, &room_id).await;
+    room.end(reason);
+    drop(room);
+    audit(ctx, &room_id, None, None, "closed").await;
+}
 /// Carry out an action's PTY-authority effect, then resync the room.
 pub async fn effect(ctx: &dyn RoomsCtx, room: &mut Room, effect: Effect) -> Result<()> {
     match effect {
@@ -93,7 +107,7 @@ pub async fn disconnect(ctx: &dyn RoomsCtx, shared: &SharedRoom, member: &str, g
     if room.disconnect(member, generation)
         && ctx.set_driver(&room.session, &room.id, None).await.is_err()
     {
-        end_room(ctx, &mut room, "Terminal control ended").await;
+        end_room_and_unlock(ctx, room, "Terminal control ended").await;
         return;
     }
     let _ = sync_authority(ctx, &mut room).await;
@@ -142,9 +156,9 @@ pub(crate) fn maintain_erased(ctx: Arc<dyn RoomsCtx>, shared: SharedRoom) {
                 .get(&room.host)
                 .is_none_or(|m| m.disconnected.is_some_and(|t| t.elapsed() >= GRACE));
             if !live || room.live().is_err() || host_expired {
-                end_room(
+                end_room_and_unlock(
                     ctx.as_ref(),
-                    &mut room,
+                    room,
                     if host_expired {
                         "Host disconnected"
                     } else {
@@ -156,13 +170,13 @@ pub(crate) fn maintain_erased(ctx: Arc<dyn RoomsCtx>, shared: SharedRoom) {
             }
             let (mut changed, reclaim) = room.sweep(Instant::now());
             if reclaim && ctx.set_driver(&room.session, &room.id, None).await.is_err() {
-                end_room(ctx.as_ref(), &mut room, "Terminal control ended").await;
+                end_room_and_unlock(ctx.as_ref(), room, "Terminal control ended").await;
                 continue;
             }
             changed |= room.settle_audio();
             let previous = room.grant_epoch;
             if sync_authority(ctx.as_ref(), &mut room).await.is_err() {
-                end_room(ctx.as_ref(), &mut room, "Terminal control ended").await;
+                end_room_and_unlock(ctx.as_ref(), room, "Terminal control ended").await;
                 continue;
             }
             if changed || previous != room.grant_epoch {
@@ -215,10 +229,38 @@ impl Room {
                 changed = true;
             }
         }
-        self.marks.retain(|m| {
-            chrono::DateTime::parse_from_rfc3339(&m.expires_at)
-                .is_ok_and(|t| t > chrono::Utc::now())
-        });
+        if !self.marks.is_empty() {
+            let utc_now = chrono::Utc::now();
+            let expiries = &mut self.mark_expiries;
+            self.marks.retain(|m| {
+                let keep = if let Some(&exp) = expiries.get(&m.id) {
+                    exp > now
+                } else if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&m.expires_at) {
+                    let dt_utc = dt.with_timezone(&chrono::Utc);
+                    if dt_utc > utc_now {
+                        if let Ok(rem) = (dt_utc - utc_now).to_std() {
+                            expiries.insert(m.id.clone(), now + rem);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !keep {
+                    expiries.remove(&m.id);
+                }
+                keep
+            });
+            if expiries.len() > self.marks.len().saturating_mul(2).saturating_add(16) {
+                let live_ids: std::collections::HashSet<&str> =
+                    self.marks.iter().map(|m| m.id.as_str()).collect();
+                expiries.retain(|id, _| live_ids.contains(id.as_str()));
+            }
+        } else if !self.mark_expiries.is_empty() {
+            self.mark_expiries.clear();
+        }
         (changed, reclaim)
     }
     /// The host must confirm an audio change within 3 s, else room audio

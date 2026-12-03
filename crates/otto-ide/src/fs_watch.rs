@@ -327,7 +327,12 @@ fn arm(root: &Path, inner: Weak<Mutex<Inner>>) -> Option<RootWatch> {
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         let Ok(ev) = res else { return };
         let rescan = ev.need_rescan();
-        if !rescan && !changes_listing(&ev.kind) {
+        let is_listing = changes_listing(&ev.kind);
+        let is_data_modify = matches!(
+            ev.kind,
+            EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any)
+        );
+        if !rescan && !is_listing && !is_data_modify {
             return;
         }
         if !rescan
@@ -336,10 +341,22 @@ fn arm(root: &Path, inner: Weak<Mutex<Inner>>) -> Option<RootWatch> {
         {
             return;
         }
-        // Any create/remove/rename/rescan under this project root invalidates
-        // the IDE quick-open file index cache immediately (even for collapsed
-        // directories not currently in `cb.interest`).
-        crate::target::invalidate_file_index_cache(&cb.root);
+        // Reconcile changed paths incrementally in the search & trigram index (`I03`)
+        // instead of dropping the entire root index on every single file edit; only
+        // full rescans or pathless events invalidate the whole root.
+        if rescan || ev.paths.is_empty() {
+            crate::target::invalidate_file_index_cache(&cb.root);
+        } else {
+            for p in &ev.paths {
+                if !is_noisy_watch_path(p, &cb.root) {
+                    crate::target::invalidate_file_index_cache(p);
+                }
+            }
+        }
+        // Content-only writes never alter directory listings, so do not emit tree events.
+        if !rescan && !is_listing {
+            return;
+        }
         let hits: Vec<PathBuf> = {
             let interest = cb.interest.read().unwrap_or_else(|e| e.into_inner());
             ev.paths

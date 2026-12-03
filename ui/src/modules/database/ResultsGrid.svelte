@@ -536,14 +536,60 @@
   const activeChips = $derived(
     (hosted ? database.filters : []).filter((c) => c.kind === 'col' && c.values.length > 0),
   );
-  // Typed match (a boolean chip compares by value — see filterValMatches).
-  const cellMatchesVal = (cell: unknown, val: FilterVal): boolean => filterValMatches(cell, val, cellStr);
-  function chipMatches(row: unknown[]): boolean {
+  // Pre-compile each active filter chip into O(1) lookup Sets so filtering
+  // 100k rows never re-scans `c.values` per row.
+  interface CompiledChip {
+    ci: number;
+    op: 'in' | 'not_in';
+    hasNull: boolean;
+    bools: Set<boolean>;
+    strVals: Set<string>;
+    fallback: FilterVal[];
+  }
+  const compiledChips = $derived.by<CompiledChip[]>(() => {
+    const out: CompiledChip[] = [];
     for (const c of activeChips) {
       if (c.kind !== 'col') continue;
       const ci = colIndexByName.get(c.column);
-      if (ci === undefined) continue; // column not in this result — can't apply
-      const inSet = c.values.some((v) => cellMatchesVal(row[ci], v));
+      if (ci === undefined) continue;
+      const bools = new Set<boolean>();
+      const strVals = new Set<string>();
+      const fallback: FilterVal[] = [];
+      let hasNull = false;
+      for (const v of c.values) {
+        if (v === null || v === undefined) {
+          hasNull = true;
+        } else if (typeof v === 'boolean') {
+          bools.add(v);
+        } else if (typeof v === 'string' || typeof v === 'number') {
+          strVals.add(String(v));
+        } else {
+          fallback.push(v);
+        }
+      }
+      out.push({ ci, op: c.op, hasNull, bools, strVals, fallback });
+    }
+    return out;
+  });
+  function chipMatches(row: unknown[]): boolean {
+    for (const c of compiledChips) {
+      const cell = row[c.ci];
+      let inSet = false;
+      if (cell === null || cell === undefined) {
+        inSet = c.hasNull;
+      } else if (c.bools.size > 0 && typeof cell === 'boolean' && c.bools.has(cell)) {
+        inSet = true;
+      } else if (c.bools.size > 0 && typeof cell === 'number' && (cell === 0 || cell === 1) && c.bools.has(cell === 1)) {
+        inSet = true;
+      } else if (c.strVals.size > 0 && c.strVals.has(cellStr(cell))) {
+        inSet = true;
+      } else if (c.fallback.length > 0) {
+        inSet = c.fallback.some((v) => filterValMatches(cell, v, cellStr));
+      } else if (c.bools.size > 0 && typeof cell === 'string') {
+        const lc = cell.toLowerCase();
+        if ((lc === 'true' || lc === '1') && c.bools.has(true)) inSet = true;
+        else if ((lc === 'false' || lc === '0') && c.bools.has(false)) inSet = true;
+      }
       if (c.op === 'in' && !inSet) return false;
       if (c.op === 'not_in' && inSet) return false;
     }
@@ -2719,102 +2765,27 @@
     color: var(--warning);
     background: var(--warning-soft);
   }
-  .msg {
-    color: var(--text-dim);
-    font-style: italic;
-  }
-  .edit-note {
-    color: var(--text-dim);
-    font-style: italic;
-    opacity: 0.85;
-  }
-  .grow {
-    flex: 1;
-  }
-  .rg-seg-meta {
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    font-variant-numeric: tabular-nums;
-    margin-inline-start: var(--sp-1);
-  }
-  .foot-stats {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text);
-    padding: 0 var(--sp-2);
-    height: 18px;
-    font-size: var(--fs-xs);
-    font-variant-numeric: tabular-nums;
-    cursor: pointer;
-    max-width: 300px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .foot-stats:hover {
-    border-color: var(--accent-line);
-    color: var(--accent-text);
-  }
-
-  /* ───────────────── Phone (≤640px) ─────────────────
-     The results toolbar (search + view-segment + Copy/CSV/JSON/Agent) is dense
-     — let it wrap rather than run off the edge, and make sure the grid itself
-     fills its bounded block (GridView handles the two-way touch scroll). */
-  /* Tablet (641–1024px): the narrowed results column can't fit the toolbar
-     (Copy/CSV/JSON/Download/→Agent) on one line, so it overflows and gets
-     clipped by the (overflow:hidden) ancestor. Wrap it and let the search take
-     the first row — same as the phone layout, but WITHOUT the phone-only grid
-     height overrides. */
-  /* A narrow results column (tablet, or a DB pane docked beside an agent)
-     drops the Copy/Export words — the icons stay, with their titles. */
+  .msg { color: var(--text-dim); font-style: italic; }
+  .edit-note { color: var(--text-dim); font-style: italic; opacity: 0.85; }
+  .grow { flex: 1; }
+  .rg-seg-meta { color: var(--text-dim); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; margin-inline-start: var(--sp-1); }
+  .foot-stats { border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); padding: 0 var(--sp-2); height: 18px; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; cursor: pointer; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .foot-stats:hover { border-color: var(--accent-line); color: var(--accent-text); }
   @container (max-width: 560px) {
-    .tb-label {
-      display: none;
-    }
-    /* Keep paging controls and edit guidance reachable in narrow panes.
-       The desktop status line remains fixed; compact panes can use two rows. */
-    .grid-foot {
-      height: auto;
-      min-height: 24px;
-      flex-wrap: wrap;
-      overflow: visible;
-    }
-    .grid-foot > * {
-      max-inline-size: 100%;
-    }
-    .grid-foot .grow {
-      display: none;
-    }
-    .grid-foot .pager {
-      flex-wrap: wrap;
-      flex-shrink: 1;
-    }
-    .grid-foot .gt-edit-hint {
-      white-space: normal;
-    }
+    .tb-label { display: none; }
+    .grid-foot { height: auto; min-height: 24px; flex-wrap: wrap; overflow: visible; }
+    .grid-foot > * { max-inline-size: 100%; }
+    .grid-foot .grow { display: none; }
+    .grid-foot .pager { flex-wrap: wrap; flex-shrink: 1; }
+    .grid-foot .gt-edit-hint { white-space: normal; }
   }
-
   @media (max-width: 640px) {
-    .grid-toolbar {
-      flex-wrap: wrap;
-      row-gap: 6px;
-      height: auto;
-    }
-    .gt-search {
-      flex: 1 1 100%;
-      min-height: 44px;
-    }
+    .grid-toolbar { flex-wrap: wrap; row-gap: 6px; height: auto; }
+    .gt-search { flex: 1 1 100%; min-height: 44px; }
     .view-seg { height: 48px; }
     .vs, .rg-more { height: 44px; min-width: 44px; }
-    .rg-more::after { inset: 0; } /* already 44 px; app.css's -6px touch ring overflowed the toolbar */
-    .gt-search-input {
-      font-size: var(--fs-m);
-      align-self: stretch;
-    }
-    .grid-empty,
-    .grid-error {
-      font-size: var(--fs-m);
-    }
+    .rg-more::after { inset: 0; }
+    .gt-search-input { font-size: var(--fs-m); align-self: stretch; }
+    .grid-empty, .grid-error { font-size: var(--fs-m); }
   }
 </style>

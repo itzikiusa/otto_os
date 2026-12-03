@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { componentFunctions } from './componentFunctions.ts';
 import {
   continueUrl,
   loadPairState,
@@ -99,4 +100,62 @@ test('secondsLeft counts down and floors at zero', () => {
   assert.equal(secondsLeft('2026-11-05T09:59:00Z', t0), 0);
   assert.equal(secondsLeft(null, t0), 0);
   assert.equal(secondsLeft('garbage', t0), 0);
+});
+
+test('PairPage poll preserves pollSecret across transient errors past deadline and clears only on terminal responses (I3 Medium)', async () => {
+  class FakeApiError extends Error {
+    status: number;
+    constructor(status: number, msg: string) { super(msg); this.status = status; }
+  }
+  const persisted: unknown[] = [];
+  let savedToken: string | null = null;
+  let pollImpl: () => Promise<unknown> = async () => { throw new Error('network down'); };
+  const initial = {
+    code: null,
+    next: 'threads/T1',
+    pairingId: 'pair-1',
+    pollSecret: 'secret-1',
+    confirmCode: '123456',
+    expiresAt: '2020-01-01T00:00:00Z', // past displayed local deadline
+  };
+  const ctx = componentFunctions(new URL('../src/modules/phone/PairPage.svelte', import.meta.url), ['poll'], {
+    stopped: false,
+    pollInFlight: false,
+    pollFailures: 0,
+    reconnecting: false,
+    phase: 'waiting',
+    pairState: initial,
+    ApiError: FakeApiError,
+    phoneApi: { poll: async () => pollImpl() },
+    validNext,
+    setToken: (t: string) => { savedToken = t; },
+    history: { replaceState() {} },
+    location: { reload() {} },
+    clearPollTimer: () => {},
+    schedulePoll: () => {},
+    persist: (next: unknown) => { persisted.push(next); ctx.pairState = next; },
+  });
+
+  // 1. Transient network error past local deadline keeps pollSecret intact and enters reconnecting.
+  await ctx.poll({ force: true });
+  assert.equal(ctx.phase, 'waiting');
+  assert.equal(ctx.reconnecting, true);
+  assert.equal(ctx.pairState?.pollSecret, 'secret-1');
+  assert.equal(persisted.length, 0);
+
+  // 2. Temporary 403 off-tailnet also preserves pollSecret so Try again can resume polling.
+  pollImpl = async () => { throw new FakeApiError(403, 'not tailnet'); };
+  await ctx.poll({ force: true });
+  assert.equal(ctx.phase, 'not-tailnet');
+  assert.equal(ctx.pairState?.pollSecret, 'secret-1');
+  assert.equal(persisted.length, 0);
+
+  // 3. Once reconnected, authoritative approved reply signs the phone in and clears pollSecret.
+  ctx.phase = 'waiting';
+  pollImpl = async () => ({ status: 'approved', token: 'otto_dev_abc', next: 'threads/T1' });
+  await ctx.poll({ force: true });
+  assert.equal(ctx.phase, 'approved');
+  assert.equal(savedToken, 'otto_dev_abc');
+  assert.equal(ctx.pairState, null);
+  assert.deepEqual(persisted, [null]);
 });

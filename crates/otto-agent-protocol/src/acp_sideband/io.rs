@@ -487,15 +487,19 @@ async fn fetch_gemini_json(
     if stamp == last_stamp {
         return None;
     }
-    let bytes = tokio::fs::read(&target).await.ok()?;
-    let doc = if bytes.len() > 64 * 1024 {
-        tokio::task::spawn_blocking(move || serde_json::from_slice::<Value>(&bytes))
-            .await
-            .ok()?
-            .ok()?
-    } else {
-        serde_json::from_slice::<Value>(&bytes).ok()?
-    };
+    // Read and parse the snapshot JSON in one blocking task off both the
+    // Tokio worker and the driver mutex (files can reach 8 MiB).
+    let read_path = target.clone();
+    let doc = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&read_path).ok()?;
+        if (bytes.len() as u64) > GEMINI_SNAPSHOT_CAP {
+            return None;
+        }
+        serde_json::from_slice::<Value>(&bytes).ok()
+    })
+    .await
+    .ok()
+    .flatten()?;
     Some(SidebandPayload::GeminiJson {
         resolved_path: target,
         stamp,

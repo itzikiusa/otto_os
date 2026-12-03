@@ -17,6 +17,8 @@
   let { admin }: { admin: boolean } = $props();
 
   const SESSION_PAGE = 100;
+  /** Daemon-side session list cap (matches `otto_usage::REPORT_SESSION_LIMIT`). */
+  const REPORT_SESSION_CAP = 1000;
   /** Model rows rendered (a provider can record thousands of model names). */
   const MODEL_CAP = 50;
   let sessionLimit = $state(SESSION_PAGE);
@@ -29,6 +31,47 @@
   // A slim report (a range switch after "Show more") shows the first page again.
   const limit = $derived(usage.reportFull ? sessionLimit : SESSION_PAGE);
   const sessions = $derived(report ? report.sessions.slice(0, limit) : []);
+  // UX #120: slim load requests `SESSION_PAGE` rows, so a full first page has
+  // `sessions.length === SESSION_PAGE` (never `> SESSION_PAGE`) while more rows
+  // may exist in the full report.
+  const hasMoreSessions = $derived(
+    !!report && ((!usage.reportFull && report.sessions.length >= SESSION_PAGE) || report.sessions.length > limit),
+  );
+  const sessionsCapped = $derived(!!report && usage.reportFull && report.sessions.length >= REPORT_SESSION_CAP);
+
+  interface TableRow {
+    key: string;
+    lead: string[];
+    cells: string[];
+  }
+  const totalCells = $derived(report ? tokenCells(report.totals) : undefined);
+  const dailyRows = $derived<TableRow[]>(
+    report ? report.daily.map((d) => ({ key: d.day, lead: [d.day], cells: tokenCells(d) })) : [],
+  );
+  const monthlyRows = $derived<TableRow[]>(
+    report ? report.monthly.map((m) => ({ key: m.month, lead: [m.month], cells: tokenCells(m) })) : [],
+  );
+  const modelRows = $derived<TableRow[]>(
+    report
+      ? report.models.slice(0, MODEL_CAP).map((m) => ({
+          key: m.provider + '\u0000' + m.model,
+          lead: [m.model || 'unknown', m.provider],
+          cells: tokenCells(m),
+        }))
+      : [],
+  );
+  const sessionRows = $derived<TableRow[]>(
+    sessions.map((s) => ({
+      key: s.session_id,
+      lead: [
+        s.title ?? (s.kind != null ? s.session_id.slice(0, 12) : 'Session outside Otto'),
+        s.workspace_name ?? '—',
+        `${s.provider} · ${s.model || 'unknown'}`,
+        s.last_active.slice(0, 16),
+      ],
+      cells: tokenCells(s),
+    })),
+  );
 
   async function download(): Promise<void> {
     // The page holds the slim report; the export needs every session and the
@@ -39,7 +82,14 @@
       return;
     }
     const file = reportFileName(full);
-    downloadText(buildReportHtml(full), file, 'text/html');
+    let html = buildReportHtml(full);
+    // UX #121: note when the session table hit the daemon's 1,000-row cap while
+    // summary totals above still reflect the full date range.
+    if (full.sessions.length >= REPORT_SESSION_CAP) {
+      const note = `<p class="dim">Session list is capped at the top ${REPORT_SESSION_CAP.toLocaleString('en-US')} sessions; totals above cover the full range.</p>`;
+      html = html.includes('</main>') ? html.replace('</main>', `${note}</main>`) : html.replace('</body>', `${note}</body>`);
+    }
+    downloadText(html, file, 'text/html');
     toasts.success('Saved the usage report', file);
   }
 
@@ -76,7 +126,7 @@
     {#if usage.reportError}
       <LoadState what="the usage report" error={usage.reportError} onretry={() => void usage.loadReport()} loading={usage.reportLoading} />
     {/if}
-    {#snippet tokenTable(caption: string, lead: string[], rows: { key: string; lead: string[]; r: Parameters<typeof tokenCells>[0] }[], total?: Parameters<typeof tokenCells>[0])}
+    {#snippet tokenTable(caption: string, lead: string[], rows: TableRow[], total?: string[])}
       <section class="panel card">
         <h3>{caption}</h3>
         {#if rows.length === 0}
@@ -94,7 +144,7 @@
                 {#each rows as row (row.key)}
                   <tr>
                     {#each row.lead as c, i (i)}<td class:lead-cell={i === 0}>{c}</td>{/each}
-                    {#each tokenCells(row.r) as c, i (i)}<td class="num" class:dim={i === 5} class:strong={i === 4}>{c}</td>{/each}
+                    {#each row.cells as c, i (i)}<td class="num" class:dim={i === 5} class:strong={i === 4}>{c}</td>{/each}
                   </tr>
                 {/each}
               </tbody>
@@ -102,7 +152,7 @@
                 <tfoot>
                   <tr>
                     <th scope="row" colspan={lead.length}>Total</th>
-                    {#each tokenCells(total) as c, i (i)}<td class="num" class:dim={i === 5}>{c}</td>{/each}
+                    {#each total as c, i (i)}<td class="num" class:dim={i === 5}>{c}</td>{/each}
                   </tr>
                 </tfoot>
               {/if}
@@ -112,37 +162,21 @@
       </section>
     {/snippet}
 
-    {@render tokenTable('Daily', ['Date'], report.daily.map((d) => ({ key: d.day, lead: [d.day], r: d })), report.totals)}
-    {@render tokenTable('Monthly', ['Month'], report.monthly.map((m) => ({ key: m.month, lead: [m.month], r: m })), report.totals)}
-    {@render tokenTable(
-      'By model',
-      ['Model', 'Provider'],
-      report.models.slice(0, MODEL_CAP).map((m) => ({ key: m.provider + '\u0000' + m.model, lead: [m.model || 'unknown', m.provider], r: m })),
-      report.totals,
-    )}
+    {@render tokenTable('Daily', ['Date'], dailyRows, totalCells)}
+    {@render tokenTable('Monthly', ['Month'], monthlyRows, totalCells)}
+    {@render tokenTable('By model', ['Model', 'Provider'], modelRows, totalCells)}
     {#if report.models.length > MODEL_CAP}
       <p class="dim small" data-testid="usage-report-models-more">{report.models.length - MODEL_CAP} smaller models are in the total · Download HTML lists every one</p>
     {/if}
-    {@render tokenTable(
-      'By session',
-      ['Session', 'Workspace', 'Model', 'Last active'],
-      sessions.map((s) => ({
-        key: s.session_id,
-        lead: [
-          s.title ?? (s.kind != null ? s.session_id.slice(0, 12) : 'Session outside Otto'),
-          s.workspace_name ?? '—',
-          `${s.provider} · ${s.model || 'unknown'}`,
-          s.last_active.slice(0, 16),
-        ],
-        r: s,
-      })),
-    )}
-    {#if report.sessions.length > limit}
+    {@render tokenTable('By session', ['Session', 'Workspace', 'Model', 'Last active'], sessionRows)}
+    {#if hasMoreSessions}
       <div class="more">
         <button class="btn small" disabled={usage.reportLoading} onclick={() => void showMore()}>
           {#if usage.reportFull}Show more sessions ({report.sessions.length - limit} hidden){:else}Show more sessions{/if}
         </button>
       </div>
+    {:else if sessionsCapped}
+      <p class="dim small" data-testid="usage-report-sessions-cap">Showing the top {REPORT_SESSION_CAP.toLocaleString('en-US')} sessions · totals above cover every session in this window</p>
     {/if}
   {/if}
 

@@ -1,3 +1,73 @@
+<script lang="ts" module>
+  import type { ProviderTurn, TurnItem } from '../../../lib/api/types';
+  import { minimapTicks } from './minimap';
+  import { workRowEntries, type TimelineRow } from './timeline';
+
+  export const MAX_MOUNTED_WINDOW = 200;
+  const JUMP_OVERSCAN_BEFORE = 80;
+  const WINDOW_STEP = 100;
+  export type RowWindow = { start: number; end: number };
+
+  export function centerJumpRange(targetIdx: number, total: number, curCap: number): { window: RowWindow | null; nextCap: number } {
+    if (total <= MAX_MOUNTED_WINDOW) return { window: null, nextCap: Math.max(curCap, total) };
+    let start = Math.max(0, targetIdx - JUMP_OVERSCAN_BEFORE);
+    const end = Math.min(total, start + MAX_MOUNTED_WINDOW);
+    if (end - start < MAX_MOUNTED_WINDOW) start = Math.max(0, end - MAX_MOUNTED_WINDOW);
+    if (end >= total && start >= Math.max(0, total - Math.max(curCap, MAX_MOUNTED_WINDOW))) {
+      return { window: null, nextCap: Math.max(curCap, MAX_MOUNTED_WINDOW) };
+    }
+    return { window: { start, end }, nextCap: curCap };
+  }
+
+  export function shiftWindowEarlier(cur: RowWindow | null, winStart: number, total: number, curCap: number): { window: RowWindow | null; nextCap: number } {
+    const base = cur ? cur.start : winStart;
+    if (base <= 0) return { window: cur, nextCap: curCap };
+    const nextStart = Math.max(0, base - WINDOW_STEP);
+    const nextEnd = Math.min(total, nextStart + MAX_MOUNTED_WINDOW);
+    if (cur || nextEnd < total) return { window: { start: nextStart, end: nextEnd }, nextCap: curCap };
+    return { window: null, nextCap: Math.min(total, curCap + WINDOW_STEP) };
+  }
+
+  export function shiftWindowNewer(cur: RowWindow | null, total: number, curCap: number): { window: RowWindow | null; nextCap: number } {
+    if (!cur) return { window: null, nextCap: curCap };
+    const nextEnd = Math.min(total, cur.end + WINDOW_STEP);
+    if (nextEnd >= total) return { window: null, nextCap: Math.max(curCap, MAX_MOUNTED_WINDOW) };
+    return { window: { start: Math.max(0, nextEnd - MAX_MOUNTED_WINDOW), end: nextEnd }, nextCap: curCap };
+  }
+
+  export function findApprovalRowIndex(rows: readonly TimelineRow[], requestId: string): number {
+    return rows.findIndex(
+      (r) => r.kind === 'work' && workRowEntries(r).some((e) => (e.item.type === 'approval_request' && e.item.request_id === requestId) || e.approval?.request_id === requestId),
+    );
+  }
+
+  export function inferMinimapClickTarget(target: EventTarget | null, items: readonly TurnItem[], turns: readonly ProviderTurn[]): string | null {
+    if (!(target instanceof Element)) return null;
+    const tickBtn = target.closest<HTMLElement>('[data-testid="runtime-minimap-tick"]');
+    if (tickBtn) {
+      const nav = tickBtn.closest('[data-testid="runtime-minimap"]');
+      const idx = nav ? Array.from(nav.querySelectorAll('[data-testid="runtime-minimap-tick"]')).indexOf(tickBtn) : -1;
+      return idx >= 0 ? (minimapTicks(items, turns)[idx]?.id ?? null) : null;
+    }
+    const jumpRow = target.closest<HTMLElement>('[data-testid="runtime-jump-list"] .mm-row');
+    if (jumpRow) {
+      const n = Number(jumpRow.querySelector('.mm-n')?.textContent?.trim());
+      return Number.isInteger(n) && n >= 1 ? (minimapTicks(items, turns)[n - 1]?.id ?? null) : null;
+    }
+    return null;
+  }
+
+  export function inferMinimapKeyTarget(pane: HTMLElement, key: string, items: readonly TurnItem[], turns: readonly ProviderTurn[]): string | null {
+    const nav = pane.querySelector('[data-testid="runtime-minimap"]');
+    if (!nav) return null;
+    const curIdx = Array.from(nav.querySelectorAll('[data-testid="runtime-minimap-tick"]')).findIndex((b) => b.classList.contains('on'));
+    if (curIdx < 0) return null;
+    const ticks = minimapTicks(items, turns);
+    const nextIdx = Math.min(ticks.length - 1, Math.max(0, curIdx + (key === 'ArrowUp' ? -1 : 1)));
+    return ticks[nextIdx]?.id ?? null;
+  }
+</script>
+
 <script lang="ts">
   // Progressive history windowing + "Load earlier" control for RuntimeThread.
   // Keeps scroll offset anchored to `[data-runtime-stream]`'s height delta so
@@ -18,10 +88,18 @@
     olderTurns: number;
     loadingOlder: boolean;
     totalRows: number;
+    /** Index of the first currently mounted row (defaults to tail window `totalRows - rowCap`). */
+    windowStart?: number;
+    /** Number of currently mounted rows (defaults to `min(totalRows, rowCap)`). */
+    mountedRows?: number;
     scroller: HTMLDivElement | null;
     streamEl: HTMLDivElement | null;
     onreleasebottom?: () => void;
     onprepended?: () => void;
+    /** Shift a bounded viewport window earlier without unbounding mounted DOM rows. */
+    onshowearlier?: () => void;
+    /** Jump to the start of loaded history inside a bounded viewport window. */
+    onjumptostart?: () => void;
     rowCap?: number;
   }
 
@@ -31,15 +109,21 @@
     olderTurns,
     loadingOlder,
     totalRows,
+    windowStart,
+    mountedRows,
     scroller,
     streamEl,
     onreleasebottom,
     onprepended,
+    onshowearlier,
+    onjumptostart,
     rowCap = $bindable(INITIAL_ROW_CAP),
   }: Props = $props();
 
-  const hiddenLocalRows = $derived(Math.max(0, totalRows - rowCap));
-  const shownRows = $derived(Math.min(totalRows, rowCap));
+  const hiddenLocalRows = $derived(
+    windowStart !== undefined ? Math.max(0, windowStart) : Math.max(0, totalRows - rowCap),
+  );
+  const shownRows = $derived(mountedRows !== undefined ? mountedRows : Math.min(totalRows, rowCap));
   const olderError = $derived(runtimeViews.olderError[sessionId] ?? null);
   let barEl = $state<HTMLDivElement | null>(null);
   let busy = $state(false);
@@ -48,7 +132,11 @@
     if (busy || loadingOlder) return;
     onreleasebottom?.();
     if (hiddenLocalRows > 0) {
-      rowCap = Math.max(rowCap, totalRows);
+      if (onjumptostart) {
+        onjumptostart();
+      } else {
+        rowCap = Math.min(totalRows, Math.max(rowCap, INITIAL_ROW_CAP));
+      }
       await tick();
       onprepended?.();
     }
@@ -70,9 +158,10 @@
     const beforeH = content?.offsetHeight ?? el?.scrollHeight ?? 0;
     try {
       if (hiddenLocalRows > 0) {
-        rowCap += ROW_STEP;
+        if (onshowearlier) onshowearlier();
+        else rowCap += ROW_STEP;
       } else {
-        rowCap = Math.max(rowCap + ROW_STEP, totalRows + ROW_STEP);
+        rowCap = Math.max(rowCap + ROW_STEP, Math.min(totalRows + ROW_STEP, rowCap + ROW_STEP));
         const loaded = await runtimeViews.loadOlder(sessionId);
         if (!loaded) return;
       }
@@ -175,7 +264,7 @@
         <button
           type="button"
           class="btn small ghost"
-          title="Expand all loaded rows and jump to the start"
+          title="Jump to the start of loaded history"
           onclick={() => void jumpToStart()}
         >
           Jump to start

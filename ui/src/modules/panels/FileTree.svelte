@@ -708,7 +708,7 @@
           <button type="button" class="icon-btn ft-vact" title="Copy path" aria-label="Copy path" onclick={() => viewerFile && void copyStr(viewerFile.path, 'path')}>
             <Icon name="link" size={12} />
           </button>
-          <button type="button" class="icon-btn ft-vact" title="Copy contents" aria-label="Copy contents" onclick={() => viewerFile && void copyStr(viewerFile.content, 'contents')}>
+          <button type="button" class="icon-btn ft-vact" title={viewerFile.truncated ? 'Copy preview' : 'Copy contents'} aria-label={viewerFile.truncated ? 'Copy preview' : 'Copy contents'} onclick={() => viewerFile && void copyStr(viewerFile.content, viewerFile.truncated ? 'preview' : 'contents')}>
             <Icon name="copy" size={12} />
           </button>
         {/if}

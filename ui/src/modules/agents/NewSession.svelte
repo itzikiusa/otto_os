@@ -1,6 +1,7 @@
 <script lang="ts">
   // ⌘T sheet: workspace (current / none), provider (from /meta.providers),
   // title, cwd.
+  import { onDestroy, tick } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import { toastError } from '../../lib/toastError'; import { loadErrorText } from '../../lib/loadError';
   import ModelPicker from '../../lib/components/ModelPicker.svelte';
@@ -22,7 +23,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
-  import { allProviders, inferProviderFamily, providerReadiness, providerSubtitle } from '../../lib/providers';
+  import { allProviders, inferProviderFamily, isRuntimeProvider, providerReadiness, providerSubtitle } from '../../lib/providers';
 
   /** Per-provider ceiling on one batch — a typo in the stepper shouldn't be able
    *  to fork 200 agent processes at once. */
@@ -62,7 +63,12 @@
 
   // Tiles for what is installed and enabled here (or chosen); the rest behind "More providers".
   let moreOpen = $state(false);
-  const allP = $derived(allProviders());
+  let kind = $state<'terminal' | 'chat'>('terminal');
+  const allP = $derived(
+    kind === 'chat'
+      ? allProviders().filter((p) => p !== 'shell' && isRuntimeProvider(p, auth.meta))
+      : allProviders(),
+  );
   const tile = (p: string): boolean => providerReadiness(p).available || (counts[p] ?? 0) > 0 || p === provider;
   const providers = $derived(moreOpen ? allP : allP.filter(tile));
   const hiddenCount = $derived(allP.filter((p) => !tile(p)).length);
@@ -95,9 +101,13 @@
   /** Optional opening message (A6) — delivered by the daemon once the CLI is ready. */
   let prompt = $state('');
   let cwd = $state('');
+  let cwdInputEl = $state<HTMLInputElement | null>(null);
   /** Inline reason a typed working folder was refused (missing / a file). */
   let cwdError = $state('');
   let checkingCwd = false;
+  let submitSeq = 0;
+  let modalOpen = true;
+  onDestroy(() => { modalOpen = false; submitSeq += 1; });
   let browser = $state(false);
   let mcpProfileIds = $state<string[]>([]); // [] = the default MCP profile
   let busy = $state(false);
@@ -111,18 +121,49 @@
   let pendingSpawns = $state<PendingSpawn[]>([]);
   let batchFailures = $state<string[]>([]);
   let batchSuccesses = $state<string[]>([]);
+  let preserveBatchSuccesses = $state(false);
   let batchProgress = $state<{ done: number; total: number } | null>(null);
   let savedTerminalCounts: Record<string, number> | null = null;
+  let savedTerminalProvider = '';
+  let savedTerminalModel = '';
+
+  function pickDefaultFrom(candidates: string[]): string {
+    const available = candidates.filter((p) => providerReadiness(p).available);
+    const def = defaultProvider && available.includes(defaultProvider) ? defaultProvider : null;
+    const last = prefs.provider && available.includes(prefs.provider) ? prefs.provider : null;
+    return def ?? last ?? (available.includes('claude') ? 'claude' : available[0]) ?? candidates[0] ?? '';
+  }
+
   function switchKind(next: 'terminal' | 'chat'): void {
     if (kind === next) return;
     if (next === 'chat') {
       savedTerminalCounts = { ...counts };
-      counts = provider ? { [provider]: 1 } : {};
-    } else if (savedTerminalCounts) {
-      counts = { ...savedTerminalCounts };
-      savedTerminalCounts = null;
+      savedTerminalProvider = provider;
+      savedTerminalModel = model;
+      const chatCandidates: string[] = allProviders().filter((p) => p !== 'shell' && isRuntimeProvider(p, auth.meta));
+      const valid = provider && chatCandidates.includes(provider) && providerReadiness(provider).available ? provider : pickDefaultFrom(chatCandidates);
+      if (valid !== provider) selectPrimary(valid);
+      counts = valid ? { [valid]: 1 } : {};
+    } else {
+      if (savedTerminalProvider) selectPrimary(savedTerminalProvider);
+      model = savedTerminalModel;
+      if (savedTerminalCounts) { counts = { ...savedTerminalCounts }; savedTerminalCounts = null; }
     }
     kind = next;
+  }
+  function revealCwdError(message: string): void {
+    cwdError = message; optionsOpen = true;
+    void tick().then(() => { cwdInputEl?.focus(); cwdInputEl?.select(); });
+  }
+  function editFailedLaunches(): void {
+    if (busy || pendingSpawns.length === 0) return;
+    const nextCounts: Record<string, number> = {};
+    for (const spawn of pendingSpawns) nextCounts[spawn.provider] = (nextCounts[spawn.provider] ?? 0) + 1;
+    const first = pendingSpawns[0];
+    counts = nextCounts;
+    if (first.provider) selectPrimary(first.provider);
+    if (first.cwd) cwd = first.cwd;
+    pendingSpawns = []; batchFailures = []; preserveBatchSuccesses = batchSuccesses.length > 0;
   }
   // Daemon-side folder picker for the working directory (and the extra-dirs
   // field): pointing a session at a folder outside the workspace should not
@@ -234,6 +275,7 @@
   // modal; arrows switch provider unless they belong to a text field (caret
   // movement) or to the grid itself (its radiogroup handler already ran).
   function onGlobalKeydown(e: KeyboardEvent): void {
+    if (browsing !== null || showPreview) return;
     const t = e.target as HTMLElement | null;
     // ⌘↩ anywhere; ↩ on a provider tile (not its − / +: that steps the count), in the first message (⇧↩ = new line) or the title.
     const plainEnter = e.key === 'Enter' && !e.shiftKey && !e.isComposing && !!t && (t.id === 'ns-prompt' || t.id === 'ns-title' || (!!gridEl?.contains(t) && t.getAttribute('role') === 'radio'));
@@ -242,7 +284,7 @@
       if (!busy && (total > 0 || kind === 'chat')) void create();
       return;
     }
-    if (t && (t.closest('input, textarea, select, [contenteditable="true"]') || gridEl?.contains(t))) return;
+    if (e.defaultPrevented || (t && (t.closest('input, textarea, select, [contenteditable="true"], [role="radiogroup"]') || gridEl?.contains(t)))) return;
     providerKeys(e, provider);
   }
 
@@ -326,7 +368,6 @@
   // The stage (A4): Terminal (here) or Chat (a structured thread in Threads),
   // an optional first message, Start; the rest behind Options, each changed
   // choice shown as a chip so a default never costs a row.
-  let kind = $state<'terminal' | 'chat'>('terminal');
   let optionsOpen = $state(false);
   /** Always shown (disabled for a plain shell): switching tiles never resizes the sheet. */
   const noPrompt = $derived(kind === 'terminal' && !chosen.some((p) => p !== 'shell'));
@@ -344,10 +385,10 @@
     ].filter((c): c is string => c !== null),
   );
   /** Chat: a structured thread, opened as a chat pane here beside the terminals (chatPane.ts). */
-  async function startChat(): Promise<void> {
+  async function startChat(snap?: { workspaceId: string; provider: string; cwd: string; home?: string; title: string; model: string; prompt: string }): Promise<void> {
     busy = true;
-    const ws_ = scratchMode ? SCRATCH_WORKSPACE_ID : (ws.currentId ?? SCRATCH_WORKSPACE_ID);
-    const ok = await startChatPane({ workspaceId: ws_, provider, cwd: cwd.trim(), home: ws.scratch?.root_path, title: title.trim(), model, prompt: prompt.trim(), meta: auth.meta });
+    const args = snap ?? { workspaceId: scratchMode ? SCRATCH_WORKSPACE_ID : (ws.currentId ?? SCRATCH_WORKSPACE_ID), provider, cwd: cwd.trim(), home: ws.scratch?.root_path, title: title.trim(), model, prompt: prompt.trim() };
+    const ok = await startChatPane({ ...args, meta: auth.meta });
     busy = false;
     if (!ok) return;
     prompt = title = '';
@@ -374,7 +415,49 @@
 
   async function create(): Promise<void> {
     if (busy) return;
-    if (kind === 'chat') return void startChat();
+    if (kind === 'chat') {
+      if (!provider || (typeof isRuntimeProvider === 'function' && !isRuntimeProvider(provider, auth.meta))) {
+        toasts.error('Choose a Chat provider', 'Pick an available agent that supports structured Chat.');
+        return;
+      }
+      if (!providerReadiness(provider).available) {
+        toasts.error(`Couldn’t start ${provider}`, providerReadiness(provider).message);
+        return;
+      }
+      // Snapshot form fields BEFORE async folder check so edits during checkFolder cannot race (#13).
+      const chatHome = ws.scratch?.root_path;
+      const rawChatDir = cwd.trim();
+      let chatDir = rawChatDir;
+      if (chatHome && (chatDir === '~' || chatDir.startsWith('~/'))) chatDir = chatHome + chatDir.slice(1);
+      const chatSnap = {
+        workspaceId: scratchMode ? SCRATCH_WORKSPACE_ID : (ws.currentId ?? SCRATCH_WORKSPACE_ID),
+        provider,
+        cwd: rawChatDir,
+        home: chatHome,
+        title: title.trim(),
+        model,
+        prompt: prompt.trim(),
+      };
+      const seq = typeof submitSeq === 'number' ? ++submitSeq : 0;
+      if (chatDir !== '') {
+        if (checkingCwd) return;
+        checkingCwd = true;
+        cwdError = '';
+        try {
+          const check = await checkFolder(chatDir, (url) => api.get(url));
+          if ((typeof modalOpen === 'boolean' && !modalOpen) || (typeof submitSeq === 'number' && seq !== submitSeq)) return;
+          if (!check.ok) {
+            if (typeof revealCwdError === 'function') revealCwdError(check.message);
+            else cwdError = check.message;
+            return;
+          }
+        } finally {
+          checkingCwd = false;
+        }
+      }
+      if ((typeof modalOpen === 'boolean' && !modalOpen) || (typeof submitSeq === 'number' && seq !== submitSeq)) return;
+      return void startChat(chatSnap);
+    }
     if (pendingSpawns.length) { await retryFailed(); return; }
     if (total === 0) return;
     const unavailable = chosen.find((p) => !providerReadiness(p).available);
@@ -395,20 +478,24 @@
     const snapBrowser = browser;
     const snapMcp = [...mcpProfileIds];
     const spawns = chosen.flatMap((p) => Array.from({ length: counts[p] }, () => p));
+    const termSeq = typeof submitSeq === 'number' ? ++submitSeq : 0;
     if (dir !== '') {
       if (checkingCwd) return;
       checkingCwd = true;
       cwdError = '';
       try {
         const check = await checkFolder(dir, (url) => api.get(url));
+        if ((typeof modalOpen === 'boolean' && !modalOpen) || (typeof submitSeq === 'number' && termSeq !== submitSeq)) return;
         if (!check.ok) {
-          cwdError = check.message;
+          if (typeof revealCwdError === 'function') revealCwdError(check.message);
+          else cwdError = check.message;
           return;
         }
       } finally {
         checkingCwd = false;
       }
     }
+    if ((typeof modalOpen === 'boolean' && !modalOpen) || (typeof submitSeq === 'number' && termSeq !== submitSeq)) return;
     const options = { scratch: snapScratch };
     pendingSpawns = spawns.map((p, i) => {
       const meta: Record<string, unknown> = {};
@@ -427,7 +514,11 @@
           : ws.createSessionQuiet({ ...request, kind: 'agent', meta: Object.keys(meta).length ? meta : null }, options);
       } };
     });
-    batchSuccesses = [];
+    if (typeof preserveBatchSuccesses !== 'undefined' && preserveBatchSuccesses) {
+      preserveBatchSuccesses = false;
+    } else {
+      batchSuccesses = [];
+    }
     await retryFailed();
   }
 
@@ -471,6 +562,7 @@
   /** Esc / backdrop / ✕: an opening message or title typed here must not
    *  vanish on a stray key — ask first when something was entered. */
   async function requestClose(): Promise<boolean> {
+    if (typeof busy !== 'undefined' && busy) return false;
     const edited = prompt.trim() !== '' || title.trim() !== '' || extraDirs.length > 0;
     if (edited) {
       const ok = await confirmer.ask('The title, opening message and folders you entered will be lost.', {
@@ -481,6 +573,8 @@
       });
       if (!ok) return false;
     }
+    if (typeof modalOpen === 'boolean') modalOpen = false;
+    if (typeof submitSeq === 'number') submitSeq += 1;
     onclose();
     return true;
   }
@@ -652,12 +746,13 @@
     <label for="ns-cwd">Working folder</label>
     <div class="dir-add">
       <input dir="ltr"
+        bind:this={cwdInputEl}
         id="ns-cwd"
         class="input mono"
         bind:value={cwd}
         oninput={() => (cwdError = '')}
         aria-invalid={cwdError !== ''}
-        aria-describedby="ns-cwd-err"
+        aria-describedby={cwdError ? 'ns-cwd-err' : undefined}
         spellcheck="false"
         list="ns-recent-dirs"
         placeholder="/absolute/path/to/folder"
@@ -733,13 +828,20 @@
         {#each batchFailures as failure, i (i)}
           <p class="batch-fail-row">{failure}{#if pendingSpawns[i]?.cwd}<br /><span class="hint">{pendingSpawns[i]?.cwd}</span>{/if}</p>
         {/each}
+        <div class="batch-fail-actions">
+          <button type="button" class="btn small ghost" disabled={busy} onclick={editFailedLaunches}>Edit failed launches</button>
+        </div>
+      </div>
+    {:else if preserveBatchSuccesses && batchSuccesses.length > 0}
+      <div class="batch-ok-note">
+        <Icon name="check" size={13} /> {plural(batchSuccesses.length, 'session')} already started — editing only the failed entries below.
       </div>
     {/if}
   </div>
 
   {#snippet footer()}
-    <button class="btn" onclick={requestClose}>Cancel</button>
-    <button class="btn primary" disabled={busy || (kind === 'terminal' && pendingSpawns.length === 0 && total === 0)} onclick={create}>
+    <button class="btn" disabled={busy} onclick={requestClose}>Cancel</button>
+    <button class="btn primary" disabled={busy || (kind === 'chat' ? !provider : pendingSpawns.length === 0 && total === 0)} onclick={create}>
       {busy ? (batchProgress ? `${batchProgress.done} of ${batchProgress.total} started…` : 'Starting…') : kind === 'chat' ? 'Start chat' : pendingSpawns.length ? `Retry ${pendingSpawns.length} failed` : total > 1 ? `Start ${total} sessions` : 'Start session'}
     </button>
   {/snippet}
@@ -762,229 +864,43 @@
 
 <style>
   .more-prov { align-self: flex-start; margin-block-start: var(--sp-2); }
-  .kind-seg {
-    margin-block-end: var(--sp-5);
-  }
-  .opts-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--sp-2);
-    margin-block: var(--sp-2) var(--sp-4);
-  }
-  .opt-chip {
-    padding: 1px var(--sp-3);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-    max-inline-size: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .prompt-input {
-    resize: vertical;
-    min-height: 64px;
-    font: inherit;
-    font-size: var(--fs-s);
-    line-height: 1.4;
-  }
-  .provider-label {
-    font-size: var(--fs-xs);
-    font-weight: 500;
-    color: var(--text-dim);
-    margin-bottom: 4px;
-  }
-  /* Segmented control: current workspace vs no workspace (same look as the
-     handover sheet's target switch). */
-  .seg {
-    display: flex;
-    gap: 4px;
-    padding: 2px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-  }
-  .seg-btn {
-    flex: 1;
-    min-width: 0;
-    padding: 6px 10px;
-    border: none;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text-dim);
-    font: inherit;
-    font-size: var(--fs-s);
-    font-weight: 600;
-    cursor: pointer;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .seg-btn.active {
-    background: var(--surface);
-    color: var(--text);
-    box-shadow: var(--glass-shadow);
-  }
-  .seg + .hint {
-    display: block;
-    margin-top: 6px;
-  }
-  .home-notice {
-    display: block;
-    margin-top: 4px;
-    color: var(--text-dim);
-  }
-  .provider-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
-    gap: 8px;
-  }
-  .provider-grid:focus {
-    outline: none;
-  }
-  .provider-card {
-    display: flex;
-    flex-direction: column;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface-2);
-    transition: border-color var(--dur-fast) ease-out, background var(--dur-fast) ease-out;
-  }
-  /* The card body is the (exclusive) provider choice; the stepper below it is
-     the batch count, so they are separate controls inside one card. */
-  .card-main {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
-    padding: 10px 12px 6px;
-    background: none;
-    border: none;
-    border-radius: var(--radius-m) var(--radius-m) 0 0;
-    color: inherit;
-    font: inherit;
-    cursor: pointer;
-    text-align: start;
-  }
-  .card-main:hover {
-    background: color-mix(in srgb, var(--surface-2) 70%, var(--surface));
-  }
-  .provider-card.selected {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-  }
-  /* The one the model picker / context preview / browser toggle apply to. */
-  .provider-card.primary {
-    box-shadow: 0 0 0 1px var(--accent) inset;
-  }
-  .count-ctl {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 2px;
-    padding: 0 8px 6px;
-  }
-  .cbtn {
-    width: 20px;
-    height: 20px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 0;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface);
-    color: var(--text-dim);
-    font: inherit;
-    font-size: var(--fs-m);
-    line-height: 1;
-    cursor: pointer;
-  }
-  .cbtn:hover:not(:disabled) {
-    color: var(--text);
-    border-color: var(--accent);
-  }
-  .cbtn:disabled {
-    opacity: var(--disabled-opacity);
-    cursor: default;
-  }
-  /* Touch / mobile: the ± targets have to be tappable on a phone (≥36×36px
-     per layout.md), whether via coarse pointer or narrow mobile viewport. */
+  .kind-seg { margin-block-end: var(--sp-5); }
+  .opts-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-block: var(--sp-2) var(--sp-4); }
+  .opt-chip { padding: 1px var(--sp-3); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-dim); font-size: var(--fs-s); max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prompt-input { resize: vertical; min-height: 64px; font: inherit; font-size: var(--fs-s); line-height: 1.4; }
+  .provider-label { font-size: var(--fs-xs); font-weight: 500; color: var(--text-dim); margin-bottom: 4px; }
+  .seg { display: flex; gap: 4px; padding: 2px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-m); }
+  .seg-btn { flex: 1; min-width: 0; padding: 6px 10px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-s); font-weight: 600; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .seg-btn.active { background: var(--surface); color: var(--text); box-shadow: var(--glass-shadow); }
+  .seg + .hint { display: block; margin-top: 6px; }
+  .home-notice { display: block; margin-top: 4px; color: var(--text-dim); }
+  .provider-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; }
+  .provider-grid:focus { outline: none; }
+  .provider-card { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); transition: border-color var(--dur-fast) ease-out, background var(--dur-fast) ease-out; }
+  .card-main { flex: 1; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 10px 12px 6px; background: none; border: none; border-radius: var(--radius-m) var(--radius-m) 0 0; color: inherit; font: inherit; cursor: pointer; text-align: start; }
+  .card-main:hover { background: color-mix(in srgb, var(--surface-2) 70%, var(--surface)); }
+  .provider-card.selected { border-color: var(--accent); background: var(--accent-soft); }
+  .provider-card.primary { box-shadow: 0 0 0 1px var(--accent) inset; }
+  .count-ctl { display: flex; align-items: center; justify-content: flex-end; gap: 2px; padding: 0 8px 6px; }
+  .cbtn { width: 20px; height: 20px; display: flex; align-items: center; justify-content: center; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface); color: var(--text-dim); font: inherit; font-size: var(--fs-m); line-height: 1; cursor: pointer; }
+  .cbtn:hover:not(:disabled) { color: var(--text); border-color: var(--accent); }
+  .cbtn:disabled { opacity: var(--disabled-opacity); cursor: default; }
   @media (pointer: coarse), (max-width: 640px) {
-    .cbtn {
-      width: 44px;
-      height: 44px;
-      font-size: var(--fs-l);
-    }
+    .cbtn { width: 44px; height: 44px; font-size: var(--fs-l); }
     .kind-seg .seg-btn { min-block-size: 44px; }
   }
-  .count {
-    min-width: 18px;
-    text-align: center;
-    font-size: var(--fs-s);
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-  }
-  .count.zero {
-    color: var(--text-dim);
-    font-weight: 400;
-  }
-  .hint.batch {
-    display: block;
-    margin-top: 6px;
-  }
-  .provider-name {
-    font-size: var(--fs-m);
-    font-weight: 600;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .default-badge {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: .06em;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-  .provider-desc {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .toggle-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    padding: 4px 0;
-    cursor: pointer;
-  }
-  .toggle-row input {
-    margin-top: 2px;
-  }
-  .toggle-text {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
-  .toggle-title {
-    font-size: var(--fs-m);
-    font-weight: 600;
-  }
-  .dir-add {
-    display: flex;
-    gap: 6px;
-  }
-  .dir-add .input {
-    flex: 1;
-    min-width: 0;
-  }
-
+  .count { min-width: 18px; text-align: center; font-size: var(--fs-s); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .count.zero { color: var(--text-dim); font-weight: 400; }
+  .hint.batch { display: block; margin-top: 6px; }
+  .provider-name { font-size: var(--fs-m); font-weight: 600; display: flex; align-items: center; gap: 6px; }
+  .default-badge { font-size: var(--fs-xs); font-weight: 600; text-transform: uppercase; letter-spacing: .06em; padding: 1px 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); }
+  .provider-desc { font-size: var(--fs-xs); color: var(--text-dim); }
+  .toggle-row { display: flex; align-items: flex-start; gap: 8px; padding: 4px 0; cursor: pointer; }
+  .toggle-row input { margin-top: 2px; }
+  .toggle-text { display: flex; flex-direction: column; gap: 1px; }
+  .toggle-title { font-size: var(--fs-m); font-weight: 600; }
+  .dir-add { display: flex; gap: 6px; }
+  .dir-add .input { flex: 1; min-width: 0; }
   .preview-toggle { display: flex; align-items: center; gap: 6px; background: none; border: none; padding: 2px 0; cursor: pointer; font: inherit; font-size: var(--fs-m); font-weight: 600; color: var(--text); text-align: start; }
   .preview-toggle .hint { font-weight: 400; }
   .preview-toggle .chevron { display: inline-flex; color: var(--text-dim); transition: transform var(--dur-fast) ease-out; }
@@ -993,6 +909,8 @@
   .batch-fail-card { margin-top: 8px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border)); border-radius: var(--radius-m); background: var(--danger-soft); color: var(--danger); font-size: var(--fs-s); display: flex; flex-direction: column; gap: 4px; }
   .batch-fail-head { margin: 0; font-weight: 600; display: flex; align-items: center; gap: 6px; }
   .batch-fail-row { margin: 0; font-size: var(--fs-xs); color: var(--text); }
+  .batch-fail-actions { display: flex; justify-content: flex-end; margin-top: 2px; }
+  .batch-ok-note { margin-top: 8px; padding: 6px 10px; border: 1px solid color-mix(in srgb, var(--success) 35%, var(--border)); border-radius: var(--radius-m); background: var(--success-soft); color: var(--success); font-size: var(--fs-s); display: flex; align-items: center; gap: 6px; }
   .cwd-err { color: var(--danger); }
   .cwd-err:empty { display: none; }
 </style>

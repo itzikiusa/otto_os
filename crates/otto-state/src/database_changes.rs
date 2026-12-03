@@ -477,15 +477,50 @@ impl DatabaseChangesRepo {
     /// attempt left (a reconcile whose classification never landed), not only
     /// cancelled ones, so nothing stays unreconcilable forever.
     pub async fn recover_interrupted(&self) -> Result<u64> {
+        // Read-only fast path: skip taking a write transaction on ordinary
+        // restarts with no in-flight changes or active attempts.
+        let any_active: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                SELECT 1 FROM database_changes WHERE status IN ('running', 'outcome_unknown') \
+                UNION ALL \
+                SELECT 1 FROM database_change_attempts WHERE state IN ('running', 'queued') \
+            )",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db)?;
+        if !any_active {
+            return Ok(0);
+        }
+
+        let ts = now();
         let mut tx = self.pool.begin().await.map_err(db)?;
         let interrupted=sqlx::query("SELECT id,revision FROM database_changes WHERE status='running' OR (status='outcome_unknown' AND NOT EXISTS(SELECT 1 FROM database_change_attempts a WHERE a.change_id=database_changes.id AND a.state IN ('outcome_unknown','running')))").fetch_all(&mut *tx).await.map_err(db)?;
         sqlx::query("UPDATE database_change_attempts SET state='outcome_unknown',summary='Daemon restarted during execution; inspect target before reconciliation' WHERE state='running'").execute(&mut *tx).await.map_err(db)?;
-        sqlx::query("UPDATE database_change_attempts SET state='cancelled',finished_at=? WHERE state='queued'").bind(now()).execute(&mut *tx).await.map_err(db)?;
-        let n=sqlx::query("UPDATE database_changes SET status=CASE WHEN EXISTS(SELECT 1 FROM database_change_attempts a WHERE a.change_id=database_changes.id AND a.state='outcome_unknown') THEN 'outcome_unknown' WHEN EXISTS(SELECT 1 FROM database_change_attempts a WHERE a.change_id=database_changes.id AND a.state='partially_applied') THEN 'partially_applied' WHEN EXISTS(SELECT 1 FROM database_change_attempts a WHERE a.change_id=database_changes.id AND a.state='succeeded') AND EXISTS(SELECT 1 FROM database_change_attempts a WHERE a.change_id=database_changes.id AND a.state<>'succeeded') THEN 'partially_applied' WHEN EXISTS(SELECT 1 FROM database_change_attempts a WHERE a.change_id=database_changes.id AND a.state='succeeded') THEN 'succeeded' WHEN cancellation_requested=1 THEN 'cancelled' ELSE 'failed' END,updated_at=? WHERE status='running' OR (status='outcome_unknown' AND NOT EXISTS(SELECT 1 FROM database_change_attempts a WHERE a.change_id=database_changes.id AND a.state IN ('outcome_unknown','running')))").bind(now()).execute(&mut *tx).await.map_err(db)?.rows_affected();
-        for change in interrupted {
-            let id: String = change.get("id");
-            let revision: i64 = change.get("revision");
-            event(&mut tx,&id,revision,"recovered","system","system",json!({"note":"Daemon recovery: unsent work cancelled; potentially sent SQL requires reconciliation"})).await?;
+        sqlx::query("UPDATE database_change_attempts SET state='cancelled',finished_at=? WHERE state='queued'").bind(&ts).execute(&mut *tx).await.map_err(db)?;
+        let n=sqlx::query("UPDATE database_changes SET status=CASE WHEN EXISTS(SELECT 1 FROM database_change_attempts a WHERE a.change_id=database_changes.id AND a.state='outcome_unknown') THEN 'outcome_unknown' WHEN EXISTS(SELECT 1 FROM database_change_attempts a WHERE a.change_id=database_changes.id AND a.state='partially_applied') THEN 'partially_applied' WHEN EXISTS(SELECT 1 FROM database_change_attempts a WHERE a.change_id=database_changes.id AND a.state='succeeded') AND EXISTS(SELECT 1 FROM database_change_attempts a WHERE a.change_id=database_changes.id AND a.state<>'succeeded') THEN 'partially_applied' WHEN EXISTS(SELECT 1 FROM database_change_attempts a WHERE a.change_id=database_changes.id AND a.state='succeeded') THEN 'succeeded' WHEN cancellation_requested=1 THEN 'cancelled' ELSE 'failed' END,updated_at=? WHERE status='running' OR (status='outcome_unknown' AND NOT EXISTS(SELECT 1 FROM database_change_attempts a WHERE a.change_id=database_changes.id AND a.state IN ('outcome_unknown','running')))").bind(&ts).execute(&mut *tx).await.map_err(db)?.rows_affected();
+        if !interrupted.is_empty() {
+            let note_json = encode(
+                &json!({"note":"Daemon recovery: unsent work cancelled; potentially sent SQL requires reconciliation"}),
+            )?;
+            for chunk in interrupted.chunks(100) {
+                let mut qb = sqlx::QueryBuilder::new(
+                    "INSERT INTO database_change_events(id,change_id,revision,action,actor_id,real_actor_id,data_json,created_at) ",
+                );
+                qb.push_values(chunk, |mut b, change| {
+                    let id: String = change.get("id");
+                    let revision: i64 = change.get("revision");
+                    b.push_bind(otto_core::new_id())
+                        .push_bind(id)
+                        .push_bind(revision)
+                        .push_bind("recovered")
+                        .push_bind("system")
+                        .push_bind("system")
+                        .push_bind(&note_json)
+                        .push_bind(&ts);
+                });
+                qb.build().execute(&mut *tx).await.map_err(db)?;
+            }
         }
         tx.commit().await.map_err(db)?;
         Ok(n)

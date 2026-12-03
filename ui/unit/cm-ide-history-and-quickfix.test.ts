@@ -4,6 +4,7 @@ import { history, undo } from '@codemirror/commands';
 import { EditorState } from '@codemirror/state';
 import {
   clearIdeClipboardHistory,
+  enforceLiveJournalBudget,
   forgetIdeUndoJournal,
   isBpTargetGutterElement,
   persistIdeUndoJournal,
@@ -424,4 +425,28 @@ test('the ⌥⏎ preview lists only the lines the edit changes in the live buffe
   // A "disable for this line" comment adds one line and removes none.
   const disable = previewConcreteEdits(buffer, [{ path: '/p/x.js', start_line: 1, start_col: 1, end_line: 1, end_col: 1, new_text: '// eslint-disable-next-line prefer-const\n' }]);
   assert.deepEqual([disable.before, disable.after], [[], ['// eslint-disable-next-line prefer-const']]);
+});
+
+test('enforceLiveJournalBudget evicts oldest clean entries while preserving all dirty drafts (I16)', () => {
+  const mk = (len: number, unsaved: boolean, updatedAt: number) => ({
+    stateJson: { doc: 'x'.repeat(len) },
+    baseSavedContent: 'x'.repeat(len),
+    savedContent: 'x'.repeat(len),
+    ...(unsaved ? { draftContent: 'y'.repeat(len) } : {}),
+    unsaved,
+    scrollTop: 0,
+    updatedAt,
+  });
+  const map: Record<string, ReturnType<typeof mk>> = {
+    '/ws/old-clean.ts': mk(500, false, 10),
+    '/ws/dirty-draft.ts': mk(500, true, 20),
+    '/ws/mid-clean.ts': mk(500, false, 30),
+    '/ws/current.ts': mk(500, false, 40),
+  };
+  const evicted = enforceLiveJournalBudget(map, '/ws/current.ts', 3500, 48);
+  assert.equal(evicted, 2);
+  assert.equal('/ws/old-clean.ts' in map, false, 'oldest clean entry evicted first');
+  assert.equal('/ws/mid-clean.ts' in map, false, 'second oldest clean entry evicted next');
+  assert.equal('/ws/dirty-draft.ts' in map, true, 'dirty draft must never be evicted');
+  assert.equal('/ws/current.ts' in map, true, 'protected current entry stays');
 });

@@ -36,9 +36,14 @@ const SCAN_KEY_CAP: usize = 3000;
 /// Cap on individual key nodes rendered in one listing (filtered or namespace
 /// expansion). Beyond this the listing is truncated with a hint to refine.
 const KEY_LIST_CAP: usize = 500;
-/// Hard cap on SCAN round-trips so a sparse filter never traverses an entire
-/// multi-hundred-thousand-key database before giving up.
-const SCAN_MAX_ROUNDS: usize = 80;
+/// Hard cap on SCAN round-trips for an unfiltered key listing.
+const SCAN_MAX_ROUNDS: usize = 24;
+/// Tighter round-trip budget for sparse pattern searches so a narrow filter on
+/// a large keyspace returns a bounded partial page promptly instead of stalling
+/// across 80 serial round-trips (G18).
+const SCAN_FILTER_MAX_ROUNDS: usize = 16;
+/// Wall-clock budget for one SCAN request (at least one round always runs).
+const SCAN_MAX_ELAPSED: Duration = Duration::from_millis(750);
 /// COUNT hint for each SCAN round-trip.
 const SCAN_COUNT: usize = 200;
 /// Larger COUNT for filtered scans (fewer round-trips to gather matches).
@@ -339,11 +344,14 @@ impl Driver for RedisDriver {
         pipe.ignore_errors();
         for key in &keys {
             pipe.cmd("TYPE").arg(key).cmd("TTL").arg(key);
+            // Bounded sampling (SAMPLES 5 — Redis default) instead of
+            // SAMPLES 0 (exhaustive O(N) traversal of million-element
+            // hashes/sets/zsets/lists that blocks the Redis server).
             pipe.cmd("MEMORY")
                 .arg("USAGE")
                 .arg(key)
                 .arg("SAMPLES")
-                .arg(0);
+                .arg(5);
         }
         let header: Vec<RedisValue> = if keys.is_empty() {
             Vec::new()
@@ -582,7 +590,18 @@ impl Driver for RedisDriver {
     /// cache's clone stops the driver task once any in-flight command
     /// holding its own clone finishes — nothing is closed underneath it.
     async fn evict_idle(&self, idle: Duration) -> usize {
-        self.clients.take_idle(idle).len()
+        let evicted = self.clients.take_idle(idle);
+        if !evicted.is_empty() {
+            let mut versions = self
+                .server_versions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (key, _) in &evicted {
+                let base = key.rsplit_once('|').map_or(key.as_str(), |(b, _)| b);
+                versions.remove(base);
+            }
+        }
+        evicted.len()
     }
 
     async fn completion(
@@ -819,11 +838,12 @@ async fn scan_keys(
     pattern: Option<&str>,
     key_cap: usize,
 ) -> Result<ScanOutcome> {
-    let count = if pattern.is_some() {
-        SCAN_COUNT_FILTER
+    let (count, max_rounds) = if pattern.is_some() {
+        (SCAN_COUNT_FILTER, SCAN_FILTER_MAX_ROUNDS)
     } else {
-        SCAN_COUNT
+        (SCAN_COUNT, SCAN_MAX_ROUNDS)
     };
+    let deadline = Instant::now() + SCAN_MAX_ELAPSED;
     let mut cursor: u64 = 0;
     let mut keys: Vec<String> = Vec::new();
     let mut rounds = 0usize;
@@ -850,7 +870,7 @@ async fn scan_keys(
         if cursor == 0 {
             break; // full sweep complete
         }
-        if rounds >= SCAN_MAX_ROUNDS {
+        if rounds >= max_rounds || Instant::now() >= deadline {
             more = true; // gave up early — listing is partial
             break;
         }

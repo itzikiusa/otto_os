@@ -798,6 +798,8 @@ impl ProductService {
         story_title: &str,
         cases: &[otto_state::ProductTestcase],
     ) -> String {
+        use std::fmt::Write as _;
+
         #[derive(serde::Deserialize)]
         struct StepsJson {
             #[serde(default)]
@@ -808,56 +810,46 @@ impl ProductService {
             expected: String,
         }
 
-        // Canonical category order.
+        // Canonical category order, followed by any other categories alphabetically.
         const ORDER: &[&str] = &["happy", "validation", "error", "edge"];
 
-        // Collect unique categories in stable order (canonical first, then alpha).
-        let mut categories: Vec<String> = {
-            let mut seen = std::collections::BTreeSet::new();
-            let mut ordered: Vec<String> = Vec::new();
-            // First, insert canonical categories that are present.
-            for &cat in ORDER {
-                if cases.iter().any(|c| c.category == cat) && seen.insert(cat.to_string()) {
-                    ordered.push(cat.to_string());
-                }
-            }
-            // Then, any remaining categories alphabetically.
-            for c in cases {
-                if seen.insert(c.category.clone()) {
-                    ordered.push(c.category.clone());
-                }
-            }
-            ordered
-        };
-        // Sort any extra (non-canonical) categories alphabetically, keeping canonical order first.
-        let canonical_count = ORDER
-            .iter()
-            .filter(|&&cat| cases.iter().any(|c| c.category == cat))
-            .count();
-        if categories.len() > canonical_count {
-            categories[canonical_count..].sort();
+        // Single-pass grouping into canonical buckets + sorted extras.
+        let mut grouped: std::collections::BTreeMap<&str, Vec<&otto_state::ProductTestcase>> =
+            std::collections::BTreeMap::new();
+        for tc in cases {
+            grouped.entry(tc.category.as_str()).or_default().push(tc);
         }
 
-        let mut out = format!("# Test Cases — {story_title}\n");
+        let mut ordered_groups: Vec<(&str, Vec<&otto_state::ProductTestcase>)> =
+            Vec::with_capacity(grouped.len());
+        for &cat in ORDER {
+            if let Some(bucket) = grouped.remove(cat) {
+                ordered_groups.push((cat, bucket));
+            }
+        }
+        // Remaining entries in BTreeMap are already sorted alphabetically.
+        ordered_groups.extend(grouped);
 
-        for category in &categories {
-            let mut cat_cases: Vec<&otto_state::ProductTestcase> =
-                cases.iter().filter(|c| &c.category == category).collect();
+        let mut out = String::with_capacity(64 + story_title.len() + cases.len() * 256);
+        let _ = writeln!(out, "# Test Cases — {story_title}");
+
+        for (category, mut cat_cases) in ordered_groups {
             // Sort within category by order_idx then title for determinism.
             cat_cases.sort_by(|a, b| a.order_idx.cmp(&b.order_idx).then(a.title.cmp(&b.title)));
 
-            let cat_label = {
-                let mut s = category.clone();
-                if let Some(first) = s.get_mut(0..1) {
-                    first.make_ascii_uppercase();
+            out.push_str("\n## ");
+            let mut chars = category.chars();
+            if let Some(first) = chars.next() {
+                for upper in first.to_uppercase() {
+                    out.push(upper);
                 }
-                s
-            };
-            out.push_str(&format!("\n## {cat_label}\n"));
+                out.push_str(chars.as_str());
+            }
+            out.push('\n');
 
             for tc in cat_cases {
-                out.push_str(&format!("\n### {}\n", tc.title));
-                out.push_str(&format!("\n**Priority:** {}\n", tc.priority));
+                let _ = writeln!(out, "\n### {}", tc.title);
+                let _ = writeln!(out, "\n**Priority:** {}", tc.priority);
 
                 // Try to parse steps_json.
                 match serde_json::from_str::<StepsJson>(&tc.steps_json) {
@@ -865,17 +857,17 @@ impl ProductService {
                         if !parsed.preconditions.is_empty() {
                             out.push_str("\n**Preconditions:**\n");
                             for p in &parsed.preconditions {
-                                out.push_str(&format!("- {p}\n"));
+                                let _ = writeln!(out, "- {p}");
                             }
                         }
                         if !parsed.steps.is_empty() {
                             out.push_str("\n**Steps:**\n");
                             for (i, s) in parsed.steps.iter().enumerate() {
-                                out.push_str(&format!("{}. {s}\n", i + 1));
+                                let _ = writeln!(out, "{}. {s}", i + 1);
                             }
                         }
                         if !parsed.expected.is_empty() {
-                            out.push_str(&format!("\n**Expected:** {}\n", parsed.expected));
+                            let _ = writeln!(out, "\n**Expected:** {}", parsed.expected);
                         }
                     }
                     Err(_) => {
@@ -1200,13 +1192,13 @@ impl ProductService {
     /// - `## Learnings` — active workspace learnings grouped by kind.
     /// - `## FOCUS` (near the top, before Story) when `focus` is non-empty.
     pub async fn build_agent_context(&self, story_id: &Id, focus: Option<&str>) -> Result<String> {
-        let story = self.repo.get_story(story_id).await?;
+        let (story, best_version, learnings_res) = tokio::try_join!(
+            self.repo.get_story(story_id),
+            self.best_content_version(story_id),
+            async { Ok::<_, Error>(self.repo.list_learnings(true).await.unwrap_or_default()) },
+        )?;
 
-        let body_md = self
-            .best_content_version(story_id)
-            .await?
-            .map(|v| v.body_md)
-            .unwrap_or_default();
+        let body_md = best_version.map(|v| v.body_md).unwrap_or_default();
 
         let mut doc = String::new();
 
@@ -1299,7 +1291,7 @@ impl ProductService {
         }
 
         // --- Active learnings ---
-        let learnings = self.repo.list_learnings(true).await.unwrap_or_default();
+        let learnings = learnings_res;
         if !learnings.is_empty() {
             doc.push_str("## Learnings\n\n");
             for l in &learnings {
@@ -4672,5 +4664,33 @@ mod cwd_tests {
         let f = ws.path().join("f.txt");
         std::fs::write(&f, "x").unwrap();
         assert!(validate_agent_cwd(&f.to_string_lossy(), Some(&root)).is_err());
+    }
+
+    #[test]
+    fn render_testcases_markdown_handles_non_ascii_categories() {
+        let now = chrono::Utc::now();
+        let mk = |id: &str, category: &str, title: &str| otto_state::ProductTestcase {
+            id: id.into(),
+            run_id: "run-1".into(),
+            story_id: "story-1".into(),
+            title: title.into(),
+            category: category.into(),
+            priority: "high".into(),
+            steps_json: r#"{"preconditions":[],"steps":["Do it"],"expected":"Works"}"#.into(),
+            status: "approved".into(),
+            review_note: None,
+            order_idx: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        let cases = vec![
+            mk("tc-1", "境界", "Non-ASCII boundary case"),
+            mk("tc-2", "éclair", "Accented Latin category"),
+            mk("tc-3", "", "Empty category"),
+        ];
+        let md = super::ProductService::render_testcases_markdown("My Story", &cases);
+        assert!(md.contains("## 境界\n"), "rendered:\n{md}");
+        assert!(md.contains("## Éclair\n"), "rendered:\n{md}");
+        assert!(md.contains("Non-ASCII boundary case"));
     }
 }

@@ -63,6 +63,7 @@
     <input
       dir="auto"
       class="toolbar-search input"
+      class:has-match-count={!!search}
       type="text"
       placeholder="Search files & diff…"
       value={rawSearch}
@@ -159,6 +160,9 @@
     padding-block: 0;
     padding-inline: 8px 28px;
     inline-size: 180px;
+  }
+  .toolbar-search.has-match-count {
+    padding-inline-end: 96px;
   }
   .toolbar-match-count {
     position: absolute;

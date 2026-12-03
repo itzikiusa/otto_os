@@ -12,11 +12,13 @@
 
   let name = $state('');
   let template = $state('blank');
+  let creating = $state(false);
   let input = $state<HTMLInputElement | undefined>();
 
   $effect(() => {
     if (open) {
       name = '';
+      creating = false;
       template = vault.current?.okf ? 'concept' : 'blank';
       requestAnimationFrame(() => input?.focus());
     }
@@ -32,18 +34,24 @@
     return `# ${title}\n\n`;
   }
 
-  function create(): void {
+  async function create(): Promise<void> {
     const n = name.trim();
-    if (!n) return;
-    const file = n.endsWith('.md') ? n : `${n}.md`;
+    if (!n || creating) return;
+    const file = /\.md$/i.test(n) ? n : `${n}.md`;
     const path = dir ? `${dir}/${file}` : file;
-    open = false;
-    void vault.createNote(path, body(n.replace(/\.md$/i, '')));
+    const title = (n.split('/').pop() ?? n).replace(/\.md$/i, '') || 'Untitled';
+    creating = true;
+    try {
+      const ok = await vault.createNote(path, body(title));
+      if (ok) open = false;
+    } finally {
+      creating = false;
+    }
   }
 </script>
 
 {#if open}
-  <Modal title="New note{dir ? ` in ${dir}/` : ''}" width={440} onclose={() => (open = false)}>
+  <Modal title="New note{dir ? ` in ${dir}/` : ''}" width={440} onclose={() => { if (!creating) open = false; }}>
     <div class="nn-body">
       <input dir="auto"
         bind:this={input}
@@ -51,22 +59,23 @@
         class="nn-name"
         placeholder="Note name"
         aria-label="Note name"
+        disabled={creating}
         onkeydown={(e) => {
-          if (e.key === 'Enter') create();
+          if (e.key === 'Enter') void create();
         }}
       />
       {#if vault.current?.okf}
         <div class="nn-template">
           <label>
-            <input type="radio" bind:group={template} value="concept" />
+            <input type="radio" bind:group={template} value="concept" disabled={creating} />
             OKF concept
           </label>
           <label>
-            <input type="radio" bind:group={template} value="blank" />
+            <input type="radio" bind:group={template} value="blank" disabled={creating} />
             Blank
           </label>
           {#if template === 'concept'}
-            <select bind:value={okfType} aria-label="OKF concept type">
+            <select bind:value={okfType} aria-label="OKF concept type" disabled={creating}>
               {#each OKF_TYPES as t (t)}<option value={t}>{t}</option>{/each}
             </select>
           {/if}
@@ -74,8 +83,8 @@
       {/if}
     </div>
     {#snippet footer()}
-      <button class="btn" onclick={() => (open = false)}>Cancel</button>
-      <button class="btn primary" disabled={!name.trim()} onclick={create}>Create</button>
+      <button class="btn" disabled={creating} onclick={() => (open = false)}>Cancel</button>
+      <button class="btn primary" disabled={creating || !name.trim()} onclick={() => void create()}>{creating ? 'Creating…' : 'Create'}</button>
     {/snippet}
   </Modal>
 {/if}

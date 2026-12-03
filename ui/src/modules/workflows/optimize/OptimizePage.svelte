@@ -7,7 +7,7 @@
   // Ticking a change re-asks the server for that selection's draft (the
   // client never builds a graph). Nothing is saved until "Apply as version
   // N…" confirms; a person's credential only (an agent gets 403).
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import PageHeader from '../../../lib/components/PageHeader.svelte';
   import PageBody from '../../../lib/components/PageBody.svelte';
@@ -54,18 +54,32 @@
   /** Phone: the changes are the page; Preview pushes After + reads/writes. */
   let preview = $state(false);
 
+  let loadSeq = 0;
+  let loadAc: AbortController | null = null;
+  onDestroy(() => loadAc?.abort());
+
   async function load(): Promise<void> {
+    loadAc?.abort();
+    const ac = new AbortController();
+    loadAc = ac;
+    const seq = ++loadSeq;
+    const targetId = workflowId;
+    const targetPath = path;
     error = null;
     stale = null;
     rejected = false;
     try {
-      const [w, d] = await Promise.all([api.get<Workflow>(`/workflows/${encodeURIComponent(workflowId)}`), api.post<OptimizeDraft>(path, {})]);
+      const [w, d] = await Promise.all([
+        api.get<Workflow>(`/workflows/${encodeURIComponent(targetId)}`, ac.signal),
+        api.post<OptimizeDraft>(targetPath, {}, ac.signal),
+      ]);
+      if (seq !== loadSeq || ac.signal.aborted || workflowId !== targetId) return;
       wf = w;
       first = d;
       draft = d;
       selected = initialSelection(d.changes);
     } catch (e) {
-      error = loadErrorText(e);
+      if (seq === loadSeq && !ac.signal.aborted) error = loadErrorText(e);
     }
   }
   $effect(() => {
@@ -74,32 +88,38 @@
   });
 
   const key = (ids: readonly string[]) => [...ids].sort().join(',');
-  // Re-ask for the ticked selection's draft (debounced 300 ms).
+  // Re-ask for the ticked selection's draft (debounced 300 ms, abortable).
   $effect(() => {
     const ids = [...selected];
     const base = first;
+    const targetPath = path;
     if (!base) return;
     if (key(ids) === key(initialSelection(base.changes))) {
       draft = base;
       recalculating = false;
       return;
     }
+    const ac = new AbortController();
     recalculating = true;
     const t = setTimeout(() => {
-      api.post<OptimizeDraft>(path, { change_ids: ids }).then(
+      api.post<OptimizeDraft>(targetPath, { change_ids: ids }, ac.signal).then(
         (d) => {
-          if (key(selected) === key(ids)) {
+          if (!ac.signal.aborted && key(selected) === key(ids)) {
             draft = d;
             recalculating = false;
           }
         },
         (e) => {
+          if (ac.signal.aborted) return;
           if (key(selected) === key(ids)) recalculating = false;
           toastError('Couldn’t check this selection', e);
         },
       );
     }, 300);
-    return () => clearTimeout(t);
+    return () => {
+      clearTimeout(t);
+      ac.abort();
+    };
   });
 
   const toggle = (id: string) => (selected = selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id]);

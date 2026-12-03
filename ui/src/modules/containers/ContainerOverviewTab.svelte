@@ -42,10 +42,12 @@
   }: Props = $props();
 
   let showLabels = $state(false);
+  let envQuery = $state('');
 
   $effect(() => {
     void container.id;
     showLabels = false;
+    envQuery = '';
   });
 
   const stateBadge = $derived(containerStateInfo(detail?.state ?? container.state));
@@ -54,6 +56,16 @@
   const cmdLine = $derived(
     detail ? [...detail.entrypoint, ...detail.cmd].join(' ') : container.command,
   );
+  const filteredEnv = $derived.by(() => {
+    const entries = detail?.env ?? [];
+    const q = envQuery.trim().toLowerCase();
+    if (!q) return entries;
+    return entries.filter((entry) => {
+      if (entry.key.toLowerCase().includes(q)) return true;
+      const view = displayEnvEntry(entry, revealedKeys);
+      return !view.isMasked && view.text.toLowerCase().includes(q);
+    });
+  });
 </script>
 
 <div class="ct-overview-scroll">
@@ -95,13 +107,35 @@
           {#if detail.working_dir}
             <div class="ct-kv">
               <dt>Working dir</dt>
-              <dd class="ct-mono" dir="ltr" title={detail.working_dir}>{detail.working_dir}</dd>
+              <dd class="ct-kv-copy">
+                <span class="ct-mono ct-ellipsis" dir="ltr" title={detail.working_dir}>{detail.working_dir}</span>
+                <button
+                  type="button"
+                  class="icon-btn ct-copy-inline"
+                  aria-label="Copy working directory"
+                  title="Copy working directory"
+                  onclick={() => void copyWithToast(detail.working_dir, 'working directory')}
+                >
+                  <Icon name="copy" size={12} />
+                </button>
+              </dd>
             </div>
           {/if}
           {#if cmdLine}
             <div class="ct-kv ct-kv-wide">
               <dt>Command</dt>
-              <dd class="ct-mono" dir="ltr" title={cmdLine}>{cmdLine}</dd>
+              <dd class="ct-kv-copy">
+                <span class="ct-mono ct-ellipsis" dir="ltr" title={cmdLine}>{cmdLine}</span>
+                <button
+                  type="button"
+                  class="icon-btn ct-copy-inline"
+                  aria-label="Copy command"
+                  title="Copy command"
+                  onclick={() => void copyWithToast(cmdLine, 'command')}
+                >
+                  <Icon name="copy" size={12} />
+                </button>
+              </dd>
             </div>
           {/if}
         </dl>
@@ -134,15 +168,48 @@
 
       <div class="ct-section">
         <div class="ct-section-head">
-          <h3 class="section-title">Environment ({detail.env.length})</h3>
-          {#if revealedKeys.size > 0}
-            <button type="button" class="btn small ghost" onclick={onhideallsecrets}>
-              <Icon name="eyeOff" size={12} /> Hide revealed
-            </button>
-          {/if}
+          <h3 class="section-title">
+            Environment ({envQuery.trim() ? `${filteredEnv.length} / ${detail.env.length}` : detail.env.length})
+          </h3>
+          <div class="ct-section-tools">
+            {#if detail.env.length > 0}
+              <div class="ct-env-search">
+                <Icon name="search" size={12} />
+                <input
+                  class="ct-env-search-input"
+                  type="search"
+                  dir="auto"
+                  aria-label="Filter environment variables"
+                  placeholder="Filter env…"
+                  bind:value={envQuery}
+                />
+                {#if envQuery}
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    aria-label="Clear environment filter"
+                    title="Clear environment filter"
+                    onclick={() => (envQuery = '')}
+                  >
+                    <Icon name="x" size={12} />
+                  </button>
+                {/if}
+              </div>
+            {/if}
+            {#if revealedKeys.size > 0}
+              <button type="button" class="btn small ghost" onclick={onhideallsecrets}>
+                <Icon name="eyeOff" size={12} /> Hide revealed
+              </button>
+            {/if}
+          </div>
         </div>
         {#if detail.env.length === 0}
           <p class="ct-empty-note">No environment variables configured.</p>
+        {:else if filteredEnv.length === 0}
+          <p class="ct-empty-note">
+            No environment variables match “{envQuery}”.
+            <button type="button" class="btn small ghost" onclick={() => (envQuery = '')}>Clear filter</button>
+          </p>
         {:else}
           <div class="ct-table-wrap">
             <table class="ct-table">
@@ -154,7 +221,7 @@
                 </tr>
               </thead>
               <tbody>
-                {#each detail.env as entry (entry.key)}
+                {#each filteredEnv as entry (entry.key)}
                   {@const view = displayEnvEntry(entry, revealedKeys)}
                   <tr>
                     <td class="ct-mono ct-env-key" dir="ltr" title={entry.key}>
@@ -222,8 +289,38 @@
                 {#each detail.mounts as m (`${m.source}:${m.destination}`)}
                   <tr>
                     <td>{m.mount_type}</td>
-                    <td class="ct-mono" dir="ltr" title={m.source}>{m.source || '—'}</td>
-                    <td class="ct-mono" dir="ltr" title={m.destination}>{m.destination}</td>
+                    <td class="ct-mono" dir="ltr" title={m.source}>
+                      {#if m.source}
+                        <span class="ct-cell-copy">
+                          <span class="ct-ellipsis">{m.source}</span>
+                          <button
+                            type="button"
+                            class="icon-btn ct-copy-inline"
+                            aria-label={`Copy mount source ${m.source}`}
+                            title="Copy mount source"
+                            onclick={() => void copyWithToast(m.source, 'mount source')}
+                          >
+                            <Icon name="copy" size={12} />
+                          </button>
+                        </span>
+                      {:else}
+                        —
+                      {/if}
+                    </td>
+                    <td class="ct-mono" dir="ltr" title={m.destination}>
+                      <span class="ct-cell-copy">
+                        <span class="ct-ellipsis">{m.destination}</span>
+                        <button
+                          type="button"
+                          class="icon-btn ct-copy-inline"
+                          aria-label={`Copy mount target ${m.destination}`}
+                          title="Copy mount target"
+                          onclick={() => void copyWithToast(m.destination, 'mount target')}
+                        >
+                          <Icon name="copy" size={12} />
+                        </button>
+                      </span>
+                    </td>
                     <td>{m.rw ? 'Read/Write' : 'Read-only'}</td>
                   </tr>
                 {/each}
@@ -249,8 +346,42 @@
                 {#each detail.networks as n (n.network_id || n.name)}
                   <tr>
                     <td>{n.name}</td>
-                    <td class="ct-mono" dir="ltr">{n.ip_address || '—'}</td>
-                    <td class="ct-mono" dir="ltr">{n.gateway || '—'}</td>
+                    <td class="ct-mono" dir="ltr">
+                      {#if n.ip_address}
+                        <span class="ct-cell-copy">
+                          <span>{n.ip_address}</span>
+                          <button
+                            type="button"
+                            class="icon-btn ct-copy-inline"
+                            aria-label={`Copy IP ${n.ip_address}`}
+                            title="Copy IP address"
+                            onclick={() => void copyWithToast(n.ip_address, 'IP address')}
+                          >
+                            <Icon name="copy" size={12} />
+                          </button>
+                        </span>
+                      {:else}
+                        —
+                      {/if}
+                    </td>
+                    <td class="ct-mono" dir="ltr">
+                      {#if n.gateway}
+                        <span class="ct-cell-copy">
+                          <span>{n.gateway}</span>
+                          <button
+                            type="button"
+                            class="icon-btn ct-copy-inline"
+                            aria-label={`Copy gateway ${n.gateway}`}
+                            title="Copy gateway"
+                            onclick={() => void copyWithToast(n.gateway, 'gateway')}
+                          >
+                            <Icon name="copy" size={12} />
+                          </button>
+                        </span>
+                      {:else}
+                        —
+                      {/if}
+                    </td>
                   </tr>
                 {/each}
               </tbody>
@@ -313,9 +444,65 @@
   }
   .ct-section-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+  }
+  .ct-section-tools {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .ct-env-search {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    inline-size: 190px;
+    block-size: 24px;
+    padding-inline: 8px 2px;
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    color: var(--text-dim);
+  }
+  .ct-env-search:focus-within {
+    border-color: var(--accent-text);
+    box-shadow: 0 0 0 3px var(--accent-soft-strong);
+  }
+  .ct-env-search-input {
+    flex: 1;
+    min-inline-size: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font-size: var(--fs-xs);
+    outline: none;
+  }
+  .ct-env-search-input::placeholder {
+    color: var(--text-dim);
+  }
+  .ct-kv-copy,
+  .ct-cell-copy {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-inline-size: 100%;
+    min-inline-size: 0;
+  }
+  .ct-ellipsis {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ct-copy-inline {
+    flex-shrink: 0;
+    opacity: 0.65;
+  }
+  .ct-copy-inline:hover,
+  .ct-copy-inline:focus-visible {
+    opacity: 1;
   }
   .ct-kv-grid {
     margin: 0;

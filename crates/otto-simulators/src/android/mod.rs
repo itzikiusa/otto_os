@@ -104,22 +104,22 @@ pub async fn list_devices(
     adb_lock: &Mutex<()>,
     tools: &ResolvedAndroidTools,
 ) -> otto_core::Result<Vec<SimDevice>> {
-    let mut avd_names = Vec::new();
-    if let Some(emu) = &tools.emulator {
-        if let Ok(out) = runner
+    let avd_fut = async {
+        let Some(emu) = &tools.emulator else {
+            return Vec::new();
+        };
+        match runner
             .run(
                 CmdSpec::new(emu.to_string_lossy(), ["-list-avds"])
                     .with_timeout(Duration::from_secs(10)),
             )
             .await
         {
-            if out.success() {
-                avd_names = parse_avd_list(&out.stdout_str());
-            }
+            Ok(out) if out.success() => parse_avd_list(&out.stdout_str()),
+            _ => Vec::new(),
         }
-    }
-
-    let connected = list_connected_adb(runner, adb_lock, tools).await;
+    };
+    let (avd_names, connected) = tokio::join!(avd_fut, list_connected_adb(runner, adb_lock, tools));
     let mut running_by_avd: HashMap<String, ConnectedAdbDevice> = HashMap::new();
     let mut standalone_connected: Vec<ConnectedAdbDevice> = Vec::new();
 

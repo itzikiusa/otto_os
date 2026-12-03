@@ -82,7 +82,7 @@
 {#if exportWsOpen}
   <WorkspaceExportModal
     title="Export 3D model to workspace"
-    defaultPath={`assets/models/${glbFileName(artifact.title, artifact.format === 'obj' ? 'obj' : 'glb')}`}
+    defaultPath={`assets/models/${glbFileName(artifact.title, artifact.format === 'obj' ? 'obj' : (artifact.format === 'gltf' || artifact.mime === 'model/gltf+json' ? 'gltf' : 'glb'))}`}
     hint="Writes the 3D asset safely inside the active workspace root."
     onexport={(rel, overwrite) => mapi.export3dArtifactToWorkspace(artifact.id, { relative_path: rel, version_id: effectiveVersionId, overwrite })}
     onclose={oncloseexportws}

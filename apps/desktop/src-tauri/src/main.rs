@@ -286,14 +286,21 @@ fn main() {
             // SIGTERM (deploy.sh) now asks this app to quit, under a deadline.
             quit::register(app.handle());
 
+            // Kick off daemon health-check / install BEFORE restoring windows so
+            // daemon startup overlaps primary window framing and never waits on
+            // secondary WebViews.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                supervisor::ensure_and_publish(&handle).await;
+            });
+
             // Heartbeat: bounds when a silent death (SIGKILL, memory
             // pressure) happened.
             let alive = app.handle().clone();
             lifecycle::heartbeat(move || windows::alive_window_count(&alive, None));
 
-            // Reopen the window set from the last quit (frames + secondary
-            // windows); each window's SPA restores its own tabs/route from
-            // per-window (`__OTTO_WIN__`-keyed) localStorage.
+            // Frame the primary window immediately and defer secondary window
+            // recreation until after the primary window is shown and focused.
             windows::restore(app.handle());
             // Ensure WKWebView is explicitly first responder so AppKit's text
             // input context routes arrow/function keys to navigation selectors.
@@ -315,13 +322,6 @@ fn main() {
             // Updates: finish an interrupted install, then (release builds
             // only) check 60 s after launch and every 30 min.
             updater::init(app.handle());
-
-            // Ensure the daemon is up in the background; the SPA polls /health
-            // and surfaces state, so failures here are non-fatal.
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                supervisor::ensure_and_publish(&handle).await;
-            });
 
             Ok(())
         })

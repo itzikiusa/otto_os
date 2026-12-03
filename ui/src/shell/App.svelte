@@ -24,7 +24,7 @@
   import {
     SharePageChunk, HandoverChunk, AttachIssueChunk, AttachProductStoryChunk,
     BroadcastModalChunk, NewSessionChunk, NewWorkspaceChunk, SlackSendChunk,
-    PaletteChunk, TriageBarChunk, ShortcutsOverlayChunk, FloatingBarChunk, UpdateHostChunk,
+    PaletteChunk, TriageBarChunk, ShortcutsOverlayChunk, FloatingBarChunk, UpdateHostChunk, FindInPageChunk,
   } from './overlays.svelte';
   import { triage } from './triage.svelte';
   import { loadErrorText } from '../lib/loadError';
@@ -37,8 +37,8 @@
   import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
   import { slackSend } from '../lib/slackSend.svelte';
   import ContextMenu from '../lib/components/ContextMenu.svelte';
-  import FindInPage from '../lib/components/FindInPage.svelte';
   import { findInPage } from '../lib/findinpage.svelte';
+  let findEverOpened = $state(false); $effect(() => { if (findInPage.open) findEverOpened = true; });
   import { plugins } from '../lib/stores/plugins.svelte';
   import { router } from '../lib/router.svelte';
   import { navPending } from '../lib/navPending.svelte';
@@ -71,7 +71,7 @@
   import { embeddedKeyTarget, paneKey, routeOf, clampShare } from '../lib/sidePane';
   import { nativePane } from '../lib/nativePane';
   import { paneWindowAction, showPaneDisplays } from '../lib/nativePaneMenu';
-  import { ctxMenu } from '../lib/contextmenu.svelte';
+  import { ctxMenu } from '../lib/contextmenu.svelte'; import { copyText } from '../lib/clipboard';
   import { viewport } from '../lib/stores/viewport.svelte';
   import { lightMode } from '../lib/lightMode.svelte';
   import { resyncViewportFit } from '../lib/viewportFit';
@@ -217,6 +217,8 @@
   });
   // Navigation / rotation / mode switches dismiss overlays and reset drifted shell scroll.
   $effect.pre(() => { void [router.parts.join('/'), viewport.mode, viewport.isShort, lightMode.active]; ui.resetDrawers(compactShell); });
+  let prevModule = '';
+  $effect(() => { const mod = router.module; if (prevModule && prevModule !== mod) { window.getSelection()?.removeAllRanges(); if (untrack(() => findInPage.open)) findInPage.hide(); } prevModule = mod; });
   $effect(() => { void [router.parts.join('/'), viewport.mode, viewport.isShort, lightMode.active]; resyncViewportFit(); const raf = requestAnimationFrame(() => resyncViewportFit()); return () => cancelAnimationFrame(raf); });
 
   // The Side panel (Git/Files/Notes/…, plus a page's own tabs) is on every
@@ -448,12 +450,13 @@
       void attachCloseHandler().then((fn) => (disposed ? fn() : (unlistenClose = fn)));
     }
 
-    // Suppress the native WKWebView context menu globally, except on editable
-    // elements and elements that opt in with .allow-native-menu.
+    // Suppress native WKWebView menu outside editable controls / .allow-native-menu; offer Copy on selected text.
     function suppressNativeMenu(e: MouseEvent): void {
       const target = e.target as Element | null;
-      if (!target || target.closest('input, textarea, [contenteditable], .allow-native-menu')) return;
-      e.preventDefault();
+      if (e.defaultPrevented || !target || target.closest('input, textarea, [contenteditable], .allow-native-menu')) return;
+      const sel = window.getSelection()?.toString() ?? '';
+      if (sel.trim()) ctxMenu.show(e, [{ label: 'Copy', icon: 'copy', hint: '⌘C', action: () => void copyText(sel) }]);
+      else e.preventDefault();
     }
     window.addEventListener('contextmenu', suppressNativeMenu);
 
@@ -876,15 +879,12 @@
     );
   });
 
-  // Both documents: an appearance change made in one pane (a Settings pane)
-  // reaches the other; the pane NOT showing Agents adopts the tabs the other
-  // one changed (they share this window's keys).
+  // All windows: reapply appearance tokens immediately on cross-window storage writes; split panes also sync tab layout.
   $effect(() => {
-    if (!isEmbedded && sidePane.route === null) return;
     const onStorage = (e: StorageEvent): void => {
       if (e.storageArea !== localStorage) return;
       if (ui.reloadAppearance(e.key)) return;
-      if (ws.ownsLayoutKey(e.key) && paneKey(router.parts.join('/')) !== 'agents') ws.adoptPersistedLayout();
+      if ((isEmbedded || sidePane.route !== null) && ws.ownsLayoutKey(e.key) && paneKey(router.parts.join('/')) !== 'agents') ws.adoptPersistedLayout();
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
@@ -1186,7 +1186,7 @@
 {#if slackSend.req}<LazyMount lazy={SlackSendChunk} what="the Slack dialog" quiet onerror={() => slackSend.close()} />{/if}
 <ContextMenu />
 <PhoneHandoffHost />
-<FindInPage />
+{#if findEverOpened}<LazyMount lazy={FindInPageChunk} what="find in page" quiet />{/if}
 {/if}
 
 <style>

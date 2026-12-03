@@ -168,6 +168,12 @@ async fn tail_inner(
     let mut idle_polls: u32 = 0;
     // The activity sender was dropped: no more turns are coming.
     let mut orphaned = false;
+    /// Cap each poll read to 1 MiB (with an 8 MiB ceiling for a single huge
+    /// line) so a multi-megabyte burst never spikes daemon RSS in one read.
+    const POLL_CHUNK_BYTES: u64 = 1024 * 1024;
+    const MAX_LINE_BYTES: u64 = 8 * 1024 * 1024;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk_cap: u64 = POLL_CHUNK_BYTES;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return;
@@ -177,34 +183,52 @@ async fn tail_inner(
         }
 
         let mut got_bytes = false;
+        let mut more_available = false;
         if file.is_none() {
             file = tokio::fs::File::open(&path).await.ok();
         }
         if let Some(f) = file.as_mut() {
             match f.metadata().await.map(|m| m.len()) {
                 Ok(len) if len > offset => {
-                    let mut buf: Vec<u8> = Vec::new();
+                    buf.clear();
+                    let to_read = (len - offset).min(chunk_cap);
                     let read = f.seek(std::io::SeekFrom::Start(offset)).await.is_ok()
-                        && f.read_to_end(&mut buf).await.is_ok();
+                        && f.take(to_read).read_to_end(&mut buf).await.is_ok();
                     if !read {
                         file = None;
                     } else if !buf.is_empty() {
                         got_bytes = true;
                         let (consumed, lines) = complete_lines(&buf, offset);
-                        offset += consumed;
-                        for (line_start, line) in lines {
-                            if line_start < history_end && !line_at_or_after(line, since) {
-                                continue;
+                        if consumed == 0
+                            && buf.len() as u64 == chunk_cap
+                            && chunk_cap < MAX_LINE_BYTES
+                        {
+                            // A single line exceeded `chunk_cap`: widen up to
+                            // `MAX_LINE_BYTES` on the next immediate iteration.
+                            chunk_cap = (chunk_cap * 2).min(MAX_LINE_BYTES);
+                            more_available = true;
+                        } else {
+                            chunk_cap = POLL_CHUNK_BYTES;
+                            offset += consumed;
+                            more_available = consumed > 0 && offset < len;
+                            for (line_start, line) in lines {
+                                if line_start < history_end && !line_at_or_after(line, since) {
+                                    continue;
+                                }
+                                for evt in parser.parse(line) {
+                                    on_event(evt);
+                                }
                             }
-                            for evt in parser.parse(line) {
-                                on_event(evt);
-                            }
+                        }
+                        if buf.capacity() > POLL_CHUNK_BYTES as usize {
+                            buf = Vec::new();
                         }
                     }
                 }
                 Ok(len) if len < offset => {
                     // Truncated or replaced: start over on a fresh handle.
                     offset = 0;
+                    chunk_cap = POLL_CHUNK_BYTES;
                     file = None;
                     parser = RelayParser::new(provider);
                 }
@@ -218,6 +242,10 @@ async fn tail_inner(
         } else {
             idle_polls.saturating_add(1)
         };
+        if more_available {
+            tokio::task::yield_now().await;
+            continue;
+        }
         match active.as_mut() {
             None if orphaned => tokio::time::sleep(cadence.idle_max).await,
             None => tokio::time::sleep(cadence.active).await,
@@ -324,14 +352,22 @@ fn history_start(path: &std::path::Path, end: u64, since: DateTime<Utc>) -> u64 
     0
 }
 
+/// Zero-copy projection for scanning JSONL line timestamps without building
+/// a full `serde_json::Value` tree for large tool-output lines.
+#[derive(serde::Deserialize)]
+struct TsOnly<'a> {
+    #[serde(borrow)]
+    timestamp: Option<&'a str>,
+}
+
 /// The JSONL `line`'s top-level `timestamp`, if any.
 fn line_timestamp(line: &str) -> Option<DateTime<Utc>> {
     let line = line.trim();
     if line.is_empty() {
         return None;
     }
-    let v = serde_json::from_str::<serde_json::Value>(line).ok()?;
-    let t = v.get("timestamp")?.as_str()?;
+    let parsed: TsOnly<'_> = serde_json::from_str(line).ok()?;
+    let t = parsed.timestamp?;
     DateTime::parse_from_rfc3339(t)
         .ok()
         .map(|ts| ts.with_timezone(&Utc))
@@ -341,14 +377,7 @@ fn line_timestamp(line: &str) -> Option<DateTime<Utc>> {
 /// is no cutoff). A line without a parseable timestamp counts as history.
 fn line_at_or_after(line: &str, since: Option<DateTime<Utc>>) -> bool {
     let Some(since) = since else { return true };
-    serde_json::from_str::<serde_json::Value>(line)
-        .ok()
-        .and_then(|v| {
-            v.get("timestamp")
-                .and_then(|t| t.as_str())
-                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-        })
-        .is_some_and(|ts| ts.with_timezone(&Utc) >= since)
+    line_timestamp(line).is_some_and(|ts| ts >= since)
 }
 
 /// Codex content is normalized by the shared transcript parser. Relay only

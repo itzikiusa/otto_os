@@ -6,7 +6,10 @@
 //!   typical directories) with ZERO subprocess spawns and ZERO retained caches.
 //! - File reads stream bounded slices (`<= 4 MiB`) and drop buffers immediately.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use otto_core::{Error, Result};
 use otto_ssh::SftpSession;
@@ -21,6 +24,46 @@ pub use super::fs_mutate::HistoryWriteOpts;
 pub(super) use super::fs_mutate::{mutate_local_fs_in_roots, mutate_remote_fs};
 use super::sdk_paths::strip_file_uri;
 use super::{join_remote, map_io_err};
+
+/// Bounded TTL and entry cap for revisioned directory listings (`I11`).
+const DIR_LISTING_CACHE_TTL: Duration = Duration::from_secs(15);
+const DIR_LISTING_CACHE_CAP: usize = 512;
+
+type DirListingCacheKey = (PathBuf, bool, bool);
+type DirMetaStamp = (Option<SystemTime>, u64);
+
+struct CachedDirListing {
+    stamp: DirMetaStamp,
+    cached_at: Instant,
+    entries: Arc<Vec<IdeFsEntry>>,
+}
+
+fn dir_listing_cache() -> &'static Mutex<HashMap<DirListingCacheKey, CachedDirListing>> {
+    static CACHE: OnceLock<Mutex<HashMap<DirListingCacheKey, CachedDirListing>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drop cached directory listings covering `path` or its parent directory.
+pub(super) fn invalidate_dir_listing_cache(path: &Path) {
+    let parent = path.parent();
+    let mut cache = dir_listing_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.is_empty() {
+        return;
+    }
+    cache.retain(|(dir, _, _), _| {
+        if dir == path || dir.starts_with(path) {
+            return false;
+        }
+        if let Some(p) = parent {
+            if dir == p {
+                return false;
+            }
+        }
+        true
+    });
+}
 
 pub fn enforce_non_root_path(canonical: &Path) -> Result<()> {
     use otto_core::secret_paths as sp;
@@ -182,18 +225,71 @@ fn is_hidden_tree_entry(name: &str) -> bool {
 }
 
 #[allow(clippy::disallowed_methods)] // runs inside spawn_blocking (pure 1-level read_dir, <1ms)
-pub(super) fn list_local_dir_sync(
+pub(super) fn list_local_dir_canonical_sync(
     dir_path: &Path,
     show_hidden: bool,
     restricted: bool,
 ) -> Result<Vec<IdeFsEntry>> {
+    let dir_stamp: Option<DirMetaStamp> = std::fs::metadata(dir_path)
+        .ok()
+        .filter(|m| m.is_dir())
+        .map(|m| (m.modified().ok(), m.len()));
+    let cache_key = (dir_path.to_path_buf(), show_hidden, restricted);
+    if let Some(stamp) = dir_stamp {
+        let guard = dir_listing_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.get(&cache_key) {
+            if hit.stamp == stamp && hit.cached_at.elapsed() < DIR_LISTING_CACHE_TTL {
+                return Ok((*hit.entries).clone());
+            }
+        }
+    }
+    let entries = list_local_dir_sync_inner(dir_path, show_hidden, restricted, true)?;
+    if let Some(stamp) = dir_stamp {
+        let mut guard = dir_listing_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= DIR_LISTING_CACHE_CAP && !guard.contains_key(&cache_key) {
+            guard.retain(|_, v| v.cached_at.elapsed() < DIR_LISTING_CACHE_TTL);
+            if guard.len() >= DIR_LISTING_CACHE_CAP {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.cached_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                }
+            }
+        }
+        guard.insert(
+            cache_key,
+            CachedDirListing {
+                stamp,
+                cached_at: Instant::now(),
+                entries: Arc::new(entries.clone()),
+            },
+        );
+    }
+    Ok(entries)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn list_local_dir_sync_inner(
+    dir_path: &Path,
+    show_hidden: bool,
+    restricted: bool,
+    dir_is_canonical: bool,
+) -> Result<Vec<IdeFsEntry>> {
     let rd = std::fs::read_dir(dir_path).map_err(|e| map_io_err("list directory", dir_path, e))?;
     // Canonicalize the parent directory ONCE when restricted instead of calling
     // `canonicalize()` on every non-symlink child entry.
-    let canon_dir = if restricted {
-        dir_path.canonicalize().ok()
-    } else {
+    let canon_dir = if !restricted {
         None
+    } else if dir_is_canonical {
+        Some(dir_path.to_path_buf())
+    } else {
+        dir_path.canonicalize().ok()
     };
     let mut dirs = Vec::new();
     let mut files = Vec::new();
@@ -210,10 +306,10 @@ pub(super) fn list_local_dir_sync(
         let Ok(ft) = item.file_type() else { continue };
         let entry_path = item.path();
         if restricted {
-            if otto_core::secret_paths::is_denied_file(&entry_path) {
-                continue;
-            }
             if ft.is_symlink() {
+                if otto_core::secret_paths::is_denied_file(&entry_path) {
+                    continue;
+                }
                 if let Ok(canon) = entry_path.canonicalize() {
                     if enforce_non_root_path(&canon).is_err() {
                         continue;
@@ -224,10 +320,12 @@ pub(super) fn list_local_dir_sync(
                 if enforce_non_root_path(&canon_entry).is_err() {
                     continue;
                 }
-            } else if let Ok(canon) = entry_path.canonicalize() {
-                if enforce_non_root_path(&canon).is_err() {
-                    continue;
-                }
+            } else if otto_core::secret_paths::is_denied_file(&entry_path)
+                || entry_path
+                    .canonicalize()
+                    .is_ok_and(|canon| enforce_non_root_path(&canon).is_err())
+            {
+                continue;
             }
         }
         let meta = if ft.is_symlink() {
@@ -329,22 +427,106 @@ pub(super) fn build_remote_tree_entries(
     dirs
 }
 
-pub(super) async fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<(Vec<u8>, bool)> {
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| map_io_err("open file", path, e))?;
-    let mut reader = file.take(max_bytes + 1);
-    let mut buf = Vec::new();
-    reader
-        .read_to_end(&mut buf)
-        .await
-        .map_err(|e| map_io_err("read file", path, e))?;
-    if buf.len() as u64 > max_bytes {
-        buf.truncate(max_bytes as usize);
-        Ok((buf, true))
-    } else {
-        Ok((buf, false))
+/// Open, `fstat`, bounded-read, hash, and transfer owned bytes into an
+/// [`IdeFileReadResp`] on ONE blocking worker (`I14`), avoiding double
+/// blocking hops and the extra 4 MiB UTF-8 copy on Tokio.
+#[allow(clippy::disallowed_methods)]
+pub(super) fn read_local_file_sync(
+    canonical: &Path,
+    max_bytes: u64,
+    force_readonly: bool,
+) -> Result<IdeFileReadResp> {
+    use std::io::Read;
+    let file = std::fs::File::open(canonical).map_err(|e| map_io_err("open file", canonical, e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| map_io_err("stat file", canonical, e))?;
+    if !meta.is_file() {
+        return Err(Error::Invalid(format!(
+            "'{}' is not a regular file",
+            canonical.display()
+        )));
     }
+    let size = meta.len();
+    let read_only = force_readonly || meta.permissions().readonly();
+    let cap = (size.min(max_bytes) as usize).saturating_add(1);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| map_io_err("read file", canonical, e))?;
+    let truncated = if buf.len() as u64 > max_bytes {
+        buf.truncate(max_bytes as usize);
+        true
+    } else {
+        false
+    };
+    build_file_read_resp_owned(
+        canonical.to_string_lossy().into_owned(),
+        buf,
+        size,
+        read_only,
+        truncated,
+    )
+}
+
+#[inline]
+fn count_lines_fast(content: &str) -> usize {
+    if content.is_empty() {
+        return 0;
+    }
+    let bytes = content.as_bytes();
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    newlines + usize::from(!bytes.ends_with(b"\n"))
+}
+
+pub(super) fn build_file_read_resp_owned(
+    path: String,
+    mut bytes: Vec<u8>,
+    size: u64,
+    read_only: bool,
+    truncated: bool,
+) -> Result<IdeFileReadResp> {
+    let is_binary = bytes.contains(&0);
+    let language = detect_entry_language(&path).unwrap_or_else(|| "plaintext".to_string());
+    if is_binary {
+        let sha256 = sha256_hex(&bytes);
+        return Ok(IdeFileReadResp {
+            path,
+            content: String::new(),
+            language,
+            size,
+            sha256,
+            binary: true,
+            read_only: true,
+            truncated: true,
+            line_count: 0,
+            gutter: None,
+            symbols: None,
+        });
+    }
+    if truncated {
+        let trimmed_len = otto_core::text::trim_incomplete_utf8_tail(&bytes).len();
+        bytes.truncate(trimmed_len);
+    }
+    let sha256 = sha256_hex(&bytes);
+    let (content, invalid_utf8) = match String::from_utf8(bytes) {
+        Ok(s) => (s, false),
+        Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), true),
+    };
+    let line_count = count_lines_fast(&content);
+    Ok(IdeFileReadResp {
+        path,
+        content,
+        language,
+        size,
+        sha256,
+        binary: invalid_utf8,
+        read_only: read_only || truncated || invalid_utf8,
+        truncated,
+        line_count,
+        gutter: None,
+        symbols: None,
+    })
 }
 
 pub(crate) fn build_file_read_resp(
@@ -382,11 +564,7 @@ pub(crate) fn build_file_read_resp(
         Ok(s) => (s.to_owned(), false),
         Err(_) => (String::from_utf8_lossy(effective_bytes).into_owned(), true),
     };
-    let line_count = if content.is_empty() {
-        0
-    } else {
-        content.lines().count()
-    };
+    let line_count = count_lines_fast(&content);
     Ok(IdeFileReadResp {
         path,
         content,
@@ -523,5 +701,7 @@ pub(super) async fn write_local_atomic(
     if let Some(pool) = lsp_pool {
         pool.notify_watched_file(dest, 2);
     }
+    invalidate_dir_listing_cache(dest);
+    super::search::invalidate_file_index_cache(dest);
     Ok(())
 }

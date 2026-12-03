@@ -538,7 +538,8 @@ async fn explicit_ts_inserts_and_tailer_purge() {
 }
 
 /// Seed `n` usage rows spread over the last 20 days / 500 sessions / 4 models
-/// in one server-side INSERT…SELECT (fast, no client payload).
+/// in one server-side INSERT…SELECT (fast, no client payload), then warm the
+/// daily rollup so steady-state read budgets measure queries, not raw seeding.
 async fn seed_rows(engine: &UsageEngine, n: u64) {
     engine
         .exec_sql(&format!(
@@ -550,6 +551,7 @@ async fn seed_rows(engine: &UsageEngine, n: u64) {
         ))
         .await
         .expect("seed rows");
+    engine.refresh_rollup().await.expect("seed rollup");
 }
 
 fn test_config() -> UsageConfig {
@@ -1186,5 +1188,277 @@ async fn durable_replay_and_parked_budget_include_pending_spend() {
         1200
     );
     journal.close().await;
+    engine.shutdown().await;
+}
+
+/// Verifies `usage_rollup_daily` end to end against a real ClickHouse server:
+/// 1. `usage_rollup_daily` enforces a minimum 180-day TTL (`toIntervalDay(180)`)
+///    even when `retention_days = 30`.
+/// 2. Duplicate `event_id` replays in `usage_events_durable` are counted once
+///    in `usage_rollup_daily` (exact parity with `usage_accounted`).
+/// 3. Historical rows already in `usage_rollup_daily` survive raw-table expiry /
+///    deletion untouched when today's new events flush and refresh the rollup
+///    (and across engine `reinit`).
+/// 4. `summary_scoped`, `report`, `session_totals`, `provider_usage`, and
+///    `daily_usage` all serve exact combined totals from `usage_rollup_daily`
+///    (zero `FINAL`).
+#[tokio::test]
+async fn usage_rollup_daily_dedups_preserves_history_and_enforces_min_ttl() {
+    if ClickHouse::locate(None).is_none() {
+        eprintln!("SKIP: no `clickhouse` binary found on this machine");
+        return;
+    }
+    let _serial = serial().await;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let short_cfg = UsageConfig {
+        enabled: true,
+        retention_days: 30,
+        metrics_interval_secs: 60,
+        clickhouse_path: None,
+    };
+    let engine = UsageEngine::start(short_cfg.clone(), tmp.path().to_path_buf()).await;
+    assert!(engine.wait_ready(Duration::from_secs(30)).await);
+
+    // 1. Verify TTLs in system.tables: raw tables get 30d, rollup gets 180d.
+    let assert_ttls = |rows: &[serde_json::Value]| {
+        let engine_full_of = |name: &str| -> String {
+            rows.iter()
+                .find(|r| r.get("name").and_then(|v| v.as_str()) == Some(name))
+                .and_then(|r| r.get("engine_full").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string()
+        };
+        let rollup_ef = engine_full_of("usage_rollup_daily");
+        assert!(
+            rollup_ef.contains("TTL event_date + toIntervalDay(180)"),
+            "usage_rollup_daily must keep 180-day TTL when retention_days=30, got: {rollup_ef}"
+        );
+        let raw_ef = engine_full_of("usage_events");
+        assert!(
+            raw_ef.contains("TTL event_date + toIntervalDay(30)"),
+            "usage_events should use 30-day TTL, got: {raw_ef}"
+        );
+    };
+    let ttl_rows = engine
+        .query_rows(
+            "SELECT name, engine_full FROM system.tables \
+             WHERE database = currentDatabase() \
+               AND name IN ('usage_events', 'usage_events_durable', 'usage_rollup_daily')",
+        )
+        .await
+        .expect("read system.tables TTLs");
+    assert_ttls(&ttl_rows);
+
+    // Live set_retention(30) must also keep usage_rollup_daily at 180 days.
+    engine.set_retention(30).await.expect("set retention 30");
+    let ttl_rows_after = engine
+        .query_rows(
+            "SELECT name, engine_full FROM system.tables \
+             WHERE database = currentDatabase() \
+               AND name IN ('usage_events', 'usage_events_durable', 'usage_rollup_daily')",
+        )
+        .await
+        .expect("read system.tables TTLs after set_retention");
+    assert_ttls(&ttl_rows_after);
+
+    // 2. Seed a historical date (15 days ago) and roll it up into usage_rollup_daily.
+    let hist_day = (chrono::Utc::now() - chrono::Duration::days(15))
+        .format("%Y-%m-%d")
+        .to_string();
+    let mut hist_ev = event(
+        "claude",
+        "s-hist",
+        "claude-opus-4",
+        "completion",
+        500,
+        250,
+        0.25,
+    );
+    hist_ev.ts = Some(format!("{hist_day}T12:00:00.000Z"));
+    engine
+        .insert_events(&[hist_ev])
+        .await
+        .expect("insert historical event");
+    engine.refresh_rollup().await.expect("initial rollup");
+
+    // Simulate raw-table TTL expiry: delete the historical date's raw rows from
+    // usage_events (and usage_events_durable) while leaving usage_rollup_daily intact.
+    engine
+        .exec_sql(&format!(
+            "ALTER TABLE usage_events DELETE WHERE event_date = toDate('{hist_day}') \
+             SETTINGS mutations_sync = 2"
+        ))
+        .await
+        .expect("delete historical raw rows");
+    let raw_hist_count = engine
+        .query_rows(&format!(
+            "SELECT count() AS n FROM usage_accounted WHERE event_date = toDate('{hist_day}')"
+        ))
+        .await
+        .expect("check raw hist count")[0]["n"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(raw_hist_count, 0, "historical raw rows should be gone");
+
+    // 3. Insert today's durable event TWICE with the EXACT same event_id (replay)
+    //    and also flush a second distinct event through commit_ingestion.
+    let today_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let dup_ev = UsageEvent {
+        ts: Some(today_ts.clone()),
+        workspace_id: "ws1".into(),
+        session_id: "s-today".into(),
+        provider: "codex".into(),
+        model: "gpt-5-codex".into(),
+        kind: "completion".into(),
+        input_tokens: 300,
+        output_tokens: 100,
+        cost_usd: 0.15,
+        duration_ms: 400,
+        ..Default::default()
+    };
+    let dup_line = serde_json::json!({
+        "event_id": "dup-replay-event-1",
+        "ts": dup_ev.ts,
+        "workspace_id": dup_ev.workspace_id,
+        "session_id": dup_ev.session_id,
+        "provider": dup_ev.provider,
+        "model": dup_ev.model,
+        "kind": dup_ev.kind,
+        "input_tokens": dup_ev.input_tokens,
+        "output_tokens": dup_ev.output_tokens,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "cost_usd": dup_ev.cost_usd,
+        "duration_ms": dup_ev.duration_ms,
+    })
+    .to_string();
+    // Write the same event_id twice into usage_events_durable to emulate a replay.
+    engine
+        .insert_ndjson("usage_events_durable", &format!("{dup_line}\n"))
+        .await
+        .expect("first durable insert");
+    engine
+        .insert_ndjson("usage_events_durable", &format!("{dup_line}\n"))
+        .await
+        .expect("duplicate durable replay insert");
+
+    // Now write another event for today via the normal durable journal path so
+    // today is marked dirty and triggers incremental rollup refresh on read.
+    let mut fresh_ev = event(
+        "codex",
+        "s-today",
+        "gpt-5-codex",
+        "completion",
+        200,
+        50,
+        0.10,
+    );
+    fresh_ev.ts = Some(today_ts);
+    engine
+        .commit_ingestion(serde_json::json!({"offset": 1}), &[fresh_ev])
+        .await
+        .expect("commit fresh event");
+
+    // Expected totals:
+    // - Historical (only in usage_rollup_daily): 1 event, 750 tokens, $0.25 (claude / s-hist)
+    // - Today (deduped replay + fresh):          2 events, 650 tokens, $0.25 (codex  / s-today)
+    // - Combined:                                3 events, 1400 tokens, $0.50
+    let summary = engine
+        .summary_scoped(30, false, UsageScope::All)
+        .await
+        .expect("summary_scoped");
+    assert_eq!(
+        summary.total_events, 3,
+        "replay counted once + historical preserved"
+    );
+    assert_eq!(summary.total_tokens, 1400);
+    assert!((summary.total_cost_usd - 0.50).abs() < 1e-6);
+
+    // Verify exact parity for today between usage_rollup_daily and usage_accounted.
+    let today_accounted = engine
+        .query_rows(
+            "SELECT count() AS events, \
+                    sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS tokens \
+             FROM usage_accounted WHERE session_id = 's-today'",
+        )
+        .await
+        .expect("today accounted");
+    let today_rollup = engine
+        .query_rows(
+            "SELECT sum(events) AS events, \
+                    sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS tokens \
+             FROM usage_rollup_daily WHERE session_id = 's-today'",
+        )
+        .await
+        .expect("today rollup");
+    assert_eq!(today_rollup[0]["events"], today_accounted[0]["events"]);
+    assert_eq!(today_rollup[0]["tokens"], today_accounted[0]["tokens"]);
+    assert_eq!(today_rollup[0]["events"].as_u64(), Some(2));
+    assert_eq!(today_rollup[0]["tokens"].as_u64(), Some(650));
+
+    // Verify all other dashboard/report/budget read APIs serve exact totals from usage_rollup_daily.
+    let report = engine
+        .report(30, false, UsageScope::All)
+        .await
+        .expect("report");
+    assert_eq!(report.totals.total_tokens, 1400);
+    assert!((report.totals.cost_usd - 0.50).abs() < 1e-6);
+    assert_eq!(report.sessions.len(), 2);
+
+    let totals = engine
+        .session_totals(30, false)
+        .await
+        .expect("session_totals");
+    assert_eq!(totals.len(), 2);
+    let hist_tot = totals
+        .iter()
+        .find(|t| t.session_id == "s-hist")
+        .expect("historical session preserved in session_totals");
+    assert_eq!((hist_tot.events, hist_tot.total_tokens), (1, 750));
+    let today_tot = totals
+        .iter()
+        .find(|t| t.session_id == "s-today")
+        .expect("today session in session_totals");
+    assert_eq!((today_tot.events, today_tot.total_tokens), (2, 650));
+
+    let providers = engine
+        .provider_usage(30, false)
+        .await
+        .expect("provider_usage");
+    assert_eq!(providers.len(), 2);
+    let claude = providers
+        .iter()
+        .find(|p| p.provider == "claude")
+        .expect("claude");
+    assert_eq!((claude.events, claude.total_tokens), (1, 750));
+    let codex = providers
+        .iter()
+        .find(|p| p.provider == "codex")
+        .expect("codex");
+    assert_eq!((codex.events, codex.total_tokens), (2, 650));
+
+    let daily = engine.daily_usage(30, false).await.expect("daily_usage");
+    assert_eq!(daily.len(), 2, "both historical day and today present");
+    let hist_daily = daily
+        .iter()
+        .find(|d| d.day == hist_day)
+        .expect("historical day in daily_usage");
+    assert_eq!((hist_daily.events, hist_daily.total_tokens), (1, 750));
+
+    // 4. Reinit (restart) must NOT wipe historical rollup rows whose raw rows expired.
+    engine.reinit(short_cfg).await;
+    assert!(engine.available());
+    let after_reinit = engine
+        .summary_scoped(30, false, UsageScope::All)
+        .await
+        .expect("summary after reinit");
+    assert_eq!(
+        after_reinit.total_events, 3,
+        "historical rollup row survives reinit"
+    );
+    assert_eq!(after_reinit.total_tokens, 1400);
+    assert!((after_reinit.total_cost_usd - 0.50).abs() < 1e-6);
+
     engine.shutdown().await;
 }

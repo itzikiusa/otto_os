@@ -73,19 +73,25 @@
 
   async function send(): Promise<void> {
     if (!canSend || !sessionId) return;
+    const targetSessionId = sessionId;
+    const targetSessionTitle = session?.title ?? undefined;
+    const targetTab = browser.activeTab;
+    const targetUrl = url;
     const q = text.trim();
     const ids = includeMarks ? marks.slice(-20).map((a) => a.id) : [];
     sending = true;
     try {
       // A live tab's visible text rides along (the agent can't fetch a logged-in page).
-      const page_text = await livePageText(browser.activeTab);
-      await browser.ask({ session_id: sessionId, url, text: q, annotation_ids: ids, page_text });
-      text = '';
+      const page_text = await livePageText(targetTab);
+      await browser.ask({ session_id: targetSessionId, url: targetUrl, text: q, annotation_ids: ids, page_text });
+      if (text.trim() === q) {
+        text = '';
+        if (inputEl) inputEl.style.height = 'auto';
+      }
       justMarked = false;
-      if (inputEl) inputEl.style.height = 'auto';
       // The answer streams into the agent's terminal; when that isn't on
       // screen (collapsed dock, or the embedded bar) say where it went.
-      if (!terminalVisible) toasts.success('Sent to the agent', session?.title ?? undefined);
+      if (!terminalVisible) toasts.success('Sent to the agent', targetSessionTitle);
     } catch (e) {
       toastError('Couldn’t ask the question', e);
     } finally {

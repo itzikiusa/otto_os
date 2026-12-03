@@ -35,6 +35,7 @@ const IGNORED_DIRS = new Set([
 const CACHE_TTL_MS = 30_000;
 const DIR_CACHE_MAX = 100;
 const dirCache = new Map<string, { at: number; entries: FsEntry[] }>();
+const inflightDirs = new Map<string, Promise<FsEntry[]>>();
 
 function pruneDirCache(now: number): void {
   for (const [k, v] of dirCache) {
@@ -68,12 +69,41 @@ async function listDirCached(dirPath: string, signal?: AbortSignal): Promise<FsE
     return hit.entries;
   }
   if (hit) dirCache.delete(clean);
-  const res = await browseWorkspaceFiles(clean, signal);
-  const filtered = (res.entries ?? []).filter((e) => !IGNORED_DIRS.has(e.name) && !e.name.startsWith('.DS_Store'));
-  const at = Date.now();
-  dirCache.set(clean, { at, entries: filtered });
-  if (dirCache.size > DIR_CACHE_MAX) pruneDirCache(at);
-  return filtered;
+  // Deduplicate concurrent in-flight directory listings so rapid typing never
+  // triggers duplicate HTTP fetches for the same directory.
+  let pending = inflightDirs.get(clean);
+  if (!pending) {
+    // Do not cancel the shared fetch on one caller's abort; the result warms
+    // dirCache for the next keystroke and individual callers still observe signal.
+    pending = browseWorkspaceFiles(clean)
+      .then((res) => {
+        const filtered = (res.entries ?? []).filter((e) => !IGNORED_DIRS.has(e.name) && !e.name.startsWith('.DS_Store'));
+        const at = Date.now();
+        dirCache.set(clean, { at, entries: filtered });
+        if (dirCache.size > DIR_CACHE_MAX) pruneDirCache(at);
+        return filtered;
+      })
+      .finally(() => {
+        if (inflightDirs.get(clean) === pending) inflightDirs.delete(clean);
+      });
+    inflightDirs.set(clean, pending);
+  }
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  if (!signal) return pending;
+  return new Promise<FsEntry[]>((resolve, reject) => {
+    const onAbort = (): void => reject(new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    pending!.then(
+      (entries) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(entries);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 /** Detect an active `@path` mention immediately before `caret`. */

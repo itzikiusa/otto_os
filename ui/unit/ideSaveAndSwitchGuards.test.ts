@@ -203,3 +203,29 @@ test('an action the daemon has no runner for (400) falls back to editing the man
   assert.match(res.updated_content, /github\.com\/a\/b v1\.2\.0/);
   assert.match(toastLog.join(), /^ok:Updated github\.com\/a\/b/);
 });
+
+test('performCloseTab keeps the tab open if newer keystrokes arrive while Save is in flight (#45)', async () => {
+  const writeGate = deferred<{ sha256: string }>();
+  const api = { put: async () => writeGate.promise };
+  const { buf } = ideModules(api, [], 'save');
+  const perf = new buf.IdeBufferPerfController();
+  const t = tab('/repo/edit.ts', 'v1-unsaved', 'v0-disk');
+  const h = {
+    ...host([t]),
+    hasClosedAllTabs: false,
+    splitPath: null,
+    closeSplit: () => {},
+    saveFile: (p: string) => buf.performSaveFile(h, perf, p),
+  };
+
+  const closing = buf.performCloseTab(h, perf, '/repo/edit.ts');
+  await new Promise((r) => setTimeout(r, 0));
+  // User types newer text while the save HTTP PUT is still pending.
+  perf.recordEdit(h, '/repo/edit.ts', 'v2-typed-during-save');
+  writeGate.resolve({ sha256: 'sha-1' });
+  await closing;
+
+  assert.equal(h.tabs.length, 1, 'tab must remain open because newer edits arrived during save');
+  assert.equal(perf.isTabDirty(h.tabs[0]), true);
+  assert.equal(perf.getBuffer(h, '/repo/edit.ts'), 'v2-typed-during-save');
+});

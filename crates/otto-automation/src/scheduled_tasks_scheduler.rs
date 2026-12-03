@@ -139,12 +139,12 @@ fn launch_after_await(cancel: &CancelSignal) -> bool {
     crate::cancel_signal::supervisor_may_launch(cancel)
 }
 
-fn next_due_wait(
+fn next_due_at(
     schedule: &serde_json::Value,
     last: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
     tz: chrono_tz::Tz,
-) -> Option<Duration> {
+) -> Option<DateTime<Utc>> {
     let kind = schedule
         .get("cadence")
         .and_then(|v| v.as_str())
@@ -154,9 +154,7 @@ fn next_due_wait(
     } else {
         now
     };
-    let next_at = cadence::next_run(schedule, anchor, tz)?;
-    let d = (next_at - now).to_std().unwrap_or(MIN_WAIT);
-    Some(d.clamp(MIN_WAIT, IDLE_BACKSTOP))
+    cadence::next_run(schedule, anchor, tz)
 }
 
 async fn tick(ctx: &dyn AutomationCtx, cancel: &CancelSignal) -> otto_core::Result<Duration> {
@@ -164,8 +162,14 @@ async fn tick(ctx: &dyn AutomationCtx, cancel: &CancelSignal) -> otto_core::Resu
         warn!("project security scheduler tick: {e}");
     }
     let now = Utc::now();
-    let tasks = ctx.scheduled_tasks().list_enabled().await?;
-    // Stop can land while `list_enabled` is in flight. Do not claim or spawn.
+    // Pad by 2s with a `Z` suffix so `+00:00`, `.xxx+00:00`, and `Z` RFC3339
+    // strings at or before `now` are always selected while distant rows are
+    // skipped in SQLite (M20).
+    let cutoff = (now + chrono::Duration::seconds(2))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let tasks = ctx.scheduled_tasks().list_enabled_due(&cutoff).await?;
+    // Stop can land while `list_enabled_due` is in flight. Do not claim or spawn.
     if !launch_after_await(cancel) {
         return Ok(IDLE_BACKSTOP);
     }
@@ -190,7 +194,26 @@ async fn tick(ctx: &dyn AutomationCtx, cancel: &CancelSignal) -> otto_core::Resu
         // caught up when the Mac slept / the daemon was down at that minute.
         let created = parse_ts(&task.created_at);
         if !cadence::is_due_since(&task.schedule, last, created, now, tz) {
-            if let Some(wait) = next_due_wait(&task.schedule, last, now, tz) {
+            if let Some(next_at) = next_due_at(&task.schedule, last, now, tz) {
+                let stored_future = task
+                    .next_run_at
+                    .as_deref()
+                    .and_then(parse_ts)
+                    .is_some_and(|t| t > now);
+                if !stored_future {
+                    let _ = ctx
+                        .scheduled_tasks()
+                        .set_next_run_at_if_generation(
+                            &task.id,
+                            task.schedule_generation,
+                            &next_at.to_rfc3339(),
+                        )
+                        .await;
+                }
+                let wait = (next_at - now)
+                    .to_std()
+                    .unwrap_or(MIN_WAIT)
+                    .clamp(MIN_WAIT, IDLE_BACKSTOP);
                 next_sleep = next_sleep.min(wait);
             }
             continue;
@@ -214,6 +237,17 @@ async fn tick(ctx: &dyn AutomationCtx, cancel: &CancelSignal) -> otto_core::Resu
             let _guard = guard;
             let _ = run_task_after_supervisor(ctx2.as_ref(), &task, &supervisor).await;
         });
+    }
+    if launch_after_await(cancel) {
+        if let Ok(Some(next_ts)) = ctx.scheduled_tasks().min_enabled_next_run_at(&cutoff).await {
+            if let Some(next_at) = parse_ts(&next_ts) {
+                let wait = (next_at - now)
+                    .to_std()
+                    .unwrap_or(MIN_WAIT)
+                    .clamp(MIN_WAIT, IDLE_BACKSTOP);
+                next_sleep = next_sleep.min(wait);
+            }
+        }
     }
     Ok(next_sleep)
 }

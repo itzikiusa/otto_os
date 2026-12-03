@@ -91,12 +91,21 @@ pub(crate) fn apply_secret_changes(
     renames: &BTreeMap<String, String>,
     new_values: BTreeMap<String, String>,
 ) {
-    for (old, new) in renames {
-        if old == new || !secret_keys.contains(new) {
-            continue;
-        }
-        if let Some(value) = blob.remove(old) {
-            blob.entry(new.clone()).or_insert(value);
+    // Phase 1: extract all renamed sources; Phase 2: overwrite renamed targets;
+    // Phase 3: drop non-secrets and apply explicit new-value overrides last.
+    let moved: Vec<(String, Option<String>)> = renames
+        .iter()
+        .filter(|(old, new)| old != new && secret_keys.contains(new))
+        .map(|(old, new)| (new.clone(), blob.remove(old)))
+        .collect();
+    for (new, value) in moved {
+        match value {
+            Some(v) => {
+                blob.insert(new, v);
+            }
+            None => {
+                blob.remove(&new);
+            }
         }
     }
     blob.retain(|k, _| secret_keys.contains(k));
@@ -135,4 +144,42 @@ pub async fn activate_environment(
     let env = repo.set_active(&wid, &id).await?;
     notify_changed(&ctx, &wid, "environment", Some(&id), false);
     Ok(Json(env))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_secret_changes;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn swapping_and_chaining_secret_renames_preserves_every_value() {
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect()
+        };
+        let run = |ks: &[&str], renames: &[(&str, &str)], vals: &[(&str, &str)]| {
+            let mut blob = map(&[("A", "val-a"), ("B", "val-b")]);
+            let keys: Vec<String> = ks.iter().map(|k| (*k).into()).collect();
+            apply_secret_changes(&mut blob, &keys, &map(renames), map(vals));
+            blob
+        };
+        assert_eq!(
+            run(&["A", "B"], &[("A", "B"), ("B", "A")], &[]),
+            map(&[("A", "val-b"), ("B", "val-a")])
+        );
+        assert_eq!(
+            run(&["B", "C"], &[("A", "B"), ("B", "C")], &[]),
+            map(&[("B", "val-a"), ("C", "val-b")])
+        );
+        assert_eq!(
+            run(&["A", "B"], &[("A", "B"), ("B", "A")], &[("A", "new-a")]),
+            map(&[("A", "new-a"), ("B", "val-a")])
+        );
+        assert_eq!(
+            run(&["A", "B"], &[("A", "B")], &[("A", "new-a")]),
+            map(&[("A", "new-a"), ("B", "val-a")])
+        );
+    }
 }

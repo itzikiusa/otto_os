@@ -5,8 +5,8 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import type { NetworkProfile } from '../../lib/api/types';
   import NetworkProfiles from './NetworkProfiles.svelte';
-  let { workspaceId, value = '', onchange, editable = false, disabled = false }: {
-    workspaceId: string; value?: string; onchange: (id: string) => void; editable?: boolean; disabled?: boolean;
+  let { workspaceId, value = '', onchange, onprofilesaved, editable = false, disabled = false }: {
+    workspaceId: string; value?: string; onchange: (id: string) => void; onprofilesaved?: (profile: NetworkProfile) => void; editable?: boolean; disabled?: boolean;
   } = $props();
   let profiles = $state<NetworkProfile[]>([]);
   let loading = $state(false);
@@ -23,8 +23,10 @@
   });
   function saved(profile: NetworkProfile) {
     profiles = [...profiles.filter((p) => p.id !== profile.id), profile];
-    if (!profile.archived) onchange(profile.id);
-    else if (value === profile.id) onchange('');
+    onprofilesaved?.(profile);
+    // Editing or creating a profile in Manage must never retarget the active
+    // selection; only clear the selection if the currently selected profile was archived (#59).
+    if (profile.archived && value === profile.id) onchange('');
   }
   $effect(() => { if (error) announce(`${error}`, { assertive: true }); });
 </script>

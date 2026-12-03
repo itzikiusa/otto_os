@@ -2,19 +2,36 @@
 //! HTTP responses (`>= 1 KiB`), leaving SSE (`text/event-stream`), WebSockets,
 //! and binary responses untouched.
 
+use std::collections::HashMap;
 use std::io::Write;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use axum::body::{to_bytes, Body, HttpBody};
+use axum::body::{to_bytes, Body, Bytes, HttpBody};
 use axum::extract::Request;
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use futures_util::StreamExt;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 const MIN_COMPRESS_BYTES: u64 = 1_024;
 const BLOCKING_COMPRESS_BYTES: usize = 64 * 1024;
+const STREAM_COMPRESS_BYTES: u64 = 128 * 1024;
 const MAX_COMPRESS_BYTES: usize = 32 * 1024 * 1024;
+const STREAM_FLUSH_BYTES: usize = 16 * 1024;
+const ETAG_CACHE_CAP: usize = 64;
+
+fn stream_slots() -> &'static Arc<Semaphore> {
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(Semaphore::new(4)))
+}
+
+fn etag_cache() -> &'static Mutex<HashMap<(String, usize), Bytes>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, usize), Bytes>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn accepts_gzip(req: &Request) -> bool {
     req.headers()
@@ -106,6 +123,23 @@ pub async fn gzip_responses(req: Request, next: Next) -> Response {
         return res;
     }
 
+    // Large bounded bodies stream through gzip under admission control instead
+    // of buffering both the raw and compressed copies up to 32 MiB.
+    if upper >= STREAM_COMPRESS_BYTES {
+        let Ok(permit) = Arc::clone(stream_slots()).try_acquire_owned() else {
+            return res;
+        };
+        let (mut parts, body) = res.into_parts();
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts
+            .headers
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        parts
+            .headers
+            .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        return Response::from_parts(parts, stream_gzip(body, permit));
+    }
+
     let (mut parts, body) = res.into_parts();
     let Ok(raw) = to_bytes(body, MAX_COMPRESS_BYTES).await else {
         parts.headers.remove(header::CONTENT_LENGTH);
@@ -117,15 +151,40 @@ pub async fn gzip_responses(req: Request, next: Next) -> Response {
         return Response::from_parts(parts, Body::from(raw));
     }
 
-    let (raw, compressed) = if raw.len() >= BLOCKING_COMPRESS_BYTES {
-        let raw_for_task = raw.clone();
-        match tokio::task::spawn_blocking(move || gzip_bytes(&raw_for_task)).await {
-            Ok(Some(c)) => (raw, Some(c)),
-            _ => (raw, None),
-        }
+    let etag_key = parts
+        .headers
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .map(|s| (s.to_owned(), raw.len()));
+    let cached = etag_key
+        .as_ref()
+        .and_then(|k| etag_cache().lock().ok().and_then(|g| g.get(k).cloned()));
+
+    let compressed = if let Some(hit) = cached {
+        Some(hit)
     } else {
-        let c = gzip_bytes(&raw);
-        (raw, c)
+        let out = if raw.len() >= BLOCKING_COMPRESS_BYTES {
+            let raw_for_task = raw.clone();
+            tokio::task::spawn_blocking(move || gzip_bytes(&raw_for_task))
+                .await
+                .ok()
+                .flatten()
+                .map(Bytes::from)
+        } else {
+            gzip_bytes(&raw).map(Bytes::from)
+        };
+        if let (Some(key), Some(ref c)) = (etag_key, &out) {
+            if c.len() < raw.len() {
+                if let Ok(mut g) = etag_cache().lock() {
+                    if g.len() >= ETAG_CACHE_CAP {
+                        g.clear();
+                    }
+                    g.insert(key, c.clone());
+                }
+            }
+        }
+        out
     };
     let Some(compressed) = compressed else {
         return Response::from_parts(parts, Body::from(raw));
@@ -144,6 +203,72 @@ pub async fn gzip_responses(req: Request, next: Next) -> Response {
         .headers
         .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     Response::from_parts(parts, Body::from(compressed))
+}
+
+fn stream_gzip(body: Body, permit: OwnedSemaphorePermit) -> Body {
+    let (in_tx, mut in_rx) = mpsc::channel::<std::result::Result<Bytes, String>>(2);
+    let (out_tx, out_rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(4);
+    tokio::spawn(async move {
+        let mut stream = body.into_data_stream();
+        let mut total = 0usize;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(data) => {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    total = total.saturating_add(data.len());
+                    if total > MAX_COMPRESS_BYTES {
+                        let _ = in_tx.send(Err("payload too large".into())).await;
+                        return;
+                    }
+                    if in_tx.send(Ok(data)).await.is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = in_tx.send(Err(e.to_string())).await;
+                    return;
+                }
+            }
+        }
+    });
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut encoder =
+            GzEncoder::new(Vec::with_capacity(STREAM_FLUSH_BYTES), Compression::fast());
+        while let Some(item) = in_rx.blocking_recv() {
+            let chunk = match item {
+                Ok(c) => c,
+                Err(msg) => {
+                    let _ = out_tx.blocking_send(Err(std::io::Error::other(msg)));
+                    return;
+                }
+            };
+            if let Err(e) = encoder.write_all(&chunk) {
+                let _ = out_tx.blocking_send(Err(e));
+                return;
+            }
+            if encoder.get_ref().len() >= STREAM_FLUSH_BYTES {
+                let ready = std::mem::take(encoder.get_mut());
+                if out_tx.blocking_send(Ok(Bytes::from(ready))).is_err() {
+                    return;
+                }
+            }
+        }
+        match encoder.finish() {
+            Ok(tail) if !tail.is_empty() => {
+                let _ = out_tx.blocking_send(Ok(Bytes::from(tail)));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = out_tx.blocking_send(Err(e));
+            }
+        }
+    });
+    Body::from_stream(futures_util::stream::unfold(out_rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }))
 }
 
 fn gzip_bytes(raw: &[u8]) -> Option<Vec<u8>> {

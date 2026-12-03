@@ -284,16 +284,47 @@ context for all agents; also how the PR is found when `PR:` is omitted.\n\
 /// Parse a short chat message into a control command. Whitespace is
 /// normalized, and only SHORT (≤ 48 char) command-like messages match — a
 /// synonym as the whole message or its leading word — so ordinary thread
-/// chatter is ignored. `None` ⇒ not a control command.
+/// chatter is ignored. `None` ⇒ not a control command. Zero heap allocations.
 pub fn parse_wf_control(text: &str) -> Option<WfControl> {
-    let norm = text.to_lowercase();
-    let norm = norm.split_whitespace().collect::<Vec<_>>().join(" ");
-    if norm.is_empty() || norm.chars().count() > 48 {
+    // 48 Unicode chars × max 4 UTF-8 bytes = 192 bytes; 256 leaves headroom.
+    let mut buf = [0u8; 256];
+    let mut len = 0usize;
+    let mut chars = 0usize;
+    let mut first_word = true;
+    for word in text.split_whitespace() {
+        if !first_word {
+            chars += 1;
+            if chars > 48 || len >= buf.len() {
+                return None;
+            }
+            buf[len] = b' ';
+            len += 1;
+        }
+        first_word = false;
+        for ch in word.chars() {
+            for lc in ch.to_lowercase() {
+                chars += 1;
+                let mut tmp = [0u8; 4];
+                let enc = lc.encode_utf8(&mut tmp).as_bytes();
+                if chars > 48 || len + enc.len() > buf.len() {
+                    return None;
+                }
+                buf[len..len + enc.len()].copy_from_slice(enc);
+                len += enc.len();
+            }
+        }
+    }
+    if len == 0 {
         return None;
     }
+    let norm = std::str::from_utf8(&buf[..len]).ok()?;
     for op in WF_OPS {
         for syn in op.synonyms {
-            if norm == *syn || norm.starts_with(&format!("{syn} ")) {
+            if norm == *syn
+                || norm
+                    .strip_prefix(syn)
+                    .is_some_and(|rest| rest.starts_with(' '))
+            {
                 return Some(op.variant);
             }
         }
@@ -310,7 +341,12 @@ pub fn skip_target(text: &str) -> Option<String> {
     let syn = op
         .synonyms
         .iter()
-        .filter(|s| norm == **s || norm.starts_with(&format!("{s} ")))
+        .filter(|s| {
+            norm == **s
+                || norm
+                    .strip_prefix(*s)
+                    .is_some_and(|rest| rest.starts_with(' '))
+        })
         .max_by_key(|s| s.len())?;
     let rest = norm[syn.len()..].trim();
     (!rest.is_empty()).then(|| rest.to_string())

@@ -36,14 +36,23 @@ function setup(overrides: Record<string, unknown> = {}, runScript?: (...args: an
       ['/lazyModule', {announceModule() {}}],
       ['/plural', {plural: (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`}],
       ['/api/scripts', scriptRuntime],
-      ['/importers', {isImportedEnvironment: (d: any) => d.format === 'postman-env'}],
+      ['/importers', {
+        isImportedEnvironment: (d: any) => d.format === 'postman-env',
+        detectAndParse: (raw: any) => {
+          const obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
+          if (obj.values) return { format: 'postman-env', name: obj.name ?? 'Env', variables: {} };
+          return { format: 'postman', name: obj.info?.name ?? 'Col', requests: [] };
+        },
+        environmentUpsertFor: (env: any) => ({ name: env.name, variables: env.variables ?? {}, secret_keys: [], secret_values: {} }),
+        collectionToPostman: (id: string) => ({ info: { name: id }, item: [] }),
+      }],
       ['/api/types', {isSecretRef: (v: any) => !!v?.$secret}],
       ['/loadError', loadError],
     ]),
   };
   parts.load(context);
   transpileFileCached(new URL('../src/lib/stores/apiClient.svelte.ts', import.meta.url)).runInNewContext(context);
-  return {v: context.exports.apiClient, ws, notices, extras: context.exports.draftToExtras};
+  return {v: context.exports.apiClient, ws, notices, appLive: parts.appLive, extras: context.exports.draftToExtras};
 }
 
 describe('apiClientOwnership', { concurrency: 6 }, () => {
@@ -746,5 +755,307 @@ test('deleted automation request does not offer an unrelated same-URL request as
   await v.loadHistoryIntoDraft({id:'h',method:'POST',url:'https://example.test',request:{source:'automation_run',request_id:'deleted'},response:{}});
   assert.equal(v.draft.historyReplay.requestId,undefined);
   assert.ok(v.replayIssue());
+});
+
+test('loadAll settles essentials without blocking on slow history or fetching SSH connections (perf A13)', async () => {
+  const slowHistory = deferred<any[]>();
+  const gets: string[] = [];
+  const {v} = setup({
+    get: async (url: string) => {
+      gets.push(url);
+      if (url.endsWith('/history/summaries')) return slowHistory.promise;
+      if (url.endsWith('/collections')) return [{id:'c1',name:'Core'}];
+      return [];
+    },
+  });
+  await Promise.all([v.loadAll(), v.loadAll()]);
+  assert.equal(v.loading, false);
+  assert.equal(v.collections.length, 1);
+  assert.equal(gets.filter((u) => u.endsWith('/collections')).length, 1, 'coalesced concurrent loadAll');
+  assert.equal(gets.filter((u) => u.endsWith('/connections')).length, 0, 'SSH connections deferred until Settings');
+  slowHistory.resolve([{id:'h1',method:'GET',url:'https://a.test',executed_at:'t1'}]);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(v.history.length, 1);
+});
+
+test('api_client_changed skips own echoes and avoids downloading unopened bodies on batch (perf A14)', async () => {
+  const gets: string[] = [];
+  const {v} = setup({
+    get: async (url: string) => {
+      gets.push(url);
+      if (url.endsWith('/requests/summaries')) {
+        return [
+          {id:'r-open',name:'Open',method:'GET',url:'https://open.test',updated_at:'t2'},
+          {id:'r-closed-1',name:'C1',method:'GET',url:'https://c1.test',updated_at:'t2'},
+          {id:'r-closed-2',name:'C2',method:'GET',url:'https://c2.test',updated_at:'t2'},
+        ];
+      }
+      if (url.endsWith('/requests/r-open')) return {...savedReq('r-open','https://open.test'),updated_at:'t2'};
+      return [];
+    },
+    patch: async () => ({...savedReq('r-own','https://own.test'),updated_at:'t1'}),
+  });
+  await v.loadAll();
+  v.draft = {...v.draft, requestId: 'r-open'};
+  await v.saveRequest({name:'Own',method:'GET',url:'https://own.test',headers:[],query:[],body_mode:'none',body:'',auth:{type:'none'}}, 'r-own');
+  const before = gets.length;
+  // Own save echo is ignored with zero network traffic.
+  v.noteClientChanged({workspace_id:'A',kind:'request',id:'r-own',deleted:false});
+  await new Promise((r) => setTimeout(r, 350));
+  assert.equal(gets.length, before, 'own echo skipped');
+
+  // Batch of 3 changed requests: 1 summaries GET + 1 GET for open tab ONLY (0 GETs for unopened).
+  v.noteClientChanged({workspace_id:'A',kind:'request',id:'r-open',deleted:false});
+  v.noteClientChanged({workspace_id:'A',kind:'request',id:'r-closed-1',deleted:false});
+  v.noteClientChanged({workspace_id:'A',kind:'request',id:'r-closed-2',deleted:false});
+  await new Promise((r) => setTimeout(r, 350));
+  const after = gets.slice(before);
+  assert.equal(after.filter((u) => u.endsWith('/requests/summaries')).length, 1);
+  assert.equal(after.filter((u) => u.endsWith('/requests/r-open')).length, 1);
+  assert.equal(after.filter((u) => u.includes('/requests/r-closed')).length, 0);
+});
+
+test('postman sync and git pull stay pinned to targetWorkspaceId after workspace switch (UX #69/#70)', async () => {
+  const pullGate = deferred<any>();
+  const syncGate = deferred<any>();
+  const posts: string[] = [];
+  const {v, ws} = setup({
+    post: async (url: string, body: any) => {
+      posts.push(url);
+      if (url.endsWith('/api-collections/pull')) return pullGate.promise;
+      if (url.endsWith('/postman/sync')) return syncGate.promise;
+      return {id: 'id-' + posts.length, name: body?.name ?? 'x'};
+    },
+  });
+  // Start both Postman sync and Git pull while workspace A is active.
+  const pendingPull = v.gitPullCollections('repo-1', 'A');
+  const pendingSync = v.postmanSyncDetailed('key', false, 'A');
+  // Switch active workspace to B before either finishes.
+  ws.currentId = 'B';
+  pullGate.resolve({files: [{name: 'a.json', content: JSON.stringify({info: {name: 'GitCol'}, item: []})}]});
+  syncGate.resolve({
+    collections: [{info: {name: 'PmCol'}, item: []}],
+    environments: [{name: 'PmEnv', values: []}],
+    failed: [],
+  });
+  await Promise.all([pendingPull, pendingSync]);
+  // Every single write went to workspace A, NEVER workspace B!
+  assert.ok(posts.includes('/workspaces/A/api-client/collections'));
+  assert.ok(posts.includes('/workspaces/A/api-client/environments'));
+  assert.equal(posts.some((u) => u.startsWith('/workspaces/B/')), false, `unexpected write to B: ${posts.join(', ')}`);
+  assert.equal(v.collections.length, 0, 'workspace B collections unaffected');
+  assert.equal(v.environments.length, 0, 'workspace B environments unaffected');
+});
+
+test('deleteEnvironment returns false on failure and true on success (UX #71)', async () => {
+  let shouldFail = true;
+  const {v} = setup({
+    del: async () => { if (shouldFail) throw new Error('boom'); },
+  });
+  v.environments = [{id: 'e1', name: 'Staging', variables: {}, secret_keys: [], is_active: false}];
+  assert.equal(await v.deleteEnvironment('e1'), false);
+  assert.equal(v.environments.length, 1);
+  shouldFail = false;
+  assert.equal(await v.deleteEnvironment('e1'), true);
+  assert.equal(v.environments.length, 0);
+});
+
+test('loadOlderAutomationRuns distinguishes fetch failure from end of history (UX #72)', async () => {
+  let fail = true;
+  const {v} = setup({
+    get: async () => { if (fail) throw new Error('offline'); return []; },
+  });
+  const errRes = await v.loadOlderAutomationRuns('auto-1', 'run-50');
+  assert.equal(errRes.ok, false);
+  assert.match(errRes.error ?? '', /offline/);
+  fail = false;
+  const okRes = await v.loadOlderAutomationRuns('auto-1', 'run-50');
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.count, 0);
+  assert.equal(okRes.error, null);
+});
+
+test('GraphQL introspection error response preserves existing schema and reports failure (UX #73)', async () => {
+  let replyBody = JSON.stringify({data: {__schema: {types: [{name: 'User', kind: 'OBJECT', fields: [{name: 'id'}]}]}}});
+  const {v, notices} = setup({
+    post: async () => okResp(200, replyBody),
+  });
+  v.draft = {...v.draft, url: 'https://gql.test/graphql'};
+  await v.graphqlIntrospect();
+  assert.equal(v.graphqlSchema?.length, 1);
+  assert.equal(v.graphqlSchema?.[0].name, 'User');
+
+  // HTTP 200 with GraphQL errors must NOT wipe existing schema or toast success.
+  replyBody = JSON.stringify({data: null, errors: [{message: 'Introspection disabled'}]});
+  await v.graphqlIntrospect();
+  assert.equal(v.graphqlSchema?.length, 1, 'existing schema preserved on GraphQL error');
+  assert.ok(notices.some((n) => /Couldn’t introspect/.test(n)));
+});
+
+test('GraphQL history replay unwraps JSON envelope into query and variables without double-wrapping (UX #77)', async () => {
+  const sent: any[] = [];
+  const {v} = setup({
+    post: async (_url: string, body: any) => { sent.push(body); return okResp(200); },
+  });
+  await v.loadHistoryIntoDraft({
+    id: 'h-gql',
+    method: 'POST',
+    url: 'https://gql.test/graphql',
+    executed_at: '2026-01-01T00:00:00Z',
+    request: {
+      method: 'POST',
+      url: 'https://gql.test/graphql',
+      body_mode: 'graphql',
+      body: JSON.stringify({query: 'query($id: ID!) { user(id: $id) { name } }', variables: {id: '42'}}),
+      headers: [],
+      query: [],
+      auth: {type: 'none'},
+    },
+    response: {},
+  });
+  assert.equal(v.draft.body_mode, 'graphql');
+  assert.equal(v.draft.body, 'query($id: ID!) { user(id: $id) { name } }');
+  assert.deepEqual(JSON.parse(v.draft.graphql_variables), {id: '42'});
+
+  await v.execute();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(JSON.parse(sent[0].body), {
+    query: 'query($id: ID!) { user(id: $id) { name } }',
+    variables: {id: '42'},
+  });
+});
+
+test('gitPushCollections cleanly retries when local branch/commit already succeeded (UX #78)', async () => {
+  const calls: {url: string; body: any}[] = [];
+  const {v} = setup({
+    get: async () => [],
+    post: async (url: string, body: any) => {
+      calls.push({url, body});
+      if (url.endsWith('/api-collections/push') && body.branch === 'feat-api') {
+        throw new Error("fatal: a branch named 'feat-api' already exists");
+      }
+      if (url.endsWith('/api-collections/push') && body.branch === null) {
+        throw new Error('nothing to commit, working tree clean');
+      }
+      return {};
+    },
+  });
+  v.collections = [{id: 'c1', name: 'Core', parent_id: null}];
+  // Minimal mock for collectionToPostman in importers require:
+  const ok = await v.gitPushCollections('repo-1', 'Sync', 'feat-api', 'A');
+  assert.equal(ok, true);
+  assert.deepEqual(calls.map((c) => c.url), [
+    '/repos/repo-1/api-collections/push',
+    '/repos/repo-1/checkout',
+    '/repos/repo-1/api-collections/push',
+    '/repos/repo-1/push',
+  ]);
+});
+
+test('WS disconnect re-enables direct-send history refresh and reconnect reconciles history', async () => {
+  const historyGets: string[] = [];
+  const {v, appLive} = setup({
+    get: async (url: string) => {
+      if (url.endsWith('/history/summaries')) {
+        historyGets.push(url);
+        return [{id: `h-${historyGets.length}`, method: 'GET', url: 'https://a.test', executed_at: 't1'}];
+      }
+      return [];
+    },
+    post: async () => ({
+      status: 200,
+      status_text: 'OK',
+      headers: [],
+      body: 'ok',
+      body_base64: '',
+      truncated: false,
+      too_large: false,
+      duration_ms: 5,
+      size_bytes: 2,
+      content_type: 'text/plain',
+      trace: [],
+    }),
+  });
+  await v.loadAll();
+  await new Promise((r) => setTimeout(r, 30));
+  appLive.setConnected(true);
+  v.noteHistoryAppended('A', 'h-ws');
+  await new Promise((r) => setTimeout(r, 320));
+  assert.equal(v.isHistoryWsLive(), true);
+
+  // While connected and live, direct send skips redundant immediate history fetch.
+  const countBeforeLiveSend = historyGets.length;
+  v.draft = {...v.draft, url: 'https://a.test'};
+  await v.execute();
+  await new Promise((r) => setTimeout(r, 320));
+  assert.equal(historyGets.length, countBeforeLiveSend, 'live WS skips redundant direct-send history GET');
+
+  // Once the socket drops, direct send MUST refresh history again.
+  appLive.setConnected(false);
+  assert.equal(v.isHistoryWsLive(), false);
+  await v.execute();
+  await new Promise((r) => setTimeout(r, 320));
+  assert.equal(historyGets.length, countBeforeLiveSend + 1, 'disconnected send refreshes history directly');
+
+  // Reconnect triggers a resync reconciling history.
+  const countBeforeResync = historyGets.length;
+  appLive.setConnected(true);
+  appLive.resync();
+  await new Promise((r) => setTimeout(r, 320));
+  assert.equal(historyGets.length, countBeforeResync + 1, 'reconnect resync reconciles history');
+});
+
+test('import in workspace A never suppresses events in workspace B, and own-write echoes are scoped by workspace + mutation', async () => {
+  const reqGate = deferred<any>();
+  const gets: string[] = [];
+  const {v, ws} = setup({
+    get: async (url: string) => {
+      gets.push(url);
+      if (url.endsWith('/requests/summaries')) {
+        return [{id: 'r1', name: 'R1', method: 'GET', url: 'https://b.test', updated_at: 't2'}];
+      }
+      return [];
+    },
+    post: async (url: string, body: any) => {
+      if (url.includes('/workspaces/A/api-client/requests')) return reqGate.promise;
+      return {id: 'col-a', name: body?.name ?? 'Col', parent_id: null};
+    },
+    patch: async () => ({...savedReq('r1', 'https://a.test'), updated_at: 't1'}),
+  });
+
+  // Start an import in workspace A (paused mid-import).
+  const importingA = v.importParsed(
+    {format: 'postman', name: 'ImportA', requests: [{name: 'Req1', folderPath: [], method: 'GET', url: 'https://a.test', headers: [], query: [], body_mode: 'none', body: '', auth: {type: 'none'}}]} as any,
+    true,
+    'A',
+  );
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Switch to workspace B and load it.
+  ws.currentId = 'B';
+  await v.loadAll();
+  const beforeB = gets.length;
+
+  // A change event in workspace B must NOT be suppressed by workspace A's ongoing import.
+  v.noteClientChanged({workspace_id: 'B', kind: 'request', id: 'r1', deleted: false});
+  await new Promise((r) => setTimeout(r, 350));
+  assert.ok(
+    gets.slice(beforeB).some((u) => u.includes('/workspaces/B/api-client/requests/summaries')),
+    'workspace B updates must not be suppressed by an import in workspace A',
+  );
+
+  // Own save echo for (B, r1, deleted=false) must NOT swallow another writer's DELETE (B, r1, deleted=true).
+  await v.saveRequest({name: 'R1', method: 'GET', url: 'https://b.test', headers: [], query: [], body_mode: 'none', body: '', auth: {type: 'none'}}, 'r1');
+  assert.equal(v.requests.some((r: any) => r.id === 'r1'), true);
+  v.noteClientChanged({workspace_id: 'B', kind: 'request', id: 'r1', deleted: true});
+  await new Promise((r) => setTimeout(r, 350));
+  assert.equal(
+    v.requests.some((r: any) => r.id === 'r1'),
+    false,
+    'save echo (deleted=false) must not swallow a delete event (deleted=true)',
+  );
+
+  reqGate.resolve(savedReq('ra1', 'https://a.test'));
+  await importingA;
 });
 });

@@ -53,6 +53,7 @@ pub(super) fn replace_local_sync(
     let mut files_changed = 0usize;
     let mut total_replacements = 0usize;
     let mut previews = Vec::new();
+    let mut scratch: Vec<u8> = Vec::with_capacity(64 * 1024);
 
     for full_path in candidates {
         let p = Path::new(&full_path);
@@ -60,19 +61,27 @@ pub(super) fn replace_local_sync(
         if !compiled_glob.matches(&rel) {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(p) else {
+        let Ok(mut f) = std::fs::File::open(p) else {
+            continue;
+        };
+        let Ok(meta) = f.metadata() else {
             continue;
         };
         if meta.len() > MAX_SEARCH_FILE_BYTES {
             continue;
         }
-        let Ok(bytes) = std::fs::read(p) else {
-            continue;
-        };
-        if bytes.contains(&0) {
+        scratch.clear();
+        let want = meta.len() as usize;
+        if scratch.capacity() < want {
+            scratch.reserve(want - scratch.len());
+        }
+        if std::io::Read::read_to_end(&mut f, &mut scratch).is_err() {
             continue;
         }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
+        if scratch.len() as u64 > MAX_SEARCH_FILE_BYTES || scratch.contains(&0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&scratch) else {
             continue;
         };
 
@@ -211,47 +220,95 @@ pub(super) async fn replace_remote_ssh(
     })
 }
 
+fn line_preview_at(text: &str, bytes: &[u8], pos: usize) -> (usize, String) {
+    let ls = bytes[..pos]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |p| p + 1);
+    let le_raw = bytes[pos..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(text.len(), |rel| pos + rel);
+    let le = if le_raw > ls && bytes[le_raw - 1] == b'\r' {
+        le_raw - 1
+    } else {
+        le_raw
+    };
+    (ls, text[ls..le].trim().chars().take(180).collect())
+}
+
 fn compute_replacement(
     text: &str,
     matcher: &Regex,
     replacement: &str,
     is_regex: bool,
 ) -> Option<(String, usize, String, String)> {
-    let count = matcher.find_iter(text).count();
-    if count == 0 {
-        return None;
-    }
     // `$1_v2` is the named group `1_v2` to the regex crate (empty), not
     // group 1 then `_v2` as in every editor: brace numbered groups first.
     let braced;
-    let replacement = if is_regex {
+    let repl = if is_regex {
         braced = brace_numbered_groups(replacement);
         braced.as_str()
     } else {
         replacement
     };
+
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut last_end = 0usize;
+    let mut count = 0usize;
+    let mut first_line_start: Option<usize> = None;
     let mut sample_before = String::new();
-    let mut sample_after = String::new();
-    for line in text.lines() {
-        if matcher.is_match(line) {
-            sample_before = line.trim().chars().take(180).collect();
-            let replaced_line = if is_regex {
-                matcher.replace_all(line, replacement)
-            } else {
-                matcher.replace_all(line, regex::NoExpand(replacement))
-            };
-            sample_after = replaced_line.trim().chars().take(180).collect();
-            break;
+
+    if is_regex {
+        let mut iter = matcher.captures_iter(text);
+        let first_caps = iter.next()?;
+        out.reserve(text.len());
+        for caps in std::iter::once(first_caps).chain(iter) {
+            let m = caps.get(0).unwrap();
+            count += 1;
+            if first_line_start.is_none() {
+                let (ls, before) = line_preview_at(text, bytes, m.start());
+                first_line_start = Some(ls);
+                sample_before = before;
+            }
+            out.push_str(&text[last_end..m.start()]);
+            caps.expand(repl, &mut out);
+            last_end = m.end();
+        }
+    } else {
+        let mut iter = matcher.find_iter(text);
+        let first_m = iter.next()?;
+        out.reserve(text.len());
+        for m in std::iter::once(first_m).chain(iter) {
+            count += 1;
+            if first_line_start.is_none() {
+                let (ls, before) = line_preview_at(text, bytes, m.start());
+                first_line_start = Some(ls);
+                sample_before = before;
+            }
+            out.push_str(&text[last_end..m.start()]);
+            out.push_str(repl);
+            last_end = m.end();
         }
     }
-    let full = if is_regex {
-        matcher.replace_all(text, replacement).into_owned()
+
+    out.push_str(&text[last_end..]);
+    // `text[..ls]` precedes the first match so it was copied verbatim into
+    // `out[..ls]`, making `ls` a guaranteed valid char & line boundary in `out`.
+    let ls = first_line_start.unwrap_or(0);
+    let out_bytes = out.as_bytes();
+    let out_le_raw = out_bytes[ls..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(out.len(), |rel| ls + rel);
+    let out_le = if out_le_raw > ls && out_bytes[out_le_raw - 1] == b'\r' {
+        out_le_raw - 1
     } else {
-        matcher
-            .replace_all(text, regex::NoExpand(replacement))
-            .into_owned()
+        out_le_raw
     };
-    Some((full, count, sample_before, sample_after))
+    let sample_after = out[ls..out_le].trim().chars().take(180).collect();
+    Some((out, count, sample_before, sample_after))
 }
 
 /// `$12` → `${12}`; `$$` (a literal `$`) and `${…}`/`$name` stay as they are.
@@ -458,5 +515,48 @@ mod tests {
         assert_eq!(full, "    def $1withdrawx(self, amount):\n");
         let (full, ..) = compute_replacement(text, &re, "$1_v2", false).unwrap();
         assert_eq!(full, "    $1_v2self, amount):\n", "plain text is literal");
+    }
+
+    #[test]
+    fn multiline_regex_replace_preview_never_panics() {
+        let re = Regex::new(r"old|B\nC").unwrap();
+        let text = "old B\nC old";
+        let (full, n, before, after) = compute_replacement(text, &re, "NEW", true).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(full, "NEW NEW NEW");
+        assert_eq!(before, "old B");
+        assert_eq!(after, "NEW NEW NEW");
+    }
+
+    #[test]
+    fn replace_local_sync_skips_file_with_nul_after_4kib() {
+        use crate::types::IdeTargetSpec;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("late_nul.bin");
+        let mut content = vec![b'a'; 5000];
+        content.extend_from_slice(b" old \0 old ");
+        std::fs::write(&file, &content).unwrap();
+
+        let req = IdeReplaceReq {
+            target: IdeTargetSpec::local(dir.path().to_string_lossy().into_owned()),
+            query: "old".into(),
+            replacement: "NEW".into(),
+            case_sensitive: true,
+            regex: false,
+            whole_word: false,
+            file_glob: None,
+            scope_path: None,
+            paths: None,
+            dry_run: false,
+        };
+        let matcher = Regex::new("old").unwrap();
+        let resp = replace_local_sync(dir.path(), &[], false, &req, &matcher, None).unwrap();
+        assert_eq!(resp.files_changed, 0);
+        assert_eq!(resp.replacements, 0);
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            content,
+            "file with NUL byte after 4 KiB must never be overwritten"
+        );
     }
 }

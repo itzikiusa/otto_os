@@ -237,10 +237,17 @@ pub async fn start(
 ) -> Result<DownloadJob> {
     validate_bucket(bucket)?;
     validate_key(&req.key)?;
-    let dir = resolve_dest_dir(&req.local_dir)?;
+    let raw_dir = req.local_dir.clone();
+    let dir = tokio::task::spawn_blocking(move || resolve_dest_dir(&raw_dir))
+        .await
+        .map_err(|e| Error::Internal(format!("resolve destination dir: {e}")))??;
     let head = head_object(svc, a, bucket, &req.key, req.region.as_deref()).await?;
     let name = local_name(&req.key);
-    let dest = free_path(&dir, &name)?;
+    let dir_for_free = dir.clone();
+    let name_for_free = name.clone();
+    let dest = tokio::task::spawn_blocking(move || free_path(&dir_for_free, &name_for_free))
+        .await
+        .map_err(|e| Error::Internal(format!("choose destination path: {e}")))??;
     // Unique per job so two downloads of the same key never share (or race
     // on) a part file; created O_EXCL in `copy_to_file`.
     let part = dir.join(format!(

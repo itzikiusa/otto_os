@@ -577,7 +577,8 @@ pub(crate) fn resolve_local_lsp_dotnet_root(
 
 /// Select the per-SDK-major managed `csharp-ls` slot binary (`toolchains/dotnet/tools/net<major>/csharp-ls`)
 /// matching the SDK `dotnet --version` resolves in `project_root` under `dotnet_root`, falling
-/// back to `dotnet_dir_version` (BUG-22).
+/// back to `dotnet_dir_version` (BUG-22). Caches `dotnet --version` per `(dotnet_root, project_root,
+/// global.json mtime/size)` so repeated C# LSP spawns don't re-spawn `dotnet`.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn resolve_local_csharp_ls_for_dotnet_root(
     data_dir: &Path,
@@ -592,34 +593,68 @@ pub(crate) fn resolve_local_csharp_ls_for_dotnet_root(
     if !is_csharp_ls {
         return fallback_cmd.to_string();
     }
-    // `dotnet --version` run in the project resolves its `global.json` (and rollForward)
-    // exactly as the SDK itself will for this project.
-    let active_ver =
-        crate::toolchains::discovery::dotnet_bin_in_root(dotnet_root).and_then(|bin| {
-            let out = std::process::Command::new(&bin)
-                .arg("--version")
-                .current_dir(project_root)
-                .env("DOTNET_ROOT", dotnet_root)
-                .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-                .env("DOTNET_NOLOGO", "1")
-                .stdin(std::process::Stdio::null())
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
+    type DotnetVerCacheKey = (PathBuf, PathBuf);
+    type GlobalJsonStamp = Option<(Option<std::time::SystemTime>, u64)>;
+    type DotnetVerCacheVal = (GlobalJsonStamp, Instant, Option<String>);
+    static DOTNET_VER_CACHE: OnceLock<Mutex<HashMap<DotnetVerCacheKey, DotnetVerCacheVal>>> =
+        OnceLock::new();
+    const DOTNET_VER_TTL: Duration = Duration::from_secs(60);
+
+    let global_json_stamp: GlobalJsonStamp = std::fs::metadata(project_root.join("global.json"))
+        .ok()
+        .map(|m| (m.modified().ok(), m.len()));
+    let cache_key = (dotnet_root.to_path_buf(), project_root.to_path_buf());
+    let cache = DOTNET_VER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let cached_ver = cache.lock().ok().and_then(|g| {
+        g.get(&cache_key)
+            .filter(|(stamp, at, _)| *stamp == global_json_stamp && at.elapsed() < DOTNET_VER_TTL)
+            .map(|(_, _, v)| v.clone())
+    });
+    let active_ver = if let Some(cached) = cached_ver {
+        cached
+    } else {
+        // `dotnet --version` run in the project resolves its `global.json` (and rollForward)
+        // exactly as the SDK itself will for this project.
+        let probed =
+            crate::toolchains::discovery::dotnet_bin_in_root(dotnet_root).and_then(|bin| {
+                let out = std::process::Command::new(&bin)
+                    .arg("--version")
+                    .current_dir(project_root)
+                    .env("DOTNET_ROOT", dotnet_root)
+                    .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+                    .env("DOTNET_NOLOGO", "1")
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .ok()?;
+                if !out.status.success() {
+                    return None;
+                }
+                let first = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                first
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+                    .then_some(first)
+            });
+        if let Ok(mut g) = cache.lock() {
+            if g.len() >= 64 && !g.contains_key(&cache_key) {
+                if let Some(k) = g.keys().next().cloned() {
+                    g.remove(&k);
+                }
             }
-            let first = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string();
-            first
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_digit())
-                .then_some(first)
-        });
+            g.insert(
+                cache_key,
+                (global_json_stamp, Instant::now(), probed.clone()),
+            );
+        }
+        probed
+    };
     let ver_opt = active_ver.or_else(|| {
         Some(crate::toolchains::discovery::dotnet_dir_version(
             dotnet_root,

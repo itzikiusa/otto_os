@@ -18,9 +18,14 @@ use std::time::{Duration, SystemTime};
 pub const RESIGNED_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// launchd appends the daemon's stderr to one file forever; once it passes
-/// this size it is rotated once (`.1`) and truncated — at boot and then every
-/// [`STDERR_LOG_CHECK_EVERY`] (the daemon's own log rotates daily).
+/// this size it is rotated once (`.1`) and truncated — after readiness and
+/// then every [`STDERR_LOG_CHECK_EVERY`] (the daemon's own log rotates daily).
 pub const STDERR_LOG_MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Maximum trailing bytes preserved in `<name>.1` when rotating an oversized
+/// launchd stderr log, so a runaway multi-hundred-MiB file never triggers a
+/// full-file copy on startup or hourly housekeeping.
+pub const STDERR_LOG_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 
 /// How often a running daemon re-applies the stderr cap: a boot-only check
 /// let months of uptime grow it without bound (mostly repeated warnings).
@@ -117,27 +122,44 @@ pub fn sweep_data_dir(data_dir: &Path, now: SystemTime) -> Vec<PathBuf> {
 }
 
 /// Rotate launchd's append-only stderr log once it outgrows
-/// [`STDERR_LOG_MAX_BYTES`]: copy it to `<name>.1` (one generation, replacing
-/// the older one — the warnings just before a cap are usually the ones being
-/// looked for), then truncate in place. A rename would not work: launchd
-/// holds the file open O_APPEND and would keep writing to the renamed copy;
-/// truncating is safe under that open fd. Returns the size it was cut from.
+/// [`STDERR_LOG_MAX_BYTES`]: copy up to [`STDERR_LOG_TAIL_BYTES`] of its tail
+/// to `<name>.1` (one generation, replacing the older one — the warnings just
+/// before a cap are usually the ones being looked for), then truncate in place.
+/// A rename would not work: launchd holds the file open O_APPEND and would keep
+/// writing to the renamed copy; truncating is safe under that open fd. Returns
+/// the size it was cut from.
 pub fn cap_stderr_log(path: &Path, max: u64) -> Option<u64> {
+    cap_stderr_log_tail(path, max, STDERR_LOG_TAIL_BYTES)
+}
+
+fn cap_stderr_log_tail(path: &Path, max: u64, keep_tail: u64) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
     let len = std::fs::metadata(path).ok()?.len();
     if len <= max {
         return None;
     }
     let mut previous = path.as_os_str().to_owned();
     previous.push(".1");
-    // Best-effort: a failed copy (disk full) must still let the cap apply.
-    let _ = std::fs::copy(path, PathBuf::from(previous));
+    // Best-effort bounded tail copy: a failed copy (disk full) must still let
+    // the cap apply, and a huge runaway log never copies more than `keep_tail`.
+    let _ = (|| -> std::io::Result<()> {
+        let mut src = std::fs::File::open(path)?;
+        let copy_len = len.min(keep_tail);
+        if len > copy_len {
+            src.seek(SeekFrom::Start(len - copy_len))?;
+        }
+        let mut dst = std::fs::File::create(PathBuf::from(&previous))?;
+        std::io::copy(&mut src.take(copy_len), &mut dst)?;
+        Ok(())
+    })();
     let f = std::fs::OpenOptions::new().write(true).open(path).ok()?;
     f.set_len(0).ok()?;
     Some(len)
 }
 
-/// Re-apply [`cap_stderr_log`] every `every` for the life of the daemon (the
-/// boot call covers the start). The file work runs on the blocking pool.
+/// Re-apply [`cap_stderr_log`] every `every` for the life of the daemon. The
+/// file work runs on the blocking pool.
+#[cfg(test)]
 pub fn spawn_stderr_log_cap(
     path: PathBuf,
     max: u64,
@@ -146,7 +168,33 @@ pub fn spawn_stderr_log_cap(
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.tick().await; // immediate: boot just capped it
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let p = path.clone();
+            let cut = tokio::task::spawn_blocking(move || cap_stderr_log(&p, max)).await;
+            if let Ok(Some(was)) = cut {
+                tracing::info!("truncated ottod.stderr.log ({was} bytes)");
+            }
+        }
+    })
+}
+
+/// Defer the initial [`cap_stderr_log`] pass until `listen_ready` fires (so an
+/// oversized launchd log never stalls startup before `/health` is served), then
+/// keep re-applying it every `every` on the blocking pool.
+pub fn spawn_stderr_log_cap_after(
+    path: PathBuf,
+    max: u64,
+    every: Duration,
+    listen_ready: std::sync::Arc<tokio::sync::Notify>,
+) -> tokio::task::JoinHandle<()> {
+    let mut ready = Box::pin(listen_ready.notified_owned());
+    ready.as_mut().enable();
+    tokio::spawn(async move {
+        ready.await;
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             let p = path.clone();
@@ -293,6 +341,20 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stderr_log_tail_cap_copies_only_bounded_suffix() {
+        let dir = scratch("stderr-tail");
+        let log = dir.join("ottod.stderr.log");
+        std::fs::write(&log, "0123456789abcdefghij").unwrap();
+        assert_eq!(cap_stderr_log_tail(&log, 10, 6), Some(20));
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ottod.stderr.log.1")).unwrap(),
+            "efghij"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

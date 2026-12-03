@@ -1,20 +1,21 @@
 <script lang="ts">
   // Persistent "Find" bottom dock panel: walks through Find-in-Path matches
   // grouped by file without closing/reopening the `⌘⇧F` modal.
+  import { untrack } from 'svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { plural } from '../../../lib/plural';
   import { pushIdeNavLocation } from '../editor/ideEditorStoreBridge.svelte';
   import { ide, ideBasename, type IdeSearchItem } from '../ideStore.svelte';
-  import { compileHighlightRegex, highlightMatchSegmentsWithRegex } from './ideFindInPathModel';
+  import { compileHighlightRegex, highlightMatchSegmentsWithRegex, type HighlightSegment } from './ideFindInPathModel';
   import { ideFindInPath } from './ideFindInPathState.svelte';
   import { compileFileMask } from './ideQuickOpenModel';
 
   interface MatchGroup {
     path: string;
     relPath: string;
-    items: { item: IdeSearchItem; flatIdx: number; hitKey: string }[];
+    items: { item: IdeSearchItem; flatIdx: number; hitKey: string; segs: HighlightSegment[] }[];
   }
 
   let dockFilter = $state('');
@@ -22,6 +23,16 @@
   let collapsedFiles = $state<Record<string, boolean>>({});
   let dismissedFiles = $state<Record<string, boolean>>({});
   let dismissedHits = $state<Record<string, boolean>>({});
+  // Codex UX #52: capture the resolved folder directory for pinned "Current dir"
+  // searches so Refresh stays anchored even after navigating to files elsewhere.
+  let pinnedFolderDir = $state<string | null>(null);
+
+  function resolveCurrentActiveDir(): string | null {
+    const p = ide.focusedPath ?? ide.activePath;
+    if (!p) return ide.target.root || null;
+    const idx = p.lastIndexOf('/');
+    return idx > 0 ? p.slice(0, idx) : (ide.target.root || null);
+  }
 
   $effect(() => {
     const raw = dockFilter.trim().toLowerCase();
@@ -30,11 +41,36 @@
     return () => clearTimeout(t);
   });
 
-  // Reset dismissals when a fresh search result set lands.
+  // Reset dismissals and snapshot pinned folder scope when a fresh result set lands.
   $effect(() => {
     void ideFindInPath.results;
+    const mode = ideFindInPath.scopeMode;
     dismissedFiles = {};
     dismissedHits = {};
+    if (mode === 'folder') {
+      untrack(() => {
+        pinnedFolderDir = resolveCurrentActiveDir();
+      });
+    } else {
+      pinnedFolderDir = null;
+    }
+  });
+
+  const resolvedScopePath = $derived.by((): string | null => {
+    if (ideFindInPath.scopeMode === 'custom' && ideFindInPath.customScopePath.trim()) {
+      return ideFindInPath.customScopePath.trim();
+    }
+    if (ideFindInPath.scopeMode === 'folder') {
+      return pinnedFolderDir ?? resolveCurrentActiveDir();
+    }
+    return null;
+  });
+
+  const scopeLabel = $derived.by((): string | null => {
+    const p = resolvedScopePath;
+    if (!p) return null;
+    const rel = ide.relativePath(p);
+    return rel && rel !== p ? rel : p;
   });
 
   const hitKeyOf = (item: IdeSearchItem, idx: number): string => `${item.path}:${item.line ?? 0}:${item.column ?? 0}:${idx}`;
@@ -67,6 +103,7 @@
   });
 
   const groups = $derived.by((): MatchGroup[] => {
+    const re = highlightRe;
     const map = new Map<string, MatchGroup>();
     for (let flatIdx = 0; flatIdx < filteredHits.length; flatIdx++) {
       const { item, hitKey } = filteredHits[flatIdx];
@@ -75,7 +112,7 @@
         g = { path: item.path, relPath: ide.relativePath(item.path) || ideBasename(item.path), items: [] };
         map.set(item.path, g);
       }
-      g.items.push({ item, flatIdx, hitKey });
+      g.items.push({ item, flatIdx, hitKey, segs: highlightMatchSegmentsWithRegex(item.preview, re) });
     }
     return [...map.values()];
   });
@@ -129,12 +166,7 @@
 
   async function rerun(): Promise<void> {
     if (!ideFindInPath.query) return;
-    const scopePath =
-      ideFindInPath.scopeMode === 'custom' && ideFindInPath.customScopePath.trim()
-        ? ideFindInPath.customScopePath.trim()
-        : ideFindInPath.scopeMode === 'folder' && ide.activePath
-          ? ide.activePath.slice(0, Math.max(0, ide.activePath.lastIndexOf('/'))) || ide.target.root
-          : null;
+    const scopePath = resolvedScopePath;
     await ide.searchWorkspace(ideFindInPath.query, 'text', {
       caseSensitive: ideFindInPath.caseSensitive,
       wholeWord: ideFindInPath.wholeWord,
@@ -150,6 +182,9 @@
   <header class="fd-bar">
     {#if ideFindInPath.query}
       <span class="fd-query mono" dir="ltr" title={ideFindInPath.query}>“{ideFindInPath.query}”</span>
+      {#if scopeLabel}
+        <span class="fd-scope mono" dir="ltr" title={resolvedScopePath ?? scopeLabel} data-testid="ide-find-dock-scope">in {scopeLabel}</span>
+      {/if}
       <span class="fd-summary">
         {plural(filteredHits.length, 'match', 'matches')} in {plural(groups.length, 'file')}{#if ideFindInPath.truncated} · truncated{/if}
       </span>
@@ -242,7 +277,7 @@
               </button>
             </div>
             {#if !collapsed}
-              {#each g.items as { item, flatIdx, hitKey } (hitKey)}
+              {#each g.items as { item, flatIdx, hitKey, segs } (hitKey)}
                 <div class="fd-hit-row reveal-host" class:active={flatIdx === ideFindInPath.activeIndex}>
                   <button
                     type="button"
@@ -253,7 +288,7 @@
                   >
                     <span class="fd-line mono">{item.line ?? ''}</span>
                     <span class="fd-preview mono" dir="ltr">
-                      {#each highlightMatchSegmentsWithRegex(item.preview, highlightRe) as seg, si (si)}
+                      {#each segs as seg, si (si)}
                         {#if seg.hit}<mark class="fd-hl">{seg.text}</mark>{:else}{seg.text}{/if}
                       {/each}
                     </span>
@@ -284,6 +319,7 @@
     border-block-end: 1px solid var(--border); background: var(--surface); flex-shrink: 0; flex-wrap: wrap;
   }
   .fd-query { font-size: var(--fs-xs); font-weight: 600; color: var(--text); max-inline-size: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fd-scope { font-size: var(--fs-xs); color: var(--text-dim); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); padding: 0 var(--sp-2); max-inline-size: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .fd-summary { font-size: var(--fs-xs); color: var(--text-dim); }
   .fd-grow { flex: 1; }
   .fd-filter { block-size: 22px; inline-size: 150px; font-size: var(--fs-xs); }

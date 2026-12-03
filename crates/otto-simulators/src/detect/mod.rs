@@ -49,16 +49,17 @@ pub struct HostDiscovery {
     pub status: SimulatorsStatus,
 }
 
-/// Run full dynamic discovery across both iOS and Android.
+/// Run full dynamic discovery across both iOS and Android concurrently.
 pub async fn detect_all(
     runner: &dyn CommandRunner,
     probe: &dyn HostProbe,
     adb_lock: &Mutex<()>,
     managed_android_sdk: Option<&Path>,
 ) -> HostDiscovery {
-    let (ios_tools, ios) = detect_ios(runner, probe).await;
-    let (android_tools, android) =
-        detect_android(runner, probe, adb_lock, managed_android_sdk).await;
+    let ((ios_tools, ios), (android_tools, android)) = tokio::join!(
+        detect_ios(runner, probe),
+        detect_android(runner, probe, adb_lock, managed_android_sdk),
+    );
     HostDiscovery {
         ios_tools,
         android_tools,

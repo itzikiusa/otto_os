@@ -119,18 +119,64 @@ export async function withEslintQuickFixes<T>(view: EditorView, line: number, fi
   const [own, lint] = await Promise.all([fixes, eslintMod?.eslintQuickFixes(view, line) ?? []]);
   return lint.length ? [...(own ?? []), ...lint] : own;
 }
-let lastLspAttachAt = 0;
+interface ActiveLspAttach {
+  cancel: () => void;
+}
+const activeLspAttachByView = new WeakMap<EditorView, ActiveLspAttach>();
 
 export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void> {
+  // Cancel any superseded cold LSP attach on this editor view immediately so the
+  // latest visible tab gets priority without waiting behind a stale attach.
+  const prevAttach = activeLspAttachByView.get(opts.editorView);
+  if (prevAttach) {
+    activeLspAttachByView.delete(opts.editorView);
+    prevAttach.cancel();
+  }
+
+  let canceled = false;
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let resolveDebounce: (() => void) | null = null;
+  let markedConnecting = false;
+  let connectingRoot = '';
+  let connectingParentRoot = '';
+  let connectingLang = '';
+
+  const resetConnectingIfOwned = () => {
+    if (!markedConnecting) return;
+    markedConnecting = false;
+    if (connectingRoot && getLspTransportState(connectingRoot, connectingLang) === 'connecting') {
+      setLspTransportState(connectingRoot, connectingLang, 'idle');
+    }
+    if (connectingParentRoot && getLspTransportState(connectingParentRoot, connectingLang) === 'connecting') {
+      setLspTransportState(connectingParentRoot, connectingLang, 'idle');
+    }
+  };
+
+  const handle: ActiveLspAttach = {
+    cancel: () => {
+      canceled = true;
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      if (resolveDebounce) {
+        const done = resolveDebounce;
+        resolveDebounce = null;
+        done();
+      }
+      resetConnectingIfOwned();
+    },
+  };
+  activeLspAttachByView.set(opts.editorView, handle);
+
+  const isStillCurrent = (): boolean => !canceled && opts.isCurrent();
+
   const eslintComp = new Compartment();
   /** The file's own language server extensions, then ESLint's (filled in once it attaches). */
   const withEslint = (exts: Extension, absFile: string): Extension[] => {
-    void attachEslint(opts, absFile, eslintComp);
+    void attachEslint({ ...opts, isCurrent: isStillCurrent }, absFile, eslintComp);
     return [exts, eslintComp.of([])];
   };
-  let markedConnecting = false;
-  let connectingRoot = '';
-  let connectingLang = '';
   try {
     const resolvedRoot = resolveIdeLspModuleRoot(opts.rootPath, opts.filePath, opts.projectFolders ?? []);
     const absFile = toAbsoluteIdeFilePath(opts.rootPath, opts.filePath) || opts.filePath;
@@ -144,6 +190,7 @@ export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void
       // A plugin server (Kotlin, …) is known only from the daemon's capability list.
       if (opts.connId || !auth.isRoot) return;
       const caps = await getLspCapabilities(false);
+      if (!isStillCurrent()) return;
       if (!caps?.servers.some((s) => s.lang === serverLang && s.available)) return;
       registerIdeLspPluginLanguage(serverLang);
       if (!shouldAttachIdeLsp(opts.filePath, lspLang, opts.rootPath)) return;
@@ -155,27 +202,30 @@ export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void
       // HTTP preflight roundtrip); close/unavailable is handled cleanly by the transport.
       if (!isBuiltIn) {
         let caps = await getLspCapabilities(false);
+        if (!isStillCurrent()) return;
         if (opts.ideMode && caps && !caps.servers.some((s) => s.lang === serverLang && s.available)) {
           caps = await getLspCapabilities(true);
+          if (!isStillCurrent()) return;
         }
         if (!caps?.servers.some((s) => s.lang === serverLang && s.available)) {
-          if (eslintLanguageId(absFile) && opts.isCurrent()) opts.editorView.dispatch({ effects: opts.lspCompartment.reconfigure(withEslint([], absFile)) });
+          if (eslintLanguageId(absFile) && isStillCurrent()) opts.editorView.dispatch({ effects: opts.lspCompartment.reconfigure(withEslint([], absFile)) });
           return;
         }
       }
     }
-    if (!opts.isCurrent()) return;
+    if (!isStillCurrent()) return;
 
     // Mark connecting immediately so cm-ide-semantic suppresses its t=10ms HTTP diagnostics
     // fallback while chunks load and the WS dials.
     if (getLspTransportState(resolvedRoot, serverLang) === 'idle') {
       setLspTransportState(resolvedRoot, serverLang, 'connecting');
-      if (opts.rootPath && opts.rootPath !== resolvedRoot && getLspTransportState(opts.rootPath, serverLang) === 'idle') {
-        setLspTransportState(opts.rootPath, serverLang, 'connecting');
-      }
-      markedConnecting = true;
       connectingRoot = resolvedRoot;
       connectingLang = serverLang;
+      if (opts.rootPath && opts.rootPath !== resolvedRoot && getLspTransportState(opts.rootPath, serverLang) === 'idle') {
+        setLspTransportState(opts.rootPath, serverLang, 'connecting');
+        connectingParentRoot = opts.rootPath;
+      }
+      markedConnecting = true;
     }
 
     const wsUri = lspWsUrl(serverLang, resolvedRoot, absFile, opts.connId);
@@ -184,29 +234,29 @@ export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void
     const rootUri = pathToFileUri(resolvedRoot);
     const documentUri = absFile.includes('://') ? absFile : pathToFileUri(absFile);
 
-    // Rapid tab-switch debounce (150ms) ONLY when switching tabs within 150ms of a prior
-    // attach; initial cold attach proceeds with 0ms delay.
-    const now = Date.now();
-    const rapidSwitch = lastLspAttachAt > 0 && now - lastLspAttachAt <= 150;
-    lastLspAttachAt = now;
-
     // Parallelize ensureIdeMod() and @marimo-team/codemirror-languageserver chunk preload.
     const [mod] = await Promise.all([
       opts.ensureIdeMod(),
       import('@marimo-team/codemirror-languageserver').catch(() => null),
     ]);
-    if (!opts.isCurrent()) {
-      if (markedConnecting && getLspTransportState(connectingRoot, connectingLang) === 'connecting') {
-        setLspTransportState(connectingRoot, connectingLang, 'idle');
-      }
+    if (!isStillCurrent()) {
+      resetConnectingIfOwned();
       return;
     }
-    if (rapidSwitch && !mod.hasWarmPooledLspClient(serverLang, resolvedRoot, opts.connId, absFile)) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 150));
-      if (!opts.isCurrent()) {
-        if (markedConnecting && getLspTransportState(connectingRoot, connectingLang) === 'connecting') {
-          setLspTransportState(connectingRoot, connectingLang, 'idle');
-        }
+    // Give the latest visible tab immediate priority on fresh opens or warm pools;
+    // only wait a short cancellable settle window when actively superseding another
+    // still-in-flight cold attach (rapid scrubbing).
+    if (prevAttach && !mod.hasWarmPooledLspClient(serverLang, resolvedRoot, opts.connId, absFile)) {
+      await new Promise<void>((resolve) => {
+        resolveDebounce = resolve;
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          resolveDebounce = null;
+          resolve();
+        }, 60);
+      });
+      if (!isStillCurrent()) {
+        resetConnectingIfOwned();
         return;
       }
     }
@@ -218,10 +268,19 @@ export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void
         filePath: absFile, languageId: lspLang,
         onLocationJump: jump, onDiagnostics: opts.onDiagnostics,
       });
-      if (!opts.isCurrent()) { mod.disposePooledLspClients(); return; }
+      if (!isStillCurrent()) {
+        resetConnectingIfOwned();
+        mod.disposePooledLspClients();
+        return;
+      }
+      markedConnecting = false;
       opts.editorView.dispatch({ effects: opts.lspCompartment.reconfigure(withEslint(lspExtensions, absFile)) });
     } catch {
-      if (!opts.isCurrent()) return;
+      if (!isStillCurrent()) {
+        resetConnectingIfOwned();
+        return;
+      }
+      markedConnecting = false;
       const fallbackExt = mod.createDirectLspExtension({
         wsUri, protocols, rootUri, documentUri, filePath: absFile, languageId: lspLang,
         onLocationJump: jump, onDiagnostics: opts.onDiagnostics ?? undefined,
@@ -229,10 +288,18 @@ export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void
       opts.editorView.dispatch({ effects: opts.lspCompartment.reconfigure(withEslint(fallbackExt, absFile)) });
     }
   } catch {
-    if (markedConnecting && getLspTransportState(connectingRoot, connectingLang) === 'connecting') {
+    if (markedConnecting && connectingRoot && getLspTransportState(connectingRoot, connectingLang) === 'connecting') {
       setLspTransportState(connectingRoot, connectingLang, 'unavailable');
     }
+    if (markedConnecting && connectingParentRoot && getLspTransportState(connectingParentRoot, connectingLang) === 'connecting') {
+      setLspTransportState(connectingParentRoot, connectingLang, 'unavailable');
+    }
+    markedConnecting = false;
     /* LSP failures are silent — editor still shows highlighted code */
+  } finally {
+    if (activeLspAttachByView.get(opts.editorView) === handle) {
+      activeLspAttachByView.delete(opts.editorView);
+    }
   }
 }
 

@@ -229,7 +229,9 @@
       class="ns-pop"
       role="listbox"
       aria-label="Namespaces"
+      tabindex="-1"
       style="top:{pos.top}px;left:{pos.left}px;width:{pos.width}px;max-height:{pos.maxH}px"
+      onmousedown={(e) => e.preventDefault()}
     >
       {#if limited}<div class="ns-err" data-testid="k8s-ns-partial">Couldn’t list every namespace (RBAC) — showing ones you’ve used; type any other to use it.</div>{/if}
       {#each options as o, i (o.value + ':' + o.label)}

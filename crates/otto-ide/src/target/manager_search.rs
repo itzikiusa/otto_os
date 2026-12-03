@@ -2,6 +2,8 @@
 //! on [`super::super::TargetManager`].
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use otto_core::{Error, Result};
@@ -10,7 +12,7 @@ use crate::types::{IdeReplaceReq, IdeReplaceResp, IdeSearchReq, IdeSearchResp};
 
 use super::super::search::{
     build_matcher, collect_local_files_multi, replace_local_sync, replace_remote_ssh,
-    search_local_sync, search_remote_ssh,
+    search_local_sync_cancellable, search_remote_ssh,
 };
 use super::super::{
     join_remote, ResolvedTarget, TargetManager, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT,
@@ -107,8 +109,23 @@ impl TargetManager {
                 let extra_clone = additional_roots.clone();
                 let restricted = !*is_root_user;
                 let req_clone = req.clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                struct CancelOnDrop(Arc<AtomicBool>);
+                impl Drop for CancelOnDrop {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Relaxed);
+                    }
+                }
+                let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
                 tokio::task::spawn_blocking(move || {
-                    search_local_sync(&root_clone, &extra_clone, restricted, &req_clone, limit)
+                    search_local_sync_cancellable(
+                        &root_clone,
+                        &extra_clone,
+                        restricted,
+                        &req_clone,
+                        limit,
+                        &cancel,
+                    )
                 })
                 .await
                 .map_err(|e| Error::Internal(format!("search join: {e}")))?

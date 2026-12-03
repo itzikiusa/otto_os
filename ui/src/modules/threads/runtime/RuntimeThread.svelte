@@ -66,7 +66,10 @@
   import RuntimeStreamTools from './RuntimeStreamTools.svelte';
   import RuntimeFreshStop from './RuntimeFreshStop.svelte';
   import { interruptTurn } from './taskStops.svelte';
-  import RuntimeHistoryBar from './RuntimeHistoryBar.svelte';
+  import RuntimeHistoryBar, {
+    MAX_MOUNTED_WINDOW, centerJumpRange, findApprovalRowIndex, inferMinimapClickTarget, inferMinimapKeyTarget,
+    shiftWindowEarlier, shiftWindowNewer, type RowWindow,
+  } from './RuntimeHistoryBar.svelte';
   import RuntimeLinkedThreads from './RuntimeLinkedThreads.svelte';
   import RuntimePlan from './RuntimePlan.svelte';
   import RuntimePlanToggle from './RuntimePlanToggle.svelte';
@@ -148,14 +151,88 @@
   const effectiveItems = $derived(p ? withOptimisticItem(p.items, optimisticMessage) : optimisticMessage ? [optimisticMessage.item] : []);
   const rows = $derived(p || optimisticMessage ? timelineRows(effectiveItems, p?.turns ?? []) : []);
   let rowCap = $state(40);
+  let jumpWindow = $state<RowWindow | null>(null);
+  let pendingMinimapTargetId: string | null = null;
   $effect(() => {
-    void sessionId; rowCap = 40;
-    if (typeof requestAnimationFrame !== 'function') { rowCap = 200; return; }
-    const f = requestAnimationFrame(() => { if (rowCap < 200) rowCap = 200; });
+    void sessionId; rowCap = 40; jumpWindow = null; pendingMinimapTargetId = null;
+    if (typeof requestAnimationFrame !== 'function') { rowCap = MAX_MOUNTED_WINDOW; return; }
+    const f = requestAnimationFrame(() => { if (rowCap < MAX_MOUNTED_WINDOW) rowCap = MAX_MOUNTED_WINDOW; });
     return () => cancelAnimationFrame(f);
   });
   let holdFrom = $state<string | null>(null);
-  const visibleRows = $derived(renderWindow(rows, rowCap, holdFrom, timelineRowKey));
+  const visibleRows = $derived(
+    jumpWindow
+      ? rows.slice(Math.max(0, Math.min(jumpWindow.start, rows.length)), Math.max(0, Math.min(jumpWindow.end, rows.length)))
+      : renderWindow(rows, rowCap, holdFrom, timelineRowKey),
+  );
+  const windowStart = $derived(jumpWindow ? Math.max(0, Math.min(jumpWindow.start, rows.length)) : Math.max(0, rows.length - visibleRows.length));
+  const windowEnd = $derived(jumpWindow ? Math.max(windowStart, Math.min(jumpWindow.end, rows.length)) : rows.length);
+  const hiddenNewerRows = $derived(Math.max(0, rows.length - windowEnd));
+  function applyWindow(r: { window: RowWindow | null; nextCap: number }): void {
+    if (r.window) holdFrom = null;
+    jumpWindow = r.window;
+    rowCap = r.nextCap;
+  }
+  const showEarlierWindow = (): void => applyWindow(shiftWindowEarlier(jumpWindow, windowStart, rows.length, rowCap));
+  const jumpToStartWindow = (): void => {
+    holdFrom = null;
+    jumpWindow = rows.length > MAX_MOUNTED_WINDOW ? { start: 0, end: MAX_MOUNTED_WINDOW } : null;
+    if (!jumpWindow) rowCap = Math.max(rowCap, rows.length);
+  };
+  let pagingNewer = false;
+  function showNewerWindow(): void {
+    const next = shiftWindowNewer(jumpWindow, rows.length, rowCap), el = scroller;
+    let anchorId: string | null = null, anchorOffset = 0;
+    if (el) {
+      const nextStart = next.window ? next.window.start : Math.max(0, rows.length - next.nextCap);
+      const keep = new Set<string>();
+      for (let i = nextStart; i < windowEnd; i++) { const r = rows[i]; if (r?.kind === 'message') keep.add(r.item.id); }
+      const top = el.getBoundingClientRect().top;
+      let fb: HTMLElement | null = null;
+      for (const node of el.querySelectorAll<HTMLElement>('[data-rt-msg]')) {
+        const id = node.dataset.rtMsg;
+        if (!id || !keep.has(id)) continue;
+        fb = node;
+        const rect = node.getBoundingClientRect();
+        if (rect.bottom >= top) { anchorId = id; anchorOffset = rect.top - top; break; }
+      }
+      if (!anchorId && fb?.dataset.rtMsg) { anchorId = fb.dataset.rtMsg; anchorOffset = fb.getBoundingClientRect().top - top; }
+    }
+    pagingNewer = true;
+    applyWindow(next);
+    void tick().then(() => {
+      if (el?.isConnected && anchorId) {
+        const target = el.querySelector<HTMLElement>(`[data-rt-msg="${CSS.escape(anchorId)}"]`);
+        if (target) { const d = target.getBoundingClientRect().top - el.getBoundingClientRect().top - anchorOffset; if (Math.abs(d) >= 0.5) el.scrollTop += d; }
+      }
+      pagingNewer = false;
+    });
+  }
+  const returnToLiveTail = (): void => {
+    jumpWindow = null; holdFrom = null; rowCap = Math.min(rows.length, Math.max(rowCap, MAX_MOUNTED_WINDOW));
+    void tick().then(() => followRef?.jumpToLatest());
+  };
+  function expandForMinimap(explicitTargetId?: string): void {
+    followRef?.releaseBottom();
+    const targetId = explicitTargetId ?? pendingMinimapTargetId; pendingMinimapTargetId = null;
+    const idx = targetId ? rows.findIndex((r) => r.kind === 'message' && r.item.id === targetId) : -1;
+    if (idx >= 0) applyWindow(centerJumpRange(idx, rows.length, rowCap));
+    else if (rows.length <= MAX_MOUNTED_WINDOW) { jumpWindow = null; rowCap = Math.max(rowCap, rows.length); }
+    else if (!jumpWindow) rowCap = Math.max(rowCap, MAX_MOUNTED_WINDOW);
+  }
+  const captureMinimapTarget = (e: MouseEvent): void => {
+    const id = inferMinimapClickTarget(e.target, p?.items ?? [], p?.turns ?? []);
+    if (id) pendingMinimapTargetId = id;
+  };
+  $effect(() => {
+    const el = scroller;
+    if (!el || !jumpWindow || hiddenNewerRows <= 0) return;
+    const onScroll = () => {
+      if (!pagingNewer && el.scrollHeight - el.scrollTop - el.clientHeight <= 180 && jumpWindow && hiddenNewerRows > 0) showNewerWindow();
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  });
   let prevMsgIds: string[] = [];
   const messageIds = $derived.by(() => (prevMsgIds = collectMessageIds(rows, prevMsgIds)));
   const approvals = $derived(new Map([...(p ? pendingApprovals(p) : []), ...mcpAsks.rows(sessionId)].map((a) => [a.requestId, a] as const)));
@@ -449,23 +526,22 @@
     const pane = scroller?.parentElement;
     const here = !!pane && (pane.contains(document.activeElement) || (focused && document.activeElement === document.body));
     if (!here || ui.overlayOpen) return;
+    if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      const id = inferMinimapKeyTarget(pane, e.key, p?.items ?? [], p?.turns ?? []);
+      if (id) pendingMinimapTargetId = id;
+    }
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === 'ArrowDown' && !(e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement)) {
-      e.preventDefault();
-      followRef?.jumpToLatest();
-      return;
+      e.preventDefault(); returnToLiveTail(); return;
     }
-    if (!readOnly && running && isStopChord(e)) {
-      e.preventDefault();
-      void stop();
-    }
+    if (!readOnly && running && isStopChord(e)) { e.preventDefault(); void stop(); }
   }
-  /** The dock's "Show": expand the window if needed, then scroll to the request row. */
+  /** The dock's "Show": mount a bounded window around the request row, then scroll to it. */
   function jumpTo(requestId: string): void {
     followRef?.releaseBottom();
-    if (rowCap < rows.length) rowCap = rows.length;
-    void tick().then(() => {
-      scroller?.querySelector(`[data-testid="runtime-approval-${CSS.escape(requestId)}"]`)?.scrollIntoView({ block: 'center' });
-    });
+    const idx = findApprovalRowIndex(rows, requestId);
+    if (idx >= 0) applyWindow(centerJumpRange(idx, rows.length, rowCap));
+    else if (rows.length <= MAX_MOUNTED_WINDOW) { jumpWindow = null; rowCap = Math.max(rowCap, rows.length); }
+    void tick().then(() => scroller?.querySelector(`[data-testid="runtime-approval-${CSS.escape(requestId)}"]`)?.scrollIntoView({ block: 'center' }));
   }
   function handleCompact(cmd: string): void {
     if (draft.text.trim()) {
@@ -484,7 +560,7 @@
   });
 </script>
 
-<svelte:window onkeydown={onWindowKey} />
+<svelte:window onkeydowncapture={onWindowKey} onclickcapture={captureMinimapTarget} />
 <section class="rt" class:compact aria-label="Conversation" data-testid="runtime-thread-{sessionId}" use:fileDrop={{ box: () => composerBoxEl, onfiles: (f) => { if (!readOnly) dropAttachments(ownerId, draft, f, caps, agentName); } }}>
   {#if onswitch}<RuntimeLinkedThreads {sessionId} {onswitch} />{/if}
   <div class="rt-scroll" class:isolated={!ui.overlayOpen} bind:this={scroller}>
@@ -499,33 +575,26 @@
             />
           {:else if p}
             <RuntimeHistoryBar
-              {sessionId}
-              hasOlder={p.hasOlder}
-              olderTurns={p.olderTurns}
-              {loadingOlder}
-              totalRows={rows.length}
-              {scroller}
-              {streamEl}
+              {sessionId} hasOlder={p.hasOlder} olderTurns={p.olderTurns} {loadingOlder} totalRows={rows.length}
+              {windowStart} mountedRows={visibleRows.length} {scroller} {streamEl}
               onreleasebottom={() => followRef?.releaseBottom()}
               onprepended={() => { if (holdFrom !== null && visibleRows[0]) holdFrom = timelineRowKey(visibleRows[0]); }}
-              bind:rowCap
+              onshowearlier={showEarlierWindow} onjumptostart={jumpToStartWindow} bind:rowCap
             />
             <RuntimeTimelineRows
-              {sessionId}
-              projection={p}
-              rows={visibleRows}
-              {agentName}
-              {agentChatId}
-              cwd={effectiveCwd}
-              workspaceId={session?.workspace_id}
-              onrespond={respond}
-              hideItemId={failedError?.id ?? null}
+              {sessionId} projection={p} rows={visibleRows} {agentName} {agentChatId} cwd={effectiveCwd}
+              workspaceId={session?.workspace_id} onrespond={respond} hideItemId={failedError?.id ?? null}
               onedituser={closed || readOnly ? undefined : (m) => void restoreFailedTurnToDraft({ sessionId, draft, text: m.text, attachments: m.attachments, transformText: transformRestoredQueuedText, focusComposer })}
-              {onopenpath}
-              onopendiff={hostCommands?.openDiff ? (path) => hostCommands.openDiff!(sessionId, path) : undefined}
-              {formatAssistantText}
-              {assistantFooter}
+              {onopenpath} onopendiff={hostCommands?.openDiff ? (path) => hostCommands.openDiff!(sessionId, path) : undefined}
+              {formatAssistantText} {assistantFooter}
             />
+            {#if hiddenNewerRows > 0}
+              <div class="rt-newer">
+                <span class="rt-newer-meta">Showing {windowStart + 1}–{windowEnd} of {rows.length}</span>
+                <button type="button" class="btn small ghost" onclick={showNewerWindow}><Icon name="arrowDown" size={12} /> Show newer ({hiddenNewerRows})</button>
+                <button type="button" class="btn small ghost" onclick={returnToLiveTail}>Jump to latest</button>
+              </div>
+            {/if}
           {/if}
           <RuntimeTurnStatus
             projection={p}
@@ -552,9 +621,9 @@
       </div>
     </div>
   </div>
-  {#if MinimapView.component}<MinimapView.component {sessionId} {focused} items={p?.items ?? []} turns={p?.turns ?? []} {messageIds} {scroller} onexpand={() => { rowCap = Math.max(rowCap, rows.length); followRef?.releaseBottom(); }} />{/if}
+  {#if MinimapView.component}<MinimapView.component {sessionId} {focused} items={p?.items ?? []} turns={p?.turns ?? []} {messageIds} {scroller} onexpand={expandForMinimap} />{/if}
   <RuntimeFollow bind:this={followRef} {sessionId} {scroller} seq={p?.lastSequence} {messageIds} needs={attentionPillText(attention)} firstRow={visibleRows[0] ? timelineRowKey(visibleRows[0]) : null} bind:holdFrom />
-  <RuntimeStreamTools root={streamEl} {rows} bind:rowCap bind:text={draft.text} composer={composerEl} />
+  <RuntimeStreamTools root={streamEl} {rows} bind:rowCap={() => (jumpWindow ? Math.min(rowCap, jumpWindow.end - jumpWindow.start) : rowCap), (n) => { jumpWindow = null; rowCap = Math.max(rowCap, n); }} bind:text={draft.text} composer={composerEl} />
 
   <div class="rt-dock">
     <RuntimeBannerStack blocks={banners} limit={failure?.cause === 'usage_limit' ? { sessionId, provider, detail: failure.detail, draft, onfocus: focusComposer, retryText: outcome?.retryText ?? '', retryAttachments: outcome?.retryAttachments } : null}>
@@ -564,6 +633,8 @@
             <Icon name="warning" size={13} /><span class="rt-banner-text">{sessionError}</span>
             {#if failedSend && !draft.sending}
               <button type="button" class="btn small ghost" onclick={() => { const f = failedSend!; failedSend = null; void send(f.text, f.delivery, f.sent, f.usedExternal, true); }}>Resend</button>
+            {:else if draft.startError && canSendOrQueue && !draft.sending && !draft.reopening}
+              <button type="button" class="btn small ghost" onclick={() => submit()}>Resend</button>
             {/if}
           </div>
           <RuntimeFreshStop show={draft.freshContext && background.some((b) => b.stopId) && freshStopBg === ''} count={background.length} onstop={() => { freshStopBg = 'next'; submit(); }} />
@@ -585,7 +656,7 @@
             dormant={dormant && !failedQuiet}
             reopening={draft.reopening}
             onreopen={() => void reopen()}
-            onedit={(t, restoredAtts, editedSessionId) => restorePoppedQueuedMessageToDraft({ activeSessionId: sessionId, editedSessionId, text: t, restoredAtts, transformText: transformRestoredQueuedText, focusComposer })}
+            onedit={(t, restoredAtts, editedSessionId, s) => { restorePoppedQueuedMessageToDraft({ activeSessionId: sessionId, editedSessionId, text: t, restoredAtts, transformText: transformRestoredQueuedText, focusComposer }); if (s) { const td = runtimeDrafts.for(editedSessionId); if ('model' in s) td.model = s.model; if ('effort' in s) td.effort = (s.effort ?? null) as typeof td.effort; if ('access_mode' in s) td.pickedMode = s.access_mode ?? null; if ('fresh_context' in s) td.freshContext = Boolean(s.fresh_context); if ('plan' in s) runtimeThreads.planIds[editedSessionId] = Boolean(s.plan); td.flushSave(); } }}
           />
         {:else if (key === 'switch' && draft.provider) || key === 'fresh'}
           <RuntimeNextLine kind={key === 'switch' ? 'switch' : 'fresh'} {draft} onfocus={focusComposer} />
@@ -658,19 +729,12 @@
       <div class="rt-foot">
         {#if composerFootLeadSlot}{@render composerFootLeadSlot({ focusComposer })}{/if}
         <RuntimeComposerPlus
-          {canImages}
-          {canFiles}
-          canPlan={!!caps.plan && !!session && !agentChat}
-          {planOn}
-          access={agentChat || session?.meta?.read_only ? null : accessMode}
-          agent={harnessLabel(provider)}
-          cwd={effectiveCwd ?? 'this folder'}
-          disabled={draft.reopening || closed}
-          attachTestId={testIds?.attach ?? 'runtime-attach'}
+          {canImages} {canFiles} canPlan={!!caps.plan && !!session && !agentChat} {planOn}
+          access={agentChat || session?.meta?.read_only ? null : accessMode} agent={harnessLabel(provider)}
+          cwd={effectiveCwd ?? 'this folder'} disabled={draft.reopening || closed} attachTestId={testIds?.attach ?? 'runtime-attach'}
           onfiles={(f) => void appendDraftAttachments(ownerId, draft, f, takes)}
           onmention={() => { composerEl?.focus(); composerEl?.setRangeText('@', composerEl.selectionStart, composerEl.selectionEnd, 'end'); composerEl?.dispatchEvent(new Event('input', { bubbles: true })); }}
-          onplan={(on) => (runtimeThreads.planIds[ownerId] = on)}
-          onaccess={pickAccess}
+          onplan={(on) => (runtimeThreads.planIds[ownerId] = on)} onaccess={pickAccess}
         />
         {#if !agentChat}<RuntimeAskAgent part="button" {sessionId} {provider} access={accessMode} disabled={closed || !session} />{/if}
         <RuntimeDraftStatus {draft} />
@@ -679,22 +743,14 @@
           <RuntimeAccessChip readOnly={!!session?.meta?.read_only} mode={accessMode} agent={harnessLabel(provider)} cwd={effectiveCwd ?? 'this folder'} disabled={closed || !session} onpick={pickAccess} />
         {/if}
         <span class="rt-grow"></span>
-        {#if !agentChat}
-          <RuntimeModelControl {provider} {session} {draft} efforts={caps.efforts ?? []} disabled={closed || !session} testId={testIds?.model ?? 'runtime-model'} oncompact={handleCompact} />
-        {/if}
+        {#if !agentChat}<RuntimeModelControl {provider} {session} {draft} efforts={caps.efforts ?? []} disabled={closed || !session} testId={testIds?.model ?? 'runtime-model'} oncompact={handleCompact} />{/if}
         <RuntimeComposerActions
           action={primaryAction({ running, canSend: canSendOrQueue, pref: threadPrefs.midTurn, canSteer: !!caps.steer })}
-          canSteer={!!caps.steer}
-          agent={agentName}
-          {running}
+          canSteer={!!caps.steer} agent={agentName} {running}
           sendDisabled={!draft.recovered || draft.reopening || draft.sending || !canSendOrQueue}
-          stopping={draft.stopping}
-          waiting={attention.length > 0}
-          stopTestId={testIds?.stop ?? 'runtime-stop'}
-          sendTestId={testIds?.send ?? 'runtime-send'}
-          onstop={() => void stop()}
-          onsend={() => submit(midTurn(false))}
-          onalt={() => submit(midTurn(true))}
+          stopping={draft.stopping} waiting={attention.length > 0}
+          stopTestId={testIds?.stop ?? 'runtime-stop'} sendTestId={testIds?.send ?? 'runtime-send'}
+          onstop={() => void stop()} onsend={() => submit(midTurn(false))} onalt={() => submit(midTurn(true))}
         />
       </div>
     </div>
@@ -703,65 +759,25 @@
 </section>
 
 <style>
-  .rt {
-    display: flex;
-    flex-direction: column;
-    min-block-size: 0;
-    block-size: 100%;
-    min-inline-size: 0;
-    /* Size, not just inline: the composer grows to 40 % of the pane (cqb). */
-    container-type: size;
-    position: relative;
-    background: var(--bg);
-  }
-  .rt-scroll {
-    flex: 1;
-    min-block-size: 0;
-    overflow-y: auto;
-    /* A classic scrollbar must not shift the column off the composer's centre. */
-    scrollbar-gutter: stable both-edges;
-    overflow-x: hidden;
-    overflow-anchor: none;
-  }
-  .rt-scroll.isolated {
-    contain: layout style paint;
-  }
-  /* One 760 px reading column, centred, for the conversation and the
-     composer alike (single, split, grid, phone); a narrower pane fills it. */
-  .rt-col,
-  .rt-dock {
-    inline-size: 100%;
-    max-inline-size: calc(var(--read-col) + 2 * var(--sp-6));
-    margin-inline: auto;
-    padding-inline: var(--sp-6);
-  }
+  .rt { display: flex; flex-direction: column; min-block-size: 0; block-size: 100%; min-inline-size: 0; container-type: size; position: relative; background: var(--bg); }
+  .rt-scroll { flex: 1; min-block-size: 0; overflow-y: auto; scrollbar-gutter: stable both-edges; overflow-x: hidden; overflow-anchor: none; }
+  .rt-scroll.isolated { contain: layout style paint; }
+  .rt-col, .rt-dock { inline-size: 100%; max-inline-size: calc(var(--read-col) + 2 * var(--sp-6)); margin-inline: auto; padding-inline: var(--sp-6); }
   .rt.compact .rt-col, .rt.compact .rt-dock { padding-inline: 8px; }
   .rt.compact .rt-col { padding-block: 8px 12px; }
   .rt.compact .rt-dock { padding-block-end: 8px; }
   .rt-col { display: flow-root; padding-block: 16px 24px; }
   .rt-dock { display: flex; flex-direction: column; gap: 6px; padding-block: 0 12px; }
-  .rt-banner {
-    display: flex; align-items: center; gap: 6px; margin: 0; padding: 6px 10px;
-    border-radius: var(--radius-m); background: var(--danger-soft); color: var(--danger);
-    font-size: var(--fs-s); overflow-wrap: anywhere;
-  }
+  .rt-banner { display: flex; align-items: center; gap: 6px; margin: 0; padding: 6px 10px; border-radius: var(--radius-m); background: var(--danger-soft); color: var(--danger); font-size: var(--fs-s); overflow-wrap: anywhere; }
   .rt-banner-text { flex: 1; min-inline-size: 0; }
-  .rt-composer {
-    position: relative; display: flex; flex-direction: column; gap: var(--sp-3);
-    padding-block: var(--sp-4) var(--sp-3); padding-inline: var(--sp-5) var(--sp-3);
-    border: 1px solid var(--border); border-radius: var(--radius-l);
-    background: var(--surface); box-shadow: var(--shadow-card); flex-shrink: 0;
-  }
+  .rt-newer { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px; padding-block: 12px 4px; }
+  .rt-newer-meta { font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .rt-composer { position: relative; display: flex; flex-direction: column; gap: var(--sp-3); padding-block: var(--sp-4) var(--sp-3); padding-inline: var(--sp-5) var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-l); background: var(--surface); box-shadow: var(--shadow-card); flex-shrink: 0; }
   .rt-composer.rt-folded { flex-direction: row; align-items: center; padding-block: var(--sp-2); }
   .rt-composer.rt-folded textarea { flex: 1; min-inline-size: 0; } .rt-folded .rt-foot > :global(:not(:first-child):not(:last-child)) { display: none; }
   .rt-composer:global([data-drop]) { border-color: var(--accent-line-strong); background: var(--accent-faint); }
   .rt-composer:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 1px var(--accent-line); }
-  .rt-composer textarea {
-    inline-size: 100%; min-block-size: calc(2lh); max-block-size: 40cqb; resize: none;
-    border: 0; padding: 0; background: transparent; color: var(--text); font: inherit;
-    font-size: var(--fs-l); line-height: 1.6; unicode-bidi: plaintext; text-align: start;
-    outline: none; field-sizing: content;
-  }
+  .rt-composer textarea { inline-size: 100%; min-block-size: calc(2lh); max-block-size: 40cqb; resize: none; border: 0; padding: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-l); line-height: 1.6; unicode-bidi: plaintext; text-align: start; outline: none; field-sizing: content; }
   @container (max-block-size: 420px) {
     .rt-composer { gap: var(--sp-1); padding-block: var(--sp-2) var(--sp-1); }
     .rt-composer textarea { min-block-size: 1lh; } .rt-composer textarea:placeholder-shown { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

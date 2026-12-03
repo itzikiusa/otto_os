@@ -6,7 +6,13 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { splitStreamingMarkdown, streamingBlocksRenderer } from '../src/modules/agents/conversation/streamingMd.ts';
+import {
+  advanceStreamingMarkdown,
+  createStreamingMdCursor,
+  renderOpenFenceHtml,
+  splitStreamingMarkdown,
+  streamingBlocksRenderer,
+} from '../src/modules/agents/conversation/streamingMd.ts';
 
 const para = (i: number): string => `Paragraph ${i}: ${'prose that keeps going for a while. '.repeat(6).trim()}\n\n`;
 const doc =
@@ -99,4 +105,54 @@ test('finishing a stream releases the per-block memo', () => {
   renders = 0;
   next(md);
   assert.equal(renders, 3, 'every block renders again: nothing was kept');
+});
+
+test('incremental cursor scans only past settledOffset on appends instead of rescanning from byte 0', () => {
+  const cursor = createStreamingMdCursor();
+  for (let n = 40; n < doc.length + 40; n += 40) {
+    const md = doc.slice(0, n);
+    const inc = advanceStreamingMarkdown(md, cursor);
+    const full = splitStreamingMarkdown(md);
+    assert.deepEqual(inc.blocks, full.blocks);
+    assert.equal(inc.tail, full.tail);
+  }
+  // Without incremental cursor, scanning every 40-char prefix from byte 0 scans O(N^2 / 80) chars (~1.3M chars).
+  // With incremental cursor, total scanned chars stay O(N * avgBlockLen / 40) — well under 25% of quadratic.
+  const quadraticChars = (doc.length * doc.length) / 80;
+  assert.ok(
+    cursor.scannedChars < quadraticChars * 0.25,
+    `expected incremental scan (${cursor.scannedChars}) << quadratic (${Math.round(quadraticChars)})`,
+  );
+});
+
+test('open unfinished code fences render as lightweight escaped HTML until closed', () => {
+  let fullRenderCalls = 0;
+  const next = streamingBlocksRenderer((md) => {
+    fullRenderCalls++;
+    return `<full>${md}</full>`;
+  });
+  const intro = `${'a'.repeat(350)}\n\nIntro paragraph.\n\n\`\`\`ts\n`;
+  // Stream 5 chunks inside an unfinished code fence containing HTML special chars.
+  const chunks = ['const x = 1 < 2;\n', 'const y = "a&b";\n', 'const z = x > 0;\n', 'console.log(y);\n'];
+  let md = intro;
+  let lastParts: string[] = [];
+  for (const ch of chunks) {
+    md += ch;
+    const before = fullRenderCalls;
+    lastParts = next(md);
+    // Settled intro blocks rendered once on first call; open fence body never calls full renderer.
+    if (md !== intro + chunks[0]) {
+      assert.equal(fullRenderCalls, before, 'open fence delta must not invoke full markdown renderer');
+    }
+  }
+  const tailHtml = lastParts.at(-1) ?? '';
+  assert.ok(tailHtml.includes('streaming-fence'), 'renders lightweight streaming-fence wrapper');
+  assert.ok(tailHtml.includes('&lt; 2') && tailHtml.includes('&amp;b'), 'escapes HTML entities safely');
+  assert.equal(renderOpenFenceHtml('ts', '<script>').includes('<script>'), false);
+
+  // Closing the fence promotes it to the full renderer.
+  const beforeClose = fullRenderCalls;
+  const closedParts = next(`${md}\`\`\`\n`);
+  assert.ok(fullRenderCalls > beforeClose, 'closing fence triggers full markdown render');
+  assert.ok((closedParts.at(-1) ?? '').includes('<full>'));
 });

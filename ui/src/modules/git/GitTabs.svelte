@@ -55,9 +55,24 @@
   // not on every status write the loop makes.
   $effect(() => {
     const ids = git.openRepoIds;
+    const active = git.activeRepoId;
+    const timers: ReturnType<typeof setTimeout>[] = [];
     untrack(() => {
-      for (const id of ids) git.ensureStatus(id);
+      let bgIdx = 0;
+      for (const id of ids) {
+        if (id === active) {
+          git.ensureStatus(id);
+        } else {
+          // Stagger background tab status fetches so opening many tabs never
+          // triggers a burst of simultaneous `git status` spawns on load.
+          const delay = ++bgIdx * 120;
+          timers.push(setTimeout(() => git.ensureStatus(id), delay));
+        }
+      }
     });
+    return () => {
+      for (const t of timers) clearTimeout(t);
+    };
   });
 
   function branchOf(id: string): string | null {
@@ -117,6 +132,34 @@
         onopen(next);
         queueMicrotask(() => listEl?.querySelector<HTMLElement>(`[data-repo-id="${CSS.escape(next)}"]`)?.focus());
       }
+    } else if (
+      !e.altKey &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.defaultPrevented &&
+      (e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === 'Home' ||
+        e.key === 'End')
+    ) {
+      // Only arrow-navigate visible tabs (skip tabs collapsed into the "+N" overflow menu).
+      const hidden = new Set(hiddenIds);
+      const visible = openRepos.filter((r) => !hidden.has(r.id));
+      if (visible.length === 0) return;
+      const cur = visible.findIndex((r) => r.id === id);
+      const rtl = getComputedStyle(e.currentTarget as Element).direction === 'rtl';
+      let nextIdx = cur;
+      if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = visible.length - 1;
+      else {
+        const step = (e.key === 'ArrowRight') !== rtl ? 1 : -1;
+        nextIdx = cur < 0 ? 0 : (cur + step + visible.length) % visible.length;
+      }
+      const next = visible[nextIdx];
+      if (!next) return;
+      e.preventDefault();
+      onopen(next.id);
+      queueMicrotask(() => listEl?.querySelector<HTMLElement>(`[data-repo-id="${CSS.escape(next.id)}"]`)?.focus());
     } else {
       onTabKey(e);
     }

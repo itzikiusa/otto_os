@@ -15,13 +15,11 @@
   import { confirmProd, isProdEnv } from '../../lib/confirmProd';
   import { copyWithToast } from '../../lib/clipboard';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { api } from '../../lib/api/client';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
   import { TableWindow } from '../../lib/tableWindow.svelte';
-  import { pollWhileVisible, type Poller } from '../../lib/poll';
   import { tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
 
@@ -38,13 +36,13 @@
   const isProd = $derived(isProdEnv(conn.environment));
   const hostLabel = (): string => `${conn.name}${view.cwd ? ` · ${view.cwd}` : ''}`;
 
-  // Picker overlays: download-dir picker (per remote file) and upload-file picker.
-  let downloadFor: SftpEntry | null = $state(null);
+  // Picker overlays: download-dir picker (per remote file with frozen path) and upload-file picker.
+  let downloadFor: { entry: SftpEntry; path: string } | null = $state(null);
   let uploadOpen = $state(false);
   let busy: Record<string, boolean> = $state({});
 
-  // Text-viewer modal state.
-  let viewing: { name: string; entry: SftpEntry; text: string; truncated: boolean; binary?: boolean } | null = $state(null);
+  // Text-viewer modal state (stores full remote path so Download never rebuilds from current cwd).
+  let viewing: { name: string; path: string; entry: SftpEntry; text: string; truncated: boolean; binary?: boolean } | null = $state(null);
   let viewerWrap = $state(false);
 
   // Path bar (Go to folder: ⌘L / ⇧⌘G), dotfiles filter, sorting, keyboard selection, and failed-path retry.
@@ -130,6 +128,34 @@
     pathEditOpen = false;
     if (next) navigateTo(next);
   }
+  async function revealRow(idx: number, name: string): Promise<void> {
+    if (listEl) {
+      const headH = listEl.querySelector<HTMLElement>('.head')?.getBoundingClientRect().height ?? 30;
+      const bodyH = Math.max(tw.rowH, (tw.viewH || listEl.clientHeight || 400) - headH);
+      const rowTop = idx * tw.rowH;
+      const rowBottom = rowTop + tw.rowH;
+      const viewTop = listEl.scrollTop;
+      const viewBottom = viewTop + bodyH;
+      if (rowTop < viewTop) {
+        listEl.scrollTop = rowTop;
+        tw.rel = rowTop;
+      } else if (rowBottom > viewBottom) {
+        const nextTop = Math.max(0, rowBottom - bodyH);
+        listEl.scrollTop = nextTop;
+        tw.rel = nextTop;
+      }
+    }
+    await tick();
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(name)
+        : name.replace(/["\\]/g, '\\$&');
+    const rowEl = listEl?.querySelector<HTMLElement>(`.sftp-row.entry[data-entry-name="${escaped}"]`);
+    if (rowEl) {
+      rowEl.scrollIntoView?.({ block: 'nearest' });
+      rowEl.focus({ preventScroll: true });
+    }
+  }
   function onSftpKeydown(e: KeyboardEvent): void {
     if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === 'l' || (e.shiftKey && e.key.toLowerCase() === 'g'))) {
       e.preventDefault();
@@ -143,17 +169,30 @@
     if (e.key === 'ArrowDown' && shownEntries.length > 0) {
       e.preventDefault();
       const idx = selectedName ? shownEntries.findIndex((x) => x.name === selectedName) : -1;
-      const next = shownEntries[Math.min(shownEntries.length - 1, idx + 1)];
-      if (next) selectedName = next.name;
+      const nextIdx = Math.min(shownEntries.length - 1, idx + 1);
+      const next = shownEntries[nextIdx];
+      if (next) {
+        selectedName = next.name;
+        void revealRow(nextIdx, next.name);
+      }
     } else if (e.key === 'ArrowUp' && shownEntries.length > 0) {
       e.preventDefault();
       const idx = selectedName ? shownEntries.findIndex((x) => x.name === selectedName) : shownEntries.length;
-      const prev = shownEntries[Math.max(0, idx - 1)];
-      if (prev) selectedName = prev.name;
+      const prevIdx = Math.max(0, idx - 1);
+      const prev = shownEntries[prevIdx];
+      if (prev) {
+        selectedName = prev.name;
+        void revealRow(prevIdx, prev.name);
+      }
     } else if (e.key === 'Enter' && selectedName) {
+      // Scope Enter activation strictly to the file list (never hijack toolbar,
+      // breadcrumb, sort, or row-action buttons).
+      if (!target || !listEl?.contains(target)) return;
+      if (target.closest('button, a, select, summary, [role="menuitem"]')) return;
       const entry = shownEntries.find((x) => x.name === selectedName);
       if (entry) { e.preventDefault(); onRowActivate(entry); }
     } else if (e.key === 'Backspace' && view.cwd && view.cwd !== '/') {
+      if (target?.closest('button, a, select')) return;
       e.preventDefault();
       goUp();
     }
@@ -177,7 +216,7 @@
       { label: 'Copy scp command', icon: 'terminal', action: () => void copyWithToast(scpSnippet(remotePath), 'scp command') },
       { separator: true },
       ...(isTextLike(e) ? [{ label: 'View', icon: 'eye' as const, disabled: !!busy[e.name], action: () => void openViewer(e) }] : []),
-      ...(e.kind !== 'dir' ? [{ label: 'Download', icon: 'fetch' as const, disabled: !!busy[e.name] || !auth.isRoot, title: auth.isRoot ? undefined : HOST_PATH_DENIED, action: () => (downloadFor = e) }] : []),
+      ...(e.kind !== 'dir' ? [{ label: 'Download', icon: 'fetch' as const, disabled: !!busy[e.name] || !auth.isRoot, title: auth.isRoot ? undefined : HOST_PATH_DENIED, action: () => (downloadFor = { entry: e, path: remotePath }) }] : []),
       { label: 'Rename', icon: 'edit', disabled: !canWrite, title: canWrite ? undefined : WRITE_DENIED, action: () => void renameEntry(e) },
       { separator: true },
       { label: 'Delete…', icon: 'trash', danger: true, disabled: !canWrite, title: canWrite ? undefined : WRITE_DENIED, action: () => void deleteEntry(e) },
@@ -217,30 +256,16 @@
     if (!view.attempted && !view.loading) void sftp.list(conn.id);
   });
 
-  // Restore in-flight transfers after reopening the browser. A failed poll is
-  // surfaced once; authentication failures never create an automatic retry loop.
-  // Chained (never overlaps), paused while the window is hidden, and fast
-  // (1.5 s) only while a transfer is live — an idle browser checks every 15 s
-  // (was 1.5 s forever, hidden or not).
+  // Share the store's ONE transfer poller per connection instead of stacking
+  // per-view + per-transfer polling loops.
   $effect(() => {
     const id = conn.id;
     if (!canWrite) return;
-    let poller: Poller | undefined;
-    const live = (): boolean => sftp.state(id).transfers.some((t) => t.status === 'running' || t.status === 'finalizing');
-    untrack(() => {
-      poller = pollWhileVisible(
-        async () => {
-          try {
-            await sftp.loadTransfers(id);
-          } catch (error) {
-            poller?.stop();
-            toastError('Couldn’t refresh transfers', error);
-          }
-        },
-        { get ms() { return live() ? 1500 : 15_000; }, floorMs: 1000 },
-      );
-    });
-    return () => poller?.stop();
+    return untrack(() =>
+      sftp.retainTransferPoller(id, (error) => {
+        toastError('Couldn’t refresh transfers', error);
+      }),
+    );
   });
 
   // Reset the filter whenever we navigate to a different directory.
@@ -250,8 +275,10 @@
   });
 
   function isTextLike(e: SftpEntry): boolean {
-    // Offer the viewer for small-ish files; the backend caps at 1 MiB anyway.
-    return e.kind === 'file' && e.size <= 1024 * 1024;
+    // Offer the viewer for small-ish files and symlinks not explicitly targeting a dir; backend caps at 1 MiB.
+    if (e.kind === 'file') return e.size <= 1024 * 1024;
+    if (e.kind === 'symlink') return !e.symlink_target?.endsWith('/');
+    return false;
   }
 
   // Transfer status enum → words (the raw value read "timed_out").
@@ -291,31 +318,35 @@
 
   function onRowActivate(e: SftpEntry): void {
     selectedName = e.name;
-    if (e.kind === 'dir' || (e.kind === 'symlink' && !isTextLike(e))) {
-      navigateTo(sftp.childPath(conn.id, e.name));
+    const path = sftp.childPath(conn.id, e.name);
+    if (e.kind === 'dir' || (e.kind === 'symlink' && e.symlink_target?.endsWith('/'))) {
+      navigateTo(path);
+    } else if (e.kind === 'symlink') {
+      void openViewer(e, { fallbackToNav: true, path });
     } else if (isTextLike(e)) {
-      void openViewer(e);
+      void openViewer(e, { path });
     }
   }
 
-  async function openViewer(e: SftpEntry): Promise<void> {
-    const path = sftp.childPath(conn.id, e.name);
+  async function openViewer(e: SftpEntry, opts?: { fallbackToNav?: boolean; path?: string }): Promise<void> {
+    const path = opts?.path ?? sftp.childPath(conn.id, e.name);
     busy = { ...busy, [e.name]: true };
     try {
       const resp = await sftp.readText(conn.id, path);
-      viewing = { name: e.name, entry: e, ...resp };
+      viewing = { name: e.name, path, entry: e, ...resp };
     } catch (err) {
-      toastError('Couldn’t read the file', err);
+      if (opts?.fallbackToNav) navigateTo(path);
+      else toastError('Couldn’t read the file', err);
     } finally {
       busy = { ...busy, [e.name]: false };
     }
   }
 
   async function doDownload(localDir: string): Promise<void> {
-    const e = downloadFor;
+    const target = downloadFor;
     downloadFor = null;
-    if (!e) return;
-    const path = sftp.childPath(conn.id, e.name);
+    if (!target) return;
+    const { entry: e, path } = target;
     busy = { ...busy, [e.name]: true };
     try {
       const r = await sftp.download(conn.id, path, localDir);
@@ -357,19 +388,7 @@
         await sftp.upload(conn.id, localPath);
       } else {
         // Upload directly to the exact confirmed path without relying on current cwd.
-        const started = await api.post<SftpTransfer>(`/connections/${conn.id}/sftp/transfers`, {
-          direction: 'upload',
-          local_path: localPath,
-          remote_path: frozenRemotePath,
-        });
-        for (;;) {
-          await new Promise((resolve) => setTimeout(resolve, 500));
-          await sftp.loadTransfers(conn.id);
-          const cur = sftp.state(conn.id).transfers.find((t) => t.id === started.id);
-          if (!cur) throw new Error('Transfer is no longer available; refresh to check its status.');
-          if (cur.status === 'completed') break;
-          if (cur.status !== 'running' && cur.status !== 'finalizing') throw new Error(cur.error ?? `Transfer ${cur.status}`);
-        }
+        await sftp.uploadTo(conn.id, localPath, frozenRemotePath);
       }
       toasts.success('Uploaded', `${localPath} → ${frozenRemotePath}`);
       await sftp.refresh(conn.id);
@@ -625,6 +644,7 @@
             tabindex="-1"
             class="sftp-row entry"
             class:selected={selectedName === e.name}
+            data-entry-name={e.name}
             oncontextmenu={(ev) => rowMenu(ev, e)}
           >
             <button
@@ -656,7 +676,7 @@
                   title={auth.isRoot ? 'Download' : HOST_PATH_DENIED}
                   aria-label="Download"
                   disabled={busy[e.name] || !auth.isRoot}
-                  onclick={() => (downloadFor = e)}
+                  onclick={() => (downloadFor = { entry: e, path: sftp.childPath(conn.id, e.name) })}
                 >
                   <Icon name="fetch" size={13} />
                 </button>
@@ -698,7 +718,7 @@
 <!-- Download destination picker (a local dir on the daemon host). -->
 {#if downloadFor}
   <FolderPicker
-    title={`Download “${downloadFor.name}” to…`}
+    title={`Download “${downloadFor.entry.name}” to…`}
     start={sftp.localDir}
     onpick={(dir) => void doDownload(dir)}
     onclose={() => (downloadFor = null)}
@@ -740,7 +760,7 @@
         class="btn small"
         disabled={!auth.isRoot}
         title={auth.isRoot ? 'Download file' : HOST_PATH_DENIED}
-        onclick={() => { downloadFor = currentView.entry; viewing = null; }}
+        onclick={() => { downloadFor = { entry: currentView.entry, path: currentView.path }; viewing = null; }}
       >
         <Icon name="download" size={12} /> Download
       </button>
@@ -893,58 +913,15 @@
     padding: 1px 0;
     font: inherit;
   }
-  .cell.name.nav:hover {
-    color: var(--accent-text);
-  }
-  .link-to {
-    font-size: var(--fs-xs);
-    max-width: 45%;
-  }
-  /* Long names / paths / link targets truncate with an ellipsis (the full
-     value is in the title). Not a global class — defined here. */
-  .ellipsis {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .cell.actions {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    justify-content: flex-end;
-  }
-  .pad {
-    padding: 16px;
-    font-size: var(--fs-m);
-  }
-  .err {
-    color: var(--danger);
-  }
-  .viewer {
-    max-height: 60vh;
-    overflow: auto;
-    margin: 0;
-    padding: 10px 12px;
-    font-size: var(--fs-s);
-    line-height: 1.5;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    white-space: pre;
-  }
-  .list-trunc {
-    margin: 0;
-    padding: 4px 12px;
-    font-size: var(--fs-s);
-    color: var(--warning);
-    border-bottom: 1px solid var(--border);
-  }
-  .trunc {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    padding: 0 2px 8px;
-  }
+  .cell.name.nav:hover { color: var(--accent-text); }
+  .link-to { font-size: var(--fs-xs); max-width: 45%; }
+  .ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cell.actions { display: flex; align-items: center; gap: 2px; justify-content: flex-end; }
+  .pad { padding: 16px; font-size: var(--fs-m); }
+  .err { color: var(--danger); }
+  .viewer { max-height: 60vh; overflow: auto; margin: 0; padding: 10px 12px; font-size: var(--fs-s); line-height: 1.5; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-m); white-space: pre; }
+  .list-trunc { margin: 0; padding: 4px 12px; font-size: var(--fs-s); color: var(--warning); border-bottom: 1px solid var(--border); }
+  .trunc { font-size: var(--fs-s); color: var(--text-dim); padding: 0 2px 8px; }
   @media (max-width: 640px) {
     .transfer > .ellipsis { flex-basis: 100%; max-width: none; white-space: normal; overflow-wrap: anywhere; }
     .toolbar .grow { display: none; }

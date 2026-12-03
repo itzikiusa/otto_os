@@ -5,11 +5,11 @@
   // download. Lines are windowed with `VirtualList` and capped so a chatty
   // pod can't grow the DOM or memory without bound.
   import { untrack, tick } from 'svelte';
+  import { announce, announceShown } from '../../lib/announce.svelte';
   import VirtualList from '../../lib/components/VirtualList.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { providerErrorText } from '../../lib/loadError';
-  import { appendCapped, appendFiltered, pushPendingCapped } from './logRing';
   import Icon from '../../lib/components/Icon.svelte';
   import ContextPacketDialog from '../../lib/components/ContextPacketDialog.svelte';
   import { downloadText } from '../../lib/components/exporters';
@@ -38,12 +38,20 @@
   let { clusterId, ns, pod = '', selector = '', title = '', containers, onopenpod }: Props = $props();
 
   const multi = $derived(!pod && !!selector);
-  /** `[pod/<pod>/<container>] rest` → parts (workload mode only). */
+  /** `[pod/<pod>/<container>] rest` → parts (parsed ONCE on ingest). */
   const PREFIX = /^\[pod\/([^/\]]+)\/([^\]]+)\] ?(.*)$/;
-  interface Parsed { pod: string; ctr: string; text: string }
-  function parse(line: string): Parsed {
-    const m = multi ? PREFIX.exec(line) : null;
-    return m ? { pod: m[1], ctr: m[2], text: m[3] } : { pod: '', ctr: '', text: line };
+  interface LogLine {
+    raw: string;
+    pod: string;
+    ctr: string;
+    text: string;
+    lower: string;
+  }
+  function parseLine(raw: string, isMulti: boolean): LogLine {
+    const m = isMulti ? PREFIX.exec(raw) : null;
+    return m
+      ? { raw, pod: m[1], ctr: m[2], text: m[3], lower: raw.toLowerCase() }
+      : { raw, pod: '', ctr: '', text: raw, lower: raw.toLowerCase() };
   }
   /** Stable color per pod so interleaved lines are scannable. */
   const HUES = [205, 150, 30, 280, 350, 90, 240, 60];
@@ -78,21 +86,21 @@
   let timestamps = $state(false);
   let wrapLines = $state(false);
   let search = $state('');
-  // Raw ring buffers: a deep proxy over 20k lines made every per-frame flush
-  // copy the buffer through the proxy. perf K8s R5: flushes append IN PLACE
-  // (logRing.ts) and bump `ver` instead of concat-copying 20k lines per
-  // frame; a reset / filter change still assigns a new array.
-  let lines = $state.raw<string[]>([]);
+  // Raw ring buffers of pre-parsed LogLine objects: zero regex/toLowerCase
+  // work during VirtualList render or incremental filtering.
+  let lines = $state.raw<LogLine[]>([]);
   let ver = $state(0);
   const lineCount = $derived((void ver, lines.length));
   /** `lines` narrowed by the pod filter + search — maintained incrementally
    *  per flush (only the new lines are tested); recomputed in full only when
    *  the filter itself changes. */
-  let shown = $state.raw<string[]>([]);
+  let shown = $state.raw<LogLine[]>([]);
   /** Pods seen since the stream started (workload mode) — grown per flush. */
   let pods = $state.raw<string[]>([]);
   const podSet = new Set<string>();
   let streaming = $state(false);
+  /** True when a follow stream ended cleanly (pod exited / connection closed). */
+  let streamDisconnected = $state(false);
   let error = $state('');
   let autoScroll = $state(true);
   let wrapEl = $state<HTMLDivElement | null>(null);
@@ -101,12 +109,12 @@
   let abort: AbortController | null = null;
   let carry = '';
   /** Batch incoming chunks into one state write per animation frame. */
-  let pending: string[] = [];
+  let pending: LogLine[] = [];
   let flushRaf: number | null = null;
 
-  function matches(l: string, qq: string, pf: string): boolean {
-    if (multi && pf && !l.startsWith(`[pod/${pf}/`)) return false;
-    return !qq || l.toLowerCase().includes(qq);
+  function matches(l: LogLine, qq: string, pf: string): boolean {
+    if (multi && pf && l.pod !== pf) return false;
+    return !qq || l.lower.includes(qq);
   }
 
   function flush(): void {
@@ -115,23 +123,26 @@
     const add = pending;
     pending = [];
     const filtered = shown !== lines;
-    const trimmed = appendCapped(lines, add, MAX_LINES);
+    for (const l of add) lines.push(l);
+    const overflow = lines.length - MAX_LINES;
+    const trimmed = overflow > 0 ? lines.splice(0, overflow) : [];
     if (multi) {
       let grew = false;
       for (const l of add) {
-        const m = PREFIX.exec(l);
-        if (m && !podSet.has(m[1])) {
-          podSet.add(m[1]);
+        if (l.pod && !podSet.has(l.pod)) {
+          podSet.add(l.pod);
           grew = true;
         }
       }
       if (grew) pods = [...podSet].sort();
     }
     if (filtered) {
-      // Append the new matches; drop as many matches as the ring trimmed.
       const qq = q;
       const pf = podFilter;
-      appendFiltered(shown, add, trimmed, (l) => matches(l, qq, pf));
+      for (const l of add) if (matches(l, qq, pf)) shown.push(l);
+      let drop = 0;
+      for (const l of trimmed) if (matches(l, qq, pf)) drop++;
+      if (drop) shown.splice(0, drop);
     }
     ver++;
   }
@@ -139,7 +150,12 @@
   function ingest(text: string): void {
     const parts = (carry + text).split('\n');
     carry = parts.pop() ?? '';
-    if (parts.length) pushPendingCapped(pending, parts, MAX_LINES);
+    if (parts.length) {
+      const isMulti = multi;
+      for (const raw of parts) pending.push(parseLine(raw, isMulti));
+      const overflow = pending.length - MAX_LINES;
+      if (overflow > 0) pending.splice(0, overflow);
+    }
     scheduleFlush();
   }
 
@@ -171,13 +187,15 @@
     pending = [];
     carry = '';
     error = '';
+    streamDisconnected = false;
     streaming = true;
+    const wasFollow = follow;
     try {
       await followLogs(
         clusterId,
         ns,
         multi ? { selector } : { pod },
-        { container: container || undefined, tail, since: since || undefined, previous, follow, timestamps },
+        { container: container || undefined, tail, since: since || undefined, previous, follow: wasFollow, timestamps },
         ingest,
         ac.signal,
       );
@@ -185,10 +203,14 @@
       // stream — leave them alone.
       if (ac.signal.aborted) return;
       if (carry) {
-        pending.push(carry);
+        pending.push(parseLine(carry, multi));
         carry = '';
       }
       flush();
+      if (wasFollow) {
+        streamDisconnected = true;
+        announce('Log stream disconnected. Select Reconnect to resume.');
+      }
     } catch (e) {
       if (!ac.signal.aborted) error = providerErrorText(e);
     } finally {
@@ -288,9 +310,15 @@
     return out;
   }
 
+  function jumpToBottom(): void {
+    autoScroll = true;
+    const sc = wrapEl?.querySelector<HTMLElement>('.vlist');
+    if (sc) sc.scrollTop = sc.scrollHeight;
+  }
+
   function download(): void {
     const base = pod || title || 'workload';
-    downloadText(shown.join('\n') + '\n', `${safeName(base)}${podFilter ? '-' + safeName(podFilter) : ''}${container ? '-' + safeName(container) : ''}.log`);
+    downloadText(shown.map((l) => l.raw).join('\n') + '\n', `${safeName(base)}${podFilter ? '-' + safeName(podFilter) : ''}${container ? '-' + safeName(container) : ''}.log`);
   }
 
   let agentPacket = $state<unknown>(null);
@@ -322,7 +350,7 @@
       selector: multi ? selector : undefined,
       container: container || undefined,
       search,
-      lines: shown,
+      lines: shown.map((l) => l.raw),
     });
   }
 
@@ -376,7 +404,7 @@
       <button class="icon-btn" onclick={sendLogsToAgent} title="Send visible logs to a running agent (scrubbed & capped preview)" aria-label="Send logs to agent" disabled={!shown.length}><Icon name="send" size={13} /></button>
     {/if}
     <button class="icon-btn" onclick={copyKubectlLogs} title="Copy as kubectl logs" aria-label="Copy as kubectl logs" data-testid="k8s-logs-copy-kubectl"><Icon name="terminal" size={13} /></button>
-    <button class="icon-btn" onclick={() => void copyWithToast(shown.join('\n'), 'logs')} title="Copy logs" aria-label="Copy logs" disabled={!shown.length}><Icon name="copy" size={13} /></button>
+    <button class="icon-btn" onclick={() => void copyWithToast(shown.map((l) => l.raw).join('\n'), 'logs')} title="Copy logs" aria-label="Copy logs" disabled={!shown.length}><Icon name="copy" size={13} /></button>
     <button class="icon-btn" onclick={() => void start()} title="Refresh logs" aria-label="Refresh logs"><Icon name="refresh" size={13} /></button>
     <button class="icon-btn" onclick={download} title="Download" aria-label="Download logs" disabled={!lineCount}><Icon name="arrowDown" size={13} /></button>
   </div>
@@ -389,9 +417,8 @@
     {#if !lineCount && !error}
       <div class="dim pad">{streaming ? 'Waiting for output…' : 'No log lines.'}</div>
     {:else}
-      <VirtualList items={shown} version={ver} estimateHeight={LINE_H} class="logs-vlist" findText={(line) => parse(line).text}>
-        {#snippet row(line, i)}
-          {@const pl = parse(line)}
+      <VirtualList items={shown} version={ver} estimateHeight={LINE_H} class="logs-vlist" findText={(line) => line.text}>
+        {#snippet row(pl, i)}
           <div class="ln" class:wrap={wrapLines} style={wrapLines ? undefined : `height:${LINE_H}px`} data-i={i}>{#if pl.pod}<button class="podtag" data-find-skip style="--h:{hue(pl.pod)}" title={`${pl.pod} · ${pl.ctr}\nClick: only this pod · ⌥-click: open pod`} onclick={(e) => { if (e.altKey) onopenpod?.(pl.pod); else podFilter = podFilter === pl.pod ? '' : pl.pod; }}>{pl.pod.length > 22 ? '…' + pl.pod.slice(-21) : pl.pod}{#if !container}<span class="ctr">/{pl.ctr}</span>{/if}</button>{/if}{#each segments(pl.text) as s, k (k)}{#if s.m}<mark>{s.t}</mark>{:else}{s.t}{/if}{/each}</div>
         {/snippet}
       </VirtualList>
@@ -401,8 +428,12 @@
   <div class="logs-foot">
     <span class="dim">{lineCount}{lineCount >= MAX_LINES ? '+' : ''} lines{multi && pods.length ? ` · ${pods.length} pods` : ''}{podFilter ? ` · ${(void ver, shown.length)} from ${podFilter}` : ''}{q ? ` · ${matchCount} match` : ''}</span>
     {#if streaming && follow}<span class="live"><span class="live-dot"></span> live</span>{/if}
-    {#if !autoScroll && follow}
-      <button class="btn small" onclick={() => { autoScroll = true; }}>Jump to bottom</button>
+    {#if streamDisconnected && follow && !streaming}
+      <span class="disc" use:announceShown={'Log stream disconnected'}>Stream disconnected</span>
+      <button type="button" class="btn small" onclick={() => void start()}>Reconnect</button>
+    {/if}
+    {#if !autoScroll && lineCount > 0}
+      <button type="button" class="btn small" onclick={jumpToBottom}>Jump to bottom</button>
     {/if}
   </div>
 </div>
@@ -526,6 +557,10 @@
     align-items: center;
     gap: 4px;
     color: var(--success);
+  }
+  .disc {
+    color: var(--warning);
+    font-weight: 500;
   }
   .live-dot {
     width: 6px;

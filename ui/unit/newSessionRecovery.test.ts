@@ -72,3 +72,30 @@ test('workspace-bound failed member waits for its original workspace before retr
   assert.deepEqual(h.successes, ['Review 1', 'Review 2']);
   assert.equal(h.closes(), 1);
 });
+
+test('canceling NewSession while folder validation is pending aborts chat launch', async () => {
+  const h = setup(() => false);
+  let resolveCheck!: (v: { ok: boolean }) => void;
+  let chatStarts = 0;
+  h.context.kind = 'chat';
+  h.context.submitSeq = 0;
+  h.context.modalOpen = true;
+  h.context.prompt = '';
+  h.context.title = '';
+  h.context.extraDirs = [];
+  h.context.isRuntimeProvider = () => true;
+  h.context.SCRATCH_WORKSPACE_ID = 'scratch';
+  h.context.startChat = async () => { chatStarts += 1; };
+  h.context.checkFolder = () => new Promise<{ ok: boolean }>((r) => { resolveCheck = r; });
+
+  const createPromise = h.context.create();
+  await Promise.resolve();
+  // User cancels modal while checkFolder is still pending.
+  const closed = await h.context.requestClose();
+  assert.equal(closed, true);
+  assert.equal(h.closes(), 1);
+  // Deferred checkFolder now succeeds: startChat MUST NOT be invoked.
+  resolveCheck({ ok: true });
+  await createPromise;
+  assert.equal(chatStarts, 0, 'canceled modal must not invoke startChat after checkFolder resolves');
+});

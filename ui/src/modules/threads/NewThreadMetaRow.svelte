@@ -59,6 +59,18 @@
 </script>
 
 <div class="nt-meta">
+  <button
+    type="button"
+    class="nt-meta-btn"
+    aria-haspopup="menu"
+    title={isHome ? `Your home folder (${cleanCwd}), not a project. Choose a folder` : `Switch folder or workspace (${cleanCwd || 'Choose a folder'})`}
+    data-testid="new-thread-folder"
+    onclick={(e) => onOpenProjectMenu(e.currentTarget)}
+  >
+    <Icon name={isHome ? 'home' : 'folder'} size={13} />
+    <span class="ellipsis">{folderName || 'Choose folder'}</span>
+    <Icon name="chevronDown" size={12} />
+  </button>
   {#if repo}
     <button
       type="button"
@@ -78,21 +90,9 @@
         <span class="ellipsis">New worktree</span>
         <span class="nt-meta-hint mono ellipsis" dir="ltr">{newWorktree.branch ?? (newWorktree.base ? `from ${newWorktree.base}` : '')}</span>
       {:else}
-        <Icon name={onWorktree && !cleanCwd.startsWith(repo.path) ? 'worktree' : 'folder'} size={13} />
+        <Icon name="worktree" size={13} />
         <span class="ellipsis">{onWorktree && !cleanCwd.startsWith(repo.path) ? projectNameFromCwd(cleanCwd) : 'Current checkout'}</span>
       {/if}
-    </button>
-  {:else}
-    <button
-      type="button"
-      class="nt-meta-btn"
-      aria-haspopup="menu"
-      title={isHome ? `Your home folder (${cleanCwd}), not a project. Choose a folder` : cleanCwd || 'Choose a folder'}
-      data-testid="new-thread-folder"
-      onclick={(e) => onOpenProjectMenu(e.currentTarget)}
-    >
-      <Icon name={isHome ? 'home' : 'folder'} size={13} />
-      <span class="ellipsis">{folderName || 'Choose folder'}</span>
     </button>
   {/if}
 

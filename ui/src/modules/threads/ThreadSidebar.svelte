@@ -10,6 +10,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { plural } from '../../lib/plural';
   import { worktreeProjects } from './worktreeProjects.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -48,7 +49,6 @@
   import { FilterPopover, FolderPickerModal, OriginGroupsView, ProjectGroupsView } from './threadLazy.svelte';
   import { threadsChrome } from './threadsChrome.svelte';
   import { buildSidebarLegacyThreadMenu, reviveLegacyThread } from './threadMenu';
-  import { runtimeThreadMenu } from './runtime/runtimeMenu';
   import { asThreadSession, isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { bulkArchiveOrCloseThreads, bulkDeleteThreads, bulkHistoryThreads, bulkPinThreads } from './threadBulkActions';
   import { threads } from './threadsStore.svelte';
@@ -336,6 +336,14 @@
     visitHistory(() => { n++; });
     return n;
   });
+  const loadedHistoryTotal = $derived.by(() => {
+    if (!historyExpanded) return 0;
+    const seen = new Set<string>();
+    for (const s of allLiveThreads) if (threadOrigin(s) === 'main' && threads.isSettled(s.id)) seen.add(s.id);
+    for (const s of ws.archivedSessions) if (!seen.has(s.id) && isThreadSession(s, allPool) && threadOrigin(s) === 'main') seen.add(s.id);
+    for (const s of runtimeThreads.rows(true)) if (!seen.has(s.id) && threadOrigin(s) === 'main') seen.add(s.id);
+    return seen.size;
+  });
 
   // The order next / previous thread and "Next that needs you" walk (threadNav).
   $effect(() => {
@@ -398,7 +406,10 @@
     e.preventDefault();
     e.stopPropagation();
     if (isRuntimeThread(s)) {
-      ctxMenu.show(e, runtimeThreadMenu(s.id));
+      const ev = { preventDefault() {}, stopPropagation() {}, currentTarget: e.currentTarget, type: e.type, detail: e.detail, clientX: e.clientX, clientY: e.clientY } as unknown as MouseEvent;
+      void import('./runtime/runtimeMenu').then(({ runtimeThreadMenu }) => {
+        ctxMenu.show(ev, runtimeThreadMenu(s.id));
+      });
       return;
     }
     ctxMenu.show(
@@ -686,26 +697,38 @@
     <InboxFold label="History" ariaLabel="History and archived threads" count={historyCount} expanded={historyExpanded} testid="threads-history-toggle" ontoggle={() => threads.setHistoryExpanded(!historyExpanded)}>
       {#if historyExpanded && archivedError && historyItems.length === 0}
         <LoadState what="archived threads" variant="compact" error={archivedError} empty onretry={() => void loadArchived(false)} />
-      {:else if historyExpanded && historyItems.length === 0 && !ws.archivedLoading}
-        <p class="th-empty-row">Threads you move to History or close appear here.</p>
       {:else}
         <div class="th-list" data-testid="threads-history-list">
-          {#each historyItems as h (h.session.id)}
-            <ThreadSidebarRow
-              session={h.session}
-              variant="history"
-              onrowclick={handleRowClick}
-              onreopen={(sess, beside) => void reopenArchived(sess, beside)}
-              onmenu={showThreadMenu}
-              {onselect}
-            />
-          {/each}
+          {#if historyExpanded && historyItems.length === 0 && !ws.archivedLoading}
+            <p class="th-empty-row">
+              {#if hasFilter}
+                No matches in {plural(loadedHistoryTotal, 'loaded thread')}.{ws.archivedHasMore ? ' Load older threads to search further back.' : ''}
+              {:else}
+                Threads you move to History or close appear here.
+              {/if}
+            </p>
+          {:else}
+            {#each historyItems as h (h.session.id)}
+              <ThreadSidebarRow
+                session={h.session}
+                variant="history"
+                onrowclick={handleRowClick}
+                onreopen={(sess, beside) => void reopenArchived(sess, beside)}
+                onmenu={showThreadMenu}
+                {onselect}
+              />
+            {/each}
+          {/if}
           {#if historyExpanded && archivedError}
             <LoadState what="archived threads" variant="compact" error={archivedError} empty onretry={() => void loadArchived(ws.archivedLoaded)} />
           {:else if historyExpanded && ws.archivedHasMore}
+            {#if hasFilter && historyItems.length > 0}
+              <p class="th-history-scope">Searched {plural(loadedHistoryTotal, 'loaded thread')}</p>
+            {/if}
             <button
               type="button"
               class="btn small ghost th-more"
+              data-testid="threads-history-load-more"
               disabled={ws.archivedLoading}
               onclick={() => void loadArchived(true)}
             >
@@ -765,5 +788,6 @@
   .th-empty p { margin: 0; }
   .th-search-clear { flex-shrink: 0; }
   .th-empty-row { margin: 0; padding-block: 4px; padding-inline: 28px 8px; font-size: var(--fs-s); color: var(--text-dim); }
+  .th-history-scope { margin: 4px 8px 0; font-size: var(--fs-xs); color: var(--text-dim); }
   .th-more { margin: 6px 8px; }
 </style>

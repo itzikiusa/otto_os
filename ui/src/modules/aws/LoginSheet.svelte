@@ -6,9 +6,11 @@
   import { onDestroy } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
+  import { api } from '../../lib/api/client';
   import { awsApi } from '../../lib/api/aws';
   import { awsLoadText } from './loadText';
   import { aws } from '../../lib/stores/aws.svelte';
+  import { pollWhileVisible } from '../../lib/poll';
   import { toasts } from '../../lib/toast.svelte';
 
   interface Props {
@@ -21,40 +23,43 @@
   const account = $derived(aws.account(accountId));
   let lastMsg = $state('Waiting for the browser sign-in to complete…');
   let done = $state(false);
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let closeTimer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
 
-  async function poll(): Promise<void> {
-    if (closed) return;
-    try {
-      const r = await awsApi.test(accountId);
-      if (closed) return;
-      if (r.ok) {
-        done = true;
-        lastMsg = `Signed in${r.identity ? ` as ${r.identity.arn}` : ''}.`;
-        toasts.success('AWS sign-in complete', account?.name ?? accountId);
-        void aws.loadPermissions(accountId, true);
-        timer = setTimeout(() => {
-          if (!closed) onclose();
-        }, 900);
-        return;
+  const poller = pollWhileVisible(
+    async () => {
+      if (closed || done) return;
+      try {
+        const r = await awsApi.test(accountId);
+        if (closed || done) return;
+        if (r.ok) {
+          done = true;
+          poller.stop();
+          lastMsg = `Signed in${r.identity ? ` as ${r.identity.arn}` : ''}.`;
+          toasts.success('AWS sign-in complete', account?.name ?? accountId);
+          void aws.loadPermissions(accountId, true);
+          closeTimer = setTimeout(() => {
+            if (!closed) onclose();
+          }, 900);
+          return;
+        }
+        lastMsg = r.login_required ? 'Still waiting for sign-in…' : r.message;
+      } catch (e) {
+        if (closed) return;
+        lastMsg = awsLoadText(e);
       }
-      lastMsg = r.login_required ? 'Still waiting for sign-in…' : r.message;
-    } catch (e) {
-      if (closed) return;
-      lastMsg = awsLoadText(e);
-    }
-    if (closed) return;
-    timer = setTimeout(() => void poll(), 3000);
-  }
-
-  // First probe after a short grace period (the PTY needs a moment to print
-  // the device-code URL).
-  timer = setTimeout(() => void poll(), 3000);
+    },
+    { ms: 3000, immediate: false },
+  );
 
   onDestroy(() => {
     closed = true;
-    if (timer) clearTimeout(timer);
+    poller.stop();
+    if (closeTimer) clearTimeout(closeTimer);
+    // Clean up orphan `aws sso login` PTY session if the user closed/cancelled early.
+    if (!done && sessionId) {
+      void api.del(`/sessions/${encodeURIComponent(sessionId)}`).catch(() => {});
+    }
   });
 </script>
 

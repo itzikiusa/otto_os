@@ -207,6 +207,34 @@ fn is_eligible(m: &Memory, filter: &MemoryBriefFilter) -> bool {
     true
 }
 
+/// Zero-alloc case-insensitive substring check (`needle_lower` is already
+/// lowercased; ASCII needles avoid all heap allocation).
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first = nb[0];
+        let first_upper = first.to_ascii_uppercase();
+        let end = hb.len() - nb.len();
+        let mut i = 0;
+        while i <= end {
+            let b = hb[i];
+            if (b == first || b == first_upper) && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 fn score_memory(
     m: &Memory,
     filter: &MemoryBriefFilter,
@@ -222,16 +250,15 @@ fn score_memory(
     let intent_boost = if query_terms.is_empty() {
         0.0
     } else {
-        let haystack = format!(
-            "{} {} {} {}",
-            m.title.to_lowercase(),
-            m.body.to_lowercase(),
-            m.tags.join(" ").to_lowercase(),
-            m.entities.join(" ").to_lowercase()
-        );
         let matched = query_terms
             .iter()
-            .filter(|t| haystack.contains(t.as_str()))
+            .filter(|t| {
+                let t = t.as_str();
+                contains_ci(&m.title, t)
+                    || contains_ci(&m.body, t)
+                    || m.tags.iter().any(|tag| contains_ci(tag, t))
+                    || m.entities.iter().any(|ent| contains_ci(ent, t))
+            })
             .count();
         1.5 * (matched as f32 / query_terms.len() as f32)
     };

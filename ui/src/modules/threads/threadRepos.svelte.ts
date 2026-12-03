@@ -12,27 +12,44 @@ import { repoForCwd } from './threadsHelpers';
 const norm = (p: string | null | undefined): string => (p ?? '').trim().replace(/\/+$/, '');
 
 class ThreadRepos {
-  /** folder → its repo (null = not inside a git repo). Absent = not asked yet. */
+  /** `${workspaceId}\0${folder}` → its repo (null = not inside a git repo). Absent = not asked yet. */
   private byCwd = $state<Record<string, Repo | null>>({});
   private inflight = new Set<string>();
 
-  /** The repo for `cwd`, or null (unknown yet, or not a repo — see `checked`). */
+  private cacheKey(cwd: string, workspaceId: string | null): string {
+    return `${workspaceId ?? ''}\0${cwd}`;
+  }
+
+  private knownFor(cwd: string, workspaceId: string | null): Repo | null {
+    const all = [...git.repos, ...git.allRepos];
+    if (workspaceId) {
+      return repoForCwd(cwd, all.filter((r) => r.workspace_id === workspaceId));
+    }
+    return repoForCwd(cwd, all);
+  }
+
+  /** The repo for `cwd`, scoped to `workspaceId` so two workspaces sharing a
+   *  checkout never cross-resolve each other's repository or hosting account (#33). */
   repoFor(cwd: string | null | undefined, workspaceId?: string | null): Repo | null {
     const c = norm(cwd);
     if (!c) return null;
-    const known = repoForCwd(c, [...git.repos, ...git.allRepos]);
-    if (known) return known;
-    if (c in this.byCwd) return this.byCwd[c];
     const wid = workspaceId ?? ws.currentId ?? ws.scratch?.id ?? null;
+    const known = this.knownFor(c, wid);
+    if (known) return known;
+    const key = this.cacheKey(c, wid);
+    if (key in this.byCwd) return this.byCwd[key];
     // Never write state from inside the read (a template / $derived).
-    queueMicrotask(() => void this.detect(c, wid));
+    queueMicrotask(() => void this.detect(c, wid, key));
     return null;
   }
 
-  /** Whether `cwd` has been resolved (so a null repo means "not a git repo"). */
-  checked(cwd: string | null | undefined): boolean {
+  /** Whether `cwd` has been resolved for `workspaceId` (so a null repo means "not a git repo"). */
+  checked(cwd: string | null | undefined, workspaceId?: string | null): boolean {
     const c = norm(cwd);
-    return !c || c in this.byCwd || repoForCwd(c, [...git.repos, ...git.allRepos]) !== null;
+    if (!c) return true;
+    const wid = workspaceId ?? ws.currentId ?? ws.scratch?.id ?? null;
+    const key = this.cacheKey(c, wid);
+    return key in this.byCwd || this.knownFor(c, wid) !== null;
   }
 
   /** Forget cached answers (the sidebar's Refresh), so folders are re-checked. */
@@ -40,9 +57,9 @@ class ThreadRepos {
     this.byCwd = {};
   }
 
-  private async detect(cwd: string, workspaceId: string | null): Promise<void> {
-    if (cwd in this.byCwd || this.inflight.has(cwd)) return;
-    this.inflight.add(cwd);
+  private async detect(cwd: string, workspaceId: string | null, key: string): Promise<void> {
+    if (key in this.byCwd || this.inflight.has(key)) return;
+    this.inflight.add(key);
     let repo: Repo | null = null;
     try {
       // No workspace to register into: say "not a git repository", never spin.
@@ -50,9 +67,9 @@ class ThreadRepos {
     } catch {
       repo = null; // not inside a git repo (or this workspace can't register one)
     } finally {
-      this.inflight.delete(cwd);
+      this.inflight.delete(key);
     }
-    this.byCwd = { ...this.byCwd, [cwd]: repo };
+    this.byCwd = { ...this.byCwd, [key]: repo };
     if (repo) git.ensureStatus(repo.id);
   }
 }

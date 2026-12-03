@@ -3,6 +3,39 @@
 
 use std::path::{Path, PathBuf};
 
+/// Zero-alloc ASCII case-insensitive `.md` suffix check.
+#[inline]
+pub(crate) fn is_markdown_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[b.len() - 3..].eq_ignore_ascii_case(b".md")
+}
+
+/// Zero-alloc ASCII case-insensitive substring check (`needle_lower` must be
+/// lowercase ASCII).
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let nlen = needle_lower.len();
+    if nlen > haystack.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= end {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i..i + nlen].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Directories never entered. `.trash` is the vault's own soft-delete bin;
 /// `.obsidian` is Obsidian's config; hidden dirs cover `.git` and friends.
 pub fn is_skipped_dir(name: &str) -> bool {
@@ -105,30 +138,48 @@ pub fn walk(root: &Path) -> std::io::Result<WalkResult> {
                     continue;
                 }
             };
-            let name = entry.file_name().to_string_lossy().to_string();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Inspect `d_type` BEFORE `lstat` (`entry.metadata()`) so skipped
+            // dirs (`.git`, `node_modules`), hidden files, and symlinks avoid
+            // per-entry stat syscalls.
+            let Ok(ft) = entry.file_type() else {
+                complete = false;
+                continue;
+            };
+            if ft.is_dir() {
+                if is_skipped_dir(&name) {
+                    continue;
+                }
+                let path = entry.path();
+                if filter {
+                    let Ok(meta) = entry.metadata() else {
+                        complete = false;
+                        continue;
+                    };
+                    if protected.is_protected_dir(&path, sp::metadata_id(&meta)) {
+                        continue;
+                    }
+                }
+                if let Ok(rel) = path.strip_prefix(root) {
+                    directories.push(rel.to_string_lossy().into_owned());
+                }
+                stack.push(path);
+                continue;
+            }
+            // Symlinks (or FIFOs, sockets, …) are not regular files. Symlinked
+            // notes are never readable through the NOFOLLOW preparation path, so
+            // listing them failed every scan forever (and blocked all pruning).
+            if !ft.is_file() || name.starts_with('.') {
+                continue;
+            }
             let path = entry.path();
+            if filter && sp::is_denied_file(&path) {
+                continue;
+            }
             let Ok(meta) = entry.metadata() else {
                 complete = false;
                 continue;
             };
-            if meta.is_dir() {
-                if !is_skipped_dir(&name)
-                    && !(filter && protected.is_protected_dir(&path, sp::metadata_id(&meta)))
-                {
-                    if let Ok(rel) = path.strip_prefix(root) {
-                        directories.push(rel.to_string_lossy().into_owned());
-                    }
-                    stack.push(path);
-                }
-                continue;
-            }
-            if name.starts_with('.') || (filter && sp::is_denied_file(&path)) {
-                continue;
-            }
-            // `DirEntry::metadata` is an lstat on unix: a symlink (or a FIFO,
-            // socket, …) is not a regular file. Symlinked notes are never
-            // readable through the NOFOLLOW preparation path, so listing them
-            // failed every scan forever (and blocked all pruning).
             if !meta.is_file() {
                 continue;
             }
@@ -148,7 +199,7 @@ pub fn walk(root: &Path) -> std::io::Result<WalkResult> {
                 size,
                 mtime_ns,
             };
-            if name.to_lowercase().ends_with(".md") {
+            if is_markdown_path(&name) {
                 notes.push(e);
             } else {
                 files.push(e);
@@ -295,13 +346,22 @@ pub(crate) fn backlink_context_from_file(
     use std::io::{BufRead, BufReader, Read};
     let file = std::fs::File::open(abs).ok()?;
     let mut reader = BufReader::new(file.take(MAX_FTS_BYTES));
+    let ascii_targets = stem_noext.is_ascii() && rel_lower.is_ascii();
+    let stem_bytes = stem_noext.as_bytes();
+    let rel_bytes = rel_lower.as_bytes();
     loop {
         line_buf.clear();
         match reader.read_line(line_buf) {
             Ok(0) => return None,
             Ok(_) => {
-                let ll = line_buf.to_lowercase();
-                if ll.contains(stem_noext) || ll.contains(rel_lower) {
+                let matched = if ascii_targets {
+                    let hay = line_buf.as_bytes();
+                    contains_ascii_ci(hay, stem_bytes) || contains_ascii_ci(hay, rel_bytes)
+                } else {
+                    let ll = line_buf.to_lowercase();
+                    ll.contains(stem_noext) || ll.contains(rel_lower)
+                };
+                if matched {
                     let t = line_buf.trim();
                     return Some(if t.chars().count() > 240 {
                         t.chars().take(240).collect()

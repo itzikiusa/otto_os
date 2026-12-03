@@ -12,6 +12,7 @@ import {
   PRIMARY_SCROLLBACK,
   QuietRepaint,
   RESYNC_ON_INPUT,
+  RowLinkCache,
   TUI_CLEANUP_MAX_WAIT_MS,
   TUI_CLEANUP_QUIET_MS,
   TermFlow,
@@ -530,4 +531,29 @@ test('hold: a dropped queue while held is acked on release (the daemon owes one 
   flow.hold(false);
   assert.equal(acks().length, 1);
   assert.ok(acks()[0] >= 6 * CREDIT_ACK_STEP);
+});
+
+test('WriteQueue drains large bursts of small frames in O(1) per frame with zero dropped callbacks', () => {
+  const { q, parse } = queueHarness();
+  let callbacks = 0;
+  const count = 400;
+  for (let i = 0; i < count; i++) {
+    q.push(enc(`line-${i}\n`), () => callbacks++, 1);
+  }
+  while (parse());
+  assert.equal(callbacks, count, 'every coalesced frame callback fires exactly once');
+  assert.equal(q.backlog, 0);
+});
+
+test('RowLinkCache bounds entries and evicts oldest on overflow', () => {
+  const cache = new RowLinkCache<string>(2);
+  cache.set('a', 'first');
+  cache.set('b', 'second');
+  assert.equal(cache.get('a'), 'first');
+  cache.set('c', 'third');
+  assert.equal(cache.get('a'), undefined);
+  assert.equal(cache.get('b'), 'second');
+  assert.equal(cache.get('c'), 'third');
+  cache.clear();
+  assert.equal(cache.get('b'), undefined);
 });

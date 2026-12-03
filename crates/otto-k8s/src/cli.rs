@@ -188,10 +188,14 @@ async fn run_raw_untraced(
     };
     Ok(CliOutput {
         status,
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        stdout: bytes_to_string(stdout),
+        stderr: bytes_to_string(stderr),
         duration_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+fn bytes_to_string(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Hard cap on stdout buffered by [`run_raw`] (32 MiB).
@@ -267,6 +271,7 @@ pub async fn run_raw_capped(
     cap: usize,
 ) -> Result<CliOutput> {
     use tokio::io::AsyncReadExt;
+    let _permit = acquire_lane(current_lane()).await?;
     let started = Instant::now();
     let mut cmd = Command::new(program);
     otto_core::aws_env::apply_aws_env(
@@ -336,8 +341,8 @@ pub async fn run_raw_capped(
     };
     Ok(CliOutput {
         status,
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        stdout: bytes_to_string(stdout),
+        stderr: bytes_to_string(stderr),
         duration_ms: started.elapsed().as_millis() as u64,
     })
 }

@@ -425,10 +425,11 @@ impl Bitbucket {
         type Cache = Mutex<std::collections::HashMap<String, (Instant, Vec<Member>)>>;
         static CACHE: OnceLock<Cache> = OnceLock::new();
         const TTL: Duration = Duration::from_secs(600);
+        const MAX_WORKSPACES: usize = 64;
         if let Some((at, members)) = CACHE
             .get_or_init(Default::default)
             .lock()
-            .expect("bitbucket member cache poisoned")
+            .unwrap_or_else(|p| p.into_inner())
             .get(workspace)
         {
             if at.elapsed() < TTL {
@@ -443,11 +444,25 @@ impl Bitbucket {
             .iter()
             .map(member_from)
             .collect();
-        CACHE
-            .get_or_init(Default::default)
-            .lock()
-            .expect("bitbucket member cache poisoned")
-            .insert(workspace.to_string(), (Instant::now(), members.clone()));
+        {
+            let mut map = CACHE
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if map.len() >= MAX_WORKSPACES && !map.contains_key(workspace) {
+                map.retain(|_, (at, _)| at.elapsed() < TTL);
+                if map.len() >= MAX_WORKSPACES {
+                    if let Some(oldest) = map
+                        .iter()
+                        .min_by_key(|(_, (at, _))| *at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&oldest);
+                    }
+                }
+            }
+            map.insert(workspace.to_string(), (Instant::now(), members.clone()));
+        }
         Ok(members)
     }
 

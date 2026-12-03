@@ -6,11 +6,11 @@
 // sender's project).
 import { confirmer } from '../../lib/confirm.svelte';
 import { ws } from '../../lib/stores/workspace.svelte';
-import { anyThread, broadcastTargets, relayToThread } from './threadRelay';
 
 /** `target` is a thread id or `'broadcast'` (every open thread in the
  *  sender's project); `initial` prefills the text (a quoted answer). */
 export async function messageThread(fromId: string | null, target: string, initial = ''): Promise<boolean> {
+  const { anyThread, broadcastTargets, relayToThread } = await import('./threadRelay');
   const from = anyThread(fromId);
   const all = target === 'broadcast';
   const n = all ? broadcastTargets(fromId).length : 0;

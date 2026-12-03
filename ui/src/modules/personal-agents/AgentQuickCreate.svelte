@@ -46,6 +46,10 @@
   const sample = $derived(PRESETS.find((p) => p.id === personality));
   let busy = $state(false);
   let error = $state('');
+  /** Keep a created agent across retries so a failed starter-routine setup
+   *  never creates a duplicate agent on retry (Codex UX #134). */
+  let createdAgent = $state<PersonalAgent | null>(null);
+  let scheduleIdemKey = '';
   const uid = $props.id();
 
   /** What it should do, in the user's words — becomes its instructions. */
@@ -101,21 +105,31 @@
     // A template's full instructions, unless its one-line purpose was rewritten.
     const soul = t && purpose.trim() === t.description ? t.soul_md : purpose.trim();
     try {
-      const a = await personalAgents.create(wsId, {
-        name: name.trim(),
-        avatar: avatar.trim(),
-        soul_md: soul,
-        enabled: true,
-        ...(t?.primary ? { primary: true } : {}),
-      });
-      if (t?.schedule) {
-        await personalAgents.createSchedule(a.id, {
-          schedule: t.schedule,
-          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-          directive: t.directive,
+      let a = createdAgent;
+      if (!a) {
+        a = await personalAgents.create(wsId, {
+          name: name.trim(),
+          avatar: avatar.trim(),
+          soul_md: soul,
           enabled: true,
-          idempotency_key: newId(),
+          ...(t?.primary ? { primary: true } : {}),
         });
+        createdAgent = a;
+        scheduleIdemKey = newId();
+      }
+      if (t?.schedule) {
+        try {
+          await personalAgents.createSchedule(a.id, {
+            schedule: t.schedule,
+            timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            directive: t.directive,
+            enabled: true,
+            idempotency_key: scheduleIdemKey || (scheduleIdemKey = newId()),
+          });
+        } catch (e) {
+          error = `Created ${a.name}, but couldn’t add its starter routine. ${loadErrorText(e)}`;
+          return;
+        }
       }
       // The agent exists either way; a refused personality is said, not dropped.
       const toneSet = await personalAgentsApi.setPersonality(a.id, { preset: personality }).then(() => true, (e: unknown) => {
@@ -183,8 +197,13 @@
     {#if error}<p class="qc-err" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
     <div class="qc-actions">
       <span class="qc-gap"></span>
-      <button type="button" class="btn" onclick={onclose}>Cancel</button>
-      <button type="submit" class="btn primary" disabled={busy}>{busy ? 'Creating…' : 'Create'}</button>
+      {#if createdAgent}
+        <button type="button" class="btn" disabled={busy} onclick={() => createdAgent && oncreated(createdAgent)}>Open {createdAgent.name}</button>
+        <button type="submit" class="btn primary" disabled={busy}>{busy ? 'Adding routine…' : 'Add routine again'}</button>
+      {:else}
+        <button type="button" class="btn" onclick={onclose}>Cancel</button>
+        <button type="submit" class="btn primary" disabled={busy}>{busy ? 'Creating…' : 'Create'}</button>
+      {/if}
     </div>
   </form>
 </Modal>

@@ -2,9 +2,12 @@
 //! inline ghost variable value computation for [`super::session::DapManager`].
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
+
+use futures_util::future::join_all;
 
 use otto_core::{Error, Result};
 use regex::Regex;
@@ -72,6 +75,14 @@ pub(super) async fn fetch_variables(
         .collect())
 }
 
+type InlineSourceStamp = (Option<SystemTime>, u64);
+type InlineSourceCache = HashMap<PathBuf, (InlineSourceStamp, Arc<String>)>;
+
+fn inline_source_cache() -> &'static Mutex<InlineSourceCache> {
+    static CACHE: OnceLock<Mutex<InlineSourceCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub(super) async fn load_and_compute_inline_values(
     entry: &SessionEntry,
     paused_path: Option<&str>,
@@ -86,6 +97,38 @@ pub(super) async fn load_and_compute_inline_values(
         let ctx = entry.orig_ctx.read().unwrap_or_else(|e| e.into_inner());
         (req.target.clone(), ctx.ssh.clone(), ctx.caller_is_root)
     };
+    if ssh.is_none() {
+        let local_path = if std::path::Path::new(path).is_absolute() {
+            PathBuf::from(path)
+        } else {
+            PathBuf::from(&target.root).join(path)
+        };
+        if let Ok(meta) = tokio::fs::metadata(&local_path).await {
+            let stamp: InlineSourceStamp = (meta.modified().ok(), meta.len());
+            if let Ok(guard) = inline_source_cache().lock() {
+                if let Some((cached_stamp, cached_src)) = guard.get(&local_path) {
+                    if *cached_stamp == stamp {
+                        return compute_inline_values(cached_src, paused_line, scopes);
+                    }
+                }
+            }
+            let Some(source) =
+                read_target_file_for_inline(&target, None, path, caller_is_root).await
+            else {
+                return Vec::new();
+            };
+            let arc_src = Arc::new(source);
+            if let Ok(mut guard) = inline_source_cache().lock() {
+                if guard.len() >= 16 && !guard.contains_key(&local_path) {
+                    if let Some(k) = guard.keys().next().cloned() {
+                        guard.remove(&k);
+                    }
+                }
+                guard.insert(local_path, (stamp, Arc::clone(&arc_src)));
+            }
+            return compute_inline_values(&arc_src, paused_line, scopes);
+        }
+    }
     let Some(source) =
         read_target_file_for_inline(&target, ssh.as_ref(), path, caller_is_root).await
     else {
@@ -187,8 +230,7 @@ pub(super) async fn fetch_scopes_with_variables(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let mut out = Vec::new();
-    for sc in arr.into_iter().take(4) {
+    let futs = arr.into_iter().take(4).map(|sc| async move {
         let name = sc
             .get("name")
             .and_then(Value::as_str)
@@ -207,13 +249,13 @@ pub(super) async fn fetch_scopes_with_variables(
         } else {
             Vec::new()
         };
-        out.push(IdeScope {
+        IdeScope {
             name,
             variables_reference: vref,
             variables,
-        });
-    }
-    Ok(out)
+        }
+    });
+    Ok(join_all(futs).await)
 }
 
 impl DapManager {

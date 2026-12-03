@@ -100,16 +100,16 @@ fn file_id(_: &std::fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
-type IndexCache = HashMap<PathBuf, Arc<RwLock<LineIndex>>>;
+type IndexCache = HashMap<PathBuf, Arc<RwLock<Arc<LineIndex>>>>;
 
 fn index_cache() -> &'static Mutex<IndexCache> {
     static CACHE: OnceLock<Mutex<IndexCache>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
-/// Shared cached `RwLock<LineIndex>` slot brought up to date without cloning
-/// the offset vector on concurrent reads.
-fn line_index_slot(path: &Path) -> std::io::Result<Arc<RwLock<LineIndex>>> {
+/// Shared cached `RwLock<Arc<LineIndex>>` slot brought up to date without
+/// cloning the offset vector on concurrent reads.
+fn line_index_slot(path: &Path) -> std::io::Result<Arc<RwLock<Arc<LineIndex>>>> {
     let slot = {
         let mut map = index_cache().lock().unwrap_or_else(|p| p.into_inner());
         if map.len() >= CACHED_INDEXES && !map.contains_key(path) {
@@ -126,7 +126,7 @@ fn line_index_slot(path: &Path) -> std::io::Result<Arc<RwLock<LineIndex>>> {
     };
     if !up_to_date {
         let mut idx = slot.write().unwrap_or_else(|p| p.into_inner());
-        idx.update(path)?;
+        Arc::make_mut(&mut *idx).update(path)?;
     }
     Ok(slot)
 }
@@ -343,12 +343,12 @@ fn fold_window_cold_tail<'a>(
 }
 
 /// The line index of `path`, brought up to date (cached per path, so a
-/// re-open scans only what was appended since). Readers share the cached
-/// `RwLock<LineIndex>` so concurrent reads never clone on update.
+/// re-open scans only what was appended since). Returns an `Arc` handle
+/// directly from the cache without cloning the offset vector.
 pub fn line_index(path: &Path) -> std::io::Result<Arc<LineIndex>> {
     let slot = line_index_slot(path)?;
     let idx = slot.read().unwrap_or_else(|p| p.into_inner());
-    Ok(Arc::new(idx.clone()))
+    Ok(Arc::clone(&*idx))
 }
 
 /// The newest window of `path` for a live tail: the whole file when it is
@@ -425,23 +425,14 @@ pub fn fold_window<'a>(
             return Ok(window);
         }
     }
-    let slot = line_index_slot(path)?;
-    let (stop, end) = {
-        let index = slot.read().unwrap_or_else(|p| p.into_inner());
-        let stop = before.unwrap_or(usize::MAX).min(index.starts.len());
-        let end = index.starts.get(stop).copied().unwrap_or(index.end);
-        (stop, end)
-    };
+    let index = line_index(path)?;
+    let stop = before.unwrap_or(usize::MAX).min(index.starts.len());
+    let end = index.starts.get(stop).copied().unwrap_or(index.end);
     loop {
-        let (first, start) = {
-            let index = slot.read().unwrap_or_else(|p| p.into_inner());
-            let stop = stop.min(index.starts.len());
-            let first = index.starts[..stop]
-                .partition_point(|s| s + budget < end)
-                .min(stop.saturating_sub(1));
-            let start = index.starts.get(first).copied().unwrap_or(end);
-            (first, start)
-        };
+        let first = index.starts[..stop]
+            .partition_point(|s| s + budget < end)
+            .min(stop.saturating_sub(1));
+        let start = index.starts.get(first).copied().unwrap_or(end);
         if end - start > budget.max(MAX_WINDOW_BYTES) {
             return Err(crate::limit_exceeded());
         }

@@ -22,54 +22,111 @@
     volumes: readonly VolumeSummary[];
     loading: boolean;
     error: string | null;
+    contextKey?: string;
+    contextLabel?: string;
     onrefresh: () => void;
   }
 
-  let { volumes, loading, error, onrefresh }: Props = $props();
+  let {
+    volumes,
+    loading,
+    error,
+    contextKey = '',
+    contextLabel = 'the local Docker engine',
+    onrefresh,
+  }: Props = $props();
+
+  type VolumeSortKey = 'name' | 'driver' | 'status' | 'created' | 'size';
 
   let query = $state('');
   let onlyUnused = $state(false);
+  let sortKey = $state<VolumeSortKey>('name');
+  let sortDir = $state<'asc' | 'desc'>('asc');
   let busyName = $state<string | null>(null);
   let pruning = $state(false);
   let inspected = $state<VolumeSummary | null>(null);
 
-  const visible = $derived(filterVolumes(volumes, query, onlyUnused));
+  $effect(() => {
+    void contextKey;
+    inspected = null;
+  });
+
+  function toggleSort(key: VolumeSortKey): void {
+    if (sortKey === key) {
+      sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+    } else {
+      sortKey = key;
+      sortDir = key === 'created' || key === 'size' ? 'desc' : 'asc';
+    }
+  }
+
+  const visible = $derived.by(() => {
+    const list = filterVolumes(volumes, query, onlyUnused);
+    const dir = sortDir === 'asc' ? 1 : -1;
+    return [...list].sort((a, b) => {
+      if (sortKey === 'driver') return a.driver.localeCompare(b.driver) * dir;
+      if (sortKey === 'status') return ((a.in_use ? 0 : 1) - (b.in_use ? 0 : 1)) * dir;
+      if (sortKey === 'created') {
+        const ta = a.created_at ? Date.parse(a.created_at) || 0 : 0;
+        const tb = b.created_at ? Date.parse(b.created_at) || 0 : 0;
+        return (ta - tb) * dir;
+      }
+      if (sortKey === 'size') {
+        const sa = a.size_bytes != null && a.size_bytes >= 0 ? a.size_bytes : -1;
+        const sb = b.size_bytes != null && b.size_bytes >= 0 ? b.size_bytes : -1;
+        return (sa - sb) * dir;
+      }
+      return a.name.localeCompare(b.name) * dir;
+    });
+  });
+
+  const hasKnownSizes = $derived(volumes.some((v) => v.size_bytes != null && v.size_bytes >= 0));
+  const totalBytes = $derived(
+    volumes.reduce((sum, v) => sum + (v.size_bytes != null && v.size_bytes >= 0 ? v.size_bytes : 0), 0),
+  );
+  const visibleBytes = $derived(
+    visible.reduce((sum, v) => sum + (v.size_bytes != null && v.size_bytes >= 0 ? v.size_bytes : 0), 0),
+  );
 
   async function removeVolume(vol: VolumeSummary): Promise<void> {
+    const startContext = contextKey;
     const ok = await confirmer.ask(
-      `Delete volume “${vol.name}”? All data stored in this volume will be permanently lost.`,
+      `Delete volume “${vol.name}” on ${contextLabel}? All data stored in this volume will be permanently lost.`,
       {
         title: 'Delete volume',
         confirmLabel: 'Delete volume',
         danger: true,
       },
     );
-    if (!ok) return;
+    if (!ok || contextKey !== startContext) return;
     busyName = vol.name;
     try {
       await containersApi.removeVolume(vol.name);
+      if (contextKey !== startContext) return;
       toasts.success('Volume deleted', vol.name);
       onrefresh();
     } catch (e) {
-      toastError('Couldn’t delete volume', e);
+      if (contextKey === startContext) toastError('Couldn’t delete volume', e);
     } finally {
       busyName = null;
     }
   }
 
   async function pruneVolumes(): Promise<void> {
+    const startContext = contextKey;
     const ok = await confirmer.ask(
-      'Remove all local volumes not currently referenced by any container? Stored data in unused volumes cannot be recovered.',
+      `Remove all local volumes not currently referenced by any container on ${contextLabel}? Stored data in unused volumes cannot be recovered.`,
       {
         title: 'Prune unused volumes',
         confirmLabel: 'Prune volumes',
         danger: true,
       },
     );
-    if (!ok) return;
+    if (!ok || contextKey !== startContext) return;
     pruning = true;
     try {
       const res = await containersApi.pruneVolumes();
+      if (contextKey !== startContext) return;
       const count = res.deleted.length;
       toasts.success(
         count > 0 ? `Pruned ${plural(count, 'volume')}` : 'No unused volumes to prune',
@@ -77,7 +134,7 @@
       );
       onrefresh();
     } catch (e) {
-      toastError('Couldn’t prune volumes', e);
+      if (contextKey === startContext) toastError('Couldn’t prune volumes', e);
     } finally {
       pruning = false;
     }
@@ -173,11 +230,31 @@
         <table class="ct-table">
           <thead>
             <tr>
-              <th>Name</th>
-              <th>Driver</th>
-              <th>Status</th>
-              <th>Created</th>
-              <th class="ct-num">Size</th>
+              <th aria-sort={sortKey === 'name' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                <button type="button" class="ct-sort-btn" onclick={() => toggleSort('name')}>
+                  Name {sortKey === 'name' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                </button>
+              </th>
+              <th aria-sort={sortKey === 'driver' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                <button type="button" class="ct-sort-btn" onclick={() => toggleSort('driver')}>
+                  Driver {sortKey === 'driver' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                </button>
+              </th>
+              <th aria-sort={sortKey === 'status' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                <button type="button" class="ct-sort-btn" onclick={() => toggleSort('status')}>
+                  Status {sortKey === 'status' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                </button>
+              </th>
+              <th aria-sort={sortKey === 'created' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                <button type="button" class="ct-sort-btn" onclick={() => toggleSort('created')}>
+                  Created {sortKey === 'created' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                </button>
+              </th>
+              <th class="ct-num" aria-sort={sortKey === 'size' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                <button type="button" class="ct-sort-btn ct-sort-num" onclick={() => toggleSort('size')}>
+                  Size {sortKey === 'size' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                </button>
+              </th>
               <th class="ct-col-act"><span class="sr-only">Actions</span></th>
             </tr>
           </thead>
@@ -226,7 +303,15 @@
         </table>
       </div>
       <div class="ct-res-foot">
-        <span>{plural(visible.length, 'volume')}</span>
+        <span>{plural(visible.length, 'volume')}{visible.length !== volumes.length ? ` of ${volumes.length}` : ''}</span>
+        {#if hasKnownSizes}
+          <span>·</span>
+          <span>
+            {visible.length !== volumes.length
+              ? `Showing ${formatBytes(visibleBytes)} of ${formatBytes(totalBytes)}`
+              : `Total ${formatBytes(totalBytes)}`}
+          </span>
+        {/if}
       </div>
     {/if}
   </LoadState>
@@ -329,6 +414,23 @@
     padding: 8px 10px;
     border-block-end: 1px solid var(--border);
     white-space: nowrap;
+  }
+  .ct-sort-btn {
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .ct-sort-btn:hover {
+    color: var(--text);
+  }
+  .ct-sort-num {
+    margin-inline-start: auto;
   }
   .ct-table td {
     padding: 6px 10px;

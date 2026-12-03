@@ -2,6 +2,7 @@
   // Lazy-loaded Launch target selector popover for `IdeRunToolbar.svelte`.
   import { tick, untrack } from 'svelte';
   import { placeAnchored, type AnchorPlacement } from '../../../lib/anchorPlace';
+  import { dialogFocus } from '../../../lib/dialogFocus';
   import Badge from '../../../lib/components/Badge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { GUTTER_TARGET_ID, ide, ideBasename, type IdeRunConfig } from '../ideStore.svelte';
@@ -58,7 +59,9 @@
 
   function closePopover(restoreFocus = true): void {
     onclose();
-    if (restoreFocus) triggerEl?.focus();
+    if (restoreFocus && triggerEl?.isConnected) {
+      queueMicrotask(() => triggerEl?.focus({ preventScroll: true }));
+    }
   }
 
   function clampPosition(): void {
@@ -86,17 +89,9 @@
   });
 
   $effect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        closePopover(true);
-      }
-    };
     const onResize = (): void => clampPosition();
-    window.addEventListener('keydown', onKey, true);
     window.addEventListener('resize', onResize);
     return () => {
-      window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('resize', onResize);
     };
   });
@@ -119,8 +114,10 @@
   bind:this={popEl}
   class="run-popover"
   role="dialog"
+  aria-modal="true"
   aria-label="Launch targets"
   tabindex="-1"
+  use:dialogFocus={() => closePopover(true)}
   style:left="{pos.left}px"
   style:top="{pos.top}px"
   style:inline-size="{width}px"

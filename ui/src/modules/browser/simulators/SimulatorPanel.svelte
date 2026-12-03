@@ -36,9 +36,26 @@
 
   let showCreate = $state(false);
   let createPlatform = $state<SimPlatform>('ios');
+  let query = $state('');
+  let bootedOnly = $state(false);
 
-  const iosDevices = $derived(devices.filter((d) => d.platform === 'ios'));
-  const androidDevices = $derived(devices.filter((d) => d.platform === 'android'));
+  const normalizedQuery = $derived(query.trim().toLowerCase());
+  const filteredDevices = $derived.by(() => {
+    let list = devices;
+    if (bootedOnly) list = list.filter((d) => d.state === 'booted' || d.state === 'booting');
+    if (normalizedQuery) {
+      list = list.filter(
+        (d) =>
+          d.name.toLowerCase().includes(normalizedQuery) ||
+          simDeviceSubtitle(d).toLowerCase().includes(normalizedQuery) ||
+          d.state.toLowerCase().includes(normalizedQuery),
+      );
+    }
+    return list;
+  });
+  const iosDevices = $derived(filteredDevices.filter((d) => d.platform === 'ios'));
+  const androidDevices = $derived(filteredDevices.filter((d) => d.platform === 'android'));
+  const bootedCount = $derived(devices.filter((d) => d.state === 'booted').length);
   const unreadyPlatforms = $derived.by((): SimPlatformReadiness[] => {
     if (!status) return [];
     return [status.ios, status.android].filter((r) => r.state !== 'ready');
@@ -108,7 +125,8 @@
   }
 
   async function openUrl(d: SimDevice): Promise<void> {
-    if (!currentUrl || busyId) return;
+    const targetUrl = currentUrl;
+    if (!targetUrl || busyId) return;
     busyId = d.id;
     try {
       let target = d;
@@ -116,7 +134,7 @@
         target = await simulatorsApi.boot(target.id, { wait: true });
         devices = devices.map((x) => (x.id === target.id ? target : x));
       }
-      const resp = await simulatorsApi.openUrl(target.id, { url: currentUrl, auto_forward_localhost: true });
+      const resp = await simulatorsApi.openUrl(target.id, { url: targetUrl, auto_forward_localhost: true });
       const fwd = resp.forwarded_ports.length > 0 ? ` · forwarded port ${resp.forwarded_ports.join(', ')}` : '';
       toasts.success('Opened URL', `${target.name}${fwd}`);
       onmirror(target, true);
@@ -191,6 +209,23 @@
       />
     {/if}
 
+    {#if devices.length > 0}
+      <div class="simp-filters">
+        <input
+          type="search"
+          dir="auto"
+          class="simp-search"
+          bind:value={query}
+          placeholder="Search simulators…"
+          aria-label="Search simulators"
+        />
+        <label class="simp-check">
+          <input type="checkbox" bind:checked={bootedOnly} />
+          <span>Booted only ({bootedCount})</span>
+        </label>
+      </div>
+    {/if}
+
     {#each [
       { key: 'ios' as const, label: 'iOS Simulator', r: status.ios, list: iosDevices },
       { key: 'android' as const, label: 'Android Emulator', r: status.android, list: androidDevices },
@@ -207,6 +242,7 @@
             <ul class="simp-list">
               {#each section.list as d (d.id)}
                 {@const isBooted = d.state === 'booted'}
+                {@const anyBusy = busyId !== null}
                 <li class="simp-item">
                   <span class="simp-dot" class:ok={isBooted} class:warn={d.state === 'booting'} aria-hidden="true"></span>
                   <div class="simp-meta">
@@ -219,7 +255,7 @@
                         <button
                           class="btn small"
                           onclick={() => void openUrl(d)}
-                          disabled={busyId === d.id}
+                          disabled={anyBusy}
                           title="Open active browser tab URL on {d.name}"
                         >
                           <Icon name="external" size={12} /> Open URL
@@ -228,6 +264,7 @@
                       <button
                         class="btn small primary"
                         onclick={() => onmirror(d, true)}
+                        disabled={anyBusy}
                         title="Mirror {d.name} alongside Browser"
                       >
                         <Icon name="columns" size={12} /> Mirror
@@ -236,7 +273,7 @@
                         <button
                           class="icon-btn simp-icon"
                           onclick={() => void shutdown(d)}
-                          disabled={busyId === d.id}
+                          disabled={anyBusy}
                           aria-label="Shut down {d.name}"
                           title="Shut down"
                         >
@@ -247,7 +284,7 @@
                       <button
                         class="btn small"
                         onclick={() => void boot(d)}
-                        disabled={busyId === d.id}
+                        disabled={anyBusy}
                       >
                         <Icon name="play" size={12} /> {busyId === d.id ? 'Booting…' : 'Boot'}
                       </button>
@@ -255,7 +292,7 @@
                         <button
                           class="btn small"
                           onclick={() => void openUrl(d)}
-                          disabled={busyId === d.id}
+                          disabled={anyBusy}
                           title="Boot and open current tab URL"
                         >
                           Boot &amp; Open
@@ -267,7 +304,9 @@
               {/each}
             </ul>
           {:else}
-            <p class="simp-none">No devices found yet.</p>
+            <p class="simp-none">
+              {normalizedQuery || bootedOnly ? 'No devices match the current filter.' : 'No devices found yet.'}
+            </p>
           {/if}
         </div>
       {/if}
@@ -300,6 +339,33 @@
     font-size: var(--fs-s);
     color: var(--text-dim);
     line-height: 1.45;
+  }
+  .simp-filters {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .simp-search {
+    flex: 1;
+    min-width: 160px;
+    height: 30px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-s);
+  }
+  .simp-check {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+    cursor: pointer;
+    user-select: none;
   }
   .simp-sec {
     display: flex;

@@ -32,91 +32,6 @@ struct OttoToolsInjection {
     server: Option<crate::mcp::OttoToolsServer>,
 }
 
-/// One row of the live process table: (pid, ppid, cumulative CPU ms).
-type ProcRow = (u32, u32, u64);
-
-/// `ps` flags for [`process_table`]. On macOS `-S` sums each process's
-/// EXITED (reaped) children into it, so a tree's total stays monotonic: without
-/// it a tree that churns short processes (test runners, `make`, a shell loop)
-/// lost each reaped child's CPU and read as non-increasing — busy background
-/// work looked idle to the working-but-quiet guard (review S1-16).
-#[cfg(target_os = "macos")]
-const PS_ARGS: [&str; 3] = ["-axS", "-o", "pid=,ppid=,time="];
-#[cfg(not(target_os = "macos"))]
-const PS_ARGS: [&str; 3] = ["-ax", "-o", "pid=,ppid=,time="];
-
-/// Snapshot the OS process table via one `ps` pass ([`PS_ARGS`]).
-/// Used by the idle-suspend sweep; a failed/absent `ps` yields an empty table
-/// (the sweep then behaves exactly as before the guard existed).
-#[allow(clippy::disallowed_methods)] // sync helper: blocking by contract — async callers offload it
-fn process_table() -> Vec<ProcRow> {
-    let out = match std::process::Command::new("ps").args(PS_ARGS).output() {
-        Ok(o) if o.status.success() => o.stdout,
-        _ => return Vec::new(),
-    };
-    String::from_utf8_lossy(&out)
-        .lines()
-        .filter_map(|l| {
-            let mut it = l.split_whitespace();
-            let pid = it.next()?.parse().ok()?;
-            let ppid = it.next()?.parse().ok()?;
-            let cpu = parse_ps_time_ms(it.next()?)?;
-            Some((pid, ppid, cpu))
-        })
-        .collect()
-}
-
-/// [`process_table`] OFF the runtime. The `ps` spawn + parse blocks for tens of
-/// milliseconds (far more under load or an EDR agent scanning every exec), and
-/// every caller sits on a tokio worker shared with the terminal sockets — so a
-/// sweep would stall whatever keystroke that worker was about to deliver.
-/// A join failure yields an empty table, exactly like a failed `ps`.
-async fn process_table_async() -> Vec<ProcRow> {
-    tokio::task::spawn_blocking(process_table)
-        .await
-        .unwrap_or_default()
-}
-
-/// The process table, taken on FIRST NEED within one sweep (r3-01-09 /
-/// r3-08-08): the idle sweep used to `ps` the whole box every minute even with
-/// no live session, or none past its grace window.
-#[derive(Default)]
-struct LazyProcTable(Option<Vec<ProcRow>>);
-
-impl LazyProcTable {
-    async fn get(&mut self) -> &[ProcRow] {
-        if self.0.is_none() {
-            self.0 = Some(process_table_async().await);
-        }
-        self.0.as_deref().unwrap_or_default()
-    }
-
-    #[cfg(test)]
-    fn taken(&self) -> bool {
-        self.0.is_some()
-    }
-}
-
-/// Parse `ps` cumulative CPU time (`MM:SS.ss`, `HH:MM:SS`, or `D-HH:MM:SS`)
-/// into milliseconds.
-fn parse_ps_time_ms(s: &str) -> Option<u64> {
-    let (days, rest) = match s.split_once('-') {
-        Some((d, r)) => (d.parse::<u64>().ok()?, r),
-        None => (0, s),
-    };
-    let parts: Vec<&str> = rest.split(':').collect();
-    let (h, m, sec) = match parts.as_slice() {
-        [h, m, s] => (
-            h.parse::<u64>().ok()?,
-            m.parse::<u64>().ok()?,
-            s.parse::<f64>().ok()?,
-        ),
-        [m, s] => (0, m.parse::<u64>().ok()?, s.parse::<f64>().ok()?),
-        _ => return None,
-    };
-    Some((days * 86_400_000) + (h * 3_600_000) + (m * 60_000) + (sec * 1000.0) as u64)
-}
-
 /// Pause between provider-id capture scans, by time since the first input:
 /// quick while the CLI is most likely to flush its rollout, then backing off
 /// (review S1-28 — a 500 ms rescan for up to 180 s was pure overhead).
@@ -155,82 +70,6 @@ fn is_auto_archive_candidate(s: &Session, cutoff: chrono::DateTime<chrono::Utc>)
             .get("keep_alive")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
-}
-
-/// The descendant-CPU guard's verdict for one session in one sweep.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CpuVerdict {
-    /// The tree accrued more than [`CPU_GROWTH_MS`] since the last sample:
-    /// in-flight work (a quiet build/test run).
-    Growing { prev: u64, now: u64 },
-    /// No previous sample but descendants exist: decide on the next sweep.
-    Baselining,
-    /// Nothing accrued (or no descendants): the guard does not hold.
-    Idle,
-}
-
-/// CPU growth between two sweeps that counts as in-flight work.
-const CPU_GROWTH_MS: u64 = 200;
-
-/// Pure descendant-CPU decision for one sample against the previous one.
-fn cpu_verdict(prev: Option<u64>, now: u64) -> CpuVerdict {
-    match prev {
-        Some(prev) if now > prev.saturating_add(CPU_GROWTH_MS) => CpuVerdict::Growing { prev, now },
-        Some(_) => CpuVerdict::Idle,
-        None if now > 0 => CpuVerdict::Baselining,
-        None => CpuVerdict::Idle,
-    }
-}
-
-/// The CPU verdicts of ONE sweep, shared by the idle pass and the cap pass
-/// (review S1-07). Sampling a session updates its `suspend_cpu` baseline, so
-/// a second sample in the same sweep — the same lazily-cached process table
-/// — always read `prev == now` and voided the guard: the cap pass suspended
-/// exactly the sessions the idle pass had just held for "descendant CPU".
-#[derive(Default)]
-struct SweepCpu {
-    table: LazyProcTable,
-    verdicts: std::collections::HashMap<Id, CpuVerdict>,
-}
-
-impl SweepCpu {
-    /// This sweep's verdict for `id` — sampled (and the baseline advanced)
-    /// at most once per sweep.
-    async fn verdict(&mut self, baselines: &DashMap<Id, u64>, id: &Id, pid: u32) -> CpuVerdict {
-        if let Some(v) = self.verdicts.get(id) {
-            return *v;
-        }
-        let now = descendant_cpu_ms(pid, self.table.get().await);
-        let v = cpu_verdict(baselines.insert(id.clone(), now), now);
-        self.verdicts.insert(id.clone(), v);
-        v
-    }
-}
-
-/// Total cumulative CPU (ms) of every DESCENDANT of `root` — children,
-/// grandchildren, … — excluding `root` itself (an idle agent TUI accrues CPU
-/// redrawing; its tool subprocesses are what indicate in-flight work).
-fn descendant_cpu_ms(root: u32, table: &[ProcRow]) -> u64 {
-    use std::collections::{HashMap, HashSet};
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut cpu: HashMap<u32, u64> = HashMap::new();
-    for (pid, ppid, ms) in table {
-        children.entry(*ppid).or_default().push(*pid);
-        cpu.insert(*pid, *ms);
-    }
-    let mut total = 0u64;
-    let mut seen: HashSet<u32> = HashSet::new();
-    let mut stack: Vec<u32> = children.get(&root).cloned().unwrap_or_default();
-    while let Some(pid) = stack.pop() {
-        if !seen.insert(pid) {
-            continue; // defensive: a malformed table must not loop forever
-        }
-        total += cpu.get(&pid).copied().unwrap_or(0);
-        if let Some(kids) = children.get(&pid) {
-            stack.extend(kids.iter().copied());
-        }
-    }
-    total
 }
 
 /// Root directory codex writes session rollouts to: `$CODEX_HOME/sessions`,
@@ -515,16 +354,25 @@ async fn rollout_actively_written(
 }
 
 /// Recursively collect `*.jsonl` rollout files under `root` modified at/after
-/// `cutoff`. Bounded depth (the layout is `YYYY/MM/DD/`); the cutoff keeps the
-/// scan cheap even with a deep history.
+/// `cutoff`. Bounded depth (the layout is `YYYY/MM/DD/`); date directories
+/// strictly older than `cutoff - 1 day` are pruned before descending so a deep
+/// multi-month history does not walk thousands of old directories.
 fn recent_codex_rollouts(
     root: &std::path::Path,
     cutoff: std::time::SystemTime,
 ) -> Vec<std::path::PathBuf> {
+    use chrono::{DateTime, Datelike, Days, NaiveDate, Utc};
+    let cutoff_date = DateTime::<Utc>::from(cutoff)
+        .date_naive()
+        .checked_sub_days(Days::new(1));
+
     #[allow(clippy::disallowed_methods)] // sync helper: blocking by contract — async callers offload it
     fn walk(
         dir: &std::path::Path,
         cutoff: std::time::SystemTime,
+        cutoff_date: Option<NaiveDate>,
+        year: Option<i32>,
+        month: Option<u32>,
         out: &mut Vec<std::path::PathBuf>,
         depth: usize,
     ) {
@@ -537,7 +385,67 @@ fn recent_codex_rollouts(
         for entry in rd.flatten() {
             let path = entry.path();
             match entry.file_type() {
-                Ok(ft) if ft.is_dir() => walk(&path, cutoff, out, depth + 1),
+                Ok(ft) if ft.is_dir() => {
+                    let name = entry.file_name();
+                    let name_str = name.to_str();
+                    let (mut next_year, mut next_month) = (year, month);
+                    if let (Some(cd), Some(s)) = (cutoff_date, name_str) {
+                        // Only prune an older date directory if its own mtime also predates
+                        // `cutoff` (keeps newly written synthetic/test date dirs safe while
+                        // skipping genuinely stale historical YYYY/MM/DD trees).
+                        let stale_dir = || {
+                            entry
+                                .metadata()
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .is_some_and(|t| t < cutoff)
+                        };
+                        match depth {
+                            0 if s.len() == 4 => {
+                                if let Ok(y) = s.parse::<i32>() {
+                                    if y < cd.year() && stale_dir() {
+                                        continue;
+                                    }
+                                    next_year = Some(y);
+                                }
+                            }
+                            1 if s.len() == 2 && year.is_some() => {
+                                if let Ok(m) = s.parse::<u32>() {
+                                    if (1..=12).contains(&m) {
+                                        let y = year.unwrap();
+                                        if (y, m) < (cd.year(), cd.month()) && stale_dir() {
+                                            continue;
+                                        }
+                                        next_month = Some(m);
+                                    }
+                                }
+                            }
+                            2 if s.len() == 2 && year.is_some() && month.is_some() => {
+                                if let Ok(d) = s.parse::<u32>() {
+                                    if (1..=31).contains(&d) {
+                                        let y = year.unwrap();
+                                        let m = month.unwrap();
+                                        if (y, m, d) < (cd.year(), cd.month(), cd.day())
+                                            && stale_dir()
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    walk(
+                        &path,
+                        cutoff,
+                        cutoff_date,
+                        next_year,
+                        next_month,
+                        out,
+                        depth + 1,
+                    );
+                }
                 Ok(_)
                     if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
                         && entry
@@ -553,7 +461,7 @@ fn recent_codex_rollouts(
         }
     }
     let mut out = Vec::new();
-    walk(root, cutoff, &mut out, 0);
+    walk(root, cutoff, cutoff_date, None, None, &mut out, 0);
     out
 }
 
@@ -4223,10 +4131,17 @@ impl SessionManager {
         }
         // Every lookup below is filesystem work (canonicalize, a rollout-tree
         // walk, stats) — resolve the inputs here, then run it off the runtime.
+        let persisted = self.repo.transcript_path(id).await.ok().flatten();
         let roots = self.transcript_roots_for(&session);
         let cli_family = self.cli_family(&session.provider);
         tokio::task::spawn_blocking(move || {
-            Self::locate_activity_artifact(&session, &cli_family, &psid, &roots)
+            Self::locate_activity_artifact(
+                &session,
+                &cli_family,
+                &psid,
+                persisted.as_deref(),
+                &roots,
+            )
         })
         .await
         .ok()
@@ -4238,8 +4153,22 @@ impl SessionManager {
         session: &Session,
         cli_family: &str,
         psid: &str,
+        persisted_transcript_path: Option<&str>,
         roots: &otto_transcript::roots::TranscriptRoots,
     ) -> Option<std::path::PathBuf> {
+        // Fast path: stat the persisted `sessions.transcript_path` first (as
+        // long as its filename still matches `psid`) to avoid canonicalizing
+        // or walking the Codex `YYYY/MM/DD` rollout tree.
+        if let Some(tp) = persisted_transcript_path.filter(|s| !s.is_empty()) {
+            let p = std::path::PathBuf::from(tp);
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains(psid))
+                && std::fs::metadata(&p).is_ok()
+            {
+                return Some(p);
+            }
+        }
         let path = match cli_family {
             // `<claude root>/<enc(cwd)>/<psid>.jsonl`
             // ([`otto_transcript::roots::TranscriptRoots::claude_session_file`]).
@@ -6143,6 +6072,11 @@ use input_timeout::{input_write_timeout, INPUT_WRITE_TIMEOUT};
 mod mcp_sync;
 #[path = "manager/otto_tools_env.rs"]
 mod otto_tools_env;
+#[path = "manager/proc_cpu.rs"]
+mod proc_cpu;
+#[cfg(test)]
+use proc_cpu::{cpu_verdict, parse_ps_time_ms, LazyProcTable};
+use proc_cpu::{descendant_cpu_ms, process_table_async, CpuVerdict, SweepCpu};
 #[path = "manager/provider_titles.rs"]
 mod provider_titles;
 #[path = "manager/resources.rs"]

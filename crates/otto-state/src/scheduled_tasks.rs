@@ -185,6 +185,33 @@ fn row_to_run(r: &sqlx::sqlite::SqliteRow) -> Result<ScheduledTaskRun> {
     })
 }
 
+/// Decide whether an edit actually changed a task's firing schedule.
+/// For `once` schedules, normalize RFC3339 vs local-minute representations
+/// through `otto_core::cadence::once_at` so renaming or editing a completed
+/// one-shot task never resets `last_run_at` when the target instant is equal.
+fn schedule_timing_changed(
+    old_schedule: &Value,
+    old_timezone: &str,
+    new_schedule: &Value,
+    new_timezone: &str,
+) -> bool {
+    if old_schedule == new_schedule && old_timezone == new_timezone {
+        return false;
+    }
+    let old_once = old_schedule.get("cadence").and_then(Value::as_str) == Some("once");
+    let new_once = new_schedule.get("cadence").and_then(Value::as_str) == Some("once");
+    if old_once && new_once {
+        let old_at =
+            otto_core::cadence::once_at(old_schedule, otto_core::cadence::task_tz(old_timezone));
+        let new_at =
+            otto_core::cadence::once_at(new_schedule, otto_core::cadence::task_tz(new_timezone));
+        if old_at.is_some() && old_at == new_at {
+            return false;
+        }
+    }
+    true
+}
+
 impl ScheduledTasksRepo {
     pub fn new(pool: impl Into<DbPool>) -> Self {
         let pool: DbPool = pool.into();
@@ -287,6 +314,69 @@ impl ScheduledTasksRepo {
         rows.iter().map(row_to_task).collect()
     }
 
+    /// Enabled tasks that are due by `cutoff_rfc3339` or still need their
+    /// `next_run_at` cursor populated, skipping distant future tasks and
+    /// already-completed one-shot tasks (M20).
+    pub async fn list_enabled_due(&self, cutoff_rfc3339: &str) -> Result<Vec<ScheduledTask>> {
+        let rows = sqlx::query(
+            "SELECT * FROM scheduled_tasks \
+             WHERE enabled = 1 \
+               AND ( \
+                 next_run_at <= ? \
+                 OR ( \
+                   next_run_at IS NULL \
+                   AND NOT ( \
+                     last_run_at IS NOT NULL \
+                     AND json_extract(schedule_json, '$.cadence') = 'once' \
+                   ) \
+                 ) \
+               )",
+        )
+        .bind(cutoff_rfc3339)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list due scheduled tasks"))?;
+        rows.iter().map(row_to_task).collect()
+    }
+
+    /// Earliest future `next_run_at` strictly after `after_rfc3339` among
+    /// enabled tasks so the scheduler can sleep until the next due occurrence
+    /// without decoding distant task rows (M20).
+    pub async fn min_enabled_next_run_at(&self, after_rfc3339: &str) -> Result<Option<String>> {
+        let next: Option<String> = sqlx::query_scalar(
+            "SELECT MIN(next_run_at) FROM scheduled_tasks \
+             WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at > ?",
+        )
+        .bind(after_rfc3339)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("min next_run_at"))?;
+        Ok(next)
+    }
+
+    /// Backfill `next_run_at` for an unindexed enabled task without touching
+    /// `last_run_at` or `updated_at`, guarded by `schedule_generation` so a
+    /// concurrent edit is never clobbered.
+    pub async fn set_next_run_at_if_generation(
+        &self,
+        id: &str,
+        generation: i64,
+        next_run_at: &str,
+    ) -> Result<bool> {
+        let changed = sqlx::query(
+            "UPDATE scheduled_tasks SET next_run_at = ? \
+             WHERE id = ? AND schedule_generation = ?",
+        )
+        .bind(next_run_at)
+        .bind(id)
+        .bind(generation)
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("backfill scheduled task next_run_at"))?
+        .rows_affected();
+        Ok(changed > 0)
+    }
+
     pub async fn update(&self, id: &str, p: ScheduledTaskPatch) -> Result<ScheduledTask> {
         self.update_with_next_run(id, p, |_| None).await
     }
@@ -314,8 +404,14 @@ impl ScheduledTasksRepo {
             .await
             .map_err(dberr("scheduled task for edit"))?;
         let current = row_to_task(&row)?;
-        let timing_changed = p.schedule.as_ref().is_some_and(|v| v != &current.schedule)
-            || p.timezone.as_ref().is_some_and(|v| v != &current.timezone);
+        let effective_schedule = p.schedule.as_ref().unwrap_or(&current.schedule);
+        let effective_tz = p.timezone.as_deref().unwrap_or(&current.timezone);
+        let timing_changed = schedule_timing_changed(
+            &current.schedule,
+            &current.timezone,
+            effective_schedule,
+            effective_tz,
+        );
         let enabled = p.enabled.unwrap_or(current.enabled);
         let rearm = timing_changed || (!current.enabled && enabled);
         // Pause/resume controls eligibility, not the identity of an occurrence
@@ -1751,5 +1847,145 @@ mod tests {
         repo.delete(&t.id).await.unwrap();
         assert!(repo.get(&t.id).await.is_err());
         assert_eq!(repo.list_runs(&t.id, 10).await.unwrap().len(), 0);
+    }
+
+    /// UX #122: renaming a completed one-shot task whose `run_at` was rewritten
+    /// from RFC3339 (`2026-06-01T14:30:00Z`) to an equivalent local-minute
+    /// string (`2026-06-01T14:30` in UTC, or `2026-06-01T10:30` in New York)
+    /// must NOT reset `last_run_at` or bump `schedule_generation`. Changing the
+    /// actual fire instant MUST reset `last_run_at`.
+    #[tokio::test]
+    async fn renaming_completed_once_with_equivalent_timestamp_preserves_last_run() {
+        let p = pool().await;
+        seed_ws(&p, "ws1").await;
+        let repo = ScheduledTasksRepo::new(p.clone());
+        let mut nt = new_task("ws1", "orig");
+        nt.timezone = "UTC".into();
+        nt.schedule = serde_json::json!({
+            "cadence": "once",
+            "run_at": "2026-06-01T14:30:00Z"
+        });
+        let t = repo.create(nt).await.unwrap();
+        repo.set_runtime(&t.id, Some("2026-06-01T14:30:05+00:00"), "ok", None)
+            .await
+            .unwrap();
+        let before = repo.get(&t.id).await.unwrap();
+        assert_eq!(
+            before.last_run_at.as_deref(),
+            Some("2026-06-01T14:30:05+00:00")
+        );
+
+        // Equivalent local-minute string in UTC — same instant, only name changed.
+        let edited = repo
+            .update(
+                &t.id,
+                ScheduledTaskPatch {
+                    name: Some("renamed".into()),
+                    schedule: Some(serde_json::json!({
+                        "cadence": "once",
+                        "run_at": "2026-06-01T14:30"
+                    })),
+                    timezone: Some("UTC".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited.name, "renamed");
+        assert_eq!(
+            edited.last_run_at.as_deref(),
+            Some("2026-06-01T14:30:05+00:00"),
+            "equivalent once timestamp must not reset last_run_at"
+        );
+        assert_eq!(edited.schedule_generation, before.schedule_generation);
+
+        // Equivalent local-minute in another timezone (EDT = UTC-4 in June).
+        let edited_tz = repo
+            .update(
+                &t.id,
+                ScheduledTaskPatch {
+                    schedule: Some(serde_json::json!({
+                        "cadence": "once",
+                        "run_at": "2026-06-01T10:30"
+                    })),
+                    timezone: Some("America/New_York".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            edited_tz.last_run_at.as_deref(),
+            Some("2026-06-01T14:30:05+00:00")
+        );
+        assert_eq!(edited_tz.schedule_generation, before.schedule_generation);
+
+        // Genuinely changing the fire instant resets last_run_at so it can run again.
+        let rescheduled = repo
+            .update(
+                &t.id,
+                ScheduledTaskPatch {
+                    schedule: Some(serde_json::json!({
+                        "cadence": "once",
+                        "run_at": "2026-06-02T10:30"
+                    })),
+                    timezone: Some("America/New_York".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(rescheduled.last_run_at.is_none());
+        assert_eq!(
+            rescheduled.schedule_generation,
+            before.schedule_generation + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn list_enabled_due_skips_distant_and_completed_once_tasks() {
+        let p = pool().await;
+        seed_ws(&p, "ws1").await;
+        let repo = ScheduledTasksRepo::new(p.clone());
+
+        let due_task = repo.create(new_task("ws1", "due")).await.unwrap();
+        repo.set_runtime(&due_task.id, None, "ok", Some("2026-06-01T10:00:00+00:00"))
+            .await
+            .unwrap();
+
+        let future_task = repo.create(new_task("ws1", "future")).await.unwrap();
+        repo.set_runtime(
+            &future_task.id,
+            None,
+            "ok",
+            Some("2026-06-01T12:00:00+00:00"),
+        )
+        .await
+        .unwrap();
+
+        let unindexed = repo.create(new_task("ws1", "unindexed")).await.unwrap();
+
+        let mut once_nt = new_task("ws1", "done-once");
+        once_nt.schedule = serde_json::json!({
+            "cadence": "once",
+            "run_at": "2026-05-01T10:00:00Z"
+        });
+        let done_once = repo.create(once_nt).await.unwrap();
+        repo.set_runtime(&done_once.id, Some("2026-05-01T10:00:05+00:00"), "ok", None)
+            .await
+            .unwrap();
+
+        let due = repo.list_enabled_due("2026-06-01T10:05:00Z").await.unwrap();
+        let ids: Vec<&str> = due.iter().map(|t| t.id.as_str()).collect();
+        assert!(ids.contains(&due_task.id.as_str()));
+        assert!(ids.contains(&unindexed.id.as_str()));
+        assert!(!ids.contains(&future_task.id.as_str()));
+        assert!(!ids.contains(&done_once.id.as_str()));
+
+        let next = repo
+            .min_enabled_next_run_at("2026-06-01T10:05:00Z")
+            .await
+            .unwrap();
+        assert_eq!(next.as_deref(), Some("2026-06-01T12:00:00+00:00"));
     }
 }

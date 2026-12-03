@@ -112,9 +112,22 @@
 
   // Deduped: split() clones the focused id into the new pane, so a raw pane
   // list can carry the same session twice — the broadcast would hit it twice.
-  // Terminals only: a thread pane has no PTY to type into.
+  // Terminals only, and scoped strictly to actually visible panes (zoomed pane
+  // or active phone pane never broadcasts to hidden panes).
+  const maxLeaf = $derived(
+    ws.maximizedId && layout.leaves.length > 1
+      ? (layout.leaves.find((l) => l.ref.id === ws.maximizedId) ?? null)
+      : null,
+  );
+  const phoneLeaf = $derived(
+    viewport.isPhone && layout.leaves.length > 1
+      ? (layout.leaves[layout.focusedIndex] ?? layout.leaves[0] ?? null)
+      : null,
+  );
+  const visibleLeaf = $derived(maxLeaf ?? phoneLeaf);
+  const visiblePaneIds = $derived(visibleLeaf ? [visibleLeaf.ref.id] : ws.panes);
   const broadcastTargets = $derived(
-    [...new Set(ws.panes.filter((id) => id !== DB_PANE_ID && !ws.threadPanes.includes(id)))],
+    [...new Set(visiblePaneIds.filter((id) => id !== DB_PANE_ID && !ws.threadPanes.includes(id)))],
   );
 
   // The target sessions determine the workspace, including scratch. Never
@@ -122,27 +135,49 @@
   const targetWorkspace = $derived(broadcastScope(broadcastTargets, ws.sessions));
   const broadcastable = $derived(targetWorkspace !== null);
 
-  // Auto-disable broadcast mode when panes collapse to 1 or 0, or when the
-  // targets stop being broadcastable (panes from different workspaces).
+  let failedTargets = $state<string[]>([]);
+  let failedDraft = $state<string | null>(null);
+  const retryMissedTargets = $derived(
+    failedTargets.length > 0 && failedDraft !== null && broadcastText.trim() === failedDraft
+      ? failedTargets.filter((id) => broadcastTargets.includes(id))
+      : [],
+  );
+
+  // Auto-disable broadcast mode when visible panes collapse to 1 or 0, or when
+  // the targets stop being broadcastable (panes from different workspaces).
   $effect(() => {
-    if (ws.panes.length < 2 || !broadcastable) broadcastMode = false;
+    if (broadcastTargets.length < 2 || !broadcastable) {
+      broadcastMode = false;
+      failedTargets = [];
+      failedDraft = null;
+    }
   });
 
-  async function sendBroadcast(): Promise<void> {
+  async function sendBroadcast(retryIds?: string[]): Promise<void> {
     const text = broadcastText.trim();
-    if (!text || broadcastBusy || !targetWorkspace) return;
+    const missedRetry = retryIds ?? (retryMissedTargets.length > 0 ? retryMissedTargets : undefined);
+    const targets = missedRetry?.length
+      ? missedRetry.filter((id) => broadcastTargets.includes(id))
+      : [...broadcastTargets];
+    if (!text || broadcastBusy || !targetWorkspace || targets.length === 0) return;
     const scope = targetWorkspace;
     broadcastBusy = true;
     try {
       const resp = await api.post<BroadcastResp>(
         `/workspaces/${scope}/broadcast`,
-        { text, session_ids: broadcastTargets },
+        { text, session_ids: targets },
       );
-      if (targetWorkspace === scope && broadcastText.trim() === text) broadcastText = '';
+      const delivered = new Set(resp.session_ids);
+      const missed = targets.filter((id) => !delivered.has(id));
       const n = resp.session_ids.length;
-      if (n < broadcastTargets.length) {
-        toasts.warn('Broadcast partially delivered', `Delivered to ${n} of ${broadcastTargets.length} visible sessions.`);
+      if (missed.length > 0) {
+        failedTargets = missed;
+        failedDraft = text;
+        toasts.warn('Broadcast partially delivered', `Delivered to ${n} of ${targets.length} sessions. Draft kept so you can retry the remaining ${plural(missed.length, 'session')}.`);
       } else {
+        failedTargets = [];
+        failedDraft = null;
+        if (targetWorkspace === scope && broadcastText.trim() === text) broadcastText = '';
         toasts.info('Broadcast sent', `Delivered to ${plural(n, 'session')}.`);
       }
     } catch (e) {
@@ -168,7 +203,7 @@
   const mountedKeys = $derived(paneMounts.mounted);
 
   function onBroadcastKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       void sendBroadcast();
     }
@@ -176,14 +211,11 @@
       e.preventDefault();
       broadcastMode = false;
       broadcastText = '';
+      failedTargets = [];
+      failedDraft = null;
       broadcastToggleBtn?.focus();
     }
   }
-  const maxLeaf = $derived(
-    ws.maximizedId && layout.leaves.length > 1
-      ? (layout.leaves.find((l) => l.ref.id === ws.maximizedId) ?? null)
-      : null,
-  );
 </script>
 
 <div class="splits" class:has-broadcast={broadcastMode}>
@@ -208,6 +240,7 @@
           class="broadcast-input"
           aria-label="Broadcast message"
           bind:value={broadcastText}
+          oninput={() => { if (failedTargets.length) { failedTargets = []; failedDraft = null; } }}
           placeholder="Send to all visible sessions — Enter to send"
           disabled={broadcastBusy}
           use:focusOnMount
@@ -218,7 +251,7 @@
           class="btn small primary"
           disabled={broadcastBusy || broadcastText.trim() === ''}
           onclick={() => void sendBroadcast()}
-        >{broadcastBusy ? 'Sending…' : `Send to ${broadcastTargets.length}`}</button>
+        >{broadcastBusy ? 'Sending…' : retryMissedTargets.length > 0 ? `Resend to ${retryMissedTargets.length} missed` : `Send to ${broadcastTargets.length}`}</button>
       {:else}
         <span class="bar-grow"></span>
         <button
@@ -236,8 +269,7 @@
       <!-- On a phone (≤640px), multi-pane splits persisted from desktop would
            crush terminals to ~175px wide: focus the active leaf full-width
            without destroying the saved desktop layout (TabBar switches tabs). -->
-      {@const phoneLeaf = viewport.isPhone && layout.leaves.length > 1 ? (layout.leaves[layout.focusedIndex] ?? layout.leaves[0]) : null}
-      <SplitNode node={maxLeaf ?? phoneLeaf ?? layout.tree} {mountedKeys} />
+      <SplitNode node={visibleLeaf ?? layout.tree} {mountedKeys} />
     {/if}
   </div>
 </div>

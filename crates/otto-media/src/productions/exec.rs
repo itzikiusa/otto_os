@@ -166,16 +166,35 @@ impl MediaService {
                     || !matches!(i.status.as_str(), "waiting" | "working")
             });
         // A piece with no picture of its own shows its model's thumbnail,
-        // once one was rendered.
+        // once one was rendered. Batch-fetch all referenced artifacts in one
+        // query instead of issuing one SQLite round-trip per item.
         let design = self.design_service();
-        for it in p.plan.items.iter_mut().filter(|i| !i.has_preview) {
-            let Some(aid) = it.result.as_ref().and_then(|r| r.artifact_id.as_deref()) else {
-                continue;
-            };
-            if let Ok(a) = design.store().require_artifact(aid).await {
-                it.has_preview =
-                    a.thumb_blob.is_some() || self.imported_picture(&a, it).await.is_some();
-                it.preview_rev = it.preview_rev.max(it.has_preview as i64);
+        let need_aids: Vec<String> = p
+            .plan
+            .items
+            .iter()
+            .filter(|i| !i.has_preview)
+            .filter_map(|i| i.result.as_ref().and_then(|r| r.artifact_id.as_deref()))
+            .map(str::to_string)
+            .collect();
+        if !need_aids.is_empty() {
+            let fetched: HashMap<String, _> = design
+                .store()
+                .artifacts_by_ids(&need_aids)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| (a.id.clone(), a))
+                .collect();
+            for it in p.plan.items.iter_mut().filter(|i| !i.has_preview) {
+                let Some(aid) = it.result.as_ref().and_then(|r| r.artifact_id.as_deref()) else {
+                    continue;
+                };
+                if let Some(a) = fetched.get(aid) {
+                    it.has_preview =
+                        a.thumb_blob.is_some() || self.imported_picture(a, it).await.is_some();
+                    it.preview_rev = it.preview_rev.max(it.has_preview as i64);
+                }
             }
         }
         Ok(p.public())
@@ -189,12 +208,17 @@ impl MediaService {
         limit: i64,
     ) -> Result<Vec<super::ProductionSummary>> {
         let ids: Vec<Id> = workspaces.iter().map(|w| w.id.clone()).collect();
+        let ws_names: HashMap<&str, &str> = workspaces
+            .iter()
+            .map(|w| (w.id.as_str(), w.name.as_str()))
+            .collect();
         let mut list = self.store().list_productions(&ids, limit).await?;
         for p in &mut list {
             let ahead = self.queue_ahead(&p.id) as i64;
             p.queue_position = (p.status == "running" && ahead > 0).then_some(ahead);
-            let ws = workspaces.iter().find(|w| w.id == p.workspace_id);
-            p.workspace_name = ws.map(|w| w.name.clone());
+            p.workspace_name = ws_names
+                .get(p.workspace_id.as_str())
+                .map(|s| (*s).to_string());
         }
         let titles: HashMap<Id, String> = list
             .iter()
@@ -215,8 +239,6 @@ impl MediaService {
         workspaces: &[otto_core::domain::Workspace],
     ) -> Result<Creations> {
         const SHELF: usize = 60;
-        let mut productions = self.list_productions(workspaces, 1_000).await?;
-        let inside: HashSet<&Id> = productions.iter().flat_map(|p| &p.pieces).collect();
         let ids: Vec<Id> = workspaces.iter().map(|w| w.id.clone()).collect();
         let filter = otto_design::store::ArtifactFilter {
             workspaces: Some(ids.clone()),
@@ -225,24 +247,36 @@ impl MediaService {
             limit: 200,
             ..Default::default()
         };
-        let models = self
-            .design_service()
-            .store()
-            .list_artifacts(&filter)
-            .await?;
-        let models = models.into_iter().filter(|a| !inside.contains(&a.id));
-        let mut clips = Vec::new();
-        for id in &ids {
-            clips.extend(
-                self.store()
-                    .list_tts_clips(id, None, None, None, 200)
-                    .await?,
-            );
-        }
+        let design = self.design_service();
+        let clips_fut = async {
+            let mut set = tokio::task::JoinSet::new();
+            for id in &ids {
+                let store = self.store().clone();
+                let ws_id = id.clone();
+                set.spawn(async move { store.list_tts_clips(&ws_id, None, None, None, 200).await });
+            }
+            let mut all = Vec::new();
+            while let Some(res) = set.join_next().await {
+                let batch =
+                    res.map_err(|e| Error::Internal(format!("list clips task failed: {e}")))??;
+                all.extend(batch);
+            }
+            Ok::<_, Error>(all)
+        };
+        let (mut productions, models, mut clips) = tokio::try_join!(
+            self.list_productions(workspaces, 1_000),
+            design.store().list_artifacts(&filter),
+            clips_fut,
+        )?;
+        let inside: HashSet<&Id> = productions.iter().flat_map(|p| &p.pieces).collect();
+        let models = models
+            .into_iter()
+            .filter(|a| !inside.contains(&a.id))
+            .take(SHELF)
+            .collect();
         clips.retain(|c| !inside.contains(&c.id));
         clips.sort_by_key(|c| std::cmp::Reverse(c.created_at));
         clips.truncate(SHELF);
-        let models = models.take(SHELF).collect();
         productions.truncate(SHELF);
         Ok(Creations {
             productions,

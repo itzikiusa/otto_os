@@ -191,6 +191,8 @@ function loadPages(active: boolean) {
     '../lib/staleChunk': { reloadForStaleChunk: () => false },
     'svelte/reactivity': { SvelteMap: Map },
     '../lib/stores/auth.svelte': { auth: { phase: 'loading', me: null, capabilitiesError: null, can: () => true } },
+    '../lib/stores/ui.svelte': { ui: { rightOpenNow: false } },
+    '../lib/toast.svelte': { toasts: { push() {} } },
     '../lib/sidebar': { routeAllowed },
     '../lib/routeKeys': routeKeys,
     '../lib/lightMode.svelte': {

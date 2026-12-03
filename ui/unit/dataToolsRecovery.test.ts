@@ -106,7 +106,7 @@ test('schema history fetches two selected bodies, caches revisits and aborts sup
   const context=componentFunctions('../src/modules/brokers/SchemaVersionsPanel.svelte', ['loadVersions','cancelLoads','selectVersion'], {
     AbortController,generation:0,listController:null,detailControllers:{A:null,B:null},cache,
     loading:false,loadError:null,detailErrors:{A:null,B:null},versions:[],diffA:null,diffB:null,
-    selectedA:null,selectedB:null,showDiff:false,compatResult:null,
+    selectedA:null,selectedB:null,showDiff:false,compatResult:null,compatSeq:0,checkedSchema:null,compatLoading:false,
     versionBase:()=>'/versions',loadErrorText:(e:Error)=>e.message,
     api:{get:async(url:string,signal:AbortSignal)=>{
       gets.push(url);

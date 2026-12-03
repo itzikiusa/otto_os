@@ -295,23 +295,24 @@ impl ApiClientRepo {
         name: Option<&str>,
         parent_id: Option<Option<&str>>,
     ) -> Result<ApiCollection> {
-        // One statement (data-integrity-2-03): a rename + reparent lands
-        // together or not at all. `parent_id` is tri-state (absent / null /
-        // id), so it is a CASE on a "present" flag rather than a COALESCE.
-        sqlx::query(
+        // One statement (data-integrity-2-03) with RETURNING *: avoids a
+        // redundant second SELECT round-trip. `parent_id` is tri-state
+        // (absent / null / id), so it is a CASE on a "present" flag.
+        let r = sqlx::query(
             "UPDATE api_collections SET
                 name = COALESCE(?, name),
                 parent_id = CASE WHEN ? THEN ? ELSE parent_id END
-             WHERE id = ?",
+             WHERE id = ?
+             RETURNING *",
         )
         .bind(name)
         .bind(parent_id.is_some())
         .bind(parent_id.flatten())
         .bind(id)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(dberr("update api collection"))?;
-        self.get_collection(id).await
+        row_to_collection(&r)
     }
 
     pub async fn delete_collection(&self, id: &Id) -> Result<()> {
@@ -486,12 +487,13 @@ impl ApiClientRepo {
     /// builds the new state from the existing row + the patch body).
     pub async fn update_request(&self, id: &Id, q: NewApiRequest) -> Result<ApiRequest> {
         let now = fmt(Utc::now());
-        sqlx::query(
+        let r = sqlx::query(
             "UPDATE api_requests SET
                 collection_id = ?, name = ?, method = ?, url = ?, headers_json = ?,
                 query_json = ?, body_mode = ?, body = ?, auth_json = ?, ssh_connection_id = ?,
                 extras_json = ?, updated_at = ?
-             WHERE id = ?",
+             WHERE id = ?
+             RETURNING *",
         )
         .bind(&q.collection_id)
         .bind(&q.name)
@@ -506,10 +508,10 @@ impl ApiClientRepo {
         .bind(q.extras.as_ref().map(|v| v.to_string()))
         .bind(&now)
         .bind(id)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(dberr("update api request"))?;
-        self.get_request(id).await
+        row_to_request(&r)
     }
 
     pub async fn delete_request(&self, id: &Id) -> Result<()> {
@@ -591,24 +593,24 @@ impl ApiClientRepo {
         variables: Option<&serde_json::Value>,
         secret_keys: Option<&[String]>,
     ) -> Result<ApiEnvironment> {
-        // One statement (data-integrity-2-03): a new variable and its secret
-        // marker commit together, so a failed write can't leave a stored
-        // value that isn't flagged secret.
-        sqlx::query(
+        // One statement (data-integrity-2-03) with RETURNING *: a new variable
+        // and its secret marker commit together without a redundant SELECT.
+        let r = sqlx::query(
             "UPDATE api_environments SET
                 name = COALESCE(?, name),
                 variables_json = COALESCE(?, variables_json),
                 secret_keys_json = COALESCE(?, secret_keys_json)
-             WHERE id = ?",
+             WHERE id = ?
+             RETURNING *",
         )
         .bind(name)
         .bind(variables.map(|v| v.to_string()))
         .bind(secret_keys.map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into())))
         .bind(id)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(dberr("update api environment"))?;
-        self.get_environment(id).await
+        row_to_environment(&r)
     }
 
     pub async fn delete_environment(&self, id: &Id) -> Result<()> {
@@ -701,24 +703,25 @@ impl ApiClientRepo {
         steps: Option<&serde_json::Value>,
     ) -> Result<ApiAutomation> {
         let now = fmt(Utc::now());
-        // One statement (data-integrity-2-03); `updated_at` moves only when
-        // something was actually patched, as before.
-        sqlx::query(
+        // One statement (data-integrity-2-03) with RETURNING *; `updated_at`
+        // moves only when something was actually patched, as before.
+        let r = sqlx::query(
             "UPDATE api_automations SET
                 name = COALESCE(?, name),
                 steps_json = COALESCE(?, steps_json),
                 updated_at = CASE WHEN ? THEN ? ELSE updated_at END
-             WHERE id = ?",
+             WHERE id = ?
+             RETURNING *",
         )
         .bind(name)
         .bind(steps.map(|v| v.to_string()))
         .bind(name.is_some() || steps.is_some())
         .bind(&now)
         .bind(id)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(dberr("update api automation"))?;
-        self.get_automation(id).await
+        row_to_automation(&r)
     }
 
     pub async fn delete_automation(&self, id: &Id) -> Result<()> {
@@ -962,18 +965,35 @@ impl ApiClientRepo {
                     .rows_affected();
         }
         if max_rows > 0 {
-            deleted += sqlx::query(
-                "DELETE FROM api_history WHERE workspace_id = ? AND id IN (
-                    SELECT id FROM api_history WHERE workspace_id = ?
-                    ORDER BY executed_at DESC, id DESC LIMIT -1 OFFSET ?)",
+            // Find the (executed_at, id) boundary of the oldest kept row and
+            // delete strictly older rows in one indexed range scan instead of
+            // materializing `IN (SELECT id ... LIMIT -1 OFFSET ?)`.
+            let boundary: Option<(String, String)> = sqlx::query_as(
+                "SELECT executed_at, id FROM api_history
+                  WHERE workspace_id = ?
+                  ORDER BY executed_at DESC, id DESC
+                  LIMIT 1 OFFSET ?",
             )
             .bind(ws)
-            .bind(ws)
-            .bind(max_rows)
-            .execute(&self.pool)
+            .bind(max_rows - 1)
+            .fetch_optional(&self.pool)
             .await
-            .map_err(dberr("prune api history"))?
-            .rows_affected();
+            .map_err(dberr("prune api history boundary"))?;
+            if let Some((cut_ts, cut_id)) = boundary {
+                deleted += sqlx::query(
+                    "DELETE FROM api_history
+                      WHERE workspace_id = ?
+                        AND (executed_at < ? OR (executed_at = ? AND id < ?))",
+                )
+                .bind(ws)
+                .bind(&cut_ts)
+                .bind(&cut_ts)
+                .bind(&cut_id)
+                .execute(&self.pool)
+                .await
+                .map_err(dberr("prune api history"))?
+                .rows_affected();
+            }
         }
         Ok(deleted)
     }

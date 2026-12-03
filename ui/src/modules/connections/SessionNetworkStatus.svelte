@@ -104,7 +104,14 @@
     {#if error}<p class="error">{error}</p>{/if}
     <button type="button" class="btn small" onclick={() => refresh++}>Refresh network status</button>
     {#if editable && onchange}
-      <NetworkProfilePicker {workspaceId} value={selectedProfileId} onchange={(id) => void choose(id)} editable={manageEditable} disabled={busy} />
+      <NetworkProfilePicker
+        {workspaceId}
+        value={selectedProfileId}
+        onchange={(id) => void choose(id)}
+        onprofilesaved={(p) => { if (p.id === selectedProfileId) refresh++; }}
+        editable={manageEditable}
+        disabled={busy}
+      />
       <p>Profile changes apply on the next restart.</p>
     {/if}
   </div>

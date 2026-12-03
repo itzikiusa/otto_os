@@ -168,19 +168,23 @@ pub async fn transcribe(config: &EngineConfig, wav: &[u8]) -> Result<Vec<SpeechS
     }
     parse_segments(&bytes, duration)
 }
-pub async fn capabilities(config: &EngineConfig) -> Result<serde_json::Value> {
-    let error = config_valid(config).err().map(|e| e.to_string());
-    let executable = tokio::fs::metadata(&config.whisper_executable).await.ok();
-    let model = tokio::fs::metadata(&config.whisper_model).await.ok();
-    #[cfg(unix)]
-    let executable_ready = {
-        use std::os::unix::fs::PermissionsExt;
-        executable.is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
-    #[cfg(not(unix))]
-    let executable_ready = executable.is_some_and(|m| m.is_file());
-    let model_ready = model.is_some_and(|m| m.is_file() && m.len() > 1_000_000);
-    let dir = tempfile::tempdir().map_err(|e| Error::Internal(e.to_string()))?;
+const CODEX_READY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn probe_codex_ready() -> Result<bool> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, bool)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((at, ready)) = *g {
+            if at.elapsed() < CODEX_READY_CACHE_TTL {
+                return Ok(ready);
+            }
+        }
+    }
+    let dir = tokio::task::spawn_blocking(tempfile::tempdir)
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))?
+        .map_err(|e| Error::Internal(e.to_string()))?;
     let codex = process::run_capture(
         "codex",
         &["login".into(), "status".into()],
@@ -189,10 +193,34 @@ pub async fn capabilities(config: &EngineConfig) -> Result<serde_json::Value> {
         std::time::Duration::from_secs(5),
     )
     .await;
-    let codex_ready = codex.is_ok_and(|(out, err)| {
+    let ready = codex.is_ok_and(|(out, err)| {
         String::from_utf8_lossy(&out).contains("ChatGPT")
             || String::from_utf8_lossy(&err).contains("ChatGPT")
     });
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((std::time::Instant::now(), ready));
+    }
+    Ok(ready)
+}
+
+pub async fn capabilities(config: &EngineConfig) -> Result<serde_json::Value> {
+    let error = config_valid(config).err().map(|e| e.to_string());
+    let (executable, model, codex_ready) = tokio::join!(
+        tokio::fs::metadata(&config.whisper_executable),
+        tokio::fs::metadata(&config.whisper_model),
+        probe_codex_ready(),
+    );
+    let executable = executable.ok();
+    let model = model.ok();
+    let codex_ready = codex_ready?;
+    #[cfg(unix)]
+    let executable_ready = {
+        use std::os::unix::fs::PermissionsExt;
+        executable.is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    #[cfg(not(unix))]
+    let executable_ready = executable.is_some_and(|m| m.is_file());
+    let model_ready = model.is_some_and(|m| m.is_file() && m.len() > 1_000_000);
     Ok(
         serde_json::json!({"speech_ready":error.is_none() && executable_ready && model_ready,
         "executable_ready":executable_ready,"model_ready":model_ready,"configuration_error":error,

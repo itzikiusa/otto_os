@@ -57,19 +57,26 @@ pub fn destination_kind(dest: &Value) -> &str {
 /// stored value with [`report_hash_matches`], never with `==`, so the upgrade
 /// itself doesn't re-deliver every unchanged report once.
 pub fn report_hash(report: &str) -> String {
-    format!("{REPORT_HASH_V1}{}", sha256_16(&normalize_report(report)))
+    format!("{REPORT_HASH_V1}{}", sha256_16_normalized(report))
 }
 
 /// The current [`report_hash`] version prefix.
 const REPORT_HASH_V1: &str = "s1:";
 
-fn normalize_report(report: &str) -> String {
-    report.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn sha256_16(normalized: &str) -> String {
+/// Stream whitespace-delimited tokens directly into SHA-256 without building a
+/// normalized intermediate `String` or `Vec<&str>`.
+fn sha256_16_normalized(report: &str) -> String {
     use sha2::{Digest, Sha256};
-    hex::encode(&Sha256::digest(normalized.as_bytes())[..8])
+    let mut hasher = Sha256::new();
+    let mut first = true;
+    for tok in report.split_whitespace() {
+        if !first {
+            hasher.update(b" ");
+        }
+        first = false;
+        hasher.update(tok.as_bytes());
+    }
+    hex::encode(&hasher.finalize()[..8])
 }
 
 /// Does a STORED notify-on-change hash (`last_ok_report_hash`) describe the
@@ -79,14 +86,21 @@ fn sha256_16(normalized: &str) -> String {
 /// that wrote it) and the brief unprefixed SHA-256 — so the first run after
 /// the upgrade still recognises an unchanged report (S3-307).
 pub fn report_hash_matches(stored: &str, report: &str) -> bool {
-    if stored.starts_with(REPORT_HASH_V1) {
-        return stored == report_hash(report);
+    let digest = sha256_16_normalized(report);
+    if let Some(rest) = stored.strip_prefix(REPORT_HASH_V1) {
+        return rest == digest;
     }
-    let normalized = normalize_report(report);
-    if stored == sha256_16(&normalized) {
+    if stored == digest {
         return true;
     }
     use std::hash::{Hash, Hasher};
+    let mut normalized = String::with_capacity(report.len());
+    for (i, tok) in report.split_whitespace().enumerate() {
+        if i > 0 {
+            normalized.push(' ');
+        }
+        normalized.push_str(tok);
+    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     normalized.hash(&mut h);
     stored == format!("{:016x}", h.finish())

@@ -41,16 +41,19 @@
     await phoneDevice.ensure();
     if (phoneDevice.isPairedPhone) {
       loading = false;
+      devicesLoading = false;
       return;
     }
-    try {
-      status = await phoneApi.status();
-    } catch (e) {
-      loadError = loadErrorText(e);
-    } finally {
-      loading = false;
-    }
-    void loadDevices();
+    const statusTask = (async () => {
+      try {
+        status = await phoneApi.status();
+      } catch (e) {
+        loadError = loadErrorText(e);
+      } finally {
+        loading = false;
+      }
+    })();
+    await Promise.all([statusTask, loadDevices()]);
   }
 
   async function loadDevices(): Promise<void> {

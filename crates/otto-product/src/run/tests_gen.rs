@@ -172,13 +172,19 @@ pub async fn run_generate_tests(
             };
 
             // 9. Insert each test case
+            #[derive(serde::Serialize)]
+            struct StepsPayload<'a> {
+                preconditions: &'a [String],
+                steps: &'a [String],
+                expected: &'a str,
+            }
             let tc_count = parsed.testcases.len();
             for (i, tc) in parsed.testcases.into_iter().enumerate() {
-                let steps_json = serde_json::to_string(&serde_json::json!({
-                    "preconditions": tc.preconditions,
-                    "steps": tc.steps,
-                    "expected": tc.expected,
-                }))
+                let steps_json = serde_json::to_string(&StepsPayload {
+                    preconditions: &tc.preconditions,
+                    steps: &tc.steps,
+                    expected: &tc.expected,
+                })
                 .unwrap_or_else(|_| "{}".into());
 
                 if let Err(e) = ctx
@@ -198,34 +204,28 @@ pub async fn run_generate_tests(
                 }
             }
 
-            // 10. Update story stage
-            if let Err(e) = ctx
-                .product_repo()
-                .update_story(
+            // 10 & 11. Update story stage + record event concurrently.
+            let (stage_res, event_res) = tokio::join!(
+                ctx.product_repo().update_story(
                     &story_id,
                     otto_state::StoryPatch {
                         stage: Some("tests_drafted".into()),
                         ..Default::default()
                     },
-                )
-                .await
-            {
-                warn!("product_run(generate_tests): update_story stage: {e}");
-            }
-
-            // 11. Add event
-            if let Err(e) = ctx
-                .product_repo()
-                .add_event(otto_state::NewEvent {
+                ),
+                ctx.product_repo().add_event(otto_state::NewEvent {
                     story_id: story_id.clone(),
                     section: "tests".into(),
                     kind: "tests_drafted".into(),
                     summary: format!("test cases generated: {tc_count} case(s) drafted"),
                     actor_id: None,
                     meta_json: None,
-                })
-                .await
-            {
+                }),
+            );
+            if let Err(e) = stage_res {
+                warn!("product_run(generate_tests): update_story stage: {e}");
+            }
+            if let Err(e) = event_res {
                 warn!("product_run(generate_tests): add_event: {e}");
             }
             let _ = ctx.events().send(otto_core::event::Event::ProductChanged {

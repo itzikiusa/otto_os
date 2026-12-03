@@ -1594,18 +1594,21 @@ impl Store {
         Ok(rows.into_iter().collect())
     }
 
-    /// Is `sha` still referenced by any version or thumbnail?
+    /// Is `sha` still referenced by any version, thumbnail, or publish poster?
+    /// Uses `EXISTS(...)` so SQLite short-circuits on the first matching row
+    /// instead of running three full `COUNT(*)` scans.
     pub async fn blob_in_use(&self, sha: &str) -> Result<bool> {
-        let n: i64 = sqlx::query_scalar(
-            "SELECT (SELECT COUNT(*) FROM design_versions WHERE blob_sha256 = ?1)
-                  + (SELECT COUNT(*) FROM design_artifacts WHERE thumb_blob = ?1)
-                  + (SELECT COUNT(*) FROM design_publishes p, json_each(p.pinned_set_json) pin WHERE json_extract(pin.value, '$.poster_blob') = ?1)",
+        let in_use: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM design_versions WHERE blob_sha256 = ?1)
+                 OR EXISTS(SELECT 1 FROM design_artifacts WHERE thumb_blob = ?1)
+                 OR EXISTS(SELECT 1 FROM design_publishes p, json_each(p.pinned_set_json) pin
+                           WHERE json_extract(pin.value, '$.poster_blob') = ?1)",
         )
         .bind(sha)
         .fetch_one(&self.pool)
         .await
         .map_err(dberr("design.blob.in_use"))?;
-        Ok(n > 0)
+        Ok(in_use != 0)
     }
 
     // -- links ----------------------------------------------------------------

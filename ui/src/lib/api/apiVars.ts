@@ -44,18 +44,26 @@ export function varNames(...texts: (string | undefined | null)[]): string[] {
   return [...seen];
 }
 
-/** Resolve one variable the way the daemon does at send time:
- *  built-ins → session variables → the environment → left as-is. */
-export function resolveVar(name: string, runtime: Record<string, string>, env: VarEnv | null): VarResolution {
-  if (name in DYNAMIC_VARS) return { name, kind: 'dynamic', detail: `Generated when sent: ${DYNAMIC_VARS[name]}` };
+/** Resolve one variable in exact daemon send-time precedence:
+ *  session (runtime) → environment (plain/secret) → built-in dynamics → missing.
+ *  Matches `crates/otto-apiclient/src/engine/vars.rs` ("USER/ENV variables win
+ *  over the built-in dynamics"). */
+export function resolveVarForSend(name: string, runtime: Record<string, string>, env: VarEnv | null): VarResolution {
   if (name in runtime) return { name, kind: 'session', value: runtime[name], detail: 'Session variable (set by hand or by a script; overrides the environment)' };
   if (env && name in env.variables) return { name, kind: 'env', value: env.variables[name], detail: `From the “${env.name}” environment` };
   if (env && env.secret_keys.includes(name)) return { name, kind: 'secret', detail: `Secret in “${env.name}”, stored in the macOS Keychain and filled in only when sent` };
+  if (name in DYNAMIC_VARS) return { name, kind: 'dynamic', detail: `Generated when sent: ${DYNAMIC_VARS[name]}` };
   return {
     name,
     kind: 'missing',
     detail: env ? `Not set in “${env.name}”, so it is sent literally as {{${name}}}` : 'No environment is selected, so it is sent literally',
   };
+}
+
+/** Legacy resolver kept for backwards-compatible callers; prefer {@link resolveVarForSend}. */
+export function resolveVar(name: string, runtime: Record<string, string>, env: VarEnv | null): VarResolution {
+  if (name in DYNAMIC_VARS) return { name, kind: 'dynamic', detail: `Generated when sent: ${DYNAMIC_VARS[name]}` };
+  return resolveVarForSend(name, runtime, env);
 }
 
 /** Split `s` into plain / `{{var}}` segments for the URL highlight layer. */
@@ -186,7 +194,7 @@ export function fillKnownVars(s: string, runtime: Record<string, string>, env: V
   let cur = s;
   for (let pass = 0; pass < 3 && cur.includes('{{'); pass++) {
     const next = cur.replace(VAR_RE, (whole, name: string) => {
-      const r = resolveVar(name, runtime, env);
+      const r = resolveVarForSend(name, runtime, env);
       return r.value !== undefined ? r.value : whole;
     });
     if (next === cur) break;

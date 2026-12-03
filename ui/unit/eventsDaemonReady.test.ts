@@ -1,0 +1,246 @@
+// Instant recovery on daemon restart:
+// 1. `otto:daemon-ready` immediately cancels backoff and reconnects `/ws/events`
+//    when offline (no-op when already connected or stopped).
+// 2. Reconnect `onopen` dispatches `otto:daemon-ready` (so mounted terminals
+//    wake immediately without recursion) and prioritizes active interactive
+//    state first, staggering non-critical background refreshes by 350 ms.
+// 3. Initial reconnect backoff starts at 250 ms (instead of 1000 ms).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
+
+const SRC = new URL('../src/lib/', import.meta.url);
+
+const inert: any = new Proxy(function () {}, {
+  get: (_t, k) => (k === 'then' ? undefined : inert),
+  apply: () => undefined,
+});
+
+function setup() {
+  const sockets: any[] = [];
+  const log: string[] = [];
+  const lanes: string[] = [];
+  const listeners = new Map<string, ((ev: any) => void)[]>();
+  const dispatched: string[] = [];
+  let seq = 0;
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  const setT = (fn: () => void, ms = 0) => {
+    const id = ++seq;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  const clearT = (id: number) => {
+    timers.delete(id);
+  };
+  const flushTimer = (predicate: (ms: number) => boolean) => {
+    for (const [id, t] of [...timers]) {
+      if (predicate(t.ms)) {
+        timers.delete(id);
+        t.fn();
+      }
+    }
+  };
+  class FakeEvent {
+    type: string;
+    constructor(type: string) {
+      this.type = type;
+    }
+  }
+  const target = {
+    addEventListener: (t: string, fn: (ev: any) => void) => listeners.set(t, [...(listeners.get(t) ?? []), fn]),
+    dispatchEvent: (ev: { type: string }) => {
+      dispatched.push(ev.type);
+      for (const fn of listeners.get(ev.type) ?? []) fn(ev);
+      return true;
+    },
+  };
+  const require = (p: string): unknown => {
+    if (p === './api/client') {
+      return {
+        getToken: () => 'tok',
+        wsConnect: () => {
+          const s: any = {
+            sent: [],
+            readyState: 1,
+            send: (f: string) => s.sent.push(f),
+            close: () => {
+              s.readyState = 3;
+              s.closed = true;
+            },
+          };
+          sockets.push(s);
+          return s;
+        },
+        resumeAltLoopback() {},
+        suspendAltLoopback() {},
+        api: { bg: { post: async () => {} } },
+      };
+    }
+    if (p === './api/lane') {
+      return {
+        inLane: (lane: string, fn: () => void) => {
+          lanes.push(lane);
+          fn();
+        },
+      };
+    }
+    if (p === './stores/notifications.svelte') {
+      return { notifications: { resetForIdentity() {}, load: async () => void log.push('notifications.load') } };
+    }
+    if (p === './stores/activity.svelte') {
+      return {
+        activity: {
+          reset() {},
+          resync: async () => void log.push('activity.resync'),
+          loadSummary: async (id: string) => void log.push(`activity.summary:${id}`),
+        },
+      };
+    }
+    if (p === './stores/transcript.svelte') {
+      return { transcript: { resyncVisible: () => void log.push('transcript.resyncVisible') } };
+    }
+    if (p === './stores/workspace.svelte') {
+      return {
+        ws: {
+          currentId: 'w1',
+          activeSessionId: null,
+          otherWsSessions: [],
+          statusMap: {},
+          refreshSessions: async () => void log.push('ws.refreshSessions'),
+          refreshActiveWorkflowRuns: async () => void log.push('ws.refreshActiveWorkflowRuns'),
+          refreshOtherSessions: async () => void log.push('ws.refreshOtherSessions'),
+        },
+      };
+    }
+    if (p === './events/routes') {
+      return new Proxy(
+        {
+          personalAgentsStore: { peek: () => null },
+          resyncAutomation: (id: string | null) => void log.push(`automation:${id}`),
+        },
+        { get: (t: any, k) => (k in t ? t[k] : inert) },
+      );
+    }
+    if (p === './live') {
+      return {
+        appLive: {
+          setConnected() {},
+          dispatch() {},
+          resync: () => void log.push('liveEvents.resync'),
+        },
+      };
+    }
+    if (p === './uiCommands') {
+      return new Proxy({ handleUiFrame: () => false, helloFrame: () => ({}), presenceFrame: () => ({}) }, {
+        get: (t: any, k) => (k in t ? t[k] : () => {}),
+      });
+    }
+    return inert;
+  };
+  const out = ts.transpileModule(readFileSync(new URL('events.svelte.ts', SRC), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const exports: Record<string, any> = {};
+  const $state = Object.assign((v: unknown) => v, { raw: (v: unknown) => v, snapshot: (v: unknown) => v });
+  runInNewContext(out, {
+    exports,
+    require,
+    $state,
+    $derived: (v: unknown) => v,
+    setTimeout: setT,
+    clearTimeout: clearT,
+    Promise,
+    JSON,
+    Object,
+    Math,
+    Date,
+    Set,
+    Map,
+    Event: FakeEvent,
+    WebSocket: { OPEN: 1, CLOSING: 2, CLOSED: 3 },
+    window: target,
+    document: target,
+    console: { error() {} },
+    String,
+  });
+  return { events: exports.events, sockets, log, lanes, timers, dispatched, flushTimer, target, FakeEvent };
+}
+
+test('events: otto:daemon-ready cancels backoff and reconnects immediately, no-op when connected or stopped', () => {
+  const h = setup();
+  h.events.start();
+  assert.equal(h.sockets.length, 1);
+  h.sockets[0].onopen();
+  assert.equal(h.events.state, 'connected');
+
+  // Already connected → otto:daemon-ready does not drop the healthy socket.
+  h.target.dispatchEvent(new h.FakeEvent('otto:daemon-ready'));
+  assert.equal(h.sockets.length, 1);
+
+  // Socket drops → schedules fast initial backoff (~250 ms ±25%).
+  h.sockets[0].onclose();
+  assert.equal(h.events.state, 'offline');
+  assert.equal(h.timers.size, 1);
+  const firstDelay = [...h.timers.values()][0].ms;
+  assert.ok(firstDelay >= 187 && firstDelay <= 313, `expected ~250 ms initial backoff, got ${firstDelay}`);
+
+  // Daemon reports ready → cancels pending timer and reconnects immediately.
+  h.target.dispatchEvent(new h.FakeEvent('otto:daemon-ready'));
+  assert.equal(h.timers.size, 0, 'pending backoff timer cancelled');
+  assert.equal(h.sockets.length, 2, 'reconnected immediately');
+
+  // Stopped client ignores otto:daemon-ready.
+  h.events.stop();
+  h.target.dispatchEvent(new h.FakeEvent('otto:daemon-ready'));
+  assert.equal(h.sockets.length, 2);
+});
+
+test('events: reconnect dispatches otto:daemon-ready and prioritizes active state before staggered 350 ms bg resync', () => {
+  const h = setup();
+  h.events.start();
+  h.sockets[0].onopen();
+  h.sockets[0].onclose();
+  h.target.dispatchEvent(new h.FakeEvent('otto:daemon-ready'));
+  h.dispatched.length = 0;
+  h.log.length = 0;
+  h.lanes.length = 0;
+
+  h.sockets[1].onopen();
+  assert.deepEqual(h.dispatched, ['otto:daemon-ready'], 'reconnected open wakes terminals once without recursing');
+  assert.equal(h.sockets.length, 2, 'no recursive reconnect from self-dispatched daemon-ready');
+  assert.deepEqual(
+    h.log,
+    ['ws.refreshSessions', 'liveEvents.resync', 'transcript.resyncVisible'],
+    'active interactive state refreshes immediately',
+  );
+  assert.ok(
+    [...h.timers.values()].some((t) => t.ms === 350),
+    'background resync staggered onto 350 ms timer',
+  );
+
+  h.flushTimer((ms) => ms === 350);
+  assert.deepEqual(h.log.slice(3), [
+    'activity.resync',
+    'activity.summary:w1',
+    'ws.refreshActiveWorkflowRuns',
+    'ws.refreshOtherSessions',
+    'notifications.load',
+    'automation:w1',
+  ]);
+  assert.deepEqual(h.lanes, ['bg', 'bg'], 'both immediate and deferred resync run in bg lane');
+});
+
+test('events: stop() cancels pending 350 ms deferred background resync', () => {
+  const h = setup();
+  h.events.start();
+  h.sockets[0].onopen();
+  h.sockets[0].onclose();
+  h.target.dispatchEvent(new h.FakeEvent('otto:daemon-ready'));
+  h.log.length = 0;
+  h.sockets[1].onopen();
+  assert.equal(h.log.length, 3);
+  h.events.stop();
+  assert.equal(h.timers.size, 0, 'deferred resync timer cleared on stop()');
+});

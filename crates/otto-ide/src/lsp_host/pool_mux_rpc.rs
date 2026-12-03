@@ -1,10 +1,13 @@
 //! JSON-RPC initialize enrichment, configuration replies, Go build-tag
 //! diagnostic rewriting, and fast-path client/server routing for [`super::Mux`].
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -144,6 +147,52 @@ fn scan_top_level_rpc(text: &str) -> Option<TopLevelRpc<'_>> {
             _ => return None,
         }
     }
+}
+
+/// Extract `"params"."textDocument"."uri"` from a JSON-RPC `didChange` notification
+/// without constructing a full `serde_json::Value` DOM. Returns `None` if escaped or
+/// malformed so callers fall back safely.
+fn scan_text_document_uri(text: &str) -> Option<&str> {
+    // Locate `"textDocument"` followed by `{ ... "uri" : "..." }`.
+    let b = text.as_bytes();
+    let needle = b"\"textDocument\"";
+    let td_pos = b.windows(needle.len()).position(|w| w == needle)?;
+    let mut i = skip_ws(b, td_pos + needle.len());
+    if b.get(i).copied() != Some(b':') {
+        return None;
+    }
+    i = skip_ws(b, i + 1);
+    if b.get(i).copied() != Some(b'{') {
+        return None;
+    }
+    i = skip_ws(b, i + 1);
+    while i < b.len() && b[i] != b'}' {
+        let key_start = i;
+        let key_end = skip_json_string(b, key_start)?;
+        let key_inner = &text[key_start + 1..key_end - 1];
+        i = skip_ws(b, key_end);
+        if b.get(i).copied() != Some(b':') {
+            return None;
+        }
+        let val_start = skip_ws(b, i + 1);
+        let val_end = skip_json_value(b, val_start)?;
+        if key_inner == "uri" {
+            if b.get(val_start).copied() == Some(b'"') && val_end >= val_start + 2 {
+                let inner = &text[val_start + 1..val_end - 1];
+                if !inner.as_bytes().contains(&b'\\') {
+                    return Some(inner);
+                }
+            }
+            return None;
+        }
+        i = skip_ws(b, val_end);
+        match b.get(i).copied() {
+            Some(b',') => i = skip_ws(b, i + 1),
+            Some(b'}') => break,
+            _ => return None,
+        }
+    }
+    None
 }
 
 #[inline]
@@ -339,56 +388,85 @@ fn detect_local_python_path(root: &str) -> Option<String> {
 
 /// Canonical homes of installed Python interpreters: system, Xcode/CLT,
 /// python.org, Homebrew, pyenv/uv/mise/asdf/rye/conda, and Otto's toolchains.
+/// Cached once in `OnceLock` so repeated `initialize` / `workspace/configuration`
+/// calls never re-canonicalize ~20 directories from disk.
 #[allow(clippy::disallowed_methods)]
-fn trusted_interpreter_bases() -> Vec<std::path::PathBuf> {
-    let mut raw: Vec<std::path::PathBuf> = [
-        "/usr/bin",
-        "/usr/lib",
-        "/usr/local",
-        "/opt/homebrew",
-        "/opt/local",
-        "/Library/Frameworks/Python.framework",
-        "/Library/Developer/CommandLineTools",
-        "/Applications/Xcode.app",
-    ]
-    .iter()
-    .map(std::path::PathBuf::from)
-    .collect();
-    if let Some(home) = otto_core::secret_paths::home_dir() {
-        for rel in [
-            ".pyenv",
-            ".local/share/uv",
-            ".local/share/mise",
-            ".asdf",
-            ".rye",
-            "miniconda3",
-            "anaconda3",
-            "miniforge3",
-            "mambaforge",
-            ".conda",
-        ] {
-            raw.push(home.join(rel));
+fn trusted_interpreter_bases() -> &'static [PathBuf] {
+    static BASES: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    BASES.get_or_init(|| {
+        let mut raw: Vec<PathBuf> = [
+            "/usr/bin",
+            "/usr/lib",
+            "/usr/local",
+            "/opt/homebrew",
+            "/opt/local",
+            "/Library/Frameworks/Python.framework",
+            "/Library/Developer/CommandLineTools",
+            "/Applications/Xcode.app",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        if let Some(home) = otto_core::secret_paths::home_dir() {
+            for rel in [
+                ".pyenv",
+                ".local/share/uv",
+                ".local/share/mise",
+                ".asdf",
+                ".rye",
+                "miniconda3",
+                "anaconda3",
+                "miniforge3",
+                "mambaforge",
+                ".conda",
+            ] {
+                raw.push(home.join(rel));
+            }
         }
-    }
-    for data in otto_core::secret_paths::otto_data_dirs() {
-        raw.push(data.join("toolchains"));
-    }
-    raw.into_iter()
-        .filter_map(|b| std::fs::canonicalize(b).ok())
-        .collect()
+        for data in otto_core::secret_paths::otto_data_dirs() {
+            raw.push(data.join("toolchains"));
+        }
+        raw.into_iter()
+            .filter_map(|b| std::fs::canonicalize(b).ok())
+            .collect()
+    })
 }
 
+type GoBuildTagCacheEntry = ((Option<SystemTime>, u64), Vec<String>);
+
 #[allow(clippy::disallowed_methods)]
-fn read_go_file_header(path: &Path) -> Option<String> {
+fn cached_go_file_build_tags(path: &Path) -> Option<Vec<String>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, GoBuildTagCacheEntry>>> = OnceLock::new();
+    let meta = std::fs::metadata(path).ok()?;
+    let stamp = (meta.modified().ok(), meta.len());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_stamp, tags)) = guard.get(path) {
+            if *cached_stamp == stamp {
+                return Some(tags.clone());
+            }
+        }
+    }
     let mut f = std::fs::File::open(path).ok()?;
     let mut buf = Vec::with_capacity(4096);
     f.by_ref().take(4096).read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    let header = String::from_utf8_lossy(&buf);
+    let tags = crate::lsp_service::extract_go_file_build_tags(&header);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 256 && !guard.contains_key(path) {
+            if let Some(k) = guard.keys().next().cloned() {
+                guard.remove(&k);
+            }
+        }
+        guard.insert(path.to_path_buf(), (stamp, tags.clone()));
+    }
+    Some(tags)
 }
 
 fn maybe_rewrite_go_build_tag_diagnostics(
     msg: &mut Value,
     root: &str,
+    canon_root: Option<&Path>,
     active_tags: &[String],
 ) -> bool {
     let Some(uri) = str_at(msg, &["params", "uri"]).map(str::to_owned) else {
@@ -413,25 +491,28 @@ fn maybe_rewrite_go_build_tag_diagnostics(
         return false;
     }
     let root_path = Path::new(root);
-    let in_root = file_path.starts_with(root_path) || {
-        #[allow(clippy::disallowed_methods)]
-        let ok = match (
-            std::fs::canonicalize(&file_path),
-            std::fs::canonicalize(root_path),
-        ) {
-            (Ok(cf), Ok(cr)) => cf.starts_with(&cr),
-            _ => false,
+    let in_root = file_path.starts_with(root_path)
+        || canon_root.is_some_and(|cr| file_path.starts_with(cr))
+        || {
+            #[allow(clippy::disallowed_methods)]
+            let ok = match (
+                std::fs::canonicalize(&file_path),
+                canon_root
+                    .map(Path::to_path_buf)
+                    .or_else(|| std::fs::canonicalize(root_path).ok()),
+            ) {
+                (Ok(cf), Some(cr)) => cf.starts_with(&cr),
+                _ => false,
+            };
+            ok
         };
-        ok
-    };
     if !in_root {
         return false;
     }
 
-    let Some(header) = read_go_file_header(&file_path) else {
+    let Some(file_tags) = cached_go_file_build_tags(&file_path) else {
         return false;
     };
-    let file_tags = crate::lsp_service::extract_go_file_build_tags(&header);
     let missing: Vec<String> = file_tags
         .into_iter()
         .filter(|t| !active_tags.iter().any(|at| at == t))
@@ -742,7 +823,11 @@ impl Mux {
                         None,
                     ) => {
                         if m == "textDocument/didChange" {
-                            self.doc_fingerprints.clear();
+                            if let Some(uri) = scan_text_document_uri(text) {
+                                self.doc_fingerprints.remove(uri);
+                            } else {
+                                self.doc_fingerprints.clear();
+                            }
                         }
                         self.to_server_raw(text);
                         return;
@@ -968,7 +1053,11 @@ impl Mux {
             }
             (Some(m), None) => {
                 if m == "textDocument/didChange" {
-                    self.doc_fingerprints.clear();
+                    if let Some(uri) = str_at(&msg, &["params", "textDocument", "uri"]) {
+                        self.doc_fingerprints.remove(uri);
+                    } else {
+                        self.doc_fingerprints.clear();
+                    }
                 }
                 self.to_server_raw(text);
             }
@@ -999,8 +1088,9 @@ impl Mux {
             match (rpc.method, rpc.id_span) {
                 (Some(m), None) if m != "textDocument/publishDiagnostics" => {
                     let all: Vec<u64> = self.clients.keys().copied().collect();
-                    for c in all {
-                        self.send_client(c, text.to_owned());
+                    if !all.is_empty() {
+                        let shared: std::sync::Arc<str> = std::sync::Arc::from(text);
+                        self.broadcast_shared(&all, shared);
                     }
                     return true;
                 }
@@ -1072,25 +1162,25 @@ impl Mux {
                 if targets.is_empty() {
                     return true;
                 }
-                let out_payload = if self.key.ssh.is_none()
+                let shared: std::sync::Arc<str> = if self.key.ssh.is_none()
                     && servers::normalize_lsp_lang(&self.key.lang) == "go"
                     && maybe_rewrite_go_build_tag_diagnostics(
                         &mut msg,
                         &self.key.root,
+                        self.canon_root.as_deref(),
                         &self.go_build_tags,
                     ) {
-                    msg.to_string()
+                    std::sync::Arc::from(msg.to_string())
                 } else {
-                    text.to_owned()
+                    std::sync::Arc::from(text)
                 };
-                for c in targets {
-                    self.send_client(c, out_payload.clone());
-                }
+                self.broadcast_shared(&targets, shared);
             }
             (Some(_), None) => {
                 let all: Vec<u64> = self.clients.keys().copied().collect();
-                for c in all {
-                    self.send_client(c, text.to_owned());
+                if !all.is_empty() {
+                    let shared: std::sync::Arc<str> = std::sync::Arc::from(text);
+                    self.broadcast_shared(&all, shared);
                 }
             }
             (None, Some(id)) => {

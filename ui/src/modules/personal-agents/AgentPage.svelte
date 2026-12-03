@@ -347,7 +347,16 @@
     try {
       const next = await personalAgentsApi.saveAutonomy(id, { primary: true });
       if (agentId === id) autonomy = next;
-      await Promise.all(personalAgents.agents.map((a) => personalAgents.loadAutonomy(a.id)));
+      // Update autonomyById locally instead of N HTTP fetches across every agent.
+      const updated: Record<string, PersonalAgentAutonomy> = {};
+      for (const [k, v] of Object.entries(personalAgents.autonomyById)) {
+        if (!v) continue;
+        const other = personalAgents.agents.find((a) => a.id === k);
+        const sameOwner = !agent || !other || other.created_by === agent.created_by;
+        updated[k] = k === id ? next : (sameOwner && v.primary ? { ...v, primary: false } : v);
+      }
+      updated[id] = next;
+      personalAgents.autonomyById = updated;
       toasts.success(`${agent?.name ?? 'It'} is your main agent`, 'It routes your work to the other agents.');
     } catch (e) {
       toasts.error('Couldn’t make it the main agent', loadErrorText(e));

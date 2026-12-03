@@ -85,9 +85,43 @@ pub fn check(p: &Parsed) -> Vec<Finding> {
         timeout(p, &pl, &mut out);
         discarder(p, &pl, &mut out);
     }
-    out.retain(|f| !suppressed(p, f));
+    if !out.is_empty() && !p.comments.is_empty() {
+        let ignores = collect_ignores(p);
+        if !ignores.is_empty() {
+            out.retain(|f| !is_suppressed(p, &ignores, f));
+        }
+    }
     out.sort_by_key(|f| (f.span.start, f.rule));
     out
+}
+
+/// Pre-parse `// otto-ignore ID[, ID2]: reason` comments once per file so
+/// suppression checks don't re-scan every comment for every finding.
+fn collect_ignores(p: &Parsed) -> Vec<(u32, &str)> {
+    p.comments
+        .iter()
+        .filter_map(|c| {
+            let body = p.slice(*c).trim_start_matches('/').trim_start_matches('*');
+            let body = body.trim_end_matches('/').trim_end_matches('*').trim();
+            let (ids, reason) = body
+                .strip_prefix("otto-ignore")
+                .and_then(|r| r.split_once(':'))?;
+            if reason.trim().is_empty() {
+                return None;
+            }
+            Some((p.line_col(c.start).0, ids))
+        })
+        .collect()
+}
+
+fn is_suppressed(p: &Parsed, ignores: &[(u32, &str)], f: &Finding) -> bool {
+    let line = p.line_col(f.span.start).0;
+    ignores.iter().any(|&(l, ids)| {
+        (l == line || l + 1 == line)
+            && ids
+                .split(|ch: char| ch == ',' || ch.is_whitespace())
+                .any(|id| id == f.rule)
+    })
 }
 
 /// The edit that suppresses `f`: a comment line above it, the reason left to write.
@@ -101,28 +135,6 @@ pub fn suppress_edit(p: &Parsed, f: &Finding) -> Edit {
             f.rule
         ),
     }
-}
-
-fn suppressed(p: &Parsed, f: &Finding) -> bool {
-    let line = p.line_col(f.span.start).0;
-    p.comments.iter().any(|c| {
-        let l = p.line_col(c.start).0;
-        if l != line && l + 1 != line {
-            return false;
-        }
-        let body = p.slice(*c).trim_start_matches('/').trim_start_matches('*');
-        let body = body.trim_end_matches('/').trim_end_matches('*').trim();
-        let Some((ids, reason)) = body
-            .strip_prefix("otto-ignore")
-            .and_then(|r| r.split_once(':'))
-        else {
-            return false;
-        };
-        !reason.trim().is_empty()
-            && ids
-                .split(|ch: char| ch == ',' || ch.is_whitespace())
-                .any(|id| id == f.rule)
-    })
 }
 
 /// JX003: no `timeout` in the pipeline's `options`, and not every stage bounded.

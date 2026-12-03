@@ -4,7 +4,7 @@
   // straight from UsageSummary.models / daily_models.
   import CostRow from './CostRow.svelte';
   import { costRows } from './usageOutlook';
-  import { breakdownTitle } from './tokenParts';
+  import { breakdownTitle, shortDay } from './tokenParts';
   import { handleBarChartKey } from './chartKeys';
   import { formatCount, formatUsd } from '../../lib/metric-format';
   import type { ModelUsage, DailyModelUsage } from '../../lib/api/usage.svelte';
@@ -81,18 +81,14 @@
   });
   const yMax = $derived(yTicks[yTicks.length - 1] || 1);
   const plotH = H - AXIS_B;
-  function x(i: number, n: number): number {
-    return AXIS_L + ((i + 0.5) / Math.max(1, n)) * (W - AXIS_L);
-  }
   function showX(i: number, n: number): boolean {
-    const step = Math.max(1, Math.ceil(52 * n / Math.max(1, W - AXIS_L)));
+    const step = Math.max(1, Math.ceil((52 * n) / Math.max(1, W - AXIS_L)));
     return i % step === 0;
   }
-  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  function shortDay(iso: string): string {
-    const m = iso.match(/^\d{4}-(\d{2})-(\d{2})/);
-    return m ? `${MONTHS[parseInt(m[1], 10) - 1] ?? m[1]} ${parseInt(m[2], 10)}` : iso;
-  }
+  const dayKeys = $derived(byDay.map((d) => d.day));
+  const visibleRows = $derived(rows.slice(0, ROW_CAP));
+  const hiddenCost = $derived(hidden.reduce((a, r) => a + r.item.cost_usd, 0));
+
   function dayTitle(d: Day): string {
     const parts = series
       .map((s) => [s.name, d.parts.get(s.name) ?? 0] as const)
@@ -100,6 +96,50 @@
       .map(([n, v]) => `${n} ${v.toLocaleString()}`);
     return `${shortDay(d.day)} · ${d.total.toLocaleString()} tokens (≈ ${formatUsd(d.cost)})\n${parts.join('\n')}`;
   }
+
+  interface ModelBar {
+    d: Day;
+    cx: number;
+    bw: number;
+    segs: { name: string; color: string; y: number; h: number }[];
+    title: string;
+    showX: boolean;
+    shortLabel: string;
+  }
+
+  const bars = $derived.by((): ModelBar[] => {
+    const n = byDay.length;
+    if (n === 0) return [];
+    const span = W - AXIS_L;
+    const bw = Math.max(2, Math.min(40, (span / n) * 0.7));
+    const out: ModelBar[] = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const d = byDay[i];
+      const cx = AXIS_L + ((i + 0.5) / n) * span;
+      const barH = (d.total / yMax) * plotH;
+      const denom = Math.max(1, d.total);
+      const segs: { name: string; color: string; y: number; h: number }[] = [];
+      let off = 0;
+      for (const s of series) {
+        const h = ((d.parts.get(s.name) ?? 0) / denom) * barH;
+        if (h > 0) {
+          segs.push({ name: s.name, color: s.color, y: plotH - barH + off, h });
+          off += h;
+        }
+      }
+      out[i] = {
+        d,
+        cx,
+        bw,
+        segs,
+        title: dayTitle(d),
+        showX: showX(i, n),
+        shortLabel: shortDay(d.day),
+      };
+    }
+    return out;
+  });
+  const selectedDayTitle = $derived(selectedDay ? dayTitle(selectedDay) : '');
 </script>
 
 <section class="models" aria-label="By model" data-testid="usage-models">
@@ -130,31 +170,25 @@
           <line class="grid-line" x1={AXIS_L} y1={y} x2={W} y2={y} />
           <text class="axis-label" x={AXIS_L - 4} y={y + 4} text-anchor="end">{formatCount(t)}</text>
         {/each}
-        {#each byDay as d, i (d.day)}
-          {@const cx = x(i, byDay.length)}
-          {@const bw = Math.max(2, Math.min(40, ((W - AXIS_L) / Math.max(1, byDay.length)) * 0.7))}
-          {@const barH = (d.total / yMax) * plotH}
-          {@const stack = series.map((s) => ({ s, h: ((d.parts.get(s.name) ?? 0) / Math.max(1, d.total)) * barH }))}
-          {#each stack as seg, si (seg.s.name)}
-            {#if seg.h > 0}
-              <rect
-                x={cx - bw / 2}
-                y={plotH - barH + stack.slice(0, si).reduce((a, b) => a + b.h, 0)}
-                width={bw}
-                height={seg.h}
-                fill={seg.s.color}
-                rx="1"
-              />
-            {/if}
+        {#each bars as b, i (b.d.day)}
+          {#each b.segs as seg (seg.name)}
+            <rect
+              x={b.cx - b.bw / 2}
+              y={seg.y}
+              width={b.bw}
+              height={seg.h}
+              fill={seg.color}
+              rx="1"
+            />
           {/each}
-          <rect class="bar-hit" data-model-bar={d.day} x={cx - bw / 2} y="0" width={bw} height={plotH}
-            role="button" tabindex={selectedDay?.day === d.day ? 0 : -1}
-            aria-label={dayTitle(d)} aria-pressed={selectedDay?.day === d.day}
-            onclick={() => (selectedDayKey = d.day)} onfocus={() => (selectedDayKey = d.day)}
-            onkeydown={(event) => handleBarChartKey(event, byDay.map((x) => x.day), i, 'data-model-bar', (k) => (selectedDayKey = k))}
-          ><title>{dayTitle(d)}</title></rect>
-          {#if showX(i, byDay.length)}
-            <text class="axis-label" x={cx} y={H - 4} text-anchor="middle">{shortDay(d.day)}</text>
+          <rect class="bar-hit" data-model-bar={b.d.day} x={b.cx - b.bw / 2} y="0" width={b.bw} height={plotH}
+            role="button" tabindex={selectedDay?.day === b.d.day ? 0 : -1}
+            aria-label={b.title} aria-pressed={selectedDay?.day === b.d.day}
+            onclick={() => (selectedDayKey = b.d.day)} onfocus={() => (selectedDayKey = b.d.day)}
+            onkeydown={(event) => handleBarChartKey(event, dayKeys, i, 'data-model-bar', (k) => (selectedDayKey = k))}
+          ><title>{b.title}</title></rect>
+          {#if b.showX}
+            <text class="axis-label" x={b.cx} y={H - 4} text-anchor="middle">{b.shortLabel}</text>
           {/if}
         {/each}
         <line class="axis-line" x1={AXIS_L} y1={plotH} x2={W} y2={plotH} />
@@ -165,19 +199,19 @@
           <label>Day <select class="input" aria-label="Model tokens day" value={selectedDay.day} onchange={(event) => (selectedDayKey = event.currentTarget.value)}>
             {#each byDay as d (d.day)}<option value={d.day}>{d.day}</option>{/each}
           </select></label>
-          <p role="status">{selectedDay.day} · {dayTitle(selectedDay)}</p>
+          <p role="status">{selectedDay.day} · {selectedDayTitle}</p>
         </div>
       {/if}
     {/if}
 
     <div class="rows">
-      {#each rows.slice(0, ROW_CAP) as r (r.key)}
+      {#each visibleRows as r (r.key)}
         {@const m = r.item}
         <CostRow label={m.model || 'unknown'} cost={m.cost_usd} share={r.share} title={breakdownTitle(m)}
           sub="{m.provider} · {formatCount(m.total_tokens)} tokens · input {formatCount(m.input_tokens)} · output {formatCount(m.output_tokens)} · cache read {formatCount(m.cache_read_tokens)} · cache write {formatCount(m.cache_write_tokens)}" />
       {/each}
       {#if hidden.length > 0}
-        <p class="dim small" data-testid="usage-models-more">{formatCount(hidden.length)} smaller models ≈ {formatUsd(hidden.reduce((a, r) => a + r.item.cost_usd, 0))} · Export saves every model</p>
+        <p class="dim small" data-testid="usage-models-more">{formatCount(hidden.length)} smaller models ≈ {formatUsd(hiddenCost)} · Export saves every model</p>
       {/if}
     </div>
   {/if}

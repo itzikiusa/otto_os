@@ -22,38 +22,31 @@
     TestcaseSteps,
   } from './types';
   import { agentProviders, defaultAgentProvider } from '../../lib/providers';
-  import Icon, { type IconName } from '../../lib/components/Icon.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
   import AgentByline from '../../lib/components/AgentByline.svelte';
   import Badge from '../../lib/components/Badge.svelte';
-  import type { BadgeTone } from '../../lib/status';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import {
+    CATEGORIES,
+    CATEGORY_ICONS,
+    CATEGORY_LABELS,
+    EMPTY_STEPS,
+    IDLE_ACTION,
+    buildStepsFromEdit,
+    groupAndSortCases,
+    orderCasesByIds,
+    parseTestcaseSteps as parseSteps,
+    tcPriorityClass as priorityClass,
+    tcStatusLabel as statusLabel,
+    tcStatusTone as statusTone,
+    type CaseAction,
+  } from './testCasesHelpers';
 
   // The rewrite/tests/inject run spawns an agent CLI session via the live
   // registry, so the provider must be a real registered agent (built-in or
   // custom like grok) — openai/gemini were never valid here.
   const PROVIDERS = $derived(agentProviders());
-  const CATEGORIES = ['happy', 'validation', 'error', 'edge'] as const;
-  type Category = (typeof CATEGORIES)[number];
-
-  // Categories are kinds, not states: a neutral label + a kind icon, no hue.
-  const CATEGORY_ICONS: Record<Category, IconName> = {
-    happy: 'check',
-    validation: 'shield',
-    error: 'warning',
-    edge: 'target',
-  };
-
-  const CATEGORY_LABELS: Record<Category, string> = {
-    happy: 'Happy Path',
-    validation: 'Validation',
-    error: 'Error Cases',
-    edge: 'Edge Cases',
-  };
-
-  // Priority ordering for display within category (used as tiebreaker when
-  // within a category group but no explicit order_idx reorder has been applied).
-  const PRIORITY_ORDER: Record<string, number> = { high: 0, medium: 1, low: 2 };
 
   // ── Local UI state ──────────────────────────────────────────────────────────
   let provider = $state<string>(defaultAgentProvider());
@@ -102,19 +95,6 @@
   let activeRunId = $state<string | null>(null);
 
   // Per-case action state, keyed by testcase id.
-  interface CaseAction {
-    mode: 'idle' | 'approve' | 'changes' | 'edit';
-    reviewNote: string;
-    /** Inline error under the review note (never a toast for a field error). */
-    noteError?: string;
-    editTitle: string;
-    editCategory: string;
-    editPriority: string;
-    editPreconditions: string; // newline-separated
-    editSteps: string; // newline-separated
-    editExpected: string;
-    busy: boolean;
-  }
   let caseActions = $state<Record<string, CaseAction>>({});
 
   // ── Polling ──────────────────────────────────────────────────────────────────
@@ -245,98 +225,30 @@
 
   // Cases in the locally-applied display order (reflects drag-and-drop before
   // the next store reload, which will bring the persisted order_idx back).
-  const orderedCases = $derived.by(() => {
-    const byId = new Map(activeCases.map((c) => [c.id, c]));
-    // order.ids may be stale (set from a previous activeCases snapshot); fall
-    // back to any cases not present in order.ids appended at the end.
-    const seen = new Set<string>();
-    const result: ProductTestcase[] = [];
-    for (const id of order.ids) {
-      const tc = byId.get(id);
-      if (tc) {
-        result.push(tc);
-        seen.add(id);
-      }
-    }
-    // Append cases that arrived after the local order.ids was set.
-    for (const c of activeCases) {
-      if (!seen.has(c.id)) result.push(c);
-    }
-    return result;
+  const orderedCases = $derived(orderCasesByIds(activeCases, order.ids));
+
+  // O(1) order lookup map (avoids O(N² log N) indexOf inside category sorts).
+  const orderIndex = $derived.by(() => {
+    const m = new Map<string, number>();
+    for (let i = 0; i < order.ids.length; i++) m.set(order.ids[i], i);
+    return m;
   });
 
-  // Cases grouped by category, ordered by the local drag-reordered list (then
-  // priority as tiebreaker for cases not yet reordered by the user).
-  const groupedCases = $derived.by(() => {
-    const result: Record<Category, ProductTestcase[]> = {
-      happy: [],
-      validation: [],
-      error: [],
-      edge: [],
-    };
-    for (const c of orderedCases) {
-      const cat = c.category as Category;
-      if (cat in result) {
-        result[cat].push(c);
-      } else {
-        // Unknown category — put in edge as fallback.
-        result.edge.push(c);
-      }
-    }
-    // Within each category the drag-order is already respected by orderedCases;
-    // use priority as a secondary sort only among cases that share the same
-    // effective order_idx (i.e. newly inserted rows not yet reordered).
-    for (const cat of CATEGORIES) {
-      result[cat].sort((a, b) => {
-        const oa = order.ids.indexOf(a.id);
-        const ob = order.ids.indexOf(b.id);
-        if (oa !== ob) {
-          // Both present — use the local order.ids position.
-          if (oa !== -1 && ob !== -1) return oa - ob;
-          // One missing (new row) → push it after the known ones.
-          if (oa === -1) return 1;
-          if (ob === -1) return -1;
-        }
-        // Fallback: priority.
-        const pa = PRIORITY_ORDER[a.priority] ?? 99;
-        const pb = PRIORITY_ORDER[b.priority] ?? 99;
-        return pa - pb;
-      });
-    }
-    return result;
+  // Cases grouped by category, ordered by the local drag-reordered list.
+  const groupedCases = $derived(groupAndSortCases(orderedCases, orderIndex));
+
+  // Memoize parsed steps per test case so re-renders never re-run JSON.parse for every row.
+  const stepsById = $derived.by(() => {
+    const m = new Map<string, TestcaseSteps>();
+    for (const c of activeCases) m.set(c.id, parseSteps(c.steps_json));
+    return m;
   });
 
-  // ── Helpers ──────────────────────────────────────────────────────────────────
-
-  function parseSteps(json: string): TestcaseSteps {
-    try {
-      return JSON.parse(json) as TestcaseSteps;
-    } catch {
-      return { preconditions: [], steps: [], expected: '' };
-    }
-  }
-
-  function defaultAction(): CaseAction {
-    return {
-      mode: 'idle',
-      reviewNote: '',
-      editTitle: '',
-      editCategory: '',
-      editPriority: '',
-      editPreconditions: '',
-      editSteps: '',
-      editExpected: '',
-      busy: false,
-    };
-  }
-
-  // Pure read: returns the stored action or a fresh idle default. It must NOT
-  // mutate `caseActions` — getAction is called from the template ({@const ...}),
-  // and writing state during render throws `state_unsafe_mutation` (which broke
-  // the whole tab: the cases never rendered and it sat on "Loading…" forever).
+  // Pure read: returns the stored action or the shared frozen idle default.
+  // It must NOT mutate `caseActions` — getAction is called from the template.
   // The real entry is created lazily by setAction() on the first user action.
   function getAction(id: string): CaseAction {
-    return caseActions[id] ?? defaultAction();
+    return caseActions[id] ?? IDLE_ACTION;
   }
 
   function setAction(id: string, patch: Partial<CaseAction>): void {
@@ -422,17 +334,7 @@
   async function submitEdit(tc: ProductTestcase): Promise<void> {
     const action = getAction(tc.id);
     setAction(tc.id, { busy: true });
-    const steps: TestcaseSteps = {
-      preconditions: action.editPreconditions
-        .split('\n')
-        .map((s) => s.trim())
-        .filter(Boolean),
-      steps: action.editSteps
-        .split('\n')
-        .map((s) => s.trim())
-        .filter(Boolean),
-      expected: action.editExpected.trim(),
-    };
+    const steps = buildStepsFromEdit(action);
     try {
       await product.updateTestcase(tc.id, {
         title: action.editTitle.trim() || null,
@@ -507,38 +409,6 @@
       if (owns()) toastError('Couldn’t publish the test cases', e);
     } finally {
       if (owns()) publishingRun = false;
-    }
-  }
-
-  // ── Status helpers ────────────────────────────────────────────────────────────
-
-  function statusTone(status: string): BadgeTone {
-    switch (status) {
-      case 'approved': return 'ok';
-      case 'changes_requested': return 'warn';
-      case 'rejected': return 'bad';
-      case 'published': return 'info';
-      default: return 'neutral';
-    }
-  }
-
-  function statusLabel(status: string): string {
-    switch (status) {
-      case 'approved': return 'Accepted';
-      case 'changes_requested': return 'Changes needed';
-      case 'rejected': return 'Rejected';
-      case 'draft': return 'Draft';
-      case 'published': return 'Published';
-      default: return status;
-    }
-  }
-
-  function priorityClass(p: string): string {
-    switch (p) {
-      case 'high': return 'pri-high';
-      case 'medium': return 'pri-medium';
-      case 'low': return 'pri-low';
-      default: return 'pri-medium';
     }
   }
 
@@ -778,7 +648,7 @@
             <div class="cases-list" role="list">
               {#each cases as tc (tc.id)}
                 {@const action = getAction(tc.id)}
-                {@const steps = parseSteps(tc.steps_json)}
+                {@const steps = stepsById.get(tc.id) ?? EMPTY_STEPS}
 
                 <div
                   data-case-id={tc.id}

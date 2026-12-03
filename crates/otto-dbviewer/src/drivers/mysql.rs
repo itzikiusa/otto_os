@@ -629,7 +629,17 @@ impl Driver for MysqlDriver {
     async fn evict_idle(&self, idle: Duration) -> usize {
         // Same 5-minute tick: expired completion snapshots go too (DB2-07).
         self.completions.sweep();
-        self.pools.take_idle(idle).len()
+        let evicted = self.pools.take_idle(idle);
+        if !evicted.is_empty() {
+            let mut versions = self
+                .server_versions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (key, _) in &evicted {
+                versions.remove(key);
+            }
+        }
+        evicted.len()
     }
 
     /// The whole database's diagram in three concurrent `information_schema`
@@ -2655,21 +2665,22 @@ fn mysql_columns(columns: &[sqlx::mysql::MySqlColumn]) -> Vec<Column> {
     columns.iter().map(result_column).collect()
 }
 
+/// Decode a single fetched row with its per-column decoders (zero extra outer Vec).
+fn decode_row(row: &MySqlRow, decoders: &[CellDecoder], cells_truncated: &mut bool) -> Vec<Value> {
+    decoders
+        .iter()
+        .enumerate()
+        .map(|(i, dec)| types::cap_cell_tracked(mysql_cell(row, i, *dec), cells_truncated))
+        .collect()
+}
+
 /// Decode fetched rows with their per-column decoders (capping oversized cells
 /// like ClickHouse does — an uncapped multi-MB cell freezes the grid).
 fn decode_rows(rows: &[MySqlRow], decoders: &[CellDecoder]) -> (Vec<Vec<Value>>, bool) {
     let mut cells_truncated = false;
     let rows = rows
         .iter()
-        .map(|row| {
-            decoders
-                .iter()
-                .enumerate()
-                .map(|(i, dec)| {
-                    types::cap_cell_tracked(mysql_cell(row, i, *dec), &mut cells_truncated)
-                })
-                .collect()
-        })
+        .map(|row| decode_row(row, decoders, &mut cells_truncated))
         .collect();
     (rows, cells_truncated)
 }
@@ -2729,9 +2740,8 @@ async fn exec_write_conn(
                     current.truncated_reason = Some(types::TruncatedReason::Bytes);
                     continue;
                 }
-                let (rows, capped) = decode_rows(&[row], &decoders);
-                current.rows.extend(rows);
-                current.cells_truncated |= capped;
+                let decoded = decode_row(&row, &decoders, &mut current.cells_truncated);
+                current.rows.push(decoded);
             }
             Ok(Some(sqlx::Either::Left(done))) => {
                 if let Some(metadata) = done.columns() {

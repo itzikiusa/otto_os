@@ -11,7 +11,7 @@ pub(crate) mod mobile;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use regex::Regex;
@@ -41,7 +41,7 @@ struct CachedBuildToolsModel {
     resp: IdeBuildToolsModelResp,
 }
 
-type BuildToolsCacheMap = HashMap<(Vec<PathBuf>, bool), CachedBuildToolsModel>;
+type BuildToolsCacheMap = HashMap<(Vec<PathBuf>, bool), Arc<CachedBuildToolsModel>>;
 
 fn build_tools_cache() -> &'static Mutex<BuildToolsCacheMap> {
     static CACHE: OnceLock<Mutex<BuildToolsCacheMap>> = OnceLock::new();
@@ -164,16 +164,21 @@ pub fn build_tools_model(
     }
 
     let cache_key = (canon_roots.clone(), is_root_user);
-    if let Ok(cache) = build_tools_cache().lock() {
-        if let Some(entry) = cache.get(&cache_key) {
-            if entry.inserted_at.elapsed() < BUILD_TOOLS_CACHE_TTL
-                && entry
-                    .watched
-                    .iter()
-                    .all(|(p, fp)| path_fingerprint(p) == *fp)
-            {
-                return entry.resp.clone();
-            }
+    // Clone the Arc under the lock, release immediately, and run filesystem fingerprint
+    // checks OUTSIDE the global cache mutex.
+    let cached_entry = build_tools_cache().lock().ok().and_then(|cache| {
+        cache
+            .get(&cache_key)
+            .filter(|entry| entry.inserted_at.elapsed() < BUILD_TOOLS_CACHE_TTL)
+            .cloned()
+    });
+    if let Some(entry) = cached_entry {
+        if entry
+            .watched
+            .iter()
+            .all(|(p, fp)| path_fingerprint(p) == *fp)
+        {
+            return entry.resp.clone();
         }
     }
 
@@ -223,7 +228,35 @@ pub fn build_tools_model(
             if let Ok(rd) = fs::read_dir(root) {
                 let mut subdirs: Vec<PathBuf> = rd
                     .flatten()
-                    .filter(|e| e.file_type().map(|ft| !ft.is_symlink()).unwrap_or(false))
+                    .filter(|e| {
+                        let is_real_dir = e
+                            .file_type()
+                            .map(|ft| ft.is_dir() && !ft.is_symlink())
+                            .unwrap_or(false);
+                        if !is_real_dir {
+                            return false;
+                        }
+                        let name = e.file_name();
+                        !matches!(
+                            name.to_str(),
+                            Some(
+                                ".git"
+                                    | "node_modules"
+                                    | "target"
+                                    | "build"
+                                    | "dist"
+                                    | ".venv"
+                                    | "venv"
+                                    | "vendor"
+                                    | ".svelte-kit"
+                                    | ".next"
+                                    | "__pycache__"
+                                    | ".gradle"
+                                    | ".idea"
+                                    | "coverage"
+                            )
+                        )
+                    })
                     .filter_map(|e| confinable_project_dir(&e.path(), &canon_roots, is_root_user))
                     .collect();
                 subdirs.sort();
@@ -322,11 +355,11 @@ pub fn build_tools_model(
         }
         cache.insert(
             cache_key,
-            CachedBuildToolsModel {
+            Arc::new(CachedBuildToolsModel {
                 inserted_at: Instant::now(),
                 watched,
                 resp: resp.clone(),
-            },
+            }),
         );
     }
     resp

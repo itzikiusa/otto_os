@@ -39,18 +39,28 @@
   let branches = $state<BranchInfo[]>([]);
   $effect(() => {
     const w = workspaceId;
-    api.get<Repo[]>(`/workspaces/${encodeURIComponent(w)}/repos`).then(
+    const ac = new AbortController();
+    api.get<Repo[]>(`/workspaces/${encodeURIComponent(w)}/repos`, ac.signal).then(
       (rows) => {
+        if (ac.signal.aborted) return;
         repos = rows;
+        reposError = null;
         if (!f.repoId && !f.continueLoop && rows.length === 1) f.repoId = rows[0].id;
       },
-      (e) => (reposError = loadErrorText(e)),
+      (e) => { if (!ac.signal.aborted) reposError = loadErrorText(e); },
     );
+    return () => ac.abort();
   });
   $effect(() => {
     const id = f.work === 'repo' && !f.continueLoop ? f.repoId : '';
     branches = [];
-    if (id) api.get<BranchInfo[]>(`/repos/${encodeURIComponent(id)}/branches`).then((b) => { if (f.repoId === id) branches = b; }, () => {});
+    if (!id) return;
+    const ac = new AbortController();
+    api.get<BranchInfo[]>(`/repos/${encodeURIComponent(id)}/branches`, ac.signal).then(
+      (b) => { if (!ac.signal.aborted && f.repoId === id) branches = b; },
+      () => {},
+    );
+    return () => ac.abort();
   });
 
   const problem = $derived(firstProblem(f));

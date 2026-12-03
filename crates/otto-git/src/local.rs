@@ -13,7 +13,7 @@ use std::process::Stdio;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-mod diff_flags;
+pub(crate) mod diff_flags;
 mod errors;
 mod identity;
 mod labels;
@@ -974,6 +974,11 @@ impl LocalGit {
 
     pub fn path(&self) -> &Path {
         &self.repo_path
+    }
+
+    /// True when no custom test-shim git binary was configured via `with_git_bin`.
+    pub(crate) fn uses_default_git_bin(&self) -> bool {
+        self.git_bin.as_os_str() == "git"
     }
 
     // -- plumbing -----------------------------------------------------------
@@ -1949,19 +1954,67 @@ impl LocalGit {
         .await
     }
 
+    /// Like [`Self::worktree_list`] but skips blocking on worktree status
+    /// probes — used by `repo_overview`, which already runs `status_body`
+    /// concurrently (for main) and should not block cold `/overview` waiting on
+    /// linked worktrees' `git status` spawns. Any linked worktree whose counts
+    /// are fresh in `status_cache` or `linked_worktree_counts_cache` gets them
+    /// immediately; uncached linked worktrees stay `dirty_known = false` (so
+    /// `removal_risks` never falsely marks them safe) while a coalesced
+    /// background task warms their counts for subsequent reads.
+    pub(crate) async fn worktree_list_skip_main(&self) -> Result<Vec<WorktreeInfo>> {
+        self.worktree_list_inner(
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(10),
+            true,
+        )
+        .await
+    }
+
     async fn worktree_list_with_budgets(
         &self,
         probe_budget: std::time::Duration,
         phase_budget: std::time::Duration,
     ) -> Result<Vec<WorktreeInfo>> {
+        self.worktree_list_inner(probe_budget, phase_budget, false)
+            .await
+    }
+
+    async fn worktree_list_inner(
+        &self,
+        probe_budget: std::time::Duration,
+        phase_budget: std::time::Duration,
+        nonblocking_overview: bool,
+    ) -> Result<Vec<WorktreeInfo>> {
+        type LinkedCountsMap = std::collections::HashMap<PathBuf, (std::time::Instant, (u32, u32))>;
         static ADMISSION: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
             std::sync::OnceLock::new();
+        static LINKED_COUNTS: std::sync::OnceLock<std::sync::Mutex<LinkedCountsMap>> =
+            std::sync::OnceLock::new();
+        static WARMING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+            std::sync::OnceLock::new();
+        const LINKED_COUNTS_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+        const LINKED_COUNTS_MAX: usize = 256;
+
         let admission = ADMISSION
             .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(8)))
             .clone();
-        let out = self.run_read(&["worktree", "list", "--porcelain"]).await?;
-        let mut rows = crate::parse::parse_worktree_list(&out);
-        for w in &mut rows {
+        let linked_cache =
+            LINKED_COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut rows = if self.uses_default_git_bin() {
+            match crate::plumbing::single_worktree_fast(self.repo_path.clone()).await {
+                Some(rows) => rows,
+                None => {
+                    let out = self.run_read(&["worktree", "list", "--porcelain"]).await?;
+                    crate::parse::parse_worktree_list(&out)
+                }
+            }
+        } else {
+            let out = self.run_read(&["worktree", "list", "--porcelain"]).await?;
+            crate::parse::parse_worktree_list(&out)
+        };
+        let mut deferred_main: Option<usize> = None;
+        for (i, w) in rows.iter_mut().enumerate() {
             if !w.prunable {
                 if let Some((changes, untracked)) =
                     crate::status_cache::fresh_counts_for_path(Path::new(&w.path))
@@ -1970,51 +2023,175 @@ impl LocalGit {
                     w.untracked = untracked;
                     w.dirty = changes + untracked > 0;
                     w.dirty_known = true;
+                } else if nonblocking_overview && w.is_main {
+                    // Caller (`repo_overview`) fills main counts from its
+                    // concurrent `status_body`; mark temporarily known so
+                    // we skip spawning a duplicate `git status` on main.
+                    w.dirty_known = true;
+                    deferred_main = Some(i);
+                } else if nonblocking_overview && !w.is_main {
+                    let hit = linked_cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(Path::new(&w.path))
+                        .filter(|(at, _)| at.elapsed() < LINKED_COUNTS_TTL)
+                        .map(|(_, c)| *c);
+                    if let Some((changes, untracked)) = hit {
+                        w.changes = changes;
+                        w.untracked = untracked;
+                        w.dirty = changes + untracked > 0;
+                        w.dirty_known = true;
+                    }
                 }
             }
         }
-        let bin = self.git_bin.clone();
-        // Only probe trees that really belong to THIS repo: an agent can
-        // rewrite a `worktrees/<id>/gitdir` pointer (or a tree's `.git` file)
-        // to aim the probe's unconfined `git status` at a repo it built.
-        let root = self.repo_path.clone();
-        let common = off_runtime(usize::MAX, move || crate::plumbing::common_dir_fs(&root))
-            .await
-            .ok()
-            .flatten();
-        crate::worktree_probe::probe(&mut rows, admission, phase_budget, move |path| {
-            let (common, bin) = (common.clone(), bin.clone());
-            async move {
-                let c = common?;
-                let p = PathBuf::from(&path);
-                let owned = tokio::task::spawn_blocking(move || worktree_round_trips(&p, &c))
-                    .await
-                    .unwrap_or(false);
-                if !owned {
-                    return None;
-                }
-                let git = LocalGit::new(path)
-                    .with_git_bin(bin)
-                    .with_budget(probe_budget);
-                let mut cmd = git.base_cmd();
-                cmd.args([
-                    "status",
-                    "--porcelain",
-                    "--untracked-files=normal",
-                    STATUS_IGNORE_SUBMODULES,
-                ]);
-                match git
-                    .spawn_output(cmd, SpawnClass::LocalRead, "status", None)
-                    .await
-                {
-                    Ok(out) if out.status.success() => {
-                        Some(crate::gitops::porcelain_counts(&out.stdout))
+        let needs_probe = rows.iter().any(|w| !w.prunable && !w.dirty_known);
+        if needs_probe && nonblocking_overview {
+            // G03: do not block cold `/overview` on linked-worktree `git status`
+            // spawns. Warm their counts asynchronously (coalesced per repo) so
+            // subsequent reads get instant cache hits while authoritative
+            // `/worktrees` and removal checks keep full blocking probes.
+            let warming = WARMING.get_or_init(|| std::sync::Mutex::new(Default::default()));
+            let key = self.repo_path.clone();
+            let started = warming
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key.clone());
+            if started {
+                let mut bg_rows: Vec<WorktreeInfo> = rows
+                    .iter()
+                    .filter(|w| !w.is_main && !w.prunable && !w.dirty_known)
+                    .cloned()
+                    .collect();
+                let bin = self.git_bin.clone();
+                let root = self.repo_path.clone();
+                tokio::spawn(async move {
+                    let common =
+                        off_runtime(usize::MAX, move || crate::plumbing::common_dir_fs(&root))
+                            .await
+                            .ok()
+                            .flatten();
+                    crate::worktree_probe::probe(
+                        &mut bg_rows,
+                        admission,
+                        phase_budget,
+                        move |path| {
+                            let (common, bin) = (common.clone(), bin.clone());
+                            async move {
+                                let c = common?;
+                                let p = PathBuf::from(&path);
+                                let owned = tokio::task::spawn_blocking(move || {
+                                    worktree_round_trips(&p, &c)
+                                })
+                                .await
+                                .unwrap_or(false);
+                                if !owned {
+                                    return None;
+                                }
+                                let git = LocalGit::new(path)
+                                    .with_git_bin(bin)
+                                    .with_budget(probe_budget);
+                                let mut cmd = git.base_cmd();
+                                cmd.args([
+                                    "status",
+                                    "--porcelain",
+                                    "--untracked-files=normal",
+                                    STATUS_IGNORE_SUBMODULES,
+                                ]);
+                                match git
+                                    .spawn_output(cmd, SpawnClass::LocalRead, "status", None)
+                                    .await
+                                {
+                                    Ok(out) if out.status.success() => {
+                                        Some(crate::gitops::porcelain_counts(&out.stdout))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        },
+                    )
+                    .await;
+                    {
+                        let mut m = linked_cache.lock().unwrap_or_else(|p| p.into_inner());
+                        let now = std::time::Instant::now();
+                        for w in bg_rows {
+                            if w.dirty_known {
+                                if m.len() >= LINKED_COUNTS_MAX {
+                                    m.retain(|_, (at, _)| at.elapsed() < LINKED_COUNTS_TTL);
+                                    if m.len() >= LINKED_COUNTS_MAX {
+                                        m.clear();
+                                    }
+                                }
+                                m.insert(PathBuf::from(w.path), (now, (w.changes, w.untracked)));
+                            }
+                        }
                     }
-                    _ => None,
+                    warming
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&key);
+                });
+            }
+        } else if needs_probe {
+            let bin = self.git_bin.clone();
+            // Only probe trees that really belong to THIS repo: an agent can
+            // rewrite a `worktrees/<id>/gitdir` pointer (or a tree's `.git` file)
+            // to aim the probe's unconfined `git status` at a repo it built.
+            let root = self.repo_path.clone();
+            let common = off_runtime(usize::MAX, move || crate::plumbing::common_dir_fs(&root))
+                .await
+                .ok()
+                .flatten();
+            crate::worktree_probe::probe(&mut rows, admission, phase_budget, move |path| {
+                let (common, bin) = (common.clone(), bin.clone());
+                async move {
+                    let c = common?;
+                    let p = PathBuf::from(&path);
+                    let owned = tokio::task::spawn_blocking(move || worktree_round_trips(&p, &c))
+                        .await
+                        .unwrap_or(false);
+                    if !owned {
+                        return None;
+                    }
+                    let git = LocalGit::new(path)
+                        .with_git_bin(bin)
+                        .with_budget(probe_budget);
+                    let mut cmd = git.base_cmd();
+                    cmd.args([
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=normal",
+                        STATUS_IGNORE_SUBMODULES,
+                    ]);
+                    match git
+                        .spawn_output(cmd, SpawnClass::LocalRead, "status", None)
+                        .await
+                    {
+                        Ok(out) if out.status.success() => {
+                            Some(crate::gitops::porcelain_counts(&out.stdout))
+                        }
+                        _ => None,
+                    }
+                }
+            })
+            .await;
+            let mut m = linked_cache.lock().unwrap_or_else(|p| p.into_inner());
+            let now = std::time::Instant::now();
+            for w in &rows {
+                if !w.is_main && !w.prunable && w.dirty_known {
+                    if m.len() >= LINKED_COUNTS_MAX {
+                        m.retain(|_, (at, _)| at.elapsed() < LINKED_COUNTS_TTL);
+                        if m.len() >= LINKED_COUNTS_MAX {
+                            m.clear();
+                        }
+                    }
+                    m.insert(PathBuf::from(&w.path), (now, (w.changes, w.untracked)));
                 }
             }
-        })
-        .await;
+        }
+        if let Some(i) = deferred_main {
+            rows[i].dirty_known = false;
+        }
         Ok(rows)
     }
 
@@ -2977,6 +3154,27 @@ impl LocalGit {
             .await?;
         let sha = self.run_read(&["rev-parse", "HEAD"]).await?;
         Ok(sha.trim().to_string())
+    }
+
+    /// True when `HEAD` exists and every path in `paths` has no staged diff
+    /// relative to `HEAD` (used by Git Sync export retry so already-committed
+    /// files proceed cleanly to push instead of failing "nothing to commit").
+    pub(crate) async fn staged_paths_match_head(&self, paths: &[String]) -> Result<bool> {
+        if paths.is_empty() {
+            return Ok(false);
+        }
+        Self::guard_paths(paths)?;
+        if !self.verify_commit_ref("HEAD").await {
+            return Ok(false);
+        }
+        let (ok, _, _, _) = self
+            .exec(
+                &GitCmd::read(&["diff", "--cached", "--quiet"])
+                    .paths(paths.iter().map(String::as_str)),
+                None,
+            )
+            .await?;
+        Ok(ok)
     }
 
     pub async fn commit(&self, message: &str, amend: bool) -> Result<String> {
@@ -4373,9 +4571,31 @@ impl LocalGit {
         })
     }
 
+    /// Compute a stable SHA-256 fingerprint of a conflicted working-tree file
+    /// (`"absent"` when missing, `None` when not a readable confined file).
+    fn hash_worktree_bytes(present: bool, bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        if !present {
+            return "absent".to_string();
+        }
+        let mut h = Sha256::new();
+        h.update(bytes);
+        hex::encode(h.finalize())
+    }
+
     /// Read a conflicted working-tree file and split it into ordered segments.
     /// Binary files report `is_binary=true` with no segments.
     pub async fn conflict_file(&self, path: &str) -> Result<ConflictFile> {
+        Ok(self.conflict_file_with_fingerprint(path).await?.0)
+    }
+
+    /// Like [`Self::conflict_file`] plus the working-tree content fingerprint
+    /// so [`Self::write_resolution_checked`] can detect external edits (e.g.
+    /// manual fixes saved in the IDE while the conflict pane was open).
+    pub(crate) async fn conflict_file_with_fingerprint(
+        &self,
+        path: &str,
+    ) -> Result<(ConflictFile, Option<String>)> {
         let abs = self.safe_join(path)?;
         let (ours_present, theirs_present) = self.conflict_sides(path).await?;
         // Read only a regular file confined to the tree (see
@@ -4396,20 +4616,24 @@ impl LocalGit {
                 Err(e) => return Err(Error::Internal(format!("read {path}: {e}"))),
             }
         };
+        let fingerprint = readable.then(|| Self::hash_worktree_bytes(worktree_present, &bytes));
         let is_binary = !readable || bytes.contains(&0) || std::str::from_utf8(&bytes).is_err();
-        Ok(ConflictFile {
-            path: path.to_string(),
-            is_binary,
-            ours_present,
-            theirs_present,
-            worktree_present,
-            trailing_newline: bytes.ends_with(b"\n"),
-            segments: if is_binary {
-                Vec::new()
-            } else {
-                crate::parse::parse_conflict_segments(&String::from_utf8_lossy(&bytes))
+        Ok((
+            ConflictFile {
+                path: path.to_string(),
+                is_binary,
+                ours_present,
+                theirs_present,
+                worktree_present,
+                trailing_newline: bytes.ends_with(b"\n"),
+                segments: if is_binary {
+                    Vec::new()
+                } else {
+                    crate::parse::parse_conflict_segments(&String::from_utf8_lossy(&bytes))
+                },
             },
-        })
+            fingerprint,
+        ))
     }
 
     /// Index stages distinguish a deleted side from an empty file. Read them
@@ -4490,20 +4714,47 @@ impl LocalGit {
     /// back as an empty file instead of a deletion). Both are resolved by
     /// [`Self::resolve_take_side`], which preserves bytes / removes the path.
     pub async fn write_resolution(&self, path: &str, content: &str) -> Result<()> {
+        self.write_resolution_checked(path, content, None).await
+    }
+
+    /// Like [`Self::write_resolution`], optionally verifying the working-tree
+    /// file's current SHA-256 fingerprint against `expected_fingerprint` before
+    /// writing so stale conflict choices never silently overwrite newer edits
+    /// saved on disk (e.g. in the IDE).
+    pub async fn write_resolution_checked(
+        &self,
+        path: &str,
+        content: &str,
+        expected_fingerprint: Option<&str>,
+    ) -> Result<()> {
         self.conflict_sides(path).await?;
         let abs = self.confined_worktree_file(path, true).await?;
-        match tokio::fs::read(&abs).await {
-            Ok(bytes) if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() => {
-                return Err(Error::Invalid(format!(
-                    "{path} is a binary conflict — take a whole side or keep the working file"
+        let (present, current_bytes) = match tokio::fs::read(&abs).await {
+            Ok(bytes) => {
+                if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+                    return Err(Error::Invalid(format!(
+                        "{path} is a binary conflict — take a whole side or keep the working file"
+                    )));
+                }
+                (true, bytes)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if content.is_empty() {
+                    return Err(Error::Invalid(format!(
+                        "{path} is absent from the working tree — take a side or delete it"
+                    )));
+                }
+                (false, Vec::new())
+            }
+            Err(e) => return Err(Error::Internal(format!("read {path}: {e}"))),
+        };
+        if let Some(expected) = expected_fingerprint.filter(|s| !s.is_empty()) {
+            let actual = Self::hash_worktree_bytes(present, &current_bytes);
+            if actual != expected {
+                return Err(Error::Conflict(format!(
+                    "{path} changed on disk since this conflict view opened — reload to see the latest edits before resolving"
                 )));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && content.is_empty() => {
-                return Err(Error::Invalid(format!(
-                    "{path} is absent from the working tree — take a side or delete it"
-                )));
-            }
-            _ => {}
         }
         tokio::fs::write(&abs, content)
             .await

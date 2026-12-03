@@ -109,6 +109,7 @@
 
   // Hold: Extend and resume… (caps +50 %, never at or below what is used).
   let extending = $state(false);
+  let actionBusy = $state<'extend' | 'resume' | 'verify' | null>(null);
   let iterations = $state(0);
   let minutes = $state(0);
   const extendBlocked = $derived(extendProblem(run.overview?.goal, iterations, minutes));
@@ -117,16 +118,36 @@
     extending = true;
   }
   async function extend(): Promise<void> {
-    if (!extendBlocked && (await resumeRun(run.id, { iterations, active_s: minutes * 60 }))) extending = false;
+    if (extendBlocked || actionBusy) return;
+    actionBusy = 'extend';
+    try {
+      if (await resumeRun(run.id, { iterations, active_s: minutes * 60 })) extending = false;
+    } finally {
+      actionBusy = null;
+    }
+  }
+  async function resumeHeld(): Promise<void> {
+    if (actionBusy) return;
+    actionBusy = 'resume';
+    try {
+      await resumeRun(run.id);
+    } finally {
+      actionBusy = null;
+    }
   }
 
   // Verify: record what you checked; "Not met…" asks for a note.
   let evidence = $state('');
   async function record(met: boolean): Promise<void> {
-    if (!wait?.criterion_id) return;
+    if (!wait?.criterion_id || actionBusy) return;
     const note = evidence.trim() || (met ? '' : ((await confirmer.promptText('The next iteration reads your note as the reason.', { title: 'Not met', confirmLabel: 'Record as not met', placeholder: 'What is still wrong' })) ?? '').trim());
-    if (!note) return;
-    if (await verifyCriterion(run.id, wait.node_id, wait.criterion_id, met, note)) evidence = '';
+    if (!note || actionBusy) return;
+    actionBusy = 'verify';
+    try {
+      if (await verifyCriterion(run.id, wait.node_id, wait.criterion_id, met, note)) evidence = '';
+    } finally {
+      actionBusy = null;
+    }
   }
 </script>
 
@@ -195,20 +216,20 @@
         <span dir="auto">Check that {wait.text} — record what you verified</span>
         {#if extraWaits > 0}<Badge label="+{extraWaits} more waiting" tone="warn" />{/if}
       </h3>
-      <textarea class="input" rows="3" dir="auto" aria-label="What you verified" placeholder="What you checked and what you saw" bind:value={evidence}></textarea>
+      <textarea class="input" rows="3" dir="auto" aria-label="What you verified" placeholder="What you checked and what you saw" disabled={actionBusy === 'verify'} bind:value={evidence}></textarea>
       <div class="actions">
-        <button type="button" class="btn" data-testid="wf-verify-not-met" onclick={() => record(false)}>Not met…</button>
-        <button type="button" class="btn primary" data-testid="wf-verify-record" disabled={!evidence.trim()} onclick={() => record(true)}>Record</button>
+        <button type="button" class="btn" data-testid="wf-verify-not-met" disabled={actionBusy !== null} onclick={() => void record(false)}>Not met…</button>
+        <button type="button" class="btn primary" data-testid="wf-verify-record" disabled={actionBusy !== null || !evidence.trim()} onclick={() => void record(true)}>{actionBusy === 'verify' ? 'Recording…' : 'Record'}</button>
       </div>
     {:else if kind === 'hold'}
       <h3 class="title"><Icon name="pause" size={13} /><span dir="auto">{run.overview?.hold?.reason ?? run.hold?.reason ?? 'The run is held.'}</span></h3>
       {#if holdSummary}<p class="meta">{holdSummary}</p>{/if}
       <div class="actions">
         {#if runState === 'exhausted'}
-          <button type="button" class="btn primary" data-testid="wf-hold-extend" onclick={openExtend}>Extend and resume…</button>
+          <button type="button" class="btn primary" data-testid="wf-hold-extend" disabled={actionBusy !== null} onclick={openExtend}>Extend and resume…</button>
         {:else}
-          <button type="button" class="link" data-testid="wf-hold-note" onclick={() => steerRun(run.id)}>Add a note first</button>
-          <button type="button" class="btn primary" data-testid="wf-hold-resume" onclick={() => resumeRun(run.id)}>Resume</button>
+          <button type="button" class="link" data-testid="wf-hold-note" disabled={actionBusy !== null} onclick={() => steerRun(run.id)}>Add a note first</button>
+          <button type="button" class="btn primary" data-testid="wf-hold-resume" disabled={actionBusy !== null} onclick={() => void resumeHeld()}>{actionBusy === 'resume' ? 'Resuming…' : 'Resume'}</button>
         {/if}
       </div>
     {:else if kind === 'delivered'}
@@ -230,14 +251,14 @@
 {/if}
 
 {#if extending}
-  <Modal title="Extend and resume" onclose={() => (extending = false)} bottom>
+  <Modal title="Extend and resume" dismissable={actionBusy !== 'extend'} onclose={() => { if (actionBusy !== 'extend') extending = false; }} bottom>
     <label class="field">Iterations<input class="input" type="number" min={(run.overview?.goal?.iteration ?? 0) + 1} max="50" bind:value={iterations} /></label>
     <label class="field">Active time (minutes)<input class="input" type="number" min="15" max="480" bind:value={minutes} /></label>
     <p class="meta">New totals for the loop that ran out{run.overview?.goal ? `: it used ${run.overview.goal.iteration} iterations and ${elapsed(run.overview.goal.active_ms)}` : ''}.</p>
     {#if extendBlocked}<p class="meta warn" use:announceShown={{ text: extendBlocked, assertive: true }}>{extendBlocked}</p>{/if}
     {#snippet footer()}
-      <button type="button" class="btn" onclick={() => (extending = false)}>Cancel</button>
-      <button type="button" class="btn primary" disabled={!!extendBlocked} onclick={extend}>Extend and resume</button>
+      <button type="button" class="btn" disabled={actionBusy === 'extend'} onclick={() => (extending = false)}>Cancel</button>
+      <button type="button" class="btn primary" disabled={!!extendBlocked || actionBusy === 'extend'} onclick={() => void extend()}>{actionBusy === 'extend' ? 'Resuming…' : 'Extend and resume'}</button>
     {/snippet}
   </Modal>
 {/if}

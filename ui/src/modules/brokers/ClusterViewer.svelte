@@ -17,6 +17,8 @@
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import { api } from '../../lib/api/client';
   import { brokers } from '../../lib/stores/brokers.svelte';
+  import { connectionList } from '../../lib/stores/connectionList.svelte';
+  import { loadErrorText } from '../../lib/loadError';
   import { toasts } from '../../lib/toast.svelte';
   import type { BrokerCluster, TestClusterResp } from '../../lib/api/types';
   import OverviewTab from './OverviewTab.svelte';
@@ -68,45 +70,88 @@
     lastLatencyMs = null;
   });
 
-  // Warm the SSH tunnel (if any) in the background so the pill flips to "Tunnel"
-  // quickly — mirrors the standalone Message Brokers page.
-  let warmingId = $state<string | null>(null);
-  let tunnelReady = $state(false);
+  // Share cluster tunnel / reachability state between background warm-up and
+  // manual Test so a failed warm-up never stays stuck on "Connecting…" and
+  // manual Test updates the same tunnel badge & Connections strip status.
+  type TunnelState = 'idle' | 'connecting' | 'ready' | 'error';
+  let tunnelState = $state<TunnelState>('idle');
+  let tunnelError = $state<string | null>(null);
+  let probeSeq = 0;
+
   $effect(() => {
-    const c = cluster;
-    tunnelReady = false;
-    if (!c.ssh) return;
-    warmingId = c.id;
-    const id = c.id;
+    const id = cluster.id;
+    const hasSsh = !!cluster.ssh;
+    const seq = ++probeSeq;
+    tunnelError = null;
+    if (!hasSsh) {
+      tunnelState = 'idle';
+      return;
+    }
+    tunnelState = 'connecting';
     void api
       .post<TestClusterResp>(`/brokers/clusters/${id}/test`, {})
       .then((r) => {
-        if (warmingId === id) {
-          tunnelReady = r.ok;
-          if (r.ok && r.latency_ms != null) lastLatencyMs = r.latency_ms;
+        if (seq !== probeSeq || cluster.id !== id) return;
+        if (r.ok) {
+          tunnelState = 'ready';
+          tunnelError = null;
+          if (r.latency_ms != null) lastLatencyMs = r.latency_ms;
+          connectionList.recordCheck(id, { ok: true, message: r.message, latencyMs: r.latency_ms ?? null });
+        } else {
+          tunnelState = 'error';
+          tunnelError = r.message || 'Tunnel connection failed';
+          connectionList.recordCheck(id, { ok: false, message: r.message, latencyMs: null });
         }
       })
-      .catch(() => {
-        // silent — the pill stays grey until a real op succeeds
+      .catch((e) => {
+        if (seq !== probeSeq || cluster.id !== id) return;
+        const msg = loadErrorText(e);
+        tunnelState = 'error';
+        tunnelError = msg;
+        connectionList.recordCheck(id, { ok: false, message: msg, latencyMs: null });
       });
   });
 
   async function testConn(): Promise<void> {
+    const id = cluster.id;
+    const seq = ++probeSeq;
     testing = true;
+    if (cluster.ssh) {
+      tunnelState = 'connecting';
+      tunnelError = null;
+    }
     try {
-      const r = await api.post<TestClusterResp>(`/brokers/clusters/${cluster.id}/test`, {});
+      const r = await api.post<TestClusterResp>(`/brokers/clusters/${id}/test`, {});
+      if (seq !== probeSeq || cluster.id !== id) return;
       if (r.ok) {
         lastLatencyMs = r.latency_ms;
+        if (cluster.ssh) {
+          tunnelState = 'ready';
+          tunnelError = null;
+        }
+        connectionList.recordCheck(id, { ok: true, message: r.message, latencyMs: r.latency_ms ?? null });
         toasts.success('Connected', `${r.message} · ${r.latency_ms}ms`);
       } else {
         lastLatencyMs = null;
+        if (cluster.ssh) {
+          tunnelState = 'error';
+          tunnelError = r.message || 'Tunnel connection failed';
+        }
+        connectionList.recordCheck(id, { ok: false, message: r.message, latencyMs: null });
         toasts.error('Couldn’t connect', r.message);
       }
     } catch (e) {
+      if (seq !== probeSeq || cluster.id !== id) return;
+      const msg = loadErrorText(e);
       lastLatencyMs = null;
+      if (cluster.ssh) {
+        tunnelState = 'error';
+        tunnelError = msg;
+      }
+      connectionList.recordCheck(id, { ok: false, message: msg, latencyMs: null });
       toastError('Couldn’t test the connection', e);
     } finally {
-      testing = false;
+      if (seq === probeSeq) testing = false;
     }
   }
 
@@ -130,7 +175,17 @@
       <EnvBadge env={cluster.environment} />
       {#if cluster.read_only}<Badge variant="outline" label="Read-only" />{/if}
       {#if cluster.ssh}
-        <Badge tone={tunnelReady ? 'ok' : 'neutral'} dot live={!tunnelReady} title={tunnelReady ? 'SSH tunnel connected' : 'SSH tunnel warming…'} label={tunnelReady ? 'Tunnel' : 'Connecting…'} />
+        <Badge
+          tone={tunnelState === 'ready' ? 'ok' : tunnelState === 'error' ? 'bad' : 'neutral'}
+          dot
+          live={tunnelState === 'connecting'}
+          title={tunnelState === 'ready'
+            ? 'SSH tunnel connected'
+            : tunnelState === 'error'
+              ? (tunnelError ?? 'SSH tunnel failed — click Test to retry')
+              : 'SSH tunnel warming…'}
+          label={tunnelState === 'ready' ? 'Tunnel' : tunnelState === 'error' ? 'Tunnel failed' : 'Connecting…'}
+        />
       {/if}
       {#if lastLatencyMs !== null}
         <Badge tone="ok" label={`${lastLatencyMs} ms`} title="Last successful connection test latency" />

@@ -29,25 +29,30 @@
   const repo = $derived(repos.find((r) => r.id === repoId) ?? null);
 
   async function load(): Promise<void> {
-    if (!ws.currentId) return;
+    const wid = ws.currentId;
+    if (!wid) return;
     loading = true;
     loadError = '';
     try {
-      repos = await api.get<Repo[]>(`/workspaces/${ws.currentId}/repos`);
+      const fetched = await api.get<Repo[]>(`/workspaces/${wid}/repos`);
+      if (ws.currentId !== wid) return;
+      repos = fetched;
       if (repos.length && !repoId) repoId = repos[0].id;
     } catch (e) {
+      if (ws.currentId !== wid) return;
       loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (ws.currentId === wid) loading = false;
     }
   }
   $effect(() => { void load(); });
 
   async function pull(): Promise<void> {
+    const targetWorkspaceId = apiClient.wsId?.() ?? undefined;
     busy = true;
     pullError = '';
     try {
-      await apiClient.gitPullCollections(repoId);
+      await apiClient.gitPullCollections(repoId, targetWorkspaceId);
       onclose();
     } catch (e) {
       pullError = loadErrorText(e);
@@ -56,8 +61,9 @@
     }
   }
   async function push(): Promise<void> {
+    const targetWorkspaceId = apiClient.wsId?.() ?? undefined;
     busy = true;
-    const ok = await apiClient.gitPushCollections(repoId, commitMsg, branch.trim() || null);
+    const ok = await apiClient.gitPushCollections(repoId, commitMsg, branch.trim() || null, targetWorkspaceId);
     busy = false;
     if (ok) onclose();
   }

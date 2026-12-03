@@ -68,8 +68,14 @@
     return total;
   });
 
-  const counts = $derived(ideProblemCounts([...ide.problems, ...projectSecurity.problems]));
+  const ideCounts = $derived(ideProblemCounts(ide.problems));
+  const secCounts = $derived(ideProblemCounts(projectSecurity.problems));
+  const counts = $derived({
+    errors: ideCounts.errors + secCounts.errors,
+    warnings: ideCounts.warnings + secCounts.warnings,
+  });
   const langSection = $derived(tab ? ideLanguageSettingsSection(tab.path, tab.language) : null);
+  const langLabel = $derived(tab ? ideLanguageLabel(tab.path, tab.language) : '');
   const eol = $derived(tab ? ideEolLabel(tab) : null);
   const lsp = $derived.by(() => {
     if (!tab) return null;
@@ -227,9 +233,9 @@
         data-testid="ide-status-wrap"
       >Wrap</button>
       {#if langSection}
-        <button type="button" class="st-item" title="Language settings" onclick={() => ide.openSettings(langSection)} data-testid="ide-status-language">{ideLanguageLabel(tab.path, tab.language)}</button>
+        <button type="button" class="st-item" title="Language settings" onclick={() => ide.openSettings(langSection)} data-testid="ide-status-language">{langLabel}</button>
       {:else}
-        <span class="st-item static" data-testid="ide-status-language">{ideLanguageLabel(tab.path, tab.language)}</span>
+        <span class="st-item static" data-testid="ide-status-language">{langLabel}</span>
       {/if}
       {#if eol}
         <button type="button" class="st-item" title="Line endings — click to convert LF / CRLF" aria-haspopup="menu" onclick={openEolMenu} data-testid="ide-status-eol">{eol}</button>

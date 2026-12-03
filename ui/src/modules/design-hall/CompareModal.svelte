@@ -46,17 +46,52 @@
   let mode = $state<'side' | 'changes'>('side');
   let innerH = $state(800);
 
-  // Version lists per artifact (for the pickers), fetched once each.
+  // Version lists per artifact (for the pickers), fetched once each with
+  // independent error state + retry (Codex UX #91 & #92).
   let versionsOf = $state<Record<string, DesignVersion[]>>({});
+  let versionsErrorOf = $state<Record<string, string | null>>({});
+  let versionsLoading = $state<ReadonlySet<string>>(new Set());
+  const inFlightVersions = new Set<string>();
+
+  function fetchVersionsFor(id: string): void {
+    if (inFlightVersions.has(id)) return;
+    inFlightVersions.add(id);
+    versionsLoading = new Set([...versionsLoading, id]);
+    versionsErrorOf = { ...versionsErrorOf, [id]: null };
+    void listVersions(id).then(
+      (v) => {
+        versionsOf = { ...versionsOf, [id]: v };
+        versionsErrorOf = { ...versionsErrorOf, [id]: null };
+      },
+      (e) => {
+        versionsErrorOf = { ...versionsErrorOf, [id]: loadErrorText(e) };
+      },
+    ).finally(() => {
+      inFlightVersions.delete(id);
+      const next = new Set(versionsLoading);
+      next.delete(id);
+      versionsLoading = next;
+    });
+  }
+
   $effect(() => {
-    for (const id of [left.artifact.id, right.artifact.id]) {
-      if (untrack(() => versionsOf[id])) continue;
-      void listVersions(id).then(
-        (v) => (versionsOf = { ...versionsOf, [id]: v }),
-        () => (versionsOf = { ...versionsOf, [id]: [] }),
-      );
-    }
+    const ids = new Set([left.artifact.id, right.artifact.id]);
+    untrack(() => {
+      for (const id of ids) {
+        if (versionsOf[id] !== undefined || versionsErrorOf[id] || inFlightVersions.has(id)) continue;
+        fetchVersionsFor(id);
+      }
+    });
   });
+
+  function swapSides(): void {
+    const prevLeft = left;
+    const prevLoadedL = loadedL;
+    left = right;
+    right = prevLeft;
+    loadedL = loadedR;
+    loadedR = prevLoadedL;
+  }
 
   interface Loaded {
     key: string;
@@ -68,6 +103,11 @@
   let loadedR = $state<Loaded | null>(null);
   /** Bumped by Retry: a side that failed loads again. */
   let retry = $state(0);
+
+  const leftKey = $derived(`${left.artifact.id}:${left.versionId}`);
+  const rightKey = $derived(`${right.artifact.id}:${right.versionId}`);
+  const curL = $derived(loadedL?.key === leftKey ? loadedL : null);
+  const curR = $derived(loadedR?.key === rightKey ? loadedR : null);
 
   function loader(side: () => CompareSide, set: (l: Loaded | null) => void, get: () => Loaded | null) {
     return () => {
@@ -126,7 +166,7 @@
 
   const canRestore = $derived(left.artifact.id === currentId && left.versionId !== headId && seqOf(left) != null);
   const canApproveLeft = $derived(canApprove && !!onapprove && left.artifact.id === currentId && left.versionId !== approvedId && seqOf(left) != null);
-  const loadFailed = $derived(loadedL?.error ?? loadedR?.error ?? null);
+  const loadFailed = $derived(curL?.error ?? curR?.error ?? null);
   const paneH = $derived(Math.max(260, Math.round(innerH * 0.58)));
 </script>
 
@@ -140,21 +180,31 @@
         <button role="tab" aria-selected={mode === 'changes'} tabindex={mode === 'changes' ? 0 : -1} onkeydown={onTabKey} class:active={mode === 'changes'} onclick={() => (mode = 'changes')}
           disabled={!textBoth} title={textBoth ? undefined : 'Changes compare text sources; images and models compare side by side'}>Changes</button>
       </div>
+      <button class="btn small ghost swap-btn" onclick={swapSides} aria-label="Swap left and right versions" title="Swap left and right versions" data-testid="design-compare-swap">
+        <Icon name="swap" size={12} /> Swap
+      </button>
     </div>
     <div class="pickers">
       {#each [{ s: left, set: (v: string) => (left = { ...left, versionId: v }), n: 'Left' }, { s: right, set: (v: string) => (right = { ...right, versionId: v }), n: 'Right' }] as p (p.n)}
-        <label class="picker">
-          <span class="title" title={p.s.artifact.title}>{p.s.artifact.id === currentId ? '' : `${p.s.artifact.title} · `}</span>
-          <select class="input" aria-label={`${p.n} version`} value={p.s.versionId} onchange={(e) => p.set((e.currentTarget as HTMLSelectElement).value)}>
-            {#each versionsOf[p.s.artifact.id] ?? [] as v (v.id)}<option value={v.id}>{labelOf(p.s, v)}</option>{/each}
-            {#if !(versionsOf[p.s.artifact.id] ?? []).length}<option value={p.s.versionId}>Selected version</option>{/if}
-          </select>
-        </label>
+        {@const verErr = versionsErrorOf[p.s.artifact.id]}
+        {@const verList = versionsOf[p.s.artifact.id] ?? []}
+        <div class="picker-col">
+          <label class="picker">
+            <span class="title" title={p.s.artifact.title}>{p.s.artifact.id === currentId ? '' : `${p.s.artifact.title} · `}</span>
+            <select class="input" aria-label={`${p.n} version`} value={p.s.versionId} onchange={(e) => p.set((e.currentTarget as HTMLSelectElement).value)}>
+              {#each verList as v (v.id)}<option value={v.id}>{labelOf(p.s, v)}</option>{/each}
+              {#if !verList.length}<option value={p.s.versionId}>{versionsLoading.has(p.s.artifact.id) ? 'Loading versions…' : 'Selected version'}</option>{/if}
+            </select>
+          </label>
+          {#if verErr}
+            <LoadState what="versions" variant="compact" error={verErr} empty onretry={() => fetchVersionsFor(p.s.artifact.id)} />
+          {/if}
+        </div>
       {/each}
     </div>
     {#if mode === 'side' || !textBoth}
       <div class="panes" style:height={`${paneH}px`}>
-        {#each [{ s: left, l: loadedL }, { s: right, l: loadedR }] as p, i (i)}
+        {#each [{ s: left, l: curL }, { s: right, l: curR }] as p, i (i)}
           <div class="pane">
             {#if !p.l}
               <Skeleton rows={6} height={16} label="this version" />
@@ -172,8 +222,8 @@
       <div class="diff" style:height={`${paneH}px`}>
         {#if loadFailed}
           <div class="msg" data-testid="design-compare-error"><LoadState what="a version to compare" variant="compact" error={loadFailed} empty onretry={() => retry++} /></div>
-        {:else if loadedL && loadedR}
-          <DiffView before={pretty(left.artifact.format, loadedL.text)} after={pretty(right.artifact.format, loadedR.text)} mode="split" contextLines={4} />
+        {:else if curL && curR}
+          <DiffView before={pretty(left.artifact.format, curL.text)} after={pretty(right.artifact.format, curR.text)} mode="split" contextLines={4} />
         {:else}
           <Skeleton rows={8} height={16} label="the versions" />
         {/if}
@@ -203,12 +253,20 @@
   }
   .modes {
     display: flex;
+    align-items: center;
     justify-content: center;
+    gap: 10px;
   }
   .pickers {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 12px;
+  }
+  .picker-col {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
   }
   .picker {
     display: flex;

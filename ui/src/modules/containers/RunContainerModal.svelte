@@ -8,7 +8,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { toastError } from '../../lib/toastError';
   import type { RunContainerResp } from '../../lib/api/types/containers';
-  import { parseCommandArgs, parseEnvLines, parsePortSpecs } from './containers-util';
+  import { parseCommandArgsResult, parseEnvLines, parsePortSpecs } from './containers-util';
   import {
     fillEmptyFields,
     imageRepoPath,
@@ -81,6 +81,7 @@
     commandText = next.cmd;
     clearError('ports');
     clearError('env');
+    clearError('command');
   }
 
   function syncInitialImage(next: string): void {
@@ -114,6 +115,9 @@
     const parsedEnv = parseEnvLines(envText);
     if (parsedEnv.error) errors.env = parsedEnv.error;
 
+    const parsedCmd = parseCommandArgsResult(commandText);
+    if (parsedCmd.error) errors.command = parsedCmd.error;
+
     const trimmedName = name.trim();
     if (trimmedName && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(trimmedName)) {
       errors.name = 'Name must start with a letter or number and contain only letters, numbers, _, ., or -.';
@@ -128,7 +132,7 @@
       .split('\n')
       .map((l) => l.trim())
       .filter(Boolean);
-    const cmd = parseCommandArgs(commandText);
+    const cmd = parsedCmd.args;
 
     submitting = true;
     try {
@@ -249,9 +253,15 @@
         class="input"
         dir="ltr"
         bind:value={commandText}
+        oninput={() => clearError('command')}
         placeholder={suggestion?.cmd || 'Optional command override'}
+        aria-invalid={fieldErrors.command ? 'true' : undefined}
+        aria-describedby={fieldErrors.command ? 'ct-run-cmd-err' : undefined}
         disabled={submitting}
       />
+      {#if fieldErrors.command}
+        <p class="ct-field-err" id="ct-run-cmd-err">{fieldErrors.command}</p>
+      {/if}
     </div>
 
     <div class="field">

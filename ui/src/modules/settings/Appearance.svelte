@@ -1,5 +1,6 @@
 <script lang="ts">
   import { toastError } from '../../lib/toastError';
+  import { onDestroy } from 'svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { sectionLabel } from './sections';
   import PageBody from '../../lib/components/PageBody.svelte';
@@ -76,6 +77,32 @@
     }
   }
 
+  let accentRaf: number | null = null;
+  let pendingAccent: string | null = null;
+  function onAccentInput(val: string): void {
+    pendingAccent = val;
+    if (accentRaf !== null) return;
+    accentRaf = requestAnimationFrame(() => {
+      accentRaf = null;
+      if (pendingAccent !== null) {
+        const next = pendingAccent;
+        pendingAccent = null;
+        ui.setAccent(next);
+      }
+    });
+  }
+  function onAccentCommit(val: string): void {
+    if (accentRaf !== null) {
+      cancelAnimationFrame(accentRaf);
+      accentRaf = null;
+    }
+    pendingAccent = null;
+    ui.setAccent(val);
+  }
+  onDestroy(() => {
+    if (accentRaf !== null) cancelAnimationFrame(accentRaf);
+  });
+
   const swatches: Record<ThemeName, { bg: string; fg: string; acc: string }> = {
     native: { bg: '#1e1e23', fg: '#f2f2f5', acc: '#0a84ff' },
     'pro-dark': { bg: '#16161c', fg: '#e8e8ee', acc: '#6c5ce7' },
@@ -136,7 +163,8 @@
       type="color"
       class="accent-input"
       value={ui.accent || (/^#[0-9a-f]{6}$/i.test(accentNow) ? accentNow : '#0a84ff')}
-      oninput={(e) => ui.setAccent(e.currentTarget.value)}
+      oninput={(e) => onAccentInput(e.currentTarget.value)}
+      onchange={(e) => onAccentCommit(e.currentTarget.value)}
       aria-label="Accent color"
     />
     <span class="accent-val">{ui.accent ? ui.accent.toUpperCase() : 'Theme default'}</span>

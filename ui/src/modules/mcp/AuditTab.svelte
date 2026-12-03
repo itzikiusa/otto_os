@@ -1,3 +1,12 @@
+<script module lang="ts">
+  // Hoisted once per module — avoids constructing a locale formatter per row on every render.
+  const auditTimeFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  function formatAuditTime(iso: string): string {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? iso : auditTimeFmt.format(d);
+  }
+</script>
+
 <script lang="ts">
   import { formatBytes } from '../../lib/metric-format';
   import { untrack } from 'svelte';
@@ -227,7 +236,7 @@
           <!-- Each cell carries its column name (`.cl`): visually hidden while the
                header row shows, inline once rows stack on a phone. -->
           <div class="arow">
-            <span class="cell when"><span class="cl">Time</span>{new Date(r.created_at).toLocaleString()}</span>
+            <span class="cell when"><span class="cl">Time</span>{formatAuditTime(r.created_at)}</span>
             <span class="cell"><span class="cl">Server</span><span class="trunc" title={r.server_name ?? undefined}>{r.server_name ?? '—'}</span></span>
             <span class="cell mono"><span class="cl">Tool</span><span class="trunc" title={callTitle(r)}>{r.tool}</span>{#if r.dry_run}<span class="dry">dry run</span>{/if}</span>
             <span class="cell" title={r.decision_reason ?? undefined}><span class="cl">Decision</span><McpPill kind="decision" value={r.decision} small /></span>
@@ -369,6 +378,8 @@
   .arow {
     border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
     font-size: var(--fs-m);
+    content-visibility: auto;
+    contain-intrinsic-size: auto 68px;
   }
   .arow:hover {
     background: var(--hover);

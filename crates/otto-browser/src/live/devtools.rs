@@ -136,11 +136,14 @@ fn format_remote_object(arg: &Value) -> String {
 }
 
 fn cap_chars(s: &str, max: usize) -> String {
-    let mut out: String = s.chars().take(max).collect();
-    if s.chars().count() > max {
+    if let Some((byte_idx, _)) = s.char_indices().nth(max) {
+        let mut out = String::with_capacity(byte_idx + '…'.len_utf8());
+        out.push_str(&s[..byte_idx]);
         out.push('…');
+        out
+    } else {
+        s.to_string()
     }
-    out
 }
 
 /// Parse a CDP `Runtime.consoleAPICalled` event.
@@ -219,6 +222,10 @@ pub struct DevtoolsBuffer {
     next_console_seq: u64,
     console: VecDeque<ConsoleEntry>,
     network: VecDeque<NetworkEntry>,
+    /// Absolute index of `network[0]` (incremented on `pop_front`).
+    network_base: u64,
+    /// `requestId` → absolute index in `network` for O(1) lookup/upsert.
+    network_index: HashMap<String, u64>,
     /// `requestId` → start timestamp (seconds, from CDP `Network.requestWillBeSent`).
     in_flight: HashMap<String, f64>,
 }
@@ -235,7 +242,20 @@ impl DevtoolsBuffer {
     pub fn clear(&mut self) {
         self.console.clear();
         self.network.clear();
+        self.network_base = 0;
+        self.network_index.clear();
         self.in_flight.clear();
+    }
+
+    fn network_entry_mut(&mut self, req_id: &str) -> Option<&mut NetworkEntry> {
+        let abs = *self.network_index.get(req_id)?;
+        let rel = usize::try_from(abs.checked_sub(self.network_base)?).ok()?;
+        let entry = self.network.get_mut(rel)?;
+        if entry.request_id == req_id {
+            Some(entry)
+        } else {
+            None
+        }
     }
 
     pub fn push_console_event(&mut self, params: &Value) -> Option<ConsoleEntry> {
@@ -333,12 +353,7 @@ impl DevtoolsBuffer {
             .in_flight
             .remove(req_id)
             .map(|start| ((ts - start).max(0.0) * 1000.0).round());
-        if let Some(existing) = self
-            .network
-            .iter_mut()
-            .rev()
-            .find(|e| e.request_id == req_id)
-        {
+        if let Some(existing) = self.network_entry_mut(req_id) {
             existing.status = status;
             existing.status_text = status_text;
             existing.duration_ms = duration_ms;
@@ -386,12 +401,7 @@ impl DevtoolsBuffer {
             .in_flight
             .remove(req_id)
             .map(|start| ((ts - start).max(0.0) * 1000.0).round());
-        if let Some(existing) = self
-            .network
-            .iter_mut()
-            .rev()
-            .find(|e| e.request_id == req_id)
-        {
+        if let Some(existing) = self.network_entry_mut(req_id) {
             existing.failed = true;
             existing.error_text = Some(cap_chars(err, 200));
             existing.duration_ms = duration_ms;
@@ -401,18 +411,21 @@ impl DevtoolsBuffer {
     }
 
     fn upsert_network(&mut self, entry: NetworkEntry) {
-        if let Some(existing) = self
-            .network
-            .iter_mut()
-            .rev()
-            .find(|e| e.request_id == entry.request_id)
-        {
+        if let Some(existing) = self.network_entry_mut(&entry.request_id) {
             *existing = entry;
             return;
         }
         if self.network.len() >= MAX_NETWORK_ENTRIES {
-            self.network.pop_front();
+            if let Some(evicted) = self.network.pop_front() {
+                let evicted_abs = self.network_base;
+                self.network_base = self.network_base.saturating_add(1);
+                if self.network_index.get(&evicted.request_id) == Some(&evicted_abs) {
+                    self.network_index.remove(&evicted.request_id);
+                }
+            }
         }
+        let abs = self.network_base + self.network.len() as u64;
+        self.network_index.insert(entry.request_id.clone(), abs);
         self.network.push_back(entry);
     }
 }

@@ -12,8 +12,8 @@
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import type { K8sResourceKind, K8sRow } from '../../lib/api/types';
-  import { columnsFor, gridTemplate } from './columns';
-  import { healthTone, kindDef, kubectlErrorSummary } from './k8s-util';
+  import { columnsFor, gridTemplate, type Column } from './columns';
+  import { healthTone, kindDef, kubectlErrorSummary, rowAge } from './k8s-util';
 
   interface Props {
     kind: K8sResourceKind;
@@ -69,6 +69,64 @@
   const template = $derived(gridTemplate(cols));
   const isSel = (r: K8sRow): boolean => !!selected && selected.name === r.name && selected.ns === r.namespace;
 
+  // Per-kind client-side column sort (default: API order; click toggles asc/desc/clear).
+  let sortKey = $state<string | null>(null);
+  let sortDir = $state<'asc' | 'desc'>('asc');
+  $effect(() => {
+    void kind;
+    untrack(() => {
+      sortKey = null;
+      sortDir = 'asc';
+    });
+  });
+  function toggleSort(c: Column): void {
+    if (sortKey === c.key) {
+      if (sortDir === 'asc') sortDir = 'desc';
+      else sortKey = null;
+    } else {
+      sortKey = c.key;
+      sortDir = c.num ? 'desc' : 'asc';
+    }
+  }
+  function sortMetric(r: K8sRow, c: Column): number | string {
+    switch (c.key) {
+      case 'restarts': return r.restarts ?? -1;
+      case 'cpu': return r.cpu ?? -1;
+      case 'mem': return r.mem ?? -1;
+      case 'age': return rowAge(r);
+      default: {
+        const v = c.value(r);
+        if (c.num) {
+          const n = Number.parseFloat(v);
+          return Number.isFinite(n) ? n : -1;
+        }
+        return v;
+      }
+    }
+  }
+  const sortedRows = $derived.by(() => {
+    if (!sortKey) return rows;
+    const col = cols.find((c) => c.key === sortKey);
+    if (!col) return rows;
+    const dir = sortDir === 'asc' ? 1 : -1;
+    return [...rows].sort((a, b) => {
+      const av = sortMetric(a, col);
+      const bv = sortMetric(b, col);
+      if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * dir;
+      return String(av).localeCompare(String(bv), undefined, { numeric: true, sensitivity: 'base' }) * dir;
+    });
+  });
+
+  // Roving tabindex: one tab stop for the whole listbox.
+  const activeIdx = $derived.by(() => {
+    if (!sortedRows.length) return -1;
+    if (selected) {
+      const idx = sortedRows.findIndex((r) => isSel(r));
+      if (idx >= 0) return idx;
+    }
+    return 0;
+  });
+
   function rowKey(e: KeyboardEvent, r: K8sRow, i: number): void {
     if (e.key === 'Enter') {
       e.preventDefault();
@@ -78,10 +136,17 @@
       onselect(r);
     } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
       onmenu(e, r);
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
       e.preventDefault();
-      const j = e.key === 'ArrowDown' ? i + 1 : i - 1;
-      const next = rows[j];
+      const j =
+        e.key === 'Home'
+          ? 0
+          : e.key === 'End'
+            ? sortedRows.length - 1
+            : e.key === 'ArrowDown'
+              ? i + 1
+              : i - 1;
+      const next = sortedRows[j];
       if (!next) return;
       onselect(next);
       // Focus the neighbouring row when it's rendered (VirtualList keeps a
@@ -91,6 +156,13 @@
         ?.focus();
     }
   }
+  let staleDismissed = $state(false);
+  $effect(() => {
+    void error;
+    untrack(() => {
+      staleDismissed = false;
+    });
+  });
   // Spoken at the state edge through the shell's always-mounted announcer: a
   // live region inserted together with its text is not read (WebKit/VoiceOver).
   // Only the stale-banner case (rows still shown); the empty-table error is LoadState's.
@@ -99,11 +171,20 @@
 </script>
 
 <div class="rt" data-testid="k8s-resource-table">
-  <!-- Visual column labels only: the body is a listbox (each option reads its
-       cell values), so a `row` / `columnheader` here sat outside any grid. -->
-  <div class="rt-head" aria-hidden="true" style="grid-template-columns:{template}">
+  <div class="rt-head" style="grid-template-columns:{template}">
     {#each cols as c (c.key)}
-      <div class="rt-hcell" class:num={c.num}>{c.label}</div>
+      <button
+        type="button"
+        class="rt-hcell rt-sort"
+        class:num={c.num}
+        class:sorted={sortKey === c.key}
+        aria-label="Sort by {c.label}"
+        aria-pressed={sortKey === c.key}
+        onclick={() => toggleSort(c)}
+      >
+        <span class="rt-hlabel">{c.label}</span>
+        {#if sortKey === c.key}<span class="rt-arrow" aria-hidden="true">{sortDir === 'asc' ? '↑' : '↓'}</span>{/if}
+      </button>
     {/each}
   </div>
 
@@ -125,14 +206,14 @@
     </div>
   {:else}
     <div class="rt-body" bind:this={bodyEl} onscrollcapture={onBodyScroll} role="listbox" aria-label="{kindDef(kind).label} rows" aria-multiselectable="false">
-      <VirtualList items={rows} estimateHeight={ROW_H} class="rt-vlist">
+      <VirtualList items={sortedRows} estimateHeight={ROW_H} class="rt-vlist">
         {#snippet row(r, i)}
           <div use:rowMenu
             class="rt-row"
             class:selected={isSel(r)}
             role="option"
             aria-selected={isSel(r)}
-            tabindex="0"
+            tabindex={i === activeIdx ? 0 : -1}
             data-i={i}
             data-testid="k8s-row"
             style="grid-template-columns:{template};height:{ROW_H}px"
@@ -156,8 +237,13 @@
         {/snippet}
       </VirtualList>
     </div>
-    {#if error}
-      <div class="rt-stale"><Icon name="info" size={12} /> Couldn’t refresh — showing the last good load. {error}</div>
+    {#if error && !staleDismissed}
+      <div class="rt-stale">
+        <div class="rt-stale-msg">
+          <LoadState variant="compact" what="list refresh" error={`Couldn’t refresh — showing the last good load. ${errSummary}`} {onretry} empty={false} />
+        </div>
+        <button type="button" class="icon-btn" onclick={() => (staleDismissed = true)} aria-label="Dismiss error" title="Dismiss error"><Icon name="x" size={12} /></button>
+      </div>
     {/if}
   {/if}
 </div>
@@ -234,6 +320,37 @@
     white-space: nowrap;
     min-width: 0;
   }
+  .rt-sort {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: none;
+    background: transparent;
+    padding: 0;
+    margin: 0;
+    font: inherit;
+    color: inherit;
+    letter-spacing: inherit;
+    text-transform: inherit;
+    cursor: pointer;
+    text-align: start;
+  }
+  .rt-sort.num {
+    justify-content: flex-end;
+  }
+  .rt-sort:hover,
+  .rt-sort.sorted {
+    color: var(--text);
+  }
+  .rt-hlabel {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .rt-arrow {
+    flex-shrink: 0;
+    color: var(--accent-text);
+  }
   .num {
     text-align: end;
   }
@@ -291,5 +408,12 @@
     color: var(--danger);
     border-top: 1px solid var(--border);
     background: color-mix(in srgb, var(--status-exited) 8%, var(--surface));
+  }
+  .rt-stale-msg {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

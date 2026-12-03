@@ -72,8 +72,13 @@ const RETRY_BACKOFF: [Duration; 3] = [
 ];
 /// Bounded shell-command runtime for `provider == "shell"` tasks.
 const SHELL_TIMEOUT: Duration = Duration::from_secs(300);
-/// Poll cadence + cap while waiting for a handed-off workflow run to finish.
-const WORKFLOW_POLL: Duration = Duration::from_secs(2);
+/// Safety backstop poll cadence while waiting for a handed-off workflow run to
+/// finish (`wait_workflow_outcome` wakes immediately on `Event::WorkflowRunUpdated`).
+/// Initial and ceiling safety-poll intervals for a handed-off workflow run
+/// (primary wakeup is `Event::WorkflowRunUpdated`; progressive backoff catches
+/// missed/direct-DB settlements promptly while staying quiet on long runs).
+const WORKFLOW_POLL_MIN: Duration = Duration::from_secs(2);
+const WORKFLOW_POLL_MAX: Duration = Duration::from_secs(30);
 
 /// Keep at most this many runs per task; older runs (+ their report files) are pruned.
 const KEEP_RUNS: i64 = 100;
@@ -1497,8 +1502,9 @@ pub fn resume_workflow_handoff(ctx: &dyn AutomationCtx, run: ScheduledTaskRun) {
 }
 
 /// Wait for a handed-off workflow run to reach a terminal status — driven by
-/// `Event::WorkflowRunUpdated` with a slow safety poll (`WORKFLOW_POLL`) — and
-/// map it to the task run's outcome (no deadline — see [`execute_workflow`]).
+/// `Event::WorkflowRunUpdated` with a progressive safety poll
+/// (`WORKFLOW_POLL_MIN`..=`WORKFLOW_POLL_MAX`) — and map it to the task run's
+/// outcome (no deadline — see [`execute_workflow`]).
 async fn wait_workflow_outcome(
     repo: &otto_state::WorkflowsRepo,
     events: &tokio::sync::broadcast::Sender<Event>,
@@ -1507,21 +1513,32 @@ async fn wait_workflow_outcome(
 ) -> ExecResult {
     let mut rx = events.subscribe();
     let mut first = true;
+    let mut poll = WORKFLOW_POLL_MIN;
     loop {
         if first {
             first = false;
         } else {
-            let sleep = tokio::time::sleep(WORKFLOW_POLL);
+            let sleep = tokio::time::sleep(poll);
             tokio::pin!(sleep);
             loop {
                 tokio::select! {
-                    _ = &mut sleep => break,
+                    _ = &mut sleep => {
+                        poll = (poll * 2).min(WORKFLOW_POLL_MAX);
+                        break;
+                    }
                     ev = rx.recv() => match ev {
-                        Ok(Event::WorkflowRunUpdated { run_id: rid, .. }) if rid == run_id => break,
+                        Ok(Event::WorkflowRunUpdated { run_id: rid, .. }) if rid == run_id => {
+                            poll = WORKFLOW_POLL_MIN;
+                            break;
+                        }
                         Ok(_) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            poll = WORKFLOW_POLL_MIN;
+                            break;
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             sleep.await;
+                            poll = (poll * 2).min(WORKFLOW_POLL_MAX);
                             break;
                         }
                     }
@@ -1590,8 +1607,9 @@ async fn resolve_cwd(
     _permit: &RunPermit,
 ) -> Result<String> {
     let trimmed = task.cwd.trim();
-    let base_dir = (!trimmed.is_empty() && std::path::Path::new(trimmed).is_dir())
-        .then(|| trimmed.to_string());
+    let is_dir =
+        !trimmed.is_empty() && tokio::fs::metadata(trimmed).await.is_ok_and(|m| m.is_dir());
+    let base_dir = is_dir.then(|| trimmed.to_string());
 
     match plan_cwd(&task.sandbox, base_dir.is_some()) {
         CwdPlan::Worktree => {
@@ -1603,7 +1621,10 @@ async fn resolve_cwd(
                 // repo whose worktree add failed must not fall back to the
                 // user's own checkout: the task asked for isolation, and an
                 // agent (or shell command) would edit their working tree.
-                if std::path::Path::new(repo_path).join(".git").exists() {
+                if tokio::fs::try_exists(std::path::Path::new(repo_path).join(".git"))
+                    .await
+                    .unwrap_or(false)
+                {
                     return Err(Error::Internal(format!(
                         "could not create the isolated worktree in {repo_path} — refusing to \
                          run in your checkout (see the daemon log for the git error)"
@@ -1662,9 +1683,13 @@ async fn make_worktree(
         .to_string();
     match git.worktree_add(&wt, &branch, &base).await {
         Ok(()) => {
-            // Bound the leak: keep only the newest KEEP_WORKTREES worktrees +
-            // branches for this task (best-effort; the new one is the newest).
-            gc_old_worktrees(&git, &task.id, &worktrees_dir, KEEP_WORKTREES).await;
+            // Bound the leak off the run's critical path: keep only the newest
+            // KEEP_WORKTREES worktrees + branches for this task (best-effort;
+            // the new one is the newest).
+            let task_id = task.id.clone();
+            tokio::spawn(async move {
+                gc_old_worktrees(&git, &task_id, &worktrees_dir, KEEP_WORKTREES).await;
+            });
             Some(wt)
         }
         Err(e) => {

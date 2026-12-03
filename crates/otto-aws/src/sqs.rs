@@ -266,20 +266,31 @@ pub async fn attributes(
     region: Option<&str>,
 ) -> Result<AttributesResp> {
     validate_url(url)?;
-    let v = svc
-        .run_json(
-            a,
-            region,
-            &[
-                "sqs",
-                "get-queue-attributes",
-                "--queue-url",
-                url,
-                "--attribute-names",
-                "All",
-            ],
-        )
-        .await?;
+    let native = match svc.native_target(a, region).await? {
+        Some(t) => crate::native::fallback(crate::native::sqs_get_queue_attributes(&t, url).await)?,
+        None => None,
+    };
+    let v = match native {
+        Some(v) => {
+            svc.touch(a).await;
+            v
+        }
+        None => {
+            svc.run_json(
+                a,
+                region,
+                &[
+                    "sqs",
+                    "get-queue-attributes",
+                    "--queue-url",
+                    url,
+                    "--attribute-names",
+                    "All",
+                ],
+            )
+            .await?
+        }
+    };
     Ok(normalize_attributes(&v))
 }
 

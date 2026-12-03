@@ -150,35 +150,61 @@
     cfgTw.reset(cfgEl);
   });
 
-  // Parsed JSON + pretty / hex views for the selected message value.
-  const selectedJson = $derived.by<{ ok: true; value: unknown; pretty: string } | { ok: false }>(() => {
+  // Parsed JSON + lazy pretty / hex views for the selected message value.
+  const selectedJson = $derived.by<{ ok: true; value: unknown } | { ok: false }>(() => {
     const txt = selected?.value?.text;
     if (!txt) return { ok: false };
+    const trimmed = txt.trimStart();
+    if (!trimmed) return { ok: false };
+    const c = trimmed.charCodeAt(0);
+    // Fast-path reject payloads that cannot be JSON before invoking JSON.parse.
+    if (c !== 123 && c !== 91 && c !== 34 && c !== 116 && c !== 102 && c !== 110 && c !== 45 && (c < 48 || c > 57)) {
+      return { ok: false };
+    }
     try {
-      const value = JSON.parse(txt);
-      return { ok: true, value, pretty: JSON.stringify(value, null, 2) };
+      return { ok: true, value: JSON.parse(txt) };
     } catch {
       return { ok: false };
     }
+  });
+  // Pretty-print lazily only while the Pretty tab is active (never eagerly on
+  // multi-MB messages inspected in Tree, Raw, or Hex mode).
+  const selectedPretty = $derived.by<string | null>(() => {
+    if (viewMode !== 'pretty' || !selectedJson.ok) return null;
+    return JSON.stringify(selectedJson.value, null, 2);
   });
 
   function formatHexDump(m: KafkaMessage): string {
     const val = m.value;
     if (!val) return '∅ (null / tombstone)';
+    const MAX_HEX_BYTES = 4096;
+    // 4096 bytes encode to 5464 base64 chars (1366 * 4 -> 4098 bytes). Slice
+    // BEFORE atob() so multi-MB payloads never decode or allocate whole buffers.
+    const MAX_B64_CHARS = 5464;
     let bytes: Uint8Array;
+    let totalBytes: number;
     if (val.raw_base64) {
       try {
-        const bin = atob(val.raw_base64);
-        bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const b64 = val.raw_base64;
+        const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+        totalBytes = Math.max(0, Math.floor((b64.length * 3) / 4) - pad);
+        const slice = b64.length > MAX_B64_CHARS ? b64.slice(0, MAX_B64_CHARS) : b64;
+        const bin = atob(slice);
+        const take = Math.min(bin.length, MAX_HEX_BYTES);
+        bytes = new Uint8Array(take);
+        for (let i = 0; i < take; i++) bytes[i] = bin.charCodeAt(i);
       } catch {
-        bytes = new TextEncoder().encode(val.text);
+        const encoded = new TextEncoder().encode(val.text.slice(0, MAX_HEX_BYTES));
+        bytes = encoded.subarray(0, MAX_HEX_BYTES);
+        totalBytes = val.text.length > MAX_HEX_BYTES ? val.text.length : encoded.length;
       }
     } else {
-      bytes = new TextEncoder().encode(val.text);
+      const encoded = new TextEncoder().encode(val.text.slice(0, MAX_HEX_BYTES));
+      bytes = encoded.subarray(0, MAX_HEX_BYTES);
+      totalBytes = val.text.length > MAX_HEX_BYTES ? val.text.length : encoded.length;
     }
     if (bytes.length === 0) return '(0 bytes)';
-    const maxBytes = Math.min(bytes.length, 4096);
+    const maxBytes = Math.min(bytes.length, MAX_HEX_BYTES);
     const lines: string[] = [];
     for (let off = 0; off < maxBytes; off += 16) {
       const addr = off.toString(16).padStart(6, '0');
@@ -196,8 +222,8 @@
       }
       lines.push(`${addr}  ${hexParts.slice(0, 8).join(' ')}  ${hexParts.slice(8).join(' ')}  |${ascii}|`);
     }
-    if (bytes.length > maxBytes) {
-      lines.push(`… (${bytes.length - maxBytes} more bytes truncated in hex view)`);
+    if (totalBytes > maxBytes) {
+      lines.push(`… (${totalBytes - maxBytes} more bytes truncated in hex view)`);
     }
     return lines.join('\n');
   }
@@ -1444,7 +1470,7 @@
                       : viewMode === 'hex'
                         ? formatHexDump(msg)
                         : selectedJson.ok
-                          ? selectedJson.pretty
+                          ? (selectedPretty ?? JSON.stringify(selectedJson.value, null, 2))
                           : (msg.value?.text ?? ''),
                     'value',
                   )}
@@ -1480,7 +1506,7 @@
             {:else if viewMode === 'raw'}
               <pre class="payload" dir="ltr">{msg.value?.raw_base64 ?? msg.value?.text ?? '∅'}</pre>
             {:else}
-              <pre class="payload" dir="ltr">{selectedJson.ok ? selectedJson.pretty : (msg.value?.text ?? '∅')}</pre>
+              <pre class="payload" dir="ltr">{selectedPretty ?? (msg.value?.text ?? '∅')}</pre>
             {/if}
 
             {#if msg.headers.length > 0}
@@ -2102,67 +2128,22 @@
     letter-spacing: .06em;
     color: var(--text-dim);
   }
-  .payload {
-    margin: 0;
-    padding: 10px;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    font-family: var(--font-mono);
-    font-size: var(--fs-s);
-    white-space: pre-wrap;
-    word-break: break-word;
-    max-height: 40vh;
-    overflow: auto;
-  }
+  .payload { margin: 0; padding: 10px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-s); font-family: var(--font-mono); font-size: var(--fs-s); white-space: pre-wrap; word-break: break-word; max-height: 40vh; overflow: auto; }
   .payload.tree-box { white-space: normal; }
   .payload.key { max-height: 120px; }
   table.headers td { border: none; padding-block: 2px; padding-inline: 0 8px; font-size: var(--fs-s); }
   table.headers td.hdr-act { width: 28px; text-align: end; padding-inline-end: 0; }
   .cfg-set { display: flex; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
   .produce { display: flex; flex-direction: column; gap: 10px; padding: 14px; overflow: auto; }
-  .produce-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
+  .produce-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
   .produce-opts { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; padding: 4px 0; }
   .mode-group { display: inline-flex; align-items: center; gap: 6px; }
-  .mode-note {
-    padding: 6px 10px;
-    border-radius: var(--radius-s);
-    background: var(--surface);
-    border: 1px solid var(--border);
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .val-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .val-head label {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .val-tools {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
+  .mode-note { padding: 6px 10px; border-radius: var(--radius-s); background: var(--surface); border: 1px solid var(--border); font-size: var(--fs-xs); color: var(--text-dim); }
+  .val-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .val-head label { font-size: var(--fs-s); color: var(--text-dim); }
+  .val-tools { display: inline-flex; align-items: center; gap: 6px; }
   .produce-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .chk-opt {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    cursor: pointer;
-    white-space: nowrap;
-  }
+  .chk-opt { display: flex; align-items: center; gap: 4px; font-size: var(--fs-s); color: var(--text-dim); cursor: pointer; white-space: nowrap; }
   .headers-section { display: flex; flex-direction: column; gap: 4px; }
   .headers-title { display: flex; align-items: center; gap: 8px; }
   .dim-label { font-size: var(--fs-s); color: var(--text-dim); }

@@ -1,11 +1,13 @@
 //! Per-session entity projection with secondary indexes for O(page) paging
 //! and O(1) streaming-item lookup.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use chrono::{DateTime, Utc};
 use otto_core::agent_runtime::{
     McpServerStatus, PlanArtifact, ProviderCommand, ProviderSession, ProviderThread, ProviderTurn,
     RuntimeEvent, RuntimeEventBody, RuntimeRequest, RuntimeSnapshot, TurnItem, TurnItemKind,
+    TurnItemStatus,
 };
 use otto_core::Id;
 use otto_state::{RawRuntimeEntityRow, RuntimeEntityRow};
@@ -15,14 +17,27 @@ use super::{
     K_THREAD, K_TURN,
 };
 
+/// Ordered turn index entry carrying precomputed prefix maxima of item ordinals
+/// so cursor paging seeks directly in O(log T) and reads prefix bounds in O(1).
+#[derive(Clone, Debug)]
+pub(super) struct TurnIndexEntry {
+    pub(super) ordinal: u32,
+    pub(super) id: Id,
+    pub(super) max_item_ord: u32,
+    pub(super) prefix_max_item_ord: u32,
+}
+
 /// Every entity's latest state (+ the sequence that set it).
 #[derive(Default)]
 pub(crate) struct Projection {
     pub(super) session: Option<ProviderSession>,
     pub(super) thread: Option<ProviderThread>,
     pub(super) turns: HashMap<Id, ProviderTurn>,
-    /// Ascending turn ordinal → turn id (avoids cloning/sorting all turns on paging).
-    pub(super) turn_order: BTreeMap<u32, Id>,
+    /// Ascending turn entries with running `prefix_max_item_ord` for O(log T)
+    /// cursor seek and O(1) prefix-max queries during paging.
+    pub(super) turn_entries: Vec<TurnIndexEntry>,
+    /// Ascending ordinals of non-terminal turns for O(1) earliest-pinned lookup.
+    pub(super) open_turn_ordinals: BTreeSet<u32>,
     pub(super) items: HashMap<Id, TurnItem>,
     /// Turn id → item ids belonging to that turn.
     pub(super) items_by_turn: HashMap<Id, Vec<Id>>,
@@ -36,6 +51,9 @@ pub(crate) struct Projection {
     pub(super) open_item_ids: HashSet<Id>,
     /// Cached `(full_lines, compact_lines)` per item id, updated on upsert.
     pub(super) item_lines: HashMap<Id, (usize, usize)>,
+    /// Incremental `(byte_len, newline_count)` for streaming assistant/reasoning
+    /// text items so delta appends update `item_lines` in O(delta).
+    pub(super) streaming_text_stats: HashMap<Id, (usize, usize)>,
     /// O(1) index of item IDs currently in `is_streaming()` state for fast
     /// holder checkpoints without scanning all `M` historical items.
     pub(super) streaming_ids: HashSet<Id>,
@@ -54,19 +72,191 @@ pub(crate) struct Projection {
 }
 
 impl Projection {
+    fn recompute_prefix_max_from(&mut self, start: usize) {
+        let mut running = if start == 0 {
+            0
+        } else {
+            self.turn_entries[start - 1].prefix_max_item_ord
+        };
+        for e in &mut self.turn_entries[start..] {
+            running = running.max(e.max_item_ord);
+            e.prefix_max_item_ord = running;
+        }
+    }
+
+    fn propagate_prefix_max_from(&mut self, start: usize, new_max: u32) {
+        for e in &mut self.turn_entries[start..] {
+            if e.prefix_max_item_ord >= new_max {
+                break;
+            }
+            e.prefix_max_item_ord = new_max;
+        }
+    }
+
+    fn turn_entry_index_by_ordinal(&self, ordinal: u32) -> Option<usize> {
+        if let Some(last) = self.turn_entries.last() {
+            if last.ordinal == ordinal {
+                return Some(self.turn_entries.len() - 1);
+            }
+        }
+        self.turn_entries
+            .binary_search_by_key(&ordinal, |e| e.ordinal)
+            .ok()
+    }
+
+    fn update_turn_max_item_ord(&mut self, tid: &Id, new_max: u32) {
+        let Some(ord) = self.turns.get(tid).map(|t| t.ordinal) else {
+            return;
+        };
+        let Some(idx) = self.turn_entry_index_by_ordinal(ord) else {
+            return;
+        };
+        if self.turn_entries[idx].max_item_ord < new_max {
+            self.turn_entries[idx].max_item_ord = new_max;
+            self.propagate_prefix_max_from(idx, new_max);
+        }
+    }
+
+    fn rebuild_turn_entries(&mut self) {
+        self.turn_entries.clear();
+        self.turn_entries.reserve(self.turns.len());
+        for t in self.turns.values() {
+            let max_item_ord = self.turn_max_item_ord.get(&t.id).copied().unwrap_or(0);
+            self.turn_entries.push(TurnIndexEntry {
+                ordinal: t.ordinal,
+                id: t.id.clone(),
+                max_item_ord,
+                prefix_max_item_ord: 0,
+            });
+        }
+        self.turn_entries.sort_by_key(|e| e.ordinal);
+        self.recompute_prefix_max_from(0);
+    }
+
     pub(super) fn upsert_turn_entry(&mut self, turn: ProviderTurn) {
         if let Some(old) = self.turns.get(&turn.id) {
             if old.ordinal != turn.ordinal {
-                self.turn_order.remove(&old.ordinal);
+                self.open_turn_ordinals.remove(&old.ordinal);
+                if let Some(old_idx) = self.turn_entry_index_by_ordinal(old.ordinal) {
+                    self.turn_entries.remove(old_idx);
+                    self.recompute_prefix_max_from(old_idx);
+                }
             }
         }
-        self.turn_order.insert(turn.ordinal, turn.id.clone());
+        if turn.status.is_terminal() {
+            self.open_turn_ordinals.remove(&turn.ordinal);
+        } else {
+            self.open_turn_ordinals.insert(turn.ordinal);
+        }
+
+        let max_item_ord = self.turn_max_item_ord.get(&turn.id).copied().unwrap_or(0);
+        if self
+            .turn_entries
+            .last()
+            .is_some_and(|e| e.ordinal == turn.ordinal)
+        {
+            let last_idx = self.turn_entries.len() - 1;
+            let prev = if last_idx == 0 {
+                0
+            } else {
+                self.turn_entries[last_idx - 1].prefix_max_item_ord
+            };
+            let entry = &mut self.turn_entries[last_idx];
+            entry.id = turn.id.clone();
+            entry.max_item_ord = max_item_ord;
+            entry.prefix_max_item_ord = prev.max(max_item_ord);
+        } else if self
+            .turn_entries
+            .last()
+            .is_none_or(|e| e.ordinal < turn.ordinal)
+        {
+            let prev = self
+                .turn_entries
+                .last()
+                .map_or(0, |e| e.prefix_max_item_ord);
+            self.turn_entries.push(TurnIndexEntry {
+                ordinal: turn.ordinal,
+                id: turn.id.clone(),
+                max_item_ord,
+                prefix_max_item_ord: prev.max(max_item_ord),
+            });
+        } else {
+            match self
+                .turn_entries
+                .binary_search_by_key(&turn.ordinal, |e| e.ordinal)
+            {
+                Ok(idx) => {
+                    self.turn_entries[idx].id = turn.id.clone();
+                    self.turn_entries[idx].max_item_ord = max_item_ord;
+                    self.recompute_prefix_max_from(idx);
+                }
+                Err(idx) => {
+                    self.turn_entries.insert(
+                        idx,
+                        TurnIndexEntry {
+                            ordinal: turn.ordinal,
+                            id: turn.id.clone(),
+                            max_item_ord,
+                            prefix_max_item_ord: 0,
+                        },
+                    );
+                    self.recompute_prefix_max_from(idx);
+                }
+            }
+        }
         self.turns.insert(turn.id.clone(), turn);
+    }
+
+    /// Append a streaming text delta in place onto an existing
+    /// `AssistantMessage` or `Reasoning` item, updating byte/newline counts and
+    /// cached line estimates in O(delta) with zero full-string clones or scans.
+    /// Returns `true` if the item existed with a text-streaming kind.
+    pub(super) fn append_streaming_text(
+        &mut self,
+        item_id: &str,
+        delta: &str,
+        now_utc: DateTime<Utc>,
+    ) -> bool {
+        let Some(item) = self.items.get_mut(item_id) else {
+            return false;
+        };
+        let text = match &mut item.kind {
+            TurnItemKind::AssistantMessage {
+                text, streaming, ..
+            }
+            | TurnItemKind::Reasoning { text, streaming } => {
+                *streaming = true;
+                text
+            }
+            _ => return false,
+        };
+        let delta_bytes = delta.len();
+        let delta_newlines = delta.bytes().filter(|&b| b == b'\n').count();
+        let (prev_bytes, prev_newlines) = match self.streaming_text_stats.get(item_id).copied() {
+            Some((b, nl)) if b == text.len() => (b, nl),
+            _ => (text.len(), text.bytes().filter(|&b| b == b'\n').count()),
+        };
+        text.push_str(delta);
+        item.status = TurnItemStatus::Running;
+        item.completed_at = None;
+        item.updated_at = now_utc;
+
+        let new_bytes = prev_bytes + delta_bytes;
+        let new_newlines = prev_newlines + delta_newlines;
+        let id = item.id.clone();
+        self.streaming_text_stats
+            .insert(id.clone(), (new_bytes, new_newlines));
+        let est = paging::text_lines_from_counts(new_bytes, new_newlines).max(1);
+        self.item_lines.insert(id.clone(), (est, est));
+        self.streaming_ids.insert(id.clone());
+        self.open_item_ids.insert(id);
+        true
     }
 
     pub(super) fn upsert_item_entry(&mut self, item: TurnItem) {
         let id = item.id.clone();
-        if item.is_streaming() {
+        let is_streaming = item.is_streaming();
+        if is_streaming {
             self.streaming_ids.insert(id.clone());
         } else {
             self.streaming_ids.remove(&id);
@@ -76,14 +266,31 @@ impl Projection {
         } else {
             self.open_item_ids.remove(&id);
         }
-        let lines = (
-            paging::estimate_item_lines(&item, false),
-            paging::estimate_item_lines(&item, true),
-        );
-        self.item_lines.insert(id.clone(), lines);
+        match &item.kind {
+            TurnItemKind::AssistantMessage { text, .. } | TurnItemKind::Reasoning { text, .. } => {
+                let newlines = text.bytes().filter(|&b| b == b'\n').count();
+                let est = paging::text_lines_from_counts(text.len(), newlines).max(1);
+                self.item_lines.insert(id.clone(), (est, est));
+                if is_streaming {
+                    self.streaming_text_stats
+                        .insert(id.clone(), (text.len(), newlines));
+                } else {
+                    self.streaming_text_stats.remove(&id);
+                }
+            }
+            _ => {
+                self.streaming_text_stats.remove(&id);
+                let lines = (
+                    paging::estimate_item_lines(&item, false),
+                    paging::estimate_item_lines(&item, true),
+                );
+                self.item_lines.insert(id.clone(), lines);
+            }
+        }
 
         let mut need_turn_insert = true;
         let mut need_parent_insert = true;
+        let mut moved_from_turn: Option<(Id, u32)> = None;
         if let Some(old) = self.items.get(&id) {
             if old.turn_id == item.turn_id && old.ordinal == item.ordinal {
                 need_turn_insert = false;
@@ -93,6 +300,7 @@ impl Projection {
                         if let Some(v) = self.items_by_turn.get_mut(old_tid) {
                             v.retain(|x| x != &id);
                         }
+                        moved_from_turn = Some((old_tid.clone(), old.ordinal));
                     }
                     None => {
                         if self.turnless_items.get(&old.ordinal) == Some(&id) {
@@ -122,10 +330,32 @@ impl Projection {
                 }
             }
         }
+        if let Some((old_tid, old_ord)) = moved_from_turn {
+            if self.turn_max_item_ord.get(&old_tid).copied() == Some(old_ord) {
+                let recomputed = self
+                    .items_by_turn
+                    .get(&old_tid)
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(|iid| self.items.get(iid).map(|it| it.ordinal))
+                            .max()
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0);
+                self.turn_max_item_ord.insert(old_tid.clone(), recomputed);
+                if let Some(ord) = self.turns.get(&old_tid).map(|t| t.ordinal) {
+                    if let Some(idx) = self.turn_entry_index_by_ordinal(ord) {
+                        self.turn_entries[idx].max_item_ord = recomputed;
+                        self.recompute_prefix_max_from(idx);
+                    }
+                }
+            }
+        }
         if let Some(tid) = &item.turn_id {
             let max_ord = self.turn_max_item_ord.entry(tid.clone()).or_insert(0);
             if item.ordinal > *max_ord {
                 *max_ord = item.ordinal;
+                self.update_turn_max_item_ord(tid, item.ordinal);
             }
         }
         if need_parent_insert {
@@ -149,7 +379,17 @@ impl Projection {
                 K_TURN => {
                     if let Ok(t) = serde_json::from_str::<ProviderTurn>(s) {
                         p.next_turn_ordinal = p.next_turn_ordinal.max(t.ordinal);
-                        p.upsert_turn_entry(t);
+                        if let Some(old) = p.turns.get(&t.id) {
+                            if old.ordinal != t.ordinal {
+                                p.open_turn_ordinals.remove(&old.ordinal);
+                            }
+                        }
+                        if t.status.is_terminal() {
+                            p.open_turn_ordinals.remove(&t.ordinal);
+                        } else {
+                            p.open_turn_ordinals.insert(t.ordinal);
+                        }
+                        p.turns.insert(t.id.clone(), t);
                     }
                 }
                 K_ITEM => {
@@ -182,6 +422,7 @@ impl Projection {
                 _ => {}
             }
         }
+        p.rebuild_turn_entries();
         p
     }
 
@@ -190,35 +431,7 @@ impl Projection {
     }
 
     pub(super) fn snapshot_compact(&self, compact: bool) -> RuntimeSnapshot {
-        let mut turns: Vec<ProviderTurn> = self.turns.values().cloned().collect();
-        turns.sort_by_key(|t| t.ordinal);
-        let mut turn_items: Vec<TurnItem> = if compact {
-            self.items
-                .values()
-                .map(TurnItem::compact_for_snapshot)
-                .collect()
-        } else {
-            self.items.values().cloned().collect()
-        };
-        turn_items.sort_by_key(|i| i.ordinal);
-        let mut runtime_requests: Vec<RuntimeRequest> = self.requests.values().cloned().collect();
-        runtime_requests.sort_by_key(|r| r.created_at);
-        let mut plans: Vec<PlanArtifact> = self.plans.values().cloned().collect();
-        plans.sort_by(|a, b| a.id.cmp(&b.id));
-        RuntimeSnapshot {
-            provider_session: self.session.clone(),
-            provider_thread: self.thread.clone(),
-            turns,
-            turn_items,
-            runtime_requests,
-            plans,
-            queued_prompts: self.queue.iter().map(QueuedRecord::public).collect(),
-            commands: self.commands.clone(),
-            mcp_servers: self.mcp_servers.clone(),
-            has_older: false,
-            oldest_turn_ordinal: None,
-            older_turns: 0,
-        }
+        self.capture_full(compact).into_snapshot()
     }
 
     /// Fold one event in; returns the `(kind, entity_id)` to persist off-lock,

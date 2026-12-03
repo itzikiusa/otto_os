@@ -82,9 +82,10 @@
     formErrorDetail = raw;
   }
 
+  const selectedAccount = $derived(accounts.find((a) => a.id === accountId) ?? null);
   /** The selected account's tracker (a story publishes to Jira or Linear;
    *  Confluence needs an Atlassian account). */
-  const tracker = $derived(accounts.find((a) => a.id === accountId)?.provider === 'linear' ? 'Linear' : 'Jira');
+  const tracker = $derived(selectedAccount?.provider === 'linear' ? 'Linear' : 'Jira');
   const container = $derived(tracker === 'Linear' ? 'team' : 'project');
   const title = $derived(mode === 'story' ? `Publish as ${tracker} story` : 'Publish as Confluence RFC');
 
@@ -198,7 +199,7 @@
     issueTypesSequence++; issueTypesLoading = false;
     projectKey = '';
     issueTypes = [];
-    issueType = 'Story';
+    issueType = '';
     try {
       const next = await listIssueProjects(account, { meta: true });
       if (!current()) return;
@@ -217,10 +218,18 @@
   }
 
   async function loadIssueTypes(): Promise<void> {
-    if (!accountId || !projectKey) return;
+    if (!accountId || !projectKey) {
+      issueTypesSequence++;
+      issueTypesLoading = false;
+      issueTypes = [];
+      issueType = '';
+      return;
+    }
     const account = accountId, project = projectKey, sequence = ++issueTypesSequence;
     const current = () => sequence === issueTypesSequence && accountId === account && projectKey === project && mode === 'story';
     issueTypesLoading = true;
+    issueTypes = [];
+    issueType = '';
     try {
       const next = await listIssueTypes(account, project);
       if (!current()) return;
@@ -268,23 +277,31 @@
     const ownsSelection = product.captureSelection();
     const current = () => alive && ownsSelection();
     try {
+      const reviewedAccountUrl = typeof selectedAccount !== 'undefined' ? (selectedAccount?.base_url ?? null) : null;
       if (mode === 'story') {
         if (!projectKey) { formError = `Select a ${container}.`; submitting = false; return; }
+        if ((typeof issueTypesLoading !== 'undefined' && issueTypesLoading) || !issueType) {
+          formError = 'Wait for issue types to finish loading.';
+          submitting = false;
+          return;
+        }
         const detail = await product.publishAsStory({
+          reviewed_account_url: reviewedAccountUrl,
           reviewed_content: reviewedContent,
           account_id: accountId,
           project_key: projectKey,
-          issue_type: issueType || 'Story',
+          issue_type: issueType,
         });
         toasts.success(`Published as ${tracker} story`, detail.story.title);
         if (!current()) return;
-        // Select the resulting story.
+        // Select the resulting story (best-effort — external publish already succeeded).
         if (detail.story.id !== product.selectedId) {
-          await product.select(detail.story.id);
+          try { await product.select(detail.story.id); } catch { /* publish already succeeded */ }
         }
       } else {
         if (!spaceKey) { formError = 'Select a Confluence space.'; submitting = false; return; }
         const detail = await product.publishAsRfc({
+          reviewed_account_url: reviewedAccountUrl,
           reviewed_content: reviewedContent,
           account_id: accountId,
           space_key: spaceKey,
@@ -499,7 +516,7 @@
     <button
       class="btn primary"
       onclick={submit}
-      disabled={submitting || accountsLoading || accounts.length === 0 || previewBody === null || !reviewedContent || !!previewError || previewStoryId !== product.selectedId}
+      disabled={submitting || accountsLoading || accounts.length === 0 || (mode === 'story' ? (projectsLoading || issueTypesLoading || !projectKey || !issueType) : (spacesLoading || !spaceKey)) || previewBody === null || !reviewedContent || !!previewError || previewStoryId !== product.selectedId}
     >
       {submitting ? 'Publishing…' : (mode === 'story' ? 'Publish story' : 'Publish RFC')}
     </button>

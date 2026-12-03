@@ -35,3 +35,46 @@ test('an environment without secrets sends no secret values', () => {
   assert.deepEqual({ ...req.secret_values }, {});
   assert.deepEqual([...req.secret_keys], []);
 });
+
+test('postman urlencoded and formdata skip disabled fields on import (UX #74)', () => {
+  const col = {
+    info: { name: 'Forms' },
+    item: [
+      {
+        name: 'UrlEncoded',
+        request: {
+          method: 'POST',
+          url: 'https://example.test/form',
+          body: {
+            mode: 'urlencoded',
+            urlencoded: [
+              { key: 'active', value: 'yes' },
+              { key: 'off', value: 'no', disabled: true },
+            ],
+          },
+        },
+      },
+      {
+        name: 'Multipart',
+        request: {
+          method: 'POST',
+          url: 'https://example.test/upload',
+          body: {
+            mode: 'formdata',
+            formdata: [
+              { key: 'title', value: 'doc', type: 'text' },
+              { key: 'skip_text', value: 'hidden', type: 'text', disabled: true },
+              { key: 'skip_file', src: '/tmp/secret.bin', type: 'file', disabled: true },
+            ],
+          },
+        },
+      },
+    ],
+  };
+  const parsed = importers.detectAndParse(JSON.stringify(col), 'forms.postman_collection.json');
+  assert.equal(parsed.format, 'postman');
+  assert.equal(parsed.requests[0].body_mode, 'form');
+  assert.equal(parsed.requests[0].body, 'active=yes');
+  assert.equal(parsed.requests[1].body_mode, 'multipart');
+  assert.deepEqual(JSON.parse(parsed.requests[1].body), [{ key: 'title', type: 'text', value: 'doc' }]);
+});

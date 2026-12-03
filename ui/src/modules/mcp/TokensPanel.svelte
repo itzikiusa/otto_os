@@ -32,8 +32,14 @@
   let fTools = $state<Set<string>>(new Set());
   let fWorkspace = $state('');
   let creating = $state(false);
-  let createdToken = $state<{ secret: string; info: McpTokenInfo } | null>(null);
-  let rotatedToken = $state<{ secret: string; info: McpTokenInfo } | null>(null);
+  interface RevealedToken {
+    key: string;
+    kind: 'created' | 'rotated';
+    secret: string;
+    info: McpTokenInfo;
+  }
+  let revealedTokens = $state<RevealedToken[]>([]);
+  let revealSeq = 0;
 
   /** Failed token-list load — inline with Retry, never "No MCP tokens yet.". */
   let tokensError = $state<string | null>(null);
@@ -90,8 +96,10 @@
         label: fLabel.trim() || undefined,
         scope,
       });
-      createdToken = { secret: resp.token, info: resp.info };
-      rotatedToken = null;
+      revealedTokens = [
+        { key: `${resp.info.id}:${++revealSeq}`, kind: 'created', secret: resp.token, info: resp.info },
+        ...revealedTokens,
+      ];
       toasts.success('MCP token created', 'Copy it now — it is shown only once.');
       fLabel = '';
       fTools = new Set();
@@ -116,8 +124,11 @@
     if (!ok) return;
     try {
       const resp = await mcpCpExtraApi.rotateToken(t.id);
-      rotatedToken = { secret: resp.token, info: resp.info };
-      createdToken = null;
+      // Replace any prior revealed secret for THIS rotated token while keeping other uncopied tokens (#112).
+      revealedTokens = [
+        { key: `${resp.info.id}:${++revealSeq}`, kind: 'rotated', secret: resp.token, info: resp.info },
+        ...revealedTokens.filter((item) => item.info.id !== t.id),
+      ];
       toasts.success('Token rotated', 'Only this token was replaced.');
       await loadTokens();
     } catch (e) {
@@ -133,6 +144,7 @@
     if (!ok) return;
     try {
       await mcpTokensApi.revoke(t.id);
+      revealedTokens = revealedTokens.filter((item) => item.info.id !== t.id);
       toasts.success('Token revoked');
       await loadTokens();
     } catch (e) {
@@ -184,35 +196,22 @@
     Each token authenticates as a user and carries its own tool, write, and optional workspace scope.
   </p>
 
-  {#if createdToken}
-    <div class="token-once" data-testid="mcp-created-token">
+  {#each revealedTokens as revealed (revealed.key)}
+    <div class="token-once" data-testid={revealed.kind === 'created' ? 'mcp-created-token' : 'mcp-rotated-token'}>
       <div class="to-head">
         <Icon name="key" size={13} />
-        <strong>New token for {createdToken.info.username} — shown once. Copy it now.</strong>
+        <strong>
+          {revealed.kind === 'created' ? 'New' : 'Rotated'} token{revealed.info.label ? ` “${revealed.info.label}”` : ''} for {revealed.info.username} — shown once. Copy it now.
+        </strong>
         <span class="grow"></span>
-        <button class="btn small" onclick={() => void copy(createdToken!.secret, 'Token')}>Copy token</button>
-        <button class="btn small" onclick={() => void copy(clientCommand(createdToken!.secret), 'Command')}>Copy command</button>
-        <button class="btn small" onclick={() => (createdToken = null)}>Dismiss</button>
+        <button class="btn small" onclick={() => void copy(revealed.secret, 'Token')}>Copy token</button>
+        <button class="btn small" onclick={() => void copy(clientCommand(revealed.secret), 'Command')}>Copy command</button>
+        <button class="btn small" onclick={() => (revealedTokens = revealedTokens.filter((x) => x.key !== revealed.key))}>Dismiss</button>
       </div>
-      <code class="token">{createdToken.secret}</code>
-      <code class="token cmd">{clientCommand(createdToken.secret)}</code>
+      <code class="token">{revealed.secret}</code>
+      <code class="token cmd">{clientCommand(revealed.secret)}</code>
     </div>
-  {/if}
-
-  {#if rotatedToken}
-    <div class="token-once" data-testid="mcp-rotated-token">
-      <div class="to-head">
-        <Icon name="key" size={13} />
-        <strong>Rotated token for {rotatedToken.info.username} — shown once. Copy it now.</strong>
-        <span class="grow"></span>
-        <button class="btn small" onclick={() => void copy(rotatedToken!.secret, 'Token')}>Copy token</button>
-        <button class="btn small" onclick={() => void copy(clientCommand(rotatedToken!.secret), 'Command')}>Copy command</button>
-        <button class="btn small" onclick={() => (rotatedToken = null)}>Dismiss</button>
-      </div>
-      <code class="token">{rotatedToken.secret}</code>
-      <code class="token cmd">{clientCommand(rotatedToken.secret)}</code>
-    </div>
-  {/if}
+  {/each}
 
   {#if showCreate}
     <div class="create">

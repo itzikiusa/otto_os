@@ -86,14 +86,48 @@
     }
   }
   let touchX: number | null = null;
+  let touchY: number | null = null;
+  function isInsideHorizontalScroller(target: EventTarget | null, boundary: HTMLElement | null): boolean {
+    let el = target instanceof HTMLElement ? target : null;
+    while (el && el !== boundary) {
+      if (
+        el.tagName === 'INPUT' ||
+        el.tagName === 'TEXTAREA' ||
+        el.tagName === 'SELECT' ||
+        el.getAttribute('role') === 'slider'
+      ) {
+        return true;
+      }
+      if (el.scrollWidth > el.clientWidth + 1) {
+        const ox = getComputedStyle(el).overflowX;
+        if (ox === 'auto' || ox === 'scroll') return true;
+      }
+      el = el.parentElement;
+    }
+    return false;
+  }
   function onTouchStart(e: TouchEvent): void {
+    if (home.zoomedId || e.touches.length !== 1 || isInsideHorizontalScroller(e.target, e.currentTarget as HTMLElement)) {
+      touchX = null;
+      touchY = null;
+      return;
+    }
     touchX = e.touches[0]?.clientX ?? null;
+    touchY = e.touches[0]?.clientY ?? null;
+  }
+  function onTouchCancel(): void {
+    touchX = null;
+    touchY = null;
   }
   function onTouchEnd(e: TouchEvent): void {
-    if (touchX == null) return;
-    const dx = (e.changedTouches[0]?.clientX ?? touchX) - touchX;
+    if (touchX == null || touchY == null) return;
+    const t = e.changedTouches[0];
+    const dx = (t?.clientX ?? touchX) - touchX;
+    const dy = (t?.clientY ?? touchY) - touchY;
     touchX = null;
-    if (Math.abs(dx) < 60) return;
+    touchY = null;
+    // Require clear horizontal directional intent so vertical scrolls and diagonal drags don't flip spaces.
+    if (Math.abs(dx) < 60 || Math.abs(dx) <= Math.abs(dy) * 1.5) return;
     const rtl = typeof document !== 'undefined' && document.documentElement.dir === 'rtl';
     if (rtl ? dx > 0 : dx < 0) home.next();
     else home.prev();
@@ -194,7 +228,7 @@
 
 <!-- Touch swipe between spaces is a touch shortcut (the Spaces tabs and ←/→
      are the other paths); a named region takes touch handlers without a lint. -->
-<div class="home" role="region" aria-label="Home dashboard" ontouchstart={onTouchStart} ontouchend={onTouchEnd}>
+<div class="home" role="region" aria-label="Home dashboard" ontouchstart={onTouchStart} ontouchend={onTouchEnd} ontouchcancel={onTouchCancel}>
   <PageHeader title="Home" />
   <PageBody padded={false} fill>
   {#if rotating}
@@ -282,13 +316,14 @@
           if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null)) focusInside = false;
         }}
       >
-      {#if home.active}
-        {@const v = home.active}
-        {@const vi = home.activeIndex}
-        {#key v.id}
+      {#if home.views.length > 0}
+        {#each home.views as v, vi (v.id)}
+          {@const isActive = vi === home.activeIndex}
           <div
             class="view read-col"
             class:phone={viewport.isPhone}
+            hidden={!isActive}
+            inert={!isActive}
             style:--row="{ROW_PX}px"
             style:--gap="{GAP_PX}px"
             style:--slide-from="{48 * home.slideDir}px"
@@ -307,10 +342,10 @@
               </div>
             {:else}
               {#each v.boxes as b, i (b.id)}
-                {@const z = zoomId === b.id}
+                {@const z = isActive && zoomId === b.id}
                 {#if HomeBoxView.component}
                   {@const Box = HomeBoxView.component}
-                  <Box box={b} viewId={v.id} index={i} count={v.boxes.length} zoomed={z} covered={!!zoomId && !z} active={!zoomId || z} ondragbox={(id) => (dragId = id)} ondropon={dropOn} />
+                  <Box box={b} viewId={v.id} index={i} count={v.boxes.length} zoomed={z} covered={isActive && !!zoomId && !z} active={isActive && (!zoomId || z)} ondragbox={(id) => (dragId = id)} ondropon={dropOn} />
                 {:else}
                   <div class="box-ph" style:grid-column={viewport.isPhone ? null : `span ${b.w}`} style:grid-row="span {b.h}">
                     {#if HomeBoxView.error}
@@ -321,7 +356,7 @@
               {/each}
             {/if}
           </div>
-        {/key}
+        {/each}
       {:else}
         <div class="empty">
           <EmptyState variant="page" icon="grid" title="No spaces yet" body="Create a space, then pin widgets to it." actionLabel="Add space" actionIcon="plus" onaction={addView} />
@@ -352,19 +387,29 @@
 {/if}
 
 <style>
-  /* The desktop: the ambient backdrop painted full-bleed under the widgets
-     (fixed to the viewport, so it continues seamlessly into the toolbar and
-     sidebar glass). "None" — or reduced transparency — leaves plain --bg. */
+  /* The desktop: the ambient backdrop painted on a GPU-composited fixed layer
+     (instead of `background-attachment: fixed`, which repaints on every scroll
+     frame in WebKit). "None" — or reduced transparency — leaves plain --bg. */
   .home {
+    position: relative;
+    isolation: isolate;
     display: flex;
     flex-direction: column;
     height: 100%;
     min-height: 0;
     background-color: var(--bg);
+  }
+  .home::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    background-color: var(--bg);
     background-image: var(--ambient-image);
-    background-attachment: fixed;
     background-size: cover;
     background-position: center;
+    transform: translateZ(0);
   }
   /* Touch: the space tabs, + and ⋯ take a finger (44 px). */
   @media (pointer: coarse) {
@@ -485,7 +530,8 @@
     color: var(--text-dim);
   }
   .today[hidden],
-  .pinned-head[hidden] {
+  .pinned-head[hidden],
+  .view[hidden] {
     display: none;
   }
   /* "Pinned": the widgets' section, its controls in one calm row. */

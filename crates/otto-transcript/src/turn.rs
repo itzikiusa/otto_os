@@ -200,8 +200,8 @@ impl ClaudeScanState {
                         | "pr-link"
                         | "cost-state"
                 )
-            ) && !line.contains("<task-notification>")
-                && !line.contains("isApiErrorMessage")
+            ) && memchr::memmem::find(line.as_bytes(), b"<task-notification>").is_none()
+                && memchr::memmem::find(line.as_bytes(), b"isApiErrorMessage").is_none()
             {
                 return;
             }
@@ -312,29 +312,32 @@ impl ClaudeScanState {
 
         // Notifications, wherever they ride (queue-operation line, user string
         // line, or embedded in a `tool_result` block) — matched on the RAW line.
-        let notes = find_task_notifications(line);
+        // Gate on a SIMD byte search so 99.9% of lines skip scanning entirely.
         let is_queue_op = kind == "queue-operation";
-        for (id, status) in &notes {
-            s.pending.retain(|p| &p.id != id);
-            s.notified.insert(id.clone(), status.clone());
-            if let Some(t) = ts {
-                s.notified_at.insert(id.clone(), t);
+        if memchr::memmem::find(line.as_bytes(), b"<task-notification>").is_some() {
+            let notes = find_task_notifications(line);
+            for (id, status) in &notes {
+                s.pending.retain(|p| &p.id != id);
+                s.notified.insert(id.clone(), status.clone());
+                if let Some(t) = ts {
+                    s.notified_at.insert(id.clone(), t);
+                }
             }
-        }
-        if !notes.is_empty() {
-            // A `remove`d notification is never delivered — it only clears the
-            // task; the tail flag stays as it was.
-            // An `attachment` notification is stapled onto the user's NEXT
-            // prompt, not a wake-up: it is the normal tail of a finished
-            // session that ran sub-agents (24 of the 40 most recent
-            // transcripts on a reviewer's machine), so it clears the task but
-            // leaves the turn closed.
-            let removed = is_queue_op && w.operation.as_deref() == Some("remove");
-            if !removed && kind != "attachment" {
-                self.tail_end_turn = false;
-                if !is_queue_op {
-                    // A real wake-up line: the tail is no longer queue-only.
-                    self.post_end_turn_queue_only = false;
+            if !notes.is_empty() {
+                // A `remove`d notification is never delivered — it only clears the
+                // task; the tail flag stays as it was.
+                // An `attachment` notification is stapled onto the user's NEXT
+                // prompt, not a wake-up: it is the normal tail of a finished
+                // session that ran sub-agents (24 of the 40 most recent
+                // transcripts on a reviewer's machine), so it clears the task but
+                // leaves the turn closed.
+                let removed = is_queue_op && w.operation.as_deref() == Some("remove");
+                if !removed && kind != "attachment" {
+                    self.tail_end_turn = false;
+                    if !is_queue_op {
+                        // A real wake-up line: the tail is no longer queue-only.
+                        self.post_end_turn_queue_only = false;
+                    }
                 }
             }
         }
@@ -853,13 +856,13 @@ pub fn find_task_notifications(line: &str) -> Vec<(String, String)> {
             .unwrap_or(line.len());
         let seg = &line[start..next];
         pos = next.max(start);
-        let Some((id, id_end)) = tag_value(seg, "task-id", 0) else {
+        let Some((id, id_end)) = tag_value(seg, "<task-id>", "</task-id>", 0) else {
             continue;
         };
         if !valid_id(&id) {
             continue;
         }
-        let status = tag_value(seg, "status", id_end)
+        let status = tag_value(seg, "<status>", "</status>", id_end)
             .map(|(s, _)| s)
             .filter(|s| matches!(s.as_str(), "completed" | "failed" | "killed" | "stopped"))
             .unwrap_or_else(|| "completed".to_string());
@@ -868,15 +871,13 @@ pub fn find_task_notifications(line: &str) -> Vec<(String, String)> {
     out
 }
 
-/// `(value, end_offset)` of `<tag>…</tag>` in `seg` at/after `from`.
-fn tag_value(seg: &str, tag: &str, from: usize) -> Option<(String, usize)> {
+/// `(value, end_offset)` of `open…close` in `seg` at/after `from`.
+fn tag_value(seg: &str, open: &str, close: &str, from: usize) -> Option<(String, usize)> {
     if from >= seg.len() {
         return None;
     }
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let s = seg[from..].find(&open)? + from + open.len();
-    let e = seg[s..].find(&close)? + s;
+    let s = seg[from..].find(open)? + from + open.len();
+    let e = seg[s..].find(close)? + s;
     Some((seg[s..e].to_string(), e + close.len()))
 }
 

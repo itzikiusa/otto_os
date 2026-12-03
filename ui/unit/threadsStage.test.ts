@@ -36,12 +36,36 @@ test('stage folder: home until the workspace loads, then the workspace — no pi
   assert.deepEqual(defaultStageFolder({ ...base, workspace: { name: 'Docs', root_path: '/Users/me/docs' } }), { path: '/Users/me/docs', kind: 'workspace' });
 });
 
-test('stage folder: several repos — the most recently used, else the root repo, else the first', () => {
+test('stage folder: workspace root wins over unrelated repos[0]; repos[0] only when root is home/empty', () => {
   const ws = { name: 'Mono', root_path: '/Users/me/code' };
   const base = { workspace: ws, repos: [billing, web], lastProject: null, homePath: HOME };
+  // A recent thread in this workspace picks its repo.
   assert.equal(defaultStageFolder({ ...base, recentCwds: ['/tmp/x', '/Users/me/code/web/src'] }).path, web.path);
-  assert.equal(defaultStageFolder({ ...base, recentCwds: [] }).path, billing.path);
-  assert.equal(defaultStageFolder({ ...base, repos: [billing, { name: 'root', path: '/Users/me/code' }], recentCwds: [] }).path, '/Users/me/code');
+  // With no recent threads and a non-home workspace root that isn't itself a repo,
+  // prefer the workspace root rather than jumping to repos[0].
+  assert.deepEqual(defaultStageFolder({ ...base, recentCwds: [] }), { path: '/Users/me/code', kind: 'workspace' });
+  // Even with a single attached repo outside workspace.root_path (e.g. Support + bo_common_ui),
+  // stay in workspace.root_path instead of surprising the user with repos[0].
+  const support = { name: 'Support', root_path: '/Users/me/Otto/Support' };
+  const attached = { name: 'bo_common_ui', path: '/Users/me/repos/bo_common_ui' };
+  assert.deepEqual(
+    defaultStageFolder({ workspace: support, repos: [attached], recentCwds: [], lastProject: null, homePath: HOME }),
+    { path: '/Users/me/Otto/Support', kind: 'workspace' },
+  );
+  // When workspace.root_path IS a registered repo, tag it as 'repo'.
+  assert.deepEqual(
+    defaultStageFolder({ ...base, repos: [billing, { name: 'root', path: '/Users/me/code' }], recentCwds: [] }),
+    { path: '/Users/me/code', kind: 'repo' },
+  );
+  // Only fall back to repos[0] when workspace.root_path is home or empty.
+  assert.deepEqual(
+    defaultStageFolder({ workspace: { name: 'Home WS', root_path: HOME }, repos: [billing], recentCwds: [], lastProject: null, homePath: HOME }),
+    { path: billing.path, kind: 'repo' },
+  );
+  assert.deepEqual(
+    defaultStageFolder({ workspace: { name: 'Virtual WS', root_path: '' }, repos: [billing], recentCwds: [], lastProject: null, homePath: HOME }),
+    { path: billing.path, kind: 'repo' },
+  );
 });
 
 test('stage folder: the last project wins only inside this workspace', () => {
@@ -49,6 +73,10 @@ test('stage folder: the last project wins only inside this workspace', () => {
   assert.deepEqual(defaultStageFolder({ ...base, lastProject: '/Users/me/code/billing/api' }), { path: '/Users/me/code/billing/api', kind: 'last' });
   // Another workspace's project never leaks in.
   assert.equal(defaultStageFolder({ ...base, lastProject: '/Users/me/elsewhere' }).kind, 'repo');
+  assert.deepEqual(
+    defaultStageFolder({ workspace: { name: 'Support', root_path: '/Users/me/Otto/Support' }, repos: [], recentCwds: [], lastProject: '/Users/me/code/other-ws', homePath: HOME }),
+    { path: '/Users/me/Otto/Support', kind: 'workspace' },
+  );
   // No workspace: the last Scratch project, else home.
   assert.deepEqual(defaultStageFolder({ workspace: null, repos: [], recentCwds: [], lastProject: '/tmp/play', homePath: HOME }), { path: '/tmp/play', kind: 'last' });
 });
@@ -148,6 +176,30 @@ test('toolbar ⋯ on desktop: at most 9 entries, one terminal, layout in View', 
   // Sidebar hidden: New thread comes back (its pencil is gone).
   const hidden = threadsPageMenu({ threadItems: [], layout: 'single', terminalOpen: false, cardOn: true, threadId: null, sidebarVisible: false }, acts);
   assert.deepEqual(labels(hidden), ['New thread', TERMINAL_LABEL, 'View']);
+});
+
+test('toolbar ⋯ sidebar toggle: Hide in View when visible (keeps ≤ 9 top-level), Show at top-level when hidden', () => {
+  let toggled = 0;
+  const withSidebar = { ...acts, toggleSidebar: () => { toggled++; } };
+  const shown = threadsPageMenu({ threadItems: runtimeItems, layout: 'single', terminalOpen: false, cardOn: false, threadId: 'x', sidebarVisible: true }, withSidebar);
+  const topRows = shown.filter((i) => !i.separator);
+  assert.ok(topRows.length <= 9, labels(shown).join(', '));
+  const hideRow = shown.find((i) => i.label === 'View')?.children?.find((i) => i.label === 'Hide Threads sidebar');
+  assert.equal(hideRow?.hint, '⌘B');
+  hideRow?.action?.();
+  assert.equal(toggled, 1);
+
+  const hidden = threadsPageMenu({ threadItems: [], layout: 'single', terminalOpen: false, cardOn: true, threadId: null, sidebarVisible: false }, withSidebar);
+  assert.deepEqual(labels(hidden), ['New thread', 'Show Threads sidebar', TERMINAL_LABEL, 'View']);
+  const showRow = hidden.find((i) => i.label === 'Show Threads sidebar');
+  assert.equal(showRow?.hint, '⌘B');
+  showRow?.action?.();
+  assert.equal(toggled, 2);
+
+  // Compact / phone never shows desktop sidebar toggle.
+  const phone = threadsPageMenu({ threadItems: [], layout: 'single', terminalOpen: false, cardOn: null, threadId: null, compact: true, phone: true, sidebarVisible: false }, withSidebar);
+  assert.ok(!labels(phone).includes('Show Threads sidebar'));
+  assert.ok(!labels(phone).includes('Hide Threads sidebar'));
 });
 
 test('toolbar ⋯ on a phone: no Split / Grid, no hand-off to the phone, New thread offered', () => {

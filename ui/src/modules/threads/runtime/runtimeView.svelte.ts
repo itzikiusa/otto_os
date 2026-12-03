@@ -77,6 +77,7 @@ function defaultTailTurns(): number {
 
 const RETRY_STEPS_MS = [1_500, 3_000, 6_000, 15_000] as const;
 const ACTIVE_LIVENESS_MS = 4_000;
+const CONNECTED_ACTIVE_LIVENESS_MS = 20_000;
 const IDLE_LIVENESS_MS = 15_000;
 const CONNECTED_IDLE_LIVENESS_MS = 90_000;
 const LIVE_WS_FRESH_MS = 2_500;
@@ -331,27 +332,35 @@ export class RuntimeViews {
           this.parked.delete(id);
         }
         const bytes = estimateProjectionBytes(proj);
-        this.parked.set(id, {
-          projection: proj,
-          bytes,
-          scrollTop: this.scrollTops.get(id) ?? null,
-          atBottom: this.scrollAtBottom.get(id) ?? true,
-        });
-        this.parkedBytes += bytes;
-        while (
-          this.parked.size > MAX_CACHED_PROJECTIONS ||
-          (this.parked.size > 1 && this.parkedBytes > MAX_PARKED_PROJECTION_BYTES) ||
-          (this.parked.size > HEAVY_PARKED_CAP && this.parkedBytes > HEAVY_PARKED_THRESHOLD_BYTES)
-        ) {
-          const oldest = this.parked.keys().next().value;
-          if (!oldest || oldest === id) break;
-          const victim = this.parked.get(oldest);
-          if (victim) this.parkedBytes = Math.max(0, this.parkedBytes - victim.bytes);
-          this.parked.delete(oldest);
-          if (!this.views.has(oldest)) {
-            delete this.projections[oldest];
-            this.scrollTops.delete(oldest);
-            this.scrollAtBottom.delete(oldest);
+        if (bytes > MAX_PARKED_PROJECTION_BYTES) {
+          // A single projection larger than the entire parked ceiling is never
+          // parked off-screen: drop it immediately so 50+ MiB threads don't pin RAM.
+          this.scrollTops.delete(id);
+          this.scrollAtBottom.delete(id);
+          delete this.projections[id];
+        } else {
+          this.parked.set(id, {
+            projection: proj,
+            bytes,
+            scrollTop: this.scrollTops.get(id) ?? null,
+            atBottom: this.scrollAtBottom.get(id) ?? true,
+          });
+          this.parkedBytes += bytes;
+          while (
+            this.parked.size > MAX_CACHED_PROJECTIONS ||
+            (this.parked.size > 1 && this.parkedBytes > MAX_PARKED_PROJECTION_BYTES) ||
+            (this.parked.size > HEAVY_PARKED_CAP && this.parkedBytes > HEAVY_PARKED_THRESHOLD_BYTES)
+          ) {
+            const oldest = this.parked.keys().next().value;
+            if (!oldest || oldest === id) break;
+            const victim = this.parked.get(oldest);
+            if (victim) this.parkedBytes = Math.max(0, this.parkedBytes - victim.bytes);
+            this.parked.delete(oldest);
+            if (!this.views.has(oldest)) {
+              delete this.projections[oldest];
+              this.scrollTops.delete(oldest);
+              this.scrollAtBottom.delete(oldest);
+            }
           }
         }
       } else {
@@ -472,11 +481,15 @@ export class RuntimeViews {
     if (this.views.size === 0) return;
     if (typeof document !== 'undefined' && document.hidden) return;
     const now = Date.now();
-    const idleMs = appLive.connected?.() ? CONNECTED_IDLE_LIVENESS_MS : IDLE_LIVENESS_MS;
+    const connected = Boolean(appLive.connected?.());
+    const activeMs = connected ? CONNECTED_ACTIVE_LIVENESS_MS : LIVE_WS_FRESH_MS;
+    const idleMs = connected ? CONNECTED_IDLE_LIVENESS_MS : IDLE_LIVENESS_MS;
     for (const [id, view] of this.views.entries()) {
       if (view.held || view.failures) continue; // a failed read retries on its own backoff
       if (this.isViewActive(id)) {
-        if (now - view.lastWsEventAt >= LIVE_WS_FRESH_MS) {
+        const lastActivity = connected ? Math.max(view.lastWsEventAt, view.lastLiveAt) : view.lastWsEventAt;
+        if (now - lastActivity >= activeMs) {
+          if (connected) view.lastLiveAt = now;
           void this.replay(id, true);
         }
       } else if (now - view.lastLiveAt >= idleMs) {

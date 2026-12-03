@@ -647,7 +647,7 @@ async fn update_page_cf(
     Json(req): Json<UpdateConfluencePageReq>,
 ) -> ApiResult<Json<PageWriteResp>> {
     let client = confluence_client_for(s.as_ref(), &params, &user).await?;
-    let current = client.get_page(&page_id).await?;
+    let current = client.get_page_meta(&page_id).await?;
     if let Some(base) = req.base_version {
         if base != current.version {
             return Err(Error::Conflict(format!(
@@ -882,7 +882,36 @@ pub(crate) fn is_passive_attachment_mime(mime: &str) -> bool {
     }
 }
 
+fn attachment_etag(account_id: &str, key: &str, attachment_id: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    account_id.hash(&mut h);
+    key.hash(&mut h);
+    attachment_id.hash(&mut h);
+    format!("\"att-{:016x}\"", h.finish())
+}
+
+fn etag_matches(headers: &axum::http::HeaderMap, etag: &str) -> bool {
+    let Some(inm) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    inm.split(',').any(|part| {
+        let p = part.trim();
+        let stripped = p.strip_prefix("W/").unwrap_or(p);
+        stripped == "*" || stripped == etag
+    })
+}
+
+#[cfg(test)]
 fn build_attachment_response(mime: &str, bytes: Vec<u8>) -> Response {
+    build_attachment_response_with_etag(mime, bytes, None)
+}
+
+fn build_attachment_response_with_etag(mime: &str, bytes: Vec<u8>, etag: Option<&str>) -> Response {
     let (content_type, passive) = match HeaderValue::from_str(mime) {
         Ok(hv) => (hv, is_passive_attachment_mime(mime)),
         Err(_) => (HeaderValue::from_static("application/octet-stream"), false),
@@ -891,7 +920,13 @@ fn build_attachment_response(mime: &str, bytes: Vec<u8>) -> Response {
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CACHE_CONTROL, "private, max-age=3600");
+    if let Some(tag) = etag {
+        if let Ok(hv) = HeaderValue::from_str(tag) {
+            builder = builder.header(header::ETAG, hv);
+        }
+    }
     if !passive {
         builder = builder
             .header(
@@ -909,12 +944,27 @@ fn build_attachment_response(mime: &str, bytes: Vec<u8>) -> Response {
     })
 }
 
+#[cfg(test)]
 fn verify_attachment_belongs_to_issue(
     attachments: &[crate::jira::JiraAttachment],
     key: &str,
     attachment_id: &str,
 ) -> Result<(), Error> {
     if attachments.iter().any(|a| a.id == attachment_id) {
+        Ok(())
+    } else {
+        Err(Error::NotFound(format!(
+            "attachment {attachment_id} does not belong to issue {key}"
+        )))
+    }
+}
+
+fn verify_attachment_id_belongs_to_issue(
+    attachment_ids: &[String],
+    key: &str,
+    attachment_id: &str,
+) -> Result<(), Error> {
+    if attachment_ids.iter().any(|id| id == attachment_id) {
         Ok(())
     } else {
         Err(Error::NotFound(format!(
@@ -934,6 +984,7 @@ async fn get_attachment(
     State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, key, attachment_id)): Path<(Id, String, String)>,
+    headers: axum::http::HeaderMap,
 ) -> ApiResult<Response> {
     let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
@@ -943,12 +994,31 @@ async fn get_attachment(
     // Only Jira proxies attachments: a Linear account must get its 400 from
     // `attachment_bytes` without first sending its key upstream for this lookup.
     if let Some(jira) = client.as_jira() {
-        let issue = jira.get_issue_full(&key).await?;
-        verify_attachment_belongs_to_issue(&issue.attachments, &key, &attachment_id)?;
+        let attachment_ids = jira.get_attachment_ids(&key).await?;
+        verify_attachment_id_belongs_to_issue(&attachment_ids, &key, &attachment_id)?;
+    }
+    let etag = attachment_etag(&account_id, &key, &attachment_id);
+    if etag_matches(&headers, &etag) {
+        let mut resp = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::CACHE_CONTROL, "private, max-age=3600");
+        if let Ok(hv) = HeaderValue::from_str(&etag) {
+            resp = resp.header(header::ETAG, hv);
+        }
+        return Ok(resp.body(Body::empty()).unwrap_or_else(|_| {
+            Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .body(Body::empty())
+                .unwrap()
+        }));
     }
     let (mime, bytes) = client.attachment_bytes(&attachment_id).await?;
 
-    Ok(build_attachment_response(&mime, bytes))
+    Ok(build_attachment_response_with_etag(
+        &mime,
+        bytes,
+        Some(&etag),
+    ))
 }
 
 /// `GET /issue/{account_id}/{project_key}/issue-types`

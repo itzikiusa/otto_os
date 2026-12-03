@@ -189,6 +189,8 @@ pub fn install_into_dirs(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsafe skill name"))?;
     let _edit = manifest_edit_guard();
     let mut report = CopyReport::default();
+    // Hash the source tree at most once across all provider dirs.
+    let mut cached_src_hash: Option<String> = None;
     for dir in dirs {
         let dest = dir.join(name);
         // `symlink_metadata`: a dangling or live symlink is "present" too, and
@@ -207,7 +209,11 @@ pub fn install_into_dirs(
                     .extend(copies::replace_owned(library_root, dir, name, src, &dest)?);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                install_new(dir, name, src, &dest)?;
+                let hash = match &cached_src_hash {
+                    Some(h) => h.as_str(),
+                    None => cached_src_hash.insert(copies::tree_hash(src)?).as_str(),
+                };
+                install_new(dir, name, src, &dest, hash)?;
             }
             Err(error) => return Err(error),
         }
@@ -219,8 +225,7 @@ pub fn install_into_dirs(
 /// First copy of `name` into `dir`: staged beside `dest`, renamed in, then
 /// claimed in the manifest. On any failure only this attempt's tree is
 /// removed — never a tree that appeared at `dest` meanwhile.
-fn install_new(dir: &Path, name: &str, src: &Path, dest: &Path) -> io::Result<()> {
-    let hash = copies::tree_hash(src)?;
+fn install_new(dir: &Path, name: &str, src: &Path, dest: &Path, hash: &str) -> io::Result<()> {
     let fresh = copies::stage(src, dest)?;
     fs::rename(&fresh, dest).inspect_err(|_| {
         let _ = fs::remove_dir_all(&fresh);
@@ -239,7 +244,7 @@ fn install_new(dir: &Path, name: &str, src: &Path, dest: &Path) -> io::Result<()
         let _ = fs::remove_dir_all(dest);
         return Err(e);
     }
-    copies::note(dir, name, Some(&hash));
+    copies::note(dir, name, Some(hash));
     Ok(())
 }
 

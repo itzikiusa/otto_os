@@ -28,6 +28,15 @@ pub struct ConfluencePageSummary {
     pub url: String,
 }
 
+/// Lightweight Confluence page metadata (no `body.storage` payload).
+#[derive(Debug, Clone)]
+pub struct ConfluencePageMeta {
+    pub id: String,
+    pub title: String,
+    pub version: i64,
+    pub space_key: String,
+}
+
 /// A Confluence page fetched or created via the REST API.
 #[derive(Debug, Clone)]
 pub struct ConfluencePage {
@@ -162,18 +171,18 @@ impl ConfluenceClient {
                 .header("Authorization", &self.t.auth_header)
                 .header("Accept", "application/json");
             let resp = self.t.send(req, &format!("confluence {what}")).await?;
-            let body: serde_json::Value = resp
+            let mut body: serde_json::Value = resp
                 .json()
                 .await
                 .map_err(|e| Error::Upstream(format!("confluence {what} parse: {e}")))?;
+            next = self.next_link(&body);
             let page = body
-                .get("results")
-                .and_then(|v| v.as_array())
-                .cloned()
+                .get_mut("results")
+                .and_then(|v| v.as_array_mut())
+                .map(std::mem::take)
                 .unwrap_or_default();
             let got = page.len();
             all.extend(page);
-            next = self.next_link(&body);
             if got == 0 || next.is_none() || all.len() >= enough {
                 break;
             }
@@ -189,6 +198,54 @@ impl ConfluenceClient {
         }
         // `true` = truncated at the cap (the caller surfaces it to the user).
         Ok((all, next.is_some()))
+    }
+
+    /// Fetch only lightweight metadata (id, title, version, space) without the
+    /// `body.storage` payload — used by `update_page_cf` for optimistic
+    /// concurrency checks and fallback title/space resolution.
+    pub async fn get_page_meta(&self, id: &str) -> Result<ConfluencePageMeta> {
+        self.ensure_tls()?;
+        let url = self.api(&format!("/content/{}", crate::jira::path_seg(id)));
+        let req = self
+            .t
+            .http()?
+            .get(&url)
+            .header("Authorization", &self.t.auth_header)
+            .header("Accept", "application/json")
+            .query(&[("expand", "version,space")]);
+        let resp = self
+            .t
+            .send(req, &format!("confluence get_page_meta {id}"))
+            .await?;
+
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| Error::Upstream(format!("confluence get_page_meta parse: {e}")))?;
+
+        Ok(ConfluencePageMeta {
+            id: body
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(id)
+                .to_string(),
+            title: body
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            version: body
+                .get("version")
+                .and_then(|v| v.get("number"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1),
+            space_key: body
+                .get("space")
+                .and_then(|s| s.get("key"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
     }
 
     /// Fetch a page by its numeric ID.
@@ -483,13 +540,13 @@ impl ConfluenceClient {
                 ]);
             let resp = self.t.send(req, "confluence search_pages").await?;
 
-            let body: serde_json::Value = resp
+            let mut body: serde_json::Value = resp
                 .json()
                 .await
                 .map_err(|e| Error::Upstream(format!("confluence search_pages parse: {e}")))?;
-            body.get("results")
-                .and_then(|v| v.as_array())
-                .cloned()
+            body.get_mut("results")
+                .and_then(|v| v.as_array_mut())
+                .map(std::mem::take)
                 .unwrap_or_default()
         } else {
             // Cloud's `/content/search` is cursor-paged (`_links.next`); an

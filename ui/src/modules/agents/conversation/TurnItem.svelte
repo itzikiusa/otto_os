@@ -1,5 +1,11 @@
 <script lang="ts" module>
   const FULL_TIME_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+  // Hoisted out of per-turn instances so long chats don't recompile regexes up to 300x.
+  const IMAGE_LINE = /^(?:\[Image:\s*(.+?)\]|(file:\/\/(?:localhost)?\/[^\s]+\.(?:png|jpe?g|gif|webp|svg|avif|bmp)(?:[?#][^\s]*)?))\s*$/gim;
+  const PEER_MESSAGE_RE = /^\[Message from (?:session\s+)?([^\]]+)\]:?\s*([\s\S]*)$/i;
+  const PAREN_ID_RE = /\(([A-Za-z0-9_-]{6,})\)\s*$/;
+  const STRIP_PAREN_ID_RE = /\s*\([A-Za-z0-9_-]{6,}\)\s*$/;
+  const FILE_URI_RE = /^file:\/\//i;
   function fmtFullTime(ts: string | null | undefined): string {
     if (!ts) return '';
     const d = new Date(ts);
@@ -100,12 +106,6 @@
       ? item.blocks.flatMap((b) => (b.kind === 'text' ? [b.md] : [])).join('\n\n').trim()
       : '';
   }
-  // The composer sends attached images as `[Image: <path>]` lines after the
-  // text; standalone `file:///.../img.png` lines also render as inline image
-  // thumbnails with click-to-zoom Modal lightbox.
-  const IMAGE_LINE = /^(?:\[Image:\s*(.+?)\]|(file:\/\/(?:localhost)?\/[^\s]+\.(?:png|jpe?g|gif|webp|svg|avif|bmp)(?:[?#][^\s]*)?))\s*$/gim;
-  const PEER_MESSAGE_RE = /^\[Message from (?:session\s+)?([^\]]+)\]:?\s*([\s\S]*)$/i;
-
   interface ParsedUserText {
     md: string;
     images: string[];
@@ -114,7 +114,7 @@
   }
 
   function resolvePeerSessionId(sender: string): string | null {
-    const paren = /\(([A-Za-z0-9_-]{6,})\)\s*$/.exec(sender);
+    const paren = PAREN_ID_RE.exec(sender);
     if (paren?.[1]) return paren[1];
     const clean = sender.trim();
     const byId = ws.getSession(clean);
@@ -132,14 +132,14 @@
     if (pm) {
       const rawSender = pm[1]!.trim();
       peerSessionId = resolvePeerSessionId(rawSender);
-      peerSender = rawSender.replace(/\s*\([A-Za-z0-9_-]{6,}\)\s*$/, '').trim() || rawSender;
+      peerSender = rawSender.replace(STRIP_PAREN_ID_RE, '').trim() || rawSender;
       working = pm[2] ?? '';
     }
     const images: string[] = [];
     const rest = working.replace(IMAGE_LINE, (_m, bracketPath?: string, fileUrl?: string) => {
       const raw = (bracketPath ?? fileUrl ?? '').trim();
       if (raw) {
-        images.push(/^file:\/\//i.test(raw) ? fileUriToPath(raw) : raw);
+        images.push(FILE_URI_RE.test(raw) ? fileUriToPath(raw) : raw);
       }
       return '';
     });

@@ -45,8 +45,8 @@
     if (lookupFailed || q.trim() === '') return void (suggestions = []);
     timer = setTimeout(() => {
       void api.get<Collaborator[]>(`/repos/${repoId}/collaborators?q=${encodeURIComponent(q.trim())}`)
-        .then((list) => { if (mine === seq) suggestions = list.slice(0, 8); })
-        .catch(() => { lookupFailed = true; suggestions = []; });
+        .then((list) => { if (mine === seq) { lookupFailed = false; suggestions = list.slice(0, 8); } })
+        .catch(() => { if (mine === seq) { lookupFailed = true; suggestions = []; } });
     }, 200);
   }
   function add(): void {

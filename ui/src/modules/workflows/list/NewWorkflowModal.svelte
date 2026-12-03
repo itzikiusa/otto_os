@@ -28,7 +28,9 @@
   let tplCat = $state('All');
   let busy = $state(false);
   $effect(() => {
-    untrack(() => void api.get<WorkflowTemplate[]>('/workflows/templates').then((t) => (templates = t), () => {}));
+    const ac = new AbortController();
+    untrack(() => void api.get<WorkflowTemplate[]>('/workflows/templates', ac.signal).then((t) => { if (!ac.signal.aborted) templates = t; }, () => {}));
+    return () => ac.abort();
   });
 
   function templateCategory(t: WorkflowTemplate): string {
@@ -121,7 +123,12 @@
           {/each}
         </div>
       {:else}
-        <p class="ts">No templates match “{tplQuery}”.</p>
+        <p class="ts">
+          {tplQuery.trim() ? `No templates match “${tplQuery.trim()}”.` : `No templates in “${tplCat}”.`}
+          {#if tplQuery.trim() || tplCat !== 'All'}
+            <button type="button" class="btn small ghost" onclick={() => { tplQuery = ''; tplCat = 'All'; }}>Reset filter</button>
+          {/if}
+        </p>
       {/if}
     {/if}
   </div>

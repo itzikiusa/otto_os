@@ -28,13 +28,12 @@
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import Modal from '../../lib/components/Modal.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import NamespacePicker from './NamespacePicker.svelte';
   import ResourceTable from './ResourceTable.svelte';
   import ResourceDrawer from './ResourceDrawer.svelte';
-  import ScaleDialog from './ScaleDialog.svelte';
-  import SyncDialog from './SyncDialog.svelte';
-  import InstallPanel from './InstallPanel.svelte';
   import type { ActionDef } from './actions';
   import { actionsFor, runAction } from './actions';
   import { chooseK9sMode, type K9sMode } from './k9sLaunch';
@@ -48,7 +47,12 @@
   import { monitorPath } from '../../lib/k8s/viewState';
   import { SINGLE_KEYS, SINGLE_KEYS_PREF, inWorkspace } from './workspaceKeys';
   import { lsGet, lsSet } from '../../lib/storage';
+  import { now } from '../../lib/stores/now.svelte';
   import SettingToggle from '../settings/SettingToggle.svelte';
+
+  const ScaleDialogLazy = lazyComponent(() => import('./ScaleDialog.svelte'));
+  const SyncDialogLazy = lazyComponent(() => import('./SyncDialog.svelte'));
+  const InstallPanelLazy = lazyComponent(() => import('./InstallPanel.svelte'));
 
   interface Props {
     cluster: K8sCluster;
@@ -112,7 +116,9 @@
   let k9sInstallOpen = $state(false);
   let k9sOpening = $state(false);
   let scaleFor = $state<{ row: K8sRow; def: ActionDef } | null>(null);
+  let scaleBusy = $state(false);
   let syncFor = $state<{ row: K8sRow; def: ActionDef } | null>(null);
+  let syncBusy = $state(false);
   /** Set by the `s` shortcut so the drawer's Terminal tab opens the shell at once. */
   let autoExec = $state(false);
 
@@ -243,6 +249,11 @@
     ctxMenu.show(e, items);
   }
   // --- k9s -------------------------------------------------------------------------
+  const activeK9s = $derived(
+    k8s.k9sSession && k8s.k9sSession.clusterId === cluster.id ? k8s.k9sSession : null,
+  );
+  let k9sLaunchSeq = 0;
+
   async function openK9s(mode: K9sMode = {}): Promise<void> {
     if (!canK9s || k9sOpening) return;
     if (!k8s.status?.k9s.installed) {
@@ -255,19 +266,37 @@
       toasts.error(NO_WORKSPACE, 'The k9s session is attached to a workspace.');
       return;
     }
+    const targetClusterId = cluster.id;
+    const targetNamespace = k8s.namespace;
+    const accessRev = k8s.accessRevision;
+    const launchSeq = ++k9sLaunchSeq;
     k9sOpening = true;
     try {
-      const s = await k8sApi.k9s(cluster.id, { workspace_id: wsId, ns: k8s.namespace || null, ...mode });
-      k8s.k9sSessionId = s.id;
+      const s = await k8sApi.k9s(targetClusterId, { workspace_id: wsId, ns: targetNamespace || null, ...mode });
+      // UX #89: if the user switched clusters (or access changed) while k9s
+      // was starting, tear down the orphaned session instead of displaying it
+      // under the new cluster's label.
+      if (
+        launchSeq !== k9sLaunchSeq ||
+        cluster.id !== targetClusterId ||
+        k8s.clusterId !== targetClusterId ||
+        k8s.accessRevision !== accessRev
+      ) {
+        void api.del(`/sessions/${s.id}`).catch(() => {});
+        return;
+      }
+      k8s.k9sSession = { id: s.id, clusterId: targetClusterId, namespace: targetNamespace };
     } catch (e) {
-      toastError('Couldn’t start k9s', e);
+      if (cluster.id === targetClusterId && k8s.clusterId === targetClusterId) {
+        toastError('Couldn’t start k9s', e);
+      }
     } finally {
-      k9sOpening = false;
+      if (launchSeq === k9sLaunchSeq) k9sOpening = false;
     }
   }
   async function closeK9s(): Promise<void> {
-    const id = k8s.k9sSessionId;
-    k8s.k9sSessionId = null;
+    const id = activeK9s?.id ?? k8s.k9sSession?.id ?? null;
+    k8s.k9sSession = null;
     if (!id) return;
     // The auto-refresh skipped its ticks while k9s covered the table.
     void k8s.loadResources(true);
@@ -277,6 +306,13 @@
       /* best-effort */
     }
   }
+  $effect(() => {
+    void cluster.id;
+    untrack(() => {
+      k9sLaunchSeq++;
+      k9sOpening = false;
+    });
+  });
 
   // --- keyboard (k9s muscle memory) ---------------------------------------------------
   function isTyping(t: EventTarget | null): boolean {
@@ -330,7 +366,7 @@
           void k8s.loadResources();
           break;
         case 'l':
-          if (kind === 'pods' && row) {
+          if (row && (kind === 'pods' || !!row.extra?.selector) && can('logs', row.namespace)) {
             e.preventDefault();
             openRow(row, 'logs');
           }
@@ -381,7 +417,7 @@
     return () => window.removeEventListener('keydown', onKey, true);
   });
 
-  const lastLoaded = $derived(k8s.rowsLoadedAt ? formatAge(Math.floor((Date.now() - k8s.rowsLoadedAt) / 1000)) : '');
+  const lastLoaded = $derived(k8s.rowsLoadedAt ? formatAge(Math.max(0, Math.floor((now() - k8s.rowsLoadedAt) / 1000))) : '');
   const drawerOpen = $derived(!!sel);
 </script>
 
@@ -419,17 +455,17 @@
   </PageHeader>
 
   <PageBody fill padded={false}>
-  {#if k8s.k9sSessionId}
+  {#if activeK9s}
     <div class="k9s">
       <div class="k9s-bar">
         <Icon name="terminal" size={13} />
-        <span>k9s · {cluster.name}{k8s.namespace ? ` · ${k8s.namespace}` : ''}</span>
+        <span>k9s · {cluster.name}{activeK9s.namespace ? ` · ${activeK9s.namespace}` : ''}</span>
         <span class="spacer"></span>
         <button class="btn small" onclick={() => void closeK9s()}>Close k9s</button>
       </div>
       <div class="k9s-term">
-        {#key k8s.k9sSessionId}
-          <LazyTerminal sessionId={k8s.k9sSessionId} preferDom autoFocus forceDark />
+        {#key activeK9s.id}
+          <LazyTerminal sessionId={activeK9s.id} preferDom autoFocus forceDark />
         {/key}
       </div>
     </div>
@@ -508,31 +544,63 @@
 </div>
 
 {#if scaleFor}
-  <ScaleDialog
-    row={scaleFor.row}
-    kindLabel={def.singular}
-    onclose={() => (scaleFor = null)}
-    onsubmit={(n) => {
-      const f = scaleFor!;
-      scaleFor = null;
-      void runAction(cluster.id, kind, f.row, f.def, { replicas: n }).then((r) => r && afterAction());
+  <LazyMount
+    lazy={ScaleDialogLazy}
+    what="the scale dialog"
+    quiet
+    onerror={() => { if (!scaleBusy) scaleFor = null; }}
+    props={{
+      row: scaleFor.row,
+      kindLabel: def.singular,
+      busy: scaleBusy,
+      onclose: () => { if (!scaleBusy) scaleFor = null; },
+      onsubmit: async (n: number) => {
+        const f = scaleFor;
+        if (!f || scaleBusy) return;
+        scaleBusy = true;
+        try {
+          const r = await runAction(cluster.id, kind, f.row, f.def, { replicas: n });
+          if (r) {
+            scaleFor = null;
+            afterAction();
+          }
+        } finally {
+          scaleBusy = false;
+        }
+      },
     }}
   />
 {/if}
 {#if syncFor}
-  <SyncDialog
-    row={syncFor.row}
-    onclose={() => (syncFor = null)}
-    onsubmit={(p) => {
-      const f = syncFor!;
-      syncFor = null;
-      void runAction(cluster.id, kind, f.row, f.def, p).then((r) => r && afterAction());
+  <LazyMount
+    lazy={SyncDialogLazy}
+    what="the sync dialog"
+    quiet
+    onerror={() => { if (!syncBusy) syncFor = null; }}
+    props={{
+      row: syncFor.row,
+      busy: syncBusy,
+      onclose: () => { if (!syncBusy) syncFor = null; },
+      onsubmit: async (p: { revision?: string; prune: boolean }) => {
+        const f = syncFor;
+        if (!f || syncBusy) return;
+        syncBusy = true;
+        try {
+          const r = await runAction(cluster.id, kind, f.row, f.def, p);
+          if (r) {
+            syncFor = null;
+            afterAction();
+          }
+        } finally {
+          syncBusy = false;
+        }
+      },
     }}
   />
 {/if}
 {#if k9sInstallOpen}
   <Modal title="Install k9s" width={520} onclose={() => (k9sInstallOpen = false)}>
-    <InstallPanel tool="k9s" compact />
+    <LazyMount lazy={InstallPanelLazy} what="the k9s setup guide" props={{ tool: 'k9s', compact: true }} />
     {#snippet footer()}
       <button class="btn" onclick={() => (k9sInstallOpen = false)}>Close</button>
       <button class="btn primary" disabled={!k8s.status?.k9s.installed} onclick={() => { k9sInstallOpen = false; void openK9s(); }}>Open k9s</button>
@@ -548,7 +616,7 @@
       <dt><kbd>Enter</kbd></dt><dd>Open details for the selected row</dd>
       <dt><kbd>d</kbd></dt><dd>Describe</dd>
       <dt><kbd>y</kbd></dt><dd>Manifest (YAML)</dd>
-      <dt><kbd>l</kbd></dt><dd>Logs (pods)</dd>
+      <dt><kbd>l</kbd></dt><dd>Logs (pods &amp; workloads)</dd>
       <dt><kbd>s</kbd></dt><dd>Shell into the pod (edit)</dd>
       <dt><kbd>r</kbd></dt><dd>Refresh</dd>
       <dt><kbd>Esc</kbd></dt><dd>Close details / leave the filter</dd>
@@ -651,6 +719,8 @@
   .meta {
     font-size: var(--fs-xs);
     white-space: nowrap;
+    min-inline-size: 112px;
+    font-variant-numeric: tabular-nums;
   }
   .tbl-bar {
     display: flex;

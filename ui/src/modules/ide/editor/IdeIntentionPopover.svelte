@@ -61,9 +61,11 @@
     disabled?: boolean;
     /** A server refactor or source action: its preview loads when the row is highlighted. */
     lspAction?: PooledLspAction;
-    previewMinus: string[];
-    previewPlus: string[];
+    previewMinus?: string[];
+    previewPlus?: string[];
     previewNote?: string;
+    /** Lazy preview builder invoked only when this row is the activeRow. */
+    buildPreview?: () => { before: string[]; after: string[]; note?: string };
     run: () => void;
   }
 
@@ -96,10 +98,28 @@
     return previewConcreteEdits(docText, edits);
   }
 
+  function sliceLinesFromText(text: string, startLine: number, endLine: number): string[] {
+    const from = Math.max(1, startLine);
+    const to = Math.max(from, endLine);
+    const out: string[] = [];
+    let curLine = 1;
+    let pos = 0;
+    const len = text.length;
+    while (pos <= len && curLine <= to) {
+      const nl = text.indexOf('\n', pos);
+      const rawEnd = nl === -1 ? len : nl;
+      const lineEnd = rawEnd > pos && text.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
+      if (curLine >= from) out.push(text.slice(pos, lineEnd));
+      if (nl === -1) break;
+      pos = nl + 1;
+      curLine++;
+    }
+    return out;
+  }
+
   function clientFixPreview(qf: ClientDiagQuickFix): { before: string[]; after: string[] } {
     if (qf.edits?.length) return splitPreview(qf.edits);
-    const lines = docText.split(/\r?\n/);
-    const slice = lines.slice(Math.max(0, qf.line - 1), Math.min(lines.length, qf.endLine));
+    const slice = sliceLinesFromText(docText, qf.line, qf.endLine);
     if (qf.deleteLine) return { before: slice, after: [] };
     return { before: slice, after: qf.replacement != null ? qf.replacement.split('\n') : slice };
   }
@@ -287,7 +307,6 @@
       const sEdits = (sa as IdeCodeAction & { edits?: IdeConcreteTextEdit[] }).edits;
       if (!sEdits?.length && !sa.replacement_content) continue;
       if (out.some((r) => r.label === sa.title)) continue;
-      const p = sEdits?.length ? splitPreview(sEdits) : { before: [`Line ${line}`], after: [sa.edit_preview ?? 'Apply server code action'] };
       out.push({
         id: `srv-${sa.id}`,
         label: sa.title,
@@ -295,8 +314,7 @@
         hint: sa.id.startsWith('lsp-') ? (sa.is_preferred ? 'Preferred' : undefined) : 'Quick Fix',
         kind: 'fix',
         disabled: readOnly,
-        previewMinus: p.before,
-        previewPlus: p.after,
+        buildPreview: () => (sEdits?.length ? splitPreview(sEdits) : { before: [`Line ${line}`], after: [sa.edit_preview ?? 'Apply server code action'] }),
         run: () => {
           if (sEdits?.length) onapplyedits(sEdits);
           else onapplyserveraction(sa);
@@ -307,30 +325,26 @@
 
     for (const [idx, qf] of clientFixes.entries()) {
       if (out.some((r) => r.label === qf.title)) continue;
-      const p = clientFixPreview(qf);
       out.push({
         id: `cf-${idx}-${qf.title}`,
         label: qf.title,
         hint: 'Quick Fix',
         kind: 'fix',
         disabled: readOnly,
-        previewMinus: p.before,
-        previewPlus: p.after,
+        buildPreview: () => clientFixPreview(qf),
         run: () => { onapplyclientfix(qf); closePopover(true); },
       });
     }
 
     for (const df of deterministicFixes) {
       if (out.some((r) => r.label === df.title)) continue;
-      const p = splitPreview(df.edits);
       out.push({
         id: df.id,
         label: df.title,
         hint: df.isPreferred ? 'Preferred' : 'Intention',
         kind: 'fix',
         disabled: readOnly,
-        previewMinus: p.before,
-        previewPlus: p.after,
+        buildPreview: () => splitPreview(df.edits),
         run: () => { onapplyedits(df.edits); closePopover(true); },
       });
     }
@@ -348,6 +362,25 @@
 
   let selectedIdx = $state(0);
   const activeRow = $derived(rows[Math.min(selectedIdx, Math.max(0, rows.length - 1))] ?? null);
+  const lazyPreviewCache = new Map<string, { docText: string; before: string[]; after: string[]; note?: string }>();
+  const activePreview = $derived.by(() => {
+    const row = activeRow;
+    if (!row) return null;
+    if (row.buildPreview) {
+      const hit = lazyPreviewCache.get(row.id);
+      if (hit && hit.docText === docText) {
+        return { minus: hit.before, plus: hit.after, note: hit.note ?? row.previewNote };
+      }
+      const built = row.buildPreview();
+      lazyPreviewCache.set(row.id, { docText, ...built });
+      return { minus: built.before, plus: built.after, note: built.note ?? row.previewNote };
+    }
+    return {
+      minus: row.previewMinus ?? [],
+      plus: row.previewPlus ?? [],
+      note: row.previewNote,
+    };
+  });
 
   let popEl = $state<HTMLDivElement | null>(null);
   let listEl = $state<HTMLDivElement | null>(null);
@@ -433,14 +466,14 @@
     {/each}
   </div>
 
-  {#if activeRow && (activeRow.previewMinus.length > 0 || activeRow.previewPlus.length > 0 || activeRow.previewNote)}
+  {#if activePreview && (activePreview.minus.length > 0 || activePreview.plus.length > 0 || activePreview.note)}
     <div class="ide-int-preview" dir="ltr" data-testid="ide-intention-preview">
       <div class="ide-int-prev-head">Preview</div>
-      {#if activeRow.previewNote}<div class="ide-int-prev-note">{activeRow.previewNote}</div>{/if}
-      {#each activeRow.previewMinus as m, i (`m-${i}`)}
+      {#if activePreview.note}<div class="ide-int-prev-note">{activePreview.note}</div>{/if}
+      {#each activePreview.minus as m, i (`m-${i}`)}
         <div class="ide-int-diff is-minus">- {m}</div>
       {/each}
-      {#each activeRow.previewPlus as p, i (`p-${i}`)}
+      {#each activePreview.plus as p, i (`p-${i}`)}
         <div class="ide-int-diff is-plus">+ {p}</div>
       {/each}
     </div>

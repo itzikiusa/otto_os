@@ -445,15 +445,22 @@ export function parseEnvLines(raw: string): { env: string[]; error: string | nul
   return { env, error: null };
 }
 
-/** Parse a command string into argv tokens, honoring single and double quotes. */
-export function parseCommandArgs(raw: string): string[] {
-  const out: string[] = [];
+/**
+ * Parse a command string into argv tokens, honoring single/double quotes and
+ * backslash escapes. Preserves explicit empty quoted arguments (`echo "" next`
+ * → `["echo", "", "next"]`) and returns an error for unterminated quotes or a
+ * trailing backslash escape (UX #86).
+ */
+export function parseCommandArgsResult(raw: string): { args: string[]; error: string | null } {
+  const args: string[] = [];
   let cur = '';
+  let hasToken = false;
   let quote: '"' | "'" | null = null;
   let escape = false;
-  for (const ch of raw.trim()) {
+  for (const ch of raw) {
     if (escape) {
       cur += ch;
+      hasToken = true;
       escape = false;
       continue;
     }
@@ -468,19 +475,146 @@ export function parseCommandArgs(raw: string): string[] {
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
+      hasToken = true;
       continue;
     }
     if (/\s/.test(ch)) {
-      if (cur) {
-        out.push(cur);
+      if (hasToken) {
+        args.push(cur);
         cur = '';
+        hasToken = false;
       }
       continue;
     }
     cur += ch;
+    hasToken = true;
   }
-  if (cur) out.push(cur);
-  return out;
+  if (escape) {
+    return { args: [], error: 'Command ends with a trailing backslash escape.' };
+  }
+  if (quote === '"') {
+    return { args: [], error: 'Unterminated double quote in command.' };
+  }
+  if (quote === "'") {
+    return { args: [], error: 'Unterminated single quote in command.' };
+  }
+  if (hasToken) args.push(cur);
+  return { args, error: null };
+}
+
+/** Parse a command string into argv tokens; throws on unterminated quotes or trailing escape. */
+export function parseCommandArgs(raw: string): string[] {
+  const res = parseCommandArgsResult(raw);
+  if (res.error) throw new Error(res.error);
+  return res.args;
+}
+
+/** Extract the Docker `--since` Unix-second cursor from the latest timestamped log line. */
+export function lastLogSinceSeconds(lines: readonly ContainerLogLine[]): number | null {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const ts = lines[i].timestamp;
+    if (!ts) continue;
+    const ms = Date.parse(ts);
+    if (Number.isFinite(ms) && ms >= 0) {
+      return Math.floor(ms / 1000);
+    }
+  }
+  return null;
+}
+
+/**
+ * Deduplicate an incremental `since`-cursor Docker log response against the
+ * tail of `existing` and return ONLY newly arrived lines plus whether a burst
+ * gap was detected (M07 / UX #87).
+ */
+export function extractIncrementalLogLines(
+  existing: readonly ContainerLogLine[],
+  incoming: readonly ContainerLogLine[],
+  sinceSec: number,
+  tailLimit: number,
+  responseTruncated: boolean,
+): { added: ContainerLogLine[]; gap: boolean } {
+  if (incoming.length === 0) {
+    return { added: [], gap: false };
+  }
+  let lastExistingTs: string | null = null;
+  const boundarySuffix: ContainerLogLine[] = [];
+  for (let i = existing.length - 1; i >= 0; i--) {
+    const line = existing[i];
+    if (!line.timestamp) continue;
+    const sec = Math.floor(Date.parse(line.timestamp) / 1000);
+    if (lastExistingTs === null) lastExistingTs = line.timestamp;
+    if (Number.isFinite(sec) && sec >= sinceSec) {
+      boundarySuffix.push(line);
+    } else {
+      break;
+    }
+  }
+  boundarySuffix.reverse();
+
+  let matchedOverlap = 0;
+  const maxOverlap = Math.min(boundarySuffix.length, incoming.length);
+  for (let len = maxOverlap; len >= 1; len--) {
+    let ok = true;
+    const startIdx = boundarySuffix.length - len;
+    for (let j = 0; j < len; j++) {
+      const a = boundarySuffix[startIdx + j];
+      const b = incoming[j];
+      if (a.timestamp !== b.timestamp || a.stream !== b.stream || a.text !== b.text) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      matchedOverlap = len;
+      break;
+    }
+  }
+
+  let added: ContainerLogLine[];
+  if (matchedOverlap > 0) {
+    added = incoming.slice(matchedOverlap);
+  } else if (lastExistingTs !== null) {
+    const seenAtLastTs = new Map<string, number>();
+    for (const l of boundarySuffix) {
+      if (l.timestamp === lastExistingTs) {
+        const k = `${l.stream}\0${l.text}`;
+        seenAtLastTs.set(k, (seenAtLastTs.get(k) ?? 0) + 1);
+      }
+    }
+    added = [];
+    for (const line of incoming) {
+      if (line.timestamp && line.timestamp < lastExistingTs) continue;
+      if (line.timestamp === lastExistingTs) {
+        const k = `${line.stream}\0${line.text}`;
+        const rem = seenAtLastTs.get(k) ?? 0;
+        if (rem > 0) {
+          seenAtLastTs.set(k, rem - 1);
+          continue;
+        }
+      }
+      added.push(line);
+    }
+  } else {
+    added = [...incoming];
+  }
+
+  const filledWithoutOverlap =
+    matchedOverlap === 0 &&
+    boundarySuffix.length > 0 &&
+    incoming.length >= tailLimit &&
+    lastExistingTs !== null &&
+    (incoming[0]?.timestamp ?? '') > lastExistingTs;
+
+  // Emit a gap only when newer rows actually arrived and overlap with the
+  // previous boundary was lost (never emit repeated false gaps when added === 0
+  // during silence after a burst that hit the per-second tail cap).
+  const lostOverlap = matchedOverlap === 0 && (responseTruncated || filledWithoutOverlap);
+
+  return {
+    added,
+    gap: added.length > 0 && lostOverlap,
+  };
 }
 
 /** Filter container log lines by stream and case-insensitive substring query. */

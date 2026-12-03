@@ -417,6 +417,45 @@ impl AgentRuntimeRepo {
         Ok(listable(&rows))
     }
 
+    /// Sessions of every workspace in `workspace_ids`, newest activity first;
+    /// `owner` narrows to one creator. Pushes workspace membership filtering
+    /// into SQL before `LIMIT 500` so non-viewable workspaces never crowd out
+    /// viewable rows.
+    pub async fn list_all_in_workspaces(
+        &self,
+        owner: Option<&Id>,
+        workspace_ids: &[Id],
+    ) -> Result<Vec<RuntimeSessionRecord>> {
+        if workspace_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(concat!(
+            "SELECT ",
+            session_cols!(),
+            " FROM agent_runtime_sessions WHERE workspace_id IN ("
+        ));
+        let mut sep = qb.separated(", ");
+        for ws in workspace_ids {
+            sep.push_bind(ws);
+        }
+        qb.push(")");
+        if let Some(owner) = owner {
+            qb.push(" AND created_by = ");
+            qb.push_bind(owner);
+        }
+        qb.push(concat!(
+            " ",
+            not_engine!(),
+            " ORDER BY last_active_at DESC LIMIT 500"
+        ));
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list runtime sessions"))?;
+        Ok(listable(&rows))
+    }
+
     /// A linked group: its root and every thread opened under it, closed ones
     /// included, newest activity first — no window (the person's own list
     /// stops at 500 rows and leaves engine threads out).
@@ -467,44 +506,36 @@ impl AgentRuntimeRepo {
         source: Option<&str>,
         origin_id: Option<&str>,
     ) -> Result<Vec<RuntimeSessionRecord>> {
-        let rows = match (source, origin_id) {
-            (None, None) => return self.list(workspace_id, owner).await,
-            (Some(source), origin_id) => {
-                sqlx::query(concat!(
-                    "SELECT ",
-                    session_cols!(),
-                    " FROM agent_runtime_sessions WHERE json_extract(meta, '$.source') = ? \
-                     AND workspace_id = ? AND (? IS NULL OR created_by = ?) \
-                     AND (? IS NULL OR json_extract(meta, '$.origin.id') = ?) \
-                     ORDER BY last_active_at DESC LIMIT 500"
-                ))
-                .bind(source)
-                .bind(workspace_id)
-                .bind(owner)
-                .bind(owner)
-                .bind(origin_id)
-                .bind(origin_id)
-                .fetch_all(&self.pool)
-                .await
-            }
-            (None, Some(origin_id)) => {
-                sqlx::query(concat!(
-                    "SELECT ",
-                    session_cols!(),
-                    " FROM agent_runtime_sessions WHERE workspace_id = ? \
-                     AND (? IS NULL OR created_by = ?) \
-                     AND json_extract(meta, '$.origin.id') = ? \
-                     ORDER BY last_active_at DESC LIMIT 500"
-                ))
-                .bind(workspace_id)
-                .bind(owner)
-                .bind(owner)
-                .bind(origin_id)
-                .fetch_all(&self.pool)
-                .await
-            }
+        if source.is_none() && origin_id.is_none() {
+            return self.list(workspace_id, owner).await;
         }
-        .map_err(dberr("list runtime sessions"))?;
+        // Use explicit equality predicates (never `(? IS NULL OR col = ?)`) so
+        // SQLite's planner can seek indexed `workspace_id`, `created_by`, and
+        // `json_extract(meta, '$.source')` keys directly.
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(concat!(
+            "SELECT ",
+            session_cols!(),
+            " FROM agent_runtime_sessions WHERE workspace_id = "
+        ));
+        qb.push_bind(workspace_id);
+        if let Some(source) = source {
+            qb.push(" AND json_extract(meta, '$.source') = ");
+            qb.push_bind(source);
+        }
+        if let Some(owner) = owner {
+            qb.push(" AND created_by = ");
+            qb.push_bind(owner);
+        }
+        if let Some(origin_id) = origin_id {
+            qb.push(" AND json_extract(meta, '$.origin.id') = ");
+            qb.push_bind(origin_id);
+        }
+        qb.push(" ORDER BY last_active_at DESC LIMIT 500");
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list runtime sessions"))?;
         Ok(listable(&rows))
     }
 
@@ -722,52 +753,26 @@ impl AgentRuntimeRepo {
     }
 
     /// Upsert entities and advance the session's `last_seq` in one write.
+    /// Serializes JSON payloads before acquiring the SQLite write transaction.
     pub async fn upsert_entities(&self, session_id: &Id, rows: &[RuntimeEntityRow]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
-        let now = fmt(Utc::now());
-        let mut tx = self.pool.begin().await.map_err(dberr("upsert entities"))?;
-        let mut max = 0u64;
-        let mut touches_outcome = false;
-        for r in rows {
-            max = max.max(r.sequence);
-            touches_outcome |= entity_touches_outcome(&r.kind, &r.entity_id);
-            sqlx::query(
-                "INSERT INTO agent_runtime_entities (session_id, kind, entity_id, sequence, \
-                 payload_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT (session_id, kind, entity_id) \
-                 DO UPDATE SET sequence = excluded.sequence, payload_json = excluded.payload_json \
-                 WHERE excluded.sequence >= agent_runtime_entities.sequence",
-            )
-            .bind(session_id)
-            .bind(&r.kind)
-            .bind(&r.entity_id)
-            .bind(i(r.sequence))
-            .bind(r.payload.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("upsert entity"))?;
-        }
-        sqlx::query(
-            "UPDATE agent_runtime_sessions SET last_seq = MAX(last_seq, ?), \
-             seq_reserved = MAX(seq_reserved, ?), last_active_at = ? WHERE id = ?",
-        )
-        .bind(i(max))
-        .bind(i(max))
-        .bind(&now)
-        .bind(session_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(dberr("upsert entities"))?;
-        if touches_outcome {
-            sync_session_outcome(&mut tx, session_id).await?;
-        }
-        tx.commit().await.map_err(dberr("upsert entities"))?;
-        Ok(())
+        let raw: Vec<RawRuntimeEntityRow> = rows
+            .iter()
+            .map(|r| RawRuntimeEntityRow {
+                kind: r.kind.clone(),
+                entity_id: r.entity_id.clone(),
+                sequence: r.sequence,
+                payload_json: r.payload.to_string(),
+            })
+            .collect();
+        self.upsert_raw_entities(session_id, &raw).await
     }
 
     /// Upsert pre-serialized entities and advance the session's `last_seq` in
-    /// one write without constructing intermediate `serde_json::Value` trees.
+    /// one write using bounded multi-row INSERT batches (no JSON conversion
+    /// while holding the SQLite write transaction).
     pub async fn upsert_raw_entities(
         &self,
         session_id: &Id,
@@ -776,31 +781,41 @@ impl AgentRuntimeRepo {
         if rows.is_empty() {
             return Ok(());
         }
+        const BATCH_ROWS: usize = 64;
         let now = fmt(Utc::now());
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(dberr("upsert raw entities"))?;
         let mut max = 0u64;
         let mut touches_outcome = false;
         for r in rows {
             max = max.max(r.sequence);
             touches_outcome |= entity_touches_outcome(&r.kind, &r.entity_id);
-            sqlx::query(
-                "INSERT INTO agent_runtime_entities (session_id, kind, entity_id, sequence, \
-                 payload_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT (session_id, kind, entity_id) \
-                 DO UPDATE SET sequence = excluded.sequence, payload_json = excluded.payload_json \
-                 WHERE excluded.sequence >= agent_runtime_entities.sequence",
-            )
-            .bind(session_id)
-            .bind(&r.kind)
-            .bind(&r.entity_id)
-            .bind(i(r.sequence))
-            .bind(&r.payload_json)
-            .execute(&mut *tx)
+        }
+        let mut tx = self
+            .pool
+            .begin()
             .await
-            .map_err(dberr("upsert raw entity"))?;
+            .map_err(dberr("upsert raw entities"))?;
+        for chunk in rows.chunks(BATCH_ROWS) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO agent_runtime_entities \
+                 (session_id, kind, entity_id, sequence, payload_json) ",
+            );
+            qb.push_values(chunk, |mut b, r| {
+                b.push_bind(session_id)
+                    .push_bind(&r.kind)
+                    .push_bind(&r.entity_id)
+                    .push_bind(i(r.sequence))
+                    .push_bind(&r.payload_json);
+            });
+            qb.push(
+                " ON CONFLICT (session_id, kind, entity_id) \
+                  DO UPDATE SET sequence = excluded.sequence, \
+                  payload_json = excluded.payload_json \
+                  WHERE excluded.sequence >= agent_runtime_entities.sequence",
+            );
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("upsert raw entity"))?;
         }
         sqlx::query(
             "UPDATE agent_runtime_sessions SET last_seq = MAX(last_seq, ?), \

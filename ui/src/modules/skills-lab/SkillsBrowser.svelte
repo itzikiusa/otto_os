@@ -306,9 +306,13 @@
     newOpen = false;
     await loadAll();
     const g = groups.find((x) => x.name === s.name);
-    if (g) select(g, 'library');
-    tab = 'edit';
-    toasts.success('Skill created', `${s.name} is in your library`);
+    if (g && (await confirmLeave())) {
+      select(g, 'library');
+      tab = 'edit';
+      toasts.success('Skill created', `${s.name} is in your library`);
+      return;
+    }
+    toasts.success('Skill created', `${s.name} is in your library — kept your current draft open`);
   }
 
   async function changed(next?: { name: string; source: VariantSource }): Promise<void> {

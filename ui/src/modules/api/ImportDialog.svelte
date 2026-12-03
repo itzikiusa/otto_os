@@ -3,10 +3,12 @@
   // request tab), a Postman / OpenAPI / HAR file (becomes a collection), or a
   // whole Postman account (every collection + environment via the Postman API).
   import Icon from '../../lib/components/Icon.svelte';
+  import { announceShown } from '../../lib/announce.svelte';
   import { onTabKey } from '../../lib/tabKeys';
   import Modal from '../../lib/components/Modal.svelte';
-  import { apiClient } from '../../lib/stores/apiClient.svelte';
+  import { apiClient, type PostmanSyncSummary } from '../../lib/stores/apiClient.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { plural } from '../../lib/plural';
 
   type Mode = 'curl' | 'file' | 'postman';
   interface Props {
@@ -30,6 +32,8 @@
   let busy = $state(false);
   let pmKey = $state('');
   let pmRemember = $state(true);
+  let pmSummary = $state<PostmanSyncSummary | null>(null);
+  let fileInput = $state<HTMLInputElement | null>(null);
 
   async function importCurl(): Promise<void> {
     busy = true;
@@ -47,16 +51,26 @@
     const file = input.files?.[0];
     input.value = '';
     if (!file) return;
-    // Close right away — folders + requests are created one by one and the
+    // Close right away — folders + requests are created and the
     // result is reported with a toast.
     onclose();
     await apiClient.importFile(file);
   }
 
   async function syncPostman(): Promise<void> {
+    const targetWorkspaceId = ws.currentId;
+    if (!targetWorkspaceId) return;
     busy = true;
+    pmSummary = null;
     try {
-      if (await apiClient.postmanSync(pmKey.trim(), pmRemember)) onclose();
+      const summary = await apiClient.postmanSyncDetailed(pmKey.trim(), pmRemember, targetWorkspaceId);
+      // Keep the modal open on partial or full failure so users can review
+      // what succeeded vs failed and retry without losing their key (UX #87).
+      if (summary.ok && summary.failed.length === 0) {
+        onclose();
+      } else {
+        pmSummary = summary;
+      }
     } finally {
       busy = false;
     }
@@ -80,27 +94,46 @@
       <p class="hint">Tip: pasting a curl command straight into the URL field works too.</p>
     {:else if mode === 'file'}
       <p class="lead">Turn an exported file into a collection with its folders and requests. Otto recognises <strong>Postman v2.1</strong> collections and environments, <strong>OpenAPI 3 / Swagger</strong> (JSON or YAML) and <strong>HAR</strong> recordings.</p>
-      <label class="btn pick" class:disabled={!canEdit}>
+      <input bind:this={fileInput} type="file" accept=".json,.har,.yaml,.yml" hidden disabled={!canEdit} onchange={(e) => void importFile(e.currentTarget as HTMLInputElement)} />
+      <button type="button" class="btn pick" disabled={!canEdit} onclick={() => fileInput?.click()}>
         <Icon name="file" size={13} />Choose file…
-        <input type="file" accept=".json,.har,.yaml,.yml" hidden disabled={!canEdit} onchange={(e) => void importFile(e.currentTarget as HTMLInputElement)} />
-      </label>
+      </button>
       {#if !canEdit}<p class="hint">You have viewer access to this workspace, so you can’t add collections.</p>{/if}
     {:else}
       <p class="lead">Fetch <strong>every collection and environment</strong> from your Postman account in one go, using a Postman API key (postman.co → Settings → API keys). Otto calls api.getpostman.com from the daemon.</p>
       <div class="field">
         <label for="pm-key">Postman API key</label>
-        <input id="pm-key" class="input" type="password" bind:value={pmKey} placeholder="PMAK-…" autocomplete="off" disabled={!canEdit} />
+        <input id="pm-key" class="input" type="password" bind:value={pmKey} placeholder="PMAK-…" autocomplete="off" disabled={!canEdit || busy} />
         <span class="hint">Leave empty to reuse a key you saved before.</span>
       </div>
-      <label class="checkbox-row"><input type="checkbox" bind:checked={pmRemember} disabled={!canEdit} /> Remember the key in the macOS Keychain</label>
+      <label class="checkbox-row"><input type="checkbox" bind:checked={pmRemember} disabled={!canEdit || busy} /> Remember the key in the macOS Keychain</label>
+      {#if pmSummary}
+        <div class="pm-summary" use:announceShown={pmSummary.ok ? `Imported ${plural(pmSummary.cols, 'collection')} and ${plural(pmSummary.envs, 'environment')} with ${plural(pmSummary.failed.length, 'issue')}` : 'Postman sync did not complete'}>
+          <div class="pm-summary-head">
+            <Icon name="warning" size={14} />
+            <span>
+              {#if pmSummary.ok}
+                Imported {plural(pmSummary.cols, 'collection')} and {plural(pmSummary.envs, 'environment')}, with {plural(pmSummary.failed.length, 'issue')}:
+              {:else}
+                Postman sync didn’t complete:
+              {/if}
+            </span>
+          </div>
+          <ul class="pm-failed">
+            {#each pmSummary.failed as item, idx (idx)}
+              <li><strong>{item.name}</strong> — {item.error}</li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
     {/if}
   </div>
   {#snippet footer()}
-    <button class="btn" onclick={onclose}>Cancel</button>
+    <button class="btn" onclick={onclose}>{pmSummary ? 'Close' : 'Cancel'}</button>
     {#if mode === 'curl'}
       <button class="btn primary" onclick={importCurl} disabled={busy || !curl.trim()}>{busy ? 'Importing…' : 'Open as request'}</button>
     {:else if mode === 'postman'}
-      <button class="btn primary" onclick={syncPostman} disabled={busy || !canEdit}>{busy ? 'Importing…' : 'Import everything'}</button>
+      <button class="btn primary" onclick={syncPostman} disabled={busy || !canEdit}>{busy ? 'Importing…' : pmSummary ? 'Import again' : 'Import everything'}</button>
     {/if}
   {/snippet}
 </Modal>
@@ -131,11 +164,37 @@
   }
   .pick {
     align-self: flex-start;
-    cursor: pointer;
   }
-  .pick.disabled {
-    opacity: var(--disabled-opacity);
-    cursor: not-allowed;
+  .pm-summary {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border-radius: var(--radius-m);
+    border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+    background: var(--warning-soft);
+    font-size: var(--fs-s);
+    color: var(--text);
+  }
+  .pm-summary-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 500;
+  }
+  .pm-summary-head :global(svg) {
+    color: var(--warning);
+    flex-shrink: 0;
+  }
+  .pm-failed {
+    margin: 0;
+    padding-inline-start: 18px;
+    max-height: 140px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: var(--fs-xs);
   }
   code {
     font-family: var(--font-mono);

@@ -38,6 +38,26 @@ export class GraphHistory {
     return this.future.length;
   }
 
+  /** True when pushing with `opts` will coalesce into the current head entry
+   *  (callers can skip snapshotting the graph on rapid typing bursts). */
+  wouldCoalesce(opts: PushOptions = {}): boolean {
+    const now = opts.now ?? Date.now();
+    const ms = opts.coalesceMs ?? 600;
+    const key = opts.coalesceKey ?? null;
+    return Boolean(key && key === this.lastKey && now - this.lastAt <= ms && this.past.length > 0);
+  }
+
+  /** Coalesce without creating a snapshot if possible; otherwise call `makeBefore()`. */
+  pushLazy(makeBefore: () => WorkflowGraph, opts: PushOptions = {}): void {
+    const now = opts.now ?? Date.now();
+    if (this.wouldCoalesce({ ...opts, now })) {
+      this.lastAt = now;
+      this.future = [];
+      return;
+    }
+    this.push(makeBefore(), { ...opts, now });
+  }
+
   /** Record `before` prior to a graph mutation. Clears the redo stack. */
   push(before: WorkflowGraph, opts: PushOptions = {}): void {
     const now = opts.now ?? Date.now();

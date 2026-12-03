@@ -1075,7 +1075,9 @@ impl super::GitProvider for Github {
             let ci = self.fetch_ci_status_for_sha(r, &head_sha).await;
             Ok::<_, otto_core::Error>((pr, ci))
         };
-        let (pr_and_ci, issue_comments, review_comments, reviews, me) = tokio::join!(
+        let threads_memo_url = self.threads_memo_url(r, number);
+        let threads_gen = crate::providers::client::write_generation(&threads_memo_url);
+        let (pr_and_ci, issue_comments, review_comments, reviews, me, threads) = tokio::join!(
             pr_and_ci,
             // General (issue) comments — flat thread.
             list(format!("{}/{number}/comments", Self::issues_path(r))),
@@ -1084,20 +1086,27 @@ impl super::GitProvider for Github {
             // Reviews → approvals, and their summary bodies.
             list(format!("{}/{number}/reviews", Self::prs_path(r))),
             self.me(),
+            // Best-effort GraphQL thread resolution state, launched concurrently
+            // with the REST reads so PR opens never pay an extra serial RTT.
+            self.fetch_review_threads(r, number),
         );
         let (pr, ci) = pr_and_ci?;
         let me = me.as_ref();
         let issue_comments = Value::Array(issue_comments?);
         let review_comments = Value::Array(review_comments?);
         let reviews = Value::Array(reviews?);
-        // Best-effort GraphQL thread resolution state — skip when there are no
-        // inline review comments so PRs with zero inline comments cost 0 GraphQL
-        // calls and re-opens stay 100% cache hits.
-        let threads = if varr(&review_comments, &[]).is_empty() {
-            Ok(Vec::new())
-        } else {
-            self.fetch_review_threads(r, number).await
-        };
+        if varr(&review_comments, &[]).is_empty() && threads.is_err() {
+            // No inline review comments exist on this PR, so a failed GraphQL
+            // probe (e.g. unconfigured endpoint) does not need to re-fire on a
+            // cached re-open within TTL; any write to the repo clears the memo.
+            let auth = format!("Bearer {}", self.token);
+            crate::providers::client::memo_store(
+                &threads_memo_url,
+                &auth,
+                "[]".to_string(),
+                threads_gen,
+            );
+        }
 
         // General comments: issue comments plus each submitted review's
         // summary body ("Request changes: …" is often the comment that

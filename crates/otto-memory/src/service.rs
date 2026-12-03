@@ -102,14 +102,32 @@ impl MemoryService {
         self.repo.pool()
     }
 
-    /// Run the FTS probe + reconcile now (boot background task) so the first
-    /// memory call after boot doesn't pay the O(n) reconcile under the write
-    /// lock (S7-10). A remote-backed service has no local index to warm.
+    /// Run the FTS probe + warmup now (boot background task) so the first
+    /// memory call after boot doesn't pay the reconcile under the write lock
+    /// (S7-10). Clean restarts fast-path through the persistent sync marker
+    /// (Codex #9); a remote-backed service has no local index to warm.
     pub async fn warm_fts(&self) -> bool {
         if self.remote.is_some() {
             return false;
         }
         self.fts_ready().await
+    }
+
+    /// Explicitly run a full FTS5 corpus reconciliation (even when the
+    /// clean-restart sync marker reports clean) and return how many index rows
+    /// were repaired. No-op (`0`) for remote-backed services or builds without
+    /// FTS5.
+    pub async fn repair_fts(&self) -> Result<u64> {
+        if self.remote.is_some() {
+            return Ok(0);
+        }
+        if !self.fts_ready().await {
+            return Ok(0);
+        }
+        self.repo
+            .reconcile_fts()
+            .await
+            .map_err(|e| otto_core::Error::Internal(format!("memory FTS repair: {e}")))
     }
 
     /// Probe FTS5 once and cache the result; subsequent calls are a cheap atomic
@@ -1085,5 +1103,62 @@ mod tests {
         assert!(md.contains("**Auth cookies**"));
         assert!(md.contains("(source: RFC-19)"));
         assert!(md.len() <= crate::retrieve::MAX_CONTEXT_BRIEF_BYTES);
+    }
+
+    #[tokio::test]
+    async fn warm_fts_fast_paths_clean_restart_and_repair_fts_fixes_covert_drift() {
+        let (pool, ws, user) = crate::test_support::mem_pool().await;
+        let svc1 = MemoryService::with_defaults(pool.clone());
+        assert!(svc1.warm_fts().await);
+        let saved = svc1
+            .save(
+                &ws,
+                &user,
+                vec![NewMemory {
+                    collection: "product".into(),
+                    record_type: "item".into(),
+                    visibility: "shared".into(),
+                    scope: Scope::Workspace,
+                    story_id: None,
+                    kind: kind::FACT.into(),
+                    title: "Restart marker".into(),
+                    body: "initial corpus text".into(),
+                    entities: vec![],
+                    tags: vec![],
+                    source_kind: source::MANUAL.into(),
+                    source_ref: None,
+                    refs: vec![],
+                    confidence: None,
+                    salience: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(svc1.repo().is_fts_clean_fast().await.unwrap());
+
+        // Simulated clean daemon restart with a fresh MemoryService instance.
+        let svc2 = MemoryService::with_defaults(pool.clone());
+        assert!(svc2.warm_fts().await);
+        assert!(svc2.repo().is_fts_clean_fast().await.unwrap());
+
+        // Explicit repair fixes covert out-of-band body modification.
+        sqlx::query("UPDATE memories SET body = 'repaired needle phrase' WHERE id = ?")
+            .bind(&saved[0].id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(svc2.repair_fts().await.unwrap(), 1);
+        let hits = svc2
+            .search(
+                &ws,
+                MemoryQuery {
+                    text: Some("repaired needle".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].memory.id, saved[0].id);
     }
 }

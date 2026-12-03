@@ -320,14 +320,13 @@ async fn log(
     }
     let mut chunk = builds::progressive_log(&c, &q.job, q.number, start).await?;
     let truncated = start > q.start;
-    if truncated {
-        // It began mid-line.
-        if let Some(i) = chunk.text.find('\n') {
-            chunk.text.drain(..=i);
-        }
-    }
-    let (kept, dropped_lines) = keep_tail(&chunk.text, MAX_LOG_LINES);
-    if dropped_lines > 0 {
+    let slice_start = if truncated {
+        chunk.text.find('\n').map_or(0, |i| i + 1)
+    } else {
+        0
+    };
+    let (kept, dropped_lines) = keep_tail(&chunk.text[slice_start..], MAX_LOG_LINES);
+    if slice_start > 0 || dropped_lines > 0 {
         chunk.text = kept.to_string();
     }
     Ok(Json(LogView {

@@ -38,8 +38,22 @@ export async function checkoutPrBranch(repoId: string, branch: string, quiet: ()
     return;
   }
   const pull = async (): Promise<void> => {
-    const r = await git.pull(repoId, true, 'ff_only');
-    toasts.success(`Pulled ${branch}`, r.note ?? undefined);
+    try {
+      // UX #43: verify the repository is still on the PR's branch before pulling
+      // so switching branches before clicking this toast never pulls another branch.
+      const st = await api.get<RepoStatusResp>(`/repos/${repoId}/status?fresh=true`);
+      if (st.branch !== branch) {
+        toasts.warn(
+          `Switched away from ${branch}`,
+          `Currently on ${st.branch || 'detached HEAD'}; check out ${branch} again to pull it.`,
+        );
+        return;
+      }
+      const r = await git.pull(repoId, true, 'ff_only');
+      toasts.success(`Pulled ${branch}`, r.note ?? undefined);
+    } catch (e) {
+      toastError(`Couldn’t pull ${branch}`, e);
+    }
   };
   toasts.push(t.level, t.title, t.body, 12000, { action: { label: 'Pull', run: pull } });
 }

@@ -251,9 +251,14 @@
 
   // Per-column layout kind (numbers right-aligned, JSON link-styled…); the zone a date-time column is shown in (temporal-zone.ts).
   const zoneOf = (c: { type_hint?: string | null }) => columnZone(flow.engine, c.type_hint, flow.sessionTz);
-  const kinds = $derived.by<ColumnKind[]>(() =>
-    result.columns.map((c, i) => columnKind(c.type_hint, liveRows.slice(0, 50).map((r) => r[i]))),
-  );
+  const kinds = $derived.by<ColumnKind[]>(() => {
+    const sampleN = Math.min(liveRows.length, 50);
+    const colVals = new Array<unknown>(sampleN);
+    return result.columns.map((c, i) => {
+      for (let r = 0; r < sampleN; r++) colVals[r] = liveRows[r][i];
+      return columnKind(c.type_hint, colVals);
+    });
+  });
 
   // Row-number column width: a function of the ROW COUNT only (see header note).
   const rnCh = $derived(rowNumberWidthCh(liveRows.length));
@@ -288,7 +293,11 @@
     if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame);
   });
 
-  const hvirt = $derived(virtualize && result.columns.length > HVIRT_MIN && pinnedCols.length === 0);
+  // Keep horizontal virtualization active even when columns are pinned (Codex #77):
+  // pinned columns sit at display positions `0 .. pinCount - 1` and stay mounted,
+  // while unpinned columns `pinCount .. cols.length - 1` remain windowed.
+  const pinCount = $derived(pinOffsets.size);
+  const hvirt = $derived(virtualize && result.columns.length > HVIRT_MIN);
   /** Horizontal scroll offset from the inline start (RTL scrolls negative). */
   const inlineScroll = $derived(Math.abs(scrollLeft));
   /** Right edge (px, from the table's start) of each display position:
@@ -339,14 +348,18 @@
     }
     return lo;
   }
-  /** [colStart, colEnd) — the display positions the body renders. */
+  /** [colStart, colEnd) — the UNPINNED display positions the body renders
+   *  (positions `0 .. pinCount - 1` are pinned and always mounted). */
   const colWindow = $derived.by<[number, number]>(() => {
     const n = cols.length;
-    if (!hvirt || colEdges.length !== n || n === 0) return [0, n];
-    const first = colAt(inlineScroll);
+    const pc = pinCount;
+    if (!hvirt || colEdges.length !== n || n === 0) return [pc, n];
+    const pinEdge = pc > 0 ? (colEdges[pc - 1] ?? rnPx) : rnPx;
+    const visStart = Math.max(pinEdge, inlineScroll + (pinEdge - rnPx));
+    const first = colAt(visStart);
     const last = colAt(inlineScroll + Math.max(viewportW, 1));
-    const start = Math.max(0, Math.floor((first - COL_OVERSCAN) / COL_CHUNK) * COL_CHUNK);
-    const end = Math.min(n, Math.ceil((last + 1 + COL_OVERSCAN) / COL_CHUNK) * COL_CHUNK);
+    const start = Math.max(pc, Math.floor((first - COL_OVERSCAN) / COL_CHUNK) * COL_CHUNK);
+    const end = Math.min(n, Math.max(start, Math.ceil((last + 1 + COL_OVERSCAN) / COL_CHUNK) * COL_CHUNK));
     return [start, end];
   });
   const colStart = $derived(colWindow[0]);
@@ -448,9 +461,10 @@
    *  `colWidths` proxy each. */
   const widthsCh = $derived(result.columns.map((_c, ci) => widthFor(ci)));
   const widthStyles = $derived(cols.map((ci) => widthStyle(widthsCh[ci], pinOffsets.get(ci) ?? null)));
-  /** The display positions the header + filter row mount (all of them unless
-   *  the column window is on). */
-  const headCols = $derived(hvirt ? cols.slice(colStart, colEnd) : cols);
+  /** The pinned display positions (`0 .. pinCount - 1`) always mounted, plus
+   *  the windowed unpinned display positions (`colStart .. colEnd - 1`). */
+  const pinnedHeadCols = $derived(cols.slice(0, pinCount));
+  const headCols = $derived(hvirt ? cols.slice(colStart, colEnd) : cols.slice(pinCount));
 
   // Pointer-drag resize on a header's right edge.
   let dragName = $state<string | null>(null);
@@ -600,6 +614,7 @@
   function rowCells(row: unknown[], idx: number): Attachment<HTMLTableRowElement> {
     return (tr) => {
       const order = cols;
+      const pc = pinCount;
       const cs = colStart;
       const ce = colEnd;
       const columns = result.columns;
@@ -613,43 +628,46 @@
       const expand = expandJson;
       const pv = new Array<string | undefined>(order.length);
       const under = new Array<boolean>(order.length);
+      const inView = (p: number): boolean => p < pc || (p >= cs && p < ce);
+      for (let p = 0; p < pc; p++) {
+        const ci = order[p];
+        pv[p] = pendingOn ? flow.pendingValue(idx, ci) : undefined;
+        under[p] = pendingOn && pv[p] === undefined ? flow.hasPendingUnder(idx, columns[ci].name) : false;
+      }
       for (let p = cs; p < ce; p++) {
         const ci = order[p];
         pv[p] = pendingOn ? flow.pendingValue(idx, ci) : undefined;
         under[p] = pendingOn && pv[p] === undefined ? flow.hasPendingUnder(idx, columns[ci].name) : false;
       }
       untrack(() => {
-        // A horizontal step only moves the column window: when nothing else
-        // the cells render from changed, keep the cells still in the window
-        // where they are and build only the columns entering it (a 400 px
-        // step swaps ~4 of ~20 columns instead of rebuilding every row).
         const sig: unknown[] = [row, order, columns, kindsNow, editableNow, pinsNow, editCol, editCol >= 0 ? ed : null, needle, expand];
         const prev = rowState.get(tr);
         const reuse = prev && !pendingOn && !prev.pending && sameSig(prev.sig, sig) ? prev.cells : null;
         const focusPos = focusIdx === idx ? (focusCell?.c ?? -1) : -1;
         const cells = new Map<number, HTMLTableCellElement>();
-        const kept: HTMLTableCellElement[] = [];
+        const keptPinned: HTMLTableCellElement[] = [];
+        const keptUnpinned: HTMLTableCellElement[] = [];
         if (prev) {
           for (const pad of prev.pads) pad.remove();
-          for (const [pos, td] of prev.cells) if (!reuse || pos < cs || pos >= ce) td.remove();
+          for (const [pos, td] of prev.cells) if (!reuse || !inView(pos)) td.remove();
         }
-        // The kept cells are one contiguous run of positions (two windows
-        // intersect in one interval), already in display order in the row.
-        if (reuse)
+        if (reuse) {
+          for (let pos = 0; pos < pc; pos++) {
+            const td = reuse.get(pos);
+            if (td) {
+              cells.set(pos, td);
+              keptPinned.push(td);
+            }
+          }
           for (let pos = cs; pos < ce; pos++) {
             const td = reuse.get(pos);
             if (td) {
               cells.set(pos, td);
-              kept.push(td);
+              keptUnpinned.push(td);
             }
           }
-        const firstKept = kept.length ? Number(kept[0].dataset.p) : ce;
-        const front = document.createDocumentFragment();
-        const back = document.createDocumentFragment();
-        const pads: HTMLTableCellElement[] = [];
-        if (cs > 0) pads.push(front.appendChild(hpadCell(cs)));
-        for (let pos = cs; pos < ce; pos++) {
-          if (cells.has(pos)) continue;
+        }
+        const buildAt = (pos: number): HTMLTableCellElement => {
           const ci = order[pos];
           const td =
             ci === editCol
@@ -666,12 +684,32 @@
                   pinLeftCh: pinsNow.get(ci) ?? null,
                 });
           cells.set(pos, td);
-          (pos < firstKept ? front : back).append(td);
+          return td;
+        };
+        const pads: HTMLTableCellElement[] = [];
+        const leadSpan = cs - pc;
+        if (pc === 0) {
+          const firstKept = keptUnpinned.length ? Number(keptUnpinned[0].dataset.p) : ce;
+          const front = document.createDocumentFragment();
+          const back = document.createDocumentFragment();
+          if (leadSpan > 0) pads.push(front.appendChild(hpadCell(leadSpan)));
+          for (let pos = cs; pos < ce; pos++) {
+            if (cells.has(pos)) continue;
+            (pos < firstKept ? front : back).append(buildAt(pos));
+          }
+          if (ce < order.length) pads.push(back.appendChild(hpadCell(order.length - ce)));
+          tr.insertBefore(front, keptUnpinned[0] ?? null);
+          if (keptUnpinned.length) keptUnpinned[keptUnpinned.length - 1].after(back);
+          else tr.append(back);
+        } else {
+          // Rebuild ordering cleanly around pinned prefix + leading spacer + windowed cells + trailing spacer.
+          const frag = document.createDocumentFragment();
+          for (let pos = 0; pos < pc; pos++) frag.append(cells.get(pos) ?? buildAt(pos));
+          if (leadSpan > 0) pads.push(frag.appendChild(hpadCell(leadSpan)));
+          for (let pos = cs; pos < ce; pos++) frag.append(cells.get(pos) ?? buildAt(pos));
+          if (ce < order.length) pads.push(frag.appendChild(hpadCell(order.length - ce)));
+          tr.append(frag);
         }
-        if (ce < order.length) pads.push(back.appendChild(hpadCell(order.length - ce)));
-        tr.insertBefore(front, kept[0] ?? null);
-        if (kept.length) kept[kept.length - 1].after(back);
-        else tr.append(back);
         rowState.set(tr, { sig, cells, pads, pending: pendingOn });
       });
       // Cells stay for the next run to reuse; an unmounted row takes them
@@ -901,99 +939,18 @@
           </span>
           <span class="rownum-n">#</span>
         </th>
-        {#if colStart > 0}<th class="hpad" colspan={colStart} aria-hidden="true"></th>{/if}
-        {#each headCols as ci, k (ci)}
-          {@const pos = colStart + k}
-          {@const c = result.columns[ci]}
-          {@const isPk = flow.editable && flow.editPkCols.includes(c.name)}
-          {@const fkTargets = fkTargetByCol.get(c.name)}
-          {@const pinCh = pinOffsets.get(ci) ?? null}
-          <th use:rowMenu
-            title={mini ? (c.type_hint ?? undefined) : `${c.name}${c.type_hint ? ` · ${c.type_hint}` : ''}${fkTargets ? ` · FK → ${fkTargets.join(', ')}` : ''}${zoneOf(c) ? `. ${zoneOf(c)?.note}` : ''} — click to sort, drag to reorder, right-click for more`}
-            class:pk={isPk}
-            class:pinned={pinCh !== null}
-            class:sortable={!mini}
-            class:sorted={sortCol === ci}
-            class:num={kinds[ci] === 'num'}
-            class:drop-before={dropAt === pos && dragFrom !== null && dragFrom > pos}
-            class:drop-after={dropAt === pos && dragFrom !== null && dragFrom < pos}
-            aria-sort={sortCol === ci ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
-            aria-colindex={mini ? undefined : pos + 2}
-            style={widthStyle(widthFor(ci), pinCh)}
-            oncontextmenu={(e) => openHeaderMenu(e, ci)}
-            ondragover={(e) => onHeadDragOver(e, pos)}
-            ondrop={(e) => onHeadDrop(e, pos)}
-          >
-            {#if mini}
-              <span class="th-inner one-line">
-                <span class="th-name">{c.name}</span>
-                {#if c.type_hint}<span class="th-type">{c.type_hint}</span>{/if}
-              </span>
-            {:else}
-              <button
-                class="th-sort"
-                type="button"
-                draggable="true"
-                ondragstart={(e) => onHeadDragStart(e, pos)}
-                ondragend={onHeadDragEnd}
-                onclick={() => oncyclesort(ci)}
-              >
-                <span class="th-inner">
-                  <span class="th-line">
-                    {#if pinCh !== null}<span class="th-pin" title="Pinned column"><Icon name="pin" size={12} /></span>{/if}
-                    <span class="th-name">{c.name}</span>
-                    {#if isPk}<span class="th-pk" title={flow.engine === 'mongodb' ? 'Document key: a change is reviewed as a copy under the new _id, then a delete of the old one' : 'Primary key (read-only)'}>PK</span>{/if}
-                    {#if fkTargets && fkTargets.length > 0}<span class="th-fk" title="Foreign key → {fkTargets.join(', ')}">FK</span>{/if}
-                    <span class="th-sort-ind" class:on={sortCol === ci} aria-hidden="true"
-                      >{sortCol === ci ? (sortDir === 'asc' ? '▲' : '▼') : '↕'}</span
-                    >
-                  </span>
-                  <span class="th-type">{c.type_hint ?? ' '}{#if zoneOf(c)}<span class="th-zone" data-testid="db-col-zone"> · {zoneOf(c)?.label}</span>{/if}</span>
-                </span>
-              </button>
-              <!-- Pointer-only refinement: columns size to their content by default (double-click restores that). -->
-              <span
-                role="presentation"
-                class="th-resize"
-                class:active={dragName === c.name}
-                title="Drag to resize · double-click to fit"
-                onpointerdown={(e) => startResize(e, ci)}
-                onpointermove={onResizeMove}
-                onpointerup={endResize}
-                onpointercancel={endResize}
-                ondblclick={() => resetWidth(ci)}
-              ></span>
-            {/if}
-          </th>
-        {/each}
+        {#each pinnedHeadCols as ci, pos (ci)}{@render headCell(ci, pos)}{/each}
+        {#if colStart > pinCount}<th class="hpad" colspan={colStart - pinCount} aria-hidden="true"></th>{/if}
+        {#each headCols as ci, k (ci)}{@render headCell(ci, colStart + k)}{/each}
         {#if colEnd < cols.length}<th class="hpad" colspan={cols.length - colEnd} aria-hidden="true"></th>{/if}
         <th class="fill" aria-hidden="true"></th><!-- takes a narrow result's spare width (not `#`) -->
       </tr>
       {#if filterRow && !mini}
-        <!-- Per-column filter (client-side, over the loaded rows). `td`, not
-             `th`, so header counts stay one per column. -->
         <tr class="filter-row">
           <td class="rownum"><Icon name="filter" size={12} /></td>
-          {#if colStart > 0}<td class="hpad" colspan={colStart} aria-hidden="true"></td>{/if}
-          {#each headCols as ci (ci)}
-            {@const c = result.columns[ci]}
-            {@const pinCh = pinOffsets.get(ci) ?? null}
-            <td class:pinned={pinCh !== null} style={widthStyle(widthFor(ci), pinCh)}>
-              <input dir="ltr"
-                class="col-filter mono"
-                type="text"
-                spellcheck="false"
-                autocomplete="off"
-                placeholder="Filter…"
-                value={colFilters[ci] ?? ''}
-                aria-label="Filter {c.name}"
-                title="Contains · =exact · >n <n · NULL · !NULL"
-                oninput={(e) => oncolfilter?.(ci, e.currentTarget.value)}
-                onfocus={() => oncolfocus?.(ci)}
-                onblur={() => oncolfocus?.(null)}
-              />
-            </td>
-          {/each}
+          {#each pinnedHeadCols as ci (ci)}{@render filterCell(ci)}{/each}
+          {#if colStart > pinCount}<td class="hpad" colspan={colStart - pinCount} aria-hidden="true"></td>{/if}
+          {#each headCols as ci (ci)}{@render filterCell(ci)}{/each}
           {#if colEnd < cols.length}<td class="hpad" colspan={cols.length - colEnd} aria-hidden="true"></td>{/if}
         </tr>
       {/if}
@@ -1053,6 +1010,51 @@
   {/if}
 </div>
 
+{#snippet headCell(ci: number, pos: number)}
+  {@const c = result.columns[ci]}
+  {@const isPk = flow.editable && flow.editPkCols.includes(c.name)}
+  {@const fkTargets = fkTargetByCol.get(c.name)}
+  {@const pinCh = pinOffsets.get(ci) ?? null}
+  <th use:rowMenu
+    title={mini ? (c.type_hint ?? undefined) : `${c.name}${c.type_hint ? ` · ${c.type_hint}` : ''}${fkTargets ? ` · FK → ${fkTargets.join(', ')}` : ''}${zoneOf(c) ? `. ${zoneOf(c)?.note}` : ''} — click to sort, drag to reorder, right-click for more`}
+    class:pk={isPk} class:pinned={pinCh !== null} class:sortable={!mini} class:sorted={sortCol === ci} class:num={kinds[ci] === 'num'}
+    class:drop-before={dropAt === pos && dragFrom !== null && dragFrom > pos}
+    class:drop-after={dropAt === pos && dragFrom !== null && dragFrom < pos}
+    aria-sort={sortCol === ci ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
+    aria-colindex={mini ? undefined : pos + 2}
+    style={widthStyle(widthFor(ci), pinCh)}
+    oncontextmenu={(e) => openHeaderMenu(e, ci)} ondragover={(e) => onHeadDragOver(e, pos)} ondrop={(e) => onHeadDrop(e, pos)}
+  >
+    {#if mini}
+      <span class="th-inner one-line"><span class="th-name">{c.name}</span>{#if c.type_hint}<span class="th-type">{c.type_hint}</span>{/if}</span>
+    {:else}
+      <button class="th-sort" type="button" draggable="true" ondragstart={(e) => onHeadDragStart(e, pos)} ondragend={onHeadDragEnd} onclick={() => oncyclesort(ci)}>
+        <span class="th-inner">
+          <span class="th-line">
+            {#if pinCh !== null}<span class="th-pin" title="Pinned column"><Icon name="pin" size={12} /></span>{/if}
+            <span class="th-name">{c.name}</span>
+            {#if isPk}<span class="th-pk" title={flow.engine === 'mongodb' ? 'Document key: a change is reviewed as a copy under the new _id, then a delete of the old one' : 'Primary key (read-only)'}>PK</span>{/if}
+            {#if fkTargets && fkTargets.length > 0}<span class="th-fk" title="Foreign key → {fkTargets.join(', ')}">FK</span>{/if}
+            <span class="th-sort-ind" class:on={sortCol === ci} aria-hidden="true">{sortCol === ci ? (sortDir === 'asc' ? '▲' : '▼') : '↕'}</span>
+          </span>
+          <span class="th-type">{c.type_hint ?? ' '}{#if zoneOf(c)}<span class="th-zone" data-testid="db-col-zone"> · {zoneOf(c)?.label}</span>{/if}</span>
+        </span>
+      </button>
+      <span role="presentation" class="th-resize" class:active={dragName === c.name} title="Drag to resize · double-click to fit"
+        onpointerdown={(e) => startResize(e, ci)} onpointermove={onResizeMove} onpointerup={endResize} onpointercancel={endResize} ondblclick={() => resetWidth(ci)}></span>
+    {/if}
+  </th>
+{/snippet}
+{#snippet filterCell(ci: number)}
+  {@const c = result.columns[ci]}
+  {@const pinCh = pinOffsets.get(ci) ?? null}
+  <td class:pinned={pinCh !== null} style={widthStyle(widthFor(ci), pinCh)}>
+    <input dir="ltr" class="col-filter mono" type="text" spellcheck="false" autocomplete="off" placeholder="Filter…" value={colFilters[ci] ?? ''}
+      aria-label="Filter {c.name}" title="Contains · =exact · >n <n · NULL · !NULL"
+      oninput={(e) => oncolfilter?.(ci, e.currentTarget.value)} onfocus={() => oncolfocus?.(ci)} onblur={() => oncolfocus?.(null)} />
+  </td>
+{/snippet}
+
 <style>
   .grid-scroll {
     flex: 1;
@@ -1103,16 +1105,9 @@
     table-layout: fixed;
     width: 1px;
   }
-  .grid col {
-    /* `ch` resolves against the cells' font size, as the cell widths do. */
-    font-size: var(--fs-s);
-  }
-  .grid col.rn-col {
-    width: var(--rn-w);
-  }
-  .grid thead th.hpad, .grid thead th.fill, .filter-row td.hpad {
-    padding: 0;
-  }
+  .grid col { font-size: var(--fs-s); }
+  .grid col.rn-col { width: var(--rn-w); }
+  .grid thead th.hpad, .grid thead th.fill, .filter-row td.hpad { padding: 0; }
   .grid thead th {
     position: sticky;
     top: 0;

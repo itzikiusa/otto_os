@@ -99,32 +99,23 @@ pub async fn inspect_dependencies_scoped(
         || fname_low == "directory.packages.props"
         || fname_low == "packages.config";
     let (ecosystem, osv_eco, mut items) = if fname == "go.mod" {
-        let mut list = parse_go_mod(&content);
-        enrich_go_mod_updates(manifest_path, &mut list, env_map).await;
-        ("go", "Go", list)
+        ("go", "Go", parse_go_mod(&content))
     } else if fname == "pom.xml" {
         let mp = manifest_path.to_path_buf();
         let roots = allowed_roots.to_vec();
         let xml = content.clone();
-        let mut list = tokio::task::spawn_blocking(move || {
+        let list = tokio::task::spawn_blocking(move || {
             parse_pom_dependencies_scoped(&mp, &xml, &roots, caller_is_root)
         })
         .await
         .unwrap_or_default();
-        enrich_maven_updates(&mut list, env_map).await;
         ("maven", "Maven", list)
     } else if fname == "build.gradle" || fname == "build.gradle.kts" {
-        let mut list = parse_gradle_dependencies(&content);
-        enrich_maven_updates(&mut list, env_map).await;
-        ("gradle", "Maven", list)
+        ("gradle", "Maven", parse_gradle_dependencies(&content))
     } else if fname == "libs.versions.toml" {
-        let mut list = parse_gradle_version_catalog(&content);
-        enrich_maven_updates(&mut list, env_map).await;
-        ("gradle", "Maven", list)
+        ("gradle", "Maven", parse_gradle_version_catalog(&content))
     } else if fname == "package.json" {
-        let mut list = parse_package_json(&content);
-        enrich_npm_updates(&mut list).await;
-        ("npm", "npm", list)
+        ("npm", "npm", parse_package_json(&content))
     } else if fname == "Cargo.toml" {
         let mut list = parse_cargo_toml(&content);
         let mp = manifest_path.to_path_buf();
@@ -143,31 +134,21 @@ pub async fn inspect_dependencies_scoped(
         if let Some(lock) = lock {
             apply_cargo_lock_versions(&mut list, &lock);
         }
-        enrich_crates_updates(&mut list).await;
         ("cargo", "crates.io", list)
     } else if fname == "requirements.txt" || fname == "pyproject.toml" {
-        let mut list = parse_python_deps(fname, &content);
-        enrich_pypi_updates(&mut list).await;
-        ("pypi", "PyPI", list)
+        ("pypi", "PyPI", parse_python_deps(fname, &content))
     } else if fname == "build.zig.zon" {
-        let list = parse_build_zig_zon(&content);
-        ("zig", "", list)
+        ("zig", "", parse_build_zig_zon(&content))
     } else if fname == "vcpkg.json" {
-        let list = parse_vcpkg_json(&content);
-        ("vcpkg", "", list)
+        ("vcpkg", "", parse_vcpkg_json(&content))
     } else if fname == "conanfile.txt" {
-        let list = parse_conanfile_txt(&content);
-        ("conan", "", list)
+        ("conan", "", parse_conanfile_txt(&content))
     } else if fname == "CMakeLists.txt" {
-        let list = parse_cmake_deps(&content);
-        ("cmake", "", list)
+        ("cmake", "", parse_cmake_deps(&content))
     } else if fname.ends_with(".uproject") || fname.ends_with(".uplugin") {
-        let list = parse_unreal_plugins(&content);
-        ("unreal", "", list)
+        ("unreal", "", parse_unreal_plugins(&content))
     } else if is_dotnet_manifest {
-        let mut list = parse_dotnet_deps(&content);
-        enrich_nuget_updates(&mut list).await;
-        ("nuget", "NuGet", list)
+        ("nuget", "NuGet", parse_dotnet_deps(&content))
     } else {
         return IdeDepsInspectResp {
             ecosystem: "unknown".into(),
@@ -175,8 +156,30 @@ pub async fn inspect_dependencies_scoped(
         };
     };
 
-    if !items.is_empty() && !osv_eco.is_empty() && !otto_core::e2e::isolated() {
-        enrich_osv_vulnerabilities(osv_eco, &mut items).await;
+    // Run registry version lookup and OSV CVE lookup concurrently.
+    let run_osv = !items.is_empty() && !osv_eco.is_empty() && !otto_core::e2e::isolated();
+    let mut osv_items = if run_osv { items.clone() } else { Vec::new() };
+    let registry_fut = async {
+        match ecosystem {
+            "go" => enrich_go_mod_updates(manifest_path, &mut items, env_map).await,
+            "maven" | "gradle" => enrich_maven_updates(&mut items, env_map).await,
+            "npm" => enrich_npm_updates(&mut items).await,
+            "cargo" => enrich_crates_updates(&mut items).await,
+            "pypi" => enrich_pypi_updates(&mut items).await,
+            "nuget" => enrich_nuget_updates(&mut items).await,
+            _ => {}
+        }
+    };
+    let osv_fut = async {
+        if run_osv {
+            enrich_osv_vulnerabilities(osv_eco, &mut osv_items).await;
+        }
+    };
+    tokio::join!(registry_fut, osv_fut);
+    if run_osv {
+        for (dst, src) in items.iter_mut().zip(osv_items) {
+            dst.vulnerabilities = src.vulnerabilities;
+        }
     }
 
     IdeDepsInspectResp {

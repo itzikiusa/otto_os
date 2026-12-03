@@ -19,8 +19,10 @@ export type IdeDiskVerdict =
 
 /** What a fresh disk read means for a dirty tab whose buffer is `buffer`. */
 export function classifyDiskRead(tab: Pick<IdeOpenTab, 'sha256' | 'savedContent'>, buffer: string, fresh: Pick<IdeFileReadResp, 'sha256' | 'content'>): IdeDiskVerdict {
+  // `I13`: Fast-path SHA equality BEFORE normalizing up-to-4 MiB line endings.
+  if (tab.sha256 && fresh.sha256 && fresh.sha256 === tab.sha256) return { kind: 'unchanged' };
   const lf = normalizeEditorLf(fresh.content);
-  if (tab.sha256 ? fresh.sha256 === tab.sha256 : lf === tab.savedContent) return { kind: 'unchanged' };
+  if (!tab.sha256 && lf === tab.savedContent) return { kind: 'unchanged' };
   if (lf === buffer) return { kind: 'matches-buffer' };
   return { kind: 'changed', notice: { diskContent: lf, diskSha: fresh.sha256, raw: fresh.content } };
 }
@@ -71,19 +73,26 @@ export class IdeDiskChangeWatch {
       const watched = this.watched(host);
       const keep = new Set(watched.map((t) => t.path));
       for (const p of Object.keys(this.notices)) if (!keep.has(p)) this.set(p, null, conflicts);
-      for (const tab of watched) {
-        const root = findContainingRoot(tab.path, host.projectRoots)?.path ?? host.target.root;
-        let fresh: IdeFileReadResp;
-        try { fresh = await read(`/ide/fs/file?${host.targetQuery({ root, path: tab.path })}`); } catch { continue; }
-        if (!host.tabs.includes(tab)) continue;
-        const v = classifyDiskRead(tab, host.getBuffer(tab.path), fresh);
-        if (v.kind === 'changed') this.set(tab.path, v.notice, conflicts);
-        else {
-          // Disk now holds exactly the unsaved text: the next save must not call it a conflict.
-          if (v.kind === 'matches-buffer') tab.sha256 = fresh.sha256;
-          this.set(tab.path, null, conflicts);
+      // `I13`: Check dirty tabs in bounded concurrent waves instead of serially.
+      const CONCURRENCY = 4;
+      let cursor = 0;
+      const worker = async (): Promise<void> => {
+        while (cursor < watched.length) {
+          const tab = watched[cursor++];
+          const root = findContainingRoot(tab.path, host.projectRoots)?.path ?? host.target.root;
+          let fresh: IdeFileReadResp;
+          try { fresh = await read(`/ide/fs/file?${host.targetQuery({ root, path: tab.path })}`); } catch { continue; }
+          if (!host.tabs.includes(tab)) continue;
+          const v = classifyDiskRead(tab, host.getBuffer(tab.path), fresh);
+          if (v.kind === 'changed') this.set(tab.path, v.notice, conflicts);
+          else {
+            // Disk now holds exactly the unsaved text: the next save must not call it a conflict.
+            if (v.kind === 'matches-buffer') tab.sha256 = fresh.sha256;
+            this.set(tab.path, null, conflicts);
+          }
         }
-      }
+      };
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, watched.length) }, () => worker()));
     } finally { this.checking = false; }
   }
 

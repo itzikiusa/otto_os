@@ -9,7 +9,7 @@ import { api } from '../api/client';
 import { loadErrorText } from '../loadError';
 import { winKey } from '../win';
 import { TranscriptLifecycle } from './transcriptLifecycle';
-import { TURN_CAP, TURN_KEEP, trimTurnHead } from './transcriptTrim';
+import { TURN_CAP, TURN_KEEP, estimateTurnBytes, trimTurnHead } from './transcriptTrim';
 
 export { TURN_CAP, TURN_KEEP, trimTurnHead };
 import type { Transcript, TranscriptTouchQuery, Turn, Artifact, OttoEvent } from '../api/types';
@@ -143,18 +143,35 @@ export class Conversation {
   private setTurns(next: Turn[]): void {
     this.turns = next;
     this.turnIndexById.clear();
-    for (let i = 0; i < next.length; i++) this.turnIndexById.set(next[i].id, i);
+    this.turnChargesById.clear();
+    let total = 0;
+    for (let i = 0; i < next.length; i++) {
+      const t = next[i], c = estimateTurnBytes(t);
+      this.turnIndexById.set(t.id, i);
+      this.turnChargesById.set(t.id, c);
+      total += c;
+    }
+    this.turnsBytes = total;
+    this.parentBytes = Math.min(32 * 1024 * 1024 + 1, this.metaBytes + this.turnsBytes + this.artifactsBytes);
   }
-
+  private turnChargesById = new Map<string, number>();
+  private turnsBytes = 0;
+  private metaBytes = 4096;
+  private artifactsBytes = 0;
   private parentBytes = 4096;
+  private syncParentBytes(): void { this.parentBytes = Math.min(32 * 1024 * 1024 + 1, this.metaBytes + this.turnsBytes + this.artifactsBytes); }
   get retainedBytes(): number {
     let total = this.parentBytes;
     for (const reader of this.childReaders.values()) total += childBodyCharges.get(reader.key) ?? 0;
     return total;
   }
-  private retain(value: unknown): void {
-    this.parentBytes = Math.min(32 * 1024 * 1024 + 1,
-      this.parentBytes + TranscriptLifecycle.payloadCharge(value));
+  private setTranscriptMetaBytes(t: Transcript): void {
+    this.metaBytes = 4096 + (Array.isArray(t.subagents) ? t.subagents.length * 256 : 0);
+    this.syncParentBytes();
+  }
+  private chargeArtifact(a: Artifact): void {
+    this.artifactsBytes += 128 + (a.label?.length ?? 0) * 2 + (a.path?.length ?? 0) * 2 + (a.url?.length ?? 0) * 2;
+    this.syncParentBytes();
   }
   /** Released views stay current for a short while: `transcript_appended`
    *  frames are session-scoped (not view-scoped) and keep arriving while the
@@ -222,7 +239,7 @@ export class Conversation {
     try {
       const t = await fetchTranscript(this.src, {limit: PAGE_TURNS}, ac.signal);
       if (ac.signal.aborted || !this.isActive()) return false;
-      this.retain(t);
+      this.setTranscriptMetaBytes(t);
       const overlaps = t.turns.some((turn) => this.turnIndexById.has(turn.id));
       // A disconnected interval can exceed one page. Keep a single continuous
       // window so its cursor always reaches every preceding turn on disk.
@@ -262,7 +279,6 @@ export class Conversation {
     try {
       const page = await fetchTranscript(this.src, { before: t.cursor, limit: PAGE_TURNS }, this.reads.signal);
       if (epoch !== this.readEpoch || !this.isActive() || this.transcript?.cursor !== t.cursor) return;
-      this.retain(page);
       this.setTurns([...page.turns.filter((x) => !this.turnIndexById.has(x.id)), ...this.turns]);
       this.transcript = { ...this.transcript!, cursor: page.cursor, has_earlier: page.has_earlier };
       if (page.turns.length) this.headBounds.set(page.turns[0].id, page.cursor);
@@ -314,22 +330,19 @@ export class Conversation {
     let next = [...this.turns];
     let firstNew = true;
     for (const t of turns) {
-      const i = this.turnIndexById.get(t.id);
+      const i = this.turnIndexById.get(t.id), prev = this.turnChargesById.get(t.id) ?? 0, cur = estimateTurnBytes(t);
+      this.turnChargesById.set(t.id, cur);
+      this.turnsBytes += cur - prev;
       if (i !== undefined) next[i] = t;
       else {
-        // Every turn already held started at or before the previous delta's
-        // last record, so `prev + 1` pages exactly the turns ahead of the
-        // first NEW turn of this delta.
         if (firstNew && prevCursor != null) this.headBounds.set(t.id, String(Number(prevCursor) + 1));
         firstNew = false;
         this.turnIndexById.set(t.id, next.length);
         next.push(t);
       }
     }
-    // `stats.turns` stays the SERVER total (the loaded page is a window of it);
-    // bump it only by the genuinely new turns.
     const added = next.length - this.turns.length;
-    this.retain(turns);
+    this.syncParentBytes();
     let transcript = this.transcript;
     const trimmed = this.holdCap ? null : trimTurnHead(next, this.headBounds);
     if (trimmed) {
@@ -380,7 +393,7 @@ export class Conversation {
 
   addArtifact(a: Artifact): void {
     if (this.liveArtifacts.some((x) => x.id === a.id)) return;
-    this.retain(a);
+    this.chargeArtifact(a);
     this.liveArtifacts = [...this.liveArtifacts, a];
   }
 
@@ -515,27 +528,9 @@ const LS_SHOW_SYSTEM = 'otto_conv_show_system';
 const LS_RETIRED_VIEW_KEY = /(^|::)otto_session_(view|split_frac):/;
 const LS_DRAFT_PREFIX = 'otto_chat_draft:';
 
-function lsGet(k: string): string | null {
-  try {
-    return localStorage.getItem(k);
-  } catch {
-    return null;
-  }
-}
-function lsSet(k: string, v: string): void {
-  try {
-    localStorage.setItem(k, v);
-  } catch {
-    /* private mode / quota — preference just doesn't persist */
-  }
-}
-function lsDel(k: string): void {
-  try {
-    localStorage.removeItem(k);
-  } catch {
-    /* storage unavailable — nothing to clean up */
-  }
-}
+function lsGet(k: string): string | null { try { return localStorage.getItem(k); } catch { return null; } }
+function lsSet(k: string, v: string): void { try { localStorage.setItem(k, v); } catch { /* quota */ } }
+function lsDel(k: string): void { try { localStorage.removeItem(k); } catch { /* unavailable */ } }
 
 class TranscriptStore {
   // Plain Map on purpose: `conversation()` is called from `$derived`s (which

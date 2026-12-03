@@ -2392,6 +2392,19 @@ impl AcpDriver {
             step.push(ev);
             self.state.autonomous = false;
             self.state.turn_id = None;
+            self.state.closed_named.clear();
+            // Prune multi-hour ACP bookkeeping for settled subagents / tasks.
+            self.state
+                .child_tools
+                .retain(|_, ct| self.state.subagents.contains_key(&ct.parent_call_id));
+            if self.state.bg_meta.len() > 64 {
+                self.state
+                    .bg_meta
+                    .retain(|id, _| self.state.bg_tasks.iter().any(|t| &t.id == id));
+            }
+            while self.state.finished_bg_ids.len() > 256 {
+                self.state.finished_bg_ids.pop_front();
+            }
         }
     }
 }

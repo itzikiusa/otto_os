@@ -55,17 +55,21 @@ export function defaultStageFolder(i: StageFolderInput): { path: string; kind: S
     return last && last !== home ? { path: last, kind: 'last' } : { path: home, kind: 'home' };
   }
   const root = norm(i.workspace.root_path);
-  const ofWs = (p: string): boolean => (!!root && root !== home && inside(p, root)) || i.repos.some((r) => inside(p, r.path));
+  const rootIsHome = !!root && canonicalPath(root) === canonicalPath(home);
+  const ofWs = (p: string): boolean => (!!root && !rootIsHome && inside(p, root)) || i.repos.some((r) => inside(p, r.path));
   if (last && ofWs(last)) return { path: last, kind: 'last' };
   for (const cwd of i.recentCwds) {
     const repo = deepestRepo(cwd, i.repos);
     if (repo) return { path: norm(repo.path), kind: 'repo' };
   }
-  // The workspace root when it IS a repo, else its first repo, else the root.
+  // Prefer the workspace root itself (tagged 'repo' if it IS a registered repo,
+  // else 'workspace') rather than jumping to an unrelated attached repo[0].
+  // Only fall back to repos[0] when the workspace root is empty or is home.
   const rootRepo = root ? i.repos.find((r) => canonicalPath(r.path) === canonicalPath(root)) : undefined;
-  const first = rootRepo ?? i.repos[0];
-  if (first) return { path: norm(first.path), kind: 'repo' };
-  if (root) return { path: root, kind: root === home ? 'home' : 'workspace' };
+  if (rootRepo) return { path: norm(rootRepo.path), kind: 'repo' };
+  if (root && !rootIsHome) return { path: root, kind: 'workspace' };
+  if (i.repos[0]) return { path: norm(i.repos[0].path), kind: 'repo' };
+  if (root) return { path: root, kind: rootIsHome ? 'home' : 'workspace' };
   return { path: home, kind: 'home' };
 }
 

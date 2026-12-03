@@ -6,8 +6,13 @@ use crate::types::{
     CompatCheckReq, CompatCheckResp, SchemaSubject, SchemaVersion, SchemaVersionDetail,
 };
 use dashmap::DashMap;
+use otto_core::keyed_lock::KeyedLocks;
 use otto_core::{Error, Result};
+use std::collections::HashSet;
 use std::time::Duration;
+
+/// Hard ceiling on cached schema documents / parsed Avro schemas per cluster.
+const MAX_CACHED_SCHEMAS: usize = 1024;
 
 pub struct SchemaRegistry {
     base: String,
@@ -25,6 +30,9 @@ pub struct SchemaRegistry {
     /// schema id → registry `schemaType` for ids that are NOT Avro (`JSON`,
     /// `PROTOBUF`). Such payloads are shown raw with a notice, not decoded.
     non_avro: DashMap<i32, String>,
+    /// Single-flight per-id gates so concurrent lookups for the same uncached
+    /// schema id share one HTTP fetch instead of stamping the registry.
+    id_flights: KeyedLocks<i32>,
     /// schema id → (retry-after instant, error) for ids whose lookup FAILED.
     /// Keys that merely look Confluent-framed (first byte 0x00) would otherwise
     /// cost a registry round trip (often through the SSH tunnel) on every 3 s
@@ -96,6 +104,7 @@ impl SchemaRegistry {
             cache: DashMap::new(),
             parsed: DashMap::new(),
             non_avro: DashMap::new(),
+            id_flights: KeyedLocks::new(),
             negative: std::sync::Mutex::new(std::collections::HashMap::new()),
             subjects_cache: std::sync::Mutex::new(None),
         })
@@ -174,6 +183,15 @@ impl SchemaRegistry {
         if let Some(e) = self.negative_hit(id) {
             return Err(e);
         }
+        // Single-flight per schema id so concurrent misses share one HTTP call.
+        let gate = self.id_flights.handle(&id);
+        let _guard = gate.lock().await;
+        if let Some(s) = self.cache.get(&id) {
+            return Ok(s.clone());
+        }
+        if let Some(e) = self.negative_hit(id) {
+            return Err(e);
+        }
         let url = format!("{}/schemas/ids/{id}", self.base);
         // An SSRF refusal is policy, not a registry failure: never cached.
         self.guard(&url).await?;
@@ -212,21 +230,29 @@ impl SchemaRegistry {
             }
         };
         if let Some(t) = body.schema_type.filter(|t| !t.eq_ignore_ascii_case("AVRO")) {
+            if self.non_avro.len() >= MAX_CACHED_SCHEMAS && !self.non_avro.contains_key(&id) {
+                self.non_avro.clear();
+            }
             self.non_avro.insert(id, t);
+        }
+        if self.cache.len() >= MAX_CACHED_SCHEMAS && !self.cache.contains_key(&id) {
+            self.cache.clear();
         }
         self.cache.insert(id, body.schema.clone());
         Ok(body.schema)
     }
 
-    /// Resolve a batch of schema ids, `IDS_CONCURRENCY` lookups at a time
-    /// (was one awaited round trip per id). Ids that fail are left out; their
+    /// Resolve a batch of schema ids, deduplicated and bounded at
+    /// `IDS_CONCURRENCY` lookups at a time. Ids that fail are left out; their
     /// failure is negatively cached by `schema_by_id`/`parsed_schema_by_id`.
     pub async fn parsed_schemas_by_ids(
         &self,
         ids: impl IntoIterator<Item = i32>,
     ) -> std::collections::HashMap<i32, std::sync::Arc<apache_avro::Schema>> {
         use futures_util::stream::{self, StreamExt};
-        stream::iter(ids)
+        let mut seen = HashSet::new();
+        let unique: Vec<i32> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
+        stream::iter(unique)
             .map(|sid| async move { self.parsed_schema_by_id(sid).await.ok().map(|s| (sid, s)) })
             .buffer_unordered(IDS_CONCURRENCY)
             .filter_map(|r| async move { r })
@@ -260,6 +286,9 @@ impl SchemaRegistry {
             }
         };
         let schema = std::sync::Arc::new(schema);
+        if self.parsed.len() >= MAX_CACHED_SCHEMAS && !self.parsed.contains_key(&id) {
+            self.parsed.clear();
+        }
         self.parsed.insert(id, schema.clone());
         Ok(schema)
     }
@@ -537,6 +566,7 @@ mod tests {
             cache: DashMap::new(),
             parsed: DashMap::new(),
             non_avro: DashMap::new(),
+            id_flights: KeyedLocks::new(),
             negative: std::sync::Mutex::new(std::collections::HashMap::new()),
             subjects_cache: std::sync::Mutex::new(None),
         }

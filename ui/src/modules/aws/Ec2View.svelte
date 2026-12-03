@@ -11,8 +11,9 @@
   // and reboot need the instance id typed; a right-side drawer (AwsDrawer,
   // same look as the Kubernetes ResourceDrawer) shows Overview (key fields +
   // tags), Metrics (CloudWatch via MetricsPanel) and Raw JSON via JsonTree.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { aws } from '../../lib/stores/aws.svelte';
+  import { api, isAbortError } from '../../lib/api/client';
   import { awsApi, isLoginRequired } from '../../lib/api/aws';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { confirmProd } from '../../lib/confirmProd';
@@ -165,15 +166,26 @@
     if (state === 'pending' || state === 'stopping' || state === 'shutting-down') return 'warn';
     return 'neutral';
   }
+  let detailCtrl: AbortController | null = null;
+  onDestroy(() => { detailCtrl?.abort(); });
   async function openDetail(i: Ec2Instance): Promise<void> {
     if (detail?.inst.instance_id !== i.instance_id) drawerTab = 'overview';
+    detailCtrl?.abort();
+    const ac = new AbortController();
+    detailCtrl = ac;
     detail = { inst: i, full: null, error: '' };
+    const rg = rowRegion(i);
     try {
-      const d = await awsApi.ec2Instance(account.id, i.instance_id, rowRegion(i));
+      const url = `/aws/accounts/${encodeURIComponent(account.id)}/ec2/instances/${encodeURIComponent(i.instance_id)}${rg ? `?region=${encodeURIComponent(rg)}` : ''}`;
+      const d = await api.get<Ec2InstanceDetail>(url, ac.signal);
+      if (ac.signal.aborted) return;
       if (detail?.inst.instance_id === i.instance_id) detail = { inst: i, full: d, error: '' };
     } catch (e) {
+      if (ac.signal.aborted || isAbortError(e)) return;
       if (detail?.inst.instance_id === i.instance_id)
         detail = { inst: i, full: null, error: awsLoadText(e) };
+    } finally {
+      if (detailCtrl === ac) detailCtrl = null;
     }
   }
 
@@ -319,11 +331,14 @@
           {/if}
         </div>
         <dl class="kv">
-          <dt>Instance id</dt><dd class="mono">{inst.instance_id}</dd>
+          <dt>Instance id</dt>
+          <dd class="mono cp-dd"><span>{inst.instance_id}</span><button type="button" class="icon-btn" onclick={() => void copy(inst.instance_id, 'instance id')} aria-label="Copy instance id" title="Copy instance id"><Icon name="copy" size={12} /></button></dd>
           <dt>Type</dt><dd class="mono">{inst.type}</dd>
           <dt>AZ</dt><dd class="mono">{inst.az ?? '—'}</dd>
-          <dt>Private IP</dt><dd class="mono">{inst.private_ip ?? '—'}</dd>
-          <dt>Public IP</dt><dd class="mono">{inst.public_ip ?? '—'}</dd>
+          <dt>Private IP</dt>
+          <dd class="mono cp-dd"><span>{inst.private_ip ?? '—'}</span>{#if inst.private_ip}<button type="button" class="icon-btn" onclick={() => void copy(inst.private_ip!, 'private IP')} aria-label="Copy private IP" title="Copy private IP"><Icon name="copy" size={12} /></button>{/if}</dd>
+          <dt>Public IP</dt>
+          <dd class="mono cp-dd"><span>{inst.public_ip ?? '—'}</span>{#if inst.public_ip}<button type="button" class="icon-btn" onclick={() => void copy(inst.public_ip!, 'public IP')} aria-label="Copy public IP" title="Copy public IP"><Icon name="copy" size={12} /></button>{/if}</dd>
           <dt>VPC / subnet</dt><dd class="mono">{inst.vpc_id ?? '—'} / {inst.subnet_id ?? '—'}</dd>
           <dt>Platform</dt><dd>{inst.platform ?? 'linux'}</dd>
           <dt>Launched</dt><dd>{fmtDate(inst.launch_time)} <span class="dim">({fmtAgo(inst.launch_time)})</span></dd>
@@ -447,6 +462,11 @@
   }
   .spacer {
     flex: 1;
+  }
+  .cp-dd {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
   .kv {
     display: grid;

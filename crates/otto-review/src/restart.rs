@@ -224,17 +224,12 @@ pub async fn settle_after_restart_with_threads(
 ) -> Result<Settled> {
     let mut resume = Vec::new();
     let mut resume_held = Vec::new();
-    let mut repo_paths = Vec::new();
+    let mut sweep_cwds = Vec::new();
     for review in reviews.list_running().await? {
         let id = review.id.clone();
         if let Ok(Some(ctx)) = reviews.get_run_context(&id).await {
             if let Some(cwd) = ctx.cwd.as_deref().filter(|s| !s.is_empty()) {
-                let p = std::path::PathBuf::from(cwd);
-                if let Some(parent_repo) = crate::worktree::repo_path_from_worktree(&p).await {
-                    repo_paths.push(parent_repo);
-                } else if tokio::fs::metadata(&p).await.is_ok_and(|m| m.is_dir()) {
-                    repo_paths.push(p);
-                }
+                sweep_cwds.push(std::path::PathBuf::from(cwd));
             }
         }
         let sum_only = summarizer_only_left(&review);
@@ -303,9 +298,30 @@ pub async fn settle_after_restart_with_threads(
         .fail_orphaned_agents("Interrupted by a daemon restart")
         .await?;
 
-    // Sweep orphaned `$TMPDIR/otto-review-wt-*` directories and stale
-    // `otto-review-*` branches / `refs/otto/pr-review/*` refs left behind by
-    // the previous daemon life (never touching any still-active review).
+    // Defer `$TMPDIR/otto-review-wt-*` walks and `git worktree prune` off
+    // synchronous boot; `sweep_orphaned_worktrees_after_restart` drains these
+    // once the HTTP listener is serving.
+    crate::worktree::queue_boot_sweep_cwds(sweep_cwds);
+    Ok(Settled {
+        summarizer_resume: resume,
+        resume_held,
+    })
+}
+
+/// Deferred post-listen cleanup of orphaned `$TMPDIR/otto-review-wt-*`
+/// directories and stale `otto-review-*` branches / `refs/otto/pr-review/*`
+/// refs left behind by the previous daemon life. Never touches any active
+/// review.
+pub async fn sweep_orphaned_worktrees_after_restart(reviews: &otto_state::ReviewsRepo) {
+    let cwds = crate::worktree::drain_boot_sweep_cwds();
+    let mut repo_paths = Vec::with_capacity(cwds.len());
+    for p in cwds {
+        if let Some(parent_repo) = crate::worktree::repo_path_from_worktree(&p).await {
+            repo_paths.push(parent_repo);
+        } else if tokio::fs::metadata(&p).await.is_ok_and(|m| m.is_dir()) {
+            repo_paths.push(p);
+        }
+    }
     let active: std::collections::HashSet<String> = reviews
         .list_running()
         .await
@@ -322,10 +338,6 @@ pub async fn settle_after_restart_with_threads(
             "review recovery: swept orphaned PR worktrees and refs"
         );
     }
-    Ok(Settled {
-        summarizer_resume: resume,
-        resume_held,
-    })
 }
 
 /// The user review sessions run as when no person started them (a restart

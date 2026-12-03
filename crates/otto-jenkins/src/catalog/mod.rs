@@ -22,11 +22,11 @@
 
 pub mod html;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 use axum::extract::{Path as AxPath, Query, State};
 use axum::routing::get;
@@ -133,7 +133,10 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn step(&self, name: &str) -> Option<&CatStep> {
-        self.steps.iter().find(|s| s.name == name)
+        self.steps
+            .binary_search_by(|s| s.name.as_str().cmp(name))
+            .ok()
+            .map(|idx| &self.steps[idx])
     }
 
     pub fn is_baseline(&self) -> bool {
@@ -177,22 +180,27 @@ pub fn build(
     globals_page: &str,
 ) -> (Vec<CatStep>, Vec<Named>, Vec<Named>) {
     let gdsl = steps::parse_gdsl(gdsl);
-    let mut out: Vec<CatStep> = html::steps(reference)
-        .into_iter()
-        .map(|h| {
-            let g = gdsl.iter().find(|g| g.name == h.name && g.kind == "step");
-            CatStep {
-                block: g.is_some_and(|g| g.signatures.iter().any(|s| s.contains("body: Closure"))),
-                node: g.is_some_and(|g| g.requires_node),
-                name: h.name,
-                title: h.title,
-                doc: h.doc,
-                params: h.params,
-                advanced: h.advanced,
-            }
-        })
-        .collect();
-    let known: HashSet<String> = out.iter().map(|s| s.name.clone()).collect();
+    // Index first GDSL entry per step name for O(1) lookup while merging HTML steps.
+    let mut gdsl_steps: HashMap<&str, &steps::Step> = HashMap::with_capacity(gdsl.len());
+    for g in gdsl.iter().filter(|g| g.kind == "step") {
+        gdsl_steps.entry(g.name.as_str()).or_insert(g);
+    }
+    let html_steps = html::steps(reference);
+    let mut out: Vec<CatStep> = Vec::with_capacity(html_steps.len() + gdsl_steps.len());
+    let mut known: HashSet<String> = HashSet::with_capacity(html_steps.len());
+    for h in html_steps {
+        let g = gdsl_steps.get(h.name.as_str()).copied();
+        known.insert(h.name.clone());
+        out.push(CatStep {
+            block: g.is_some_and(|g| g.signatures.iter().any(|s| s.contains("body: Closure"))),
+            node: g.is_some_and(|g| g.requires_node),
+            name: h.name,
+            title: h.title,
+            doc: h.doc,
+            params: h.params,
+            advanced: h.advanced,
+        });
+    }
     for g in gdsl
         .iter()
         .filter(|g| g.kind == "step" && !known.contains(&g.name))
@@ -209,8 +217,9 @@ pub fn build(
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     let (mut globals, env) = html::globals(globals_page);
+    let mut global_names: HashSet<String> = globals.iter().map(|v| v.name.clone()).collect();
     for g in gdsl.iter().filter(|g| g.kind == "variable") {
-        if !globals.iter().any(|v| v.name == g.name) {
+        if global_names.insert(g.name.clone()) {
             globals.push(Named {
                 name: g.name.clone(),
                 doc: String::new(),
@@ -276,50 +285,64 @@ pub fn listed(message: &str) -> Vec<String> {
         .collect()
 }
 
-/// Ask the controller's linter for every directive list; a list it does not
-/// give (another message, an older Jenkins) keeps the baseline's.
+/// Ask the controller's linter for every directive list concurrently; a list it
+/// does not give (another message, an older Jenkins) keeps the baseline's.
 async fn directives(c: &JenkinsClient) -> JResult<Directives> {
-    let base = &baseline().directives;
-    let mut d = base.clone();
-    for (which, slot) in [
-        ("options", &mut d.options),
-        ("stage_options", &mut d.stage_options),
-        ("agents", &mut d.agents),
-        ("when", &mut d.when),
-        ("post", &mut d.post),
-        ("triggers", &mut d.triggers),
-        ("parameters", &mut d.parameters),
-        ("tools", &mut d.tools),
-    ] {
+    let probe = |which: &'static str| async move {
         let lint = pipeline::lint(c, &probe_text(which)).await?;
-        if let Some(list) = lint
-            .errors
-            .iter()
-            .map(|e| listed(&e.message))
-            .find(|l| !l.is_empty())
-        {
-            *slot = list;
-        }
-    }
-    Ok(d)
+        Ok::<Option<Vec<String>>, crate::client::JenkinsError>(
+            lint.errors
+                .iter()
+                .map(|e| listed(&e.message))
+                .find(|l| !l.is_empty()),
+        )
+    };
+    let (options, stage_options, agents, when, post, triggers, parameters, tools) = tokio::try_join!(
+        probe("options"),
+        probe("stage_options"),
+        probe("agents"),
+        probe("when"),
+        probe("post"),
+        probe("triggers"),
+        probe("parameters"),
+        probe("tools"),
+    )?;
+    let base = &baseline().directives;
+    Ok(Directives {
+        options: options.unwrap_or_else(|| base.options.clone()),
+        stage_options: stage_options.unwrap_or_else(|| base.stage_options.clone()),
+        agents: agents.unwrap_or_else(|| base.agents.clone()),
+        when: when.unwrap_or_else(|| base.when.clone()),
+        post: post.unwrap_or_else(|| base.post.clone()),
+        triggers: triggers.unwrap_or_else(|| base.triggers.clone()),
+        parameters: parameters.unwrap_or_else(|| base.parameters.clone()),
+        tools: tools.unwrap_or_else(|| base.tools.clone()),
+    })
 }
 
-/// Fetch a catalogue from the controller (three pages and eight linter calls).
+/// Fetch a catalogue from the controller (three pages and eight linter calls,
+/// all run concurrently).
 pub async fn fetch(c: &JenkinsClient, controller_name: &str, now: i64) -> JResult<Catalog> {
     let url = c.url("").map(|u| u.to_string()).unwrap_or_default();
-    let gdsl = pipeline::gdsl(c).await?;
-    let reference = c.get("pipeline-syntax/html").await?;
-    let globals_page = c.get("pipeline-syntax/globals").await?.text();
-    let (steps, globals, env_vars) = build(&gdsl, &reference.text(), &globals_page);
+    let (gdsl, reference, globals_reply, directives) = tokio::try_join!(
+        pipeline::gdsl(c),
+        c.get("pipeline-syntax/html"),
+        c.get("pipeline-syntax/globals"),
+        directives(c),
+    )?;
+    let jenkins = reference
+        .header("x-jenkins")
+        .unwrap_or_default()
+        .to_string();
+    let reference_text = reference.into_text();
+    let globals_page = globals_reply.into_text();
+    let (steps, globals, env_vars) = build(&gdsl, &reference_text, &globals_page);
     let mut cat = Catalog {
         origin: Origin {
             kind: "controller".into(),
             name: controller_name.to_string(),
             url,
-            jenkins: reference
-                .header("x-jenkins")
-                .unwrap_or_default()
-                .to_string(),
+            jenkins,
             plugins: Vec::new(),
         },
         fetched_at: now,
@@ -328,7 +351,7 @@ pub async fn fetch(c: &JenkinsClient, controller_name: &str, now: i64) -> JResul
         steps,
         globals,
         env_vars,
-        directives: directives(c).await?,
+        directives,
     };
     cat.fingerprint = cat.content_hash();
     Ok(cat)
@@ -357,7 +380,11 @@ pub fn cache_path(root: &Path, controller_id: &str) -> Option<PathBuf> {
 }
 
 fn parse(bytes: &[u8]) -> Option<Catalog> {
-    serde_json::from_slice(bytes).ok()
+    let mut cat: Catalog = serde_json::from_slice(bytes).ok()?;
+    if !cat.steps.windows(2).all(|w| w[0].name <= w[1].name) {
+        cat.steps.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    Some(cat)
 }
 
 /// Written through a temporary file, in a folder only the daemon user can read.
@@ -406,6 +433,100 @@ fn meta(cat: &Catalog, changed: bool, error: Option<String>) -> CatalogMeta {
     }
 }
 
+/// File revision `(mtime, len)` used to skip rereading/parsing an unchanged
+/// `catalog.json` on cache hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileRev {
+    mtime: Option<SystemTime>,
+    len: u64,
+}
+
+impl FileRev {
+    fn from_meta(m: &std::fs::Metadata) -> Self {
+        Self {
+            mtime: m.modified().ok(),
+            len: m.len(),
+        }
+    }
+}
+
+struct CachedCatalog {
+    rev: FileRev,
+    cat: Arc<Catalog>,
+}
+
+const MAX_CACHED_CATALOGS: usize = 32;
+
+static CATALOG_MEM_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedCatalog>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cache_get_by_rev(path: &Path, rev: FileRev) -> Option<Arc<Catalog>> {
+    let guard = CATALOG_MEM_CACHE.lock().ok()?;
+    guard
+        .get(path)
+        .filter(|entry| entry.rev == rev)
+        .map(|entry| Arc::clone(&entry.cat))
+}
+
+fn cache_put_with_rev(path: PathBuf, rev: FileRev, cat: Arc<Catalog>) {
+    if let Ok(mut guard) = CATALOG_MEM_CACHE.lock() {
+        if guard.len() >= MAX_CACHED_CATALOGS && !guard.contains_key(&path) {
+            guard.clear();
+        }
+        guard.insert(path, CachedCatalog { rev, cat });
+    }
+}
+
+fn cache_remove(path: &Path) {
+    if let Ok(mut guard) = CATALOG_MEM_CACHE.lock() {
+        guard.remove(path);
+    }
+}
+
+/// Async read of `path` that checks `(mtime, len)` against [`CATALOG_MEM_CACHE`]
+/// before reading and parsing the JSON file.
+async fn read_cached_async(path: &Path) -> Option<Arc<Catalog>> {
+    let Ok(meta) = tokio::fs::metadata(path).await else {
+        cache_remove(path);
+        return None;
+    };
+    let rev = FileRev::from_meta(&meta);
+    if let Some(hit) = cache_get_by_rev(path, rev) {
+        return Some(hit);
+    }
+    let bytes = tokio::fs::read(path).await.ok()?;
+    let cat = Arc::new(parse(&bytes)?);
+    // Re-stat after read so the cached revision matches the bytes we parsed.
+    let final_rev = tokio::fs::metadata(path)
+        .await
+        .ok()
+        .map(|m| FileRev::from_meta(&m))
+        .unwrap_or(rev);
+    cache_put_with_rev(path.to_path_buf(), final_rev, Arc::clone(&cat));
+    Some(cat)
+}
+
+/// Sync read of `path` for [`load`] that checks `(mtime, len)` before reading/parsing.
+#[allow(clippy::disallowed_methods)]
+fn read_cached_sync(path: &Path) -> Option<Arc<Catalog>> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        cache_remove(path);
+        return None;
+    };
+    let rev = FileRev::from_meta(&meta);
+    if let Some(hit) = cache_get_by_rev(path, rev) {
+        return Some(hit);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let cat = Arc::new(parse(&bytes)?);
+    let final_rev = std::fs::metadata(path)
+        .ok()
+        .map(|m| FileRev::from_meta(&m))
+        .unwrap_or(rev);
+    cache_put_with_rev(path.to_path_buf(), final_rev, Arc::clone(&cat));
+    Some(cat)
+}
+
 /// Make sure the controller's catalogue is cached and at most [`CHECK_EVERY`]
 /// old (`refresh`: ask now; a renamed or moved controller is asked again). A controller that cannot be asked leaves the
 /// cache as it is; the answer then names what the editor falls back to.
@@ -421,8 +542,8 @@ pub async fn ensure(
     let Some(path) = cache_path(root, controller_id) else {
         return meta(baseline(), false, Some("Invalid controller id.".into()));
     };
-    let old = tokio::fs::read(&path).await.ok().and_then(|b| parse(&b));
-    if let Some(old) = old.as_ref().filter(|o| {
+    let old = read_cached_async(&path).await;
+    if let Some(old) = old.as_deref().filter(|o| {
         !refresh
             && now - o.checked_at < CHECK_EVERY.as_secs() as i64
             && o.origin.name == controller_name
@@ -432,22 +553,22 @@ pub async fn ensure(
     }
     let fetched = match c {
         Ok(c) => fetch(&c, controller_name, now).await,
-        Err(e) => return meta(old.as_ref().unwrap_or(baseline()), false, Some(e)),
+        Err(e) => return meta(old.as_deref().unwrap_or(baseline()), false, Some(e)),
     };
     let mut cat = match fetched {
         Ok(cat) => cat,
         Err(e) => {
             return meta(
-                old.as_ref().unwrap_or(baseline()),
+                old.as_deref().unwrap_or(baseline()),
                 false,
                 Some(e.to_string()),
             )
         }
     };
     let changed = old
-        .as_ref()
+        .as_deref()
         .is_none_or(|o| o.fingerprint != cat.fingerprint);
-    if let Some(o) = old.as_ref().filter(|_| !changed) {
+    if let Some(o) = old.as_deref().filter(|_| !changed) {
         cat.fetched_at = o.fetched_at;
     }
     if let Err(e) = write_private(&path, &cat).await {
@@ -457,12 +578,19 @@ pub async fn ensure(
             Some(format!("Couldn't save the catalogue ({e}).")),
         );
     }
-    meta(&cat, changed, None)
+    let out = meta(&cat, changed, None);
+    if let Ok(m) = tokio::fs::metadata(&path).await {
+        cache_put_with_rev(path, FileRev::from_meta(&m), Arc::new(cat));
+    }
+    out
 }
 
 /// Remove a deleted controller's cached catalogue.
 pub async fn forget(controller_id: &str) {
     if let (Some(root), Some(id)) = (cache_root(), safe_id(controller_id)) {
+        if let Some(path) = cache_path(&root, id) {
+            cache_remove(&path);
+        }
         let _ = tokio::fs::remove_dir_all(root.join(id)).await;
     }
 }
@@ -472,15 +600,21 @@ pub async fn forget(controller_id: &str) {
 pub fn load(root: Option<&Path>, controller_id: Option<&str>) -> Catalog {
     root.zip(controller_id)
         .and_then(|(r, id)| cache_path(r, id))
-        .and_then(|p| parse(&std::fs::read(p).ok()?))
+        .and_then(|p| read_cached_sync(&p))
+        .map(|c| (*c).clone())
         .unwrap_or_else(|| baseline().clone())
 }
 
 /// The bundled baseline (generated from the sandbox controller).
 pub fn baseline() -> &'static Catalog {
     static BASELINE: LazyLock<Catalog> = LazyLock::new(|| {
-        serde_json::from_str(include_str!("../../assets/baseline-catalog.json"))
-            .expect("assets/baseline-catalog.json is a catalogue")
+        let mut cat: Catalog =
+            serde_json::from_str(include_str!("../../assets/baseline-catalog.json"))
+                .expect("assets/baseline-catalog.json is a catalogue");
+        if !cat.steps.windows(2).all(|w| w[0].name <= w[1].name) {
+            cat.steps.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        cat
     });
     &BASELINE
 }
@@ -526,3 +660,37 @@ pub async fn ensure_for(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod rev_cache_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_cached_reuses_arc_when_mtime_and_len_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = cache_path(dir.path(), "ctrl-rev-test").unwrap();
+        let mut cat = baseline().clone();
+        cat.origin.kind = "controller".into();
+        cat.origin.name = "prod".into();
+        cat.origin.url = "https://jenkins.example".into();
+        cat.checked_at = 1_700_000_000;
+        write_private(&path, &cat).await.unwrap();
+
+        let first = read_cached_async(&path).await.unwrap();
+        let second = read_cached_async(&path).await.unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "unchanged (mtime, len) must hit in-memory cache without re-parsing"
+        );
+        let sync_hit = read_cached_sync(&path).unwrap();
+        assert!(Arc::ptr_eq(&first, &sync_hit));
+
+        // Changing the file length invalidates the cached revision.
+        cat.origin.name = "prod-renamed-longer".into();
+        write_private(&path, &cat).await.unwrap();
+        let updated = read_cached_async(&path).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &updated));
+        assert_eq!(updated.origin.name, "prod-renamed-longer");
+        cache_remove(&path);
+    }
+}

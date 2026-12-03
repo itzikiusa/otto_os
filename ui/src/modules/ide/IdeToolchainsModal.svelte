@@ -78,18 +78,25 @@
     if (lang === 'python') return 'python';
     if (lang === 'typescript' || lang === 'javascript') return 'node';
     if (lang === 'go') return 'go';
-    const names = new Set(ide.treeRootEntries.map((e) => e.name));
+    const names = new Set<string>();
+    let hasXcode = false;
+    let hasUproject = false;
+    let hasDotnetProj = false;
+    for (let i = 0; i < ide.treeRootEntries.length; i++) {
+      const n = ide.treeRootEntries[i].name;
+      names.add(n);
+      if (n.endsWith('.xcodeproj') || n.endsWith('.xcworkspace')) hasXcode = true;
+      else if (n.endsWith('.uproject')) hasUproject = true;
+      else if (n.endsWith('.sln') || n.endsWith('.slnx') || n.endsWith('.csproj') || n.endsWith('.fsproj')) hasDotnetProj = true;
+    }
     if (names.has('pubspec.yaml')) return 'flutter';
-    if (names.has('Package.swift') || [...names].some((n) => n.endsWith('.xcodeproj') || n.endsWith('.xcworkspace'))) return 'ios';
+    if (names.has('Package.swift') || hasXcode) return 'ios';
     if (names.has('go.mod')) return 'go';
     if (names.has('pom.xml') || names.has('build.gradle') || names.has('build.gradle.kts')) return 'java';
     if (names.has('Cargo.toml')) return 'rust';
     if (names.has('build.zig') || names.has('build.zig.zon')) return 'zig';
-    if (names.has('CMakeLists.txt') || names.has('meson.build') || names.has('compile_commands.json') || [...names].some((n) => n.endsWith('.uproject'))) return 'cpp';
-    if (
-      names.has('global.json') ||
-      [...names].some((n) => n.endsWith('.sln') || n.endsWith('.slnx') || n.endsWith('.csproj') || n.endsWith('.fsproj'))
-    ) return 'dotnet';
+    if (names.has('CMakeLists.txt') || names.has('meson.build') || names.has('compile_commands.json') || hasUproject) return 'cpp';
+    if (names.has('global.json') || hasDotnetProj) return 'dotnet';
     if (names.has('pyproject.toml') || names.has('requirements.txt')) return 'python';
     if (names.has('package.json')) return 'node';
     return 'go';
@@ -149,29 +156,34 @@
   );
   const platformBadgeText = $derived(`${formatOsLabel(ide.targetOs)} · ${formatArchLabel(ide.targetArch)}`);
 
-  function countInstalled(id: string): number | undefined {
-    const n = ide.toolchains.find((e) => e.ecosystem === id)?.installed.length ?? 0;
-    return n > 0 ? n : undefined;
-  }
-
-  const ecoTabs = $derived.by((): readonly TabItem<string>[] => {
-    const baseIds = new Set(BASE_ECOS.map((b) => b.id));
-    const tabs: TabItem<string>[] = BASE_ECOS.map((b) => ({
-      id: b.id,
-      label: b.label,
-      count: countInstalled(b.id),
-    }));
+  const toolchainByEco = $derived.by(() => {
+    const map = new Map<string, IdeToolchainEcosystem>();
     for (let i = 0; i < ide.toolchains.length; i++) {
       const t = ide.toolchains[i];
-      if (!baseIds.has(t.ecosystem)) {
-        tabs.push({ id: t.ecosystem, label: t.display_name || t.ecosystem, count: countInstalled(t.ecosystem) });
+      map.set(t.ecosystem, t);
+    }
+    return map;
+  });
+
+  const BASE_ECO_IDS = new Set(BASE_ECOS.map((b) => b.id));
+
+  const ecoTabs = $derived.by((): readonly TabItem<string>[] => {
+    const tabs: TabItem<string>[] = BASE_ECOS.map((b) => {
+      const n = toolchainByEco.get(b.id)?.installed.length ?? 0;
+      return { id: b.id, label: b.label, count: n > 0 ? n : undefined };
+    });
+    for (let i = 0; i < ide.toolchains.length; i++) {
+      const t = ide.toolchains[i];
+      if (!BASE_ECO_IDS.has(t.ecosystem)) {
+        const n = t.installed.length;
+        tabs.push({ id: t.ecosystem, label: t.display_name || t.ecosystem, count: n > 0 ? n : undefined });
       }
     }
     return tabs;
   });
 
   const currentEco = $derived<IdeToolchainEcosystem | null>(
-    ide.toolchains.find((e) => e.ecosystem === activeEco) ?? ide.toolchains[0] ?? null,
+    toolchainByEco.get(activeEco) ?? ide.toolchains[0] ?? null,
   );
 
   const selectedDownloadVersion = $derived.by(() => {

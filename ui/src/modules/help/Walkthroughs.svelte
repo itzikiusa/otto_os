@@ -88,6 +88,11 @@
     phoneOpen = !!param;
   });
 
+  function backToList(): void {
+    phoneOpen = false;
+    if (param) router.go('walkthroughs');
+  }
+
   // ---- rendered body (memoised per guide) ----
   const htmlCache = new Map<string, string>();
   const html = $derived.by(() => {
@@ -128,8 +133,10 @@
   // ---- search ----
   let query = $state('');
   let searchEl: HTMLInputElement | undefined = $state();
-  // Search reads the guide text: until it is in, the count says so.
-  const hits = $derived(texts ? searchSections(GUIDES.map((g) => texts!.get(g.id) ?? g), query) : []);
+  // Search the synchronous guide index immediately (titles, summaries, groups,
+  // shortcuts) and seamlessly upgrade to full-text once the lazy chunk lands.
+  const searchable = $derived(texts ? GUIDES.map((g) => texts!.get(g.id) ?? g) : GUIDES);
+  const hits = $derived(searchSections(searchable, query));
   const searching = $derived(query.trim().length > 0);
   const grouped = $derived(
     GUIDE_GROUPS.map((group) => ({ group, items: GUIDES.filter((g) => g.group === group) })).filter(
@@ -138,12 +145,15 @@
   );
   /** What the rail's one always-mounted count region says: nothing until a
    *  search starts, then the match count (or that nothing matched). */
-  function searchCountText(q: string, n: number, ready = true): string {
+  function searchCountText(q: string, n: number, fullReady = true, err: string | null = null): string {
     if (!q.trim()) return '';
-    if (!ready) return 'Loading the guides…';
-    return n === 0 ? `No guides match “${q.trim()}”` : `${n} ${n === 1 ? 'guide' : 'guides'}`;
+    if (!fullReady && n === 0 && !err) return 'Loading the guides…';
+    const base = n === 0 ? `No guides match “${q.trim()}”` : `${n} ${n === 1 ? 'guide' : 'guides'}`;
+    if (err) return `${base} (titles and summaries only)`;
+    if (!fullReady) return `${base} (loading full text…)`;
+    return base;
   }
-  const countText = $derived(searchCountText(query, hits.length, texts !== null));
+  const countText = $derived(searchCountText(query, hits.length, texts !== null, textsError));
   /** The rail's rows in on-screen order (arrow-key navigation walks this). */
   const railOrder = $derived(searching ? hits.map((h) => h.section.id) : GUIDES.map((g) => g.id));
 
@@ -165,7 +175,8 @@
   }
 
   function onRailKey(e: KeyboardEvent): void {
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    // UX #140: never intercept Enter/arrows while an IME candidate is composing.
+    if (e.isComposing || e.keyCode === 229 || e.metaKey || e.ctrlKey || e.altKey) return;
     const inSearch = e.target === searchEl;
     // The phone list also contains the film. Keep its native controls and
     // chapter buttons out of the guide list's keyboard navigation. Arrows here
@@ -264,7 +275,7 @@
     </PageBody>
   {:else}
     <PageBody fill padded={false}>
-      <ListDetail module="walkthroughs" name="Guides" open={phoneOpen} onback={() => (phoneOpen = false)} legacy={{ w: 'walkthroughs.listW' }}>
+      <ListDetail module="walkthroughs" name="Guides" open={phoneOpen} onback={backToList} legacy={{ w: 'walkthroughs.listW' }}>
         {#snippet list()}
           <ListPane as="nav" count={GUIDES.length} testid="guides-list">
             {#snippet searchRow()}
@@ -293,6 +304,15 @@
             {/if}
 
             {#if searching}
+              {#if textsError}
+                <LoadState
+                  what="full-text search"
+                  variant="compact"
+                  error="Full-text search couldn’t load — showing title and summary matches only."
+                  empty={false}
+                  onretry={loadTexts}
+                />
+              {/if}
               {#if hits.length === 0}
                 <div class="rail-empty">
                   <p>No guides match “{query.trim()}”.</p>

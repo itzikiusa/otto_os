@@ -2,18 +2,17 @@
   import { announce, announceShown } from '../../lib/announce.svelte';
   import { onDestroy } from 'svelte';
   import RestorePreviewPanel from './RestorePreviewPanel.svelte';
-  import { api } from '../../lib/api/client';
-  import type { StateArchive, RestoreConflictPolicy, RestorePreview, RestoreResult } from '../../lib/api/types';
-  import { downloadText } from '../../lib/components/exporters';
+  import { api, ApiError, baseUrl, getToken } from '../../lib/api/client';
+  import type { Problem, StateArchive, RestoreConflictPolicy, RestorePreview, RestoreResult } from '../../lib/api/types';
   import Icon from '../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../lib/loadError';
 
   let exporting = $state(false);
   let busy = $state(false);
   let error = $state('');
-  let archive: StateArchive | null = $state(null);
-  let preview: RestorePreview | null = $state(null);
-  let result: RestoreResult | null = $state(null);
+  let archive: StateArchive | null = $state.raw(null);
+  let preview: RestorePreview | null = $state.raw(null);
+  let result: RestoreResult | null = $state.raw(null);
   let filename = $state('');
   let conflicts: RestoreConflictPolicy = $state('skip_existing');
   let reviewed = $state(false);
@@ -29,9 +28,31 @@
     exporting = true;
     error = '';
     try {
-      const data = await api.get<StateArchive>('/state/archive');
+      // Stream raw bytes from the daemon and download as a Blob without
+      // JSON.stringify-ing a potentially multi-hundred-MiB archive.
+      const token = getToken();
+      const headers: Record<string, string> = {};
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+      const resp = await fetch(`${baseUrl()}/api/v1/state/archive`, { headers });
+      if (!resp.ok) {
+        let problem: Problem = { code: 'internal', message: resp.statusText };
+        try {
+          problem = (await resp.json()) as Problem;
+        } catch {
+          /* non-JSON error body */
+        }
+        throw new ApiError(resp.status, problem);
+      }
+      const blob = await resp.blob();
       if (seq !== generation) return;
-      downloadText(JSON.stringify(data), `otto-data-${new Date().toISOString().slice(0, 10)}.json`, 'application/json');
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `otto-data-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const data = JSON.parse(await blob.text()) as StateArchive;
+      if (seq !== generation) return;
       downloaded = {
         records: Object.values(data.records).reduce((sum, rows) => sum + rows.length, 0),
         files: data.files.length, excluded: data.excluded, reconnect: data.reconnect,

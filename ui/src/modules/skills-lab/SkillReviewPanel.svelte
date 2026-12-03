@@ -159,6 +159,11 @@
   let detailGeneration = 0;
   let selectionPending: number | null = null;
   let refreshPending: number | null = null;
+  // UX #135: track pending review load and persistent load failure so stale
+  // review A's Stop/Delete controls are never left actionable when opening B.
+  let detailLoadingId = $state<string | null>(null);
+  let detailError = $state<string | null>(null);
+  let detailErrorId = $state<string | null>(null);
   async function openReview(id: string, quiet = false): Promise<void> {
     // A poll for the still-visible old review must not supersede a deliberate
     // selection. Coalesce background reads so a slow response can finish.
@@ -167,17 +172,36 @@
     if (quiet) refreshPending = generation;
     else {
       selectionPending = generation;
+      detailLoadingId = id;
+      detailError = null;
+      detailErrorId = null;
       phoneOpen = true;
     }
     const workspace = wsId;
     try {
       const review = await skillReviewApi.get(id);
-      if (generation === detailGeneration && workspace === wsId) selected = review;
+      if (generation === detailGeneration && workspace === wsId) {
+        selected = review;
+        if (!quiet) {
+          detailLoadingId = null;
+          detailError = null;
+          detailErrorId = null;
+        }
+      }
     } catch (e) {
-      if (generation === detailGeneration && workspace === wsId && !quiet) toastError('Couldn’t open the review', e);
+      if (generation === detailGeneration && workspace === wsId && !quiet) {
+        detailLoadingId = null;
+        detailError = loadErrorText(e);
+        detailErrorId = id;
+        selected = null;
+        toastError('Couldn’t open the review', e);
+      }
     } finally {
       if (quiet && refreshPending === generation) refreshPending = null;
-      if (!quiet && selectionPending === generation) selectionPending = null;
+      if (!quiet && selectionPending === generation) {
+        selectionPending = null;
+        if (detailLoadingId === id) detailLoadingId = null;
+      }
     }
   }
 
@@ -201,6 +225,9 @@
     });
     if (!rev || disposed || workspace !== wsId || generation !== detailGeneration) return;
     selected = rev;
+    detailLoadingId = null;
+    detailError = null;
+    detailErrorId = null;
     phoneOpen = true;
     await loadList();
   }
@@ -288,6 +315,9 @@
     detailGeneration++;
     selected = null;
     fSkill = '';
+    detailLoadingId = null;
+    detailError = null;
+    detailErrorId = null;
     phoneOpen = true;
   }
 
@@ -327,6 +357,9 @@
   $effect(() => {
     if (wsId && wsId !== loadedWs) {
       detailGeneration++;
+      detailLoadingId = null;
+      detailError = null;
+      detailErrorId = null;
       const cached = untrack(() => skillsLabState.reviewFor(wsId));
       loadedWs = wsId;
       void loadSkills();
@@ -447,7 +480,17 @@
   {/snippet}
 
   <main class="lr-main">
-    {#if !selected}
+    {#if detailError && detailErrorId}
+      <LoadState
+        what="this review"
+        variant="page"
+        error={detailError}
+        empty
+        onretry={() => detailErrorId && void openReview(detailErrorId)}
+      />
+    {:else if detailLoadingId && (!selected || detailLoadingId !== selected.id)}
+      <LoadState what="this review" variant="page" loading empty />
+    {:else if !selected}
       <!-- New review form -->
       <div class="lr-form card">
         <h3>New skill review</h3>
@@ -512,9 +555,9 @@
           </div>
           <div class="grow"></div>
           {#if selected.status === 'running'}
-            <button class="btn small danger" disabled={cancelling} onclick={cancelReview}><Icon name="stop" size={12} /> {cancelling ? 'Stopping…' : 'Stop review…'}</button>
+            <button class="btn small danger" disabled={cancelling || !!detailLoadingId} onclick={cancelReview}><Icon name="stop" size={12} /> {cancelling ? 'Stopping…' : 'Stop review…'}</button>
           {/if}
-          <button class="icon-btn" disabled={deleting} onclick={() => selected && deleteReview(selected)} aria-label="Delete this review" title="Delete this review"><Icon name="trash" size={14} /></button>
+          <button class="icon-btn" disabled={deleting || !!detailLoadingId} onclick={() => selected && deleteReview(selected)} aria-label="Delete this review" title="Delete this review"><Icon name="trash" size={14} /></button>
         </div>
 
         {#if selected.error}

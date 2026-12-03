@@ -88,10 +88,12 @@ pub fn parse_rows(format: ImportFormat, bytes: &[u8]) -> Result<ParsedTable> {
         ImportFormat::Json => {
             let v: Value = serde_json::from_slice(bytes)
                 .map_err(|e| Error::Invalid(format!("invalid JSON: {e}")))?;
-            let arr = v
-                .as_array()
-                .ok_or_else(|| Error::Invalid("JSON import must be an array of objects".into()))?;
-            parse_objects(arr.clone())
+            let Value::Array(arr) = v else {
+                return Err(Error::Invalid(
+                    "JSON import must be an array of objects".into(),
+                ));
+            };
+            parse_objects(arr)
         }
         ImportFormat::Parquet | ImportFormat::Arrow | ImportFormat::Orc => Err(Error::Invalid(
             "Parquet, Arrow and ORC imports are supported for ClickHouse only".into(),
@@ -129,10 +131,10 @@ fn parse_objects(objects: Vec<Value>) -> Result<ParsedTable> {
     }
     let rows = maps
         .into_iter()
-        .map(|m| {
+        .map(|mut m| {
             columns
                 .iter()
-                .map(|c| m.get(c).cloned().unwrap_or(Value::Null))
+                .map(|c| m.remove(c).unwrap_or(Value::Null))
                 .collect()
         })
         .collect();
@@ -209,22 +211,46 @@ fn parse_delimited(bytes: &[u8], delim: char) -> Result<ParsedTable> {
 /// ending in `\` would swallow the closing quote and splice the next cell's
 /// bytes into raw SQL — those flavors escape `\` → `\\`. Postgres
 /// (standard-conforming strings) treats `\` literally, so only `'` is doubled.
-pub fn sql_string_literal(v: &Value, flavor: SqlFlavor) -> String {
-    let quote_str = |s: &str| -> String {
-        let escaped = if flavor.backslash_escapes_in_literals() {
-            s.replace('\\', "\\\\").replace('\'', "''")
+/// Append a JSON value as an engine-escaped SQL literal directly into `out`
+/// (zero intermediate per-cell allocations).
+fn append_sql_literal(out: &mut String, v: &Value, flavor: SqlFlavor) {
+    let push_quoted = |out: &mut String, s: &str| {
+        out.push('\'');
+        if flavor.backslash_escapes_in_literals() {
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '\'' => out.push_str("''"),
+                    _ => out.push(ch),
+                }
+            }
         } else {
-            s.replace('\'', "''")
-        };
-        format!("'{escaped}'")
+            for ch in s.chars() {
+                if ch == '\'' {
+                    out.push_str("''");
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+        out.push('\'');
     };
     match v {
-        Value::Null => "NULL".to_string(),
-        Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => quote_str(s),
-        other => quote_str(&other.to_string()),
+        Value::Null => out.push_str("NULL"),
+        Value::Bool(b) => out.push_str(if *b { "TRUE" } else { "FALSE" }),
+        Value::Number(n) => {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{n}");
+        }
+        Value::String(s) => push_quoted(out, s),
+        other => push_quoted(out, &other.to_string()),
     }
+}
+
+pub fn sql_string_literal(v: &Value, flavor: SqlFlavor) -> String {
+    let mut out = String::new();
+    append_sql_literal(&mut out, v, flavor);
+    out
 }
 
 /// Infer a scalar type from a CSV/TSV string cell (the delimited parser emits
@@ -334,26 +360,32 @@ pub fn build_insert_batch(
     chunk: &[Vec<Value>],
     flavor: SqlFlavor,
 ) -> String {
-    let col_list = columns
-        .iter()
-        .map(|c| flavor.ident(c))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let values: Vec<String> = chunk
-        .iter()
-        .map(|row| {
-            let cells: Vec<String> = (0..columns.len())
-                .map(|i| sql_string_literal(row.get(i).unwrap_or(&Value::Null), flavor))
-                .collect();
-            format!("({})", cells.join(", "))
-        })
-        .collect();
-    format!(
-        "INSERT INTO {} ({}) VALUES {}",
-        flavor.ident(table),
-        col_list,
-        values.join(", ")
-    )
+    let est = 64 + columns.len() * 16 + chunk.len() * columns.len() * 16;
+    let mut sql = String::with_capacity(est);
+    sql.push_str("INSERT INTO ");
+    sql.push_str(&flavor.ident(table));
+    sql.push_str(" (");
+    for (i, c) in columns.iter().enumerate() {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str(&flavor.ident(c));
+    }
+    sql.push_str(") VALUES ");
+    for (r_idx, row) in chunk.iter().enumerate() {
+        if r_idx > 0 {
+            sql.push_str(", ");
+        }
+        sql.push('(');
+        for i in 0..columns.len() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            append_sql_literal(&mut sql, row.get(i).unwrap_or(&Value::Null), flavor);
+        }
+        sql.push(')');
+    }
+    sql
 }
 
 #[cfg(test)]

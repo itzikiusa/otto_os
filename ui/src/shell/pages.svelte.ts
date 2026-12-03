@@ -25,6 +25,8 @@ import { reloadForStaleChunk } from '../lib/staleChunk';
 import type { Component } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import { auth } from '../lib/stores/auth.svelte';
+import { ui } from '../lib/stores/ui.svelte';
+import { toasts } from '../lib/toast.svelte';
 import { routeAllowed } from '../lib/sidebar';
 import { knownRoute } from '../lib/routeKeys';
 import { LIGHT_HOME, lightMode, lightRouteAllowed } from '../lib/lightMode.svelte';
@@ -91,30 +93,69 @@ const LOADERS: Record<string, Loader> = {
 export const ROUTE_GATE = 'route-gate';
 
 let rightPanel = $state<PageComponent | null>(null);
+let rightPanelErr = $state<string | null>(null);
 let rightPanelLoad: Promise<void> | null = null;
+let retryRightPanelOnOpen = false;
 
 /** Load (once) the shell's right activity panel (RightPanel.svelte). */
 function loadRightPanel(): Promise<void> {
+  if (rightPanel) return Promise.resolve();
+  rightPanelErr = null;
+  retryRightPanelOnOpen = false;
   return (rightPanelLoad ??= import('./RightPanel.svelte').then(
     (m) => {
       rightPanel = m.default;
+      rightPanelErr = null;
+      retryRightPanelOnOpen = false;
     },
     (e: unknown) => {
       rightPanelLoad = null;
+      const msg = loadErrorText(e);
+      rightPanelErr = msg;
+      retryRightPanelOnOpen = !ui.rightOpenNow;
+      void reloadForStaleChunk();
+      if (ui.rightOpenNow) {
+        toasts.push('error', 'Couldn’t load the Side panel', msg, 10_000, {
+          action: { label: 'Retry', run: () => void retryRightPanel() },
+        });
+      }
       throw e;
     },
   ));
 }
 
-/** Start (once) the right panel's chunk; never throws — a failed load is
- *  forgotten, so the next call (the shell re-asks while it's shown) retries. */
+/** Start (once) the right panel's chunk; never throws — a failed load records
+ *  its error, surfaces Retry, and automatically retries on a fresh drawer open. */
 export function ensureRightPanel(): Promise<void> {
+  if (rightPanel) return Promise.resolve();
+  if (rightPanelErr !== null && !retryRightPanelOnOpen) return Promise.resolve();
   return loadRightPanel().catch(() => {});
 }
 
-/** The right activity panel once loaded (reactive), else null. */
+/** Explicitly retry loading the Side panel after a chunk load failure. */
+export function retryRightPanel(): Promise<void> {
+  rightPanelErr = null;
+  retryRightPanelOnOpen = false;
+  return loadRightPanel().catch(() => {});
+}
+
+/** Last chunk-load error for the Side panel, or null when healthy/loading. */
+export function rightPanelError(): string | null {
+  return rightPanelErr;
+}
+
+/** The right activity panel once loaded (reactive), else null. Tracking
+ *  `ui.rightOpenNow` while unloaded ensures closing/reopening the drawer
+ *  re-runs the shell's load effect after a failed first load. */
 export function loadedRightPanel(): PageComponent | null {
-  return rightPanel;
+  if (rightPanel) return rightPanel;
+  if (rightPanelErr !== null) {
+    if (!ui.rightOpenNow) retryRightPanelOnOpen = true;
+    else if (retryRightPanelOnOpen) void ensureRightPanel();
+  } else {
+    void ui.rightOpenNow;
+  }
+  return null;
 }
 
 /** Routes the shell never renders as a page (the root App handles them). */
@@ -293,7 +334,7 @@ function whenIdle(cb: () => void, timeout: number): () => void {
  * side pane shows one module, so it loads just that one (hover prefetch still
  * covers anything it links to).
  */
-export function prefetchPagesWhenIdle(keys: readonly string[], startDelayMs = 2000): () => void {
+export function prefetchPagesWhenIdle(keys: readonly string[], startDelayMs = 400): () => void {
   const queue = keys.filter((k) => k in LOADERS && k !== 'snip' && k !== 'plugin');
   let cancel: (() => void) | null = null;
   let stopped = false;
@@ -306,7 +347,7 @@ export function prefetchPagesWhenIdle(keys: readonly string[], startDelayMs = 20
       void loadPage(key)
         .catch(() => {})
         .then(() => next());
-    }, 2000);
+    }, 1000);
   };
   const t = setTimeout(next, startDelayMs);
   return () => {
@@ -323,10 +364,11 @@ function navIdAt(target: EventTarget | null): string | null {
 }
 
 /** Hover-intent delay before prefetching a hovered nav item, avoiding wasted
- *  chunk downloads/parses when sweeping the pointer across the sidebar. */
-const NAV_HOVER_INTENT_MS = 65;
+ *  chunk downloads/parses when sweeping the pointer across the sidebar while
+ *  warming chunks before a click lands. */
+export const NAV_HOVER_INTENT_MS = 20;
 
-/** Hover-intent (65 ms), immediate `pointerdown`, and keyboard `focusin` on any
+/** Hover-intent (20 ms), immediate `pointerdown`, and keyboard `focusin` on any
  *  `[data-nav-id]` control warm that page's chunk idempotently per module ID. */
 export function installNavPrefetch(): () => void {
   let hoverTimer: ReturnType<typeof setTimeout> | null = null;

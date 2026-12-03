@@ -4,6 +4,7 @@
 // workspace folder picks.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { componentFunctions } from './componentFunctions.ts';
 import {
   RIGHT_TABS,
   contextFolder,
@@ -77,4 +78,51 @@ test('picks of workspaces that no longer exist are pruned (same object when noth
   assert.deepEqual(prunePicks(picks, ['w1']), { w1: '/a' });
   assert.equal(prunePicks(picks, ['w1', 'w2', 'w3']), picks);
   assert.deepEqual(prunePicks(picks, []), {});
+});
+
+test('RightPanel flushNotes clears earlier failed draft A when newer save B succeeds (I3 Medium)', async () => {
+  const failedNotesDrafts = new Map<string, { text: string; error: string; token: string | null; rev: number }>();
+  const lastSavedNotesRev = new Map<string, number>();
+  const notesKey = (wsId: string, tok: string | null) => `${tok ?? ''}\0${wsId}`;
+  let failNext = true;
+  const ctx = componentFunctions(
+    new URL('../src/shell/RightPanel.svelte', import.meta.url),
+    ['flushNotes', 'onNotesInput'],
+    {
+      saveTimer: null,
+      notes: 'draft A',
+      notesLoadedFor: 'ws1',
+      saveState: 'idle',
+      notesError: '',
+      notesRevision: 0,
+      notesSaveSeq: 0,
+      notesQueue: Promise.resolve(),
+      pendingNotes: null,
+      failedNotesDrafts,
+      lastSavedNotesRev,
+      notesKey,
+      getToken: () => 'tok1',
+      loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
+      toastError: () => {},
+      ws: {
+        saveNotes: async () => {
+          if (failNext) throw new Error('offline');
+        },
+      },
+    },
+  );
+  // Save A fails -> recorded under (ws1, tok1, rev 1).
+  ctx.onNotesInput();
+  await ctx.flushNotes();
+  assert.equal(ctx.saveState, 'error');
+  assert.equal(failedNotesDrafts.get(notesKey('ws1', 'tok1'))?.text, 'draft A');
+  // Another auth identity never collides with tok1's failed draft.
+  assert.equal(failedNotesDrafts.get(notesKey('ws1', 'tok2')), undefined);
+  // Edit to B and save succeeds -> clears earlier failed draft A even though text differs.
+  failNext = false;
+  ctx.notes = 'draft B';
+  ctx.onNotesInput();
+  await ctx.flushNotes();
+  assert.equal(ctx.saveState, 'saved');
+  assert.equal(failedNotesDrafts.has(notesKey('ws1', 'tok1')), false, 'newer successful save B must clear failed draft A');
 });

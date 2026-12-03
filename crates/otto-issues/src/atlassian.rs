@@ -211,24 +211,36 @@ fn build_client_for(https_only: bool, allow_loopback: bool) -> reqwest::Client {
         .unwrap_or_default()
 }
 
-/// Build a single-hop (no auto-redirect) client for following verified
+static ATTACHMENT_HOP_CLIENTS: [OnceLock<reqwest::Client>; 4] = [
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+];
+
+/// Return a cached single-hop (no auto-redirect) client for following verified
 /// attachment CDN redirects without leaking `Authorization`.
 pub(crate) fn build_attachment_hop_client(
     https_only: bool,
     allow_loopback: bool,
 ) -> reqwest::Client {
-    let builder = if allow_loopback {
-        reqwest::Client::builder().no_proxy()
-    } else {
-        otto_netguard::guarded_client_builder()
-    };
-    builder
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .https_only(https_only)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_default()
+    let idx = (usize::from(https_only) << 1) | usize::from(allow_loopback);
+    ATTACHMENT_HOP_CLIENTS[idx]
+        .get_or_init(|| {
+            let builder = if allow_loopback {
+                reqwest::Client::builder().no_proxy()
+            } else {
+                otto_netguard::guarded_client_builder()
+            };
+            builder
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(REQUEST_TIMEOUT)
+                .https_only(https_only)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_default()
+        })
+        .clone()
 }
 
 /// A shared `reqwest::Client` for `key`, built on first use and kept in a
@@ -246,8 +258,22 @@ pub(crate) fn cached_client_for(
     allow_loopback.hash(&mut h);
     let k = h.finish();
     let cache = CLIENT_CACHE.get_or_init(|| Mutex::new((0, HashMap::new())));
+    {
+        let Ok(mut guard) = cache.lock() else {
+            return build_client_for(https_only, allow_loopback);
+        };
+        let (clock, map) = &mut *guard;
+        if let Some(c) = map.get_mut(&k) {
+            *clock += 1;
+            c.used = *clock;
+            return c.client.clone();
+        }
+    }
+    // Build the TLS client outside the cache mutex so other requests never stall
+    // behind root-store / pool construction.
+    let client = build_client_for(https_only, allow_loopback);
     let Ok(mut guard) = cache.lock() else {
-        return build_client_for(https_only, allow_loopback);
+        return client;
     };
     let (clock, map) = &mut *guard;
     *clock += 1;
@@ -262,7 +288,6 @@ pub(crate) fn cached_client_for(
             None => break,
         };
     }
-    let client = build_client_for(https_only, allow_loopback);
     map.insert(
         k,
         CachedClient {

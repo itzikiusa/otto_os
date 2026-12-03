@@ -56,8 +56,15 @@ const EVENT_REASONS: [&str; 10] = [
     "FailedScheduling",
 ];
 
-/// kubectl lists in flight at once per cycle (pods, then events).
+/// kubectl lists in flight at once per cycle (pods and metrics-server).
 const SWEEP_CONCURRENCY: usize = 4;
+/// Event watches wait mostly idle on the API server; run them in a wider
+/// concurrent wave overlapped with pod scraping (M03).
+const EVENT_WATCH_CONCURRENCY: usize = 16;
+/// Flush NDJSON batches to ClickHouse incrementally once a table buffer reaches
+/// this byte cap so large clusters don't retain the whole cycle's payloads in
+/// memory (M04).
+const NDJSON_FLUSH_BYTES: usize = 512 * 1024;
 
 /// Parse kubectl JSON and reduce it with `f` on the blocking pool (a 5k-pod
 /// list is ~120 ms of `serde_json::Value` parsing — never on a runtime worker).
@@ -207,6 +214,45 @@ fn ts(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// Typed row for `k8s_samples` NDJSON (avoids building a `serde_json::Value`
+/// DOM tree per sample).
+#[derive(serde::Serialize)]
+struct SampleRow<'a> {
+    ts: &'a str,
+    cluster_id: &'a str,
+    namespace: &'a str,
+    workload_kind: &'a str,
+    workload: &'a str,
+    pod: &'a str,
+    container: &'a str,
+    metric: &'a str,
+    labels: MergedLabels<'a>,
+    value: f64,
+}
+
+/// Zero-allocation merged-map serializer: emits `extra` entries overridden by
+/// `sample` entries without cloning either `BTreeMap` into a fresh map.
+struct MergedLabels<'a> {
+    extra: &'a BTreeMap<String, String>,
+    sample: &'a BTreeMap<String, String>,
+}
+
+impl serde::Serialize for MergedLabels<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        for (k, v) in self.extra {
+            if !self.sample.contains_key(k) {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        for (k, v) in self.sample {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
 /// One NDJSON line per sample for `k8s_samples`.
 pub fn samples_ndjson<'a>(
     cluster_id: &str,
@@ -216,27 +262,62 @@ pub fn samples_ndjson<'a>(
     samples: impl IntoIterator<Item = &'a Sample>,
     extra_labels: &BTreeMap<String, String>,
 ) -> String {
-    let mut out = String::new();
+    let iter = samples.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut buf: Vec<u8> = Vec::with_capacity(lower.saturating_mul(180));
     let at = ts(at);
-    for smp in samples {
-        let mut labels = extra_labels.clone();
-        labels.extend(smp.labels.iter().map(|(k, v)| (k.clone(), v.clone())));
-        let row = json!({
-            "ts": at,
-            "cluster_id": cluster_id,
-            "namespace": pod.namespace,
-            "workload_kind": pod.workload_kind,
-            "workload": pod.workload,
-            "pod": pod.name,
-            "container": container,
-            "metric": smp.metric,
-            "labels": labels,
-            "value": smp.value,
-        });
-        out.push_str(&row.to_string());
-        out.push('\n');
+    for smp in iter {
+        let row = SampleRow {
+            ts: &at,
+            cluster_id,
+            namespace: &pod.namespace,
+            workload_kind: &pod.workload_kind,
+            workload: &pod.workload,
+            pod: &pod.name,
+            container,
+            metric: &smp.metric,
+            labels: MergedLabels {
+                extra: extra_labels,
+                sample: &smp.labels,
+            },
+            value: smp.value,
+        };
+        if serde_json::to_writer(&mut buf, &row).is_ok() {
+            buf.push(b'\n');
+        }
     }
-    out
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+#[derive(serde::Serialize)]
+struct EventRow<'a> {
+    ts: &'a str,
+    cluster_id: &'a str,
+    namespace: &'a str,
+    workload: &'a str,
+    pod: &'a str,
+    container: &'a str,
+    kind: &'a str,
+    class: &'a str,
+    reason: &'a str,
+    exit_code: i32,
+    detail: &'a str,
+    actor: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct ClassifiedDetail<'a> {
+    planned_by: &'a str,
+    workload_kind: &'a str,
+    prev_restarts: i64,
+    next_restarts: i64,
+}
+
+#[derive(serde::Serialize)]
+struct K8sEventDetail<'a> {
+    message: &'a str,
+    involved_kind: &'a str,
+    involved_name: &'a str,
 }
 
 /// NDJSON for `k8s_events`: classified restarts / churn + raw k8s events.
@@ -247,58 +328,78 @@ pub fn events_ndjson(
     k8s_events: &[EventHint],
     snaps: &Snapshot,
 ) -> String {
-    let mut out = String::new();
+    let mut buf: Vec<u8> = Vec::with_capacity((rows.len() + k8s_events.len()).saturating_mul(256));
+    let mut detail_buf = String::new();
     for r in rows {
-        let row = json!({
-            "ts": r.at,
-            "cluster_id": cluster_id,
-            "namespace": r.namespace,
-            "workload": r.workload,
-            "pod": r.pod,
-            "container": r.container,
-            "kind": r.kind,
-            "class": r.class.as_str(),
-            "reason": r.reason,
-            "exit_code": r.exit_code,
-            "detail": json!({
-                "planned_by": r.planned_by,
-                "workload_kind": r.workload_kind,
-                "prev_restarts": r.prev_restarts,
-                "next_restarts": r.next_restarts,
-            }).to_string(),
-            "actor": r.planned_by.strip_prefix("otto:").unwrap_or(""),
-        });
-        out.push_str(&row.to_string());
-        out.push('\n');
+        detail_buf.clear();
+        if let Ok(s) = serde_json::to_string(&ClassifiedDetail {
+            planned_by: &r.planned_by,
+            workload_kind: &r.workload_kind,
+            prev_restarts: r.prev_restarts,
+            next_restarts: r.next_restarts,
+        }) {
+            detail_buf = s;
+        }
+        let row = EventRow {
+            ts: &r.at,
+            cluster_id,
+            namespace: &r.namespace,
+            workload: &r.workload,
+            pod: &r.pod,
+            container: &r.container,
+            kind: r.kind,
+            class: r.class.as_str(),
+            reason: &r.reason,
+            exit_code: r.exit_code,
+            detail: &detail_buf,
+            actor: r.planned_by.strip_prefix("otto:").unwrap_or(""),
+        };
+        if serde_json::to_writer(&mut buf, &row).is_ok() {
+            buf.push(b'\n');
+        }
     }
     let _ = at;
     for e in k8s_events {
-        let workload = if e.involved_kind == "Pod" {
+        let workload: &str = if e.involved_kind == "Pod" {
             snaps
                 .get(&classify::snap_key(&e.namespace, &e.involved_name))
-                .map(|p| p.workload.clone())
-                .unwrap_or_default()
+                .map(|p| p.workload.as_str())
+                .unwrap_or("")
         } else {
-            e.involved_name.clone()
+            e.involved_name.as_str()
         };
-        let row = json!({
-            "ts": ts(e.at),
-            "cluster_id": cluster_id,
-            "namespace": e.namespace,
-            "workload": workload,
-            "pod": if e.involved_kind == "Pod" { e.involved_name.as_str() } else { "" },
-            "container": "",
-            "kind": "k8s_event",
-            "class": "",
-            "reason": e.reason,
-            "exit_code": 0,
-            "detail": json!({"message": e.message, "involved_kind": e.involved_kind, "involved_name": e.involved_name}).to_string(),
-            "actor": "",
-        });
-        out.push_str(&row.to_string());
-        out.push('\n');
+        detail_buf.clear();
+        if let Ok(s) = serde_json::to_string(&K8sEventDetail {
+            message: &e.message,
+            involved_kind: &e.involved_kind,
+            involved_name: &e.involved_name,
+        }) {
+            detail_buf = s;
+        }
+        let e_ts = ts(e.at);
+        let row = EventRow {
+            ts: &e_ts,
+            cluster_id,
+            namespace: &e.namespace,
+            workload,
+            pod: if e.involved_kind == "Pod" {
+                e.involved_name.as_str()
+            } else {
+                ""
+            },
+            container: "",
+            kind: "k8s_event",
+            class: "",
+            reason: &e.reason,
+            exit_code: 0,
+            detail: &detail_buf,
+            actor: "",
+        };
+        if serde_json::to_writer(&mut buf, &row).is_ok() {
+            buf.push(b'\n');
+        }
     }
-    out
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 /// Status series for one pod (from the sweep alone).
@@ -471,17 +572,43 @@ async fn scrape_pod(
                     let parsed = match probe.format {
                         ProbeFormat::Prometheus => {
                             if (200..300).contains(&r.status) {
-                                let mut parsed = parse::parse_prometheus(
-                                    &r.body,
-                                    &probe.include,
-                                    &probe.exclude,
-                                    cfg.series_cap as usize,
-                                );
-                                parsed.samples = parse::collapse_labels_with(
-                                    std::mem::take(&mut parsed.samples),
-                                    cfg.request_labels,
-                                );
-                                parsed
+                                // Offload large Prometheus exposition parses off the async runtime.
+                                if r.body.len() >= 32 * 1024 {
+                                    let body = r.body;
+                                    let include = probe.include.clone();
+                                    let exclude = probe.exclude.clone();
+                                    let series_cap = cfg.series_cap as usize;
+                                    let request_labels = cfg.request_labels;
+                                    tokio::task::spawn_blocking(move || {
+                                        let mut parsed = parse::parse_prometheus(
+                                            &body, &include, &exclude, series_cap,
+                                        );
+                                        parsed.samples = parse::collapse_labels_with(
+                                            std::mem::take(&mut parsed.samples),
+                                            request_labels,
+                                        );
+                                        parsed
+                                    })
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        Parsed {
+                                            parse_errors: 1,
+                                            ..Parsed::default()
+                                        }
+                                    })
+                                } else {
+                                    let mut parsed = parse::parse_prometheus(
+                                        &r.body,
+                                        &probe.include,
+                                        &probe.exclude,
+                                        cfg.series_cap as usize,
+                                    );
+                                    parsed.samples = parse::collapse_labels_with(
+                                        std::mem::take(&mut parsed.samples),
+                                        cfg.request_labels,
+                                    );
+                                    parsed
+                                }
                             } else {
                                 Parsed {
                                     parse_errors: 1,
@@ -767,18 +894,17 @@ async fn namespace_pods(
     pod_snapshot_off_runtime(out.stdout).await
 }
 
-/// Fetch pods, events, and pod metrics concurrently across namespaces using
-/// the loopback `KubeProxy` gateway (falling back to `kubectl` per call).
-async fn fetch_cycle_inputs(
+/// Fetch pods and pod metrics concurrently across namespaces using the
+/// loopback `KubeProxy` gateway (falling back to `kubectl` per call). Event
+/// watches are fetched separately so their 1-second server windows never block
+/// pod discovery or scraping (M03).
+async fn fetch_pods_and_metrics(
     k: &Kubectl,
     gw: Option<&KubeProxy>,
     namespaces: &[String],
-    event_rv_prev: &std::collections::HashMap<String, String>,
-    prev_cycle_at: Option<DateTime<Utc>>,
     metrics_server: bool,
 ) -> (
     Vec<(String, otto_core::Result<Snapshot>)>,
-    Vec<(String, otto_core::Result<NamespaceEvents>)>,
     Vec<(String, otto_core::Result<Vec<resources::PodMetrics>>)>,
 ) {
     let ms_namespaces: &[String] = if metrics_server { namespaces } else { &[] };
@@ -789,16 +915,6 @@ async fn fetch_cycle_inputs(
         })
         .buffered(SWEEP_CONCURRENCY)
         .collect::<Vec<_>>();
-    let events_fut = stream::iter(namespaces.iter().cloned())
-        .map(|ns| {
-            let rv = event_rv_prev.get(&ns).cloned();
-            async move {
-                let res = namespace_events(k, gw, &ns, rv, prev_cycle_at).await;
-                (ns, res)
-            }
-        })
-        .buffered(SWEEP_CONCURRENCY)
-        .collect::<Vec<_>>();
     let metrics_fut = stream::iter(ms_namespaces.iter().cloned())
         .map(|ns| async move {
             let res = namespace_metrics(k, gw, &ns).await;
@@ -806,51 +922,89 @@ async fn fetch_cycle_inputs(
         })
         .buffered(SWEEP_CONCURRENCY)
         .collect::<Vec<_>>();
-    tokio::join!(pods_fut, events_fut, metrics_fut)
+    tokio::join!(pods_fut, metrics_fut)
 }
 
-/// Write non-empty NDJSON batches to the 3 ClickHouse tables concurrently.
-async fn write_cycle_tables(
-    sink: &dyn MonitorSink,
-    samples_nd: &str,
-    samples_written: usize,
-    wide_nd: &str,
-    events_nd: &str,
-    events_written: usize,
-) -> Option<String> {
-    let (samples_res, wide_res, events_res) = tokio::join!(
-        async {
-            if samples_written > 0 {
-                sink.insert_ndjson("k8s_samples", samples_nd)
-                    .await
-                    .map_err(|e| format!("write samples: {e}"))
-            } else {
-                Ok(())
+/// Fetch namespace event watches/lists concurrently (overlapped with scraping
+/// in [`run_cycle_with`] so watches stay off the scrape critical path — M03).
+async fn fetch_events(
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+    namespaces: &[String],
+    event_rv_prev: &std::collections::HashMap<String, String>,
+    prev_cycle_at: Option<DateTime<Utc>>,
+) -> Vec<(String, otto_core::Result<NamespaceEvents>)> {
+    let concurrency = namespaces.len().clamp(1, EVENT_WATCH_CONCURRENCY);
+    stream::iter(namespaces.iter().cloned())
+        .map(|ns| {
+            let rv = event_rv_prev.get(&ns).cloned();
+            async move {
+                let res = namespace_events(k, gw, &ns, rv, prev_cycle_at).await;
+                (ns, res)
             }
-        },
-        async {
-            if !wide_nd.is_empty() {
-                sink.insert_ndjson(schema::POD_CYCLE_TABLE, wide_nd)
-                    .await
-                    .map_err(|e| format!("write pod rows: {e}"))
-            } else {
-                Ok(())
+        })
+        .buffer_unordered(concurrency)
+        .collect::<Vec<_>>()
+        .await
+}
+
+/// Byte-bounded incremental NDJSON writer for one ClickHouse table (M04).
+struct NdjsonBatcher<'a> {
+    sink: &'a dyn MonitorSink,
+    table: &'static str,
+    label: &'static str,
+    flush_bytes: usize,
+    buf: String,
+    rows_written: usize,
+    first_err: Option<String>,
+}
+
+impl<'a> NdjsonBatcher<'a> {
+    fn new(sink: &'a dyn MonitorSink, table: &'static str, label: &'static str) -> Self {
+        Self::with_limit(sink, table, label, NDJSON_FLUSH_BYTES)
+    }
+
+    fn with_limit(
+        sink: &'a dyn MonitorSink,
+        table: &'static str,
+        label: &'static str,
+        flush_bytes: usize,
+    ) -> Self {
+        Self {
+            sink,
+            table,
+            label,
+            flush_bytes: flush_bytes.max(1),
+            buf: String::new(),
+            rows_written: 0,
+            first_err: None,
+        }
+    }
+
+    async fn push(&mut self, ndjson: &str) {
+        if ndjson.is_empty() {
+            return;
+        }
+        self.buf.push_str(ndjson);
+        if self.buf.len() >= self.flush_bytes {
+            self.flush().await;
+        }
+    }
+
+    async fn flush(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let lines = self.buf.lines().count();
+        match self.sink.insert_ndjson(self.table, &self.buf).await {
+            Ok(()) => self.rows_written += lines,
+            Err(e) => {
+                self.first_err
+                    .get_or_insert_with(|| format!("write {}: {e}", self.label));
             }
-        },
-        async {
-            if events_written > 0 {
-                sink.insert_ndjson("k8s_events", events_nd)
-                    .await
-                    .map_err(|e| format!("write events: {e}"))
-            } else {
-                Ok(())
-            }
-        },
-    );
-    samples_res
-        .err()
-        .or_else(|| wide_res.err())
-        .or_else(|| events_res.err())
+        }
+        self.buf.clear();
+    }
 }
 
 /// Drop the gateway after its credential was rejected (the fingerprint alone
@@ -905,16 +1059,10 @@ pub async fn run_cycle_with(
     // of serial `kubectl` spawns.
     let gw: Option<&KubeProxy> = gateway::ensure(&mut state.gateway, &k).await;
 
-    // 1–3. Fetch pods, events, and pod metrics concurrently across namespaces.
-    let (swept, listed, metrics) = fetch_cycle_inputs(
-        &k,
-        gw,
-        &namespaces,
-        &state.event_rv,
-        prev_cycle_at,
-        cfg.metrics_server,
-    )
-    .await;
+    // 1–2. Fetch pods and pod metrics concurrently across namespaces (event
+    // watches overlap with scraping below so they stay off the scrape critical
+    // path — M03).
+    let (swept, metrics) = fetch_pods_and_metrics(&k, gw, &namespaces, cfg.metrics_server).await;
     let mut cur = Snapshot::new();
     for (ns, res) in swept {
         match res {
@@ -934,6 +1082,18 @@ pub async fn run_cycle_with(
     }
     status.pods_seen = cur.len() as i64;
 
+    // Seed counter state once per cluster before incremental wide-row folding.
+    if !wide::with_counters(&cid, |c| c.seeded) {
+        let rows = sink
+            .query_rows(&wide::seed_sql(&cid))
+            .await
+            .unwrap_or_default();
+        wide::with_counters(&cid, |c| {
+            wide::seed_from_rows(c, &rows);
+            c.seeded = true;
+        });
+    }
+
     // Status series: only pods whose values changed, plus everyone every
     // STATUS_HEARTBEAT (and on the loop's first cycle) — perf K8.
     let full_status = prev.is_empty()
@@ -943,34 +1103,22 @@ pub async fn run_cycle_with(
     if full_status {
         state.status_full_at = Some(Instant::now());
     }
-    let mut samples_nd = String::new();
+    let mut samples_batch = NdjsonBatcher::new(sink, "k8s_samples", "samples");
+    let mut wide_batch = NdjsonBatcher::new(sink, schema::POD_CYCLE_TABLE, "pod rows");
     for (key, p) in cur.iter() {
         if !full_status && !status_changed(p, prev.get(key)) {
             continue;
         }
         let container = p.containers.keys().next().cloned().unwrap_or_default();
-        samples_nd.push_str(&samples_ndjson(
+        let line = samples_ndjson(
             &cid,
             now,
             p,
             &container,
             &status_samples(p, now),
             &BTreeMap::new(),
-        ));
-    }
-
-    let mut events: Vec<EventHint> = Vec::new();
-    let mut event_rv = std::collections::HashMap::new();
-    for (ns, res) in listed {
-        match res {
-            Ok((hints, rv)) => {
-                events.extend(hints);
-                if let Some(rv) = rv {
-                    event_rv.insert(ns, rv);
-                }
-            }
-            Err(e) => tracing::debug!("k8s monitor: events in {ns}: {e}"),
-        }
+        );
+        samples_batch.push(&line).await;
     }
 
     let mut ms_state = if cfg.metrics_server {
@@ -978,7 +1126,7 @@ pub async fn run_cycle_with(
     } else {
         "disabled".to_string()
     };
-    // Per pod (snap key): the samples the wide row is built from.
+    // Per pod (snap key): metrics-server samples awaiting merge with probe samples.
     let mut wide_samples: std::collections::HashMap<String, Vec<Sample>> = Default::default();
     let mut forbidden = None;
     let mut gateway_rejected = false;
@@ -987,7 +1135,8 @@ pub async fn run_cycle_with(
             Ok(pods) => {
                 ms_state = "ok".into();
                 for pm in pods {
-                    let Some(p) = cur.get(&classify::snap_key(&pm.namespace, &pm.name)) else {
+                    let key = classify::snap_key(&pm.namespace, &pm.name);
+                    let Some(p) = cur.get(&key) else {
                         continue;
                     };
                     // metrics-server reports per CONTAINER; the series
@@ -999,11 +1148,9 @@ pub async fn run_cycle_with(
                             .iter()
                             .map(|c| (c.cpu_millicores, c.mem_bytes)),
                     );
-                    samples_nd.push_str(&samples_ndjson(&cid, now, p, "", &smp, &BTreeMap::new()));
-                    wide_samples
-                        .entry(classify::snap_key(&p.namespace, &p.name))
-                        .or_default()
-                        .extend(smp);
+                    let line = samples_ndjson(&cid, now, p, "", &smp, &BTreeMap::new());
+                    samples_batch.push(&line).await;
+                    wide_samples.entry(key).or_default().extend(smp);
                 }
             }
             Err(Error::Forbidden(m)) => {
@@ -1017,7 +1164,8 @@ pub async fn run_cycle_with(
     }
     status.metrics_server = metrics_server_state(ms_state, forbidden, gateway_rejected);
 
-    // 4. Targets + transport.
+    // 3–5. Targets + transport + incremental scrape, overlapped with event
+    // watches (M03) and byte-bounded incremental ClickHouse batch flushes (M04).
     let targets: Vec<&PodSnap> = cur
         .values()
         .filter(|p| p.phase == "Running" && !p.deleting)
@@ -1039,7 +1187,13 @@ pub async fn run_cycle_with(
     let mut scraped_versions: Vec<(String, String)> = Vec::new();
     let mut transport_used = None;
     let target_count = targets.len();
-    if !cfg.probes.is_empty() && !targets.is_empty() {
+    let events_fut = fetch_events(&k, gw, &namespaces, &state.event_rv, prev_cycle_at);
+    let state_transport = &mut state.transport;
+    let state_forwards = &state.forwards;
+    let scrape_fut = async {
+        if cfg.probes.is_empty() || targets.is_empty() {
+            return;
+        }
         let probe0 = &cfg.probes[0];
         // The gateway only serves the proxy transport when the config does
         // not pin port-forward.
@@ -1048,7 +1202,7 @@ pub async fn run_cycle_with(
         } else {
             gw
         };
-        let transport = match cached_transport(&state.transport, cfg.transport, Instant::now()) {
+        let transport = match cached_transport(state_transport, cfg.transport, Instant::now()) {
             Some(t) => t,
             None => {
                 let samples: Vec<ScrapeTarget> = scrape::sniff_sample(&targets)
@@ -1068,7 +1222,7 @@ pub async fn run_cycle_with(
                 )
                 .await;
                 if conclusive {
-                    remember_transport(&mut state.transport, cfg.transport, t, Instant::now());
+                    remember_transport(state_transport, cfg.transport, t, Instant::now());
                 }
                 t
             }
@@ -1076,28 +1230,30 @@ pub async fn run_cycle_with(
         transport_used = Some(transport);
         status.transport_used = transport.as_str().into();
 
-        // 5. Scrape with bounded concurrency. The futures are built up
-        // front (owned pod copies) so no closure borrows across the
-        // `'static` boundary tokio::spawn demands of the enclosing loop.
+        // 5. Scrape with bounded concurrency and consume completions
+        // incrementally: build the futures up front from owned pod copies so
+        // no closure borrows across the `Send` boundary, then stream results
+        // as each pod finishes and flush raw + wide batches incrementally (M04).
         let concurrency = cfg.concurrency.clamp(1, probes::MAX_CONCURRENCY) as usize;
-        let pool = &state.forwards;
         if transport == TransportUsed::PortForward {
-            pool.begin_cycle().await;
+            state_forwards.begin_cycle().await;
         }
         let futs: Vec<_> = targets
             .iter()
             .map(|p| {
+                let key = classify::snap_key(&p.namespace, &p.name);
                 let pod: PodSnap = (*p).clone();
                 let (k, cid, cfg) = (&k, cid.as_str(), cfg);
-                async move { scrape_pod(k, proxy_gw, pool, cid, transport, cfg, &pod, now).await }
+                async move {
+                    let r = scrape_pod(k, proxy_gw, state_forwards, cid, transport, cfg, &pod, now)
+                        .await;
+                    (key, pod, r)
+                }
             })
             .collect();
-        let keys: Vec<String> = targets
-            .iter()
-            .map(|p| classify::snap_key(&p.namespace, &p.name))
-            .collect();
-        let results: Vec<Scraped> = stream::iter(futs).buffered(concurrency).collect().await;
-        for (key, r) in keys.into_iter().zip(results) {
+        let mut scrape_stream = stream::iter(futs).buffer_unordered(concurrency);
+
+        while let Some((key, pod, r)) = scrape_stream.next().await {
             if r.ok {
                 status.pods_scraped += 1;
             } else {
@@ -1105,19 +1261,46 @@ pub async fn run_cycle_with(
             }
             parse_errors += r.parse_errors;
             capped += r.capped;
-            samples_nd.push_str(&r.ndjson);
-            wide_samples
-                .entry(key.clone())
-                .or_default()
-                .extend(r.samples);
-            scraped_versions.push((key, r.version));
+            samples_batch.push(&r.ndjson).await;
+
+            let mut combined = wide_samples.remove(&key).unwrap_or_default();
+            combined.extend(r.samples);
+            if !combined.is_empty() {
+                let wide_line = wide::with_counters(&cid, |c| {
+                    let row = wide::pod_row(c, &pod, &combined);
+                    (row.has_mem || row.has_counters)
+                        .then(|| wide::row_ndjson(&cid, now, &pod, &row))
+                });
+                if let Some(line) = wide_line {
+                    wide_batch.push(&line).await;
+                }
+            }
+            if !r.version.is_empty() {
+                scraped_versions.push((key, r.version));
+            }
         }
         // Every pod unreachable over the cached transport: decide again next
         // cycle (RBAC or the proxy may have changed).
         if status.pods_scraped == 0 && status.pods_failed > 0 {
-            state.transport = None;
+            *state_transport = None;
+        }
+    };
+    let (listed, ()) = tokio::join!(events_fut, scrape_fut);
+
+    let mut events: Vec<EventHint> = Vec::new();
+    let mut event_rv = std::collections::HashMap::new();
+    for (ns, res) in listed {
+        match res {
+            Ok((hints, rv)) => {
+                events.extend(hints);
+                if let Some(rv) = rv {
+                    event_rv.insert(ns, rv);
+                }
+            }
+            Err(e) => tracing::debug!("k8s monitor: events in {ns}: {e}"),
         }
     }
+
     // Port-forwards live only while their pod is still being scraped over
     // port-forward.
     if transport_used == Some(TransportUsed::PortForward) {
@@ -1153,37 +1336,52 @@ pub async fn run_cycle_with(
         }
     }
 
+    // Fold any remaining unscraped pods that had metrics-server samples into
+    // wide rows and prune vanished pods from the cluster's counter map.
+    for (key, smp) in wide_samples.drain() {
+        if let Some(pod) = cur.get(&key) {
+            let wide_line = wide::with_counters(&cid, |c| {
+                let row = wide::pod_row(c, pod, &smp);
+                (row.has_mem || row.has_counters).then(|| wide::row_ndjson(&cid, now, pod, &row))
+            });
+            if let Some(line) = wide_line {
+                wide_batch.push(&line).await;
+            }
+        }
+    }
+    wide::with_counters(&cid, |c| {
+        let live: std::collections::HashSet<String> = cur
+            .values()
+            .map(|p| format!("{}/{}", p.namespace, p.name))
+            .collect();
+        c.retain_pods(&live);
+    });
+
     // 6–7. Classify.
     let actions = action_hints(ctx, &cluster.id, now).await;
     let mut classified = classify::classify(prev, &cur, &events, &actions, now);
     classified.extend(classify::version_changes(prev, &cur, now));
     let events_nd = events_ndjson(&cid, now, &classified, &events, &cur);
 
-    // 8. Write. The wide row first needs the counter state: seeded once per
-    // cluster from `k8s_latest` after a daemon restart.
-    if !wide::with_counters(&cid, |c| c.seeded) {
-        let rows = sink
-            .query_rows(&wide::seed_sql(&cid))
-            .await
-            .unwrap_or_default();
-        wide::with_counters(&cid, |c| {
-            wide::seed_from_rows(c, &rows);
-            c.seeded = true;
-        });
-    }
-    let wide_nd = wide::cycle_ndjson(&cid, now, &cur, &wide_samples);
-    let samples_written = samples_nd.lines().count();
+    // 8. Flush remaining tail batches concurrently.
     let events_written = events_nd.lines().count();
-    let write_err = write_cycle_tables(
-        sink,
-        &samples_nd,
-        samples_written,
-        &wide_nd,
-        &events_nd,
-        events_written,
-    )
-    .await;
-    if samples_written + events_written > 0 || !wide_nd.is_empty() {
+    let (_, _, events_err) = tokio::join!(samples_batch.flush(), wide_batch.flush(), async {
+        if events_written > 0 {
+            sink.insert_ndjson("k8s_events", &events_nd)
+                .await
+                .err()
+                .map(|e| format!("write events: {e}"))
+        } else {
+            None
+        }
+    },);
+    let samples_written = samples_batch.rows_written;
+    let wide_written = wide_batch.rows_written;
+    let write_err = samples_batch
+        .first_err
+        .or(wide_batch.first_err)
+        .or(events_err);
+    if samples_written + events_written + wide_written > 0 {
         // Fleet answers computed before this write are now stale.
         super::cache::bump_generation();
     }
@@ -1713,5 +1911,61 @@ mod tests {
         assert_eq!(h[0].reason, "OOMKilling");
         assert_eq!(h[0].namespace, "ns");
         assert_eq!(parse_event_hints(&list, None).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ndjson_batcher_flushes_incrementally_at_byte_limit() {
+        use std::sync::Mutex;
+
+        struct RecordingSink {
+            batches: Mutex<Vec<(String, String)>>,
+        }
+
+        impl MonitorSink for RecordingSink {
+            fn available(&self) -> bool {
+                true
+            }
+            fn exec<'a>(
+                &'a self,
+                _sql: &'a str,
+            ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn insert_ndjson<'a>(
+                &'a self,
+                table: &'a str,
+                ndjson: &'a str,
+            ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<()>> {
+                self.batches
+                    .lock()
+                    .unwrap()
+                    .push((table.to_string(), ndjson.to_string()));
+                Box::pin(async { Ok(()) })
+            }
+            fn query_rows<'a>(
+                &'a self,
+                _sql: &'a str,
+            ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<Vec<Value>>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+
+        let sink = RecordingSink {
+            batches: Mutex::new(Vec::new()),
+        };
+        let mut batcher = NdjsonBatcher::with_limit(&sink, "k8s_samples", "samples", 20);
+        batcher.push("{\"a\":1}\n").await;
+        assert!(sink.batches.lock().unwrap().is_empty());
+        batcher.push("{\"a\":2}\n{\"a\":3}\n").await;
+        assert_eq!(sink.batches.lock().unwrap().len(), 1);
+        assert!(
+            batcher.buf.is_empty(),
+            "buffer cleared after incremental flush"
+        );
+        batcher.push("{\"a\":4}\n").await;
+        batcher.flush().await;
+        assert_eq!(sink.batches.lock().unwrap().len(), 2);
+        assert_eq!(batcher.rows_written, 4);
+        assert!(batcher.first_err.is_none());
     }
 }

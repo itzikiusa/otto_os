@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { plural } from '../../lib/plural';
   import { api } from '../../lib/api/client';
   import { copyWithToast } from '../../lib/clipboard';
@@ -102,16 +103,27 @@
     return s != null && s !== 'err' && s.msg_per_sec != null ? s.msg_per_sec : -1;
   }
 
-  const filtered = $derived.by(() => {
+  // Topics matching the text/internal filters before applying cleanupFilter —
+  // used to compute accurate policy-stats coverage (Codex UX #49).
+  const baseTopics = $derived.by(() => {
     const q = query.toLowerCase();
-    const list = topics
-      .filter((t) => showInternal || !t.internal)
-      .filter((t) => t.name.toLowerCase().includes(q))
-      .filter((t) => {
-        if (!cleanupFilter) return true;
-        const s = stats[t.name];
-        return s != null && s !== 'err' && s.cleanup_policy === cleanupFilter;
-      });
+    return topics.filter((t) => (showInternal || !t.internal) && t.name.toLowerCase().includes(q));
+  });
+  const loadedPolicyCount = $derived(
+    baseTopics.reduce((acc, t) => {
+      const s = stats[t.name];
+      return s != null && s !== 'err' ? acc + 1 : acc;
+    }, 0),
+  );
+  const partialPolicyCoverage = $derived(
+    baseTopics.length > 0 && loadedPolicyCount < baseTopics.length,
+  );
+  const filtered = $derived.by(() => {
+    const list = baseTopics.filter((t) => {
+      if (!cleanupFilter) return true;
+      const s = stats[t.name];
+      return s != null && s !== 'err' && s.cleanup_policy === cleanupFilter;
+    });
     const dir = sortDir === 'asc' ? 1 : -1;
     list.sort((a, b) => {
       let cmp = 0;
@@ -162,7 +174,7 @@
     const current = () => seq === loadSeq && cluster.id === clusterId;
     loading = true;
     stats = {};
-    statsToken++;
+    statsEpoch++;
     api
       .get<TopicSummary[]>(`/brokers/clusters/${clusterId}/topics`)
       .then((t) => {
@@ -180,10 +192,10 @@
   }
 
   // Background-fill stats for the topics currently on screen via the batch
-  // endpoint (one HTTP call vs N×1). Bounded by STATS_CONCURRENCY batches of
-  // PAGE_SIZE so very large topic lists don't hammer the server with huge
-  // request bodies.
-  let statsToken = 0;
+  // endpoint (one HTTP call vs N×1). Keyed to `statsEpoch` (bumped ONLY on full
+  // topic reload or cluster switch — never per batch) so parallel page fetches
+  // never cancel each other or strand topics at `null` ("…").
+  let statsEpoch = 0;
   async function fillStats(names: string[], retry = false) {
     // Skip already-loaded (TopicStats) and in-flight (null) entries unless retrying errors.
     const pending = names.filter((n) => {
@@ -193,9 +205,9 @@
       return false;
     });
     if (pending.length === 0) return;
-    const token = ++statsToken;
+    const epoch = statsEpoch;
     const clusterId = cluster.id;
-    const current = () => token === statsToken && cluster.id === clusterId;
+    const current = () => epoch === statsEpoch && cluster.id === clusterId;
     // Mark as in-flight (null) so parallel calls don't duplicate fetches.
     stats = { ...stats, ...Object.fromEntries(pending.map((n) => [n, null as null])) };
     try {
@@ -246,14 +258,17 @@
     load();
     return () => {
       loadSeq++;
-      statsToken++;
+      statsEpoch++;
     };
   });
 
   // Lazily load stats for the visible page (and refetch as you paginate/filter).
+  // Untrack `fillStats` so its synchronous `stats` mutation doesn't re-trigger
+  // this effect and cause a cancellation livelock.
   $effect(() => {
     if (loading || selected) return;
-    void fillStats(visible.map((t) => t.name));
+    const names = visible.map((t) => t.name);
+    untrack(() => void fillStats(names));
   });
 
   // Reset to page 1 when the filters change.
@@ -382,10 +397,18 @@
       <input dir="ltr" class="search" bind:value={query} placeholder="Filter topics…" aria-label="Filter topics" />
       <label class="chk"><input type="checkbox" bind:checked={showInternal} /> Show internal</label>
       {#if cleanupOptions.length}
-        <select bind:value={cleanupFilter} title="Cleanup policy">
+        <select bind:value={cleanupFilter} title={partialPolicyCoverage ? `Cleanup policy (${loadedPolicyCount} of ${baseTopics.length} topics loaded so far)` : 'Cleanup policy'}>
           <option value="">Any cleanup policy</option>
           {#each cleanupOptions as p (p)}<option value={p}>{p}</option>{/each}
         </select>
+        {#if partialPolicyCoverage}
+          <span
+            class="policy-cov"
+            title="Cleanup policy is fetched lazily as pages load — filtering only covers topics whose stats have loaded so far"
+          >
+            Policy stats: {loadedPolicyCount}/{baseTopics.length} loaded
+          </span>
+        {/if}
       {/if}
       <span class="spacer"></span>
       <span class="count">{plural(filtered.length, 'topic')}</span>
@@ -626,6 +649,11 @@
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
+  .policy-cov {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    white-space: nowrap;
+  }
   .create {
     display: flex;
     align-items: center;
@@ -699,96 +727,26 @@
     justify-content: flex-end;
     width: 100%;
   }
-  .th-sort:hover {
-    color: var(--text);
-  }
-  .sort-ind {
-    color: var(--accent-text);
-  }
-  table.grid td {
-    padding: 6px 14px;
-    border-bottom: 1px solid var(--border);
-  }
-  table.grid td.num {
-    text-align: end;
-    font-variant-numeric: tabular-nums;
-  }
-  table.grid td.err-cell {
-    color: var(--text-dim);
-    cursor: help;
-  }
-  table.grid td.tname {
-    font-family: var(--font-mono);
-    color: var(--text);
-    word-break: break-all;
-  }
-  table.grid td.tname.internal {
-    color: var(--text-dim);
-  }
-  table.grid tbody tr {
-    cursor: pointer;
-  }
-  table.grid tbody tr:focus-visible {
-    outline: none;
-    box-shadow: inset 0 0 0 2px var(--accent-text);
-  }
-  table.grid tbody tr:hover {
-    background: var(--hover);
-  }
-  .pager {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    justify-content: flex-end;
-    padding: 8px 14px;
-    border-top: 1px solid var(--border);
-    font-size: var(--fs-s);
-  }
-  .muted {
-    color: var(--text-dim);
-  }
-  .pad {
-    padding: 14px;
-  }
+  .th-sort:hover { color: var(--text); }
+  .sort-ind { color: var(--accent-text); }
+  table.grid td { padding: 6px 14px; border-bottom: 1px solid var(--border); }
+  table.grid td.num { text-align: end; font-variant-numeric: tabular-nums; }
+  table.grid td.err-cell { color: var(--text-dim); cursor: help; }
+  table.grid td.tname { font-family: var(--font-mono); color: var(--text); word-break: break-all; }
+  table.grid td.tname.internal { color: var(--text-dim); }
+  table.grid tbody tr { cursor: pointer; }
+  table.grid tbody tr:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--accent-text); }
+  table.grid tbody tr:hover { background: var(--hover); }
+  .pager { display: flex; align-items: center; gap: 10px; justify-content: flex-end; padding: 8px 14px; border-top: 1px solid var(--border); font-size: var(--fs-s); }
+  .muted { color: var(--text-dim); }
+  .pad { padding: 14px; }
 
-  /* Phone (≤640px): the toolbar/create rows wrap so nothing juts off the right
-     edge, and the search input goes full-width. Without this the single flex row
-     (search + checkbox + count + buttons) overflows a ~375–430px viewport. */
   @media (max-width: 640px) {
-    .toolbar,
-    .create {
-      flex-wrap: wrap;
-      gap: 8px;
-    }
-    .search {
-      width: 100%;
-      flex: 1 1 100%;
-      min-width: 0;
-    }
-    .spacer {
-      display: none;
-    }
-    .toolbar select {
-      flex: 1 1 auto;
-      min-width: 0;
-    }
-    .create input,
-    .create label {
-      flex: 1 1 auto;
-      min-width: 0;
-    }
-    /* On short phones the cluster-header chrome + tab strip + wrapped toolbar can
-       starve the table of vertical room, collapsing it to an unusable sliver.
-       Let the topics/detail containers grow past the viewport (the tab-body
-       scrolls on phones) and guarantee the grid a real, scrollable height so rows
-       are always reachable. */
-    .topics,
-    .detail-wrap {
-      height: auto;
-      min-height: 100%;
-    }
-    .grid-wrap {
-      min-height: 220px;
-    }
+    .toolbar, .create { flex-wrap: wrap; gap: 8px; }
+    .search { width: 100%; flex: 1 1 100%; min-width: 0; }
+    .spacer { display: none; }
+    .toolbar select, .create input, .create label { flex: 1 1 auto; min-width: 0; }
+    .topics, .detail-wrap { height: auto; min-height: 100%; }
+    .grid-wrap { min-height: 220px; }
   }
 </style>

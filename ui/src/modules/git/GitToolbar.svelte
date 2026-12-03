@@ -106,16 +106,23 @@
   // Effective resolved push target (respects branch.<name>.pushRemote,
   // remote.pushDefault, triangular fork workflows, etc.) so Push's tooltip &
   // confirmation name the real destination instead of guessing origin/<branch>.
+  // Gated on `(repoId, branch, upstream, remoteCount)` so routine fetches/commits
+  // that bump `refsRev` without changing branch/upstream don't re-fetch `/push-target`.
   let pushTarget = $state.raw<PushTarget | null>(null);
+  let lastPushTargetKey = '';
   $effect(() => {
     const id = repoId;
     const branch = status.branch;
-    void status.upstream;
-    void git.refsRev[id];
+    const upstream = status.upstream ?? '';
+    const remotes = remoteCount;
     if (detached || noRemote || !branch) {
+      lastPushTargetKey = '';
       pushTarget = null;
       return;
     }
+    const key = `${id}\0${branch}\0${upstream}\0${remotes ?? ''}`;
+    if (key === lastPushTargetKey) return;
+    lastPushTargetKey = key;
     let alive = true;
     gitApi
       .pushTarget(id)
@@ -123,7 +130,10 @@
         if (alive && id === repoId && pt.branch === branch) pushTarget = pt;
       })
       .catch(() => {
-        if (alive && id === repoId) pushTarget = null;
+        if (alive && id === repoId) {
+          lastPushTargetKey = '';
+          pushTarget = null;
+        }
       });
     return () => { alive = false; };
   });

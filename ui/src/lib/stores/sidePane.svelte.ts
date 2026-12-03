@@ -88,6 +88,8 @@ class SidePaneStore {
   private frame: HTMLIFrameElement | null = null;
   private focusOnReady = false;
   private readyTimer: ReturnType<typeof setTimeout> | null = null;
+  private leavePending = false;
+  private leaveReqSeq = 0;
 
   constructor() {
     if (isEmbedded || isPopout || typeof window === 'undefined') return;
@@ -191,19 +193,118 @@ class SidePaneStore {
     this.open(r);
   }
 
+  /** Ask the side pane's own router leave-guards (native child webview or
+   *  same-origin iframe) with no destination (`to: null`) before destroying it
+   *  so same-module guards never bypass disposal and unsaved edits are never
+   *  silently discarded. */
+  private async allowGuestLeave(): Promise<boolean> {
+    if (this.retained) {
+      return this.allowNativeGuestLeave();
+    }
+    try {
+      const win = this.frame?.contentWindow as
+        | (Window & { __ottoCanLeave?: (to?: string | null) => boolean | Promise<boolean> })
+        | null
+        | undefined;
+      if (typeof win?.__ottoCanLeave === 'function') {
+        return Boolean(await win.__ottoCanLeave(null));
+      }
+    } catch {
+      /* cross-origin / frame torn down */
+    }
+    return true;
+  }
+
+  private async allowNativeGuestLeave(): Promise<boolean> {
+    const child = this.nativeState?.child;
+    if (!child || this.status !== 'ready') return true;
+    const id = `leave-${++this.leaveReqSeq}-${Date.now()}`;
+    try {
+      const [{ getCurrentWebview }, { emitTo }] = await Promise.all([
+        import('@tauri-apps/api/webview'),
+        import('@tauri-apps/api/event'),
+      ]);
+      const view = getCurrentWebview();
+      return await new Promise<boolean>((resolve) => {
+        let settled = false;
+        let unlistenAck: (() => void) | undefined;
+        let unlistenRes: (() => void) | undefined;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const finish = (allowed: boolean): void => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) clearTimeout(timer);
+          unlistenAck?.();
+          unlistenRes?.();
+          resolve(allowed);
+        };
+        void Promise.all([
+          view.listen<{ id?: string; child?: string }>('otto://pane-can-leave-ack', (e) => {
+            if (e.payload?.id === id && (!e.payload.child || e.payload.child === child)) {
+              if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+              }
+            }
+          }),
+          view.listen<{ id?: string; child?: string; allowed?: boolean }>('otto://pane-can-leave-res', (e) => {
+            if (e.payload?.id === id && (!e.payload.child || e.payload.child === child)) {
+              finish(Boolean(e.payload.allowed));
+            }
+          }),
+        ]).then(async ([offAck, offRes]) => {
+          if (settled) {
+            offAck();
+            offRes();
+            return;
+          }
+          unlistenAck = offAck;
+          unlistenRes = offRes;
+          timer = setTimeout(() => finish(true), 2000);
+          try {
+            await emitTo({ kind: 'Webview', label: child }, 'otto://pane-can-leave-req', {
+              id,
+              to: null,
+            });
+          } catch {
+            finish(true);
+          }
+        }).catch(() => finish(true));
+      });
+    } catch {
+      return true;
+    }
+  }
+
   /** Close the pane; the main pane keeps everything. The next pane opens on
    *  the trailing side again (the split ratio is kept). */
   close(): void {
-    if (this.route === null || this.nativeBusy) return;
+    if (this.route === null || this.nativeBusy || this.leavePending) return;
     if (this.detached) { this.returnToSplit(); return; }
-    if (this.retained && this.nativeState) {
-      this.nativeBusy = true;
-      void nativePane.close().then(() => this.clearPane()).catch(() => {
-        toasts.error('Couldn’t close the side pane', 'Try again. Your pane is still open.');
-      }).finally(() => { this.nativeBusy = false; });
-      return;
+    void this.closeGuarded();
+  }
+
+  private async closeGuarded(): Promise<void> {
+    this.leavePending = true;
+    try {
+      if (!(await this.allowGuestLeave())) return;
+      if (this.route === null || this.detached) return;
+      if (this.retained && this.nativeState) {
+        this.nativeBusy = true;
+        try {
+          await nativePane.close();
+          this.clearPane();
+        } catch {
+          toasts.error('Couldn’t close the side pane', 'Try again. Your pane is still open.');
+        } finally {
+          this.nativeBusy = false;
+        }
+        return;
+      }
+      this.clearPane();
+    } finally {
+      this.leavePending = false;
     }
-    this.clearPane();
   }
 
   private clearPane(): void {
@@ -224,17 +325,42 @@ class SidePaneStore {
     this.persist();
   }
 
-  /** Open the pane's page in the main pane and close the pane. */
+  /** Open the pane's page in the main pane and close the pane. Both the side
+   *  pane's and the main pane's leave-guards must agree BEFORE destroying the
+   *  side pane so a declined navigation never discards a guarded draft. */
   promote(): void {
-    if (this.detached || this.nativeBusy) return;
+    if (this.detached || this.nativeBusy || this.leavePending) return;
     const r = this.route;
     if (r === null) return;
-    if (this.retained && this.nativeState) {
-      this.nativeBusy = true;
-      void nativePane.close().then(() => { this.clearPane(); router.go(r); }).catch(() => {
-        toasts.error('Couldn’t move the page', 'Try again. Your pane is still open.');
-      }).finally(() => { this.nativeBusy = false; });
-    } else { this.clearPane(); router.go(r); }
+    void this.promoteGuarded(r);
+  }
+
+  private async promoteGuarded(r: string): Promise<void> {
+    this.leavePending = true;
+    try {
+      // Guest is about to be destroyed: ask with no destination (to: null) so
+      // same-module guards never approve disposal; main pane navigates to `r`.
+      if (!(await this.allowGuestLeave())) return;
+      if (!(await router.canLeave(r))) return;
+      if (this.route !== r || this.detached) return;
+      if (this.retained && this.nativeState) {
+        this.nativeBusy = true;
+        try {
+          await nativePane.close();
+          this.clearPane();
+          router.goApproved(r);
+        } catch {
+          toasts.error('Couldn’t move the page', 'Try again. Your pane is still open.');
+        } finally {
+          this.nativeBusy = false;
+        }
+      } else {
+        this.clearPane();
+        router.goApproved(r);
+      }
+    } finally {
+      this.leavePending = false;
+    }
   }
 
   /** Move the divider: `leading` is the leading pane's fraction. `commit`

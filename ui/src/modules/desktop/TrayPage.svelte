@@ -73,7 +73,7 @@
     id: string;
     title: string;
     detail: string;
-    icon: 'shield' | 'terminal' | 'warning';
+    icon: 'shield' | 'terminal' | 'threads' | 'warning';
     route: string;
   }
 
@@ -106,12 +106,17 @@
   const loaded = $derived(workspaces !== null && working !== null && approvals !== null && notices !== null);
   const loadError = $derived(Object.values(errors)[0] ?? null);
 
-  function sessionIdOf(n: Notice): string | null {
-    if (n.action?.type === 'open_session') return n.action.session_id;
-    // A thread's waiting notice opens its route, `threads/<id>`.
-    if (n.action?.type === 'open_route' && n.action.route.startsWith('threads/')) return n.action.route.split('/')[1] || null;
+  /** Preserve the notification's actual route (`threads/<id>`, workflow run,
+   *  etc.) instead of rewriting every waiting thread ID to `agents/<id>`. */
+  function noticeRouteOf(n: Notice): string | undefined {
+    if (n.action?.type === 'open_route' && n.action.route) return n.action.route;
+    if (n.action?.type === 'open_session' && n.action.session_id) return `agents/${n.action.session_id}`;
     const key = n.source_key ?? '';
-    return key.startsWith('session:') ? (key.split(':')[1] ?? null) : null;
+    if (key.startsWith('session:')) {
+      const sid = key.split(':')[1];
+      if (sid) return `agents/${sid}`;
+    }
+    return undefined;
   }
 
   function isToday(iso: string): boolean {
@@ -165,23 +170,23 @@
         route: 'mcp/activity',
       })),
       ...waiting.map((n) => {
-        const sid = sessionIdOf(n);
+        const route = noticeRouteOf(n) ?? 'agents';
         return {
           id: `notice:${n.id}`,
           title: n.title,
           detail: 'Waiting for your input',
-          icon: 'terminal' as const,
-          route: sid ? `agents/${sid}` : 'agents',
+          icon: route.startsWith('threads/') ? ('threads' as const) : ('terminal' as const),
+          route,
         };
       }),
       ...alerts.map((n) => {
-        const sid = sessionIdOf(n);
+        const route = noticeRouteOf(n) ?? 'settings/notifications';
         return {
           id: `notice:${n.id}`,
           title: n.title,
           detail: n.body,
           icon: 'warning' as const,
-          route: sid ? `agents/${sid}` : 'settings/notifications',
+          route,
         };
       }),
     ];
@@ -403,8 +408,8 @@
       <section aria-labelledby="tray-today">
         <h2 id="tray-today">Today</h2>
         {#each today as n (n.id)}
-          {@const sid = sessionIdOf(n)}
-          <button class="tray-row" onclick={() => open(sid ? `agents/${sid}` : undefined)} title={n.title}>
+          {@const route = noticeRouteOf(n)}
+          <button class="tray-row" onclick={() => open(route)} title={n.title}>
             <span class="row-icon"><Icon name="bell" size={13} /></span>
             <span class="row-text">
               <span class="row-title">{n.title}</span>

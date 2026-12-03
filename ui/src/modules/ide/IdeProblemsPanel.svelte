@@ -23,7 +23,13 @@
   import { ideAgent } from './store/ideAgentController.svelte';
   import { pushIdeNavLocation } from './editor/ideEditorStoreBridge.svelte';
 
-  const allProblems = $derived([...ide.problems, ...projectSecurity.problems]);
+  const allProblems = $derived(
+    projectSecurity.problems.length === 0
+      ? ide.problems
+      : ide.problems.length === 0
+        ? projectSecurity.problems
+        : [...ide.problems, ...projectSecurity.problems],
+  );
   const GROUP_ITEM_CAP = 100;
   type SeverityFilter = 'all' | 'error' | 'warning' | 'info';
 
@@ -471,7 +477,7 @@
                   <span class="prob-msg" dir="auto">{d.message}</span>
                   {#if d.source || d.code}
                     <span class="prob-meta mono dim" dir="ltr">
-                      {[d.source, d.code].filter(Boolean).join(' · ')}
+                      {d.source && d.code ? `${d.source} · ${d.code}` : (d.source || d.code)}
                     </span>
                   {/if}
                   <span class="prob-loc mono dim" dir="ltr">

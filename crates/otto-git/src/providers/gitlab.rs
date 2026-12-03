@@ -184,11 +184,12 @@ impl Gitlab {
         type Cache = Mutex<std::collections::HashMap<(String, String), (Instant, u64)>>;
         static CACHE: OnceLock<Cache> = OnceLock::new();
         const TTL: Duration = Duration::from_secs(600);
+        const MAX_ENTRIES: usize = 512;
         let key = (self.base.clone(), username.to_string());
         if let Some((at, id)) = CACHE
             .get_or_init(Default::default)
             .lock()
-            .expect("gitlab user cache poisoned")
+            .unwrap_or_else(|p| p.into_inner())
             .get(&key)
         {
             if at.elapsed() < TTL {
@@ -205,11 +206,23 @@ impl Gitlab {
             .map(|u| vu64(u, &["id"]))
             .filter(|id| *id > 0);
         if let Some(id) = id {
-            CACHE
+            let mut map = CACHE
                 .get_or_init(Default::default)
                 .lock()
-                .expect("gitlab user cache poisoned")
-                .insert(key, (Instant::now(), id));
+                .unwrap_or_else(|p| p.into_inner());
+            if map.len() >= MAX_ENTRIES && !map.contains_key(&key) {
+                map.retain(|_, (at, _)| at.elapsed() < TTL);
+                if map.len() >= MAX_ENTRIES {
+                    if let Some(oldest) = map
+                        .iter()
+                        .min_by_key(|(_, (at, _))| *at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&oldest);
+                    }
+                }
+            }
+            map.insert(key, (Instant::now(), id));
         }
         Ok(id)
     }
@@ -812,13 +825,20 @@ impl super::GitProvider for Gitlab {
     }
 
     async fn create_pr(&self, r: &RemoteRef, req: &CreatePrReq) -> Result<PrSummary> {
-        // GitLab takes reviewers as ids on the create call — resolve each
-        // username first (cached); names that don't resolve become warnings on
-        // the response, they never block the MR.
-        let mut reviewer_ids: Vec<u64> = Vec::new();
+        // GitLab takes reviewers as ids on the create call — resolve all
+        // usernames concurrently (cached); names that don't resolve become
+        // warnings on the response, they never block the MR.
+        let names = req.reviewers.as_deref().unwrap_or_default();
+        let resolved = futures_util::future::join_all(
+            names
+                .iter()
+                .map(|name| async move { (name, self.resolve_user_id(name).await) }),
+        )
+        .await;
+        let mut reviewer_ids: Vec<u64> = Vec::with_capacity(names.len());
         let mut warnings: Vec<String> = Vec::new();
-        for name in req.reviewers.as_deref().unwrap_or_default() {
-            match self.resolve_user_id(name).await {
+        for (name, res) in resolved {
+            match res {
                 Ok(Some(id)) => reviewer_ids.push(id),
                 Ok(None) => {
                     warnings.push(format!("could not request reviewer {name}: no such user"))

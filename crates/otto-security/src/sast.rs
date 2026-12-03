@@ -90,21 +90,32 @@ pub(crate) async fn refresh_rules(
         return Ok(current.expect("cached rules"));
     }
     let fetch = async {
+        // Fetch primary + all secondary rule packs concurrently while preserving pack order.
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, &url) in SECONDARY_REGISTRIES.iter().enumerate() {
+            let client = client.clone();
+            join_set.spawn(async move { (idx, url, fetch_pack(&client, url).await) });
+        }
         let primary = fetch_pack(client, REGISTRY).await?;
-        let mut packs = Vec::with_capacity(1 + SECONDARY_REGISTRIES.len());
-        packs.push(primary);
-        for &url in SECONDARY_REGISTRIES {
-            match fetch_pack(client, url).await {
-                Ok(bytes) => packs.push(bytes),
-                Err(error) => {
-                    tracing::warn!(
-                        url,
-                        %error,
-                        "secondary security rule pack unavailable; continuing with primary pack"
-                    );
+        let mut secondary_slots: Vec<Option<Vec<u8>>> =
+            (0..SECONDARY_REGISTRIES.len()).map(|_| None).collect();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((idx, url, res)) = joined {
+                match res {
+                    Ok(bytes) => secondary_slots[idx] = Some(bytes),
+                    Err(error) => {
+                        tracing::warn!(
+                            url,
+                            %error,
+                            "secondary security rule pack unavailable; continuing with primary pack"
+                        );
+                    }
                 }
             }
         }
+        let mut packs = Vec::with_capacity(1 + SECONDARY_REGISTRIES.len());
+        packs.push(primary);
+        packs.extend(secondary_slots.into_iter().flatten());
         tokio::task::spawn_blocking(move || compile_rules_multi(&packs))
             .await
             .map_err(|_| Error::Internal("security rules worker stopped".into()))?

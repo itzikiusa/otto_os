@@ -261,6 +261,20 @@ fn stat_stamp(path: &Path) -> Option<(u128, u64, bool)> {
     Some((mtime_nanos, meta.len(), safe_to_cache))
 }
 
+const EXTRA_PRUNED_BUILD_DIRS: &[&str] = &[
+    "vendor",
+    "dist",
+    "build",
+    ".svelte-kit",
+    ".next",
+    "__pycache__",
+    "venv",
+    ".m2",
+    "coverage",
+    ".turbo",
+    ".cache",
+];
+
 fn collect(root: &Path, excludes: GlobSet, cancel: &CancellationToken) -> Option<Snapshot> {
     #[cfg(target_os = "macos")]
     let _background = crate::download::BackgroundThread::enter();
@@ -273,43 +287,77 @@ fn collect(root: &Path, excludes: GlobSet, cancel: &CancellationToken) -> Option
             let Ok(path) = entry.path().strip_prefix(&root) else {
                 return false;
             };
-            path.as_os_str().is_empty()
-                || (!BASE_EXCLUDED_DIRS
+            if path.as_os_str().is_empty() {
+                return true;
+            }
+            if BASE_EXCLUDED_DIRS
+                .iter()
+                .any(|name| entry.file_name() == *name)
+            {
+                return false;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_dir())
+                && EXTRA_PRUNED_BUILD_DIRS
                     .iter()
                     .any(|name| entry.file_name() == *name)
-                    && !excludes.is_match(path))
+            {
+                return false;
+            }
+            !excludes.is_match(path)
         }
     });
     const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
     let mut total = 0u64;
     let mut files = BTreeMap::new();
     let mut links = Vec::new();
-    let mut to_hash: Vec<PendingHashItem> = Vec::new();
+    struct WalkedRegular {
+        relative: String,
+        abs: PathBuf,
+        stamp: Option<(u128, u64, bool)>,
+    }
+    let mut walked_regular: Vec<WalkedRegular> = Vec::new();
 
+    // Perform the filesystem walk and `symlink_metadata` OUTSIDE the global cache mutex
+    // so concurrent scans never stall waiting on another project's directory walk.
+    for entry in walk.build() {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            continue;
+        }
+        if walked_regular.len() + links.len() >= 100_000 {
+            return None;
+        }
+        let relative = entry.path().strip_prefix(root).ok()?.to_str()?;
+        if kind.is_symlink() {
+            links.push((relative.to_owned(), entry.path().to_owned()));
+            continue;
+        }
+        if !kind.is_file() {
+            return None;
+        }
+        let abs = entry.path().to_path_buf();
+        let stamp = stat_stamp(&abs);
+        walked_regular.push(WalkedRegular {
+            relative: relative.to_owned(),
+            abs,
+            stamp,
+        });
+    }
+
+    let mut to_hash: Vec<PendingHashItem> = Vec::new();
     {
         let cache = stat_hash_cache().lock().unwrap_or_else(|e| e.into_inner());
-        for entry in walk.build() {
-            if cancel.is_cancelled() {
-                return None;
-            }
-            let entry = entry.ok()?;
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                continue;
-            }
-            if files.len() + to_hash.len() + links.len() >= 100_000 {
-                return None;
-            }
-            let relative = entry.path().strip_prefix(root).ok()?.to_str()?;
-            if kind.is_symlink() {
-                links.push((relative.to_owned(), entry.path().to_owned()));
-                continue;
-            }
-            if !kind.is_file() {
-                return None;
-            }
-            let abs = entry.path().to_path_buf();
-            if let Some((mtime, len, safe)) = stat_stamp(&abs) {
+        for WalkedRegular {
+            relative,
+            abs,
+            stamp,
+        } in walked_regular
+        {
+            if let Some((mtime, len, safe)) = stamp {
                 if safe {
                     if let Some((c_mtime, c_len, c_hash)) = cache.get(&abs) {
                         if *c_mtime == mtime && *c_len == len {
@@ -317,15 +365,15 @@ fn collect(root: &Path, excludes: GlobSet, cancel: &CancellationToken) -> Option
                             if total > MAX_TOTAL_BYTES {
                                 return None;
                             }
-                            files.insert(relative.to_owned(), c_hash.clone());
+                            files.insert(relative, c_hash.clone());
                             continue;
                         }
                     }
-                    to_hash.push((relative.to_owned(), abs, Some((mtime, len))));
+                    to_hash.push((relative, abs, Some((mtime, len))));
                     continue;
                 }
             }
-            to_hash.push((relative.to_owned(), abs, None));
+            to_hash.push((relative, abs, None));
         }
     }
 

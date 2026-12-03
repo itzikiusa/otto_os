@@ -27,6 +27,7 @@ const MAX_NDJSON_LINE_BYTES: usize = 256 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 const MAX_IDLE_PER_SOCKET: usize = 8;
+const MAX_IDLE_GLOBAL: usize = 32;
 const IDLE_CONN_TTL: Duration = Duration::from_secs(60);
 
 struct PooledConn {
@@ -37,6 +38,40 @@ struct PooledConn {
 static UNIX_POOL: LazyLock<StdMutex<HashMap<PathBuf, Vec<PooledConn>>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
+/// Drop expired or closed idle connections across ALL socket paths and remove
+/// empty buckets so inactive paths never retain stale sockets indefinitely.
+fn sweep_pool(map: &mut HashMap<PathBuf, Vec<PooledConn>>) {
+    map.retain(|_, list| {
+        list.retain(|e| e.idle_since.elapsed() < IDLE_CONN_TTL && !e.sender.is_closed());
+        !list.is_empty()
+    });
+}
+
+fn total_idle(map: &HashMap<PathBuf, Vec<PooledConn>>) -> usize {
+    map.values().map(Vec::len).sum()
+}
+
+/// Evict the single oldest idle connection across all socket paths.
+fn evict_oldest_idle(map: &mut HashMap<PathBuf, Vec<PooledConn>>) {
+    let oldest = map
+        .iter()
+        .filter_map(|(path, list)| {
+            list.iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.idle_since)
+                .map(|(idx, e)| (path.clone(), idx, e.idle_since))
+        })
+        .min_by_key(|(_, _, ts)| *ts);
+    if let Some((path, idx, _)) = oldest {
+        if let Some(list) = map.get_mut(&path) {
+            list.swap_remove(idx);
+            if list.is_empty() {
+                map.remove(&path);
+            }
+        }
+    }
+}
+
 /// Evict any idle keep-alive Unix socket connections cached for `socket_path`.
 pub(crate) fn evict_socket_pool(socket_path: &Path) {
     let mut map = UNIX_POOL.lock().unwrap_or_else(|p| p.into_inner());
@@ -45,6 +80,7 @@ pub(crate) fn evict_socket_pool(socket_path: &Path) {
 
 fn checkout_pooled(socket_path: &Path) -> Option<http1::SendRequest<Full<Bytes>>> {
     let mut map = UNIX_POOL.lock().unwrap_or_else(|p| p.into_inner());
+    sweep_pool(&mut map);
     let mut found = None;
     let remove = if let Some(list) = map.get_mut(socket_path) {
         while let Some(entry) = list.pop() {
@@ -63,19 +99,46 @@ fn checkout_pooled(socket_path: &Path) -> Option<http1::SendRequest<Full<Bytes>>
     found
 }
 
+fn checkin_pooled_capped(
+    map: &mut HashMap<PathBuf, Vec<PooledConn>>,
+    socket_path: &Path,
+    sender: http1::SendRequest<Full<Bytes>>,
+    max_per_socket: usize,
+    max_global: usize,
+) {
+    if sender.is_closed() || max_per_socket == 0 || max_global == 0 {
+        return;
+    }
+    sweep_pool(map);
+    if map
+        .get(socket_path)
+        .is_some_and(|list| list.len() >= max_per_socket)
+    {
+        return;
+    }
+    while total_idle(map) >= max_global {
+        evict_oldest_idle(map);
+    }
+    map.entry(socket_path.to_path_buf())
+        .or_default()
+        .push(PooledConn {
+            sender,
+            idle_since: Instant::now(),
+        });
+}
+
 fn checkin_pooled(socket_path: &Path, sender: http1::SendRequest<Full<Bytes>>) {
     if sender.is_closed() {
         return;
     }
     let mut map = UNIX_POOL.lock().unwrap_or_else(|p| p.into_inner());
-    let list = map.entry(socket_path.to_path_buf()).or_default();
-    list.retain(|e| e.idle_since.elapsed() < IDLE_CONN_TTL && !e.sender.is_closed());
-    if list.len() < MAX_IDLE_PER_SOCKET {
-        list.push(PooledConn {
-            sender,
-            idle_since: Instant::now(),
-        });
-    }
+    checkin_pooled_capped(
+        &mut map,
+        socket_path,
+        sender,
+        MAX_IDLE_PER_SOCKET,
+        MAX_IDLE_GLOBAL,
+    );
 }
 
 async fn connect_unix(socket_path: &Path) -> Result<http1::SendRequest<Full<Bytes>>> {
@@ -219,8 +282,15 @@ impl DockerClient {
             .await?;
         let close_after = wants_close(&resp);
         let status = resp.status().as_u16();
+        let content_len = resp
+            .headers()
+            .get(hyper::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|n| n.min(max_body))
+            .unwrap_or(0);
         let mut incoming = resp.into_body();
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(content_len);
         let mut truncated = false;
         while let Some(frame) = incoming.frame().await {
             let frame =
@@ -401,4 +471,63 @@ pub fn encode_query_component(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    async fn live_sender() -> (http1::SendRequest<Full<Bytes>>, tokio::net::UnixStream) {
+        let (a, b) = tokio::net::UnixStream::pair().unwrap();
+        let (sender, conn) = http1::handshake(TokioIo::new(a)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        (sender, b)
+    }
+
+    #[tokio::test]
+    async fn pool_enforces_global_cap_and_sweeps_expired_across_paths() {
+        let mut map: HashMap<PathBuf, Vec<PooledConn>> = HashMap::new();
+        let mut peers = Vec::new();
+
+        // Seed an expired entry on an inactive path.
+        let (s_old, p_old) = live_sender().await;
+        peers.push(p_old);
+        map.insert(
+            PathBuf::from("/tmp/inactive.sock"),
+            vec![PooledConn {
+                sender: s_old,
+                idle_since: Instant::now() - IDLE_CONN_TTL - Duration::from_secs(1),
+            }],
+        );
+
+        // Checking in on another path sweeps the expired inactive path too.
+        let (s1, p1) = live_sender().await;
+        peers.push(p1);
+        checkin_pooled_capped(&mut map, Path::new("/tmp/a.sock"), s1, 4, 2);
+        assert!(
+            !map.contains_key(Path::new("/tmp/inactive.sock")),
+            "expired sockets on other paths must be swept"
+        );
+        assert_eq!(total_idle(&map), 1);
+
+        // Fill up to global cap (2) across distinct socket paths.
+        map.get_mut(Path::new("/tmp/a.sock")).unwrap()[0].idle_since =
+            Instant::now() - Duration::from_secs(10);
+        let (s2, p2) = live_sender().await;
+        peers.push(p2);
+        checkin_pooled_capped(&mut map, Path::new("/tmp/b.sock"), s2, 4, 2);
+        assert_eq!(total_idle(&map), 2);
+
+        // Adding a 3rd connection evicts the globally oldest entry (/tmp/a.sock).
+        let (s3, p3) = live_sender().await;
+        peers.push(p3);
+        checkin_pooled_capped(&mut map, Path::new("/tmp/c.sock"), s3, 4, 2);
+        assert_eq!(total_idle(&map), 2);
+        assert!(!map.contains_key(Path::new("/tmp/a.sock")));
+        assert!(map.contains_key(Path::new("/tmp/b.sock")));
+        assert!(map.contains_key(Path::new("/tmp/c.sock")));
+        drop(peers);
+    }
 }

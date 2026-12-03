@@ -14,7 +14,6 @@
   import PathField from '../../lib/components/PathField.svelte';
   import { router } from '../../lib/router.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { guardUnsaved } from '../../lib/leaveGuard';
   import Icon from '../../lib/components/Icon.svelte';
   import { registry } from '../../lib/commands.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -25,6 +24,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
+  import { limits } from '../../lib/stores/usageLimits.svelte';
   import { usage } from '../../lib/api/usage.svelte';
   import { budgetBus } from '../../lib/events.svelte';
   import UsageHealthBanner from './UsageHealthBanner.svelte';
@@ -45,14 +45,93 @@
   const ottoUsage = () => (ottoUsageChunk ??= import('./OttoUsage.svelte'));
   let ottoLoad = $state(0);
   let reportLoad = $state(0);
+  function isDiagnosticsRoute(to: string): boolean {
+    const clean = to.split('?')[0].replace(/\/+$/, '');
+    return clean === 'usage/otto' || clean.startsWith('usage/otto/');
+  }
   async function selectView(next: UsageSubView): Promise<void> {
     if (next === view) return;
-    if (usageUi.telemetryDirty && !await confirmer.ask('You have unsaved telemetry settings. Leaving now discards them.', { title: 'Discard unsaved changes?', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true })) return;
+    if (router.module === 'usage') {
+      const target = next === 'overview' ? 'usage' : `usage/${next}`;
+      const targetHash = `#/${target}`;
+      if (typeof window !== 'undefined' && window.location.hash !== targetHash) {
+        const ok = await router.goChecked(target);
+        if (ok) usageUi.view = next;
+        return;
+      }
+    }
+    if (
+      usageUi.telemetryDirty &&
+      !(await confirmer.ask('You have unsaved changes to your telemetry settings. Leaving now discards them.', {
+        title: 'Discard unsaved changes?',
+        confirmLabel: 'Discard',
+        cancelLabel: 'Keep editing',
+        danger: true,
+      }))
+    ) {
+      return;
+    }
     if (usageUi.telemetryDirty) usageUi.discardTelemetry();
     usageUi.view = next;
-    if (router.module === 'usage') router.go(next === 'overview' ? 'usage' : `usage/${next}`);
   }
-  $effect(() => guardUnsaved(() => usageUi.telemetryDirty, { what: 'your telemetry settings', allow: (to) => to === 'usage' || to.startsWith('usage/') }));
+  // Guard every router transition out of Diagnostics (browser Back, deep links,
+  // sidebar clicks, workspace switches) — not just tab buttons.
+  $effect(() =>
+    router.guard(async (to) => {
+      if (!usageUi.telemetryDirty) return true;
+      if (isDiagnosticsRoute(to)) return true;
+      const ok = await confirmer.ask('You have unsaved changes to your telemetry settings. Leaving now discards them.', {
+        title: 'Discard unsaved changes?',
+        confirmLabel: 'Discard',
+        cancelLabel: 'Keep editing',
+        danger: true,
+      });
+      if (ok) usageUi.discardTelemetry();
+      return ok;
+    }),
+  );
+
+  // Track the settled (days, ottoOnly) scope of the currently loaded summary so
+  // switching scopes never mislabels or exports stale totals.
+  type SettledScope = { days: number; ottoOnly: boolean };
+  let settledScope = $state<SettledScope | null>(null);
+  let lastSummaryRef: unknown = null;
+  $effect(() => {
+    const current = usage.summary;
+    if (!current) {
+      settledScope = null;
+      lastSummaryRef = null;
+      return;
+    }
+    if (current !== lastSummaryRef) {
+      lastSummaryRef = current;
+      settledScope = { days: current.days, ottoOnly: admin ? usage.ottoOnly : true };
+    }
+  });
+  function formatScope(days: number, ottoOnly: boolean, isAdmin: boolean): string {
+    return isAdmin ? `${ottoOnly ? 'Otto' : 'All'} · ${days}d` : `${days}d`;
+  }
+  const settledScopeLabel = $derived(
+    settledScope
+      ? formatScope(settledScope.days, settledScope.ottoOnly, admin)
+      : usage.summary
+        ? formatScope(usage.summary.days, admin ? usage.ottoOnly : true, admin)
+        : '',
+  );
+  const requestedScopeLabel = $derived(formatScope(usage.days, admin ? usage.ottoOnly : true, admin));
+  const scopeMismatch = $derived(
+    Boolean(
+      usage.summary &&
+        settledScope &&
+        (settledScope.days !== usage.days || (admin && settledScope.ottoOnly !== usage.ottoOnly)),
+    ),
+  );
+  const exportDisabled = $derived(!usage.summary || (scopeMismatch && usage.loading));
+
+  function refreshUsage(): void {
+    void usage.loadAll();
+    if (view === 'overview') limits.refresh();
+  }
 
   const WINDOWS = [
     { days: 7, label: '7d' },
@@ -84,16 +163,26 @@
   /** The one Export: a CSV of what "Where it went" shows. */
   function exportShown(): void {
     const file = overview?.exportShown();
-    if (file) toasts.success('Exported as CSV', file);
+    if (file) toasts.success(settledScopeLabel ? `Exported ${settledScopeLabel} as CSV` : 'Exported as CSV', file);
     else toasts.info('Nothing to export in this view yet');
   }
   function exportSummary(): void {
+    const days = (typeof settledScope !== 'undefined' ? settledScope?.days : undefined) ?? usage.summary?.days ?? usage.days;
+    const scopeLabel = typeof settledScopeLabel !== 'undefined' ? settledScopeLabel : '';
     usage.exportSummaryJson();
-    toasts.success('Exported the usage summary as JSON', `otto-usage-summary-${usage.summary?.days ?? usage.days}d.json`);
+    toasts.success(
+      scopeLabel ? `Exported ${scopeLabel} usage summary as JSON` : 'Exported the usage summary as JSON',
+      `otto-usage-summary-${days}d.json`,
+    );
   }
   function exportDaily(): void {
+    const days = (typeof settledScope !== 'undefined' ? settledScope?.days : undefined) ?? usage.summary?.days ?? usage.days;
+    const scopeLabel = typeof settledScopeLabel !== 'undefined' ? settledScopeLabel : '';
     usage.exportDailyCsv();
-    toasts.success('Exported daily totals as CSV', `otto-usage-daily-${usage.summary?.days ?? usage.days}d.csv`);
+    toasts.success(
+      scopeLabel ? `Exported ${scopeLabel} daily totals as CSV` : 'Exported daily totals as CSV',
+      `otto-usage-daily-${days}d.csv`,
+    );
   }
 
   // ⋯: everything that is not the first screen, still one visible click away.
@@ -101,8 +190,18 @@
     { label: 'Report…', icon: 'list', action: () => void selectView('report') },
     ...(admin ? [{ label: 'Diagnostics', icon: 'gauge', action: () => void selectView('otto') }] : []),
     { separator: true },
-    { label: 'Export daily totals (CSV)', icon: 'download', disabled: !usage.summary, action: exportDaily },
-    { label: 'Export everything (JSON)', icon: 'download', disabled: !usage.summary, action: exportSummary },
+    {
+      label: scopeMismatch && settledScopeLabel ? `Export daily totals (${settledScopeLabel}, CSV)` : 'Export daily totals (CSV)',
+      icon: 'download',
+      disabled: exportDisabled,
+      action: exportDaily,
+    },
+    {
+      label: scopeMismatch && settledScopeLabel ? `Export everything (${settledScopeLabel}, JSON)` : 'Export everything (JSON)',
+      icon: 'download',
+      disabled: exportDisabled,
+      action: exportSummary,
+    },
     { separator: true },
     { label: 'Refresh every minute', checked: usage.autoRefresh, action: () => usage.setAutoRefresh(!usage.autoRefresh) },
     ...(admin ? [{ label: 'Budgets…', icon: 'edit', disabled: !usage.budgets, action: () => (usageUi.budgetsOpen = true) }, { label: 'Storage and retention…', icon: 'gear', disabled: !usage.status, action: () => (usageUi.configOpen = true) }] : []),
@@ -111,7 +210,7 @@
   // ⌘K verbs while Usage is open.
   $effect(() =>
     registry.register('usage', [
-      { id: 'usage.refresh', title: 'Refresh usage', group: 'Usage', keywords: 'reload tokens cost', run: () => void usage.loadAll() },
+      { id: 'usage.refresh', title: 'Refresh usage', group: 'Usage', keywords: 'reload tokens cost', run: refreshUsage },
       { id: 'usage.view-overview', title: 'Show usage overview', group: 'Usage', keywords: 'dashboard charts', run: () => void selectView('overview') },
       { id: 'usage.view-report', title: 'Show usage report tables', group: 'Usage', keywords: 'ccusage daily monthly table', run: () => void selectView('report') },
       ...WINDOWS.map((w) => ({ id: `usage.window-${w.days}`, title: `Show the last ${w.days} days`, group: 'Usage', keywords: `usage window range ${w.label}`, run: () => usage.setDays(w.days) })),
@@ -145,11 +244,11 @@
   <PageHeader {title} {crumbs} subtitle={view === 'overview' ? (admin ? 'What is left on your plans and what it cost' : 'What your sessions used and cost') : undefined} more={view === 'otto' ? undefined : moreItems}>
     {#snippet actions()}
       {#if usage.status?.available && view !== 'otto'}
-        <button class="icon-btn" onclick={() => usage.loadAll()} disabled={usage.loading} title={usage.loading ? 'Refreshing…' : 'Refresh'} aria-label="Refresh" data-icon="refresh" data-label="Refresh">
+        <button class="icon-btn" onclick={refreshUsage} disabled={usage.loading} title={usage.loading ? 'Refreshing…' : 'Refresh'} aria-label="Refresh" data-icon="refresh" data-label="Refresh">
           <Icon name="refresh" size={14} />
         </button>
         {#if view === 'overview'}
-          <button class="btn small" disabled={!usage.summary} onclick={exportShown} title="Save what “Where it went” shows as CSV" data-icon="download" data-label="Export" data-testid="usage-export" data-keep>
+          <button class="btn small" disabled={exportDisabled} onclick={exportShown} title={settledScopeLabel ? `Save what “Where it went” shows (${settledScopeLabel}) as CSV` : 'Save what “Where it went” shows as CSV'} data-icon="download" data-label="Export" data-testid="usage-export" data-keep>
             <Icon name="download" size={12} /> Export
           </button>
         {/if}
@@ -183,6 +282,17 @@
         </div>
         {#if usage.autoRefresh}
           <button class="chip-live" onclick={() => usage.setAutoRefresh(false)} title="Refreshing every minute — click to stop"><Icon name="clock" size={12} /> Live</button>
+        {/if}
+        {#if scopeMismatch}
+          {@const scopeStatus = usage.loading
+            ? `Loading ${requestedScopeLabel}… showing ${settledScopeLabel}`
+            : usage.summaryError
+              ? `Showing ${settledScopeLabel} (${requestedScopeLabel} failed)`
+              : `Showing ${settledScopeLabel}`}
+          <span class="scope-note" class:scope-stale={Boolean(usage.summaryError)} use:announceShown={scopeStatus} data-testid="usage-scope-status">
+            <Icon name={usage.summaryError ? 'warning' : 'clock'} size={12} />
+            {scopeStatus}
+          </span>
         {/if}
         {#if usage.summary?.scope === 'own'}<span class="scope-note"><Icon name="info" size={12} /> Your sessions only</span>{/if}
       </div>
@@ -295,6 +405,9 @@
     gap: var(--sp-3);
     font-size: var(--fs-s);
     color: var(--text-dim);
+  }
+  .scope-note.scope-stale {
+    color: var(--warning);
   }
   @media (pointer: coarse) {
     .usage-bar .segmented > button,

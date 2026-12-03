@@ -4,7 +4,10 @@
   // result is good (test/lint/build) and an optional rubric. From here you can
   // add/edit/delete a task and kick off a single score-only run against the
   // workspace's working tree — the result opens in the run detail via `onopenrun`.
+  import { untrack } from 'svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { router } from '../../lib/router.svelte';
+  import { defaultAgentProvider } from '../../lib/providers';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { skillsEvalApi } from '../../lib/api/skillsEval';
@@ -59,18 +62,79 @@
     return currentSnapshot() !== initialSnapshot;
   }
 
+  // UX #128: preserve unsaved golden task drafts across workspace switches and
+  // guard Evaluator tab / route switches via router.guard().
+  interface GoldenDraft {
+    editingId: string | null;
+    fName: string;
+    fPrompt: string;
+    fSkill: string;
+    fTest: string;
+    fLint: string;
+    fBuild: string;
+    fRubric: string;
+    fTags: string;
+    fEnabled: boolean;
+    initialSnapshot: string;
+  }
+  const draftsByWs = new Map<string, GoldenDraft>();
+  let activeWs = '';
+
+  $effect(() => router.guard(() => confirmDiscardForm()));
+
   // Reload whenever the active workspace changes.
   $effect(() => {
-    const wsId = ws.currentId;
-    // An open edit form belongs to the previous workspace's task.
-    showForm = false;
-    editingId = null;
-    if (wsId) {
-      void load(wsId);
-    } else {
+    const wsId = ws.currentId ?? '';
+    untrack(() => {
+      if (activeWs && activeWs !== wsId && showForm && isFormDirty()) {
+        draftsByWs.set(activeWs, {
+          editingId,
+          fName,
+          fPrompt,
+          fSkill,
+          fTest,
+          fLint,
+          fBuild,
+          fRubric,
+          fTags,
+          fEnabled,
+          initialSnapshot,
+        });
+        toasts.info('Saved golden task draft', 'Switch back to that workspace to resume editing.');
+      } else if (activeWs && activeWs !== wsId) {
+        draftsByWs.delete(activeWs);
+      }
+      activeWs = wsId;
+      // UX #127: clear previous workspace's rows immediately so a failed load
+      // in workspace B never leaves workspace A's tasks editable/actionable.
       tasks = [];
-      loading = false;
-    }
+      loadError = null;
+      const saved = wsId ? draftsByWs.get(wsId) : undefined;
+      if (saved) {
+        draftsByWs.delete(wsId);
+        formGeneration++;
+        editingId = saved.editingId;
+        fName = saved.fName;
+        fPrompt = saved.fPrompt;
+        fSkill = saved.fSkill;
+        fTest = saved.fTest;
+        fLint = saved.fLint;
+        fBuild = saved.fBuild;
+        fRubric = saved.fRubric;
+        fTags = saved.fTags;
+        fEnabled = saved.fEnabled;
+        initialSnapshot = saved.initialSnapshot;
+        showForm = true;
+      } else {
+        showForm = false;
+        editingId = null;
+      }
+      if (wsId) {
+        void load(wsId);
+      } else {
+        loading = false;
+      }
+    });
   });
 
   let listGeneration = 0;
@@ -83,7 +147,10 @@
       if (ws.currentId !== wsId || generation !== listGeneration) return;
       tasks = next;
     } catch (e) {
-      if (ws.currentId === wsId && generation === listGeneration) loadError = loadErrorText(e);
+      if (ws.currentId === wsId && generation === listGeneration) {
+        tasks = [];
+        loadError = loadErrorText(e);
+      }
     } finally {
       if (ws.currentId === wsId && generation === listGeneration) loading = false;
     }
@@ -179,6 +246,10 @@
     // Save stays disabled until both are filled (see canSave).
     if (!fName.trim() || !fPrompt.trim()) return;
     const id = editingId;
+    if (id) {
+      const existing = tasks.find((t) => t.id === id);
+      if (existing?.workspace_id && existing.workspace_id !== wsId) return;
+    }
     const generation = formGeneration;
     saving = true;
     const rawBuild = typeof fBuild === 'string' ? fBuild.trim() : '';
@@ -215,18 +286,24 @@
     }
   }
 
-  async function run(t: GoldenTask): Promise<void> {
+  async function run(t: GoldenTask, mode: 'generate' | 'score_only' = t.skill.trim() ? 'generate' : 'score_only'): Promise<void> {
     if (runningId) return;
     const workspace = ws.currentId;
+    if (t.workspace_id && t.workspace_id !== workspace) return;
     runningId = t.id;
     try {
-      const result = await skillsEvalApi.runGolden(t.id, {
-        mode: 'score_only',
-        target: { kind: 'working' },
-      });
+      const req = mode === 'generate'
+        ? { mode: 'generate', provider: defaultAgentProvider() }
+        : { mode: 'score_only', target: { kind: 'working' as const } };
+      const result = await skillsEvalApi.runGolden(t.id, req);
       if (ws.currentId !== workspace) return;
       onopenrun?.(result);
-      toasts.success('Evaluation started', `Scoring “${t.name}” against the working tree.`);
+      toasts.success(
+        mode === 'generate' ? 'Agent evaluation started' : 'Score-only check started',
+        mode === 'generate'
+          ? `Running “${t.name}” with ${t.skill} in an isolated worktree.`
+          : `Running test/lint checks for “${t.name}” against the working tree (no agent; build command and rubric aren’t executed).`,
+      );
     } catch (e) {
       toastError('Couldn’t run the golden task', e);
     } finally {
@@ -384,14 +461,25 @@
                 {#if !t.enabled}<span class="gt-badge muted">Disabled</span>{/if}
                 <span class="grow"></span>
                 <div class="gt-actions">
+                  {#if t.skill.trim()}
+                    <button
+                      class="btn small gt-run"
+                      data-testid="golden-run"
+                      onclick={() => run(t, 'generate')}
+                      disabled={runningId !== null}
+                      title={runningId !== null && runningId !== t.id ? 'Another golden task is starting…' : `Run an agent with skill “${t.skill}” in an isolated worktree`}
+                    >
+                      <Icon name="play" size={12} /> {runningId === t.id ? 'Starting…' : 'Run agent'}
+                    </button>
+                  {/if}
                   <button
-                    class="btn small gt-run"
-                    data-testid="golden-run"
-                    onclick={() => run(t)}
+                    class="btn small ghost gt-run"
+                    data-testid={t.skill.trim() ? 'golden-score-only' : 'golden-run'}
+                    onclick={() => run(t, 'score_only')}
                     disabled={runningId !== null}
-                    title={runningId !== null && runningId !== t.id ? 'Another golden task is starting…' : 'Score this task against the working tree'}
+                    title={runningId !== null && runningId !== t.id ? 'Another golden task is starting…' : 'Score-only: runs test and lint checks against the working tree (no agent; build command and rubric are not run)'}
                   >
-                    <Icon name="play" size={12} /> {runningId === t.id ? 'Running…' : 'Run'}
+                    <Icon name="check" size={12} /> {runningId === t.id && !t.skill.trim() ? 'Running…' : 'Score checks'}
                   </button>
                   <button class="btn small ghost" onclick={() => openEdit(t)}>
                     <Icon name="edit" size={12} /> Edit

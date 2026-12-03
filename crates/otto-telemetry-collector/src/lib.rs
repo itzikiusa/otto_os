@@ -272,6 +272,10 @@ pub struct TelemetryService {
     op_table_ready: AtomicBool,
     error: RwLock<Option<String>>,
     persisted: RwLock<Persisted>,
+    /// True once `analysis.json` has been hydrated (or confirmed absent) so
+    /// disabled boots skip reading/parsing up to 2 MiB on the critical path.
+    persisted_loaded: AtomicBool,
+    persisted_load_lock: Mutex<()>,
     runtime: tokio::sync::Mutex<Runtime>,
     analysis_lock: tokio::sync::Mutex<()>,
     changed: Notify,
@@ -309,14 +313,23 @@ impl TelemetryService {
         } else {
             TelemetryConfig::default()
         };
-        let mut persisted: Persisted =
-            match read_bounded(&dir.join("analysis.json"), 2 * 1024 * 1024).await {
-                Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-                Err(_) => Persisted::default(),
-            };
-        if config.enabled && persisted.schedule_started_at.is_none() {
-            persisted.schedule_started_at = Some(now_seconds());
-        }
+        let (persisted, persisted_loaded, schedule_changed) = if config.enabled {
+            let mut persisted: Persisted =
+                match read_bounded(&dir.join("analysis.json"), 2 * 1024 * 1024).await {
+                    Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+                    Err(_) => Persisted::default(),
+                };
+            let mut changed = false;
+            if persisted.schedule_started_at.is_none() {
+                persisted.schedule_started_at = Some(now_seconds());
+                changed = true;
+            }
+            (persisted, true, changed)
+        } else {
+            // Disabled by default: defer reading up to 2 MiB of `analysis.json`
+            // until a telemetry reader or opt-in actually accesses it.
+            (Persisted::default(), false, false)
+        };
         let service = Arc::new(Self {
             usage,
             dir,
@@ -341,6 +354,8 @@ impl TelemetryService {
             op_table_ready: AtomicBool::new(false),
             error: RwLock::new(None),
             persisted: RwLock::new(persisted),
+            persisted_loaded: AtomicBool::new(persisted_loaded),
+            persisted_load_lock: Mutex::new(()),
             runtime: tokio::sync::Mutex::new(Runtime::default()),
             analysis_lock: tokio::sync::Mutex::new(()),
             changed: Notify::new(),
@@ -367,7 +382,7 @@ impl TelemetryService {
                 .build()
                 .expect("local telemetry HTTP client"),
         });
-        if service.enabled() {
+        if schedule_changed {
             let _lock = service.analysis_lock.lock().await;
             if service.save().await.is_err() {
                 *service.error.write().unwrap() =
@@ -390,7 +405,31 @@ impl TelemetryService {
     pub fn config(&self) -> TelemetryConfig {
         self.config.read().unwrap().clone()
     }
+    fn ensure_persisted_loaded(&self) {
+        if self.persisted_loaded.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.persisted_load_lock.lock().unwrap();
+        if self.persisted_loaded.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(bytes) = read_bounded_sync(&self.dir.join("analysis.json"), 2 * 1024 * 1024) {
+            if let Ok(loaded) = serde_json::from_slice::<Persisted>(&bytes) {
+                let mut state = self.persisted.write().unwrap();
+                let is_empty = state.schedule_started_at.is_none()
+                    && state.latest_profile.is_none()
+                    && state.dismissed_ids.is_empty()
+                    && state.last_analysis_at.is_none()
+                    && state.suggestions.is_empty();
+                if is_empty {
+                    *state = loaded;
+                }
+            }
+        }
+        self.persisted_loaded.store(true, Ordering::Release);
+    }
     pub fn status(&self) -> TelemetryStatus {
+        self.ensure_persisted_loaded();
         let c = self.config();
         let last = self.persisted.read().unwrap().last_analysis_at;
         TelemetryStatus {
@@ -428,6 +467,7 @@ impl TelemetryService {
         config.validate()?;
         if config.enabled {
             let _lock = self.analysis_lock.lock().await;
+            self.ensure_persisted_loaded();
             if self.persisted.read().unwrap().schedule_started_at.is_none() {
                 self.persisted.write().unwrap().schedule_started_at = Some(now_seconds());
                 self.save().await?;
@@ -598,6 +638,7 @@ impl TelemetryService {
         self.queue.lock().unwrap().iter().cloned().collect()
     }
     pub fn suggestions(&self) -> Vec<Suggestion> {
+        self.ensure_persisted_loaded();
         self.persisted
             .read()
             .unwrap()
@@ -608,6 +649,7 @@ impl TelemetryService {
             .collect()
     }
     async fn save(&self) -> Result<()> {
+        self.persisted_loaded.store(true, Ordering::Release);
         self.ensure_private_dir().await?;
         let bytes = serde_json::to_vec(&*self.persisted.read().unwrap())?;
         let pending = self.dir.join("analysis.pending.json");
@@ -617,6 +659,7 @@ impl TelemetryService {
     }
     pub async fn dismiss(&self, id: &str) -> Result<()> {
         let _lock = self.analysis_lock.lock().await;
+        self.ensure_persisted_loaded();
         {
             let mut state = self.persisted.write().unwrap();
             if state.dismissed_ids.len() >= 4096 && !state.dismissed_ids.contains(id) {
@@ -640,6 +683,7 @@ impl TelemetryService {
         Ok(())
     }
     pub fn latest_profile(&self) -> Option<NativeProfile> {
+        self.ensure_persisted_loaded();
         self.persisted.read().unwrap().latest_profile.clone()
     }
     pub async fn overview(&self, hours: u32) -> Result<TelemetryOverview> {
@@ -1501,6 +1545,17 @@ async fn read_bounded(path: &std::path::Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn read_bounded_sync(path: &std::path::Path, limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        bail!("local telemetry file exceeds size limit");
+    }
+    Ok(bytes)
+}
+
 /// Spans recorded inside a [`context::scope`] land in this service's buffer.
 impl SpanSink for TelemetryService {
     fn enabled(&self) -> bool {
@@ -1570,5 +1625,53 @@ mod s17_tests {
         assert_eq!(svc.status().dropped, 2);
 
         svc.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn disabled_start_defers_analysis_read_and_enabled_start_skips_noop_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let usage = UsageEngine::start(
+            otto_usage::UsageConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            dir.path().join("usage"),
+        )
+        .await;
+        let analysis_dir = dir.path().join("telemetry");
+        std::fs::create_dir_all(&analysis_dir).unwrap();
+        let analysis_path = analysis_dir.join("analysis.json");
+        std::fs::write(
+            &analysis_path,
+            r#"{"schedule_started_at":12345,"last_analysis_at":99,"suggestions":[]}"#,
+        )
+        .unwrap();
+
+        // Disabled start must not eagerly read analysis.json on boot.
+        let disabled = TelemetryService::start(
+            usage.clone(),
+            dir.path().to_path_buf(),
+            TelemetryConfig::default(),
+        )
+        .await;
+        assert!(!disabled.persisted_loaded.load(Ordering::Acquire));
+        assert_eq!(disabled.status().last_analysis_at, Some(99));
+        assert!(disabled.persisted_loaded.load(Ordering::Acquire));
+        disabled.shutdown().await;
+
+        // Enabled start with existing schedule_started_at must not rewrite analysis.json.
+        let raw_before = std::fs::read(&analysis_path).unwrap();
+        let enabled = TelemetryService::start(
+            usage.clone(),
+            dir.path().to_path_buf(),
+            TelemetryConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(std::fs::read(&analysis_path).unwrap(), raw_before);
+        enabled.shutdown().await;
+        usage.shutdown().await;
     }
 }

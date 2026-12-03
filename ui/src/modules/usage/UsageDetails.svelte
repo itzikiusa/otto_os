@@ -37,13 +37,31 @@
       {#each budgets.rows as r (r.scope + ':' + r.key)}
         {@const name = r.scope === 'workspace' ? wsName(r.key) : (r.label ?? r.key)}
         {@const fc = spendUnavailable ? null : computeBudgetForecast(r, { windowDays: budgets.config.window_days, daily: usage.summary?.daily, dailyModels: usage.summary?.daily_models })}
-        <div class="dc-row dc-static budget" class:warn={r.warning && !r.exceeded} class:over={r.exceeded}>
+        {@const pct = Math.max(0, Math.round(r.used_fraction * 100))}
+        {@const meterVal = Math.min(100, pct)}
+        {@const overBudget = r.exceeded || pct > 100}
+        {@const valueText = overBudget
+          ? `${pct}% of budget (${formatUsd(r.spent_usd)} of ${formatUsd(r.limit_usd)}, over budget)`
+          : `${pct}% of budget (${formatUsd(r.spent_usd)} of ${formatUsd(r.limit_usd)})`}
+        <div class="dc-row dc-static budget" class:warn={!spendUnavailable && r.warning && !r.exceeded} class:over={!spendUnavailable && r.exceeded}>
           <span class="dc-label" title="{r.scope === 'workspace' ? 'Workspace' : 'Provider'}: {name}">{name}</span>
-          <span class="dc-end">{spendUnavailable ? '—' : formatUsd(r.spent_usd)} of {formatUsd(r.limit_usd)}{#if !spendUnavailable && (r.exceeded || r.warning)} · {r.exceeded ? 'over' : `${Math.round(r.used_fraction * 100)} %`}{/if}</span>
+          <span class="dc-end">{spendUnavailable ? 'Unavailable' : formatUsd(r.spent_usd)} of {formatUsd(r.limit_usd)}{#if !spendUnavailable && (r.exceeded || r.warning)} · {r.exceeded ? (pct > 100 ? `${pct}% over` : 'over') : `${pct}%`}{/if}</span>
         </div>
-        <div class="meter" role="meter" aria-label="{name} spend" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(Math.min(100, r.used_fraction * 100))}>
-          <span class:warn={r.warning && !r.exceeded} class:over={r.exceeded} style="inline-size: {Math.min(100, r.used_fraction * 100)}%"></span>
-        </div>
+        {#if spendUnavailable}
+          <p class="dc-note meter-unavailable" data-testid="budget-spend-unavailable">Spend unavailable — cap {formatUsd(r.limit_usd)}</p>
+        {:else}
+          <div
+            class="meter"
+            role="meter"
+            aria-label="{name} spend"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={meterVal}
+            aria-valuetext={valueText}
+          >
+            <span class:warn={r.warning && !r.exceeded} class:over={r.exceeded} style="inline-size: {Math.min(100, Math.max(0, r.used_fraction * 100))}%"></span>
+          </div>
+        {/if}
         {#if fc}<p class="dc-note fc-{fc.tone}" data-testid="budget-forecast">{fc.label}</p>{/if}
       {/each}
       {#if budgets.config.enforce}
@@ -110,6 +128,10 @@
   }
   .meter > span.over {
     background: var(--danger);
+  }
+  .meter-unavailable {
+    margin-block-end: var(--sp-2);
+    color: var(--warning);
   }
   .fc-warn {
     color: var(--warning);

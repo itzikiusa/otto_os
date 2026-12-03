@@ -90,17 +90,47 @@ export interface IdeLspSearchHost extends IdeBufferHost {
   loadPlugins(): Promise<void>;
 }
 
+function isPathWithinScope(resolvedPath: string, resolvedScope: string): boolean {
+  const normP = resolvedPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normS = resolvedScope.replace(/\\/g, '/').replace(/\/+$/, '');
+  return normP === normS || normP.startsWith(`${normS}/`);
+}
+
+function bufferCouldMatchReplace(
+  content: string,
+  query: string,
+  opts: { caseSensitive?: boolean; regex?: boolean },
+): boolean {
+  if (!query) return false;
+  if (opts.regex) {
+    try {
+      return new RegExp(query, opts.caseSensitive ? 'm' : 'im').test(content);
+    } catch {
+      return true;
+    }
+  }
+  return opts.caseSensitive
+    ? content.includes(query)
+    : content.toLowerCase().includes(query.toLowerCase());
+}
+
 async function flushDirtyOpenTabsForWorkspaceOp(
   host: IdeLspSearchHost,
   bufPerf?: IdeBufferPerfController,
   persistAllDirty = false,
+  shouldPersistTab?: (tabPath: string) => boolean,
 ): Promise<void> {
   if (!bufPerf) return;
   bufPerf.flushAll(host);
   if (!host.canEditCollab || host.collabIsGuest) return;
   if (!persistAllDirty && !readIdePreferences().autoSave) return;
   const dirtyTabs = host.tabs.filter(
-    (t) => !t.readOnly && !t.truncated && bufPerf.isTabDirty(t) && !bufPerf.conflictedPaths.has(t.path),
+    (t) =>
+      !t.readOnly
+      && !t.truncated
+      && bufPerf.isTabDirty(t)
+      && !bufPerf.conflictedPaths.has(t.path)
+      && (!shouldPersistTab || shouldPersistTab(t.path)),
   );
   for (let i = 0; i < dirtyTabs.length; i++) {
     await host.saveFile(dirtyTabs[i].path, false, { silent: true });
@@ -221,7 +251,10 @@ export async function runApplyRename(
   host.renameState.error = null;
   try {
     const prefs = readIdePreferences();
-    await flushDirtyOpenTabsForWorkspaceOp(host, bufPerf, true);
+    const renameTargets = new Set(
+      [host.renameState.path, ...host.renameState.edits.map((e) => e.path)].map((p) => host.resolvePath(p)),
+    );
+    await flushDirtyOpenTabsForWorkspaceOp(host, bufPerf, true, (p) => renameTargets.has(p));
     // A rename cannot skip a file and stay consistent: stop while a touched tab still
     // holds edits its save could not write (a conflict or a failed save).
     const blocked = stillDirtyTabsIn(host, bufPerf, [host.renameState.path, ...host.renameState.edits.map((e) => e.path)]);
@@ -479,10 +512,20 @@ export async function runReplaceInWorkspace(
   if (!host.target.root || query.length === 0) return null;
   host.replaceLoading = true;
   try {
-    await flushDirtyOpenTabsForWorkspaceOp(host, bufPerf, !dryRun);
+    // `#44`: Only persist dirty tabs that are actually within the replacement
+    // scope; never force-save unrelated dirty files when Auto Save is off.
+    const candidates = opts.paths ?? host.replacePreview?.previews.map((p) => p.path) ?? null;
+    const candidateSet = candidates ? new Set(candidates.map((p) => host.resolvePath(p))) : null;
+    const rawScope = opts.scopePath ?? host.searchScopePath;
+    const resolvedScope = rawScope ? host.resolvePath(rawScope) : null;
+    const tabAffectedByReplace = (tabPath: string): boolean => {
+      if (candidateSet) return candidateSet.has(tabPath);
+      if (resolvedScope && !isPathWithinScope(tabPath, resolvedScope)) return false;
+      return bufferCouldMatchReplace(bufPerf.getBuffer(host, tabPath), query, opts);
+    };
+    await flushDirtyOpenTabsForWorkspaceOp(host, bufPerf, !dryRun, !dryRun ? tabAffectedByReplace : undefined);
     let paths = opts.paths;
     if (!dryRun) {
-      const candidates = opts.paths ?? host.replacePreview?.previews.map((p) => p.path) ?? null;
       const blocked = stillDirtyTabsIn(host, bufPerf, candidates);
       if (blocked.length > 0) {
         const what = `${namesOf(blocked)} ${blocked.length === 1 ? 'has' : 'have'} unsaved changes that couldn’t be saved`;

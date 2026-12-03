@@ -67,7 +67,7 @@ fn read_delta(path: &Path, previous: &Checkpoint) -> std::io::Result<(String, Ch
     let start = offset.max(len.saturating_sub(MAX_READ));
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
-    file.take(MAX_READ).read_to_end(&mut bytes)?;
+    (&mut file).take(MAX_READ).read_to_end(&mut bytes)?;
     let skip = if start > offset {
         bytes
             .iter()
@@ -87,14 +87,25 @@ fn read_delta(path: &Path, previous: &Checkpoint) -> std::io::Result<(String, Ch
     } else {
         offset
     };
-    let mut file = std::fs::File::open(path)?;
+    // Compute the 256-byte trailing anchor directly from the in-memory buffer
+    // whenever `next_offset` falls inside it; only seek the already-open file
+    // when the anchor spans bytes before `start`.
+    let anchor_start = next_offset.saturating_sub(256);
+    let next_anchor = if same && next_offset == previous.offset {
+        previous.anchor.clone()
+    } else if complete > 0 && anchor_start >= start {
+        let lo = (anchor_start - start) as usize;
+        hex::encode(Sha256::digest(&bytes[lo..complete]))
+    } else {
+        anchor(&mut file, next_offset)?
+    };
     let next = Checkpoint {
         path: path_text,
         identity,
         modified,
         file_len: len,
         offset: next_offset,
-        anchor: anchor(&mut file, next_offset)?,
+        anchor: next_anchor,
         trail_id: previous.trail_id.clone(),
         skills: previous.skills.clone(),
     };

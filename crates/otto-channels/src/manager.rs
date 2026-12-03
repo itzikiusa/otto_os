@@ -14,7 +14,7 @@
 //! It used to be skipped for the whole generation — a failed read at daemon
 //! start left that channel dead until the integration was edited.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,8 +33,16 @@ use crate::mirror::Mirror;
 
 const RESCAN_INTERVAL: Duration = Duration::from_secs(15);
 
+type AdapterKey = (String, &'static str);
+
+fn adapter_key(integ: &otto_core::domain::Integration) -> AdapterKey {
+    (integ.workspace_id.clone(), integ.channel.as_str())
+}
+
+#[cfg(test)]
 type GenerationSignature = Vec<(String, String, String)>;
 
+#[cfg(test)]
 fn generation_signature(integrations: &[otto_core::domain::Integration]) -> GenerationSignature {
     let mut sig: GenerationSignature = integrations
         .iter()
@@ -48,6 +56,78 @@ fn generation_signature(integrations: &[otto_core::domain::Integration]) -> Gene
         .collect();
     sig.sort();
     sig
+}
+
+/// One reconciled `(workspace_id, channel)` listener slot. Each running adapter
+/// has its own cancel flag so editing or removing one integration only restarts
+/// that adapter and leaves every other workspace/channel listener untouched.
+struct RunningAdapter {
+    channel: Channel,
+    updated_at: String,
+    cancel: Arc<AtomicBool>,
+    /// Inbound token claimed by this running listener (Telegram bot token or
+    /// Slack app token) for duplicate-token conflict detection; `None` while
+    /// pending/conflicted or for webhook integrations.
+    token_key: Option<String>,
+    /// True when waiting for a readable token or waiting for a token conflict
+    /// to clear; retried on each rescan without restarting healthy listeners.
+    pending: bool,
+}
+
+/// Pure diff of the current `running` map against `integrations`. Returns
+/// `(removed_keys, to_start_integrations)` while cancelling removed/changed
+/// adapters in-place so unaffected listeners stay live.
+fn diff_adapters(
+    running: &mut HashMap<AdapterKey, RunningAdapter>,
+    integrations: &[otto_core::domain::Integration],
+) -> (Vec<(String, Channel)>, Vec<otto_core::domain::Integration>) {
+    let mut desired: HashMap<AdapterKey, &otto_core::domain::Integration> =
+        HashMap::with_capacity(integrations.len());
+    for integ in integrations {
+        desired.insert(adapter_key(integ), integ);
+    }
+
+    // 1. Stop and remove adapters that are no longer enabled.
+    let mut removed = Vec::new();
+    running.retain(|key, entry| {
+        if desired.contains_key(key) {
+            true
+        } else {
+            entry.cancel.store(true, Ordering::Relaxed);
+            removed.push((key.0.clone(), entry.channel));
+            false
+        }
+    });
+
+    // 2. Collect integrations that are new, updated, or still pending;
+    //    cancel the previous instance only when its `updated_at` changed.
+    let mut to_start = Vec::new();
+    let mut desired_sorted: Vec<&otto_core::domain::Integration> = integrations.iter().collect();
+    desired_sorted.sort_by(|a, b| {
+        a.workspace_id
+            .cmp(&b.workspace_id)
+            .then_with(|| a.channel.as_str().cmp(b.channel.as_str()))
+    });
+    for integ in desired_sorted {
+        let key = adapter_key(integ);
+        let sig = integ.updated_at.to_rfc3339();
+        match running.get(&key) {
+            Some(entry) if entry.updated_at == sig && !entry.pending => {
+                // Unchanged and actively running: keep alive!
+            }
+            Some(_) => {
+                if let Some(old) = running.remove(&key) {
+                    old.cancel.store(true, Ordering::Relaxed);
+                }
+                to_start.push(integ.clone());
+            }
+            None => {
+                to_start.push(integ.clone());
+            }
+        }
+    }
+
+    (removed, to_start)
 }
 
 /// Tokens an inbound listener needs, or why it can't start yet.
@@ -148,6 +228,7 @@ async fn resolve_all_tokens(
 
 /// The `(workspace, channel)` keys of the listener-backed integrations in
 /// `integrations` (webhooks have no listener, so no health entry).
+#[cfg(test)]
 fn listener_keys(integrations: &[otto_core::domain::Integration]) -> Vec<(String, Channel)> {
     integrations
         .iter()
@@ -275,10 +356,12 @@ impl ChannelManager {
         }
     }
 
-    /// Re-scan loop: (re)spawn adapters whenever the enabled set changes.
+    /// Re-scan loop: reconcile per-`(workspace_id, channel)` adapters so
+    /// editing, adding, or disabling one integration never restarts unaffected
+    /// listeners (Codex #169).
     async fn supervise(self, cancel: Arc<AtomicBool>, wake: Arc<Notify>) {
-        // Shared mirror + bridge survive across generations so an in-flight
-        // session keeps its channel mapping when adapters are respawned.
+        // Shared mirror + bridge survive across adapter restarts so an in-flight
+        // session keeps its channel mapping when an adapter is respawned.
         let mirror = Mirror::new_with_improver(Arc::clone(&self.manager), self.improver.clone());
         let bridge = Bridge::new_with_workflow_trigger(
             Arc::clone(&self.manager),
@@ -290,20 +373,12 @@ impl ChannelManager {
             self.admission.clone(),
         );
 
-        let mut gen_cancel: Option<Arc<AtomicBool>> = None;
-        let mut last_sig: Option<GenerationSignature> = None;
-        // Integrations of the current generation still waiting for a token,
-        // and the tokens already listening in it (see `spawn_generation`).
-        let mut pending: Vec<otto_core::domain::Integration> = Vec::new();
-        let mut listening: HashSet<String> = HashSet::new();
-        // Listener keys of the running generation, so a disabled/removed
-        // integration's health entry is dropped on the next generation.
-        let mut live_keys: Vec<(String, Channel)> = Vec::new();
+        let mut running: HashMap<AdapterKey, RunningAdapter> = HashMap::new();
 
         loop {
             if cancel.load(Ordering::Relaxed) {
-                if let Some(g) = &gen_cancel {
-                    g.store(true, Ordering::Relaxed);
+                for entry in running.values() {
+                    entry.cancel.store(true, Ordering::Relaxed);
                 }
                 return;
             }
@@ -322,42 +397,27 @@ impl ChannelManager {
                 }
             };
 
-            // Signature of the desired set: sorted (workspace, channel, updated_at)
-            // tuples. Including updated_at makes token/config edits respawn a
-            // listener even when the enabled channel set is unchanged.
-            let sig = generation_signature(&integrations);
+            let (removed, to_start) = diff_adapters(&mut running, &integrations);
+            for (ws, ch) in removed {
+                if ch != Channel::Webhook {
+                    crate::health::remove(&ws, ch);
+                }
+            }
 
-            if last_sig.as_ref() != Some(&sig) {
-                // Stop the previous generation, then spawn a fresh one.
-                if let Some(g) = gen_cancel.take() {
-                    g.store(true, Ordering::Relaxed);
-                }
-                let g = Arc::new(AtomicBool::new(false));
-                listening.clear();
-                let keys = listener_keys(&integrations);
-                for (ws, ch) in live_keys.iter().filter(|k| !keys.contains(k)) {
-                    crate::health::remove(ws, *ch);
-                }
-                live_keys = keys;
-                let tokens = resolve_all_tokens(&self.secrets, &integrations).await;
-                let (count, waiting) =
-                    self.spawn_generation(&integrations, tokens, &bridge, &g, &mut listening);
-                info!("channel manager: {count} adapter(s) active");
-                pending = waiting;
-                gen_cancel = Some(g);
-                last_sig = Some(sig);
-            } else if !pending.is_empty() {
-                // Same config: start only what was waiting for its token,
-                // under the running generation (no restart of live listeners).
-                if let Some(g) = gen_cancel.clone() {
-                    let retry = std::mem::take(&mut pending);
-                    let tokens = resolve_all_tokens(&self.secrets, &retry).await;
-                    let (count, waiting) =
-                        self.spawn_generation(&retry, tokens, &bridge, &g, &mut listening);
-                    if count > 0 {
-                        info!("channel manager: {count} waiting adapter(s) started");
-                    }
-                    pending = waiting;
+            if !to_start.is_empty() {
+                let mut listening: HashSet<String> = running
+                    .values()
+                    .filter_map(|e| e.token_key.clone())
+                    .collect();
+                let tokens = resolve_all_tokens(&self.secrets, &to_start).await;
+                let started =
+                    self.spawn_adapters(&to_start, tokens, &bridge, &mut running, &mut listening);
+                if started > 0 {
+                    let active = running
+                        .values()
+                        .filter(|e| !e.pending && e.token_key.is_some())
+                        .count();
+                    info!("channel manager: started {started} adapter(s) ({active} active total)");
                 }
             }
 
@@ -370,33 +430,36 @@ impl ChannelManager {
         }
     }
 
-    /// Spawn one adapter task per enabled integration under `gen_cancel`.
-    /// Returns how many were started, and the integrations that could not
-    /// start yet (token not readable) — the supervisor retries those.
-    ///
-    /// `listening` holds the inbound tokens already started in this
-    /// generation. The upsert API refuses to enable a second integration on
-    /// the same token, but state from before that check (or a hand-edited DB)
-    /// can still hold two — running both would split every bot's events
-    /// randomly between the workspaces, so only the first (by workspace id)
-    /// listens.
-    fn spawn_generation(
+    /// Spawn individual adapter tasks for the new/changed/pending integrations,
+    /// each with its own cancel flag. Returns how many listener tasks started.
+    fn spawn_adapters(
         &self,
         integrations: &[otto_core::domain::Integration],
         resolved: Vec<Result<ListenerTokens, String>>,
         bridge: &Arc<Bridge>,
-        gen_cancel: &Arc<AtomicBool>,
+        running: &mut HashMap<AdapterKey, RunningAdapter>,
         listening: &mut HashSet<String>,
-    ) -> (usize, Vec<otto_core::domain::Integration>) {
+    ) -> usize {
         let mut count = 0;
-        let mut waiting = Vec::new();
         for (integ, tokens) in integrations.iter().zip(resolved) {
+            let key = adapter_key(integ);
+            let channel = integ.channel;
+            let updated_at = integ.updated_at.to_rfc3339();
             let ws_id = integ.workspace_id.clone();
             let tokens = match tokens {
                 Ok(t) => t,
                 Err(why) => {
-                    crate::health::waiting_for_token(&ws_id, integ.channel, &why);
-                    waiting.push(integ.clone());
+                    crate::health::waiting_for_token(&ws_id, channel, &why);
+                    running.insert(
+                        key,
+                        RunningAdapter {
+                            channel,
+                            updated_at,
+                            cancel: Arc::new(AtomicBool::new(false)),
+                            token_key: None,
+                            pending: true,
+                        },
+                    );
                     continue;
                 }
             };
@@ -407,7 +470,7 @@ impl ChannelManager {
                 // integrations configured before the allow-list was required.
                 warn!(
                     workspace = %ws_id,
-                    channel = integ.channel.as_str(),
+                    channel = channel.as_str(),
                     "channel OPEN TO EVERYONE: blank allowed_users with open_to_all — any sender \
                      can drive an agent session; set an allow-list in Settings → Channels"
                 );
@@ -424,13 +487,33 @@ impl ChannelManager {
                             Channel::Telegram,
                             "This bot token is already polled by another enabled workspace — disable one of them.",
                         );
+                        running.insert(
+                            key,
+                            RunningAdapter {
+                                channel,
+                                updated_at,
+                                cancel: Arc::new(AtomicBool::new(false)),
+                                token_key: None,
+                                pending: true,
+                            },
+                        );
                         continue;
                     }
                     info!(workspace = %ws_id, "starting Telegram listener");
                     count += 1;
-                    let c = Arc::clone(gen_cancel);
+                    let c = Arc::new(AtomicBool::new(false));
                     let b = Arc::clone(bridge);
                     let h = crate::health::Health::begin(&ws_id, Channel::Telegram);
+                    running.insert(
+                        key,
+                        RunningAdapter {
+                            channel,
+                            updated_at,
+                            cancel: Arc::clone(&c),
+                            token_key: Some(token.clone()),
+                            pending: false,
+                        },
+                    );
                     tokio::spawn(async move {
                         crate::telegram::run(integ, token, b, c, h).await;
                     });
@@ -449,23 +532,54 @@ impl ChannelManager {
                             Channel::Slack,
                             "This Slack app token is already connected for another enabled workspace — Slack would split messages between them. Disable one of them.",
                         );
+                        running.insert(
+                            key,
+                            RunningAdapter {
+                                channel,
+                                updated_at,
+                                cancel: Arc::new(AtomicBool::new(false)),
+                                token_key: None,
+                                pending: true,
+                            },
+                        );
                         continue;
                     }
                     info!(workspace = %ws_id, "starting Slack Socket Mode listener");
                     count += 1;
-                    let c = Arc::clone(gen_cancel);
+                    let c = Arc::new(AtomicBool::new(false));
                     let b = Arc::clone(bridge);
                     let h = crate::health::Health::begin(&ws_id, Channel::Slack);
+                    running.insert(
+                        key,
+                        RunningAdapter {
+                            channel,
+                            updated_at,
+                            cancel: Arc::clone(&c),
+                            token_key: Some(app_token.clone()),
+                            pending: false,
+                        },
+                    );
                     tokio::spawn(async move {
                         crate::slack::run(integ, bot_token, app_token, b, c, h).await;
                     });
                 }
                 // Webhooks are request-driven (the inbound HTTP route calls the
                 // bridge directly), so the supervisor spawns no listener for them.
-                ListenerTokens::None => {}
+                ListenerTokens::None => {
+                    running.insert(
+                        key,
+                        RunningAdapter {
+                            channel,
+                            updated_at,
+                            cancel: Arc::new(AtomicBool::new(false)),
+                            token_key: None,
+                            pending: false,
+                        },
+                    );
+                }
             }
         }
-        (count, waiting)
+        count
     }
 }
 
@@ -558,5 +672,53 @@ mod tests {
             vec![("ws_1".to_string(), Channel::Slack)],
             "webhooks have no listener health"
         );
+    }
+
+    #[test]
+    fn diff_adapters_restarts_only_changed_or_removed_channel() {
+        let t0 = Utc.with_ymd_and_hms(2026, 10, 1, 8, 0, 0).unwrap();
+        let t1 = Utc.with_ymd_and_hms(2026, 10, 1, 8, 5, 0).unwrap();
+        let slack = integration(Channel::Slack, t0);
+        let tg = integration(Channel::Telegram, t0);
+
+        let slack_cancel = Arc::new(AtomicBool::new(false));
+        let tg_cancel = Arc::new(AtomicBool::new(false));
+        let mut running = HashMap::new();
+        running.insert(
+            adapter_key(&slack),
+            RunningAdapter {
+                channel: Channel::Slack,
+                updated_at: t0.to_rfc3339(),
+                cancel: Arc::clone(&slack_cancel),
+                token_key: Some("xapp-1".into()),
+                pending: false,
+            },
+        );
+        running.insert(
+            adapter_key(&tg),
+            RunningAdapter {
+                channel: Channel::Telegram,
+                updated_at: t0.to_rfc3339(),
+                cancel: Arc::clone(&tg_cancel),
+                token_key: Some("tg-1".into()),
+                pending: false,
+            },
+        );
+
+        // Update Telegram only: Slack stays alive and uncancelled.
+        let tg_updated = integration(Channel::Telegram, t1);
+        let (removed, to_start) = diff_adapters(&mut running, &[slack.clone(), tg_updated]);
+        assert!(removed.is_empty());
+        assert_eq!(to_start.len(), 1);
+        assert_eq!(to_start[0].channel, Channel::Telegram);
+        assert!(!slack_cancel.load(Ordering::Relaxed));
+        assert!(tg_cancel.load(Ordering::Relaxed));
+        assert!(running.contains_key(&adapter_key(&slack)));
+
+        // Remove Slack: cancelled and reported in removed.
+        let (removed2, to_start2) = diff_adapters(&mut running, &[]);
+        assert_eq!(removed2, vec![("ws_1".to_string(), Channel::Slack)]);
+        assert!(to_start2.is_empty());
+        assert!(slack_cancel.load(Ordering::Relaxed));
     }
 }

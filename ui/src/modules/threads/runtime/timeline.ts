@@ -18,7 +18,7 @@ import type {
   RuntimeRequest,
   TurnItem,
 } from '../../../lib/api/types';
-import type { RuntimeProjection } from './projection';
+import { getItemsDelta, getItemsRev, getItemsSubagentRev, type RuntimeProjection } from './projection.ts';
 import { settingsChangeOf, type SettingsChange } from './settingsChange.ts';
 import { perfCount } from '../../../lib/perfCount.ts';
 import { keepIfSame, sameItems } from './stableMap.ts';
@@ -36,22 +36,23 @@ export interface PendingApproval {
 }
 
 export function pendingApprovals(p: RuntimeProjection): PendingApproval[] {
-  const out: PendingApproval[] = [];
-  for (const r of p.requests) {
-    if (r.status !== 'pending') continue;
-    const item = p.items.findLast((i) => i.type === 'approval_request' && i.request_id === r.id);
-    const approval = item?.type === 'approval_request' ? item : null;
-    out.push({
-      requestId: r.id,
-      kind: r.kind,
-      prompt: approval?.prompt ?? null,
-      reason: approval?.reason ?? null,
-      // "Never" arrives as decline + always (rollback-safe); it answers decline_always.
+  const pending = p.requests.filter((r) => r.status === 'pending');
+  if (pending.length === 0) return [];
+  let byReqId: Map<string, ApprovalItem> | null = null;
+  if (pending.length > 1) {
+    byReqId = new Map();
+    for (const it of p.items) if (it.type === 'approval_request') byReqId.set(it.request_id, it);
+  }
+  return pending.map((r) => {
+    const approval = byReqId
+      ? (byReqId.get(r.id) ?? null)
+      : ((p.items.findLast((i) => i.type === 'approval_request' && i.request_id === r.id) as ApprovalItem | undefined) ?? null);
+    return {
+      requestId: r.id, kind: r.kind, prompt: approval?.prompt ?? null, reason: approval?.reason ?? null,
       options: (approval?.options ?? []).map((o) => (o.always ? { ...o, decision: 'decline_always' as const } : o)),
       canRespond: r.response_capability.type === 'live',
-    });
-  }
-  return out;
+    };
+  });
 }
 
 /** The newest turn (by ordinal). */
@@ -133,14 +134,24 @@ const childrenMemo = new WeakMap<readonly TurnItem[], Map<string, TurnItem[]>>()
  *  once per items array, shared by the conversation and the tasks list. The
  *  last Map is kept per thread (keyed by its first item), not in one slot
  *  two streaming threads would trade on every flush. */
-const lastChildren = new WeakMap<TurnItem, Map<string, TurnItem[]>>();
+const lastChildren = new WeakMap<TurnItem, { rev: number; subagentRev: number; map: Map<string, TurnItem[]>; childIds: Set<string> }>();
 export function subagentChildren(items: readonly TurnItem[]): Map<string, TurnItem[]> {
   let hit = childrenMemo.get(items);
   if (!hit) {
-    // The same activity as the last call (a chunk of the answer streamed):
-    // the same Map, so the subagent rows reading it stay put.
-    hit = keepIfSame(items[0] && lastChildren.get(items[0]), groupSubagentChildren(items), sameItems);
-    if (items[0]) lastChildren.set(items[0], hit);
+    const first = items[0], prev = first ? lastChildren.get(first) : undefined, rev = getItemsRev(items), subagentRev = getItemsSubagentRev(items);
+    if (prev && prev.subagentRev === subagentRev) { prev.rev = rev; childrenMemo.set(items, prev.map); return prev.map; }
+    const delta = getItemsDelta(items);
+    if (prev && delta && delta.prevRev === prev.rev) {
+      let affects = false;
+      for (let i = delta.firstMutatedIdx; i < items.length; i++) if (items[i].parent_item_id || prev.childIds.has(items[i].id)) { affects = true; break; }
+      if (!affects) { prev.rev = rev; prev.subagentRev = subagentRev; childrenMemo.set(items, prev.map); return prev.map; }
+    }
+    const nextMap = keepIfSame(prev?.map, groupSubagentChildren(items), sameItems);
+    hit = nextMap;
+    if (first) {
+      const childIds = prev && nextMap === prev.map ? prev.childIds : new Set([...nextMap.values()].flatMap((l) => l.map((it) => it.id)));
+      lastChildren.set(first, { rev, subagentRev, map: nextMap, childIds });
+    }
     childrenMemo.set(items, hit);
   }
   return hit;
@@ -235,20 +246,11 @@ const HIDDEN_TOOLS: ReadonlySet<string> = new Set(['ToolSearch']);
 /** Otto's own tools in words; anything else from an MCP server reads as
  *  "<tool words> (<server>)". */
 const OTTO_TOOL_WORDS: Record<string, string> = {
-  routine_create: 'Created a routine',
-  routine_update: 'Updated a routine',
-  routine_delete: 'Deleted a routine',
-  routine_list: 'Checked its routines',
-  personality_set: 'Changed its personality',
-  instructions_propose: 'Proposed new instructions',
-  personal_agent_create: 'Created an agent',
-  personal_agent_delegate: 'Handed work to an agent',
-  personal_agent_list: 'Checked your agents',
-  thread_open: 'Opened a thread',
-  thread_message: 'Messaged a thread',
-  thread_read: 'Read a thread',
-  search_memory: 'Searched its memory',
-  send_message: 'Sent a message',
+  routine_create: 'Created a routine', routine_update: 'Updated a routine', routine_delete: 'Deleted a routine',
+  routine_list: 'Checked its routines', personality_set: 'Changed its personality', instructions_propose: 'Proposed new instructions',
+  personal_agent_create: 'Created an agent', personal_agent_delegate: 'Handed work to an agent', personal_agent_list: 'Checked your agents',
+  thread_open: 'Opened a thread', thread_message: 'Messaged a thread', thread_read: 'Read a thread',
+  search_memory: 'Searched its memory', send_message: 'Sent a message',
 };
 
 /** An MCP tool call's server and tool from each provider's spelling:
@@ -297,6 +299,64 @@ const rowAnchorItem = new WeakMap<TimelineRow, TurnItem>();
 const itemDayCache = new WeakMap<TurnItem, { time: number; day: string }>();
 const agentTurnRowCache = new Map<string, AgentTurnTimelineRow>();
 const dayRowCache = new Map<string, DayTimelineRow>();
+const agentTurnsMemo = new WeakMap<readonly ProviderTurn[], Set<string> | null>();
+
+const EMPTY_ROWS: TimelineRow[] = [];
+
+interface TimelineCheckpoint {
+  itemCount: number; rawRowCount: number; finalRowCount: number; shownAgentCount: number;
+  firstDay: string; lastDay: string; multiDay: boolean;
+}
+interface TimelineMemo {
+  items: readonly TurnItem[]; rev: number; agentTurnIds: Set<string> | null; todayKey: string;
+  rawRows: TimelineRow[]; finalRows: TimelineRow[]; shownAgentOrder: string[];
+  toolIdxById: Map<string, number>; maxToolIdx: number;
+  approvalIdxByToolId: Map<string, number> | null;
+  approvalLinkSpans: Array<[number, number]> | null; checkpoints: TimelineCheckpoint[];
+}
+const lastTimeline = new WeakMap<TurnItem, TimelineMemo>();
+
+function getAgentTurnIds(turns: readonly ProviderTurn[]): Set<string> | null {
+  if (turns.length === 0) return null;
+  let hit = agentTurnsMemo.get(turns);
+  if (hit !== undefined) return hit;
+  let ids: Set<string> | null = null;
+  for (const t of turns) if (t.origin === 'agent') (ids ??= new Set()).add(t.id);
+  agentTurnsMemo.set(turns, ids);
+  return ids;
+}
+const sameStringSet = (a: Set<string> | null, b: Set<string> | null): boolean =>
+  a === b || (!!a && !!b && a.size === b.size && [...a].every((k) => b.has(k)));
+const isTimelineVisible = (i: TurnItem): boolean =>
+  !i.parent_item_id && !isLostConversation(i) && !(i.type === 'dynamic_tool' && HIDDEN_TOOLS.has(i.tool_name));
+function getOrCreateDayRow(day: string, time: number, now: Date): DayTimelineRow {
+  const label = dayLabel(time, now), cacheKey = `${day}\0${label}`;
+  let dayRow = dayRowCache.get(cacheKey);
+  if (!dayRow) {
+    if (dayRowCache.size >= 256) dayRowCache.clear();
+    dayRowCache.set(cacheKey, (dayRow = { kind: 'day', id: `day:${day}`, label }));
+  }
+  return dayRow;
+}
+function updateIndexMap(prev: Map<string, number> | null, prevMax: number, startIdx: number, tail: Map<string, number>): { map: Map<string, number>; max: number } {
+  if (!prev) { let max = -1; for (const idx of tail.values()) if (idx > max) max = idx; return { map: tail, max }; }
+  if (tail.size === 0 && prevMax < startIdx) return { map: prev, max: prevMax };
+  const next = new Map<string, number>(); let max = -1;
+  for (const [k, idx] of prev) if (idx < startIdx) { next.set(k, idx); if (idx > max) max = idx; }
+  for (const [k, idx] of tail) { if (!next.has(k)) next.set(k, idx); if (idx > max) max = idx; }
+  return { map: next, max };
+}
+function crossCutLimit(memo: TimelineMemo, items: readonly TurnItem[], cut: number): number {
+  let limit = cut;
+  if (memo.approvalLinkSpans) for (const [lo, hi] of memo.approvalLinkSpans) if (lo < cut && hi >= cut && lo < limit) limit = lo;
+  for (let i = cut; i < items.length; i++) {
+    const it = items[i];
+    if (!isTimelineVisible(it)) continue;
+    const refIdx = it.type === 'approval_request' && it.tool_item_id ? memo.toolIdxById.get(it.tool_item_id) : isTool(it) ? memo.approvalIdxByToolId?.get(it.id) : undefined;
+    if (refIdx !== undefined && refIdx < cut && refIdx < limit) limit = refIdx;
+  }
+  return limit;
+}
 
 /** Flat `WorkEntry[]` for a `work` row, memoized per row object reference. */
 export function workRowEntries(row: WorkTimelineRow): WorkEntry[] {
@@ -309,104 +369,161 @@ export function workRowEntries(row: WorkTimelineRow): WorkEntry[] {
 }
 
 function getOrCreateWorkRow(workId: string, work: WorkEntry[]): WorkTimelineRow {
-  const lead = work[0].item;
-  const cached = workRowCache.get(lead);
-  if (
-    cached &&
-    cached.row.id === workId &&
-    cached.entries.length === work.length &&
-    cached.entries.every((e, i) => e.item === work[i].item && e.approval === work[i].approval)
-  ) {
-    return cached.row;
-  }
+  const lead = work[0].item, cached = workRowCache.get(lead);
+  if (cached && cached.row.id === workId && cached.entries.length === work.length && cached.entries.every((e, i) => e.item === work[i].item && e.approval === work[i].approval)) return cached.row;
   const row: WorkTimelineRow = { kind: 'work', id: workId, parts: groupParallel(work) };
-  workEntriesCache.set(row, work);
-  rowAnchorItem.set(row, lead);
-  workRowCache.set(lead, { entries: work, row });
+  workEntriesCache.set(row, work); rowAnchorItem.set(row, lead); workRowCache.set(lead, { entries: work, row });
   return row;
 }
 
 export function timelineRows(items: readonly TurnItem[], turns: readonly ProviderTurn[] = []): TimelineRow[] {
   perfCount('timelineRows');
-  // A subagent's own items render inside its card, not in the timeline;
-  // plumbing tool calls and a lost-conversation error not at all.
-  items = items.filter((i) => !i.parent_item_id && !isLostConversation(i) && !(i.type === 'dynamic_tool' && HIDDEN_TOOLS.has(i.tool_name)));
-  let agentTurnIds: Set<string> | null = null;
-  for (let i = 0; i < turns.length; i++) {
-    if (turns[i].origin === 'agent') {
-      if (!agentTurnIds) agentTurnIds = new Set();
-      agentTurnIds.add(turns[i].id);
+  if (items.length === 0) return [];
+  const agentTurnIds = getAgentTurnIds(turns), now = new Date(), todayKey = now.toDateString();
+  const rev = getItemsRev(items);
+  const firstItem = items[0], memo = lastTimeline.get(firstItem);
+  let reuseCp: TimelineCheckpoint | null = null;
+  if (memo && memo.todayKey === todayKey && sameStringSet(memo.agentTurnIds, agentTurnIds) && memo.checkpoints.length > 0) {
+    const delta = getItemsDelta(items);
+    let firstDiff = delta && delta.prevRev === memo.rev ? delta.firstMutatedIdx : Math.min(items.length, memo.items.length);
+    if (!delta || delta.prevRev !== memo.rev) {
+      for (let i = 0; i < firstDiff; i++) if (items[i] !== memo.items[i]) { firstDiff = i; break; }
+    }
+    let lo = 0, hi = memo.checkpoints.length - 1, best = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (memo.checkpoints[mid].itemCount <= firstDiff) { best = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    while (best >= 0) {
+      const cand = memo.checkpoints[best], limit = crossCutLimit(memo, items, cand.itemCount);
+      if (limit === cand.itemCount) { reuseCp = cand; break; }
+      while (best >= 0 && memo.checkpoints[best].itemCount > limit) best--;
     }
   }
-  const shownAgentTurns = agentTurnIds ? new Set<string>() : null;
-  // An approval naming a tool item we have folds into that tool's row.
-  let folded: Map<string, ApprovalItem> | null = null;
-  let foldedIds: Set<string> | null = null;
-  for (let i = 0; i < items.length; i++) {
-    if (items[i].type === 'approval_request') {
-      const tools = new Set<string>();
-      for (let j = 0; j < items.length; j++) if (isTool(items[j])) tools.add(items[j].id);
-      folded = new Map();
-      foldedIds = new Set();
-      for (let j = 0; j < items.length; j++) {
-        const cand = items[j];
-        if (cand.type === 'approval_request' && cand.tool_item_id && tools.has(cand.tool_item_id)) {
-          folded.set(cand.tool_item_id, cand);
-          foldedIds.add(cand.id);
-        }
+
+  const startIdx = reuseCp ? reuseCp.itemCount : 0;
+  let folded: Map<string, ApprovalItem> | null = null, foldedIds: Set<string> | null = null, hasTailApproval = false, hasTailAgentTurn = false;
+  const tailTools = new Map<string, number>(), tailApprovals = new Map<string, number>();
+  let tailSpans: Array<[number, number]> | null = null;
+  for (let i = startIdx; i < items.length; i++) {
+    const it = items[i];
+    if (!isTimelineVisible(it)) continue;
+    if (isTool(it) && !tailTools.has(it.id)) tailTools.set(it.id, i);
+    else if (it.type === 'approval_request') hasTailApproval = true;
+    if (!hasTailAgentTurn && it.turn_id && agentTurnIds?.has(it.turn_id) && it.type !== 'session_boundary') hasTailAgentTurn = true;
+  }
+  if (hasTailApproval) {
+    folded = new Map(); foldedIds = new Set();
+    for (let i = startIdx; i < items.length; i++) {
+      const cand = items[i];
+      if (!isTimelineVisible(cand) || cand.type !== 'approval_request' || !cand.tool_item_id) continue;
+      if (!tailApprovals.has(cand.tool_item_id)) tailApprovals.set(cand.tool_item_id, i);
+      const tIdx = tailTools.get(cand.tool_item_id);
+      if (tIdx !== undefined) {
+        folded.set(cand.tool_item_id, cand); foldedIds.add(cand.id);
+        (tailSpans ??= []).push(i < tIdx ? [i, tIdx] : [tIdx, i]);
       }
-      break;
     }
   }
-  const rows: TimelineRow[] = [];
-  let work: WorkEntry[] = [];
-  let workId = '';
-  const flush = (): void => {
-    if (work.length) rows.push(getOrCreateWorkRow(workId, work));
-    work = [];
+  const prefixRawLen = reuseCp ? reuseCp.rawRowCount : 0, prefixFinalLen = reuseCp ? reuseCp.finalRowCount : 0, alreadyMultiDay = Boolean(reuseCp?.multiDay);
+  const shownAgentOrder: string[] = reuseCp ? memo!.shownAgentOrder : [];
+  if (reuseCp) shownAgentOrder.length = reuseCp.shownAgentCount;
+  const shownAgentTurns = hasTailAgentTurn ? new Set(shownAgentOrder) : null;
+  const checkpoints: TimelineCheckpoint[] = reuseCp ? memo!.checkpoints : [];
+  if (reuseCp) { let keep = checkpoints.length; while (keep > 0 && checkpoints[keep - 1].itemCount > reuseCp.itemCount) keep--; checkpoints.length = keep; }
+  const { map: toolIdxById, max: maxToolIdx } = updateIndexMap(reuseCp ? memo!.toolIdxById : null, reuseCp ? memo!.maxToolIdx : -1, startIdx, tailTools);
+  let approvalIdxByToolId: Map<string, number> | null = reuseCp ? memo!.approvalIdxByToolId : null;
+  if (tailApprovals.size > 0 || (approvalIdxByToolId && reuseCp)) {
+    const nextA = new Map<string, number>();
+    if (approvalIdxByToolId) for (const [k, idx] of approvalIdxByToolId) if (idx < startIdx) nextA.set(k, idx);
+    for (const [k, idx] of tailApprovals) if (!nextA.has(k)) nextA.set(k, idx);
+    approvalIdxByToolId = nextA.size > 0 ? nextA : null;
+  }
+  let approvalLinkSpans: Array<[number, number]> | null = reuseCp ? memo!.approvalLinkSpans : null;
+  if (tailSpans || (approvalLinkSpans && reuseCp)) {
+    const kept = approvalLinkSpans ? approvalLinkSpans.filter(([, hi]) => hi < startIdx) : [];
+    if (tailSpans) kept.push(...tailSpans);
+    approvalLinkSpans = kept.length > 0 ? kept : null;
+  }
+  let firstDay = reuseCp ? reuseCp.firstDay : '', lastDay = reuseCp ? reuseCp.lastDay : '', multiDay = alreadyMultiDay, promotedToMultiDay = false;
+  const tailRawRows: TimelineRow[] = [], tailFinalRows: TimelineRow[] = alreadyMultiDay ? [] : tailRawRows;
+
+  const trackRowDay = (row: TimelineRow): void => {
+    const anchor = rowAnchorItem.get(row), info = anchor ? cachedItemDay(anchor) : null, day = info?.day ?? '';
+    if (!multiDay) { if (day) { if (!firstDay) firstDay = lastDay = day; else if (day !== firstDay) { multiDay = true; promotedToMultiDay = true; } } return; }
+    if (!promotedToMultiDay) { if (day && day !== lastDay) { lastDay = day; tailFinalRows.push(getOrCreateDayRow(day, info!.time, now)); } tailFinalRows.push(row); }
   };
-  for (const item of items) {
-    if (item.turn_id && agentTurnIds?.has(item.turn_id) && !shownAgentTurns!.has(item.turn_id) && item.type !== 'session_boundary') {
-      shownAgentTurns!.add(item.turn_id);
-      flush();
+  const pushCheckpoint = (itemCount: number): void => {
+    const rawRowCount = prefixRawLen + tailRawRows.length;
+    checkpoints.push({ itemCount, rawRowCount, finalRowCount: multiDay && !promotedToMultiDay ? prefixFinalLen + tailFinalRows.length : rawRowCount, shownAgentCount: shownAgentOrder.length, firstDay, lastDay, multiDay });
+  };
+  const pushRow = (row: TimelineRow): void => { if (!alreadyMultiDay) tailRawRows.push(row); trackRowDay(row); };
+
+  let work: WorkEntry[] = [], workId = '';
+  const flush = (): void => { if (work.length) pushRow(getOrCreateWorkRow(workId, work)); work = []; };
+  for (let i = startIdx; i < items.length; i++) {
+    const item = items[i];
+    if (!isTimelineVisible(item)) continue;
+    if (item.turn_id && shownAgentTurns && agentTurnIds?.has(item.turn_id) && !shownAgentTurns.has(item.turn_id) && item.type !== 'session_boundary') {
+      shownAgentTurns.add(item.turn_id); shownAgentOrder.push(item.turn_id); flush();
       const divId = `agent-turn:${item.turn_id}`;
       let divRow = agentTurnRowCache.get(divId);
-      if (!divRow) {
-        if (agentTurnRowCache.size >= 512) agentTurnRowCache.clear();
-        divRow = { kind: 'agent_turn', id: divId, label: 'Background update' };
-        agentTurnRowCache.set(divId, divRow);
-      }
-      rows.push(divRow);
+      if (!divRow) { if (agentTurnRowCache.size >= 512) agentTurnRowCache.clear(); agentTurnRowCache.set(divId, (divRow = { kind: 'agent_turn', id: divId, label: 'Background update' })); }
+      pushRow(divRow);
     }
     if (item.type === 'session_boundary') {
       flush();
       let sRow = sessionRowCache.get(item);
-      if (!sRow) {
-        sRow = { kind: 'session', id: item.id, ...(item.handoff ? { handoff: item.handoff } : {}) };
-        rowAnchorItem.set(sRow, item);
-        sessionRowCache.set(item, sRow);
-      }
-      rows.push(sRow);
+      if (!sRow) { sRow = { kind: 'session', id: item.id, ...(item.handoff ? { handoff: item.handoff } : {}) }; rowAnchorItem.set(sRow, item); sessionRowCache.set(item, sRow); }
+      pushRow(sRow); pushCheckpoint(i + 1);
     } else if (item.type === 'user_message' || item.type === 'assistant_message') {
       flush();
       let mRow = messageRowCache.get(item);
-      if (!mRow) {
-        mRow = { kind: 'message', item };
-        rowAnchorItem.set(mRow, item);
-        messageRowCache.set(item, mRow);
-      }
-      rows.push(mRow);
+      if (!mRow) { mRow = { kind: 'message', item }; rowAnchorItem.set(mRow, item); messageRowCache.set(item, mRow); }
+      pushRow(mRow); pushCheckpoint(i + 1);
     } else if (settingsChangeOf(item)) {
       flush();
-      rows.push({ kind: 'setting', id: item.id, change: settingsChangeOf(item)! });
+      pushRow({ kind: 'setting', id: item.id, change: settingsChangeOf(item)! }); pushCheckpoint(i + 1);
     } else if (!foldedIds?.has(item.id)) {
       if (!work.length) workId = item.id;
-      const approval = folded?.get(item.id);
-      work.push({ item, approval });
+      work.push({ item, approval: folded?.get(item.id) });
     }
   }
   flush();
-  return withDays(rows, items);
+
+  let rawRows: TimelineRow[], finalRows: TimelineRow[];
+  if (promotedToMultiDay) {
+    const fullRaw = reuseCp ? memo!.rawRows.slice(0, prefixRawLen) : [];
+    for (let i = 0; i < tailRawRows.length; i++) fullRaw.push(tailRawRows[i]);
+    finalRows = withDays(fullRaw, items, now); rawRows = EMPTY_ROWS;
+    let curFinalIdx = 0, curDay = '', cpIdx = 0;
+    for (let rawIdx = 0; rawIdx < fullRaw.length && cpIdx < checkpoints.length; rawIdx++) {
+      const r = fullRaw[rawIdx];
+      while (curFinalIdx < finalRows.length && finalRows[curFinalIdx] !== r) curFinalIdx++;
+      if (curFinalIdx < finalRows.length) curFinalIdx++;
+      const a = rowAnchorItem.get(r);
+      if (a) { const d = cachedItemDay(a).day; if (d) curDay = d; }
+      while (cpIdx < checkpoints.length && checkpoints[cpIdx].rawRowCount === rawIdx + 1) {
+        checkpoints[cpIdx] = { ...checkpoints[cpIdx], finalRowCount: curFinalIdx, lastDay: curDay, multiDay: true };
+        cpIdx++;
+      }
+    }
+  } else if (reuseCp) {
+    const prevFinal = memo!.finalRows;
+    let same = prevFinal.length === prefixFinalLen + tailFinalRows.length;
+    for (let i = 0; same && i < tailFinalRows.length; i++) if (prevFinal[prefixFinalLen + i] !== tailFinalRows[i]) same = false;
+    if (same) finalRows = prevFinal;
+    else {
+      finalRows = new Array<TimelineRow>(prefixFinalLen + tailFinalRows.length);
+      for (let i = 0; i < prefixFinalLen; i++) finalRows[i] = prevFinal[i];
+      for (let i = 0; i < tailFinalRows.length; i++) finalRows[prefixFinalLen + i] = tailFinalRows[i];
+    }
+    rawRows = alreadyMultiDay ? EMPTY_ROWS : finalRows;
+  } else {
+    finalRows = tailFinalRows; rawRows = multiDay ? EMPTY_ROWS : finalRows;
+  }
+  lastTimeline.set(firstItem, { items, rev, agentTurnIds, todayKey, rawRows, finalRows, shownAgentOrder, toolIdxById, maxToolIdx, approvalIdxByToolId, approvalLinkSpans, checkpoints });
+  return finalRows;
 }
 
 const itemTime = (i: TurnItem): number => Date.parse(i.started_at ?? i.updated_at);
@@ -592,32 +709,21 @@ export function runNoticeOf(message: string): RunNotice | null {
 export function workLabel(item: TurnItem): string {
   const title = item.title?.trim() || null;
   switch (item.type) {
-    case 'reasoning':
-      return title ?? 'Thinking';
-    case 'command_execution':
-      return item.input || title || 'Ran command';
-    case 'file_change':
-      return title ?? `Changed ${item.file_name}`;
-    case 'web_search':
-      return title ?? (item.patterns?.length ? `Searched ${item.patterns.join(', ')}` : 'Searched the web');
-    case 'dynamic_tool':
-      return toolWords(title ?? item.tool_name);
+    case 'reasoning': return title ?? 'Thinking';
+    case 'command_execution': return item.input || title || 'Ran command';
+    case 'file_change': return title ?? `Changed ${item.file_name}`;
+    case 'web_search': return title ?? (item.patterns?.length ? `Searched ${item.patterns.join(', ')}` : 'Searched the web');
+    case 'dynamic_tool': return toolWords(title ?? item.tool_name);
     case 'todo_list': {
       const done = item.steps.filter((s) => s.status === 'completed').length;
       const current = item.steps.find((s) => s.status === 'running') ?? item.steps.find((s) => s.status === 'pending');
       return `Tasks ${done}/${item.steps.length}${current ? ` · ${current.text}` : ''}`;
     }
-    case 'approval_request':
-      return title ?? item.prompt ?? 'Approval requested';
-    case 'system_notice':
-      // A run's notice quotes its result's first line, which is often a heading.
-      return (runNoticeOf(item.message)?.text ?? item.message).replace(/(^|\s)#{1,6}\s+/g, '$1');
-    case 'subagent':
-      return title ?? item.description ?? item.subagent_type ?? 'Subagent';
-    case 'error':
-      return item.failure.class === 'usage_limit' ? 'Usage limit reached' : title || 'Provider error';
-    default:
-      return title ?? item.type.replaceAll('_', ' ');
+    case 'approval_request': return title ?? item.prompt ?? 'Approval requested';
+    case 'system_notice': return (runNoticeOf(item.message)?.text ?? item.message).replace(/(^|\s)#{1,6}\s+/g, '$1');
+    case 'subagent': return title ?? item.description ?? item.subagent_type ?? 'Subagent';
+    case 'error': return item.failure.class === 'usage_limit' ? 'Usage limit reached' : title || 'Provider error';
+    default: return title ?? item.type.replaceAll('_', ' ');
   }
 }
 
@@ -647,27 +753,12 @@ export function openedTarget(item: TurnItem): OpenedTarget | null {
   return idOr(id, kind);
 }
 
-function idOr(id: string | null, kind: OpenedTarget['kind']): OpenedTarget | null {
-  return id ? { kind, id } : null;
-}
-
+const idOr = (id: string | null, kind: OpenedTarget['kind']): OpenedTarget | null => (id ? { kind, id } : null);
 const SHORT_CLOCK_FMT = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
-
-function pad2(n: number): string {
-  return String(n).padStart(2, '0');
-}
-
-function fmtLocalDate(d: Date): string {
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-}
-
-function fmtLocalClockSec(d: Date): string {
-  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
-}
-
-function fmtLocalDateTime(d: Date): string {
-  return `${fmtLocalDate(d)} ${fmtLocalClockSec(d)}`;
-}
+const pad2 = (n: number): string => String(n).padStart(2, '0');
+const fmtLocalDate = (d: Date): string => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+const fmtLocalClockSec = (d: Date): string => `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+const fmtLocalDateTime = (d: Date): string => `${fmtLocalDate(d)} ${fmtLocalClockSec(d)}`;
 
 /** "820ms", "14s", "2m 14s", "1h 3m". */
 export function formatDuration(ms: number): string {
@@ -676,45 +767,29 @@ export function formatDuration(ms: number): string {
   const s = Math.floor(ms / 1000);
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${s % 60}s`;
-  return `${Math.floor(m / 60)}h ${m % 60}m`;
+  return m < 60 ? `${m}m ${s % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
 /** Local short `HH:mm` clock for message rows, or `""` when invalid/absent. */
 export function formatMessageClock(iso: string | null | undefined): string {
   if (!iso) return '';
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  return SHORT_CLOCK_FMT.format(d);
+  return Number.isNaN(d.getTime()) ? '' : SHORT_CLOCK_FMT.format(d);
 }
 
 /** Full local date + seconds tooltip for sent, streaming, and settled messages. */
-export function formatMessageTooltip(
-  startedAt: string | null | undefined,
-  completedAt?: string | null,
-  streaming?: boolean,
-): string {
-  const start = startedAt ? new Date(startedAt) : null;
-  const startOk = start !== null && !Number.isNaN(start.getTime());
-  const end = completedAt ? new Date(completedAt) : null;
-  const endOk = end !== null && !Number.isNaN(end.getTime());
-
-  if (streaming) {
-    const d = startOk ? start! : endOk ? end! : null;
-    return d ? `Streaming since ${fmtLocalClockSec(d)}` : '';
-  }
-
+export function formatMessageTooltip(startedAt: string | null | undefined, completedAt?: string | null, streaming?: boolean): string {
+  const start = startedAt ? new Date(startedAt) : null, startOk = start !== null && !Number.isNaN(start.getTime());
+  const end = completedAt ? new Date(completedAt) : null, endOk = end !== null && !Number.isNaN(end.getTime());
+  if (streaming) { const d = startOk ? start! : endOk ? end! : null; return d ? `Streaming since ${fmtLocalClockSec(d)}` : ''; }
   if (completedAt !== undefined) {
     if (startOk && endOk) {
       const elapsedMs = end!.getTime() - start!.getTime();
       const span = Number.isFinite(elapsedMs) && elapsedMs >= 1000 ? formatDuration(elapsedMs) : '';
-      const suffix = span ? ` (${span})` : '';
-      return `Started ${fmtLocalClockSec(start!)} · Completed ${fmtLocalClockSec(end!)}${suffix} · ${fmtLocalDate(end!)}`;
+      return `Started ${fmtLocalClockSec(start!)} · Completed ${fmtLocalClockSec(end!)}${span ? ` (${span})` : ''} · ${fmtLocalDate(end!)}`;
     }
     if (endOk) return `Completed ${fmtLocalDateTime(end!)}`;
-    if (startOk) return `Started ${fmtLocalDateTime(start!)}`;
-    return '';
+    return startOk ? `Started ${fmtLocalDateTime(start!)}` : '';
   }
-
   return startOk ? `Sent ${fmtLocalDateTime(start!)}` : '';
 }

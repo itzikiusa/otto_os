@@ -2,6 +2,7 @@
 // the `.ts` extension on the import is required in strip mode).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { loadSource } from './sourceHarness.ts';
 import {
   PANE_MIN_PX,
   SIDE_NS,
@@ -227,4 +228,176 @@ test('targetOrigin: the real origin, or * for an opaque one', () => {
   assert.equal(targetOrigin('http://127.0.0.1:7700'), 'http://127.0.0.1:7700');
   assert.equal(targetOrigin('null'), '*');
   assert.equal(targetOrigin(undefined), '*');
+});
+
+const flushMicro = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+
+test('sidePane close and promote ask iframe guest with to: null so same-module guards cannot bypass disposal (I3 High #9)', async () => {
+  const seenTargets: unknown[] = [];
+  let guestAllows = false;
+  const approvedRoutes: string[] = [];
+  const { sidePane } = loadSource(
+    new URL('../src/lib/stores/sidePane.svelte.ts', import.meta.url),
+    {
+      svelte: { untrack: (fn: () => unknown) => fn() },
+      '../router.svelte': {
+        router: {
+          parts: ['agents'],
+          canLeave: async () => true,
+          goApproved: (r: string) => approvedRoutes.push(r),
+          setDelegate() {},
+        },
+      },
+      './viewport.svelte': { viewport: { isDesktop: true } },
+      '../toast.svelte': { toasts: { info() {}, error() {} } },
+      '../desktop': { isEmbedded: false, isPopout: false },
+      '../nativePanePolicy': { paneSurfaceVisible: () => true, nativeSideFocused: () => false },
+      '../nativePaneMenu': { paneWindowMenuItems: () => [] },
+      '../nativePane': {
+        nativePaneAvailable: false,
+        nativePane: { close: async () => {} },
+        observeNativePane: () => () => {},
+        startNativePaneState: async () => {},
+      },
+      '../win': { winKey: (k: string) => k },
+      '../storage': { lsGet: () => null, lsSet: () => {} },
+      '../sidebar': { moduleLabel: (m: string) => m },
+      '../external': { openExternal: async () => {} },
+      './ui.svelte': { ui: { railExpanded: true }, isTauri: false },
+      '../sidePane': {
+        SIDE_NS, SIDE_PANE_KEY: 'otto_side_pane', SPLIT_DEFAULT, clampShare, embedSrc, fitsTwoPanes,
+        leadingShare, paneKey, parseSaved, readGuestMsg, restorableRoute, serializeSaved, sideMenuTarget,
+        sideShareFor, targetOrigin,
+      },
+    },
+    { window: { location: { origin: 'http://127.0.0.1:7700' }, addEventListener() {}, removeEventListener() {} } },
+  );
+
+  sidePane.route = 'vault/note-1';
+  sidePane.status = 'ready';
+  sidePane.attach({
+    contentWindow: {
+      __ottoCanLeave: async (to?: string | null) => {
+        seenTargets.push(to);
+        return guestAllows;
+      },
+    },
+  });
+
+  // Promote declined: guest MUST receive null (not 'vault/note-1'), pane stays open.
+  sidePane.promote();
+  await flushMicro();
+  assert.deepEqual(seenTargets, [null]);
+  assert.equal(sidePane.route, 'vault/note-1');
+  assert.deepEqual(approvedRoutes, []);
+
+  // Close declined: guest receives null, pane stays open.
+  sidePane.close();
+  await flushMicro();
+  assert.deepEqual(seenTargets, [null, null]);
+  assert.equal(sidePane.route, 'vault/note-1');
+
+  // Promote approved: guest receives null, pane clears and main navigates.
+  guestAllows = true;
+  sidePane.promote();
+  await flushMicro();
+  assert.deepEqual(seenTargets, [null, null, null]);
+  assert.equal(sidePane.route, null);
+  assert.deepEqual(approvedRoutes, ['vault/note-1']);
+});
+
+test('sidePane close and promote ask native desktop guest over Tauri events with to: null (I3 High #9)', async () => {
+  const listeners = new Map<string, (e: { payload: unknown }) => void>();
+  const emitted: Array<{ target: unknown; event: string; payload: unknown }> = [];
+  let nativeClosed = 0;
+  let guestAllows = false;
+  const approvedRoutes: string[] = [];
+
+  const { sidePane } = loadSource(
+    new URL('../src/lib/stores/sidePane.svelte.ts', import.meta.url),
+    {
+      svelte: { untrack: (fn: () => unknown) => fn() },
+      '../router.svelte': {
+        router: {
+          parts: ['agents'],
+          canLeave: async () => true,
+          goApproved: (r: string) => approvedRoutes.push(r),
+          setDelegate() {},
+        },
+      },
+      './viewport.svelte': { viewport: { isDesktop: true } },
+      '../toast.svelte': { toasts: { info() {}, error() {} } },
+      '../desktop': { isEmbedded: false, isPopout: false },
+      '../nativePanePolicy': { paneSurfaceVisible: () => true, nativeSideFocused: () => false },
+      '../nativePaneMenu': { paneWindowMenuItems: () => [] },
+      '../nativePane': {
+        nativePaneAvailable: true,
+        nativePane: { close: async () => { nativeClosed += 1; } },
+        observeNativePane: () => () => {},
+        startNativePaneState: async () => {},
+      },
+      '../win': { winKey: (k: string) => k },
+      '../storage': { lsGet: () => null, lsSet: () => {} },
+      '../sidebar': { moduleLabel: (m: string) => m },
+      '../external': { openExternal: async () => {} },
+      './ui.svelte': { ui: { railExpanded: true }, isTauri: true },
+      '../sidePane': {
+        SIDE_NS, SIDE_PANE_KEY: 'otto_side_pane', SPLIT_DEFAULT, clampShare, embedSrc, fitsTwoPanes,
+        leadingShare, paneKey, parseSaved, readGuestMsg, restorableRoute, serializeSaved, sideMenuTarget,
+        sideShareFor, targetOrigin,
+      },
+      '@tauri-apps/api/webview': {
+        getCurrentWebview: () => ({
+          listen: async (name: string, cb: (e: { payload: unknown }) => void) => {
+            listeners.set(name, cb);
+            return () => { listeners.delete(name); };
+          },
+        }),
+      },
+      '@tauri-apps/api/event': {
+        emitTo: async (target: unknown, event: string, payload: { id: string; to: string | null }) => {
+          emitted.push({ target, event, payload });
+          if (event === 'otto://pane-can-leave-req') {
+            queueMicrotask(() => {
+              listeners.get('otto://pane-can-leave-ack')?.({ payload: { id: payload.id, child: 'pane-child-1' } });
+              listeners.get('otto://pane-can-leave-res')?.({
+                payload: { id: payload.id, child: 'pane-child-1', allowed: guestAllows },
+              });
+            });
+          }
+        },
+      },
+    },
+    { window: { location: { origin: 'tauri://localhost' }, addEventListener() {}, removeEventListener() {} } },
+  );
+
+  sidePane.route = 'vault/doc';
+  sidePane.status = 'ready';
+  sidePane.nativeState = {
+    host: 'main',
+    child: 'pane-child-1',
+    mode: 'attached',
+    alwaysOnTop: false,
+    fullscreen: false,
+    visible: true,
+  };
+
+  // Declined close keeps native pane open.
+  sidePane.close();
+  await flushMicro();
+  assert.equal(emitted.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(emitted[0].target)), { kind: 'Webview', label: 'pane-child-1' });
+  assert.equal((emitted[0].payload as { to: unknown }).to, null);
+  assert.equal(nativeClosed, 0);
+  assert.equal(sidePane.route, 'vault/doc');
+
+  // Approved promote asks native guest with to: null, closes native pane, and navigates main.
+  guestAllows = true;
+  sidePane.promote();
+  await flushMicro();
+  assert.equal(emitted.length, 2);
+  assert.equal((emitted[1].payload as { to: unknown }).to, null);
+  assert.equal(nativeClosed, 1);
+  assert.equal(sidePane.route, null);
+  assert.deepEqual(approvedRoutes, ['vault/doc']);
 });

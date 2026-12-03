@@ -31,11 +31,10 @@ pub(crate) async fn drain(
 pub(crate) async fn drain_tail(
     mut stream: impl tokio::io::AsyncRead + Unpin,
     cap: usize,
-    log: Option<&std::sync::Mutex<std::fs::File>>,
+    log: Option<&tokio::sync::Mutex<tokio::io::BufWriter<tokio::fs::File>>>,
     stop: impl std::future::Future<Output = ()>,
 ) -> std::io::Result<Vec<u8>> {
-    use std::io::Write;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut kept = Vec::new();
     let mut omitted = 0usize;
     let mut chunk = [0u8; 8192];
@@ -50,9 +49,7 @@ pub(crate) async fn drain_tail(
             break;
         }
         if let Some(log) = log {
-            log.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .write_all(&chunk[..n])?;
+            log.lock().await.write_all(&chunk[..n]).await?;
         }
         kept.extend_from_slice(&chunk[..n]);
         // Compact only past twice the cap, so the copy stays amortized O(n).

@@ -25,6 +25,7 @@
   import { registry } from '../../lib/commands.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { nextNeedsYouSession } from './agentsInbox';
+  import { isForeground } from '../../lib/stores/sessionBuckets';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { pageKeyOf } from '../../shell/pages.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -113,7 +114,10 @@
   const ptyKnown = $derived(
     ws.layoutReady && (ws.otherWsLoaded || !ws.allWorkspaces || ws.workspaces.every((w) => w.id === ws.currentId)),
   );
-  let rt = $state<{ byId: Record<string, unknown> } | null>(null);
+  type RuntimeStore = typeof import('../threads/runtime/runtimeThreads.svelte').runtimeThreads; // ui-guards: allow — one store
+  type ThreadNav = typeof import('../threads/threadNav.svelte'); // ui-guards: allow — one derivation
+  let rt = $state<RuntimeStore | null>(null);
+  let nav = $state<ThreadNav | null>(null);
   let rtFailed = $state(false); // its chunk didn't load: no coach, but never a skeleton for good
   // Nothing at all to list (no session here or elsewhere, none in History, no
   // thread): no list pane — the canvas's EmptyState or the coach owns the page.
@@ -121,8 +125,20 @@
     ws.agentSessions.length === 0 && ws.scratchSessions.length === 0 && ws.otherWsSessions.length === 0 &&
       ws.telegramSessions.length === 0 && ws.slackSessions.length === 0 && !ws.hasArchived,
   );
+  function ensureThreadFeeds(): Promise<void> {
+    if (rt && nav) return Promise.resolve();
+    return startThreadFeeds().then(
+      ([m, n]) => {
+        rt = m.runtimeThreads;
+        nav = n;
+      },
+      () => {
+        rtFailed = true;
+      },
+    );
+  }
   $effect(() => {
-    if ((coachMaybe || ptyNone) && ptyKnown && !rt) void startThreadFeeds().then(([m]) => (rt = m.runtimeThreads), () => (rtFailed = true));
+    if ((coachMaybe || ptyNone) && ptyKnown && !rt) void ensureThreadFeeds();
   });
   const coachKnown = $derived(ptyKnown && ((threadFeeds.settled && !!rt) || rtFailed));
   const coachReady = $derived(coachMaybe && coachKnown && !!rt && Object.keys(rt.byId).length === 0);
@@ -137,15 +153,44 @@
     showCoach && ws.currentId === null && !tiled && ws.panes.length === 0,
   );
 
-  // ⌥⌘N: jump to the next session that needs attention across the inbox scope.
-  function openNextNeedsYou(): boolean {
-    const pool = [...ws.plainAgentSessions, ...ws.scratchSessions, ...(ws.multiWorkspaceScope ? ws.otherAgentSessions : [])];
-    const target = nextNeedsYouSession(pool, ws.activeSessionId, (id) => ws.needsYou[id] === true);
+  // ⌥⌘N: jump to the next session or structured Chat that needs attention across
+  // the inbox scope (using the shared inbox attention resolver) and route to its pane.
+  async function openNextNeedsYou(): Promise<boolean> {
+    if (!rt || !nav) await ensureThreadFeeds();
+    const inScope = (s: { workspace_id: string }): boolean =>
+      ws.multiWorkspaceScope || s.workspace_id === ws.currentId || s.workspace_id === SCRATCH_WORKSPACE_ID;
+    const threadPool = rt ? rt.rows().filter((s) => isForeground(s) && inScope(s)) : [];
+    const threadIds = new Set(threadPool.map((s) => s.id));
+    const pool = [
+      ...ws.plainAgentSessions,
+      ...ws.scratchSessions,
+      ...(ws.multiWorkspaceScope ? ws.otherAgentSessions : []),
+      ...threadPool,
+    ];
+    const poolById = new Map(pool.map((s) => [s.id, s]));
+    const isWaiting = (id: string): boolean => {
+      if (threadIds.has(id) && nav) {
+        const row = poolById.get(id);
+        if (!row) return false;
+        const unread = ws.unread[id] === true && ws.activeSessionId !== id;
+        return nav.threadClass(row, unread, nav.threadLastKnownState(row)) === 'needs';
+      }
+      return ws.needsYou[id] === true;
+    };
+    const target = nextNeedsYouSession(pool, ws.activeSessionId, isWaiting);
     if (!target) {
       toasts.info('All caught up', 'No sessions are waiting for you.');
       return false;
     }
-    if (target.workspace_id !== ws.currentId && target.workspace_id !== SCRATCH_WORKSPACE_ID) {
+    const isChatTarget = threadIds.has(target.id);
+    if (isChatTarget) {
+      if (target.workspace_id && target.workspace_id !== ws.currentId && target.workspace_id !== SCRATCH_WORKSPACE_ID) {
+        void ws.openInWorkspace(target.workspace_id, target.id, 'thread');
+      } else {
+        ws.openSession(target.id, 'thread');
+        ws.navigateToSession(target.id);
+      }
+    } else if (target.workspace_id !== ws.currentId && target.workspace_id !== SCRATCH_WORKSPACE_ID) {
       void ws.openInWorkspace(target.workspace_id, target.id);
     } else {
       ws.navigateToSession(target.id);
@@ -164,7 +209,7 @@
       const el = document.activeElement as HTMLElement | null;
       if (el?.closest?.('.cm-editor')) return;
       e.preventDefault();
-      openNextNeedsYou();
+      void openNextNeedsYou();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);

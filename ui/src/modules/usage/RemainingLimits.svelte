@@ -5,6 +5,7 @@
   // a login Otto has nothing for says so, with why. A percent is never shown
   // without its age once it is old (limitsText.ts keeps that rule).
   import { onMount } from 'svelte';
+  import { router } from '../../lib/router.svelte';
   import { limits } from '../../lib/stores/usageLimits.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
@@ -59,6 +60,9 @@
         headingLevel={4}
         title="No provider logins yet"
         body="Run a Codex session, or add a subscription account in Settings ▸ Providers. Its remaining limits show here."
+        actionLabel="Open Providers"
+        actionKind="secondary"
+        onaction={() => router.go('settings/providers')}
       />
     {/snippet}
     {#if data}

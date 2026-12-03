@@ -12,6 +12,8 @@
   import { plural } from '../../lib/plural';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { ui } from '../../lib/stores/ui.svelte';
+  import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { router } from '../../lib/router.svelte';
@@ -130,13 +132,41 @@
     dirty = true;
   }
 
+  // Validate normalized duplicate keys across BOTH plain and secret rows (UX #80).
+  function findDuplicateKeys(list: readonly VarRow[]): Set<string> {
+    const counts = new Map<string, number>();
+    for (const r of list) {
+      const k = r.key.trim();
+      if (!k) continue;
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [k, n] of counts) if (n > 1) dups.add(k);
+    return dups;
+  }
+  const duplicateKeys = $derived(findDuplicateKeys(rows));
+  const hasDuplicates = $derived(duplicateKeys.size > 0);
+
   let saving = $state(false);
   let savePending: Promise<boolean> | null = null;
   function save(): Promise<boolean> {
+    const dups = findDuplicateKeys(rows);
+    if (dups.size > 0) {
+      const list = [...dups].slice(0, 3).map((k) => `“${k}”`).join(', ');
+      toasts.error('Fix duplicate variable names', `${list} appears more than once.`);
+      return Promise.resolve(false);
+    }
     // A leave decision made during a normal Save waits for that same write.
     if (savePending) return savePending;
     savePending = saveDraft().finally(() => { savePending = null; saving = false; });
     return savePending;
+  }
+  function onKeydown(e: KeyboardEvent): void {
+    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || ui.overlayOpen || e.defaultPrevented) return;
+    if (e.key.toLowerCase() !== 's') return;
+    if (!selected || !canEdit || !dirty || saving) return;
+    e.preventDefault();
+    void save();
   }
   async function saveDraft(): Promise<boolean> {
     const env = selected;
@@ -153,10 +183,11 @@
       if (key === '') continue;
       if (r.secret) {
         secret_keys.push(key);
-        // Only new/changed values travel; untouched secrets keep their stored value.
+        // Send value overrides and renames independently so swapping A↔B while
+        // also entering a new value for A still carries both renames to the
+        // server (which moves all renamed secrets before applying overrides).
         if (r.touched && r.value !== '') secret_values[key] = r.value;
-        // A renamed stored secret: its Keychain value moves to the new name.
-        else if (r.storedKey !== null && r.storedKey !== key) secret_renames[r.storedKey] = key;
+        if (r.storedKey !== null && r.storedKey !== key) secret_renames[r.storedKey] = key;
       } else {
         variables[key] = r.value;
       }
@@ -208,8 +239,8 @@
   async function remove(env: ApiEnvironment): Promise<void> {
     const secrets = env.secret_keys.length ? ` Its ${env.secret_keys.length} secret value${env.secret_keys.length === 1 ? ' is' : 's are'} removed from the Keychain.` : '';
     if (!(await confirmer.ask(`Delete the environment “${env.name}”?${secrets} Requests that use its {{variables}} will send them unresolved.`, { title: 'Delete environment' }))) return;
-    await apiClient.deleteEnvironment(env.id);
-    selectedId = null;
+    const deleted = await apiClient.deleteEnvironment(env.id);
+    if (deleted && selectedId === env.id) selectedId = null;
   }
   async function secureAll(): Promise<void> {
     if (!(await confirmer.ask(
@@ -228,6 +259,8 @@
   }
   const varCount = (env: ApiEnvironment) => Object.keys(env.variables).length + env.secret_keys.length;
 </script>
+
+<svelte:window onkeydown={onKeydown} />
 
 <ListDetail
   module="api"
@@ -284,7 +317,7 @@
             {/if}
             <span class="grow"></span>
             <button class="icon-btn" onclick={(e) => menu(e, selected)} aria-label="Environment options" title="Environment options"><Icon name="more" size={14} /></button>
-            <button class="btn small primary" onclick={save} disabled={!canEdit || !dirty || saving}>{saving ? 'Saving…' : 'Save changes'}</button>
+            <button class="btn small primary" onclick={save} disabled={!canEdit || !dirty || saving || hasDuplicates} title={hasDuplicates ? 'Resolve duplicate variable names before saving' : 'Save changes (⌘S)'}>{saving ? 'Saving…' : 'Save changes'}</button>
           </div>
 
           <p class="intro">
@@ -301,9 +334,12 @@
               <span></span>
             </div>
             {#each rows as row, i (row.id)}
+              {@const normKey = row.key.trim()}
+              {@const isDup = normKey !== '' && duplicateKeys.has(normKey)}
               <div class="vt-row var-row">
-                <input dir="ltr" class="input mono var-key" placeholder="base_url" value={row.key} disabled={!canEdit}
-                  aria-label="Variable name" oninput={(e) => updateRow(i, { key: (e.currentTarget as HTMLInputElement).value })} />
+                <input dir="ltr" class="input mono var-key" class:invalid={isDup} placeholder="base_url" value={row.key} disabled={!canEdit}
+                  aria-label="Variable name" aria-invalid={isDup ? 'true' : undefined} aria-describedby={isDup ? `env-dup-${row.id}` : undefined}
+                  oninput={(e) => updateRow(i, { key: (e.currentTarget as HTMLInputElement).value })} />
                 <input
                   class="input mono var-val"
                  
@@ -327,6 +363,9 @@
                   {/if}
                 </span>
               </div>
+              {#if isDup}
+                <p class="vt-err" id="env-dup-{row.id}">Duplicate name “{normKey}” — variable names must be unique across plain and secret entries.</p>
+              {/if}
             {/each}
           </div>
           <p class="foot">Use a variable as <code>{'{{base_url}}'}</code>. Session variables (set by scripts or in a request’s ⋯ menu) override these for the current session only.</p>
@@ -405,6 +444,14 @@
     min-width: 0;
     width: 100%;
     font-size: var(--fs-s);
+  }
+  .var-key.invalid {
+    border-color: var(--danger);
+  }
+  .vt-err {
+    margin: 0 0 2px;
+    font-size: var(--fs-xs);
+    color: var(--danger);
   }
   .icon-btn.on {
     color: var(--accent-text);

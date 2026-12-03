@@ -122,1141 +122,641 @@ fn workflows_tier(method: &Method, p: &str) -> Capability {
 /// `?ticket=` and never reach
 /// the central guard, so they are not represented here.
 pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
-    // Strip the `/api/v1` nest prefix so the rules read against the
-    // handler-relative templates (the form the route files declare). A path that
-    // somehow lacks the prefix is matched as-is (defensive; in practice every
-    // routed request carries it).
     let p = matched_path.strip_prefix("/api/v1").unwrap_or(matched_path);
-
     let get = method == Method::GET;
     let put = method == Method::PUT;
-    // A "write" is anything that mutates: POST/PUT/PATCH/DELETE. (We only need to
-    // distinguish reads from writes, plus PUT for the config-vs-read mismatches.)
     let write = !get && method != Method::HEAD && method != Method::OPTIONS;
+    let rw = if get { View } else { Edit };
+    let first = p
+        .strip_prefix('/')
+        .and_then(|s| s.split('/').next())
+        .unwrap_or("");
 
-    // ----------------------------------------------------------------------
-    // 1. Exempt — public, per-session-token ingest, and self-owned / workspace-
-    //    axis / catalog routes. This is an explicit allow-list (order matters:
-    //    it precedes the feature families below).
-    // ----------------------------------------------------------------------
-
-    if room_capability_route(p) || otto_phone::policy::exempt(p) {
-        return Exempt;
+    // First-segment O(1) dispatch: avoids linearly scanning ~120 route rules on
+    // every protected request while preserving the exact default-deny policy.
+    match first {
+        "room-join" | "room-paste" | "room-prompt" | "room-transcript"
+            if room_capability_route(p) =>
+        {
+            Exempt
+        }
+        "phone" if otto_phone::policy::exempt(p) => Exempt,
+        "room-recap-settings" | "room-settings"
+            if matches!(p, "/room-recap-settings" | "/room-settings") =>
+        {
+            Require(Settings, Admin)
+        }
+        "room-recap-capabilities" | "room-recaps"
+            if p == "/room-recap-capabilities" || p.starts_with("/room-recaps") =>
+        {
+            Require(Agents, rw)
+        }
+        "rooms" => match p {
+            "/rooms" | "/rooms/{id}/recaps" => Require(Agents, rw),
+            "/rooms/{id}" | "/rooms/{id}/invites" => Require(Agents, Edit),
+            _ => Deny,
+        },
+        "health" | "meta" | "onboarding" | "client" | "ui" | "email-sender" | "share" | "refs"
+        | "webhooks" | "lsp" | "walkthroughs" | "machine"
+            if is_any_user_read(p)
+                || matches!(
+                    p,
+                    "/health"
+                        | "/meta"
+                        | "/onboarding/root"
+                        | "/client/errors"
+                        | "/ui/commands/catalog"
+                        | "/ui/commands/{id}/result"
+                        | "/ui/commands/{id}/progress"
+                        | "/email-sender"
+                        | "/email-sender/verify"
+                        | "/share/verify"
+                        | "/share/extend"
+                        | "/share/whoami"
+                        | "/refs/directory"
+                        | "/refs/resolve"
+                        | "/webhooks/{workspace_id}"
+                ) =>
+        {
+            Exempt
+        }
+        "notifications" if p == "/notifications" || p.starts_with("/notifications/") => Exempt,
+        "ingest" if p.starts_with("/ingest/") => Exempt,
+        "db-assist" if p.starts_with("/db-assist/") => Exempt,
+        "auth"
+            if matches!(
+                p,
+                "/auth/login"
+                    | "/auth/me"
+                    | "/auth/logout"
+                    | "/auth/tokens"
+                    | "/auth/capabilities"
+                    | "/auth/provider-accounts"
+            ) || p.starts_with("/auth/tokens/")
+                || p.starts_with("/auth/provider-accounts/")
+                || p.starts_with("/auth/shares") =>
+        {
+            Exempt
+        }
+        "plugin-host" | "plugins" | "plugin-admin" => {
+            if p.starts_with("/plugin-host/") || p == "/plugins" {
+                Exempt
+            } else if p == "/plugin-admin"
+                || p.starts_with("/plugin-admin/")
+                || matches!(p, "/plugins/{slug}/restart" | "/plugins/{slug}/logs")
+            {
+                Require(Settings, Admin)
+            } else {
+                Deny
+            }
+        }
+        "ide" => ide_policy_for(method, p).unwrap_or(Deny),
+        "fs" if is_fs_host_path(p) => Require(Agents, Edit),
+        "database-changes"
+            if p == "/database-changes"
+                || p == "/database-changes/{id}"
+                || p.strip_prefix("/database-changes/{id}/").is_some_and(|a| {
+                    matches!(
+                        a,
+                        "validate"
+                            | "submit"
+                            | "approve"
+                            | "reject"
+                            | "execute"
+                            | "cancel"
+                            | "reconcile"
+                            | "executors"
+                    )
+                }) =>
+        {
+            Require(Database, View)
+        }
+        "mcp-servers" if p == "/mcp-servers/{id}" => Require(Mcp, if get { View } else { Admin }),
+        "mcp" => mcp_policy(p, get),
+        "self-improvement" => match p {
+            "/self-improvement" => Require(SelfImprovement, if put { Admin } else { View }),
+            "/self-improvement/run" => Require(SelfImprovement, Edit),
+            _ => Deny,
+        },
+        "improvement" => {
+            if p.contains("/improvement/runs") || p == "/improvement/edits" {
+                Require(SelfImprovement, View)
+            } else if p.starts_with("/improvement/edits/") {
+                Require(SelfImprovement, Edit)
+            } else {
+                Deny
+            }
+        }
+        "library" if p.starts_with("/library/bundled") => Require(Skills, rw),
+        "library" if p == "/library" || p.starts_with("/library/") => {
+            Require(Skills, if get { View } else { Admin })
+        }
+        "skill-evaluations" if p == "/skill-evaluations/{id}/promote" => Require(SkillEval, Admin),
+        "skill-evaluations" | "golden-tasks" | "eval-matrices" | "skill-reviews"
+            if matches!(
+                p,
+                "/skill-evaluations" | "/golden-tasks" | "/eval-matrices" | "/skill-reviews"
+            ) || p.starts_with("/skill-evaluations/")
+                || p.starts_with("/golden-tasks/")
+                || p.starts_with("/eval-matrices/")
+                || p.starts_with("/skill-reviews/") =>
+        {
+            Require(SkillEval, if write { Edit } else { View })
+        }
+        "access" => {
+            if matches!(
+                p,
+                "/access/groups"
+                    | "/access/groups/{id}"
+                    | "/access/groups/{id}/members"
+                    | "/access/groups/{id}/members/{uid}"
+                    | "/access/roles"
+                    | "/access/roles/{id}"
+            ) {
+                Require(Users, Admin)
+            } else if is_resource_access_route(p) {
+                Exempt
+            } else {
+                Deny
+            }
+        }
+        "connections" | "connection-sections" | "network-profiles" => connections_policy(p, get),
+        "db" if p == "/db/mongosh" => Require(Database, View),
+        "db" if p.starts_with("/db/multi-run")
+            || p.starts_with("/db/saved-queries")
+            || p.starts_with("/db/dashboards")
+            || p.starts_with("/db/widgets") =>
+        {
+            Require(Database, rw)
+        }
+        "sessions" => sessions_policy(p, get),
+        "snips" | "scratches" | "projects" | "runtime-sessions" | "providers"
+        | "secret-requests" | "app" | "name-themes" => match p {
+            "/providers/models" => Require(Agents, View),
+            "/providers/models/refresh" | "/app/kill-sessions" => Require(Agents, Edit),
+            "/snips"
+            | "/scratches"
+            | "/secret-requests"
+            | "/secret-requests/{id}"
+            | "/name-themes" => Require(Agents, rw),
+            _ if p.starts_with("/snips/")
+                || p.starts_with("/scratches/")
+                || p.starts_with("/projects/")
+                || p.starts_with("/runtime-sessions")
+                || p.starts_with("/name-themes/") =>
+            {
+                Require(Agents, rw)
+            }
+            _ => Deny,
+        },
+        "git" | "repos" | "pr-review-comments" | "reviews" | "findings" => match p {
+            "/git/repos" | "/git/repos/directory" | "/git/repos/resolve" => Require(Git, View),
+            _ if p.starts_with("/pr-review-comments/") => Require(Git, Edit),
+            "/git/accounts" => Require(Git, rw),
+            _ if p.starts_with("/git/accounts/")
+                || p.starts_with("/repos/")
+                || p.starts_with("/reviews/")
+                || p.starts_with("/findings/") =>
+            {
+                Require(Git, rw)
+            }
+            _ => Deny,
+        },
+        "repo-rules" if p == "/repo-rules" || p.starts_with("/repo-rules/") => Require(Context, rw),
+        "issue" if p == "/issue" || p.starts_with("/issue/") => Require(Issues, rw),
+        "product"
+            if matches!(
+                p,
+                "/product/tts/providers"
+                    | "/product/tts/providers/{id}"
+                    | "/product/tts/providers/{id}/test"
+            ) =>
+        {
+            Require(Product, if get { View } else { Admin })
+        }
+        "product" if p.starts_with("/product/") => Require(Product, rw),
+        "design" if p.starts_with("/design/admin/") => Require(Design, Admin),
+        "design"
+            if matches!(
+                p,
+                "/design/3d/providers"
+                    | "/design/3d/providers/{id}"
+                    | "/design/3d/providers/{id}/test"
+            ) =>
+        {
+            Require(Design, if get { View } else { Admin })
+        }
+        "design" if p.starts_with("/design/") => Require(Design, rw),
+        "canvas" if p.starts_with("/canvas/") => Require(Canvas, rw),
+        "vault" if p.starts_with("/vault/docs-agents/") => Require(Product, rw),
+        "brokers" if p.starts_with("/brokers/cluster") => {
+            let read = get || p.ends_with("/test") || p.ends_with("/consume");
+            Require(Database, if read { View } else { Edit })
+        }
+        "goal-loops" if p == "/goal-loops/{id}/continue" => {
+            Require(Workflows, workflows_tier(method, p))
+        }
+        "goal-loops"
+            if p == "/goal-loops"
+                || (p.starts_with("/goal-loops/") && !p.ends_with("/continue")) =>
+        {
+            Exempt
+        }
+        "api-client" => match p {
+            "/api-client/oauth2/callback" => Exempt,
+            "/api-client/import-curl" => Require(ApiClient, rw),
+            _ => Deny,
+        },
+        "workflows" | "workflow-runs" | "workflow-triggers" => match p {
+            "/workflows/node-types" | "/workflows/{id}/webhook/{token}" => Exempt,
+            "/workflows/templates" => Require(Workflows, View),
+            "/workflows" => Require(Workflows, workflows_tier(method, p)),
+            _ if p.starts_with("/workflows/")
+                || p.starts_with("/workflow-runs/")
+                || p.starts_with("/workflow-triggers/") =>
+            {
+                Require(Workflows, workflows_tier(method, p))
+            }
+            _ => Deny,
+        },
+        "integrations" if p.starts_with("/integrations/slack/") => Require(Channels, rw),
+        "insights" => match p {
+            "/insights/config" => Require(Insights, if put { Admin } else { View }),
+            "/insights/run" | "/insights/runs/{id}/cancel" => Require(Insights, Edit),
+            "/insights/runs/active"
+            | "/insights/reports"
+            | "/insights/report"
+            | "/insights/report-status" => Require(Insights, View),
+            _ => Deny,
+        },
+        "telemetry" if p.starts_with("/telemetry/") => Require(Usage, Admin),
+        "usage" => match p {
+            "/usage/config" | "/usage/install" => Require(Usage, Admin),
+            "/usage/budgets" => Require(Usage, if get { View } else { Admin }),
+            _ if p.starts_with("/usage/") => Require(Usage, View),
+            _ => Deny,
+        },
+        "settings" => match p {
+            "/settings/skill-eval" => Require(SkillEval, if put { Admin } else { View }),
+            "/settings/pr-review" | "/settings/pr-review/presets" => Require(Git, rw),
+            "/settings" | "/settings/export" | "/settings/import" => Require(Settings, Admin),
+            _ => Deny,
+        },
+        "capabilities" | "support-bundle" | "system" | "state" | "audit-log"
+        | "security-posture" | "logs"
+            if ROOT_DIAGNOSTICS.contains(&p)
+                || p.starts_with("/state/git/")
+                || matches!(
+                    p,
+                    "/state/connections/export"
+                        | "/state/connections/export/formats"
+                        | "/state/backup"
+                        | "/state/restore"
+                        | "/state/archive"
+                        | "/state/archive/preview"
+                        | "/state/archive/restore"
+                        | "/audit-log"
+                        | "/security-posture"
+                        | "/logs/daemon"
+                ) =>
+        {
+            Require(Settings, Admin)
+        }
+        "admin" => match p {
+            "/admin/impersonate/stop" => Exempt,
+            "/admin/db/stats"
+            | "/admin/db/compact"
+            | "/admin/secrets/status"
+            | "/admin/secrets/secure"
+            | "/admin/secrets/reset-store" => Require(Settings, Admin),
+            "/admin/sessions" => Require(Users, Admin),
+            _ if p.starts_with("/admin/sessions/") || p.starts_with("/admin/impersonate") => {
+                Require(Users, Admin)
+            }
+            _ => Deny,
+        },
+        "users" if p == "/users" || p.starts_with("/users/") => Require(Users, Admin),
+        "scheduled-tasks" => match p {
+            "/scheduled-tasks/presets"
+            | "/scheduled-tasks/{id}/runs"
+            | "/scheduled-tasks/runs/{run_id}/report" => Require(ScheduledTasks, View),
+            "/scheduled-tasks/preview" | "/scheduled-tasks/{id}" => Require(ScheduledTasks, rw),
+            "/scheduled-tasks/{id}/run"
+            | "/scheduled-tasks/runs/{run_id}/cancel"
+            | "/scheduled-tasks/{id}/convert-to-workflow" => Require(ScheduledTasks, Edit),
+            _ => Deny,
+        },
+        "personal-agents" | "agent-rooms" => personal_agents_policy(p, get).unwrap_or(Deny),
+        "browser" => browser_policy(p, get),
+        "simulators" => simulators_policy(p, get).unwrap_or(Deny),
+        "aws" => aws_policy(p, method, get).unwrap_or(Deny),
+        "k8s" => k8s_policy(p, get).unwrap_or(Deny),
+        "containers" => containers_policy(p, get).unwrap_or(Deny),
+        "jenkins" => otto_jenkins::route_capability(p, get).map_or(Deny, |c| Require(Ci, c)),
+        "workspaces" => workspaces_policy(method, p, get, put, write),
+        _ if p.contains("/__e2e/") => Exempt,
+        _ if p.ends_with("/self-improvement") => {
+            Require(SelfImprovement, if put { Admin } else { View })
+        }
+        _ if p.ends_with("/self-improvement/run") => Require(SelfImprovement, Edit),
+        _ if p.contains("/improvement/runs") || p.ends_with("/improvement/edits") => {
+            Require(SelfImprovement, View)
+        }
+        _ => Deny,
     }
-    // perf2/10-mcp R7: an agent session's stdio bridge appends its OWN tool-call
-    // audit rows here (it used to hold a writer connection to the live DB).
-    // Not feature-gated — any agent session's tool calls are audited — but the
-    // handler accepts only a session credential and stamps that session.
+}
+
+fn mcp_policy(p: &str, get: bool) -> PolicyDecision {
     if p == "/mcp/tool-calls" {
         return Exempt;
-    }
-    if p == "/room-recap-settings" {
-        return Require(Settings, Admin);
-    }
-    // Rooms show at Agents:View (the sidebar's `agents` feature), so READING
-    // your rooms and recaps is View: every read is owner-scoped in its handler
-    // (`rooms::http::list` filters `room.owner`, recaps go through
-    // `get_archive(…, owner)`) and `owner_auth` refuses agent, MCP, share and
-    // impersonation credentials. Recording, summarising and ending stay Edit.
-    if p == "/room-recap-capabilities" || p.starts_with("/room-recaps") || p == "/rooms/{id}/recaps"
-    {
-        return Require(Agents, if get { View } else { Edit });
-    }
-    if p == "/room-settings" {
-        return Require(Settings, Admin);
-    }
-    if p == "/rooms" {
-        return Require(Agents, if get { View } else { Edit });
-    }
-    // Hosting a session room needs a running session of your own (itself
-    // Agents:Edit); ending one and inviting are writes.
-    if p == "/rooms/{id}" || p == "/rooms/{id}/invites" || p == "/sessions/{id}/room" {
-        return Require(Agents, Edit);
-    }
-
-    // Public (also served outside the bearer middleware, but the guard may still
-    // see them — keep them exempt regardless).
-    if matches!(p, "/health" | "/meta" | "/onboarding/root" | "/auth/login") {
-        return Exempt;
-    }
-    // OAuth provider redirect: public GET only, authenticated by a one-use
-    // PKCE state. The callback reloads the initiating user's workspace/feature
-    // grants before exchanging or storing credentials. No adjacent route is exempt.
-    if p == "/api-client/oauth2/callback" {
-        return Exempt;
-    }
-    // Provider activity / usage / swarm-board ingest — gated by the per-session
-    // token Otto sets on the agent PTY, not a user bearer token.
-    if p.starts_with("/ingest/") {
-        return Exempt;
-    }
-    // E2E-only test-seed routes (e.g. `/workspaces/{ws}/__e2e/findings`). The
-    // handler itself returns 404 unless `OTTO_E2E` is set, so this is inert in
-    // production; exempt from the feature gate so the hermetic E2E can seed state.
-    if p.contains("/__e2e/") {
-        return Exempt;
-    }
-    // DB Assistant `q` tool — the file-backed agent posts read-only SQL here with
-    // its per-assist `x-assist-key` (validated in the handler), NOT a user bearer
-    // token (the agent's PTY has no user session). Mounted in public_routes, like
-    // `/ingest/*`; exempt from the feature gate. The connection-scoped assist
-    // routes (`/connections/{id}/db/assist…`) are user-bearer gated below.
-    if p.starts_with("/db-assist/") {
-        return Exempt;
-    }
-    // Runtime custom plugins. The host API (`/plugin-host/*`) is sidecar-token
-    // authed (like `/ingest/*`); the enabled-plugins list (`/plugins`) is a
-    // self-scoped read any authed user may make for their sidebar. The reverse-
-    // proxy routes (`/plugins/{slug}/…`) are NOT here — they are feature-gated by
-    // the dedicated plugin branch in `feature_guard` before this table is reached
-    // (and excluded from the policy-coverage test for that reason).
-    if p.starts_with("/plugin-host/") || p == "/plugins" {
-        return Exempt;
-    }
-    // Plugin management (install / enable / disable / remove / restart / logs):
-    // every handler is `require_root` (plugins.rs), so the policy tier matches
-    // the other root-only daemon settings — Settings:Admin, as the UI section
-    // gate is (S17-303; it said Users:Admin, a third gate for the same routes).
-    if p == "/plugin-admin"
-        || p.starts_with("/plugin-admin/")
-        || p == "/plugins/{slug}/restart"
-        || p == "/plugins/{slug}/logs"
-    {
-        return Require(Settings, Admin);
-    }
-    // Auth / personal-access-token self-management + identity. Any authed user
-    // manages their own session and tokens; never feature-gated.
-    // `/auth/capabilities` is self-scoped (returns the caller's own grants) —
-    // any authenticated user may call it; no feature gate needed.
-    // Share revocation (`/auth/shares/*`) is self-owned, like `/auth/tokens/*`:
-    // a user revokes their own shares; no feature grant needed.
-    if matches!(
-        p,
-        "/auth/me" | "/auth/logout" | "/auth/tokens" | "/auth/capabilities"
-    ) || p.starts_with("/auth/tokens/")
-        || p == "/auth/provider-accounts"
-        || p.starts_with("/auth/provider-accounts/")
-        || p.starts_with("/auth/shares")
-    {
-        return Exempt;
-    }
-    // UI fatal-error report (`POST /client/errors`): any authenticated user's
-    // own client may file it — it only writes a clipped line to the daemon log.
-    if p == "/client/errors" {
-        return Exempt;
-    }
-    // Per-user notifications (self-owned).
-    if p == "/notifications" || p.starts_with("/notifications/") {
-        return Exempt;
-    }
-    // Agent UI control: the static command catalog, and an Otto window
-    // reporting the result / progress of a command sent to IT. Self-owned —
-    // the handler requires a human credential, the command's target user and
-    // the target window's connection id; the action itself already ran under
-    // the module's own feature gate (the window calls the real endpoints).
-    if p == "/ui/commands/catalog"
-        || p == "/ui/commands/{id}/result"
-        || p == "/ui/commands/{id}/progress"
-    {
-        return Exempt;
-    }
-    // Per-user email sender (Gmail App Password → Keychain; mobile plan Task
-    // 7.1). Self-owned — any authed user configures/reads their OWN sender, like
-    // `/auth/tokens`; no feature grant needed. The app password lives in the
-    // Keychain, never the DB.
-    if p == "/email-sender" || p == "/email-sender/verify" {
-        return Exempt;
-    }
-    // Email-OTP share redemption (mobile plan Task 7.3). PUBLIC by design: the
-    // share token in the request body is the auth, so it must be reachable while
-    // the scoped token is still OTP-pending (the feature guard otherwise denies a
-    // pending share everything). It is mounted as a public route and never reaches
-    // this guard, but the coverage test still requires an explicit Exempt entry.
-    if p == "/share/verify" {
-        return Exempt;
-    }
-    // Email-OTP share EXTENSION (mobile plan Task 7.4). PUBLIC by design, same as
-    // `/share/verify`: the share token in the request body is the auth, and extend
-    // must be reachable even after the window elapses (when the scoped token is
-    // OTP-pending and the feature guard denies everything else). The fresh OTP is
-    // emailed to the LOCKED original recipient read from the row — never the
-    // request — so there is no email field to validate here. Mounted as a public
-    // route; the coverage test still requires this explicit Exempt entry.
-    if p == "/share/extend" {
-        return Exempt;
-    }
-    if let Some(d) = ide_policy_for(method, p) {
-        return d;
-    }
-    // A share guest's own scope (session id + role). Authenticated; only a
-    // share token gets an answer (the handler 400s a normal bearer) and a share
-    // scope reaches it via `scope_allows` before this policy is consulted.
-    if p == "/share/whoami" {
-        return Exempt;
-    }
-    // Host filesystem access (browse + read anywhere the daemon's OS account
-    // can). There is no separate "Files" feature: reading the host disk is the
-    // same power as running an agent/shell session (which can `cat` anything),
-    // so it requires Agents/Edit — a Viewer can no longer read the host disk.
-    // Root bypasses; non-root callers additionally hit the secret deny list in
-    // `routes/fs.rs` (Otto data dir, ~/.ssh & co., key files).
-    if is_fs_host_path(p) {
-        return Require(Agents, Edit);
-    }
-    // Agent discovery / friendly-reference resolution (`agent_refs`): GET-only
-    // and not feature-gated HERE because it spans many features — every lookup
-    // it performs is a self-call of that kind's own list route AS the caller,
-    // which that route's policy entry + handler RBAC re-authorize, so it can
-    // never show more than the caller could already list. Share-link and
-    // MCP-restricted tokens are refused in-handler (and by the scope guards).
-    // Only GET is mounted (other verbs 405 at the router).
-    if p == "/refs/directory" || p == "/refs/resolve" {
-        return Exempt;
-    }
-    if is_any_user_read(p) {
-        return Exempt;
-    }
-    // Pure workspace-axis routes: workspace CRUD, membership, and per-workspace
-    // MCP-server config are authorized solely by the `require_ws_role` gate the
-    // central guard cannot replace (entity→workspace lookups live in the
-    // handlers). They are not in the §3.1 feature set, so the feature axis is a
-    // no-op for them. (Workspace creation is open to any authed user; the creator
-    // becomes owner — preserved.)
-    // The system-owned scratch workspace has no members to role-check (every
-    // authed user is an implicit Editor), so its one read route rides the
-    // Agents feature like the session lists it exists for. Must precede the
-    // exempt arm below and is mandatory: the default is `Deny`.
-    if p == "/workspaces/scratch" {
-        return Require(Agents, View);
-    }
-    if p == "/workspaces" || p == "/workspaces/{id}" {
-        return Exempt;
-    }
-    if p == "/workspaces/{id}/members" {
-        return Exempt;
-    }
-    if p == "/database-changes"
-        || p == "/database-changes/{id}"
-        || [
-            "validate",
-            "submit",
-            "approve",
-            "reject",
-            "execute",
-            "cancel",
-            "reconcile",
-            "executors",
-        ]
-        .iter()
-        .any(|action| p == format!("/database-changes/{{id}}/{action}"))
-    {
-        return Require(Database, View);
-    }
-    if p == "/mcp-servers/{id}" || p == "/workspaces/{id}/mcp-servers" {
-        return Require(Mcp, if get { View } else { Admin });
     }
     if p == "/mcp/gateway/tools" || p == "/mcp/gateway/invoke" {
         return Require(Mcp, View);
     }
+    if p.starts_with("/mcp/") || p.starts_with("/workspaces/{wid}/mcp/") {
+        if p == "/mcp/tokens"
+            || p == "/mcp/tokens/{id}"
+            || p == "/mcp/policies"
+            || p.starts_with("/mcp/policies/")
+        {
+            return Require(Mcp, Admin);
+        }
+        if is_mcp_rules_path(p) {
+            return Require(Mcp, if get { View } else { Admin });
+        }
+        if (p == "/mcp/otto-server" && !get) || p.ends_with("/approvals/{id}/decide") {
+            return Require(Mcp, Admin);
+        }
+        return Require(Mcp, if get { View } else { Edit });
+    }
+    Deny
+}
 
-    // ----------------------------------------------------------------------
-    // 2. Flagged mismatches — encode these *before* the generic prefix families
-    //    so the special-cased capability wins.
-    // ----------------------------------------------------------------------
+fn connections_policy(p: &str, get: bool) -> PolicyDecision {
+    if p.starts_with("/connections/{id}/db/assist") {
+        return Require(Connections, Edit);
+    }
+    if p == "/connections/unsaved/db/test" {
+        return Require(Database, Edit);
+    }
+    if p.starts_with("/connections/{id}/db/") {
+        let read = get
+            || p.ends_with("/db/schema/children")
+            || p.ends_with("/db/search-objects")
+            || p.ends_with("/db/object")
+            || p.ends_with("/db/schema-graph")
+            || p.ends_with("/db/query-plan")
+            || p.ends_with("/db/test");
+        return Require(Database, if read { View } else { Edit });
+    }
+    if matches!(
+        p,
+        "/connections/{id}/open"
+            | "/connections/{id}/test"
+            | "/connections/unsaved/test"
+            | "/connections/{id}/pin"
+    ) {
+        return Require(Connections, Edit);
+    }
+    if p.starts_with("/connections/{id}/sftp/")
+        || p.starts_with("/connection-sections/")
+        || p.starts_with("/network-profiles/")
+    {
+        return Require(Connections, if get { View } else { Edit });
+    }
+    if p == "/connections/{id}" || p == "/connections/{id}/duplicate" {
+        return Require(Connections, Admin);
+    }
+    Deny
+}
 
-    // Self-improvement: config GET=View / PUT=Admin; run=Edit; runs/edits read=View;
-    // approve/reject/rollback=Edit. (§3.2: config=Admin, run=Edit.)
+fn sessions_policy(p: &str, get: bool) -> PolicyDecision {
+    match p {
+        "/sessions"
+        | "/sessions/{id}/slash-commands"
+        | "/sessions/{id}/screen"
+        | "/sessions/{id}/transcript/touch"
+        | "/sessions/{id}/wait" => Require(Agents, View),
+        "/sessions/{id}/usage" => Require(Usage, View),
+        "/sessions/{id}/network" => Require(Connections, if get { View } else { Edit }),
+        "/sessions/{id}/evolve" => Require(SelfImprovement, Edit),
+        "/sessions/{id}"
+        | "/sessions/{id}/shares"
+        | "/sessions/{id}/files/browse"
+        | "/sessions/{id}/files/read" => Require(Agents, if get { View } else { Edit }),
+        "/sessions/{id}/room"
+        | "/sessions/{id}/share"
+        | "/sessions/{id}/tasks"
+        | "/sessions/{id}/inbox"
+        | "/sessions/{id}/ui-control" => Require(Agents, Edit),
+        _ if p == "/sessions/{id}/transcript"
+            || p.starts_with("/sessions/{id}/transcript/")
+            || p == "/sessions/{id}/artifacts"
+            || p.starts_with("/sessions/{id}/artifacts/") =>
+        {
+            Require(Agents, if get { View } else { Edit })
+        }
+        _ if p.contains("/canvas-refs") => Require(Canvas, if get { View } else { Edit }),
+        _ if p.starts_with("/sessions/") => Require(Agents, Edit),
+        _ => Deny,
+    }
+}
+
+fn browser_policy(p: &str, get: bool) -> PolicyDecision {
+    match p {
+        "/workspaces/{wid}/browser/tabs"
+        | "/workspaces/{wid}/browser/annotations"
+        | "/browser/tabs/{id}/live" => Require(Browser, if get { View } else { Edit }),
+        "/browser/live/status" | "/workspaces/{wid}/browser/live" => Require(Browser, View),
+        "/browser/live/settings" | "/browser/live/install" => Require(Browser, Admin),
+        "/browser/tabs/{id}"
+        | "/browser/annotations/{id}"
+        | "/browser/proxy-ticket"
+        | "/workspaces/{wid}/browser/page"
+        | "/workspaces/{wid}/browser/query"
+        | "/workspaces/{wid}/browser/summarize"
+        | "/workspaces/{wid}/browser/vault-save"
+        | "/workspaces/{wid}/browser/annotations/{id}/send"
+        | "/workspaces/{wid}/browser/ask"
+        | "/workspaces/{wid}/browser/credentials"
+        | "/browser/credentials/{id}"
+        | "/browser/credentials/{id}/reveal"
+        | "/workspaces/{wid}/browser/login"
+        | "/browser/tabs/{id}/live/nav"
+        | "/browser/tabs/{id}/live/control"
+        | "/browser/tabs/{id}/live/screenshot"
+        | "/browser/tabs/{id}/live/emulate" => Require(Browser, Edit),
+        _ => Deny,
+    }
+}
+
+fn workspaces_policy(
+    method: &Method,
+    p: &str,
+    get: bool,
+    put: bool,
+    write: bool,
+) -> PolicyDecision {
+    if p.contains("/__e2e/") {
+        return Exempt;
+    }
+    if p == "/workspaces/scratch" {
+        return Require(Agents, View);
+    }
+    if matches!(
+        p,
+        "/workspaces" | "/workspaces/{id}" | "/workspaces/{id}/members"
+    ) {
+        return Exempt;
+    }
     if p.ends_with("/self-improvement") {
         return Require(SelfImprovement, if put { Admin } else { View });
     }
     if p.ends_with("/self-improvement/run") {
         return Require(SelfImprovement, Edit);
     }
-    if p.contains("/improvement/runs") {
+    if p.contains("/improvement/runs") || p.ends_with("/improvement/edits") {
         return Require(SelfImprovement, View);
     }
-    if p.ends_with("/improvement/edits") {
-        return Require(SelfImprovement, View);
-    }
-    if p.starts_with("/improvement/edits/") {
-        // approve / reject / rollback
-        return Require(SelfImprovement, Edit);
-    }
-
-    // Workspace context: read GET=View, materialize POST=Edit, preview POST=View,
-    // config PUT=Admin (§3.2 flagged: context PUT=Admin).
-    if p == "/workspaces/{id}/context" {
-        return Require(Context, if put { Admin } else { View });
-    }
-    if p == "/workspaces/{id}/context/materialize" {
-        return Require(Context, Edit);
-    }
-    if p == "/workspaces/{id}/context/preview" {
-        return Require(Context, View); // dry-run read
-    }
-
-    // Library (Skills feature): GET=View, PUT/DELETE=Admin (§3.2 flagged).
-    // Covers /library/{skills,souls,context,default-soul} and the bundled-skills
-    // install endpoints (install bundled→local = Edit, per the ladder).
-    if p.starts_with("/library/bundled") {
-        // GET /library/bundled lists bundled skills (read = View); the POST
-        // install / install-all endpoints install bundled→local skills (Edit).
-        return Require(Skills, if get { View } else { Edit });
-    }
-    if p.starts_with("/library/") || p == "/library" {
-        return Require(Skills, if get { View } else { Admin });
-    }
-
-    // Skill-eval: reads=View, run/cancel=Edit, promote=Admin (§3.2 flagged),
-    // config GET=View / PUT=Admin.
-    if p == "/settings/skill-eval" {
-        return Require(SkillEval, if put { Admin } else { View });
-    }
-    // Exact template only (S8-13): a bare `ends_with("/promote")` would have
-    // silently put any future `…/promote` route (vault, design, memory) under
-    // SkillEval:Admin.
-    if p == "/skill-evaluations/{id}/promote" {
-        return Require(SkillEval, Admin);
-    }
-    if p.starts_with("/workspaces/{id}/skill-evaluations")
-        || p.starts_with("/workspaces/{id}/skill-sources")
-        || p.starts_with("/skill-evaluations/")
-        || p == "/skill-evaluations"
-    {
-        // start eval (POST) / cancel / retry / rate / regression = Edit;
-        // list / get / diff / score / proof-pack / promote-gate = View.
-        return Require(SkillEval, if write { Edit } else { View });
-    }
-    // Eval lab: per-repo golden tasks + provider×skill×prompt matrices — same
-    // SkillEval feature. Reads=View, writes (create/update/delete/run/cancel)=Edit.
-    if p.starts_with("/workspaces/{id}/golden-tasks")
-        || p.starts_with("/golden-tasks/")
-        || p == "/golden-tasks"
-        || p.starts_with("/workspaces/{id}/eval-matrices")
-        || p.starts_with("/eval-matrices/")
-        || p == "/eval-matrices"
-    {
-        return Require(SkillEval, if write { Edit } else { View });
-    }
-    // Skills review: multi-agent audit of a skill package (Skills Lab). Same
-    // SkillEval feature. start/cancel/delete/retry (write) = Edit; list/get = View.
-    if p.starts_with("/workspaces/{id}/skill-reviews")
-        || p.starts_with("/skill-reviews/")
-        || p == "/skill-reviews"
-    {
-        return Require(SkillEval, if write { Edit } else { View });
-    }
-
-    // ----------------------------------------------------------------------
-    // 3. Per-feature prefix families. Reads=View, writes=Edit, management=Admin.
-    // ----------------------------------------------------------------------
-
-    // ---- DB Assistant (file-backed agent over a connection) -------------------
-    // The connection-scoped assist turns (start/summary/close) are gated on the
-    // *Connections* feature at Edit — they spawn/resume a managed agent session
-    // bound to the connection. (The `q`-tool query route is the assist-key-authed
-    // PUBLIC `/db-assist/{id}/query` above, Exempt.) Checked BEFORE the generic
-    // `/connections/{id}/db/` Database prefix so it wins. POST (start/summary) +
-    // DELETE (close) are all writes ⇒ Edit.
-    if p.starts_with("/connections/{id}/db/assist") {
-        return Require(Connections, Edit);
-    }
-
-    // Resource management handlers resolve the resource and enforce its page,
-    // workspace and management operation themselves. No prefix-wide exemption.
-    if matches!(
-        p,
-        "/access/groups"
-            | "/access/groups/{id}"
-            | "/access/groups/{id}/members"
-            | "/access/groups/{id}/members/{uid}"
-            | "/access/roles"
-            | "/access/roles/{id}"
-    ) {
-        return Require(Users, Admin);
-    }
-    if is_resource_access_route(p) {
-        return Exempt;
-    }
-
-    // ---- Database (DB Explorer over a connection + saved queries/dashboards) --
-    // Note: `/connections/{id}/db/...` is the *Database* feature, distinct from
-    // *Connections* profile management below. Check the db sub-prefix first.
-    // Unsaved-config connectivity probe (form "Test" button): no `{id}` — the
-    // profile doesn't exist yet. Edit tier: it dials the target (and may open
-    // an ephemeral SSH tunnel), same trust level as saving the profile.
-    if p == "/connections/unsaved/db/test" {
-        return Require(Database, Edit);
-    }
-    if p.starts_with("/connections/{id}/db/") {
-        // Reads: capabilities / schema / history (GET). Schema browse via POST
-        // (schema/children, object, schema-graph) is still a read. Mutating SQL,
-        // DDL, query execution, cancel, completion, explain-with-agent = Edit.
-        // Export (`db/export`) executes a full-result query — Edit tier.
-        let read = get
-            || p.ends_with("/db/schema/children")
-            || p.ends_with("/db/search-objects") // catalog name lookup — read-only
-            || p.ends_with("/db/object")
-            || p.ends_with("/db/schema-graph")
-            || p.ends_with("/db/query-plan") // EXPLAIN-wrapped, never executes the raw statement
-            || p.ends_with("/db/test"); // connectivity probe — non-mutating
-        return Require(Database, if read { View } else { Edit });
-    }
-    // Daemon-level `mongosh` CLI availability probe (no `{id}` — the binary is
-    // per-machine). Read-only capability check the editor calls before running a
-    // pasted mongosh script; View tier, whatever the method (only GET exists).
-    if p == "/db/mongosh" {
-        return Require(Database, View);
-    }
-    // Multi-target / parameterised runs ("Run on…", `/db/multi-run/plan`,
-    // `/db/multi-runs…`): listing / polling a job / reading one run = View
-    // (the item handler re-checks Editor on that run's connection); planning
-    // (it probes the targets), starting and cancelling = Edit. The handlers
-    // also require Editor on EVERY target connection.
-    if p.starts_with("/db/multi-run") {
-        return Require(Database, if get { View } else { Edit });
-    }
-    if p.starts_with("/workspaces/{wid}/db/")
-        || p.starts_with("/db/saved-queries")
-        || p.starts_with("/db/dashboards")
-        || p.starts_with("/db/widgets")
-    {
-        // Saved queries / dashboards / widgets: list/get=View, CRUD/run=Edit.
-        return Require(Database, if get { View } else { Edit });
-    }
-
-    // ---- Connections (profile management: list/open/create/edit/delete/sections)
-    // Per §3.2: list=View, open/create/edit/sections=Edit, manage-all/global=Admin.
-    // `POST /connections` (workspace-less create) and section management are
-    // treated as Admin (global / management); `/workspaces/{id}/connections`
-    // create is the per-workspace create = Edit.
-    if p.starts_with("/workspaces/{id}/connections/import/") {
-        // Import connection profiles from other DB tools (MySQL Workbench /
-        // DBeaver / DataGrip / NoSQLBooster): detect/preview = View; scan reads
-        // the local tool config + create creates connections = Edit. Matches the
-        // per-workspace connection-create tier. (Must precede the exact-match
-        // `/workspaces/{id}/connections` rule below.)
-        return Require(Connections, if get { View } else { Edit });
-    }
-    if p == "/workspaces/{id}/connections" {
-        // GET list = View, POST create = Edit.
-        return Require(Connections, if get { View } else { Edit });
-    }
-    if p == "/connections/{id}/open" || p == "/connections/{id}/test" {
-        return Require(Connections, Edit);
-    }
-    if p == "/connections/unsaved/test" {
-        // SSH test-before-save (form "Test"): dials the unsaved host, same trust
-        // as saving the profile; the handler additionally requires root.
-        return Require(Connections, Edit);
-    }
-    if p == "/connections/{id}/pin" {
-        // Toggle pin/recency-order — Edit tier (personal preference, not admin).
-        return Require(Connections, Edit);
-    }
-    if p.starts_with("/connections/{id}/sftp/") {
-        // SFTP file browser over an SSH connection: browse/read (GET) = View;
-        // download/upload/mkdir/remove/rename (POST, mutate the user's disk or
-        // the remote) = Edit. Distinct from the `/db/` (Database) prefix above.
-        return Require(Connections, if get { View } else { Edit });
-    }
-    if p == "/connections/{id}" || p == "/connections/{id}/duplicate" {
-        // PATCH / DELETE a connection profile — management tier (manage-all).
-        return Require(Connections, Admin);
-    }
-    if p.starts_with("/workspaces/{id}/connection-sections")
-        || p.starts_with("/connection-sections/")
-    {
-        // Section CRUD / reorder / move — organizing connection profiles.
-        return Require(Connections, if get { View } else { Edit });
-    }
-
-    // ---- Snips (screenshot → annotate → clipboard) -----------------------------
-    // Screen captures feed session prompts, so they ride the Agents feature:
-    // list/fetch images = View; capture/upload/annotate/copy/delete = Edit.
-    // Root bypasses.
-    if p == "/snips" || p.starts_with("/snips/") {
-        return Require(Agents, if get { View } else { Edit });
-    }
-
-    // ---- Scratches (each user's own scratch folder) ---------------------------
-    // Rides the Agents feature like Snips (scratch scripts feed sessions, DB
-    // runs and API requests): list/read = View; write = Edit. The handlers only
-    // ever touch the caller's own folder. Root bypasses.
-    if p == "/scratches" || p.starts_with("/scratches/") {
-        return Require(Agents, if get { View } else { Edit });
-    }
-
-    if p == "/workspaces/{id}/network-profiles"
-        || p.starts_with("/network-profiles/")
-        || p == "/sessions/{id}/network"
-    {
-        return Require(Connections, if get { View } else { Edit });
-    }
-
-    // Shared project context is provider-independent; Swarm execution retains
-    // its separate gate and endpoints.
-    if p == "/workspaces/{id}/projects" || p.starts_with("/projects/") {
-        return Require(Agents, if get { View } else { Edit });
-    }
-
-    // ---- Agents (sessions, orchestration, broadcast, handover, input, LSP) ----
-    // §3.2: list/inspect own = View; create/restart/archive/input/broadcast/
-    // orchestrate = Edit. No Admin tier.
-    // Send-to-agent context packets (preview + send) inject into a session = Edit
-    // (the handler additionally enforces session owner/admin).
-    if p.starts_with("/workspaces/{wid}/agents/") {
-        return Require(Agents, Edit);
-    }
-    // Cross-module workspace search (B5): broad read-only fan-out.
-    if p == "/workspaces/{id}/search" {
-        return Require(Agents, View);
-    }
-    if p == "/workspaces/{id}/sessions" {
-        return Require(Agents, if get { View } else { Edit });
-    }
-    // Structured agent runtime (+ council): the handlers add owner-or-admin + person-only writes.
-    if p.starts_with("/workspaces/{id}/runtime-sessions") || p.starts_with("/runtime-sessions") {
-        return Require(Agents, if get { View } else { Edit });
-    }
-    if p == "/sessions" {
-        // Cross-workspace live session list (tray / all-workspaces sidebar);
-        // the handler owner-scopes each workspace exactly like the one above.
-        return Require(Agents, View);
-    }
-    // Dynamic model catalog: reading the discovered model lists = Agents View
-    // (every session surface's model picker needs it); forcing a refresh (an
-    // outbound-fetch write) = Agents Edit.
-    if p == "/providers/models" {
-        return Require(Agents, View);
-    }
-    if p == "/providers/models/refresh" {
-        return Require(Agents, Edit);
-    }
-    // Per-session tokens + cost (review A5): a usage read. The handlers add
-    // the session-viewer / workspace-viewer gate.
-    if p == "/sessions/{id}/usage" || p == "/workspaces/{wid}/sessions/usage" {
-        return Require(Usage, View);
-    }
-    if p == "/sessions/{id}" {
-        // GET inspect = View; PATCH/DELETE = Edit.
-        return Require(Agents, if get { View } else { Edit });
-    }
-    // Share-link management (mobile plan Task 1.9): mint = Edit (owner/editor
-    // action); list = View. Both require the caller to own/admin the session
-    // (enforced in the handler by `require_session_owner_or_admin`). These
-    // specific patterns are tested BEFORE the generic `/sessions/` prefix below.
-    if p == "/sessions/{id}/shares" {
-        return Require(Agents, if get { View } else { Edit });
-    }
-    if p == "/sessions/{id}/share" {
-        // POST only (mint). A GET on this path would be a typo; map it Edit too.
-        return Require(Agents, Edit);
-    }
-    // Conversation view (design docs/design/conversation-view.md §4.3) —
-    // explicit arms ABOVE the `/sessions/{id}/*` catch-all: transcript /
-    // images / artifacts are reads (`Agents:View`; the handler adds the
-    // owner-or-admin gate); board tasks + the image inbox are writes into a
-    // session (`Agents:Edit`). History is workspace-axis: GET = View, POST
-    // (import / rescan) = Edit. Placeholder is `{wid}`, as `routes/activity.rs`.
-    if p == "/sessions/{id}/slash-commands" || p == "/sessions/{id}/screen" {
-        // Composer completions / live screen: the transcript's read gate.
-        return Require(Agents, View);
-    }
-    if p == "/sessions/{id}/files/browse" || p == "/sessions/{id}/files/read" {
-        // Session-scoped working-folder files (PC-1): a read of the session's
-        // cwd, gated per session in the handler (owner-or-admin + ws Viewer).
-        // Agent-session credentials are refused by the feature guard as on
-        // `/fs/*`; share and MCP-only tokens never reach it. Non-GET: Edit.
-        return Require(Agents, if get { View } else { Edit });
-    }
-    if p == "/sessions/{id}/transcript/touch" {
-        // Keep-alive for an open chat: whoever may read the transcript may
-        // keep its tail warm.
-        return Require(Agents, View);
-    }
-    if p == "/sessions/{id}/transcript"
-        || p.starts_with("/sessions/{id}/transcript/")
-        || p == "/sessions/{id}/artifacts"
-        || p.starts_with("/sessions/{id}/artifacts/")
-    {
-        return Require(Agents, if get { View } else { Edit });
-    }
-    if p == "/sessions/{id}/tasks" || p == "/sessions/{id}/inbox" {
-        return Require(Agents, Edit);
-    }
-    if p == "/workspaces/{wid}/transcript/touch" {
-        // Workspace-wide tail keep-alive: any member who can read chats.
-        return Require(Agents, View);
-    }
-    if p == "/sessions/{id}/evolve" {
-        // Manual trigger for the per-session live-evolve pass.
-        // Requires SelfImprovement:Edit so it obeys the same gate as a workspace run.
-        return Require(SelfImprovement, Edit);
-    }
-    // Session ↔ Canvas scene references (Task B): governed by the Canvas
-    // feature (like the rest of Canvas Studio), NOT Agents — tested BEFORE the
-    // generic `/sessions/` prefix below so it isn't shadowed. Matches both
-    // `/sessions/{sid}/canvas-refs` (list/add) and `/sessions/{sid}/canvas-refs/
-    // {scene_id}` (remove).
-    if p.starts_with("/sessions/") && p.contains("/canvas-refs") {
-        return Require(Canvas, if get { View } else { Edit });
-    }
-    if p == "/secret-requests" || p == "/secret-requests/{id}" {
-        // A thread's private secret request: the handlers answer only the
-        // owner's own sign-in, for the owner's own threads.
-        return Require(Agents, if get { View } else { Edit });
-    }
-    if p == "/sessions/{id}/ui-control" {
-        // Agent UI control grant / revoke: a session-control write (the
-        // handler adds human-credential + owner / owner-or-admin checks).
-        return Require(Agents, Edit);
-    }
-    if p == "/sessions/{id}/wait" {
-        // A delegating lead blocking on a worker's status: reading, not driving.
-        return Require(Agents, View);
-    }
-    if p.starts_with("/sessions/") {
-        // restart / resume / archive / unarchive / input / handover / handover-brief /
-        // attach-product — all session-control writes.
-        return Require(Agents, Edit);
-    }
-    if p == "/app/kill-sessions" {
-        // Kill-all is an Agents write here (Task 3.3 additionally root-gates it).
-        return Require(Agents, Edit);
-    }
-    if matches!(
-        p,
-        "/workspaces/{id}/orchestrate"
-            | "/workspaces/{id}/orchestrate/execute"
-            | "/workspaces/{id}/broadcast"
-            | "/workspaces/{id}/relay"
-            | "/workspaces/{id}/sessions/open"
-            | "/workspaces/{id}/providers/update"
-            | "/workspaces/{id}/lsp/install"
-    ) {
-        return Require(Agents, Edit);
-    }
-    // Session name themes (auto-naming new sessions). Per-user library: reading
-    // the theme list = Agents View; creating/editing/selecting a theme = Agents
-    // Edit. The handlers add the per-theme owner guard.
-    if p == "/name-themes" || p.starts_with("/name-themes/") {
-        return Require(Agents, if get { View } else { Edit });
-    }
-
-    // ---- Git (repos, status/diff/log/PRs, commit/push/pull, accounts) ---------
-    // §3.2: view repos/status/diff/log/PRs=View; commit/push/pull/PR ops/manage
-    // own accounts=Edit. No Admin tier.
-    if p == "/git/accounts" {
-        return Require(Git, if get { View } else { Edit });
-    }
-    if p.starts_with("/git/accounts/") {
-        // remote-repos (GET) = View; account update/delete = Edit.
-        return Require(Git, if get { View } else { Edit });
-    }
-    if p == "/git/repos" || p == "/git/repos/directory" || p == "/git/repos/resolve" {
-        // Workspace-independent global repo list / agent repo directory /
-        // friendly-reference resolution (GET only) — read = View. The handlers
-        // additionally filter to the workspaces the caller may see.
-        return Require(Git, View);
-    }
-    if p == "/workspaces/{id}/repos" || p == "/workspaces/{id}/repos/detect" {
-        // list workspace repos (GET=View); add/detect repo (POST=Edit).
-        return Require(Git, if get { View } else { Edit });
-    }
-    if p.starts_with("/repos/") {
-        // status/branches/refs/log/diff/prs (+ comments/commits) reads=View; the
-        // PR review machinery, commit/push/pull/merge/stage etc. writes=Edit.
-        return Require(Git, if get { View } else { Edit });
-    }
-    if p.starts_with("/pr-review-comments/") {
-        // approve / decline a review comment: these are always writes.
-        return Require(Git, Edit);
-    }
-    if p.starts_with("/reviews/") {
-        // review handoff / agent retry / state mutations = Edit;
-        // findings list + merge-readiness + proof-pack are read-only = View.
-        // Specifically: GET .../findings, .../merge-readiness, .../proof-pack are
-        // View; POST .../findings/{fp}/state, .../proof-pack/export, etc. are Edit.
-        return Require(Git, if get { View } else { Edit });
-    }
-    if p.starts_with("/findings/") {
-        // Findings WORKFLOW (id-keyed): GET .../{id} = View; every action
-        // (accept/waive/fix/verify/jira/repo-rule/regression-test/…) = Edit.
-        return Require(Git, if get { View } else { Edit });
-    }
-    if p == "/repo-rules" || p.starts_with("/repo-rules/") {
-        // Repo rules feed the Context Engine — governed by the Context feature.
-        return Require(Context, if get { View } else { Edit });
-    }
-    if p.starts_with("/workspaces/") && p.ends_with("/repo-rules") {
-        // Workspace-scoped repo-rules list (Context feature).
-        return Require(Context, if get { View } else { Edit });
-    }
-    if p == "/settings/pr-review" || p == "/settings/pr-review/presets" {
-        // PR-review config + named presets — read=View, write=Edit (it's a
-        // Git-feature setting, not a daemon Settings concern).
-        return Require(Git, if get { View } else { Edit });
-    }
-
-    // ---- Issues (Jira / Confluence) -------------------------------------------
-    // §3.2: read issues/search=View; comment/transition/assign/manage accounts=Edit.
-    if p.starts_with("/issue/") || p == "/issue" {
-        // accounts list/create/update/delete: list=View, mutate=Edit.
-        // reads (projects/search/confluence spaces+search+page GET/page comments
-        // GET/get/full/transitions GET/assignable/issue-types/attachment)=View;
-        // comment/transition POST/assignee PUT=Edit, and likewise the Confluence
-        // page writes (create POST / update PUT / page-comment POST).
-        return Require(Issues, if get { View } else { Edit });
-    }
-
-    // ---- Product (stories / analyses / learnings / testcases / TTS) -----------
-    // TTS provider registry mutations/tests register external endpoints and
-    // Keychain API keys → Product:Admin (and RouteClass::Admin below); voice
-    // reads = View, synthesis/clip management/export = Edit.
-    if matches!(
-        p,
-        "/product/tts/providers"
-            | "/product/tts/providers/{id}"
-            | "/product/tts/providers/{id}/test"
-    ) {
-        return Require(Product, if get { View } else { Admin });
-    }
-    // §3.2: read stories/analyses=View; create/edit/run/publish=Edit.
-    if p.starts_with("/product/")
-        || p.starts_with("/workspaces/{ws}/product/")
-        || p.starts_with("/workspaces/{id}/product/")
-    {
-        return Require(Product, if get { View } else { Edit });
-    }
-
-    // ---- Design Hall (the artifact graph: projects / artifacts / versions /
-    // links / search / signals; otto-design + otto-media 3D providers) --------
-    // Feature::Design (granted wherever Canvas was). Reads = View, every write
-    // (create / content save / named commit / approve / link / signal) = Edit;
-    // the legacy-import + opt-in retention-prune actions under `/design/admin/`
-    // and 3D provider CRUD/test under `/design/3d/providers*` = Admin. All
-    // routes are flat `/design/…` (workspace in the body / row); the handlers
-    // add the workspace-role gate. Root bypasses.
-    if p.starts_with("/design/admin/") {
-        return Require(Design, Admin);
-    }
-    if matches!(
-        p,
-        "/design/3d/providers" | "/design/3d/providers/{id}" | "/design/3d/providers/{id}/test"
-    ) {
-        return Require(Design, if get { View } else { Admin });
-    }
-    if p.starts_with("/design/") {
-        return Require(Design, if get { View } else { Edit });
-    }
-
-    // ---- Canvas (visual scenes: CRUD + agent assist) --------------------------
-    // §3.2 analogue: read scenes=View; create/edit/delete/assist=Edit. Item
-    // routes (`/canvas/scenes/{id}`, `/canvas/scenes/{id}/assist`, `/canvas/assist/
-    // preview`) are covered by the `/canvas/` prefix; the collection route uses
-    // the `{ws}` placeholder (see otto-canvas router) so it matches here. Root
-    // bypasses.
-    if p.starts_with("/canvas/") || p.starts_with("/workspaces/{ws}/canvas/") {
-        return Require(Canvas, if get { View } else { Edit });
-    }
-
-    // ---- Memory (knowledge vault: memories / graph / recall / ingest) ---------
-    // The memory layer has no dedicated Feature key; it is workspace knowledge
-    // produced and consumed by the Product workflows (the per-story ingest route
-    // is mounted under `/product/…` and already covered above). We gate the
-    // standalone memory API on Product: read=View, mutate=Edit. Root bypasses.
-    if p.starts_with("/workspaces/{ws}/memories") || p.starts_with("/workspaces/{ws}/memory/") {
-        // Search is a read that travels as POST (query body) — gate it View,
-        // mirroring the `/db/test` precedent.
-        if p == "/workspaces/{ws}/memory/search" {
-            return Require(Product, View);
+    let sub = p.split('/').nth(3).unwrap_or("");
+    match sub {
+        "mcp-servers" if p == "/workspaces/{id}/mcp-servers" => {
+            Require(Mcp, if get { View } else { Admin })
         }
-        return Require(Product, if get { View } else { Edit });
-    }
-    // ---- Vault v3 (the docs home: registered markdown vaults — notes, links,
-    // tags, search, graph, OKF validation). Same knowledge layer as memory →
-    // gated on Product: read=View, write=Edit. Read-shaped POSTs (search /
-    // validate carry a query body, mutate nothing) are explicitly View. Root
-    // bypasses.
-    if p.starts_with("/workspaces/{ws}/vault/") {
-        if p.ends_with("/search") || p.ends_with("/okf/validate") {
-            return Require(Product, View);
+        "context" => match p {
+            "/workspaces/{id}/context" => Require(Context, if put { Admin } else { View }),
+            "/workspaces/{id}/context/materialize" => Require(Context, Edit),
+            "/workspaces/{id}/context/preview" => Require(Context, View),
+            _ => Deny,
+        },
+        "skill-evaluations" | "skill-sources" | "golden-tasks" | "eval-matrices"
+        | "skill-reviews"
+            if p.starts_with("/workspaces/{id}/") =>
+        {
+            Require(SkillEval, if write { Edit } else { View })
         }
-        return Require(Product, if get { View } else { Edit });
-    }
-    // Vault docs-agents run poll/cancel live OUTSIDE the ws prefix (the run id
-    // carries its ws; the handlers re-check the caller's role against it —
-    // same double-gate as `/proof-packs/{id}`). Same Product ladder: poll
-    // (GET) = View, cancel (POST) = Edit. Root bypasses.
-    if p.starts_with("/vault/docs-agents/") {
-        return Require(Product, if get { View } else { Edit });
-    }
-
-    // ---- Message Brokers (Kafka viewer: clusters / topics / groups / schema) --
-    // The brokers layer has no dedicated Feature key; it is data-infrastructure
-    // browsing, a sibling of the DB Explorer (connect to a system, inspect/peek/
-    // produce). We gate it on the *Database* feature: read=View, mutate=Edit.
-    // Connectivity test and message consume/peek are non-mutating reads (View),
-    // mirroring the `/db/test` precedent above. (Cluster sidebar grouping now
-    // lives in the shared `/connection-sections` tree — the unified Connections
-    // hub — so only `/brokers/clusters*` remains under this prefix.) Root
-    // bypasses.
-    if p.starts_with("/brokers/cluster") || p.starts_with("/workspaces/{wid}/brokers/cluster") {
-        let read = get
-            || p.ends_with("/test") // connectivity probe — non-mutating
-            || p.ends_with("/consume"); // peek messages — does not mutate the topic
-        return Require(Database, if read { View } else { Edit });
-    }
-
-    // ---- MCP Control Plane (Feature::Mcp) -------------------------------------
-    // Governs registered MCP servers/tools + exposes Otto outward as an MCP
-    // server. Distinct prefix from the legacy `/mcp-servers` config CRUD (Exempt,
-    // above): the control plane lives under `/mcp/*` and `/workspaces/{wid}/mcp/*`.
-    // Reads + non-mutating previews = View; mutations/invoke = Edit; security-
-    // posture changes (policy writes/import, the outward-server config) = Admin.
-    // (stdio-server registration additionally requires MCP Admin *in the handler*,
-    // since it runs an arbitrary command as the daemon — see otto-mcp F10.)
-    if p.starts_with("/mcp/") || p.starts_with("/workspaces/{wid}/mcp/") {
-        // MCP token management (mint/list/revoke the scoped access tokens) is an
-        // Admin surface across ALL methods: it is cross-user, hands out a
-        // credential, and governs who can reach Otto's tools over the (optionally
-        // network-exposed) HTTP transport. Gate it tightest, before the
-        // read/posture split below.
-        if p == "/mcp/tokens" || p == "/mcp/tokens/{id}" {
-            return Require(Mcp, Admin);
+        "db" if p.starts_with("/workspaces/{wid}/db/") => {
+            Require(Database, if get { View } else { Edit })
         }
-        if p == "/mcp/policies" || p.starts_with("/mcp/policies/") {
-            return Require(Mcp, Admin);
+        "connections"
+            if p == "/workspaces/{id}/connections"
+                || p.starts_with("/workspaces/{id}/connections/import/") =>
+        {
+            Require(Connections, if get { View } else { Edit })
         }
-        // Auto-approve rules and MCP profiles: reading them is View, every
-        // change is Admin (like policy writes).
-        if is_mcp_rules_path(p) {
-            return Require(Mcp, if get { View } else { Admin });
+        "connection-sections" | "network-profiles"
+            if p.starts_with("/workspaces/{id}/connection-sections")
+                || p == "/workspaces/{id}/network-profiles" =>
+        {
+            Require(Connections, if get { View } else { Edit })
         }
-        // Posture-changing routes → Admin: outward-server config and approval
-        // decisions (separation of duties is additionally enforced in the
-        // handler; `/mcp/policies*` is already gated Admin above).
-        let posture = (p == "/mcp/otto-server" && !get) || p.ends_with("/approvals/{id}/decide");
-        if posture {
-            return Require(Mcp, Admin);
+        "projects" if p == "/workspaces/{id}/projects" => {
+            Require(Agents, if get { View } else { Edit })
         }
-        return Require(Mcp, if get { View } else { Edit });
+        "agents" if p.starts_with("/workspaces/{wid}/agents/") => Require(Agents, Edit),
+        "search" | "activity" | "transcript"
+            if matches!(
+                p,
+                "/workspaces/{id}/search"
+                    | "/workspaces/{wid}/activity/summary"
+                    | "/workspaces/{wid}/transcript/touch"
+            ) =>
+        {
+            Require(Agents, View)
+        }
+        "sessions" => match p {
+            "/workspaces/{wid}/sessions/usage" => Require(Usage, View),
+            "/workspaces/{id}/sessions"
+            | "/workspaces/{wid}/sessions/{sid}/trail"
+            | "/workspaces/{wid}/sessions/{sid}/tasks" => {
+                Require(Agents, if get { View } else { Edit })
+            }
+            "/workspaces/{id}/sessions/open" => Require(Agents, Edit),
+            _ => Deny,
+        },
+        "runtime-sessions" if p.starts_with("/workspaces/{id}/runtime-sessions") => {
+            Require(Agents, if get { View } else { Edit })
+        }
+        "orchestrate" | "broadcast" | "relay" | "providers" | "lsp"
+            if matches!(
+                p,
+                "/workspaces/{id}/orchestrate"
+                    | "/workspaces/{id}/orchestrate/execute"
+                    | "/workspaces/{id}/broadcast"
+                    | "/workspaces/{id}/relay"
+                    | "/workspaces/{id}/providers/update"
+                    | "/workspaces/{id}/lsp/install"
+            ) =>
+        {
+            Require(Agents, Edit)
+        }
+        "repos"
+            if matches!(
+                p,
+                "/workspaces/{id}/repos" | "/workspaces/{id}/repos/detect"
+            ) =>
+        {
+            Require(Git, if get { View } else { Edit })
+        }
+        "repo-rules" if p.ends_with("/repo-rules") => {
+            Require(Context, if get { View } else { Edit })
+        }
+        "product"
+            if p.starts_with("/workspaces/{ws}/product/")
+                || p.starts_with("/workspaces/{id}/product/") =>
+        {
+            Require(Product, if get { View } else { Edit })
+        }
+        "canvas" if p.starts_with("/workspaces/{ws}/canvas/") => {
+            Require(Canvas, if get { View } else { Edit })
+        }
+        s if s.starts_with("memories") || s == "memory" => {
+            if p == "/workspaces/{ws}/memory/search" {
+                Require(Product, View)
+            } else if p.starts_with("/workspaces/{ws}/memories")
+                || p.starts_with("/workspaces/{ws}/memory/")
+            {
+                Require(Product, if get { View } else { Edit })
+            } else {
+                Deny
+            }
+        }
+        "vault" if p.starts_with("/workspaces/{ws}/vault/") => {
+            if p.ends_with("/search") || p.ends_with("/okf/validate") {
+                Require(Product, View)
+            } else {
+                Require(Product, if get { View } else { Edit })
+            }
+        }
+        "brokers" if p.starts_with("/workspaces/{wid}/brokers/cluster") => {
+            let read = get || p.ends_with("/test") || p.ends_with("/consume");
+            Require(Database, if read { View } else { Edit })
+        }
+        "mcp" if p.starts_with("/workspaces/{wid}/mcp/") => mcp_policy(p, get),
+        "goal-loops" if p.starts_with("/workspaces/{id}/goal-loops") => Exempt,
+        "api-client" if p.starts_with("/workspaces/{wid}/api-client/") => {
+            Require(ApiClient, if get { View } else { Edit })
+        }
+        s if s.starts_with("workflow") || s == "goals" => {
+            if p.starts_with("/workspaces/{wid}/workflow")
+                || p.starts_with("/workspaces/{wid}/goals")
+            {
+                Require(Workflows, workflows_tier(method, p))
+            } else {
+                Deny
+            }
+        }
+        "integrations" if p.starts_with("/workspaces/{id}/integrations") => {
+            Require(Channels, if get { View } else { Edit })
+        }
+        "scheduled-tasks" if p == "/workspaces/{id}/scheduled-tasks" => {
+            Require(ScheduledTasks, if get { View } else { Edit })
+        }
+        "personal-agents" | "agent-rooms" => personal_agents_policy(p, get).unwrap_or(Deny),
+        "browser" => browser_policy(p, get),
+        _ if p.ends_with("/repo-rules") => Require(Context, if get { View } else { Edit }),
+        _ => Deny,
     }
-
-    // ---- Goal Loops -----------------------------------------------------------
-    // Workspace-axis: handlers enforce ws Viewer/Editor (`require_ws_role`), so no
-    // feature gate — except Continue, which starts a goal (Workflows, below).
-    if (p.starts_with("/goal-loops/") && !p.ends_with("/continue"))
-        || p == "/goal-loops"
-        || p.starts_with("/workspaces/{id}/goal-loops")
-    {
-        return Exempt;
-    }
-
-    // ---- ApiClient ("Postman") ------------------------------------------------
-    // §3.2: read collections/history=View; create/edit/execute/grpc/oauth=Edit.
-    if p.starts_with("/workspaces/{wid}/api-client/") || p == "/api-client/import-curl" {
-        return Require(ApiClient, if get { View } else { Edit });
-    }
-
-    // ---- Workflows ------------------------------------------------------------
-    // §3.2: view=View; create/edit/run=Edit. (node-types catalog already exempt.)
-    // Webhook trigger is PUBLIC-by-token (registered in public_routes); the handler
-    // validates the path token against workflow_triggers — exempt from feature gate.
-    if p == "/workflows/{id}/webhook/{token}" {
-        return Exempt;
-    }
-    if p == "/workflows/templates" {
-        return Require(Workflows, View);
-    }
-    // `/workflow-runs/{id}/context/{browse,read}` (PC-1) ride this rule: a run's
-    // context files are a View read here, gated per run at ws Viewer in the
-    // handler — unlike `/fs/*` (Agents:Edit), which refuses the data dir anyway.
-    if p.starts_with("/workflows/")
-        || p == "/workflows"
-        || p.starts_with("/workflow-runs/")
-        || p.starts_with("/workflow-triggers/")
-        || p.starts_with("/workspaces/{wid}/workflow")
-        || p.starts_with("/workspaces/{wid}/goals")
-        || p == "/goal-loops/{id}/continue"
-    {
-        return Require(Workflows, workflows_tier(method, p));
-    }
-
-    // ---- Channels (Slack / Telegram / Webhook integrations) -------------------
-    // §3.2: view integrations=View; configure=Edit.
-    // Inbound channel webhook is PUBLIC-by-key (registered in public_routes); the
-    // handler validates the `X-Otto-Webhook-Key` against the keychain — exempt
-    // from the feature gate, like the workflow webhook trigger.
-    if p == "/webhooks/{workspace_id}" {
-        return Exempt;
-    }
-    if p.starts_with("/workspaces/{id}/integrations") || p.starts_with("/integrations/slack/") {
-        return Require(Channels, if get { View } else { Edit });
-    }
-
-    // ---- Insights -------------------------------------------------------------
-    // §3.2: read reports=View; trigger runs=Edit; configure scheduler=Admin.
-    if p == "/insights/config" {
-        return Require(Insights, if put { Admin } else { View });
-    }
-    if p == "/insights/run" || p == "/insights/runs/{id}/cancel" {
-        return Require(Insights, Edit);
-    }
-    if p == "/insights/runs/active" {
-        return Require(Insights, View);
-    }
-    if p == "/insights/reports" || p == "/insights/report" || p == "/insights/report-status" {
-        return Require(Insights, View);
-    }
-
-    if p.starts_with("/telemetry/") {
-        return Require(Usage, Admin);
-    }
-
-    // ---- Usage ----------------------------------------------------------------
-    // §3.2: read summary/metrics=View; configure/install engine=Admin. Budgets are
-    // spend-cap configuration ⇒ Admin (write) / View (read).
-    if p == "/usage/config" || p == "/usage/install" {
-        return Require(Usage, Admin);
-    }
-    if p == "/usage/budgets" {
-        return Require(Usage, if get { View } else { Admin });
-    }
-    if p.starts_with("/usage/") {
-        // status / summary / by-kind / metrics — reads.
-        return Require(Usage, View);
-    }
-
-    // ---- Settings + daemon diagnostics (root-only today; now grantable) -------
-    // §3.2: read/write daemon settings=Settings:Admin. The Trust & Safety Center
-    // (audit-log, security-posture) and daemon logs are daemon-wide diagnostics —
-    // map them to Settings:Admin (their `require_root` handler gate stays).
-    if p == "/settings" {
-        return Require(Settings, Admin);
-    }
-    // Capability/health registry, support bundle, restart impact — daemon
-    // diagnostics (root), same tier as the audit log / security posture below.
-    if ROOT_DIAGNOSTICS.contains(&p) {
-        return Require(Settings, Admin);
-    }
-    if p.starts_with("/state/git/") {
-        return Require(Settings, Admin);
-    }
-    // SQLite storage stats + the confirmed Compact database action — daemon
-    // maintenance, same tier as the diagnostics above (handlers require root).
-    if matches!(p, "/admin/db/stats" | "/admin/db/compact") {
-        return Require(Settings, Admin);
-    }
-    // Secret-store status + the confirmed "Secure secrets…" migration — root
-    // daemon maintenance (handlers require root).
-    if matches!(
-        p,
-        "/admin/secrets/status" | "/admin/secrets/secure" | "/admin/secrets/reset-store"
-    ) {
-        return Require(Settings, Admin);
-    }
-    if matches!(
-        p,
-        "/state/connections/export" | "/state/connections/export/formats"
-    ) {
-        return Require(Settings, Admin);
-    }
-    // Settings export/import + state backup/restore (C3) — root diagnostics, same
-    // tier as the audit log; handlers also enforce require_root.
-    if matches!(
-        p,
-        "/settings/export"
-            | "/settings/import"
-            | "/state/backup"
-            | "/state/restore"
-            | "/state/archive"
-            | "/state/archive/preview"
-            | "/state/archive/restore"
-    ) {
-        return Require(Settings, Admin);
-    }
-    if matches!(p, "/audit-log" | "/security-posture" | "/logs/daemon") {
-        return Require(Settings, Admin);
-    }
-
-    // ---- Users (user CRUD + grants + impersonation + session overview) --------
-    // §3.2: Users:Admin only.
-    if p == "/users" || p.starts_with("/users/") {
-        return Require(Users, Admin);
-    }
-    // Admin active-sessions overview + terminate (Task 4.2) — the sanctioned
-    // cross-user view. `Users:Admin` (or root) governs it, so a non-root admin
-    // can also use it; the handlers deliberately do NOT add a root check.
-    if p == "/admin/sessions" || p.starts_with("/admin/sessions/") {
-        return Require(Users, Admin);
-    }
-    // Admin impersonation (Task 5.2). START (`/admin/impersonate/{user_id}`) is
-    // gated `Users:Admin` (or root) so a granted admin — not only root — can
-    // begin acting-as another user; the handler then enforces the anti-escalation
-    // guardrails (never impersonate root or a fellow Users-admin, no nesting, no
-    // self, …) on top of this feature gate.
-    //
-    // STOP (`/admin/impersonate/stop`) is **self-scoped** — it revokes the
-    // *presented* token to end the overlay. Authorization here runs against the
-    // EFFECTIVE user (the impersonation target, typically a plain non-admin), so
-    // it cannot be `Users:Admin`-gated or "Exit" would be impossible. Treat it
-    // like `/auth/logout`: Exempt (any authed session may end its own overlay).
-    if p == "/admin/impersonate/stop" {
-        return Exempt;
-    }
-    if p.starts_with("/admin/impersonate") {
-        return Require(Users, Admin);
-    }
-    // Activity trail / tasks / summary are Agents reads/writes (per-session data),
-    // owner-scoped in Phase 3. trail/tasks GET=View, append/put=Edit; summary=View.
-    if p == "/workspaces/{wid}/sessions/{sid}/trail"
-        || p == "/workspaces/{wid}/sessions/{sid}/tasks"
-    {
-        return Require(Agents, if get { View } else { Edit });
-    }
-    if p == "/workspaces/{wid}/activity/summary" {
-        return Require(Agents, View);
-    }
-
-    // ---- Scheduled Tasks -------------------------------------------------
-    // Workspace-axis list/create; flat by-id read/mutate; the report + presets are
-    // reads. The handler does the orthogonal workspace-membership check (flat routes
-    // load the task/run and `require_ws_role` on its workspace_id — IDOR guard).
-    // Placeholders MUST match the route templates (`{id}`, `{run_id}`) verbatim.
-    if p == "/workspaces/{id}/scheduled-tasks" {
-        return Require(ScheduledTasks, if get { View } else { Edit });
-    }
-    if p == "/scheduled-tasks/presets" {
-        return Require(ScheduledTasks, View);
-    }
-    // Schedule preview (pure computation, saves nothing) — gated like the
-    // workflow trigger preview: writes need Edit (the form's author).
-    if p == "/scheduled-tasks/preview" {
-        return Require(ScheduledTasks, if get { View } else { Edit });
-    }
-    if p == "/scheduled-tasks/{id}" {
-        return Require(ScheduledTasks, if get { View } else { Edit });
-    }
-    if p == "/scheduled-tasks/{id}/run" {
-        return Require(ScheduledTasks, Edit);
-    }
-    if p == "/scheduled-tasks/{id}/runs" {
-        return Require(ScheduledTasks, View);
-    }
-    if p == "/scheduled-tasks/runs/{run_id}/report" {
-        return Require(ScheduledTasks, View);
-    }
-    if p == "/scheduled-tasks/runs/{run_id}/cancel" {
-        return Require(ScheduledTasks, Edit);
-    }
-    if p == "/scheduled-tasks/{id}/convert-to-workflow" {
-        return Require(ScheduledTasks, Edit);
-    }
-
-    // ---- Personal Agents (+ agent rooms) — see `personal_agents_policy`.
-    if let Some(d) = personal_agents_policy(p, get) {
-        return d;
-    }
-
-    // ---- Browser (reader/annotate tabs + on-demand page fetch) ---------------
-    // Workspace-axis list/create + the page fetch; flat by-id routes read/mutate
-    // a tab or annotation. `/page` fetches a caller-supplied URL on the daemon's
-    // behalf (netguard-checked in the handler), so it's gated Edit like the other
-    // mutations, not View. The handler does the orthogonal workspace-membership
-    // check (flat routes load the row and `require_ws_role` on its
-    // workspace_id — the IDOR guard, same as Scheduled Tasks above).
-    if p == "/workspaces/{wid}/browser/tabs" || p == "/workspaces/{wid}/browser/annotations" {
-        return Require(Browser, if get { View } else { Edit });
-    }
-    if p == "/browser/tabs/{id}" || p == "/browser/annotations/{id}" {
-        return Require(Browser, Edit);
-    }
-    // Take-over proxy ticket: lets the root-level `/browser/proxy` fetch a
-    // caller-supplied URL once, so it's gated like `/page` (Edit).
-    if p == "/browser/proxy-ticket" {
-        return Require(Browser, Edit);
-    }
-    if p == "/workspaces/{wid}/browser/page" || p == "/workspaces/{wid}/browser/query" {
-        return Require(Browser, Edit);
-    }
-    // Summarize (agent turn over a fetched page), send-to-session (writes into
-    // a managed session's input), and vault-save (writes a note) are all
-    // mutations gated the same as the rest of the module.
-    if p == "/workspaces/{wid}/browser/summarize"
-        || p == "/workspaces/{wid}/browser/vault-save"
-        || p == "/workspaces/{wid}/browser/annotations/{id}/send"
-        || p == "/workspaces/{wid}/browser/ask"
-    {
-        return Require(Browser, Edit);
-    }
-    // Site credentials: sensitive enough that even LISTING (which never
-    // returns a secret — the row type has no password field) requires Edit,
-    // not View, unlike tabs/annotations above. Create/patch/delete/reveal are
-    // Edit for the same reason the rest of the module's mutations are.
-    if p == "/workspaces/{wid}/browser/credentials" {
-        return Require(Browser, Edit);
-    }
-    if p == "/browser/credentials/{id}" || p == "/browser/credentials/{id}/reveal" {
-        return Require(Browser, Edit);
-    }
-    // Governed agent sign-in: resolves + drives a stored credential, so it's
-    // gated exactly like the rest of the module's mutations. The per-
-    // credential `allow_agent_use` gate is enforced in the handler, not here
-    // — this axis only answers "can this caller use the Browser feature at
-    // all", same separation as everywhere else in this file.
-    if p == "/workspaces/{wid}/browser/login" {
-        return Require(Browser, Edit);
-    }
-    // Remote live view (daemon Chromium). Status + listing + reading a tab's
-    // session are reads; opening/closing/driving/screenshotting a session are
-    // Edit; the daemon-wide engine settings and the one-time engine download
-    // (a ~100-180 MB binary into the data dir) are Admin. The handlers add the
-    // workspace role on the tab's workspace and the owner/ws-Admin/root
-    // session axis on top.
-    if p == "/browser/live/status" || p == "/workspaces/{wid}/browser/live" {
-        return Require(Browser, View);
-    }
-    if p == "/browser/live/settings" || p == "/browser/live/install" {
-        return Require(Browser, Admin);
-    }
-    if p == "/browser/tabs/{id}/live" {
-        return Require(Browser, if get { View } else { Edit });
-    }
-    if p == "/browser/tabs/{id}/live/nav"
-        || p == "/browser/tabs/{id}/live/control"
-        || p == "/browser/tabs/{id}/live/screenshot"
-        || p == "/browser/tabs/{id}/live/emulate"
-    {
-        return Require(Browser, Edit);
-    }
-
-    // ---- Mobile Simulators & Emulators (`/simulators/*`, Feature::Browser) ---
-    if let Some(d) = simulators_policy(p, get) {
-        return d;
-    }
-
-    // ---- AWS console (`/aws/*`) -------------------------------------------
-    if let Some(d) = aws_policy(p, method, get) {
-        return d;
-    }
-
-    // ---- Kubernetes console (`/k8s/*`) ------------------------------------
-    if let Some(d) = k8s_policy(p, get) {
-        return d;
-    }
-
-    // ---- Containers console (`/containers/*`); Jenkins (`/jenkins/*`, its crate's table)
-    let jenkins = || otto_jenkins::route_capability(p, get).map(|c| Require(Ci, c));
-    if let Some(d) = containers_policy(p, get).or_else(jenkins) {
-        return d;
-    }
-
-    // ----------------------------------------------------------------------
-    // 4. Default — fail closed.
-    // ----------------------------------------------------------------------
-    Deny
 }
 
 // ---------------------------------------------------------------------------
@@ -1297,82 +797,50 @@ pub enum RouteClass {
 /// users post directly). `team` (+ `/delegate`) are the main agent's team
 /// tools, called as its session. `None` = not a personal-agents route.
 fn personal_agents_policy(p: &str, get: bool) -> Option<PolicyDecision> {
-    if p == "/workspaces/{id}/personal-agents" || p == "/workspaces/{id}/agent-rooms" {
-        return Some(Require(ScheduledTasks, if get { View } else { Edit }));
-    }
-    if matches!(
-        p,
-        "/personal-agents/{id}" | "/agent-rooms/{id}" | "/personal-agents/team"
-    ) {
-        return Some(Require(ScheduledTasks, if get { View } else { Edit }));
-    }
-    // An agent's own scope (routines, personality, instruction proposals):
-    // agent-facing calls run as its session; reads View, writes Edit (the
-    // handlers add the workspace role + owner checks).
-    if matches!(
-        p,
-        "/personal-agents/routines"
-            | "/personal-agents/routines/{schedule_id}"
-            | "/personal-agents/self/personality"
-            | "/personal-agents/self/instructions"
-            | "/personal-agents/personalities"
-            | "/personal-agents/{id}/routines"
-            | "/personal-agents/{id}/personality"
-            | "/personal-agents/{id}/instructions-proposal"
-            | "/personal-agents/{id}/instructions-proposal/apply"
-            | "/personal-agents/{id}/instructions-proposal/dismiss"
-            | "/personal-agents/{id}/instructions/undo"
-            | "/personal-agents/{id}/delegations"
-    ) {
-        return Some(Require(ScheduledTasks, if get { View } else { Edit }));
-    }
-    // Autonomy (permission modes, standing goals, rules, primary), the live
-    // activity feed and the memory inspector — same posture; reset and a
-    // goal's "work on it now" are writes.
-    if matches!(
-        p,
-        "/personal-agents/{id}/autonomy"
-            | "/personal-agents/{id}/activity"
-            | "/personal-agents/{id}/memories"
-            | "/personal-agents/{id}/slack-as-me"
-            | "/personal-agents/{id}/overview"
-            | "/personal-agents/templates"
-    ) {
-        return Some(Require(ScheduledTasks, if get { View } else { Edit }));
-    }
-    if matches!(
-        p,
+    let rw = if get { View } else { Edit };
+    match p {
+        "/workspaces/{id}/personal-agents"
+        | "/workspaces/{id}/agent-rooms"
+        | "/personal-agents/{id}"
+        | "/agent-rooms/{id}"
+        | "/personal-agents/team"
+        | "/personal-agents/routines"
+        | "/personal-agents/routines/{schedule_id}"
+        | "/personal-agents/self/personality"
+        | "/personal-agents/self/instructions"
+        | "/personal-agents/personalities"
+        | "/personal-agents/{id}/routines"
+        | "/personal-agents/{id}/personality"
+        | "/personal-agents/{id}/instructions-proposal"
+        | "/personal-agents/{id}/instructions-proposal/apply"
+        | "/personal-agents/{id}/instructions-proposal/dismiss"
+        | "/personal-agents/{id}/instructions/undo"
+        | "/personal-agents/{id}/delegations"
+        | "/personal-agents/{id}/autonomy"
+        | "/personal-agents/{id}/activity"
+        | "/personal-agents/{id}/memories"
+        | "/personal-agents/{id}/slack-as-me"
+        | "/personal-agents/{id}/overview"
+        | "/personal-agents/templates"
+        | "/personal-agents/{id}/memory"
+        | "/personal-agents/{id}/context"
+        | "/personal-agents/{id}/schedules"
+        | "/agent-rooms/{id}/messages" => Some(Require(ScheduledTasks, rw)),
         "/personal-agents/{id}/memories/edit"
-            | "/personal-agents/{id}/reset"
-            | "/personal-agents/{id}/goals/{goal_id}/run"
-    ) {
-        return Some(Require(ScheduledTasks, Edit));
+        | "/personal-agents/{id}/reset"
+        | "/personal-agents/{id}/goals/{goal_id}/run"
+        | "/personal-agents/schedules/{schedule_id}"
+        | "/personal-agents/runs/{run_id}/cancel"
+        | "/personal-agents/team/delegate"
+        | "/personal-agents/{id}/run"
+        | "/personal-agents/{id}/chat-session"
+        | "/agent-rooms/{id}/members"
+        | "/agent-rooms/{id}/members/{agent_id}" => Some(Require(ScheduledTasks, Edit)),
+        "/personal-agents/{id}/runs" | "/personal-agents/runs/{run_id}/report" => {
+            Some(Require(ScheduledTasks, View))
+        }
+        _ => None,
     }
-    if p == "/personal-agents/{id}/memory" || p == "/personal-agents/{id}/context" {
-        return Some(Require(ScheduledTasks, if get { View } else { Edit }));
-    }
-    if p == "/personal-agents/{id}/schedules" {
-        return Some(Require(ScheduledTasks, if get { View } else { Edit }));
-    }
-    if p == "/personal-agents/schedules/{schedule_id}" {
-        return Some(Require(ScheduledTasks, Edit));
-    }
-    if p == "/personal-agents/runs/{run_id}/cancel" || p == "/personal-agents/team/delegate" {
-        return Some(Require(ScheduledTasks, Edit));
-    }
-    if p == "/personal-agents/{id}/run" || p == "/personal-agents/{id}/chat-session" {
-        return Some(Require(ScheduledTasks, Edit));
-    }
-    if p == "/personal-agents/{id}/runs" || p == "/personal-agents/runs/{run_id}/report" {
-        return Some(Require(ScheduledTasks, View));
-    }
-    if p == "/agent-rooms/{id}/members" || p == "/agent-rooms/{id}/members/{agent_id}" {
-        return Some(Require(ScheduledTasks, Edit));
-    }
-    if p == "/agent-rooms/{id}/messages" {
-        return Some(Require(ScheduledTasks, if get { View } else { Edit }));
-    }
-    None
 }
 
 /// Full IDE (`/ide/*`): guest collaboration routes are public capability-token

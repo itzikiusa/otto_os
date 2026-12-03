@@ -125,16 +125,30 @@
     preview = null;
     adding = true;
   }
+  let previewAc: AbortController | null = null;
+  let previewSeq = 0;
+
   async function previewTrigger(): Promise<void> {
+    previewAc?.abort();
+    const ac = new AbortController();
+    previewAc = ac;
+    const seq = ++previewSeq;
     previewing = true;
     const timezone = form.timezone;
     try {
-      const result = await api.post<{ next_fire_times: string[] }>(`/workflows/${workflowId}/triggers/preview`, { kind: form.kind, spec: buildSpec() });
-      if (!alive) return;
+      const result = await api.post<{ next_fire_times: string[] }>(
+        `/workflows/${workflowId}/triggers/preview`,
+        { kind: form.kind, spec: buildSpec() },
+        ac.signal,
+      );
+      if (!alive || ac.signal.aborted || seq !== previewSeq) return;
       previewTimezone = timezone;
       preview = result.next_fire_times;
-    } catch (e) { toastError('Couldn’t preview the trigger', e); }
-    finally { previewing = false; }
+    } catch (e) {
+      if (alive && !ac.signal.aborted && seq === previewSeq) toastError('Couldn’t preview the trigger', e);
+    } finally {
+      if (alive && seq === previewSeq) previewing = false;
+    }
   }
 
   // Auto-debounced preview of the next 3 fires whenever a schedule form changes.
@@ -150,7 +164,10 @@
       timezone: form.timezone,
     });
     void sig;
+    previewAc?.abort();
+    previewAc = null;
     preview = null;
+    previewing = false;
     if (!adding || form.kind !== 'schedule') return;
     if (form.cadence === 'cron' && form.cron.trim().split(/\s+/).length !== 5) return;
     const timezone = form.timezone;
@@ -161,23 +178,28 @@
       return;
     }
     const ac = new AbortController();
+    previewAc = ac;
+    const seq = ++previewSeq;
     const timer = setTimeout(() => {
+      if (ac.signal.aborted || !alive || seq !== previewSeq) return;
       previewing = true;
       api
-        .post<{ next_fire_times: string[] }>(`/workflows/${workflowId}/triggers/preview`, { kind: form.kind, spec })
+        .post<{ next_fire_times: string[] }>(`/workflows/${workflowId}/triggers/preview`, { kind: form.kind, spec }, ac.signal)
         .then((result) => {
-          if (ac.signal.aborted || !alive) return;
+          if (ac.signal.aborted || !alive || seq !== previewSeq) return;
           previewTimezone = timezone;
           preview = result.next_fire_times.slice(0, 3);
         })
         .catch(() => {})
         .finally(() => {
-          if (!ac.signal.aborted && alive) previewing = false;
+          if (alive && seq === previewSeq) previewing = false;
         });
     }, 450);
     return () => {
       clearTimeout(timer);
       ac.abort();
+      if (previewAc === ac) previewAc = null;
+      if (seq === previewSeq) previewing = false;
     };
   });
 

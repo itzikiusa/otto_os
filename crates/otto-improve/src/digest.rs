@@ -53,28 +53,20 @@ pub fn digest_for_provider(
         tool_errors: 0,
         text: String::new(),
     };
-    let mut user_text = String::new();
-    let mut assistant_text = String::new();
+    let mut user_parts: Vec<String> = Vec::new();
+    let mut assistant_parts: Vec<String> = Vec::new();
     for turn in folded.turns {
-        let role = if turn.turn.role == Role::User {
-            "USER"
-        } else {
-            "ASSISTANT"
-        };
+        let is_user = turn.turn.role == Role::User;
+        let role = if is_user { "USER" } else { "ASSISTANT" };
         for block in turn.turn.blocks {
             match block {
                 Block::Text { md } => {
-                    if turn.turn.role == Role::User {
+                    if is_user {
                         collect_skill_mentions(&md, &mut d.skills_used);
+                        user_parts.push(format!("\n{role}: {md}"));
+                    } else {
+                        assistant_parts.push(format!("\n{role}: {md}"));
                     }
-                    append_recent(
-                        if turn.turn.role == Role::User {
-                            &mut user_text
-                        } else {
-                            &mut assistant_text
-                        },
-                        &format!("\n{role}: {md}"),
-                    );
                 }
                 Block::ToolCall {
                     name,
@@ -107,33 +99,18 @@ pub fn digest_for_provider(
         }
     }
     // Legacy exports may omit tool IDs, so their results cannot attach to a
-    // folded call. Count Claude failures from records once, not both formats.
+    // folded call. Count Claude failures and Skill calls in a single pass.
     if provider == Provider::Claude {
-        d.tool_errors = records
-            .iter()
-            .map(|v| {
-                let blocks = v.pointer("/message/content").and_then(Value::as_array);
-                let count = blocks
-                    .map(|b| {
-                        b.iter()
-                            .filter(|b| {
-                                b.get("type").and_then(Value::as_str) == Some("tool_result")
-                                    && b.get("is_error").and_then(Value::as_bool) == Some(true)
-                            })
-                            .count()
-                    })
-                    .unwrap_or(0);
-                count.max(usize::from(
-                    v.pointer("/toolUseResult/is_error")
-                        .and_then(Value::as_bool)
-                        == Some(true),
-                ))
-            })
-            .sum();
-        // Skill calls without IDs are also tolerated by historical exports.
+        let mut errors = 0usize;
         for v in &records {
+            let mut block_errors = 0usize;
             if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
                 for b in blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("tool_result")
+                        && b.get("is_error").and_then(Value::as_bool) == Some(true)
+                    {
+                        block_errors += 1;
+                    }
                     if b.get("name").and_then(Value::as_str) == Some("Skill") {
                         if let Some(skill) = b.pointer("/input/skill").and_then(Value::as_str) {
                             add_skill(&mut d.skills_used, skill);
@@ -141,33 +118,63 @@ pub fn digest_for_provider(
                     }
                 }
             }
+            errors += block_errors.max(usize::from(
+                v.pointer("/toolUseResult/is_error")
+                    .and_then(Value::as_bool)
+                    == Some(true),
+            ));
         }
+        d.tool_errors = errors;
     }
     // A verbose assistant response must not evict the user's correction.
     // Keep independent recent role windows, giving direct user evidence most
-    // of the budget when both are present.
-    d.text = if user_text.is_empty() {
-        assistant_text
-    } else if assistant_text.is_empty() {
-        user_text
+    // of the budget when both are present — assembled in O(cap) from the tail.
+    d.text = if user_parts.is_empty() {
+        join_tail(&assistant_parts, PER_SESSION_TEXT_CAP)
+    } else if assistant_parts.is_empty() {
+        join_tail(&user_parts, PER_SESSION_TEXT_CAP)
     } else {
-        format!(
-            "{}{}",
-            tail_chars(&user_text, 2500),
-            tail_chars(&assistant_text, 1500)
-        )
+        let u = join_tail(&user_parts, 2500);
+        let a = join_tail(&assistant_parts, 1500);
+        let mut out = String::with_capacity(u.len() + a.len());
+        out.push_str(&u);
+        out.push_str(&a);
+        out
     };
     d
 }
 
-fn tail_chars(text: &str, cap: usize) -> String {
-    text.chars()
-        .rev()
-        .take(cap)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect()
+/// Borrow the last `cap` Unicode characters of `text` with zero allocations.
+fn tail_slice(text: &str, cap: usize) -> &str {
+    if cap == 0 {
+        return "";
+    }
+    match text.char_indices().rev().nth(cap - 1) {
+        Some((idx, _)) => &text[idx..],
+        None => text,
+    }
+}
+
+/// Join the trailing `cap` Unicode characters across `parts` in O(cap) without
+/// copying or draining earlier parts.
+fn join_tail(parts: &[String], cap: usize) -> String {
+    let mut remaining = cap;
+    let mut slices: Vec<&str> = Vec::new();
+    for part in parts.iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let s = tail_slice(part, remaining);
+        let taken = s.chars().count();
+        slices.push(s);
+        remaining = remaining.saturating_sub(taken);
+    }
+    let total_bytes: usize = slices.iter().map(|s| s.len()).sum();
+    let mut out = String::with_capacity(total_bytes);
+    for s in slices.into_iter().rev() {
+        out.push_str(s);
+    }
+    out
 }
 
 pub(crate) fn add_skill(skills: &mut Vec<String>, name: &str) {
@@ -191,23 +198,18 @@ pub(crate) fn collect_skill_mentions(text: &str, skills: &mut Vec<String>) {
 /// Keep the newest evidence, including the end of a long correction. Unicode
 /// characters, labels and separators all count against the same strict budget.
 pub(crate) fn append_recent(buf: &mut String, text: &str) {
-    let tail: String = text
-        .chars()
-        .rev()
-        .take(PER_SESSION_TEXT_CAP)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    buf.push_str(&tail);
-    let excess = buf.chars().count().saturating_sub(PER_SESSION_TEXT_CAP);
-    if excess > 0 {
-        let byte = buf
-            .char_indices()
-            .nth(excess)
-            .map(|(i, _)| i)
-            .unwrap_or(buf.len());
-        buf.drain(..byte);
+    let tail = tail_slice(text, PER_SESSION_TEXT_CAP);
+    if tail.len() < text.len() {
+        // `text` alone fills the entire budget.
+        buf.clear();
+        buf.push_str(tail);
+        return;
+    }
+    buf.push_str(text);
+    let kept = tail_slice(buf, PER_SESSION_TEXT_CAP);
+    let drop_bytes = buf.len() - kept.len();
+    if drop_bytes > 0 {
+        buf.drain(..drop_bytes);
     }
 }
 

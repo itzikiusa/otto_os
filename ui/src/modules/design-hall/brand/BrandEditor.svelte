@@ -276,14 +276,15 @@
     return 'Brand: updated logos, imagery or voice';
   }
 
-  /** "Save as vN": preview the impact first whenever designs use this kit. */
+  /** "Save as vN": preview the impact first whenever designs use this kit or usage is not yet known. */
   async function requestSave(): Promise<void> {
     if (!dirty || saving || readonly) return;
     if (issues.length) {
       toasts.warn('Fix the kit before saving', issues[0]);
       return;
     }
-    if ((usage?.artifact_count ?? 0) > 0 && localChanges.length > 0 && !showImpact) {
+    const usageUnknown = usage === null || usageLoading || !!usageError;
+    if ((usageUnknown || (usage?.artifact_count ?? 0) > 0) && localChanges.length > 0 && !showImpact) {
       openImpact();
       return;
     }

@@ -16,9 +16,14 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 
 use include_dir::{include_dir, Dir};
 use otto_context::Library;
+
+/// Serializes on-demand / post-listen product skill materialization so
+/// concurrent callers share one version-gated seed pass.
+static SEED_LOCK: Mutex<()> = Mutex::new(());
 
 /// The embedded multi-file skill tree (SKILL.md + references/ + assets/ + scripts/).
 static PRODUCT_SKILLS: Dir = include_dir!("$CARGO_MANIFEST_DIR/assets/product-skills");
@@ -111,10 +116,13 @@ pub fn analysis_lenses() -> Vec<otto_core::api::ProductLens> {
 ///   happen between version bumps are preserved.
 pub fn seed_skills(library: &Library) -> std::io::Result<()> {
     let marker_path = library.root.join(".product-skills-version");
-    let current_version = read_version_marker(&marker_path);
-
-    if current_version >= PRODUCT_SKILLS_SEED_VERSION {
+    if read_version_marker(&marker_path) >= PRODUCT_SKILLS_SEED_VERSION {
         // Already at the current version — nothing to do.
+        return Ok(());
+    }
+
+    let _guard = SEED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if read_version_marker(&marker_path) >= PRODUCT_SKILLS_SEED_VERSION {
         return Ok(());
     }
 

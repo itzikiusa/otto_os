@@ -4,6 +4,7 @@
 //! branches nested as children) when installed, else Stage View
 //! (`{build}/wfapi/describe`, flat), else none — settled live on the harness.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -126,6 +127,42 @@ pub async fn build_detail(c: &JenkinsClient, job: &str, number: u64) -> JResult<
     Ok(parse_detail(&v))
 }
 
+/// Same as [`build_detail`] plus the remote URLs from the last `BuildData`
+/// action, in a single Jenkins GET (used by `diagnose`).
+pub(crate) async fn build_detail_with_remotes(
+    c: &JenkinsClient,
+    job: &str,
+    number: u64,
+) -> JResult<(BuildDetail, Vec<String>)> {
+    let v: Value = c
+        .get_json(&format!(
+            "{}api/json?tree=number,result,building,timestamp,duration,estimatedDuration,displayName,\
+             artifacts[fileName,relativePath],actions[_class,causes[shortDescription],parameters[_class,name,value],\
+             lastBuiltRevision[SHA1,branch[name]],remoteUrls],changeSets[items[commitId,msg,author[fullName]]]",
+            build_path(job, number)
+        ))
+        .await?;
+    let remotes = v
+        .get("actions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.get("remoteUrls").and_then(Value::as_array))
+        .next_back()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let detail = if v.get("number").is_some() {
+        parse_detail(&v)
+    } else {
+        // Fallback for mocks that dispatch `remoteUrls` separately from build detail.
+        build_detail(c, job, number).await?
+    };
+    Ok((detail, remotes))
+}
+
 fn s(v: &Value, k: &str) -> String {
     v.get(k)
         .and_then(Value::as_str)
@@ -137,13 +174,13 @@ fn parse_detail(v: &Value) -> BuildDetail {
     let actions = v
         .get("actions")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let mut causes = Vec::new();
     let mut parameters = Vec::new();
     let mut revision = None;
     let mut branch = None;
-    for a in &actions {
+    for a in actions {
         for cause in a
             .get("causes")
             .and_then(Value::as_array)
@@ -158,7 +195,10 @@ fn parse_detail(v: &Value) -> BuildDetail {
             .into_iter()
             .flatten()
         {
-            let secret = s(p, "_class").contains("Password");
+            let secret = p
+                .get("_class")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.contains("Password"));
             parameters.push(BuildParam {
                 name: s(p, "name"),
                 value: if secret {
@@ -186,12 +226,12 @@ fn parse_detail(v: &Value) -> BuildDetail {
         .flat_map(|cs| {
             cs.get("items")
                 .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
         })
         .map(|i| BuildChange {
-            commit: s(&i, "commitId"),
-            message: s(&i, "msg"),
+            commit: s(i, "commitId"),
+            message: s(i, "msg"),
             author: i
                 .get("author")
                 .map(|a| s(a, "fullName"))
@@ -430,11 +470,19 @@ pub struct LogChunk {
 
 /// Jenkins embeds hidden console notes (`ESC[8mha:<base64>ESC[0m`) in
 /// `progressiveText`; `consoleText` strips them, so do we.
-pub fn strip_console_notes(raw: &str) -> String {
+/// Borrows `raw` with zero allocations when no console notes are present.
+pub fn strip_console_notes_cow(raw: &str) -> Cow<'_, str> {
     const OPEN: &str = "\u{1b}[8mha:";
     const CLOSE: &str = "\u{1b}[0m";
+    let Some(first) = raw.find(OPEN) else {
+        return Cow::Borrowed(raw);
+    };
     let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
+    out.push_str(&raw[..first]);
+    let mut rest = match raw[first..].find(CLOSE) {
+        Some(j) => &raw[first + j + CLOSE.len()..],
+        None => "",
+    };
     while let Some(i) = rest.find(OPEN) {
         out.push_str(&rest[..i]);
         match rest[i..].find(CLOSE) {
@@ -446,7 +494,25 @@ pub fn strip_console_notes(raw: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
+}
+
+/// Jenkins embeds hidden console notes (`ESC[8mha:<base64>ESC[0m`) in
+/// `progressiveText`; `consoleText` strips them, so do we.
+pub fn strip_console_notes(raw: &str) -> String {
+    strip_console_notes_cow(raw).into_owned()
+}
+
+fn clean_log_text(raw: String) -> String {
+    let stripped = match strip_console_notes_cow(&raw) {
+        Cow::Borrowed(_) => raw,
+        Cow::Owned(s) => s,
+    };
+    if stripped.contains('\r') {
+        stripped.replace("\r\n", "\n")
+    } else {
+        stripped
+    }
 }
 
 /// The console's size in (LF) bytes: a HEAD answers `X-Text-Size` without the
@@ -483,10 +549,11 @@ pub async fn progressive_log(
         .header("x-text-size")
         .and_then(|v| v.parse().ok())
         .unwrap_or(start);
+    let more = reply.header("x-more-data") == Some("true");
     Ok(LogChunk {
-        text: strip_console_notes(&reply.text()).replace("\r\n", "\n"),
+        text: clean_log_text(reply.into_text()),
         next_offset,
-        more: reply.header("x-more-data") == Some("true"),
+        more,
     })
 }
 
@@ -504,7 +571,7 @@ pub async fn stage_log(
             crate::client::encode_segment(node_id)
         ))
         .await?;
-    Ok(strip_console_notes(&reply.text()).replace("\r\n", "\n"))
+    Ok(clean_log_text(reply.into_text()))
 }
 
 /// A failed (or skipped) test case.
@@ -527,55 +594,269 @@ pub struct TestSummary {
 }
 
 pub const MAX_TEST_CASES: usize = 200;
+/// Bounded suite page size when fetching JUnit failure details (M06).
+const TEST_SUITES_PAGE_SIZE: usize = 50;
+/// Safety ceiling on suite pages fetched per build to prevent runaway paging.
+const MAX_TEST_SUITE_PAGES: usize = 200;
+
+#[derive(Deserialize)]
+struct RawTestCounts {
+    #[serde(rename = "passCount", default)]
+    pass_count: u64,
+    #[serde(rename = "failCount", default)]
+    fail_count: u64,
+    #[serde(rename = "skipCount", default)]
+    skip_count: u64,
+}
+
+#[derive(Deserialize)]
+struct RawTestCase {
+    #[serde(rename = "className", default)]
+    class_name: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(rename = "errorDetails", default)]
+    error_details: Option<String>,
+}
+
+/// Stream-parse a JUnit `suites` JSON payload, retaining only failing cases up
+/// to `limit` without building a full `serde_json::Value` DOM or retaining
+/// passing cases in memory. Returns `(failures, suites_seen)`.
+fn parse_failed_cases_page(bytes: &[u8], limit: usize) -> JResult<(Vec<TestCase>, usize)> {
+    use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+    struct SuiteSeed<'a> {
+        failures: &'a mut Vec<TestCase>,
+        limit: usize,
+    }
+
+    impl<'de> de::DeserializeSeed<'de> for SuiteSeed<'_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            struct SuiteVisitor<'a> {
+                failures: &'a mut Vec<TestCase>,
+                limit: usize,
+            }
+            impl<'de> Visitor<'de> for SuiteVisitor<'_> {
+                type Value = ();
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JUnit suite object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        if key == "cases" && self.failures.len() < self.limit {
+                            map.next_value_seed(CasesSeed {
+                                failures: self.failures,
+                                limit: self.limit,
+                            })?;
+                        } else {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+            deserializer.deserialize_map(SuiteVisitor {
+                failures: self.failures,
+                limit: self.limit,
+            })
+        }
+    }
+
+    struct CasesSeed<'a> {
+        failures: &'a mut Vec<TestCase>,
+        limit: usize,
+    }
+
+    impl<'de> de::DeserializeSeed<'de> for CasesSeed<'_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            struct CasesVisitor<'a> {
+                failures: &'a mut Vec<TestCase>,
+                limit: usize,
+            }
+            impl<'de> Visitor<'de> for CasesVisitor<'_> {
+                type Value = ();
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JUnit cases sequence")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                    while self.failures.len() < self.limit {
+                        let Some(raw) = seq.next_element::<RawTestCase>()? else {
+                            return Ok(());
+                        };
+                        if matches!(raw.status.as_str(), "FAILED" | "REGRESSION") {
+                            self.failures.push(TestCase {
+                                class_name: raw.class_name,
+                                name: raw.name,
+                                status: raw.status,
+                                error: raw.error_details,
+                            });
+                        }
+                    }
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(())
+                }
+            }
+            deserializer.deserialize_seq(CasesVisitor {
+                failures: self.failures,
+                limit: self.limit,
+            })
+        }
+    }
+
+    struct SuitesSeed<'a> {
+        failures: &'a mut Vec<TestCase>,
+        limit: usize,
+    }
+
+    impl<'de> de::DeserializeSeed<'de> for SuitesSeed<'_> {
+        type Value = usize;
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
+            struct SuitesVisitor<'a> {
+                failures: &'a mut Vec<TestCase>,
+                limit: usize,
+            }
+            impl<'de> Visitor<'de> for SuitesVisitor<'_> {
+                type Value = usize;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JUnit suites sequence")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+                    let mut seen = 0usize;
+                    while self.failures.len() < self.limit {
+                        if seq
+                            .next_element_seed(SuiteSeed {
+                                failures: self.failures,
+                                limit: self.limit,
+                            })?
+                            .is_none()
+                        {
+                            return Ok(seen);
+                        }
+                        seen += 1;
+                    }
+                    while seq.next_element::<IgnoredAny>()?.is_some() {
+                        seen += 1;
+                    }
+                    Ok(seen)
+                }
+            }
+            deserializer.deserialize_seq(SuitesVisitor {
+                failures: self.failures,
+                limit: self.limit,
+            })
+        }
+    }
+
+    struct ReportSeed {
+        limit: usize,
+    }
+
+    impl<'de> de::DeserializeSeed<'de> for ReportSeed {
+        type Value = (Vec<TestCase>, usize);
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            struct ReportVisitor {
+                limit: usize,
+            }
+            impl<'de> Visitor<'de> for ReportVisitor {
+                type Value = (Vec<TestCase>, usize);
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JUnit testReport object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut failures = Vec::new();
+                    let mut suites_seen = 0usize;
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        if key == "suites" {
+                            suites_seen = map.next_value_seed(SuitesSeed {
+                                failures: &mut failures,
+                                limit: self.limit,
+                            })?;
+                        } else {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                    Ok((failures, suites_seen))
+                }
+            }
+            deserializer.deserialize_map(ReportVisitor { limit: self.limit })
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    de::DeserializeSeed::deserialize(ReportSeed { limit }, &mut de)
+        .map_err(|e| JenkinsError::Upstream(format!("testReport JSON: {e}")))
+}
 
 /// The JUnit summary of a build; `None` when the build recorded no tests.
+///
+/// Loads counts first (`failCount,passCount,skipCount`) so passing suites never
+/// transfer or parse their full case lists; when failures exist, pages suites
+/// in bounded slices and stops as soon as all failures or [`MAX_TEST_CASES`]
+/// are collected (M06).
 pub async fn test_summary(
     c: &JenkinsClient,
     job: &str,
     number: u64,
 ) -> JResult<Option<TestSummary>> {
-    let path = format!(
-        "{}testReport/api/json?tree=failCount,passCount,skipCount,suites[cases[className,name,status,errorDetails]]",
-        build_path(job, number)
-    );
-    let v: Value = match c.get_json(&path).await {
+    let base = build_path(job, number);
+    let counts_path = format!("{base}testReport/api/json?tree=failCount,passCount,skipCount");
+    let counts: RawTestCounts = match c.get_json(&counts_path).await {
         Ok(v) => v,
         Err(JenkinsError::NotFound(_)) => return Ok(None),
         Err(e) => return Err(e),
     };
-    let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or_default();
-    let failures = v
-        .get("suites")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .flat_map(|su| {
-            su.get("cases")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-        })
-        .filter(|cs| {
-            matches!(
-                cs.get("status").and_then(Value::as_str),
-                Some("FAILED" | "REGRESSION")
-            )
-        })
-        .take(MAX_TEST_CASES)
-        .map(|cs| TestCase {
-            class_name: s(&cs, "className"),
-            name: s(&cs, "name"),
-            status: s(&cs, "status"),
-            error: cs
-                .get("errorDetails")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        })
-        .collect();
+    if counts.fail_count == 0 {
+        return Ok(Some(TestSummary {
+            passed: counts.pass_count,
+            failed: 0,
+            skipped: counts.skip_count,
+            failures: Vec::new(),
+        }));
+    }
+
+    let want = usize::try_from(counts.fail_count)
+        .unwrap_or(MAX_TEST_CASES)
+        .min(MAX_TEST_CASES);
+    let mut failures = Vec::with_capacity(want);
+    for page in 0..MAX_TEST_SUITE_PAGES {
+        let remaining = want.saturating_sub(failures.len());
+        if remaining == 0 {
+            break;
+        }
+        let start = page * TEST_SUITES_PAGE_SIZE;
+        let end = start + TEST_SUITES_PAGE_SIZE;
+        let path = format!(
+            "{base}testReport/api/json?tree=suites[cases[className,name,status,errorDetails]]{{{start},{end}}}"
+        );
+        let reply = match c.get(&path).await {
+            Ok(r) => r,
+            Err(JenkinsError::NotFound(_)) => break,
+            Err(e) => return Err(e),
+        };
+        let (mut page_failures, suites_seen) = parse_failed_cases_page(&reply.body, remaining)?;
+        failures.append(&mut page_failures);
+        // Stop once we have reached the end of the suites list (or when a
+        // server ignored the range slice and returned every suite at once).
+        if suites_seen != TEST_SUITES_PAGE_SIZE {
+            break;
+        }
+    }
+
     Ok(Some(TestSummary {
-        passed: n("passCount"),
-        failed: n("failCount"),
-        skipped: n("skipCount"),
+        passed: counts.pass_count,
+        failed: counts.fail_count,
+        skipped: counts.skip_count,
         failures,
     }))
 }
@@ -644,5 +925,117 @@ mod tests {
         assert!(d.parameters[1].secret);
         assert_eq!(d.artifacts[0].relative_path, "out/app.txt");
         assert_eq!(d.changes[0].commit, "c1");
+    }
+
+    #[test]
+    fn failed_cases_page_skips_passing_and_caps_at_limit() {
+        let payload = serde_json::json!({
+            "suites": [
+                {
+                    "cases": [
+                        {"className": "A", "name": "ok1", "status": "PASSED"},
+                        {"className": "A", "name": "f1", "status": "FAILED", "errorDetails": "boom"},
+                        {"className": "A", "name": "skip1", "status": "SKIPPED"}
+                    ]
+                },
+                {
+                    "cases": [
+                        {"className": "B", "name": "r1", "status": "REGRESSION", "errorDetails": "reg"},
+                        {"className": "B", "name": "f2", "status": "FAILED", "errorDetails": "ignored"}
+                    ]
+                }
+            ]
+        })
+        .to_string();
+        let (failures, suites_seen) = parse_failed_cases_page(payload.as_bytes(), 2).unwrap();
+        assert_eq!(suites_seen, 2);
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0].name, "f1");
+        assert_eq!(failures[0].error.as_deref(), Some("boom"));
+        assert_eq!(failures[1].name, "r1");
+        assert_eq!(failures[1].status, "REGRESSION");
+    }
+
+    #[tokio::test]
+    async fn test_summary_skips_suites_when_no_failures_and_stops_early_when_found() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let suite_reqs = Arc::new(AtomicUsize::new(0));
+        let suite_reqs_srv = suite_reqs.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("/1/testReport/api/json?tree=failCount") {
+                    r#"{"passCount":10000,"failCount":0,"skipCount":2}"#.to_string()
+                } else if first_line.contains("/2/testReport/api/json?tree=failCount") {
+                    r#"{"passCount":500,"failCount":1,"skipCount":0}"#.to_string()
+                } else if first_line.contains("/2/testReport/api/json?tree=suites") {
+                    suite_reqs_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut suites = Vec::with_capacity(TEST_SUITES_PAGE_SIZE);
+                    suites.push(serde_json::json!({
+                        "cases": [
+                            {"className": "S0", "name": "pass", "status": "PASSED"},
+                            {"className": "S0", "name": "boom", "status": "FAILED", "errorDetails": "err"}
+                        ]
+                    }));
+                    for i in 1..TEST_SUITES_PAGE_SIZE {
+                        suites.push(serde_json::json!({
+                            "cases": [{"className": format!("S{i}"), "name": "ok", "status": "PASSED"}]
+                        }));
+                    }
+                    serde_json::json!({ "suites": suites }).to_string()
+                } else {
+                    suite_reqs_srv.fetch_add(1, Ordering::SeqCst);
+                    r#"{"suites":[]}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = JenkinsClient::new(&crate::client::Target {
+            url: format!("http://{addr}/"),
+            username: "u".into(),
+            token: "t".into(),
+            allow_private: true,
+        })
+        .unwrap();
+
+        // Build #1 has 0 failures: must NOT request suites at all.
+        let passing = test_summary(&client, "app", 1).await.unwrap().unwrap();
+        assert_eq!(
+            (passing.passed, passing.failed, passing.skipped),
+            (10000, 0, 2)
+        );
+        assert!(passing.failures.is_empty());
+        assert_eq!(suite_reqs.load(Ordering::SeqCst), 0);
+
+        // Build #2 has 1 failure in page 0 (full 50-suite page): stops after page 0
+        // because all `failCount` failures were already collected.
+        let failing = test_summary(&client, "app", 2).await.unwrap().unwrap();
+        assert_eq!((failing.passed, failing.failed), (500, 1));
+        assert_eq!(failing.failures.len(), 1);
+        assert_eq!(failing.failures[0].name, "boom");
+        assert_eq!(suite_reqs.load(Ordering::SeqCst), 1);
+
+        srv.abort();
     }
 }

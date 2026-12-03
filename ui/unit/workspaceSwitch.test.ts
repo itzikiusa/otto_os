@@ -57,3 +57,17 @@ test('switcherItems: recents, a divider, the rest; activity as the row hint; cur
   items[0].action?.();
   assert.deepEqual(picked, ['w5']);
 });
+
+test('switcherItems disambiguates same-named workspaces with searchable path suffixes (UX #12)', () => {
+  const dupes = [
+    { id: 'w1', name: 'otto', root_path: '/work/main/otto' },
+    { id: 'w2', name: 'otto', root_path: '/work/feat/otto' },
+    { id: 'w3', name: 'unique', root_path: '/work/unique' },
+  ];
+  const items = switcherItems(dupes, [], new Map(), 'w1', () => {});
+  assert.equal(items[0].label, 'otto (main/otto)');
+  assert.equal(items[1].label, 'otto (feat/otto)');
+  assert.equal(items[2].label, 'unique');
+  assert.equal(items[0].title, '/work/main/otto');
+  assert.equal(items[1].title, '/work/feat/otto');
+});

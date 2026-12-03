@@ -54,7 +54,6 @@
     directionName,
     fixRequest,
     isTerminal,
-    a11yFixesOf,
     mergeTurns,
     parseBranch,
     promptRequest,
@@ -67,6 +66,14 @@
     type QuickActionId,
     type VariantCard,
   } from './model';
+  import {
+    parseVariantRejections,
+    recordA11yFixSignals,
+    recordDismissFindingSignal,
+    recordKeepCurrentSignal,
+    resolvePanelBrandKit,
+    storedAssistProvider,
+  } from './panelSignals';
   import TurnMessage from './TurnMessage.svelte';
   import VariantsTray from './VariantsTray.svelte';
   import SyncOffer, { isSyncRun } from './SyncOffer.svelte';
@@ -109,10 +116,7 @@
 
   // Agent picker: the stored assist session's provider (a main turn resumes it
   // when the provider matches), else the workspace/app default.
-  const storedProvider = $derived.by(() => {
-    const a = artifact.meta?.assist as { provider?: unknown } | undefined;
-    return typeof a?.provider === 'string' && a.provider ? a.provider : null;
-  });
+  const storedProvider = $derived(storedAssistProvider(artifact));
   let provider = $state('');
   let model = $state('');
   let pickerOpen = $state(false);
@@ -152,13 +156,7 @@
     try {
       const s = await listSignals({ artifact_id: aid, kind: 'variant_rejected', limit: 200 });
       if (!alive || my !== rejSeq || artifact.id !== aid) return;
-      const next: Record<string, string> = {};
-      for (const x of s) {
-        const p = x.payload ?? {};
-        if (p.source !== 'variant_tray' || !x.version_id) continue;
-        next[x.version_id] = REJECT_REASONS.find((r) => r.id === p.reason)?.label ?? 'Other';
-      }
-      rejected = { ...next, ...rejected };
+      rejected = { ...parseVariantRejections(s), ...rejected };
     } catch { /* best effort */ }
   }
   async function loadRules(): Promise<void> {
@@ -176,6 +174,18 @@
       turns = [];
       runs = [];
       phase = 'loading';
+      loadError = null;
+      rejected = {};
+      dismissed = new Set();
+      keptCurrent = new Set();
+      appliedNote = null;
+      text = '';
+      provider = '';
+      model = '';
+      pickerOpen = false;
+      applying = null;
+      applyingConflict = new Set();
+      pendingFix.clear();
       void loadAll();
       void loadRejections();
       void loadRules();
@@ -233,15 +243,7 @@
       const t = turns.find((x) => x.turn_id === id);
       const ask = asks.get(id);
       if (!t || t.status !== 'done' || ask?.intent !== 'fix_a11y') continue;
-      for (const f of a11yFixesOf(t, pendingFix.get(id))) {
-        captureSignal({
-          artifact_id: artifact.id,
-          kind: 'a11y_fix',
-          version_id: t.version_id ?? undefined,
-          session_id: t.session_id ?? undefined,
-          payload: { source: 'otto_panel', rule: f.rule, disposition: 'accepted', turn_id: t.turn_id, finding: f.message.slice(0, 200) },
-        });
-      }
+      recordA11yFixSignals(artifact.id, t, pendingFix.get(id));
       pendingFix.delete(id);
     }
   }
@@ -275,12 +277,9 @@
   // Context Otto is given besides the ask (the server builds it from links;
   // the chips say what it will see — they aren't removable because the
   // context brief always includes them).
-  const brandKit = $derived.by(() => {
-    const p = library.projectOf(artifact.project_id);
-    if (p?.brand_kit_id) return { id: p.brand_kit_id, title: library.hitOf(p.brand_kit_id)?.artifact.title ?? 'Brand kit' };
-    const t = uses.find((r) => r.link.rel === 'uses_tokens' && r.other);
-    return t?.other ? { id: t.other.id, title: t.other.title } : null;
-  });
+  const brandKit = $derived(
+    resolvePanelBrandKit(library.projectOf(artifact.project_id), uses, (id) => library.hitOf(id)?.artifact.title),
+  );
   const stories = $derived(uses.filter((r) => r.link.rel === 'implements' && r.link.dst_kind === 'story'));
   const refs = $derived(uses.filter((r) => (r.link.rel === 'references' || r.link.rel === 'derived_from') && r.other));
 
@@ -345,12 +344,7 @@
   // ── Findings / conflicts ──────────────────────────────────────────────────
   function dismiss(turn: DesignAssistTurn, f: Finding): void {
     dismissed = new Set([...dismissed, `${turn.turn_id}:${f.index}`]);
-    captureSignal({
-      artifact_id: artifact.id,
-      kind: 'critique_finding',
-      version_id: turn.base_version_id ?? undefined,
-      payload: { source: 'otto_panel', disposition: 'dismissed', rule: f.rule ?? undefined, severity: f.severity, turn_id: turn.turn_id, finding: f.message.slice(0, 200) },
-    });
+    recordDismissFindingSignal(artifact.id, turn, f);
   }
 
   /** Turns whose conflict draft is being applied — a double-click (or a
@@ -383,13 +377,7 @@
   }
   function keepCurrent(turn: DesignAssistTurn): void {
     keptCurrent = new Set([...keptCurrent, turn.turn_id]);
-    const v = versionOf(turn.version_id);
-    captureSignal({
-      artifact_id: artifact.id,
-      kind: 'variant_rejected',
-      version_id: turn.version_id ?? undefined,
-      payload: { source: 'assist_conflict', turn_id: turn.turn_id, rejected_version_id: turn.version_id, rejected_seq: v?.seq, kept_version_id: head?.id },
-    });
+    recordKeepCurrentSignal(artifact.id, turn, versionOf(turn.version_id), head?.id);
   }
 
   // ── Variants ──────────────────────────────────────────────────────────────

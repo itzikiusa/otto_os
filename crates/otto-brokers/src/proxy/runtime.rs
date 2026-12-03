@@ -274,10 +274,17 @@ fn handle_conn(
                 .map_err(|_| Error::Upstream(format!("broker tls handshake {host} timed out")))?
                 .map_err(|e| Error::Upstream(format!("broker tls handshake {host}: {e}")))?;
             drop(dial_permit);
-            pump(client, tls, shared).await
+            // Zero-lock split on the client TCP stream (`into_split`), avoiding
+            // `tokio::io::split`'s BiLock mutex on every read/write.
+            let (cr, cw) = client.into_split();
+            let (br, bw) = tokio::io::split(tls);
+            pump_halves(cr, cw, br, bw, shared).await
         } else {
             drop(dial_permit);
-            pump(client, socks, shared).await
+            // Zero-lock split on both client and raw SOCKS5 TCP streams.
+            let (cr, cw) = client.into_split();
+            let (br, bw) = socks.into_inner().into_split();
+            pump_halves(cr, cw, br, bw, shared).await
         }
     })
 }
@@ -285,13 +292,30 @@ fn handle_conn(
 /// Bidirectional framed proxy. Tracks request correlation ids (Metadata /
 /// FindCoordinator / ApiVersions) so the matching responses can be rewritten.
 /// Generic over both ends so it can be driven by in-memory pipes in tests.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn pump<C, B>(client: C, broker: B, shared: Arc<ProxyShared>) -> Result<()>
 where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut cr, mut cw) = tokio::io::split(client);
-    let (mut br, mut bw) = tokio::io::split(broker);
+    let (cr, cw) = tokio::io::split(client);
+    let (br, bw) = tokio::io::split(broker);
+    pump_halves(cr, cw, br, bw, shared).await
+}
+
+async fn pump_halves<CR, CW, BR, BW>(
+    mut cr: CR,
+    mut cw: CW,
+    mut br: BR,
+    mut bw: BW,
+    shared: Arc<ProxyShared>,
+) -> Result<()>
+where
+    CR: tokio::io::AsyncRead + Unpin + Send + 'static,
+    CW: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    BR: tokio::io::AsyncRead + Unpin + Send + 'static,
+    BW: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let corr: Arc<AsyncMutex<HashMap<i32, (i16, i16)>>> = Arc::new(AsyncMutex::new(HashMap::new()));
 
     // Requests are never rewritten: only the 8-byte header is read (to note

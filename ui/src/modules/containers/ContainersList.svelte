@@ -13,6 +13,7 @@
   import { rowMenu } from '../../lib/rowMenu';
   import { plural } from '../../lib/plural';
   import type { ContainerSummary } from '../../lib/api/types/containers';
+  import type { ContainerLifecycleAction } from './containersStore.svelte';
   import {
     composeServiceOf,
     containerHealthInfo,
@@ -20,6 +21,7 @@
     filterContainers,
     formatPortsSummary,
     groupContainersByProject,
+    type ContainerDetailTab,
     type ContainerGroup,
     type ContainerStateFilter,
   } from './containers-util';
@@ -30,7 +32,8 @@
     busyIds: ReadonlySet<string>;
     busyStacks: ReadonlySet<string>;
     onselect: (id: string) => void;
-    onaction: (c: ContainerSummary, action: 'start' | 'stop' | 'restart' | 'pause' | 'unpause' | 'remove') => void;
+    onopentab?: (id: string, tab: ContainerDetailTab) => void;
+    onaction: (c: ContainerSummary, action: ContainerLifecycleAction) => void;
     onstackaction: (project: string, action: 'start' | 'stop' | 'restart') => void;
     onopenrun: () => void;
     onrefresh: () => void;
@@ -42,6 +45,7 @@
     busyIds,
     busyStacks,
     onselect,
+    onopentab,
     onaction,
     onstackaction,
     onopenrun,
@@ -57,6 +61,9 @@
       const s = c.state.toLowerCase();
       return s === 'running' || s === 'restarting';
     }).length,
+  );
+  const pausedTotal = $derived(
+    containers.filter((c) => c.state.toLowerCase() === 'paused').length,
   );
   const stoppedTotal = $derived(
     containers.filter((c) => {
@@ -86,10 +93,18 @@
     } else {
       items.push({ label: 'Start', icon: 'play', action: () => onaction(c, 'start') });
     }
-    items.push(
-      { separator: true },
-      { label: 'Remove container…', icon: 'trash', danger: true, action: () => onaction(c, 'remove') },
-    );
+    if (onopentab) {
+      items.push(
+        { separator: true },
+        { label: 'View logs', icon: 'editorLines', action: () => onopentab(c.id, 'logs') },
+        { label: 'Open terminal', icon: 'terminal', disabled: !running, action: () => onopentab(c.id, 'terminal') },
+      );
+    }
+    items.push({ separator: true });
+    if (running || paused) {
+      items.push({ label: 'Kill (SIGKILL)…', icon: 'zap', danger: true, action: () => onaction(c, 'kill') });
+    }
+    items.push({ label: 'Remove container…', icon: 'trash', danger: true, action: () => onaction(c, 'remove') });
     ctxMenu.show(e, items);
   }
 
@@ -128,6 +143,11 @@
       <button type="button" class:active={stateFilter === 'running'} aria-pressed={stateFilter === 'running'} onclick={() => (stateFilter = 'running')}>
         Running <span class="ct-seg-count">{runningTotal}</span>
       </button>
+      {#if pausedTotal > 0 || stateFilter === 'paused'}
+        <button type="button" class:active={stateFilter === 'paused'} aria-pressed={stateFilter === 'paused'} onclick={() => (stateFilter = 'paused')}>
+          Paused <span class="ct-seg-count">{pausedTotal}</span>
+        </button>
+      {/if}
       <button type="button" class:active={stateFilter === 'stopped'} aria-pressed={stateFilter === 'stopped'} onclick={() => (stateFilter = 'stopped')}>
         Stopped <span class="ct-seg-count">{stoppedTotal}</span>
       </button>

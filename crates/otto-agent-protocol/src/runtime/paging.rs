@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use std::ops::Bound;
 
 use otto_core::agent_runtime::{
-    PlanArtifact, ProviderTurn, RuntimeReplay, RuntimeRequest, RuntimeRequestStatus,
-    RuntimeSnapshot, TurnItem, TurnItemKind,
+    McpServerStatus, PlanArtifact, ProviderCommand, ProviderSession, ProviderThread, ProviderTurn,
+    RuntimeReplay, RuntimeRequest, RuntimeRequestStatus, RuntimeSnapshot, TurnItem, TurnItemKind,
 };
 use otto_core::{Id, Result};
 
@@ -22,12 +22,17 @@ const COMPACT_MAX_ITEMS_WITH_LINES: usize = 600;
 const MIN_MAX_LINES: usize = 100;
 const MAX_MAX_LINES: usize = 50_000;
 
-fn text_lines(s: &str) -> usize {
-    if s.is_empty() {
+#[inline]
+pub(super) fn text_lines_from_counts(byte_len: usize, newlines: usize) -> usize {
+    if byte_len == 0 {
         0
     } else {
-        1 + s.bytes().filter(|&b| b == b'\n').count() + s.len() / 100
+        1 + newlines + byte_len / 100
     }
+}
+
+fn text_lines(s: &str) -> usize {
+    text_lines_from_counts(s.len(), s.bytes().filter(|&b| b == b'\n').count())
 }
 
 pub(super) fn estimate_item_lines(item: &TurnItem, compact: bool) -> usize {
@@ -106,6 +111,113 @@ pub(super) fn estimate_item_lines(item: &TurnItem, compact: bool) -> usize {
     }
 }
 
+/// Owned entities captured under the session lock, then compacted, sorted, and
+/// shaped into a [`RuntimeSnapshot`] AFTER the lock is released (Codex #50).
+pub(super) struct RawSnapshotCapture {
+    provider_session: Option<ProviderSession>,
+    provider_thread: Option<ProviderThread>,
+    turns: Vec<ProviderTurn>,
+    items: Vec<TurnItem>,
+    runtime_requests: Vec<RuntimeRequest>,
+    plans: Vec<PlanArtifact>,
+    queue: Vec<QueuedRecord>,
+    commands: Vec<ProviderCommand>,
+    mcp_servers: Vec<McpServerStatus>,
+    has_older: bool,
+    oldest_turn_ordinal: Option<u32>,
+    older_turns: u32,
+    compact: bool,
+}
+
+impl RawSnapshotCapture {
+    fn empty() -> Self {
+        Self {
+            provider_session: None,
+            provider_thread: None,
+            turns: Vec::new(),
+            items: Vec::new(),
+            runtime_requests: Vec::new(),
+            plans: Vec::new(),
+            queue: Vec::new(),
+            commands: Vec::new(),
+            mcp_servers: Vec::new(),
+            has_older: false,
+            oldest_turn_ordinal: None,
+            older_turns: 0,
+            compact: false,
+        }
+    }
+
+    pub(super) fn into_snapshot(self) -> RuntimeSnapshot {
+        let mut turn_items = if self.compact {
+            self.items
+                .into_iter()
+                .map(compact_owned_item)
+                .collect::<Vec<_>>()
+        } else {
+            self.items
+        };
+        turn_items.sort_by_key(|i| i.ordinal);
+
+        let mut runtime_requests = self.runtime_requests;
+        runtime_requests.sort_by_key(|r| r.created_at);
+
+        let mut plans = self.plans;
+        plans.sort_by(|a, b| a.id.cmp(&b.id));
+
+        RuntimeSnapshot {
+            provider_session: self.provider_session,
+            provider_thread: self.provider_thread,
+            turns: self.turns,
+            turn_items,
+            runtime_requests,
+            plans,
+            queued_prompts: self.queue.iter().map(QueuedRecord::public).collect(),
+            commands: self.commands,
+            mcp_servers: self.mcp_servers,
+            has_older: self.has_older,
+            oldest_turn_ordinal: self.oldest_turn_ordinal,
+            older_turns: self.older_turns,
+        }
+    }
+}
+
+/// Compact an already-owned `TurnItem` off-lock, avoiding a second clone of
+/// large settled `FileChange` diffs or `CommandExecution` outputs.
+fn compact_owned_item(mut item: TurnItem) -> TurnItem {
+    if item.status.is_open() || item.is_streaming() {
+        return item;
+    }
+    match &mut item.kind {
+        TurnItemKind::FileChange {
+            diff_str,
+            old_str,
+            new_str,
+            ..
+        } => {
+            if diff_str.is_some() || old_str.is_some() || new_str.is_some() {
+                *diff_str = None;
+                *old_str = None;
+                *new_str = None;
+                item.detail_omitted = true;
+            }
+            item
+        }
+        TurnItemKind::CommandExecution { input, output, .. } if input.len() <= 240 => {
+            if output.is_some() {
+                *output = None;
+                item.detail_omitted = true;
+            }
+            item
+        }
+        TurnItemKind::CommandExecution { .. }
+        | TurnItemKind::DynamicTool { .. }
+        | TurnItemKind::Reasoning { .. }
+        | TurnItemKind::Subagent { .. } => item.compact_for_snapshot(),
+        _ => item,
+    }
+}
+
 impl Projection {
     /// Return a tail snapshot bounded to the newest `max_turns` turns (always
     /// keeping any non-terminal turn, open item, or pending request visible).
@@ -160,37 +272,74 @@ impl Projection {
         }
     }
 
+    pub(super) fn capture_full(&self, compact: bool) -> RawSnapshotCapture {
+        let turns: Vec<ProviderTurn> = self
+            .turn_entries
+            .iter()
+            .filter_map(|e| self.turns.get(&e.id).cloned())
+            .collect();
+        let items: Vec<TurnItem> = self.items.values().cloned().collect();
+        let runtime_requests: Vec<RuntimeRequest> = self.requests.values().cloned().collect();
+        let plans: Vec<PlanArtifact> = self.plans.values().cloned().collect();
+        RawSnapshotCapture {
+            provider_session: self.session.clone(),
+            provider_thread: self.thread.clone(),
+            turns,
+            items,
+            runtime_requests,
+            plans,
+            queue: self.queue.clone(),
+            commands: self.commands.clone(),
+            mcp_servers: self.mcp_servers.clone(),
+            has_older: false,
+            oldest_turn_ordinal: None,
+            older_turns: 0,
+            compact,
+        }
+    }
+
     pub(super) fn snapshot_tail_with_lines(
         &self,
         max_turns: usize,
         compact: bool,
         max_lines: Option<usize>,
     ) -> RuntimeSnapshot {
+        self.capture_tail_with_lines(max_turns, compact, max_lines)
+            .into_snapshot()
+    }
+
+    pub(super) fn capture_tail_with_lines(
+        &self,
+        max_turns: usize,
+        compact: bool,
+        max_lines: Option<usize>,
+    ) -> RawSnapshotCapture {
         let cap = max_turns.clamp(1, MAX_TAIL_TURNS);
-        let all_turns: Vec<&ProviderTurn> = self
-            .turn_order
-            .values()
-            .filter_map(|id| self.turns.get(id))
-            .collect();
-        if all_turns.is_empty() || (!compact && max_lines.is_none() && all_turns.len() <= cap) {
-            return self.snapshot_compact(compact);
+        let total = self.turn_entries.len();
+        if total == 0 || (!compact && max_lines.is_none() && total <= cap) {
+            return self.capture_full(compact);
         }
 
-        let pending_turn_ids: HashSet<&str> = self
-            .requests
-            .values()
-            .filter(|r| r.status == RuntimeRequestStatus::Pending)
-            .filter_map(|r| r.turn_id.as_deref())
-            .collect();
-
-        let mut split = all_turns.len().saturating_sub(cap);
-        let mut earliest_pinned: Option<usize> = None;
-        for (idx, t) in all_turns.iter().enumerate() {
-            if !t.status.is_terminal() || pending_turn_ids.contains(t.id.as_str()) {
-                earliest_pinned = Some(idx);
-                break;
+        let mut earliest_pinned_ord: Option<u32> = self.open_turn_ordinals.first().copied();
+        let mut pending_turn_ids: HashSet<&str> = HashSet::new();
+        for r in self.requests.values() {
+            if r.status == RuntimeRequestStatus::Pending {
+                if let Some(tid) = r.turn_id.as_deref() {
+                    pending_turn_ids.insert(tid);
+                    if let Some(t) = self.turns.get(tid) {
+                        earliest_pinned_ord =
+                            Some(earliest_pinned_ord.map_or(t.ordinal, |cur| cur.min(t.ordinal)));
+                    }
+                }
             }
         }
+        let earliest_pinned = earliest_pinned_ord.and_then(|ord| {
+            self.turn_entries
+                .binary_search_by_key(&ord, |e| e.ordinal)
+                .ok()
+        });
+
+        let mut split = total.saturating_sub(cap);
         if let Some(pin_idx) = earliest_pinned {
             split = split.min(pin_idx);
         }
@@ -199,13 +348,13 @@ impl Projection {
             let line_budget = raw_lines.clamp(MIN_MAX_LINES, MAX_MAX_LINES);
             let mut acc_lines = 0usize;
             let mut acc_items = 0usize;
-            let mut line_split = all_turns.len().saturating_sub(1);
-            for idx in (split..all_turns.len()).rev() {
+            let mut line_split = total.saturating_sub(1);
+            for idx in (split..total).rev() {
                 let (t_lines, t_items) =
-                    self.turn_line_and_item_counts(&all_turns[idx].id, compact);
+                    self.turn_line_and_item_counts(&self.turn_entries[idx].id, compact);
                 let next_lines = acc_lines.saturating_add(t_lines);
                 let next_items = acc_items.saturating_add(t_items);
-                if idx < all_turns.len() - 1
+                if idx < total - 1
                     && (next_lines > line_budget
                         || (compact && next_items > COMPACT_MAX_ITEMS_WITH_LINES))
                 {
@@ -220,39 +369,41 @@ impl Projection {
                 Some(pin_idx) => line_split.min(pin_idx),
                 None => line_split,
             };
-        } else if compact && all_turns.len().saturating_sub(split) > 2 {
-            let mut kept_count: usize = all_turns[split..]
+        } else if compact && total.saturating_sub(split) > 2 {
+            let mut kept_count: usize = self.turn_entries[split..]
                 .iter()
-                .map(|t| self.items_by_turn.get(&t.id).map_or(0, Vec::len))
+                .map(|e| self.items_by_turn.get(&e.id).map_or(0, Vec::len))
                 .sum();
-            while all_turns.len() - split > 2 && kept_count > COMPACT_TAIL_MAX_ITEMS {
-                let cand = all_turns[split];
-                if !cand.status.is_terminal() || pending_turn_ids.contains(cand.id.as_str()) {
+            while total - split > 2 && kept_count > COMPACT_TAIL_MAX_ITEMS {
+                let entry = &self.turn_entries[split];
+                let pinned = self.open_turn_ordinals.contains(&entry.ordinal)
+                    || pending_turn_ids.contains(entry.id.as_str());
+                if pinned {
                     break;
                 }
-                kept_count =
-                    kept_count.saturating_sub(self.items_by_turn.get(&cand.id).map_or(0, Vec::len));
+                kept_count = kept_count
+                    .saturating_sub(self.items_by_turn.get(&entry.id).map_or(0, Vec::len));
                 split += 1;
             }
         }
 
         if split == 0 {
-            return self.snapshot_compact(compact);
+            return self.capture_full(compact);
         }
 
-        let kept_turns: Vec<ProviderTurn> =
-            all_turns[split..].iter().map(|t| (*t).clone()).collect();
+        let page_entries = &self.turn_entries[split..];
+        let kept_turns: Vec<ProviderTurn> = page_entries
+            .iter()
+            .filter_map(|e| self.turns.get(&e.id).cloned())
+            .collect();
         let kept_turn_ids: HashSet<&str> = kept_turns.iter().map(|t| t.id.as_str()).collect();
 
-        let max_older_item_ord = all_turns[..split]
-            .iter()
-            .filter_map(|t| self.turn_max_item_ord.get(&t.id).copied())
-            .max()
-            .unwrap_or(0);
+        // O(1) prefix maximum from the precomputed index (no scan over older turns).
+        let max_older_item_ord = self.turn_entries[split - 1].prefix_max_item_ord;
 
         let mut kept_item_ids: HashSet<&str> = HashSet::new();
-        for t in &all_turns[split..] {
-            if let Some(ids) = self.items_by_turn.get(&t.id) {
+        for e in page_entries {
+            if let Some(ids) = self.items_by_turn.get(&e.id) {
                 for id in ids {
                     kept_item_ids.insert(id.as_str());
                 }
@@ -270,20 +421,12 @@ impl Projection {
 
         self.close_subagent_family(&mut kept_item_ids);
 
-        let mut turn_items: Vec<TurnItem> = kept_item_ids
+        let items: Vec<TurnItem> = kept_item_ids
             .iter()
-            .filter_map(|id| self.items.get(*id))
-            .map(|i| {
-                if compact {
-                    i.compact_for_snapshot()
-                } else {
-                    i.clone()
-                }
-            })
+            .filter_map(|id| self.items.get(*id).cloned())
             .collect();
-        turn_items.sort_by_key(|i| i.ordinal);
 
-        let mut runtime_requests: Vec<RuntimeRequest> = self
+        let runtime_requests: Vec<RuntimeRequest> = self
             .requests
             .values()
             .filter(|r| {
@@ -294,9 +437,8 @@ impl Projection {
             })
             .cloned()
             .collect();
-        runtime_requests.sort_by_key(|r| r.created_at);
 
-        let mut plans: Vec<PlanArtifact> = self
+        let plans: Vec<PlanArtifact> = self
             .plans
             .values()
             .filter(|p| {
@@ -306,22 +448,22 @@ impl Projection {
             })
             .cloned()
             .collect();
-        plans.sort_by(|a, b| a.id.cmp(&b.id));
 
         let oldest_turn_ordinal = kept_turns.first().map(|t| t.ordinal);
-        RuntimeSnapshot {
+        RawSnapshotCapture {
             provider_session: self.session.clone(),
             provider_thread: self.thread.clone(),
             turns: kept_turns,
-            turn_items,
+            items,
             runtime_requests,
             plans,
-            queued_prompts: self.queue.iter().map(QueuedRecord::public).collect(),
+            queue: self.queue.clone(),
             commands: self.commands.clone(),
             mcp_servers: self.mcp_servers.clone(),
             has_older: true,
             oldest_turn_ordinal,
             older_turns: split as u32,
+            compact,
         }
     }
 
@@ -354,28 +496,38 @@ impl Projection {
         compact: bool,
         max_lines: Option<usize>,
     ) -> RuntimeSnapshot {
+        self.capture_before_with_lines(before_turn_ordinal, limit_turns, compact, max_lines)
+            .into_snapshot()
+    }
+
+    pub(super) fn capture_before_with_lines(
+        &self,
+        before_turn_ordinal: u32,
+        limit_turns: usize,
+        compact: bool,
+        max_lines: Option<usize>,
+    ) -> RawSnapshotCapture {
         let cap = limit_turns.clamp(1, MAX_PAGE_TURNS);
-        let older_all: Vec<&ProviderTurn> = self
-            .turn_order
-            .range(..before_turn_ordinal)
-            .filter_map(|(_, id)| self.turns.get(id))
-            .collect();
-        if older_all.is_empty() {
-            return RuntimeSnapshot::default();
+        // Seek directly to the cursor in O(log T) without copying older turns.
+        let cursor = self
+            .turn_entries
+            .partition_point(|e| e.ordinal < before_turn_ordinal);
+        if cursor == 0 {
+            return RawSnapshotCapture::empty();
         }
 
-        let mut split = older_all.len().saturating_sub(cap);
+        let mut split = cursor.saturating_sub(cap);
         if let Some(raw_lines) = max_lines {
             let line_budget = raw_lines.clamp(MIN_MAX_LINES, MAX_MAX_LINES);
             let mut acc_lines = 0usize;
             let mut acc_items = 0usize;
-            let mut line_split = older_all.len().saturating_sub(1);
-            for idx in (split..older_all.len()).rev() {
+            let mut line_split = cursor - 1;
+            for idx in (split..cursor).rev() {
                 let (t_lines, t_items) =
-                    self.turn_line_and_item_counts(&older_all[idx].id, compact);
+                    self.turn_line_and_item_counts(&self.turn_entries[idx].id, compact);
                 let next_lines = acc_lines.saturating_add(t_lines);
                 let next_items = acc_items.saturating_add(t_items);
-                if idx < older_all.len() - 1
+                if idx < cursor - 1
                     && (next_lines > line_budget
                         || (compact && next_items > COMPACT_MAX_ITEMS_WITH_LINES))
                 {
@@ -388,29 +540,25 @@ impl Projection {
             }
             split = line_split;
         }
-        let page_turns: Vec<ProviderTurn> =
-            older_all[split..].iter().map(|t| (*t).clone()).collect();
+
+        let page_entries = &self.turn_entries[split..cursor];
+        let page_turns: Vec<ProviderTurn> = page_entries
+            .iter()
+            .filter_map(|e| self.turns.get(&e.id).cloned())
+            .collect();
         let page_turn_ids: HashSet<&str> = page_turns.iter().map(|t| t.id.as_str()).collect();
 
+        // O(1) prefix maxima from the precomputed index (no scans over older turns).
         let lower_excl = if split == 0 {
             0
         } else {
-            older_all[..split]
-                .iter()
-                .filter_map(|t| self.turn_max_item_ord.get(&t.id).copied())
-                .max()
-                .unwrap_or(0)
+            self.turn_entries[split - 1].prefix_max_item_ord
         };
-
-        let prev_max_ord = older_all
-            .iter()
-            .filter_map(|t| self.turn_max_item_ord.get(&t.id).copied())
-            .max()
-            .unwrap_or(0);
+        let prev_max_ord = self.turn_entries[cursor - 1].prefix_max_item_ord;
 
         let mut kept_item_ids: HashSet<&str> = HashSet::new();
-        for t in &older_all[split..] {
-            if let Some(ids) = self.items_by_turn.get(&t.id) {
+        for e in page_entries {
+            if let Some(ids) = self.items_by_turn.get(&e.id) {
                 for id in ids {
                     kept_item_ids.insert(id.as_str());
                 }
@@ -432,20 +580,12 @@ impl Projection {
 
         self.close_subagent_family(&mut kept_item_ids);
 
-        let mut turn_items: Vec<TurnItem> = kept_item_ids
+        let items: Vec<TurnItem> = kept_item_ids
             .iter()
-            .filter_map(|id| self.items.get(*id))
-            .map(|i| {
-                if compact {
-                    i.compact_for_snapshot()
-                } else {
-                    i.clone()
-                }
-            })
+            .filter_map(|id| self.items.get(*id).cloned())
             .collect();
-        turn_items.sort_by_key(|i| i.ordinal);
 
-        let mut runtime_requests: Vec<RuntimeRequest> = self
+        let runtime_requests: Vec<RuntimeRequest> = self
             .requests
             .values()
             .filter(|r| {
@@ -455,9 +595,8 @@ impl Projection {
             })
             .cloned()
             .collect();
-        runtime_requests.sort_by_key(|r| r.created_at);
 
-        let mut plans: Vec<PlanArtifact> = self
+        let plans: Vec<PlanArtifact> = self
             .plans
             .values()
             .filter(|p| {
@@ -467,22 +606,22 @@ impl Projection {
             })
             .cloned()
             .collect();
-        plans.sort_by(|a, b| a.id.cmp(&b.id));
 
         let oldest_turn_ordinal = page_turns.first().map(|t| t.ordinal);
-        RuntimeSnapshot {
+        RawSnapshotCapture {
             provider_session: None,
             provider_thread: None,
             turns: page_turns,
-            turn_items,
+            items,
             runtime_requests,
             plans,
-            queued_prompts: Vec::new(),
+            queue: Vec::new(),
             commands: Vec::new(),
             mcp_servers: Vec::new(),
             has_older: split > 0,
             oldest_turn_ordinal,
             older_turns: split as u32,
+            compact,
         }
     }
 }
@@ -597,15 +736,19 @@ impl AgentRuntime {
         let live = self.live(id).await?;
         if let Some(before) = before_turn_ordinal {
             let res = otto_telemetry::context::measure_result("threads.snapshot_slice", async {
-                let mut st = live.lock();
-                flush_held(&self.inner, &live, &mut st);
-                let last_sequence = st.next_seq - 1;
-                let page = st.proj.snapshot_before_with_lines(
-                    before,
-                    limit_turns.unwrap_or(20),
-                    compact,
-                    max_lines,
-                );
+                let (last_sequence, raw) = {
+                    let mut st = live.lock();
+                    flush_held(&self.inner, &live, &mut st);
+                    let last_sequence = st.next_seq - 1;
+                    let raw = st.proj.capture_before_with_lines(
+                        before,
+                        limit_turns.unwrap_or(20),
+                        compact,
+                        max_lines,
+                    );
+                    (last_sequence, raw)
+                };
+                let page = raw.into_snapshot();
                 Ok(RuntimeReplay::Snapshot {
                     snapshot_sequence: last_sequence,
                     snapshot: Box::new(page),
@@ -641,17 +784,21 @@ impl AgentRuntime {
             return Ok(replay);
         }
         let res = otto_telemetry::context::measure_result("threads.snapshot_slice", async {
-            let mut st = live.lock();
-            flush_held(&self.inner, &live, &mut st);
-            let last_sequence = st.next_seq - 1;
-            let snap = match (tail_turns, max_lines) {
-                (Some(n), _) if n > 0 => st.proj.snapshot_tail_with_lines(n, compact, max_lines),
-                (None, Some(_)) => {
-                    st.proj
-                        .snapshot_tail_with_lines(MAX_TAIL_TURNS, compact, max_lines)
-                }
-                _ => st.proj.snapshot_compact(compact),
+            let (last_sequence, raw) = {
+                let mut st = live.lock();
+                flush_held(&self.inner, &live, &mut st);
+                let last_sequence = st.next_seq - 1;
+                let raw = match (tail_turns, max_lines) {
+                    (Some(n), _) if n > 0 => st.proj.capture_tail_with_lines(n, compact, max_lines),
+                    (None, Some(_)) => {
+                        st.proj
+                            .capture_tail_with_lines(MAX_TAIL_TURNS, compact, max_lines)
+                    }
+                    _ => st.proj.capture_full(compact),
+                };
+                (last_sequence, raw)
             };
+            let snap = raw.into_snapshot();
             Ok(RuntimeReplay::Snapshot {
                 snapshot_sequence: last_sequence,
                 snapshot: Box::new(snap),
@@ -1065,5 +1212,86 @@ mod tests {
         assert_eq!(ords, vec![2, 3, 4, 5, 6]);
         assert!(tail.has_older);
         assert_eq!(tail.older_turns, 1);
+    }
+
+    #[test]
+    fn incremental_streaming_text_counts_match_full_line_estimate() {
+        let mut p = Projection::default();
+        let now = Utc::now();
+        for (id, kind) in [
+            (
+                "asst-1",
+                TurnItemKind::AssistantMessage {
+                    message_id: "m-1".into(),
+                    text: "hello".into(),
+                    streaming: true,
+                },
+            ),
+            (
+                "reas-1",
+                TurnItemKind::Reasoning {
+                    text: String::new(),
+                    streaming: true,
+                },
+            ),
+        ] {
+            p.upsert_item_entry(TurnItem {
+                id: id.into(),
+                turn_id: Some("t-1".into()),
+                ordinal: 1,
+                status: TurnItemStatus::Running,
+                title: None,
+                error: None,
+                started_at: Some(now),
+                completed_at: None,
+                updated_at: now,
+                parent_item_id: None,
+                detail_omitted: false,
+                kind,
+            });
+            for delta in [
+                "",
+                " world\n",
+                "second line with café 🚀\nthird line",
+                &"x".repeat(250),
+                "\n\nfinal\n",
+            ] {
+                assert!(p.append_streaming_text(id, delta, Utc::now()));
+                let item = p.items.get(id).unwrap();
+                let expected = (
+                    super::estimate_item_lines(item, false),
+                    super::estimate_item_lines(item, true),
+                );
+                assert_eq!(
+                    p.item_lines.get(id).copied(),
+                    Some(expected),
+                    "incremental line count drifted for {id} after delta {delta:?}"
+                );
+                let text = match &item.kind {
+                    TurnItemKind::AssistantMessage { text, .. }
+                    | TurnItemKind::Reasoning { text, .. } => text,
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    p.streaming_text_stats.get(id).copied(),
+                    Some((text.len(), text.bytes().filter(|&b| b == b'\n').count()))
+                );
+            }
+            // Settling clears the streaming stats entry while preserving exact line counts.
+            let mut settled = p.items.get(id).unwrap().clone();
+            settled.status = TurnItemStatus::Completed;
+            match &mut settled.kind {
+                TurnItemKind::AssistantMessage { streaming, .. }
+                | TurnItemKind::Reasoning { streaming, .. } => *streaming = false,
+                _ => unreachable!(),
+            }
+            let expected = (
+                super::estimate_item_lines(&settled, false),
+                super::estimate_item_lines(&settled, true),
+            );
+            p.upsert_item_entry(settled);
+            assert!(!p.streaming_text_stats.contains_key(id));
+            assert_eq!(p.item_lines.get(id).copied(), Some(expected));
+        }
     }
 }

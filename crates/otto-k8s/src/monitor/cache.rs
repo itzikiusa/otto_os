@@ -31,7 +31,7 @@ use serde_json::Value;
 struct Entry {
     stamp: String,
     at: Instant,
-    value: Value,
+    value: Arc<Value>,
 }
 
 static CACHE: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
@@ -59,30 +59,43 @@ pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
 }
 
-pub fn get(key: &str, cycle: &str) -> Option<Value> {
+pub fn get_arc(key: &str, cycle: &str) -> Option<Arc<Value>> {
     let m = map().lock().ok()?;
     let e = m.get(key)?;
     (e.stamp == cycle && e.at.elapsed() < MAX_AGE).then(|| e.value.clone())
 }
 
-pub fn put(key: String, cycle: &str, value: &Value) {
+pub fn get(key: &str, cycle: &str) -> Option<Value> {
+    get_arc(key, cycle).map(|v| (*v).clone())
+}
+
+pub fn put_arc(key: String, cycle: &str, value: Arc<Value>) {
     if let Ok(mut m) = map().lock() {
-        if m.len() > CAP {
-            m.clear();
+        if m.len() >= CAP && !m.contains_key(&key) {
+            m.retain(|_, e| e.at.elapsed() < MAX_AGE);
+            if m.len() >= CAP {
+                if let Some(oldest) = m.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) {
+                    m.remove(&oldest);
+                }
+            }
         }
         m.insert(
             key,
             Entry {
                 stamp: cycle.to_string(),
                 at: Instant::now(),
-                value: value.clone(),
+                value,
             },
         );
     }
 }
 
-/// Fleet entry: fresh within [`FLEET_FLOOR`], else while no collector wrote.
-pub fn get_fleet(key: &str) -> Option<Value> {
+pub fn put(key: String, cycle: &str, value: &Value) {
+    put_arc(key, cycle, Arc::new(value.clone()));
+}
+
+/// Fleet entry as a shared `Arc<Value>` (zero deep-clone on cache hits).
+pub fn get_fleet_arc(key: &str) -> Option<Arc<Value>> {
     let m = map().lock().ok()?;
     let e = m.get(key)?;
     let age = e.at.elapsed();
@@ -90,15 +103,26 @@ pub fn get_fleet(key: &str) -> Option<Value> {
     (age < FLEET_FLOOR || (same_gen && age < MAX_AGE)).then(|| e.value.clone())
 }
 
+/// Fleet entry: fresh within [`FLEET_FLOOR`], else while no collector wrote.
+pub fn get_fleet(key: &str) -> Option<Value> {
+    get_fleet_arc(key).map(|v| (*v).clone())
+}
+
+/// Store a fleet answer stamped with the generation read BEFORE computing it
+/// (`gen`), so a write that lands mid-computation invalidates it.
+pub fn put_fleet_arc(key: String, gen: u64, value: Arc<Value>) {
+    put_arc(key, &gen.to_string(), value);
+}
+
 /// Store a fleet answer stamped with the generation read BEFORE computing it
 /// (`gen`), so a write that lands mid-computation invalidates it.
 pub fn put_fleet(key: String, gen: u64, value: &Value) {
-    put(key, &gen.to_string(), value);
+    put_fleet_arc(key, gen, Arc::new(value.clone()));
 }
 
 struct Closed {
     until: Instant,
-    value: Value,
+    value: Arc<Value>,
 }
 
 static CLOSED: OnceLock<Mutex<HashMap<String, Closed>>> = OnceLock::new();
@@ -111,24 +135,30 @@ fn closed_map() -> &'static Mutex<HashMap<String, Closed>> {
 pub fn get_closed(sql: &str) -> Option<Value> {
     let m = closed_map().lock().ok()?;
     let e = m.get(sql)?;
-    (Instant::now() < e.until).then(|| e.value.clone())
+    (Instant::now() < e.until).then(|| (*e.value).clone())
 }
 
 /// Cache a closed span's answer for `ttl` (until the next bucket boundary).
 pub fn put_closed(sql: String, value: &Value, ttl: Duration) {
     if let Ok(mut m) = closed_map().lock() {
-        if m.len() > CAP {
+        if m.len() >= CAP && !m.contains_key(&sql) {
             let now = Instant::now();
             m.retain(|_, e| e.until > now);
-            if m.len() > CAP {
-                m.clear();
+            if m.len() >= CAP {
+                if let Some(soonest) = m
+                    .iter()
+                    .min_by_key(|(_, e)| e.until)
+                    .map(|(k, _)| k.clone())
+                {
+                    m.remove(&soonest);
+                }
             }
         }
         m.insert(
             sql,
             Closed {
                 until: Instant::now() + ttl.min(MAX_AGE * 6),
-                value: value.clone(),
+                value: Arc::new(value.clone()),
             },
         );
     }

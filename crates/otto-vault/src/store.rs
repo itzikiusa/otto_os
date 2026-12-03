@@ -619,19 +619,37 @@ impl Store {
         vault: i64,
         changed: &[(i64, Option<String>)],
     ) -> Result<()> {
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let mut by_dst: std::collections::HashMap<Option<&str>, Vec<i64>> =
+            std::collections::HashMap::new();
+        for (rowid, dst) in changed {
+            by_dst.entry(dst.as_deref()).or_default().push(*rowid);
+        }
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(dberr("vault.links.begin"))?;
-        for (rowid, dst) in changed {
-            sqlx::query("UPDATE vault_links SET dst_path=? WHERE rowid=? AND vault_id=?")
-                .bind(dst)
-                .bind(rowid)
-                .bind(vault)
-                .execute(&mut *tx)
-                .await
-                .map_err(dberr("vault.links.resolve"))?;
+        for (dst, rowids) in by_dst {
+            for chunk in rowids.chunks(IN_CHUNK) {
+                let mut qb =
+                    sqlx::QueryBuilder::<sqlx::Sqlite>::new("UPDATE vault_links SET dst_path = ");
+                qb.push_bind(dst)
+                    .push(" WHERE vault_id = ")
+                    .push_bind(vault)
+                    .push(" AND rowid IN (");
+                let mut sep = qb.separated(", ");
+                for rowid in chunk {
+                    sep.push_bind(*rowid);
+                }
+                qb.push(")");
+                qb.build()
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(dberr("vault.links.resolve"))?;
+            }
         }
         tx.commit().await.map_err(dberr("vault.links.commit"))?;
         Ok(())
@@ -668,11 +686,23 @@ impl Store {
         .await
         .map_err(dberr("vault.remove.fts_check"))?;
         if fts {
-            for path in paths {
-                fts_del_conn(&mut tx, vault, path)
-                    .await
-                    .map_err(dberr("vault.remove.fts"))?;
-            }
+            sqlx::query(
+                "DELETE FROM vault_fts2 WHERE rowid IN \
+                 (SELECT rid FROM vault_fts2_docs WHERE vault_id = ? AND path IN (SELECT value FROM json_each(?)))",
+            )
+            .bind(vault)
+            .bind(&json)
+            .execute(&mut *tx)
+            .await
+            .map_err(dberr("vault.remove.fts"))?;
+            sqlx::query(
+                "DELETE FROM vault_fts2_docs WHERE vault_id = ? AND path IN (SELECT value FROM json_each(?))",
+            )
+            .bind(vault)
+            .bind(&json)
+            .execute(&mut *tx)
+            .await
+            .map_err(dberr("vault.remove.fts"))?;
         }
         tx.commit().await.map_err(dberr("vault.remove.commit"))?;
         Ok(())
@@ -700,7 +730,7 @@ impl Store {
     }
 
     /// Upsert many `(path, size, mtime_ns)` file rows in ONE transaction (a
-    /// scan's changed non-note files, batched instead of an autocommit each).
+    /// scan's changed non-note files, batched 200 rows per statement).
     pub async fn upsert_files_batch(&self, vault: i64, files: &[(String, i64, i64)]) -> Result<()> {
         if files.is_empty() {
             return Ok(());
@@ -710,18 +740,24 @@ impl Store {
             .begin()
             .await
             .map_err(dberr("vault.upsert_files.begin"))?;
-        for (path, size, mtime_ns) in files {
-            sqlx::query(
-                "INSERT INTO vault_files (vault_id, path, size, mtime_ns) VALUES (?,?,?,?) \
-                 ON CONFLICT(vault_id, path) DO UPDATE SET size=excluded.size, mtime_ns=excluded.mtime_ns",
-            )
-            .bind(vault)
-            .bind(path)
-            .bind(size)
-            .bind(mtime_ns)
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("vault.upsert_file"))?;
+        for chunk in files.chunks(200) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO vault_files (vault_id, path, size, mtime_ns) ",
+            );
+            qb.push_values(chunk, |mut b, (path, size, mtime_ns)| {
+                b.push_bind(vault)
+                    .push_bind(path)
+                    .push_bind(*size)
+                    .push_bind(*mtime_ns);
+            });
+            qb.push(
+                " ON CONFLICT(vault_id, path) DO UPDATE SET \
+                 size=excluded.size, mtime_ns=excluded.mtime_ns",
+            );
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("vault.upsert_file"))?;
         }
         tx.commit()
             .await
@@ -1289,17 +1325,24 @@ impl Store {
         f: &SearchFilters<'_>,
         limit: i64,
     ) -> Result<Vec<(String, String, String, f32, bool)>> {
+        let path_upper = f.path_prefix.and_then(prefix_upper_bound);
         let mut filter_sql = String::new();
         if f.path_prefix.is_some() {
-            filter_sql.push_str(" AND substr(n.path, 1, length(?)) = ?");
+            if path_upper.is_some() {
+                filter_sql.push_str(" AND n.path >= ? AND n.path < ?");
+            } else {
+                filter_sql.push_str(" AND n.path >= ?");
+            }
         }
         if f.okf_type.is_some() {
             filter_sql.push_str(" AND n.okf_type = ? COLLATE NOCASE");
         }
         if f.tag.is_some() {
+            // Half-open range `>= '{tag}/' AND < '{tag}0'` ('/' = 0x2F, '0' = 0x30)
+            // matches nested tags while keeping the (vault_id, path)/(vault_id, tag) B-tree usable.
             filter_sql.push_str(
                 " AND EXISTS (SELECT 1 FROM vault_tags t WHERE t.vault_id = n.vault_id \
-                 AND t.path = n.path AND (t.tag = ? OR substr(t.tag, 1, length(?) + 1) = ? || '/'))",
+                 AND t.path = n.path AND (t.tag = ? OR (t.tag >= ? AND t.tag < ?)))",
             );
         }
         if f.okf_status.is_some() {
@@ -1336,18 +1379,36 @@ impl Store {
                 );
             }
         }
-        if f.links_to.is_some() {
-            filter_sql.push_str(
-                " AND EXISTS (SELECT 1 FROM vault_links l WHERE l.vault_id = n.vault_id \
-                 AND l.src_path = n.path AND (\
-                    lower(COALESCE(l.dst_path, '')) = lower(?) \
-                    OR lower(COALESCE(l.dst_path, '')) = lower(?) || '.md' \
-                    OR lower(l.raw_target) = lower(?) \
-                    OR lower(l.raw_target) = lower(?) \
-                    OR lower(COALESCE(l.dst_path, '')) LIKE '%/' || lower(?) ESCAPE '\\' \
-                    OR lower(COALESCE(l.dst_path, '')) LIKE '%/' || lower(?) || '.md' ESCAPE '\\'\
-                 ))",
-            );
+        let links_to_params = f.links_to.map(|lt| {
+            let target_lc = lt.trim_start_matches('/').to_lowercase();
+            let stem_lc = target_lc
+                .strip_suffix(".md")
+                .map(str::to_string)
+                .unwrap_or_else(|| target_lc.clone());
+            let has_md = stem_lc != target_lc;
+            (target_lc, stem_lc, has_md)
+        });
+        if let Some((_, _, has_md)) = &links_to_params {
+            if *has_md {
+                filter_sql.push_str(
+                    " AND EXISTS (SELECT 1 FROM vault_links l WHERE l.vault_id = n.vault_id \
+                     AND l.src_path = n.path AND (\
+                        lower(COALESCE(l.dst_path, '')) = ? \
+                        OR lower(l.raw_target) IN (?, ?) \
+                        OR lower(COALESCE(l.dst_path, '')) LIKE ? ESCAPE '\\'\
+                     ))",
+                );
+            } else {
+                filter_sql.push_str(
+                    " AND EXISTS (SELECT 1 FROM vault_links l WHERE l.vault_id = n.vault_id \
+                     AND l.src_path = n.path AND (\
+                        lower(COALESCE(l.dst_path, '')) IN (?, ?) \
+                        OR lower(l.raw_target) = ? \
+                        OR lower(COALESCE(l.dst_path, '')) LIKE ? ESCAPE '\\' \
+                        OR lower(COALESCE(l.dst_path, '')) LIKE ? ESCAPE '\\'\
+                     ))",
+                );
+            }
         }
         let sql = match mode {
             // Contentless index: no stored body, so the snippet is computed
@@ -1384,7 +1445,10 @@ impl Store {
             SearchMode::FilterOnly => {}
         }
         if let Some(pp) = f.path_prefix {
-            q = q.bind(pp.to_string()).bind(pp.to_string());
+            q = q.bind(pp.to_string());
+            if let Some(upper) = path_upper {
+                q = q.bind(upper);
+            }
         }
         if let Some(ty) = f.okf_type {
             q = q.bind(ty.to_string());
@@ -1392,24 +1456,32 @@ impl Store {
         if let Some(t) = f.tag {
             q = q
                 .bind(t.to_string())
-                .bind(t.to_string())
-                .bind(t.to_string());
+                .bind(format!("{t}/"))
+                .bind(format!("{t}0"));
         }
         if let Some(status) = f.okf_status {
             q = q.bind(status.to_string());
         }
-        if let Some(lt) = f.links_to {
-            let target = lt.trim_start_matches('/');
-            let stem = target.strip_suffix(".md").unwrap_or(target);
-            let esc_target = like_escape(target);
-            let esc_stem = like_escape(stem);
-            q = q
-                .bind(target.to_string())
-                .bind(stem.to_string())
-                .bind(target.to_string())
-                .bind(stem.to_string())
-                .bind(esc_target)
-                .bind(esc_stem);
+        if let Some((target_lc, stem_lc, has_md)) = links_to_params {
+            if has_md {
+                let pat_target = format!("%/{}", like_escape(&target_lc));
+                q = q
+                    .bind(target_lc)
+                    .bind(stem_lc.clone())
+                    .bind(format!("{stem_lc}.md"))
+                    .bind(pat_target);
+            } else {
+                let esc = like_escape(&target_lc);
+                let pat_target = format!("%/{esc}");
+                let pat_md = format!("%/{esc}.md");
+                let target_md = format!("{target_lc}.md");
+                q = q
+                    .bind(target_lc.clone())
+                    .bind(target_md)
+                    .bind(target_lc)
+                    .bind(pat_target)
+                    .bind(pat_md);
+            }
         }
         let rows = q
             .bind(limit)
@@ -1691,6 +1763,24 @@ async fn fts_del_conn(
             .await?;
     }
     Ok(())
+}
+
+/// Exclusive upper bound for a UTF-8 prefix range (`col >= prefix AND col < upper`),
+/// allowing SQLite B-tree indexes to satisfy prefix filters without `substr(...)`.
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(c) = chars.pop() {
+        let next = match c as u32 {
+            0xD7FF => char::from_u32(0xE000),
+            n if n < 0x10_FFFF => char::from_u32(n + 1),
+            _ => None,
+        };
+        if let Some(next) = next {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
 }
 
 /// Bind parameters per `IN (…)` chunk (SQLite's default limit is 32 766; a

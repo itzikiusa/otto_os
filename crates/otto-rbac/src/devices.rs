@@ -21,7 +21,12 @@
 //! ([`DEVICE_ABSOLUTE_DAYS`]). It is never cached (a revoke is immediate) and
 //! is refused from any peer that is neither the tailnet nor this Mac.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration as StdDuration, Instant};
+
 use chrono::{DateTime, Duration, Utc};
+use otto_core::domain::User;
 use otto_core::phone::{PairingStatus, PairingView, PhoneDevice};
 use otto_core::{new_id, Error, Id, Result};
 use otto_state::DbPool;
@@ -31,6 +36,77 @@ use rand::Rng;
 use sqlx::Row;
 
 use crate::tokens::{generate_otp, signal_revocation, token_hash};
+
+/// Prefix carried by newly-minted phone device tokens so `AuthRepo` routes
+/// them directly to `phone_devices` without an `auth_sessions` miss first.
+/// Kept at 64 total chars (`otto_dev_` + 55 hex chars = 220 bits of entropy).
+pub const DEVICE_TOKEN_PREFIX: &str = "otto_dev_";
+/// Short in-memory grace window allowing a phone whose approval response was
+/// dropped in transit to retry `poll` with the same secret without losing its
+/// newly-registered device. Cleared immediately on first device use or revoke.
+const POLL_GRACE_TTL: StdDuration = StdDuration::from_secs(30);
+const POLL_GRACE_CAP: usize = 64;
+
+/// Whether `token` carries the recognized phone device-token prefix.
+pub fn is_device_token(token: &str) -> bool {
+    token.starts_with(DEVICE_TOKEN_PREFIX)
+}
+
+struct GraceEntry {
+    poll_secret_hash: String,
+    device_id: Id,
+    token_hash: String,
+    expires_at: Instant,
+    outcome: PollOutcome,
+}
+
+fn grace_cache() -> &'static Mutex<HashMap<Id, GraceEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<Id, GraceEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn store_grace(pairing_id: Id, entry: GraceEntry) {
+    let mut map = grace_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    map.retain(|_, v| v.expires_at > now);
+    if map.len() >= POLL_GRACE_CAP {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, v)| v.expires_at)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(pairing_id, entry);
+}
+
+fn lookup_grace(pairing_id: &str, poll_secret_hash: &str) -> Option<(Id, PollOutcome)> {
+    let mut map = grace_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let entry = map.get(pairing_id)?;
+    if entry.expires_at <= now {
+        map.remove(pairing_id);
+        return None;
+    }
+    (entry.poll_secret_hash == poll_secret_hash)
+        .then(|| (entry.device_id.clone(), entry.outcome.clone()))
+}
+
+fn evict_grace_by_token_hash(hash: &str) {
+    let mut map = grace_cache().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, v| v.token_hash != hash);
+}
+
+fn evict_grace_by_device_id(device_id: &str) {
+    let mut map = grace_cache().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, v| v.device_id != device_id);
+}
+
+fn evict_grace_all() {
+    let mut map = grace_cache().lock().unwrap_or_else(|e| e.into_inner());
+    map.clear();
+}
 
 /// How long a QR code can be opened after it is shown.
 pub const PAIRING_CODE_TTL_SECS: i64 = 120;
@@ -277,14 +353,17 @@ impl DevicesRepo {
     }
 
     /// The phone polls with its secret. On approval the row is consumed and
-    /// the device token minted in one transaction.
+    /// the device token minted in one transaction. A retry with the same
+    /// secret within [`POLL_GRACE_TTL`] (before the device authenticates or is
+    /// revoked) recovers a lost response without creating a second device.
     pub async fn poll(&self, pairing_id: &Id, poll_secret: &str) -> Result<PollOutcome> {
+        let secret_hash = token_hash(poll_secret);
         let r = sqlx::query(
             "SELECT user_id, status, expires_at, next_route, device_label, user_agent, peer_ip \
              FROM phone_pairings WHERE id = ? AND poll_secret_hash = ?",
         )
         .bind(pairing_id)
-        .bind(token_hash(poll_secret))
+        .bind(&secret_hash)
         .fetch_optional(&self.pool)
         .await
         .map_err(db("poll pairing"))?
@@ -296,6 +375,22 @@ impl DevicesRepo {
             PairingStatus::Denied => return Ok(PollOutcome::Denied),
             PairingStatus::Claimed if !expired => return Ok(PollOutcome::Pending),
             PairingStatus::Approved if !expired => {}
+            PairingStatus::Consumed => {
+                if let Some((device_id, outcome)) = lookup_grace(pairing_id, &secret_hash) {
+                    let alive: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM phone_devices WHERE id = ?)",
+                    )
+                    .bind(&device_id)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(db("poll grace device"))?;
+                    if alive {
+                        return Ok(outcome);
+                    }
+                    evict_grace_by_device_id(&device_id);
+                }
+                return Ok(PollOutcome::Expired);
+            }
             _ => return Ok(PollOutcome::Expired),
         }
         let user_id: String = r.get("user_id");
@@ -313,11 +408,28 @@ impl DevicesRepo {
         .await
         .map_err(db("consume pairing"))?;
         if won.rows_affected() == 0 {
+            drop(tx);
+            if let Some((device_id, outcome)) = lookup_grace(pairing_id, &secret_hash) {
+                let alive: bool =
+                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM phone_devices WHERE id = ?)")
+                        .bind(&device_id)
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(db("poll race grace device"))?;
+                if alive {
+                    return Ok(outcome);
+                }
+            }
             return Ok(PollOutcome::Expired);
         }
         let now = Utc::now();
         let device_id = new_id();
-        let token = random_hex32();
+        let rand_hex = random_hex32();
+        let token = format!(
+            "{DEVICE_TOKEN_PREFIX}{}",
+            &rand_hex[..64 - DEVICE_TOKEN_PREFIX.len()]
+        );
+        let tok_hash = token_hash(&token);
         let expires = now + Duration::days(DEVICE_ABSOLUTE_DAYS);
         let idle = (now + Duration::days(DEVICE_IDLE_DAYS)).min(expires);
         let name = label
@@ -331,8 +443,8 @@ impl DevicesRepo {
         )
         .bind(&device_id)
         .bind(&user_id)
-        .bind(token_hash(&token))
-        .bind(&token[..8])
+        .bind(&tok_hash)
+        .bind(&rand_hex[..8])
         .bind(&name)
         .bind(&ua)
         .bind(now.to_rfc3339())
@@ -355,11 +467,22 @@ impl DevicesRepo {
             .device(&Id::from(user_id), &device_id, None)
             .await?
             .ok_or_else(|| Error::Internal("new device vanished".into()))?;
-        Ok(PollOutcome::Approved {
+        let outcome = PollOutcome::Approved {
             token,
             next: next.filter(|n| !n.is_empty()),
             device: Box::new(device),
-        })
+        };
+        store_grace(
+            pairing_id.clone(),
+            GraceEntry {
+                poll_secret_hash: secret_hash,
+                device_id,
+                token_hash: tok_hash,
+                expires_at: Instant::now() + POLL_GRACE_TTL,
+                outcome: outcome.clone(),
+            },
+        );
+        Ok(outcome)
     }
 
     // ---- devices ------------------------------------------------------------
@@ -369,28 +492,54 @@ impl DevicesRepo {
     /// not a device token (or a dead one).
     pub async fn authenticate(&self, token: &str, ip: Option<&str>) -> Result<Option<DeviceAuth>> {
         let hash = token_hash(token);
+        Ok(self
+            .authenticate_with_user_by_hash(&hash, ip)
+            .await?
+            .map(|(device_id, user)| DeviceAuth {
+                device_id,
+                user_id: user.id,
+            }))
+    }
+
+    /// Resolve a pre-hashed device token AND its non-disabled owner in one
+    /// SQLite join, skipping the second `users` query and any re-hashing.
+    pub async fn authenticate_with_user_by_hash(
+        &self,
+        hash: &str,
+        ip: Option<&str>,
+    ) -> Result<Option<(Id, User)>> {
         let Some(r) = sqlx::query(
-            "SELECT id, user_id, last_seen_at, last_ip, idle_expires_at, expires_at \
-             FROM phone_devices WHERE token_hash = ?",
+            "SELECT d.id, d.user_id, d.last_seen_at, d.last_ip, d.idle_expires_at, d.expires_at, \
+                    u.username, u.display_name, u.is_root, u.disabled, u.created_at \
+             FROM phone_devices d JOIN users u ON u.id = d.user_id \
+             WHERE d.token_hash = ?",
         )
-        .bind(&hash)
+        .bind(hash)
         .fetch_optional(&self.pool)
         .await
         .map_err(db("device authenticate"))?
         else {
             return Ok(None);
         };
+        if r.get::<i64, _>("disabled") != 0 {
+            return Ok(None);
+        }
         let now = Utc::now();
         let idle = parse_ts(&r.get::<String, _>("idle_expires_at"))?;
         let absolute = parse_ts(&r.get::<String, _>("expires_at"))?;
         if idle <= now || absolute <= now {
             return Ok(None);
         }
+        // The phone has successfully used its token: drop any pairing grace
+        // replay entry so subsequent poll retries cannot re-read the token.
+        evict_grace_by_token_hash(hash);
+
         let id: String = r.get("id");
-        let last_seen = parse_ts(&r.get::<String, _>("last_seen_at"))?;
+        let last_seen_raw: String = r.get("last_seen_at");
+        let last_seen = parse_ts(&last_seen_raw)?;
         let last_ip: Option<String> = r.get("last_ip");
         let ip_changed = ip.is_some() && ip != last_ip.as_deref();
-        if ip_changed || now - last_seen > Duration::seconds(DEVICE_TOUCH_SECS) {
+        if ip_changed {
             let idle_next = (now + Duration::days(DEVICE_IDLE_DAYS)).min(absolute);
             sqlx::query(
                 "UPDATE phone_devices SET last_seen_at = ?, idle_expires_at = ?, \
@@ -403,11 +552,29 @@ impl DevicesRepo {
             .execute(&self.pool)
             .await
             .map_err(db("device touch"))?;
+        } else if now - last_seen > Duration::seconds(DEVICE_TOUCH_SECS) {
+            let idle_next = (now + Duration::days(DEVICE_IDLE_DAYS)).min(absolute);
+            sqlx::query(
+                "UPDATE phone_devices SET last_seen_at = ?, idle_expires_at = ? \
+                 WHERE id = ? AND last_seen_at = ?",
+            )
+            .bind(now.to_rfc3339())
+            .bind(idle_next.to_rfc3339())
+            .bind(&id)
+            .bind(&last_seen_raw)
+            .execute(&self.pool)
+            .await
+            .map_err(db("device touch"))?;
         }
-        Ok(Some(DeviceAuth {
-            device_id: Id::from(id),
-            user_id: Id::from(r.get::<String, _>("user_id")),
-        }))
+        let user = User {
+            id: Id::from(r.get::<String, _>("user_id")),
+            username: r.get("username"),
+            display_name: r.get("display_name"),
+            is_root: r.get::<i64, _>("is_root") != 0,
+            disabled: false,
+            created_at: parse_ts(&r.get::<String, _>("created_at"))?,
+        };
+        Ok(Some((Id::from(id), user)))
     }
 
     /// One of `user_id`'s devices.
@@ -487,6 +654,7 @@ impl DevicesRepo {
             .execute(&self.pool)
             .await
             .map_err(db("revoke device"))?;
+        evict_grace_by_device_id(id);
         if res.rows_affected() > 0 {
             signal_revocation();
         }
@@ -508,6 +676,7 @@ impl DevicesRepo {
             .execute(&self.pool)
             .await
             .map_err(db("revoke all devices"))?;
+        evict_grace_all();
         signal_revocation();
         Ok(res.rows_affected())
     }
@@ -598,11 +767,36 @@ mod tests {
         ));
         assert!(repo.poll(&id, "nope").await.is_err());
         repo.decide(&user, &id, true).await.unwrap();
-        let PollOutcome::Approved { token, .. } = repo.poll(&id, &c.poll_secret).await.unwrap()
+        let PollOutcome::Approved { token, device, .. } =
+            repo.poll(&id, &c.poll_secret).await.unwrap()
         else {
             panic!("expected approved");
         };
-        // The token is minted once: a replayed poll gets nothing.
+        assert!(is_device_token(&token));
+        assert_eq!(token.len(), 64);
+        // Lost-response retry with the same poll_secret during the grace window
+        // returns the same token without inserting a second device.
+        let PollOutcome::Approved {
+            token: retry_token,
+            device: retry_device,
+            ..
+        } = repo.poll(&id, &c.poll_secret).await.unwrap()
+        else {
+            panic!("expected idempotent retry during grace window");
+        };
+        assert_eq!(retry_token, token);
+        assert_eq!(retry_device.id, device.id);
+        let device_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM phone_devices")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(device_count, 1);
+        // Once the device authenticates (proving receipt), replayed polls expire.
+        assert!(repo
+            .authenticate(&token, Some("100.1.2.3"))
+            .await
+            .unwrap()
+            .is_some());
         assert!(matches!(
             repo.poll(&id, &c.poll_secret).await.unwrap(),
             PollOutcome::Expired
@@ -747,5 +941,44 @@ mod tests {
             clean_device_name(&"x".repeat(200)).unwrap().len(),
             DEVICE_NAME_MAX
         );
+    }
+
+    #[tokio::test]
+    async fn approval_extends_collection_window_and_grace_survives_expiry_edge() {
+        let pool = mem_pool().await;
+        let repo = DevicesRepo::new(pool.clone());
+        let user = seed_user(&pool, "u").await;
+        let (id, code, _) = repo.create_pairing(&user, None).await.unwrap();
+        let c = repo.claim(&code, "Phone", None, "100.1.2.3").await.unwrap();
+        // Simulate approval right before the original claim deadline: decide()
+        // extends expires_at by APPROVAL_WINDOW_SECS so a delayed poll succeeds.
+        let near_deadline = (Utc::now() + Duration::seconds(2)).to_rfc3339();
+        sqlx::query("UPDATE phone_pairings SET expires_at = ? WHERE id = ?")
+            .bind(&near_deadline)
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let decided = repo.decide(&user, &id, true).await.unwrap();
+        assert!(parse_ts(&decided.expires_at).unwrap() > parse_ts(&near_deadline).unwrap());
+        let PollOutcome::Approved { token, .. } = repo.poll(&id, &c.poll_secret).await.unwrap()
+        else {
+            panic!("expected approved");
+        };
+        // Even if expires_at passes immediately after consumption, an in-grace
+        // retry (within POLL_GRACE_TTL) still recovers the lost response.
+        sqlx::query("UPDATE phone_pairings SET expires_at = ? WHERE id = ?")
+            .bind((Utc::now() - Duration::seconds(5)).to_rfc3339())
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let PollOutcome::Approved {
+            token: retry_token, ..
+        } = repo.poll(&id, &c.poll_secret).await.unwrap()
+        else {
+            panic!("expected grace recovery after expires_at boundary");
+        };
+        assert_eq!(retry_token, token);
     }
 }

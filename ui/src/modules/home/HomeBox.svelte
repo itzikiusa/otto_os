@@ -51,7 +51,7 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { router } from '../../lib/router.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
-  import { home, COLS, GAP_PX, MIN_H, MAX_H, MIN_W, ROW_PX, type HomeBox } from './home.svelte';
+  import { home, COLS, GAP_PX, MAX_BOXES, MIN_H, MAX_H, MIN_W, ROW_PX, type HomeBox } from './home.svelte';
   import { kindDef } from '../../lib/home/kinds';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -139,10 +139,16 @@
     const dir = getComputedStyle(el).direction === 'rtl' ? -1 : 1;
     resizing = true;
     home.interacting = true;
+    let changed = false;
     const move = (ev: PointerEvent): void => {
       const w = Math.min(COLS, Math.max(MIN_W, Math.round(w0 + ((ev.clientX - startX) * dir) / colPx)));
       const h = Math.min(MAX_H, Math.max(MIN_H, Math.round(h0 + (ev.clientY - startY) / rowPx)));
-      home.resizeBox(viewId, box.id, w, h);
+      if (w !== box.w || h !== box.h) {
+        changed = true;
+        // Live visual resize without thrashing localStorage on every pointermove;
+        // committed once on pointerup/pointercancel.
+        home.resizeBox(viewId, box.id, w, h, false);
+      }
     };
     const up = (): void => {
       target.removeEventListener('pointermove', move);
@@ -151,6 +157,10 @@
       if (stopResize === up) stopResize = null;
       resizing = false;
       home.interacting = false;
+      if (changed) {
+        changed = false;
+        home.commitLayout();
+      }
     };
     stopResize = up;
     target.addEventListener('pointermove', move);
@@ -242,13 +252,17 @@
             { label: 'Fill width', icon: 'maximize', disabled: box.w === COLS, action: () => home.resizeBox(viewId, box.id, COLS, box.h) },
             { label: 'Reset size', icon: 'square', action: () => home.resizeBox(viewId, box.id, def.w, def.h) },
           ]),
-      ...others.map((v) => ({
-        label: `Move to “${v.name}”`,
-        icon: 'grid',
-        action: () => {
-          home.moveBoxToView(viewId, box.id, v.id);
-        },
-      })),
+      ...others.map((v) => {
+        const isFull = v.boxes.length >= MAX_BOXES;
+        return {
+          label: isFull ? `Move to “${v.name}” (full)` : `Move to “${v.name}”`,
+          icon: 'grid',
+          disabled: isFull,
+          action: () => {
+            home.moveBoxToView(viewId, box.id, v.id);
+          },
+        };
+      }),
       { separator: true },
       { label: 'Remove widget', icon: 'trash', danger: true, action: () => home.removeBox(viewId, box.id) }, // ui-guards: allow — instant, no confirm (the widget re-adds from Add widget)
     ]);

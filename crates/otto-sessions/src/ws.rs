@@ -177,14 +177,19 @@ enum ClientFrame {
         #[serde(default)]
         rows: Option<u16>,
     },
-    // Server-side search: grep the ring-buffer scrollback for `query` (plain
-    // substring, case-insensitive). The server replies with a JSON
+    // Server-side search: grep the ring-buffer scrollback for `query` with
+    // optional `case_sensitive` and `regex` flags matching xterm's local find.
+    // The server replies with a JSON
     // `{"type":"search_result","query":"…","matches":[…]}` frame containing
     // up to `MAX_SEARCH_RESULTS` matching line objects. This keeps results
     // across WS reconnects (the ring survives), unlike the xterm SearchAddon
     // which only searches the emulator's current viewport.
     Search {
         query: String,
+        #[serde(default)]
+        case_sensitive: bool,
+        #[serde(default)]
+        regex: bool,
     },
     // Claim size authority without typing — sent when the terminal gains
     // FOCUS, so clicking into a pane reclaims the PTY size from a stale
@@ -386,6 +391,41 @@ impl Snap {
 const SNAPSHOT_CONCURRENCY: usize = 4;
 static SNAPSHOT_PERMITS: LazyLock<Semaphore> =
     LazyLock::new(|| Semaphore::new(SNAPSHOT_CONCURRENCY));
+
+/// Concurrent scrollback searches allowed across all terminal sockets.
+/// Separate from [`SNAPSHOT_PERMITS`] so search traffic never starves
+/// reconnect snapshots (and vice versa).
+const SEARCH_CONCURRENCY: usize = 4;
+static SEARCH_PERMITS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(SEARCH_CONCURRENCY));
+
+/// Run scrollback search off the async worker under its own bounded semaphore,
+/// capturing the zero-copy chunk snapshot AFTER acquiring the permit so queued
+/// searches do not pin stale ring chunks in memory.
+async fn search_scrollback(
+    handle: Arc<PtyHandle>,
+    query: String,
+    opts: otto_pty::ring::SearchOptions,
+) -> Vec<(usize, String)> {
+    let Ok(_permit) = SEARCH_PERMITS.acquire().await else {
+        return Vec::new();
+    };
+    tokio::task::spawn_blocking(move || {
+        let snapshot = handle.search_snapshot();
+        snapshot.search_opts(&query, MAX_SEARCH_RESULTS, opts)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Poll the active per-connection search task when one is in flight.
+async fn next_search(
+    task: &mut Option<tokio::task::JoinHandle<String>>,
+) -> std::result::Result<String, tokio::task::JoinError> {
+    match task.as_mut() {
+        Some(handle) => handle.await,
+        None => std::future::pending().await,
+    }
+}
 
 /// Run snapshot work on the blocking pool, bounded by [`SNAPSHOT_PERMITS`].
 /// Formatting walks every retained cell (4000 rows × cols) and the frame is
@@ -1809,6 +1849,17 @@ struct TerminalConn {
     /// keeps being read meanwhile (perf3 R6): acks, resizes and probes are
     /// never stuck behind a child that is not reading its stdin.
     deferred: DeferredInput,
+    /// In-flight off-loop scrollback search (at most one per socket; superseded
+    /// searches are aborted so typing in the find bar never stalls terminal I/O).
+    search_task: Option<tokio::task::JoinHandle<String>>,
+}
+
+impl Drop for TerminalConn {
+    fn drop(&mut self) {
+        if let Some(task) = self.search_task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl TerminalConn {
@@ -1933,7 +1984,11 @@ impl TerminalConn {
                 let frame = probe_ack_frame(id, self.handle.as_ref().map(|h| h.echo_stats()));
                 self.send_text(frame).await
             }
-            ClientFrame::Search { query } => self.on_search(query).await,
+            ClientFrame::Search {
+                query,
+                case_sensitive,
+                regex,
+            } => self.on_search(query, case_sensitive, regex).await,
         }
     }
 
@@ -2151,30 +2206,39 @@ impl TerminalConn {
         Ok(())
     }
 
-    async fn on_search(&mut self, query: String) -> std::result::Result<(), ()> {
+    async fn on_search(
+        &mut self,
+        query: String,
+        case_sensitive: bool,
+        regex: bool,
+    ) -> std::result::Result<(), ()> {
+        // Cancel any superseded search still running for this socket.
+        if let Some(prev) = self.search_task.take() {
+            prev.abort();
+        }
         // Server-side search: grep the ring buffer (survives WS reconnects,
         // unlike the xterm SearchAddon which only sees the current emulator
-        // viewport). Skip empty queries to avoid spamming the socket with
-        // all-lines results.
+        // viewport). Whitespace-only queries still get an immediate empty
+        // `search_result` reply so the client never stays pending forever (#21).
         if query.trim().is_empty() {
-            return Ok(());
+            let frame = search_result_frame(&query, Vec::new());
+            return self.send_text(frame).await;
         }
-        // The scan runs on the blocking pool (perf 01 F3): up to 10k ring
-        // lines are copied under a brief lock and searched after it is
-        // released, so neither this worker nor the session's PTY reader waits
-        // on it.
-        let matches = match self.handle.as_ref() {
-            Some(h) => {
-                let lines = h.search_lines();
-                let q = query.clone();
-                off_worker(move || otto_pty::ring::search_lines(&lines, &q, MAX_SEARCH_RESULTS))
-                    .await
-                    .unwrap_or_default()
-            }
-            None => Vec::new(),
+        let Some(handle) = self.handle.clone() else {
+            let frame = search_result_frame(&query, Vec::new());
+            return self.send_text(frame).await;
         };
-        let frame = search_result_frame(&query, matches);
-        self.send_text(frame).await
+        let opts = otto_pty::ring::SearchOptions {
+            case_sensitive,
+            regex,
+        };
+        // Run off the WS select! loop under its own bounded semaphore so live
+        // terminal I/O (output, keystrokes, acks, pings) stays responsive.
+        self.search_task = Some(tokio::spawn(async move {
+            let matches = search_scrollback(handle, query.clone(), opts).await;
+            search_result_frame(&query, matches)
+        }));
+        Ok(())
     }
 }
 
@@ -2308,6 +2372,7 @@ async fn serve_terminal(
         input_scoped,
         input_q,
         deferred: DeferredInput::default(),
+        search_task: None,
     };
 
     loop {
@@ -2495,6 +2560,16 @@ async fn serve_terminal(
                 conn.deferred.front_cost().unwrap_or(1),
             ), if conn.deferred.front_cost().is_some() => {
                 conn.deferred.release(&conn.input_q);
+            }
+
+            // Completed off-loop scrollback search → send `search_result` frame.
+            res = next_search(&mut conn.search_task), if conn.search_task.is_some() => {
+                conn.search_task = None;
+                if let Ok(frame) = res {
+                    if conn.send_text(frame).await.is_err() {
+                        return;
+                    }
+                }
             }
 
             // Client control frames → [`TerminalConn::on_client_frame`].
@@ -3350,6 +3425,25 @@ mod tests {
         let empty: serde_json::Value =
             serde_json::from_str(&search_result_frame("x", Vec::new())).unwrap();
         assert_eq!(empty["matches"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn search_permits_are_independent_of_snapshot_permits() {
+        // Exhaust every snapshot permit: scrollback search uses its own
+        // bounded semaphore and must still acquire a permit immediately.
+        let _held = SNAPSHOT_PERMITS
+            .acquire_many(SNAPSHOT_CONCURRENCY as u32)
+            .await
+            .expect("acquire all snapshot permits");
+        let got = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            SEARCH_PERMITS.acquire(),
+        )
+        .await;
+        assert!(
+            got.is_ok(),
+            "search semaphore must not be starved by reconnect snapshot permits"
+        );
     }
 
     #[test]

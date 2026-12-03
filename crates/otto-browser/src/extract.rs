@@ -55,9 +55,22 @@ pub fn html_to_markdown(html: &str) -> String {
 
 fn markdown_with(html: &str, skip: &[&str], links: &mut Option<Links>) -> String {
     let document = Html::parse_document(html);
-    let mut out = String::with_capacity(html.len().min(64 * 1024));
-    walk_markdown(document.tree.root(), &mut out, skip, 0, links);
-    normalize(&out)
+    markdown_from_doc(&document, skip, links)
+}
+
+fn markdown_from_doc(document: &Html, skip: &[&str], links: &mut Option<Links>) -> String {
+    let mut writer = MarkdownWriter::with_capacity(16 * 1024);
+    walk_markdown(document.tree.root(), &mut writer, skip, 0, links);
+    writer.finish()
+}
+
+/// Extract the reader markdown from an already-parsed HTML document so callers
+/// that also read `<title>` parse the HTML only once.
+pub(crate) fn page_markdown_from_doc(document: &Html, page_url: &str) -> String {
+    let mut links = reqwest::Url::parse(page_url)
+        .ok()
+        .map(|base| Links { base, kept: 0 });
+    markdown_from_doc(document, NOISE_TAGS, &mut links)
 }
 
 /// The reader text of a page: [`readability`] then [`html_to_markdown`], but
@@ -75,6 +88,73 @@ pub fn page_markdown(html: &str, page_url: &str) -> String {
     markdown_with(html, NOISE_TAGS, &mut links)
 }
 
+/// Streaming single-pass markdown writer that normalizes lines as they are
+/// emitted: trims each line, collapses repeated blank lines to one, and drops
+/// leading/trailing blanks — avoiding the intermediate full-document buffer
+/// and `Vec<&str>` line split of a separate normalization pass.
+struct MarkdownWriter {
+    out: String,
+    line: String,
+    has_emitted: bool,
+    pending_blank: bool,
+}
+
+impl MarkdownWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            out: String::with_capacity(cap),
+            line: String::with_capacity(256),
+            has_emitted: false,
+            pending_blank: false,
+        }
+    }
+
+    fn flush_line(&mut self) {
+        let trimmed = self.line.trim();
+        if trimmed.is_empty() {
+            if self.has_emitted {
+                self.pending_blank = true;
+            }
+        } else {
+            if self.has_emitted {
+                self.out.push('\n');
+                if self.pending_blank {
+                    self.out.push('\n');
+                }
+            }
+            self.out.push_str(trimmed);
+            self.has_emitted = true;
+            self.pending_blank = false;
+        }
+        self.line.clear();
+    }
+
+    fn push_char(&mut self, ch: char) {
+        if ch == '\n' {
+            self.flush_line();
+        } else {
+            self.line.push(ch);
+        }
+    }
+
+    fn push_str(&mut self, s: &str) {
+        let mut rest = s;
+        while let Some(nl) = rest.find('\n') {
+            self.line.push_str(&rest[..nl]);
+            self.flush_line();
+            rest = &rest[nl + 1..];
+        }
+        if !rest.is_empty() {
+            self.line.push_str(rest);
+        }
+    }
+
+    fn finish(mut self) -> String {
+        self.flush_line();
+        self.out
+    }
+}
+
 /// Strip script/style/nav/footer/header/aside subtrees and reconstruct the
 /// remaining article-ish content as plain HTML (attributes dropped) — feed
 /// the result to `html_to_markdown`, or display it directly.
@@ -87,7 +167,7 @@ pub fn readability(html: &str) -> String {
 
 fn walk_markdown(
     node: NodeRef<'_, Node>,
-    out: &mut String,
+    out: &mut MarkdownWriter,
     skip: &[&str],
     depth: usize,
     links: &mut Option<Links>,
@@ -108,14 +188,22 @@ fn walk_markdown(
             if let Some(href) = href {
                 // `[text](<url>)`: the text on one line, its brackets escaped;
                 // a link with no text (an image-only link) is dropped.
-                let mut text = String::new();
+                let mut inner = MarkdownWriter::with_capacity(64);
                 for child in node.children() {
-                    walk_markdown(child, &mut text, skip, depth + 1, links);
+                    walk_markdown(child, &mut inner, skip, depth + 1, links);
                 }
-                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !text.is_empty() {
-                    let text = text.replace('[', "\\[").replace(']', "\\]");
-                    out.push_str(&format!("[{text}](<{href}>)"));
+                let raw = inner.finish();
+                let mut words = raw.split_whitespace();
+                if let Some(first) = words.next() {
+                    out.push_char('[');
+                    push_escaped_link_word(out, first);
+                    for w in words {
+                        out.push_char(' ');
+                        push_escaped_link_word(out, w);
+                    }
+                    out.push_str("](<");
+                    out.push_str(&href);
+                    out.push_str(">)");
                 }
                 return;
             }
@@ -129,9 +217,9 @@ fn walk_markdown(
                 _ => None,
             };
             if let Some(level) = heading_level {
-                out.push('\n');
+                out.push_char('\n');
                 out.push_str(&"######"[..level]);
-                out.push(' ');
+                out.push_char(' ');
             } else if tag == "li" {
                 out.push_str("\n- ");
             } else if matches!(tag, "td" | "th") && follows_cell(node) {
@@ -143,10 +231,10 @@ fn walk_markdown(
                 walk_markdown(child, out, skip, depth + 1, links);
             }
             if heading_level.is_some() || is_block(tag) {
-                out.push('\n');
+                out.push_char('\n');
             }
             if tag == "br" {
-                out.push('\n');
+                out.push_char('\n');
             }
         }
         Node::Text(text) => out.push_str(text),
@@ -155,6 +243,23 @@ fn walk_markdown(
                 walk_markdown(child, out, skip, depth + 1, links);
             }
         }
+    }
+}
+
+fn push_escaped_link_word(out: &mut MarkdownWriter, word: &str) {
+    let mut last = 0;
+    for (idx, b) in word.bytes().enumerate() {
+        if b == b'[' || b == b']' {
+            if idx > last {
+                out.push_str(&word[last..idx]);
+            }
+            out.push_char('\\');
+            out.push_char(b as char);
+            last = idx + 1;
+        }
+    }
+    if last < word.len() {
+        out.push_str(&word[last..]);
     }
 }
 
@@ -192,13 +297,22 @@ fn walk_html(node: NodeRef<'_, Node>, out: &mut String, skip: &[&str], depth: us
 
 /// Append `text` with the three HTML-significant characters escaped.
 fn push_escaped(out: &mut String, text: &str) {
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            other => out.push(other),
+    let mut last = 0;
+    for (idx, b) in text.bytes().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        if idx > last {
+            out.push_str(&text[last..idx]);
         }
+        out.push_str(esc);
+        last = idx + 1;
+    }
+    if last < text.len() {
+        out.push_str(&text[last..]);
     }
 }
 
@@ -234,29 +348,6 @@ fn follows_cell(node: NodeRef<'_, Node>) -> bool {
             .as_element()
             .is_some_and(|el| matches!(el.name(), "td" | "th"))
     })
-}
-
-/// Collapse the ragged whitespace the tag walk leaves behind: trim each
-/// line, drop repeated blank lines, drop leading/trailing blanks.
-fn normalize(s: &str) -> String {
-    let mut lines: Vec<&str> = Vec::new();
-    for raw in s.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            if lines.last().is_some_and(|l| !l.is_empty()) {
-                lines.push("");
-            }
-        } else {
-            lines.push(trimmed);
-        }
-    }
-    while lines.first() == Some(&"") {
-        lines.remove(0);
-    }
-    while lines.last() == Some(&"") {
-        lines.pop();
-    }
-    lines.join("\n")
 }
 
 #[cfg(test)]

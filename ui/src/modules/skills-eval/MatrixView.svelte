@@ -11,10 +11,12 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import { runStatus, sentenceCase } from '../../lib/status';
   import { rel } from '../../lib/stores/now.svelte';
+  import { plural } from '../../lib/plural';
   import { pollWhileVisible } from '../../lib/poll';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
@@ -50,6 +52,7 @@
     fProviders = fProviders.includes(p) ? fProviders.filter((x) => x !== p) : [...fProviders, p];
   }
   let fSkills = $state<SkillSourceReq[]>([]);
+  let fMode = $state<'generate' | 'score_only'>('generate');
   let fTestCmd = $state('');
   let fPrompts: MatrixPrompt[] = $state([{ label: '', task: '' }]);
 
@@ -177,44 +180,77 @@
     phoneOpen = true;
   }
 
+  const MAX_MATRIX_CELLS = 64;
+  const activeProviders = $derived(providerOpts.filter((p) => fProviders.includes(p)));
+  const activePrompts = $derived(
+    fPrompts
+      .map((p) => ({
+        label: p.label.trim() || p.task.trim().slice(0, 48),
+        task: p.task.trim(),
+      }))
+      .filter((p) => p.task.length > 0),
+  );
+  const cellCount = $derived(activeProviders.length * fSkills.length * activePrompts.length);
+  const duplicateSkill = $derived.by(() => {
+    const seen = new Set<string>();
+    for (const s of fSkills) {
+      const k = `${s.kind}\u0000${s.provider ?? ''}\u0000${s.reference}`;
+      if (seen.has(k)) return s.reference;
+      seen.add(k);
+    }
+    return '';
+  });
+  const duplicatePromptLabel = $derived.by(() => {
+    const seen = new Set<string>();
+    for (const p of activePrompts) {
+      if (seen.has(p.label)) return p.label;
+      seen.add(p.label);
+    }
+    return '';
+  });
+  const formValidation = $derived.by(() => {
+    if (duplicateSkill) return `Duplicate skill “${duplicateSkill}” — remove one copy before creating the matrix.`;
+    if (duplicatePromptLabel) return `Duplicate prompt label “${duplicatePromptLabel}” — give each prompt a distinct label.`;
+    if (cellCount > MAX_MATRIX_CELLS)
+      return `Too many cells (${cellCount} of ${MAX_MATRIX_CELLS} max) — reduce agents, skills, or prompts.`;
+    return '';
+  });
+
   const canCreate = $derived(
     !creating &&
-      fProviders.length > 0 &&
+      activeProviders.length > 0 &&
       fSkills.length > 0 &&
-      fPrompts.some((p) => p.task.trim().length > 0),
+      activePrompts.length > 0 &&
+      !formValidation,
   );
 
   // Why "Create matrix" is disabled, for its tooltip.
   const createBlock = $derived.by(() => {
     if (creating) return 'Creating…';
-    if (fProviders.length === 0) return 'Pick at least one agent';
+    if (activeProviders.length === 0) return 'Pick at least one agent';
     if (fSkills.length === 0) return 'Pick at least one skill';
-    if (!fPrompts.some((p) => p.task.trim())) return 'Add at least one prompt with a task';
+    if (activePrompts.length === 0) return 'Add at least one prompt with a task';
+    if (formValidation) return formValidation;
     return '';
   });
 
   async function create(): Promise<void> {
     const wsId = ws.currentId;
-    if (!wsId || creating) return;
-    const providers = providerOpts.filter((p) => fProviders.includes(p));
+    if (!wsId || creating || !canCreate) return;
+    const providers = activeProviders;
     const skills = fSkills;
-    const prompts: MatrixPrompt[] = fPrompts
-      .map((p) => ({
-        label: p.label.trim() || p.task.trim().slice(0, 48),
-        task: p.task.trim(),
-      }))
-      .filter((p) => p.task.length > 0);
+    const prompts: MatrixPrompt[] = activePrompts;
 
     // Create stays disabled until these hold (see canCreate / createBlock).
     if (providers.length === 0 || skills.length === 0 || prompts.length === 0) return;
 
     const body: StartMatrixReq = {
       name: fName.trim() || 'Untitled matrix',
-      mode: 'score_only',
+      mode: fMode,
       providers,
       skills,
       prompts,
-      target: { kind: 'working' },
+      ...(fMode === 'score_only' ? { target: { kind: 'working' } } : {}),
       test_cmd: fTestCmd.trim() || null,
       iterations: 1,
     };
@@ -225,7 +261,12 @@
       if (ws.currentId !== wsId) return;
       matrices = [m, ...matrices];
       await selectMatrix(m.id);
-      toasts.success('Matrix created', 'Cells score the working tree in the background.');
+      toasts.success(
+        'Matrix created',
+        fMode === 'generate'
+          ? 'Cells are running selected agents and skills in isolated worktrees.'
+          : 'Score-only cells are checking the current working tree (no agents run).',
+      );
     } catch (e) {
       toastError('Couldn’t create the matrix', e);
     } finally {
@@ -272,7 +313,10 @@
   }
 
   // eval_id of the winning (max composite) cell within a prompt row.
+  // UX #134: never announce a cross-agent/skill winner for a score_only matrix
+  // where every cell scored the identical working tree without running agents.
   function rowWinnerId(prompt: string): string | null {
+    if (selected?.mode === 'score_only') return null;
     return cellIndex.winners.get(prompt)?.eval_id ?? null;
   }
 
@@ -341,14 +385,24 @@
       <div class="mx-form">
         <h2>New matrix</h2>
         <p class="lede">
-          A provider × skill × prompt grid — each cell is a scored run. Matrices currently score the
-          workspace’s working tree (score only; no improvement iterations).
+          {#if fMode === 'generate'}
+            A provider × skill × prompt grid — each cell runs its selected agent and skill in an isolated worktree and scores the result.
+          {:else}
+            Score-only mode checks the current working tree without running the selected agents, skills, or prompts.
+          {/if}
         </p>
 
         <section class="card block">
           <div class="field">
             <label class="field-label" for="mx-name">Name</label>
             <input dir="auto" id="mx-name" class="input" data-testid="matrix-name" placeholder="e.g. Logging skill bake-off" bind:value={fName} />
+          </div>
+          <div class="field">
+            <label class="field-label" for="mx-mode">Execution mode</label>
+            <select id="mx-mode" class="input" data-testid="matrix-mode" bind:value={fMode}>
+              <option value="generate">Run agents in isolated worktrees (compares agents, skills &amp; prompts)</option>
+              <option value="score_only">Score working tree only (no agents — same tree for every cell)</option>
+            </select>
           </div>
           <div class="field">
             <span class="field-label" id="mx-prov-lbl">Agents</span>
@@ -401,7 +455,14 @@
           {/each}
         </section>
 
+        {#if formValidation}
+          <p class="mx-form-err" data-testid="matrix-form-error" use:announceShown={{ text: formValidation, assertive: true }}>{formValidation}</p>
+        {/if}
+
         <div class="actions">
+          <span class="mx-cell-count" class:over={cellCount > MAX_MATRIX_CELLS} data-testid="matrix-cell-count">
+            {activeProviders.length} × {fSkills.length} × {activePrompts.length} = {plural(cellCount, 'cell')} (max {MAX_MATRIX_CELLS})
+          </span>
           <span class="grow"></span>
           <button class="btn" type="button" onclick={closeForm}>Cancel</button>
           <button class="btn primary" data-testid="matrix-create" disabled={!canCreate} title={canCreate ? undefined : createBlock} onclick={create}>
@@ -423,7 +484,9 @@
         <div class="mx-detail-head">
           <div class="mx-detail-title">
             <h2>{selected.name}</h2>
-            <span class="mx-sub">{sentenceCase(selected.mode)} · {selected.repo_key && selected.repo_key !== ws.currentId ? selected.repo_key : 'This workspace'}</span>
+            <span class="mx-sub">
+              {selected.mode === 'score_only' ? 'Score only (working tree — no agents ran)' : sentenceCase(selected.mode)} · {selected.repo_key && selected.repo_key !== ws.currentId ? selected.repo_key : 'This workspace'}
+            </span>
           </div>
           <span class="grow"></span>
           <StatusBadge status={runStatus(selected.status)} />
@@ -666,150 +729,38 @@
     gap: 8px;
     align-items: center;
   }
-  .prompt {
-    padding: 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface-2);
-  }
-  textarea.input {
-    resize: vertical;
-  }
-  .actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding-top: 4px;
-  }
+  .prompt { padding: 10px; display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); }
+  textarea.input { resize: vertical; }
+  .actions { display: flex; align-items: center; gap: 8px; padding-top: 4px; flex-wrap: wrap; }
+  .mx-cell-count { font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .mx-cell-count.over { color: var(--danger); font-weight: 600; }
+  .mx-form-err { margin: 0; font-size: var(--fs-s); color: var(--danger); }
 
   /* Detail / grid */
-  .mx-detail {
-    padding: 16px 18px 60px;
-    overflow: auto;
-    height: 100%;
-    box-sizing: border-box;
-  }
-  .mx-detail-head {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin-bottom: 14px;
-  }
-  .mx-detail-title {
-    min-width: 0;
-  }
-  .mx-sub {
-    display: block;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .table-wrap {
-    overflow-x: auto;
-  }
-  table {
-    border-collapse: collapse;
-    width: 100%;
-    font-size: var(--fs-s);
-  }
-  th,
-  td {
-    border: 1px solid var(--border);
-    padding: 8px 10px;
-    text-align: center;
-    vertical-align: middle;
-  }
-  thead th {
-    background: var(--surface-2);
-  }
-  .rowlabel {
-    text-align: start;
-    font-weight: 600;
-    color: var(--text-dim);
-    white-space: nowrap;
-  }
-  .col-prov {
-    font-weight: 600;
-  }
-  .col-skill {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  /* The <td> stays a table cell (display:flex on it broke the grid's borders
-     and column alignment); the stacked layout lives on the inner wrapper. */
-  .cell-in {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 4px;
-    width: 100%;
-    padding: 2px 0;
-    border: none;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: inherit;
-    font: inherit;
-  }
-  .cell-in.clickable {
-    cursor: pointer;
-  }
-  .cell-in.clickable:hover {
-    background: var(--hover);
-  }
-  /* Winner: an outline + a check before the score (colour is never the only
-     signal, and no success tint under the proof pill's own tone). */
-  .cell.winner {
-    outline: 2px solid var(--success);
-    outline-offset: -2px;
-  }
-  .score {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    font-weight: 600;
-    font-size: var(--fs-m);
-  }
-  .cell.winner .score :global(svg) {
-    color: var(--success);
-  }
-  .cell-status {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .dash {
-    color: var(--text-dim);
-  }
-  .proof {
-    font-size: var(--fs-xs);
-    font-weight: 500;
-    padding: 1px 8px;
-    border-radius: 999px;
-  }
-  .pf-pass {
-    background: var(--success-soft);
-    color: var(--success);
-  }
-  .pf-fail {
-    background: var(--danger-soft);
-    color: var(--danger);
-  }
-  .pf-partial {
-    background: var(--warning-soft);
-    color: var(--warning);
-  }
-  .pf-none {
-    background: var(--surface-2);
-    color: var(--text-dim);
-  }
-  .grow {
-    flex: 1;
-  }
-  .mono {
-    font-family: var(--font-mono);
-  }
+  .mx-detail { padding: 16px 18px 60px; overflow: auto; height: 100%; box-sizing: border-box; }
+  .mx-detail-head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+  .mx-detail-title { min-width: 0; }
+  .mx-sub { display: block; font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .table-wrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: var(--fs-s); }
+  th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: center; vertical-align: middle; }
+  thead th { background: var(--surface-2); }
+  .rowlabel { text-align: start; font-weight: 600; color: var(--text-dim); white-space: nowrap; }
+  .col-prov { font-weight: 600; }
+  .col-skill { font-size: var(--fs-xs); color: var(--text-dim); }
+  .cell-in { display: flex; flex-direction: column; align-items: center; gap: 4px; width: 100%; padding: 2px 0; border: none; border-radius: var(--radius-s); background: transparent; color: inherit; font: inherit; }
+  .cell-in.clickable { cursor: pointer; }
+  .cell-in.clickable:hover { background: var(--hover); }
+  .cell.winner { outline: 2px solid var(--success); outline-offset: -2px; }
+  .score { display: inline-flex; align-items: center; gap: 2px; font-weight: 600; font-size: var(--fs-m); }
+  .cell.winner .score :global(svg) { color: var(--success); }
+  .cell-status { font-size: var(--fs-xs); color: var(--text-dim); }
+  .dash { color: var(--text-dim); }
+  .proof { font-size: var(--fs-xs); font-weight: 500; padding: 1px 8px; border-radius: 999px; }
+  .pf-pass { background: var(--success-soft); color: var(--success); }
+  .pf-fail { background: var(--danger-soft); color: var(--danger); }
+  .pf-partial { background: var(--warning-soft); color: var(--warning); }
+  .pf-none { background: var(--surface-2); color: var(--text-dim); }
+  .grow { flex: 1; }
+  .mono { font-family: var(--font-mono); }
 </style>

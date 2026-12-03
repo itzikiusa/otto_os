@@ -181,16 +181,16 @@
     }
     loading = true;
     try {
-      const fresh = await improveApi.getConfig(id);
+      const [fresh, r, p] = await Promise.all([
+        improveApi.getConfig(id),
+        improveApi.listRuns(id),
+        improveApi.listEdits(id, 'pending'),
+      ]);
       if (!live()) return;
       if (!cfg || cfgWs !== id || !dirty) adopt(id, fresh);
       // Status fields always refresh (they aren't in the form).
       else cfg = { ...cfg, last_run_at: fresh.last_run_at, next_run_at: fresh.next_run_at };
-      const r = await improveApi.listRuns(id);
-      if (!live()) return;
       runs = r;
-      const p = await improveApi.listEdits(id, 'pending');
-      if (!live()) return;
       pending = p;
       loadError = '';
     } catch (e) {

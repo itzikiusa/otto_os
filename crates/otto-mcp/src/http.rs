@@ -93,6 +93,64 @@ async fn require_ws(
 }
 
 /// Feature availability, workspace membership and resource authority intersect.
+/// Loads the live resource policy once and reuses it across both the `discover`
+/// and target `operation` checks, returning `(policy, access)` so callers like
+/// `get_server` / `list_tools` / `require_resource_in` never re-query the policy.
+async fn require_resource_loaded(
+    ctx: &dyn McpCtx,
+    user: &User,
+    server: &McpServerDetail,
+    operation: &str,
+    child: Option<&str>,
+    legacy: WorkspaceRole,
+) -> Result<
+    (
+        otto_core::access::AccessPolicy,
+        crate::service::CallerAccess,
+    ),
+    ApiErr,
+> {
+    let policy = otto_state::ResourceAccessRepo::new(ctx.mcp_pool().clone())
+        .get_live_policy(otto_core::access::ResourceKind::McpServer, &server.id)
+        .await?;
+    let min = if policy.mode == otto_core::access::AccessMode::Legacy {
+        legacy
+    } else {
+        WorkspaceRole::Viewer
+    };
+    require_reach(ctx, user, server, operation, min).await?;
+    let mut access = crate::service::CallerAccess::default();
+    if operation == "discover" {
+        let allowed = ctx
+            .mcp()
+            .resource_allowed_with(&mut access, &policy, server, user, &[("discover", child)])
+            .await?[0];
+        if !allowed {
+            return Err(ApiErr(Error::NotFound("MCP server".into())));
+        }
+    } else {
+        let verdicts = ctx
+            .mcp()
+            .resource_allowed_with(
+                &mut access,
+                &policy,
+                server,
+                user,
+                &[("discover", child), (operation, child)],
+            )
+            .await?;
+        if !verdicts[0] {
+            return Err(ApiErr(Error::NotFound("MCP server".into())));
+        }
+        if !verdicts[1] {
+            return Err(ApiErr(Error::Forbidden(
+                "MCP resource operation denied".into(),
+            )));
+        }
+    }
+    Ok((policy, access))
+}
+
 async fn require_resource(
     ctx: &dyn McpCtx,
     user: &User,
@@ -101,32 +159,9 @@ async fn require_resource(
     child: Option<&str>,
     legacy: WorkspaceRole,
 ) -> Result<(), ApiErr> {
-    let policy = otto_state::ResourceAccessRepo::new(ctx.mcp_pool().clone())
-        .get_policy(otto_core::access::ResourceKind::McpServer, &server.id)
-        .await?;
-    let min = if policy.mode == otto_core::access::AccessMode::Legacy {
-        legacy
-    } else {
-        WorkspaceRole::Viewer
-    };
-    require_reach(ctx, user, server, operation, min).await?;
-    if !ctx
-        .mcp()
-        .resource_allowed(server, user, "discover", child)
-        .await?
-    {
-        return Err(ApiErr(Error::NotFound("MCP server".into())));
-    }
-    if !ctx
-        .mcp()
-        .resource_allowed(server, user, operation, child)
-        .await?
-    {
-        return Err(ApiErr(Error::Forbidden(
-            "MCP resource operation denied".into(),
-        )));
-    }
-    Ok(())
+    require_resource_loaded(ctx, user, server, operation, child, legacy)
+        .await
+        .map(|_| ())
 }
 
 /// `min` role in a workspace that reaches `server`. Its settings
@@ -169,15 +204,13 @@ async fn require_resource_in(
     child: Option<&str>,
     legacy: WorkspaceRole,
 ) -> Result<(), ApiErr> {
-    require_resource(ctx, user, server, operation, child, legacy).await?;
+    let (policy, _access) =
+        require_resource_loaded(ctx, user, server, operation, child, legacy).await?;
     if *ws != server.workspace_id && !ctx.mcp().registry().is_available(&server.id, ws).await? {
         return Err(ApiErr(Error::Forbidden(
             "this MCP server is not available in that workspace".into(),
         )));
     }
-    let policy = otto_state::ResourceAccessRepo::new(ctx.mcp_pool().clone())
-        .get_policy(otto_core::access::ResourceKind::McpServer, &server.id)
-        .await?;
     let min = if policy.mode == otto_core::access::AccessMode::Legacy {
         legacy
     } else {
@@ -186,20 +219,9 @@ async fn require_resource_in(
     require_ws(ctx, user, ws, min).await
 }
 
-async fn public_server(
-    ctx: &dyn McpCtx,
-    user: &User,
-    server: McpServerDetail,
-) -> Result<McpServerDetail, ApiErr> {
-    let policy = otto_state::ResourceAccessRepo::new(ctx.mcp_pool().clone())
-        .get_live_policy(otto_core::access::ResourceKind::McpServer, &server.id)
-        .await?;
-    let mut access = crate::service::CallerAccess::default();
-    public_server_with(ctx, user, server, &policy, &mut access).await
-}
-
-/// [`public_server`] under an already-loaded live policy, sharing the
-/// caller-level inputs across the servers of one list request.
+/// Redact sensitive server fields unless the caller can configure the server
+/// under an already-loaded live policy, sharing the caller-level inputs across
+/// the servers of one request.
 async fn public_server_with(
     ctx: &dyn McpCtx,
     user: &User,
@@ -373,32 +395,90 @@ pub fn api_router(ctx: Arc<dyn McpCtx>) -> Router {
 // Registry handlers
 // ===========================================================================
 
+async fn batch_live_mcp_policies(
+    pool: &DbPool,
+    server_ids: &[Id],
+) -> Result<std::collections::HashMap<Id, otto_core::access::AccessPolicy>, Error> {
+    use otto_core::access::{AccessPolicy, ResourceKind};
+    use sqlx::Row;
+
+    let mut out = std::collections::HashMap::with_capacity(server_ids.len());
+    if server_ids.is_empty() {
+        return Ok(out);
+    }
+    for chunk in server_ids.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT m.id AS resource_id, p.revision AS revision, v.policy_json AS policy_json \
+               FROM mcp_servers m \
+               LEFT JOIN resource_access_policies p \
+                 ON p.resource_kind = ",
+        );
+        qb.push_bind(ResourceKind::McpServer.as_str());
+        qb.push(
+            " AND p.resource_id = m.id \
+               LEFT JOIN resource_access_policy_versions v \
+                 ON v.resource_kind = p.resource_kind \
+                AND v.resource_id = p.resource_id \
+                AND v.revision = p.revision \
+              WHERE m.id IN (",
+        );
+        {
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+        }
+        qb.push(")");
+        let rows = qb
+            .build()
+            .fetch_all(pool)
+            .await
+            .map_err(|e| Error::Internal(format!("batch live mcp policies: {e}")))?;
+        for row in rows {
+            let id: Id = row.get("resource_id");
+            let revision: Option<i64> = row.get("revision");
+            let json: Option<String> = row.get("policy_json");
+            let policy = match (revision, json) {
+                (None, _) => AccessPolicy::legacy(ResourceKind::McpServer, id.clone()),
+                (Some(_), Some(json)) => serde_json::from_str(&json).map_err(|error| {
+                    Error::Internal(format!("decode live resource access policy: {error}"))
+                })?,
+                (Some(revision), None) => {
+                    return Err(Error::Internal(format!(
+                        "live resource access policy version: revision {revision} missing"
+                    )));
+                }
+            };
+            out.insert(id, policy);
+        }
+    }
+    Ok(out)
+}
+
 async fn list_servers(
     Path(wid): Path<Id>,
     State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<McpServerDetail>>> {
     require_ws(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
-    let mut visible = Vec::new();
-    // One live-policy read per server; the caller's capability / groups /
-    // membership once for the whole list (perf2/10-mcp R1).
+    let servers = ctx.mcp().registry().list_for_ws(&wid).await?;
+    let server_ids: Vec<Id> = servers.iter().map(|s| s.id.clone()).collect();
+    let policies = batch_live_mcp_policies(ctx.mcp_pool(), &server_ids).await?;
+    let mut visible = Vec::with_capacity(servers.len());
+    // Single batched live-policy read for all servers in the workspace; caller
+    // capability / groups / membership cached in `access` across the list.
     let mut access = crate::service::CallerAccess::default();
-    for server in ctx.mcp().registry().list_for_ws(&wid).await? {
-        let policy = match otto_state::ResourceAccessRepo::new(ctx.mcp_pool().clone())
-            .get_live_policy(otto_core::access::ResourceKind::McpServer, &server.id)
-            .await
-        {
-            Ok(p) => p,
+    for server in servers {
+        let Some(policy) = policies.get(&server.id) else {
             // Deleted between the list and this read: hidden, as before.
-            Err(Error::NotFound(_)) => continue,
-            Err(e) => return Err(e.into()),
+            continue;
         };
         if ctx
             .mcp()
-            .resource_allowed_with(&mut access, &policy, &server, &user, &[("discover", None)])
+            .resource_allowed_with(&mut access, policy, &server, &user, &[("discover", None)])
             .await?[0]
         {
-            visible.push(public_server_with(&ctx, &user, server, &policy, &mut access).await?);
+            visible.push(public_server_with(&ctx, &user, server, policy, &mut access).await?);
         }
     }
     Ok(Json(visible))
@@ -531,7 +611,7 @@ async fn get_server(
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Value>> {
     let server = ctx.mcp().registry().get(&id).await.map_err(ApiErr)?;
-    require_resource(
+    let (policy, mut access) = require_resource_loaded(
         &ctx,
         &user,
         &server,
@@ -542,12 +622,13 @@ async fn get_server(
     .await?;
     let tools = ctx
         .mcp()
-        .visible_tools(&server, &user)
+        .visible_tools_with(&mut access, &policy, &server, &user)
         .await
         .map_err(ApiErr)?;
-    Ok(Json(
-        json!({ "server": public_server(&ctx,&user,server).await?, "tools": tools }),
-    ))
+    Ok(Json(json!({
+        "server": public_server_with(&ctx, &user, server, &policy, &mut access).await?,
+        "tools": tools
+    })))
 }
 
 async fn update_server(
@@ -883,7 +964,7 @@ async fn list_tools(
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<otto_state::McpTool>>> {
     let server = ctx.mcp().registry().get(&id).await.map_err(ApiErr)?;
-    require_resource(
+    let (policy, mut access) = require_resource_loaded(
         &ctx,
         &user,
         &server,
@@ -893,7 +974,7 @@ async fn list_tools(
     )
     .await?;
     ctx.mcp()
-        .visible_tools(&server, &user)
+        .visible_tools_with(&mut access, &policy, &server, &user)
         .await
         .map(Json)
         .map_err(ApiErr)

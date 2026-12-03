@@ -8,11 +8,11 @@
 import { jenkinsApi } from '../../../lib/api/jenkins';
 import { pollWhileVisible, type Poller } from '../../../lib/poll';
 import { loadErrorText } from '../../../lib/loadError';
-import { appendLog, emptyLog, type LogBuf } from './jenkinsModel';
+import { appendLog, emptyLog, stripAnsi, type LogBuf } from './jenkinsModel';
 
 export class BuildFeed {
   readonly buf: LogBuf = emptyLog();
-  /** Bumped on every append (the buffer is mutated in place). */
+  /** Bumped only when log content changes (or first load completes). */
   version = $state(0);
   /** The log can still grow. */
   more = $state(true);
@@ -47,11 +47,19 @@ export class BuildFeed {
   }
 
   private async tick(signal: AbortSignal): Promise<boolean> {
+    let changed = !this.loaded;
     try {
       const chunk = await jenkinsApi.log(this.controller, this.job, this.number, this.offset, signal);
-      this.buf.dropped += chunk.dropped_lines;
+      if (chunk.dropped_lines > 0) {
+        this.buf.dropped += chunk.dropped_lines;
+        changed = true;
+      }
       if (chunk.truncated) this.truncated = true;
-      appendLog(this.buf, chunk.text);
+      if (chunk.text.length > 0) {
+        // Strip ANSI escape codes ONCE on ingest instead of on every VirtualList render.
+        appendLog(this.buf, stripAnsi(chunk.text));
+        changed = true;
+      }
       this.offset = chunk.next_offset;
       this.more = chunk.more;
       this.error = '';
@@ -63,7 +71,7 @@ export class BuildFeed {
       return false;
     } finally {
       this.loaded = true;
-      this.version++;
+      if (changed) this.version++;
     }
   }
 }

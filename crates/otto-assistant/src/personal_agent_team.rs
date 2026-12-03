@@ -734,10 +734,20 @@ pub async fn recover_delegations(
     held_threads: &std::collections::HashSet<Id>,
 ) -> Result<usize> {
     let repo = DelegationsRepo::new(ctx.pool().clone());
+    let pa_repo = pa_engine::repo(ctx);
     let owed = repo.undelivered().await?;
     let n = owed.len();
+    let mut lead_cache: std::collections::HashMap<String, Option<PersonalAgent>> =
+        std::collections::HashMap::new();
     for d in owed {
-        let Ok(lead) = pa_engine::repo(ctx).get(&d.lead_agent_id).await else {
+        let lead = if let Some(cached) = lead_cache.get(&d.lead_agent_id) {
+            cached.clone()
+        } else {
+            let fetched = pa_repo.get(&d.lead_agent_id).await.ok();
+            lead_cache.insert(d.lead_agent_id.clone(), fetched.clone());
+            fetched
+        };
+        let Some(lead) = lead else {
             let _ = repo.mark_delivered(&d.id).await;
             continue;
         };

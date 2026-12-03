@@ -200,6 +200,39 @@ export interface SearchHit {
   match?: { kind: MatchKind; text: string };
 }
 
+interface IndexedGuide {
+  titleLower: string;
+  titleNoSpace: string;
+  titleWords: string[];
+  idSpaced: string;
+  summaryLower: string;
+  bodyLower: string;
+  haystack: string;
+  shortcuts: { raw: string; norm: string }[];
+}
+
+const indexCache = new WeakMap<GuideSection, IndexedGuide>();
+
+function indexOf(s: GuideSection): IndexedGuide {
+  let idx = indexCache.get(s);
+  if (idx) return idx;
+  const titleLower = s.title.toLowerCase();
+  const summaryLower = s.summary.toLowerCase();
+  const bodyLower = s.body.toLowerCase();
+  idx = {
+    titleLower,
+    titleNoSpace: titleLower.replace(/\s+/g, ''),
+    titleWords: titleLower.split(/[\s/·-]+/),
+    idSpaced: s.id.replace(/-/g, ' ').toLowerCase(),
+    summaryLower,
+    bodyLower,
+    haystack: `${titleLower} ${summaryLower} ${bodyLower}`,
+    shortcuts: s.shortcuts.map((raw) => ({ raw, norm: normalizeKeys(raw) })),
+  };
+  indexCache.set(s, idx);
+  return idx;
+}
+
 /** Characters of `q` appear in order in `s` (fuzzy title match). */
 function subsequence(q: string, s: string): boolean {
   let i = 0;
@@ -232,9 +265,10 @@ function snippet(body: string, q: string): string | undefined {
 }
 
 /** Score one guide for a lower-cased, trimmed query (0 = no match). */
-function scoreOne(s: GuideSection, q: string): SearchHit | null {
-  const title = s.title.toLowerCase();
-  const id = s.id.replace(/-/g, ' ');
+function scoreOne(s: GuideSection, q: string, qNoSpace: string, isKeys: boolean, normKeys: string, words: string[]): SearchHit | null {
+  const ix = indexOf(s);
+  const title = ix.titleLower;
+  const id = ix.idSpaced;
   // Title / id.
   let best: SearchHit | null = null;
   const take = (score: number, match?: SearchHit['match']) => {
@@ -242,31 +276,28 @@ function scoreOne(s: GuideSection, q: string): SearchHit | null {
   };
   if (title === q || id === q) take(100);
   else if (title.startsWith(q) || id.startsWith(q)) take(85);
-  else if (title.split(/[\s/·-]+/).some((w) => w.startsWith(q))) take(75);
+  else if (ix.titleWords.some((w) => w.startsWith(q))) take(75);
   else if (title.includes(q) || id.includes(q)) take(65);
   // Shortcuts (only for key-ish queries).
-  if (looksLikeKeys(q)) {
-    const nq = normalizeKeys(q);
-    const exact = s.shortcuts.find((k) => normalizeKeys(k) === nq);
-    const part = exact ?? s.shortcuts.find((k) => normalizeKeys(k).includes(nq));
+  if (isKeys) {
+    const exact = ix.shortcuts.find((k) => k.norm === normKeys)?.raw;
+    const part = exact ?? ix.shortcuts.find((k) => k.norm.includes(normKeys))?.raw;
     if (exact) take(90, { kind: 'shortcut', text: exact });
     else if (part) take(55, { kind: 'shortcut', text: part });
   }
-  if (s.summary.toLowerCase().includes(q)) take(45, { kind: 'summary', text: s.summary });
-  const body = s.body.toLowerCase();
+  if (ix.summaryLower.includes(q)) take(45, { kind: 'summary', text: s.summary });
+  const body = ix.bodyLower;
   if (body.includes(q)) {
     // More mentions rank a little higher (capped), never above a summary hit.
     const count = Math.min(body.split(q).length - 1, 10);
     take(20 + count, { kind: 'body', text: snippet(s.body, q) ?? s.summary });
   }
   // Every word somewhere (multi-word queries: "resume session").
-  const words = q.split(/\s+/).filter(Boolean);
   if (words.length > 1) {
-    const hay = `${title} ${s.summary.toLowerCase()} ${body}`;
-    if (words.every((w) => hay.includes(w))) take(12, { kind: 'body', text: snippet(s.body, words[0]) ?? s.summary });
+    if (words.every((w) => ix.haystack.includes(w))) take(12, { kind: 'body', text: snippet(s.body, words[0]) ?? s.summary });
   }
   // Fuzzy title (typos of omission: "mssn ctrl").
-  if (q.length >= 3 && subsequence(q.replace(/\s+/g, ''), title.replace(/\s+/g, ''))) take(30);
+  if (q.length >= 3 && subsequence(qNoSpace, ix.titleNoSpace)) take(30);
   return best;
 }
 
@@ -277,11 +308,15 @@ function scoreOne(s: GuideSection, q: string): SearchHit | null {
 export function searchSections(sections: GuideSection[], query: string): SearchHit[] {
   const q = (query ?? '').trim().toLowerCase();
   if (!q) return sections.map((section) => ({ section, score: 0 }));
+  const qNoSpace = q.replace(/\s+/g, '');
+  const isKeys = looksLikeKeys(q);
+  const normKeys = isKeys ? normalizeKeys(q) : '';
+  const words = q.split(/\s+/).filter(Boolean);
   const hits: { hit: SearchHit; i: number }[] = [];
-  sections.forEach((s, i) => {
-    const hit = scoreOne(s, q);
+  for (let i = 0; i < sections.length; i++) {
+    const hit = scoreOne(sections[i], q, qNoSpace, isKeys, normKeys, words);
     if (hit) hits.push({ hit, i });
-  });
+  }
   return hits.sort((a, b) => b.hit.score - a.hit.score || a.i - b.i).map((x) => x.hit);
 }
 

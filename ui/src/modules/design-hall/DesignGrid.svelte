@@ -226,15 +226,21 @@
   $effect(() => {
     count = shown.length;
   });
-  const groups = $derived(
-    groupHits(shown, groupBy, {
+  const groups = $derived.by(() => {
+    const raw = groupHits(shown, groupBy, {
       story: (id) => {
         const s = library.stories[id];
         return s ? { key: s.source_key, title: s.title } : undefined;
       },
       project: (id) => library.projectOf(id)?.name,
-    }),
-  );
+    });
+    let offset = 0;
+    return raw.map((g) => {
+      const item = { ...g, offset };
+      offset += g.hits.length;
+      return item;
+    });
+  });
   const filtered = $derived(activeFilterCount(filters) > 0);
 </script>
 
@@ -267,7 +273,7 @@
             artifact={h.artifact}
             stories={storyKeysFor(h.story_ids, library.stories)}
             referenceCount={h.reference_count}
-            live={i < 16}
+            live={g.offset + i < 16}
             onunarchive={canEdit ? (a) => void unarchive(a) : undefined}
           />
         {/each}

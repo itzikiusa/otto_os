@@ -135,9 +135,13 @@
     return undefined;
   });
 
-  // A preview only describes the query, replacement and options it ran with.
+  let replaceCriteriaEpoch = 0;
+
+  // A preview (and any in-flight Replace All confirmation) only describes the
+  // query, replacement and options it ran with.
   $effect(() => {
     void [query, replacement, caseSensitive, wholeWord, regex, fileGlob, effectiveScopePath];
+    replaceCriteriaEpoch += 1;
     persistFindInPathState();
     ide.replacePreview = null;
     showAllPreviews = false;
@@ -262,6 +266,18 @@
   });
 
   const visibleRows = $derived(!showAllRows && rows.length > ROW_CAP ? rows.slice(0, ROW_CAP) : rows);
+  const visibleRowHighlightSegments = $derived.by(() =>
+    visibleRows.map((row) => (row.kind !== 'hit' ? null : highlightMatchSegmentsWithRegex(row.item.kind === 'file' ? ideBasename(row.item.path) : row.item.preview, highlightRe))),
+  );
+  const shownPreviewItems = $derived.by(() => {
+    const all = ide.replacePreview?.previews ?? [], shown = showAllPreviews ? all : all.slice(0, 12);
+    return shown.map((preview) => ({
+      preview,
+      relPath: ide.relativePath(ide.resolvePath(preview.path)),
+      beforeSegs: highlightMatchSegmentsWithRegex(preview.sample_before, highlightRe),
+      afterSegs: highlightMatchSegmentsWithRegex(preview.sample_after, replaceHighlightRe),
+    }));
+  });
 
   const dialogLabel = $derived(
     parsed.lineOnly ? 'Go to line' : replaceOpen ? 'Replace in path' : tab === 'text' ? 'Find in path' : tab === 'files' ? 'Go to file' : 'Search everywhere',
@@ -292,6 +308,8 @@
   }
 
   function openInDock(): void {
+    // Codex UX #52: pin resolved directory for "Current dir" searches.
+    if (scopeMode === 'folder' && activeDirPath) { customScopePath = activeDirPath; scopeMode = 'custom'; }
     persistFindInPathState();
     ideFindInPath.recordResults(ide.searchResults, ide.searchTruncated);
     close();
@@ -390,50 +408,50 @@
     }
   }
 
+  const snapshotReplace = () => ({ epoch: replaceCriteriaEpoch, q: query, repl: replacement, opts: { ...buildSearchOpts() } });
+
   async function previewReplace(): Promise<void> {
     if (query.length === 0) return;
+    const s = snapshotReplace();
     replaceMode = 'preview';
     try {
-      await ide.replaceInWorkspace(query, replacement, true, buildSearchOpts());
-    } finally {
-      replaceMode = null;
-    }
+      await ide.replaceInWorkspace(s.q, s.repl, true, s.opts);
+      if (s.epoch !== replaceCriteriaEpoch) ide.replacePreview = null;
+    } finally { replaceMode = null; }
   }
 
   async function replaceSingleFile(filePath: string): Promise<void> {
     if (query.length === 0) return;
+    const s = snapshotReplace();
     replaceMode = 'apply';
     try {
-      await ide.replaceInWorkspace(query, replacement, false, {
-        caseSensitive,
-        regex,
-        wholeWord,
-        paths: [filePath],
-      });
-      await previewReplace();
-      triggerSearch(0);
-    } finally {
-      replaceMode = null;
-    }
+      await ide.replaceInWorkspace(s.q, s.repl, false, { caseSensitive: s.opts.caseSensitive, regex: s.opts.regex, wholeWord: s.opts.wholeWord, paths: [filePath] });
+      if (s.epoch === replaceCriteriaEpoch) { await previewReplace(); triggerSearch(0); }
+    } finally { replaceMode = null; }
   }
 
   async function confirmAndReplaceAll(): Promise<void> {
     if (query.length === 0) return;
+    // Codex UX #51: immutable criteria snapshot across dry-run, confirmation, and apply.
+    const s = snapshotReplace();
     replaceMode = 'apply';
     try {
-      // Always a fresh dry run: the count we confirm is the count the disk has now.
-      const preview = await ide.replaceInWorkspace(query, replacement, true, buildSearchOpts());
-      if (!preview || preview.replacements === 0) return;
+      const preview = await ide.replaceInWorkspace(s.q, s.repl, true, s.opts);
+      if (s.epoch !== replaceCriteriaEpoch || !preview || preview.replacements === 0) {
+        if (s.epoch !== replaceCriteriaEpoch) ide.replacePreview = null;
+        return;
+      }
       const ok = await confirmer.ask(
         `Replace ${plural(preview.replacements, 'occurrence')} across ${plural(preview.files_changed, 'file')}?`,
         { title: 'Replace in path', confirmLabel: 'Replace all', danger: true },
       );
-      if (!ok) return;
-      await ide.replaceInWorkspace(query, replacement, false, buildSearchOpts());
+      if (!ok || s.epoch !== replaceCriteriaEpoch) {
+        if (s.epoch !== replaceCriteriaEpoch) ide.replacePreview = null;
+        return;
+      }
+      await ide.replaceInWorkspace(s.q, s.repl, false, s.opts);
       close();
-    } finally {
-      replaceMode = null;
-    }
+    } finally { replaceMode = null; }
   }
 
   function placeholderFor(t: QuickOpenTab): string {
@@ -502,20 +520,7 @@
         data-testid="ide-search-input"
       />
       {#if query.length > 0}
-        <button
-          type="button"
-          class="icon-btn se-clear-btn"
-          aria-label="Clear search query"
-          title="Clear search query"
-          onclick={() => {
-            query = '';
-            onQueryInput();
-            inputEl?.focus();
-          }}
-          data-testid="ide-search-clear"
-        >
-          <Icon name="x" size={12} />
-        </button>
+        <button type="button" class="icon-btn se-clear-btn" aria-label="Clear search query" title="Clear search query" onclick={() => { query = ''; onQueryInput(); inputEl?.focus(); }} data-testid="ide-search-clear"><Icon name="x" size={12} /></button>
       {/if}
       {#if tab === 'text'}
         <div class="se-opts" data-testid="ide-se-find-options">
@@ -539,16 +544,7 @@
             <button type="button" aria-pressed={scopeMode === 'custom'} onclick={() => { scopeMode = 'custom'; triggerSearch(0); }} title={customScopePath}>Directory</button>
           {/if}
         </div>
-        <input
-          class="se-mask-input mono"
-          type="text"
-          dir="ltr"
-          aria-label="File mask filter"
-          placeholder="File mask: *.go, *.ts, !*_test.go"
-          bind:value={fileGlob}
-          oninput={() => triggerSearch(150)}
-          data-testid="ide-se-mask-input"
-        />
+        <input class="se-mask-input mono" type="text" dir="ltr" aria-label="File mask filter" placeholder="File mask: *.go, *.ts, !*_test.go" bind:value={fileGlob} oninput={() => triggerSearch(150)} data-testid="ide-se-mask-input" />
       </div>
 
       {#if replaceOpen}
@@ -570,18 +566,18 @@
 
         {#if ide.replacePreview}
           {@const allPreviews = ide.replacePreview.previews}
-          {@const shownPreviews = showAllPreviews ? allPreviews : allPreviews.slice(0, 12)}
           <div class="se-preview-box">
             <div class="se-preview-head">
               Preview: {plural(ide.replacePreview.replacements, 'occurrence')} in {plural(ide.replacePreview.files_changed, 'file')}
             </div>
-            {#each shownPreviews as p (p.path)}
+            {#each shownPreviewItems as item (item.preview.path)}
+              {@const p = item.preview}
               <div class="se-preview-item" dir="ltr">
                 <div class="se-preview-top">
                   <button
                     type="button"
                     class="se-preview-file-btn"
-                    title="Open {ide.relativePath(ide.resolvePath(p.path))}"
+                    title="Open {item.relPath}"
                     onclick={() => {
                       const target = ide.resolvePath(p.path);
                       close();
@@ -589,17 +585,17 @@
                     }}
                   >
                     <Icon name="file" size={12} />
-                    <span class="se-preview-file">{ide.relativePath(ide.resolvePath(p.path))} ({plural(p.count, 'match', 'matches')})</span>
+                    <span class="se-preview-file">{item.relPath} ({plural(p.count, 'match', 'matches')})</span>
                   </button>
                   <button type="button" class="btn small ghost" disabled={ide.replaceLoading} onclick={() => void replaceSingleFile(p.path)}>Replace file</button>
                 </div>
                 <div class="se-diff-before">
-                  - {#each highlightMatchSegmentsWithRegex(p.sample_before, highlightRe) as seg, si (si)}
+                  - {#each item.beforeSegs as seg, si (si)}
                     {#if seg.hit}<mark class="se-diff-hl-del">{seg.text}</mark>{:else}{seg.text}{/if}
                   {/each}
                 </div>
                 <div class="se-diff-after">
-                  + {#each highlightMatchSegmentsWithRegex(p.sample_after, replaceHighlightRe) as seg, si (si)}
+                  + {#each item.afterSegs as seg, si (si)}
                     {#if seg.hit}<mark class="se-diff-hl-add">{seg.text}</mark>{:else}{seg.text}{/if}
                   {/each}
                 </div>
@@ -678,11 +674,11 @@
                   <span class="se-sub">{focusedFilePath ? ide.relativePath(focusedFilePath) : ''}</span>
                 </span>
               {:else}
-                {@const mainText = row.item.kind === 'file' ? ideBasename(row.item.path) : row.item.preview}
+                {@const segs = visibleRowHighlightSegments[idx] ?? []}
                 <Icon name={row.item.kind === 'file' ? 'file' : row.item.kind === 'symbol' ? 'function' : 'search'} size={13} />
                 <span class="se-hit-body" dir="ltr">
                   <span class="se-main mono">
-                    {#each highlightMatchSegmentsWithRegex(mainText, highlightRe) as seg, si (si)}
+                    {#each segs as seg, si (si)}
                       {#if seg.hit}<mark class="se-hl">{seg.text}</mark>{:else}{seg.text}{/if}
                     {/each}
                   </span>

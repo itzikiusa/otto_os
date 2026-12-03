@@ -524,31 +524,53 @@ pub fn time_buckets(run: &WorkflowRun, end: DateTime<Utc>) -> TimeBuckets {
         }
     }
     let start_ms = run.started_at.timestamp_millis();
+    if start_ms >= end_ms {
+        return TimeBuckets::default();
+    }
     let first_step = spans.iter().map(|s| s.0).min().unwrap_or(end_ms);
-    let mut cuts: Vec<i64> = spans
-        .iter()
-        .flat_map(|s| [s.0, s.1])
-        .chain([start_ms, end_ms])
-        .collect();
-    cuts.retain(|c| (start_ms..=end_ms).contains(c));
-    cuts.sort_unstable();
-    cuts.dedup();
+    // O(S log S) sweep-line: events carry (timestamp, +rank to enter / -rank to exit / 0 marker).
+    let mut events: Vec<(i64, i8)> = Vec::with_capacity(spans.len() * 2 + 3);
+    events.push((start_ms, 0));
+    events.push((end_ms, 0));
+    if first_step > start_ms && first_step < end_ms {
+        events.push((first_step, 0));
+    }
+    for (from, to, rank) in spans {
+        let a = from.max(start_ms);
+        let b = to.min(end_ms);
+        if a < b {
+            events.push((a, rank as i8));
+            events.push((b, -(rank as i8)));
+        }
+    }
+    events.sort_unstable_by_key(|e| e.0);
+    let mut active = [0usize; 5];
     let mut t = TimeBuckets::default();
-    for w in cuts.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let rank = spans
-            .iter()
-            .filter(|s| s.0 <= a && b <= s.1)
-            .map(|s| s.2)
-            .max();
-        let rank = rank.unwrap_or(if a < first_step { 1 } else { 4 });
-        let bucket = match rank {
-            1 => &mut t.queued_ms,
-            2 => &mut t.with_you_ms,
-            3 => &mut t.waiting_ms,
-            _ => &mut t.working_ms,
-        };
-        *bucket += (b - a) as u64;
+    let mut prev = start_ms;
+    let mut i = 0usize;
+    while i < events.len() {
+        let cur = events[i].0;
+        if cur > prev {
+            let max_rank = (1..=4).rev().find(|&r| active[r] > 0);
+            let rank = max_rank.unwrap_or(if prev < first_step { 1 } else { 4 });
+            let dt = (cur - prev) as u64;
+            match rank {
+                1 => t.queued_ms += dt,
+                2 => t.with_you_ms += dt,
+                3 => t.waiting_ms += dt,
+                _ => t.working_ms += dt,
+            }
+            prev = cur;
+        }
+        while i < events.len() && events[i].0 == cur {
+            let delta = events[i].1;
+            if delta > 0 {
+                active[delta as usize] += 1;
+            } else if delta < 0 {
+                active[(-delta) as usize] -= 1;
+            }
+            i += 1;
+        }
     }
     t
 }

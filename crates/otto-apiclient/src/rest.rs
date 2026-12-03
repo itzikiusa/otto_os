@@ -198,6 +198,64 @@ const IGNORED_VALUE_FLAGS: &[&str] = &[
     "--proxy-key",
 ];
 
+/// Short boolean flags recognized inside bundled short flag tokens (e.g. `-kL`, `-sX`).
+fn is_short_value_char(c: char) -> bool {
+    matches!(
+        c,
+        'X' | 'H'
+            | 'd'
+            | 'u'
+            | 'F'
+            | 'A'
+            | 'e'
+            | 'b'
+            | 'c'
+            | 'o'
+            | 'm'
+            | 'x'
+            | 'w'
+            | 'T'
+            | 'E'
+            | 'r'
+            | 'K'
+            | 'U'
+            | 'y'
+            | 'Y'
+            | 'D'
+            | 'Q'
+            | 'z'
+            | 'P'
+    )
+}
+
+/// Expand bundled short flags such as `-sX`, `-kL`, `-sSLXPOST`, `-km 5` into
+/// individual flag tokens (keeping attached values on value flags, e.g.
+/// `-sXPOST` → `["-s", "-XPOST"]`, `-sX` → `["-s", "-X"]`).
+fn expand_bundled_short(token: &str) -> Option<Vec<String>> {
+    if token.starts_with("--") || !token.starts_with('-') || token.len() <= 2 {
+        return None;
+    }
+    let body = &token[1..];
+    // If the very first char is already a value flag (`-XPOST`), leave it to
+    // `split_attached_short`.
+    let mut chars = body.char_indices();
+    let (_, first) = chars.next()?;
+    if is_short_value_char(first) {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.push(format!("-{first}"));
+    for (idx, ch) in chars {
+        if is_short_value_char(ch) {
+            // Remainder of token (starting at `ch`) is this value flag + optional inline value.
+            out.push(format!("-{}", &body[idx..]));
+            break;
+        }
+        out.push(format!("-{ch}"));
+    }
+    Some(out)
+}
+
 /// Split an attached short flag (`-XPOST` → `("-X", "POST")`). `None` for
 /// anything else — long flags, bundled booleans (`-sSL`), bare `-X`.
 fn split_attached_short(token: &str) -> Option<(&str, &str)> {
@@ -266,7 +324,15 @@ fn form_field(arg: &str, literal: bool) -> Option<Value> {
 /// continuations and `$'...'`; ignores unknown flags. Returns an `Invalid`
 /// error only when no URL can be found.
 pub fn parse_curl(input: &str) -> Result<ParsedCurl> {
-    let tokens = tokenize(input.trim());
+    let raw_tokens = tokenize(input.trim());
+    let mut tokens = Vec::with_capacity(raw_tokens.len());
+    for tok in raw_tokens {
+        if let Some(expanded) = expand_bundled_short(&tok) {
+            tokens.extend(expanded);
+        } else {
+            tokens.push(tok);
+        }
+    }
     let mut iter = tokens.iter().peekable();
 
     let mut method: Option<String> = None;
@@ -405,6 +471,13 @@ pub fn parse_curl(input: &str) -> Result<ParsedCurl> {
             "-I" | "--head" => head = true,
             "-G" | "--get" => {
                 get_with_data = true;
+            }
+            "-k" | "--insecure" | "-L" | "--location" => {
+                // Explicitly recognized boolean curl flags (request settings live on the draft).
+            }
+            "-m" | "--max-time" => {
+                // Consume the timeout argument so it is never mistaken for the URL.
+                let _ = take_val(inline_val);
             }
             "--url" => {
                 if let Some(v) = take_val(inline_val) {
@@ -950,6 +1023,31 @@ pub fn eval_assertion(
     )
 }
 
+/// Maximum character length kept in [`AssertionResult::actual`] so large
+/// response bodies (up to 512 KB) are never cloned verbatim into assertion rows.
+const MAX_ACTUAL_CHARS: usize = 256;
+
+/// Bound `AssertionResult.actual` to [`MAX_ACTUAL_CHARS`] characters when it
+/// holds a large string (such as a `body_text` assertion).
+fn bound_actual(v: Value) -> Value {
+    match v {
+        Value::String(s) => {
+            if s.len() <= MAX_ACTUAL_CHARS {
+                Value::String(s)
+            } else {
+                let mut chars = s.chars();
+                let prefix: String = chars.by_ref().take(MAX_ACTUAL_CHARS).collect();
+                if chars.next().is_some() {
+                    Value::String(format!("{prefix}…"))
+                } else {
+                    Value::String(s)
+                }
+            }
+        }
+        other => other,
+    }
+}
+
 /// Evaluate one assertion against an executed step's outcome.
 ///
 /// `assertion` is a `{ "kind", "op", "value", "path"? }` object:
@@ -972,6 +1070,50 @@ pub fn eval_assertion_with(assertion: &Value, o: &StepOutcome<'_>) -> AssertionR
     let op = assertion.get("op").and_then(Value::as_str).unwrap_or("eq");
     let expected = assertion.get("value").cloned().unwrap_or(Value::Null);
     let path = assertion.get("path").and_then(Value::as_str).unwrap_or("");
+
+    let phrase = op_phrase(op);
+    let takes_value = !matches!(op, "exists" | "not_exists");
+
+    // Fast path for `body_text`: evaluate directly against `o.body_text` (&str)
+    // without cloning up to 512 KB into a `Value::String`, and store only a
+    // 256-char preview in `AssertionResult.actual`.
+    if kind == "body_text" {
+        let head = if takes_value {
+            format!("Body {phrase} {}", value_label(&expected))
+        } else {
+            format!("Body {phrase}")
+        };
+        let (passed, note) = match op {
+            "exists" => (true, None),
+            "not_exists" => (false, None),
+            "matches" => match regex_matches_str(o.body_text, &expected) {
+                Ok(m) => (m, None),
+                Err(e) => (false, Some(e)),
+            },
+            "contains" => (o.body_text.contains(&coerce_str(&expected)), None),
+            "eq" => (loose_eq_str(o.body_text, &expected), None),
+            "ne" => (!loose_eq_str(o.body_text, &expected), None),
+            _ => {
+                let actual_preview = bound_actual(Value::String(o.body_text.to_string()));
+                (compare(&actual_preview, op, &expected), None)
+            }
+        };
+        let actual = bound_actual(Value::String(
+            o.body_text
+                .chars()
+                .take(MAX_ACTUAL_CHARS + 1)
+                .collect::<String>(),
+        ));
+        let desc = match note {
+            Some(e) => format!("{head}: {e}"),
+            None => format!("{head}: got {}", actual_label(&actual)),
+        };
+        return AssertionResult {
+            desc,
+            passed,
+            actual,
+        };
+    }
 
     // (subject label, actual value or None when missing, what "missing" means)
     let (subject, actual, missing): (String, Option<Value>, &str) = match kind {
@@ -999,11 +1141,6 @@ pub fn eval_assertion_with(assertion: &Value, o: &StepOutcome<'_>) -> AssertionR
             header_value(o.headers, path).map(Value::String),
             "header missing",
         ),
-        "body_text" => (
-            "Body".into(),
-            Some(Value::String(o.body_text.to_string())),
-            "no body",
-        ),
         other => {
             return AssertionResult {
                 desc: format!("unknown assertion kind '{other}'"),
@@ -1013,8 +1150,6 @@ pub fn eval_assertion_with(assertion: &Value, o: &StepOutcome<'_>) -> AssertionR
         }
     };
 
-    let phrase = op_phrase(op);
-    let takes_value = !matches!(op, "exists" | "not_exists");
     let head = if takes_value {
         format!("{subject} {phrase} {}", value_label(&expected))
     } else {
@@ -1043,7 +1178,7 @@ pub fn eval_assertion_with(assertion: &Value, o: &StepOutcome<'_>) -> AssertionR
     AssertionResult {
         desc,
         passed,
-        actual,
+        actual: bound_actual(actual),
     }
 }
 
@@ -1088,26 +1223,69 @@ pub fn header_value(headers: &Value, name: &str) -> Option<String> {
     }
 }
 
-/// `matches`: `expected` is a regex tested against the stringified actual.
+/// Bounded LRU cache of compiled assertion regexes so repeated automation
+/// iterations do not recompile the same pattern on every step.
+fn cached_regex(pattern: &str) -> std::result::Result<regex::Regex, String> {
+    const CACHE_CAP: usize = 64;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(String, regex::Regex)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    {
+        let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = entries.iter().position(|(p, _)| p == pattern) {
+            let entry = entries.remove(pos);
+            let re = entry.1.clone();
+            entries.push(entry);
+            return Ok(re);
+        }
+    }
+    let re = regex::RegexBuilder::new(pattern)
+        .size_limit(MAX_REGEX_COMPILED)
+        .build()
+        .map_err(|_| "invalid regular expression".to_string())?;
+    let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if !entries.iter().any(|(p, _)| p == pattern) {
+        if entries.len() >= CACHE_CAP {
+            entries.remove(0);
+        }
+        entries.push((pattern.to_string(), re.clone()));
+    }
+    Ok(re)
+}
+
+/// `matches`: `expected` is a regex tested against `hay`.
 /// Pattern length and compiled size are capped; the haystack is cut at
 /// [`MAX_MATCH_HAYSTACK`] (on a char boundary).
-fn regex_matches(actual: &Value, expected: &Value) -> std::result::Result<bool, String> {
+fn regex_matches_str(hay: &str, expected: &Value) -> std::result::Result<bool, String> {
     let pattern = coerce_str(expected);
     if pattern.len() > MAX_REGEX_PATTERN {
         return Err(format!(
             "pattern is longer than {MAX_REGEX_PATTERN} characters"
         ));
     }
-    let re = regex::RegexBuilder::new(&pattern)
-        .size_limit(MAX_REGEX_COMPILED)
-        .build()
-        .map_err(|_| "invalid regular expression".to_string())?;
-    let hay = coerce_str(actual);
+    let re = cached_regex(&pattern)?;
     let mut cut = hay.len().min(MAX_MATCH_HAYSTACK);
     while !hay.is_char_boundary(cut) {
         cut -= 1;
     }
     Ok(re.is_match(&hay[..cut]))
+}
+
+fn regex_matches(actual: &Value, expected: &Value) -> std::result::Result<bool, String> {
+    let hay = coerce_str(actual);
+    regex_matches_str(&hay, expected)
+}
+
+fn loose_eq_str(a: &str, b: &Value) -> bool {
+    if let Value::String(bs) = b {
+        if a == bs {
+            return true;
+        }
+    }
+    if let (Ok(x), Some(y)) = (a.trim().parse::<f64>(), as_number(b)) {
+        return (x - y).abs() < f64::EPSILON;
+    }
+    a == coerce_str(b)
 }
 
 /// A compact label for an actual value in a report line — long values (a

@@ -30,21 +30,35 @@
     wsId: string;
     servers: McpServerDetail[];
     selectedServerId: string | null;
+    /** Bumped by parent after a server-level Discover so an open ToolsTab refreshes (Codex UX #126). */
+    revision?: number;
     onSelect: (id: string) => void;
     embedded?: boolean;
     /** After a re-discovery, so the parent's per-server tool count isn't stale. */
     ondiscovered?: () => void;
   }
-  let { wsId, servers, selectedServerId, onSelect, embedded = false, ondiscovered }: Props = $props();
+  let { wsId, servers, selectedServerId, revision = 0, onSelect, embedded = false, ondiscovered }: Props = $props();
   const NO_CONFIGURE = 'You need configure access to this server';
 
   // Settings stay with a shared server's home workspace (serverScope.ts).
   const can = (operation:string, child?:string) => !!selectedServerId && (operation !== 'configure' || (!!server && homeMember(server, wsId, auth.isRoot, ws.workspaces))) && resourceAccess.can('mcp_server',selectedServerId,operation,'mcp',operation==='invoke'?'edit':'admin',child);
   let tools = $state<McpToolView[]>([]);
+  let toolQuery = $state('');
   let loading = $state(false);
   /** Failed load — inline with Retry, never the empty state. */
   let loadError = $state<string | null>(null);
   let busyTool = $state<Record<string, boolean>>({});
+  const filteredTools = $derived.by(() => {
+    const q = toolQuery.trim().toLowerCase();
+    if (!q) return tools;
+    return tools.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        (t.title?.toLowerCase().includes(q) ?? false) ||
+        (t.description?.toLowerCase().includes(q) ?? false) ||
+        t.risk_label.toLowerCase().includes(q),
+    );
+  });
   $effect(() => {
     const serverId = selectedServerId;
     if (!serverId) return;
@@ -78,6 +92,7 @@
 
   $effect(() => {
     void selectedServerId;
+    void revision;
     void loadTools();
   });
 
@@ -223,6 +238,16 @@
     {/if}
     {#if server}
       <McpPill kind="injection" value={server.injection_risk} />
+      {#if tools.length > 0}
+        <input
+          type="search"
+          dir="auto"
+          class="tool-search"
+          bind:value={toolQuery}
+          placeholder="Filter tools…"
+          aria-label="Filter tools"
+        />
+      {/if}
       <span class="grow"></span>
       <button class="btn small" onclick={() => void discover()} disabled={loading || !can('configure')} title={can('configure') ? undefined : NO_CONFIGURE}>
         {loading ? 'Discovering…' : 'Discover'}
@@ -245,6 +270,9 @@
       {/snippet}
     </LoadState>
   {:else}
+    {#if filteredTools.length === 0}
+      <p class="muted pad">No tools match “{toolQuery}”.</p>
+    {:else}
     <div class="grid">
       <div class="thead">
         <span>Tool</span>
@@ -254,7 +282,7 @@
         <span>Approval</span>
         <span>Override risk</span>
       </div>
-      {#each tools as t (t.id)}
+      {#each filteredTools as t (t.id)}
         <div class="trow">
           <div class="tname">
             <span class="nm">{t.title || t.name}</span>
@@ -313,6 +341,7 @@
         </div>
       {/each}
     </div>
+    {/if}
 
     {#if embedded}
       <button
@@ -406,6 +435,18 @@
   }
   .grow {
     flex: 1;
+  }
+  .tool-search {
+    width: 180px;
+    max-width: 100%;
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-s);
   }
   .picker {
     display: flex;

@@ -13,6 +13,7 @@
   import { registry } from '../../lib/commands.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { toasts } from '../../lib/toast.svelte';
+  import { confirmer } from '../../lib/confirm.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { skillsEvalApi } from '../../lib/api/skillsEval';
   import type { SkillEval, SkillEvalSummary, StartSkillEvalReq } from '../../lib/api/types';
@@ -97,9 +98,23 @@
     router.go(t === 'runs' ? 'skills-eval/evaluator' : `skills-eval/evaluator/${t}`);
   }
 
+  let formDirty = $state(false);
+  async function confirmLeaveForm(): Promise<boolean> {
+    if (mode !== 'form' || !formDirty) return true;
+    const ok = await confirmer.ask('You have an unsaved evaluation draft. Leaving the form discards it.', {
+      title: 'Discard evaluation draft?',
+      confirmLabel: 'Discard',
+      cancelLabel: 'Keep editing',
+      danger: true,
+    });
+    if (ok) formDirty = false;
+    return ok;
+  }
+
   // Open a run from another tab (golden task run, matrix cell): switch to Runs,
   // reload, and select it.
   async function openRunById(id: string): Promise<void> {
+    if (!(await confirmLeaveForm())) return;
     setTab('runs');
     const wsId = ws.currentId;
     if (wsId) await loadList(wsId);
@@ -190,14 +205,15 @@
     router.replace('skills-eval/evaluator');
   });
 
-  function toggleCompare(): void {
+  async function toggleCompare(): Promise<void> {
+    if (!compareMode && !(await confirmLeaveForm())) return;
     compareMode = !compareMode;
     if (!compareMode) compareSel = new Set();
     else if (compareSel.size < 2) phoneOpen = false;
   }
   // The runs pane's ⋯ (after Hide Evaluations ⌘B).
   function paneMenu(): MenuItem[] {
-    return [{ label: compareTitle, icon: 'columns', disabled: runs.length < 2, action: toggleCompare }];
+    return [{ label: compareTitle, icon: 'columns', disabled: runs.length < 2, action: () => void toggleCompare() }];
   }
 
   function toggleCompareSel(id: string): void {
@@ -253,6 +269,7 @@
     if (wsId === loadedWs) return;
     const cached = untrack(() => skillsLabState.evalFor(wsId));
     loadedWs = wsId;
+    formDirty = false;
     compareErrors = {};
     compareLoading = {};
     phoneOpen = true;
@@ -316,7 +333,8 @@
     phoneOpen = true;
   }
 
-  function selectRun(id: string): void {
+  async function selectRun(id: string): Promise<void> {
+    if (!(await confirmLeaveForm())) return;
     formSkill = null;
     selectedId = id;
     mode = 'detail';
@@ -329,6 +347,7 @@
     const created = await skillsLabState.startEval(wsId, req);
     if (!created || ws.currentId !== wsId) return;
     runs = [toSummary(created), ...runs.filter((r) => r.id !== created.id)];
+    formDirty = false;
     formSkill = null;
     selectedId = created.id;
     mode = 'detail';
@@ -482,7 +501,9 @@
         {/if}
       {/if}
     {:else if mode === 'form'}
-      <StartEvalForm {starting} onstart={start} initialSkill={formSkill} />
+      {#key ws.currentId}
+        <StartEvalForm {starting} onstart={start} initialSkill={formSkill} ondirty={(d) => (formDirty = d)} />
+      {/key}
     {:else if selectedId}
       {#key selectedId}
         <RunDetail evalId={selectedId} onupdate={onRunUpdate} ondeleted={onRunDeleted} />

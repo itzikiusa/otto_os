@@ -60,15 +60,56 @@
 
   // Output chunks → lines. Sequence numbers come from the daemon (`seq`), else
   // from a client counter that follows the window as the daemon trims it.
+  // Memoize by output signature so stepping/variable inspection when stdout is
+  // unchanged skips `stitchOutput` and avoids re-allocating console lines.
   const seqTracker = new OutputSeqTracker();
-  const outSeqs = $derived(seqTracker.next(dbg?.id ?? '', dbg?.output ?? []));
-  const consoleLines = $derived<readonly ConsoleLineInput[]>(
-    stitchOutput(dbg?.output ?? [], outSeqs).map((l) => ({ text: l.text, isError: l.isError, seq: l.seq, endSeq: l.endSeq, key: l.key })),
-  );
-  const lastSeq = $derived(outSeqs.length > 0 ? outSeqs[outSeqs.length - 1] : 0);
-  const replEntries = $derived(
-    ide.replEntries.map((e) => (typeof e.afterSeq === 'number' || replAt[e.id] === undefined ? e : { ...e, afterSeq: replAt[e.id] })),
-  );
+  let dbgConsoleMemo = {
+    id: '',
+    len: 0,
+    firstSeq: undefined as number | undefined,
+    lastSeqVal: undefined as number | undefined,
+    lastText: undefined as string | undefined,
+    lastSeq: 0,
+    lines: [] as readonly ConsoleLineInput[],
+  };
+  const dbgConsoleState = $derived.by(() => {
+    const id = dbg?.id ?? '';
+    const out = dbg?.output ?? [];
+    const len = out.length;
+    const firstSeq = len > 0 ? out[0]?.seq : undefined;
+    const lastEntry = len > 0 ? out[len - 1] : undefined;
+    const lastSeqVal = lastEntry?.seq;
+    const lastText = lastEntry?.text;
+    if (
+      dbgConsoleMemo.id === id &&
+      dbgConsoleMemo.len === len &&
+      dbgConsoleMemo.firstSeq === firstSeq &&
+      dbgConsoleMemo.lastSeqVal === lastSeqVal &&
+      dbgConsoleMemo.lastText === lastText
+    ) {
+      return dbgConsoleMemo;
+    }
+    const seqs = seqTracker.next(id, out);
+    const stitched: readonly ConsoleLineInput[] = stitchOutput(out, seqs);
+    const lastSeq = seqs.length > 0 ? seqs[seqs.length - 1] : 0;
+    dbgConsoleMemo = { id, len, firstSeq, lastSeqVal, lastText, lastSeq, lines: stitched };
+    return dbgConsoleMemo;
+  });
+  const consoleLines = $derived<readonly ConsoleLineInput[]>(dbgConsoleState.lines);
+  const lastSeq = $derived(dbgConsoleState.lastSeq);
+  const replEntries = $derived.by(() => {
+    const src = ide.replEntries;
+    if (src.length === 0) return src;
+    let needsMap = false;
+    for (let i = 0; i < src.length; i++) {
+      if (typeof src[i].afterSeq !== 'number' && replAt[src[i].id] !== undefined) {
+        needsMap = true;
+        break;
+      }
+    }
+    if (!needsMap) return src;
+    return src.map((e) => (typeof e.afterSeq === 'number' || replAt[e.id] === undefined ? e : { ...e, afterSeq: replAt[e.id] }));
+  });
   const consoleCount = $derived(consoleLines.length + ide.replEntries.length);
   const latestRepl = $derived(
     ide.replEntries.length > 0 ? ide.replEntries[ide.replEntries.length - 1] : null,

@@ -171,9 +171,14 @@
   document.addEventListener('mouseover', onMouseOver, true);
   document.addEventListener('click', onClick, true);
 
+  // Batched read-then-write geometry (Codex #128): read every target rect
+  // before mutating any overlay box style so scroll/resize and poll ticks
+  // never interleave DOM reads & writes (forced synchronous layout).
   function applyHighlights(marks) {
     var seen = {};
     var now = Date.now();
+    var reads = [];
+    var toRemove = [];
     for (var i = 0; i < marks.length; i++) {
       var selector = marks[i].selector;
       seen[selector] = true;
@@ -185,15 +190,10 @@
         el = null; // an invalid/stale selector is skipped, not thrown
       }
       if (!el) {
-        if (markBoxes[selector]) {
-          markBoxes[selector].remove();
-          delete markBoxes[selector];
-        }
+        if (markBoxes[selector]) toRemove.push(selector);
         continue;
       }
-      var rect = el.getBoundingClientRect();
-      if (markBoxes[selector]) positionBox(markBoxes[selector], rect);
-      else markBoxes[selector] = makeBox(rect, '__otto_mark__');
+      reads.push({ sel: selector, rect: el.getBoundingClientRect() });
     }
     for (var sel in markBoxes) {
       if (seen[sel]) continue;
@@ -201,17 +201,37 @@
         var pel = null;
         try { pel = document.querySelector(sel); } catch (err) { pel = null; }
         if (pel) {
-          positionBox(markBoxes[sel], pel.getBoundingClientRect());
+          reads.push({ sel: sel, rect: pel.getBoundingClientRect() });
           continue;
         }
       }
       delete pendingMarks[sel];
-      markBoxes[sel].remove();
-      delete markBoxes[sel];
+      toRemove.push(sel);
+    }
+    // Single write pass after all getBoundingClientRect() reads completed.
+    for (var r = 0; r < toRemove.length; r++) {
+      var remSel = toRemove[r];
+      if (markBoxes[remSel]) {
+        markBoxes[remSel].remove();
+        delete markBoxes[remSel];
+      }
+    }
+    for (var w = 0; w < reads.length; w++) {
+      var item = reads[w];
+      if (markBoxes[item.sel]) {
+        markBoxes[item.sel].style.display = '';
+        positionBox(markBoxes[item.sel], item.rect);
+      } else {
+        markBoxes[item.sel] = makeBox(item.rect, '__otto_mark__');
+      }
     }
   }
 
+  var repositionRaf = 0;
   function repositionAll() {
+    repositionRaf = 0;
+    var updates = [];
+    var hides = [];
     for (var sel in markBoxes) {
       var el;
       try {
@@ -220,15 +240,29 @@
         el = null;
       }
       if (el) {
-        markBoxes[sel].style.display = '';
-        positionBox(markBoxes[sel], el.getBoundingClientRect());
+        updates.push({ box: markBoxes[sel], rect: el.getBoundingClientRect() });
       } else {
-        markBoxes[sel].style.display = 'none';
+        hides.push(markBoxes[sel]);
       }
     }
+    for (var i = 0; i < hides.length; i++) {
+      hides[i].style.display = 'none';
+    }
+    for (var j = 0; j < updates.length; j++) {
+      updates[j].box.style.display = '';
+      positionBox(updates[j].box, updates[j].rect);
+    }
   }
-  window.addEventListener('scroll', repositionAll, true);
-  window.addEventListener('resize', repositionAll, true);
+  function scheduleReposition() {
+    if (repositionRaf) return;
+    if (typeof requestAnimationFrame === 'function') {
+      repositionRaf = requestAnimationFrame(repositionAll);
+    } else {
+      repositionAll();
+    }
+  }
+  window.addEventListener('scroll', scheduleReposition, true);
+  window.addEventListener('resize', scheduleReposition, true);
 
   window.__ottoOverlay = {
     setPicking: function (v) {

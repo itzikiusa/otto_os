@@ -21,6 +21,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
+  import { plural } from '../../lib/plural';
   import { lazyComponent, whenIdle } from '../../lib/lazy-component.svelte';
   import { popoutItems } from '../../lib/popoutMenu';
   import { rowMenu as longPress } from '../../lib/rowMenu';
@@ -65,6 +66,8 @@
   $effect(() => { agentsInboxState.query = query; });
   let selectMode = $state(false);
   let sel = $state<Set<string>>(new Set());
+  let bulkFailed = $state<{ action: 'archive' | 'delete'; ids: string[] } | null>(null);
+  let bulkBusy = $state(false);
   let shareId = $state<string | null>(null);
   let removedOpen = $state(false);
   let archivedError = $state<string | null>(null);
@@ -82,7 +85,6 @@
   onMount(() => {
     let gone = false;
     const cancel = whenIdle(() => {
-      meterReady = true;
       void startThreadFeeds().then(([m, n, i]) => {
         if (gone) return;
         rt = m.runtimeThreads;
@@ -94,6 +96,14 @@
       gone = true;
       cancel();
     };
+  });
+  // Mount the footer usage meter only after the initial session list settles so
+  // an empty workspace (which hides this pane) never fires a throwaway /usage/limits GET.
+  $effect(() => {
+    if (meterReady || !ws.listSettled || !rt) return;
+    return whenIdle(() => {
+      meterReady = true;
+    }, 300);
   });
 
   // Grouping and folded workspaces belong to the signed-in person, across
@@ -206,10 +216,11 @@
     (id) => wsName(id),
   ));
   // Short-circuit historyRows while History fold is closed so long archived lists cost zero per delta.
-  const historyRows = $derived.by(() => {
+  const allHistoryRows = $derived.by(() => {
     if (!agentsInboxState.historyOpen) return [] as Session[];
-    return [...ws.archivedAgentSessions, ...(rt ? rt.rows(true).filter((s) => isForeground(s) && scope(s)) : [])].filter(matches);
+    return [...ws.archivedAgentSessions, ...(rt ? rt.rows(true).filter((s) => isForeground(s) && scope(s)) : [])];
   });
+  const historyRows = $derived(allHistoryRows.filter(matches));
   const telegram = $derived(ws.telegramSessions.filter(matches));
   const slack = $derived(ws.slackSessions.filter(matches));
 
@@ -241,7 +252,7 @@
   }
   function setSelectMode(on: boolean): void {
     selectMode = on;
-    if (!on) sel = new Set();
+    if (!on) { sel = new Set(); bulkFailed = null; }
   }
   function askClose(ids: string[], permanent: boolean): Promise<boolean> {
     const titles = ids.map((id) => selectable.find((s) => s.id === id)?.title ?? id);
@@ -249,21 +260,33 @@
     const { message, ...opts } = closeConfirm({ titles, working, permanent });
     return confirmer.ask(message, opts);
   }
-  async function archiveSelected(): Promise<void> {
-    const ids = liveSel;
-    if (ids.length === 0) return;
-    if (ids.some((id) => ws.isAgentMidTurn(id)) && !(await askClose(ids, false))) return;
-    await ws.archiveSessions(ids);
-    checkOpenTabs(true);
-    setSelectMode(false);
+  async function runBulkAction(action: 'archive' | 'delete', ids: string[], skipConfirm: boolean): Promise<void> {
+    if (ids.length === 0 || bulkBusy) return;
+    if (!skipConfirm) {
+      const needAsk = action === 'delete' || ids.some((id) => ws.isAgentMidTurn(id));
+      if (needAsk && !(await askClose(ids, action === 'delete'))) return;
+    }
+    bulkBusy = true;
+    try {
+      const failures = action === 'archive' ? await ws.archiveSessions(ids) : await ws.killSessions(ids);
+      checkOpenTabs(true);
+      if (failures > 0) {
+        const failedIds = ids.filter((id) =>
+          action === 'archive'
+            ? !ws.archivedAgentSessions.some((a) => a.id === id)
+            : Boolean(ws.getAnySession(id)) || ws.archivedAgentSessions.some((a) => a.id === id),
+        );
+        const kept = failedIds.length > 0 ? failedIds : ids;
+        selectMode = true; sel = new Set(kept); bulkFailed = { action, ids: kept };
+        return;
+      }
+      bulkFailed = null;
+      setSelectMode(false);
+    } finally { bulkBusy = false; }
   }
-  async function deleteSelected(): Promise<void> {
-    const ids = selIds;
-    if (ids.length === 0 || !(await askClose(ids, true))) return;
-    await ws.killSessions(ids);
-    checkOpenTabs(true);
-    setSelectMode(false);
-  }
+  const archiveSelected = (): Promise<void> => runBulkAction('archive', liveSel, false);
+  const deleteSelected = (): Promise<void> => runBulkAction('delete', selIds, false);
+  const retryBulkFailed = (): void => { if (bulkFailed) void runBulkAction(bulkFailed.action, bulkFailed.ids, true); };
   function tileSelected(): void {
     if (tileSel.length === 0) return;
     ws.tileSessions(tileSel);
@@ -564,6 +587,11 @@
   {/snippet}
 
   <div class="ai-lists" class:grouped bind:this={listsEl} onkeydown={onListKeydown} role="presentation">
+    {#if bulkFailed && selectMode}
+      <div data-testid="agents-bulk-retry-bar">
+        <LoadState variant="compact" what="selected sessions" loading={bulkBusy} error={`Couldn’t ${bulkFailed.action} ${plural(bulkFailed.ids.length, 'session')}.`} empty onretry={retryBulkFailed} />
+      </div>
+    {/if}
     {#if isFiltering()}
       <div class="ai-filter-note">
         <span>{ws.needsYouFilter ? 'Only what needs you' : 'Filtered'}{query.trim() ? ` · “${query.trim()}”` : ''}</span>
@@ -636,8 +664,18 @@
             {:else if ws.archivedLoading}
               <Skeleton rows={2} height={48} label="archived sessions" />
             {:else if ws.archivedLoaded && historyRows.length === 0}
-              <p class="ai-empty">Sessions you archive appear here.</p>
-            {:else if ws.archivedHasMore}
+              <p class="ai-empty">
+                {#if isFiltering()}
+                  No matches in {plural(allHistoryRows.length, 'loaded archived session')}.{ws.archivedHasMore ? ' Load more to search older history.' : ''}
+                {:else}
+                  Sessions you archive appear here.
+                {/if}
+              </p>
+            {/if}
+            {#if !archivedError && !ws.archivedLoading && ws.archivedHasMore}
+              {#if isFiltering() && historyRows.length > 0}
+                <p class="ai-history-scope">Searched {plural(allHistoryRows.length, 'loaded archived session')}</p>
+              {/if}
               <button type="button" class="btn small ghost ai-more" data-testid="archived-load-more" onclick={() => void loadArchived(true)}>Load more</button>
             {/if}
           </div>
@@ -712,58 +750,17 @@
     flex-direction: column;
     gap: var(--sp-4);
   }
-  .ai-filter-note {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    padding: 4px 8px;
-    border-radius: var(--radius-s);
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    font-size: var(--fs-xs);
-  }
-  .ai-ws-group {
-    position: relative;
-  }
-  .ai-ws-new {
-    position: absolute;
-    inset-block-start: 2px;
-    inset-inline-end: 24px;
-    z-index: var(--z-sticky);
-    width: 22px;
-    height: 22px;
-  }
-  .ai-list {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
-  .ai-empty {
-    margin: 0;
-    padding: 20px 8px;
-    text-align: center;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 6px;
-  }
-  .ai-empty p {
-    margin: 0;
-  }
-  .ai-more {
-    margin: 6px 8px;
-  }
+  .ai-filter-note { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; border-radius: var(--radius-s); background: var(--accent-soft); color: var(--accent-text); font-size: var(--fs-xs); }
+  .ai-history-scope { margin: 4px 8px 0; font-size: var(--fs-xs); color: var(--text-dim); }
+  .ai-ws-group { position: relative; }
+  .ai-ws-new { position: absolute; inset-block-start: 2px; inset-inline-end: 24px; z-index: var(--z-sticky); width: 22px; height: 22px; }
+  .ai-list { display: flex; flex-direction: column; gap: 1px; }
+  .ai-empty { margin: 0; padding: 20px 8px; text-align: center; font-size: var(--fs-s); color: var(--text-dim); display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .ai-empty p { margin: 0; }
+  .ai-more { margin: 6px 8px; }
   /* Touch: finger-sized Select / Show-sort / Clear (44 px, design review H8). */
   @media (pointer: coarse) {
-    .ai-tool {
-      inline-size: 44px;
-      block-size: 44px;
-    }
-    .ai-ws {
-      min-block-size: 44px;
-    }
+    .ai-tool { inline-size: 44px; block-size: 44px; }
+    .ai-ws { min-block-size: 44px; }
   }
 </style>

@@ -101,13 +101,59 @@
   // Live previews are full documents (style, layout, paint — at 1280 px — per
   // card). They render only while the card is on (or near) screen, and at
   // most LIVE_CAP at once across every view (r3-03-03: the Lobby once
-  // mounted up to 32). A card past the cap shows its placeholder until a slot
-  // frees.
+  // mounted up to 32). A card past the cap queues without reactive fan-out:
+  // releasing a slot wakes ONLY the next queued card (O(1) instead of O(N)).
   const LIVE_CAP = 12;
-  class LiveSlots {
-    used = $state(0);
+  let liveUsed = 0;
+  const slotWaiters = new Set<() => void>();
+
+  function claimLiveSlot(onGrant: () => void): boolean {
+    if (liveUsed < LIVE_CAP) {
+      liveUsed++;
+      return true;
+    }
+    slotWaiters.add(onGrant);
+    return false;
   }
-  const slots = new LiveSlots();
+
+  function releaseLiveSlot(had: boolean, onGrant: () => void): void {
+    slotWaiters.delete(onGrant);
+    if (!had) return;
+    liveUsed = Math.max(0, liveUsed - 1);
+    while (liveUsed < LIVE_CAP && slotWaiters.size > 0) {
+      const next = slotWaiters.values().next().value as () => void;
+      slotWaiters.delete(next);
+      liveUsed++;
+      next();
+    }
+  }
+
+  // One shared IntersectionObserver for every card on screen instead of one
+  // observer per ArtifactThumb instance (avoids 120+ observers per grid).
+  const ioListeners = new WeakMap<Element, (intersecting: boolean) => void>();
+  let sharedIO: IntersectionObserver | null = null;
+  function observeVisibility(el: Element, cb: (intersecting: boolean) => void): () => void {
+    if (typeof IntersectionObserver === 'undefined') {
+      cb(true);
+      return () => {};
+    }
+    if (!sharedIO) {
+      sharedIO = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            ioListeners.get(entry.target)?.(entry.isIntersecting);
+          }
+        },
+        { rootMargin: '200px' },
+      );
+    }
+    ioListeners.set(el, cb);
+    sharedIO.observe(el);
+    return () => {
+      ioListeners.delete(el);
+      sharedIO?.unobserve(el);
+    };
+  }
 </script>
 
 <script lang="ts">
@@ -151,35 +197,32 @@
   $effect(() => {
     const el = box;
     if (!el) return;
-    if (typeof IntersectionObserver === 'undefined') {
-      visible = true;
-      return;
-    }
-    const io = new IntersectionObserver(
-      (entries) => {
-        for (const e of entries) visible = e.isIntersecting;
-      },
-      { rootMargin: '200px' },
-    );
-    io.observe(el);
-    return () => io.disconnect();
+    return observeVisibility(el, (isIntersecting) => {
+      visible = isIntersecting;
+    });
   });
 
   // Take a slot while a live document should show; give it back otherwise
-  // (and on destroy). Re-runs when another card frees one.
+  // (and on destroy). Only the next queued waiter wakes when a slot frees.
   const wantsFrame = $derived(pic.kind === 'doc' && visible);
+  const grantSlot = (): void => {
+    hasSlot = true;
+  };
   $effect(() => {
-    const used = slots.used;
-    if (wantsFrame && !hasSlot && used < LIVE_CAP) {
-      slots.used = used + 1;
-      hasSlot = true;
-    } else if (!wantsFrame && hasSlot) {
-      slots.used = Math.max(0, used - 1);
-      hasSlot = false;
+    if (wantsFrame) {
+      if (!untrack(() => hasSlot) && claimLiveSlot(grantSlot)) {
+        hasSlot = true;
+      }
+    } else {
+      const had = untrack(() => hasSlot);
+      if (had) hasSlot = false;
+      releaseLiveSlot(had, grantSlot);
     }
   });
   $effect(() => () => {
-    if (untrack(() => hasSlot)) slots.used = Math.max(0, untrack(() => slots.used) - 1);
+    const had = untrack(() => hasSlot);
+    hasSlot = false;
+    releaseLiveSlot(had, grantSlot);
   });
 
   const version = $derived(versionId ?? artifact.head_version_id ?? 'none');

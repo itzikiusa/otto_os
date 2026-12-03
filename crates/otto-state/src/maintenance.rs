@@ -192,18 +192,30 @@ pub async fn stats(pool: &DbPool) -> Result<DbStats> {
 }
 
 /// Hourly maintenance. Every step is best-effort-safe: none rewrites the
-/// file or changes its mode.
+/// file or changes its mode. Defaults to a non-blocking `PASSIVE` WAL
+/// checkpoint so active readers/writers never stall; pass `idle = true` via
+/// [`hourly_for_idle`] when no session is live to attempt `TRUNCATE`.
 pub async fn hourly(pool: &DbPool) -> Result<MaintenanceReport> {
+    hourly_for_idle(pool, false).await
+}
+
+/// Hourly maintenance with activity-aware WAL checkpointing: uses non-blocking
+/// `PASSIVE` during active use (`idle == false`), and attempts `TRUNCATE`
+/// (with a bounded busy timeout + `PASSIVE` fallback) only when `idle == true`.
+pub async fn hourly_for_idle(pool: &DbPool, idle: bool) -> Result<MaintenanceReport> {
     let mut report = MaintenanceReport::default();
     sqlx::query("PRAGMA optimize")
         .execute(pool.writer())
         .await
         .map_err(dberr("pragma optimize"))?;
-    // TRUNCATE resets the WAL to zero bytes; it returns busy=1 when a reader
-    // still needs the log — then a PASSIVE checkpoint copies what it can.
-    // A short per-connection busy timeout: TRUNCATE waits for readers, and
-    // with the pool's 5 s it could park this writer connection that long.
-    {
+    if !idle {
+        let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+            .execute(pool.writer())
+            .await;
+    } else {
+        // TRUNCATE resets the WAL to zero bytes when idle; it returns busy=1 if
+        // a reader still pins the log — then a PASSIVE checkpoint copies what it
+        // can. A short per-connection busy timeout prevents parking the writer.
         let mut conn = pool.acquire().await.map_err(dberr("checkpoint: acquire"))?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA busy_timeout = {CHECKPOINT_BUSY_MS}"
@@ -330,8 +342,32 @@ const FAILED_SUFFIX: &str = ".compact-failed";
 /// Automatic offline compaction is skipped above this much live data (a
 /// multi-GB copy at boot is better left to an explicit request).
 pub const BOOT_OFFLINE_COMPACT_MAX_LIVE_BYTES: i64 = 4 * 1024 * 1024 * 1024;
+/// For large DBs (live data > [`BOOT_COMPACT_MAX_LIVE_BYTES`]), automatic boot
+/// compaction only triggers when fragmentation is extreme — at least this many
+/// free bytes AND this share of the file — so ordinary restarts never stall.
+const BOOT_OFFLINE_EXTREME_FREE_BYTES: i64 = 256 * 1024 * 1024;
+const BOOT_OFFLINE_EXTREME_FREE_PCT: i64 = 50;
 /// Conservative throughput for duration estimates (`VACUUM INTO` + checks).
 const OFFLINE_COMPACT_BYTES_PER_SEC: i64 = 150 * 1024 * 1024;
+
+/// Whether a DB qualifies for AUTOMATIC offline compaction at boot (without an
+/// explicit user request): small DBs (`live <= BOOT_COMPACT_MAX_LIVE_BYTES`)
+/// follow [`needs_compaction_over`]; large DBs require extreme fragmentation so
+/// ordinary restarts stay fast.
+fn auto_boot_offline_eligible(s: &DbStats, min_free_bytes: i64) -> bool {
+    if !needs_compaction_over(s, min_free_bytes) {
+        return false;
+    }
+    let live = s.size_bytes() - s.free_bytes();
+    if live > BOOT_OFFLINE_COMPACT_MAX_LIVE_BYTES {
+        return false;
+    }
+    if live <= BOOT_COMPACT_MAX_LIVE_BYTES {
+        return true;
+    }
+    s.free_bytes() >= BOOT_OFFLINE_EXTREME_FREE_BYTES
+        && s.freelist_count * 100 >= s.page_count * BOOT_OFFLINE_EXTREME_FREE_PCT
+}
 
 fn sibling(db: &Path, suffix: &str) -> PathBuf {
     let mut s = db.as_os_str().to_owned();
@@ -362,12 +398,11 @@ pub fn cancel_compaction_request(db: &Path) -> bool {
 }
 
 /// Whether an offline compaction will run at the next start: requested, or
-/// needed and not blocked by an earlier failed automatic attempt.
+/// eligible automatically and not blocked by an earlier failed attempt.
 pub fn compaction_scheduled(db: &Path, s: &DbStats) -> bool {
     sibling(db, REQUEST_SUFFIX).exists()
-        || (needs_compaction(s)
-            && !sibling(db, FAILED_SUFFIX).exists()
-            && s.size_bytes() - s.free_bytes() <= BOOT_OFFLINE_COMPACT_MAX_LIVE_BYTES)
+        || (!sibling(db, FAILED_SUFFIX).exists()
+            && auto_boot_offline_eligible(s, AUTO_COMPACT_MIN_FREE_BYTES))
 }
 
 /// Result of [`offline_compact_at_boot`].
@@ -459,41 +494,89 @@ async fn conn_stats(c: &mut sqlx::SqliteConnection) -> Result<DbStats> {
     })
 }
 
+/// Parse `page_size`, `page_count`, `freelist_count`, and `auto_vacuum`
+/// directly from SQLite's 100-byte database file header (fileformat.html §1.3)
+/// without opening a disposable SQLite connection.
+fn read_sqlite_header_stats(db: &Path) -> Option<DbStats> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(db).ok()?;
+    let mut hdr = [0_u8; 100];
+    file.read_exact(&mut hdr).ok()?;
+    if &hdr[0..16] != b"SQLite format 3\0" {
+        return None;
+    }
+    let page_size_raw = u16::from_be_bytes([hdr[16], hdr[17]]);
+    let page_size = if page_size_raw == 1 {
+        65_536_i64
+    } else {
+        i64::from(page_size_raw)
+    };
+    if page_size < 512 || (page_size & (page_size - 1)) != 0 {
+        return None;
+    }
+    let page_count = i64::from(u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]));
+    let freelist_count = i64::from(u32::from_be_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]));
+    let largest_root = u32::from_be_bytes([hdr[52], hdr[53], hdr[54], hdr[55]]);
+    let incremental = u32::from_be_bytes([hdr[64], hdr[65], hdr[66], hdr[67]]);
+    let auto_vacuum = if largest_root == 0 {
+        0
+    } else if incremental != 0 {
+        AUTO_VACUUM_INCREMENTAL
+    } else {
+        1
+    };
+    Some(DbStats {
+        page_size,
+        page_count,
+        freelist_count,
+        auto_vacuum,
+    })
+}
+
 /// Schema text + per-table row counts: what the copy must match.
 async fn fingerprint(c: &mut sqlx::SqliteConnection) -> Result<(String, Vec<(String, i64)>)> {
-    let schema: Vec<(String, String)> = sqlx::query_as(
-        "SELECT name, COALESCE(sql, '') FROM sqlite_schema \
-         WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
-    )
-    .fetch_all(&mut *c)
-    .await
-    .map_err(dberr("offline compact: schema"))?;
-    let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM sqlite_schema WHERE type = 'table' \
-         AND name NOT LIKE 'sqlite_%' ORDER BY name",
-    )
-    .fetch_all(&mut *c)
-    .await
-    .map_err(dberr("offline compact: tables"))?;
-    let mut counts = Vec::with_capacity(tables.len());
-    for t in tables {
-        // Virtual tables (FTS5) answer through their shadow tables, which are
-        // counted in their own right.
-        let virt = schema
-            .iter()
-            .any(|(n, sql)| n == &t && sql.to_ascii_uppercase().contains("VIRTUAL TABLE"));
-        if virt {
-            continue;
+    sqlx::query("BEGIN")
+        .execute(&mut *c)
+        .await
+        .map_err(dberr("offline compact: begin read tx"))?;
+    let res = async {
+        let schema: Vec<(String, String)> = sqlx::query_as(
+            "SELECT name, COALESCE(sql, '') FROM sqlite_schema \
+             WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+        )
+        .fetch_all(&mut *c)
+        .await
+        .map_err(dberr("offline compact: schema"))?;
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' \
+             AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .fetch_all(&mut *c)
+        .await
+        .map_err(dberr("offline compact: tables"))?;
+        let mut counts = Vec::with_capacity(tables.len());
+        for t in tables {
+            // Virtual tables (FTS5) answer through their shadow tables, which are
+            // counted in their own right.
+            let virt = schema
+                .iter()
+                .any(|(n, sql)| n == &t && sql.to_ascii_uppercase().contains("VIRTUAL TABLE"));
+            if virt {
+                continue;
+            }
+            let q = format!("SELECT count(*) FROM \"{}\"", t.replace('"', "\"\""));
+            counts.push((t, conn_i64(c, &q).await?));
         }
-        let q = format!("SELECT count(*) FROM \"{}\"", t.replace('"', "\"\""));
-        counts.push((t, conn_i64(c, &q).await?));
+        let text = schema
+            .into_iter()
+            .map(|(n, sql)| format!("{n}\u{1}{sql}"))
+            .collect::<Vec<_>>()
+            .join("\u{2}");
+        Ok((text, counts))
     }
-    let text = schema
-        .into_iter()
-        .map(|(n, sql)| format!("{n}\u{1}{sql}"))
-        .collect::<Vec<_>>()
-        .join("\u{2}");
-    Ok((text, counts))
+    .await;
+    let _ = sqlx::query("COMMIT").execute(&mut *c).await;
+    res
 }
 
 /// The boot-time offline compaction — call it BEFORE the pool opens. Never
@@ -523,6 +606,46 @@ async fn offline_compact_with(db: &Path, min_free_bytes: i64) -> OfflineOutcome 
         return OfflineOutcome::NotNeeded;
     }
     let requested = sibling(db, REQUEST_SUFFIX).exists();
+    if !requested {
+        if sibling(db, FAILED_SUFFIX).exists() {
+            return OfflineOutcome::NotNeeded;
+        }
+        // Avoid opening an extra SQLite connection at boot when the whole DB
+        // file isn't even larger than the free-bytes trigger.
+        if min_free_bytes > 0
+            && std::fs::metadata(db)
+                .map(|m| m.len() <= min_free_bytes as u64)
+                .unwrap_or(false)
+        {
+            return OfflineOutcome::NotNeeded;
+        }
+        // Read the 100-byte SQLite header directly to avoid opening a
+        // disposable SQLite connection on ordinary restarts of large DBs:
+        // - once converted to `auto_vacuum=INCREMENTAL`, never needs boot
+        //   compaction regardless of WAL state;
+        // - when the WAL is empty/absent, the header's page/freelist counts
+        //   are exact and decide eligibility without touching SQLite at all.
+        if let Some(hdr) = read_sqlite_header_stats(db) {
+            if hdr.auto_vacuum == AUTO_VACUUM_INCREMENTAL {
+                return OfflineOutcome::NotNeeded;
+            }
+            let wal_empty = std::fs::metadata(sibling(db, "-wal"))
+                .map(|m| m.len() == 0)
+                .unwrap_or(true);
+            if wal_empty && hdr.page_count > 0 {
+                if !needs_compaction_over(&hdr, min_free_bytes) {
+                    return OfflineOutcome::NotNeeded;
+                }
+                if !auto_boot_offline_eligible(&hdr, min_free_bytes) {
+                    let live = hdr.size_bytes() - hdr.free_bytes();
+                    return OfflineOutcome::Skipped(format!(
+                        "{live} bytes of live data ({} bytes free) — use Settings ▸ Database storage to compact",
+                        hdr.free_bytes()
+                    ));
+                }
+            }
+        }
+    }
     match offline_compact_inner(db, requested, min_free_bytes).await {
         Ok(o) => {
             if requested && !matches!(o, OfflineOutcome::Skipped(_)) {
@@ -553,9 +676,10 @@ async fn offline_compact_inner(
         if !needs_compaction_over(&before, min_free_bytes) || sibling(db, FAILED_SUFFIX).exists() {
             return Ok(OfflineOutcome::NotNeeded);
         }
-        if live > BOOT_OFFLINE_COMPACT_MAX_LIVE_BYTES {
+        if !auto_boot_offline_eligible(&before, min_free_bytes) {
             return Ok(OfflineOutcome::Skipped(format!(
-                "{live} bytes of live data — use Settings ▸ Database storage to compact"
+                "{live} bytes of live data ({} bytes free) — use Settings ▸ Database storage to compact",
+                before.free_bytes()
             )));
         }
     }
@@ -917,5 +1041,48 @@ mod tests {
         let ms = estimate_offline_compact_ms(&st(223_437, 78_607, 0));
         assert!((2_000..10_000).contains(&ms), "{ms}");
         assert_eq!(estimate_offline_compact_ms(&st(10, 0, 0)), 500);
+    }
+
+    #[test]
+    fn large_db_skips_auto_boot_compaction_unless_fragmentation_is_extreme() {
+        // 500 MiB total, 125 MiB free (25%): needs_compaction is true, but
+        // live is 375 MiB (> 128 MiB) so ordinary restarts must NOT stall.
+        let ordinary_large = st(128_000, 32_000, 0);
+        assert!(needs_compaction(&ordinary_large));
+        assert!(!auto_boot_offline_eligible(
+            &ordinary_large,
+            AUTO_COMPACT_MIN_FREE_BYTES
+        ));
+        // 768 MiB total, 448 MiB free (58%): extreme fragmentation IS eligible.
+        let extreme_large = st(196_608, 114_688, 0);
+        assert!(auto_boot_offline_eligible(
+            &extreme_large,
+            AUTO_COMPACT_MIN_FREE_BYTES
+        ));
+        // Explicit user request always schedules compaction even on ordinary large DBs.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("otto.db");
+        assert!(!compaction_scheduled(&db, &ordinary_large));
+        request_compaction(&db).unwrap();
+        assert!(compaction_scheduled(&db, &ordinary_large));
+    }
+
+    #[tokio::test]
+    async fn sqlite_header_stats_match_pragma_stats_before_and_after_compact() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = file_pool(dir.path()).await;
+        fragmented(&pool).await;
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(pool.writer())
+            .await
+            .unwrap();
+        let expected = stats(&pool).await.unwrap();
+        let db_path = dir.path().join("t.db");
+        assert_eq!(read_sqlite_header_stats(&db_path), Some(expected));
+
+        compact(&pool).await.unwrap();
+        let expected_after = stats(&pool).await.unwrap();
+        assert_eq!(expected_after.auto_vacuum, AUTO_VACUUM_INCREMENTAL);
+        assert_eq!(read_sqlite_header_stats(&db_path), Some(expected_after));
     }
 }

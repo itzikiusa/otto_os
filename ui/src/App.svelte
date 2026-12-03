@@ -35,7 +35,11 @@
   let loginChunk: Promise<typeof import('./modules/settings/Login.svelte')> | null = null;
   let roomChunk: Promise<typeof import('./modules/rooms/RoomGuest.svelte')> | null = null;
   let hostRoomChunk: Promise<typeof import('./modules/rooms/RoomHost.svelte')> | null = null;
-  let shareChunk: Promise<typeof import('./modules/share/SharePage.svelte')> | null = null;
+  let shareChunk: Promise<[
+    typeof import('./modules/share/SharePage.svelte'),
+    typeof import('./lib/components/ContextMenu.svelte'),
+    typeof import('./lib/components/ConfirmDialog.svelte'),
+  ]> | null = null;
   let pairChunk: Promise<typeof import('./modules/phone/PairPage.svelte')> | null = null;
   let ideGuestChunk: Promise<[
      ReturnType<typeof loadPage> extends Promise<infer P> ? P : never,
@@ -58,7 +62,12 @@
   const login = () => (loginChunk ??= import('./modules/settings/Login.svelte'));
   const room = () => (roomChunk ??= import('./modules/rooms/RoomGuest.svelte'));
   const hostRoom = () => (hostRoomChunk ??= import('./modules/rooms/RoomHost.svelte'));
-  const share = () => (shareChunk ??= import('./modules/share/SharePage.svelte'));
+  const share = () =>
+    (shareChunk ??= Promise.all([
+      import('./modules/share/SharePage.svelte'),
+      import('./lib/components/ContextMenu.svelte'),
+      import('./lib/components/ConfirmDialog.svelte'),
+    ]));
   const pair = () => (pairChunk ??= import('./modules/phone/PairPage.svelte'));
   const ideGuest = () =>
     (ideGuestChunk ??= Promise.all([
@@ -113,12 +122,32 @@
     return () => { disposed = true; stop?.(); };
   });
 
-  // First launch installs + starts the daemon in the background; poll until
-  // it answers instead of parking on a manual Retry button.
+  // First launch installs + starts the daemon in the background; retry with
+  // fast adaptive backoff so startup attaches within ~100 ms of daemon
+  // readiness even without Tauri supervisor events.
+  const OFFLINE_RETRY_MS = [120, 200, 350, 600, 1000, 2000] as const;
   $effect(() => {
     if (router.module === 'room' || auth.phase !== 'offline') return;
-    const timer = setInterval(() => void auth.boot(true), 2000);
-    return () => clearInterval(timer);
+    let stopped = false;
+    let attempt = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      if (stopped) return;
+      const delay = OFFLINE_RETRY_MS[Math.min(attempt, OFFLINE_RETRY_MS.length - 1)];
+      attempt++;
+      timer = setTimeout(() => {
+        timer = null;
+        if (stopped) return;
+        void auth.boot(true).finally(() => {
+          if (!stopped && auth.phase === 'offline') schedule();
+        });
+      }, delay);
+    };
+    schedule();
+    return () => {
+      stopped = true;
+      if (timer !== null) clearTimeout(timer);
+    };
   });
 
   // The first ~15 s offline is a normal first launch ("starting…"); past that
@@ -171,18 +200,25 @@
     }
     let disposed = false;
     let stop: () => void = () => {};
+    const handleDaemonReport = (report: DaemonStateMod.DaemonReport, overwrite: boolean) => {
+      if (overwrite || !daemonReport) daemonReport = report;
+      if (report.healthy) {
+        if (auth.phase === 'offline') void auth.boot(true);
+        else if (auth.phase === 'ready') window.dispatchEvent(new Event('otto:daemon-ready'));
+      }
+    };
     void loadDaemonState()
       .then((m) => {
         if (disposed) return;
         void m.daemonSupervisor
-          .onState((report) => (daemonReport = report))
+          .onState((report) => handleDaemonReport(report, true))
           .then((fn) => (disposed ? fn() : (stop = fn)))
           .catch(() => {});
         void m.daemonSupervisor
           .status()
           .then(async (report) => {
             if (!report || disposed) return;
-            daemonReport ??= report;
+            handleDaemonReport(report, false);
             if (!report.healthy && !report.installed) await m.daemonSupervisor.start();
           })
           .catch(() => {});
@@ -240,7 +276,7 @@
   <!-- Guest share view: a scoped share-link recipient has no account, so this
        route must bypass the login/onboarding gate entirely and render the
        single-session SharePage using the token captured from the URL fragment. -->
-  {#await share() then m}<m.default sessionId={router.parts[1] ?? ''} />{:catch}{@render chunkError()}{/await}
+  {#await share() then [m, menuMod, confirmMod]}<m.default sessionId={router.parts[1] ?? ''} /><menuMod.default /><confirmMod.default />{:catch}{@render chunkError()}{/await}
 {:else if ideCollabGuest}
   {#await ideGuest()}{@render chunkWait()}{:then [IdeGuestPage, menuMod, confirmMod]}<IdeGuestPage /><menuMod.default /><confirmMod.default />{:catch}{@render chunkError()}{/await}
 {:else if router.module === 'pair'}

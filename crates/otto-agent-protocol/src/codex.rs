@@ -548,6 +548,35 @@ impl CodexDriver {
         self.interrupt_when_started = false;
         self.failure = None;
         self.items.clear();
+        // Drop accumulated streaming text/output buffers for settled child
+        // threads, and cap retained settled subagent cards over multi-hour runs.
+        self.child_items.retain(|tid, _| {
+            self.child_thread_to_key
+                .get(tid)
+                .and_then(|k| self.subagents.get(k))
+                .is_some_and(|a| a.status.is_open())
+        });
+        const MAX_SETTLED_SUBAGENTS: usize = 64;
+        if self.subagents.len() > MAX_SETTLED_SUBAGENTS {
+            let mut settled: Vec<(chrono::DateTime<chrono::Utc>, String)> = self
+                .subagents
+                .iter()
+                .filter(|(_, a)| a.settled && !a.status.is_open())
+                .map(|(k, a)| (a.completed_at.unwrap_or(a.started_at), k.clone()))
+                .collect();
+            if settled.len() > MAX_SETTLED_SUBAGENTS {
+                settled.sort_by_key(|(t, _)| *t);
+                let drop_n = settled.len() - MAX_SETTLED_SUBAGENTS;
+                for (_, k) in settled.into_iter().take(drop_n) {
+                    if let Some(removed) = self.subagents.remove(&k) {
+                        if let Some(ctid) = removed.child_thread_id {
+                            self.child_thread_to_key.remove(&ctid);
+                            self.child_items.remove(&ctid);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn on_server_request(

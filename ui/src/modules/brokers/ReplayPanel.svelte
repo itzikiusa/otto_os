@@ -1,3 +1,16 @@
+<script module lang="ts">
+  import type { ReplayResp as StoredReplayResp } from './types';
+
+  // Persist partial-replay acknowledged-count warnings across Kafka tab switches
+  // so returning to Replay never erases the duplicate-replay warning (#55).
+  const partialReplayByTarget = new Map<string, StoredReplayResp>();
+  const lastPartialByCluster = new Map<string, { source: string; target: string; result: StoredReplayResp }>();
+
+  function replayWarningKey(clusterId: string, sourceTopic: string, targetTopic: string): string {
+    return `${clusterId}\0${sourceTopic.trim()}\0${targetTopic.trim()}`;
+  }
+</script>
+
 <script lang="ts">
   import { tick } from 'svelte';
   import { announce } from '../../lib/announce.svelte';
@@ -43,7 +56,8 @@
   let loadedClusterId: string | null = null;
   let lastAppliedPrefillKey: string | null = null;
 
-  // Reset form/result and refresh topic suggestions when switching clusters.
+  // Reset form/result and refresh topic suggestions when switching clusters;
+  // restore any persisted partial-replay warning for this cluster (#55).
   $effect(() => {
     const cid = cluster.id;
     let alive = true;
@@ -55,6 +69,12 @@
       selectorType = 'latest';
       result = null;
       lastAppliedPrefillKey = null;
+    }
+    const saved = lastPartialByCluster.get(cid);
+    if (saved) {
+      if (!sourceTopic) sourceTopic = saved.source;
+      if (!targetTopic) targetTopic = saved.target;
+      result = saved.result;
     }
     topicNames = [];
     void api
@@ -138,7 +158,13 @@
     }
 
     const clusterId = cluster.id;
-    const prior = result;
+    const src = sourceTopic.trim();
+    const tgt = targetTopic.trim();
+    const warnKey = replayWarningKey(clusterId, src, tgt);
+    const prior =
+      (result?.error && result.source_topic === src && result.target_topic === tgt ? result : null) ??
+      partialReplayByTarget.get(warnKey) ??
+      null;
     running = true;
     try {
       const ok = await confirmProd({
@@ -157,8 +183,13 @@
       if (cluster.id !== clusterId) return;
       result = resp;
       if (resp.error) {
+        partialReplayByTarget.set(warnKey, resp);
+        lastPartialByCluster.set(clusterId, { source: src, target: tgt, result: resp });
         toasts.warn('Replay stopped', resp.error);
       } else {
+        partialReplayByTarget.delete(warnKey);
+        const last = lastPartialByCluster.get(clusterId);
+        if (last && last.source === src && last.target === tgt) lastPartialByCluster.delete(clusterId);
         toasts.success('Replay complete', `${plural(resp.count, 'message')} replayed to "${resp.target_topic}"`);
       }
     } catch (e) {

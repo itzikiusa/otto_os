@@ -644,28 +644,18 @@ class ProductStore {
   // ── Publish ────────────────────────────────────────────────────────────────
 
   async publishAsRfc(req: PublishAsRfcReq): Promise<ProductStoryDetail> {
-    const current = this.owner();
-    const sameWorkspace = this.owner(undefined, true);
-    const id = this.storyId();
-    const detail = await api.post<ProductStoryDetail>(
-      `/product/stories/${id}/publish-as-rfc`,
-      req,
-    );
+    const current = this.owner(), sameWorkspace = this.owner(undefined, true), id = this.storyId();
+    const detail = await api.post<ProductStoryDetail>(`/product/stories/${id}/publish-as-rfc`, req);
     if (current()) this.detail = detail;
-    if (sameWorkspace()) await this.loadStories();
+    if (sameWorkspace()) { try { await this.loadStories(); } catch { /* publish succeeded externally */ } }
     return detail;
   }
 
   async publishAsStory(req: PublishAsStoryReq): Promise<ProductStoryDetail> {
-    const current = this.owner();
-    const sameWorkspace = this.owner(undefined, true);
-    const id = this.storyId();
-    const detail = await api.post<ProductStoryDetail>(
-      `/product/stories/${id}/publish-as-story`,
-      req,
-    );
+    const current = this.owner(), sameWorkspace = this.owner(undefined, true), id = this.storyId();
+    const detail = await api.post<ProductStoryDetail>(`/product/stories/${id}/publish-as-story`, req);
     if (current()) this.detail = detail;
-    if (sameWorkspace()) await this.loadStories();
+    if (sameWorkspace()) { try { await this.loadStories(); } catch { /* publish succeeded externally */ } }
     return detail;
   }
 
@@ -853,9 +843,9 @@ class ProductStore {
     return api.get<ProductAttachment[]>(`/product/stories/${encodeURIComponent(sid)}/attachments`);
   }
 
-  async uploadAttachment(req: UploadAttachmentReq): Promise<ProductAttachment> {
-    const id = this.storyId();
-    return api.post<ProductAttachment>(`/product/stories/${id}/attachments`, req);
+  async uploadAttachment(req: UploadAttachmentReq, storyId?: string): Promise<ProductAttachment> {
+    const id = storyId ?? this.storyId();
+    return api.post<ProductAttachment>(`/product/stories/${encodeURIComponent(id)}/attachments`, req);
   }
 
   // ── Design artifacts — content autosave (design §2.2 / §4.1) ───────────────

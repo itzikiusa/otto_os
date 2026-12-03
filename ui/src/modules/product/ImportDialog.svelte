@@ -49,6 +49,10 @@
 
   let submitting = $state(false);
   let formError = $state('');
+  // Codex UX #90: record the imported story ID immediately after importStory()
+  // succeeds so retrying a failed open selects the existing story instead of
+  // importing a duplicate.
+  let importedStory = $state<{ id: string; key: string; title: string } | null>(null);
 
 
   // ── load accounts on mount ────────────────────────────────────────────────
@@ -79,6 +83,8 @@
     selectedLabel = '';
     manualKey = '';
     showManual = false;
+    importedStory = null;
+    formError = '';
   }
 
   // ── helpers ───────────────────────────────────────────────────────────────
@@ -106,11 +112,32 @@
     showManual && manualKey.trim() ? normaliseSourceKey(manualKey) : selectedKey,
   );
 
+  async function openImportedStory(id: string): Promise<void> {
+    submitting = true;
+    formError = '';
+    try {
+      await product.select(id);
+      product.tab = 'overview';
+      onimported?.();
+      onclose();
+    } catch (e) {
+      formError = `Story was imported, but couldn’t be opened: ${loadErrorText(e)}`;
+    } finally {
+      submitting = false;
+    }
+  }
+
   async function submit(): Promise<void> {
     formError = '';
     const key = effectiveKey;
     if (!accountId) { formError = 'Pick an account.'; return; }
     if (!key) { formError = 'Pick an issue or page, or enter its key manually.'; return; }
+
+    // If this exact key was already imported in this dialog session, only retry opening it.
+    if (importedStory && importedStory.key === key) {
+      await openImportedStory(importedStory.id);
+      return;
+    }
 
     submitting = true;
     try {
@@ -121,11 +148,16 @@
         cwd: cwd.trim() || null,
         watch_enabled: watchEnabled,
       });
-      // Select the newly imported story and switch to Overview tab.
-      await product.select(story.id);
-      product.tab = 'overview';
-      onimported?.();
-      onclose();
+      // Record immediately so a subsequent open failure never re-imports a duplicate.
+      importedStory = { id: story.id, key, title: story.title || key };
+      try {
+        await product.select(story.id);
+        product.tab = 'overview';
+        onimported?.();
+        onclose();
+      } catch (openErr) {
+        formError = `Imported “${importedStory.title}”, but couldn’t open it: ${loadErrorText(openErr)}`;
+      }
     } catch (e) {
       formError = loadErrorText(e);
     } finally {
@@ -266,13 +298,17 @@
   {/snippet}
 
   {#snippet footer()}
-    <button class="btn ghost" onclick={onclose} disabled={submitting}>Cancel</button>
+    <button class="btn ghost" onclick={onclose} disabled={submitting}>{importedStory ? 'Close' : 'Cancel'}</button>
     <button
       class="btn primary"
       onclick={submit}
       disabled={submitting || accountsLoading || accounts.length === 0 || !effectiveKey}
     >
-      {submitting ? 'Importing…' : 'Import'}
+      {#if importedStory && importedStory.key === effectiveKey}
+        {submitting ? 'Opening…' : 'Open imported story'}
+      {:else}
+        {submitting ? 'Importing…' : 'Import'}
+      {/if}
     </button>
   {/snippet}
 </Modal>

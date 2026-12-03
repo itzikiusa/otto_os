@@ -330,6 +330,7 @@ fn detect(
     skipped: &mut Vec<NotOffered>,
 ) {
     let next_id = next_node_id(g);
+    let io_map = build_io_map(g);
     for n in &g.nodes {
         let p = prompt(n);
         let sk = skills(n);
@@ -399,14 +400,26 @@ fn detect(
                     }),
                     retry: None,
                 });
-                let files: Vec<String> = io(n)
-                    .reads
-                    .into_iter()
-                    .filter(|f| g.nodes.iter().any(|w| w.id != n.id && io(w).writes.iter().any(|x| glob_eq(x, f))))
-                    .filter(|f| !f.contains('*'))
-                    // The run's registries are engine data, not summary text.
-                    .filter(|f| !matches!(f.as_str(), "repos.json" | "prs.json"))
-                    .collect();
+                let files: Vec<String> = io_map
+                    .get(n.id.as_str())
+                    .map(|mine| {
+                        mine.reads
+                            .iter()
+                            .filter(|f| {
+                                g.nodes.iter().any(|w| {
+                                    w.id != n.id
+                                        && io_map
+                                            .get(w.id.as_str())
+                                            .is_some_and(|wi| wi.writes.iter().any(|x| glob_eq(x, f)))
+                                })
+                            })
+                            .filter(|f| !f.contains('*'))
+                            // The run's registries are engine data, not summary text.
+                            .filter(|f| !matches!(f.as_str(), "repos.json" | "prs.json"))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let mut params = json!({"review_from": review, "summary_files": files});
                 if p.contains("no info") {
                     params["info"] = json!("skip");
@@ -750,6 +763,8 @@ fn rewire(g: &mut WorkflowGraph, id: &str) {
         );
     }
     let order = topo_order(g).unwrap_or_default();
+    let io_map = build_io_map(g);
+    let files_map = step_files(g);
     for x in order.iter().filter(|x| *x != id) {
         let now = ancestors(g, x);
         let mut lost: Vec<String> = before[x]
@@ -759,7 +774,9 @@ fn rewire(g: &mut WorkflowGraph, id: &str) {
             .collect();
         // A movable step keeps only what it reads from; any other keeps all.
         if node(g, x).is_some_and(|n| movable(g, n)) {
-            let reads = node(g, x).map(|n| writers_of(g, n)).unwrap_or_default();
+            let reads = node(g, x)
+                .map(|n| writers_of_with(g, n, &io_map, &files_map))
+                .unwrap_or_default();
             lost.retain(|a| reads.contains(a));
         }
         // A lost node reached from another lost one by unconditional edges
@@ -799,25 +816,37 @@ fn movable(g: &WorkflowGraph, n: &WorkflowNode) -> bool {
 /// an agent that names no file or step it reads, or already depends on
 /// exactly those.
 fn parallel_deps(g: &WorkflowGraph, id: &str) -> Option<Vec<String>> {
+    let io_map = build_io_map(g);
+    let order = topo_order(g).ok()?;
+    let numbers = numbering(g, &order, &HashSet::new());
+    parallel_deps_with(g, id, &order, &numbers, &io_map)
+}
+
+fn parallel_deps_with(
+    g: &WorkflowGraph,
+    id: &str,
+    order: &[String],
+    numbers: &HashMap<String, u32>,
+    io_map: &HashMap<String, Io>,
+) -> Option<Vec<String>> {
     let n = node(g, id)?;
-    let mine = io(n);
+    let mine = io_map.get(n.id.as_str())?;
     if !movable(g, n)
         || (n.kind == "agent_prompt" && mine.reads.is_empty() && mine.steps.is_empty())
     {
         return None;
     }
     let anc = ancestors(g, id);
-    let order = topo_order(g).ok()?;
-    let numbers = numbering(g, &order, &HashSet::new());
     let mut deps: Vec<String> = order
         .iter()
         .filter(|a| anc.contains(*a))
         .filter(|a| {
-            let w = node(g, a).map(io).unwrap_or_default();
-            mine.reads
-                .iter()
-                .any(|f| w.writes.iter().any(|x| glob_eq(x, f)))
-                || numbers.get(*a).is_some_and(|k| mine.steps.contains(k))
+            let w_writes = io_map.get(a.as_str()).map(|w| &w.writes);
+            w_writes.is_some_and(|writes| {
+                mine.reads
+                    .iter()
+                    .any(|f| writes.iter().any(|x| glob_eq(x, f)))
+            }) || numbers.get(*a).is_some_and(|k| mine.steps.contains(k))
         })
         .cloned()
         .collect();
@@ -839,10 +868,12 @@ fn parallel_deps(g: &WorkflowGraph, id: &str) -> Option<Vec<String>> {
 
 fn parallel_candidates(g: &WorkflowGraph) -> Vec<Candidate> {
     let order = topo_order(g).unwrap_or_default();
+    let numbers = numbering(g, &order, &HashSet::new());
+    let io_map = build_io_map(g);
     order
         .iter()
         .filter_map(|id| {
-            let deps = parallel_deps(g, id)?;
+            let deps = parallel_deps_with(g, id, &order, &numbers, &io_map)?;
             let n = node(g, id)?;
             let names = |ids: &[String]| {
                 ids.iter()
@@ -965,11 +996,13 @@ fn check(
         format!("it would give step{n} (which “{by}” refers to) to another step than “{id}”")
     })?;
     // Reads: every writer a step read from is still before it.
+    let draft_io = build_io_map(draft);
+    let draft_files = step_files(draft);
     for x in &draft.nodes {
         let Some(_) = node(base, &x.id) else { continue };
         let base_anc = ancestors(base, &x.id);
         let now = ancestors(draft, &x.id);
-        for w in writers_of(draft, x)
+        for w in writers_of_with(draft, x, &draft_io, &draft_files)
             .into_iter()
             .filter(|w| base_anc.contains(w))
         {
@@ -1410,19 +1443,33 @@ fn glob_eq(a: &str, b: &str) -> bool {
     m(a.as_bytes(), b.as_bytes()) || m(b.as_bytes(), a.as_bytes())
 }
 
-/// The nodes `x` reads from: writers of its files and the steps it names.
-fn writers_of(g: &WorkflowGraph, x: &WorkflowNode) -> BTreeSet<String> {
-    let mine = io(x);
-    let files = step_files(g);
+/// Precompute every node's [`Io`] once per graph so `detect`, `parallel_deps`,
+/// `rewire`, and `check` avoid re-parsing every prompt O(N²) times.
+fn build_io_map(g: &WorkflowGraph) -> HashMap<String, Io> {
+    g.nodes.iter().map(|n| (n.id.clone(), io(n))).collect()
+}
+
+/// The nodes `x` reads from: writers of its files and the steps it names,
+/// reusing precomputed per-node I/O and step-number tables.
+fn writers_of_with(
+    g: &WorkflowGraph,
+    x: &WorkflowNode,
+    io_map: &HashMap<String, Io>,
+    files: &HashMap<String, (u32, String)>,
+) -> BTreeSet<String> {
+    let Some(mine) = io_map.get(x.id.as_str()) else {
+        return BTreeSet::new();
+    };
     g.nodes
         .iter()
         .filter(|w| w.id != x.id)
         .filter(|w| {
-            let theirs = io(w);
-            mine.reads
-                .iter()
-                .any(|f| theirs.writes.iter().any(|t| glob_eq(t, f)))
-                || files.get(&w.id).is_some_and(|f| mine.steps.contains(&f.0))
+            let theirs_writes = io_map.get(w.id.as_str()).map(|t| &t.writes);
+            theirs_writes.is_some_and(|writes| {
+                mine.reads
+                    .iter()
+                    .any(|f| writes.iter().any(|t| glob_eq(t, f)))
+            }) || files.get(&w.id).is_some_and(|f| mine.steps.contains(&f.0))
         })
         .map(|w| w.id.clone())
         .collect()

@@ -9,7 +9,7 @@
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
   import { router } from '../../lib/router.svelte';
-  import { editableAssertion, editableExtract, editableSteps, movedArrow, rowKey, savedSteps, type EditableStep } from './automationInput';
+  import { editableAssertion, editableExtract, editableSteps, findPartialExtractions, movedArrow, rowKey, savedSteps, type EditableStep } from './automationInput';
   import { KIND_LABEL, NO_VALUE_OPS, OP_LABEL, RUN_STATUS } from './automationLabels';
   import { focusAfterRowRemoval, rowListOf } from '../../lib/rowFocus';
   import { announce, announceShown } from '../../lib/announce.svelte';
@@ -21,6 +21,7 @@
   import StatusChip from './StatusChip.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { ui } from '../../lib/stores/ui.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { confirmProd } from '../../lib/confirmProd';
   import { isProdApiEnv } from './prodGuard';
@@ -49,6 +50,11 @@
   let datasetText = $state('');
   let historyRun = $state<ApiAutomationRun | null>(null);
   let loadedFor = $state<string | null>(null);
+  let noMoreOlderRuns = $state(false);
+  let loadingOlderRuns = $state(false);
+  let olderRunsError = $state<string | null>(null);
+  let extractError = $state('');
+  let historyRunGen = 0;
   let leavePending: Promise<boolean> | null = null;
   export function approveLeave(): Promise<boolean> {
     if (!dirty) return Promise.resolve(true);
@@ -69,16 +75,24 @@
 
   /** Run-list rows are summaries (no steps / snapshot): load the whole run. */
   async function openHistoryRun(id: string): Promise<void> {
+    // Sequence-guard so a slow older run fetch never overwrites a newer selection (UX #68).
+    const gen = ++historyRunGen;
+    const targetAuto = automationId;
     const run = await apiClient.getAutomationRun(id);
-    if (run && run.automation_id === automationId) historyRun = run;
+    if (gen !== historyRunGen || targetAuto !== automationId) return;
+    if (run && run.automation_id === targetAuto) historyRun = run;
   }
 
   function loadInto(a: ApiAutomation): void {
+    historyRunGen++;
     loadedFor = a.id;
     steps = editableSteps(a.steps);
     dirty = false;
     historyRun = null;
     datasetText = '';
+    extractError = '';
+    noMoreOlderRuns = false;
+    olderRunsError = null;
     void apiClient.loadAutomationRuns(a.id);
   }
   $effect(() => {
@@ -162,16 +176,44 @@
     patchStep(i, { extract: [...steps[i].extract, editableExtract({ path: '', var: '' })] });
   }
   function updateExtract(i: number, e: number, patch: Partial<ApiExtract>): void {
+    extractError = '';
     patchStep(i, { extract: steps[i].extract.map((x, ei) => (ei === e ? { ...x, ...patch } : x)) });
   }
   function removeExtract(ev: Event, i: number, e: number): void {
+    extractError = '';
     const list = rowListOf(ev, '.sub');
     patchStep(i, { extract: steps[i].extract.filter((_, ei) => ei !== e) });
     void focusAfterRowRemoval(list, e, '.add');
   }
 
+  // Validate partial "Save for later steps" rows before Save/Run (UX #84).
+  const partialExtractions = $derived(findPartialExtractions(steps));
+  const partialExtractKeys = $derived(
+    new Set(partialExtractions.map((p) => `${p.stepIndex}:${p.extractIndex}`)),
+  );
+  function validateExtractions(): boolean {
+    const partial = findPartialExtractions(steps);
+    if (partial.length === 0) {
+      extractError = '';
+      return true;
+    }
+    const first = partial[0];
+    extractError = `Step ${first.stepIndex + 1} has an incomplete saved value (${first.missing === 'path' ? 'missing source path' : 'missing variable name'}). Fill both fields or remove the row before saving.`;
+    return false;
+  }
+
   async function save(): Promise<boolean> {
     if (!automation || !canEdit) return false;
+    for (let si = 0; si < steps.length; si++) {
+      for (const ex of steps[si].extract ?? []) {
+        const hasPath = (ex.path ?? '').trim() !== '';
+        const hasVar = (ex.var ?? '').trim() !== '';
+        if (hasPath !== hasVar) {
+          extractError = `Step ${si + 1} has an incomplete saved value (${!hasPath ? 'missing source path' : 'missing variable name'}). Fill both fields or remove the row before saving.`;
+          return false;
+        }
+      }
+    }
     const snapshot = JSON.stringify(steps);
     const clean = savedSteps(steps);
     const saved = await apiClient.saveAutomation({ name: automation.name, steps: clean }, automation.id);
@@ -185,6 +227,7 @@
   let datasetError = $state('');
   async function run(): Promise<void> {
     if (!automation) return;
+    if (!validateExtractions()) return;
     if (dirty && !(await save())) return; // never run a different persisted definition
     let dataset: Record<string, unknown>[] = [];
     datasetError = '';
@@ -209,6 +252,7 @@
       });
       if (!ok || automation.id !== automationId) return;
     }
+    historyRunGen++;
     historyRun = null;
     await apiClient.runAutomation(automation.id, { environment_id: environmentId || null, stop_on_failure: stopOnFailure, dataset });
     showReport();
@@ -260,10 +304,49 @@
     ]);
   }
 
+  const liveRun = $derived(
+    apiClient.currentRun?.automation_id === automationId ? apiClient.currentRun : null,
+  );
+  const liveRunActive = $derived(!!liveRun && liveRun.status === 'running');
   const lastRun = $derived(historyRun?.report ?? apiClient.lastRun);
   const runDetails = $derived(historyRun ?? apiClient.currentRun);
   const showRun = $derived(lastRun && lastRun.automation_id === automationId ? lastRun : null);
+  const passedCount = $derived(showRun ? showRun.steps.reduce((n, s) => n + (s.ok ? 1 : 0), 0) : 0);
   const runs = $derived(apiClient.automationRuns.filter((r) => r.automation_id === automationId));
+  const canLoadOlderRuns = $derived(runs.length >= 50 && runs.length % 50 === 0 && !noMoreOlderRuns);
+
+  async function loadOlderRuns(): Promise<void> {
+    if (loadingOlderRuns || runs.length === 0) return;
+    const targetAuto = automationId;
+    const last = runs[runs.length - 1];
+    loadingOlderRuns = true;
+    olderRunsError = null;
+    try {
+      const res = await apiClient.loadOlderAutomationRuns(targetAuto, last.id);
+      if (targetAuto !== automationId) return;
+      if (!res.ok) {
+        if (res.error) olderRunsError = res.error;
+      } else if (res.count < 50) {
+        noMoreOlderRuns = true;
+      }
+    } finally {
+      loadingOlderRuns = false;
+    }
+  }
+
+  function onKeydown(e: KeyboardEvent): void {
+    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || ui.overlayOpen || e.defaultPrevented) return;
+    if (!automation || !canEdit) return;
+    if (e.key.toLowerCase() === 's') {
+      if (!dirty || apiClient.running) return;
+      e.preventDefault();
+      void save();
+    } else if (e.key === 'Enter') {
+      if (steps.length === 0 || apiClient.running) return;
+      e.preventDefault();
+      void run();
+    }
+  }
   /** The live run's polls kept failing: it may still be running server-side,
    *  so its partial report is not a verdict ("Last run failed" was wrong). */
   // a11y-6-01: the run error line is plain text; the live run's error is
@@ -278,6 +361,8 @@
   const lost = $derived(!historyRun && !apiClient.running && !!showRun && apiClient.runLost != null && apiClient.currentRun?.id === apiClient.runLost);
 </script>
 
+<svelte:window onkeydown={onKeydown} />
+
 {#if !automation}
   <EmptyState icon="zap" title="This automation no longer exists" body="It may have been deleted. Pick another one from the list." />
 {:else}
@@ -291,15 +376,15 @@
       <div class="vh-actions">
         {#if showRun}
           <button class="chip result" class:ok={!apiClient.running && !lost && showRun.passed} class:bad={!apiClient.running && !lost && !showRun.passed} onclick={showReport} title={lost ? 'Lost track of this run — refresh run history to see how it ended' : 'Show the last run’s results'}>
-            {apiClient.running ? 'Running…' : lost ? 'Lost track of this run' : showRun.passed ? 'Last run passed' : 'Last run failed'} · {showRun.steps.filter((s) => s.ok).length}/{showRun.steps.length}
+            {apiClient.running ? 'Running…' : lost ? 'Lost track of this run' : showRun.passed ? 'Last run passed' : 'Last run failed'} · {passedCount}/{showRun.steps.length}
           </button>
         {/if}
         <button class="icon-btn" onclick={menu} aria-label="Automation options" title="Automation options"><Icon name="more" size={14} /></button>
-        <button class="btn small" onclick={() => void save()} disabled={!canEdit || !dirty || apiClient.running}>Save</button>
-        {#if runDetails?.status === 'running' && runDetails.automation_id === automationId}
-          <button class="btn small" onclick={() => void stopRun(runDetails!.id)} disabled={stopping} data-testid="automation-stop" title="Stop the run — steps already sent stay sent"><Icon name="stop" size={12} />{stopping ? 'Stopping…' : 'Stop run'}</button>
+        <button class="btn small" onclick={() => void save()} disabled={!canEdit || !dirty || apiClient.running} title="Save automation (⌘S)">Save</button>
+        {#if liveRunActive && liveRun}
+          <button class="btn small" onclick={() => void stopRun(liveRun.id)} disabled={stopping} data-testid="automation-stop" title="Stop the active run — steps already sent stay sent"><Icon name="stop" size={12} />{stopping ? 'Stopping…' : 'Stop run'}</button>
         {/if}
-        <button class="btn small primary" onclick={run} disabled={!canEdit || steps.length === 0 || apiClient.running} title={steps.length === 0 ? 'Add a step first' : 'Save and run every step'}>
+        <button class="btn small primary" onclick={run} disabled={!canEdit || steps.length === 0 || apiClient.running} title={steps.length === 0 ? 'Add a step first' : 'Save and run every step (⌘↵)'}>
           <Icon name="play" size={12} />{apiClient.running ? 'Running…' : 'Run'}
         </button>
       </div>
@@ -380,14 +465,15 @@
           <div class="sub">
             <div class="sub-title">Save for later steps</div>
             {#each step.extract as ex, ei (ex.key)}
+              {@const isPartial = partialExtractKeys.has(`${i}:${ei}`)}
               <div class="rule">
                 <span class="word">Take</span>
-                <input dir="ltr" class="input mono k-path" aria-label="JSONPath, header:Name or status to take" title="A JSONPath into the body ($.access_token), header:Name for a response header, or status" placeholder="$.access_token" value={ex.path} disabled={!canEdit}
+                <input dir="ltr" class="input mono k-path" class:invalid={isPartial && !ex.path.trim()} aria-invalid={isPartial && !ex.path.trim() ? 'true' : undefined} aria-label="JSONPath, header:Name or status to take" title="A JSONPath into the body ($.access_token), header:Name for a response header, or status" placeholder="$.access_token" value={ex.path} disabled={!canEdit}
                   oninput={(e) => updateExtract(i, ei, { path: (e.currentTarget as HTMLInputElement).value })} />
                 <span class="word">as</span>
                 <span class="var-in">
                   <span class="brace" aria-hidden="true">{'{{'}</span>
-                  <input dir="ltr" class="input mono k-var" aria-label="Variable name" placeholder="api_token" value={ex.var} disabled={!canEdit}
+                  <input dir="ltr" class="input mono k-var" class:invalid={isPartial && !ex.var.trim()} aria-invalid={isPartial && !ex.var.trim() ? 'true' : undefined} aria-label="Variable name" placeholder="api_token" value={ex.var} disabled={!canEdit}
                     oninput={(e) => updateExtract(i, ei, { var: (e.currentTarget as HTMLInputElement).value })} />
                   <span class="brace" aria-hidden="true">{'}}'}</span>
                 </span>
@@ -402,6 +488,8 @@
       {/each}
     </ol>
 
+    {#if extractError}<p class="err" use:announceShown={{ text: extractError, assertive: true }}>{extractError}</p>{/if}
+
     {#if apiClient.requests.length === 0}
       <p class="sub-empty">Steps run saved requests, and there are none yet. Save a request (⌘S) first.</p>
     {:else if canEdit}
@@ -410,10 +498,17 @@
 
     {#if showRun}
       <section class="report" aria-label="Last run" bind:this={reportEl}>
+        {#if historyRun && liveRun}
+          <div class="past-run-bar">
+            <Icon name="clock" size={13} />
+            <span>Viewing a past run{liveRunActive ? ' while a live run is in progress' : ''}.</span>
+            <button type="button" class="btn small past-run-back" onclick={() => { historyRunGen++; historyRun = null; }}>Back to live run</button>
+          </div>
+        {/if}
         <div class="report-banner" class:ok={!lost && showRun.passed} class:fail={!lost && !showRun.passed}>
           <Icon name={!lost && showRun.passed ? 'check' : 'warning'} size={14} />
-          {apiClient.running ? 'Running…' : lost ? 'Lost track of this run — refresh run history to see how it ended' : showRun.passed ? 'All steps passed' : 'Run failed'}
-          <span class="rb-meta">{showRun.steps.filter((s) => s.ok).length} of {showRun.steps.length} steps passed</span>
+          {!historyRun && apiClient.running ? 'Running…' : lost ? 'Lost track of this run — refresh run history to see how it ended' : showRun.passed ? 'All steps passed' : 'Run failed'}
+          <span class="rb-meta">{passedCount} of {showRun.steps.length} steps passed</span>
         </div>
         {#if runDetails && runDetails.automation_id === automationId}
           <p class="run-meta">
@@ -467,12 +562,15 @@
             </button>
           {/each}
         </LoadState>
+        {#if olderRunsError}
+          <LoadState what="older runs" variant="compact" error={olderRunsError} empty={true} onretry={() => void loadOlderRuns()} />
+        {/if}
         <div class="runs-actions">
-          <button class="btn ghost small" onclick={async () => { await apiClient.loadAutomationRuns(automationId); if (historyRun) await openHistoryRun(historyRun.id); }}>
+          <button class="btn ghost small" onclick={async () => { noMoreOlderRuns = false; olderRunsError = null; await apiClient.loadAutomationRuns(automationId); if (historyRun) await openHistoryRun(historyRun.id); }}>
             <Icon name="refresh" size={12} />Refresh
           </button>
-          {#if apiClient.automationRuns.length >= 50}
-            <button class="btn ghost small" onclick={() => apiClient.loadAutomationRuns(automationId, apiClient.automationRuns.at(-1)!.id)}>Load older runs</button>
+          {#if canLoadOlderRuns}
+            <button class="btn ghost small" disabled={loadingOlderRuns} onclick={() => void loadOlderRuns()}>{loadingOlderRuns ? 'Loading older runs…' : 'Load older runs'}</button>
           {/if}
         </div>
       </div>
@@ -481,317 +579,73 @@
 {/if}
 
 <style>
-  .auto {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    padding: 16px 20px 32px;
-    min-height: 0;
-    overflow-y: auto;
-    flex: 1;
-  }
-  .view-head {
-    display: flex;
-    align-items: flex-start;
-    gap: 16px;
-  }
-  .vh-text {
-    flex: 1;
-    min-width: 0;
-  }
-  h2 {
-    margin: 0 0 4px;
-    font-size: var(--fs-l);
-    font-weight: 600;
-  }
-  .unsaved {
-    font-weight: 400;
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-  }
-  .view-head p,
-  .hint {
-    margin: 0;
-    max-width: 760px;
-    font-size: var(--fs-s);
-    line-height: 1.5;
-    color: var(--text-dim);
-  }
-  .vh-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-  code {
-    font-family: var(--font-mono);
-    font-size: var(--fs-s);
-    color: var(--text);
-  }
-  .result {
-    cursor: pointer;
-  }
-  .run-opts {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    flex-wrap: wrap;
-  }
-  .opt {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .opt select {
-    max-width: 320px;
-  }
-  .disclosure > summary {
-    cursor: pointer;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    user-select: none;
-  }
-  .disclosure[open] > summary {
-    margin-bottom: 8px;
-  }
-  .disclosure textarea {
-    width: 100%;
-    margin-top: 6px;
-    font-size: var(--fs-s);
-  }
-  .steps {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .step {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface);
-    padding: 10px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .step-top {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .req-pick {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    text-align: start;
-  }
-  .req-pick:disabled {
-    cursor: default;
-  }
-  .req-pick-label {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .req-pick:focus-visible {
-    outline: none;
-    border-color: var(--accent-text);
-    box-shadow: 0 0 0 3px var(--accent-soft-strong);
-  }
-  .step-idx {
-    display: grid;
-    place-items: center;
-    width: 20px;
-    height: 20px;
-    flex-shrink: 0;
-    border-radius: 50%;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    color: var(--text);
-  }
-  .sub {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding-inline-start: 28px;
-  }
-  .sub-title {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    color: var(--text-dim);
-  }
-  .sub-empty {
-    margin: 0;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .rule {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
+  .auto { display: flex; flex-direction: column; gap: 14px; padding: 16px 20px 32px; min-height: 0; overflow-y: auto; flex: 1; }
+  .view-head { display: flex; align-items: flex-start; gap: 16px; }
+  .vh-text { flex: 1; min-width: 0; }
+  h2 { margin: 0 0 4px; font-size: var(--fs-l); font-weight: 600; }
+  .unsaved { font-weight: 400; color: var(--text-dim); font-size: var(--fs-s); }
+  .view-head p, .hint { margin: 0; max-width: 760px; font-size: var(--fs-s); line-height: 1.5; color: var(--text-dim); }
+  .vh-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  code { font-family: var(--font-mono); font-size: var(--fs-s); color: var(--text); }
+  .result { cursor: pointer; }
+  .run-opts { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+  .opt { display: flex; align-items: center; gap: 8px; font-size: var(--fs-s); color: var(--text-dim); }
+  .opt select { max-width: 320px; }
+  .disclosure > summary { cursor: pointer; font-size: var(--fs-s); color: var(--text-dim); user-select: none; }
+  .disclosure[open] > summary { margin-bottom: 8px; }
+  .disclosure textarea { width: 100%; margin-top: 6px; font-size: var(--fs-s); }
+  .steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+  .step { border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; }
+  .step-top { display: flex; align-items: center; gap: 8px; }
+  .req-pick { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; cursor: pointer; text-align: start; }
+  .req-pick:disabled { cursor: default; }
+  .req-pick-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .req-pick:focus-visible { outline: none; border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
+  .step-idx { display: grid; place-items: center; width: 20px; height: 20px; flex-shrink: 0; border-radius: 50%; background: var(--surface-2); border: 1px solid var(--border); font-size: var(--fs-xs); font-weight: 600; color: var(--text); }
+  .sub { display: flex; flex-direction: column; gap: 6px; padding-inline-start: 28px; }
+  .sub-title { font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); }
+  .sub-empty { margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
+  .rule { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .k-kind { width: 170px; }
   .k-op { width: 150px; }
   .k-path { width: 200px; min-width: 0; font-size: var(--fs-s); }
   .k-val { width: 140px; min-width: 0; font-size: var(--fs-s); }
   .k-var { width: 140px; min-width: 0; font-size: var(--fs-s); }
-  .word {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .var-in {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-  }
-  .brace {
-    font-family: var(--font-mono);
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .add,
-  .add-step {
-    align-self: flex-start;
-  }
-  .report {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .report-banner {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-height: 32px;
-    padding: 0 12px;
-    border-radius: var(--radius-m);
-    font-size: var(--fs-m);
-    font-weight: 600;
-    border: 1px solid var(--border);
-  }
+  .k-path.invalid, .k-var.invalid { border-color: var(--danger); }
+  .past-run-bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: var(--radius-s); background: var(--info-soft); font-size: var(--fs-s); color: var(--text); }
+  .past-run-bar :global(svg) { color: var(--info); flex-shrink: 0; }
+  .past-run-back { margin-inline-start: auto; }
+  .word { font-size: var(--fs-s); color: var(--text-dim); }
+  .var-in { display: inline-flex; align-items: center; gap: 2px; }
+  .brace { font-family: var(--font-mono); font-size: var(--fs-s); color: var(--text-dim); }
+  .add, .add-step { align-self: flex-start; }
+  .report { display: flex; flex-direction: column; gap: 6px; }
+  .report-banner { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px; border-radius: var(--radius-m); font-size: var(--fs-m); font-weight: 600; border: 1px solid var(--border); }
   .report-banner.ok { color: var(--success); background: var(--success-soft); }
   .report-banner.fail { color: var(--danger); background: var(--danger-soft); }
-  .rb-meta {
-    margin-inline-start: auto;
-    font-size: var(--fs-s);
-    font-weight: 500;
-  }
-  .run-meta {
-    margin: 0;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .r-step {
-    border: 1px solid var(--border);
-    border-inline-start-width: 3px;
-    border-radius: var(--radius-s);
-    padding: 6px 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    background: var(--surface);
-  }
+  .rb-meta { margin-inline-start: auto; font-size: var(--fs-s); font-weight: 500; }
+  .run-meta { margin: 0; font-size: var(--fs-xs); color: var(--text-dim); }
+  .r-step { border: 1px solid var(--border); border-inline-start-width: 3px; border-radius: var(--radius-s); padding: 6px 10px; display: flex; flex-direction: column; gap: 4px; background: var(--surface); }
   .r-step.ok { border-inline-start-color: var(--success); }
   .r-step.fail { border-inline-start-color: var(--danger); }
-  .r-top {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: var(--fs-m);
-  }
+  .r-top { display: flex; align-items: center; gap: 8px; font-size: var(--fs-m); }
   .r-step.ok .r-top :global(svg) { color: var(--success); }
   .r-step.fail .r-top :global(svg) { color: var(--danger); }
-  .r-idx {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .r-name {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .r-dur {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    font-variant-numeric: tabular-nums;
-  }
-  .r-error {
-    color: var(--danger);
-    white-space: pre-wrap;
-    word-break: break-word;
-    padding-inline-start: 22px;
-  }
-  .r-assert {
-    display: flex;
-    gap: 8px;
-    font-size: var(--fs-s);
-    padding-inline-start: 22px;
-    min-width: 0;
-  }
-  .r-word {
-    font-weight: 600;
-    flex-shrink: 0;
-  }
+  .r-idx { font-size: var(--fs-xs); color: var(--text-dim); }
+  .r-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .r-dur { font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .r-error { color: var(--danger); white-space: pre-wrap; word-break: break-word; padding-inline-start: 22px; }
+  .r-assert { display: flex; gap: 8px; font-size: var(--fs-s); padding-inline-start: 22px; min-width: 0; }
+  .r-word { font-weight: 600; flex-shrink: 0; }
   .r-assert.ok .r-word { color: var(--success); }
   .r-assert.fail .r-word { color: var(--danger); }
-  .r-desc {
-    color: var(--text);
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
-  .snap {
-    max-height: 240px;
-    overflow: auto;
-    margin: 0;
-    padding: 8px;
-    background: var(--surface-2);
-    border-radius: var(--radius-s);
-  }
-  .err {
-    margin: 0;
-    font-size: var(--fs-s);
-    color: var(--danger);
-  }
-  .runs {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .run-row {
-    text-align: start;
-    height: 28px;
-    padding: 0 8px;
-    border: none;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text);
-    font-size: var(--fs-s);
-    cursor: pointer;
-  }
+  .r-desc { color: var(--text); min-width: 0; overflow-wrap: anywhere; }
+  .snap { max-height: 240px; overflow: auto; margin: 0; padding: 8px; background: var(--surface-2); border-radius: var(--radius-s); }
+  .err { margin: 0; font-size: var(--fs-s); color: var(--danger); }
+  .runs { display: flex; flex-direction: column; gap: 2px; }
+  .run-row { text-align: start; height: 28px; padding: 0 8px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-s); cursor: pointer; }
   .run-row:hover { background: var(--hover); }
   .run-row.sel { background: var(--accent-soft); }
-  .runs-actions {
-    display: flex;
-    gap: 6px;
-    margin-top: 4px;
-  }
-  @media (max-width: 640px) {
-    .auto { padding: 12px 14px 24px; }
-    .view-head { flex-direction: column; }
-    .sub { padding-inline-start: 0; }
-  }
+  .runs-actions { display: flex; gap: 6px; margin-top: 4px; }
+  @media (max-width: 640px) { .auto { padding: 12px 14px 24px; } .view-head { flex-direction: column; } .sub { padding-inline-start: 0; } }
 </style>

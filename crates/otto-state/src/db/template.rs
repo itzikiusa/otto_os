@@ -21,15 +21,25 @@
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
-};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqliteSynchronous};
+use sqlx::{ConnectOptions, Connection};
 
 use otto_core::{Error, Result};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static WARM_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Effective Unix UID for scoping the per-user schema template cache.
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid(2)` is an infallible POSIX syscall with no preconditions.
+    unsafe { geteuid() }
+}
 
 /// Directory configured via `OTTO_DB_TEMPLATE_DIR`, if non-empty.
 pub(super) fn configured_dir() -> Option<PathBuf> {
@@ -40,11 +50,126 @@ pub(super) fn configured_dir() -> Option<PathBuf> {
     Some(PathBuf::from(val))
 }
 
+/// Private per-user schema template directory (mode `0700`, owned by the
+/// current effective UID) shared across test processes and fresh daemon boots.
+fn default_template_dir() -> PathBuf {
+    #[cfg(unix)]
+    let name = format!("otto-state-tpl-{}", effective_uid());
+    #[cfg(not(unix))]
+    let name = "otto-state-tpl".to_string();
+    std::env::temp_dir().join(name)
+}
+
 /// Template directory for in-memory test DB restore: honours
-/// `OTTO_DB_TEMPLATE_DIR` when set and falls back to a per-tempdir folder for
-/// local `cargo test` / `cargo nextest`.
+/// `OTTO_DB_TEMPLATE_DIR` when set and falls back to the private per-user
+/// template cache.
 fn memory_template_dir() -> PathBuf {
-    configured_dir().unwrap_or_else(|| std::env::temp_dir().join("otto-state-test-tpl"))
+    configured_dir().unwrap_or_else(default_template_dir)
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|e| Error::Internal(format!("create db template dir: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| Error::Internal(format!("stat db template dir: {e}")))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != effective_uid() {
+            return Err(Error::Internal(
+                "db template dir failed ownership/type check".into(),
+            ));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| Error::Internal(format!("chmod 0700 db template dir: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn is_trusted_template_dir(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        meta.uid() == effective_uid() && meta.permissions().mode() & 0o077 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn is_trusted_template_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        meta.uid() == effective_uid() && meta.permissions().mode() & 0o077 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn restrict_file_0600(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Copy `src` to a new sibling `dst`, preferring an O(1) APFS CoW
+/// `clonefile(2)` on macOS and falling back to `std::fs::copy`.
+fn clonefile_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if super::clonefile_path(src, dst).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(dst);
+    }
+    std::fs::copy(src, dst).map(|_| ())
+}
+
+fn copy_template_atomic(tpl: &Path, dest: &Path) -> bool {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp = dest.as_os_str().to_owned();
+    tmp.push(format!(".seed.{}.{seq}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    if clonefile_or_copy(tpl, &tmp).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    restrict_file_0600(&tmp);
+    if std::fs::rename(&tmp, dest).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
 }
 
 /// Ensure a cleanly migrated, self-contained (DELETE-journal, no `-wal`/`-shm`)
@@ -59,8 +184,12 @@ pub(super) async fn ensure_template(dir: &Path) -> Result<PathBuf> {
         return Ok(tpl_path);
     }
 
-    std::fs::create_dir_all(dir)
-        .map_err(|e| Error::Internal(format!("create db template dir: {e}")))?;
+    if configured_dir().as_deref() == Some(dir) {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| Error::Internal(format!("create db template dir: {e}")))?;
+    } else {
+        ensure_private_dir(dir)?;
+    }
 
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = dir.join(format!(
@@ -69,29 +198,29 @@ pub(super) async fn ensure_template(dir: &Path) -> Result<PathBuf> {
         std::process::id(),
     ));
 
-    let opts = SqliteConnectOptions::new()
+    let mut conn = SqliteConnectOptions::new()
         .filename(&tmp_path)
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Delete)
         .synchronous(SqliteSynchronous::Off)
-        .foreign_keys(true);
-
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .test_before_acquire(false)
-        .connect_with(opts)
+        .foreign_keys(true)
+        .pragma("temp_store", "MEMORY")
+        .connect()
         .await
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
             Error::Internal(format!("open db template: {e}"))
         })?;
 
-    if let Err(e) = crate::migrations::raw_migrator().run(&pool).await {
-        pool.close().await;
+    if let Err(e) =
+        super::apply_virgin_migrations_on_conn(&mut conn, crate::migrations::raw_migrator()).await
+    {
+        let _ = conn.close().await;
         let _ = std::fs::remove_file(&tmp_path);
         return Err(Error::Internal(format!("migrate db template: {e}")));
     }
-    pool.close().await;
+    let _ = conn.close().await;
+    restrict_file_0600(&tmp_path);
 
     publish_atomic(&tmp_path, &tpl_path)?;
     Ok(tpl_path)
@@ -130,22 +259,56 @@ fn publish_atomic(tmp_path: &Path, tpl_path: &Path) -> Result<()> {
     }
 }
 
-/// Seed a fresh (non-existent or 0-byte) database at `path` from the shared
-/// template when `OTTO_DB_TEMPLATE_DIR` is configured.
-pub(super) async fn seed_fresh_if_configured(path: &Path) {
-    let Some(dir) = configured_dir() else {
-        return;
-    };
+/// Seed a fresh (non-existent or 0-byte) database at `path` from a verified,
+/// fingerprint-keyed schema template when available (either an explicit
+/// `OTTO_DB_TEMPLATE_DIR` or an already-warm private per-user template cache).
+/// Returns `true` when `path` was populated from a template; the caller still
+/// verifies every `_sqlx_migrations` version and SHA-384 checksum on open.
+pub(super) async fn seed_fresh(path: &Path) -> bool {
     let is_fresh = match std::fs::metadata(path) {
         Ok(meta) => meta.len() == 0,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(_) => false,
     };
     if !is_fresh {
+        return false;
+    }
+    if let Some(dir) = configured_dir() {
+        if let Ok(tpl) = ensure_template(&dir).await {
+            return copy_template_atomic(&tpl, path);
+        }
+        return false;
+    }
+    let dir = default_template_dir();
+    if !is_trusted_template_dir(&dir) {
+        return false;
+    }
+    let tpl = dir.join(format!(
+        "schema-{}.sqlite",
+        crate::migrations::fingerprint()
+    ));
+    if !is_trusted_template_file(&tpl) {
+        return false;
+    }
+    copy_template_atomic(&tpl, path)
+}
+
+/// Populate the private per-user template cache in the background after a
+/// cold virgin DB open so subsequent fresh opens on this machine hit the
+/// instant CoW clone path.
+pub(super) fn spawn_warm_default_template() {
+    if configured_dir().is_some()
+        || WARM_STARTED
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
         return;
     }
-    if let Ok(tpl) = ensure_template(&dir).await {
-        let _ = std::fs::copy(&tpl, path);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async {
+            let dir = default_template_dir();
+            let _ = ensure_template(&dir).await;
+        });
     }
 }
 

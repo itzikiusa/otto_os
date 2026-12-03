@@ -270,6 +270,16 @@
   }
 
   let scrollAnchor: { key: string; i: number; delta: number } | null = null;
+  let rowIndexCache: { rows: Row[]; map: Map<string, number> } | null = null;
+  function findRowIndexByKey(rs: Row[], key: string, hint: number): number {
+    if (rs[hint]?.key === key) return hint;
+    if (!rowIndexCache || rowIndexCache.rows !== rs) {
+      const map = new Map<string, number>();
+      for (let j = 0; j < rs.length; j++) map.set(rs[j].key, j);
+      rowIndexCache = { rows: rs, map };
+    }
+    return rowIndexCache.map.get(key) ?? -1;
+  }
   function captureAnchor(top: number): void {
     const { offsets, n } = layout;
     if (n === 0) {
@@ -286,15 +296,7 @@
       const a = scrollAnchor;
       if (!a || !bodyEl) return;
       const rs = rows;
-      let idx = rs[a.i]?.key === a.key ? a.i : -1;
-      if (idx < 0) {
-        for (let j = 0; j < rs.length; j++) {
-          if (rs[j].key === a.key) {
-            idx = j;
-            break;
-          }
-        }
-      }
+      const idx = findRowIndexByKey(rs, a.key, a.i);
       if (idx < 0) {
         captureAnchor(view.top);
         return;
@@ -381,14 +383,29 @@
       });
     }
   }
+  const observedRows = new Set<HTMLElement>();
+  $effect(() => {
+    const observe = wrapLines || isMobile;
+    if (!rowRO) return;
+    if (observe) {
+      for (const node of observedRows) rowRO.observe(node);
+    } else {
+      rowRO.disconnect();
+    }
+  });
   function measure(node: HTMLElement, p: [string, number]) {
     rowMeta.set(node, { key: p[0], i: p[1] });
-    rowRO?.observe(node);
+    observedRows.add(node);
+    // When `!wrapLines && !isMobile` every code row has deterministic single-
+    // line height — skip per-row ResizeObserver registration to avoid hundreds
+    // of layout callbacks while scrolling.
+    if (wrapLines || isMobile) rowRO?.observe(node);
     return {
       update(q: [string, number]) {
         rowMeta.set(node, { key: q[0], i: q[1] });
       },
       destroy() {
+        observedRows.delete(node);
         rowRO?.unobserve(node);
       },
     };

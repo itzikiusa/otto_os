@@ -1,12 +1,4 @@
-<script lang="ts">
-  // An older goal loop's kept work: "Changes so far", the diff of its retained
-  // worktree (GET /goal-loops/{id}/diff), read-only.
-  import { api } from '../../lib/api/client';
-  import { copyWithToast } from '../../lib/clipboard';
-  import Icon from '../../lib/components/Icon.svelte';
-  import LoadState from '../../lib/components/LoadState.svelte';
-  import { loadErrorText } from '../../lib/loadError';
-
+<script lang="ts" module>
   interface GoalLoopDiffResp {
     loop_id: string;
     available: boolean;
@@ -17,6 +9,30 @@
     untracked: string[];
   }
 
+  // Per-loop diff cache so toggling "Changes so far" or revisiting a loop
+  // avoids re-running `git diff` unless Refresh is clicked (Codex UX #140).
+  const diffCache = new Map<string, GoalLoopDiffResp>();
+  const DIFF_CACHE_MAX = 24;
+  function cacheDiff(id: string, resp: GoalLoopDiffResp): void {
+    diffCache.delete(id);
+    diffCache.set(id, resp);
+    while (diffCache.size > DIFF_CACHE_MAX) {
+      const oldest = diffCache.keys().next().value;
+      if (oldest === undefined) break;
+      diffCache.delete(oldest);
+    }
+  }
+</script>
+
+<script lang="ts">
+  // An older goal loop's kept work: "Changes so far", the diff of its retained
+  // worktree (GET /goal-loops/{id}/diff), read-only.
+  import { api } from '../../lib/api/client';
+  import { copyWithToast } from '../../lib/clipboard';
+  import Icon from '../../lib/components/Icon.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
+  import { loadErrorText } from '../../lib/loadError';
+
   let { loopId }: { loopId: string } = $props();
 
   // ---- Worktree diff ("Changes so far") ----
@@ -26,14 +42,31 @@
   let diffData = $state<GoalLoopDiffResp | null>(null);
   let diffSeq = 0;
 
-  async function loadDiff(): Promise<void> {
-    const seq = ++diffSeq;
+  $effect(() => {
     const id = loopId;
+    diffData = diffCache.get(id) ?? null;
+    diffError = null;
+    diffLoading = false;
+    diffSeq++;
+  });
+
+  async function loadDiff(force = false): Promise<void> {
+    const id = loopId;
+    if (!force) {
+      const cached = diffCache.get(id);
+      if (cached) {
+        diffData = cached;
+        diffError = null;
+        return;
+      }
+    }
+    const seq = ++diffSeq;
     diffLoading = true;
     diffError = null;
     try {
       const resp = await api.get<GoalLoopDiffResp>(`/goal-loops/${encodeURIComponent(id)}/diff`);
       if (seq !== diffSeq || loopId !== id) return;
+      cacheDiff(id, resp);
       diffData = resp;
     } catch (e) {
       if (seq !== diffSeq || loopId !== id) return;
@@ -45,7 +78,7 @@
 
   function toggleDiff(): void {
     diffOpen = !diffOpen;
-    if (diffOpen) void loadDiff();
+    if (diffOpen) void loadDiff(false);
   }
 
   function lineKind(line: string): 'add' | 'del' | 'hunk' | 'head' | 'ctx' {
@@ -68,11 +101,16 @@
           {#if diffOpen}
             <span class="grow"></span>
             {#if diffData?.patch}
-              <button type="button" class="btn small ghost" onclick={() => void copyWithToast(diffData?.patch ?? '', 'worktree diff')}>
-                <Icon name="copy" size={12} /> Copy diff
+              <button
+                type="button"
+                class="btn small ghost"
+                title={diffData.truncated ? 'Only the shown prefix is copied — the full diff was truncated' : 'Copy worktree diff'}
+                onclick={() => void copyWithToast(diffData?.patch ?? '', diffData?.truncated ? 'partial worktree diff (truncated)' : 'worktree diff')}
+              >
+                <Icon name="copy" size={12} /> {diffData.truncated ? 'Copy partial diff' : 'Copy diff'}
               </button>
             {/if}
-            <button type="button" class="btn small" disabled={diffLoading} onclick={() => void loadDiff()}>
+            <button type="button" class="btn small" disabled={diffLoading} onclick={() => void loadDiff(true)}>
               <Icon name="refresh" size={12} /> {diffLoading ? 'Refreshing…' : 'Refresh'}
             </button>
           {/if}
@@ -83,14 +121,19 @@
             variant="compact"
             loading={diffLoading && !diffData}
             error={diffError}
-            empty={!diffData || (!diffData.available && !diffData.patch && diffData.untracked.length === 0)}
+            empty={!diffData}
             rows={4}
-            onretry={() => void loadDiff()}
+            onretry={() => void loadDiff(true)}
           >
             {#snippet emptyView()}
               <p class="dim empty-diff">No worktree changes recorded yet.</p>
             {/snippet}
-            {#if diffData}
+            {#if diffData && !diffData.available}
+              <p class="warn-note" data-testid="loop-diff-unavailable">
+                <Icon name="warning" size={12} />
+                Worktree unavailable — its retained directory is no longer on disk.
+              </p>
+            {:else if diffData}
               {#if diffData.stat.trim()}
                 <pre class="diff-stat" dir="ltr">{diffData.stat.trim()}</pre>
               {/if}

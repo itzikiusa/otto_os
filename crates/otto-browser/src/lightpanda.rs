@@ -67,16 +67,28 @@ impl Lightpanda {
         candidates.into_iter().find(|p| p.is_file())
     }
 
+    /// Async version of [`Self::locate`] that offloads the synchronous `which`
+    /// subprocess and filesystem stat checks onto tokio's blocking pool.
+    pub async fn locate_async(configured: Option<String>) -> Option<PathBuf> {
+        tokio::task::spawn_blocking(move || Self::locate(configured.as_deref()))
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// Spawn `lightpanda serve` bound to a free loopback port, poll it
     /// healthy, and start the restart-with-backoff supervisor. `data_dir`
     /// holds the sidecar's log file.
     pub async fn start(bin: PathBuf, data_dir: PathBuf) -> Result<Self, EngineError> {
-        std::fs::create_dir_all(&data_dir)
+        tokio::fs::create_dir_all(&data_dir)
+            .await
             .map_err(|e| EngineError::Unavailable(format!("create lightpanda data dir: {e}")))?;
 
-        let port = free_loopback_port()
+        let port = tokio::task::spawn_blocking(free_loopback_port)
+            .await
+            .map_err(|e| EngineError::Unavailable(format!("pick port task failed: {e}")))?
             .map_err(|e| EngineError::Unavailable(format!("pick port: {e}")))?;
-        let first_child = spawn_lightpanda(&bin, &data_dir, port)?;
+        let first_child = spawn_lightpanda_async(&bin, &data_dir, port).await?;
         let child = Arc::new(AsyncMutex::new(Some(first_child)));
 
         if !wait_ready(port, Duration::from_secs(20)).await {
@@ -236,13 +248,22 @@ fn open_log(log_path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-fn spawn_lightpanda(bin: &Path, data_dir: &Path, port: u16) -> Result<Child, EngineError> {
+async fn spawn_lightpanda_async(
+    bin: &Path,
+    data_dir: &Path,
+    port: u16,
+) -> Result<Child, EngineError> {
     let log_path = data_dir.join("lightpanda.log");
-    let stdout = open_log(&log_path)
-        .map_err(|e| EngineError::Unavailable(format!("open lightpanda log: {e}")))?;
-    let stderr = stdout
-        .try_clone()
-        .map_err(|e| EngineError::Unavailable(format!("clone lightpanda log handle: {e}")))?;
+    let (stdout, stderr) = tokio::task::spawn_blocking(move || -> Result<_, EngineError> {
+        let stdout = open_log(&log_path)
+            .map_err(|e| EngineError::Unavailable(format!("open lightpanda log: {e}")))?;
+        let stderr = stdout
+            .try_clone()
+            .map_err(|e| EngineError::Unavailable(format!("clone lightpanda log handle: {e}")))?;
+        Ok((stdout, stderr))
+    })
+    .await
+    .map_err(|e| EngineError::Unavailable(format!("open lightpanda log task failed: {e}")))??;
     tracing::info!(
         "browser: starting lightpanda serve (binary {}, port {port})",
         bin.display()
@@ -262,26 +283,21 @@ fn spawn_lightpanda(bin: &Path, data_dir: &Path, port: u16) -> Result<Child, Eng
 }
 
 /// Poll until a CDP websocket handshake on `port` succeeds or `timeout`
-/// elapses. lightpanda has no HTTP `/ping`, and a bare TCP accept lands a
-/// beat before the websocket upgrade is served — the first navigate then
-/// failed with `Connect` and silently degraded to plain fetch — so the
-/// readiness signal is the handshake itself.
+/// elapses. Connects directly with `connect_async` instead of opening a
+/// throwaway TCP probe first — lightpanda has no HTTP `/ping`, and the WS
+/// handshake itself is both the TCP check and the readiness signal.
 async fn wait_ready(port: u16, timeout: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     let url = format!("ws://127.0.0.1:{port}");
     while tokio::time::Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            let hs = tokio::time::timeout(
-                Duration::from_secs(2),
-                tokio_tungstenite::connect_async(&url),
-            )
-            .await;
-            if matches!(hs, Ok(Ok(_))) {
-                return true; // dropping the stream closes the probe socket
-            }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let attempt_budget = remaining.min(Duration::from_secs(2));
+        if attempt_budget.is_zero() {
+            break;
+        }
+        let hs = tokio::time::timeout(attempt_budget, tokio_tungstenite::connect_async(&url)).await;
+        if matches!(hs, Ok(Ok(_))) {
+            return true; // dropping the stream closes the probe socket
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -320,7 +336,7 @@ fn spawn_supervisor(
                 );
                 tokio::time::sleep(backoff).await;
             }
-            match spawn_lightpanda(&bin, &data_dir, port) {
+            match spawn_lightpanda_async(&bin, &data_dir, port).await {
                 Ok(new_child) => {
                     *child.lock().await = Some(new_child);
                     if wait_ready(port, Duration::from_secs(20)).await {

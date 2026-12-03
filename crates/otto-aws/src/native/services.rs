@@ -2,6 +2,10 @@
 //! SQS (AWS JSON 1.0), RDS (Query XML), STS (Query XML), and EC2 single-page
 //! permission probes.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use chrono::{DateTime, Utc};
 use otto_core::Result;
 use serde_json::{json, Value};
@@ -10,6 +14,43 @@ use super::{
     api_error, child, form_enc, host_for, post, signed_request, text_of, transport_error,
     valid_region, Target, MAX_NATIVE_RESPONSE_BYTES, TOKEN_PREFIX,
 };
+
+/// Learned `(endpoint_or_default, bucket) -> region` cache populated from S3
+/// 301/400 `x-amz-bucket-region` redirect headers so subsequent calls to a
+/// cross-region bucket skip the wasted first RTT.
+const BUCKET_REGION_TTL: Duration = Duration::from_secs(30 * 60);
+const BUCKET_REGION_MAX: usize = 512;
+type BucketRegionCache = Mutex<HashMap<(String, String), (Instant, String)>>;
+
+fn bucket_region_cache() -> &'static BucketRegionCache {
+    static C: OnceLock<BucketRegionCache> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_bucket_region(t: &Target, bucket: &str) -> Option<String> {
+    let key = (t.endpoint.clone().unwrap_or_default(), bucket.to_string());
+    let guard = bucket_region_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    guard
+        .get(&key)
+        .filter(|(at, _)| at.elapsed() < BUCKET_REGION_TTL)
+        .map(|(_, r)| r.clone())
+}
+
+fn remember_bucket_region(t: &Target, bucket: &str, region: &str) {
+    let key = (t.endpoint.clone().unwrap_or_default(), bucket.to_string());
+    let mut guard = bucket_region_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if guard.len() >= BUCKET_REGION_MAX && !guard.contains_key(&key) {
+        guard.retain(|_, (at, _)| at.elapsed() < BUCKET_REGION_TTL);
+        if guard.len() >= BUCKET_REGION_MAX {
+            guard.clear();
+        }
+    }
+    guard.insert(key, (Instant::now(), region.to_string()));
+}
 
 /// Convert an epoch-seconds JSON number (EKS REST-JSON `createdAt`) into an
 /// RFC3339 timestamp string matching the AWS CLI's JSON output.
@@ -155,8 +196,9 @@ pub async fn eks_describe_nodegroup(t: &Target, cluster: &str, nodegroup: &str) 
 // S3 (REST XML)
 // ---------------------------------------------------------------------------
 
-/// Execute an S3 bucket request, automatically retrying once against the
-/// `x-amz-bucket-region` header when the bucket lives in another region.
+/// Execute an S3 bucket request, reusing any learned bucket region and
+/// automatically retrying once against the `x-amz-bucket-region` header when
+/// the bucket lives in another region.
 #[allow(clippy::too_many_arguments)]
 async fn s3_bucket_request(
     t: &Target,
@@ -167,7 +209,10 @@ async fn s3_bucket_request(
     extra_headers: &[(String, String)],
     max_bytes: usize,
 ) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>, String)> {
-    let (host, prefix) = s3_bucket_endpoint(t, bucket, &t.region);
+    let learned = cached_bucket_region(t, bucket);
+    let initial_region = learned.as_deref().unwrap_or(t.region.as_str());
+    let sign_override = (initial_region != t.region).then_some(initial_region);
+    let (host, prefix) = s3_bucket_endpoint(t, bucket, initial_region);
     let path = encode_s3_key(&prefix, key);
     let (status, headers, bytes, backoff_key) = signed_request(
         t,
@@ -178,7 +223,7 @@ async fn s3_bucket_request(
         query,
         extra_headers,
         Vec::new(),
-        None,
+        sign_override,
         true,
         max_bytes,
     )
@@ -188,8 +233,9 @@ async fn s3_bucket_request(
             .get("x-amz-bucket-region")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|r| !r.is_empty() && *r != t.region && valid_region(r))
+            .filter(|r| !r.is_empty() && *r != initial_region && valid_region(r))
         {
+            remember_bucket_region(t, bucket, bucket_region);
             let (host2, prefix2) = s3_bucket_endpoint(t, bucket, bucket_region);
             let path2 = encode_s3_key(&prefix2, key);
             return signed_request(
@@ -495,6 +541,15 @@ pub async fn sqs_list_queues(
         input.insert("MaxResults".into(), json!(m));
     }
     sqs_call(t, None, "ListQueues", &Value::Object(input)).await
+}
+
+pub async fn sqs_get_queue_attributes(t: &Target, queue_url: &str) -> Result<Value> {
+    let region_override = sqs_region_from_url(queue_url).filter(|r| *r != t.region);
+    let input = json!({
+        "QueueUrl": queue_url,
+        "AttributeNames": ["All"],
+    });
+    sqs_call(t, region_override, "GetQueueAttributes", &input).await
 }
 
 pub async fn sqs_receive_message(t: &Target, queue_url: &str, max: u8) -> Result<Value> {

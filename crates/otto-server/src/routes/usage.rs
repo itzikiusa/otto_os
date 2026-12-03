@@ -482,16 +482,22 @@ use otto_usage::limits as ul;
 type Limits = ApiResult<Json<ul::LimitsResp>>;
 
 /// `GET /usage/limits` — plan allowance left per provider login (`otto_usage::limits`).
-pub async fn limits(State(ctx): State<ServerCtx>, CurrentUser(u): CurrentUser) -> Limits {
+pub async fn limits(
+    State(ctx): State<ServerCtx>,
+    CurrentUser(u): CurrentUser,
+    Query(q): Query<ul::LimitsQuery>,
+) -> Limits {
     let (rev, gen) = (ctx.manager.providers().revision(), ul::write_generation());
-    if let Some(r) = ul::cached_response(&u.id, u.is_root, &ctx.data_dir, rev) {
+    if q.force_refresh() {
+        ul::invalidate_response_cache();
+    } else if let Some(r) = ul::cached_response(&u.id, u.is_root, &ctx.data_dir, rev) {
         return Ok(Json(r));
     }
     let (active, programs) = active_limit_providers_cached(&ctx.manager).await;
     if u.is_root {
-        let progs = Arc::clone(&programs);
-        ul::refresh_cli_limits(&otto_transcript::roots::home_dir(), move |p| {
-            progs.get(p).cloned().flatten()
+        let p = Arc::clone(&programs);
+        ul::refresh_cli_limits(&otto_transcript::roots::home_dir(), move |k| {
+            p.get(k)?.clone()
         })
         .await;
     }
@@ -529,16 +535,15 @@ pub async fn limits_claude_check(
 pub async fn limits_claude_run(
     State(ctx): State<ServerCtx>,
     CurrentUser(u): CurrentUser,
-    Json(req): Json<otto_usage::limits::ClaudeRunReq>,
+    Json(req): Json<ul::ClaudeRunReq>,
 ) -> Limits {
-    otto_usage::limits::invalidate_response_cache();
+    ul::invalidate_response_cache();
     let (active, programs) = active_limit_providers_cached(&ctx.manager).await;
     let cli = programs
         .get("claude")
-        .cloned()
-        .flatten()
+        .and_then(|v| v.clone())
         .or_else(|| ctx.manager.provider_program("claude"));
-    let res = otto_usage::limits::run_claude_check_filtered(
+    let res = ul::run_claude_check_filtered(
         &ctx.pool,
         &u.id,
         u.is_root,
@@ -549,7 +554,7 @@ pub async fn limits_claude_run(
     )
     .await
     .map_err(ApiError)?;
-    otto_usage::limits::invalidate_response_cache();
+    ul::invalidate_response_cache();
     Ok(Json(res))
 }
 

@@ -47,6 +47,7 @@ function gitTabs(order: string[], dir: 'ltr' | 'rtl' = 'ltr') {
   const fns = componentFunctions(new URL('../src/modules/git/GitTabs.svelte', import.meta.url), ['onRepoTabKey', 'moveTab'], {
     git,
     listEl,
+    hiddenIds: [],
     openRepos: order.map((id) => ({ id })),
     onopen: (id: string) => opened.push(id),
     onTabKey: (e: { key: string }) => rovingKeys.push(e.key),
@@ -75,10 +76,12 @@ test('⌥⇧→ / ⌥⇧← move the focused repo tab one place and keep focus o
   await t.key('a', 'ArrowLeft', { altKey: true, shiftKey: true });
   assert.deepEqual([...t.git.openRepoIds], ['a', 'b', 'c']);
   assert.deepEqual(t.focused, ['a', 'a']);
-  // Plain arrows stay the roving-tabindex move (no reorder); ⌘⌥⇧ is not ours.
+  // Plain arrows navigate visible tabs without reordering; ⌘⌥⇧ is not ours.
   await t.key('b', 'ArrowRight');
   await t.key('b', 'ArrowRight', { altKey: true, shiftKey: true, metaKey: true });
-  assert.deepEqual(t.rovingKeys, ['ArrowRight', 'ArrowRight']);
+  assert.deepEqual(t.opened, ['c']);
+  assert.deepEqual(t.focused, ['a', 'a', 'c']);
+  assert.deepEqual(t.rovingKeys, ['ArrowRight']);
   assert.deepEqual([...t.git.openRepoIds], ['a', 'b', 'c']);
 });
 

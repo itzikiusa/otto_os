@@ -216,46 +216,13 @@ pub async fn set_orientation(
             return Err(otto_core::Error::Invalid("invalid orientation".into()));
         }
     };
-    let disable_auto = runner
-        .run(
-            CmdSpec::new(
-                &adb,
-                [
-                    "-s",
-                    serial,
-                    "shell",
-                    "settings",
-                    "put",
-                    "system",
-                    "accelerometer_rotation",
-                    "0",
-                ],
-            )
-            .with_timeout(Duration::from_secs(10)),
-        )
-        .await?;
-    if !disable_auto.success() {
-        return Err(otto_core::Error::Upstream(format!(
-            "failed to disable auto-rotation: {}",
-            disable_auto.combined_err()
-        )));
-    }
+    let shell_cmd = format!(
+        "settings put system accelerometer_rotation 0 && settings put system user_rotation {rot}"
+    );
     let out = runner
         .run(
-            CmdSpec::new(
-                &adb,
-                [
-                    "-s",
-                    serial,
-                    "shell",
-                    "settings",
-                    "put",
-                    "system",
-                    "user_rotation",
-                    rot,
-                ],
-            )
-            .with_timeout(Duration::from_secs(10)),
+            CmdSpec::new(&adb, ["-s", serial, "shell", &shell_cmd])
+                .with_timeout(Duration::from_secs(10)),
         )
         .await?;
     if !out.success() {

@@ -48,24 +48,116 @@ export interface ScriptRun {
 }
 
 function expect(actual: unknown) {
-  const assert = (cond: boolean, msg: string): void => {
-    if (!cond) throw new Error(msg);
+  const make = (negated: boolean): Record<string, unknown> => {
+    const assert = (cond: boolean, msg: string): void => {
+      const ok = negated ? !cond : Boolean(cond);
+      if (!ok) throw new Error(negated ? `not: ${msg}` : msg);
+    };
+    const deepEq = (e: unknown) =>
+      assert(JSON.stringify(actual) === JSON.stringify(e), `expected ${JSON.stringify(actual)} to equal ${JSON.stringify(e)}`);
+    const strictEq = (e: unknown) =>
+      assert(actual === e, `expected ${JSON.stringify(actual)} to equal ${JSON.stringify(e)}`);
+    const includes = (e: unknown) =>
+      assert(
+        (typeof actual === 'string' && actual.includes(String(e)))
+          || (Array.isArray(actual) && actual.includes(e))
+          || (actual !== null && typeof actual === 'object' && Object.prototype.hasOwnProperty.call(actual, String(e))),
+        `expected ${JSON.stringify(actual)} to include ${JSON.stringify(e)}`,
+      );
+    const typeCheck = (t: unknown) => {
+      const want = String(t).toLowerCase();
+      const got = actual === null ? 'null' : Array.isArray(actual) ? 'array' : typeof actual;
+      assert(got === want, `expected ${JSON.stringify(actual)} to be a ${want}`);
+    };
+    const api: Record<string, unknown> = {
+      toBe: strictEq,
+      toEqual: deepEq,
+      equal: strictEq,
+      equals: strictEq,
+      eq: strictEq,
+      eql: deepEq,
+      toContain: includes,
+      include: includes,
+      includes,
+      contain: includes,
+      contains: includes,
+      toBeTruthy: () => assert(!!actual, `expected ${JSON.stringify(actual)} to be truthy`),
+      toBeFalsy: () => assert(!actual, `expected ${JSON.stringify(actual)} to be falsy`),
+      above: (n: number) => assert(Number(actual) > n, `expected ${actual} to be above ${n}`),
+      below: (n: number) => assert(Number(actual) < n, `expected ${actual} to be below ${n}`),
+      least: (n: number) => assert(Number(actual) >= n, `expected ${actual} to be at least ${n}`),
+      most: (n: number) => assert(Number(actual) <= n, `expected ${actual} to be at most ${n}`),
+      a: typeCheck,
+      an: typeCheck,
+      status: (code: number) => {
+        const got = actual && typeof actual === 'object' && 'code' in actual ? (actual as { code: unknown }).code : actual;
+        assert(got === code, `expected status ${String(got)} to equal ${code}`);
+      },
+      header: (name: string, val?: string) => {
+        const lower = String(name).toLowerCase();
+        const hdrs = actual && typeof actual === 'object' && 'headers' in actual
+          ? (actual as { headers: Record<string, unknown> }).headers
+          : {};
+        const got = typeof hdrs?.get === 'function'
+          ? (hdrs.get as (k: string) => unknown)(lower)
+          : hdrs?.[lower];
+        if (val === undefined) assert(got !== undefined, `expected header ${name} to exist`);
+        else assert(got === val, `expected header ${name} (${JSON.stringify(got)}) to equal ${JSON.stringify(val)}`);
+      },
+      property: (prop: string, val?: unknown) => {
+        const has = actual !== null && actual !== undefined && Object.prototype.hasOwnProperty.call(actual, prop);
+        assert(has, `expected ${JSON.stringify(actual)} to have property ${JSON.stringify(prop)}`);
+        if (val !== undefined && !negated) {
+          assert((actual as Record<string, unknown>)[prop] === val, `expected property ${prop} (${JSON.stringify((actual as Record<string, unknown>)[prop])}) to equal ${JSON.stringify(val)}`);
+        }
+      },
+      lengthOf: (n: number) => {
+        const len = actual && typeof (actual as { length?: unknown }).length === 'number'
+          ? (actual as { length: number }).length
+          : undefined;
+        assert(len === n, `expected length ${String(len)} to equal ${n}`);
+      },
+      match: (re: RegExp | string) => assert(
+        re instanceof RegExp ? re.test(String(actual)) : new RegExp(String(re)).test(String(actual)),
+        `expected ${JSON.stringify(actual)} to match ${String(re)}`,
+      ),
+    };
+    const chain = () => api;
+    for (const k of ['to', 'be', 'been', 'is', 'that', 'which', 'and', 'has', 'have', 'with', 'at', 'of', 'same', 'but', 'does', 'still']) {
+      Object.defineProperty(api, k, { get: chain, enumerable: false });
+    }
+    Object.defineProperty(api, 'not', { get: () => make(!negated), enumerable: false });
+    Object.defineProperty(api, 'deep', {
+      get: () => Object.assign(Object.create(api), { equal: deepEq, equals: deepEq, eq: deepEq }),
+      enumerable: false,
+    });
+    Object.defineProperty(api, 'ok', {
+      get: () => { assert(!!actual, `expected ${JSON.stringify(actual)} to be truthy`); return api; },
+      enumerable: false,
+    });
+    Object.defineProperty(api, 'true', {
+      get: () => { assert(actual === true, `expected ${JSON.stringify(actual)} to be true`); return api; },
+      enumerable: false,
+    });
+    Object.defineProperty(api, 'false', {
+      get: () => { assert(actual === false, `expected ${JSON.stringify(actual)} to be false`); return api; },
+      enumerable: false,
+    });
+    Object.defineProperty(api, 'null', {
+      get: () => { assert(actual === null, `expected ${JSON.stringify(actual)} to be null`); return api; },
+      enumerable: false,
+    });
+    Object.defineProperty(api, 'undefined', {
+      get: () => { assert(actual === undefined, `expected ${JSON.stringify(actual)} to be undefined`); return api; },
+      enumerable: false,
+    });
+    Object.defineProperty(api, 'exist', {
+      get: () => { assert(actual !== null && actual !== undefined, 'expected value to exist'); return api; },
+      enumerable: false,
+    });
+    return api;
   };
-  const eq = (e: unknown) => assert(JSON.stringify(actual) === JSON.stringify(e), `expected ${JSON.stringify(actual)} to equal ${JSON.stringify(e)}`);
-  const api = {
-    toBe: (e: unknown) => assert(actual === e, `expected ${JSON.stringify(actual)} to be ${JSON.stringify(e)}`),
-    toEqual: eq,
-    eql: eq,
-    toContain: (e: unknown) => assert(
-      (typeof actual === 'string' && actual.includes(String(e))) || (Array.isArray(actual) && actual.includes(e)),
-      `expected ${JSON.stringify(actual)} to contain ${JSON.stringify(e)}`,
-    ),
-    toBeTruthy: () => assert(!!actual, `expected ${JSON.stringify(actual)} to be truthy`),
-    toBeFalsy: () => assert(!actual, `expected ${JSON.stringify(actual)} to be falsy`),
-    above: (n: number) => assert(Number(actual) > n, `expected ${actual} to be above ${n}`),
-    below: (n: number) => assert(Number(actual) < n, `expected ${actual} to be below ${n}`),
-  };
-  return api;
+  return make(false);
 }
 
 function varApi(vars: Record<string, string>, writes: VariableWrites) {
@@ -159,14 +251,40 @@ export function runPostResponse(code: string, resp: ResponseCtx, vars: Record<st
   if (!code.trim()) return { logs: [], tests: [] };
   const writes: VariableWrites = Object.create(null);
   const v = varApi(vars, writes);
-  const response = {
+  const headers: Record<string, string> & { get?: (k: string) => string | undefined; has?: (k: string) => boolean } = { ...resp.headers };
+  Object.defineProperties(headers, {
+    get: {
+      value: (k: string) => headers[String(k).toLowerCase()],
+      enumerable: false,
+    },
+    has: {
+      value: (k: string) => String(k).toLowerCase() in headers,
+      enumerable: false,
+    },
+  });
+  let jsonMemoInit = false;
+  let jsonMemoVal: unknown;
+  let jsonMemoErr: unknown;
+  const response: Record<string, unknown> = {
     code: resp.code,
     status: resp.status,
     responseTime: resp.responseTime,
-    headers: resp.headers,
+    headers,
     text: () => resp.bodyText,
-    json: () => JSON.parse(resp.bodyText),
+    json: () => {
+      if (!jsonMemoInit) {
+        jsonMemoInit = true;
+        try { jsonMemoVal = JSON.parse(resp.bodyText); }
+        catch (e) { jsonMemoErr = e; }
+      }
+      if (jsonMemoErr !== undefined) throw jsonMemoErr;
+      return jsonMemoVal;
+    },
   };
+  Object.defineProperty(response, 'to', {
+    get: () => expect(response).to,
+    enumerable: false,
+  });
   const pm: { __recordTest: (test: TestResult) => void; [k: string]: unknown } = {
     __recordTest: () => {},
     environment: v,

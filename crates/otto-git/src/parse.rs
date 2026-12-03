@@ -382,21 +382,26 @@ pub fn parse_log(out: &str) -> Result<Vec<CommitInfo>> {
         if rec.is_empty() {
             continue;
         }
-        let fields: Vec<&str> = rec.split('\u{1f}').collect();
-        if fields.len() < 5 {
+        let mut fields = rec.split('\u{1f}');
+        let (Some(sha), Some(short_sha), Some(author), Some(date_raw), Some(subject)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             return Err(Error::Internal(format!("bad log record: {rec:?}")));
-        }
-        let date = commit_date(fields[3]);
+        };
+        let date = commit_date(date_raw);
 
         // parents field (index 5): space-separated full SHAs; may be absent for old format
-        let parents: Vec<String> = if fields.len() > 5 {
-            fields[5]
+        let parents: Vec<String> = match fields.next() {
+            Some(p) if !p.is_empty() => p
                 .split_whitespace()
                 .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect()
-        } else {
-            Vec::new()
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
         };
 
         // refs field (index 6): comma-separated decoration names from %D, e.g.
@@ -406,22 +411,22 @@ pub fn parse_log(out: &str) -> Result<Vec<CommitInfo>> {
         // the branch after the arrow and the HEAD-ness from the prefix); a bare
         // "HEAD" (detached) is kept too. Everything else (branches/tags) passes
         // through unchanged. Empties are dropped.
-        let refs: Vec<String> = if fields.len() > 6 {
-            fields[6]
+        let refs: Vec<String> = match fields.next() {
+            Some(r) if !r.is_empty() => r
                 .split(',')
-                .map(|s| s.trim().to_string())
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .collect()
-        } else {
-            Vec::new()
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
         };
 
         commits.push(CommitInfo {
-            sha: fields[0].to_string(),
-            short_sha: fields[1].to_string(),
-            author: fields[2].to_string(),
+            sha: sha.to_string(),
+            short_sha: short_sha.to_string(),
+            author: author.to_string(),
             date,
-            subject: fields[4].to_string(),
+            subject: subject.to_string(),
             parents,
             refs,
         });

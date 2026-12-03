@@ -31,7 +31,7 @@ mod tests_coverage;
 #[cfg(test)]
 mod tests_runs;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -78,33 +78,76 @@ struct SyncProjectSnapshot {
     env: IdeProjectEnvironment,
 }
 
+/// Ordered snapshot list paired with an `O(1)` lookup index keyed by trimmed snapshot key
+/// so hot path queries avoid linear scans and skip `canonical_local_root` (`canonicalize`)
+/// when the caller already supplies a canonical key.
+#[derive(Default)]
+struct SnapshotStore {
+    entries: Vec<SyncProjectSnapshot>,
+    by_key: HashMap<String, usize>,
+}
+
+impl SnapshotStore {
+    fn rebuild_index(&mut self) {
+        self.by_key.clear();
+        for (idx, snap) in self.entries.iter().enumerate() {
+            self.by_key
+                .insert(snap.key.trim_end_matches('/').to_string(), idx);
+        }
+    }
+
+    fn get_by_exact_or_local(&self, trimmed: &str) -> Option<&SyncProjectSnapshot> {
+        if let Some(&idx) = self.by_key.get(trimmed) {
+            return self.entries.get(idx);
+        }
+        if !trimmed.starts_with("local:") {
+            let direct_local = format!("local:{trimmed}");
+            if let Some(&idx) = self.by_key.get(&direct_local) {
+                return self.entries.get(idx);
+            }
+        }
+        // Fallback: canonicalize only on a direct miss (e.g. symlinked `/var` vs `/private/var`).
+        let local_key = format!("local:{}", canonical_local_root(trimmed));
+        self.by_key
+            .get(local_key.trim_end_matches('/'))
+            .and_then(|&idx| self.entries.get(idx))
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.by_key.clear();
+    }
+}
+
 fn upsert_snapshot_entry(
-    guard: &mut Vec<SyncProjectSnapshot>,
+    store: &mut SnapshotStore,
     key: String,
     owner_key: Option<String>,
     env: IdeProjectEnvironment,
 ) {
-    if let Some(pos) = guard.iter().position(|s| s.key == key) {
-        if owner_key.is_some() && guard[pos].owner_key.is_none() {
+    let norm = key.trim_end_matches('/').to_string();
+    if let Some(&pos) = store.by_key.get(&norm) {
+        if owner_key.is_some() && store.entries[pos].owner_key.is_none() {
             // Do not overwrite an explicit primary project snapshot with a synthetic module entry.
             return;
         }
-        guard.remove(pos);
+        store.entries.remove(pos);
     }
-    guard.push(SyncProjectSnapshot {
+    store.entries.push(SyncProjectSnapshot {
         key,
         owner_key,
         env,
     });
-    if guard.len() > MAX_SYNC_PROJECT_SNAPSHOTS {
-        let excess = guard.len() - MAX_SYNC_PROJECT_SNAPSHOTS;
-        guard.drain(0..excess);
+    if store.entries.len() > MAX_SYNC_PROJECT_SNAPSHOTS {
+        let excess = store.entries.len() - MAX_SYNC_PROJECT_SNAPSHOTS;
+        store.entries.drain(0..excess);
     }
+    store.rebuild_index();
 }
 
 /// Returns `true` when the stored snapshot(s) for `project_key` actually changed.
 fn record_snapshot_into(
-    snapshots: &RwLock<Vec<SyncProjectSnapshot>>,
+    snapshots: &RwLock<SnapshotStore>,
     project_key: &str,
     env: &IdeProjectEnvironment,
     stored_vars: &[StoredEnvVar],
@@ -174,59 +217,73 @@ fn record_snapshot_into(
         }
     }
 
-    let mut guard = snapshots.write().unwrap_or_else(|e| e.into_inner());
-    let primary_unchanged = guard
-        .iter()
-        .any(|s| s.key == project_key && s.owner_key.is_none() && s.env == base_env);
+    let mut store = snapshots.write().unwrap_or_else(|e| e.into_inner());
+    let primary_unchanged = store
+        .by_key
+        .get(project_key.trim_end_matches('/'))
+        .and_then(|&idx| store.entries.get(idx))
+        .is_some_and(|s| s.owner_key.is_none() && s.env == base_env);
     let effective_synthetic: Vec<&(String, IdeProjectEnvironment)> = synthetic_entries
         .iter()
-        .filter(|(mk, _)| !guard.iter().any(|s| s.key == *mk && s.owner_key.is_none()))
+        .filter(|(mk, _)| {
+            !store
+                .by_key
+                .get(mk.trim_end_matches('/'))
+                .and_then(|&idx| store.entries.get(idx))
+                .is_some_and(|s| s.owner_key.is_none())
+        })
         .collect();
-    let existing_synthetic_count = guard
+    let existing_synthetic_count = store
+        .entries
         .iter()
         .filter(|s| s.owner_key.as_deref() == Some(project_key))
         .count();
     let synthetic_unchanged = existing_synthetic_count == effective_synthetic.len()
         && effective_synthetic.iter().all(|(mk, me)| {
-            guard.iter().any(|s| {
-                s.owner_key.as_deref() == Some(project_key) && s.key == *mk && s.env == *me
-            })
+            store
+                .by_key
+                .get(mk.trim_end_matches('/'))
+                .and_then(|&idx| store.entries.get(idx))
+                .is_some_and(|s| s.owner_key.as_deref() == Some(project_key) && s.env == *me)
         });
     if primary_unchanged && synthetic_unchanged {
         return false;
     }
 
-    guard.retain(|s| s.owner_key.as_deref() != Some(project_key));
-    upsert_snapshot_entry(&mut guard, project_key.to_string(), None, base_env);
+    store
+        .entries
+        .retain(|s| s.owner_key.as_deref() != Some(project_key));
+    store.rebuild_index();
+    upsert_snapshot_entry(&mut store, project_key.to_string(), None, base_env);
     for (mod_key, mod_env) in synthetic_entries {
-        upsert_snapshot_entry(&mut guard, mod_key, Some(project_key.to_string()), mod_env);
+        upsert_snapshot_entry(&mut store, mod_key, Some(project_key.to_string()), mod_env);
     }
     true
 }
 
 fn lookup_snapshot_in(
-    snapshots: &RwLock<Vec<SyncProjectSnapshot>>,
+    snapshots: &RwLock<SnapshotStore>,
     project_key_or_root: &str,
 ) -> Option<IdeProjectEnvironment> {
     let trimmed = project_key_or_root.trim().trim_end_matches('/');
-    // A bare root finds the key `IdeTargetSpec::project_key` saved it under.
-    let local_key = format!("local:{}", canonical_local_root(trimmed));
-    let guard = snapshots.read().unwrap_or_else(|e| e.into_inner());
-    if let Some(exact) = guard.iter().rev().find(|s| {
-        let sk = s.key.trim_end_matches('/');
-        sk == trimmed || sk == local_key
-    }) {
+    let store = snapshots.read().unwrap_or_else(|e| e.into_inner());
+    if store.entries.is_empty() {
+        return None;
+    }
+    if let Some(exact) = store.get_by_exact_or_local(trimmed) {
         return Some(exact.env.clone());
     }
     if !trimmed.starts_with("local:") && trimmed.starts_with('/') {
         let cands = vec![trimmed.to_string()];
-        for snap in guard.iter().rev() {
-            if let Some((mod_root, sdk_val)) =
-                match_longest_module_sdk(&snap.env.module_sdks, &cands, true)
-            {
-                let mut mod_env = snap.env.clone();
-                apply_module_sdk_to_project_env(&mut mod_env, &mod_root, &sdk_val, None, None);
-                return Some(mod_env);
+        for snap in store.entries.iter().rev() {
+            if !snap.env.module_sdks.is_empty() {
+                if let Some((mod_root, sdk_val)) =
+                    match_longest_module_sdk(&snap.env.module_sdks, &cands, true)
+                {
+                    let mut mod_env = snap.env.clone();
+                    apply_module_sdk_to_project_env(&mut mod_env, &mod_root, &sdk_val, None, None);
+                    return Some(mod_env);
+                }
             }
         }
     }
@@ -435,7 +492,7 @@ pub struct EnvironmentManager {
     run_seq: Arc<AtomicU64>,
     test_history: Arc<self::test_history::TestHistory>,
     shell_env: Arc<ShellEnvResolver>,
-    snapshots: Arc<RwLock<Vec<SyncProjectSnapshot>>>,
+    snapshots: Arc<RwLock<SnapshotStore>>,
     snapshots_hydrated: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
 }
@@ -453,7 +510,7 @@ impl EnvironmentManager {
             run_seq: Arc::new(AtomicU64::new(0)),
             test_history: Arc::default(),
             shell_env,
-            snapshots: Arc::new(RwLock::new(Vec::new())),
+            snapshots: Arc::new(RwLock::new(SnapshotStore::default())),
             snapshots_hydrated: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(1)),
         }
@@ -549,17 +606,13 @@ impl EnvironmentManager {
         if trimmed.is_empty() {
             return None;
         }
-        let local_key = format!("local:{}", canonical_local_root(trimmed));
-        let guard = self.snapshots.read().unwrap_or_else(|e| e.into_inner());
-        guard
-            .iter()
-            .rev()
-            .find(|s| {
-                s.owner_key.is_none() && {
-                    let sk = s.key.trim_end_matches('/');
-                    sk == trimmed || sk == local_key
-                }
-            })
+        let store = self.snapshots.read().unwrap_or_else(|e| e.into_inner());
+        if store.entries.is_empty() {
+            return None;
+        }
+        store
+            .get_by_exact_or_local(trimmed)
+            .filter(|s| s.owner_key.is_none())
             .map(|s| s.env.clone())
     }
 
@@ -613,20 +666,26 @@ impl EnvironmentManager {
         if !trimmed.starts_with('/') {
             return None;
         }
-        let guard = self.snapshots.read().unwrap_or_else(|e| e.into_inner());
-        let mut cur = std::path::Path::new(trimmed).parent();
+        let store = self.snapshots.read().unwrap_or_else(|e| e.into_inner());
+        if store.entries.is_empty() {
+            return None;
+        }
+        // Canonicalize the starting path at most ONCE so every ancestor is already canonical.
+        let start_canon = canonical_local_root(trimmed);
+        let mut cur = std::path::Path::new(&start_canon).parent();
         while let Some(anc) = cur {
             let anc_str = anc.to_string_lossy();
             let anc_trim = anc_str.trim_end_matches('/');
             if anc_trim.is_empty() {
                 break;
             }
-            let local_key = format!("local:{}", canonical_local_root(anc_trim));
-            if let Some(found) = guard.iter().rev().find(|s| {
-                let sk = s.key.trim_end_matches('/');
-                sk == anc_trim || sk == local_key
-            }) {
-                return Some(found.env.clone());
+            let local_key = format!("local:{anc_trim}");
+            if let Some(&idx) = store
+                .by_key
+                .get(anc_trim)
+                .or_else(|| store.by_key.get(&local_key))
+            {
+                return Some(store.entries[idx].env.clone());
             }
             cur = anc.parent();
         }
@@ -646,27 +705,28 @@ impl EnvironmentManager {
         if trimmed.is_empty() {
             return Vec::new();
         }
+        let store = self.snapshots.read().unwrap_or_else(|e| e.into_inner());
+        if store.entries.is_empty() {
+            return Vec::new();
+        }
         let cands = vec![trimmed.to_string()];
-        let local_key = format!("local:{}", canonical_local_root(trimmed));
-        let guard = self.snapshots.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(exact) = guard.iter().rev().find(|s| {
-            let sk = s.key.trim_end_matches('/');
-            sk == trimmed || sk == local_key
-        }) {
+        if let Some(exact) = store.get_by_exact_or_local(trimmed) {
             return effective_go_build_tags_for_paths(&exact.env, &cands, true);
         }
         let mut out = Vec::new();
-        for snap in guard.iter().rev() {
+        for snap in store.entries.iter().rev() {
             let Some(snap_root) = snap.key.strip_prefix("local:") else {
                 continue;
             };
-            if let Some((_, mod_tags)) =
-                match_longest_module_go_build_tags(&snap.env.module_go_build_tags, &cands, true)
-            {
-                for t in mod_tags {
-                    push_unique(&mut out, t);
+            if !snap.env.module_go_build_tags.is_empty() {
+                if let Some((_, mod_tags)) =
+                    match_longest_module_go_build_tags(&snap.env.module_go_build_tags, &cands, true)
+                {
+                    for t in mod_tags {
+                        push_unique(&mut out, t);
+                    }
+                    return out;
                 }
-                return out;
             }
             let sr = snap_root.trim_end_matches('/');
             let under_primary =

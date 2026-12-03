@@ -190,9 +190,11 @@ async fn has_guest_assets(dir: &Path) -> bool {
     if fs::metadata(dir).await.map(|m| !m.is_dir()).unwrap_or(true) {
         return false;
     }
-    let kernel_arm = is_file(&dir.join("Image")).await;
-    let kernel_x86 = is_file(&dir.join("bzImage")).await;
-    let initramfs = is_file(&dir.join("initramfs.cpio")).await;
+    let img_path = dir.join("Image");
+    let bz_path = dir.join("bzImage");
+    let initrd_path = dir.join("initramfs.cpio");
+    let (kernel_arm, kernel_x86, initramfs) =
+        tokio::join!(is_file(&img_path), is_file(&bz_path), is_file(&initrd_path),);
     (kernel_arm || kernel_x86) && initramfs
 }
 
@@ -562,15 +564,30 @@ async fn wait_for_kiri_ready(
     }
 }
 
+/// Send `SIGTERM` directly via POSIX `kill(2)` without spawning `/bin/kill`.
+#[cfg(unix)]
+fn send_sigterm(pid: u32) {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return;
+    }
+    const SIGTERM: i32 = 15;
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: `kill(2)` is a standard POSIX syscall; `pid` is validated positive
+    // and fits in `i32` (never 0 or -1, so it only signals the exact child PID).
+    unsafe {
+        let _ = kill(pid as i32, SIGTERM);
+    }
+}
+
 /// Gracefully terminate a single managed Kiri process (`SIGTERM`, then `SIGKILL`).
 pub(crate) async fn terminate_managed_process(mut proc: ManagedProcess) {
     if proc.pid > 0 {
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", &proc.pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        #[cfg(unix)]
+        send_sigterm(proc.pid);
+        #[cfg(not(unix))]
+        let _ = proc.child.start_kill();
     }
     if timeout(STOP_GRACE_TIMEOUT, proc.child.wait())
         .await
@@ -664,9 +681,25 @@ async fn save_kiri_context(data_dir: &Path, socket_path: &Path) -> Result<()> {
 }
 
 async fn read_log_tail(log_path: &Path) -> String {
-    let Ok(raw) = fs::read_to_string(log_path).await else {
+    use std::io::SeekFrom;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    const TAIL_BYTES: u64 = 8 * 1024;
+    let Ok(mut file) = fs::File::open(log_path).await else {
         return String::new();
     };
+    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return String::new();
+    }
+    if len > TAIL_BYTES {
+        let _ = file.seek(SeekFrom::End(-(TAIL_BYTES as i64))).await;
+    }
+    let mut buf = Vec::with_capacity(len.min(TAIL_BYTES) as usize);
+    if file.read_to_end(&mut buf).await.is_err() {
+        return String::new();
+    }
+    let raw = String::from_utf8_lossy(&buf);
     let lines: Vec<&str> = raw.lines().rev().take(6).collect();
     lines
         .into_iter()

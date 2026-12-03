@@ -14,8 +14,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
-  import { popoutItems } from '../../lib/popoutMenu';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { router } from '../../lib/router.svelte';
@@ -33,7 +32,7 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const Studio3D = lazyComponent(() => import('./studio3d/Studio3D.svelte'));
-  import SiteStudio from './site/SiteStudio.svelte';
+  const SiteStudioLazy = lazyComponent(() => import('./site/SiteStudio.svelte'));
   import ArtifactStage, { d2Svg } from './ArtifactStage.svelte';
   import VersionsPanel from './VersionsPanel.svelte';
   import DetailsPanel, { type DetailsTab } from './DetailsPanel.svelte';
@@ -51,10 +50,10 @@
   import StatusPill from './StatusPill.svelte';
   import StudioBadge from './StudioBadge.svelte';
   import { formatLabel, isTextFormat, newerHeadAfterTypedLoad, renderKind, seqLookup, splitLinks, statusLabel, studioInfo } from './model';
-  import { canAutosave, conflictHead, isMirrored, isMirroredError, mirrorSourceLabel, statusPillOf } from './versionRows';
+  import { canAutosave, conflictHead, isMirrored, isMirroredError, statusPillOf } from './versionRows';
   import { VersionList } from './versionList.svelte';
   import { Autosaver } from './autosave.svelte';
-  import { exportItems } from './exportMenu';
+  import { assistBlockedReason, buildArtifactCommands, buildMoreMenuItems, buildMoveMenuItems, buildStatusMenuItems } from './artifactMenus';
   import { library } from './library.svelte';
   import { openStoryInProduct } from './nav';
   import { guardUnsaved } from '../../lib/leaveGuard';
@@ -528,18 +527,10 @@
   // ── Status (approve is human-only and explicit) ───────────────────────────
   function statusMenu(e: MouseEvent): void {
     if (!artifact) return;
-    const cur = artifact.status;
-    const set = (s: DesignStatus) => void setStatus(s);
-    const headApproved = artifact.approved_version_id === head?.id;
-    const items: MenuItem[] = cur === 'archived'
-      ? [{ label: 'Unarchive', icon: 'archive', disabled: !auth.can('design', 'edit'), action: () => void unarchive() }]
-      : [
-          { label: 'Draft', icon: 'edit', disabled: cur === 'draft' || !canEdit, action: () => set('draft') },
-          { label: 'In review', icon: 'eye', disabled: cur === 'review' || !canEdit, action: () => set('review') },
-          { label: dirty ? 'Approve (saving…)' : `Approve v${head?.seq ?? ''}…`, icon: 'check', disabled: !canEdit || dirty || !head || headApproved, action: () => void approve() },
-          { label: 'Shipped', icon: 'send', disabled: cur === 'shipped' || !canEdit, action: () => set('shipped') },
-        ];
-    ctxMenu.show(e, items);
+    ctxMenu.show(e, buildStatusMenuItems({
+      artifact, head, canEdit, canUnarchive: auth.can('design', 'edit'), dirty,
+      setStatus: (s) => void setStatus(s), approve: () => void approve(), unarchive: () => void unarchive(),
+    }));
   }
 
   async function setStatus(s: DesignStatus): Promise<void> {
@@ -607,10 +598,7 @@
   }
 
   function moveMenu(e: MouseEvent): void {
-    const items: MenuItem[] = library.projects
-      .filter((p) => !p.archived)
-      .map((p) => ({ label: p.name, icon: 'folder', disabled: p.id === artifact?.project_id, action: () => void moveTo(p.id) }));
-    items.push({ separator: true }, { label: 'Unfiled', icon: 'archive', disabled: !artifact?.project_id, action: () => void moveTo('') });
+    const items = buildMoveMenuItems(library.projects, artifact?.project_id, (pid) => void moveTo(pid));
     ctxMenu.show(e, items, { filter: items.length > 10, maxVisible: 12 });
   }
   async function moveTo(projectId: string): Promise<void> {
@@ -699,15 +687,7 @@
   // What the Otto tab focuses a turn on: the 3D Studio passes its selected
   // object (the `ottoPanel` snippet's argument); Site Studio's section
   // selection plugs in the same way.
-  const assistBlocked = $derived(
-    !canEdit
-      ? 'You can view this design, but asking Otto to change it needs edit access.'
-      : mirrored
-        ? `This design mirrors ${mirrorSourceLabel(artifact?.source_kind)} — choose Edit here to work on it with Otto.`
-        : !textual
-          ? 'Otto edits text and JSON designs. Images, PDFs and 3D models can’t be changed by an agent.'
-          : null,
-  );
+  const assistBlocked = $derived(assistBlockedReason(canEdit, mirrored, textual, artifact?.source_kind));
 
   function openTab(t: DetailsTab, findRefs = false): void {
     rightTab = t;
@@ -718,15 +698,9 @@
   // ── ⌘K commands (only while a design is open) ─────────────────────────────
   $effect(() => {
     if (!artifact) return registry.register('design-artifact', []);
-    return registry.register('design-artifact', [
-      { id: 'design.named', title: 'Save named version…', group: 'Design Hall', shortcut: '⌘S', keywords: 'save commit message', run: () => void saveNamed() },
-      { id: 'design.compare', title: 'Compare versions', group: 'Design Hall', keywords: 'diff history restore', run: () => openCompare() },
-      { id: 'design.versions', title: 'Show versions', group: 'Design Hall', keywords: 'history restore undo', run: () => openTab('versions') },
-      { id: 'design.approve', title: 'Approve this version…', group: 'Design Hall', keywords: 'status review sign off', run: () => void approve() },
-      { id: 'design.references', title: 'Find references', group: 'Design Hall', keywords: 'inspiration library search', run: () => openTab('links', true) },
-      { id: 'design.otto', title: 'Ask Otto about this design', group: 'Design Hall', keywords: 'agent assist variants accessibility refine', run: () => openTab('otto') },
-      { id: 'design.comments', title: 'Show comments', group: 'Design Hall', keywords: 'review feedback pin notes', run: () => openTab('comments') },
-    ]);
+    return registry.register('design-artifact', buildArtifactCommands({
+      saveNamed: () => void saveNamed(), openCompare: () => openCompare(), openTab, approve: () => void approve(),
+    }));
   });
 
   // ⌘S saves a named version while focus is anywhere inside this view (edits
@@ -747,25 +721,15 @@
 
   function moreMenu(e: MouseEvent): void {
     if (!artifact) return;
-    const a = artifact;
-    const archived = a.status === 'archived';
-    const items: MenuItem[] = [
-      { label: 'Save named version…', icon: 'commit', hint: '⌘S', disabled: readonly, action: () => void saveNamed() },
-      { label: 'Discard edits…', icon: 'refresh', disabled: !dirty, action: () => void discard() },
-      { label: 'Compare versions…', icon: 'columns', disabled: versions.length < 2, action: () => openCompare() },
-      { label: `Approve v${head?.seq ?? ''}…`, icon: 'check', disabled: !canEdit || dirty || !head || a.approved_version_id === head?.id, action: () => void approve() },
-      { separator: true },
-      { label: 'Rename…', icon: 'edit', disabled: !canEdit, action: () => void rename() },
-      { label: 'Move to project…', icon: 'folder', disabled: !canEdit, action: () => queueMicrotask(() => moveMenu(e)) },
-      { label: 'Make a copy', icon: 'copy', action: () => void duplicateHere() },
-      { label: 'Export…', icon: 'download', action: () => queueMicrotask(() => ctxMenu.show(e, exportItems(a, shownSource, shownBlob, false, d2Svg))) },
-      ...popoutItems(`design/a/${encodeURIComponent(a.id)}`, a.title),
-      { separator: true },
-      archived
-        ? { label: 'Unarchive', icon: 'archive', disabled: !auth.can('design', 'edit'), action: () => void unarchive() }
-        : { label: 'Archive…', icon: 'archive', danger: true, disabled: !canEdit, action: () => void archive() },
-    ];
-    ctxMenu.show(e, items);
+    ctxMenu.show(e, buildMoreMenuItems({
+      artifact, head, versionsCount: versions.length, readonly, dirty, canEdit,
+      canUnarchive: auth.can('design', 'edit'), shownSource, shownBlob, d2Svg,
+      onSaveNamed: () => void saveNamed(), onDiscard: () => void discard(), onCompare: () => openCompare(),
+      onApprove: () => void approve(), onRename: () => void rename(),
+      onMove: () => queueMicrotask(() => moveMenu(e)), onDuplicate: () => void duplicateHere(),
+      onExport: (items) => queueMicrotask(() => ctxMenu.show(e, items)),
+      onUnarchive: () => void unarchive(), onArchive: () => void archive(),
+    }));
   }
 
   // An unfiled design has no project crumb: "Unfiled" only led back to the
@@ -869,7 +833,7 @@
           comments={commentsPanel} commentCount={comments.loaded ? openCount(comments.threads) : null} />
       {/snippet}
       {#if kind === 'scene3d' || kind === 'model'}
-        {#key `${artifact.id}:${viewing?.v.id ?? head?.id ?? ''}`}
+        {#key `${artifact.id}:${viewing?.v.id ?? 'head'}`}
           <LazyMount lazy={Studio3D} what="3D Studio" props={{ artifact, source: shownSource, modelBlobUrl: shownBlob,
             readonly: stageReadonly, dirty, head, shownVersionId: viewing?.v.id ?? head?.id ?? null, usedIn: split.usedIn,
             linkCount: split.uses.length + split.usedIn.length, seqOf, openOtto: ottoHandoff, comments,
@@ -878,7 +842,11 @@
         {/key}
       {:else if artifact.format === 'otto-site'}
         {#key artifact.id}
-          <SiteStudio {artifact} source={shownSource} {dirty} readonly={stageReadonly} onchange={(s) => (source = s)} {notices} {details} detailsShown={detailsShown} ontoggledetails={setDetails} />
+          <LazyMount lazy={SiteStudioLazy} what="Site Studio" variant="panel">
+            {#snippet children(SiteStudio)}
+              <SiteStudio {artifact} source={shownSource} {dirty} readonly={stageReadonly} onchange={(s: string) => (source = s)} {notices} {details} detailsShown={detailsShown} ontoggledetails={setDetails} />
+            {/snippet}
+          </LazyMount>
         {/key}
       {:else}
       <div class="studio">

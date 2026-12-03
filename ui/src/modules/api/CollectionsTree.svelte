@@ -60,17 +60,41 @@
   }
 
   let collapsed: Record<string, boolean> = $state({});
+  let collapsedWs: string | null = null;
+  function collapsedStorageKey(wid: string | null): string {
+    return `otto_api_col_collapsed:${wid ?? ''}`;
+  }
+  function saveCollapsed(): void {
+    const wid = ws.currentId;
+    if (!wid) return;
+    try { localStorage.setItem(collapsedStorageKey(wid), JSON.stringify(collapsed)); }
+    catch { /* quota / private browsing */ }
+  }
+  // Load persisted folder collapse state per workspace (U43).
+  $effect(() => {
+    const wid = ws.currentId;
+    if (wid === collapsedWs) return;
+    collapsedWs = wid;
+    if (!wid) { collapsed = {}; return; }
+    try {
+      const raw = localStorage.getItem(collapsedStorageKey(wid));
+      const parsed = raw ? JSON.parse(raw) : null;
+      collapsed = parsed && typeof parsed === 'object' ? (parsed as Record<string, boolean>) : {};
+    } catch {
+      collapsed = {};
+    }
+  });
   const canEdit = $derived(ws.myRole !== 'viewer');
   // Rows compare against this derived, NOT `apiClient.draft.requestId`: the
   // draft is replaced on every keystroke in the builder, and a derived only
   // notifies when its value changes — so typing no longer re-runs every row.
   const activeRequestId = $derived(apiClient.draft.requestId ?? null);
 
-  // Search: every whitespace-separated token must match the request's
-  // method/name/url (so "get users staging" narrows by all three). A collection
-  // whose own name matches keeps all of its requests. The input is debounced
-  // into `query`, and each request's haystack is lowercased once per list
-  // change (not per keystroke × request).
+  // Search + method filter chips: every whitespace-separated token must match
+  // the request's method/name/url. A collection whose own name matches keeps
+  // its requests (still respecting any active method chip).
+  const METHOD_CHIPS = ['ALL', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
+  let methodFilter = $state<(typeof METHOD_CHIPS)[number]>('ALL');
   let search = $state('');
   let query = $state('');
   let _searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -83,6 +107,7 @@
     return () => clearTimeout(_searchTimer);
   });
   const tokens = $derived(query.trim().toLowerCase().split(/\s+/).filter(Boolean));
+  const isFiltering = $derived(tokens.length > 0 || methodFilter !== 'ALL');
   function matchesTokens(hay: string): boolean {
     return tokens.every((t) => hay.includes(t));
   }
@@ -92,16 +117,21 @@
   // tree filter below then only does Set lookups (it used to read two derived
   // signals per request per filter pass: ~25 ms of a 50 ms frame at 3k).
   const matched = $derived.by(() => {
-    if (tokens.length === 0) return null;
+    if (tokens.length === 0 && methodFilter === 'ALL') return null;
     const toks = tokens;
+    const mFilter = methodFilter;
     const h = hay;
     const reqs = apiClient.requests;
     const out = new Set<string>();
     for (let i = 0; i < reqs.length; i++) {
-      const s = h[i];
-      let ok = true;
-      for (const t of toks) if (!s.includes(t)) { ok = false; break; }
-      if (ok) out.add(reqs[i].id);
+      if (mFilter !== 'ALL' && reqs[i].method.toUpperCase() !== mFilter) continue;
+      if (toks.length > 0) {
+        const s = h[i];
+        let ok = true;
+        for (const t of toks) if (!s.includes(t)) { ok = false; break; }
+        if (!ok) continue;
+      }
+      out.add(reqs[i].id);
     }
     return out;
   });
@@ -143,11 +173,12 @@
     });
   }
   // Prune the tree to matching branches: keep a node when its own name matches
-  // (all items kept), when any of its requests match (only those kept), or when
-  // a descendant survives — so ancestor folders stay visible as context.
+  // (all items kept, unless a method filter is active), when any of its
+  // requests match (only those kept), or when a descendant survives — so
+  // ancestor folders stay visible as context.
   function filterTree(nodes: TreeNode[], hit: Set<string>): TreeNode[] {
     return nodes.flatMap((node) => {
-      if (matchesTokens(node.col.name.toLowerCase())) return [node];
+      if (tokens.length > 0 && methodFilter === 'ALL' && matchesTokens(node.col.name.toLowerCase())) return [node];
       const items = node.items.filter((r) => hit.has(r.id));
       const children = filterTree(node.children, hit);
       if (items.length === 0 && children.length === 0) return [];
@@ -171,7 +202,7 @@
   // Flatten the visible tree for the windowed list (only ~viewport rows mount).
   const rows = $derived.by(() => {
     const out: Row[] = [];
-    const filtering = tokens.length > 0;
+    const filtering = isFiltering;
     const walk = (nodes: TreeNode[], depth: number): void => {
       for (const node of nodes) {
         // While filtering, force branches open so matches are never hidden.
@@ -198,6 +229,25 @@
 
   function toggle(id: string): void {
     collapsed[id] = !isCollapsed(id);
+    saveCollapsed();
+  }
+  function setAllCollapsed(state: boolean): void {
+    const next: Record<string, boolean> = {};
+    for (const c of apiClient.collections) next[c.id] = state;
+    collapsed = next;
+    saveCollapsed();
+  }
+  function paneMenu(): MenuItem[] {
+    const items: MenuItem[] = [];
+    if (canEdit) items.push({ label: 'New collection…', icon: 'folder', action: () => void newCollection(null) });
+    if (apiClient.collections.length > 0) {
+      if (items.length > 0) items.push({ separator: true });
+      items.push(
+        { label: 'Expand all folders', icon: 'chevronDown', action: () => setAllCollapsed(false) },
+        { label: 'Collapse all folders', icon: 'chevronRight', action: () => setAllCollapsed(true) },
+      );
+    }
+    return items;
   }
 
   async function newCollection(parentId: string | null): Promise<void> {
@@ -236,8 +286,11 @@
   }
 
   // The tree holds summaries; the full row is fetched on open (perf2 N1).
+  // Generation fence guarantees a slow fetch for click A never overrides a newer click B (UX #79).
+  let openGen = 0;
   async function openRequest(r: ApiRequest): Promise<void> {
-    if (await apiClient.openRequest(r.id)) onopen?.();
+    const gen = ++openGen;
+    if ((await apiClient.openRequest(r.id)) && gen === openGen) onopen?.();
   }
 
   function newRequestIn(col: ApiCollection): void {
@@ -365,10 +418,25 @@
   </label>
 {/snippet}
 
+{#snippet methodChips()}
+  <div class="method-chips" role="group" aria-label="Filter by HTTP method">
+    {#each METHOD_CHIPS as m (m)}
+      <button
+        type="button"
+        class="mchip"
+        class:on={methodFilter === m}
+        aria-pressed={methodFilter === m}
+        onclick={() => (methodFilter = m)}
+      >{m === 'ALL' ? 'All' : m}</button>
+    {/each}
+  </div>
+{/snippet}
+
 <ListPane
   {views}
-  menu={canEdit ? () => [{ label: 'New collection…', icon: 'folder', action: () => void newCollection(null) }] : undefined}
+  menu={canEdit || apiClient.collections.length > 0 ? paneMenu : undefined}
   searchRow={isEmpty ? undefined : searchField}
+  filterRow={isEmpty ? undefined : methodChips}
   loading={isEmpty && apiClient.listsPending}
   error={isEmpty ? apiClient.requestsLoadError : null}
   onretry={() => void apiClient.loadAll()}
@@ -394,10 +462,10 @@
           <button class="btn ghost small" onclick={() => newCollection(null)}><Icon name="folder" size={12} />New collection</button>
         {/if}
       </EmptyState>
-    {:else if tokens.length > 0 && rows.length === 0}
+    {:else if isFiltering && rows.length === 0}
       <div class="state no-match">
-        No requests match “{query.trim()}”.
-        <button class="btn ghost small" onclick={() => (search = '')}>Clear search</button>
+        No requests match{query.trim() ? ` “${query.trim()}”` : ''}{methodFilter !== 'ALL' ? ` (${methodFilter})` : ''}.
+        <button class="btn ghost small" onclick={() => { search = ''; methodFilter = 'ALL'; }}>Clear filters</button>
       </div>
     {:else}
       <VirtualList items={rows} estimateHeight={ROW_H} class="tree" key={(r) => r.id} pinnedIndex={activeIndex} findText={rowFindText}>
@@ -421,7 +489,7 @@
       </VirtualList>
     {/if}
     <!-- Always mounted (A11y-5-15): a live region inserted WITH its text is silent. -->
-    <span class="sr-only" role="status">{tokens.length > 0 ? plural(reqCount, 'matching request') : ''}</span>
+    <span class="sr-only" role="status">{isFiltering ? plural(reqCount, 'matching request') : ''}</span>
   </div>
 </ListPane>
 
@@ -545,5 +613,31 @@
     outline: 1px dashed var(--accent-line);
     outline-offset: -2px;
     border-radius: var(--radius-s);
+  }
+  .method-chips {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .mchip {
+    height: 20px;
+    padding: 0 6px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: transparent;
+    color: var(--text-dim);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  .mchip:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
+  .mchip.on {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: var(--accent-line);
   }
 </style>

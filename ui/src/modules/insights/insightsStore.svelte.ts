@@ -45,6 +45,21 @@ function periodShort(r: InsightReport): string {
     : `${shortDate(r.period_start)} – ${shortDate(r.period_end)}`;
 }
 
+/** Merge reports deduplicated by `periodKey`, keeping strict newest-first
+ *  chronological order so deep-linking an older report never distorts period
+ *  comparisons when intervening pages load later (UX #119). */
+export function mergeReportsSorted(existing: InsightReport[], incoming: InsightReport[]): InsightReport[] {
+  const byKey = new Map<string, InsightReport>();
+  for (const r of existing) byKey.set(periodKey(r), r);
+  for (const r of incoming) byKey.set(periodKey(r), r);
+  return [...byKey.values()].sort(
+    (a, b) =>
+      b.period_end.localeCompare(a.period_end) ||
+      b.period_start.localeCompare(a.period_start) ||
+      b.kind.localeCompare(a.kind),
+  );
+}
+
 class CapabilitiesStore {
   caps: ModuleCapability[] = $state([]);
   loading = $state(true);
@@ -95,7 +110,10 @@ class InsightsStore {
   loadingMore = $state(false);
   olderError: string | null = $state(null);
   index: InsightsIndex = $state({ series: [], ledger: new Map() });
-  fullMd: Record<string, string> = $state({});
+  /** Fine-grained O(1) reactive summary store (zero full-object spreads). */
+  readonly fullMdMap = new SvelteMap<string, string>();
+  /** Plain record mirror kept in sync in-place for index-style readers. */
+  fullMd: Record<string, string> = {};
   /** Why a report's summary file could not be read, by report key: the reader
    *  says so with Retry instead of showing a blank preview. */
   summaryError: Record<string, string> = $state({});
@@ -103,6 +121,8 @@ class InsightsStore {
    *  read superseded (Retry, a new report) never lands, and Retry says it runs. */
   readonly summaryReads = new SvelteMap<string, Promise<string>>();
   schedule = $state<InsightsConfig | null>(null);
+  /** Deep-linked older routeKey lookup currently in flight (outside loaded archive). */
+  routeLoadingKey: string | null = $state(null);
 
   filter: InsightsFilter = $state('all');
   selectedKey: string | null = $state(null);
@@ -116,14 +136,19 @@ class InsightsStore {
   pollRunId: string | null = $state(null);
   pollCount = $state(0);
   pollStartedAt = $state(Date.now());
+  /** Last status-verification error during an active run poll (null when healthy). */
+  pollError: string | null = $state(null);
   stoppingRun = $state(false);
 
   private pollReportKey: string | null = null;
   private reportBeforeRun: string | null | undefined;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollVisHandler: (() => void) | null = null;
   private fallbackLoadTimer: ReturnType<typeof setTimeout> | null = null;
   private pollGoneTicks = 0;
   private indexRequest = 0;
+  private routeLookupSeq = 0;
+  private routeChecked = new Set<string>();
 
   setFilter(next: InsightsFilter): void {
     if (this.filter === next) return;
@@ -160,7 +185,9 @@ class InsightsStore {
       }
       if (routeKey && !this.reports.some((r) => periodKey(r) === routeKey)) {
         const linked = await insightsApi.reportStatus(routeKey);
-        if (linked.report) this.reports = [...this.reports, linked.report];
+        if (linked.report) this.reports = mergeReportsSorted(this.reports, [linked.report]);
+      } else {
+        this.reports = mergeReportsSorted([], this.reports);
       }
       this.loadedOnce = true;
       void this.loadIndex();
@@ -194,8 +221,7 @@ class InsightsStore {
       const page = await insightsApi.listReports(this.archiveOffset);
       this.archiveOffset += page.length;
       this.hasMoreReports = page.length === INSIGHTS_LIST_PAGE;
-      const ids = new Set(this.reports.map((r) => periodKey(r)));
-      this.reports = [...this.reports, ...page.filter((r) => !ids.has(periodKey(r)))];
+      this.reports = mergeReportsSorted(this.reports, page);
       this.listShown += INSIGHTS_LIST_PAGE;
     } catch (e) {
       this.olderError = loadErrorText(e);
@@ -204,12 +230,34 @@ class InsightsStore {
     }
   }
 
+  /** Fetch a routed report key outside the currently loaded archive page (Codex UX #142). */
+  async ensureRouteReport(routeKey: string): Promise<void> {
+    if (!routeKey || this.reports.some((r) => periodKey(r) === routeKey)) return;
+    if (this.routeChecked.has(routeKey) || this.routeLoadingKey === routeKey) return;
+    const seq = ++this.routeLookupSeq;
+    this.routeLoadingKey = routeKey;
+    try {
+      const linked = await insightsApi.reportStatus(routeKey, true);
+      if (seq !== this.routeLookupSeq) return;
+      this.routeChecked.add(routeKey);
+      if (linked.report) {
+        this.reports = mergeReportsSorted(this.reports, [linked.report]);
+      }
+    } catch {
+      /* transient error: allow retry on next visit */
+    } finally {
+      if (seq === this.routeLookupSeq && this.routeLoadingKey === routeKey) {
+        this.routeLoadingKey = null;
+      }
+    }
+  }
+
   /** Read the full summary markdown of these reports (once each). A failed
    *  read keeps the listed excerpt and records why, for an inline Retry. */
   loadSummaries(reports: InsightReport[]): void {
     for (const x of reports) {
       const k = periodKey(x);
-      if (this.fullMd[k] != null || this.summaryReads.has(k)) continue;
+      if (this.fullMdMap.has(k) || this.summaryReads.has(k)) continue;
       const path = x.html_path ? siblingPath(x.html_path, 'summary') : null;
       const read = path ? insightsApi.readText(path) : insightsApi.reportStatus(k, true).then(({ report }) => report?.summary ?? '');
       this.summaryReads.set(k, read);
@@ -222,12 +270,15 @@ class InsightsStore {
             delete rest[k];
             this.summaryError = rest;
           }
-          this.fullMd = { ...this.fullMd, [k]: text.trim() ? text : x.summary };
+          const val = text.trim() ? text : x.summary;
+          this.fullMdMap.set(k, val);
+          this.fullMd[k] = val;
         },
         (e: unknown) => {
           if (!mine()) return;
           this.summaryError = { ...this.summaryError, [k]: loadErrorText(e) };
-          this.fullMd = { ...this.fullMd, [k]: x.summary };
+          this.fullMdMap.set(k, x.summary);
+          this.fullMd[k] = x.summary;
         },
       );
     }
@@ -235,10 +286,10 @@ class InsightsStore {
 
   /** Retry a failed summary read. */
   retrySummary(r: InsightReport): void {
-    const rest = { ...this.fullMd };
-    delete rest[periodKey(r)];
-    this.fullMd = rest;
-    this.summaryReads.delete(periodKey(r));
+    const k = periodKey(r);
+    this.fullMdMap.delete(k);
+    delete this.fullMd[k];
+    this.summaryReads.delete(k);
     this.loadSummaries([r]);
   }
 
@@ -255,11 +306,14 @@ class InsightsStore {
     }
   }
 
+  private pollGen = 0;
+
   async restoreActiveRun(): Promise<void> {
     try {
       const runs = await insightsApi.activeRuns();
       const r = runs[runs.length - 1];
       if (!r || this.pollRunId) return;
+      this.pollGen++;
       this.pollRunId = r.run_id;
       this.pollGoneTicks = 0;
       this.pollReportKey = r.report_key;
@@ -269,6 +323,17 @@ class InsightsStore {
       this.schedulePoll();
     } catch {
       /* best-effort */
+    }
+  }
+
+  private clearPollTimers(): void {
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.pollVisHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.pollVisHandler);
+      this.pollVisHandler = null;
     }
   }
 
@@ -283,9 +348,11 @@ class InsightsStore {
     this.stoppingRun = true;
     try {
       await insightsApi.cancelRun(id);
-      if (this.pollTimer) clearTimeout(this.pollTimer);
-      this.pollTimer = null;
+      // UX #118: invalidate any in-flight poll tick for the stopped run.
+      this.pollGen++;
+      this.clearPollTimers();
       this.pollRunId = null;
+      this.pollError = null;
       toasts.info('Insights run stopped');
     } catch (e) {
       toastError('Couldn’t stop the insights run', e);
@@ -317,6 +384,7 @@ class InsightsStore {
         toasts.info('Already generating this report', 'Showing the run in progress instead of starting another.');
       }
       if (resp.run_id) {
+        this.pollGen++;
         this.pollRunId = resp.run_id;
         if (resp.attached) {
           void insightsApi
@@ -348,42 +416,67 @@ class InsightsStore {
     }
   }
 
-  private schedulePoll(): void {
+  private schedulePoll(immediate = false): void {
     if (!this.pollRunId) {
       void this.load(null, false);
       return;
     }
-    if (this.pollTimer) clearTimeout(this.pollTimer);
+    this.clearPollTimers();
+    // Pause completely while hidden: wait for visibilitychange instead of
+    // firing hidden setTimeout loops (Codex UX #144).
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      const onVis = () => {
+        if (document.visibilityState === 'visible') {
+          this.clearPollTimers();
+          if (this.pollRunId) this.schedulePoll(true);
+        }
+      };
+      this.pollVisHandler = onVis;
+      document.addEventListener('visibilitychange', onVis);
+      return;
+    }
+    const gen = this.pollGen;
+    const runId = this.pollRunId;
     this.pollTimer = setTimeout(async () => {
+      this.pollTimer = null;
+      if (gen !== this.pollGen || !this.pollRunId || this.pollRunId !== runId) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         this.schedulePoll();
         return;
       }
       this.pollCount += 1;
       let ready: InsightReport | null = null;
+      let tickError: string | null = null;
       try {
         if (!this.pollReportKey) {
           this.pollRunId = null;
+          this.pollError = null;
           return;
         }
         const status = await insightsApi.reportStatus(this.pollReportKey);
+        if (gen !== this.pollGen || this.pollRunId !== runId) return;
         if (status.report?.html_path && status.html_revision && status.html_revision !== this.reportBeforeRun) {
           ready = status.report;
         }
-      } catch {
-        /* retry next tick */
+      } catch (e) {
+        if (gen !== this.pollGen || this.pollRunId !== runId) return;
+        tickError = loadErrorText(e);
       }
-      if (!ready && this.pollRunId) {
+      if (!ready && this.pollRunId === runId) {
         try {
           const active = await insightsApi.activeRuns();
-          this.pollGoneTicks = active.some((r) => r.run_id === this.pollRunId) ? 0 : this.pollGoneTicks + 1;
-        } catch {
-          /* keep polling */
+          if (gen !== this.pollGen || this.pollRunId !== runId) return;
+          this.pollGoneTicks = active.some((r) => r.run_id === runId) ? 0 : this.pollGoneTicks + 1;
+          tickError = null;
+        } catch (e) {
+          if (gen !== this.pollGen || this.pollRunId !== runId) return;
+          tickError ??= loadErrorText(e);
         }
         if (this.pollGoneTicks >= 2) {
-          this.endedRunId = this.pollRunId;
+          this.endedRunId = runId;
           this.pollRunId = null;
           this.pollGoneTicks = 0;
+          this.pollError = null;
           this.runFailKind = 'ended';
           this.runFailReason =
             'The insights run ended without publishing a report — it failed or was stopped. Its session shows what happened.';
@@ -391,15 +484,18 @@ class InsightsStore {
           return;
         }
       }
+      if (gen !== this.pollGen || this.pollRunId !== runId) return;
+      this.pollError = ready ? null : tickError;
       if (ready) {
         this.pollRunId = null;
+        this.pollError = null;
         // Before the reload: its reselect then reads the new summary at once,
         // and the old read (still in flight) can never land.
         this.summaryReads.clear();
         await this.load(null, false);
-        if (!this.reports.some((r) => periodKey(r) === periodKey(ready!))) {
-          this.reports = [...this.reports, ready];
-        }
+        if (gen !== this.pollGen) return;
+        this.reports = mergeReportsSorted(this.reports, [ready]);
+        this.fullMdMap.clear();
         this.fullMd = {};
         this.summaryError = {};
         this.setFilter('all');
@@ -409,15 +505,18 @@ class InsightsStore {
       } else {
         this.schedulePoll();
       }
-    }, runPollDelay(this.pollCount));
+    }, immediate ? 0 : runPollDelay(this.pollCount));
   }
 
   resetForTests(): void {
-    if (this.pollTimer) clearTimeout(this.pollTimer);
-    this.pollTimer = null;
+    this.pollGen++;
+    this.clearPollTimers();
     if (this.fallbackLoadTimer) clearTimeout(this.fallbackLoadTimer);
     this.fallbackLoadTimer = null;
     this.indexRequest++;
+    this.routeLookupSeq++;
+    this.routeChecked.clear();
+    this.routeLoadingKey = null;
     this.reports = [];
     this.loading = true;
     this.loadedOnce = false;
@@ -427,6 +526,7 @@ class InsightsStore {
     this.loadingMore = false;
     this.olderError = null;
     this.index = { series: [], ledger: new Map() };
+    this.fullMdMap.clear();
     this.fullMd = {};
     this.summaryError = {};
     this.summaryReads.clear();
@@ -443,6 +543,7 @@ class InsightsStore {
     this.pollCount = 0;
     this.pollGoneTicks = 0;
     this.pollStartedAt = Date.now();
+    this.pollError = null;
     this.stoppingRun = false;
   }
 }

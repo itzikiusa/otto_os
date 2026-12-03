@@ -28,16 +28,31 @@
     }
   });
   let cardEl = $state<HTMLElement | null>(null);
+  let inputEl = $state<HTMLInputElement | null>(null);
+  let primaryBtnEl = $state<HTMLButtonElement | null>(null);
   $effect(() => {
     const _m = message;
-    cardEl?.focus({ preventScroll: true });
+    const _k = kind;
+    const _c = canAnswer;
+    void _m;
+    if (_c && _k === 'prompt' && inputEl) {
+      inputEl.focus({ preventScroll: true });
+      inputEl.select();
+    } else if (_c && primaryBtnEl) {
+      primaryBtnEl.focus({ preventScroll: true });
+    } else {
+      cardEl?.focus({ preventScroll: true });
+    }
   });
 
   function onkeydown(e: KeyboardEvent): void {
     if (!canAnswer) return;
-    if (e.key === 'Escape' && kind !== 'alert') {
+    if (e.key === 'Escape') {
       e.preventDefault();
-      onanswer(false);
+      onanswer(kind === 'alert');
+    } else if (e.key === 'Enter' && kind === 'prompt') {
+      e.preventDefault();
+      onanswer(true, text);
     }
   }
 </script>
@@ -59,22 +74,22 @@
     <p class="msg">{message}</p>
   {/if}
   {#if kind === 'prompt'}
-    <input dir="auto" class="input answer" bind:value={text} aria-label="Answer to the page" disabled={!canAnswer} />
+    <input dir="auto" class="input answer" bind:this={inputEl} bind:value={text} aria-label="Answer to the page" disabled={!canAnswer} />
   {/if}
   <div class="actions">
     {#if !canAnswer}
       <span class="dim">Waiting for the person driving this page.</span>
     {:else if kind === 'alert'}
-      <button class="btn primary" onclick={() => onanswer(true)}>Close</button>
+      <button class="btn primary" bind:this={primaryBtnEl} onclick={() => onanswer(true)}>Close</button>
     {:else if kind === 'beforeunload'}
       <button class="btn" onclick={() => onanswer(false)}>Stay</button>
-      <button class="btn primary" onclick={() => onanswer(true)}>Leave</button>
+      <button class="btn primary" bind:this={primaryBtnEl} onclick={() => onanswer(true)}>Leave</button>
     {:else if kind === 'prompt'}
       <button class="btn" onclick={() => onanswer(false)}>Cancel</button>
-      <button class="btn primary" onclick={() => onanswer(true, text)}>Send answer</button>
+      <button class="btn primary" bind:this={primaryBtnEl} onclick={() => onanswer(true, text)}>Send answer</button>
     {:else}
       <button class="btn" onclick={() => onanswer(false)}>Cancel</button>
-      <button class="btn primary" onclick={() => onanswer(true)}>Continue</button>
+      <button class="btn primary" bind:this={primaryBtnEl} onclick={() => onanswer(true)}>Continue</button>
     {/if}
   </div>
 </div>

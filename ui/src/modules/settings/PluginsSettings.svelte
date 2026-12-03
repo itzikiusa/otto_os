@@ -123,8 +123,7 @@
     try {
       await api.post(`/plugin-admin/${encodeURIComponent(p.slug)}/enable`);
       toasts.success(`${p.name} is running again`);
-      await load();
-      await plugins.load();
+      await Promise.all([load(), plugins.load()]);
     } catch (e) {
       toasts.error(`Couldn’t start ${p.name}`, errText(e));
       await load();
@@ -140,10 +139,10 @@
     installError = '';
     try {
       await api.post('/plugin-admin/install', { source: src });
-      source = '';
+      // UX #141: only clear the input if the user hasn't typed a new source meanwhile.
+      if (source.trim() === src) source = '';
       toasts.success('Plugin installed', 'Enable it to start its helper process.');
-      await load();
-      await plugins.load();
+      await Promise.all([load(), plugins.load()]);
     } catch (e) {
       installError = `Couldn’t install from “${src}”. ${errText(e)}`;
     } finally {
@@ -165,8 +164,7 @@
     busy = p.slug;
     try {
       await api.post(`/plugin-admin/${encodeURIComponent(p.slug)}/${p.enabled ? 'disable' : 'enable'}`);
-      await load();
-      await plugins.load();
+      await Promise.all([load(), plugins.load()]);
     } catch (e) {
       toasts.error(`Couldn’t ${p.enabled ? 'disable' : 'enable'} ${p.name}`, errText(e));
     } finally {
@@ -186,8 +184,7 @@
     try {
       await api.del(`/plugin-admin/${encodeURIComponent(p.slug)}`);
       toasts.success(`Removed ${p.name}`, `Its files are kept — install it again any time.`);
-      await load();
-      await plugins.load();
+      await Promise.all([load(), plugins.load()]);
     } catch (e) {
       toasts.error(`Couldn’t remove ${p.name}`, errText(e));
     } finally {

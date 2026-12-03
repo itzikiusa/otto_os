@@ -130,23 +130,53 @@ pub fn prune(entries: &mut Vec<Entry>, now: u64) -> Vec<Entry> {
     dropped
 }
 
-/// ASCII-case-insensitive substring test without lowercasing the haystack
-/// (a history holds up to 500 × 256 KB). `needle` is already lowercase.
+/// Case-insensitive substring test with a zero-allocation ASCII fast path and
+/// full Unicode `.to_lowercase()` matching for non-ASCII text (`école` ↔
+/// `École`, Cyrillic, Greek, etc.). `needle` is already lowercased.
 fn contains_ci(hay: &str, needle: &str) -> bool {
-    let n = needle.as_bytes();
-    n.is_empty()
-        || hay
+    if needle.is_empty() {
+        return true;
+    }
+    if hay.is_ascii() && needle.is_ascii() {
+        let n = needle.as_bytes();
+        return hay
             .as_bytes()
             .windows(n.len())
-            .any(|w| w.eq_ignore_ascii_case(n))
+            .any(|w| w.eq_ignore_ascii_case(n));
+    }
+    hay.to_lowercase().contains(needle)
+}
+
+/// The filter field and the type menu: text content, file paths/names and
+/// the source app's name, any case. `query_lower` must already be trimmed and
+/// Unicode-lowercased so callers scanning all entries allocate once.
+pub fn matches_normalized(e: &Entry, query_lower: &str, kind: Option<Kind>) -> bool {
+    kind.is_none_or(|k| e.kind == k)
+        && (contains_ci(&e.text, query_lower)
+            || e.source
+                .as_ref()
+                .is_some_and(|s| contains_ci(&s.name, query_lower)))
 }
 
 /// The filter field and the type menu: text content, file paths/names and
 /// the source app's name, any case.
+#[cfg(test)]
 pub fn matches(e: &Entry, query: &str, kind: Option<Kind>) -> bool {
-    let q = query.trim().to_ascii_lowercase();
-    kind.is_none_or(|k| e.kind == k)
-        && (contains_ci(&e.text, &q) || e.source.as_ref().is_some_and(|s| contains_ci(&s.name, &q)))
+    let q = query.trim().to_lowercase();
+    matches_normalized(e, &q, kind)
+}
+
+/// Verify the current frontmost app still matches the destination captured when
+/// the clipboard panel opened before dispatching ⌘V (UX #138). Prefers bundle
+/// identifier equality when both sides have one, falling back to app name.
+pub fn target_matches(expected: Option<&Source>, current: Option<&Source>) -> bool {
+    let (Some(exp), Some(cur)) = (expected, current) else {
+        return false;
+    };
+    match (&exp.bundle_id, &cur.bundle_id) {
+        (Some(a), Some(b)) => a == b,
+        _ => exp.name == cur.name,
+    }
 }
 
 /// What Return does: paste into the frontmost app needs the Accessibility
@@ -315,5 +345,53 @@ mod tests {
     fn return_pastes_only_with_accessibility_else_copies() {
         assert_eq!(paste_plan(true), PastePlan::PasteIntoApp);
         assert_eq!(paste_plan(false), PastePlan::CopyOnly);
+    }
+
+    #[test]
+    fn search_is_unicode_case_insensitive_for_text_and_source() {
+        let mut entry = text("Visite à l'École Polytechnique — Привет", 1);
+        entry.source = Some(Source {
+            name: "Éditeur Texte".into(),
+            bundle_id: Some("com.example.editeur".into()),
+        });
+        assert!(matches(&entry, "école", None));
+        assert!(matches(&entry, "ÉCOLE", None));
+        assert!(matches(&entry, "привет", None));
+        assert!(
+            matches(&entry, "éditeur", None),
+            "non-ASCII source app name"
+        );
+        assert!(!matches(&entry, "lycée", None));
+    }
+
+    #[test]
+    fn paste_target_verification_requires_matching_frontmost_app() {
+        let safari = Source {
+            name: "Safari".into(),
+            bundle_id: Some("com.apple.Safari".into()),
+        };
+        let safari_renamed = Source {
+            name: "Safari Technology Preview".into(),
+            bundle_id: Some("com.apple.Safari".into()),
+        };
+        let terminal = Source {
+            name: "Terminal".into(),
+            bundle_id: Some("com.apple.Terminal".into()),
+        };
+        let no_bundle_a = Source {
+            name: "CustomApp".into(),
+            bundle_id: None,
+        };
+        let no_bundle_b = Source {
+            name: "OtherApp".into(),
+            bundle_id: None,
+        };
+        assert!(target_matches(Some(&safari), Some(&safari)));
+        assert!(target_matches(Some(&safari), Some(&safari_renamed)));
+        assert!(!target_matches(Some(&safari), Some(&terminal)));
+        assert!(target_matches(Some(&no_bundle_a), Some(&no_bundle_a)));
+        assert!(!target_matches(Some(&no_bundle_a), Some(&no_bundle_b)));
+        assert!(!target_matches(Some(&safari), None));
+        assert!(!target_matches(None, Some(&safari)));
     }
 }

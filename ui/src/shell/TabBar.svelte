@@ -7,6 +7,8 @@
   import Icon from '../lib/components/Icon.svelte';
   import { focusOnMount } from '../lib/focusOnMount';
   import { toastError } from '../lib/toastError';
+  import { loadErrorText } from '../lib/loadError';
+  import { announceShown } from '../lib/announce.svelte';
   import { events } from '../lib/events.svelte';
   import { sessionState, type SessionStateInfo } from '../lib/status';
   import { ws, DB_PANE_ID } from '../lib/stores/workspace.svelte';
@@ -37,6 +39,9 @@
 
   let renamingId: string | null = $state(null);
   let draft = $state('');
+  let renameSaving = $state(false);
+  let renameError = $state('');
+  let renameInputEl: HTMLInputElement | null = $state(null);
 
   function activate(id: string): void {
     // Navigate via the route so Back/Forward walk session history.
@@ -97,9 +102,13 @@
   }
   function onTabsWheel(e: WheelEvent): void {
     const el = tabsEl;
-    if (!el || !overflowing) return;
-    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-      el.scrollLeft += e.deltaY;
+    if (!el || !overflowing || e.deltaY === 0) return;
+    if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+    const rtl = getComputedStyle(el).direction === 'rtl';
+    const delta = rtl ? -e.deltaY : e.deltaY;
+    const before = el.scrollLeft;
+    el.scrollLeft = before + delta;
+    if (el.scrollLeft !== before) {
       e.preventDefault();
     }
   }
@@ -261,6 +270,8 @@
     if (ws.myRole === 'viewer' || notSession(id)) return;
     renamingId = id;
     draft = title(id);
+    renameError = '';
+    renameSaving = false;
   }
 
   function focusTab(id: string): void {
@@ -271,22 +282,48 @@
   function cancelRename(): void {
     const id = renamingId;
     renamingId = null;
+    renameError = '';
+    renameSaving = false;
     if (id) focusTab(id);
   }
-  async function commitRename(): Promise<void> {
+  async function commitRename(fromBlur = false): Promise<void> {
     const id = renamingId;
-    renamingId = null;
-    if (!id) return;
+    if (!id || renameSaving) return;
+    const activeBefore = ws.activeSessionId;
     const next = draft.trim();
     if (!next || next === title(id)) {
-      focusTab(id);
+      if (fromBlur && renameError) return;
+      renamingId = null;
+      renameError = '';
+      if (!fromBlur && ws.activeSessionId === activeBefore) focusTab(id);
       return;
     }
+    renameSaving = true;
+    renameError = '';
     try {
       await ws.renameSession(id, next);
-      focusTab(id);
+      if (renamingId === id) {
+        const wrap = renameInputEl?.closest('.tab-rename-wrap') ?? null;
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+        const keepFocus = !fromBlur && ws.activeSessionId === activeBefore && (
+          activeEl === null || activeEl === document.body || (wrap !== null && wrap.contains(activeEl))
+        );
+        renamingId = null;
+        renameError = '';
+        if (keepFocus) focusTab(id);
+      }
     } catch (e) {
-      toastError('Couldn’t rename the session', e);
+      if (renamingId === id) {
+        renameError = loadErrorText(e);
+        if (!fromBlur && ws.activeSessionId === activeBefore) {
+          void tick().then(() => {
+            renameInputEl?.focus();
+            renameInputEl?.select();
+          });
+        }
+      }
+    } finally {
+      renameSaving = false;
     }
   }
 
@@ -425,17 +462,44 @@
         data-tab-id={id}
       >
         {#if renamingId === id}
-          <input dir="auto"
-            class="tab-rename"
-            bind:value={draft}
-            use:focusOnMount
-            aria-label="Session name"
-            onblur={commitRename}
-            onkeydown={(e) => {
-              if (e.key === 'Enter') void commitRename();
-              else if (e.key === 'Escape') { e.preventDefault(); cancelRename(); }
-            }}
-          />
+          <div class="tab-rename-wrap">
+            <input dir="auto"
+              bind:this={renameInputEl}
+              class="tab-rename"
+              class:has-error={!!renameError}
+              bind:value={draft}
+              disabled={renameSaving}
+              use:focusOnMount
+              aria-label="Session name"
+              aria-invalid={renameError ? 'true' : undefined}
+              title={renameError || undefined}
+              oninput={() => { if (renameError) renameError = ''; }}
+              onblur={(e) => {
+                if (renameError) return;
+                const wrap = (e.currentTarget as HTMLElement).closest('.tab-rename-wrap');
+                if (wrap?.contains(e.relatedTarget as Node | null)) return;
+                void commitRename(true);
+              }}
+              onkeydown={(e) => {
+                if (e.key === 'Enter') { e.preventDefault(); void commitRename(false); }
+                else if (e.key === 'Escape') { e.preventDefault(); cancelRename(); }
+              }}
+            />
+            {#if renameError}
+              <span class="tab-rename-err" use:announceShown={{ text: `Couldn’t rename: ${renameError}`, assertive: true }} title={renameError}>Failed</span>
+              <button
+                type="button"
+                class="tab-rename-retry"
+                disabled={renameSaving}
+                onmousedown={(e) => e.preventDefault()}
+                onclick={() => void commitRename(false)}
+                title={`Save rename again (${renameError})`}
+                aria-label="Retry rename"
+              >
+                <Icon name="refresh" size={12} />
+              </button>
+            {/if}
+          </div>
         {:else}
           <button use:rowMenu
             class="tab-main"
@@ -546,240 +610,54 @@
 {#if hostsBar}<AgentDrivingBar />{/if}
 
 <style>
-  .tabbar {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    height: 38px;
-    padding: 0 8px;
-    /* Chrome: the toolbar glass over the ambient (.chrome-material), like
-       every other page's PageHeader row. */
-    border-bottom: 1px solid var(--separator);
-    flex-shrink: 0;
-  }
-  .tabbar.tauri-pad {
-    padding-inline-start: 76px;
-  }
-  .tabs {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    overflow-x: auto;
-    scrollbar-width: none;
-    flex: 1;
-    min-width: 0;
-    height: 100%;
-    padding: 4px 0;
-  }
-  .tabs::-webkit-scrollbar {
-    display: none;
-  }
+  .tabbar { display: flex; align-items: center; gap: 4px; height: 38px; padding: 0 8px; border-bottom: 1px solid var(--separator); flex-shrink: 0; }
+  .tabbar.tauri-pad { padding-inline-start: 76px; }
+  .tabs { display: flex; align-items: center; gap: 2px; overflow-x: auto; scrollbar-width: none; flex: 1; min-width: 0; height: 100%; padding: 4px 0; }
+  .tabs::-webkit-scrollbar { display: none; }
   /* Logical start/end overflow fades — only the scrolled side fades. */
-  .tabs.fade-start {
-    mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%);
-    -webkit-mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%);
-  }
-  .tabs.fade-end {
-    mask-image: linear-gradient(to right, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%);
-    -webkit-mask-image: linear-gradient(to right, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%);
-  }
-  .tabs.fade-start.fade-end {
-    mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) calc(100% - 14px), transparent 100%);
-    -webkit-mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) calc(100% - 14px), transparent 100%);
-  }
-  :global([dir='rtl']) .tabs.fade-start {
-    mask-image: linear-gradient(to left, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%);
-    -webkit-mask-image: linear-gradient(to left, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%);
-  }
-  :global([dir='rtl']) .tabs.fade-end {
-    mask-image: linear-gradient(to left, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%);
-    -webkit-mask-image: linear-gradient(to left, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%);
-  }
-  .tab {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    height: 28px;
-    padding-block: 0;
-    padding-inline: 0 6px;
-    border-radius: var(--radius-s);
-    border: 1px solid transparent;
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-    cursor: pointer;
-    white-space: nowrap;
-    transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
-    max-width: 200px;
-    /* Tabs keep their width and the strip scrolls (never squeezed). */
-    flex-shrink: 0;
-  }
-  .tab:hover {
-    background: var(--hover);
-  }
-  .tab.active {
-    background: var(--surface);
-    border-color: var(--border);
-    color: var(--text);
-  }
-  /* Suspended / resumable tab: parked to save memory, reopens instantly.
-     Slightly dimmed (calm, not an error); full opacity on hover/active. */
-  .tab.resumable:not(.active) {
-    opacity: 0.74;
-  }
-  .tab.resumable:not(.active):hover {
-    opacity: 1;
-  }
-  /* Drop target while dragging a tab over it — faint left border beacon. */
-  .tab.drag-over {
-    border-inline-start: 2px solid var(--accent);
-  }
-  /* "Needs you" — blocked on operator input. Amber accents stand out from the
-     calmer active/idle styling without being alarming. */
-  .tab.needs-you:not(.active) {
-    border-color: color-mix(in srgb, var(--warning) 45%, transparent);
-    color: var(--text);
-  }
-  .tab-word {
-    flex-shrink: 0;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .tab-word.needs {
-    color: var(--warning);
-    font-weight: 600;
-  }
-  /* ↻ = suspended, resumes on open: calm/dim — amber is only "needs you". */
-  .susp-dot {
-    display: grid;
-    place-items: center;
-    width: 9px;
-    height: 9px;
-    flex-shrink: 0;
-    color: var(--text-dim);
-  }
-  /* min-width: 0 is what lets the ellipsis happen: a flex item's automatic
-     minimum is its full text width, so a long title overflowed the 200px tab
-     and pushed the × out past its edge. */
-  .tab-title {
-    flex: 1 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .tab-close {
-    display: grid;
-    place-items: center;
-    width: 16px;
-    height: 16px;
-    border: none;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-    transition: opacity var(--dur-fast) ease-out, background var(--dur-fast) ease-out;
-    flex-shrink: 0;
-  }
-  /* Hidden until the tab is hovered / focused (global .reveal-on-hover, which
-     also keeps it visible on touch screens); the active tab always shows it. */
-  .tab.active .tab-close {
-    opacity: 1;
-  }
-  /* Touch: a ≥ 36 px hit area around the 16 px glyph, without moving it. */
+  .tabs.fade-start { mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%); -webkit-mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%); }
+  .tabs.fade-end { mask-image: linear-gradient(to right, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%); -webkit-mask-image: linear-gradient(to right, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%); }
+  .tabs.fade-start.fade-end { mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) calc(100% - 14px), transparent 100%); -webkit-mask-image: linear-gradient(to right, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) calc(100% - 14px), transparent 100%); }
+  :global([dir='rtl']) .tabs.fade-start { mask-image: linear-gradient(to left, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%); -webkit-mask-image: linear-gradient(to left, transparent 0, rgb(0 0 0) 14px, rgb(0 0 0) 100%); }
+  :global([dir='rtl']) .tabs.fade-end { mask-image: linear-gradient(to left, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%); -webkit-mask-image: linear-gradient(to left, rgb(0 0 0) 0, rgb(0 0 0) calc(100% - 14px), transparent 100%); }
+  .tab { display: flex; align-items: center; gap: 4px; height: 28px; padding-block: 0; padding-inline: 0 6px; border-radius: var(--radius-s); border: 1px solid transparent; color: var(--text-dim); font-size: var(--fs-s); cursor: pointer; white-space: nowrap; transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out; max-width: 200px; flex-shrink: 0; }
+  .tab:hover { background: var(--hover); }
+  .tab.active { background: var(--surface); border-color: var(--border); color: var(--text); }
+  .tab.resumable:not(.active) { opacity: 0.74; }
+  .tab.resumable:not(.active):hover { opacity: 1; }
+  .tab.drag-over { border-inline-start: 2px solid var(--accent); }
+  .tab.needs-you:not(.active) { border-color: color-mix(in srgb, var(--warning) 45%, transparent); color: var(--text); }
+  .tab-word { flex-shrink: 0; font-size: var(--fs-xs); color: var(--text-dim); }
+  .tab-word.needs { color: var(--warning); font-weight: 600; }
+  .susp-dot { display: grid; place-items: center; width: 9px; height: 9px; flex-shrink: 0; color: var(--text-dim); }
+  .tab-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .tab-close { display: grid; place-items: center; width: 16px; height: 16px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); cursor: pointer; transition: opacity var(--dur-fast) ease-out, background var(--dur-fast) ease-out; flex-shrink: 0; }
+  .tab.active .tab-close { opacity: 1; }
   @media (pointer: coarse) {
-    .tab-close {
-      position: relative;
-    }
-    .tab-close::after {
-      content: '';
-      position: absolute;
-      inset: -10px;
-    }
-    .view-toggle button {
-      position: relative;
-    }
-    .view-toggle button::after {
-      content: '';
-      position: absolute;
-      inset-block: -7px;
-      inset-inline: -5px;
-    }
+    .tab-close { position: relative; }
+    .tab-close::after { content: ''; position: absolute; inset: -10px; }
+    .view-toggle button { position: relative; }
+    .view-toggle button::after { content: ''; position: absolute; inset-block: -7px; inset-inline: -5px; }
   }
-  /* The tab proper: dot + title, fills the chrome up to the ×. */
-  .tab-main {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex: 1 1 auto;
-    min-width: 0;
-    height: 100%;
-    padding-block: 0;
-    padding-inline: 10px 2px;
-    border: none;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: inherit;
-    font: inherit;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  .tab-main:focus-visible {
-    outline: 2px solid var(--accent-text);
-    outline-offset: -2px;
-  }
-  .tab:has(.tab-rename) {
-    padding-inline-start: 10px;
-    gap: 8px;
-  }
-  .tab-close:focus-visible {
-    outline: 1px solid var(--accent-text);
-  }
-  .tab.unread:not(.active) {
-    color: var(--text);
-  }
-  .tab-close:hover {
-    background: color-mix(in srgb, var(--text-dim) 22%, transparent);
-    color: var(--text);
-  }
-  /* The shared .icon-btn already grows its hit area to 36 px on a coarse
-     pointer (app.css); keep it from shrinking into the overflowing tab strip. */
-  .new-tab {
-    flex-shrink: 0;
-  }
-  .tab-rename {
-    font-size: var(--fs-s);
-    background: var(--surface-2);
-    border: 1px solid var(--accent);
-    border-radius: var(--radius-s);
-    color: var(--text);
-    padding: 0 6px;
-    max-width: 150px;
-    outline: none;
-  }
-  .tab-rename:focus {
-    border-color: var(--accent-text);
-    box-shadow: 0 0 0 3px var(--accent-soft-strong);
-  }
-  .view-toggle {
-    display: flex;
-    flex-shrink: 0;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    overflow: hidden;
-  }
-  .view-toggle button {
-    display: grid;
-    place-items: center;
-    width: 26px;
-    height: 22px;
-    border: none;
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-  }
-  .view-toggle button.active {
-    background: var(--surface);
-    color: var(--accent-text);
-  }
+  .tab-main { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; height: 100%; padding-block: 0; padding-inline: 10px 2px; border: none; border-radius: var(--radius-s); background: transparent; color: inherit; font: inherit; cursor: pointer; white-space: nowrap; }
+  .tab-main:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
+  .tab:has(.tab-rename) { max-width: 340px; padding-inline-start: 10px; gap: 8px; }
+  .tab-rename-wrap { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+  .tab-rename-err { font-size: var(--fs-xs); color: var(--danger); font-weight: 500; flex-shrink: 0; }
+  .tab-rename-retry { display: inline-grid; place-items: center; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--accent-text); width: 20px; height: 20px; padding: 0; cursor: pointer; flex-shrink: 0; }
+  .tab-rename-retry:hover:not(:disabled) { background: var(--hover); }
+  .tab-rename-retry:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -1px; }
+  .tab-close:focus-visible { outline: 1px solid var(--accent-text); }
+  .tab.unread:not(.active) { color: var(--text); }
+  .tab-close:hover { background: color-mix(in srgb, var(--text-dim) 22%, transparent); color: var(--text); }
+  .new-tab { flex-shrink: 0; }
+  .tab-rename { font-size: var(--fs-s); background: var(--surface-2); border: 1px solid var(--accent); border-radius: var(--radius-s); color: var(--text); padding: 0 6px; max-width: 150px; outline: none; }
+  .tab-rename.has-error { border-color: var(--danger); }
+  .tab-rename:focus { border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
+  .tab-rename.has-error:focus { border-color: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
+  .view-toggle { display: flex; flex-shrink: 0; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: hidden; }
+  .view-toggle button { display: grid; place-items: center; width: 26px; height: 22px; border: none; background: transparent; color: var(--text-dim); cursor: pointer; }
+  .view-toggle button.active { background: var(--surface); color: var(--accent-text); }
 </style>
 
 {#if shareSessionId}

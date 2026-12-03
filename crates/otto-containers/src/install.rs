@@ -251,11 +251,17 @@ async fn provision_inner(
     };
 
     guard.set_progress("Downloading embedded Kiri runtime…");
-    let archive_bytes = download_capped(&archive_url, DOWNLOAD_TIMEOUT, MAX_ARCHIVE_BYTES).await?;
+    let (archive_bytes, actual_sha256) = download_capped_hashed(
+        &archive_url,
+        DOWNLOAD_TIMEOUT,
+        MAX_ARCHIVE_BYTES,
+        checksum.is_some(),
+    )
+    .await?;
 
     if let Some(expected) = checksum {
         guard.set_progress("Verifying SHA-256 checksum…");
-        let actual = hex::encode(Sha256::digest(&archive_bytes));
+        let actual = actual_sha256.unwrap_or_default();
         if actual != expected {
             return Err(Error::Upstream(format!(
                 "Kiri archive SHA-256 mismatch: expected {expected}, got {actual}"
@@ -330,6 +336,16 @@ async fn fetch_release_feed(url: &str) -> Result<ReleaseFeed> {
 }
 
 async fn download_capped(url: &str, timeout: Duration, max_bytes: usize) -> Result<Vec<u8>> {
+    let (bytes, _) = download_capped_hashed(url, timeout, max_bytes, false).await?;
+    Ok(bytes)
+}
+
+async fn download_capped_hashed(
+    url: &str,
+    timeout: Duration,
+    max_bytes: usize,
+    compute_sha256: bool,
+) -> Result<(Vec<u8>, Option<String>)> {
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .user_agent("Otto-Containers/1.0")
@@ -346,14 +362,18 @@ async fn download_capped(url: &str, timeout: Duration, max_bytes: usize) -> Resu
             resp.status().as_u16()
         )));
     }
-    if let Some(len) = resp.content_length() {
+    let initial_cap = if let Some(len) = resp.content_length() {
         if len as usize > max_bytes {
             return Err(Error::PayloadTooLarge(format!(
                 "download size {len} exceeds cap ({max_bytes} bytes)"
             )));
         }
-    }
-    let mut out = Vec::new();
+        (len as usize).min(max_bytes)
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(initial_cap);
+    let mut hasher = compute_sha256.then(Sha256::new);
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -364,9 +384,13 @@ async fn download_capped(url: &str, timeout: Duration, max_bytes: usize) -> Resu
                 "download exceeded cap ({max_bytes} bytes)"
             )));
         }
+        if let Some(h) = hasher.as_mut() {
+            h.update(&chunk);
+        }
         out.extend_from_slice(&chunk);
     }
-    Ok(out)
+    let digest = hasher.map(|h| hex::encode(h.finalize()));
+    Ok((out, digest))
 }
 
 async fn install_from_local_dir(data_dir: &Path, source_dir: &Path) -> Result<PathBuf> {
@@ -540,9 +564,22 @@ async fn signature_ok(codesign: &Path, bin_path: &Path) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+async fn read_magic_header(bin_path: &Path) -> [u8; 4] {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 4];
+    if let Ok(mut file) = fs::File::open(bin_path).await {
+        if file.read_exact(&mut buf).await.is_ok() {
+            return buf;
+        }
+    }
+    [0u8; 4]
+}
+
+#[cfg(target_os = "macos")]
 async fn sign_for_virtualization(codesign: &Path, bin_path: &Path) -> Result<()> {
     // Only codesign Mach-O binaries; scripts (e.g. unit test fixtures) skip cleanly.
-    let header = fs::read(bin_path).await.unwrap_or_default();
+    // Read only the 4-byte magic header instead of loading the entire binary into RAM.
+    let header = read_magic_header(bin_path).await;
     if !is_macho_binary(&header) || signature_ok(codesign, bin_path).await {
         return Ok(());
     }
@@ -706,15 +743,14 @@ fn classify_tar_target(clean_path: &str) -> Option<TarTarget> {
         return Some(TarTarget::Binary);
     }
     for &asset in GUEST_ASSET_NAMES {
-        let suffix_res = format!("/Contents/Resources/guest/{asset}");
-        let suffix_direct = format!("guest/{asset}");
-        let suffix_nested = format!("/guest/{asset}");
-        if clean_path == suffix_direct
-            || clean_path.ends_with(&suffix_res)
-            || clean_path == format!("Contents/Resources/guest/{asset}")
-            || clean_path.ends_with(&suffix_nested)
-        {
-            return Some(TarTarget::GuestAsset(asset.to_string()));
+        if let Some(prefix) = clean_path.strip_suffix(asset) {
+            if prefix == "guest/"
+                || prefix.ends_with("/guest/")
+                || prefix == "Contents/Resources/guest/"
+                || prefix.ends_with("/Contents/Resources/guest/")
+            {
+                return Some(TarTarget::GuestAsset(asset.to_string()));
+            }
         }
     }
     None

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use otto_core::keyed_lock::KeyedLocks;
 use otto_core::{Error, Result};
@@ -16,6 +16,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 
+use crate::graph_build::{assemble_graph, finish_graph, graph_sig, NodeTable};
 use crate::parse;
 use crate::resolve::ResolveIndex;
 use crate::scan::{self, WalkResult, MAX_FTS_BYTES};
@@ -34,8 +35,6 @@ const SCAN_BATCH_BYTES: usize = 16 * 1024 * 1024;
 /// Non-note files (and removals) verified and published per publication-lock
 /// hold and per transaction during a scan.
 const SCAN_BATCH_FILES: usize = 500;
-/// `mode=full` graph default edge budget (override via `edge_budget`).
-const DEFAULT_EDGE_BUDGET: usize = 2_000_000;
 
 type VaultWriteKey = String;
 type VaultWriteLock = Arc<tokio::sync::Mutex<()>>;
@@ -47,11 +46,20 @@ type StatusCountsEntry = ((i64, i64), crate::store::StatusCounts);
 #[derive(Clone)]
 struct CachedGraph {
     payload: Arc<GraphPayload>,
-    json: Arc<OnceLock<axum::body::Bytes>>,
+    json: Arc<tokio::sync::OnceCell<axum::body::Bytes>>,
+    est_bytes: usize,
 }
 type GraphCacheEntry = (i64, Vec<(String, CachedGraph)>);
-/// Cached graph payloads kept per vault (full view + a few local views).
+/// Cached graph payloads kept per vault (full view + a few local views),
+/// also bounded by estimated payload+JSON bytes.
 const GRAPH_CACHE_PER_VAULT: usize = 6;
+const GRAPH_CACHE_MAX_BYTES_PER_VAULT: usize = 16 * 1024 * 1024;
+
+fn estimate_graph_bytes(p: &GraphPayload) -> usize {
+    let text: usize = p.paths.iter().chain(&p.titles).map(|s| s.len() + 24).sum();
+    text.saturating_add(p.edges.len().saturating_mul(8))
+        .saturating_add(p.paths.len().saturating_mul(32))
+}
 /// Backlinks per page when the caller names no limit, and the most one
 /// request may ask for (each row may read its source note for context).
 const BACKLINKS_DEFAULT_LIMIT: usize = 100;
@@ -426,6 +434,7 @@ impl VaultEngine {
         self.graph_generations.lock().unwrap().remove(&id);
         self.graph_cache.lock().unwrap().remove(&id);
         self.status_counts.lock().unwrap().remove(&id);
+        self.search_index.evict_switcher(id);
         self.stop_watch(id);
         Ok(())
     }
@@ -631,7 +640,11 @@ impl VaultEngine {
         }
     }
 
-    async fn reconcile_links(&self, id: i64, state: &crate::index::IndexState) -> Result<()> {
+    pub(crate) async fn reconcile_links(
+        &self,
+        id: i64,
+        state: &crate::index::IndexState,
+    ) -> Result<()> {
         let rows = self.store.all_links_full(id).await?;
         let changed = {
             let cache = state.cache.read().unwrap();
@@ -668,7 +681,7 @@ impl VaultEngine {
             .clone()
     }
 
-    fn generation(&self, id: i64) -> Arc<AtomicI64> {
+    pub(crate) fn generation(&self, id: i64) -> Arc<AtomicI64> {
         self.generations
             .lock()
             .unwrap()
@@ -856,12 +869,26 @@ impl VaultEngine {
         let file_sigs = self.store.file_sigs(id).await?;
         let (mut changed_notes, removed_notes) = scan::diff(&walk.notes, &note_sigs);
         let (changed_files, removed_files) = scan::diff(&walk.files, &file_sigs);
-        let legacy: Vec<String>=sqlx::query_scalar("SELECT path FROM vault_notes WHERE vault_id=? AND size>? AND content_index_status='full'").bind(id).bind(MAX_FTS_BYTES as i64).fetch_all(self.store.pool()).await.map_err(|e| Error::Internal(e.to_string()))?;
-        let present: HashSet<_> = walk.notes.iter().map(|e| e.rel.as_str()).collect();
-        let mut changed: HashSet<_> = changed_notes.iter().cloned().collect();
-        for path in legacy {
-            if present.contains(path.as_str()) && changed.insert(path.clone()) {
-                changed_notes.push(path);
+        if note_sigs
+            .iter()
+            .any(|(_, size, _)| *size > MAX_FTS_BYTES as i64)
+        {
+            let legacy: Vec<String> = sqlx::query_scalar(
+                "SELECT path FROM vault_notes WHERE vault_id=? AND size>? AND content_index_status='full'",
+            )
+            .bind(id)
+            .bind(MAX_FTS_BYTES as i64)
+            .fetch_all(self.store.pool())
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
+            if !legacy.is_empty() {
+                let present: HashSet<_> = walk.notes.iter().map(|e| e.rel.as_str()).collect();
+                let mut changed: HashSet<_> = changed_notes.iter().cloned().collect();
+                for path in legacy {
+                    if present.contains(path.as_str()) && changed.insert(path.clone()) {
+                        changed_notes.push(path);
+                    }
+                }
             }
         }
         let mut incomplete = !walk.complete;
@@ -1100,17 +1127,50 @@ impl VaultEngine {
         let gen_before = self.generation(id).load(Ordering::Relaxed);
         let mut incomplete = false;
 
-        // 1. Prepare and index changed notes.
-        let mut batch = Vec::with_capacity(changed_notes.len());
-        for rel in changed_notes {
-            if state.changed_since(&rel, epoch) {
-                continue;
-            }
-            match self.preparation.file(root.join(&rel), rel.clone()).await {
-                Ok(prepared) => batch.push(prepared),
-                Err(Error::Conflict(_)) => {
-                    incomplete = true;
+        // 1. Prepare and index changed notes (bounded parallel + batching).
+        const PREP_CONCURRENCY: usize = 4;
+        let mut batch: Vec<crate::prepare::PreparedNote> = Vec::new();
+        let mut batch_bytes = 0usize;
+        let mut pending = changed_notes.into_iter();
+        let mut inflight: tokio::task::JoinSet<(String, Result<crate::prepare::PreparedNote>)> =
+            tokio::task::JoinSet::new();
+        let spawn_next = |pending: &mut std::vec::IntoIter<String>,
+                          inflight: &mut tokio::task::JoinSet<(
+            String,
+            Result<crate::prepare::PreparedNote>,
+        )>| {
+            while inflight.len() < PREP_CONCURRENCY {
+                let Some(rel) = pending.next() else { break };
+                if state.changed_since(&rel, epoch) {
+                    continue;
                 }
+                let prep = self.preparation.clone();
+                let full = root.join(&rel);
+                inflight.spawn(async move {
+                    let res = prep.file(full, rel.clone()).await;
+                    (rel, res)
+                });
+            }
+        };
+        spawn_next(&mut pending, &mut inflight);
+        while let Some(joined) = inflight.join_next().await {
+            spawn_next(&mut pending, &mut inflight);
+            let Ok((rel, res)) = joined else {
+                incomplete = true;
+                continue;
+            };
+            match res {
+                Ok(prepared) => {
+                    batch_bytes += prepared.body.len();
+                    batch.push(prepared);
+                    if batch.len() >= SCAN_BATCH_NOTES || batch_bytes >= SCAN_BATCH_BYTES {
+                        batch_bytes = 0;
+                        incomplete |= self
+                            .index_scan_batch(id, &state, epoch, std::mem::take(&mut batch))
+                            .await?;
+                    }
+                }
+                Err(Error::Conflict(_)) => incomplete = true,
                 Err(e) => {
                     tracing::warn!(vault = id, path = %rel, error = %e, "vault note skipped by targeted reconcile");
                 }
@@ -1313,14 +1373,20 @@ impl VaultEngine {
         let rootc = Path::new(root)
             .canonicalize()
             .map_err(|e| Error::Conflict(format!("vault root missing: {e}")))?;
+        Self::abs_confined_root(&rootc, rel)
+    }
+
+    /// [`Self::abs_confined`] when the caller already canonicalized `rootc`
+    /// once across a batch of paths.
+    fn abs_confined_root(rootc: &Path, rel: &str) -> Result<PathBuf> {
         let resolved = rootc
             .join(rel)
             .canonicalize()
             .map_err(|_| Error::NotFound(rel.to_string()))?;
-        if !resolved.starts_with(&rootc) {
+        if !resolved.starts_with(rootc) {
             return Err(Error::Forbidden("path escapes the vault".into()));
         }
-        Self::refuse_protected(&rootc, &resolved)?;
+        Self::refuse_protected(rootc, &resolved)?;
         Ok(resolved)
     }
 
@@ -1736,10 +1802,11 @@ impl VaultEngine {
                     link.dst_path = index.resolver.resolve(&rel, &link.raw_target);
                 }
             } else {
-                let mut resolver = index.resolver.clone();
-                resolver.insert(rel.clone());
                 for link in &mut prepared.links {
-                    link.dst_path = resolver.resolve(&rel, &link.raw_target);
+                    link.dst_path =
+                        index
+                            .resolver
+                            .resolve_with_overlay(&rel, &rel, &link.raw_target);
                 }
             }
         }
@@ -1837,9 +1904,10 @@ impl VaultEngine {
         let written = rustix::fs::statat(&parent, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|e| Error::Internal(format!("written note metadata: {e}")))?;
         prepared.row.mtime_ns = stat_mtime_ns(&written);
+        let meta = prepared.meta();
         self.index_prepared(id, &state, prepared, true).await?;
         repair.complete = true;
-        self.store.note_meta(id, &rel).await
+        Ok(meta)
     }
 
     /// Write a guarded, UTF-8 documentation artifact that is not a Markdown
@@ -2450,71 +2518,24 @@ impl VaultEngine {
         self.ensure_fresh(id);
         let state = self.index_state(id);
         state.ensure(&self.store, id).await?;
-        let cached = state.cache.read().unwrap();
-        let ix = cached
-            .as_ref()
-            .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
-        let ql = q.trim().to_lowercase();
-        if ql.is_empty() {
-            let mut recent: Vec<&crate::index::IndexRecord> = ix
-                .records
-                .values()
-                .filter(|r| r.kind == "note" && !r.reserved)
-                .collect();
-            recent.sort_by(|a, b| {
-                b.mtime_ns
-                    .cmp(&a.mtime_ns)
-                    .then_with(|| a.path.cmp(&b.path))
-            });
-            recent.truncate(50);
-            let out = recent
-                .into_iter()
-                .map(|record| SwitchHit {
-                    path: record.path.clone(),
-                    title: record.title.clone().unwrap_or_default(),
-                    alias: None,
-                    score: 0.0,
-                })
-                .collect();
-            return Ok(out);
-        }
-        let mut out: Vec<SwitchHit> = Vec::new();
-        for record in ix
-            .records
-            .values()
-            .filter(|r| r.kind == "note" && !r.reserved)
-        {
-            let (path, title, aliases) = (
-                &record.path,
-                record.title.as_ref().unwrap(),
-                &record.aliases,
-            );
-            // Candidates were lower-cased at index time; index 0 = title,
-            // 1 = path, 2.. = aliases (no per-keystroke clones, F8).
-            let mut best: Option<(f32, usize)> = None;
-            for (i, cand) in record.search_lc.iter().enumerate() {
-                if let Some(s) = fuzzy_score(&ql, cand) {
-                    if best.is_none_or(|(b, _)| s > b) {
-                        best = Some((s, i));
-                    }
-                }
-            }
-            if let Some((score, i)) = best {
-                out.push(SwitchHit {
-                    path: path.clone(),
-                    title: title.clone(),
-                    alias: i.checked_sub(2).and_then(|k| aliases.get(k)).cloned(),
-                    score,
-                });
-            }
-        }
-        out.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        out.truncate(50);
-        Ok(out)
+        let gen = self.generation(id).load(Ordering::Relaxed);
+        let graph_gen = self.graph_generation(id).load(Ordering::Relaxed);
+        // Acquire the index read lock ONLY long enough to grab/build the
+        // generation-keyed Arc snapshot, then score off-lock on a blocking worker.
+        let cands = {
+            let cached = state.cache.read().unwrap();
+            let ix = cached
+                .as_ref()
+                .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
+            let key = (gen, graph_gen, ix as *const _ as usize, ix.records.len());
+            self.search_index.switcher_snapshot(id, key, ix)
+        };
+        let q_owned = q.to_string();
+        tokio::task::spawn_blocking(move || {
+            crate::search_index::SearchIndexes::score_switcher(&cands, &q_owned)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Vault switcher: {e}")))
     }
 
     pub async fn tags(self: &Arc<Self>, ws: &str, id: i64) -> Result<Vec<TagCount>> {
@@ -2584,12 +2605,14 @@ impl VaultEngine {
             let stem_owned = stem_noext;
             let rel_owned = rel_lower;
             let computed = tokio::task::spawn_blocking(move || {
+                let rootc = Path::new(&root_path).canonicalize().ok();
                 let mut line_buf = String::new();
                 misses
                     .into_iter()
                     .map(|(idx, src, hash)| {
-                        let ctx = Self::abs_confined(&root_path, &src)
-                            .ok()
+                        let ctx = rootc
+                            .as_deref()
+                            .and_then(|rc| Self::abs_confined_root(rc, &src).ok())
                             .and_then(|abs| {
                                 scan::backlink_context_from_file(
                                     &abs,
@@ -2612,8 +2635,11 @@ impl VaultEngine {
                     .iter()
                     .map(|(key, (_, _, touched))| (key.clone(), *touched))
                     .collect();
-                oldest.sort_unstable_by_key(|(_, touched)| *touched);
-                for (key, _) in oldest.into_iter().take(1_000) {
+                if oldest.len() > 1_000 {
+                    oldest.select_nth_unstable_by_key(1_000, |(_, touched)| *touched);
+                    oldest.truncate(1_000);
+                }
+                for (key, _) in oldest {
                     cache.remove(&key);
                 }
             }
@@ -2734,9 +2760,9 @@ impl VaultEngine {
         self.graph_cached(id, o).await
     }
 
-    /// Pre-serialized JSON bytes of [`Self::graph`]: serialized once per cached
-    /// graph entry on the blocking pool so repeat HTTP hits avoid re-running
-    /// `serde_json` over 10k+ nodes/edges.
+    /// Pre-serialized JSON bytes of [`Self::graph`]: serialized at most once per
+    /// cached graph entry inside an async single-flight `OnceCell` on the
+    /// blocking pool so concurrent cold readers never duplicate `serde_json`.
     pub async fn graph_json(
         self: &Arc<Self>,
         ws: &str,
@@ -2746,16 +2772,18 @@ impl VaultEngine {
         self.get_scoped(ws, id).await?;
         self.ensure_fresh(id);
         let cached = self.graph_cached_entry(id, o).await?;
-        if let Some(bytes) = cached.json.get() {
-            return Ok(bytes.clone());
-        }
         let payload = Arc::clone(&cached.payload);
-        let vec = tokio::task::spawn_blocking(move || serde_json::to_vec(payload.as_ref()))
-            .await
-            .map_err(|e| Error::Internal(format!("vault graph serialize task: {e}")))?
-            .map_err(|e| Error::Internal(format!("vault graph serialize: {e}")))?;
-        let bytes = axum::body::Bytes::from(vec);
-        Ok(cached.json.get_or_init(|| bytes).clone())
+        let bytes = cached
+            .json
+            .get_or_try_init(|| async move {
+                let vec = tokio::task::spawn_blocking(move || serde_json::to_vec(payload.as_ref()))
+                    .await
+                    .map_err(|e| Error::Internal(format!("vault graph serialize task: {e}")))?
+                    .map_err(|e| Error::Internal(format!("vault graph serialize: {e}")))?;
+                Ok::<axum::body::Bytes, Error>(axum::body::Bytes::from(vec))
+            })
+            .await?;
+        Ok(bytes.clone())
     }
 
     /// Graph payload through the per-vault cache: a request repeated within
@@ -2794,9 +2822,11 @@ impl VaultEngine {
         });
         #[cfg(test)]
         self.graph_builds.fetch_add(1, Ordering::Relaxed);
+        let est_bytes = estimate_graph_bytes(&built);
         let cached = CachedGraph {
             payload: built,
-            json: Arc::new(OnceLock::new()),
+            json: Arc::new(tokio::sync::OnceCell::new()),
+            est_bytes,
         };
         // Built against `gen`: if the shape moved meanwhile, a later request
         // sees a newer generation and rebuilds — never a stale hit.
@@ -2806,8 +2836,13 @@ impl VaultEngine {
             *entry = (gen, Vec::new());
         }
         entry.1.retain(|(k, _)| *k != key);
-        if entry.1.len() >= GRAPH_CACHE_PER_VAULT {
-            entry.1.remove(0);
+        let mut used_bytes: usize = entry.1.iter().map(|(_, g)| g.est_bytes).sum();
+        while !entry.1.is_empty()
+            && (entry.1.len() >= GRAPH_CACHE_PER_VAULT
+                || used_bytes.saturating_add(est_bytes) > GRAPH_CACHE_MAX_BYTES_PER_VAULT)
+        {
+            let (_, dropped) = entry.1.remove(0);
+            used_bytes = used_bytes.saturating_sub(dropped.est_bytes);
         }
         entry.1.push((key, cached.clone()));
         Ok(cached)
@@ -3264,375 +3299,6 @@ fn direct_child_dirs(dirs: &HashSet<String>, parent: &str) -> Vec<String> {
     }
 }
 
-/// Pure graph assembly over rows already read (see [`VaultEngine::graph_build`]).
-fn assemble_graph(
-    notes: &[(String, String, Option<String>, bool)],
-    edges_raw: &[(String, String)],
-    tag_rows: &[(String, String)],
-    ghost_rows: Vec<(String, String)>,
-    o: &GraphOpts,
-) -> Result<GraphPayload> {
-    {
-        let include_reserved = o.reserved;
-        let orphans_ok = o.orphans.unwrap_or(true);
-
-        let mut note_tags: HashMap<&str, Vec<String>> = HashMap::new();
-        for (p, tag) in tag_rows {
-            note_tags.entry(p.as_str()).or_default().push(tag.clone());
-        }
-
-        // Node table: notes first.
-        let mut index: HashMap<String, u32> = HashMap::new();
-        let mut nodes = NodeTable::default();
-        for (p, t, ty, reserved) in notes {
-            if *reserved && !include_reserved {
-                continue;
-            }
-            let service = p
-                .split_once('/')
-                .map(|(d, _)| d.to_string())
-                .unwrap_or_else(|| SERVICE_ROOT.into());
-            let i = nodes.push(
-                p.clone(),
-                t.clone(),
-                if *reserved { NODE_RESERVED } else { 0 },
-                ty.clone().unwrap_or_default(),
-                service,
-                note_tags.remove(p.as_str()).unwrap_or_default(),
-            );
-            index.insert(p.clone(), i);
-        }
-
-        let mut edge_list: Vec<(u32, u32)> = Vec::new();
-        for (s, d) in edges_raw {
-            let (Some(&si), Some(&di)) = (index.get(s), index.get(d)) else {
-                continue;
-            };
-            if si == di {
-                continue;
-            }
-            edge_list.push((si, di));
-        }
-
-        // Ghost nodes for unresolved targets.
-        if o.ghosts {
-            let mut ghost_ix: HashMap<String, u32> = HashMap::new();
-            for (src, raw) in ghost_rows {
-                let Some(&si) = index.get(&src) else { continue };
-                let key = raw.trim().to_lowercase();
-                let gi = *ghost_ix.entry(key).or_insert_with(|| {
-                    nodes.push(
-                        format!("ghost:{raw}"),
-                        raw.clone(),
-                        NODE_GHOST,
-                        TYPE_GHOST.into(),
-                        SERVICE_GHOST.into(),
-                        Vec::new(),
-                    )
-                });
-                edge_list.push((si, gi));
-            }
-        }
-
-        // Tag nodes.
-        if o.tags {
-            let mut tag_ix: HashMap<String, u32> = HashMap::new();
-            for (p, tag) in tag_rows {
-                let Some(&si) = index.get(p) else { continue };
-                let ti = *tag_ix.entry(tag.clone()).or_insert_with(|| {
-                    nodes.push(
-                        format!("tag:{tag}"),
-                        format!("#{tag}"),
-                        NODE_TAG,
-                        TYPE_TAG.into(),
-                        SERVICE_TAGS.into(),
-                        Vec::new(),
-                    )
-                });
-                edge_list.push((si, ti));
-            }
-        }
-
-        // Local mode: BFS from the focus.
-        if o.mode == "local" {
-            let focus = o
-                .path
-                .as_deref()
-                .ok_or_else(|| Error::Invalid("local graph requires `path`".into()))?;
-            let focus_rel = VaultEngine::check_rel(focus)?;
-            let Some(&fi) = index.get(&focus_rel) else {
-                return Err(Error::NotFound(format!("note {focus_rel}")));
-            };
-            let depth = o.depth.clamp(1, 3);
-            let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
-            for (a, b) in &edge_list {
-                adj.entry(*a).or_default().push(*b);
-                adj.entry(*b).or_default().push(*a);
-            }
-            // Breadth-first and capped like the indexed walk (crate::local_graph).
-            let mut order: Vec<u32> = vec![fi];
-            let mut keep: HashSet<u32> = HashSet::from([fi]);
-            let mut frontier = vec![fi];
-            let mut truncated = false;
-            let mut found = 1u64;
-            for _ in 0..depth {
-                if frontier.is_empty() || truncated {
-                    break;
-                }
-                let mut ties: HashMap<u32, usize> = HashMap::new();
-                for n in &frontier {
-                    for m in adj.get(n).into_iter().flatten() {
-                        if !keep.contains(m) {
-                            *ties.entry(*m).or_default() += 1;
-                        }
-                    }
-                }
-                found += ties.len() as u64;
-                let room = crate::local_graph::MAX_NODES.saturating_sub(order.len());
-                let (admitted, over) = crate::local_graph::admit_layer(ties, room);
-                truncated |= over;
-                for m in &admitted {
-                    keep.insert(*m);
-                    order.push(*m);
-                }
-                frontier = admitted;
-            }
-            let remap = nodes.retain(&keep);
-            edge_list.retain(|(a, b)| keep.contains(a) && keep.contains(b));
-            let total_edges = edge_list.len() as u64;
-            let rank: HashMap<u32, usize> =
-                order.iter().enumerate().map(|(i, n)| (*n, i)).collect();
-            let (capped, dropped) = crate::local_graph::cap_edges(&rank, edge_list);
-            truncated |= dropped;
-            let edges: Vec<u32> = capped
-                .iter()
-                .flat_map(|(a, b)| [remap[a], remap[b]])
-                .collect();
-            let mut payload = finish_graph(nodes, edges, truncated, orphans_ok);
-            if truncated {
-                payload.total_nodes = Some(found);
-                payload.total_edges = Some(total_edges);
-            }
-            return Ok(payload);
-        }
-
-        // Full mode: edge budget (degree-prioritized, deterministic).
-        let budget = if o.edge_budget == 0 {
-            DEFAULT_EDGE_BUDGET
-        } else {
-            o.edge_budget
-        };
-        let mut truncated = false;
-        let total_edges = edge_list.len() as u64;
-        if edge_list.len() > budget {
-            truncated = true;
-            let mut deg: Vec<u32> = vec![0; nodes.len()];
-            for (a, b) in &edge_list {
-                deg[*a as usize] += 1;
-                deg[*b as usize] += 1;
-            }
-            edge_list.sort_by_key(|(a, b)| std::cmp::Reverse(deg[*a as usize] + deg[*b as usize]));
-            edge_list.truncate(budget);
-        }
-        let edges: Vec<u32> = edge_list.iter().flat_map(|(a, b)| [*a, *b]).collect();
-        let mut payload = finish_graph(nodes, edges, truncated, orphans_ok);
-        if truncated {
-            payload.total_edges = Some(total_edges);
-        }
-        Ok(payload)
-    }
-}
-
-/// The node table under construction — parallel arrays kept in lockstep so a
-/// single `retain` can prune every attribute at once.
-#[derive(Default)]
-struct NodeTable {
-    paths: Vec<String>,
-    titles: Vec<String>,
-    flags: Vec<u8>,
-    /// Raw frontmatter `type` (`""` = untyped); normalized at wire time.
-    type_raw: Vec<String>,
-    service: Vec<String>,
-    tags: Vec<Vec<String>>,
-}
-
-impl NodeTable {
-    fn len(&self) -> usize {
-        self.paths.len()
-    }
-
-    fn push(
-        &mut self,
-        path: String,
-        title: String,
-        flags: u8,
-        type_raw: String,
-        service: String,
-        tags: Vec<String>,
-    ) -> u32 {
-        let i = self.paths.len() as u32;
-        self.paths.push(path);
-        self.titles.push(title);
-        self.flags.push(flags);
-        self.type_raw.push(type_raw);
-        self.service.push(service);
-        self.tags.push(tags);
-        i
-    }
-
-    /// Keep only `keep` (order-preserving); returns the old → new index map.
-    fn retain(&mut self, keep: &HashSet<u32>) -> HashMap<u32, u32> {
-        let mut remap = HashMap::with_capacity(keep.len());
-        let mut next = 0u32;
-        let mut i = 0u32;
-        self.paths.retain(|_| {
-            let k = keep.contains(&i);
-            if k {
-                remap.insert(i, next);
-                next += 1;
-            }
-            i += 1;
-            k
-        });
-        self.titles = take_kept(std::mem::take(&mut self.titles), &remap);
-        self.flags = take_kept(std::mem::take(&mut self.flags), &remap);
-        self.type_raw = take_kept(std::mem::take(&mut self.type_raw), &remap);
-        self.service = take_kept(std::mem::take(&mut self.service), &remap);
-        self.tags = take_kept(std::mem::take(&mut self.tags), &remap);
-        remap
-    }
-}
-
-/// Hash of everything the graph payload reads from one note: a re-index
-/// whose signature is unchanged (a body-only edit) keeps the graph generation.
-fn graph_sig(note: &crate::prepare::PreparedNote) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    let row = &note.row;
-    (&row.title, &row.okf_type, row.reserved, &row.tags_json).hash(&mut h);
-    // Raw targets only: a destination changes solely when the resolver does
-    // (a note added/removed or links reconciled), and those bump the graph
-    // generation themselves. A scan-time row may also hold a destination
-    // reconcile fixed later in SQL only, which must not read as a change.
-    for link in &note.links {
-        link.raw_target.hash(&mut h);
-    }
-    h.finish()
-}
-
-/// Keep the entries whose original index survived into `remap`.
-fn take_kept<T>(v: Vec<T>, remap: &HashMap<u32, u32>) -> Vec<T> {
-    v.into_iter()
-        .enumerate()
-        .filter(|(i, _)| remap.contains_key(&(*i as u32)))
-        .map(|(_, x)| x)
-        .collect()
-}
-
-/// Intern a per-node string attribute into ids + a label table.
-fn intern(values: &[String]) -> (Vec<u16>, Vec<String>) {
-    let mut ids: HashMap<&str, u16> = HashMap::new();
-    let mut labels: Vec<String> = Vec::new();
-    let out = values
-        .iter()
-        .map(|v| {
-            *ids.entry(v.as_str()).or_insert_with(|| {
-                labels.push(v.clone());
-                (labels.len() - 1) as u16
-            })
-        })
-        .collect();
-    (out, labels)
-}
-
-/// Intern OKF types case-insensitively, so `Flow` and `flow` land in ONE bucket.
-/// The label is the most frequent original casing (ties → lexicographically
-/// smallest, keeping the payload deterministic across scans).
-fn intern_types(values: &[String]) -> (Vec<u16>, Vec<String>) {
-    let mut ids: HashMap<String, u16> = HashMap::new();
-    let mut casings: Vec<HashMap<String, usize>> = Vec::new();
-    let mut out = Vec::with_capacity(values.len());
-    for v in values {
-        let display = if v.trim().is_empty() {
-            TYPE_UNTYPED
-        } else {
-            v.trim()
-        };
-        let id = *ids.entry(display.to_lowercase()).or_insert_with(|| {
-            casings.push(HashMap::new());
-            (casings.len() - 1) as u16
-        });
-        *casings[id as usize].entry(display.to_string()).or_default() += 1;
-        out.push(id);
-    }
-    let labels = casings
-        .iter()
-        .map(|c| {
-            c.iter()
-                .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
-                .map(|(s, _)| s.clone())
-                .unwrap_or_default()
-        })
-        .collect();
-    (out, labels)
-}
-
-/// Flatten per-node tag lists into CSR: node `i` owns `ids[off[i]..off[i+1]]`.
-fn intern_tags(per_node: &[Vec<String>]) -> (Vec<u32>, Vec<u16>, Vec<String>) {
-    let mut ix: HashMap<&str, u16> = HashMap::new();
-    let mut labels: Vec<String> = Vec::new();
-    let mut off: Vec<u32> = Vec::with_capacity(per_node.len() + 1);
-    let mut ids: Vec<u16> = Vec::new();
-    off.push(0);
-    for tags in per_node {
-        for t in tags {
-            let id = *ix.entry(t.as_str()).or_insert_with(|| {
-                labels.push(t.clone());
-                (labels.len() - 1) as u16
-            });
-            ids.push(id);
-        }
-        off.push(ids.len() as u32);
-    }
-    (off, ids, labels)
-}
-
-/// Drop orphans when asked, then compact the node attributes into id + label
-/// tables for the wire.
-fn finish_graph(
-    mut nodes: NodeTable,
-    edges: Vec<u32>,
-    truncated: bool,
-    orphans_ok: bool,
-) -> GraphPayload {
-    let edges = if orphans_ok {
-        edges
-    } else {
-        let connected: HashSet<u32> = edges.iter().copied().collect();
-        let remap = nodes.retain(&connected);
-        edges.iter().map(|e| remap[e]).collect()
-    };
-    let (types, type_labels) = intern_types(&nodes.type_raw);
-    let (services, service_labels) = intern(&nodes.service);
-    let (tag_off, tag_ids, tag_labels) = intern_tags(&nodes.tags);
-    GraphPayload {
-        paths: nodes.paths,
-        titles: nodes.titles,
-        types,
-        type_labels,
-        services,
-        service_labels,
-        tag_off,
-        tag_ids,
-        tag_labels,
-        flags: nodes.flags,
-        edges,
-        truncated,
-        total_nodes: None,
-        total_edges: None,
-    }
-}
-
 /// New raw target for a link whose destination moved. Preserves the author's
 /// style: wiki path/basename form + extension presence; md links become a
 /// fresh relative path.
@@ -3709,35 +3375,72 @@ fn relative_path(from_dir: &str, to: &str) -> String {
 
 /// Subsequence fuzzy score (mirrors `fuzzyMatch` in
 /// `ui/src/lib/commandSearch.ts`): boundary + consecutive bonuses, gap
-/// penalty. `None` when not a subsequence.
-fn fuzzy_score(query: &str, cand: &str) -> Option<f32> {
-    let q: Vec<char> = query.chars().collect();
-    let c: Vec<char> = cand.chars().collect();
-    if q.is_empty() {
+/// penalty. `None` when not a subsequence. Zero-allocation ASCII fast path +
+/// zero-allocation Unicode iterator fallback.
+pub(crate) fn fuzzy_score(query: &str, cand: &str) -> Option<f32> {
+    if query.is_empty() {
         return Some(0.0);
     }
-    let mut score = 0.0f32;
-    let mut qi = 0usize;
-    let mut last_hit: Option<usize> = None;
-    for (i, ch) in c.iter().enumerate() {
-        if qi < q.len() && ch.eq_ignore_ascii_case(&q[qi]) {
-            let boundary = i == 0 || matches!(c[i - 1], ' ' | '/' | '-' | '_' | '.');
-            score += 1.0
-                + if boundary { 1.5 } else { 0.0 }
-                + if last_hit == Some(i.wrapping_sub(1)) {
-                    1.0
-                } else {
-                    0.0
-                };
-            last_hit = Some(i);
-            qi += 1;
+    if query.is_ascii() && cand.is_ascii() {
+        let q = query.as_bytes();
+        let c = cand.as_bytes();
+        if q.len() > c.len() {
+            return None;
         }
+        let mut score = 0.0f32;
+        let mut qi = 0usize;
+        let mut last_hit: Option<usize> = None;
+        for (i, &ch) in c.iter().enumerate() {
+            if qi < q.len() && ch.eq_ignore_ascii_case(&q[qi]) {
+                let boundary = i == 0 || matches!(c[i - 1], b' ' | b'/' | b'-' | b'_' | b'.');
+                score += 1.0
+                    + if boundary { 1.5 } else { 0.0 }
+                    + if last_hit == Some(i.wrapping_sub(1)) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                last_hit = Some(i);
+                qi += 1;
+                if qi == q.len() {
+                    break;
+                }
+            }
+        }
+        if qi < q.len() {
+            return None;
+        }
+        return Some(score - (c.len() as f32) * 0.01);
     }
-    if qi < q.len() {
+    let mut q_iter = query.chars();
+    let mut cur_q = q_iter.next();
+    let mut score = 0.0f32;
+    let mut last_hit: Option<usize> = None;
+    let mut prev: Option<char> = None;
+    let mut c_len = 0usize;
+    for (i, ch) in cand.chars().enumerate() {
+        c_len = i + 1;
+        if let Some(qch) = cur_q {
+            if ch.eq_ignore_ascii_case(&qch) {
+                let boundary = i == 0 || matches!(prev, Some(' ' | '/' | '-' | '_' | '.'));
+                score += 1.0
+                    + if boundary { 1.5 } else { 0.0 }
+                    + if last_hit == Some(i.wrapping_sub(1)) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                last_hit = Some(i);
+                cur_q = q_iter.next();
+            }
+        }
+        prev = Some(ch);
+    }
+    if cur_q.is_some() {
         return None;
     }
     // Shorter candidates win ties.
-    Some(score - (c.len() as f32) * 0.01)
+    Some(score - (c_len as f32) * 0.01)
 }
 
 /// Build a safe FTS5 MATCH expression: bare terms, quoted, prefix-matched.
@@ -3755,7 +3458,7 @@ pub(crate) fn fts_expr(text: &str) -> String {
 /// rustix uses signed nanoseconds on macOS, unsigned c_ulong/u32 on Linux.
 /// Valid stat nanoseconds are below one billion, so both fit our signed index.
 #[allow(clippy::unnecessary_cast)] // Stat field widths/signedness vary by target.
-fn stat_mtime_ns(stat: &rustix::fs::Stat) -> i64 {
+pub(crate) fn stat_mtime_ns(stat: &rustix::fs::Stat) -> i64 {
     (stat.st_mtime as i64)
         .saturating_mul(1_000_000_000)
         .saturating_add(stat.st_mtime_nsec as i64)
@@ -4156,3 +3859,38 @@ mod durability_tests;
 #[cfg(test)]
 #[path = "rename_tests.rs"]
 mod rename_tests;
+
+#[cfg(test)]
+mod graph_json_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_graph_json_shares_single_flight_serialization() {
+        let engine = Arc::new(VaultEngine::new(otto_state::db::test_pool().await));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "# A\n[[b]]").unwrap();
+        std::fs::write(dir.path().join("b.md"), "# B").unwrap();
+        let id = engine
+            .store
+            .create_vault("ws", "T", dir.path().to_str().unwrap(), false)
+            .await
+            .unwrap();
+        engine.scan(id).await.unwrap();
+        let opts = GraphOpts::default();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let e = Arc::clone(&engine);
+            let o = opts.clone();
+            tasks.spawn(async move { e.graph_json("ws", id, &o).await.unwrap() });
+        }
+        let mut results = Vec::new();
+        while let Some(res) = tasks.join_next().await {
+            results.push(res.unwrap());
+        }
+        assert_eq!(engine.graph_builds.load(Ordering::Relaxed), 1);
+        let first_ptr = results[0].as_ptr();
+        assert!(results
+            .iter()
+            .all(|b| b.as_ptr() == first_ptr && !b.is_empty()));
+    }
+}

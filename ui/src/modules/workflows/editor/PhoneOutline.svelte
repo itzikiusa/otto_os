@@ -17,6 +17,7 @@
   }
   let { graph, triggers = [], defaultProvider, onopen }: Props = $props();
   const layout = $derived(autoLayout(graph));
+  const looseSet = $derived(new Set(layout.loose));
   const byId = $derived(new Map(graph.nodes.map((n) => [n.id, n])));
   const ctx = $derived({ nodes: graph.nodes, defaultProvider, triggerKinds: triggers.map((t) => t.kind) });
   const rows = $derived([
@@ -31,12 +32,13 @@
     {#each rows as r (r.id)}
       {@const n = byId.get(r.id)}
       {#if n}
-        <li class:nested={r.nested} class:loose={layout.loose.includes(r.id)}>
+        {@const isLoose = looseSet.has(r.id)}
+        <li class:nested={r.nested} class:loose={isLoose}>
           <button type="button" class="po-row" data-node-id={n.id} onclick={() => onopen(n.id)}>
             <span class="po-tile"><Icon name={nodeIcon(n.kind)} size={16} /></span>
             <span class="po-text" dir="auto">
               <span class="po-name">{n.name || n.kind}</span>
-              <span class="po-sum">{layout.loose.includes(r.id) ? 'Not connected' : nodeSummary(n, ctx)}</span>
+              <span class="po-sum">{isLoose ? 'Not connected' : nodeSummary(n, ctx)}</span>
             </span>
             <Icon name="chevronRight" size={14} />
           </button>

@@ -672,7 +672,17 @@ impl Driver for PostgresDriver {
     async fn evict_idle(&self, idle: Duration) -> usize {
         // Same 5-minute tick: expired completion snapshots go too (DB2-07).
         self.completions.sweep();
-        self.pools.take_idle(idle).len()
+        let evicted = self.pools.take_idle(idle);
+        if !evicted.is_empty() {
+            let mut versions = self
+                .server_versions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (key, _) in &evicted {
+                versions.remove(key);
+            }
+        }
+        evicted.len()
     }
 
     /// The whole schema's diagram in three concurrent catalog queries

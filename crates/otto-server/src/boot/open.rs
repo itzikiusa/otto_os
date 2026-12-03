@@ -19,14 +19,13 @@ pub async fn open_state(cfg: &BootConfig, boot: &mut BootPhases) -> Result<DbPoo
         tracing::info!("db maintenance: compacted database opened cleanly; old file removed");
     }
     boot.mark("db_open");
-    otto_state::database_changes::DatabaseChangesRepo::new(pool.clone())
-        .recover_interrupted()
-        .await
-        .map_err(|e| format!("recover interrupted database changes: {e}"))?;
-    // Planner stats (`PRAGMA optimize=0x10002`) + fallback inline VACUUM run in
-    // `spawn_post_listen_work` so boot never blocks `:7700` on index scans.
+    let db_changes_repo = otto_state::database_changes::DatabaseChangesRepo::new(pool.clone());
+    let (db_changes, ()) = tokio::join!(
+        db_changes_repo.recover_interrupted(),
+        fail_orphaned_improvement_runs(&pool),
+    );
+    db_changes.map_err(|e| format!("recover interrupted database changes: {e}"))?;
     boot.mark("maintenance");
-    fail_orphaned_improvement_runs(&pool).await;
     Ok(pool)
 }
 

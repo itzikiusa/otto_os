@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { annosHash, uploadNeeded, type Anno } from '../src/modules/snip/annotations.ts';
+import { _pendingEncodeCount, annosHash, flatten, uploadNeeded, type Anno } from '../src/modules/snip/annotations.ts';
 
 const rect = (id: number, x2 = 40): Anno => ({
   id,
@@ -52,4 +52,51 @@ test('a real change is detected (geometry, text and order)', () => {
   assert.notEqual(uploadNeeded([rect(1, 41)], base), null);
   assert.notEqual(uploadNeeded([{ ...rect(1), text: 'hi' }], base), null);
   assert.notEqual(uploadNeeded([rect(2), rect(1)], annosHash([rect(1), rect(2)])), null);
+});
+
+test('flatten cleans up pending entry on synchronous worker postMessage error and zeros canvas', async () => {
+  const createdCanvases: Array<{ width: number; height: number }> = [];
+  let bitmapClosed = false;
+  const g = globalThis as Record<string, unknown>;
+  const origDoc = g.document;
+  const origWorker = g.Worker;
+  const origOffscreen = g.OffscreenCanvas;
+  const origCreateBitmap = g.createImageBitmap;
+  try {
+    g.document = {
+      createElement: () => {
+        const c = {
+          width: 0,
+          height: 0,
+          getContext: () => ({ setTransform() {}, clearRect() {}, drawImage() {}, save() {}, restore() {} }),
+          toBlob: (cb: (b: Blob | null) => void) => cb(new Blob(['png'], { type: 'image/png' })),
+        };
+        createdCanvases.push(c);
+        return c;
+      },
+    };
+    g.OffscreenCanvas = class {};
+    g.createImageBitmap = async () => ({
+      close() { bitmapClosed = true; },
+    });
+    g.Worker = class {
+      onmessage: unknown = null;
+      onerror: unknown = null;
+      postMessage() { throw new Error('DataCloneError'); }
+      terminate() {}
+    };
+
+    const blob = await flatten({ width: 1200, height: 800 } as unknown as HTMLImageElement, []);
+    assert.equal(blob.type, 'image/png');
+    assert.equal(_pendingEncodeCount(), 0, 'pending worker entry must not leak on postMessage throw');
+    assert.equal(bitmapClosed, true, 'bitmap must be closed when postMessage throws');
+    assert.equal(createdCanvases.length, 1);
+    assert.equal(createdCanvases[0].width, 0, 'export canvas width must be released');
+    assert.equal(createdCanvases[0].height, 0, 'export canvas height must be released');
+  } finally {
+    g.document = origDoc;
+    g.Worker = origWorker;
+    g.OffscreenCanvas = origOffscreen;
+    g.createImageBitmap = origCreateBitmap;
+  }
 });

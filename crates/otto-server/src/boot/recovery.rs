@@ -12,76 +12,88 @@ use crate::state::ServerCtx;
 /// Restore sessions, fail orphaned reviews / skill evals / 3D jobs, settle
 /// interrupted API runs and recover workflow runs. Marks the `restore` boot phase.
 pub async fn recover_before_serve(ctx: &ServerCtx, boot: &mut BootPhases) -> Result<(), String> {
-    // Adopt detached runtime-holder processes before `restore_sessions` sweeps
-    // per-session `OTTO_MCP_TOKEN` credentials so live runtime sessions keep
-    // working MCP tools across restart, while unadopted turns end `interrupted`.
-    let adopted = match ctx.agent_runtime.recover_and_adopt().await {
-        Ok(adopted) => adopted,
-        Err(e) => {
-            tracing::warn!("agent-runtime recovery: {e}");
-            Default::default()
-        }
-    };
-    restore_sessions(ctx, &adopted.live_ids).await?;
+    // Overlap independent old-life status flips with structured-runtime and
+    // PTY holder adoption; credential/session reconciliation still waits for
+    // `adopted.live_ids` before sweeping tokens or marking rows dormant.
+    let (restore_res, _, _, _, _, api_res, _, _) = tokio::join!(
+        async {
+            let adopted = match ctx.agent_runtime.recover_and_adopt().await {
+                Ok(adopted) => adopted,
+                Err(e) => {
+                    tracing::warn!("agent-runtime recovery: {e}");
+                    Default::default()
+                }
+            };
+            let (sess_res, settled_reviews, _, _) = tokio::join!(
+                restore_sessions(ctx, &adopted.live_ids),
+                settle_orphaned_reviews(ctx, &adopted),
+                async {
+                    warn_on_err(
+                        "personal-agent delegation recovery",
+                        otto_assistant::personal_agent_team::recover_delegations(
+                            ctx,
+                            &adopted.handled_ids,
+                        )
+                        .await,
+                    );
+                },
+                async {
+                    let reaped = match otto_state::PersonalAgentsRepo::new(ctx.pool.clone())
+                        .reap_running_ids()
+                        .await
+                    {
+                        Ok(ids) => ids,
+                        Err(e) => {
+                            tracing::warn!("personal-agent recovery: {e}");
+                            Vec::new()
+                        }
+                    };
+                    otto_assistant::personal_agent_team::close_reaped_run_threads(
+                        ctx,
+                        &adopted.handled_ids,
+                        &reaped,
+                    )
+                    .await;
+                },
+            );
+            sess_res?;
+            spawn_resumed_reviews(ctx, settled_reviews);
+            recover_goal_loops(ctx).await;
+            Ok::<_, String>(())
+        },
+        fail_orphaned_skill_evals(ctx),
+        async {
+            warn_on_err(
+                "3D job and production recovery",
+                ctx.media.recover_interrupted().await,
+            )
+        },
+        async {
+            warn_on_err(
+                "skill-review recovery",
+                otto_state::SkillReviewsRepo::new(ctx.pool.clone())
+                    .fail_running()
+                    .await,
+            );
+        },
+        async {
+            warn_on_err(
+                "vault-docs recovery",
+                crate::vault_docs_agent::recover_interrupted(ctx.clone()).await,
+            );
+        },
+        async {
+            otto_state::api_runs::ApiRunsRepo(ctx.pool.clone())
+                .recover_interrupted()
+                .await
+        },
+        crate::scheduled_tasks_scheduler::reap_interrupted(ctx),
+        otto_product::run::reap_orphaned_agents_on_startup(ctx.clone()),
+    );
     boot.mark("restore");
-    fail_orphaned_reviews(ctx, &adopted).await;
-    fail_orphaned_skill_evals(ctx).await;
-    warn_on_err(
-        "3D job and production recovery",
-        ctx.media.recover_interrupted().await,
-    );
-    // Hand-offs to personal agents that restart interrupted (or whose
-    // outcome never reached the main agent's chat) are reported there now —
-    // delivery runs in the background, after this settles their rows' state.
-    warn_on_err(
-        "personal-agent delegation recovery",
-        otto_assistant::personal_agent_team::recover_delegations(ctx, &adopted.handled_ids).await,
-    );
-    // Await old-life settlement before any supervisor or resumed workflow can
-    // admit a fresh run; a detached sweep can accidentally reap that new work.
-    // A failed step is LOGGED, never fatal: a stale `running` row is a smaller
-    // harm than a daemon that refuses to serve (each step only flips rows).
-    warn_on_err(
-        "skill-review recovery",
-        otto_state::SkillReviewsRepo::new(ctx.pool.clone())
-            .fail_running()
-            .await,
-    );
-    let reaped_pa_runs = match otto_state::PersonalAgentsRepo::new(ctx.pool.clone())
-        .reap_running_ids()
-        .await
-    {
-        Ok(ids) => ids,
-        Err(e) => {
-            tracing::warn!("personal-agent recovery: {e}");
-            Vec::new()
-        }
-    };
-    otto_assistant::personal_agent_team::close_reaped_run_threads(
-        ctx,
-        &adopted.handled_ids,
-        &reaped_pa_runs,
-    )
-    .await;
-    // Status flips only; the vault rescans it needs run in the background.
-    warn_on_err(
-        "vault-docs recovery",
-        crate::vault_docs_agent::recover_interrupted(ctx.clone()).await,
-    );
-
-    // Do not replay API requests with uncertain external outcomes after a crash.
-    otto_state::api_runs::ApiRunsRepo(ctx.pool.clone())
-        .recover_interrupted()
-        .await
-        .map_err(|e| e.to_string())?;
-    // Cross-engine admission matters too: resumed workflows can launch a goal
-    // loop or Product analysis before HTTP starts serving.
-    recover_goal_loops(ctx).await;
-    crate::scheduled_tasks_scheduler::reap_interrupted(ctx).await;
-    otto_product::run::reap_orphaned_agents_on_startup(ctx.clone()).await;
+    restore_res?;
+    api_res.map_err(|e| e.to_string())?;
     recover_workflow_runs(ctx).await;
-    // IDE rows 0.7.0 saved under a symlinked root move to the canonical key first.
-    ctx.ide.environments.ensure_hydrated(&ctx.pool).await;
     Ok(())
 }
 
@@ -98,21 +110,10 @@ async fn restore_sessions(
     ctx: &ServerCtx,
     adopted_runtime: &std::collections::HashSet<otto_core::Id>,
 ) -> Result<(), String> {
-    let ws_paths: std::collections::HashMap<String, String> = ctx
-        .workspaces
-        .list_all()
-        .await
-        .map_err(|e| format!("list workspaces: {e}"))?
-        .into_iter()
-        .map(|w| (w.id, w.root_path))
-        .collect();
     let extra_keep: Vec<otto_core::Id> = adopted_runtime.iter().cloned().collect();
     match ctx
         .manager
-        .restore_all_with_kept(
-            &move |ws_id| ws_paths.get(ws_id.as_str()).cloned(),
-            &extra_keep,
-        )
+        .restore_all_with_kept(&|_| None, &extra_keep)
         .await
     {
         Ok(summary) => {
@@ -133,25 +134,21 @@ async fn restore_sessions(
     Ok(())
 }
 
-/// Settle reviews orphaned by the previous process exit: a review's
-/// background task dies with the process, so a row left `running` would
-/// otherwise poll forever in the UI. One whose agents survived in their
-/// holders (`held`) keeps running and gets a driver that awaits them; one
-/// whose reviewers had all finished gets ONLY its summarizer re-run over
-/// their stored findings (at most twice per review — `otto_review::restart`);
-/// the rest fail as re-runnable, and every live agent row is settled too.
-async fn fail_orphaned_reviews(ctx: &ServerCtx, adopted: &otto_agent_protocol::Adopted) {
+/// Settle reviews orphaned by the previous process exit without spawning new
+/// sessions until `restore_sessions` finishes its dormant sweep.
+async fn settle_orphaned_reviews(
+    ctx: &ServerCtx,
+    adopted: &otto_agent_protocol::Adopted,
+) -> otto_review::restart::Settled {
     let held = ctx.agent_runtime.held_reviews(adopted).await;
     let settled = otto_review::restart::settle_after_restart_with_threads(
         &ctx.reviews_store,
         &held,
         Some(&adopted.handled_ids),
     )
-    .await;
-    let settled = settled
-        .inspect_err(|e| tracing::warn!("review recovery: {e}"))
-        .unwrap_or_default();
-    use otto_core::cancel::CancelRegistryExt as _;
+    .await
+    .inspect_err(|e| tracing::warn!("review recovery: {e}"))
+    .unwrap_or_default();
     // An adopted thread of a review that does not resume stops now (CR1-027).
     let rt = &ctx.agent_runtime;
     for id in &adopted.handled_ids {
@@ -162,8 +159,12 @@ async fn fail_orphaned_reviews(ctx: &ServerCtx, adopted: &otto_agent_protocol::A
             let _ = rt.close_retained(id, until).await;
         }
     }
+    settled
+}
+
+fn spawn_resumed_reviews(ctx: &ServerCtx, settled: otto_review::restart::Settled) {
+    use otto_core::cancel::CancelRegistryExt as _;
     for id in settled.resume_held {
-        // Registered before the task runs: a resumed workflow step sees it live.
         let live = ctx.review_cancels.register(&id);
         otto_core::supervise::spawn_boxed(crate::modules::review::resume_held_review(
             ctx.clone(),
@@ -225,39 +226,50 @@ async fn recover_workflow_runs(ctx: &ServerCtx) {
     }
 }
 
-/// Work no route depends on runs AFTER the listener starts serving
-/// (perf2/03 N7): plugin sidecars (a request before they are up gets the
-/// proxy's "not running" answer, as during any plugin restart), the
-/// binary's own blocking `housekeeping` sweeps (launchd jobs, dead data-dir
-/// files — given the data dir, run on the blocking pool) and the workflow
-/// worktree sweep (git subprocesses per run).
-pub fn spawn_post_listen_work<F>(ctx: &ServerCtx, housekeeping: F)
-where
+/// Post-listen work gated behind `listen_ready` so first `/health` + `/meta`
+/// requests get full CPU and SQLite priority: plugin sidecars, IDE environment
+/// hydration, deferred SQLite maintenance, blocking housekeeping, and workflow
+/// worktree cleanup.
+pub fn spawn_post_listen_work<F>(
+    ctx: &ServerCtx,
+    listen_ready: std::sync::Arc<tokio::sync::Notify>,
+    housekeeping: F,
+) where
     F: FnOnce(PathBuf) + Send + 'static,
 {
     let ctx = ctx.clone();
+    let mut ready = Box::pin(listen_ready.notified_owned());
+    ready.as_mut().enable();
     otto_core::supervise::spawn_boxed(async move {
+        ready.await;
         let t = std::time::Instant::now();
-        // Spawn enabled runtime plugins alongside deferred SQLite maintenance
-        // (`PRAGMA optimize=0x10002` + fallback VACUUM) once `:7700` is serving.
-        tokio::join!(ctx.plugins.start_enabled(), async {
-            if !crate::shutdown::is_shutting_down() {
-                super::open::boot_maintenance(&ctx.pool).await;
+        tokio::join!(
+            ctx.plugins.start_enabled(),
+            ctx.ide.environments.ensure_hydrated(&ctx.pool),
+            async {
+                let lib = ctx.context_library.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = otto_product::seed_skills(&lib) {
+                        tracing::warn!("failed to seed product skills: {e}");
+                    }
+                })
+                .await;
+            },
+            async {
+                if !crate::shutdown::is_shutting_down() {
+                    super::open::boot_maintenance(&ctx.pool).await;
+                }
             }
-        });
+        );
         let plugins_ms = t.elapsed().as_millis();
         let data_dir = ctx.data_dir.clone();
-        let _ = tokio::task::spawn_blocking(move || housekeeping(data_dir)).await;
-        // And leftover workflow run worktrees (+ safe otto-wf/<id> branch
-        // cleanup) — finalize-time reaping can't run for a crashed daemon,
-        // and pre-reap versions left one worktree per run in the user's
-        // real repos. Runs the reconciler chose to resume (in
-        // `recover_before_serve`, before this task was spawned) are
-        // `pending` again and keep theirs.
-        crate::workflow_engine::sweep_stale_run_worktrees(&ctx).await;
-        // Runtime orphan sweep: a live run row whose driver is gone (a failed
-        // terminal write, a panicked driver) is errored instead of blocking
-        // its workflow's triggers until the next restart.
+        tokio::join!(
+            async {
+                let _ = tokio::task::spawn_blocking(move || housekeeping(data_dir)).await;
+            },
+            crate::workflow_engine::sweep_stale_run_worktrees(&ctx),
+            otto_review::restart::sweep_orphaned_worktrees_after_restart(&ctx.reviews_store),
+        );
         crate::workflow_engine::start_orphan_run_sweep(&ctx);
         tracing::info!(
             "boot: post-listen work done in {} ms (plugins={plugins_ms})",

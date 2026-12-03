@@ -340,11 +340,15 @@ function postTick(force = false): void {
   lastPost = Date.now();
 }
 
-// ── Step loop (setTimeout(0) so messages interleave between steps) ─────────
+// ── Step loop (10 ms time-sliced batches so messages interleave cleanly) ───
+const SLICE_MS = 10;
 function loop(): void {
   timer = null;
   if (stopped || n === 0 || alpha < ALPHA_MIN) return;
-  step();
+  const deadline = performance.now() + SLICE_MS;
+  do {
+    step();
+  } while (!stopped && alpha >= ALPHA_MIN && performance.now() < deadline);
   if (alpha < ALPHA_MIN) {
     postTick(true); // settled — the final frame must land
     return;
@@ -395,6 +399,10 @@ function seed(groups?: Uint16Array): void {
 }
 
 function initSim(m: { n: number; edges: Uint32Array<ArrayBuffer>; groups?: Uint16Array; carry?: Float32Array }): void {
+  if (timer) {
+    clearTimeout(timer);
+    timer = null;
+  }
   n = m.n;
   // Defensive compaction: drop any out-of-range pair so a bad index can't
   // poison the position arrays with NaN (contract says this never happens).

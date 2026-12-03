@@ -176,6 +176,7 @@ fn backtick_run(b: &[u8], i: usize) -> usize {
 /// Scan the body for headings, links and inline tags, honoring fenced code
 /// blocks and inline code spans.
 fn scan_body(body: &str, out: &mut ParsedNote) {
+    let mut seen_tags: std::collections::HashSet<String> = out.tags.iter().cloned().collect();
     let mut in_fence: Option<Fence> = None;
     for (line_no, line) in body.lines().enumerate() {
         let trimmed = line.trim_start();
@@ -195,7 +196,7 @@ fn scan_body(body: &str, out: &mut ParsedNote) {
             // Headings still may contain links in the wild; OKF forbids them but
             // Obsidian resolves them — we index them (permissive consumption).
         }
-        scan_line(line, line_no as u32, out);
+        scan_line(line, line_no as u32, out, &mut seen_tags);
     }
 }
 
@@ -216,7 +217,12 @@ fn parse_heading(line: &str, line_no: u32) -> Option<Heading> {
 
 /// One line: extract wikilinks, markdown links and `#tags`, skipping inline
 /// code spans.
-fn scan_line(line: &str, _line_no: u32, out: &mut ParsedNote) {
+fn scan_line(
+    line: &str,
+    _line_no: u32,
+    out: &mut ParsedNote,
+    seen_tags: &mut std::collections::HashSet<String>,
+) {
     let b = line.as_bytes();
     let mut i = 0usize;
     while i < b.len() {
@@ -263,17 +269,27 @@ fn scan_line(line: &str, _line_no: u32, out: &mut ParsedNote) {
             let at_ok = i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'(' | b',' | b'[');
             if at_ok {
                 let rest = &line[i + 1..];
-                let tag: String = rest
-                    .chars()
-                    .take_while(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '/'))
-                    .collect();
+                let mut tag_len = 0usize;
+                let mut has_alpha = false;
+                for ch in rest.chars() {
+                    if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '/') {
+                        if ch.is_alphabetic() {
+                            has_alpha = true;
+                        }
+                        tag_len += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
                 // A pure-numeric token is not a tag (Obsidian rule: needs a letter).
-                if !tag.is_empty() && tag.chars().any(|ch| ch.is_alphabetic()) {
-                    let taglen = tag.len();
-                    if !out.tags.contains(&tag) {
+                if tag_len > 0 && has_alpha {
+                    let tag_slice = &rest[..tag_len];
+                    if !seen_tags.contains(tag_slice) {
+                        let tag = tag_slice.to_string();
+                        seen_tags.insert(tag.clone());
                         out.tags.push(tag);
                     }
-                    i += 1 + taglen;
+                    i += 1 + tag_len;
                     continue;
                 }
             }
@@ -332,14 +348,14 @@ fn md_link(s: &str) -> Option<(Option<OutgoingLink>, usize)> {
     let text = &s[1..close];
     let consumed = close + 2 + end + 1;
 
-    // External / non-file targets are ignored (not vault edges).
-    let lower = target_raw.to_ascii_lowercase();
+    // External / non-file targets are ignored (not vault edges), zero-alloc.
+    let tb = target_raw.as_bytes();
     if target_raw.is_empty()
-        || lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("tel:")
-        || lower.contains("://")
+        || (tb.len() >= 7 && tb[..7].eq_ignore_ascii_case(b"http://"))
+        || (tb.len() >= 8 && tb[..8].eq_ignore_ascii_case(b"https://"))
+        || (tb.len() >= 7 && tb[..7].eq_ignore_ascii_case(b"mailto:"))
+        || (tb.len() >= 4 && tb[..4].eq_ignore_ascii_case(b"tel:"))
+        || target_raw.contains("://")
     {
         return Some((None, consumed));
     }

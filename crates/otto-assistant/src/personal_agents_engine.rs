@@ -188,8 +188,8 @@ Task instructions:\n{directive}",
 /// "Sat 7 Nov 2026, 02:21 (Asia/Jerusalem)" — runs used to guess the day
 /// ("tomorrow is a weekend day" on a Saturday night in Israel).
 fn local_now() -> String {
-    let tz = crate::personal_agent_routines::local_timezone();
-    let zone = tz.parse::<chrono_tz::Tz>().unwrap_or(chrono_tz::UTC);
+    let tz = crate::personal_agent_routines::local_timezone_cached();
+    let zone = crate::personal_agent_routines::local_tz();
     format!(
         "{} ({tz})",
         Utc::now()
@@ -407,6 +407,43 @@ pub fn agent_directory(
     }
 }
 
+/// Async variant of [`agent_directory`] for async call paths so Tokio workers
+/// never block on `symlink_metadata` / `canonicalize`.
+pub(crate) async fn agent_directory_async(
+    ctx: &dyn AssistantCtx,
+    agent: &PersonalAgent,
+) -> Result<std::path::PathBuf> {
+    let trimmed = agent.cwd.trim();
+    let dir = if trimmed.is_empty() {
+        default_agent_dir(ctx, &agent.id)
+    } else {
+        let expanded = otto_core::paths::expand_tilde(trimmed);
+        let candidate = std::path::PathBuf::from(&expanded);
+        let escapes = candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        if !candidate.is_absolute() || escapes || expanded.contains('\0') {
+            return Err(Error::Invalid(format!(
+                "agent cwd must be an absolute path without `..` segments: {trimmed}"
+            )));
+        }
+        candidate
+    };
+    if matches!(
+        tokio::fs::symlink_metadata(&dir).await,
+        Ok(meta) if meta.file_type().is_symlink()
+    ) {
+        return Err(Error::Forbidden(
+            "agent directory cannot be a symlink".into(),
+        ));
+    }
+    match tokio::fs::canonicalize(&dir).await {
+        Ok(canonical) => Ok(canonical),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(dir),
+        Err(e) => Err(Error::Internal(format!("agent directory: {e}"))),
+    }
+}
+
 pub fn with_user_context(prompt: &str, context: &str) -> String {
     if context.trim().is_empty() {
         return prompt.into();
@@ -427,7 +464,7 @@ pub async fn ensure_agent_workspace(
     let slug = agent.provider.trim();
     let family = ctx.manager().providers().model_family_for(slug);
     let provider = persona_provider(family.as_deref().unwrap_or(slug))?.to_string();
-    let dir = agent_directory(ctx, agent)?;
+    let dir = agent_directory_async(ctx, agent).await?;
     crate::personal_agent_documents::seed_memory(&dir, &seed_notes(&agent.name)).await?;
     let cwd = dir.to_string_lossy().to_string();
 
@@ -439,8 +476,12 @@ pub async fn ensure_agent_workspace(
     // room never learnt it existed. Re-provisioned on every run / new chat, so
     // a membership change reaches the agent's next session.
     let mut identity = render_identity(agent);
-    identity.push_str(&render_rooms(&agent_room_briefs(ctx, agent).await));
-    let autonomy = repo(ctx).autonomy(&agent.id).await.unwrap_or_default();
+    let (rooms, autonomy, ws_settings) = tokio::join!(
+        agent_room_briefs(ctx, agent),
+        async { repo(ctx).autonomy(&agent.id).await.unwrap_or_default() },
+        ctx.workspaces().get(&agent.workspace_id),
+    );
+    identity.push_str(&render_rooms(&rooms));
     let specialists = if autonomy.primary {
         specialists_of(ctx, agent).await
     } else {
@@ -463,8 +504,7 @@ pub async fn ensure_agent_workspace(
     // re-materializing the workspace's alone over it (otto-sessions
     // `runtime_spawn::context_injection`), so the bundle carries both. Best
     // effort like the spawn hook: no workspace row = the persona alone.
-    let settings = ctx.workspaces().get(&agent.workspace_id).await;
-    let settings = settings.map(|w| w.settings).unwrap_or_default();
+    let settings = ws_settings.map(|w| w.settings).unwrap_or_default();
     let mut cfg = otto_context::config::from_settings(&settings);
     if !cfg.extra_context_md.trim().is_empty() {
         cfg.extra_context_md.push_str("\n\n");

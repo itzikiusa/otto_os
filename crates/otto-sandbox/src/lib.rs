@@ -17,6 +17,7 @@
 //! The caller (otto-sessions) spawns the rewritten command. On non-macOS this
 //! degrades to a no-op so the workspace still builds and lints cleanly.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -318,31 +319,40 @@ impl SandboxPolicy {
         network: NetworkPolicy,
         bases: &providers::Bases,
     ) -> Self {
-        let data_dir = canonicalize_lenient(data_dir);
+        let mut canon = PathCanonCache::default();
+        let data_dir = canon.canonicalize_lenient(data_dir);
         let data_dir_set = !data_dir.as_os_str().is_empty();
         let mut roots: Vec<PathBuf> = Vec::new();
         let mut reallow: Vec<PathBuf> = Vec::new();
-        let mut push = |p: PathBuf| {
-            if !p.as_os_str().is_empty() {
-                roots.push(canonicalize_lenient(&p));
-            }
-        };
+        let mut canon_extras: Vec<PathBuf> = Vec::with_capacity(extra_writable.len());
 
-        push(cwd.to_path_buf());
+        if !cwd.as_os_str().is_empty() {
+            roots.push(canon.canonicalize_lenient(cwd));
+        }
         for e in extra_writable {
-            let e = canonicalize_lenient(e);
-            if data_dir_set && e.starts_with(&data_dir) {
-                reallow.push(e);
-            } else {
-                push(e);
+            let ce = canon.canonicalize_lenient(e);
+            if !ce.as_os_str().is_empty() {
+                if data_dir_set && ce.starts_with(&data_dir) {
+                    reallow.push(ce.clone());
+                } else {
+                    roots.push(ce.clone());
+                }
             }
+            canon_extras.push(ce);
         }
 
         // Temp dirs the toolchain (node, git, build tools) scribbles into.
-        push(std::env::temp_dir());
-        push(PathBuf::from("/tmp"));
-        push(PathBuf::from("/private/tmp"));
-        push(PathBuf::from("/private/var/folders"));
+        let temp_dir = std::env::temp_dir();
+        for p in [
+            temp_dir.clone(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/private/tmp"),
+            PathBuf::from("/private/var/folders"),
+        ] {
+            if !p.as_os_str().is_empty() {
+                roots.push(canon.canonicalize_lenient(&p));
+            }
+        }
 
         // The agent CLIs persist transcripts / session ids here; without these
         // the CLIs can't resume. Only their STATE dirs ([`providers::PROVIDERS`]),
@@ -359,9 +369,12 @@ impl SandboxPolicy {
         let mut named_files: Vec<String> = Vec::new();
         if home_set {
             for st in providers::all().flat_map(|p| p.state) {
-                let root = canonicalize_lenient(&bases.resolve(st.base, st.rel));
+                let root = canon.canonicalize_lenient(&bases.resolve(st.base, st.rel));
                 for d in st.dirs {
-                    push(root.join(d));
+                    let sub = root.join(d);
+                    if !sub.as_os_str().is_empty() {
+                        roots.push(canon.canonicalize_lenient(&sub));
+                    }
                 }
                 match st.top {
                     TopFiles::Any => cli_roots.push(root),
@@ -373,15 +386,19 @@ impl SandboxPolicy {
             // Not the whole `~/.config`: it holds code-loading configs of
             // other tools (direnv, fish, nvim, zed tasks…). Only node CLIs'
             // update-notifier state — and claude's MCP logs.
-            push(home.join(".config/configstore"));
-            push(home.join("Library/Caches/claude-cli-nodejs"));
+            for rel in [".config/configstore", "Library/Caches/claude-cli-nodejs"] {
+                let p = home.join(rel);
+                if !p.as_os_str().is_empty() {
+                    roots.push(canon.canonicalize_lenient(&p));
+                }
+            }
         }
 
         // Never a root at or above `$HOME` (or `/`): a session cwd of `$HOME`
         // would otherwise make `~/.zshrc`, `~/Library/LaunchAgents`… writable.
         // The session manager refuses such a cwd up front; this is the
         // defence in depth — the session then simply gets no write grant there.
-        let canon_home = canonicalize_lenient(home);
+        let canon_home = canon.canonicalize_lenient(home);
         roots.retain(|r| !covers_home(r, &canon_home));
 
         // De-duplicate.
@@ -417,7 +434,7 @@ impl SandboxPolicy {
                     filters.extend(
                         providers::deny_paths(entries, bases, &defaults)
                             .iter()
-                            .map(|path| filter(kind, &canonicalize_lenient(path))),
+                            .map(|path| filter(kind, &canon.canonicalize_lenient(path))),
                     );
                 }
             }
@@ -426,7 +443,7 @@ impl SandboxPolicy {
         if home_set {
             let hidden: Vec<String> = HOME_DENY_ALL_SUBPATH
                 .iter()
-                .map(|rel| filter("subpath", &canonicalize_lenient(&home.join(rel))))
+                .map(|rel| filter("subpath", &canon.canonicalize_lenient(&home.join(rel))))
                 .collect();
             trailing.push(format!(
                 "(deny file-read* file-write* {})",
@@ -493,7 +510,7 @@ impl SandboxPolicy {
                 ));
                 let filters: Vec<String> = own
                     .iter()
-                    .flat_map(|root| provider_root_filters(root))
+                    .flat_map(|root| provider_root_filters_with_cache(root, &mut canon))
                     .collect();
                 trailing.push(format!("(deny file-write* {})", filters.join(" ")));
             }
@@ -503,12 +520,12 @@ impl SandboxPolicy {
         // data-dir block: a session repo under a re-opened work area
         // (`workflow-runs/…`, `otto-runs/…`) must not get its config back.
         let mut git_dirs: Vec<PathBuf> = Vec::new();
-        let dot_git = canonicalize_lenient(&cwd.join(".git"));
-        if dot_git.exists() {
+        let dot_git_raw = cwd.join(".git");
+        let dot_git = canon.canonicalize_lenient(&dot_git_raw);
+        if canon.exists_for(&dot_git_raw, &dot_git) {
             git_dirs.push(dot_git);
         }
-        for e in extra_writable {
-            let e = canonicalize_lenient(e);
+        for (raw, e) in extra_writable.iter().zip(canon_extras) {
             // Only a git dir that exists now: a session that will `git init`
             // its own repo must be able to create `.git` (git init writes
             // `config` and `hooks/`). Residual: a repo the agent creates
@@ -516,7 +533,7 @@ impl SandboxPolicy {
             // or resume, which re-resolves the git dir and denies them; the
             // daemon's own git neutralises hooks/fsmonitor for non-hook verbs
             // (otto-git `GIT_CONFIG_PARAMETERS`) in the meantime.
-            if e.exists()
+            if canon.exists_for(raw, &e)
                 && (e.file_name().is_some_and(|n| n == ".git") || e.join("HEAD").is_file())
             {
                 git_dirs.push(e);
@@ -569,7 +586,7 @@ impl SandboxPolicy {
             mach_services: Some(AGENT_MACH_SERVICES.iter().map(|s| s.to_string()).collect()),
             trailing_rules: trailing,
         }
-        .private_dir(&std::env::temp_dir().join("otto-mcp"), &[])
+        .private_dir_with_cache(&temp_dir.join("otto-mcp"), &[], &mut canon)
     }
 
     /// Harden an agent policy for a **read-only** session (`meta.read_only`,
@@ -578,7 +595,16 @@ impl SandboxPolicy {
     /// (every [`providers::PROVIDERS`] entry's `project_deny_*`) that
     /// a later, unconfined `claude` in that folder would load. Appended last,
     /// so it wins over the cwd grant.
-    pub fn deny_project_agent_config(mut self, cwd: &Path) -> Self {
+    pub fn deny_project_agent_config(self, cwd: &Path) -> Self {
+        let mut canon = PathCanonCache::default();
+        self.deny_project_agent_config_with_cache(cwd, &mut canon)
+    }
+
+    fn deny_project_agent_config_with_cache(
+        mut self,
+        cwd: &Path,
+        canon: &mut PathCanonCache,
+    ) -> Self {
         let mut filters: Vec<String> = Vec::new();
         for p in providers::all() {
             for (kind, entries) in [
@@ -588,7 +614,7 @@ impl SandboxPolicy {
                 filters.extend(
                     entries
                         .iter()
-                        .map(|rel| filter(kind, &canonicalize_lenient(&cwd.join(rel)))),
+                        .map(|rel| filter(kind, &canon.canonicalize_lenient(&cwd.join(rel)))),
                 );
             }
         }
@@ -604,11 +630,12 @@ impl SandboxPolicy {
     /// session in that folder), and no READS of the credential stores in
     /// [`READ_ONLY_DENY_READ_SUBPATH`] (`~/.ssh`, `~/.aws`, `~/.config/gh`…).
     pub fn harden_read_only(self, cwd: &Path, home: &Path) -> Self {
-        let mut pol = self.deny_project_agent_config(cwd);
+        let mut canon = PathCanonCache::default();
+        let mut pol = self.deny_project_agent_config_with_cache(cwd, &mut canon);
         if home.as_os_str().is_empty() {
             return pol;
         }
-        let projects = canonicalize_lenient(&home.join(".claude/projects"));
+        let projects = canon.canonicalize_lenient(&home.join(".claude/projects"));
         if let Some(d) = projects.to_str().filter(|d| !d.contains('"')) {
             pol.trailing_rules.push(format!(
                 "(deny file-write* (regex #\"^{}/[^/]+/memory(/|$)\"))",
@@ -617,7 +644,7 @@ impl SandboxPolicy {
         }
         let secrets: Vec<String> = READ_ONLY_DENY_READ_SUBPATH
             .iter()
-            .map(|rel| filter("subpath", &canonicalize_lenient(&home.join(rel))))
+            .map(|rel| filter("subpath", &canon.canonicalize_lenient(&home.join(rel))))
             .collect();
         pol.trailing_rules.push(format!(
             "(deny file-read* file-write* {})",
@@ -630,7 +657,7 @@ impl SandboxPolicy {
         // filesystem and execute arbitrary commands outside the sandbox.
         let docker_host = std::env::var("DOCKER_HOST").ok();
         let kiri_socket = std::env::var("KIRI_SOCKET").ok();
-        let container_sockets = container_socket_deny_filters(
+        let container_sockets = container_socket_deny_filters_with_cache(
             home,
             docker_host.as_deref(),
             kiri_socket.as_deref(),
@@ -638,6 +665,7 @@ impl SandboxPolicy {
                 Path::new("/var/run/docker.sock"),
                 Path::new("/private/var/run/docker.sock"),
             ],
+            &mut canon,
         );
         pol.trailing_rules.push(format!(
             "(deny network-outbound {})",
@@ -652,8 +680,13 @@ impl SandboxPolicy {
     /// which the `~/.otto/context` home deny otherwise write-denies. Its state is
     /// writable; the configs, instruction files and extension points in it
     /// (the account-home carve-outs, re-rooted) stay denied. Appended last.
-    pub fn allow_provider_home(mut self, root: &Path) -> Self {
-        let root = canonicalize_lenient(root);
+    pub fn allow_provider_home(self, root: &Path) -> Self {
+        let mut canon = PathCanonCache::default();
+        self.allow_provider_home_with_cache(root, &mut canon)
+    }
+
+    fn allow_provider_home_with_cache(mut self, root: &Path, canon: &mut PathCanonCache) -> Self {
+        let root = canon.canonicalize_lenient(root);
         if root.as_os_str().is_empty() || root == Path::new("/") {
             return self;
         }
@@ -661,7 +694,7 @@ impl SandboxPolicy {
             .push(format!("(allow file-write* {})", filter("subpath", &root)));
         self.trailing_rules.push(format!(
             "(deny file-write* {})",
-            provider_root_filters(&root).join(" ")
+            provider_root_filters_with_cache(&root, canon).join(" ")
         ));
         if let Some(r) = script_regex(&root) {
             self.trailing_rules.push(format!("(deny file-write* {r})"));
@@ -673,8 +706,18 @@ impl SandboxPolicy {
     /// agent: nothing in it is writable, and only the files whose names start
     /// with one of `own` are readable (plus a `stat` of the dir itself).
     /// Appended last.
-    pub fn private_dir(mut self, dir: &Path, own: &[String]) -> Self {
-        let dir = canonicalize_lenient(dir);
+    pub fn private_dir(self, dir: &Path, own: &[String]) -> Self {
+        let mut canon = PathCanonCache::default();
+        self.private_dir_with_cache(dir, own, &mut canon)
+    }
+
+    fn private_dir_with_cache(
+        mut self,
+        dir: &Path,
+        own: &[String],
+        canon: &mut PathCanonCache,
+    ) -> Self {
+        let dir = canon.canonicalize_lenient(dir);
         self.trailing_rules.push(format!(
             "(deny file-read* file-write* {})",
             filter("subpath", &dir)
@@ -710,13 +753,14 @@ impl SandboxPolicy {
         if !root.is_absolute() {
             return self;
         }
-        let canon_root = canonicalize_lenient(root);
-        let canon_home = canonicalize_lenient(home);
+        let mut canon = PathCanonCache::default();
+        let canon_root = canon.canonicalize_lenient(root);
+        let canon_home = canon.canonicalize_lenient(home);
         if canon_root.as_os_str().is_empty() || covers_home(&canon_root, &canon_home) {
             return self;
         }
         if !data_dir.as_os_str().is_empty() {
-            let canon_data = canonicalize_lenient(data_dir);
+            let canon_data = canon.canonicalize_lenient(data_dir);
             if canon_root.starts_with(&canon_data) {
                 return self;
             }
@@ -726,11 +770,11 @@ impl SandboxPolicy {
         if !home.as_os_str().is_empty()
             && [".claude", ".codex", ".gemini"]
                 .iter()
-                .any(|d| canon_root == canonicalize_lenient(&home.join(d)))
+                .any(|d| canon_root == canon.canonicalize_lenient(&home.join(d)))
         {
             return self;
         }
-        let mut pol = self.allow_provider_home(&canon_root);
+        let mut pol = self.allow_provider_home_with_cache(&canon_root, &mut canon);
         if read_only {
             let projects = canon_root.join("projects");
             if let Some(d) = projects.to_str().filter(|d| !d.contains('"')) {
@@ -751,10 +795,11 @@ impl SandboxPolicy {
     /// the tool has nothing to fetch. Reads stay global so the binary, its
     /// bundled Python and system libraries load.
     pub fn for_tool(out_dir: &Path) -> Self {
+        let mut canon = PathCanonCache::default();
         let mut roots: Vec<PathBuf> = Vec::new();
         let mut push = |p: PathBuf| {
             if !p.as_os_str().is_empty() {
-                roots.push(canonicalize_lenient(&p));
+                roots.push(canon.canonicalize_lenient(&p));
             }
         };
 
@@ -1149,6 +1194,122 @@ pub fn is_supported() -> bool {
     cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists()
 }
 
+/// Per-policy-build ancestor canonicalization cache (Codex #20).
+///
+/// Deduplicates unique path ancestors before probing filesystem metadata or
+/// symlinks so overlapping Seatbelt rules (`~/.claude/*`, `~/.codex/*`,
+/// `$HOME/*`, etc.) probe each existing ancestor or missing directory at most
+/// once per policy build while preserving identical symlink resolution and
+/// confinement rules.
+#[derive(Default)]
+struct PathCanonCache {
+    /// Probed paths that resolved via `fs::canonicalize` → canonical path.
+    resolved: HashMap<PathBuf, PathBuf>,
+    /// Deduplicated set of paths/ancestors known not to exist (`NotFound` /
+    /// `NotADirectory`): descendants below any entry cannot exist either.
+    missing: HashSet<PathBuf>,
+    #[cfg(test)]
+    probes: usize,
+}
+
+impl PathCanonCache {
+    fn canonicalize_lenient(&mut self, p: &Path) -> PathBuf {
+        if let Some(c) = self.resolved.get(p) {
+            return c.clone();
+        }
+        // Check ancestors for a previously-observed missing path so we skip
+        // redundant `canonicalize`/`stat` syscalls across all descendants.
+        let mut highest_missing: Option<&Path> = None;
+        let mut probe_cur = p;
+        loop {
+            if self.missing.contains(probe_cur) {
+                highest_missing = Some(probe_cur);
+            }
+            if self.resolved.contains_key(probe_cur) {
+                break;
+            }
+            match probe_cur.parent() {
+                Some(parent) if parent != probe_cur => probe_cur = parent,
+                _ => break,
+            }
+        }
+
+        let mut cur = p;
+        let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+        if let Some(miss) = highest_missing {
+            while cur != miss {
+                let Some(name) = cur.file_name() else {
+                    break;
+                };
+                tail.push(name);
+                let Some(parent) = cur.parent() else {
+                    return p.to_path_buf();
+                };
+                cur = parent;
+            }
+            if let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+                tail.push(name);
+                cur = parent;
+            } else {
+                return p.to_path_buf();
+            }
+        }
+
+        loop {
+            if let Some(c) = self.resolved.get(cur) {
+                let mut out = c.clone();
+                for n in tail.iter().rev() {
+                    out.push(n);
+                }
+                return out;
+            }
+            if !self.missing.contains(cur) {
+                #[cfg(test)]
+                {
+                    self.probes += 1;
+                }
+                match std::fs::canonicalize(cur) {
+                    Ok(c) => {
+                        self.resolved.insert(cur.to_path_buf(), c.clone());
+                        let mut out = c;
+                        for n in tail.iter().rev() {
+                            out.push(n);
+                        }
+                        return out;
+                    }
+                    Err(e) => {
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) {
+                            self.missing.insert(cur.to_path_buf());
+                        }
+                    }
+                }
+            }
+            match (cur.parent(), cur.file_name()) {
+                (Some(parent), Some(name)) => {
+                    tail.push(name);
+                    cur = parent;
+                }
+                _ => return p.to_path_buf(),
+            }
+        }
+    }
+
+    /// Answer whether `canonical` exists using the cache populated by
+    /// [`Self::canonicalize_lenient`], avoiding a redundant `stat` syscall.
+    fn exists_for(&self, raw: &Path, canonical: &Path) -> bool {
+        if self.resolved.contains_key(raw) || self.resolved.contains_key(canonical) {
+            return true;
+        }
+        if self.missing.contains(raw) || self.missing.contains(canonical) {
+            return false;
+        }
+        canonical.exists()
+    }
+}
+
 /// Canonicalize a path the way Seatbelt sees it. A path that doesn't exist
 /// yet is resolved through its deepest EXISTING ancestor and the missing tail
 /// re-appended — otherwise a deny for a not-yet-created `~/.claude/hooks`
@@ -1157,36 +1318,28 @@ pub fn is_supported() -> bool {
 /// this also resolves the `/tmp`→`/private/tmp` and `/var`→`/private/var`
 /// symlinks the sandbox sees.
 fn canonicalize_lenient(p: &Path) -> PathBuf {
-    if let Ok(c) = std::fs::canonicalize(p) {
-        return c;
-    }
-    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
-    let mut cur = p;
-    while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
-        tail.push(name);
-        if let Ok(mut c) = std::fs::canonicalize(parent) {
-            for n in tail.iter().rev() {
-                c.push(n);
-            }
-            return c;
-        }
-        cur = parent;
-    }
-    p.to_path_buf()
+    PathCanonCache::default().canonicalize_lenient(p)
 }
 
 /// Write-deny filters for one provider CLI config root (a named account's
 /// home): [`PROVIDER_ROOT_DENY_WRITE_LITERAL`] / [`PROVIDER_ROOT_DENY_WRITE_SUBPATH`].
-fn provider_root_filters(root: &Path) -> Vec<String> {
-    PROVIDER_ROOT_DENY_WRITE_LITERAL
-        .iter()
-        .map(|f| filter("literal", &canonicalize_lenient(&root.join(f))))
-        .chain(
-            PROVIDER_ROOT_DENY_WRITE_SUBPATH
-                .iter()
-                .map(|f| filter("subpath", &canonicalize_lenient(&root.join(f)))),
-        )
-        .collect()
+fn provider_root_filters_with_cache(root: &Path, canon: &mut PathCanonCache) -> Vec<String> {
+    let mut out = Vec::with_capacity(
+        PROVIDER_ROOT_DENY_WRITE_LITERAL.len() + PROVIDER_ROOT_DENY_WRITE_SUBPATH.len(),
+    );
+    for f in PROVIDER_ROOT_DENY_WRITE_LITERAL {
+        out.push(filter(
+            "literal",
+            &canon.canonicalize_lenient(&root.join(f)),
+        ));
+    }
+    for f in PROVIDER_ROOT_DENY_WRITE_SUBPATH {
+        out.push(filter(
+            "subpath",
+            &canon.canonicalize_lenient(&root.join(f)),
+        ));
+    }
+    out
 }
 
 /// Escape a path for inclusion in an SBPL string literal.
@@ -1340,11 +1493,29 @@ fn parse_local_unix_socket(raw: &str) -> Option<PathBuf> {
 }
 
 /// Build Seatbelt `(remote unix-socket ...)` deny clauses for container runtimes.
+#[cfg(test)]
 fn container_socket_deny_filters(
     home: &Path,
     docker_host: Option<&str>,
     kiri_socket: Option<&str>,
     sys_sockets: &[&Path],
+) -> Vec<String> {
+    let mut canon = PathCanonCache::default();
+    container_socket_deny_filters_with_cache(
+        home,
+        docker_host,
+        kiri_socket,
+        sys_sockets,
+        &mut canon,
+    )
+}
+
+fn container_socket_deny_filters_with_cache(
+    home: &Path,
+    docker_host: Option<&str>,
+    kiri_socket: Option<&str>,
+    sys_sockets: &[&Path],
+    canon: &mut PathCanonCache,
 ) -> Vec<String> {
     let mut clauses: Vec<String> = Vec::new();
     let mut push_unique = |clause: String| {
@@ -1363,7 +1534,7 @@ fn container_socket_deny_filters(
     ] {
         push_unique(format!(
             "(remote unix-socket {})",
-            filter("literal", &canonicalize_lenient(&home.join(rel)))
+            filter("literal", &canon.canonicalize_lenient(&home.join(rel)))
         ));
     }
     for dir_rel in [
@@ -1373,7 +1544,7 @@ fn container_socket_deny_filters(
     ] {
         push_unique(format!(
             "(remote unix-socket {})",
-            filter("subpath", &canonicalize_lenient(&home.join(dir_rel)))
+            filter("subpath", &canon.canonicalize_lenient(&home.join(dir_rel)))
         ));
     }
     for sys_sock in sys_sockets {
@@ -1381,7 +1552,7 @@ fn container_socket_deny_filters(
             "(remote unix-socket {})",
             filter("literal", sys_sock)
         ));
-        let canonical = canonicalize_lenient(sys_sock);
+        let canonical = canon.canonicalize_lenient(sys_sock);
         if canonical != *sys_sock {
             push_unique(format!(
                 "(remote unix-socket {})",
@@ -1392,7 +1563,7 @@ fn container_socket_deny_filters(
     for env_val in [docker_host, kiri_socket].into_iter().flatten() {
         if let Some(path) = parse_local_unix_socket(env_val) {
             push_unique(format!("(remote unix-socket {})", filter("literal", &path)));
-            let canonical = canonicalize_lenient(&path);
+            let canonical = canon.canonicalize_lenient(&path);
             if canonical != path {
                 push_unique(format!(
                     "(remote unix-socket {})",
@@ -2345,5 +2516,51 @@ mod tests {
         .join(" ");
         assert!(!tcp_rules.contains("127.0.0.1"));
         assert!(!tcp_rules.contains("relative/not-abs.sock"));
+    }
+
+    #[test]
+    fn path_canon_cache_deduplicates_ancestor_probes_with_identical_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_claude = dir.path().join("dotfiles/claude");
+        std::fs::create_dir_all(&real_claude).unwrap();
+        let target_cfg = dir.path().join("dotfiles/settings.json");
+        std::fs::write(&target_cfg, b"{}").unwrap();
+        std::os::unix::fs::symlink(&target_cfg, real_claude.join("settings.json")).unwrap();
+
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&real_claude, home.join(".claude")).unwrap();
+
+        let mut cache = PathCanonCache::default();
+        // Probe 10 descendants under a missing `~/.codex` directory plus 5
+        // overlapping paths under the symlinked `~/.claude` directory.
+        let paths = vec![
+            home.join(".codex"),
+            home.join(".codex/config.toml"),
+            home.join(".codex/prompts"),
+            home.join(".codex/rules/a"),
+            home.join(".codex/rules/b"),
+            home.join(".codex/skills/c"),
+            home.join(".claude/settings.json"),
+            home.join(".claude/hooks"),
+            home.join(".claude/hooks/pre-commit"),
+            home.join(".claude/plugins"),
+            home.join(".claude/agents"),
+            home.join(".claude/settings.json"), // repeated path
+        ];
+        for p in &paths {
+            let cached = cache.canonicalize_lenient(p);
+            let direct = canonicalize_lenient(p);
+            assert_eq!(cached, direct, "mismatch for {}", p.display());
+        }
+        // Without deduplication, every missing path walks up through its
+        // parents (~25+ canonicalize calls). With ancestor deduplication:
+        // `.codex` + `home` (2), `.claude/settings.json` (1), `.claude/hooks` +
+        // `.claude` (2), `.claude/plugins` (1), `.claude/agents` (1) = 7 probes.
+        assert!(
+            cache.probes <= 8,
+            "expected deduplicated ancestor probes <= 8, got {}",
+            cache.probes
+        );
     }
 }

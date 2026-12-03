@@ -48,8 +48,9 @@ pub(crate) fn build_multipart(
                 } else {
                     substitute(&f.filename, vars)
                 };
+                let mime = guess_mime(&filename);
                 let mut part = reqwest::multipart::Part::bytes(bytes).file_name(filename);
-                if let Some(mime) = guess_mime(&f.filename) {
+                if let Some(mime) = mime {
                     // guess_mime only returns valid static MIME strings.
                     part = part.mime_str(mime).expect("valid static mime");
                 }
@@ -77,7 +78,8 @@ pub(crate) fn build_multipart(
 
 /// Minimal filename-extension → MIME guess for common upload types.
 pub(crate) fn guess_mime(filename: &str) -> Option<&'static str> {
-    let ext = filename.rsplit('.').next()?.to_ascii_lowercase();
+    let (_, ext) = filename.rsplit_once('.')?;
+    let ext = ext.to_ascii_lowercase();
     Some(match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",

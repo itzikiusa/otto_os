@@ -340,19 +340,27 @@ async fn list_3d_jobs(
         return Ok(Json(jobs).into_response());
     }
     // Without filter: return only jobs from workspaces this user can view.
+    // Memoize per-workspace RBAC checks so N jobs in one workspace do 1 check.
     let all = ctx
         .media()
         .store()
         .list_3d_jobs(None, None, q.limit.unwrap_or(50))
         .await?;
+    let mut allowed_ws: std::collections::HashMap<Id, bool> = std::collections::HashMap::new();
     let mut visible = Vec::with_capacity(all.len());
     for job in all {
-        if ctx
-            .roles()
-            .check(&user, &job.workspace_id, WorkspaceRole::Viewer)
-            .await
-            .is_ok()
-        {
+        let ok = if let Some(&cached) = allowed_ws.get(&job.workspace_id) {
+            cached
+        } else {
+            let res = ctx
+                .roles()
+                .check(&user, &job.workspace_id, WorkspaceRole::Viewer)
+                .await
+                .is_ok();
+            allowed_ws.insert(job.workspace_id.clone(), res);
+            res
+        };
+        if ok {
             visible.push(job);
         }
     }
@@ -516,20 +524,117 @@ async fn get_tts_clip(
     Ok(Json(rec.clip).into_response())
 }
 
+/// Parse a single HTTP `Range: bytes=start-end` header against `total` bytes.
+/// Returns `Some(Ok((start, end_inclusive)))`, `Some(Err(()))` when the range is
+/// unsatisfiable (`416`), or `None` when no valid single byte range is requested.
+fn parse_byte_range(
+    header_val: &str,
+    total: usize,
+) -> Option<std::result::Result<(usize, usize), ()>> {
+    let spec = header_val.trim().strip_prefix("bytes=")?;
+    // Multi-range requests fall back to full 200 response.
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if total == 0 {
+        return Some(Err(()));
+    }
+    if start_s.is_empty() {
+        let suffix: usize = end_s.parse().ok()?;
+        if suffix == 0 {
+            return Some(Err(()));
+        }
+        let start = total.saturating_sub(suffix);
+        return Some(Ok((start, total - 1)));
+    }
+    let start: usize = start_s.parse().ok()?;
+    if start >= total {
+        return Some(Err(()));
+    }
+    let end = if end_s.is_empty() {
+        total - 1
+    } else {
+        end_s.parse::<usize>().ok()?.min(total - 1)
+    };
+    if start > end {
+        return Some(Err(()));
+    }
+    Some(Ok((start, end)))
+}
+
 async fn serve_tts_clip_audio(
     State(ctx): State<Arc<dyn MediaCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
+    headers: axum::http::HeaderMap,
 ) -> ApiResult<Response> {
     let rec = ctx.media().store().require_tts_clip(&id).await?;
     ctx.roles()
         .check(&user, &rec.clip.workspace_id, WorkspaceRole::Viewer)
         .await?;
+    let etag = format!("\"clip-{}-{}\"", rec.clip.id, rec.clip.size_bytes);
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',').any(|t| {
+                let s = t.trim().strip_prefix("W/").unwrap_or(t.trim());
+                s == "*" || s == etag
+            })
+        })
+    {
+        let resp = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, &etag)
+            .header(header::CACHE_CONTROL, "private, max-age=3600, immutable")
+            .body(Body::empty())
+            .map_err(|e| Error::Internal(format!("build audio 304 response: {e}")))?;
+        return Ok(resp);
+    }
     let bytes = ctx.media().read_tts_clip_bytes(&rec).await?;
+    let total = bytes.len();
+    if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some(parsed) = parse_byte_range(range_hdr, total) {
+            return match parsed {
+                Ok((start, end)) => {
+                    let slice = bytes[start..=end].to_vec();
+                    let resp = Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_TYPE, &rec.clip.mime)
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{total}"),
+                        )
+                        .header(header::CONTENT_LENGTH, slice.len())
+                        .header(header::ETAG, &etag)
+                        .header(header::CACHE_CONTROL, "private, max-age=3600, immutable")
+                        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                        .body(Body::from(slice))
+                        .map_err(|e| Error::Internal(format!("build audio 206 response: {e}")))?;
+                    Ok(resp)
+                }
+                Err(()) => {
+                    let resp = Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                        .body(Body::empty())
+                        .map_err(|e| Error::Internal(format!("build audio 416 response: {e}")))?;
+                    Ok(resp)
+                }
+            };
+        }
+    }
     let resp = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, &rec.clip.mime)
-        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, total)
+        .header(header::ETAG, &etag)
+        .header(header::CACHE_CONTROL, "private, max-age=3600, immutable")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Body::from(bytes))
         .map_err(|e| Error::Internal(format!("build audio response: {e}")))?;

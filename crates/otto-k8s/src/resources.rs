@@ -276,12 +276,6 @@ pub(crate) fn string_map(v: Option<&Value>) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-fn created_at(v: &Value, ptr: &str) -> Option<i64> {
-    s(v, ptr)
-        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-        .map(|t| t.timestamp())
-}
-
 fn age_seconds(v: &Value, ptr: &str, now: DateTime<Utc>) -> i64 {
     s(v, ptr)
         .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
@@ -289,22 +283,37 @@ fn age_seconds(v: &Value, ptr: &str, now: DateTime<Utc>) -> i64 {
         .unwrap_or(0)
 }
 
+fn created_and_age(v: &Value, ptr: &str, now: DateTime<Utc>) -> (Option<i64>, i64) {
+    match s(v, ptr).and_then(|t| DateTime::parse_from_rfc3339(t).ok()) {
+        Some(t) => {
+            let created = t.timestamp();
+            let age = (now.timestamp() - created).max(0);
+            (Some(created), age)
+        }
+        None => (None, 0),
+    }
+}
+
 fn images(v: &Value) -> Option<Vec<String>> {
-    let mut out: Vec<String> = arr(v, "/spec/containers")
+    // Order-preserving de-dupe without allocating duplicate Strings before dedup.
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for c in arr(v, "/spec/containers")
         .iter()
         .chain(arr(v, "/spec/template/spec/containers"))
         .chain(arr(v, "/spec/jobTemplate/spec/template/spec/containers"))
-        .filter_map(|c| s(c, "/image").map(str::to_string))
-        .collect();
-    // Order-preserving de-dupe: `Vec::dedup` only drops CONSECUTIVE repeats, so
-    // `[app, envoy, app]` (one image running two commands around a sidecar) kept
-    // `app` twice and the drawer's keyed image list threw.
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|im| seen.insert(im.clone()));
+    {
+        if let Some(im) = s(c, "/image") {
+            if seen.insert(im) {
+                out.push(im.to_string());
+            }
+        }
+    }
     (!out.is_empty()).then_some(out)
 }
 
 fn base_row(kind: Kind, item: &Value, now: DateTime<Utc>) -> K8sRow {
+    let (created_at, age_seconds) = created_and_age(item, "/metadata/creationTimestamp", now);
     K8sRow {
         name: s(item, "/metadata/name").unwrap_or("").to_string(),
         namespace: s(item, "/metadata/namespace").unwrap_or("").to_string(),
@@ -312,8 +321,8 @@ fn base_row(kind: Kind, item: &Value, now: DateTime<Utc>) -> K8sRow {
         status: String::new(),
         ready: None,
         restarts: None,
-        age_seconds: age_seconds(item, "/metadata/creationTimestamp", now),
-        created_at: created_at(item, "/metadata/creationTimestamp"),
+        age_seconds,
+        created_at,
         uid: s(item, "/metadata/uid").unwrap_or("").to_string(),
         resource_version: s(item, "/metadata/resourceVersion")
             .unwrap_or("")
@@ -333,19 +342,137 @@ fn put(extra: &mut BTreeMap<String, String>, k: &str, v: impl ToString) {
     extra.insert(k.to_string(), v.to_string());
 }
 
-/// `spec.selector.matchLabels` as a `k=v,k=v` label selector — what the UI
-/// feeds back as `?label=` to list a workload's pods and `-l` for its logs.
-/// (`matchExpressions` are ignored: rare on workloads, and a partial equality
-/// selector still narrows correctly since pods must match ALL of them.)
+/// One `spec.selector.matchExpressions` requirement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectorOp {
+    In(Vec<String>),
+    NotIn(Vec<String>),
+    Exists,
+    DoesNotExist,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectorExpression {
+    pub key: String,
+    pub op: SelectorOp,
+}
+
+/// Parsed Kubernetes `metav1.LabelSelector` (`matchLabels` + `matchExpressions`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkloadSelector {
+    pub match_labels: BTreeMap<String, String>,
+    pub match_expressions: Vec<SelectorExpression>,
+}
+
+impl WorkloadSelector {
+    /// Parse `spec.selector` from a workload manifest (`matchLabels` and/or
+    /// `matchExpressions`). Returns `None` when no selector requirements exist
+    /// or when an expression has an invalid/unrecognized operator (fail closed
+    /// rather than widening to unrelated pods).
+    pub fn from_item(item: &Value) -> Option<Self> {
+        let sel = item.pointer("/spec/selector").and_then(Value::as_object)?;
+        let mut match_labels = BTreeMap::new();
+        if let Some(ml) = sel.get("matchLabels").and_then(Value::as_object) {
+            for (k, v) in ml {
+                if let Some(val) = v.as_str() {
+                    match_labels.insert(k.clone(), val.to_string());
+                }
+            }
+        }
+        let mut match_expressions = Vec::new();
+        if let Some(exprs) = sel.get("matchExpressions").and_then(Value::as_array) {
+            for expr in exprs {
+                let key = expr
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())?;
+                let operator = expr.get("operator").and_then(Value::as_str)?;
+                let values: Vec<String> = expr
+                    .get("values")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                let op = match operator {
+                    "In" if !values.is_empty() => SelectorOp::In(values),
+                    "NotIn" if !values.is_empty() => SelectorOp::NotIn(values),
+                    "Exists" => SelectorOp::Exists,
+                    "DoesNotExist" => SelectorOp::DoesNotExist,
+                    _ => return None,
+                };
+                match_expressions.push(SelectorExpression {
+                    key: key.to_string(),
+                    op,
+                });
+            }
+        }
+        if match_labels.is_empty() && match_expressions.is_empty() {
+            return None;
+        }
+        Some(Self {
+            match_labels,
+            match_expressions,
+        })
+    }
+
+    /// Format as a `kubectl -l` / Kubernetes `labelSelector` expression.
+    pub fn to_selector_string(&self) -> String {
+        let mut parts = Vec::with_capacity(self.match_labels.len() + self.match_expressions.len());
+        for (k, v) in &self.match_labels {
+            parts.push(format!("{k}={v}"));
+        }
+        for expr in &self.match_expressions {
+            match &expr.op {
+                SelectorOp::In(vals) => parts.push(format!("{} in ({})", expr.key, vals.join(","))),
+                SelectorOp::NotIn(vals) => {
+                    parts.push(format!("{} notin ({})", expr.key, vals.join(",")))
+                }
+                SelectorOp::Exists => parts.push(expr.key.clone()),
+                SelectorOp::DoesNotExist => parts.push(format!("!{}", expr.key)),
+            }
+        }
+        parts.join(",")
+    }
+
+    /// Evaluate whether `labels` satisfy every `matchLabels` and `matchExpressions` clause.
+    pub fn matches_labels(&self, labels: &BTreeMap<String, String>) -> bool {
+        if !self
+            .match_labels
+            .iter()
+            .all(|(k, v)| labels.get(k).map(String::as_str) == Some(v.as_str()))
+        {
+            return false;
+        }
+        for expr in &self.match_expressions {
+            let actual = labels.get(&expr.key);
+            let ok = match &expr.op {
+                SelectorOp::In(vals) => actual.is_some_and(|v| vals.iter().any(|c| c == v)),
+                SelectorOp::NotIn(vals) => actual.is_none_or(|v| !vals.iter().any(|c| c == v)),
+                SelectorOp::Exists => actual.is_some(),
+                SelectorOp::DoesNotExist => actual.is_none(),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Evaluate whether a Kubernetes Pod JSON object satisfies this selector.
+    pub fn matches_pod(&self, pod: &Value) -> bool {
+        let labels = string_map(pod.pointer("/metadata/labels"));
+        self.matches_labels(&labels)
+    }
+}
+
+/// `spec.selector` (`matchLabels` + `matchExpressions`) as a Kubernetes label
+/// selector string — what the UI feeds back as `?label=` to list a workload's
+/// pods and `-l` for its logs.
 pub fn label_selector(item: &Value) -> Option<String> {
-    let m = item
-        .pointer("/spec/selector/matchLabels")
-        .and_then(Value::as_object)?;
-    let sel: Vec<String> = m
-        .iter()
-        .filter_map(|(k, v)| v.as_str().map(|v| format!("{k}={v}")))
-        .collect();
-    (!sel.is_empty()).then(|| sel.join(","))
+    WorkloadSelector::from_item(item).map(|s| s.to_selector_string())
 }
 
 fn put_selector(row: &mut K8sRow, item: &Value) {
@@ -1220,25 +1347,50 @@ pub fn parse_pod_metrics(list: &Value) -> Vec<PodMetrics> {
 }
 
 /// Fill `cpu` / `mem` on pod rows from a metrics list (matched by ns + name).
+/// O(N + M) hash lookup instead of O(N * M) linear scan.
 pub fn merge_pod_metrics(rows: &mut [K8sRow], metrics: &[PodMetrics]) {
+    if rows.is_empty() || metrics.is_empty() {
+        return;
+    }
+    let mut by_key: std::collections::HashMap<(&str, &str), (i64, i64)> =
+        std::collections::HashMap::with_capacity(metrics.len());
+    for m in metrics {
+        by_key.insert(
+            (m.namespace.as_str(), m.name.as_str()),
+            (m.cpu_millicores, m.mem_bytes),
+        );
+    }
     for row in rows.iter_mut() {
-        if let Some(m) = metrics
-            .iter()
-            .find(|m| m.name == row.name && m.namespace == row.namespace)
-        {
-            row.cpu = Some(m.cpu_millicores);
-            row.mem = Some(m.mem_bytes);
+        if let Some(&(cpu, mem)) = by_key.get(&(row.namespace.as_str(), row.name.as_str())) {
+            row.cpu = Some(cpu);
+            row.mem = Some(mem);
         }
     }
 }
 
-/// Fill node usage from a `NodeMetricsList`.
+/// Fill node usage from a `NodeMetricsList` in O(N + M).
 pub fn merge_node_metrics(rows: &mut [NodeRow], list: &Value) {
-    for m in arr(list, "/items") {
-        let name = s(m, "/metadata/name").unwrap_or("");
-        if let Some(row) = rows.iter_mut().find(|r| r.name == name) {
-            row.cpu_usage = s(m, "/usage/cpu").and_then(parse_cpu_millicores);
-            row.mem_usage = s(m, "/usage/memory").and_then(parse_mem_bytes);
+    let items = arr(list, "/items");
+    if rows.is_empty() || items.is_empty() {
+        return;
+    }
+    let mut by_name: std::collections::HashMap<&str, (Option<i64>, Option<i64>)> =
+        std::collections::HashMap::with_capacity(items.len());
+    for m in items {
+        if let Some(name) = s(m, "/metadata/name") {
+            by_name.insert(
+                name,
+                (
+                    s(m, "/usage/cpu").and_then(parse_cpu_millicores),
+                    s(m, "/usage/memory").and_then(parse_mem_bytes),
+                ),
+            );
+        }
+    }
+    for row in rows.iter_mut() {
+        if let Some(&(cpu, mem)) = by_name.get(row.name.as_str()) {
+            row.cpu_usage = cpu;
+            row.mem_usage = mem;
         }
     }
 }
@@ -1347,13 +1499,37 @@ pub fn parse_events(list: &Value) -> Vec<EventRow> {
     evs.into_iter().map(|(_, e)| e).collect()
 }
 
+/// Zero-allocation ASCII case-insensitive substring check (`needle` is ASCII
+/// lowercase).
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if hb.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    hb.windows(n).any(|w| {
+        w[0].to_ascii_lowercase() == first
+            && w[1..]
+                .iter()
+                .zip(&needle_lower[1..])
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
+}
+
 /// Case-insensitive free-text filter over the visible columns.
 pub fn matches_query(row: &K8sRow, q: &str) -> bool {
-    let q = q.trim().to_ascii_lowercase();
+    let q = q.trim();
     if q.is_empty() {
         return true;
     }
-    let hay = |s: &str| s.to_ascii_lowercase().contains(&q);
+    let q_lower = q.to_ascii_lowercase();
+    let needle = q_lower.as_bytes();
+    let hay = |s: &str| contains_ascii_icase(s, needle);
     hay(&row.name)
         || hay(&row.namespace)
         || hay(&row.status)
@@ -2315,5 +2491,83 @@ mod tests {
         assert_eq!(r.extra["object"], "Pod/web-1");
         assert_eq!(r.age_seconds, 60);
         assert_eq!(r.extra["count"], "4");
+    }
+
+    #[test]
+    fn label_selector_handles_match_labels_and_match_expressions() {
+        // Expression-only workload (no matchLabels) still yields a valid selector.
+        let expr_only = json!({
+            "spec": {
+                "selector": {
+                    "matchExpressions": [
+                        {"key": "tier", "operator": "In", "values": ["frontend", "api"]},
+                        {"key": "env", "operator": "NotIn", "values": ["sandbox"]},
+                        {"key": "release", "operator": "Exists"},
+                        {"key": "canary", "operator": "DoesNotExist"}
+                    ]
+                }
+            }
+        });
+        assert_eq!(
+            label_selector(&expr_only).as_deref(),
+            Some("tier in (frontend,api),env notin (sandbox),release,!canary")
+        );
+
+        // Combined matchLabels + matchExpressions preserves both.
+        let combined = json!({
+            "spec": {
+                "selector": {
+                    "matchLabels": {"app": "shop"},
+                    "matchExpressions": [
+                        {"key": "track", "operator": "NotIn", "values": ["canary"]}
+                    ]
+                }
+            }
+        });
+        assert_eq!(
+            label_selector(&combined).as_deref(),
+            Some("app=shop,track notin (canary)")
+        );
+        let ws = WorkloadSelector::from_item(&combined).unwrap();
+        let mut ok_labels = BTreeMap::new();
+        ok_labels.insert("app".into(), "shop".into());
+        ok_labels.insert("track".into(), "stable".into());
+        assert!(ws.matches_labels(&ok_labels));
+
+        let mut canary_labels = BTreeMap::new();
+        canary_labels.insert("app".into(), "shop".into());
+        canary_labels.insert("track".into(), "canary".into());
+        assert!(!ws.matches_labels(&canary_labels));
+
+        // Evaluates all four operators accurately.
+        let ws_expr = WorkloadSelector::from_item(&expr_only).unwrap();
+        let mut good = BTreeMap::from([
+            ("tier".into(), "api".into()),
+            ("env".into(), "prod".into()),
+            ("release".into(), "v2".into()),
+        ]);
+        assert!(ws_expr.matches_labels(&good));
+        good.insert("canary".into(), "true".into());
+        assert!(!ws_expr.matches_labels(&good), "DoesNotExist must reject");
+        good.remove("canary");
+        good.remove("release");
+        assert!(
+            !ws_expr.matches_labels(&good),
+            "Exists must reject missing key"
+        );
+        good.insert("release".into(), "v2".into());
+        good.insert("tier".into(), "worker".into());
+        assert!(!ws_expr.matches_labels(&good), "In must reject non-member");
+
+        // Unknown / empty-values In operator fails closed instead of widening.
+        let bad = json!({
+            "spec": {
+                "selector": {
+                    "matchLabels": {"app": "shop"},
+                    "matchExpressions": [{"key": "tier", "operator": "In", "values": []}]
+                }
+            }
+        });
+        assert!(label_selector(&bad).is_none());
     }
 }

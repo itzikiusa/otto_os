@@ -71,6 +71,16 @@ function qs(params: Record<string, string | number | undefined | null>): string 
 }
 
 /** The governed MCP Control Plane surface (registry → tools → governance). */
+let _paP: Promise<McpApproval[]> | null = null;
+let _paC: { at: number; rows: McpApproval[] } | null = null;
+function fetchPendingApprovals(opts: { signal?: AbortSignal; force?: boolean } = {}): Promise<McpApproval[]> {
+  if (!opts.force && _paC && Date.now() - _paC.at < 2_000) return Promise.resolve(_paC.rows);
+  if (!opts.force && _paP) return _paP;
+  const p = api.get<McpApproval[]>('/mcp/approvals?status=pending', opts.signal).then((r) => ((_paC = { at: Date.now(), rows: r ?? [] }).rows)).finally(() => { if (_paP === p) _paP = null; });
+  return (_paP = p);
+}
+const invalidatePendingApprovals = (): void => { _paC = null; };
+
 export const mcpCpApi = {
   // --- registry / health / discovery ---
   cpList: (wsId: Id) => api.get<McpServerDetail[]>(`/workspaces/${wsId}/mcp/servers`),
@@ -120,11 +130,20 @@ export const mcpCpApi = {
   // --- approvals ---
   cpApprovals: (status?: string) =>
     api.get<McpApproval[]>(`/mcp/approvals${qs({ status })}`),
+  /** Shared coalesced fetch for `GET /mcp/approvals?status=pending` so shell
+   *  triage, Home Today, and Threads MCP-ask cards share one request during
+   *  boot and resync bursts instead of firing duplicate GETs. */
+  cpPendingApprovals: (opts: { signal?: AbortSignal; force?: boolean } = {}): Promise<McpApproval[]> =>
+    fetchPendingApprovals(opts),
+  invalidatePendingApprovals,
   /** Badge count only (no rows): same visibility as `cpApprovals`. */
   cpApprovalsCount: (status?: string) =>
     api.get<McpApprovalCount>(`/mcp/approvals/count${qs({ status })}`),
-  cpDecide: (id: Id, body: DecideMcpApprovalReq) =>
-    api.post<McpApproval>(`/mcp/approvals/${id}/decide`, body),
+  cpDecide: async (id: Id, body: DecideMcpApprovalReq): Promise<McpApproval> => {
+    const res = await api.post<McpApproval>(`/mcp/approvals/${id}/decide`, body);
+    invalidatePendingApprovals();
+    return res;
+  },
 
   // --- audit + stats ---
   cpAudit: async (q: McpAuditQuery = {}): Promise<McpAuditPage> => {

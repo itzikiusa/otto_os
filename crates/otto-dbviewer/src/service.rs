@@ -367,9 +367,9 @@ pub struct CancelOutcome {
 }
 
 mod finished;
-use finished::{ensure_finished_janitor, outcome_bytes, FinishedStore};
+use finished::{ensure_finished_janitor, outcome_bytes, FinishedStore, FINISHED_MAX_BYTES};
 #[cfg(test)]
-use finished::{FINISHED_MAX, FINISHED_MAX_BYTES, FINISHED_TTL};
+use finished::{FINISHED_MAX, FINISHED_TTL};
 
 #[derive(Clone)]
 pub struct DbViewerService {
@@ -394,6 +394,10 @@ pub struct DbViewerService {
     /// keyed by `query_id`, kept for [`FINISHED_TTL`] so the client can
     /// re-attach ([`Self::query_status`]) after navigating away.
     finished: Arc<std::sync::Mutex<FinishedStore>>,
+    /// Immutable `Arc<QueryResult>` payloads for parked detached queries so
+    /// re-attach clones an `Arc` in O(1) and releases the mutex before JSON
+    /// serialization/offloading (G19).
+    finished_arcs: Arc<std::sync::Mutex<HashMap<String, Arc<QueryResult>>>>,
     /// The driver cache key each connection last resolved to. Driver caches are
     /// keyed by [`ResolvedConfig::cache_key`], not connection id, so this map is
     /// what lets the service (a) tear a connection's pool down on an explicit
@@ -531,6 +535,9 @@ fn cancel_handle_for(
     target.token.handle()
 }
 
+use crate::export::race_import_cancel;
+pub use crate::export::SharedQueryStatus;
+
 /// What an import produced — returned to the HTTP handler for its final line.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct ImportCounts {
@@ -620,6 +627,7 @@ impl DbViewerService {
             close_phase_timeout: Duration::from_secs(5),
             in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             finished: Arc::new(std::sync::Mutex::new(FinishedStore::default())),
+            finished_arcs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             active_keys: Arc::new(std::sync::Mutex::new(HashMap::new())),
             completion_secrets: Arc::new(std::sync::Mutex::new(HashMap::new())),
             enforced_completions: Arc::new(
@@ -1096,7 +1104,7 @@ impl DbViewerService {
             self.connections.get(&profile_id).await?
         };
         let secret = match &profile.secret_ref {
-            Some(key) => self.read_secret(key, SecretRead::Fresh).await?,
+            Some(key) => self.read_secret(key, SecretRead::CompletionCached).await?,
             None => None,
         };
         let cfg = config::parse(&profile, secret)?.config;
@@ -2663,8 +2671,42 @@ impl DbViewerService {
                 .await;
             if let Err(result) = out_tx.send(result) {
                 let outcome = result.map_err(|e| e.to_string());
-                if let Ok(mut store) = svc.finished.lock() {
-                    store.park(qid, cid, outcome, Instant::now());
+                let (bytes, now) = (outcome_bytes(&outcome), Instant::now());
+                let (park_outcome, shared_arc) = match outcome {
+                    Ok(res) => (Ok(QueryResult::empty()), Some(Arc::new(res))),
+                    Err(e) => (Err(e), None),
+                };
+                let kept: Option<std::collections::HashSet<String>> =
+                    svc.finished.lock().ok().map(|mut store| {
+                        store.park(qid.clone(), cid, park_outcome, now);
+                        let old_bytes = store
+                            .map
+                            .get_mut(&qid)
+                            .map(|e| std::mem::replace(&mut e.bytes, bytes));
+                        if let Some(old) = old_bytes {
+                            store.total = store.total.saturating_sub(old) + bytes;
+                        }
+                        while store.map.len() > 1 && store.total > FINISHED_MAX_BYTES {
+                            let oldest = store
+                                .map
+                                .iter()
+                                .filter(|(k, _)| k.as_str() != qid.as_str())
+                                .min_by_key(|(_, f)| f.at)
+                                .map(|(k, _)| k.clone());
+                            let Some(oldest) = oldest else { break };
+                            if let Some(f) = store.map.remove(&oldest) {
+                                store.total = store.total.saturating_sub(f.bytes);
+                            }
+                        }
+                        store.map.keys().cloned().collect()
+                    });
+                if let Ok(mut arcs) = svc.finished_arcs.lock() {
+                    if let Some(arc) = shared_arc {
+                        arcs.insert(qid, arc);
+                    }
+                    if let Some(keep) = kept {
+                        arcs.retain(|k, _| keep.contains(k));
+                    }
                 }
                 ensure_finished_janitor(&svc.finished);
             }
@@ -2920,57 +2962,62 @@ impl DbViewerService {
         user_id: &Id,
         query_id: &str,
     ) -> Result<QueryStatus> {
-        self.authorize(conn_id, user_id, None, "discover").await?;
-        if self.is_enforced(conn_id).await? {
-            let key = format!("{user_id}:{query_id}");
-            let running = self.in_flight.lock().ok().and_then(|m| {
-                m.get(&key)
-                    .filter(|q| &q.conn_id == conn_id)
-                    .map(InFlightQuery::running_status)
-            });
-            return Ok(running.unwrap_or(QueryStatus {
-                status: "unknown",
-                result: None,
-                error: None,
-                elapsed_ms: None,
-            }));
-        }
-        Ok(self.legacy_query_status(conn_id, query_id))
+        let s = self.query_status_shared(conn_id, user_id, query_id).await?;
+        Ok(QueryStatus {
+            status: s.status,
+            result: s.result.map(|a| (*a).clone()),
+            error: s.error,
+            elapsed_ms: s.elapsed_ms,
+        })
     }
 
-    fn legacy_query_status(&self, conn_id: &Id, query_id: &str) -> QueryStatus {
-        let running = self.in_flight.lock().ok().and_then(|m| {
-            m.get(query_id)
+    /// Shared variant of [`Self::query_status`] returning `Arc<QueryResult>` so
+    /// HTTP re-attach avoids cloning large results under the mutex (G19).
+    pub async fn query_status_shared(
+        &self,
+        conn_id: &Id,
+        user_id: &Id,
+        query_id: &str,
+    ) -> Result<SharedQueryStatus> {
+        self.authorize(conn_id, user_id, None, "discover").await?;
+        let key = if self.is_enforced(conn_id).await? {
+            format!("{user_id}:{query_id}")
+        } else {
+            query_id.to_string()
+        };
+        if let Some(st) = self.in_flight.lock().ok().and_then(|m| {
+            m.get(&key)
                 .filter(|q| &q.conn_id == conn_id)
                 .map(InFlightQuery::running_status)
+        }) {
+            return Ok(SharedQueryStatus::from(st));
+        }
+        if key != query_id {
+            return Ok(SharedQueryStatus::unknown());
+        }
+        let outcome = self.finished.lock().ok().and_then(|mut store| {
+            store
+                .get(query_id, conn_id, Instant::now())
+                .map(|f| match &f.outcome {
+                    Ok(res) if res.rows.is_empty() && res.columns.is_empty() => Ok(None),
+                    Ok(res) => Ok(Some(res.clone())),
+                    Err(e) => Err(e.clone()),
+                })
         });
-        if let Some(st) = running {
-            return st;
-        }
-        if let Ok(mut store) = self.finished.lock() {
-            if let Some(f) = store.get(query_id, conn_id, Instant::now()) {
-                return match &f.outcome {
-                    Ok(res) => QueryStatus {
-                        status: "done",
-                        result: Some(res.clone()),
-                        error: None,
-                        elapsed_ms: None,
-                    },
-                    Err(e) => QueryStatus {
-                        status: "done",
-                        result: None,
-                        error: Some(e.clone()),
-                        elapsed_ms: None,
-                    },
-                };
+        Ok(match outcome {
+            Some(Ok(inline_res)) => {
+                let shared = self
+                    .finished_arcs
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(query_id).cloned())
+                    .or_else(|| inline_res.map(Arc::new))
+                    .unwrap_or_else(|| Arc::new(QueryResult::empty()));
+                SharedQueryStatus::done_ok(shared)
             }
-        }
-        QueryStatus {
-            status: "unknown",
-            result: None,
-            error: None,
-            elapsed_ms: None,
-        }
+            Some(Err(e)) => SharedQueryStatus::done_err(e),
+            None => SharedQueryStatus::unknown(),
+        })
     }
 
     /// Run a query on behalf of an **agent over MCP**, enforcing read-only
@@ -3038,6 +3085,61 @@ impl DbViewerService {
     /// the wall-clock duration.
     ///
     /// `user_id` is recorded in history like a normal run.
+    async fn prepare_export(
+        &self,
+        conn_id: &Id,
+        user_id: &Id,
+        statement: &str,
+        node: Option<&str>,
+        format: crate::export::ExportFormat,
+    ) -> Result<(Option<String>, Resolved)> {
+        if format.is_binary() {
+            let conn = self.connections.get(conn_id).await?;
+            if !matches!(Engine::from_kind(conn.kind), Some(Engine::Clickhouse)) {
+                return Err(Error::Invalid(
+                    "Parquet, Arrow and ORC exports are available for ClickHouse connections"
+                        .into(),
+                ));
+            }
+        }
+        let canonical = crate::access::canonical_node(node);
+        let node = canonical.as_deref();
+        self.guard_export(conn_id, user_id, statement, node).await?;
+        let child = crate::access::child(node);
+        let mut r = self
+            .resolve(conn_id, user_id, child.as_deref(), "db_export")
+            .await?;
+        force_read_only_execution(&mut r.config.params);
+        self.verify_native(conn_id, user_id, &r).await?;
+        Ok((canonical, r))
+    }
+
+    async fn record_export_history(
+        &self,
+        conn_id: &Id,
+        user_id: &Id,
+        statement: &str,
+        elapsed: u64,
+        result: &Result<crate::export::ExportCounts>,
+    ) {
+        let (ok, rows, err) = match result {
+            Ok(c) => (true, c.rows as i64, None),
+            Err(e) => (false, 0, Some(e.to_string())),
+        };
+        let _ = self
+            .repo
+            .add_history(
+                conn_id,
+                user_id,
+                statement,
+                ok,
+                elapsed as i64,
+                rows,
+                err.as_deref(),
+            )
+            .await;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn export_to_path(
         &self,
@@ -3049,26 +3151,32 @@ impl DbViewerService {
         max_rows: Option<usize>,
         dest: &std::path::Path,
     ) -> Result<(crate::export::ExportCounts, u64)> {
-        self.refuse_binary_export(conn_id, format).await?;
-        self.require_local_path_access(conn_id, user_id).await?;
-        // Drivers receive the canonical scope (see `access::canonical_node`).
-        let canonical = crate::access::canonical_node(node);
-        let node = canonical.as_deref();
-        // Reuse the write-gate: an export is a read; a write/DDL on a guarded
-        // (production / read-only) connection is refused (no confirm path here).
-        self.guard_export(conn_id, user_id, statement, node).await?;
+        let stage = crate::export::export_staging_path(dest);
+        self.export_to_path_staged(
+            conn_id, user_id, statement, node, format, max_rows, dest, &stage,
+        )
+        .await
+    }
 
-        let child = crate::access::child(node);
-        let mut r = self
-            .resolve(conn_id, user_id, child.as_deref(), "db_export")
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn export_to_path_staged(
+        &self,
+        conn_id: &Id,
+        user_id: &Id,
+        statement: &str,
+        node: Option<&str>,
+        format: crate::export::ExportFormat,
+        max_rows: Option<usize>,
+        dest: &std::path::Path,
+        stage: &std::path::Path,
+    ) -> Result<(crate::export::ExportCounts, u64)> {
+        self.require_local_path_access(conn_id, user_id).await?;
+        let (canonical, r) = self
+            .prepare_export(conn_id, user_id, statement, node, format)
             .await?;
-        // Native barrier behind the classifier (S16-303): ClickHouse runs it
-        // `readonly=2`; MySQL/PostgreSQL exports already use a READ ONLY
-        // transaction.
-        force_read_only_execution(&mut r.config.params);
-        self.verify_native(conn_id, user_id, &r).await?;
+        let node = canonical.as_deref();
         let started = Instant::now();
-        let result = self
+        let raw = self
             .monitor_export(
                 conn_id,
                 user_id,
@@ -3076,71 +3184,14 @@ impl DbViewerService {
                 node,
                 &r,
                 r.driver
-                    .export_to_path(&r.config, statement, node, format, max_rows, dest),
+                    .export_to_path(&r.config, statement, node, format, max_rows, stage),
             )
             .await;
+        let result = crate::export::finalize_staged_export(raw, stage, dest).await;
         let elapsed = started.elapsed().as_millis() as u64;
-
-        // Record in history (best-effort), mirroring `run`.
-        match &result {
-            Ok(counts) => {
-                let _ = self
-                    .repo
-                    .add_history(
-                        conn_id,
-                        user_id,
-                        statement,
-                        true,
-                        elapsed as i64,
-                        counts.rows as i64,
-                        None,
-                    )
-                    .await;
-            }
-            Err(e) => {
-                let _ = self
-                    .repo
-                    .add_history(
-                        conn_id,
-                        user_id,
-                        statement,
-                        false,
-                        elapsed as i64,
-                        0,
-                        Some(&e.to_string()),
-                    )
-                    .await;
-            }
-        }
+        self.record_export_history(conn_id, user_id, statement, elapsed, &result)
+            .await;
         result.map(|counts| (counts, elapsed))
-    }
-
-    /// Streaming variant of [`Self::export_to_path`] that writes through an
-    /// arbitrary `w` instead of a local file — the HTTP `/db/export` handler
-    /// passes a paced [`crate::export::ExportWriter::channel`] so bytes stream
-    /// straight to the browser at the client's pace, without the daemon ever
-    /// buffering the full result (spec §2.1, backend-performance-6-01). A plain
-    /// `Box<dyn Write + Send>` is accepted too (unpaced). Same write-guard,
-    /// resolve, and history semantics as `export_to_path`; returns
-    /// `{rows, bytes}` + duration.
-    /// Parquet/Arrow/ORC are rendered by the database server: only ClickHouse
-    /// can produce them. Refused up front for every other engine, before a
-    /// download starts (the row formatter would fail after the header).
-    async fn refuse_binary_export(
-        &self,
-        conn_id: &Id,
-        format: crate::export::ExportFormat,
-    ) -> Result<()> {
-        if !format.is_binary() {
-            return Ok(());
-        }
-        let conn = self.connections.get(conn_id).await?;
-        if !matches!(Engine::from_kind(conn.kind), Some(Engine::Clickhouse)) {
-            return Err(Error::Invalid(
-                "Parquet, Arrow and ORC exports are available for ClickHouse connections".into(),
-            ));
-        }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3154,21 +3205,11 @@ impl DbViewerService {
         max_rows: Option<usize>,
         w: impl Into<crate::export::ExportWriter> + Send,
     ) -> Result<(crate::export::ExportCounts, u64)> {
-        self.refuse_binary_export(conn_id, format).await?;
         let w = w.into();
-        let canonical = crate::access::canonical_node(node);
-        let node = canonical.as_deref();
-        self.guard_export(conn_id, user_id, statement, node).await?;
-
-        let child = crate::access::child(node);
-        let mut r = self
-            .resolve(conn_id, user_id, child.as_deref(), "db_export")
+        let (canonical, r) = self
+            .prepare_export(conn_id, user_id, statement, node, format)
             .await?;
-        // Native barrier behind the classifier (S16-303): ClickHouse runs it
-        // `readonly=2`; MySQL/PostgreSQL exports already use a READ ONLY
-        // transaction.
-        force_read_only_execution(&mut r.config.params);
-        self.verify_native(conn_id, user_id, &r).await?;
+        let node = canonical.as_deref();
         let started = Instant::now();
         let result = self
             .monitor_export(
@@ -3182,38 +3223,8 @@ impl DbViewerService {
             )
             .await;
         let elapsed = started.elapsed().as_millis() as u64;
-
-        // Record in history (best-effort), mirroring `export_to_path`.
-        match &result {
-            Ok(counts) => {
-                let _ = self
-                    .repo
-                    .add_history(
-                        conn_id,
-                        user_id,
-                        statement,
-                        true,
-                        elapsed as i64,
-                        counts.rows as i64,
-                        None,
-                    )
-                    .await;
-            }
-            Err(e) => {
-                let _ = self
-                    .repo
-                    .add_history(
-                        conn_id,
-                        user_id,
-                        statement,
-                        false,
-                        elapsed as i64,
-                        0,
-                        Some(&e.to_string()),
-                    )
-                    .await;
-            }
-        }
+        self.record_export_history(conn_id, user_id, statement, elapsed, &result)
+            .await;
         result.map(|counts| (counts, elapsed))
     }
 
@@ -3280,18 +3291,12 @@ impl DbViewerService {
     ///   in batches via the driver.
     ///
     /// Redis has no bulk-load surface (documented out).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn import_from_path(
+    async fn prepare_import(
         &self,
         conn_id: &Id,
         user_id: &Id,
-        local_path: &str,
-        format: crate::import::ImportFormat,
-        table: &str,
-        batch_size: usize,
-        confirm_write: bool,
-    ) -> Result<ImportCounts> {
-        self.require_local_path_access(conn_id, user_id).await?;
+        node: Option<&str>,
+    ) -> Result<(Engine, Option<String>)> {
         let conn = self.connections.get(conn_id).await?;
         let engine = Engine::from_kind(conn.kind)
             .ok_or_else(|| Error::Invalid("connection is not a browsable database".into()))?;
@@ -3300,19 +3305,40 @@ impl DbViewerService {
                 "file import is not supported for redis".into(),
             ));
         }
-
-        self.authorize(conn_id, user_id, None, "db_data").await?;
+        let canonical = crate::access::canonical_node(node);
+        self.authorize(conn_id, user_id, canonical.as_deref(), "db_data")
+            .await?;
         if self.is_enforced(conn_id).await? && !matches!(engine, Engine::Mysql | Engine::Postgres) {
             return Err(crate::native_access::setup_error(
                 "restricted imports are unsupported for this engine",
             ));
         }
-        // ClickHouse over HTTP parses the file itself (`INSERT … FORMAT X`):
-        // stream it from disk — no byte cap, no row parse, server-side typing.
+        Ok((engine, canonical))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn import_from_path(
+        &self,
+        conn_id: &Id,
+        user_id: &Id,
+        local_path: &str,
+        format: crate::import::ImportFormat,
+        table: &str,
+        node: Option<&str>,
+        batch_size: usize,
+        confirm_write: bool,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<ImportCounts> {
+        self.require_local_path_access(conn_id, user_id).await?;
+        let (engine, canonical) = self.prepare_import(conn_id, user_id, node).await?;
+        let node = canonical.as_deref();
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(Error::Conflict("import was canceled".into()));
+        }
         if matches!(engine, Engine::Clickhouse) {
             let statement = clickhouse_insert(table, format);
             if let Some(r) = self
-                .clickhouse_stream_target(conn_id, user_id, &statement, confirm_write)
+                .clickhouse_stream_target(conn_id, user_id, &statement, node, confirm_write)
                 .await?
             {
                 let file = tokio::fs::File::open(local_path)
@@ -3320,7 +3346,16 @@ impl DbViewerService {
                     .map_err(|e| Error::Invalid(format!("read import file: {e}")))?;
                 let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
                 return self
-                    .clickhouse_stream_import(conn_id, user_id, &r, &statement, table, body)
+                    .clickhouse_stream_import(
+                        conn_id,
+                        user_id,
+                        &r,
+                        &statement,
+                        table,
+                        node,
+                        body,
+                        cancel.as_ref(),
+                    )
                     .await;
             }
             if format.is_binary() {
@@ -3330,18 +3365,13 @@ impl DbViewerService {
                 ));
             }
         }
-        // Hard byte cap BEFORE reading: the request names any daemon-host file,
-        // and the parse/render pipeline holds several copies of the data in RAM
-        // — an unbounded multi-GB path would OOM the daemon.
         let meta = tokio::fs::metadata(local_path)
             .await
             .map_err(|e| Error::Invalid(format!("read import file: {e}")))?;
         if meta.len() > IMPORT_MAX_BYTES {
             return Err(Error::Invalid(format!(
-                "import file is {} bytes — larger than the {} MiB import cap; \
-                 split the file or load it with the engine's native bulk loader",
-                meta.len(),
-                IMPORT_MAX_BYTES / (1024 * 1024)
+                "import file is {} bytes — larger than the {} MiB import cap; split the file or load it with the engine's native bulk loader",
+                meta.len(), IMPORT_MAX_BYTES / (1024 * 1024)
             )));
         }
         let bytes = tokio::fs::read(local_path)
@@ -3354,18 +3384,14 @@ impl DbViewerService {
             bytes,
             format,
             table,
+            node,
             batch_size,
             confirm_write,
+            cancel,
         )
         .await
     }
 
-    /// Import an UPLOADED file (the browser's "From my computer"): the same
-    /// gates as [`Self::import_from_path`] except the root-only daemon-path
-    /// check, since the bytes come from the caller, not the daemon's disk.
-    /// ClickHouse over HTTP streams the body straight into `INSERT … FORMAT X`
-    /// (no size cap); every other engine buffers up to `IMPORT_MAX_BYTES` and
-    /// takes the parse + batched-insert path.
     #[allow(clippy::too_many_arguments)]
     pub async fn import_upload<B>(
         &self,
@@ -3373,6 +3399,7 @@ impl DbViewerService {
         user_id: &Id,
         format: crate::import::ImportFormat,
         table: &str,
+        node: Option<&str>,
         batch_size: usize,
         confirm_write: bool,
         body: B,
@@ -3381,29 +3408,19 @@ impl DbViewerService {
         B: futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static,
     {
         use futures_util::StreamExt as _;
-        let conn = self.connections.get(conn_id).await?;
-        let engine = Engine::from_kind(conn.kind)
-            .ok_or_else(|| Error::Invalid("connection is not a browsable database".into()))?;
-        if matches!(engine, Engine::Redis) {
-            return Err(Error::Invalid(
-                "file import is not supported for redis".into(),
-            ));
-        }
-        self.authorize(conn_id, user_id, None, "db_data").await?;
-        if self.is_enforced(conn_id).await? && !matches!(engine, Engine::Mysql | Engine::Postgres) {
-            return Err(crate::native_access::setup_error(
-                "restricted imports are unsupported for this engine",
-            ));
-        }
+        let (engine, canonical) = self.prepare_import(conn_id, user_id, node).await?;
+        let node = canonical.as_deref();
         if matches!(engine, Engine::Clickhouse) {
             let statement = clickhouse_insert(table, format);
             if let Some(r) = self
-                .clickhouse_stream_target(conn_id, user_id, &statement, confirm_write)
+                .clickhouse_stream_target(conn_id, user_id, &statement, node, confirm_write)
                 .await?
             {
                 let body = reqwest::Body::wrap_stream(body);
                 return self
-                    .clickhouse_stream_import(conn_id, user_id, &r, &statement, table, body)
+                    .clickhouse_stream_import(
+                        conn_id, user_id, &r, &statement, table, node, body, None,
+                    )
                     .await;
             }
         }
@@ -3431,8 +3448,10 @@ impl DbViewerService {
             bytes,
             format,
             table,
+            node,
             batch_size,
             confirm_write,
+            None,
         )
         .await
     }
@@ -3447,22 +3466,25 @@ impl DbViewerService {
         conn_id: &Id,
         user_id: &Id,
         statement: &str,
+        node: Option<&str>,
         confirm_write: bool,
     ) -> Result<Option<Resolved>> {
         let req = QueryRequest {
             statement: statement.to_string(),
+            node: node.map(str::to_owned),
             confirm_write,
             ..QueryRequest::default()
         };
         let snap = self.access_snapshot(conn_id).await?;
         self.execution_access_snap(&snap, user_id, &req).await?;
         Self::guard_write_conn(&snap.conn, &req)?;
+        let child = crate::access::child(node);
         let r = self
             .resolve_snap(
                 &snap,
                 conn_id,
                 user_id,
-                None,
+                child.as_deref(),
                 "db_data",
                 SecretRead::CompletionCached,
             )
@@ -3472,6 +3494,7 @@ impl DbViewerService {
     }
 
     /// Stream `body` into `statement` and record ONE history row.
+    #[allow(clippy::too_many_arguments)]
     async fn clickhouse_stream_import(
         &self,
         conn_id: &Id,
@@ -3479,12 +3502,13 @@ impl DbViewerService {
         r: &Resolved,
         statement: &str,
         table: &str,
+        node: Option<&str>,
         body: reqwest::Body,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<ImportCounts> {
         let started = Instant::now();
-        let result = r
-            .with_lifecycle(r.driver.insert_formatted(&r.config, statement, body, None))
-            .await;
+        let fut = r.with_lifecycle(r.driver.insert_formatted(&r.config, statement, body, node));
+        let result = race_import_cancel(cancel, fut).await;
         let rows = *result.as_ref().unwrap_or(&0);
         let _ = self
             .repo
@@ -3512,9 +3536,14 @@ impl DbViewerService {
         bytes: Vec<u8>,
         format: crate::import::ImportFormat,
         table: &str,
+        node: Option<&str>,
         batch_size: usize,
         confirm_write: bool,
+        cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<ImportCounts> {
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(Error::Conflict("import was canceled".into()));
+        }
         // Parsing up to IMPORT_MAX_BYTES of CSV/JSON is up to a second of CPU:
         // run it on the blocking pool, and let the raw bytes go with it.
         let mut parsed =
@@ -3541,6 +3570,10 @@ impl DbViewerService {
                 let mut failure: Option<Error> = None;
                 if !parsed.columns.is_empty() {
                     for chunk in parsed.rows.chunks(batch_size.max(1)) {
+                        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                            failure = Some(Error::Conflict("import was canceled".into()));
+                            break;
+                        }
                         let req = QueryRequest {
                             statement: crate::import::build_insert_batch(
                                 table,
@@ -3548,12 +3581,14 @@ impl DbViewerService {
                                 chunk,
                                 flavor,
                             ),
+                            node: node.map(str::to_owned),
                             confirm_write,
                             ..QueryRequest::default()
                         };
                         // Routes through guard_write. A guarded connection
                         // without confirm_write fails here with write_blocked: 409.
-                        match self.run_with(conn_id, user_id, &req, false, false).await {
+                        let step = self.run_with(conn_id, user_id, &req, false, false);
+                        match race_import_cancel(cancel.as_ref(), step).await {
                             Ok(res) => {
                                 counts.rows += res.rows_affected.unwrap_or(0);
                                 counts.batches += 1;
@@ -3596,6 +3631,7 @@ impl DbViewerService {
                 // shape classifies as a write) with the caller's confirmation.
                 let guard_req = QueryRequest {
                     statement: format!("db.{table}.insertMany([])"),
+                    node: node.map(str::to_owned),
                     confirm_write,
                     ..QueryRequest::default()
                 };
@@ -3614,22 +3650,21 @@ impl DbViewerService {
                 } else {
                     std::mem::take(&mut parsed.rows)
                 };
-                self.authorize(conn_id, user_id, None, "db_data").await?;
-                let child = crate::access::child(None);
+                self.authorize(conn_id, user_id, node, "db_data").await?;
+                let child = crate::access::child(node);
                 let r = self
                     .resolve(conn_id, user_id, child.as_deref(), "db_data")
                     .await?;
                 self.verify_native(conn_id, user_id, &r).await?;
-                let (inserted, batches) = r
-                    .with_lifecycle(r.driver.import_rows(
-                        &r.config,
-                        table,
-                        &parsed.columns,
-                        &rows,
-                        batch_size,
-                        None,
-                    ))
-                    .await?;
+                let fut = r.with_lifecycle(r.driver.import_rows(
+                    &r.config,
+                    table,
+                    &parsed.columns,
+                    &rows,
+                    batch_size,
+                    node,
+                ));
+                let (inserted, batches) = race_import_cancel(cancel.as_ref(), fut).await?;
                 // Best-effort history entry (one row for the whole import).
                 let _ = self
                     .repo

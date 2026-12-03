@@ -25,9 +25,21 @@
   let latest = $state<ContainerStatsResp | null>(null);
   let cpuHistory = $state.raw<number[]>([]);
   let memHistory = $state.raw<number[]>([]);
+  let netRxRate = $state<number | null>(null);
+  let netTxRate = $state<number | null>(null);
+  let blockReadRate = $state<number | null>(null);
+  let blockWriteRate = $state<number | null>(null);
+  let paused = $state(false);
   let loading = $state(false);
   let error = $state<string | null>(null);
   let poller: Poller | null = null;
+  let prevSnap: ContainerStatsResp | null = null;
+  let prevAtMs = 0;
+
+  function formatRate(bytesPerSec: number | null): string {
+    if (bytesPerSec == null) return '—';
+    return `${formatBytes(bytesPerSec)}/s`;
+  }
 
   function sparkPoints(values: readonly number[], maxVal: number): string {
     if (values.length === 0) return '';
@@ -55,20 +67,49 @@
       latest = null;
       cpuHistory = [];
       memHistory = [];
+      netRxRate = null;
+      netTxRate = null;
+      blockReadRate = null;
+      blockWriteRate = null;
+      prevSnap = null;
+      prevAtMs = 0;
+      paused = false;
       error = null;
     });
+    void id;
+    void isRunning;
+  });
 
-    if (!isRunning) {
+  $effect(() => {
+    const id = containerId;
+    const isRunning = running;
+    const isPaused = paused;
+
+    if (!isRunning || isPaused) {
       loading = false;
+      poller?.stop();
+      poller = null;
       return;
     }
 
-    loading = true;
+    loading = !untrack(() => latest);
     const p = pollWhileVisible(
       async (signal) => {
         try {
           const snap = await containersApi.stats(id, signal);
           if (signal.aborted) return;
+          const nowMs = Date.now();
+          if (prevSnap && prevAtMs > 0) {
+            const dt = (nowMs - prevAtMs) / 1000;
+            if (dt > 0.1) {
+              netRxRate = Math.max(0, (snap.net_rx_bytes - prevSnap.net_rx_bytes) / dt);
+              netTxRate = Math.max(0, (snap.net_tx_bytes - prevSnap.net_tx_bytes) / dt);
+              blockReadRate = Math.max(0, (snap.block_read_bytes - prevSnap.block_read_bytes) / dt);
+              blockWriteRate = Math.max(0, (snap.block_write_bytes - prevSnap.block_write_bytes) / dt);
+            }
+          }
+          prevSnap = snap;
+          prevAtMs = nowMs;
           latest = snap;
           error = null;
           loading = false;
@@ -105,6 +146,27 @@
       body={`Start ${containerName} to inspect live CPU, memory, network, and block I/O statistics.`}
     />
   {:else}
+    <div class="ct-stats-bar">
+      <span class="ct-stats-status">
+        {paused ? 'Sampling paused' : 'Live · every 2.5 s'}
+      </span>
+      <button
+        type="button"
+        class="btn small"
+        aria-pressed={paused}
+        onclick={() => {
+          paused = !paused;
+          if (!paused) {
+            prevSnap = null;
+            prevAtMs = 0;
+          }
+        }}
+      >
+        <Icon name={paused ? 'play' : 'pause'} size={12} />
+        {paused ? 'Resume' : 'Pause'}
+      </button>
+    </div>
+
     <LoadState
       what="container stats"
       {loading}
@@ -146,10 +208,12 @@
               <div>
                 <span class="ct-io-k">RX</span>
                 <span class="ct-io-v">{formatBytes(latest.net_rx_bytes)}</span>
+                <span class="ct-io-rate">{formatRate(netRxRate)}</span>
               </div>
               <div>
                 <span class="ct-io-k">TX</span>
                 <span class="ct-io-v">{formatBytes(latest.net_tx_bytes)}</span>
+                <span class="ct-io-rate">{formatRate(netTxRate)}</span>
               </div>
             </div>
           </div>
@@ -163,10 +227,12 @@
               <div>
                 <span class="ct-io-k">Read</span>
                 <span class="ct-io-v">{formatBytes(latest.block_read_bytes)}</span>
+                <span class="ct-io-rate">{formatRate(blockReadRate)}</span>
               </div>
               <div>
                 <span class="ct-io-k">Write</span>
                 <span class="ct-io-v">{formatBytes(latest.block_write_bytes)}</span>
+                <span class="ct-io-rate">{formatRate(blockWriteRate)}</span>
               </div>
             </div>
           </div>
@@ -190,6 +256,19 @@
     min-block-size: 0;
     overflow-y: auto;
     padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .ct-stats-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .ct-stats-status {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
   }
   .ct-stats-grid {
     display: grid;
@@ -264,6 +343,11 @@
     font-size: var(--fs-m);
     font-weight: 500;
     color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+  .ct-io-rate {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
     font-variant-numeric: tabular-nums;
   }
 </style>

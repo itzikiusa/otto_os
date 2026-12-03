@@ -20,19 +20,14 @@ class McpAsks {
   private waitingIds = $derived(new Set(this.all.filter((a) => a.status === 'pending').map((a) => a.requested_by_session_id)));
   /** Tools a rule may only cover with the second toggle (never "Always"). */
   private irreversible = $state<ReadonlySet<string>>(new Set());
+  private autoApproveLoaded = false;
   private users = 0;
   private poller: Poller | null = null;
 
   /** Keep the list live while the caller (a thread view's `$effect`) shows. */
   hold(): () => void {
     if (this.users++ === 0 && auth.can('mcp', 'view')) {
-      this.poller = liveQuery({ run: (signal) => this.load(signal), on: ['mcp_approval_changed'], fallbackMs: 10_000, safetyMs: EVENT_COMPLETE_SAFETY_MS });
-      if (auth.can('mcp', 'admin')) {
-        void api.get<McpAutoApproveList>('/mcp/auto-approve').then(
-          (l) => (this.irreversible = new Set(l.categories.flatMap((c) => c.tools.filter((t) => t.irreversible).map((t) => t.name.replace(/^otto\./, ''))))),
-          () => undefined,
-        );
-      }
+      this.poller = liveQuery({ run: (signal) => this.load(signal, false), on: ['mcp_approval_changed'], fallbackMs: 10_000, safetyMs: EVENT_COMPLETE_SAFETY_MS });
     }
     return () => {
       if (--this.users > 0) return;
@@ -41,8 +36,20 @@ class McpAsks {
     };
   }
 
-  private async load(signal: AbortSignal): Promise<void> {
-    this.all = (await api.get<McpApproval[]>('/mcp/approvals?status=pending', signal)) ?? [];
+  private async load(signal: AbortSignal, force = false): Promise<void> {
+    this.all =
+      (mcpCpApi.cpPendingApprovals
+        ? await mcpCpApi.cpPendingApprovals({ signal, force })
+        : await api.get<McpApproval[]>('/mcp/approvals?status=pending', signal)) ?? [];
+    if (this.all.length > 0 && !this.autoApproveLoaded && auth.can('mcp', 'admin')) {
+      this.autoApproveLoaded = true;
+      void api.get<McpAutoApproveList>('/mcp/auto-approve').then(
+        (l) => (this.irreversible = new Set(l.categories.flatMap((c) => c.tools.filter((t) => t.irreversible).map((t) => t.name.replace(/^otto\./, ''))))),
+        () => {
+          this.autoApproveLoaded = false;
+        },
+      );
+    }
     for (const a of this.all) if (a.server_id) void resourceAccess.load('mcp_server', a.server_id, a.tool ?? undefined);
   }
 

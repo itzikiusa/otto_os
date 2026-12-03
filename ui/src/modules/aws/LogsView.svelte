@@ -179,6 +179,9 @@
   let eventsLoading = $state(false);
   let eventsError = $state('');
   let tail = $state(false);
+  let tailError = $state('');
+  let tailFails = 0;
+  let pinnedToBottom = $state(true);
   let detail = $state<AwsLogEvent | null>(null);
   let eventsAbort: AbortController | null = null;
   const seen = new Set<string>();
@@ -265,23 +268,45 @@
   // instead of letting an old-filter tick append after `loadEvents` reset.
   let tailPoller: Poller | null = null;
   $effect(() => {
-    if (!tail || !selected || tab !== 'events') return;
+    if (!tail || !selected || tab !== 'events') {
+      untrack(() => {
+        tailError = '';
+        tailFails = 0;
+      });
+      return;
+    }
     const g = selected;
     const st = stream;
     const pat = appliedPattern;
     const rg = region;
     const cadence = adaptiveCadence({ min: TAIL_MIN_MS, max: TAIL_MAX_MS });
+    untrack(() => {
+      tailError = '';
+      tailFails = 0;
+    });
     tailPoller = pollWhileVisible(
       async (signal) => {
         const newest = events.length ? events[events.length - 1].timestamp : Date.now() - 60_000;
-        const r = await awsApi.logEvents(
-          account.id,
-          { group: g, streams: st ? [st] : undefined, pattern: pat, start: newest, max: 500, region: rg },
-          signal,
-        );
-        if (signal.aborted) return;
-        if (selected === g && stream === st && appliedPattern === pat && region === rg) {
-          cadence.record(pushEvents(r.events) > 0);
+        try {
+          const r = await awsApi.logEvents(
+            account.id,
+            { group: g, streams: st ? [st] : undefined, pattern: pat, start: newest, max: 500, region: rg },
+            signal,
+          );
+          if (signal.aborted) return;
+          if (selected === g && stream === st && appliedPattern === pat && region === rg) {
+            tailFails = 0;
+            tailError = '';
+            cadence.record(pushEvents(r.events) > 0);
+          }
+        } catch (e) {
+          if (signal.aborted) return;
+          if (selected === g && stream === st && appliedPattern === pat && region === rg) {
+            tailFails++;
+            cadence.record(false);
+            // Codex UX #106: surface persistent live-tail failures inline over retained events.
+            if (tailFails >= 2 || isLoginRequired(e)) tailError = awsLoadText(e);
+          }
         }
       },
       {
@@ -297,17 +322,26 @@
     };
   });
 
-  // Windowed table + stick-to-bottom while tailing.
+  // Windowed table + stick-to-bottom while tailing (paused when the user scrolls up).
   const tw = new TableWindow();
   const win = $derived(tw.range(events.length));
   let listEl = $state<HTMLDivElement | null>(null);
+  function onEventsScroll(e: Event): void {
+    tw.onscroll(e);
+    const el = e.currentTarget as HTMLElement;
+    pinnedToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+  }
+  function jumpToBottom(): void {
+    pinnedToBottom = true;
+    if (listEl) listEl.scrollTop = listEl.scrollHeight;
+  }
   $effect(() => {
     void win;
     tw.measure(listEl);
   });
   $effect(() => {
     void events.length;
-    if (tail && listEl) {
+    if (tail && pinnedToBottom && listEl) {
       const el = listEl;
       queueMicrotask(() => (el.scrollTop = el.scrollHeight));
     }
@@ -366,6 +400,8 @@
   let iRunning = $state(false);
   let iResult = $state<AwsLogsInsightsResults | null>(null);
   let iError = $state('');
+  let iPollFails = $state(0);
+  const MAX_INSIGHTS_POLL_FAILS = 5;
   let ranQuery = $state('');
   let iPoll: ReturnType<typeof setTimeout> | null = null;
   /** Region the running Insights query was started in — polls and Stop must
@@ -397,6 +433,8 @@
     try {
       const r = await awsApi.logsInsightsResults(account.id, id, iRegion);
       if (disposed || qid !== id) return;
+      if (typeof iPollFails !== 'undefined') iPollFails = 0;
+      iError = '';
       iResult = r;
       if (r.done) {
         iRunning = false;
@@ -405,8 +443,17 @@
       }
     } catch (e) {
       if (disposed || qid !== id) return;
+      // Codex UX #105: keep qid + iRunning + Stop active on poll failures so
+      // the user can still cancel or re-check a still-billing Insights query.
+      const fails = typeof iPollFails !== 'undefined' ? ++iPollFails : 1;
+      const limit = typeof MAX_INSIGHTS_POLL_FAILS !== 'undefined' ? MAX_INSIGHTS_POLL_FAILS : 5;
       iError = awsLoadText(e);
-      iRunning = false;
+      if (fails < limit) {
+        iPoll = setTimeout(
+          () => void pollResults(id),
+          Math.min(30_000, 2_000 * 2 ** (fails - 1)),
+        );
+      }
       return;
     }
     if (disposed) return;
@@ -415,12 +462,21 @@
     iPoll = setTimeout(() => void pollResults(id), statusPollMs(iPollN++, document.visibilityState === 'hidden'));
   }
 
+  function resumeInsightsPoll(): void {
+    if (!qid) return;
+    iPollFails = 0;
+    iError = '';
+    iRunning = true;
+    void pollResults(qid);
+  }
+
   async function runInsights(): Promise<void> {
     if (!insightGroups.length || !query.trim()) return;
     const seq = ++insightsSeq;
     const acctId = account.id;
     stopPolling();
     iError = '';
+    iPollFails = 0;
     iResult = null;
     iRunning = true;
     ranQuery = query;
@@ -618,10 +674,20 @@
           <button class="btn small" class:primary={tail} aria-pressed={tail} onclick={() => (tail = !tail)} title="Poll for new events every 2 s (backing off to 10 s while nothing arrives) while this window is visible">
             <Icon name={tail ? 'pause' : 'play'} size={12} /> {tail ? 'Tailing' : 'Live tail'}
           </button>
+          {#if !pinnedToBottom && events.length > 0}
+            <button type="button" class="btn small" onclick={jumpToBottom} title="Scroll to the newest events">Jump to bottom</button>
+          {/if}
           <button class="icon-btn" onclick={exportEvents} disabled={!events.length} aria-label="Export events as CSV" title="Export events as CSV"><Icon name="download" size={13} /></button>
         </div>
+        {#if tailError && events.length}
+          <div class="tail-stale">
+            <LoadState variant="compact" what="live tail" error={awsErrorText(tailError)} empty={false} onretry={() => { tailError = ''; tailFails = 0; tailPoller?.now(); }}>
+              {#snippet errorActions()}{#if isLoginRequired(new Error(tailError)) && onsignin}<button class="btn primary small" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}
+            </LoadState>
+          </div>
+        {/if}
         <div class="ev-body">
-          <div class="tbl-wrap" class:windowed={tw.active(events.length)} bind:this={listEl} bind:clientHeight={tw.viewH} onscroll={tw.onscroll}>
+          <div class="tbl-wrap" class:windowed={tw.active(events.length)} bind:this={listEl} bind:clientHeight={tw.viewH} onscroll={onEventsScroll}>
             {#if eventsLoading && !events.length}
               <div class="pad"><Skeleton rows={8} label="events" /></div>
             {:else if eventsError && !events.length}
@@ -697,6 +763,9 @@
           {/if}
           <button class="btn small" onclick={() => void saveQuery()} disabled={!query.trim()}>Save</button>
           {#if iRunning}
+            {#if iPollFails >= MAX_INSIGHTS_POLL_FAILS && qid}
+              <button type="button" class="btn small" onclick={resumeInsightsPoll}>Check again</button>
+            {/if}
             <button class="btn small" onclick={() => void stopInsights()} title="Stop the Insights query"><Icon name="stop" size={12} /> Stop</button>
           {:else}
             <button class="btn small primary" onclick={() => void runInsights()} disabled={!insightGroups.length || !query.trim()} title={!insightGroups.length ? 'Tick at least one log group' : 'Run the query (billed per GB scanned)'}><Icon name="play" size={12} /> Run</button>
@@ -718,8 +787,10 @@
           </div>
         {/if}
         <div class="ins-res">
-          {#if iError && !iResult}
-            <LoadState what="the Insights results" error={awsErrorText(iError)} empty onretry={() => void runInsights()}>{#snippet errorActions()}{#if iLogin && onsignin}<button class="btn primary" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
+          {#if iError && !iResult && !iRunning}
+            <LoadState what="the Insights results" error={awsErrorText(iError)} empty onretry={() => (qid ? resumeInsightsPoll() : void runInsights())}>{#snippet errorActions()}{#if iLogin && onsignin}<button class="btn primary" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
+          {:else if iError && !iResult && iRunning}
+            <LoadState variant="compact" what="Insights status" error={awsErrorText(iError)} empty={false} onretry={resumeInsightsPoll}>{#snippet errorActions()}<button class="btn small" onclick={() => void stopInsights()}><Icon name="stop" size={12} /> Stop</button>{#if iLogin && onsignin}<button class="btn primary small" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
           {:else if !iResult && !iRunning}
             <EmptyState icon="search" title="Run a Logs Insights query" body="Results over the selected groups and time range appear here. Insights bills per GB scanned." />
           {:else}
@@ -742,6 +813,10 @@
 <style>
   .pad {
     padding: 12px;
+  }
+  .tail-stale {
+    padding: 4px 10px;
+    border-bottom: 1px solid var(--border);
   }
   .sel {
     display: inline-flex;
@@ -767,251 +842,47 @@
     padding: 0 4px;
     max-inline-size: 220px;
   }
-  .seg {
-    display: inline-flex;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    overflow: hidden;
-  }
-  .seg button {
-    border: 0;
-    background: transparent;
-    color: var(--text-dim);
-    font: inherit;
-    font-size: var(--fs-s);
-    padding: 2px 8px;
-    cursor: pointer;
-  }
-  .seg button + button {
-    border-inline-start: 1px solid var(--border);
-  }
-  .seg button.on {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-  .more {
-    margin: 6px 8px 10px;
-  }
-  .no-match {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 6px;
-    padding: 8px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .sel-count {
-    font-size: var(--fs-s);
-    font-weight: 600;
-  }
-  .sel-grow {
-    flex: 1;
-  }
-  .main {
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-  }
-  .bar {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 8px 12px;
-    border-bottom: 1px solid var(--border);
-  }
-  .gtitle {
-    font-size: var(--fs-s);
-    font-weight: 600;
-    max-inline-size: 280px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .pat {
-    display: inline-flex;
-    gap: 4px;
-    flex: 1;
-    min-inline-size: 180px;
-  }
-  .pat input {
-    flex: 1;
-    max-inline-size: none;
-  }
-  .ev-body {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-  }
-  .tbl-wrap {
-    flex: 1;
-    min-height: 0;
-    overflow: auto;
-  }
-  .tbl {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--fs-s);
-    table-layout: fixed;
-  }
-  .tbl th {
-    position: sticky;
-    top: 0;
-    z-index: 1;
-    background: var(--surface);
-    text-align: start;
-    font-weight: 600;
-    font-size: var(--fs-xs);
-    text-transform: uppercase;
-    letter-spacing: .06em;
-    color: var(--text-dim);
-    padding: 4px 10px;
-    border-bottom: 1px solid var(--border);
-  }
-  .tbl th.ts {
-    inline-size: 190px;
-  }
-  .tbl th.hide-sm {
-    inline-size: 200px;
-  }
-  .tbl td {
-    padding: 4px 10px;
-    border-bottom: 1px solid var(--border);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .tw-spacer td {
-    padding: 0;
-    border: 0;
-  }
-  .trow {
-    cursor: pointer;
-  }
-  .trow:hover {
-    background: var(--hover);
-  }
-  .trow:focus-visible {
-    background: var(--hover);
-    outline: none;
-    box-shadow: inset 0 0 0 2px var(--accent-text);
-  }
-  .trow.sel {
-    background: var(--accent-soft);
-  }
-  .dim {
-    color: var(--text-dim);
-  }
-  .more-row {
-    display: flex;
-    justify-content: center;
-    padding: 8px;
-  }
-  .note {
-    margin: 6px 12px;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .detail {
-    border-top: 1px solid var(--border);
-    max-block-size: 40%;
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-    background: var(--surface);
-  }
-  .d-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 12px;
-    font-size: var(--fs-s);
-  }
-  .d-stream {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-inline-size: 0;
-  }
-  .d-body {
-    margin: 0;
-    padding: 8px 12px 12px;
-    overflow: auto;
-    font-size: var(--fs-s);
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-  .spacer {
-    flex: 1;
-  }
-  .ins {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-  }
-  .q {
-    margin: 8px 12px 0;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--bg);
-    color: var(--text);
-    font-size: var(--fs-s);
-    padding: 6px 8px;
-    resize: vertical;
-    min-block-size: 70px;
-  }
-  .saved {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    padding: 6px 12px 0;
-  }
-  .sq-chip {
-    display: inline-flex;
-    align-items: center;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: var(--surface-2);
-    overflow: hidden;
-  }
-  .sq-chip button {
-    border: 0;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .chip-l {
-    padding-block: 2px; padding-inline: 8px 4px;
-  }
-  .chip-x {
-    padding-block: 2px; padding-inline: 2px 6px;
-    color: var(--text-dim);
-  }
-  .ins-res {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    padding-block-start: 8px;
-  }
-  .stats {
-    margin: 0 12px 6px;
-    font-size: var(--fs-s);
-  }
-  @media (max-width: 640px) {
-    .hide-sm {
-      display: none;
-    }
-  }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-m); overflow: hidden; }
+  .seg button { border: 0; background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-s); padding: 2px 8px; cursor: pointer; }
+  .seg button + button { border-inline-start: 1px solid var(--border); }
+  .seg button.on { background: var(--accent-soft); color: var(--accent-text); }
+  .more { margin: 6px 8px 10px; }
+  .no-match { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 8px; font-size: var(--fs-s); color: var(--text-dim); }
+  .sel-count { font-size: var(--fs-s); font-weight: 600; }
+  .sel-grow { flex: 1; }
+  .main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+  .gtitle { font-size: var(--fs-s); font-weight: 600; max-inline-size: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pat { display: inline-flex; gap: 4px; flex: 1; min-inline-size: 180px; }
+  .pat input { flex: 1; max-inline-size: none; }
+  .ev-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .tbl-wrap { flex: 1; min-height: 0; overflow: auto; }
+  .tbl { width: 100%; border-collapse: collapse; font-size: var(--fs-s); table-layout: fixed; }
+  .tbl th { position: sticky; top: 0; z-index: 1; background: var(--surface); text-align: start; font-weight: 600; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .06em; color: var(--text-dim); padding: 4px 10px; border-bottom: 1px solid var(--border); }
+  .tbl th.ts { inline-size: 190px; }
+  .tbl th.hide-sm { inline-size: 200px; }
+  .tbl td { padding: 4px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tw-spacer td { padding: 0; border: 0; }
+  .trow { cursor: pointer; }
+  .trow:hover { background: var(--hover); }
+  .trow:focus-visible { background: var(--hover); outline: none; box-shadow: inset 0 0 0 2px var(--accent-text); }
+  .trow.sel { background: var(--accent-soft); }
+  .dim { color: var(--text-dim); }
+  .more-row { display: flex; justify-content: center; padding: 8px; }
+  .note { margin: 6px 12px; font-size: var(--fs-xs); color: var(--text-dim); }
+  .detail { border-top: 1px solid var(--border); max-block-size: 40%; display: flex; flex-direction: column; min-height: 0; background: var(--surface); }
+  .d-head { display: flex; align-items: center; gap: 8px; padding: 6px 12px; font-size: var(--fs-s); }
+  .d-stream { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-inline-size: 0; }
+  .d-body { margin: 0; padding: 8px 12px 12px; overflow: auto; font-size: var(--fs-s); white-space: pre-wrap; word-break: break-word; }
+  .spacer { flex: 1; }
+  .ins { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .q { margin: 8px 12px 0; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--bg); color: var(--text); font-size: var(--fs-s); padding: 6px 8px; resize: vertical; min-block-size: 70px; }
+  .saved { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px 0; }
+  .sq-chip { display: inline-flex; align-items: center; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); overflow: hidden; }
+  .sq-chip button { border: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-xs); cursor: pointer; }
+  .chip-l { padding-block: 2px; padding-inline: 8px 4px; }
+  .chip-x { padding-block: 2px; padding-inline: 2px 6px; color: var(--text-dim); }
+  .ins-res { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding-block-start: 8px; }
+  .stats { margin: 0 12px 6px; font-size: var(--fs-s); }
+  @media (max-width: 640px) { .hide-sm { display: none; } }
 </style>

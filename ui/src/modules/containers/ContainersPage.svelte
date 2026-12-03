@@ -16,9 +16,6 @@
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ContainersList from './ContainersList.svelte';
   import ContainerDetail from './ContainerDetail.svelte';
-  import ImagesTab from './ImagesTab.svelte';
-  import VolumesTab from './VolumesTab.svelte';
-  import NetworksTab from './NetworksTab.svelte';
   import { ContainersController } from './containersStore.svelte';
   import { onTabKey } from '../../lib/tabKeys';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -31,8 +28,12 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import type { RunContainerResp } from '../../lib/api/types/containers';
 
-  // Loaded on first open: the dialog carries the image-hints table.
+  // Loaded on first open / tab selection so `page:containers` ships only the
+  // default Containers view in its initial bundle (A03).
   const RunContainerModal = lazyComponent(() => import('./RunContainerModal.svelte'));
+  const ImagesTab = lazyComponent(() => import('./ImagesTab.svelte'));
+  const VolumesTab = lazyComponent(() => import('./VolumesTab.svelte'));
+  const NetworksTab = lazyComponent(() => import('./NetworksTab.svelte'));
 
   const ctrl = new ContainersController();
 
@@ -66,7 +67,7 @@
     closeRunModal();
     ctrl.setActiveTab('containers');
     ctrl.selectContainer(resp.id, viewport.navDrawer);
-    void Promise.all([ctrl.loadStatusAndContexts(), ctrl.loadContainers()]);
+    void Promise.all([ctrl.refreshStatusOnly(), ctrl.loadContainers()]);
   }
 
   function moreItems(): MenuItem[] {
@@ -398,6 +399,7 @@
                 busyIds={ctrl.busyIds}
                 busyStacks={ctrl.busyStacks}
                 onselect={(id) => ctrl.selectContainer(id, viewport.navDrawer)}
+                onopentab={(id, dt) => ctrl.selectContainer(id, viewport.navDrawer, dt)}
                 onaction={(c, act) => void ctrl.handleContainerAction(c, act)}
                 onstackaction={(proj, act) => void ctrl.handleStackAction(proj, act)}
                 onopenrun={() => openRunModal()}
@@ -406,15 +408,17 @@
             {/snippet}
 
             {#if selectedContainer}
-              <ContainerDetail
-                container={selectedContainer}
-                tab={ctrl.detailTab}
-                busy={ctrl.busyIds.has(selectedContainer.id)}
-                dockerCliAvailable={ctrl.status.docker_cli_available}
-                refreshTick={ctrl.detailRefreshTick}
-                ontabchange={(t) => ctrl.setDetailTab(t)}
-                onaction={(c, act) => void ctrl.handleContainerAction(c, act)}
-              />
+              {#key ctrl.activeContextKey}
+                <ContainerDetail
+                  container={selectedContainer}
+                  tab={ctrl.detailTab}
+                  busy={ctrl.busyIds.has(selectedContainer.id)}
+                  dockerCliAvailable={ctrl.status.docker_cli_available}
+                  refreshTick={ctrl.detailRefreshTick}
+                  ontabchange={(t) => ctrl.setDetailTab(t)}
+                  onaction={(c, act) => void ctrl.handleContainerAction(c, act)}
+                />
+              {/key}
             {/if}
           </ListDetail>
         </LoadState>
@@ -422,28 +426,49 @@
     {:else}
       <PageBody width="full">
         {#if ctrl.activeTab === 'images'}
-          <ImagesTab
-            images={ctrl.images}
-            loading={ctrl.imagesLoading}
-            error={ctrl.imagesError}
-            pulling={ctrl.pulling}
-            onrefresh={() => void ctrl.loadImages()}
-            onpull={() => void ctrl.pullImagePrompt()}
-            onrunimage={(ref) => openRunModal(ref)}
+          <LazyMount
+            lazy={ImagesTab}
+            what="images"
+            variant="panel"
+            props={{
+              images: ctrl.images,
+              loading: ctrl.imagesLoading,
+              error: ctrl.imagesError,
+              pulling: ctrl.pulling,
+              contextKey: ctrl.activeContextKey,
+              contextLabel: ctrl.activeContextLabel,
+              onrefresh: () => void ctrl.loadImages(),
+              onpull: () => void ctrl.pullImagePrompt(),
+              onrunimage: (ref: string) => openRunModal(ref),
+            }}
           />
         {:else if ctrl.activeTab === 'volumes'}
-          <VolumesTab
-            volumes={ctrl.volumes}
-            loading={ctrl.volumesLoading}
-            error={ctrl.volumesError}
-            onrefresh={() => void ctrl.loadVolumes()}
+          <LazyMount
+            lazy={VolumesTab}
+            what="volumes"
+            variant="panel"
+            props={{
+              volumes: ctrl.volumes,
+              loading: ctrl.volumesLoading,
+              error: ctrl.volumesError,
+              contextKey: ctrl.activeContextKey,
+              contextLabel: ctrl.activeContextLabel,
+              onrefresh: () => void ctrl.loadVolumes(),
+            }}
           />
         {:else if ctrl.activeTab === 'networks'}
-          <NetworksTab
-            networks={ctrl.networks}
-            loading={ctrl.networksLoading}
-            error={ctrl.networksError}
-            onrefresh={() => void ctrl.loadNetworks()}
+          <LazyMount
+            lazy={NetworksTab}
+            what="networks"
+            variant="panel"
+            props={{
+              networks: ctrl.networks,
+              loading: ctrl.networksLoading,
+              error: ctrl.networksError,
+              contextKey: ctrl.activeContextKey,
+              contextLabel: ctrl.activeContextLabel,
+              onrefresh: () => void ctrl.loadNetworks(),
+            }}
           />
         {/if}
       </PageBody>

@@ -1,7 +1,13 @@
 <script lang="ts" module>
+  import type { ApiAuth as ModuleApiAuth, ApiBodyMode as ModuleApiBodyMode } from '../../lib/api/types';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+  const LazyApiDocsTab = lazyComponent(() => import('./ApiDocsTab.svelte'));
   interface GrpcMethod { name: string; full: string; input_type: string; output_type: string; input_schema: string; client_streaming: boolean; server_streaming: boolean; }
   interface GrpcService { name: string; methods: GrpcMethod[]; }
   const grpcServicesCache = new Map<string, GrpcService[]>();
+  const lastGrpcTemplateByTab = new Map<string, string>();
+  const wsSavedBody = new Map<string, { method: string; body_mode: ModuleApiBodyMode; body: string }>();
+  const authBackupByTab = new Map<string, Partial<Record<ModuleApiAuth['type'], ModuleApiAuth>>>();
   let grpcCacheWorkspace: string | null = null;
 </script>
 
@@ -22,6 +28,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
   import SaveRequestDialog from './SaveRequestDialog.svelte';
   import ImportDialog from './ImportDialog.svelte';
   import VarChipsBar from './VarChipsBar.svelte';
@@ -38,8 +45,7 @@
   import { confirmProd } from '../../lib/confirmProd';
   import { isMutatingApiCall, isProdApiEnv } from './prodGuard';
   import { generateCode, CODE_LANGS, type CodeLang } from '../../lib/api/codegen';
-  import { collectionPaths, fullRequestUrl, requestVarNames, resolveVar, splitVars, varNames } from '../../lib/api/apiVars';
-  import { renderMarkdownGfm } from '../../lib/md';
+  import { collectionPaths, fullRequestUrl, requestVarNames, resolveVarForSend, splitVars, varNames } from '../../lib/api/apiVars';
   import type { ApiAuth, ApiBodyMode, ApiKeyVal, ApiSecretable, GrpcReflectReq } from '../../lib/api/types';
   import { isSecretRef } from '../../lib/api/types';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -109,7 +115,7 @@
     applyBody(rt === 'JSON' ? 'json' : 'raw', rt);
   }
 
-  // ── Beautify (raw body pretty-printer) ─────────────────────────────────────
+  // ── Beautify / Minify + live JSON validation (U9) ──────────────────────────
   function beautify(): void {
     const body = draft.body;
     if (!body.trim()) return;
@@ -120,12 +126,35 @@
       else { toasts.info('Nothing to format', 'Formatting works for JSON, XML and HTML bodies.'); return; }
       setField('body', out);
     } catch {
-      toasts.error('Couldn’t format the body', rawType === 'JSON' ? 'The body isn’t valid JSON.' : 'The body couldn’t be parsed.');
+      toasts.error('Couldn’t format the body', rawType === 'JSON' || draft.kind === 'grpc' ? 'The body isn’t valid JSON.' : 'The body couldn’t be parsed.');
     }
   }
+  function minifyJson(): void {
+    const body = draft.body;
+    if (!body.trim()) return;
+    try {
+      setField('body', JSON.stringify(JSON.parse(body)));
+    } catch {
+      toasts.error('Couldn’t minify JSON', 'The body isn’t valid JSON.');
+    }
+  }
+  const JSON_LINT_MAX = 256 * 1024;
+  const jsonSyntaxError = $derived.by((): string => {
+    const isJsonBody = draft.kind === 'grpc' || draft.body_mode === 'json';
+    if (!isJsonBody) return '';
+    const b = draft.body;
+    if (!b.trim() || b.length > JSON_LINT_MAX || b.includes('{{')) return '';
+    try {
+      JSON.parse(b);
+      return '';
+    } catch (e) {
+      return e instanceof Error ? e.message : 'Invalid JSON';
+    }
+  });
 
   // ── Bidirectional URL <-> Params + {{variables}} ───────────────────────────
   let editingUrl = $state<string | null>(null);
+  let urlHighlightEl = $state<HTMLDivElement | null>(null);
   let lastUrlTabId: string | undefined = undefined;
   let lastUrlReqId: string | null = null;
   $effect(() => {
@@ -148,8 +177,16 @@
   function onUrlBlur(): void {
     editingUrl = null;
   }
+  function syncUrlScroll(e: Event): void {
+    if (urlHighlightEl) urlHighlightEl.scrollLeft = (e.currentTarget as HTMLInputElement).scrollLeft;
+  }
 
   const envForVars = $derived(apiClient.activeEnv);
+  // History replay destination environment mismatch warning (UX #82).
+  const recordedEnvId = $derived(apiClient.recordedHistoryEnv(draft.tabId));
+  const recordedEnv = $derived(recordedEnvId ? (apiClient.environments.find((e) => e.id === recordedEnvId) ?? null) : null);
+  const envMismatch = $derived(!!recordedEnvId && recordedEnvId !== (envForVars?.id ?? null));
+
   // The body's `{{vars}}` are scanned per keystroke only while it is small;
   // above 64 KB the scan (a regex over the whole body) runs 300 ms after the
   // last edit. URL / query / headers / auth stay live.
@@ -163,8 +200,12 @@
   });
   const bodyVars = $derived(draft.body.length <= BODY_VAR_SCAN_SYNC_MAX ? varNames(draft.body) : deferredBodyVars);
   const usedVars = $derived(
-    requestVarNames(draft, bodyVars).map((n) => resolveVar(n, apiClient.runtimeVars, envForVars)),
+    requestVarNames(draft, bodyVars).map((n) => resolveVarForSend(n, apiClient.runtimeVars, envForVars)),
   );
+  const usedVarsMap = $derived(new Map(usedVars.map((v) => [v.name, v])));
+  // One shared header-value <datalist> driven by the focused header row key.
+  let focusedHeaderKey = $state('');
+  const activeHeaderValues = $derived(headerValues(focusedHeaderKey));
   // Params tab: the URL as sent — enabled rows appended and encoded, known
   // variables filled in (secrets / built-ins / missing ones stay {{name}}).
   const sentUrl = $derived(fullRequestUrl(draft.url, draft.query, apiClient.runtimeVars, envForVars, draft.auth));
@@ -189,19 +230,20 @@
 
   // ── form-body rows ─────────────────────────────────────────────────────────
   type FieldType = 'text' | 'file';
-  interface FormRow { key: string; value: string; type: FieldType; filename?: string; missing_content?: boolean; size?: number; }
+  interface FormRow { id: number; key: string; value: string; type: FieldType; filename?: string; missing_content?: boolean; size?: number; }
+  let nextFormRowId = 1;
   function parseForm(s: string, mode: ApiBodyMode): FormRow[] {
     if (mode === 'multipart' && s.trim().startsWith('[')) {
       try {
         const arr = JSON.parse(s) as Partial<FormRow>[];
-        return arr.map((r) => ({ key: r.key ?? '', value: r.value ?? '', type: r.type === 'file' ? 'file' : 'text', filename: r.filename, missing_content: r.missing_content || (r.size !== undefined && !r.value) }));
+        return arr.map((r) => ({ id: nextFormRowId++, key: r.key ?? '', value: r.value ?? '', type: r.type === 'file' ? 'file' : 'text', filename: r.filename, missing_content: r.missing_content || (r.size !== undefined && !r.value) }));
       } catch { /* fall through to urlencoded parsing */ }
     }
     if (!s) return [];
     return s.split('&').map((pair) => {
       const eq = pair.indexOf('=');
-      if (eq < 0) return { key: decode(pair), value: '', type: 'text' as FieldType };
-      return { key: decode(pair.slice(0, eq)), value: decode(pair.slice(eq + 1)), type: 'text' as FieldType };
+      if (eq < 0) return { id: nextFormRowId++, key: decode(pair), value: '', type: 'text' as FieldType };
+      return { id: nextFormRowId++, key: decode(pair.slice(0, eq)), value: decode(pair.slice(eq + 1)), type: 'text' as FieldType };
     });
   }
   function encodeForm(rows: FormRow[], mode: ApiBodyMode): string {
@@ -218,13 +260,20 @@
   }
   let formRows = $state<FormRow[]>([]);
   let lastFormEncoded = $state('');
-  // Re-seed when the body changes EXTERNALLY (import curl / load a saved
-  // request) — but NOT from our own encodeForm writes (tracked by lastFormEncoded).
+  let lastFormScope = '';
+  // Re-seed when the tab, body_mode, or body changes EXTERNALLY (import curl /
+  // load a saved request / switch tabs) — keying by tabId + body_mode ensures
+  // transient rows never bleed across tabs or form↔multipart modes (UX #68).
   $effect(() => {
     const body = draft.body;
-    if ((draft.body_mode === 'form' || draft.body_mode === 'multipart') && body !== lastFormEncoded) {
-      formRows = parseForm(body, draft.body_mode);
+    const mode = draft.body_mode;
+    const scope = `${draft.tabId ?? ''}|${mode}`;
+    if ((mode === 'form' || mode === 'multipart') && (scope !== lastFormScope || body !== lastFormEncoded)) {
+      formRows = parseForm(body, mode);
       lastFormEncoded = body;
+      lastFormScope = scope;
+    } else if (mode !== 'form' && mode !== 'multipart') {
+      lastFormScope = scope;
     }
   });
   function syncFormBody(): void {
@@ -233,7 +282,7 @@
     apiClient.draft = { ...apiClient.draft, body: enc };
   }
   function addFormRow(): void {
-    formRows = [...formRows, { key: '', value: '', type: 'text' }];
+    formRows = [...formRows, { id: nextFormRowId++, key: '', value: '', type: 'text' }];
     syncFormBody();
   }
   function updateFormRow(i: number, patch: Partial<FormRow>): void {
@@ -247,16 +296,24 @@
   const multipartActive = $derived(draft.body_mode === 'multipart');
   async function pickFile(i: number, input: HTMLInputElement): Promise<void> {
     const file = input.files?.[0];
+    input.value = '';
     if (!file) return;
-    const owner = apiClient.draft;
+    // Scope completion to (workspace, tabId, rowId) rather than full draft object
+    // identity so editing an unrelated header/URL while reading never drops the file (UX #66).
+    const tabId = apiClient.draft.tabId;
     const wid = ws.currentId;
-    const row = formRows[i];
-    const current = () => ws.currentId === wid && apiClient.draft === owner && formRows[i] === row;
+    const rowId = formRows[i]?.id;
+    if (rowId === undefined) return;
+    const findRowIndex = (): number => {
+      if (ws.currentId !== wid || apiClient.draft.tabId !== tabId || apiClient.draft.body_mode !== 'multipart') return -1;
+      return formRows.findIndex((r) => r.id === rowId && r.type === 'file');
+    };
     try {
       const value = await fileToBase64(file);
-      if (current()) updateFormRow(i, { value, filename: file.name, missing_content: false, size: undefined });
+      const idx = findRowIndex();
+      if (idx >= 0) updateFormRow(idx, { value, filename: file.name, missing_content: false, size: undefined });
     } catch {
-      if (current()) toasts.error('Couldn’t read the file', file.name);
+      if (findRowIndex() >= 0) toasts.error('Couldn’t read the file', file.name);
     }
   }
   function setRowType(i: number, type: FieldType): void {
@@ -267,13 +324,6 @@
   function setField<K extends keyof ApiDraft>(k: K, v: ApiDraft[K]): void {
     apiClient.draft = { ...draft, [k]: v };
   }
-  // Request docs arrive from Postman imports, git-pulled collections and agent
-  // upserts — untrusted markdown. lib/md's GFM renderer runs the allowlist
-  // sanitizer before the `{@html}` sink (and never throws).
-  // Narrow to `docsText` and gate on the active Docs tab so editing URL/headers/body
-  // never re-parses request markdown off-screen.
-  const docsText = $derived(draft.docs ?? '');
-  const docsHtml = $derived(tab === 'docs' && docsText.trim() ? renderMarkdownGfm(docsText, { breaks: true }) : '');
   const settings = $derived(draft.settings ?? defaultSettings());
   const settingsChanged = $derived(settings.timeout_ms != null || !settings.follow_redirects || !settings.verify_ssl || !!draft.ssh_connection_id);
   function setSetting<K extends keyof ApiSettings>(k: K, v: ApiSettings[K]): void {
@@ -290,7 +340,23 @@
     { id: 'oauth2', label: 'OAuth 2.0', help: 'Gets an access token from a token endpoint (or your browser) and sends it as a bearer token.' },
   ];
   const AUTH_SHORT: Record<string, string> = { none: '', bearer: 'Bearer', basic: 'Basic', api_key: 'API key', oauth2: 'OAuth' };
+  let showBearerToken = $state(false);
+  let showApiKeyValue = $state(false);
+  $effect(() => {
+    void draft.tabId;
+    untrack(() => { showBearerToken = false; showApiKeyValue = false; });
+  });
   function setAuthType(type: ApiAuth['type']): void {
+    const tabKey = draft.tabId ?? 'default';
+    // Preserve typed auth fields per auth type when toggling away and back (U11).
+    let bag = authBackupByTab.get(tabKey);
+    if (!bag) { bag = {}; authBackupByTab.set(tabKey, bag); }
+    bag[draft.auth.type] = { ...draft.auth };
+    const restored = bag[type];
+    if (restored) {
+      apiClient.draft = { ...draft, auth: { ...restored } };
+      return;
+    }
     let auth: ApiAuth;
     switch (type) {
       case 'bearer': auth = { type, token: '' }; break;
@@ -315,7 +381,11 @@
   let oauthAbort: AbortController | null = null;
   /** Inline field error under Token URL (never a toast for a field error). */
   let tokenUrlError = $state('');
-  const cancelOAuthToken = (): void => { oauthAbort?.abort(); oauthAbort = null; };
+  const cancelOAuthToken = (): void => {
+    oauthAbort?.abort();
+    oauthAbort = null;
+    fetchingToken = false;
+  };
   // Cancel any in-flight OAuth poll on unmount, workspace switch, or tab switch.
   $effect(() => { void ws.currentId; void draft.tabId; return cancelOAuthToken; });
 
@@ -358,7 +428,22 @@
   const isStreaming = $derived(draft.kind === 'sse' || draft.kind === 'websocket');
   function setKind(k: ApiRequestKind): void {
     if (apiStream.active) apiStream.disconnect(draft.tabId);
-    apiClient.draft = { ...draft, kind: k, ...(k === 'websocket' ? { method: 'GET', body_mode: 'none', body: '' } : {}) };
+    const tabKey = draft.tabId;
+    if (k === 'websocket' && draft.kind !== 'websocket') {
+      // Preserve HTTP body & method across HTTP↔WebSocket round-trip (UX #67).
+      if (tabKey) wsSavedBody.set(tabKey, { method: draft.method, body_mode: draft.body_mode, body: draft.body });
+      apiClient.draft = { ...draft, kind: k, method: 'GET', body_mode: 'none', body: '' };
+      return;
+    }
+    if (draft.kind === 'websocket' && k !== 'websocket' && tabKey) {
+      const restored = wsSavedBody.get(tabKey);
+      if (restored) {
+        wsSavedBody.delete(tabKey);
+        apiClient.draft = { ...draft, kind: k, ...restored };
+        return;
+      }
+    }
+    apiClient.draft = { ...draft, kind: k };
   }
 
   // ── editor tabs ────────────────────────────────────────────────────────────
@@ -385,20 +470,39 @@
   $effect(() => {
     if (!tabs.some((t) => t.id === tab)) tab = tabs[0].id;
   });
+  // Hydrate SSH connections lazily when Settings is opened (perf A13).
+  $effect(() => {
+    const wid = ws.currentId;
+    if (wid && tab === 'settings') untrack(() => void apiClient.loadSshConnections());
+  });
 
   // ── gRPC state (cached per tabId so switching tabs keeps reflected methods) ─
   let grpcCacheTick = $state(0);
   const grpcServices = $derived((void grpcCacheTick, draft.tabId ? (grpcServicesCache.get(draft.tabId) ?? []) : []));
+  const activeGrpcMethod = $derived(
+    draft.kind === 'grpc' && draft.grpc_method
+      ? (grpcServices.flatMap((s) => s.methods).find((m) => m.full === draft.grpc_method) ?? null)
+      : null,
+  );
   let grpcParsing = $state(false);
+  let protoInput = $state<HTMLInputElement | null>(null);
   function setGrpcServices(tabId: string | undefined, services: GrpcService[]): void {
     if (!tabId) return;
     if (services.length > 0) grpcServicesCache.set(tabId, services);
     else grpcServicesCache.delete(tabId);
     grpcCacheTick++;
   }
+  function firstSupportedGrpcMethod(services: GrpcService[]): GrpcMethod | null {
+    for (const s of services) {
+      const m = s.methods.find((x) => !x.client_streaming);
+      if (m) return m;
+    }
+    return null;
+  }
 
   async function onProtoFile(input: HTMLInputElement): Promise<void> {
     const f = input.files?.[0];
+    input.value = '';
     if (!f) return;
     const owner = apiClient.draft;
     const wid = ws.currentId;
@@ -424,8 +528,8 @@
       const res = await api.post<{ services: GrpcService[] }>(`/workspaces/${wid}/api-client/grpc/describe`, { proto: draft.proto });
       if (!current()) return;
       setGrpcServices(owner.tabId, res.services);
-      const first = res.services.find((s) => s.methods.length);
-      if (first && !draft.grpc_method) selectGrpcMethod(first.methods[0]);
+      const first = firstSupportedGrpcMethod(res.services);
+      if (first && !draft.grpc_method) selectGrpcMethod(first);
       toasts.success('Read the .proto file', `${res.services.length} service(s)`);
     } catch (e) {
       if (current()) toastError('Couldn’t read the .proto file', e);
@@ -438,8 +542,8 @@
     const wid = ws.currentId;
     if (!wid) return;
     if (!draft.url.trim()) { toasts.error('Enter the server URL first', 'Reflection asks the gRPC server for its services.'); return; }
-    // Clear the uploaded schema before capturing the draft that owns this load.
-    apiClient.draft = { ...apiClient.draft, proto: '' };
+    // Stage reflection before touching any uploaded .proto so a failed reflection
+    // never discards the user's schema (UX #70).
     const owner = apiClient.draft;
     const current = () => ws.currentId === wid && apiClient.draft === owner;
     grpcReflecting = true;
@@ -457,9 +561,10 @@
         res = await api.long.post<{services:GrpcService[]}>(`/workspaces/${wid}/api-client/grpc/reflect`, {...body,confirm_new_host:true});
       }
       if (!current()) return;
+      if (owner.proto?.trim()) apiClient.draft = { ...apiClient.draft, proto: '' };
       setGrpcServices(owner.tabId, res.services);
-      const first = res.services.find((s) => s.methods.length);
-      if (first) selectGrpcMethod(first.methods[0]);
+      const first = firstSupportedGrpcMethod(res.services);
+      if (first) selectGrpcMethod(first);
       toasts.success('Loaded services from the server', `${res.services.length} service(s)`);
     } catch (e) {
       if (current()) toastError('Couldn’t read server reflection', e);
@@ -475,26 +580,48 @@
       apiStream.reconcileTabs(wid, openIds, activeTabId);
       if (grpcCacheWorkspace !== wid) {
         grpcCacheWorkspace = wid;
+        lastGrpcTemplateByTab.clear();
+        wsSavedBody.clear();
+        authBackupByTab.clear();
         if (grpcServicesCache.size > 0) {
           grpcServicesCache.clear();
           grpcCacheTick++;
         }
-      } else if (grpcServicesCache.size > 0) {
+      } else {
         const live = new Set(openIds);
-        let pruned = false;
-        for (const k of [...grpcServicesCache.keys()]) {
-          if (!live.has(k)) { grpcServicesCache.delete(k); pruned = true; }
+        for (const k of [...lastGrpcTemplateByTab.keys()]) if (!live.has(k)) lastGrpcTemplateByTab.delete(k);
+        for (const k of [...wsSavedBody.keys()]) if (!live.has(k)) wsSavedBody.delete(k);
+        for (const k of [...authBackupByTab.keys()]) if (!live.has(k)) authBackupByTab.delete(k);
+        if (grpcServicesCache.size > 0) {
+          let pruned = false;
+          for (const k of [...grpcServicesCache.keys()]) {
+            if (!live.has(k)) { grpcServicesCache.delete(k); pruned = true; }
+          }
+          if (pruned) grpcCacheTick++;
         }
-        if (pruned) grpcCacheTick++;
       }
     });
   });
   function selectGrpcMethod(m: GrpcMethod): void {
-    apiClient.draft = { ...apiClient.draft, grpc_method: m.full, body: draft.body?.trim() ? draft.body : m.input_schema };
+    const cur = apiClient.draft;
+    const tabKey = cur.tabId ?? 'default';
+    const prevGenerated = lastGrpcTemplateByTab.get(tabKey);
+    // Replace the body with the method's template when empty OR still equal to
+    // the previous auto-generated template; preserve custom edits (UX #72).
+    const useTemplate = !cur.body?.trim() || (prevGenerated !== undefined && cur.body === prevGenerated);
+    const nextBody = useTemplate ? m.input_schema : cur.body;
+    if (useTemplate) lastGrpcTemplateByTab.set(tabKey, m.input_schema);
+    apiClient.draft = { ...cur, grpc_method: m.full, body: nextBody };
+  }
+  function resetGrpcBodyToTemplate(): void {
+    if (!activeGrpcMethod) return;
+    const tabKey = draft.tabId ?? 'default';
+    lastGrpcTemplateByTab.set(tabKey, activeGrpcMethod.input_schema);
+    setField('body', activeGrpcMethod.input_schema);
   }
   function onGrpcMethodChange(full: string): void {
     const m = grpcServices.flatMap((s) => s.methods).find((x) => x.full === full);
-    if (m) selectGrpcMethod(m);
+    if (m && !m.client_streaming) selectGrpcMethod(m);
   }
 
   // ── actions ────────────────────────────────────────────────────────────────
@@ -730,6 +857,19 @@
     </div>
   {/if}
 
+  {#if envMismatch}
+    <div class="env-mismatch" role="note">
+      <Icon name="info" size={13} />
+      <span>
+        This history entry ran with <strong>{recordedEnv?.name ?? 'another environment'}</strong>; active environment is <strong>{envForVars?.name ?? 'No environment'}</strong>.
+      </span>
+      {#if recordedEnv && canEdit}
+        <button type="button" class="btn small" onclick={() => { void apiClient.activateEnvironment(recordedEnv.id); apiClient.clearRecordedHistoryEnv(draft.tabId); }}>Switch to {recordedEnv.name}</button>
+      {/if}
+      <button type="button" class="icon-btn" aria-label="Dismiss environment notice" title="Dismiss" onclick={() => apiClient.clearRecordedHistoryEnv(draft.tabId)}><Icon name="x" size={12} /></button>
+    </div>
+  {/if}
+
   <!-- type + method + URL + Send -->
   <div class="urlbar">
     {#if draft.kind !== 'http'}<select class="kind" value={draft.kind} aria-label="Request type" title={REQUEST_KINDS.find((k) => k.id === draft.kind)?.title}
@@ -742,15 +882,16 @@
       </select>
     {/if}
     <div class="url-wrap">
-      <!-- Highlight layer mirrors the input value exactly (same font + padding). -->
-      <div class="url-layer url-highlight" aria-hidden="true">
-        {#each urlSegments as seg, i (i)}<span class:var={seg.isVar} class:missing={seg.isVar && usedVars.find((v) => v.name === seg.name)?.kind === 'missing'}>{seg.text}</span>{/each}
+      <!-- Highlight layer mirrors the input value exactly (same font + padding + scrollLeft). -->
+      <div class="url-layer url-highlight" bind:this={urlHighlightEl} aria-hidden="true">
+        {#each urlSegments as seg, i (i)}<span class:var={seg.isVar} class:missing={seg.isVar && !!seg.name && usedVarsMap.get(seg.name)?.kind === 'missing'}>{seg.text}</span>{/each}
       </div>
       <input
         class="url-layer url-input"
         placeholder={draft.kind === 'websocket' ? 'wss://echo.example.com/socket' : draft.kind === 'grpc' ? 'https://grpc.example.com:443' : 'https://api.example.com/v1/users  or  {{base_url}}/users'}
         value={shownUrl}
         oninput={(e) => onUrlInput((e.currentTarget as HTMLInputElement).value)}
+        onscroll={syncUrlScroll}
         onblur={onUrlBlur}
         onkeydown={onUrlKeydown}
         onpaste={onUrlPaste}
@@ -779,10 +920,10 @@
     <div class="grpc-panel">
       <p class="tab-help">gRPC needs the service definition: upload the <code>.proto</code> file, or ask a server with reflection enabled to describe itself.</p>
       <div class="grpc-row">
-        <label class="btn small file-btn">
+        <input bind:this={protoInput} type="file" accept=".proto" hidden onchange={(e) => onProtoFile(e.currentTarget as HTMLInputElement)} />
+        <button type="button" class="btn small file-btn" onclick={() => protoInput?.click()}>
           <Icon name="file" size={12} />{draft.proto?.trim() ? 'Replace .proto…' : 'Upload .proto…'}
-          <input type="file" accept=".proto" hidden onchange={(e) => onProtoFile(e.currentTarget as HTMLInputElement)} />
-        </label>
+        </button>
         <button class="btn small" onclick={reflectGrpc} disabled={grpcReflecting} title="List services via server reflection (no .proto needed)">
           <Icon name="refresh" size={12} />{grpcReflecting ? 'Loading methods…' : 'Load from server'}
         </button>
@@ -793,7 +934,11 @@
           <select class="input grpc-method" value={draft.grpc_method} onchange={(e) => onGrpcMethodChange((e.currentTarget as HTMLSelectElement).value)} aria-label="gRPC method">
             {#each grpcServices as svc (svc.name)}
               <optgroup label={svc.name}>
-                {#each svc.methods as m (m.full)}<option value={m.full}>{m.name}{m.client_streaming || m.server_streaming ? ' (streaming)' : ''}</option>{/each}
+                {#each svc.methods as m (m.full)}
+                  <option value={m.full} disabled={m.client_streaming}>
+                    {m.name}{m.client_streaming ? ' (client streaming unsupported)' : m.server_streaming ? ' (server streaming)' : ''}
+                  </option>
+                {/each}
               </optgroup>
             {/each}
           </select>
@@ -841,8 +986,13 @@
       <div class="bodybar">
         <span class="tab-help inline">The request message, as JSON.</span>
         <span class="grow"></span>
-        <button class="btn ghost small" onclick={beautify}>Format JSON</button>
+        {#if activeGrpcMethod && draft.body !== activeGrpcMethod.input_schema}
+          <button type="button" class="btn ghost small" onclick={resetGrpcBodyToTemplate} title="Replace the message body with this method’s generated JSON template"><Icon name="undo" size={12} />Reset to method template</button>
+        {/if}
+        <button type="button" class="btn ghost small" onclick={minifyJson} title="Minify JSON">Minify</button>
+        <button type="button" class="btn ghost small" onclick={beautify}>Format JSON</button>
       </div>
+      {#if jsonSyntaxError}<p class="json-err mono">{jsonSyntaxError}</p>{/if}
       {#if compact}
         <textarea dir="ltr" class="input body-area mono" aria-label="Request message" value={draft.body} oninput={(e) => setField('body', (e.currentTarget as HTMLTextAreaElement).value)} placeholder={'{ }'} spellcheck="false"></textarea>
       {:else}
@@ -865,17 +1015,21 @@
           </label>
         {/if}
         <span class="grow"></span>
+        {#if rawActive && rawType === 'JSON'}
+          <button type="button" class="btn ghost small" onclick={minifyJson} title="Minify JSON">Minify</button>
+        {/if}
         {#if rawActive && rawType !== 'Text' && rawType !== 'JavaScript'}
-          <button class="btn ghost small" onclick={beautify} title="Pretty-print the body">Format {rawType}</button>
+          <button type="button" class="btn ghost small" onclick={beautify} title="Pretty-print the body">Format {rawType}</button>
         {/if}
       </div>
       <p class="tab-help">{BODY_CHOICES.find((c) => c.id === bodyChoice)?.help}</p>
+      {#if jsonSyntaxError}<p class="json-err mono">{jsonSyntaxError}</p>{/if}
       {#if draft.body_mode === 'none'}
         <!-- nothing to edit -->
       {:else if formActive}
         <div class="kv-list">
           <div class="kv-head" aria-hidden="true"><span>Key</span>{#if multipartActive}<span class="kv-type-h">Type</span>{/if}<span>Value</span><span class="kv-x-h"></span></div>
-          {#each formRows as row, i (i)}
+          {#each formRows as row, i (row.id)}
             <div class="kv-row">
               <input dir="ltr" class="input kv-key mono" placeholder="email" aria-label="Field name" value={row.key} oninput={(e) => updateFormRow(i, { key: (e.currentTarget as HTMLInputElement).value })} />
               {#if multipartActive}
@@ -885,10 +1039,10 @@
                 </select>
               {/if}
               {#if multipartActive && row.type === 'file'}
-                <label class="btn small file-btn kv-val" title={row.filename ?? 'Choose a file'}>
+                <input type="file" hidden onchange={(e) => pickFile(i, e.currentTarget as HTMLInputElement)} />
+                <button type="button" class="btn small file-btn kv-val" title={row.filename ?? 'Choose a file'} onclick={(e) => (e.currentTarget.previousElementSibling as HTMLInputElement | null)?.click()}>
                   <Icon name="file" size={12} /><span class="file-name">{row.filename || 'Choose file…'}</span>
-                  <input type="file" hidden onchange={(e) => pickFile(i, e.currentTarget as HTMLInputElement)} />
-                </label>
+                </button>
               {:else}
                 <input dir="ltr" class="input kv-val mono" placeholder="ada@example.com" aria-label="Field value" value={row.value} oninput={(e) => updateFormRow(i, { value: (e.currentTarget as HTMLInputElement).value })} />
               {/if}
@@ -939,7 +1093,10 @@
         {#if draft.auth.type === 'bearer'}
           <div class="field-row">
             <label for="auth-token">Token</label>
-            <input dir="ltr" id="auth-token" class="input mono grow" value={secretValue(draft.auth.token)} oninput={(e) => setAuth({ token: (e.currentTarget as HTMLInputElement).value })} placeholder={secretPlaceholder(draft.auth.token, '{{api_token}}')} />
+            <input dir="ltr" id="auth-token" class="input mono grow" type={showBearerToken ? 'text' : 'password'} value={secretValue(draft.auth.token)} oninput={(e) => setAuth({ token: (e.currentTarget as HTMLInputElement).value })} placeholder={secretPlaceholder(draft.auth.token, '{{api_token}}')} />
+            <button type="button" class="icon-btn" aria-label={showBearerToken ? 'Hide token' : 'Show token'} title={showBearerToken ? 'Hide token' : 'Show token'} aria-pressed={showBearerToken} onclick={() => (showBearerToken = !showBearerToken)}>
+              <Icon name={showBearerToken ? 'eyeOff' : 'eye'} size={14} />
+            </button>
           </div>
         {:else if draft.auth.type === 'basic'}
           <div class="field-row">
@@ -957,7 +1114,10 @@
           </div>
           <div class="field-row">
             <label for="auth-value">Value</label>
-            <input dir="ltr" id="auth-value" class="input mono grow" value={secretValue(draft.auth.value)} oninput={(e) => setAuth({ value: (e.currentTarget as HTMLInputElement).value })} placeholder={secretPlaceholder(draft.auth.value, '{{api_key}}')} />
+            <input dir="ltr" id="auth-value" class="input mono grow" type={showApiKeyValue ? 'text' : 'password'} value={secretValue(draft.auth.value)} oninput={(e) => setAuth({ value: (e.currentTarget as HTMLInputElement).value })} placeholder={secretPlaceholder(draft.auth.value, '{{api_key}}')} />
+            <button type="button" class="icon-btn" aria-label={showApiKeyValue ? 'Hide API key value' : 'Show API key value'} title={showApiKeyValue ? 'Hide value' : 'Show value'} aria-pressed={showApiKeyValue} onclick={() => (showApiKeyValue = !showApiKeyValue)}>
+              <Icon name={showApiKeyValue ? 'eyeOff' : 'eye'} size={14} />
+            </button>
           </div>
           <div class="field-row">
             <label for="auth-in">Send as</label>
@@ -1057,17 +1217,17 @@
         </div>
       </div>
     {:else if tab === 'docs'}
-      <p class="tab-help">Notes for whoever uses this request next, in Markdown. Saved with the request and exported to OpenAPI and Postman.</p>
-      <div class="docs-pane">
-        <div class="docs-edit">
-          <LazyCodeEditor lsp={false} wrap path="docs.md" content={draft.docs ?? ''} root={ws.current?.root_path ?? ''} language="md" readOnly={false} onchange={(v) => setField('docs', v)} />
-        </div>
-        {#if !compact}
-          <div class="docs-preview md-body" aria-label="Docs preview">
-            {#if draft.docs?.trim()}{@html docsHtml}{:else}<p class="dim-text">The preview appears here.</p>{/if}
-          </div>
-        {/if}
-      </div>
+      <LazyMount
+        lazy={LazyApiDocsTab}
+        what="the request docs"
+        variant="panel"
+        props={{
+          docs: draft.docs ?? '',
+          compact,
+          root: ws.current?.root_path ?? '',
+          onchange: (v: string) => setField('docs', v),
+        }}
+      />
     {:else if tab === 'settings'}
       <div class="settings-pane">
         <label class="set-row">
@@ -1120,7 +1280,8 @@
 {#snippet kvEditor(which: 'headers' | 'query', rows: ApiKeyVal[])}
   <div class="kv-list">
     {#if which === 'headers'}
-      <datalist id="hdr-keys">{#each COMMON_HEADERS as h}<option value={h}></option>{/each}</datalist>
+      <datalist id="hdr-keys">{#each COMMON_HEADERS as h (h)}<option value={h}></option>{/each}</datalist>
+      <datalist id="hdr-vals-active">{#each activeHeaderValues as v (v)}<option value={v}></option>{/each}</datalist>
     {/if}
     {#if rows.length > 0}
       <div class="kv-head" aria-hidden="true"><span class="kv-check-h"></span><span>{which === 'query' ? 'Parameter' : 'Header'}</span><span>Value</span><span class="kv-x-h"></span></div>
@@ -1131,13 +1292,11 @@
           onchange={(e) => updateRow(which, i, { enabled: (e.currentTarget as HTMLInputElement).checked })} />
         <input dir="ltr" class="input kv-key mono" placeholder={which === 'query' ? 'page' : 'Accept'} aria-label="{which === 'query' ? 'Parameter' : 'Header'} name" value={row.key}
           list={which === 'headers' ? 'hdr-keys' : undefined} autocomplete="off"
-          oninput={(e) => updateRow(which, i, { key: (e.currentTarget as HTMLInputElement).value })} />
+          oninput={(e) => { const v = (e.currentTarget as HTMLInputElement).value; if (which === 'headers') focusedHeaderKey = v; updateRow(which, i, { key: v }); }} />
         <input dir="ltr" class="input kv-val mono" placeholder={which === 'query' ? '2' : 'application/json'} aria-label="Value" value={row.value}
-          list={which === 'headers' && headerValues(row.key).length > 0 ? `hdr-vals-${i}` : undefined} autocomplete="off"
+          list={which === 'headers' ? 'hdr-vals-active' : undefined} autocomplete="off"
+          onfocus={() => { if (which === 'headers') focusedHeaderKey = row.key; }}
           oninput={(e) => updateRow(which, i, { value: (e.currentTarget as HTMLInputElement).value })} />
-        {#if which === 'headers' && headerValues(row.key).length > 0}
-          <datalist id={`hdr-vals-${i}`}>{#each headerValues(row.key) as v}<option value={v}></option>{/each}</datalist>
-        {/if}
         <button class="icon-btn" data-remove-row title="Remove {which === 'query' ? 'parameter' : 'header'} {row.key || i + 1}" aria-label="Remove {which === 'query' ? 'parameter' : 'header'} {row.key || i + 1}" onclick={(e) => removeRow(which, i, e)}><Icon name="x" size={12} /></button>
       </div>
     {/each}
@@ -1189,7 +1348,7 @@
       <table class="cookie-table">
         <thead><tr><th>Site</th><th>Name</th><th>Value</th></tr></thead>
         <tbody>
-          {#each apiClient.cookies as c (c.domain + c.name)}
+          {#each apiClient.cookies as c (`${c.domain}|${c.path}|${c.name}`)}
             <tr><td class="mono">{c.domain}</td><td class="mono">{c.name}</td><td class="mono cookie-val" title={c.value}>{c.value}</td></tr>
           {/each}
         </tbody>
@@ -1228,615 +1387,116 @@
 {/if}
 
 <style>
-  .builder {
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-    gap: 10px;
-    /* The builder also lives in the ~300 px Agents right panel: its layout
-       follows its own width (container query below), not the viewport. */
-    container-type: inline-size;
-  }
-  .name-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-  }
-  .name-input {
-    flex: 0 1 auto;
-    min-width: 80px;
-    max-width: 60%;
-    height: 26px;
-    padding: 0 6px;
-    margin-inline-start: -6px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text);
-    font-size: var(--fs-l);
-    font-weight: 600;
-  }
-  .compact .name-input {
-    font-size: var(--fs-m);
-    width: auto;
-    flex: 1;
-  }
-  .name-input:hover {
-    border-color: var(--border);
-  }
-  .name-input:focus {
-    outline: none;
-    border-color: var(--accent-text);
-    box-shadow: 0 0 0 3px var(--accent-soft-strong);
-    background: var(--surface-2);
-  }
-  .name-input::placeholder {
-    color: var(--text-dim);
-  }
-  .where {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    min-width: 0;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .where-btn {
-    border: 1px solid transparent;
-    border-radius: var(--radius-s);
-    background: transparent;
-    padding: 2px 6px;
-    cursor: pointer;
-    font-family: inherit;
-  }
-  .where-btn:hover {
-    color: var(--text);
-    background: var(--hover);
-    border-color: var(--border);
-  }
-  .where-btn:focus-visible {
-    outline: none;
-    border-color: var(--accent-text);
-    box-shadow: 0 0 0 2px var(--accent-soft-strong);
-  }
-  /* `.where`/`.vv` are inline-flex, so their own text-overflow never reaches a
-     bare text node — the path/value needs a real child to get its ellipsis. */
-  .trunc {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .edited {
-    flex: none;
-    color: var(--warning);
-  }
-  .urlbar {
-    display: flex;
-    gap: 6px;
-    align-items: stretch;
-  }
-  .kind,
-  .method {
-    height: 32px;
-    border-radius: var(--radius-s);
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--text);
-    font-size: var(--fs-s);
-    font-weight: 600;
-    padding: 0 6px;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-  .kind {
-    font-weight: 500;
-  }
-  .method {
-    font-family: var(--font-mono);
-  }
-  .url-wrap {
-    position: relative;
-    flex: 1;
-    min-width: 0;
-  }
-  /* Input and highlight share font, size, padding and border so every
-     character sits in the same place (the old layer drifted). */
-  .url-layer {
-    height: 32px;
-    line-height: 30px;
-    padding: 0 10px;
-    font-family: var(--font-mono);
-    font-size: var(--fs-s);
-    letter-spacing: 0;
-    white-space: pre;
-    overflow: hidden;
-    border: 1px solid transparent;
-    border-radius: var(--radius-s);
-    box-sizing: border-box;
-  }
-  .url-input {
-    width: 100%;
-    border-color: var(--border);
-    background: transparent;
-    color: var(--text);
-    position: relative;
-    z-index: 1;
-  }
-  .url-input:focus {
-    outline: none;
-    border-color: var(--accent-text);
-    box-shadow: 0 0 0 3px var(--accent-soft-strong);
-  }
-  .url-input::placeholder {
-    color: var(--text-dim);
-  }
-  .url-highlight {
-    position: absolute;
-    inset: 0;
-    z-index: 0;
-    color: transparent;
-    background: var(--surface-2);
-    pointer-events: none;
-  }
-  .url-highlight .var {
-    background: var(--accent-soft);
-    border-radius: var(--radius-s);
-  }
-  .url-highlight .var.missing {
-    background: var(--warning-soft);
-  }
-  .send {
-    height: 32px;
-    padding: 0 16px;
-    flex-shrink: 0;
-  }
-  /* Stop only ends the request (nothing is discarded): neutral, no confirm. */
-  .stop {
-    height: 32px;
-    flex-shrink: 0;
-  }
-  .tip,
-  .tab-help {
-    margin: 0;
-    font-size: var(--fs-s);
-    line-height: 1.45;
-    color: var(--text-dim);
-  }
-  .tab-help.inline {
-    display: inline;
-  }
-  /* Params: the URL as sent. Wraps anywhere inside its box (a long query
-     string never widens the page), selectable, copyable. */
-  .full-url {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-    padding: 6px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-  }
-  .full-url-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-  }
-  .full-url-label {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    color: var(--text-dim);
-  }
-  .full-url-text {
-    display: block;
-    max-height: 120px;
-    overflow-y: auto;
-    font-size: var(--fs-s);
-    line-height: 1.45;
-    color: var(--text);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    user-select: text;
-  }
-  .full-url-var {
-    color: var(--accent-text);
-  }
-  code {
-    font-family: var(--font-mono);
-    font-size: var(--fs-s);
-    color: var(--text);
-  }
-  .dim-text {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .grpc-panel {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 10px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface);
-  }
-  .grpc-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .grpc-method {
-    flex: 1;
-    min-width: 160px;
-  }
-  .file-btn {
-    cursor: pointer;
-    min-width: 0;
-  }
-  .file-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .tabbody {
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .kv-list {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .kv-head,
-  .kv-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .kv-head {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    color: var(--text-dim);
-  }
-  .kv-head > span:nth-child(2) {
-    flex: 0 1 38%;
-  }
-  .kv-check-h {
-    width: 13px;
-  }
-  .kv-type-h {
-    width: 72px;
-  }
-  /* Holds the row's × column so the titles line up with the inputs. */
-  .kv-x-h {
-    width: 24px;
-    flex-shrink: 0;
-  }
-  .kv-row.off .kv-key,
-  .kv-row.off .kv-val {
-    color: var(--text-dim);
-    text-decoration: line-through;
-  }
-  .kv-check {
-    flex-shrink: 0;
-    accent-color: var(--accent);
-    margin: 0;
-  }
-  .kv-key {
-    flex: 0 1 38%;
-    min-width: 0;
-    font-size: var(--fs-s);
-  }
-  .kv-val {
-    flex: 1;
-    min-width: 0;
-    font-size: var(--fs-s);
-  }
-  .row-type {
-    width: 72px;
-    flex-shrink: 0;
-  }
-  .add-row {
-    align-self: flex-start;
-  }
-  .quick {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-wrap: wrap;
-  }
-  .bodybar {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-  .inline-field {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .body-area {
-    width: 100%;
-    min-height: 120px;
-    font-size: var(--fs-s);
-  }
-  .body-editor {
-    height: 240px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    overflow: hidden;
-  }
-  .compact .body-editor {
-    height: 160px;
-  }
-  .auth {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .field-error {
-    display: block;
-    margin: 2px 0 0;
-    font-size: var(--fs-s);
-    color: var(--danger);
-  }
-  .field-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .field-row > label,
-  .field-spacer {
-    width: 120px;
-    flex-shrink: 0;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .keychain-note {
-    display: flex;
-    align-items: flex-start;
-    gap: 6px;
-    margin: 4px 0 0;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    line-height: 1.5;
-  }
-  .keychain-note :global(svg) {
-    margin-top: 2px;
-    flex-shrink: 0;
-  }
-  .sub-label {
-    font-size: var(--fs-s);
-    font-weight: 600;
-    color: var(--text);
-  }
-  .gql-bar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
+  .builder { display: flex; flex-direction: column; min-height: 0; gap: 10px; container-type: inline-size; }
+  .name-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .name-input { flex: 0 1 auto; min-width: 80px; max-width: 60%; height: 26px; padding: 0 6px; margin-inline-start: -6px; border: 1px solid transparent; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-l); font-weight: 600; }
+  .compact .name-input { font-size: var(--fs-m); width: auto; flex: 1; }
+  .name-input:hover { border-color: var(--border); }
+  .name-input:focus { outline: none; border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); background: var(--surface-2); }
+  .name-input::placeholder { color: var(--text-dim); }
+  .where { display: inline-flex; align-items: center; gap: 4px; min-width: 0; font-size: var(--fs-s); color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .where-btn { border: 1px solid transparent; border-radius: var(--radius-s); background: transparent; padding: 2px 6px; cursor: pointer; font-family: inherit; }
+  .where-btn:hover { color: var(--text); background: var(--hover); border-color: var(--border); }
+  .where-btn:focus-visible { outline: none; border-color: var(--accent-text); box-shadow: 0 0 0 2px var(--accent-soft-strong); }
+  .trunc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .edited { flex: none; color: var(--warning); }
+  .urlbar { display: flex; gap: 6px; align-items: stretch; }
+  .kind, .method { height: 32px; border-radius: var(--radius-s); border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-size: var(--fs-s); font-weight: 600; padding: 0 6px; cursor: pointer; flex-shrink: 0; }
+  .kind { font-weight: 500; }
+  .method { font-family: var(--font-mono); }
+  .url-wrap { position: relative; flex: 1; min-width: 0; }
+  .url-layer { height: 32px; line-height: 30px; padding: 0 10px; font-family: var(--font-mono); font-size: var(--fs-s); letter-spacing: 0; white-space: pre; overflow: hidden; border: 1px solid transparent; border-radius: var(--radius-s); box-sizing: border-box; }
+  .url-input { width: 100%; border-color: var(--border); background: transparent; color: var(--text); position: relative; z-index: 1; }
+  .url-input:focus { outline: none; border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
+  .url-input::placeholder { color: var(--text-dim); }
+  .url-highlight { position: absolute; inset: 0; z-index: 0; color: transparent; background: var(--surface-2); pointer-events: none; }
+  .url-highlight .var { background: var(--accent-soft); border-radius: var(--radius-s); }
+  .url-highlight .var.missing { background: var(--warning-soft); }
+  .send { height: 32px; padding: 0 16px; flex-shrink: 0; }
+  .stop { height: 32px; flex-shrink: 0; }
+  .tip, .tab-help { margin: 0; font-size: var(--fs-s); line-height: 1.45; color: var(--text-dim); }
+  .tab-help.inline { display: inline; }
+  .full-url { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); }
+  .full-url-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .full-url-label { font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); }
+  .full-url-text { display: block; max-height: 120px; overflow-y: auto; font-size: var(--fs-s); line-height: 1.45; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+  .full-url-var { color: var(--accent-text); }
+  code { font-family: var(--font-mono); font-size: var(--fs-s); color: var(--text); }
+  .dim-text { font-size: var(--fs-s); color: var(--text-dim); }
+  .grpc-panel { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); }
+  .grpc-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .grpc-method { flex: 1; min-width: 160px; }
+  .file-btn { cursor: pointer; min-width: 0; }
+  .file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tabbody { min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+  .kv-list { display: flex; flex-direction: column; gap: 4px; }
+  .kv-head, .kv-row { display: flex; align-items: center; gap: 6px; }
+  .kv-head { font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); }
+  .kv-head > span:nth-child(2) { flex: 0 1 38%; }
+  .kv-check-h { width: 13px; }
+  .kv-type-h { width: 72px; }
+  .kv-x-h { width: 24px; flex-shrink: 0; }
+  .kv-row.off .kv-key, .kv-row.off .kv-val { color: var(--text-dim); text-decoration: line-through; }
+  .kv-check { flex-shrink: 0; accent-color: var(--accent); margin: 0; }
+  .kv-key { flex: 0 1 38%; min-width: 0; font-size: var(--fs-s); }
+  .kv-val { flex: 1; min-width: 0; font-size: var(--fs-s); }
+  .row-type { width: 72px; flex-shrink: 0; }
+  .add-row { align-self: flex-start; }
+  .quick { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  .bodybar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .inline-field { display: inline-flex; align-items: center; gap: 8px; font-size: var(--fs-s); color: var(--text-dim); }
+  .body-area { width: 100%; min-height: 120px; font-size: var(--fs-s); }
+  .body-editor { height: 240px; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: hidden; }
+  .compact .body-editor { height: 160px; }
+  .auth { display: flex; flex-direction: column; gap: 8px; }
+  .field-error { display: block; margin: 2px 0 0; font-size: var(--fs-s); color: var(--danger); }
+  .json-err { margin: 0; padding: 4px 8px; border-radius: var(--radius-s); background: var(--danger-soft); color: var(--danger); font-size: var(--fs-xs); }
+  .env-mismatch { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 10px; border-radius: var(--radius-s); border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent); background: var(--warning-soft); color: var(--text); font-size: var(--fs-xs); }
+  .env-mismatch :global(svg) { color: var(--warning); flex-shrink: 0; }
+  .env-mismatch > span { flex: 1; min-width: 0; }
+  .field-row { display: flex; align-items: center; gap: 8px; }
+  .field-row > label, .field-spacer { width: 120px; flex-shrink: 0; font-size: var(--fs-s); color: var(--text-dim); }
+  .keychain-note { display: flex; align-items: flex-start; gap: 6px; margin: 4px 0 0; font-size: var(--fs-xs); color: var(--text-dim); line-height: 1.5; }
+  .keychain-note :global(svg) { margin-top: 2px; flex-shrink: 0; }
+  .sub-label { font-size: var(--fs-s); font-weight: 600; color: var(--text); }
+  .gql-bar { display: flex; align-items: center; gap: 8px; }
   .gql-query { height: 150px; }
   .gql-vars { height: 90px; }
-  .gql-schema {
-    max-height: 200px;
-    overflow: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .gql-type > summary {
-    cursor: pointer;
-    font-size: var(--fs-s);
-    padding: 2px 4px;
-  }
-  .gql-kind {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .gql-fields {
-    color: var(--text-dim);
-    padding: 2px 14px 6px;
-    word-break: break-word;
-  }
-  .docs-pane {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: 12px;
-  }
-  .compact .docs-pane {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .docs-edit {
-    height: 200px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    overflow: hidden;
-  }
-  .docs-preview {
-    height: 200px;
-    overflow: auto;
-    padding: 4px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface);
-  }
-  .scripts-pane {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .script-head {
-    display: flex;
-    align-items: baseline;
-    gap: 10px;
-    margin-bottom: 4px;
-    min-width: 0;
-  }
-  .script-hint {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .script-editor {
-    height: 140px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    overflow: hidden;
-  }
-  .settings-pane {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    padding: 2px;
-  }
-  .set-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    font-size: var(--fs-m);
-    color: var(--text);
-    flex-wrap: wrap;
-  }
-  .set-row.toggle {
-    cursor: pointer;
-  }
-  .set-row.toggle input {
-    accent-color: var(--accent);
-    flex-shrink: 0;
-    margin: 0;
-  }
-  .set-label {
-    min-width: 150px;
-  }
-  .set-control {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .set-num {
-    width: 110px;
-  }
-  .set-select {
-    min-width: 200px;
-    max-width: 300px;
-  }
-  .set-unit {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .ws-setting .section-title {
-    margin: 6px 0 8px;
-  }
-  .code-head {
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
-    margin-bottom: 8px;
-  }
-  .code-head .tab-help {
-    flex: 1;
-  }
-  .code-snippet {
-    margin: 0;
-    max-height: 360px;
-    overflow: auto;
-    white-space: pre;
-    line-height: 1.5;
-    padding: 10px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    color: var(--text);
-    user-select: text;
-  }
-  .cookie-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--fs-s);
-    margin-top: 8px;
-  }
-  .cookie-table th {
-    text-align: start;
-    color: var(--text-dim);
-    font-weight: 600;
-    font-size: var(--fs-xs);
-    padding: 4px 6px;
-    border-bottom: 1px solid var(--border);
-  }
-  .cookie-table td {
-    padding: 4px 6px;
-    border-bottom: 1px solid var(--border);
-    max-width: 200px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  /* Narrow builder (right panel, phone): URL gets its own full row, Send
-     sits under it; the name row wraps its location line. */
+  .gql-schema { max-height: 200px; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+  .gql-type > summary { cursor: pointer; font-size: var(--fs-s); padding: 2px 4px; }
+  .gql-kind { font-size: var(--fs-xs); color: var(--text-dim); }
+  .gql-fields { color: var(--text-dim); padding: 2px 14px 6px; word-break: break-word; }
+  .scripts-pane { display: flex; flex-direction: column; gap: 10px; }
+  .script-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 4px; min-width: 0; }
+  .script-hint { font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .script-editor { height: 140px; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: hidden; }
+  .settings-pane { display: flex; flex-direction: column; gap: 12px; padding: 2px; }
+  .set-row { display: flex; align-items: center; gap: 10px; font-size: var(--fs-m); color: var(--text); flex-wrap: wrap; }
+  .set-row.toggle { cursor: pointer; }
+  .set-row.toggle input { accent-color: var(--accent); flex-shrink: 0; margin: 0; }
+  .set-label { min-width: 150px; }
+  .set-control { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .set-num { width: 110px; }
+  .set-select { min-width: 200px; max-width: 300px; }
+  .set-unit { font-size: var(--fs-xs); color: var(--text-dim); }
+  .ws-setting .section-title { margin: 6px 0 8px; }
+  .code-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 8px; }
+  .code-head .tab-help { flex: 1; }
+  .code-snippet { margin: 0; max-height: 360px; overflow: auto; white-space: pre; line-height: 1.5; padding: 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); color: var(--text); user-select: text; }
+  .cookie-table { width: 100%; border-collapse: collapse; font-size: var(--fs-s); margin-top: 8px; }
+  .cookie-table th { text-align: start; color: var(--text-dim); font-weight: 600; font-size: var(--fs-xs); padding: 4px 6px; border-bottom: 1px solid var(--border); }
+  .cookie-table td { padding: 4px 6px; border-bottom: 1px solid var(--border); max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @container (max-width: 560px) {
-    .urlbar {
-      flex-wrap: wrap;
-    }
-    .url-wrap {
-      flex: 1 1 100%;
-      order: 3;
-    }
-    .send {
-      margin-inline-start: auto;
-    }
-    /* Key and value share the row and shrink; the checkbox and × stay on it
-       (they used to wrap, leaving × alone on its own line). */
-    .kv-key,
-    .kv-val {
-      flex: 1 1 0;
-      min-width: 0;
-    }
-    /* Column titles track the shrinking key/value inputs (× column kept). */
-    .kv-head > span:not(.kv-check-h):not(.kv-type-h):not(.kv-x-h) {
-      flex: 1 1 0;
-      min-width: 0;
-    }
-    .field-row {
-      flex-wrap: wrap;
-    }
-    .field-row > label,
-    .field-spacer {
-      width: 100%;
-    }
-    .docs-pane {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .name-row {
-      flex-wrap: wrap;
-      row-gap: 2px;
-    }
-    .name-input {
-      flex: 1 1 60%;
-      max-width: none;
-    }
-    .where {
-      order: 3;
-      flex: 1 1 100%;
-    }
+    .urlbar { flex-wrap: wrap; }
+    .url-wrap { flex: 1 1 100%; order: 3; }
+    .send { margin-inline-start: auto; }
+    .kv-key, .kv-val { flex: 1 1 0; min-width: 0; }
+    .kv-head > span:not(.kv-check-h):not(.kv-type-h):not(.kv-x-h) { flex: 1 1 0; min-width: 0; }
+    .field-row { flex-wrap: wrap; }
+    .field-row > label, .field-spacer { width: 100%; }
+    .name-row { flex-wrap: wrap; row-gap: 2px; }
+    .name-input { flex: 1 1 60%; max-width: none; }
+    .where { order: 3; flex: 1 1 100%; }
   }
-  @container (max-width: 360px) {
-    .send {
-      padding: 0 12px;
-    }
-  }
+  @container (max-width: 360px) { .send { padding: 0 12px; } }
 </style>

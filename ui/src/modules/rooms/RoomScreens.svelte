@@ -6,10 +6,22 @@
   let { room, streams, send, onSubscriptions }: {room: RoomSnapshot; streams: ReadonlyMap<string, MediaStream>; send: (action: RoomAction) => boolean; onSubscriptions: (subscriptions: {sourceId: string; generation: number; tier: RoomSubscriptionTier}[]) => void} = $props();
   let pin = $state<string | null>(null), hidden = $state(document.hidden);
   const sources = $derived(room.presentations ?? []);
+  const membersById = $derived.by(() => {
+    const map = new Map<string, string>();
+    for (const m of room.members ?? []) map.set(m.id, m.name);
+    return map;
+  });
   $effect(() => { pin = reconcilePin(pin, sources.map(s => s.id)); });
   $effect(() => { const listener = () => hidden = document.hidden; document.addEventListener('visibilitychange', listener); return () => document.removeEventListener('visibilitychange', listener); });
+  // Only push subscription updates when the effective subscription set changes
+  // (unrelated room snapshots like chat or annotations stay silent).
+  let lastSubsKey = '';
   $effect(() => {
-    onSubscriptions(sources.map(source => ({sourceId: source.id, generation: source.generation, tier: hidden ? 'hidden' : pin ? source.id === pin ? 'full' : 'preview' : 'grid'})));
+    const next = sources.map(source => ({sourceId: source.id, generation: source.generation, tier: (hidden ? 'hidden' : pin ? source.id === pin ? 'full' : 'preview' : 'grid') as RoomSubscriptionTier}));
+    const key = next.map(s => `${s.sourceId}:${s.generation}:${s.tier}`).join('|');
+    if (key === lastSubsKey) return;
+    lastSubsKey = key;
+    onSubscriptions(next);
   });
   function streamVideo(node: HTMLVideoElement, stream: MediaStream | undefined) {
     function set(value: MediaStream | undefined) { node.srcObject = value ?? null; if (value) void node.play().catch(() => {}); }
@@ -19,18 +31,18 @@
 {#if sources.length}<section aria-label="Shared screens">
   <header><h2>Shared screens</h2><span>Your layout is private</span>{#if pin}<button class="btn small" onclick={() => pin = null}>Show grid</button>{/if}</header>
   <div class="sources" class:pinned={!!pin}>{#each sources as source (source.id)}
-    {@const presenter = room.members?.find(m => m.id === source.member_id)}
+    {@const presenterName = membersById.get(source.member_id)}
     <article class:focused={pin === source.id}>
-      <div class="source-head"><strong>{presenter?.name ?? 'Participant'} · {source.title}</strong><button class="btn small pin" aria-pressed={pin === source.id} aria-label={`Pin ${presenter?.name ?? 'participant'}’s screen`} title={pin === source.id ? 'Unpin this screen' : 'Pin this screen'} onclick={() => pin = pin === source.id ? null : source.id}>Pin</button>
+      <div class="source-head"><strong>{presenterName ?? 'Participant'} · {source.title}</strong><button class="btn small pin" aria-pressed={pin === source.id} aria-label={`Pin ${presenterName ?? 'participant'}’s screen`} title={pin === source.id ? 'Unpin this screen' : 'Pin this screen'} onclick={() => pin = pin === source.id ? null : source.id}>Pin</button>
         {#if room.member_id === room.host_member_id || room.member_id === source.member_id}<button class="btn small" onclick={() => send({type: 'stop_present', source_id: source.id})}>Stop</button>{/if}
       </div>
       <div class="source-body">
         {#if streams.has(source.id)}
           {#if !pin || pin === source.id}<RoomAnnotations {room} {source} {send}>
-            <video use:streamVideo={streams.get(source.id)} muted autoplay playsinline aria-label={`${presenter?.name ?? 'Participant'}’s shared screen`}></video>
+            <video use:streamVideo={streams.get(source.id)} muted autoplay playsinline aria-label={`${presenterName ?? 'Participant'}’s shared screen`}></video>
           </RoomAnnotations>
-          {:else}<div class="video-stage"><video use:streamVideo={streams.get(source.id)} muted autoplay playsinline aria-label={`${presenter?.name ?? 'Participant'}’s shared screen`}></video></div>{/if}
-        {:else}<div class="video-stage"><p use:announceShown={`Waiting for ${presenter?.name ?? 'the presenter'}’s screen…`}>Waiting for {presenter?.name ?? 'the presenter'}’s screen…</p></div>{/if}
+          {:else}<div class="video-stage"><video use:streamVideo={streams.get(source.id)} muted autoplay playsinline aria-label={`${presenterName ?? 'Participant'}’s shared screen`}></video></div>{/if}
+        {:else}<div class="video-stage"><p use:announceShown={`Waiting for ${presenterName ?? 'the presenter'}’s screen…`}>Waiting for {presenterName ?? 'the presenter'}’s screen…</p></div>{/if}
       </div>
     </article>
   {/each}</div>

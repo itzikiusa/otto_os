@@ -197,7 +197,7 @@ impl LinearClient {
             crate::atlassian::ERROR_BODY_CAP
         };
         let text = crate::atlassian::read_text_capped(resp, cap).await;
-        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let mut body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if let Some(err) = graphql_error(&body) {
             return Err(map_error(what, status.as_u16(), &err));
         }
@@ -219,8 +219,8 @@ impl LinearClient {
                 otto_core::text::clip_chars(text.trim(), 400)
             )));
         }
-        body.get("data")
-            .cloned()
+        body.get_mut("data")
+            .map(std::mem::take)
             .filter(|d| !d.is_null())
             .ok_or_else(|| Error::Upstream(format!("linear {what}: response had no data")))
     }
@@ -235,7 +235,7 @@ impl LinearClient {
         vars: Value,
         start_at: u32,
         limit: u32,
-        pick: fn(&Value) -> Option<&Value>,
+        pick: fn(&mut Value) -> Option<&mut Value>,
     ) -> Result<Vec<Value>> {
         let limit = limit.clamp(1, PAGE_MAX);
         let key = walk_key(&self.auth, query, &vars);
@@ -259,11 +259,20 @@ impl LinearClient {
             let mut v = vars.clone();
             v["first"] = json!(first);
             v["after"] = cursor.clone().map_or(Value::Null, Value::String);
-            let data = self.gql(what, query, v).await?;
-            let conn = pick(&data).cloned().unwrap_or(Value::Null);
-            let nodes = conn["nodes"].as_array().cloned().unwrap_or_default();
-            let has_next = conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
-            let end = conn["pageInfo"]["endCursor"].as_str().map(str::to_string);
+            let mut data = self.gql(what, query, v).await?;
+            let (nodes, has_next, end) = match pick(&mut data) {
+                Some(conn) => {
+                    let has_next = conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+                    let end = conn["pageInfo"]["endCursor"].as_str().map(str::to_string);
+                    let nodes = conn
+                        .get_mut("nodes")
+                        .and_then(Value::as_array_mut)
+                        .map(std::mem::take)
+                        .unwrap_or_default();
+                    (nodes, has_next, end)
+                }
+                None => (Vec::new(), false, None),
+            };
             let got = nodes.len() as u32;
             if let (true, Some(c)) = (has_next && got > 0, end.as_ref()) {
                 let at = offset + got;
@@ -363,7 +372,7 @@ impl LinearClient {
         let vars = json!({ "term": q, "filter": team_filter });
         let nodes = self
             .window("search", &query, vars, start_at, limit, |d| {
-                d.get("searchIssues")
+                d.get_mut("searchIssues")
             })
             .await?;
         Ok(nodes.iter().map(summary_from).collect())
@@ -400,7 +409,7 @@ impl LinearClient {
                 json!({ "filter": filter }),
                 start_at,
                 limit,
-                |d| d.get("issues"),
+                |d| d.get_mut("issues"),
             )
             .await?;
         Ok(nodes.iter().map(summary_from).collect())
@@ -451,10 +460,13 @@ impl LinearClient {
 
     pub async fn get_issue_full(&self, key: &str) -> Result<IssueFull> {
         let query = format!("query($id: String!) {{ issue(id: $id) {{ {ISSUE_FULL} }} }}");
-        let data = self.gql("issue", &query, json!({ "id": key })).await?;
+        let (data, comments) = tokio::try_join!(
+            self.gql("issue", &query, json!({ "id": key })),
+            self.list_comments(key),
+        )?;
         let issue = present(&data["issue"], key)?;
         let mut full = parse_issue_full(issue);
-        full.comments = self.list_comments(key).await?;
+        full.comments = comments;
         Ok(full)
     }
 

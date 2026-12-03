@@ -50,7 +50,7 @@
   import type { ConnectionPrefill } from './ConnectionForm.svelte';
   import type { BrokerCluster, Connection, ConnectionKind, ConnectionSection, DbTestResult, TestConnectionResp } from '../../lib/api/types';
   import {
-    KIND_LABEL, KIND_ORDER, fromCluster, fromConnection, groupItems, liveRowWord, rankItems, sectionPath,
+    KIND_LABEL, KIND_ORDER, buildSectionIndex, fromCluster, fromConnection, groupItems, liveRowWord, rankItems,
     type ListItem,
   } from './connectionRows';
   import OpenSessionsStrip, { type OpenSessionItem } from './OpenSessionsStrip.svelte';
@@ -75,9 +75,11 @@
       void brokers.load(wid, { withSections: false });
     });
   });
-  $effect(() => {
-    for (const c of connectionList.rows) void resourceAccess.load('connection', c.id);
-  });
+  // Root users bypass per-row resourceAccess checks; non-root users load
+  // capabilities lazily on row interaction (hover/focus/menu) instead of firing
+  // an N-connection request storm on page mount.
+  const sectionIdx = $derived(buildSectionIndex(connectionList.sections));
+  const pathOfSection = (id: string | null): string => (id ? (sectionIdx.paths.get(id) ?? '') : '');
   // Lightly restore persisted open DB tab ids (zero network dials, zero
   // workbench chunk import) so previously open sessions appear in the strip.
   $effect(() => {
@@ -131,7 +133,12 @@
       out.push({ kind: 'db', id: c.id, name: c.name, engineKind: c.kind, status, statusTitle, prod: c.environment === 'prod' });
     }
     for (const cl of brokers.openClusters) {
-      out.push({ kind: 'kafka', id: cl.id, name: cl.name, engineKind: 'kafka', status: 'connected', statusTitle: 'Open in workbench', prod: cl.environment === 'prod' });
+      const chk = connectionList.checks[cl.id];
+      const status = chk ? (chk.ok ? 'connected' : 'error') : 'idle';
+      const statusTitle = chk
+        ? (chk.ok ? 'Connected' : (chk.message || 'Can’t connect'))
+        : 'Open tab';
+      out.push({ kind: 'kafka', id: cl.id, name: cl.name, engineKind: 'kafka', status, statusTitle, prod: cl.environment === 'prod' });
     }
     for (const t of workbenchOpenState.sshTabs) {
       const ended = workbenchOpenState.sshLiveness.get(t.sessionId) === 'exited';
@@ -142,7 +149,11 @@
   });
 
   function liveStateOf(item: ListItem): { live: 'connected' | 'connecting' | null; latencyMs?: number | null } {
-    if (item.kind === 'kafka') return { live: openKafkaSet.has(item.id) ? 'connected' : null };
+    if (item.kind === 'kafka') {
+      if (!openKafkaSet.has(item.id)) return { live: null };
+      const chk = connectionList.checks[item.id];
+      return chk?.ok ? { live: 'connected', latencyMs: chk.latencyMs } : { live: null };
+    }
     if (liveSshSet.has(item.id)) return { live: 'connected' };
     if (openDbSet.has(item.id)) {
       const st = workbenchOpenState.connStatus.get(item.id);
@@ -270,7 +281,7 @@
         { separator: true },
         { label: 'All sections', checked: section === null, action: () => (section = null) },
         ...connectionList.sections.map((s) => ({
-          label: sectionPath(connectionList.sections, s.id),
+          label: pathOfSection(s.id),
           checked: section === s.id,
           action: () => (section = s.id),
         })),
@@ -365,7 +376,11 @@
 
   // ── Row actions ──────────────────────────────────────────────────────────
   const can = (c: Connection, op: string, cap: 'view' | 'edit' | 'admin' = 'edit'): boolean =>
-    resourceAccess.can('connection', c.id, op, 'connections', cap);
+    auth.isRoot || resourceAccess.can('connection', c.id, op, 'connections', cap);
+  function warmRowAccess(c: Connection | undefined): void {
+    if (!c || auth.isRoot) return;
+    void resourceAccess.load('connection', c.id);
+  }
   const isDb = (c: Connection): boolean => DB_KINDS.includes(c.kind);
 
   async function test(c: Connection): Promise<void> {
@@ -465,11 +480,12 @@
   function moveItems(current: string | null, move: (id: string | null) => void): MenuItem[] {
     return [
       { label: 'Ungrouped', checked: !current, action: () => move(null) },
-      ...connectionList.sections.map((s) => ({ label: sectionPath(connectionList.sections, s.id), checked: current === s.id, action: () => move(s.id) })),
+      ...connectionList.sections.map((s) => ({ label: pathOfSection(s.id), checked: current === s.id, action: () => move(s.id) })),
     ];
   }
 
   function connMenu(e: MouseEvent, c: Connection): void {
+    warmRowAccess(c);
     const cli = buildDbCliSnippet(c, { activeDb: null });
     const cliName = cliLabelForKind(c.kind);
     const uri = connectionUriWithoutPassword(c);
@@ -558,7 +574,7 @@
       { label: 'Rename…', icon: 'edit', action: () => void renameSection(sec) },
       { label: 'Move into', icon: 'folder', children: [
         { label: 'Top level', checked: !sec.parent_id, action: () => void moveSection(sec, null) },
-        ...connectionList.sections.filter((s) => s.id !== sec.id).map((s) => ({ label: sectionPath(connectionList.sections, s.id), checked: sec.parent_id === s.id, action: () => void moveSection(sec, s.id) })),
+        ...connectionList.sections.filter((s) => s.id !== sec.id).map((s) => ({ label: pathOfSection(s.id), checked: sec.parent_id === s.id, action: () => void moveSection(sec, s.id) })),
       ] },
       { separator: true },
       { label: 'Delete…', icon: 'trash', danger: true, action: () => void deleteSection(sec) },
@@ -618,7 +634,7 @@
             <button class="chip" onclick={() => setKind('all')} aria-label="Clear the {KIND_LABEL[kind as keyof typeof KIND_LABEL] ?? kind} filter">{KIND_LABEL[kind as keyof typeof KIND_LABEL] ?? kind} <Icon name="x" size={12} /></button>
           {/if}
           {#if section !== null}
-            <button class="chip" onclick={() => (section = null)} aria-label="Clear the section filter">{section === '' ? 'Ungrouped' : sectionPath(connectionList.sections, section)} <Icon name="x" size={12} /></button>
+            <button class="chip" onclick={() => (section = null)} aria-label="Clear the section filter">{section === '' ? 'Ungrouped' : pathOfSection(section)} <Icon name="x" size={12} /></button>
           {/if}
         </div>
       {/if}
@@ -689,7 +705,7 @@
     {@const check = connectionList.checks[item.id]}
     {@const w = testing[item.id] ? null : liveRowWord(ls.live, ls.latencyMs, check, now, (at) => rel(at))}
     {@const env = envWord(item)}
-    {@const secLabel = hasQuery ? sectionPath(connectionList.sections, item.sectionId) : ''}
+    {@const secLabel = hasQuery ? pathOfSection(item.sectionId) : ''}
     <div class="conn-row" data-connection-id={item.id}>
       <InboxRow
         twoLine
@@ -716,7 +732,7 @@
           {#if w?.latency}<span class="conn-latency">{w.latency}</span>{/if}
         {/snippet}
         {#snippet actions()}
-          <button class="icon-btn" aria-label="Actions for {item.name}" title="Actions" onclick={(e) => itemMenu(e, item)}><Icon name="more" size={14} /></button>
+          <button class="icon-btn" aria-label="Actions for {item.name}" title="Actions" onpointerenter={() => warmRowAccess(item.conn)} onfocus={() => warmRowAccess(item.conn)} onclick={(e) => itemMenu(e, item)}><Icon name="more" size={14} /></button>
         {/snippet}
       </InboxRow>
       {#if !testing[item.id] && check && !check.ok && item.conn}
@@ -834,65 +850,18 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
-  .conn-search-hint .prod {
-    color: var(--danger);
-    font-weight: 600;
-  }
-  .kbd-hint {
-    flex-shrink: 0;
-    padding: 0 var(--sp-1);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    font-size: var(--fs-xs);
-    font-variant-numeric: tabular-nums;
-  }
-  .conn-check-err {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    padding: var(--sp-1) var(--sp-4) var(--sp-2);
-    font-size: var(--fs-xs);
-    color: var(--danger);
-  }
-  .conn-check-msg {
-    min-width: 0;
-    flex: 1;
-  }
-  .conn-check-at {
-    flex-shrink: 0;
-    color: var(--text-dim);
-    font-variant-numeric: tabular-nums;
-  }
-  .conn-latency {
-    flex-shrink: 0;
-    margin-inline-start: auto;
-    font-variant-numeric: tabular-nums;
-  }
-  /* The hover ⋯ (24 px + its inset and lead-in) covers line 3's end: line 3
-     makes room, so its text ends in an ellipsis beside it, not under it. */
+  .conn-search-hint .prod { color: var(--danger); font-weight: 600; }
+  .kbd-hint { flex-shrink: 0; padding: 0 var(--sp-1); border: 1px solid var(--border); border-radius: var(--radius-s); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+  .conn-check-err { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-1) var(--sp-4) var(--sp-2); font-size: var(--fs-xs); color: var(--danger); }
+  .conn-check-msg { min-width: 0; flex: 1; }
+  .conn-check-at { flex-shrink: 0; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .conn-latency { flex-shrink: 0; margin-inline-start: auto; font-variant-numeric: tabular-nums; }
   @media (hover: hover) {
-    .conn-row:is(:hover, :focus-within) :global(.tr-l3) {
-      padding-inline-end: calc(24px + var(--sp-2) + var(--sp-3) - var(--sp-5));
-    }
+    .conn-row:is(:hover, :focus-within) :global(.tr-l3) { padding-inline-end: calc(24px + var(--sp-2) + var(--sp-3) - var(--sp-5)); }
   }
-  .conn-empty-sec {
-    margin: 0;
-    padding: var(--sp-2) var(--sp-5);
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .empty-alt {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: var(--sp-2);
-    margin-block-start: var(--sp-3);
-  }
-  .empty-note {
-    margin: var(--sp-3) 0 0;
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-  }
+  .conn-empty-sec { margin: 0; padding: var(--sp-2) var(--sp-5); font-size: var(--fs-s); color: var(--text-dim); }
+  .empty-alt { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--sp-2); margin-block-start: var(--sp-3); }
+  .empty-note { margin: var(--sp-3) 0 0; color: var(--text-dim); font-size: var(--fs-s); }
   /* Touch: every control is finger-sized (44 px). */
   @media (hover: none), (pointer: coarse) {
     .conn-search {

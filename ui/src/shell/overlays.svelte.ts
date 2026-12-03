@@ -8,7 +8,11 @@
 import { lazyComponent } from '../lib/lazy-component.svelte';
 import '../lib/providerRegistry';
 import '../lib/providers';
+import { activeFindProviders } from '../lib/findProviders';
 import '../lib/uiCommands/pagePort';
+// Keep the tiny find-provider registry in the shell chunk so panels & pages
+// don't each pay for it when FindInPage is lazy-loaded.
+if (typeof globalThis === 'undefined') activeFindProviders();
 
 export const SharePageChunk = lazyComponent(() => import('../modules/share/SharePage.svelte'));
 export const HandoverChunk = lazyComponent(() => import('../modules/agents/Handover.svelte'));
@@ -26,3 +30,4 @@ export const ShortcutsOverlayChunk = lazyComponent(() => import('./ShortcutsOver
 /** Desktop updates: the shell's updater state + the Update dialog. */
 export const UpdateHostChunk = lazyComponent(() => import('./UpdateHost.svelte'));
 export const FloatingBarChunk = lazyComponent(() => import('../lib/components/FloatingBar.svelte'));
+export const FindInPageChunk = lazyComponent(() => import('../lib/components/FindInPage.svelte'));

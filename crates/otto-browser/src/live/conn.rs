@@ -88,14 +88,37 @@ impl CdpConn {
 
         let writer_closed = closed_tx.clone();
         let mut write = write;
+        const WRITE_COALESCE_MAX_BYTES: usize = 256 * 1024;
+        const WRITE_COALESCE_MAX_MSGS: usize = 64;
+        const BUF_SHRINK_THRESHOLD: usize = 1024 * 1024;
         let writer = tokio::spawn(async move {
-            while let Some((mut msg, _charge)) = out_rx.recv().await {
-                msg.push(0);
-                if write.write_all(&msg).await.is_err() {
+            let mut batch: Vec<u8> = Vec::with_capacity(4096);
+            let mut permits = Vec::with_capacity(16);
+            while let Some((msg, charge)) = out_rx.recv().await {
+                batch.clear();
+                permits.clear();
+                batch.extend_from_slice(&msg);
+                batch.push(0);
+                permits.push(charge);
+                while batch.len() < WRITE_COALESCE_MAX_BYTES
+                    && permits.len() < WRITE_COALESCE_MAX_MSGS
+                {
+                    match out_rx.try_recv() {
+                        Ok((next_msg, next_charge)) => {
+                            batch.extend_from_slice(&next_msg);
+                            batch.push(0);
+                            permits.push(next_charge);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let res = write.write_all(&batch).await;
+                permits.clear();
+                if res.is_err() || write.flush().await.is_err() {
                     break;
                 }
-                if write.flush().await.is_err() {
-                    break;
+                if batch.capacity() > BUF_SHRINK_THRESHOLD {
+                    batch = Vec::with_capacity(4096);
                 }
             }
             let _ = writer_closed.send(true);
@@ -109,7 +132,7 @@ impl CdpConn {
         let stop_writer = writer.abort_handle();
         let reader = tokio::spawn(async move {
             let mut buf_reader = BufReader::with_capacity(1 << 16, read);
-            let mut buf: Vec<u8> = Vec::new();
+            let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
             loop {
                 buf.clear();
                 let read = tokio::select! {
@@ -121,12 +144,19 @@ impl CdpConn {
                     Ok(true) => {}
                     Ok(false) | Err(_) => break,
                 }
-                let Ok(v) = serde_json::from_slice::<Value>(&buf) else {
+                let wire_len = buf.len();
+                let parsed = serde_json::from_slice::<Value>(&buf);
+                // Reclaim large spike buffers (e.g. >1 MiB full-page screenshots)
+                // immediately so idle sessions don't retain multi-MB heap capacity.
+                if buf.capacity() > BUF_SHRINK_THRESHOLD {
+                    buf = Vec::with_capacity(64 * 1024);
+                }
+                let Ok(v) = parsed else {
                     continue;
                 };
                 if !dispatch(
                     v,
-                    buf.len(),
+                    wire_len,
                     &event_budget,
                     &pending_r,
                     &routes_r,

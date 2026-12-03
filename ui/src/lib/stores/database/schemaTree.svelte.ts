@@ -261,6 +261,10 @@ export class DbSchemaTreeStore {
     for (const nodeId of this.db.expanded) void this.loadChildren(id, nodeId);
   }
 
+  /** Last failed server-side object search error, scoped to `objectSearchErrorQuery`. */
+  objectSearchError = $state<string | null>(null);
+  objectSearchErrorQuery = $state('');
+
   /**
    * Server-side object lookup. The tree's own filter only ever sees nodes that
    * are already loaded, so finding a table inside a never-opened schema has to
@@ -268,10 +272,17 @@ export class DbSchemaTreeStore {
    */
   async searchObjects(q: string, schema?: string): Promise<void> {
     const connId = this.db.selectedConnId;
-    if (!connId || !q.trim()) {
+    const trimmed = q.trim();
+    if (!connId || !trimmed) {
+      this.objectSearchAbort?.abort();
+      this.objectSearchAbort = null;
+      this.objectSearchSeq++;
       this.db.objectSearchHits = null;
+      this.db.objectSearching = false;
       this.db.objectSearchTruncated = false;
       this.db.objectSearchScanned = 0;
+      this.objectSearchError = null;
+      this.objectSearchErrorQuery = '';
       return;
     }
     const seq = ++this.objectSearchSeq;
@@ -280,11 +291,13 @@ export class DbSchemaTreeStore {
     this.objectSearchAbort?.abort();
     const ac = (this.objectSearchAbort = new AbortController());
     this.db.objectSearching = true;
+    this.objectSearchError = null;
+    this.objectSearchErrorQuery = '';
     try {
       const r = await api.post<ObjectSearchResult>(
         `${this.db.connBase(connId)}/search-objects`,
         {
-          q: q.trim(),
+          q: trimmed,
           schema: this.db.objectSearchScope === 'schema' ? schema : undefined,
           scope: this.db.objectSearchScope,
         },
@@ -295,10 +308,15 @@ export class DbSchemaTreeStore {
       this.db.objectSearchHits = r.hits;
       this.db.objectSearchTruncated = r.truncated;
       this.db.objectSearchScanned = r.scanned;
+      this.objectSearchError = null;
+      this.objectSearchErrorQuery = '';
     } catch (e) {
       if (seq === this.objectSearchSeq && !isAbortError(e)) {
-        this.db.objectSearchHits = [];
-        toastError('Couldn’t object search', e);
+        // Keep hits null so SchemaTree renders an inline error with Retry
+        // instead of masquerading as "0 matches".
+        this.db.objectSearchHits = null;
+        this.objectSearchError = loadErrorText(e);
+        this.objectSearchErrorQuery = trimmed;
       }
     } finally {
       if (seq === this.objectSearchSeq) {
@@ -317,6 +335,8 @@ export class DbSchemaTreeStore {
     this.db.objectSearching = false;
     this.db.objectSearchTruncated = false;
     this.db.objectSearchScanned = 0;
+    this.objectSearchError = null;
+    this.objectSearchErrorQuery = '';
   }
 
   objectSearchSeq = 0;

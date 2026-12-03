@@ -225,18 +225,19 @@
           <span class="col-action" role="columnheader"><span class="sr-only">Actions</span></span>
         </div>
         {#each visible as t (t.id)}
-          <div class="token-row" class:expired={isExpired(t)} role="row">
+          {@const expired = isExpired(t)}
+          <div class="token-row" class:expired role="row">
             <span class="col-label" role="cell">
               <span class="tok-label" title={t.label ?? undefined}>{rowName(t)}</span>
               <span class="tok-meta">
                 {#if sessionToken(t)}{t.session_id ? 'Managed session' : 'Legacy session label'}{t.session_exists === false ? ' · session deleted' : ''} · {/if}<span class="mono">{t.token_prefix}…</span>
                 <!-- Phone only: the Expires column is hidden there, so say it here (display:none at desktop keeps it out of the a11y tree). -->
-                <span class="chip exp-phone" class:bad={isExpired(t)} title={absDate(t.expires_at)}>{isExpired(t) ? 'Expired' : `Expires ${rel(t.expires_at)}`}</span>
+                <span class="chip exp-phone" class:bad={expired} title={absDate(t.expires_at)}>{expired ? 'Expired' : `Expires ${rel(t.expires_at)}`}</span>
               </span>
             </span>
             <span class="col-seen" role="cell" title={absDate(t.last_seen_at)}>{t.last_seen_at ? rel(t.last_seen_at) : 'Never'}</span>
-            <span class="col-exp" class:warn={isExpired(t)} role="cell" title={absDate(t.expires_at)}>
-              {isExpired(t) ? 'Expired' : rel(t.expires_at)}
+            <span class="col-exp" class:warn={expired} role="cell" title={absDate(t.expires_at)}>
+              {expired ? 'Expired' : rel(t.expires_at)}
             </span>
             <span class="col-action" role="cell">
               <button

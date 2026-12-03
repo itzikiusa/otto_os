@@ -6,15 +6,18 @@
   // Submitting hands the values to the console, which asks the confirmation
   // (decision 8) before anything is sent; the form stays open until then.
   import Modal from '../../../lib/components/Modal.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
   import type { JenkinsParamDef } from '../../../lib/api/types';
 
   interface Props {
     job: string;
     params: JenkinsParamDef[];
-    onsubmit: (values: Record<string, string>) => void;
+    busy?: boolean;
+    error?: string;
+    onsubmit: (values: Record<string, string>) => void | Promise<void>;
     onclose: () => void;
   }
-  let { job, params, onsubmit, onclose }: Props = $props();
+  let { job, params, busy = false, error = '', onsubmit, onclose }: Props = $props();
 
   const KNOWN = new Set(['string', 'text', 'boolean', 'choice', 'password']);
   const initial = (p: JenkinsParamDef): string =>
@@ -22,20 +25,28 @@
   // svelte-ignore state_referenced_locally
   let values = $state<Record<string, string>>(Object.fromEntries(params.map((p) => [p.name, initial(p)])));
 
-  function submit(e: SubmitEvent): void {
-    e.preventDefault();
+  function collect(): Record<string, string> {
     const out: Record<string, string> = {};
     for (const p of params) {
       const v = values[p.name] ?? '';
       if (!KNOWN.has(p.kind) || (p.kind === 'password' && v === '')) continue;
       out[p.name] = v;
     }
-    onsubmit(out);
+    return out;
+  }
+
+  function submit(e: SubmitEvent): void {
+    e.preventDefault();
+    if (busy) return;
+    void onsubmit(collect());
   }
 </script>
 
-<Modal title="Build {job}" width={520} {onclose}>
+<Modal title="Build {job}" width={520} onclose={() => { if (!busy) onclose(); }}>
   <form id="jk-params" class="form" onsubmit={submit} data-testid="jk-params">
+    {#if error}
+      <LoadState variant="compact" what="the build" {error} onretry={() => { if (!busy) void onsubmit(collect()); }} empty={false} />
+    {/if}
     {#each params as p (p.name)}
       {@const id = `jk-p-${p.name}`}
       {#if !KNOWN.has(p.kind)}
@@ -46,7 +57,7 @@
         </div>
       {:else if p.kind === 'boolean'}
         <label class="check">
-          <input type="checkbox" checked={values[p.name] === 'true'} onchange={(e) => (values[p.name] = String(e.currentTarget.checked))} data-param={p.name} />
+          <input type="checkbox" disabled={busy} checked={values[p.name] === 'true'} onchange={(e) => (values[p.name] = String(e.currentTarget.checked))} data-param={p.name} />
           <span class="mono">{p.name}</span>
         </label>
         {#if p.description}<p class="hint desc">{p.description}</p>{/if}
@@ -54,11 +65,11 @@
         <div class="field">
           <label for={id} class="mono">{p.name}</label>
           {#if p.kind === 'choice'}
-            <select {id} class="input" bind:value={values[p.name]} data-param={p.name}>
+            <select {id} class="input" disabled={busy} bind:value={values[p.name]} data-param={p.name}>
               {#each p.choices ?? [] as c (c)}<option value={c}>{c}</option>{/each}
             </select>
           {:else if p.kind === 'text'}
-            <textarea {id} class="input mono jk-ta" rows="4" dir="auto" bind:value={values[p.name]} data-param={p.name}></textarea>
+            <textarea {id} class="input mono jk-ta" rows="4" dir="auto" disabled={busy} bind:value={values[p.name]} data-param={p.name}></textarea>
           {:else}
             <input
               {id}
@@ -67,6 +78,7 @@
               dir="auto"
               type={p.kind === 'password' ? 'password' : 'text'}
               autocomplete="off"
+              disabled={busy}
               placeholder={p.kind === 'password' ? 'Leave empty to use the job’s default' : ''}
               bind:value={values[p.name]}
               data-param={p.name}
@@ -79,8 +91,8 @@
   </form>
   {#snippet footer()}
     <span class="spacer"></span>
-    <button type="button" class="btn" onclick={onclose}>Cancel</button>
-    <button type="submit" form="jk-params" class="btn primary" data-testid="jk-params-build">Build…</button>
+    <button type="button" class="btn" disabled={busy} onclick={onclose}>Cancel</button>
+    <button type="submit" form="jk-params" class="btn primary" disabled={busy} data-testid="jk-params-build">{busy ? 'Starting…' : 'Build…'}</button>
   {/snippet}
 </Modal>
 

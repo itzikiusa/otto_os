@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Bytes;
 
 use super::conn::CdpEvent;
 use super::control::{ControlError, ControlLock};
@@ -27,6 +28,7 @@ use super::input;
 use super::process::{download_behavior, ephemeral_downloads_dir, ChromeProcess, ProcessKey};
 use super::protocol::{
     encode_frame, jpeg_size, ClientMsg, ControlAction, FrameHeader, NavAction, ServerMsg,
+    FRAME_VERSION,
 };
 use super::runtime::{cdp_live, LiveError};
 use super::types::{
@@ -53,7 +55,7 @@ pub const MAX_CAPTURE_PX: f64 = 16_384.0;
 #[derive(Debug, Clone)]
 pub enum ViewerOut {
     Text(String),
-    Frame(Arc<Vec<u8>>),
+    Frame(Arc<Bytes>),
 }
 
 struct Viewer {
@@ -61,7 +63,7 @@ struct Viewer {
     can_drive: bool,
     warned: bool,
     tx: mpsc::Sender<ViewerOut>,
-    flow: ViewerFlow<Arc<Vec<u8>>>,
+    flow: ViewerFlow<Arc<Bytes>>,
 }
 
 struct Inner {
@@ -387,30 +389,26 @@ impl LiveSession {
                 LiveError::Engine(format!("cannot intercept this page's requests: {e}"))
             })?;
         }
-        conn.call("Page.enable", json!({}), sid)
-            .await
-            .map_err(cdp_live)?;
-        let _ = conn
-            .call(
+        let (page_res, _, _, metrics_res) = tokio::join!(
+            conn.call("Page.enable", json!({}), sid),
+            conn.call(
                 "Page.setInterceptFileChooserDialog",
                 json!({"enabled": true}),
                 sid,
-            )
-            .await;
-        let _ = conn
-            .call(
+            ),
+            conn.call(
                 "Emulation.setFocusEmulationEnabled",
                 json!({"enabled": true}),
                 sid,
-            )
-            .await;
-        conn.call(
-            "Emulation.setDeviceMetricsOverride",
-            metrics_params(vp),
-            sid,
-        )
-        .await
-        .map_err(cdp_live)?;
+            ),
+            conn.call(
+                "Emulation.setDeviceMetricsOverride",
+                metrics_params(vp),
+                sid,
+            ),
+        );
+        page_res.map_err(cdp_live)?;
+        metrics_res.map_err(cdp_live)?;
         Ok(())
     }
 
@@ -764,19 +762,31 @@ impl LiveSession {
     }
 
     fn on_frame(&self, params: &Value) {
+        const HEADER_RESERVE: usize = 512;
         let Some(sc_sid) = params["sessionId"].as_i64() else {
             return;
         };
-        let Ok(bytes) =
-            base64::engine::general_purpose::STANDARD.decode(params["data"].as_str().unwrap_or(""))
-        else {
+        // Fast path: if no viewer is attached, skip base64 decode & frame encoding.
+        if self.viewers.lock().map(|vs| vs.is_empty()).unwrap_or(true) {
             self.ack_chrome(sc_sid);
             return;
-        };
+        }
+        let b64 = params["data"].as_str().unwrap_or("");
+        // Decode base64 directly into a single buffer after reserving header
+        // headroom so the JPEG payload is never allocated or copied twice.
+        let mut raw = Vec::with_capacity(HEADER_RESERVE + base64::decoded_len_estimate(b64.len()));
+        raw.resize(HEADER_RESERVE, 0);
+        if base64::engine::general_purpose::STANDARD
+            .decode_vec(b64, &mut raw)
+            .is_err()
+        {
+            self.ack_chrome(sc_sid);
+            return;
+        }
         let md = &params["metadata"];
         let f = |k: &str| md[k].as_f64().unwrap_or(0.0);
-        let (w, h) =
-            jpeg_size(&bytes).unwrap_or((f("deviceWidth") as u32, f("deviceHeight") as u32));
+        let (w, h) = jpeg_size(&raw[HEADER_RESERVE..])
+            .unwrap_or((f("deviceWidth") as u32, f("deviceHeight") as u32));
         let seq = self.frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let header = FrameHeader {
             seq,
@@ -791,7 +801,17 @@ impl LiveSession {
             scroll_y: f("scrollOffsetY"),
             timestamp: f("timestamp"),
         };
-        let frame = Arc::new(encode_frame(&header, &bytes));
+        let json = serde_json::to_vec(&header).unwrap_or_default();
+        let prefix_len = 5 + json.len();
+        let frame = if prefix_len <= HEADER_RESERVE {
+            let start = HEADER_RESERVE - prefix_len;
+            raw[start] = FRAME_VERSION;
+            raw[start + 1..start + 5].copy_from_slice(&(json.len() as u32).to_be_bytes());
+            raw[start + 5..HEADER_RESERVE].copy_from_slice(&json);
+            Arc::new(Bytes::from(raw).slice(start..))
+        } else {
+            Arc::new(Bytes::from(encode_frame(&header, &raw[HEADER_RESERVE..])))
+        };
         let now = Instant::now();
         let mut any_capacity = false;
         let mut none = true;
@@ -1081,7 +1101,9 @@ impl LiveSession {
                 if let Ok(mut i) = self.inner.lock() {
                     i.dialog_seq += 1;
                 }
-                call(("Page.handleJavaScriptDialog", p)).await
+                let res = call(("Page.handleJavaScriptDialog", p)).await;
+                self.broadcast_msg(dialog_closed_msg());
+                res
             }
             ClientMsg::Emulate {
                 viewport,
@@ -1273,36 +1295,32 @@ impl LiveSession {
         )
         .await
         .map_err(cdp_live)?;
-        if let Err(e) = conn
-            .call(
+        let (touch_res, ua_res, media_res) = tokio::join!(
+            conn.call(
                 "Emulation.setTouchEmulationEnabled",
                 emulation::touch_emulation_params(&emu),
                 sid,
-            )
-            .await
-        {
-            tracing::warn!("browser live: Emulation.setTouchEmulationEnabled failed: {e}");
-            emu.has_touch = prev_emu.has_touch;
-        }
-        if let Err(e) = conn
-            .call(
+            ),
+            conn.call(
                 "Emulation.setUserAgentOverride",
                 emulation::user_agent_params(&emu),
                 sid,
-            )
-            .await
-        {
-            tracing::warn!("browser live: Emulation.setUserAgentOverride failed: {e}");
-            emu.user_agent = prev_emu.user_agent;
-        }
-        if let Err(e) = conn
-            .call(
+            ),
+            conn.call(
                 "Emulation.setEmulatedMedia",
                 emulation::emulated_media_params(&emu),
                 sid,
-            )
-            .await
-        {
+            ),
+        );
+        if let Err(e) = touch_res {
+            tracing::warn!("browser live: Emulation.setTouchEmulationEnabled failed: {e}");
+            emu.has_touch = prev_emu.has_touch;
+        }
+        if let Err(e) = ua_res {
+            tracing::warn!("browser live: Emulation.setUserAgentOverride failed: {e}");
+            emu.user_agent = prev_emu.user_agent;
+        }
+        if let Err(e) = media_res {
             tracing::warn!("browser live: Emulation.setEmulatedMedia failed: {e}");
             emu.color_scheme = prev_emu.color_scheme;
         }
@@ -1330,34 +1348,47 @@ impl LiveSession {
             if let Ok(mut i) = self.inner.lock() {
                 i.devtools.enabled = true;
             }
-            if let Err(e) = conn.call("Runtime.enable", json!({}), sid).await {
-                if let Ok(mut i) = self.inner.lock() {
-                    i.devtools.enabled = false;
-                }
-                return Err(cdp_live(e));
-            }
             // Zero body buffer caps: we only collect metadata (method, redacted
             // URL, status, timing), never response payloads.
-            if let Err(e) = conn
-                .call(
+            let (rt_res, net_res) = tokio::join!(
+                conn.call("Runtime.enable", json!({}), sid),
+                conn.call(
                     "Network.enable",
                     json!({"maxTotalBufferSize": 0, "maxResourceBufferSize": 0}),
                     sid,
-                )
-                .await
-            {
-                let _ = conn.call("Runtime.disable", json!({}), sid).await;
-                if let Ok(mut i) = self.inner.lock() {
-                    i.devtools.enabled = false;
+                ),
+            );
+            match (rt_res, net_res) {
+                (Ok(_), Ok(_)) => {}
+                (Err(e), Ok(_)) => {
+                    let _ = conn.call("Network.disable", json!({}), sid).await;
+                    if let Ok(mut i) = self.inner.lock() {
+                        i.devtools.enabled = false;
+                    }
+                    return Err(cdp_live(e));
                 }
-                return Err(cdp_live(e));
+                (Ok(_), Err(e)) => {
+                    let _ = conn.call("Runtime.disable", json!({}), sid).await;
+                    if let Ok(mut i) = self.inner.lock() {
+                        i.devtools.enabled = false;
+                    }
+                    return Err(cdp_live(e));
+                }
+                (Err(e), Err(_)) => {
+                    if let Ok(mut i) = self.inner.lock() {
+                        i.devtools.enabled = false;
+                    }
+                    return Err(cdp_live(e));
+                }
             }
         } else {
             if let Ok(mut i) = self.inner.lock() {
                 i.devtools.enabled = false;
             }
-            let _ = conn.call("Runtime.disable", json!({}), sid).await;
-            let _ = conn.call("Network.disable", json!({}), sid).await;
+            let _ = tokio::join!(
+                conn.call("Runtime.disable", json!({}), sid),
+                conn.call("Network.disable", json!({}), sid),
+            );
         }
         let snapshot = match self.inner.lock() {
             Ok(i) => i.devtools.snapshot(),
@@ -1821,6 +1852,21 @@ impl LiveSession {
                                 Some(&s.sid),
                             )
                             .await;
+                        let should_clear = s
+                            .inner
+                            .lock()
+                            .map(|mut i| {
+                                if i.dialog_seq == seq {
+                                    i.dialog_seq += 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if should_clear {
+                            s.broadcast_msg(dialog_closed_msg());
+                        }
                     }
                 });
             }
@@ -1828,6 +1874,7 @@ impl LiveSession {
                 if let Ok(mut i) = self.inner.lock() {
                     i.dialog_seq += 1;
                 }
+                self.broadcast_msg(dialog_closed_msg());
             }
             "Page.fileChooserOpened" => {
                 self.broadcast_msg(ServerMsg::error(
@@ -2043,6 +2090,15 @@ fn prune_approval_shots(dir: &std::path::Path, max_files: usize, max_age: Durati
 
 /// Cap all user-visible fields from `Page.javascriptDialogOpening` so a hostile
 /// page cannot flood viewers with multi-megabyte `defaultPrompt` or `url` strings.
+fn dialog_closed_msg() -> ServerMsg {
+    ServerMsg::Dialog {
+        dialog_type: "closed".into(),
+        message: String::new(),
+        default_prompt: String::new(),
+        url: String::new(),
+    }
+}
+
 fn bound_dialog_msg(p: &Value) -> ServerMsg {
     ServerMsg::Dialog {
         dialog_type: p["type"]
@@ -2574,7 +2630,7 @@ mod tests {
         // Fill alice's flow window so the next offered frame is buffered in `flow`
         // and flushed on `on_ack`.
         let now = Instant::now();
-        let dummy = Arc::new(vec![1u8, 2, 3]);
+        let dummy = Arc::new(Bytes::from_static(&[1u8, 2, 3]));
         {
             let mut vs = session.viewers.lock().unwrap();
             let v = vs.get_mut(&alice.id).unwrap();

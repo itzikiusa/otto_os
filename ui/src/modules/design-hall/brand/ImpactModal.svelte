@@ -31,6 +31,7 @@
 
   const affected = $derived(impact?.consumers.filter((c) => c.affected.length > 0) ?? []);
   const untouched = $derived(impact ? impact.artifact_count - affected.length : 0);
+  const impactReady = $derived(!!impact && !loading && !error);
 
   function when(c: BrandConsumer): { text: string; tone: BadgeTone } {
     if (c.policy === 'pinned') return { text: 'pinned · stays until updated', tone: 'warn' };
@@ -121,8 +122,14 @@
 
   {#snippet footer()}
     <button class="btn" onclick={onclose}>Close</button>
-    <button class="btn primary" onclick={onsave} disabled={!canSave || saving} data-testid="brand-impact-save">
-      {saving ? 'Saving…' : `Save as v${nextSeq}`}
+    <button
+      class="btn primary"
+      onclick={onsave}
+      disabled={!canSave || saving || !impactReady}
+      title={!impactReady ? (loading ? 'Waiting for impact check…' : 'Impact check failed — retry above before saving') : undefined}
+      data-testid="brand-impact-save"
+    >
+      {saving ? 'Saving…' : loading ? 'Checking impact…' : `Save as v${nextSeq}`}
     </button>
   {/snippet}
 </Modal>

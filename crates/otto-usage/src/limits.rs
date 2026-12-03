@@ -72,11 +72,26 @@ fn response_cache() -> &'static std::sync::Mutex<HashMap<LimitsCacheKey, LimitsC
     RESPONSE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+/// Query params for `GET /usage/limits`. Accepts `refresh=1` or `refresh=true`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct LimitsQuery {
+    pub refresh: Option<String>,
+}
+
+impl LimitsQuery {
+    pub fn force_refresh(&self) -> bool {
+        self.refresh
+            .as_deref()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+}
+
 pub fn invalidate_response_cache() {
     response_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    scan::invalidate_cache();
 }
 
 pub fn cached_response(

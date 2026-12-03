@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { loadSource } from './sourceHarness.ts';
+import { componentFunctions } from './componentFunctions.ts';
 
 // The real store, with the transport and workspace stubbed out.
 function store(get: (path: string) => Promise<unknown> = async () => []) {
@@ -273,4 +274,147 @@ test('the bell spins only until a load settles and shows rows + inline Retry on 
     /<LoadState[\s\S]*error=\{notifications\.error\}[\s\S]*onretry=\{\(\) => notifications\.load\(\)\}/,
   );
   assert.match(src.slice(src.indexOf('{#each sections as sec')), /<\/LoadState>/);
+});
+
+test('failed markAllRead rollback preserves newly arrived notifications (UX #8)', async () => {
+  let rejectPost!: (err: Error) => void;
+  const { notifications: n } = loadSource(new URL('../src/lib/stores/notifications.svelte.ts', import.meta.url), {
+    svelte: { untrack: (fn: () => unknown) => fn() },
+    '../api/client': {
+      api: {
+        get: async () => [],
+        post: () => new Promise((_r, rej) => { rejectPost = rej; }),
+        del: async () => ({}),
+      },
+    },
+    '../toast.svelte': { toasts: { warn() {}, info() {}, error() {} } },
+    '../toastError': { toastError() {} },
+    '../external': { openExternal: async () => {} },
+    './workspace.svelte': { ws: { sessions: [], getSession: () => null } },
+    '../desktop': { isEmbedded: false },
+    '../router.svelte': { router: { go() {} } },
+    '../noticeRoute': { parseNoticeRoute: () => null },
+    '../confirm.svelte': { confirmer: { ask: async () => true } },
+  });
+  n.notices = [notice({ id: 'old', read: false })];
+  const pending = n.markAllRead();
+  assert.equal(n.notices[0].read, true);
+  n.ingest(notice({ id: 'fresh', created_at: '2026-09-24T13:00:00Z', read: false }));
+  rejectPost(new Error('offline'));
+  await pending;
+  assert.equal(
+    n.notices.map((x: { id: string; read: boolean }) => `${x.id}:${x.read}`).join(','),
+    'fresh:false,old:false',
+  );
+});
+
+test('prefsLoadError blocks overwriting server defaults and serialized saves isolate field rollbacks (UX #130, #131)', async () => {
+  const puts: unknown[] = [];
+  const errors: string[] = [];
+  let failSettingsGet = true;
+  let putCalls = 0;
+  const { notifications: n } = loadSource(new URL('../src/lib/stores/notifications.svelte.ts', import.meta.url), {
+    svelte: { untrack: (fn: () => unknown) => fn() },
+    '../api/client': {
+      api: {
+        get: async (path: string) => {
+          if (path === '/notifications/settings') {
+            if (failSettingsGet) throw new Error('settings 500');
+            return { expiry_threshold_days: 7, native_enabled: true, session_events: true, native_on_waiting: true };
+          }
+          return [];
+        },
+        put: async (_path: string, body: unknown) => {
+          puts.push(body);
+          putCalls += 1;
+          if (putCalls === 1) throw new Error('first toggle failed');
+          return body;
+        },
+        post: async () => ({}),
+        del: async () => ({}),
+      },
+    },
+    '../toast.svelte': { toasts: { warn() {}, info() {}, error: (t: string) => errors.push(t) } },
+    '../toastError': { toastError: (t: string) => errors.push(t) },
+    '../external': { openExternal: async () => {} },
+    './workspace.svelte': { ws: { sessions: [], getSession: () => null } },
+    '../desktop': { isEmbedded: false },
+    '../router.svelte': { router: { go() {} } },
+    '../noticeRoute': { parseNoticeRoute: () => null },
+    '../confirm.svelte': { confirmer: { ask: async () => true } },
+  });
+  await n.load();
+  assert.equal(n.prefsLoaded, false);
+  assert.match(n.prefsLoadError, /settings 500/);
+  await n.saveSettings({ ...n.settings, native_enabled: false });
+  assert.equal(puts.length, 0, 'never PUTs fallback defaults when prefs failed to load');
+  assert.equal(n.settings.native_enabled, true);
+
+  // Once prefs load succeeds, rapid edits serialize and a failed first edit never reverts a second field.
+  failSettingsGet = false;
+  await n.load();
+  assert.equal(n.prefsLoaded, true);
+  assert.equal(n.prefsLoadError, null);
+  const p1 = n.saveSettings({ ...n.settings, native_enabled: false });
+  const p2 = n.saveSettings({ ...n.settings, session_events: false });
+  await Promise.all([p1, p2]);
+  assert.equal(n.settings.native_enabled, true, 'failed first toggle rolled back');
+  assert.equal(n.settings.session_events, false, 'successful second toggle preserved');
+});
+
+test('loadSettings() unifies preferences readiness and dedupes concurrent loads (I3 Medium)', async () => {
+  let settingsGets = 0;
+  let releaseSettings!: (v: unknown) => void;
+  const { notifications: n } = loadSource(new URL('../src/lib/stores/notifications.svelte.ts', import.meta.url), {
+    svelte: { untrack: (fn: () => unknown) => fn() },
+    '../api/client': {
+      api: {
+        get: (path: string) => {
+          if (path === '/notifications/settings') {
+            settingsGets += 1;
+            return new Promise((r) => { releaseSettings = r; });
+          }
+          return Promise.resolve([]);
+        },
+        put: async (_path: string, body: unknown) => body,
+        post: async () => ({}),
+        del: async () => ({}),
+      },
+    },
+    '../toast.svelte': { toasts: { warn() {}, info() {}, error() {} } },
+    '../toastError': { toastError() {} },
+    '../external': { openExternal: async () => {} },
+    './workspace.svelte': { ws: { sessions: [], getSession: () => null, statusMap: {}, markNeedsYou() {} } },
+    '../desktop': { isEmbedded: false },
+    '../router.svelte': { router: { go() {} } },
+    '../noticeRoute': { parseNoticeRoute: () => null },
+    '../confirm.svelte': { confirmer: { ask: async () => true } },
+  });
+
+  const pLoad = n.load();
+  const pSettings = n.loadSettings();
+  assert.equal(settingsGets, 1, 'Notifications page joins in-flight store preferences load');
+  assert.equal(n.prefsLoaded, false);
+  assert.equal(n.prefsLoading, true);
+  releaseSettings({ expiry_threshold_days: 5, native_enabled: false, session_events: true, native_on_waiting: true });
+  await Promise.all([pLoad, pSettings]);
+  assert.equal(n.prefsLoaded, true);
+  assert.equal(n.prefsLoading, false);
+  assert.equal(n.settings.expiry_threshold_days, 5);
+
+  // Settings page retryPrefs delegates to notifications.loadSettings({ force: true })
+  // and save() gates on prefsReady before calling notifications.saveSettings.
+  const calls: unknown[] = [];
+  const ctx = componentFunctions(new URL('../src/modules/settings/Notifications.svelte', import.meta.url), ['retryPrefs', 'save'], {
+    prefsReady: false,
+    notifications: {
+      settings: { expiry_threshold_days: 5, native_enabled: false, session_events: true, native_on_waiting: true },
+      loadSettings: async (opts: unknown) => calls.push(['loadSettings', opts]),
+      saveSettings: async (next: unknown) => calls.push(['saveSettings', next]),
+    },
+  });
+  ctx.save({ native_enabled: true });
+  assert.equal(calls.length, 0, 'save is blocked while prefsReady is false');
+  await ctx.retryPrefs();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['loadSettings', { force: true }]]);
 });

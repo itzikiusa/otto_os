@@ -277,7 +277,7 @@
           {#if !logsAllowed}
             <EmptyState variant="page" icon="lock" title="No access" body="Reading CloudWatch Logs needs the account’s CloudWatch (metrics) permission. Ask an administrator for a grant." />
           {:else}
-            {#key `${account.id}/logs/${aws.accessRevision}`}
+            {#key `${account.id}/logs`}
               <LazyMount lazy={VIEWS.logs} what="CloudWatch Logs" props={{ account, onsignin: () => void signIn(account) }} />
             {/key}
           {/if}
@@ -291,7 +291,7 @@
             body={`You don’t have View on ${routeService.toUpperCase()} for the AWS console. Ask an administrator for a grant.`}
           />
         {:else}
-          {#key `${account.id}/${routeService}/${aws.accessRevision}`}
+          {#key `${account.id}/${routeService}`}
             <LazyMount lazy={VIEWS[routeService]} what={`the ${SERVICE_LABEL[routeService]} view`} props={{ account, onsignin: () => void signIn(account) }} />
           {/key}
         {/if}

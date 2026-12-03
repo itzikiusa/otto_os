@@ -39,8 +39,9 @@
   // with OverviewTab's body preview): urls / loading / errors by id.
   const atts = new AttachmentUrls();
 
-  // Upload-in-progress count (for optimistic thumbnails).
-  let uploading = $state(false);
+  // Upload-in-progress count (for optimistic thumbnails & concurrent paste/drop).
+  let uploadingCount = $state(0);
+  const uploading = $derived(uploadingCount > 0);
   let filePicker = $state<HTMLInputElement | null>(null);
 
   // Drag-over styling toggle.
@@ -87,18 +88,21 @@
   /** A failed load — inline with Retry, never as the "drop files here" hint. */
   let loadError = $state<string | null>(null);
   async function loadAttachments(): Promise<void> {
+    const owns = product.captureSelection();
     localAttLoading = true;
     loadError = null;
     try {
-      localAtts = await product.listAttachments();
+      const list = await product.listAttachments();
+      if (!owns()) return;
+      localAtts = list;
       // Eagerly fetch preview URLs for images.
-      for (const att of localAtts) {
+      for (const att of list) {
         if (att.mime.startsWith('image/')) void loadAttUrl(att.id);
       }
     } catch (e) {
-      loadError = loadErrorText(e);
+      if (owns()) loadError = loadErrorText(e);
     } finally {
-      localAttLoading = false;
+      if (owns()) localAttLoading = false;
     }
   }
 
@@ -114,35 +118,41 @@
    *   - Drag-drop handler
    *   - File-picker handler
    *
-   * Returns the created attachment so callers can splice a markdown ref into
-   * the body text.
+   * Captures the destination `storyId` before awaiting so switching stories
+   * mid-upload never uploads to or mutates the newly selected story (Codex UX #88).
    */
   export async function uploadBlob(
     blob: Blob,
-    opts: { filename?: string; kind?: string } = {},
+    opts: { filename?: string; kind?: string; storyId?: string } = {},
   ): Promise<ProductAttachment> {
+    const targetStoryId = opts.storyId ?? product.selectedId;
+    if (!targetStoryId) throw new Error('No story selected');
     const mime = blob.type || 'application/octet-stream';
     const filename = opts.filename ?? (blob instanceof File ? blob.name : `file-${Date.now()}`);
     const kind = opts.kind ?? (mime.startsWith('image/') ? 'image' : undefined);
-    const data_b64 = await fileToB64(blob);
-    uploading = true;
+    uploadingCount++;
     try {
-      const att = await product.uploadAttachment({ filename, mime, kind, data_b64 });
-      localAtts = [att, ...localAtts];
-      // Eagerly load preview for images.
-      if (mime.startsWith('image/')) void loadAttUrl(att.id);
-      onAttachmentCreated?.(att);
+      const data_b64 = await fileToB64(blob);
+      const att = await product.uploadAttachment({ filename, mime, kind, data_b64 }, targetStoryId);
+      if (product.selectedId === targetStoryId) {
+        localAtts = [att, ...localAtts];
+        // Eagerly load preview for images.
+        if (mime.startsWith('image/')) void loadAttUrl(att.id);
+        onAttachmentCreated?.(att);
+      }
       return att;
     } finally {
-      uploading = false;
+      uploadingCount = Math.max(0, uploadingCount - 1);
     }
   }
 
-  /** Upload files from a FileList (drag-drop or file-picker). */
+  /** Upload files from a FileList (drag-drop or file-picker), pinned to the story active at drop/pick time. */
   async function uploadFiles(files: FileList | File[]): Promise<void> {
+    const targetStoryId = product.selectedId;
+    if (!targetStoryId) return;
     for (const file of Array.from(files)) {
       try {
-        await uploadBlob(file, { filename: file.name });
+        await uploadBlob(file, { filename: file.name, storyId: targetStoryId });
       } catch (e) {
         toastError(`Couldn’t upload ${file.name}`, e);
       }
@@ -152,6 +162,8 @@
   /** Handle paste event directly on the panel (not in the body textarea). */
   function handlePanelPaste(e: ClipboardEvent): void {
     if (!e.clipboardData) return;
+    const targetStoryId = product.selectedId;
+    if (!targetStoryId) return;
     for (const item of Array.from(e.clipboardData.items)) {
       if (item.kind === 'file' && item.type.startsWith('image/')) {
         e.preventDefault();
@@ -160,7 +172,7 @@
         const idx = ++screenshotIdx;
         void (async () => {
           try {
-            await uploadBlob(blob, { filename: `screenshot-${idx}.png`, kind: 'image' });
+            await uploadBlob(blob, { filename: `screenshot-${idx}.png`, kind: 'image', storyId: targetStoryId });
           } catch (ex) {
             toastError('Couldn’t upload the screenshot', ex);
           }

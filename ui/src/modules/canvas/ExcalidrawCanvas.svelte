@@ -20,6 +20,7 @@
   //                    edits) — so the user's hand edits update the json too.
   // Agent edits arrive live over `canvas_updated` and reload in place.
   import { onMount, onDestroy, untrack } from 'svelte';
+  import { toastAgentEdit } from './agentUndo';
   import { toastError } from '../../lib/toastError';
   import { canvas } from '../../lib/stores/canvas.svelte';
   import { canvasDocBus } from '../../lib/events.svelte';
@@ -55,7 +56,8 @@
   let apiReady = $state(false);
   let destroyed = false;
   let generating = $state(false);
-  let suppressSave = false;
+  let suppressSave: false | 'load' | 'transient' = false;
+  let deferredChange = false;
   let lastApplied = '';
   let pendingDoc: CanvasDoc | null = null;
   // Images out of the autosave body (canvasFiles.ts): file id → sha of every
@@ -203,7 +205,7 @@
       raw = null;
     }
     const elements = normalizeScene(raw);
-    suppressSave = true;
+    suppressSave = 'load';
     try {
       // Re-register the scene's image files (kept across an Ask Otto turn) so
       // image elements never render as broken placeholders. Refs resolve via
@@ -222,6 +224,7 @@
       suppressTimer = setTimeout(() => {
         suppressTimer = null;
         suppressSave = false;
+        if (typeof flushDeferredChange === 'function') flushDeferredChange();
       }, 160);
     }
     lastApplied = source;
@@ -265,7 +268,7 @@
       // ingestDoc drops a source that is not the document saved during this turn.
       const applied = canvas.ingestDoc(doc!, sceneId);
       if (kept) toasts.info('Saved changes kept', res.note || 'Your edits stay on the board.');
-      else if (applied) toasts.success('Drawn on canvas', res.note || 'Diagram updated.');
+      else if (applied) toastAgentEdit(sceneId, 'Otto edited the canvas', res.note || 'Diagram updated.');
       void canvas.refreshSession();
       return true;
     } catch (e) {
@@ -286,7 +289,7 @@
     if (!apiReady || !excaliApi) return;
     untrack(() => {
       if (excaliApi.getAppState?.()?.theme === theme) return;
-      suppressSave = true;
+      suppressSave = 'transient';
       try {
         excaliApi.updateScene({ appState: { theme } });
       } finally {
@@ -294,6 +297,7 @@
         suppressTimer = setTimeout(() => {
           suppressTimer = null;
           suppressSave = false;
+          flushDeferredChange();
         }, 160);
       }
     });
@@ -358,18 +362,34 @@
   let lastFingerprint: string | null = null;
   let changePending = false;
 
+  function flushDeferredChange(): void {
+    if (!deferredChange || destroyed || !excaliApi) return;
+    deferredChange = false;
+    onSceneChange(excaliApi.getSceneElements(), excaliApi.getAppState(), excaliApi.getFiles?.() ?? {});
+  }
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   function onSceneChange(elements: readonly any[], appState: any, files: any): void {
+    const newFilesCount = files ? Object.keys(files).filter((id) => !knownFiles.has(id)).length : 0;
     const fp = sceneVersionOf
-      ? `${sceneVersionOf(elements)}:${files ? Object.keys(files).length : 0}:${appState?.viewBackgroundColor ?? ''}:${appState?.gridSize ?? 20}:${appState?.gridModeEnabled ?? false}`
+      ? `${sceneVersionOf(elements)}:${newFilesCount}:${appState?.viewBackgroundColor ?? ''}:${appState?.gridSize ?? 20}:${appState?.gridModeEnabled ?? false}`
       : null;
     const unchanged = fp !== null && fp === lastFingerprint;
     const baseline = lastFingerprint === null && fp !== null;
+    if (suppressSave) {
+      if (suppressSave === 'load' || baseline) {
+        lastFingerprint = fp;
+      } else if (!unchanged && !readonly && canvas.saveContext === saveContext && sceneId) {
+        // User edit landed during a transient image/theme suppression window:
+        // do not advance lastFingerprint so it is staged once suppression lifts.
+        deferredChange = true;
+      }
+      return;
+    }
     lastFingerprint = fp;
-    // Loads / agent edits (suppressSave) and the mount's first report only
-    // set the baseline; a scroll, zoom or selection is not an edit.
+    // The mount's first report only sets the baseline; a scroll, zoom or selection is not an edit.
     if (baseline || unchanged) return;
-    if (canvas.saveContext !== saveContext || readonly || suppressSave || !sceneId) return;
+    if (canvas.saveContext !== saveContext || readonly || !sceneId) return;
     changePending = true;
     if (canvas.currentId === sceneId) canvas.dirty = true; // unsaved, before the snapshot
     if (saveTimer) clearTimeout(saveTimer);
@@ -419,7 +439,25 @@
     };
   }
 
-  async function initialData() {
+  let pendingInitialFiles: Promise<ExFile[]> | null = null;
+
+  function applyResolvedFiles(files: ExFile[]): void {
+    const ex = excaliApi;
+    if (!ex || destroyed || !files.length) return;
+    suppressSave = 'transient';
+    try {
+      ex.addFiles?.(files);
+    } finally {
+      if (suppressTimer) clearTimeout(suppressTimer);
+      suppressTimer = setTimeout(() => {
+        suppressTimer = null;
+        suppressSave = false;
+        flushDeferredChange();
+      }, 160);
+    }
+  }
+
+  function initialData() {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let raw: any = null;
     try {
@@ -429,12 +467,19 @@
     }
     const elements = normalizeScene(raw);
     lastApplied = canvas.source ?? '';
-    const resolved = raw?.files && typeof raw.files === 'object' ? await resolveFiles(raw.files, knownFiles, fileOwner) : [];
+    // Stream embedded image files via addFiles once the editor mounts instead
+    // of blocking the first paint on every remote/cached image fetch.
+    if (raw?.files && typeof raw.files === 'object' && Object.keys(raw.files).length > 0) {
+      pendingInitialFiles = resolveFiles(raw.files, knownFiles, fileOwner);
+      void pendingInitialFiles.then((files) => {
+        if (excaliApi && !destroyed) applyResolvedFiles(files);
+      });
+    } else {
+      pendingInitialFiles = null;
+    }
     return {
       elements,
       appState: persistedAppState(raw),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      files: Object.fromEntries(resolved.map((f) => [f.id, f])) as any,
       scrollToContent: elements.length > 0,
     };
   }
@@ -446,10 +491,12 @@
       // Fonts are served by Otto (vite.config.ts `excalidrawFonts`), not a CDN.
       w.EXCALIDRAW_ASSET_PATH = `${import.meta.env.BASE_URL}assets/excalidraw/`;
     }
-    const React = await import('react');
-    const { createRoot } = await import('react-dom/client');
-    const Ex = await import('@excalidraw/excalidraw');
-    await import('@excalidraw/excalidraw/index.css');
+    const [React, { createRoot }, Ex] = await Promise.all([
+      import('react'),
+      import('react-dom/client'),
+      import('@excalidraw/excalidraw'),
+      import('@excalidraw/excalidraw/index.css'),
+    ]);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     restore = (Ex as any).restoreElements ?? null;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -463,6 +510,11 @@
           excaliApi = a;
           liveApi = a;
           apiReady = !!a;
+          if (a && pendingInitialFiles) {
+            const p = pendingInitialFiles;
+            pendingInitialFiles = null;
+            void p.then((files) => applyResolvedFiles(files));
+          }
         },
         initialData: initialData(),
         onChange: onSceneChange,

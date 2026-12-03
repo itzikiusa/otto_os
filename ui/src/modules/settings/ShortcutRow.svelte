@@ -21,6 +21,12 @@
   let error = $state('');
   let busy = $state(false);
   let recording = $state(false);
+  let changeBtn = $state<HTMLButtonElement | null>(null);
+
+  function stopRecording(returnFocus = false): void {
+    recording = false;
+    if (returnFocus) queueMicrotask(() => changeBtn?.focus());
+  }
 
   $effect(() => {
     void shortcuts.list().then(
@@ -50,16 +56,28 @@
   }
 
   function onRecordKey(e: KeyboardEvent): void {
+    // Never trap Tab navigation inside the recorder.
+    if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
     if (e.key === 'Escape') {
-      recording = false;
+      stopRecording(true);
       return;
     }
     const next = chordFromKey(e);
     if (!next) return;
-    recording = false;
+    stopRecording(true);
     void setChord(next);
+  }
+
+  function onRecorderFocusOut(e: FocusEvent): void {
+    const group = e.currentTarget as HTMLElement;
+    const next = e.relatedTarget as Node | null;
+    if (!next || !group.contains(next)) {
+      recording = false;
+    }
   }
 </script>
 
@@ -70,19 +88,21 @@
   </div>
   <div class="row-controls">
     {#if recording}
-      <input
-        class="input recorder"
-        dir="ltr"
-        use:focusOnMount
-        readonly
-        aria-label="Press the new shortcut"
-        placeholder="Press keys… (Esc cancels)"
-        onkeydown={onRecordKey}
-        onblur={() => (recording = false)}
-      />
+      <div class="recorder-group" onfocusout={onRecorderFocusOut}>
+        <input
+          class="input recorder"
+          dir="ltr"
+          use:focusOnMount
+          readonly
+          aria-label="Press the new shortcut"
+          placeholder="Press keys… (Esc cancels)"
+          onkeydown={onRecordKey}
+        />
+        <button type="button" class="btn small ghost" onclick={() => stopRecording(true)}>Cancel</button>
+      </div>
     {:else if chord}
       <kbd class="chord" title={chord.accel || 'No shortcut'}>{chord.accel ? prettyChord(chord.accel) : 'Off'}</kbd>
-      <button class="btn small" disabled={busy} onclick={() => (recording = true)}>Change…</button>
+      <button bind:this={changeBtn} class="btn small" disabled={busy} onclick={() => (recording = true)}>Change…</button>
       {#if chord.accel !== chord.default}
         <button class="btn small ghost" disabled={busy} onclick={() => void setChord(chord?.default ?? '')}>Reset to {prettyChord(chord.default)}</button>
       {/if}
@@ -133,6 +153,11 @@
     background: var(--surface-2);
     min-width: 56px;
     text-align: center;
+  }
+  .recorder-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
   .recorder {
     width: 220px;

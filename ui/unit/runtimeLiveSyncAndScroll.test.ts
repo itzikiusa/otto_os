@@ -1280,3 +1280,17 @@ test('RuntimeViews: a row read during the first replay does not fetch /events a 
   assert.equal(h.gets.length, 2);
   close();
 });
+
+test('RuntimeViews: refuses to park a single oversized projection exceeding 24 MiB', async () => {
+  const h = makeRuntimeHarness();
+  const close = h.views.open('s-huge');
+  await flush();
+  // ~13M UTF-16 code units = ~26 MiB (> 24 MiB MAX_PARKED_PROJECTION_BYTES).
+  const hugeText = 'x'.repeat(13 * 1024 * 1024);
+  h.gets[0].gate.resolve({ kind: 'events', events: [msgEvent('s-huge', 1, 'm-huge', hugeText)], last_sequence: 1 });
+  await flush();
+  assert.ok(h.views.projections['s-huge'], 'active open thread holds its projection');
+  close();
+  assert.equal((h.views as { parkedCount?: number }).parkedCount, 0, 'oversized single projection must not stay parked');
+  assert.equal(h.views.projections['s-huge'], undefined, 'oversized projection dropped on close');
+});

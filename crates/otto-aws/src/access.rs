@@ -44,6 +44,88 @@ pub fn validate_policy(policy: &AccessPolicy) -> Result<()> {
     Ok(())
 }
 
+/// Preloaded authorization context for evaluating one or many scopes against
+/// a single AWS account without reloading caller grants, group memberships, or
+/// the live policy per bucket.
+pub struct AccountAuthorizer {
+    user_id: Id,
+    is_root: bool,
+    disabled: bool,
+    has_aws_view: bool,
+    group_ids: Vec<Id>,
+    policy: Option<AccessPolicy>,
+    account_id: Id,
+}
+
+impl AccountAuthorizer {
+    pub async fn load(pool: &DbPool, user: &User, id: &Id) -> Result<Self> {
+        let has_aws_view = GrantsRepo::new(pool.clone())
+            .capability_of(user, Feature::Aws)
+            .await?
+            >= Capability::View;
+        if !has_aws_view {
+            return Ok(Self {
+                user_id: user.id.clone(),
+                is_root: user.is_root,
+                disabled: user.disabled,
+                has_aws_view: false,
+                group_ids: Vec::new(),
+                policy: None,
+                account_id: id.clone(),
+            });
+        }
+        let repo = otto_state::resource_access::ResourceAccessRepo::new(pool.clone());
+        let policy = match repo.get_live_policy(ResourceKind::AwsAccount, id).await {
+            Ok(p) => Some(p),
+            Err(Error::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let group_ids = match &policy {
+            Some(p)
+                if !user.disabled
+                    && !user.is_root
+                    && p.mode != otto_core::access::AccessMode::Legacy =>
+            {
+                repo.groups_for_user(&user.id).await?
+            }
+            _ => Vec::new(),
+        };
+        Ok(Self {
+            user_id: user.id.clone(),
+            is_root: user.is_root,
+            disabled: user.disabled,
+            has_aws_view: true,
+            group_ids,
+            policy,
+            account_id: id.clone(),
+        })
+    }
+
+    pub fn allowed(&self, operation: &str, bucket: Option<&str>) -> Result<bool> {
+        if !self.has_aws_view {
+            return Ok(false);
+        }
+        let Some(policy) = &self.policy else {
+            return Ok(false);
+        };
+        let resource = ResourceRef {
+            kind: ResourceKind::AwsAccount,
+            id: self.account_id.clone(),
+            child: bucket.map(|b| format!("bucket:{b}")),
+        };
+        Ok(ResourceAccess::evaluate_policy(
+            &self.user_id,
+            self.is_root,
+            self.disabled,
+            &self.group_ids,
+            policy,
+            &resource,
+            operation,
+        )?
+        .allowed)
+    }
+}
+
 pub async fn allowed(
     pool: &DbPool,
     user: &User,
@@ -51,26 +133,9 @@ pub async fn allowed(
     operation: &str,
     bucket: Option<&str>,
 ) -> Result<bool> {
-    if GrantsRepo::new(pool.clone())
-        .capability_of(user, Feature::Aws)
+    AccountAuthorizer::load(pool, user, id)
         .await?
-        < Capability::View
-    {
-        return Ok(false);
-    }
-    let resource = ResourceRef {
-        kind: ResourceKind::AwsAccount,
-        id: id.clone(),
-        child: bucket.map(|b| format!("bucket:{b}")),
-    };
-    match ResourceAccess::new(pool.clone())
-        .evaluate(user, &resource, operation)
-        .await
-    {
-        Ok(decision) => Ok(decision.allowed),
-        Err(Error::NotFound(_)) => Ok(false),
-        Err(error) => Err(error),
-    }
+        .allowed(operation, bucket)
 }
 
 pub async fn check(
@@ -80,10 +145,11 @@ pub async fn check(
     operation: &str,
     bucket: Option<&str>,
 ) -> Result<()> {
-    if !allowed(pool, user, id, "discover", None).await? {
+    let authz = AccountAuthorizer::load(pool, user, id).await?;
+    if !authz.allowed("discover", None)? {
         return Err(Error::NotFound("AWS account".into()));
     }
-    if allowed(pool, user, id, operation, bucket).await? {
+    if authz.allowed(operation, bucket)? {
         Ok(())
     } else {
         Err(Error::Forbidden(format!(
@@ -295,5 +361,95 @@ mod agent_confirm_tests {
             with_request_credential(agent, require_host_download_root(&pool, &root)).await,
             Err(Error::Forbidden(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn account_authorizer_evaluates_bucket_scopes_locally_with_policy_parity() {
+        use otto_core::access::{AccessMode, AccessRule, RuleEffect, SubjectKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("otto.db")).await.unwrap();
+        let users = otto_state::UsersRepo::new(pool.clone());
+        let root = users.create("root", "Root", "h", true).await.unwrap();
+        let alice = users.create("alice", "Alice", "h", false).await.unwrap();
+        let grants = GrantsRepo::new(pool.clone());
+        grants
+            .set_grants(
+                &alice.id,
+                &[
+                    (Feature::Aws, Capability::View),
+                    (Feature::AwsS3, Capability::View),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let acct = otto_state::AwsAccountsRepo::new(pool.clone())
+            .create(otto_state::NewAwsAccount {
+                name: "dev-acct".into(),
+                auth_mode: "profile".into(),
+                profile: Some("default".into()),
+                region: "us-east-1".into(),
+                params: serde_json::json!({}),
+                secret_ref: None,
+                environment: otto_core::domain::Environment::Dev,
+                created_by: Some(root.id.clone()),
+            })
+            .await
+            .unwrap();
+        let acct_id = acct.id;
+        let actor = AccessActor {
+            real_user_id: root.id.clone(),
+            effective_user_id: None,
+        };
+        let repo = otto_state::resource_access::ResourceAccessRepo::new(pool.clone());
+        repo.initialize_owner_policy(
+            ResourceKind::AwsAccount,
+            &acct_id,
+            &root.id,
+            &["discover".into(), "s3_list".into()],
+            &["discover".into(), "s3_list".into()],
+            &actor,
+        )
+        .await
+        .unwrap();
+        let mut policy = repo
+            .get_policy(ResourceKind::AwsAccount, &acct_id)
+            .await
+            .unwrap();
+        let expected_revision = policy.revision;
+        policy.mode = AccessMode::Enforced;
+        policy.rules.push(AccessRule {
+            id: "allow-b1".into(),
+            subject_kind: SubjectKind::User,
+            subject_id: alice.id.clone(),
+            effect: RuleEffect::Allow,
+            operations: vec!["discover".into(), "s3_list".into()],
+            grantable_operations: Vec::new(),
+            children: Some(vec!["bucket:allowed-bucket".into()]),
+            credential_connection_id: None,
+        });
+        repo.put_policy(&policy, expected_revision, &actor)
+            .await
+            .unwrap();
+
+        let authz = AccountAuthorizer::load(&pool, &alice, &acct_id)
+            .await
+            .unwrap();
+        assert!(authz.allowed("discover", None).unwrap());
+        assert!(authz.allowed("s3_list", Some("allowed-bucket")).unwrap());
+        assert!(!authz.allowed("s3_list", Some("other-bucket")).unwrap());
+        assert_eq!(
+            authz.allowed("s3_list", Some("allowed-bucket")).unwrap(),
+            allowed(&pool, &alice, &acct_id, "s3_list", Some("allowed-bucket"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            authz.allowed("s3_list", Some("other-bucket")).unwrap(),
+            allowed(&pool, &alice, &acct_id, "s3_list", Some("other-bucket"))
+                .await
+                .unwrap()
+        );
     }
 }

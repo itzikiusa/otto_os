@@ -2,7 +2,7 @@
 // - In-flight GET coalescing with ref-counted AbortController + isolated clones
 // - Memoized baseUrl/getToken with setter + cross-tab storage invalidation
 // - Pre-aborted withDeadline short-circuit, direct resp.json(), in-place traceparent
-// - 65 ms hover-intent + immediate pointerdown nav prefetch & lazy whenIdle listeners
+// - 20 ms hover-intent + immediate pointerdown nav prefetch & lazy whenIdle listeners
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
@@ -237,7 +237,7 @@ test('laneFetch mutates plain-object headers in place when attaching traceparent
   assert.equal(headers['traceparent'], '00-t-s-01');
 });
 
-test('installNavPrefetch waits 65 ms on hover-intent, fires immediately on pointerdown, and is idempotent', async () => {
+test('installNavPrefetch waits NAV_HOVER_INTENT_MS (20 ms) on hover-intent, fires immediately on pointerdown, and is idempotent', async () => {
   const docListeners = new Map<string, (e: unknown) => void>();
   const winListeners = new Map<string, Set<unknown>>();
   const timers = new Map<number, { fn: () => void; ms: number }>();
@@ -253,6 +253,8 @@ test('installNavPrefetch waits 65 ms on hover-intent, fires immediately on point
       '../lib/staleChunk': { reloadForStaleChunk: () => false },
       'svelte/reactivity': { SvelteMap: Map },
       '../lib/stores/auth.svelte': { auth: { phase: 'loading', me: null, capabilitiesError: null, can: () => true } },
+      '../lib/stores/ui.svelte': { ui: { rightOpenNow: false } },
+      '../lib/toast.svelte': { toasts: { push() {} } },
       '../lib/sidebar': { routeAllowed: () => true },
       '../lib/routeKeys': { knownRoute: () => true },
       '../lib/lightMode.svelte': { LIGHT_HOME: 'threads', lightMode: { active: false }, lightRouteAllowed: () => true },
@@ -288,16 +290,17 @@ test('installNavPrefetch waits 65 ms on hover-intent, fires immediately on point
   const stopNav = pages.installNavPrefetch();
   const makeTarget = (navId: string) => ({ closest: () => ({ dataset: { navId } }) });
 
-  // Hover schedules a 65 ms timer; moving away before 65 ms cancels it without loading.
+  // Hover schedules a NAV_HOVER_INTENT_MS timer; moving away before it fires cancels without loading.
   docListeners.get('pointerover')?.({ target: makeTarget('git') });
   assert.equal(timers.size, 1);
-  assert.equal([...timers.values()][0].ms, 65);
+  assert.equal(pages.NAV_HOVER_INTENT_MS, 20);
+  assert.equal([...timers.values()][0].ms, pages.NAV_HOVER_INTENT_MS);
   docListeners.get('pointerout')?.({ relatedTarget: null });
-  assert.equal(timers.size, 0, 'pointerout before 65 ms cancelled hover prefetch');
+  assert.equal(timers.size, 0, 'pointerout before hover-intent elapsed cancelled hover prefetch');
   await new Promise((r) => setImmediate(r));
   assert.equal(pages.loadedPage('git'), undefined, 'sweeping past nav item never loads its chunk');
 
-  // Holding hover for 65 ms loads the chunk once; repeat hover is idempotent (no new timer).
+  // Holding hover for NAV_HOVER_INTENT_MS loads the chunk once; repeat hover is idempotent (no new timer).
   docListeners.get('pointerover')?.({ target: makeTarget('git') });
   assert.equal(timers.size, 1);
   const hoverEntry = [...timers.entries()][0];

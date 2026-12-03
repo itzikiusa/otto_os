@@ -220,9 +220,11 @@ impl KubeProxy {
         let r = self
             .request(hyper::Method::GET, path, &[], None, timeout, max_body)
             .await?;
+        let body = String::from_utf8(r.body)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
         Ok(GatewayResponse {
             status: r.status,
-            body: String::from_utf8_lossy(&r.body).into_owned(),
+            body,
         })
     }
 
@@ -235,7 +237,7 @@ impl KubeProxy {
         method: hyper::Method,
         path: &str,
         headers: &[(String, String)],
-        body: Option<Vec<u8>>,
+        body: Option<Bytes>,
         timeout: Duration,
         max_body: usize,
     ) -> Result<RawResponse> {
@@ -252,7 +254,7 @@ impl KubeProxy {
         method: hyper::Method,
         path: &str,
         headers: &[(String, String)],
-        body: Option<Vec<u8>>,
+        body: Option<Bytes>,
         max_body: usize,
     ) -> Result<RawResponse> {
         let mut sender = self.connection().await?;
@@ -268,13 +270,20 @@ impl KubeProxy {
             req = req.header(k.as_str(), v.as_str());
         }
         let req = req
-            .body(Full::new(Bytes::from(body.unwrap_or_default())))
+            .body(Full::new(body.unwrap_or_default()))
             .map_err(|e| Error::Invalid(format!("proxy request: {e}")))?;
         let resp = sender
             .send_request(req)
             .await
             .map_err(|e| Error::Upstream(format!("kubectl proxy: {e}")))?;
         let status = resp.status().as_u16();
+        let cap_hint = resp
+            .headers()
+            .get(hyper::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|n| n.min(max_body))
+            .unwrap_or(0);
         let headers: Vec<(String, String)> = resp
             .headers()
             .iter()
@@ -286,7 +295,7 @@ impl KubeProxy {
             })
             .collect();
         let mut body = resp.into_body();
-        let mut buf: Vec<u8> = Vec::new();
+        let mut buf: Vec<u8> = Vec::with_capacity(cap_hint);
         let mut complete = true;
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|e| Error::Upstream(format!("read body: {e}")))?;

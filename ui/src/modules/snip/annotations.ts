@@ -77,31 +77,95 @@ export function badgeRadius(a: Anno): number {
 
 // ── Rendering ────────────────────────────────────────────────────────────────
 
-/** Draw the base image + all annotations onto `ctx` (canvas must already be
- *  sized to the image's natural dimensions). */
+export interface DisplayMetrics {
+  scale: number;
+  cw: number;
+  ch: number;
+  cssW: number;
+  cssH: number;
+}
+
+/** Compute interactive backing-store size scaled to the display box (up to 2x
+ *  DPR, never above natural resolution) so 5K snips use ~4-18x less RAM and
+ *  blit cost during editing while `flatten()` stays full resolution (M24). */
+export function displayMetricsFor(
+  imgW: number,
+  imgH: number,
+  viewW: number,
+  viewH: number,
+  dpr = 1,
+): DisplayMetrics {
+  const fit = Math.min(1, Math.max(1, viewW) / imgW, Math.max(1, viewH) / imgH);
+  const scale = Math.min(1, Math.max(0.05, fit * Math.min(dpr || 1, 2)));
+  return {
+    scale,
+    cw: Math.max(1, Math.round(imgW * scale)),
+    ch: Math.max(1, Math.round(imgH * scale)),
+    cssW: Math.max(1, Math.round(imgW * fit)),
+    cssH: Math.max(1, Math.round(imgH * fit)),
+  };
+}
+
+/** Draw the base image + all annotations onto `ctx`. When `scale < 1`, the
+ *  backing surface is display-sized (`Math.round(img.width * scale)`) while
+ *  all geometry stays in natural image-pixel space (M24). */
 export function render(
   ctx: CanvasRenderingContext2D,
   img: CanvasImageSource & { width: number; height: number },
   annos: Anno[],
+  scale = 1,
 ): void {
-  ctx.clearRect(0, 0, img.width, img.height);
-  ctx.drawImage(img, 0, 0);
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, ctx.canvas?.width || img.width, ctx.canvas?.height || img.height);
+  if (scale !== 1) ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.drawImage(img, 0, 0, img.width, img.height);
   for (const a of annos) drawAnno(ctx, img, a);
+  ctx.restore();
 }
 
-/** Blit a pre-rendered `base` layer (the image + committed annotations) and
- *  draw only `extra` on top — a live drag/pen stroke then costs one blit plus
- *  the stroke per frame instead of re-rendering every annotation. `img` stays
- *  the source that pixelate samples, exactly as {@link render} does. */
+/** Blit a pre-rendered `base` layer (display-scaled image + committed
+ *  annotations) and draw only `extra` on top — a live drag/stroke then costs
+ *  one 1:1 display-sized blit plus the active annotation. */
 export function renderOver(
   ctx: CanvasRenderingContext2D,
   base: CanvasImageSource,
   img: CanvasImageSource & { width: number; height: number },
   extra: Anno[],
+  scale = 1,
 ): void {
-  ctx.clearRect(0, 0, img.width, img.height);
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, ctx.canvas?.width || img.width, ctx.canvas?.height || img.height);
   ctx.drawImage(base, 0, 0);
+  if (scale !== 1) ctx.setTransform(scale, 0, 0, scale, 0, 0);
   for (const a of extra) drawAnno(ctx, img, a);
+  ctx.restore();
+}
+
+/** Incrementally rasterize newly appended segments of an opaque pen stroke
+ *  without re-blitting the whole canvas or re-stroking prior points (M24). */
+export function drawPenSegment(
+  ctx: CanvasRenderingContext2D,
+  a: Anno,
+  fromIdx: number,
+  scale = 1,
+): void {
+  const pts = a.points;
+  if (!pts || pts.length < 2) return;
+  const start = Math.max(0, fromIdx - 1);
+  if (start >= pts.length - 1) return;
+  ctx.save();
+  if (scale !== 1) ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.strokeStyle = a.color;
+  ctx.lineWidth = a.stroke;
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(pts[start].x, pts[start].y);
+  for (let i = start + 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.stroke();
+  ctx.restore();
 }
 
 function drawAnno(
@@ -226,17 +290,21 @@ function drawArrow(ctx: CanvasRenderingContext2D, a: Anno): void {
 }
 
 /** Selection chrome: dashed bbox + corner handles (drawn ABOVE the objects). */
-export function drawSelection(ctx: CanvasRenderingContext2D, a: Anno): void {
+export function drawSelection(ctx: CanvasRenderingContext2D, a: Anno, scale = 1): void {
   const b = bounds(a);
+  const inv = scale > 0 ? 1 / scale : 1;
   ctx.save();
+  if (scale !== 1) ctx.setTransform(scale, 0, 0, scale, 0, 0);
   ctx.strokeStyle = '#0090ff';
-  ctx.lineWidth = 1.5;
-  ctx.setLineDash([6, 4]);
+  ctx.lineWidth = 1.5 * inv;
+  ctx.setLineDash([6 * inv, 4 * inv]);
   ctx.strokeRect(b.x - 4, b.y - 4, b.w + 8, b.h + 8);
   ctx.setLineDash([]);
   ctx.fillStyle = '#0090ff';
+  const hs = 8 * inv;
+  const half = hs / 2;
   for (const [hx, hy] of corners(b)) {
-    ctx.fillRect(hx - 4, hy - 4, 8, 8);
+    ctx.fillRect(hx - half, hy - half, hs, hs);
   }
   ctx.restore();
 }
@@ -363,7 +431,22 @@ export function uploadNeeded(annos: Anno[], savedHash: string): string | null {
 let encoder: Worker | null = null;
 let encoderBroken = false;
 let encodeSeq = 0;
+let encodeTail: Promise<void> = Promise.resolve();
 const pendingEncodes = new Map<number, { resolve: (b: Blob) => void; reject: (e: Error) => void }>();
+
+function enqueueEncode<T>(fn: () => Promise<T>): Promise<T> {
+  const run = encodeTail.then(fn, fn);
+  encodeTail = run.then(
+    () => {},
+    () => {},
+  );
+  return run;
+}
+
+/** Test-only inspection of leaked pending worker encodes. */
+export function _pendingEncodeCount(): number {
+  return pendingEncodes.size;
+}
 
 function encodeWorker(): Worker | null {
   if (encoderBroken) return null;
@@ -405,27 +488,46 @@ function encodeOnMain(canvas: HTMLCanvasElement): Promise<Blob> {
 
 /** Flatten image + annotations to a PNG blob at natural resolution. The draw
  *  happens here; the PNG encode runs in a worker (OffscreenCanvas
- *  `convertToBlob`) when available, else falls back to `canvas.toBlob`. */
-export async function flatten(
+ *  `convertToBlob`) when available, else falls back to `canvas.toBlob`.
+ *  Encodes are serialized and the temporary full-res canvas is zeroed in
+ *  `finally` so large surfaces are released promptly. */
+export function flatten(
   img: CanvasImageSource & { width: number; height: number },
   annos: Anno[],
 ): Promise<Blob> {
-  const canvas = document.createElement('canvas');
-  canvas.width = img.width;
-  canvas.height = img.height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('canvas 2d context unavailable');
-  render(ctx, img, annos);
-  const w = encodeWorker();
-  if (!w) return encodeOnMain(canvas);
-  try {
-    const bitmap = await createImageBitmap(canvas);
-    const id = ++encodeSeq;
-    return await new Promise<Blob>((resolve, reject) => {
-      pendingEncodes.set(id, { resolve, reject });
-      w.postMessage({ id, bitmap }, [bitmap]);
-    });
-  } catch {
-    return encodeOnMain(canvas);
-  }
+  return enqueueEncode(async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = img.width;
+    canvas.height = img.height;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('canvas 2d context unavailable');
+      render(ctx, img, annos);
+      const w = encodeWorker();
+      if (!w) return await encodeOnMain(canvas);
+      let bitmap: ImageBitmap | null = null;
+      try {
+        bitmap = await createImageBitmap(canvas);
+        const id = ++encodeSeq;
+        return await new Promise<Blob>((resolve, reject) => {
+          pendingEncodes.set(id, { resolve, reject });
+          try {
+            w.postMessage({ id, bitmap }, [bitmap!]);
+            bitmap = null;
+          } catch (err) {
+            pendingEncodes.delete(id);
+            bitmap?.close?.();
+            bitmap = null;
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        });
+      } catch {
+        bitmap?.close?.();
+        return await encodeOnMain(canvas);
+      }
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  });
 }

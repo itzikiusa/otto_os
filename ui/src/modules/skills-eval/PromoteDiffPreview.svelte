@@ -83,16 +83,16 @@
     <div class="pdp-head">
       <span class="pdp-title">Changes vs. installed library skill</span>
       {#if lookup.kind === 'found' && !identical}
-        <div class="pdp-modes" role="group" aria-label="Diff layout">
+        <div class="segmented" role="group" aria-label="Diff layout">
           <button
             type="button"
-            class="btn small ghost"
+            class:active={diffMode === 'word'}
             aria-pressed={diffMode === 'word'}
             onclick={() => (diffMode = 'word')}
           >Unified</button>
           <button
             type="button"
-            class="btn small ghost"
+            class:active={diffMode === 'split'}
             aria-pressed={diffMode === 'split'}
             onclick={() => (diffMode = 'split')}
           >Split</button>
@@ -144,14 +144,6 @@
     font-size: var(--fs-s);
     font-weight: 500;
     color: var(--text-dim);
-  }
-  .pdp-modes {
-    display: inline-flex;
-    gap: 4px;
-  }
-  .pdp-modes [aria-pressed='true'] {
-    background: var(--accent-soft);
-    color: var(--accent-text);
   }
   .pdp-note {
     margin: 0;

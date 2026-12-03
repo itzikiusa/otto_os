@@ -298,15 +298,22 @@ pub async fn run_step(
     {
         // Steps only read status/body/timing — the raw bytes are dropped here.
         Ok((resp, _raw)) => {
-            // Parse the body as JSON once for json_path assertions/extraction;
-            // a non-JSON body yields Null (assertions/extracts simply miss).
-            let body_json = serde_json::from_str::<Value>(&resp.body).unwrap_or(Value::Null);
+            // Lazily parse the body as JSON only when assertions or extractions
+            // actually read JSON paths (skips parsing 512 KB on status/header steps).
+            let body_cell: std::cell::OnceCell<Value> = std::cell::OnceCell::new();
+            let body_json = if step_needs_json_body(step) {
+                body_cell.get_or_init(|| {
+                    serde_json::from_str::<Value>(&resp.body).unwrap_or(Value::Null)
+                })
+            } else {
+                &Value::Null
+            };
 
             // Evaluate assertions.
             let outcome = StepOutcome {
                 status: Some(resp.status),
                 duration_ms: resp.duration_ms,
-                body: &body_json,
+                body: body_json,
                 body_text: &resp.body,
                 headers: &resp.headers,
             };
@@ -490,6 +497,32 @@ pub fn request_to_execute(request: &ApiRequest) -> ExecuteApiReq {
         confirm_new_host: false,
         debug_session_id: None,
     }
+}
+
+/// Whether any assertion or extraction on `step` inspects the parsed JSON body.
+fn step_needs_json_body(step: &Value) -> bool {
+    let assertion_needs = step
+        .get("assertions")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|a| a.get("kind").and_then(Value::as_str) == Some("json_path"))
+        });
+    if assertion_needs {
+        return true;
+    }
+    step.get("extract")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|e| {
+                let var = e.get("var").and_then(Value::as_str).unwrap_or("");
+                if var.is_empty() {
+                    return false;
+                }
+                let path = e.get("path").and_then(Value::as_str).unwrap_or("").trim();
+                path != "status" && !path.starts_with("header:")
+            })
+        })
 }
 
 /// Evaluate a step's `assertions` array, returning the

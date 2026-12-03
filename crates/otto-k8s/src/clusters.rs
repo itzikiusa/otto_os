@@ -443,10 +443,17 @@ impl<'a> Clusters<'a> {
         }
         let kubeconfig_path = match clean(req.kubeconfig_path) {
             Some(p) => {
-                let abs = validated_kubeconfig_path(&p, self.ctx.data_dir())?;
-                // S11-303: refuse a context whose credential plugin is not
-                // allow-listed before the row exists.
-                check_kubeconfig_file(&abs, Some(&context_name))?;
+                let data_dir = self.ctx.data_dir().to_path_buf();
+                let ctx_name = context_name.clone();
+                let abs = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+                    let abs = validated_kubeconfig_path(&p, &data_dir)?;
+                    // S11-303: refuse a context whose credential plugin is not
+                    // allow-listed before the row exists.
+                    check_kubeconfig_file(&abs, Some(&ctx_name))?;
+                    Ok(abs)
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("kubeconfig check task: {e}")))??;
                 Some(abs.to_string_lossy().to_string())
             }
             None => None,
@@ -494,10 +501,18 @@ impl<'a> Clusters<'a> {
             ));
         }
         // S11-303: every user of a pasted kubeconfig must use an allow-listed
-        // credential plugin (or none) — checked before anything is written.
-        check_kubeconfig_yaml(yaml, None)?;
+        // credential plugin (or none) — checked off the async runtime before
+        // anything is written.
+        let yaml_owned = yaml.to_string();
         let id = new_id();
-        let path = self.write_kubeconfig(&id, yaml)?;
+        let kube_dir = self.kube_dir();
+        let id_for_write = id.clone();
+        let path = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+            check_kubeconfig_yaml(&yaml_owned, None)?;
+            write_kubeconfig_in(&kube_dir, &id_for_write, &yaml_owned)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("kubeconfig import task: {e}")))??;
         let path_str = path.to_string_lossy().to_string();
 
         // Validate with kubectl (also resolves the current-context default).
@@ -590,21 +605,6 @@ impl<'a> Clusters<'a> {
         }
     }
 
-    /// Write `<data_dir>/kube/<id>.yaml` (dir 0700, file 0600).
-    fn write_kubeconfig(&self, id: &Id, yaml: &str) -> Result<PathBuf> {
-        let dir = self.kube_dir();
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| Error::Internal(format!("create {}: {e}", dir.display())))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
-        let path = dir.join(format!("{id}.yaml"));
-        write_private(&path, yaml.as_bytes())?;
-        Ok(path)
-    }
-
     /// `PATCH /k8s/clusters/{id}`.
     pub async fn update(
         &self,
@@ -656,7 +656,12 @@ impl<'a> Clusters<'a> {
                 }
                 match clean(Some(p)) {
                     Some(p) => {
-                        let abs = validated_kubeconfig_path(&p, self.ctx.data_dir())?;
+                        let data_dir = self.ctx.data_dir().to_path_buf();
+                        let abs = tokio::task::spawn_blocking(move || {
+                            validated_kubeconfig_path(&p, &data_dir)
+                        })
+                        .await
+                        .map_err(|e| Error::Internal(format!("kubeconfig path task: {e}")))??;
                         Some(Some(abs.to_string_lossy().to_string()))
                     }
                     None => Some(None),
@@ -686,7 +691,12 @@ impl<'a> Clusters<'a> {
                 .map(str::trim)
                 .unwrap_or(&cur.context_name);
             if let Some(path) = path {
-                check_kubeconfig_file(Path::new(&path), Some(context))?;
+                let ctx_owned = context.to_string();
+                tokio::task::spawn_blocking(move || {
+                    check_kubeconfig_file(Path::new(&path), Some(&ctx_owned))
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("kubeconfig check task: {e}")))??;
             }
         }
         let c = self
@@ -716,11 +726,16 @@ impl<'a> Clusters<'a> {
         // best-effort purge so a re-imported cluster never inherits old series.
         if let Some(sink) = self.ctx.monitor_sink() {
             if sink.available() {
-                for q in crate::monitor::schema::purge_cluster_sql(id.as_str(), None) {
-                    if let Err(e) = sink.exec(&q).await {
-                        tracing::debug!("k8s monitor purge on delete: {e}");
+                let queries = crate::monitor::schema::purge_cluster_sql(id.as_str(), None);
+                let futs = queries.into_iter().map(|q| {
+                    let sink = sink.clone();
+                    async move {
+                        if let Err(e) = sink.exec(&q).await {
+                            tracing::debug!("k8s monitor purge on delete: {e}");
+                        }
                     }
-                }
+                });
+                futures_util::future::join_all(futs).await;
             }
         }
         if c.source.otto_owned_kubeconfig() {
@@ -987,6 +1002,20 @@ pub fn parse_config_view(v: &Value, kubeconfig_path: &str) -> Vec<DiscoveredCont
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Write `<dir>/<id>.yaml` (dir 0700, file 0600).
+fn write_kubeconfig_in(dir: &Path, id: &Id, yaml: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| Error::Internal(format!("create {}: {e}", dir.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = dir.join(format!("{id}.yaml"));
+    write_private(&path, yaml.as_bytes())?;
+    Ok(path)
 }
 
 /// Create/overwrite a file readable by the owner only.

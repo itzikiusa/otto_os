@@ -108,6 +108,10 @@
     return () => poller.stop();
   });
 
+  function groupsChanged(prev: GroupSummary[], next: GroupSummary[]): boolean {
+    if (prev.length !== next.length) return true;
+    return next.some((g, i) => g.group_id !== prev[i].group_id || g.total_lag !== prev[i].total_lag || g.lag_pending !== prev[i].lag_pending || g.state !== prev[i].state || g.members !== prev[i].members);
+  }
   function loadGroups(poll = 0): void {
     clearLagTimer();
     const request = ++listRequest;
@@ -115,11 +119,12 @@
     const current = () => request === listRequest && cluster.id === clusterId;
     if (poll === 0) loading = true;
     accessDenied = false;
-    api
+    const client = poll > 0 ? api.bg : api;
+    client
       .get<GroupSummary[]>(`/brokers/clusters/${clusterId}/groups`)
       .then((g) => {
         if (!current()) return;
-        groups = g;
+        if (poll === 0 || groupsChanged(groups, g)) groups = g;
         accessDenied = false;
         loadError = null;
         // List/detail opens on an item, never on an empty "pick one" pane.
@@ -128,18 +133,17 @@
         if (wait != null) {
           lagTimer = setTimeout(() => {
             lagTimer = null;
-            if (current()) loadGroups(poll + 1);
+            if (!current()) return;
+            if (typeof document !== 'undefined' && document.hidden) return;
+            loadGroups(poll + 1);
           }, wait);
         }
       })
       .catch((e) => {
         if (!current()) return;
         if (e instanceof ApiError && e.status === 403 && /consumer-group access/i.test(e.message)) {
-          // Broker ACLs deny group access — show the banner, don't toast/retry.
-          accessDenied = true;
-          accessMsg = e.message;
-          groups = [];
-        } else {
+          accessDenied = true; accessMsg = e.message; groups = [];
+        } else if (poll === 0) {
           loadError = loadErrorText(e);
         }
       })
@@ -382,6 +386,17 @@
       onretry={() => loadGroups()}
       testid="brokers-groups-list"
     >
+      {#if groups.length > 0 && loadError}
+        <div class="group-stale-err">
+          <LoadState
+            variant="compact"
+            what="consumer groups"
+            error={loadError}
+            empty={false}
+            onretry={() => loadGroups()}
+          />
+        </div>
+      {/if}
       {#if groups.length > 0}
         <div class="group-filters">
           <input
@@ -732,6 +747,9 @@
     padding: 6px 8px;
     border-bottom: 1px solid var(--border);
   }
+  .group-stale-err {
+    padding: 6px 8px 0;
+  }
   .group-search {
     flex: 1;
     min-width: 0;
@@ -1002,43 +1020,15 @@
     font-size: var(--fs-s);
     gap: 8px;
   }
-  .dryrun-summary .ok {
-    color: var(--success);
-  }
-  .dryrun-summary .warn {
-    color: var(--warning);
-  }
-  .close-dry {
-    margin-inline-start: auto;
-    flex: none;
-  }
-  .dryrun-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--fs-s);
-  }
-  .dryrun-table th {
-    text-align: start;
-    padding: 4px 8px;
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    font-weight: 500;
-    border-bottom: 1px solid var(--border);
-  }
-  .dryrun-table td {
-    padding: 2px 8px;
-    border-top: 1px solid var(--border);
-  }
-  .dryrun-table td.ok {
-    color: var(--success);
-  }
-  .dryrun-table td.warn {
-    color: var(--warning);
-  }
-  .dryrun-preview p {
-    padding: 4px 10px;
-    margin: 0;
-  }
+  .dryrun-summary .ok { color: var(--success); }
+  .dryrun-summary .warn { color: var(--warning); }
+  .close-dry { margin-inline-start: auto; flex: none; }
+  .dryrun-table { width: 100%; border-collapse: collapse; font-size: var(--fs-s); }
+  .dryrun-table th { text-align: start; padding: 4px 8px; color: var(--text-dim); font-size: var(--fs-xs); font-weight: 500; border-bottom: 1px solid var(--border); }
+  .dryrun-table td { padding: 2px 8px; border-top: 1px solid var(--border); }
+  .dryrun-table td.ok { color: var(--success); }
+  .dryrun-table td.warn { color: var(--warning); }
+  .dryrun-preview p { padding: 4px 10px; margin: 0; }
 
   /* Follow the actual content width, including resizable app/cluster panes. */
   @container (max-width: 760px) {

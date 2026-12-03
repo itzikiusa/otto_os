@@ -340,12 +340,16 @@ function reportHandlerError(type: unknown, e: unknown): void {
     .catch(() => {});
 }
 
+const INITIAL_BACKOFF_MS = 250;
+const DEFERRED_RESYNC_MS = 350;
+
 class EventsClient {
   state: EventsState = $state('offline');
 
   private sock: WebSocket | null = null;
-  private backoff = 1000;
+  private backoff = INITIAL_BACKOFF_MS;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private deferredResyncTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
   // True once any connection has opened — distinguishes a RE-connect (which
   // must resync event-driven stores; events were lost) from the first connect.
@@ -491,20 +495,18 @@ class EventsClient {
     if (this.authWired || typeof window === 'undefined') return;
     this.authWired = true;
     window.addEventListener('otto:auth-changed', () => this.onAuthChanged());
+    window.addEventListener('otto:daemon-ready', () => {
+      if (!this.stopped && this.state !== 'connected') this.reconnectNow();
+    });
   }
 
-  /** The stored token changed (login / logout / impersonation): a socket of
-   *  the previous identity must not keep feeding this document. The next
-   *  open is a FIRST connect for the new identity (pages reload their own
-   *  data), not a resync of the old one. */
+  /** Stored token changed (login/logout/impersonation): drop the old-identity
+   *  socket and connect fresh for the new identity. */
   private onAuthChanged(): void {
     if (this.stopped || getToken() === this.socketToken) return;
     this.everConnected = false;
     this.identityPending = true;
-    // Between sockets (backoff): the next connect already sends the new token.
     if (this.sock === null) return;
-    // reconnectNow() is a no-op while connecting — that handshake carries the
-    // old token too, so drop it first.
     if (this.state === 'connecting') this.state = 'offline';
     this.reconnectNow();
   }
@@ -517,19 +519,14 @@ class EventsClient {
 
   stop(): void {
     this.stopped = true;
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = null;
-    // Pending debounced work belongs to the stopped stream.
-    if (this.lagResyncTimer) clearTimeout(this.lagResyncTimer);
-    this.lagResyncTimer = null;
-    if (this.presenceTimer) clearTimeout(this.presenceTimer);
-    this.presenceTimer = null;
+    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+    if (this.deferredResyncTimer) { clearTimeout(this.deferredResyncTimer); this.deferredResyncTimer = null; }
+    if (this.lagResyncTimer) { clearTimeout(this.lagResyncTimer); this.lagResyncTimer = null; }
+    if (this.presenceTimer) { clearTimeout(this.presenceTimer); this.presenceTimer = null; }
     this.pendingHiddenResync = false;
     this.clearBurstQueue();
     uiSocketClosed();
-    // Detach first (as reconnectNow does, S13-08): a quick stop→start would
-    // otherwise let this socket's late onclose schedule a SECOND connection,
-    // and every event / toast / notice would then be dispatched twice.
+    // Detach first (S13-08) so a quick stop→start never opens a second socket.
     this.detach(this.sock);
     this.sock?.close();
     this.sock = null;
@@ -539,85 +536,66 @@ class EventsClient {
 
   private detach(sock: WebSocket | null): void {
     if (!sock) return;
-    sock.onopen = null;
-    sock.onmessage = null;
-    sock.onclose = null;
-    sock.onerror = null;
+    sock.onopen = sock.onmessage = sock.onclose = sock.onerror = null;
   }
 
-  /** Force an immediate reconnect: cancel any pending backoff timer, drop the
-   *  current socket, reset backoff, and connect now. Used by the StatusBar
-   *  "reconnect" affordance so a wedged stream is recoverable without an app
-   *  restart. No-op while already connecting. */
+  /** Force an immediate reconnect: cancel backoff, drop the current socket,
+   *  reset backoff, and connect now. No-op while a fresh handshake is in flight. */
   reconnectNow(): void {
     if (this.stopped) this.stopped = false;
-    if (this.state === 'connecting') return;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    this.backoff = 1000;
-    // Detach handlers first so the old socket's onclose can't schedule a
-    // competing reconnect after we've already started a fresh one.
-    if (this.sock) {
-      this.detach(this.sock);
-      this.sock.close();
-    }
+    if (this.state === 'connecting' && this.sock && this.sock.readyState < 2) return;
+    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+    this.backoff = INITIAL_BACKOFF_MS;
+    if (this.sock) { this.detach(this.sock); this.sock.close(); }
     this.sock = null;
     uiSocketClosed();
     this.connect();
   }
 
-  /** Refetch everything the always-mounted shell caches from events. A daemon
-   *  restart kills sessions and finishes runs without a single event reaching
-   *  this client, so the sidebar kept showing them "working", with stale
-   *  badges and unread counts, until a full reload. Page-scoped stores reload
-   *  on mount; swarm + open transcripts resync themselves. */
-  private resyncAfterReconnect(): void {
+  /** Refetch shell stores after a missed-event gap (bg lane, TRANSPORT_PLAN §4). */
+  private resyncAfterReconnect(immediateBg = false): void {
     if (typeof document !== 'undefined' && document.hidden) {
       this.pendingHiddenResync = true;
       return;
     }
     this.pendingHiddenResync = false;
-    // Background work by definition (TRANSPORT_PLAN §4): every fetch issued
-    // here goes to the bg lane — capped, and on the alias host — instead of
-    // a dozen-request burst per document on the six interactive sockets.
-    inLane('bg', () => this.resyncStores());
+    inLane('bg', () => this.resyncStores(immediateBg));
   }
 
-  /** First open after an identity change: drop what the previous identity
-   *  read, then refetch everything like a reconnect. */
   private resyncForIdentity(): void {
     notifications.resetForIdentity();
     activity.reset();
-    this.resyncAfterReconnect();
+    this.resyncAfterReconnect(true);
   }
 
-  private resyncStores(): void {
-    // Every liveQuery refetches (coalesced, staggered) — registered views
-    // resync for free.
+  private resyncStores(immediateBg = false): void {
+    if (this.deferredResyncTimer) { clearTimeout(this.deferredResyncTimer); this.deferredResyncTimer = null; }
+    // Active interactive state FIRST so the user's open screen gets 100% of
+    // loopback sockets and daemon CPU immediately after restart.
+    void ws.refreshSessions().catch(() => {});
     liveEvents.resync();
-    void activity.resync();
-    if (ws.currentId) void activity.loadSummary(ws.currentId);
     transcript.resyncVisible();
-    designBus.resync();
-    designAssistBus.resync();
-    void ws.refreshSessions().catch(() => {
-      /* transient — the next reconnect or workspace switch retries */
-    });
-    void ws.refreshActiveWorkflowRuns();
-    // refreshOtherSessions only SEEDS statuses (it must not clobber fresher
-    // event-fed values on a normal refresh); after a gap the fetched rows are
-    // the freshest truth, so apply them.
-    void ws.refreshOtherSessions().then(() => {
-      for (const s of ws.otherWsSessions) ws.statusMap[s.id] = s.status;
-    });
-    void notifications.load();
-    // Live room messages append straight from events — a gap needs a re-read.
-    // Only when the store is loaded: nothing to resync if no room view opened.
-    personalAgentsStore.peek()?.resyncRooms();
-    // Scheduled Tasks are event-fed only: re-read them too.
-    resyncAutomation(ws.currentId);
+    const resyncBackground = () => {
+      if (this.stopped) return;
+      void activity.resync();
+      if (ws.currentId) void activity.loadSummary(ws.currentId);
+      designBus.resync();
+      designAssistBus.resync();
+      void ws.refreshActiveWorkflowRuns();
+      void ws.refreshOtherSessions().then(() => {
+        for (const s of ws.otherWsSessions) ws.statusMap[s.id] = s.status;
+      });
+      void notifications.load();
+      personalAgentsStore.peek()?.resyncRooms();
+      resyncAutomation(ws.currentId);
+    };
+    if (immediateBg) resyncBackground();
+    else {
+      this.deferredResyncTimer = setTimeout(() => {
+        this.deferredResyncTimer = null;
+        inLane('bg', resyncBackground);
+      }, DEFERRED_RESYNC_MS);
+    }
   }
 
   /** The daemon's boot id from `hello_ack`: a different one than before
@@ -678,12 +656,18 @@ class EventsClient {
       const reconnected = this.everConnected;
       this.everConnected = true;
       this.state = 'connected';
-      this.backoff = 1000;
+      this.backoff = INITIAL_BACKOFF_MS;
       liveEvents.setConnected(true);
       this.sendHello();
       // The daemon answers again: probe the alias host now (it was suspended
-      // on close). A RESTARTED daemon is re-read from /meta on `hello_ack`.
-      if (reconnected) resumeAltLoopback();
+      // on close) and wake every open terminal, runtime thread, and live panel
+      // immediately. A RESTARTED daemon is re-read from /meta on `hello_ack`.
+      if (reconnected) {
+        resumeAltLoopback();
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
+          window.dispatchEvent(new Event('otto:daemon-ready'));
+        }
+      }
       const identityChanged = this.identityPending;
       this.identityPending = false;
       if (identityChanged) this.resyncForIdentity();

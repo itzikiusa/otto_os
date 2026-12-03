@@ -1,0 +1,809 @@
+//! Incremental `usage_rollup_daily` backfill and refresh helpers for
+//! [`UsageEngine`]. Split out of `engine.rs`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use otto_core::Result;
+
+use crate::clickhouse::ClickHouse;
+use crate::types::UsageEvent;
+
+use super::{json_u64, UsageEngine};
+
+/// Max `event_date` values refreshed per `ALTER DELETE` + `INSERT SELECT`
+/// chunk so even a multi-month backfill stays bounded in memory.
+const ROLLUP_REFRESH_CHUNK: usize = 14;
+
+/// On-disk checkpoint for rollup backfill completion and pending dirty dates.
+const ROLLUP_STATE_FILE: &str = "rollup_state.json";
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedRollupState {
+    backfilled: bool,
+    dirty_dates: BTreeSet<String>,
+    #[serde(default)]
+    purged_dates: BTreeSet<String>,
+}
+
+/// Durable + sequence-tracked dirty date registry for `usage_rollup_daily`.
+///
+/// - Persists `backfilled` and `dirty_dates` atomically to `rollup_state.json`
+///   whenever a new dirty date is added, a backfill starts/finishes, or a
+///   refreshed chunk commits — so restarts after an interrupted first backfill
+///   or an acknowledged late event from 3+ days ago never drop historical days.
+/// - Tracks a monotonic sequence number per date so clearing a finished chunk
+///   never drops a concurrent write that re-dirtied the same date mid-refresh.
+pub(super) struct RollupDirtyState {
+    state_path: PathBuf,
+    state_file_exists: bool,
+    backfilled_persisted: bool,
+    dirty_dates: BTreeMap<String, u64>,
+    purged_dates: BTreeSet<String>,
+    seq: u64,
+}
+
+impl RollupDirtyState {
+    pub(super) fn load(data_dir: &Path) -> Self {
+        let state_path = data_dir.join(ROLLUP_STATE_FILE);
+        if let Ok(raw) = std::fs::read(&state_path) {
+            if let Ok(persisted) = serde_json::from_slice::<PersistedRollupState>(&raw) {
+                let mut dirty_dates = BTreeMap::new();
+                for d in persisted.dirty_dates {
+                    if is_valid_ymd(&d) {
+                        dirty_dates.insert(d, 1);
+                    }
+                }
+                let purged_dates = persisted
+                    .purged_dates
+                    .into_iter()
+                    .filter(|d| is_valid_ymd(d))
+                    .collect();
+                return Self {
+                    state_path,
+                    state_file_exists: true,
+                    backfilled_persisted: persisted.backfilled,
+                    dirty_dates,
+                    purged_dates,
+                    seq: 1,
+                };
+            }
+        }
+        Self {
+            state_path,
+            state_file_exists: false,
+            backfilled_persisted: false,
+            dirty_dates: BTreeMap::new(),
+            purged_dates: BTreeSet::new(),
+            seq: 0,
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.dirty_dates.is_empty()
+    }
+
+    fn persist(&self) {
+        let state = PersistedRollupState {
+            backfilled: self.backfilled_persisted,
+            dirty_dates: self.dirty_dates.keys().cloned().collect(),
+            purged_dates: self.purged_dates.clone(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&state) else {
+            return;
+        };
+        if let Some(parent) = self.state_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = self.state_path.with_extension("json.tmp");
+        if let Err(e) = std::fs::write(&tmp, &bytes) {
+            tracing::debug!("usage: write {}: {e}", tmp.display());
+            return;
+        }
+        if let Err(e) = std::fs::rename(&tmp, &self.state_path) {
+            let _ = std::fs::remove_file(&tmp);
+            tracing::debug!("usage: rename {}: {e}", self.state_path.display());
+        }
+    }
+
+    fn mark_dates(&mut self, dates: impl IntoIterator<Item = String>, purged: bool) {
+        let mut changed_persisted = false;
+        self.seq = self.seq.wrapping_add(1);
+        for d in dates {
+            if !is_valid_ymd(&d) {
+                continue;
+            }
+            if !self.dirty_dates.contains_key(&d) {
+                changed_persisted = true;
+            }
+            self.dirty_dates.insert(d.clone(), self.seq);
+            if purged && self.purged_dates.insert(d) {
+                changed_persisted = true;
+            }
+        }
+        if changed_persisted {
+            self.persist();
+        }
+    }
+
+    fn mark_backfill_started(&mut self, dates: &[String]) {
+        self.state_file_exists = true;
+        self.backfilled_persisted = false;
+        self.seq = self.seq.wrapping_add(1);
+        for d in dates {
+            if is_valid_ymd(d) {
+                self.dirty_dates.insert(d.clone(), self.seq);
+            }
+        }
+        self.persist();
+    }
+
+    fn mark_backfill_complete(&mut self) {
+        self.state_file_exists = true;
+        self.backfilled_persisted = true;
+        self.persist();
+    }
+
+    fn snapshot_dirty(&self) -> (Vec<(String, u64)>, BTreeSet<String>) {
+        (
+            self.dirty_dates
+                .iter()
+                .map(|(d, s)| (d.clone(), *s))
+                .collect(),
+            self.purged_dates.clone(),
+        )
+    }
+
+    fn clear_chunk(&mut self, chunk: &[(String, u64)]) {
+        let mut removed_any = false;
+        for (d, snap_seq) in chunk {
+            if self.dirty_dates.get(d) == Some(snap_seq) {
+                self.dirty_dates.remove(d);
+                self.purged_dates.remove(d);
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            self.persist();
+        }
+    }
+}
+
+impl UsageEngine {
+    /// Run a query against `usage_rollup_daily`, holding a shared rollup read
+    /// guard across the query so no concurrent refresh can delete rows mid-read.
+    pub(super) async fn rollup_rows<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+    ) -> Result<Vec<T>> {
+        let Some(ch) = self.ch_read().await else {
+            return Ok(Vec::new());
+        };
+        let _guard = self.ensure_rollup_fresh(&ch).await?;
+        ch.query_typed(sql).await
+    }
+
+    /// Flush pending usage events and ensure `usage_rollup_daily` is up to date.
+    /// No-op when the engine is disabled or offline.
+    pub async fn refresh_rollup(&self) -> Result<()> {
+        let Some(ch) = self.ch_read().await else {
+            return Ok(());
+        };
+        let _guard = self.ensure_rollup_fresh(&ch).await?;
+        Ok(())
+    }
+
+    fn rollup_needs_refresh(&self) -> bool {
+        !self.rollup_backfilled.load(Ordering::Acquire)
+            || !self
+                .dirty_rollup_dates
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+    }
+
+    /// Foreground incremental refresh of `usage_rollup_daily`, returning a
+    /// shared read guard held across the caller's ClickHouse query so no
+    /// concurrent `DELETE` + `INSERT` replacement can make a day disappear.
+    pub(super) async fn ensure_rollup_fresh(
+        &self,
+        ch: &ClickHouse,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>> {
+        loop {
+            let read = self.rollup_refresh_lock.read().await;
+            if !self.rollup_needs_refresh() {
+                return Ok(read);
+            }
+            drop(read);
+            let _write = self.rollup_refresh_lock.write().await;
+            if self.rollup_needs_refresh() {
+                self.ensure_rollup_fresh_on(RollupExec::Foreground(ch))
+                    .await?;
+            }
+        }
+    }
+
+    /// Background incremental refresh of `usage_rollup_daily` using a
+    /// [`crate::ClickHouseLease`] so ClickHouse's foreground idle clock is
+    /// never reset. Returns `Ok(None)` without waking when parked and `!wake`,
+    /// or `Ok(Some(read_guard))` to hold across the caller's query.
+    pub(super) async fn ensure_rollup_fresh_background(
+        &self,
+        ch: &Arc<ClickHouse>,
+        wake: bool,
+    ) -> Result<Option<tokio::sync::RwLockReadGuard<'_, ()>>> {
+        loop {
+            let read = self.rollup_refresh_lock.read().await;
+            if !self.rollup_needs_refresh() {
+                return Ok(Some(read));
+            }
+            drop(read);
+            let _write = self.rollup_refresh_lock.write().await;
+            if !self.rollup_needs_refresh() {
+                continue;
+            }
+            let lease = if let Some(lease) = ch.try_keep_awake_background() {
+                lease
+            } else if wake {
+                ch.wake_background().await?
+            } else {
+                return Ok(None);
+            };
+            self.ensure_rollup_fresh_on(RollupExec::Background {
+                http: &self.bg_http,
+                endpoint: &lease.endpoint,
+            })
+            .await?;
+        }
+    }
+
+    /// Core backfill + incremental refresh implementation (caller holds the
+    /// exclusive `rollup_refresh_lock` write guard).
+    ///
+    /// Dirty dates are NEVER cleared before both `DELETE` and `INSERT` succeed,
+    /// and historical rollup rows whose raw source rows already expired via
+    /// raw-table TTL are never deleted unless explicitly marked via
+    /// `purge_claude_tailer_rows`.
+    async fn ensure_rollup_fresh_on(&self, exec: RollupExec<'_>) -> Result<()> {
+        if !self.rollup_backfilled.load(Ordering::Acquire) {
+            let (state_file_exists, backfilled_persisted) = {
+                let s = self
+                    .dirty_rollup_dates
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                (s.state_file_exists, s.backfilled_persisted)
+            };
+            let count_rows = exec
+                .query_rows("SELECT count() AS n FROM usage_rollup_daily")
+                .await?;
+            let existing = count_rows
+                .first()
+                .and_then(|r| r.get("n").and_then(json_u64))
+                .unwrap_or(0);
+
+            if existing == 0 || (state_file_exists && !backfilled_persisted) {
+                let raw_dates_rows = exec
+                    .query_rows(
+                        "SELECT DISTINCT toString(event_date) AS d \
+                         FROM usage_accounted ORDER BY d",
+                    )
+                    .await?;
+                let all_dates: Vec<String> = raw_dates_rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        r.get("d")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|d| is_valid_ymd(d))
+                            .map(str::to_string)
+                    })
+                    .collect();
+
+                // Persist `backfilled: false` + every raw date BEFORE running chunk 1
+                // so a crash mid-backfill resumes cleanly on the next startup.
+                let chunk_entries: Vec<(String, u64)> = {
+                    let mut s = self
+                        .dirty_rollup_dates
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    s.mark_backfill_started(&all_dates);
+                    all_dates
+                        .iter()
+                        .filter_map(|d| s.dirty_dates.get(d).map(|&seq| (d.clone(), seq)))
+                        .collect()
+                };
+
+                for chunk in chunk_entries.chunks(ROLLUP_REFRESH_CHUNK) {
+                    let dates: Vec<String> = chunk.iter().map(|(d, _)| d.clone()).collect();
+                    let in_list = format_date_in_list(&dates);
+                    if existing > 0 {
+                        exec.exec(&rollup_delete_sql(&in_list)).await?;
+                    }
+                    exec.exec(&rollup_insert_sql(&in_list)).await?;
+                    self.dirty_rollup_dates
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clear_chunk(chunk);
+                }
+
+                self.dirty_rollup_dates
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .mark_backfill_complete();
+                self.rollup_backfilled.store(true, Ordering::Release);
+            } else {
+                // Already populated from a completed run: reconcile today and
+                // yesterday if raw rows exist there (crash recovery), while
+                // keeping any persisted dirty dates from `rollup_state.json`
+                // and never touching older expired months.
+                let recent_rows = exec
+                    .query_rows(
+                        "SELECT DISTINCT toString(event_date) AS d \
+                         FROM usage_accounted WHERE event_date >= today() - 1",
+                    )
+                    .await?;
+                let recent_dates: Vec<String> = recent_rows
+                    .into_iter()
+                    .filter_map(|row| {
+                        row.get("d")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|d| is_valid_ymd(d))
+                            .map(str::to_string)
+                    })
+                    .collect();
+                {
+                    let mut s = self
+                        .dirty_rollup_dates
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    s.mark_dates(recent_dates, false);
+                    if !s.state_file_exists {
+                        s.mark_backfill_complete();
+                    }
+                }
+                self.rollup_backfilled.store(true, Ordering::Release);
+            }
+        }
+
+        let (dirty_snap, purged_snap) = self
+            .dirty_rollup_dates
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .snapshot_dirty();
+        if dirty_snap.is_empty() {
+            return Ok(());
+        }
+
+        let retention_days = self.config().retention_days.max(1);
+        let raw_ttl_cutoff =
+            chrono::Utc::now().date_naive() - chrono::Duration::days(i64::from(retention_days));
+
+        for chunk in dirty_snap.chunks(ROLLUP_REFRESH_CHUNK) {
+            let mut purged_dates = Vec::new();
+            let mut within_ttl_dates = Vec::new();
+            let mut expired_ttl_dates = Vec::new();
+
+            for (d, _) in chunk {
+                if !is_valid_ymd(d) {
+                    continue;
+                }
+                if purged_snap.contains(d) {
+                    purged_dates.push(d.clone());
+                } else if chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
+                    .ok()
+                    .is_some_and(|nd| nd < raw_ttl_cutoff)
+                {
+                    expired_ttl_dates.push(d.clone());
+                } else {
+                    within_ttl_dates.push(d.clone());
+                }
+            }
+
+            // For non-purged dates within raw TTL, verify `usage_accounted`
+            // actually has raw rows before issuing `DELETE`, so historical
+            // rollup rows whose raw data was already expired/removed are never
+            // erased.
+            let mut replace_dates = purged_dates;
+            if !within_ttl_dates.is_empty() {
+                let in_list = format_date_in_list(&within_ttl_dates);
+                let present_rows = exec
+                    .query_rows(&format!(
+                        "SELECT DISTINCT toString(event_date) AS d \
+                         FROM usage_accounted WHERE event_date IN ({in_list})"
+                    ))
+                    .await?;
+                let present: BTreeSet<String> = present_rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        r.get("d")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .collect();
+                for d in within_ttl_dates {
+                    if present.contains(&d) {
+                        replace_dates.push(d);
+                    }
+                }
+            }
+
+            if !replace_dates.is_empty() {
+                let in_list = format_date_in_list(&replace_dates);
+                exec.exec(&rollup_delete_sql(&in_list)).await?;
+                exec.exec(&rollup_insert_sql(&in_list)).await?;
+            }
+
+            // Dates older than raw-table TTL may only have partial surviving
+            // raw rows: NEVER delete existing historical rollup rows for them.
+            // Only insert if `usage_rollup_daily` currently has no rows at all
+            // for that date.
+            if !expired_ttl_dates.is_empty() {
+                let in_list = format_date_in_list(&expired_ttl_dates);
+                let existing_rows = exec
+                    .query_rows(&format!(
+                        "SELECT DISTINCT toString(event_date) AS d \
+                         FROM usage_rollup_daily WHERE event_date IN ({in_list})"
+                    ))
+                    .await?;
+                let already_present: BTreeSet<String> = existing_rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        r.get("d")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .collect();
+                let insert_only: Vec<String> = expired_ttl_dates
+                    .into_iter()
+                    .filter(|d| !already_present.contains(d))
+                    .collect();
+                if !insert_only.is_empty() {
+                    let insert_in = format_date_in_list(&insert_only);
+                    exec.exec(&rollup_insert_sql(&insert_in)).await?;
+                }
+            }
+
+            // Clear only AFTER both DELETE and INSERT for this chunk succeeded.
+            self.dirty_rollup_dates
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear_chunk(chunk);
+        }
+        Ok(())
+    }
+}
+
+enum RollupExec<'a> {
+    Foreground(&'a ClickHouse),
+    Background {
+        http: &'a reqwest::Client,
+        endpoint: &'a str,
+    },
+}
+
+impl RollupExec<'_> {
+    async fn query_rows(&self, sql: &str) -> Result<Vec<serde_json::Value>> {
+        match self {
+            Self::Foreground(ch) => ch.query_rows(sql).await,
+            Self::Background { http, endpoint } => bg_query_rows_on(http, endpoint, sql).await,
+        }
+    }
+
+    async fn exec(&self, sql: &str) -> Result<()> {
+        match self {
+            Self::Foreground(ch) => ch.exec(sql).await,
+            Self::Background { http, endpoint } => bg_exec_on(http, endpoint, sql).await,
+        }
+    }
+}
+
+pub(super) fn bg_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .pool_idle_timeout(Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+async fn bg_exec_on(http: &reqwest::Client, endpoint: &str, sql: &str) -> Result<()> {
+    let url = format!("{endpoint}/?wait_end_of_query=1");
+    let resp = http
+        .post(&url)
+        .timeout(Duration::from_secs(1800))
+        .body(sql.to_string())
+        .send()
+        .await
+        .map_err(|e| otto_core::Error::Internal(format!("clickhouse bg exec http: {e}")))?;
+    let ok = resp.status().is_success();
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| otto_core::Error::Internal(format!("clickhouse bg exec body: {e}")))?;
+    if ok {
+        Ok(())
+    } else {
+        Err(otto_core::Error::Internal(format!(
+            "clickhouse bg exec failed: {}",
+            String::from_utf8_lossy(&body).trim()
+        )))
+    }
+}
+
+async fn bg_query_rows_on(
+    http: &reqwest::Client,
+    endpoint: &str,
+    sql: &str,
+) -> Result<Vec<serde_json::Value>> {
+    let url = format!(
+        "{endpoint}/?output_format_json_quote_64bit_integers=0&prefer_column_name_to_alias=1"
+    );
+    let resp = http
+        .post(&url)
+        .timeout(Duration::from_secs(120))
+        .body(format!("{sql}\nFORMAT JSONEachRow"))
+        .send()
+        .await
+        .map_err(|e| otto_core::Error::Internal(format!("clickhouse bg query http: {e}")))?;
+    let ok = resp.status().is_success();
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| otto_core::Error::Internal(format!("clickhouse bg query body: {e}")))?;
+    if !ok {
+        return Err(otto_core::Error::Internal(format!(
+            "clickhouse bg query failed: {}",
+            String::from_utf8_lossy(&body).trim()
+        )));
+    }
+    let mut rows = Vec::new();
+    for line in body.split(|&b| b == b'\n') {
+        let trimmed = trim_ascii_bytes(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_slice(trimmed)
+            .map_err(|e| otto_core::Error::Internal(format!("decode clickhouse bg row: {e}")))?;
+        rows.push(val);
+    }
+    Ok(rows)
+}
+
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+pub(super) fn is_valid_ymd(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4] == b'-'
+        && b[5].is_ascii_digit()
+        && b[6].is_ascii_digit()
+        && b[7] == b'-'
+        && b[8].is_ascii_digit()
+        && b[9].is_ascii_digit()
+        && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
+}
+
+/// Extract the canonical UTC `YYYY-MM-DD` event date from an RFC3339 or SQL
+/// timestamp string, falling back to today UTC when absent or unparseable.
+pub(super) fn event_date_from_ts(ts: Option<&str>) -> String {
+    if let Some(raw) = ts.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+            return dt
+                .with_timezone(&chrono::Utc)
+                .format("%Y-%m-%d")
+                .to_string();
+        }
+        if raw.len() >= 10 && is_valid_ymd(&raw[..10]) {
+            return raw[..10].to_string();
+        }
+    }
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
+}
+
+/// Record only ClickHouse's canonical UTC `YYYY-MM-DD` `event_date` (never
+/// blindly marking a neighboring local-timezone date that may already be past
+/// raw-table TTL).
+fn push_dates_from_ts(out: &mut BTreeSet<String>, ts: Option<&str>) {
+    out.insert(event_date_from_ts(ts));
+}
+
+/// Fast zero-DOM scan of a `JSONEachRow` payload for `"event_date"` / `"ts"`
+/// values, returning the distinct canonical UTC `YYYY-MM-DD` dates touched by
+/// the batch (falling back to today UTC when a line carries neither).
+pub(super) fn extract_dates_from_ndjson(payload: &str) -> Vec<String> {
+    let mut dates = BTreeSet::new();
+    for line in payload.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(val) = extract_json_string_field(trimmed, "\"event_date\"") {
+            if val.len() >= 10 && is_valid_ymd(&val[..10]) {
+                dates.insert(val[..10].to_string());
+                continue;
+            }
+        }
+        if let Some(val) = extract_json_string_field(trimmed, "\"ts\"") {
+            push_dates_from_ts(&mut dates, Some(val));
+        } else {
+            push_dates_from_ts(&mut dates, None);
+        }
+    }
+    dates.into_iter().collect()
+}
+
+/// Find `"key": "value"` in a single-line JSON object without parsing a DOM.
+fn extract_json_string_field<'a>(line: &'a str, quoted_key: &str) -> Option<&'a str> {
+    let mut offset = 0;
+    while let Some(pos) = line[offset..].find(quoted_key) {
+        let after_key = offset + pos + quoted_key.len();
+        let rest = line[after_key..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val_rest = after_colon.trim_start();
+            if let Some(after_quote) = val_rest.strip_prefix('"') {
+                if let Some(end_quote) = after_quote.find('"') {
+                    return Some(&after_quote[..end_quote]);
+                }
+            }
+            return None;
+        }
+        offset = after_key;
+    }
+    None
+}
+
+pub(super) fn mark_dates_dirty(
+    dirty: &std::sync::Mutex<RollupDirtyState>,
+    dates: impl IntoIterator<Item = String>,
+) {
+    dirty
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .mark_dates(dates, false);
+}
+
+pub(super) fn mark_dates_purged(
+    dirty: &std::sync::Mutex<RollupDirtyState>,
+    dates: impl IntoIterator<Item = String>,
+) {
+    dirty
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .mark_dates(dates, true);
+}
+
+pub(super) fn mark_events_dirty(dirty: &std::sync::Mutex<RollupDirtyState>, events: &[UsageEvent]) {
+    if events.is_empty() {
+        return;
+    }
+    let mut dates = BTreeSet::new();
+    for ev in events {
+        push_dates_from_ts(&mut dates, ev.ts.as_deref());
+    }
+    dirty
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .mark_dates(dates, false);
+}
+
+fn format_date_in_list(dates: &[String]) -> String {
+    dates
+        .iter()
+        .map(|d| format!("toDate('{d}')"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn rollup_delete_sql(in_list: &str) -> String {
+    format!(
+        "ALTER TABLE usage_rollup_daily DELETE WHERE event_date IN ({in_list}) SETTINGS mutations_sync = 2"
+    )
+}
+
+fn rollup_insert_sql(in_list: &str) -> String {
+    format!(
+        "INSERT INTO usage_rollup_daily \
+         SELECT event_date, workspace_id, session_id, provider, model, \
+                count() AS events, \
+                sum(input_tokens) AS input_tokens, \
+                sum(output_tokens) AS output_tokens, \
+                sum(cache_read_tokens) AS cache_read_tokens, \
+                sum(cache_write_tokens) AS cache_write_tokens, \
+                sum(cost_usd) AS cost_usd, \
+                sum(duration_ms) AS duration_ms, \
+                max(ts) AS last_ts \
+         FROM usage_accounted \
+         WHERE event_date IN ({in_list}) \
+         GROUP BY event_date, workspace_id, session_id, provider, model"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollup_dirty_state_persists_across_restart_and_preserves_concurrent_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = RollupDirtyState::load(dir.path());
+        assert!(!st.state_file_exists);
+        assert!(!st.backfilled_persisted);
+
+        // Simulate an interrupted first backfill: marked started with two days,
+        // only the first cleared before restart.
+        st.mark_backfill_started(&["2026-10-01".into(), "2026-10-02".into()]);
+        let (snap1, _) = st.snapshot_dirty();
+        assert_eq!(snap1.len(), 2);
+        st.clear_chunk(&snap1[..1]);
+
+        let reloaded = RollupDirtyState::load(dir.path());
+        assert!(reloaded.state_file_exists);
+        assert!(
+            !reloaded.backfilled_persisted,
+            "interrupted backfill must reload with backfilled=false"
+        );
+        assert!(reloaded.dirty_dates.contains_key("2026-10-02"));
+        assert!(!reloaded.dirty_dates.contains_key("2026-10-01"));
+
+        // Complete backfill, then mark a late event from 5 days ago dirty;
+        // reload must retain the dirty date and backfilled=true.
+        let mut st2 = reloaded;
+        st2.clear_chunk(&[("2026-10-02".into(), 1)]);
+        st2.mark_backfill_complete();
+        st2.mark_dates(["2026-11-28".into()], false);
+
+        let mut st3 = RollupDirtyState::load(dir.path());
+        assert!(st3.backfilled_persisted);
+        assert!(st3.dirty_dates.contains_key("2026-11-28"));
+
+        // Snapshot before a concurrent re-dirty of the same date: clearing the
+        // older snapshot must NOT drop the newer concurrent write!
+        let (snap_before, _) = st3.snapshot_dirty();
+        st3.mark_dates(["2026-11-28".into()], false);
+        st3.clear_chunk(&snap_before);
+        assert!(
+            st3.dirty_dates.contains_key("2026-11-28"),
+            "concurrent write during refresh must keep date dirty"
+        );
+    }
+
+    #[test]
+    fn push_dates_from_ts_uses_single_canonical_utc_date() {
+        let mut dates = BTreeSet::new();
+        // Timestamp right at UTC midnight boundary (+02:00 would be next day locally).
+        push_dates_from_ts(&mut dates, Some("2026-11-15T23:30:00.000Z"));
+        assert_eq!(
+            dates.len(),
+            1,
+            "must not mark neighboring local date: {dates:?}"
+        );
+        assert!(dates.contains("2026-11-15"));
+
+        // Non-Z offset normalizes to UTC date.
+        let mut dates2 = BTreeSet::new();
+        push_dates_from_ts(&mut dates2, Some("2026-11-16T01:30:00+03:00"));
+        assert_eq!(dates2.len(), 1);
+        assert!(dates2.contains("2026-11-15"));
+    }
+}

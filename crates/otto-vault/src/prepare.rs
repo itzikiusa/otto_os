@@ -85,7 +85,8 @@ impl Preparation {
         let _cancel = CancelOnDrop(cancelled.clone());
         tokio::task::spawn_blocking(move || {
             let (_admission, _running) = (admission, running);
-            prepare_reader(Cursor::new(bytes), &rel, mtime_ns, &cancelled)
+            let hint = bytes.len().min(MAX_FTS_BYTES as usize);
+            prepare_reader(Cursor::new(bytes), &rel, mtime_ns, hint, &cancelled)
         })
         .await
         .map_err(|e| Error::Internal(format!("note preparation: {e}")))?
@@ -126,7 +127,8 @@ impl Preparation {
             if !before.is_file() {
                 return Err(Error::Invalid("note is not a regular file".into()));
             }
-            let prepared = prepare_reader(&mut file, &rel, mtime(&before), &cancelled)?;
+            let hint = before.len().min(MAX_FTS_BYTES) as usize;
+            let prepared = prepare_reader(&mut file, &rel, mtime(&before), hint, &cancelled)?;
             let after = file.metadata().map_err(io_error)?;
             let current = std::fs::symlink_metadata(&path).map_err(io_error)?;
             use std::os::unix::fs::MetadataExt;
@@ -162,10 +164,11 @@ fn prepare_reader(
     mut reader: impl Read,
     rel: &str,
     mtime_ns: i64,
+    size_hint: usize,
     cancelled: &AtomicBool,
 ) -> Result<PreparedNote> {
     let mut hash = Sha256::new();
-    let mut retained = Vec::new();
+    let mut retained = Vec::with_capacity(size_hint);
     let mut size = 0usize;
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -185,7 +188,10 @@ fn prepare_reader(
         }
     }
     let limited = size > MAX_FTS_BYTES as usize;
-    let body = String::from_utf8_lossy(&retained).into_owned();
+    let body = match String::from_utf8(retained) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
     let parsed = if limited {
         parse::ParsedNote::default()
     } else {

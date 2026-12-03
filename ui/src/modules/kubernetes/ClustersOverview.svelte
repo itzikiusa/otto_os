@@ -23,11 +23,11 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import InstallPanel from './InstallPanel.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
 
   const ClusterWizardLazy = lazyComponent(() => import('./ClusterWizard.svelte'));
+  const InstallPanelLazy = lazyComponent(() => import('./InstallPanel.svelte'));
 
   const isAdmin = $derived(auth.isRoot);
   let wizardOpen = $state(false);
@@ -195,7 +195,7 @@
 
 {#if k9sSheet}
   <Modal title="Install k9s" width={520} onclose={() => (k9sSheet = false)}>
-    <InstallPanel tool="k9s" compact />
+    <LazyMount lazy={InstallPanelLazy} what="the k9s setup guide" props={{ tool: 'k9s', compact: true }} />
     {#snippet footer()}
       <button class="btn" onclick={() => (k9sSheet = false)}>Close</button>
     {/snippet}

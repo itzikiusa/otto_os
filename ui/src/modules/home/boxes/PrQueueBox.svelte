@@ -9,7 +9,7 @@
   import Badge from '../../../lib/components/Badge.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
-  import { api } from '../../../lib/api/client';
+  import { api, ApiError } from '../../../lib/api/client';
   import { mapLimit } from '../../../lib/poll';
   import { loadErrorText } from '../../../lib/loadError';
   import { plural } from '../../../lib/plural';
@@ -37,10 +37,12 @@
 
   const POLL_MS = 60_000;
   const MAX_REVIEW_PROBES = 6;
+  const PR_PAGE_SIZE = 10;
 
   let repos = $state<Repo[]>([]);
   let prs = $state<PrQueueRawItem[]>([]);
   let localReviews = $state<LocalReviewRawItem[]>([]);
+  let cappedRepos = $state(0);
   let loading = $state(true);
   let loaded = $state(false);
   let error = $state('');
@@ -56,73 +58,126 @@
         api.bg.get<Repo[]>(repoUrl, signal),
         api.bg.get<GitAccount[]>('/git/accounts', signal).catch(() => null),
       ]);
-      if (mine !== seq || signal?.aborted) return true;
+      if (mine !== seq || signal?.aborted) return false;
 
       const candidates = prCandidateRepos(fetchedRepos, accounts);
-      const prSettled = await mapLimit(candidates, 2, async (repo): Promise<PromiseSettledResult<PrQueueRawItem[]>> => {
-        if (mine !== seq || signal?.aborted) return { status: 'fulfilled', value: [] };
-        try {
-          const page = await api.bg.get<PrListResp>(
-            `/repos/${encodeURIComponent(repo.id)}/prs?state=open&page=1&per_page=10`,
-            signal,
-          );
-          return { status: 'fulfilled', value: page.items.map((pr) => ({ repo, pr })) };
-        } catch (reason) {
-          return { status: 'rejected', reason };
-        }
-      });
-      if (mine !== seq || signal?.aborted) return true;
+      const prSettled = await mapLimit(
+        candidates,
+        2,
+        async (repo): Promise<PromiseSettledResult<{ items: PrQueueRawItem[]; capped: boolean }>> => {
+          if (mine !== seq || signal?.aborted) return { status: 'fulfilled', value: { items: [], capped: false } };
+          try {
+            const page = await api.bg.get<PrListResp>(
+              `/repos/${encodeURIComponent(repo.id)}/prs?state=open&page=1&per_page=${PR_PAGE_SIZE}`,
+              signal,
+            );
+            // UX #133: mark when a repository hits the 10-PR page cap.
+            const capped = page.items.length >= PR_PAGE_SIZE || Boolean((page as { has_more?: boolean }).has_more);
+            return { status: 'fulfilled', value: { items: page.items.map((pr) => ({ repo, pr })), capped } };
+          } catch (reason) {
+            return { status: 'rejected', reason };
+          }
+        },
+      );
+      if (mine !== seq || signal?.aborted) return false;
 
       const nextPrs: PrQueueRawItem[] = [];
       let failedRepos = 0;
+      let nextCapped = 0;
       let firstErr: unknown = null;
       for (const s of prSettled) {
-        if (s.status === 'fulfilled') nextPrs.push(...s.value);
-        else {
+        if (s.status === 'fulfilled') {
+          nextPrs.push(...s.value.items);
+          if (s.value.capped) nextCapped += 1;
+        } else {
           failedRepos += 1;
           if (!firstErr) firstErr = s.reason;
         }
       }
 
-      // Probe AI reviews for the freshest open PRs (404 = no review run yet).
+      // M22: publish PR rows immediately once repo PR pages settle, then
+      // hydrate remote PR reviews and local repo reviews in parallel.
       nextPrs.sort((a, b) => (b.pr.updated_at ?? '').localeCompare(a.pr.updated_at ?? ''));
-      const toProbe = nextPrs.slice(0, MAX_REVIEW_PROBES);
-      const reviewResults = await mapLimit(toProbe, 2, async (item): Promise<Review | null> => {
-        if (mine !== seq || signal?.aborted) return null;
-        return api.bg
-          .get<Review>(`/repos/${encodeURIComponent(item.repo.id)}/prs/${item.pr.number}/review`, signal)
-          .catch(() => null);
-      });
-      if (mine !== seq || signal?.aborted) return true;
-      for (let i = 0; i < toProbe.length; i++) {
-        toProbe[i].review = reviewResults[i] ?? null;
-      }
-
-      // Probe latest local AI review per repo (bounded to avoid fan-out bursts).
-      const localSettled = await mapLimit(fetchedRepos.slice(0, MAX_REVIEW_PROBES), 2, async (repo): Promise<LocalReviewRawItem | null> => {
-        if (mine !== seq || signal?.aborted) return null;
-        const list = await api.bg
-          .get<Review[]>(`/repos/${encodeURIComponent(repo.id)}/local-reviews`, signal)
-          .catch(() => [] as Review[]);
-        const latest = list.find((r) => r.status !== 'cancelled');
-        return latest ? { repo, review: latest } : null;
-      });
-      if (mine !== seq || signal?.aborted) return true;
-
-      const nextLocal = localSettled.filter((x): x is LocalReviewRawItem => x !== null);
       repos = fetchedRepos;
       prs = nextPrs;
-      localReviews = nextLocal;
+      cappedRepos = nextCapped;
       loaded = true;
+      loading = false;
+
+      const toProbe = nextPrs.slice(0, MAX_REVIEW_PROBES);
+      let failedReviewProbes = 0;
+      let firstReviewErr: unknown = null;
+
+      const remoteTask = mapLimit(toProbe, 2, async (item): Promise<Review | null> => {
+        if (mine !== seq || signal?.aborted) return null;
+        try {
+          return await api.bg.get<Review>(
+            `/repos/${encodeURIComponent(item.repo.id)}/prs/${item.pr.number}/review`,
+            signal,
+          );
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 404) return null;
+          if (!signal?.aborted) {
+            failedReviewProbes += 1;
+            if (!firstReviewErr) firstReviewErr = e;
+          }
+          return null;
+        }
+      }).then((reviewResults) => {
+        if (mine !== seq || signal?.aborted) return;
+        const hydrated = nextPrs.slice();
+        for (let i = 0; i < toProbe.length; i++) {
+          hydrated[i] = { ...hydrated[i], review: reviewResults[i] ?? null };
+        }
+        prs = hydrated;
+      });
+
+      const localTask = mapLimit(
+        fetchedRepos.slice(0, MAX_REVIEW_PROBES),
+        2,
+        async (repo): Promise<LocalReviewRawItem | null> => {
+          if (mine !== seq || signal?.aborted) return null;
+          try {
+            const list = await api.bg.get<Review[]>(
+              `/repos/${encodeURIComponent(repo.id)}/local-reviews`,
+              signal,
+            );
+            const latest = list.find((r) => r.status !== 'cancelled');
+            return latest ? { repo, review: latest } : null;
+          } catch (e) {
+            if (e instanceof ApiError && e.status === 404) return null;
+            if (!signal?.aborted) {
+              failedReviewProbes += 1;
+              if (!firstReviewErr) firstReviewErr = e;
+            }
+            return null;
+          }
+        },
+      ).then((localSettled) => {
+        if (mine !== seq || signal?.aborted) return [];
+        const nextLocal = localSettled.filter((x): x is LocalReviewRawItem => x !== null);
+        localReviews = nextLocal;
+        return nextLocal;
+      });
+
+      const [, nextLocal] = await Promise.all([remoteTask, localTask]);
+      if (mine !== seq || signal?.aborted) return false;
 
       if (candidates.length > 0 && failedRepos === candidates.length && nextLocal.length === 0) {
         error = loadErrorText(firstErr);
         return false;
       }
-      error = failedRepos > 0 ? `${plural(failedRepos, 'repository')} couldn’t be reached.` : '';
-      return failedRepos === 0;
+      const errParts: string[] = [];
+      if (failedRepos > 0) errParts.push(`${plural(failedRepos, 'repository')} couldn’t be reached.`);
+      if (failedReviewProbes > 0) {
+        errParts.push(
+          `Couldn’t check AI review status for ${plural(failedReviewProbes, 'item')}${firstReviewErr ? ` (${loadErrorText(firstReviewErr)})` : ''}.`,
+        );
+      }
+      error = errParts.join(' ');
+      return failedRepos === 0 && failedReviewProbes === 0;
     } catch (e) {
-      if (mine !== seq || signal?.aborted) return true;
+      if (mine !== seq || signal?.aborted) return false;
       error = loadErrorText(e);
       return false;
     } finally {
@@ -141,6 +196,7 @@
         repos = [];
         prs = [];
         localReviews = [];
+        cappedRepos = 0;
         loaded = false;
         loading = true;
         error = '';
@@ -180,9 +236,9 @@
 
 <div class="prq">
   <div class="stats">
-    <div class="stat">
-      <span class="n" class:warn={!unknown && summary.stats.openPrs > 0}>{statText(summary.stats.openPrs)}</span>
-      <span class="l">open PRs</span>
+    <div class="stat" title={cappedRepos > 0 ? `Showing first ${PR_PAGE_SIZE} open PRs per repo (${plural(cappedRepos, 'repository')} reached the ${PR_PAGE_SIZE}-PR page cap)` : undefined}>
+      <span class="n" class:warn={!unknown && summary.stats.openPrs > 0}>{unknown ? '—' : `${summary.stats.openPrs}${cappedRepos > 0 ? '+' : ''}`}</span>
+      <span class="l">{cappedRepos > 0 ? `open PRs (${PR_PAGE_SIZE}+ cap)` : 'open PRs'}</span>
     </div>
     <div class="stat">
       <span class="n" class:info={!unknown && summary.stats.reviewing > 0}>{statText(summary.stats.reviewing)}</span>

@@ -66,6 +66,7 @@
   let accessKeyId = $state(init?.access_key_id ?? '');
   let secret = $state('');
   let sessionToken = $state('');
+  let clearSessionToken = $state(false);
   let roleArn = $state(init?.role_arn ?? '');
   // Advanced: custom endpoint (LocalStack / VPC endpoints / S3-compatible).
   // Sent as a plain string so an emptied field CLEARS it on PATCH.
@@ -142,9 +143,16 @@
     if (mode === 'profile') {
       b.profile = profile.trim();
     } else {
-      b.access_key_id = accessKeyId.trim();
+      const trimmedAkid = accessKeyId.trim();
+      b.access_key_id = trimmedAkid;
       if (secret) b.secret_access_key = secret;
-      if (sessionToken) b.session_token = sessionToken;
+      // Only send an explicit empty session_token when the user checked the
+      // clear control or changed access_key_id. If the user typed a secret,
+      // the server compares it against the stored secret so re-entering the
+      // identical secret preserves a usable temporary session token.
+      const akidChanged = editing && trimmedAkid !== (init?.access_key_id ?? '');
+      if (sessionToken.trim()) b.session_token = sessionToken.trim();
+      else if (editing && (clearSessionToken || akidChanged)) b.session_token = '';
     }
     return b;
   }
@@ -351,9 +359,17 @@
             {#if mode === 'profile'}
               <label class="field"><span>Profile</span><input dir="ltr" class="in mono" bind:value={profile} /></label>
             {:else}
+              {@const keysRotated = accessKeyId.trim() !== (init?.access_key_id ?? '') || secret !== ''}
               <label class="field"><span>Access key ID</span><input dir="ltr" class="in mono" bind:value={accessKeyId} /></label>
               <label class="field"><span>New secret (blank = keep)</span><input class="in mono" type="password" bind:value={secret} autocomplete="new-password" /></label>
-              <label class="field"><span>New session token</span><input class="in mono" type="password" bind:value={sessionToken} /></label>
+              <label class="field">
+                <span>New session token <em>(blank = {clearSessionToken || keysRotated ? 'clear' : 'keep'})</em></span>
+                <input class="in mono" type="password" bind:value={sessionToken} />
+              </label>
+              <label class="chk">
+                <input type="checkbox" bind:checked={clearSessionToken} disabled={sessionToken.trim() !== ''} />
+                <span>Clear stored session token</span>
+              </label>
             {/if}
             <label class="field"><span>Assume role ARN</span><input dir="ltr" class="in mono" bind:value={roleArn} /></label>
             <label class="field"><span>Endpoint URL <em>(blank = AWS default)</em></span><input dir="ltr" class="in mono" type="url" bind:value={endpointUrl} placeholder="http://localhost:4566" spellcheck="false" data-testid="aws-wizard-endpoint" /></label>
@@ -506,6 +522,16 @@
   .field em {
     font-style: normal;
     opacity: 0.8;
+  }
+  .chk {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+    align-self: end;
+    height: 30px;
+    cursor: pointer;
   }
   .in {
     height: 30px;

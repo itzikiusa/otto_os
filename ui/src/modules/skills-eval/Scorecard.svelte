@@ -74,7 +74,15 @@
         <div class="row" class:dim={!r.ran}>
           <span class="rlabel">{r.label}</span>
           {#if r.ran}
-            <span class="track">
+            <span
+              class="track"
+              role="progressbar"
+              aria-label={r.label}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(clamp(r.score))}
+              aria-valuetext={`${r.score.toFixed(0)} out of 100`}
+            >
               <span class="fill" style="width:{clamp(r.score)}%;background:{barColor(r.score)}"></span>
             </span>
             <span class="rscore">{r.score.toFixed(0)}</span>

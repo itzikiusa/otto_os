@@ -285,11 +285,25 @@
   const effectiveSymbols = $derived(symbolsForTab(ide.activeTab));
   const focusedEditorRef = $derived(ide.focusedPane === 'split' && stagedSplitTab ? splitEditorRef : primaryEditorRef);
   const focusedSymbols = $derived(ide.focusedPane === 'split' && stagedSplitTab ? symbolsForTab(stagedSplitTab) : effectiveSymbols);
-  const activeJsonPath = $derived(
-    activeDocKind === 'json' && ide.activeTab && langAnalyzerMod
-      ? langAnalyzerMod.computeJsonPathAt(ide.activeTab.content, ide.cursorInfo.line, ide.cursorInfo.col)
-      : null,
-  );
+  const EMPTY_PEER_CURSORS: typeof ide.peerCursors = [], EMPTY_SECURITY_FINDINGS: typeof projectSecurity.problems = [];
+  const filterByPath = <T extends { path: string }>(items: readonly T[], p: string | undefined, empty: T[]): T[] => {
+    if (!p || items.length === 0) return empty;
+    const hit = items.filter((x) => x.path === p);
+    return hit.length ? hit : empty;
+  };
+  const primaryPeerCursors = $derived(filterByPath(ide.peerCursors, stagedPrimaryTab?.path, EMPTY_PEER_CURSORS));
+  const splitPeerCursors = $derived(filterByPath(ide.peerCursors, stagedSplitTab?.path, EMPTY_PEER_CURSORS));
+  const primarySecurityFindings = $derived(filterByPath(projectSecurity.problems, stagedPrimaryTab?.path, EMPTY_SECURITY_FINDINGS));
+  const splitSecurityFindings = $derived(filterByPath(projectSecurity.problems, stagedSplitTab?.path, EMPTY_SECURITY_FINDINGS));
+
+  let activeJsonPath = $state<string | null>(null);
+  $effect(() => {
+    const tab = ide.activeTab, mod = langAnalyzerMod, line = ide.cursorInfo.line, col = ide.cursorInfo.col;
+    if (activeDocKind !== 'json' || !tab || !mod || tab.content.length > 512 * 1024) { activeJsonPath = null; return; }
+    const content = tab.content;
+    const timer = setTimeout(() => { activeJsonPath = mod.computeJsonPathAt(content, line, col); }, 60);
+    return () => clearTimeout(timer);
+  });
   const pathSegments = $derived(ide.activeTab ? ide.relativePath(ide.activeTab.path).split('/').filter(Boolean) : []);
   const resolvedGitBaseFor = (t: IdeOpenTab): string | null | undefined =>
     t.path in gitBaseByPath ? resolvePersistedIdeGitBase(gitBaseByPath[t.path], t.savedContent) : undefined;
@@ -322,8 +336,14 @@
       if (!gh) return;
       const ln = gh.resolveClickedDiffGutterLine(e);
       if (ln == null) return;
-      const tab = e.target instanceof Element && e.target.closest('.split-secondary') ? stagedSplitTab : stagedPrimaryTab;
-      const hit = tab ? gh.findGutterHunkAtLine(gh.extractGutterHunks(diffBaseFor(tab), tab.content, ide.relativePath(tab.path)), ln) : null;
+      const isSplit = e.target instanceof Element && Boolean(e.target.closest('.split-secondary'));
+      const tab = isSplit ? stagedSplitTab : stagedPrimaryTab;
+      const hunks = !tab
+        ? []
+        : !isSplit && tab.path === ide.activeTab?.path
+          ? activeGitHunks
+          : gh.extractGutterHunks(diffBaseFor(tab), tab.content, ide.relativePath(tab.path));
+      const hit = tab ? gh.findGutterHunkAtLine(hunks, ln) : null;
       if (!tab || !hit) return;
       e.preventDefault(); e.stopPropagation();
       hunkPopover = { path: tab.path, hunkIndex: hit.index, x: e.clientX, y: e.clientY };
@@ -547,7 +567,7 @@
             gutterItems={ide.gutterByPath[pTab.path] ?? []}
             onGutterAction={(item, mode) => ide.runFromGutter(item, mode)}
             {...ideEditorDebugProps(pTab.path)}
-            peerCursors={ide.peerCursors.filter((p) => p.path === pTab.path)}
+            peerCursors={primaryPeerCursors}
             keymapPreset={ide.keymapPreset} onSave={() => void saveWithOptionalFormat(pTab.path)} onConsoleAction={isPythonFile(pTab.path) ? (sel) => openPythonConsole(sel.text) : null}
             fontLigatures={prefs.fontLigatures}
             jumpToLine={resolvePaneJump(ide.jumpRequest, pTab.path, stagedSplitTab?.path ?? null, 'primary', ide.focusedPane)}
@@ -577,7 +597,7 @@
             onQuickFix={(ctx) => openIntentionPopoverAt(pTab.path, ctx.line, ctx.column, { x: ctx.clientX, y: ctx.clientY, symbol: ctx.symbol, refactor: ctx.refactor })}
             onRenameSymbol={(ctx) => void ide.openRenameModal(pTab.path, ctx.line, ctx.column, ctx.symbol, ctx.newName)}
             onFormat={() => void ide.formatActiveFile()}
-            securityFindings={projectSecurity.problems.filter((item) => item.path === pTab.path)}
+            securityFindings={primarySecurityFindings}
             coverage={ideCoverage.linesFor(pTab.path)}
             onDiagnostics={(diags) => ide.setDiagnostics(pTab.path, diags)}
             onAgentAction={(mode, sel) => {
@@ -642,7 +662,7 @@
                 gutterItems={ide.gutterByPath[sTab.path] ?? []}
                 onGutterAction={(item, mode) => ide.runFromGutter(item, mode)}
                 {...ideEditorDebugProps(sTab.path)}
-                peerCursors={ide.peerCursors.filter((p) => p.path === sTab.path)}
+                peerCursors={splitPeerCursors}
                 keymapPreset={ide.keymapPreset} onSave={() => void saveWithOptionalFormat(sTab.path)} onConsoleAction={isPythonFile(sTab.path) ? (sel) => openPythonConsole(sel.text) : null}
                 fontLigatures={prefs.fontLigatures}
                 jumpToLine={resolvePaneJump(ide.jumpRequest, sTab.path, stagedPrimaryTab?.path ?? null, 'split', ide.focusedPane)}
@@ -662,7 +682,7 @@
                 onQuickFix={(ctx) => openIntentionPopoverAt(sTab.path, ctx.line, ctx.column, { x: ctx.clientX, y: ctx.clientY, symbol: ctx.symbol, refactor: ctx.refactor })}
                 onRenameSymbol={(ctx) => void ide.openRenameModal(sTab.path, ctx.line, ctx.column, ctx.symbol, ctx.newName)}
                 onFormat={() => void ide.formatActiveFile(sTab.path)}
-                securityFindings={projectSecurity.problems.filter((item) => item.path === sTab.path)}
+                securityFindings={splitSecurityFindings}
                 coverage={ideCoverage.linesFor(sTab.path)}
                 onDiagnostics={(diags) => ide.setDiagnostics(sTab.path, diags)}
                 onAgentAction={(mode, sel) => {
@@ -721,62 +741,38 @@
 {/if}
 
 {#if clipboardModalOpen}
-  <LazyMount
-    lazy={IdeClipboardHistoryModalLazy} what="clipboard history" quiet onerror={() => (clipboardModalOpen = false)}
-    props={{
-      filePath: ide.focusedPath ?? '', readOnly: Boolean(!ide.focusedTab || ide.focusedTab.readOnly || !ide.canEditCollab),
-      onpaste: (txt: string) => { focusedEditorRef?.insertText?.(txt); }, onclose: () => (clipboardModalOpen = false),
-    }}
-  />
+  <LazyMount lazy={IdeClipboardHistoryModalLazy} what="clipboard history" quiet onerror={() => (clipboardModalOpen = false)} props={{ filePath: ide.focusedPath ?? '', readOnly: Boolean(!ide.focusedTab || ide.focusedTab.readOnly || !ide.canEditCollab), onpaste: (txt: string) => { focusedEditorRef?.insertText?.(txt); }, onclose: () => (clipboardModalOpen = false) }} />
 {/if}
-
 {#if bpEditor}
   <LazyMount lazy={IdeBreakpointPopoverLazy} what="breakpoint editor" quiet onerror={() => (bpEditor = null)} props={{ path: bpEditor.path, line: bpEditor.line, anchorX: bpEditor.x, anchorY: bpEditor.y, onclose: () => (bpEditor = null) }} />
 {/if}
-
 {#if hunkPopover}
   {@const hTab = ide.tabs.find((t) => t.path === hunkPopover?.path)}
   {@const hBase = hTab ? diffBaseFor(hTab) : null}
-  {@const hList = hTab && hBase != null && gutterHunksMod ? gutterHunksMod.extractGutterHunks(hBase, hTab.content, ide.relativePath(hTab.path)) : []}
+  {@const hList = hTab && hBase != null && gutterHunksMod ? (hTab.path === ide.activeTab?.path ? activeGitHunks : gutterHunksMod.extractGutterHunks(hBase, hTab.content, ide.relativePath(hTab.path))) : []}
   {@const hRef = hunkPopover.path !== stagedPrimaryTab?.path && hunkPopover.path === stagedSplitTab?.path ? splitEditorRef : primaryEditorRef}
   {#if hTab && hBase != null && hList.length > 0}
     <LazyMount lazy={IdeGitHunkPopoverLazy} what="git hunk details" quiet onerror={() => (hunkPopover = null)} props={{
       path: hTab.path, hunks: hList, hunkIndex: hunkPopover.hunkIndex, anchorX: hunkPopover.x, anchorY: hunkPopover.y, readOnly: Boolean(hTab.readOnly || !ide.canEditCollab),
-      onselecthunk: (nextIdx: number) => {
-        if (hunkPopover) hunkPopover = { ...hunkPopover, hunkIndex: nextIdx };
-        const nextH = hList[nextIdx];
-        if (nextH) hRef?.goToLine(nextH.anchorLine, 1);
-      },
-      onrevert: (h: IdeGutterHunk) => {
-        if (!gutterHunksMod) return;
-        const nextText = gutterHunksMod.revertHunkInText(hBase, hTab.content, h.index);
-        if (nextText !== hTab.content && !hRef?.replaceBufferContent?.(nextText)) ide.updateBuffer(hTab.path, nextText);
-      },
-      onaskagent: (h: IdeGutterHunk) => {
-        ideAgent.attachGitHunk({ path: hTab.path, startLine: h.startLine, endLine: h.endLine, anchorLine: h.anchorLine, addedCount: h.addedLines.length, removedCount: h.removedLines.length, unifiedDiff: h.unifiedDiff }, { openPanel: true });
-        focusAgentComposer();
-      },
+      onselecthunk: (nextIdx: number) => { if (hunkPopover) hunkPopover = { ...hunkPopover, hunkIndex: nextIdx }; const nextH = hList[nextIdx]; if (nextH) hRef?.goToLine(nextH.anchorLine, 1); },
+      onrevert: (h: IdeGutterHunk) => { if (!gutterHunksMod) return; const nextText = gutterHunksMod.revertHunkInText(hBase, hTab.content, h.index); if (nextText !== hTab.content && !hRef?.replaceBufferContent?.(nextText)) ide.updateBuffer(hTab.path, nextText); },
+      onaskagent: (h: IdeGutterHunk) => { ideAgent.attachGitHunk({ path: hTab.path, startLine: h.startLine, endLine: h.endLine, anchorLine: h.anchorLine, addedCount: h.addedLines.length, removedCount: h.removedLines.length, unifiedDiff: h.unifiedDiff }, { openPanel: true }); focusAgentComposer(); },
       onclose: () => (hunkPopover = null),
     }} />
   {/if}
 {/if}
-
 {#if structureOpen}
-  <LazyMount
-    lazy={IdeFileStructureModalLazy} what="file structure" quiet onerror={() => (structureOpen = false)}
-    props={{
-      open: structureOpen, fileName: ide.focusedTab?.name ?? '', symbols: focusedSymbols, currentLine: ide.cursorInfo.line,
-      onjump: (line: number, col: number) => {
-        const target = ide.focusedPath;
-        if (target) pushIdeNavLocation(target, ide.cursorInfo.line, ide.cursorInfo.col);
-        if (ide.focusedPane !== 'split' && (effectiveViewMode === 'table' || effectiveViewMode === 'notebook') && target) idePreviewMode.set(target, 'source');
-        requestAnimationFrame(() => focusedEditorRef?.goToLine(line, col));
-      },
-      onclose: () => (structureOpen = false),
-    }}
-  />
+  <LazyMount lazy={IdeFileStructureModalLazy} what="file structure" quiet onerror={() => (structureOpen = false)} props={{
+    open: structureOpen, fileName: ide.focusedTab?.name ?? '', symbols: focusedSymbols, currentLine: ide.cursorInfo.line,
+    onjump: (line: number, col: number) => {
+      const target = ide.focusedPath;
+      if (target) pushIdeNavLocation(target, ide.cursorInfo.line, ide.cursorInfo.col);
+      if (ide.focusedPane !== 'split' && (effectiveViewMode === 'table' || effectiveViewMode === 'notebook') && target) idePreviewMode.set(target, 'source');
+      requestAnimationFrame(() => focusedEditorRef?.goToLine(line, col));
+    },
+    onclose: () => (structureOpen = false),
+  }} />
 {/if}
-
 {#if ide.renameState.open || ideEditPreview.current}
   <LazyMount lazy={IdeRenameModalLazy} what="rename symbol dialog" quiet onerror={() => (ide.renameState.open = false)} />
 {/if}

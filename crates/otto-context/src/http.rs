@@ -315,10 +315,9 @@ async fn get_skill_file(
     let lib = s.library().clone();
     let path = q.path;
     let out = off_runtime(move || {
-        let (content, binary) = lib
-            .read_skill_file(&name, &path)
+        let (content, binary, hash) = lib
+            .read_skill_file_with_hash(&name, &path)
             .ok_or_else(|| Error::NotFound(format!("file '{path}' in skill '{name}'")))?;
-        let hash = lib.skill_file_hash(&name, &path).unwrap_or_default();
         Ok::<_, Error>(SkillFileWithHash {
             file: SkillFileContentResp {
                 path,

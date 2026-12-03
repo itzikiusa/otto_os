@@ -43,18 +43,116 @@
       else { kbSend([anchor, {...kb}]); anchor = null; kbNote = 'Highlight placed.'; }
     } else if (event.key === 'Escape' && anchor) { event.preventDefault(); event.stopPropagation(); anchor = null; kbNote = 'Placement canceled.'; }
   }
-  function position(event: PointerEvent) { return normalizedPoint(event.clientX, event.clientY, event.currentTarget instanceof SVGElement ? event.currentTarget.getBoundingClientRect() : {left: 0, top: 0, width: 0, height: 0}, source.width, source.height); }
+  let svgEl = $state<SVGSVGElement | null>(null);
+  let svgRect: { left: number; top: number; width: number; height: number } | null = null;
+  let queuedMovePoints: RoomPoint[] = [];
+  let moveRaf = 0;
+
+  const memberNameById = $derived.by(() => {
+    const map = new Map<string, string>();
+    for (const m of room.members ?? []) map.set(m.id, m.name);
+    return map;
+  });
+
+  function refreshSvgRect(): void {
+    if (!svgEl) {
+      svgRect = null;
+      return;
+    }
+    const r = svgEl.getBoundingClientRect();
+    svgRect = { left: r.left, top: r.top, width: r.width, height: r.height };
+  }
+
+  $effect(() => {
+    const el = svgEl;
+    if (!el) {
+      svgRect = null;
+      return;
+    }
+    let rectRaf = 0;
+    const schedule = (): void => {
+      if (rectRaf) return;
+      rectRaf = requestAnimationFrame(() => {
+        rectRaf = 0;
+        refreshSvgRect();
+      });
+    };
+    const ro = new ResizeObserver(schedule);
+    ro.observe(el);
+    refreshSvgRect();
+    window.addEventListener('resize', schedule);
+    window.addEventListener('scroll', schedule, { capture: true, passive: true });
+    return () => {
+      if (rectRaf) cancelAnimationFrame(rectRaf);
+      if (moveRaf) {
+        cancelAnimationFrame(moveRaf);
+        moveRaf = 0;
+      }
+      queuedMovePoints = [];
+      ro.disconnect();
+      window.removeEventListener('resize', schedule);
+      window.removeEventListener('scroll', schedule, true);
+      svgRect = null;
+    };
+  });
+
+  function flushQueuedPoints(): void {
+    moveRaf = 0;
+    if (!drawing || queuedMovePoints.length === 0) {
+      queuedMovePoints = [];
+      return;
+    }
+    const batch = queuedMovePoints;
+    queuedMovePoints = [];
+    if (tool === 'highlight') {
+      points = [points[0], batch[batch.length - 1]];
+    } else {
+      const remaining = 64 - points.length;
+      if (remaining > 0) points = [...points, ...batch.slice(0, remaining)];
+    }
+  }
+
+  function position(event: PointerEvent) {
+    if (!svgRect) refreshSvgRect();
+    return normalizedPoint(
+      event.clientX,
+      event.clientY,
+      svgRect ?? { left: 0, top: 0, width: 0, height: 0 },
+      source.width,
+      source.height,
+    );
+  }
   function begin(event: PointerEvent) {
     if (!allowed || event.button !== 0) return;
+    refreshSvgRect();
     const p = position(event); if (!p) return;
     event.preventDefault(); (event.currentTarget as SVGElement).setPointerCapture(event.pointerId);
+    queuedMovePoints = [];
     strokeEpoch = source.clear_epoch; grantEpoch = grant?.epoch ?? 0; points = [p]; drawing = true;
   }
   function move(event: PointerEvent) {
-    if (!drawing || !allowed || points.length >= 64 || tool === 'pointer') return;
-    const p = position(event); if (p) points = tool === 'highlight' ? [points[0], p] : [...points, p];
+    if (!drawing || !allowed || tool === 'pointer') return;
+    if (tool !== 'highlight' && points.length + queuedMovePoints.length >= 64) return;
+    const p = position(event);
+    if (!p) return;
+    if (tool === 'highlight') queuedMovePoints = [p];
+    else queuedMovePoints.push(p);
+    if (!moveRaf) moveRaf = requestAnimationFrame(flushQueuedPoints);
+  }
+  function cancelStroke() {
+    if (moveRaf) {
+      cancelAnimationFrame(moveRaf);
+      moveRaf = 0;
+    }
+    queuedMovePoints = [];
+    drawing = false;
+    points = [];
   }
   function finish() {
+    if (moveRaf) {
+      cancelAnimationFrame(moveRaf);
+      flushQueuedPoints();
+    }
     if (drawing && allowed && points.length && (tool !== 'highlight' || points.length === 2)) send({type: 'annotation', source_id: source.id, source_generation: source.generation, clear_epoch: strokeEpoch, grant_epoch: grantEpoch, tool, points});
     drawing = false; points = [];
   }
@@ -75,9 +173,9 @@
 </script>
 <div class="media-stage">
   {@render children()}
-<svg class="annotation-overlay" class:can-draw={allowed} viewBox={`0 0 ${source.width} ${source.height}`} aria-label={`Annotations on ${source.title}`} role="img" onpointerdown={begin} onpointermove={move} onpointerup={finish} onpointercancel={() => { drawing = false; points = []; }}>
+<svg class="annotation-overlay" class:can-draw={allowed} bind:this={svgEl} viewBox={`0 0 ${source.width} ${source.height}`} aria-label={`Annotations on ${source.title}`} role="img" onpointerdown={begin} onpointermove={move} onpointerup={finish} onpointercancel={cancelStroke}>
   {#each marks as mark (mark.id)}
-    {#if mark.tool === 'pointer' && mark.points[0]}<circle cx={mark.points[0].x * source.width} cy={mark.points[0].y * source.height} r={Math.max(6, source.width / 100)}><title>{room.members?.find(m => m.id === mark.member_id)?.name ?? 'Participant'}’s pointer</title></circle>
+    {#if mark.tool === 'pointer' && mark.points[0]}<circle cx={mark.points[0].x * source.width} cy={mark.points[0].y * source.height} r={Math.max(6, source.width / 100)}><title>{memberNameById.get(mark.member_id) ?? 'Participant'}’s pointer</title></circle>
     {:else if mark.tool === 'highlight' && mark.points.length === 2}<rect class="highlight" x={Math.min(mark.points[0].x, mark.points[1].x) * source.width} y={Math.min(mark.points[0].y, mark.points[1].y) * source.height} width={Math.abs(mark.points[1].x - mark.points[0].x) * source.width} height={Math.abs(mark.points[1].y - mark.points[0].y) * source.height} />{:else}<polyline points={polyline(mark.points)} />{/if}
   {/each}
   {#if drawing}<polyline points={polyline(points)} />{/if}
@@ -103,9 +201,9 @@
 </div>
 
 {#if owner || host}<div class="requests">{#each room.annotation_grants?.filter(g => g.source_id === source.id && g.member_id !== room.member_id) ?? [] as permission (permission.member_id)}
-  {@const member = room.members?.find(m => m.id === permission.member_id)}
-  {#if owner && permission.requested && !permission.blocked}<button class="btn small" onclick={() => send({type: 'grant_annotation', source_id: source.id, member_id: permission.member_id, allowed: true})}>Allow {member?.name ?? 'participant'} to draw</button>{/if}
-  {#if permission.allowed}<button class="btn small" onclick={() => host ? send({type: 'revoke_annotation', source_id: source.id, member_id: permission.member_id, blocked: true}) : send({type: 'grant_annotation', source_id: source.id, member_id: permission.member_id, allowed: false})}>Revoke {member?.name ?? 'participant'}’s drawing</button>{/if}
+  {@const memberName = memberNameById.get(permission.member_id) ?? 'participant'}
+  {#if owner && permission.requested && !permission.blocked}<button class="btn small" onclick={() => send({type: 'grant_annotation', source_id: source.id, member_id: permission.member_id, allowed: true})}>Allow {memberName} to draw</button>{/if}
+  {#if permission.allowed}<button class="btn small" onclick={() => host ? send({type: 'revoke_annotation', source_id: source.id, member_id: permission.member_id, blocked: true}) : send({type: 'grant_annotation', source_id: source.id, member_id: permission.member_id, allowed: false})}>Revoke {memberName}’s drawing</button>{/if}
 {/each}</div>{/if}
 <style>
   .place-surface { position: absolute; inset: 0; pointer-events: none; border-radius: var(--radius-s); }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import {onDestroy} from 'svelte';
+  import {onDestroy, untrack} from 'svelte';
   import {recapStateLabel} from '../../lib/labels';
   import {plural} from '../../lib/plural';
   import type {RoomSnapshot, RoomAction} from '../../lib/api/room-types';
@@ -29,12 +29,34 @@
   const host = $derived(room.member_id === room.host_member_id);
   // Known from the snapshot (no loading state): without a recap nobody has consented.
   const consented = $derived(room.recap ? room.recap.consented_member_ids.includes(room.member_id) : false);
+  // Narrow reactive dependencies so chat messages / annotations don't rerun capture.update().
+  const captureRecapId = $derived(room.recap?.id ?? null);
+  const captureRecapState = $derived(room.recap?.state ?? null);
+  const captureRecapEpoch = $derived(room.recap?.epoch ?? -1);
+  const capturePresentations = $derived(room.presentations);
+  const captureMembers = $derived(room.members);
   $effect(() => {
-    if (host) { capture ??= new RoomRecapCapture(audioSources, screenStreams, status => captureStatus = status); capture.update(room, connected, speechAvailable); }
-    else { capture?.dispose(); capture = null; }
+    void captureRecapId;
+    void captureRecapState;
+    void captureRecapEpoch;
+    void capturePresentations;
+    void captureMembers;
+    const isHost = host;
+    const isConnected = connected;
+    const hasSpeech = speechAvailable;
+    untrack(() => {
+      if (isHost) {
+        capture ??= new RoomRecapCapture(audioSources, screenStreams, status => captureStatus = status);
+        capture.update(room, isConnected, hasSpeech);
+      } else {
+        capture?.dispose();
+        capture = null;
+      }
+    });
   });
+  const hostRecapId = $derived(host ? (room.recap?.id ?? null) : null);
   $effect(() => {
-    const id = host ? room.recap?.id : null;
+    const id = hostRecapId;
     if (!id) { speechAvailable = false; return; }
     let live = true;
     void recapRequest<RecapDetail>(`/room-recaps/${id}?limit=1`).then(detail => { if (live) speechAvailable = detail.metadata.speech_available; }).catch(() => { if (live) speechAvailable = false; });

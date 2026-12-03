@@ -8,15 +8,18 @@
   import { dialogFocus } from '../../../lib/dialogFocus';
   import { ui } from '../../../lib/stores/ui.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
   import type { JenkinsStatus } from '../../../lib/api/types';
   import { plural } from '../../../lib/plural';
 
   interface Props {
-    status: JenkinsStatus;
+    status: JenkinsStatus | null;
+    error?: string;
+    onretry?: () => void;
     anchor: HTMLElement;
     onclose: () => void;
   }
-  let { status, anchor, onclose }: Props = $props();
+  let { status, error = '', onretry, anchor, onclose }: Props = $props();
 
   const W = 340;
   let el = $state<HTMLDivElement | null>(null);
@@ -25,6 +28,7 @@
   let maxH = $state(320);
   $effect(() => {
     void status;
+    void error;
     const r = anchor.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
@@ -42,38 +46,45 @@
     untrack(() => ui.pushModal());
     return () => untrack(() => ui.popModal());
   });
-  const online = $derived(status.agents.agents.filter((a) => !a.offline).length);
+  const online = $derived(status ? status.agents.agents.filter((a) => !a.offline).length : 0);
 </script>
 
 <button type="button" class="pop-backdrop" aria-label="Close" onclick={onclose}></button>
-<div class="pop" role="dialog" aria-modal="true" aria-label="Queue and agents" use:dialogFocus={onclose} bind:this={el} style="inset-inline-start: {x}px; top: {y}px; max-height: {maxH}px;" data-testid="jk-queue-popover">
+<div class="pop" role="dialog" aria-modal="true" aria-label="Queue and agents" use:dialogFocus={onclose} bind:this={el} style="left: {x}px; top: {y}px; max-height: {maxH}px;" data-testid="jk-queue-popover">
   <header class="pop-head">
-    <h2>Queue {status.queue.length}</h2>
+    <h2>{status ? `Queue ${status.queue.length}` : 'Queue and agents'}</h2>
     <button type="button" class="icon-btn" aria-label="Close" title="Close" onclick={onclose}><Icon name="x" size={14} /></button>
   </header>
-  {#if status.queue.length === 0}
-    <p class="none">Nothing is waiting.</p>
-  {:else}
+  {#if error}
+    <div class="pop-err">
+      <LoadState variant="compact" what="queue and agents" {error} empty={!status} {onretry} />
+    </div>
+  {/if}
+  {#if status}
+    {#if status.queue.length === 0}
+      <p class="none">Nothing is waiting.</p>
+    {:else}
+      <ul>
+        {#each status.queue as q (q.id)}
+          <li>
+            <span class="name">{q.task}</span>
+            <span class="why">{q.why ?? 'Waiting'}{q.stuck ? ' · stuck' : q.blocked ? ' · blocked' : ''}</span>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    <h2 class="sub">Agents {online}/{status.agents.agents.length} online · {status.agents.busy_executors}/{status.agents.total_executors} executors busy</h2>
     <ul>
-      {#each status.queue as q (q.id)}
+      {#each status.agents.agents as a (a.name)}
         <li>
-          <span class="name">{q.task}</span>
-          <span class="why">{q.why ?? 'Waiting'}{q.stuck ? ' · stuck' : q.blocked ? ' · blocked' : ''}</span>
+          <span class="name">{a.name}</span>
+          <span class="why" class:bad={a.offline}>
+            {a.offline ? (a.temporarily_offline ? 'Marked offline' : 'Offline') : a.idle ? 'Idle' : 'Busy'} · {plural(a.executors, 'executor')}{a.labels.length ? ` · ${a.labels.join(', ')}` : ''}{a.offline_reason ? ` · ${a.offline_reason}` : ''}
+          </span>
         </li>
       {/each}
     </ul>
   {/if}
-  <h2 class="sub">Agents {online}/{status.agents.agents.length} online · {status.agents.busy_executors}/{status.agents.total_executors} executors busy</h2>
-  <ul>
-    {#each status.agents.agents as a (a.name)}
-      <li>
-        <span class="name">{a.name}</span>
-        <span class="why" class:bad={a.offline}>
-          {a.offline ? (a.temporarily_offline ? 'Marked offline' : 'Offline') : a.idle ? 'Idle' : 'Busy'} · {plural(a.executors, 'executor')}{a.labels.length ? ` · ${a.labels.join(', ')}` : ''}{a.offline_reason ? ` · ${a.offline_reason}` : ''}
-        </span>
-      </li>
-    {/each}
-  </ul>
 </div>
 
 <style>
@@ -101,6 +112,9 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+  }
+  .pop-err {
+    margin-block: 6px;
   }
   h2 {
     margin: 0;

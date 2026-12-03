@@ -487,6 +487,25 @@ impl RunContextFiles {
         }
     }
 
+    /// Async variant of [`Self::create`] using `tokio::fs::create_dir_all` so
+    /// async callers do not block a Tokio worker thread on directory creation.
+    pub async fn create_async(data_dir: &Path, run_id: &str) -> Self {
+        let dir = data_dir.join("workflow-context").join(run_id);
+        match tokio::fs::create_dir_all(&dir).await {
+            Ok(()) => Self {
+                dir: Some(dir),
+                run_id: run_id.to_string(),
+                repos: Mutex::new(vec![]),
+                content_step: Mutex::new(None),
+                listed: Mutex::default(),
+            },
+            Err(e) => {
+                tracing::warn!("workflow-context: create {} failed: {e}", dir.display());
+                Self::disabled(run_id)
+            }
+        }
+    }
+
     pub fn disabled(run_id: &str) -> Self {
         Self {
             dir: None,

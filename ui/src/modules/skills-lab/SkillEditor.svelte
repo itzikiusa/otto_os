@@ -57,6 +57,7 @@
   let phoneOpen = $state(true);
   let content = $state('');
   let original = $state('');
+  let originalHash = $state<string | null>(null);
   let binary = $state(false);
   let saving = $state(false);
   let loading = $state(false);
@@ -67,7 +68,14 @@
   // A save refused because the file changed underneath (the self-improvement
   // engine, a review fix, another window): their version, kept beside the
   // person's draft until they pick "Reload theirs" or "Keep mine".
-  let conflict = $state<{ path: string; theirs: string; hash: string | null } | null>(null);
+  let conflict = $state<{
+    path: string;
+    theirs: string | null;
+    hash: string | null;
+    deleted?: boolean;
+    lookupError?: string;
+    retrying?: boolean;
+  } | null>(null);
   let showConflictDiff = $state(false);
   $effect(() => {
     if (!conflict) showConflictDiff = false;
@@ -93,9 +101,11 @@
     conflict = null;
     binary = false;
     content = original = '';
+    originalHash = null;
     loading = path !== 'SKILL.md';
     if (path === 'SKILL.md') {
       content = original = skillMd;
+      originalHash = null;
       docKey++;
       return;
     }
@@ -104,6 +114,7 @@
         const r = await skillLabApi.getFile(name, path);
         if (generation !== loadGeneration) return;
         content = original = r.content;
+        originalHash = r.hash ?? null;
         binary = r.binary;
         docKey++;
       } else if (source === 'bundled') {
@@ -113,6 +124,7 @@
         const r = await skillLabApi.getProviderFile(source, name, path);
         if (generation !== loadGeneration) return;
         content = original = r.content;
+        originalHash = r.hash ?? null;
         binary = r.binary;
         docKey++;
       }
@@ -137,6 +149,7 @@
     if (owner !== openedOwner) {
       openedOwner = owner;
       content = original = '';
+      originalHash = null;
       loadGeneration++;
     }
     currentFile = files.some((f) => f.path === initialFile) ? initialFile : 'SKILL.md';
@@ -147,6 +160,7 @@
     const md = skillMd;
     if (currentFile === 'SKILL.md' && md !== original && !untrack(() => dirty)) {
       content = original = md;
+      originalHash = null;
       docKey++;
     }
   });
@@ -162,15 +176,17 @@
     const path = currentFile;
     const submitted = content;
     const generation = loadGeneration;
+    const baseHash = (typeof originalHash === 'string' && originalHash) ? originalHash : sha256Hex(original);
     saving = true;
     try {
       // `if_hash`: what this draft was based on. A newer write on disk turns
       // the save into a 409 instead of silently replacing it.
-      const r = await skillLabApi.putFile(target, { path, content: submitted, if_hash: sha256Hex(original) });
+      const r = await skillLabApi.putFile(target, { path, content: submitted, if_hash: baseHash });
       noteKeptCopies(r.kept_copies); // the edited CLI copy moved either way
       // A save acknowledges only the submitted snapshot, never later typing.
       if (disposed || owner !== `${source}:${name}` || generation !== loadGeneration) return;
       original = submitted;
+      if (typeof originalHash !== 'undefined') originalHash = sha256Hex(submitted);
       onsaved(r.files, path === 'SKILL.md' ? submitted : null);
       toasts.success('Saved', path);
     } catch (e) {
@@ -183,21 +199,31 @@
 
   /** After a 409: fetch the version now on disk. The draft stays in the editor. */
   async function loadTheirs(target: string, path: string, owner: string, generation: number): Promise<void> {
+    if (conflict && conflict.path === path) {
+      conflict = { ...conflict, retrying: true };
+    }
     try {
       const r = await skillLabApi.getFile(target, path);
       if (disposed || owner !== `${source}:${name}` || generation !== loadGeneration) return;
       conflict = { path, theirs: r.content, hash: r.hash ?? sha256Hex(r.content) };
-    } catch {
-      // Gone since: "Keep mine" writes it back, "Reload theirs" empties it.
+    } catch (e) {
       if (disposed || owner !== `${source}:${name}` || generation !== loadGeneration) return;
-      conflict = { path, theirs: '', hash: null };
+      if (e instanceof ApiError && e.status === 404) {
+        // Truly deleted on disk: "Keep mine" recreates it, "Reload theirs" clears it.
+        conflict = { path, theirs: '', hash: null, deleted: true };
+      } else {
+        // Preserve the user's draft and let them retry loading the disk version
+        // rather than pretending the file was emptied on disk.
+        conflict = { path, theirs: null, hash: null, lookupError: loadErrorText(e) };
+      }
     }
   }
 
   function reloadTheirs(): void {
     const c = conflict;
-    if (!c || c.path !== currentFile) return;
+    if (!c || c.path !== currentFile || c.theirs === null) return;
     content = original = c.theirs;
+    if (typeof originalHash !== 'undefined') originalHash = c.hash;
     conflict = null;
     docKey++;
     if (c.path === 'SKILL.md') onsaved(files, c.theirs);
@@ -205,7 +231,7 @@
 
   async function keepMine(): Promise<void> {
     const c = conflict;
-    if (!c || saving || c.path !== currentFile) return;
+    if (!c || saving || c.path !== currentFile || c.lookupError) return;
     const owner = `${source}:${name}`;
     const target = name;
     const submitted = content;
@@ -217,6 +243,7 @@
       noteKeptCopies(r.kept_copies);
       if (disposed || owner !== `${source}:${name}` || generation !== loadGeneration) return;
       original = submitted;
+      if (typeof originalHash !== 'undefined') originalHash = sha256Hex(submitted);
       conflict = null;
       onsaved(r.files, c.path === 'SKILL.md' ? submitted : null);
       toasts.success('Saved your version', c.path);
@@ -262,7 +289,14 @@
     const target = name;
     const owner = `${source}:${name}`;
     const generation = loadGeneration;
-    if (!(await confirmer.ask(`Delete ${path} from ${name}? The file is removed from the library copy.`, { title: 'Delete file' }))) return;
+    if (
+      !(await confirmer.ask(`Delete ${path} from ${name}? The file is removed from the library copy.`, {
+        title: 'Delete file',
+        confirmLabel: 'Delete',
+        danger: true,
+      }))
+    )
+      return;
     try {
       if (disposed || owner !== `${source}:${name}` || generation !== loadGeneration) return;
       noteKeptCopies((await skillLabApi.deleteFile(target, path))?.kept_copies);
@@ -358,20 +392,39 @@
         {/if}
       </div>
       {#if conflict && conflict.path === currentFile}
-        <div class="conflict" data-testid="skill-conflict" use:announceShown={{ text: `${currentFile} changed since you opened it. Your text is still in the editor.`, assertive: true }}>
+        <div class="conflict" data-testid="skill-conflict" use:announceShown={{ text: conflict.lookupError ? `${currentFile} changed since you opened it, and Otto couldn’t load the version on disk. Your draft is still in the editor.` : `${currentFile} changed since you opened it. Your text is still in the editor.`, assertive: true }}>
           <Icon name="warning" size={14} />
-          <span class="grow">{currentFile} changed since you opened it — by a review fix, the self-improvement engine or another window. Your text is still in the editor; nothing was saved.</span>
-          <button
-            type="button"
-            class="btn small ghost"
-            aria-expanded={showConflictDiff}
-            onclick={() => (showConflictDiff = !showConflictDiff)}
-            title="Compare the version on disk with your draft"
-          >{showConflictDiff ? 'Hide diff' : 'Compare'}</button>
-          <button class="btn small ghost" onclick={reloadTheirs} disabled={saving} title="Drop your text and load the version on disk">Reload theirs</button>
-          <button class="btn small primary" onclick={keepMine} disabled={saving} title="Save your text over the version on disk">{saving ? 'Saving…' : 'Keep mine'}</button>
+          {#if conflict.lookupError}
+            <span class="grow">
+              {currentFile} changed on disk, and Otto couldn’t load the newer version ({conflict.lookupError}). Your draft is still in the editor; nothing was saved.
+            </span>
+            <button
+              type="button"
+              class="btn small primary"
+              disabled={conflict.retrying}
+              onclick={() => void loadTheirs(name, currentFile, `${source}:${name}`, loadGeneration)}
+              data-testid="skill-conflict-retry"
+            >{conflict.retrying ? 'Reloading…' : 'Reload disk version'}</button>
+          {:else}
+            <span class="grow">
+              {#if conflict.deleted}
+                {currentFile} was deleted on disk since you opened it. Your text is still in the editor; nothing was saved.
+              {:else}
+                {currentFile} changed since you opened it — by a review fix, the self-improvement engine or another window. Your text is still in the editor; nothing was saved.
+              {/if}
+            </span>
+            <button
+              type="button"
+              class="btn small ghost"
+              aria-expanded={showConflictDiff}
+              onclick={() => (showConflictDiff = !showConflictDiff)}
+              title="Compare the version on disk with your draft"
+            >{showConflictDiff ? 'Hide diff' : 'Compare'}</button>
+            <button class="btn small ghost" onclick={reloadTheirs} disabled={saving} title="Drop your text and load the version on disk">Reload theirs</button>
+            <button class="btn small primary" onclick={keepMine} disabled={saving} title="Save your text over the version on disk">{saving ? 'Saving…' : 'Keep mine'}</button>
+          {/if}
         </div>
-        {#if showConflictDiff}
+        {#if showConflictDiff && conflict.theirs !== null}
           <div class="conflict-diff" data-testid="skill-conflict-diff">
             <div class="conflict-diff-head">
               <span class="section-title">On disk (theirs) → Your draft (mine)</span>

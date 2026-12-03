@@ -104,6 +104,10 @@ class VaultStore {
   noteOpenError = $state<{ path: string; message: string; opts: { edit?: boolean; newTab?: boolean } } | null>(null);
   editing = $state(false);
   viewMode = $state<VaultNoteViewMode>('read');
+  lastEditMode: 'edit' | 'split' = 'edit';
+  /** Monotonic counter bumped only on explicit user open intents (note/file/view
+   *  open), NOT on autosave or background status refreshes — drives phone ListDetail. */
+  openIntentSeq = $state(0);
   backStack = $state.raw<string[]>([]);
   forwardStack = $state.raw<string[]>([]);
   recentPaths = $state.raw<string[]>([]);
@@ -192,11 +196,16 @@ class VaultStore {
    *  refine drawer and the drawer auto-sends this prompt for the given path. */
   pendingRefine = $state<{ path: string; prompt: string } | null>(null);
 
-  /** Runs still moving — drives the topbar "agents running" chip. */
+  private activeDocsRunsSrc: VaultDocsRun[] | null = null;
+  private activeDocsRunsCache: VaultDocsRun[] = [];
+  /** Runs still moving — drives the topbar "agents running" chip (memoized per docsRuns ref). */
   get activeDocsRuns(): VaultDocsRun[] {
-    return this.docsRuns.filter((r) =>
-      ['running', 'summarizing', 'reviewing', 'revising'].includes(r.state),
-    );
+    const runs = this.docsRuns;
+    if (runs !== this.activeDocsRunsSrc) {
+      this.activeDocsRunsSrc = runs;
+      this.activeDocsRunsCache = runs.filter((r) => r.state === 'running' || r.state === 'summarizing' || r.state === 'reviewing' || r.state === 'revising');
+    }
+    return this.activeDocsRunsCache;
   }
 
   /** Provider label for a `_drafts/docs-run-<run8>/agent-<n>` folder row —
@@ -596,20 +605,30 @@ class VaultStore {
   async revealInTree(path: string): Promise<void> {
     if (!this.current || !path) return;
     this.leftMode = 'files';
-    const id = this.current.id, wsId = this.wsId;
-    const dirs = ancestorFoldersOf(path);
+    const id = this.current.id, wsId = this.wsId, dirs = ancestorFoldersOf(path);
+    let walk = this.roots, firstMissing = dirs.length;
+    for (let i = 0; i < dirs.length; i++) {
+      const node = walk.find((n) => n.entry.kind === 'dir' && n.entry.path === dirs[i]);
+      if (!node || !node.loaded) { firstMissing = i; break; }
+      walk = node.children;
+    }
+    const fetched = new Map<string, VaultDirEntry[]>();
+    if (firstMissing < dirs.length) {
+      const toFetch = dirs.slice(firstMissing);
+      const listings = await Promise.all(toFetch.map((d) => vaultDir(wsId, id, d).then((res) => res.entries).catch(() => null)));
+      if (this.current?.id !== id) return;
+      for (let i = 0; i < toFetch.length; i++) if (listings[i]) fetched.set(toFetch[i], listings[i]!);
+    }
     let level = this.roots;
     for (const dirPath of dirs) {
       const node = level.find((n) => n.entry.kind === 'dir' && n.entry.path === dirPath);
       if (!node) break;
       node.open = true;
       if (!node.loaded) {
-        try {
-          const listing = await vaultDir(wsId, id, dirPath);
-          if (this.current?.id !== id) return;
-          node.children = listing.entries.map((entry) => ({ entry, depth: node.depth + 1, open: false, loaded: false, loading: false, children: [] }));
-          node.loaded = true;
-        } catch { break; }
+        const entries = fetched.get(dirPath);
+        if (!entries) break;
+        node.children = entries.map((entry) => ({ entry, depth: node.depth + 1, open: false, loaded: false, loading: false, children: [] }));
+        node.loaded = true;
       }
       level = node.children;
     }
@@ -620,49 +639,46 @@ class VaultStore {
   // -- note open / edit / save -----------------------------------------------------
 
   async open(path: string, opts: { edit?: boolean; newTab?: boolean; matchText?: string; fromHistory?: boolean } = {}): Promise<void> {
-    if (!this.current) return;
+    await this.openChecked(path, opts);
+  }
+
+  private async openChecked(path: string, opts: { edit?: boolean; newTab?: boolean; matchText?: string; fromHistory?: boolean } = {}): Promise<boolean> {
+    if (!this.current) return false;
     const prevPath = this.notePath;
-    if (!(await this.openNoteInPlace(path, opts))) return;
+    if (!(await this.openNoteInPlace(path, opts))) return false;
     if (!opts.fromHistory && prevPath && prevPath !== path) {
       const nav = pushNavHistory(this.backStack, prevPath, path);
-      this.backStack = nav.backStack;
-      this.forwardStack = nav.forwardStack;
+      this.backStack = nav.backStack; this.forwardStack = nav.forwardStack;
     }
     this.recentPaths = recordRecentPath(this.recentPaths, path);
     lsSet(`${RECENTS_KEY}:${this.current.id}`, JSON.stringify(this.recentPaths));
     if (opts.matchText?.trim()) this.pendingMatch = { path, text: opts.matchText.trim(), seq: ++this.matchSeq };
     this.claimTab({ kind: 'note', path }, opts.newTab);
     this.persistView();
+    return true;
   }
 
+  private async commitHistoryOpen(target: string, nextBack: string[], nextFwd: string[]): Promise<void> {
+    const prevBack = this.backStack, prevFwd = this.forwardStack;
+    if (await this.openChecked(target, { fromHistory: true }) && this.backStack === prevBack && this.forwardStack === prevFwd) {
+      this.backStack = nextBack; this.forwardStack = nextFwd;
+    }
+  }
   async navigateBack(): Promise<void> {
-    const step = stepNavBack(this.backStack, this.forwardStack, this.notePath);
-    if (!step) return;
-    this.backStack = step.backStack;
-    this.forwardStack = step.forwardStack;
-    await this.open(step.target, { fromHistory: true });
+    const s = stepNavBack(this.backStack, this.forwardStack, this.notePath);
+    if (s) await this.commitHistoryOpen(s.target, s.backStack, s.forwardStack);
   }
-
   async navigateForward(): Promise<void> {
-    const step = stepNavForward(this.backStack, this.forwardStack, this.notePath);
-    if (!step) return;
-    this.backStack = step.backStack;
-    this.forwardStack = step.forwardStack;
-    await this.open(step.target, { fromHistory: true });
+    const s = stepNavForward(this.backStack, this.forwardStack, this.notePath);
+    if (s) await this.commitHistoryOpen(s.target, s.backStack, s.forwardStack);
   }
-
   async navigateBackTo(index: number): Promise<void> {
-    const step = jumpNavStack(this.backStack, this.forwardStack, this.notePath, index);
-    if (!step) return;
-    this.backStack = step.sourceStack; this.forwardStack = step.otherStack;
-    await this.open(step.target, { fromHistory: true });
+    const s = jumpNavStack(this.backStack, this.forwardStack, this.notePath, index);
+    if (s) await this.commitHistoryOpen(s.target, s.sourceStack, s.otherStack);
   }
-
   async navigateForwardTo(index: number): Promise<void> {
-    const step = jumpNavStack(this.forwardStack, this.backStack, this.notePath, index);
-    if (!step) return;
-    this.forwardStack = step.sourceStack; this.backStack = step.otherStack;
-    await this.open(step.target, { fromHistory: true });
+    const s = jumpNavStack(this.forwardStack, this.backStack, this.notePath, index);
+    if (s) await this.commitHistoryOpen(s.target, s.otherStack, s.sourceStack);
   }
 
   scrollToHeading(text: string): void { this.headingScrollRequest = { text, seq: ++this.headingSeq }; }
@@ -739,6 +755,7 @@ class VaultStore {
         }
       } catch { /* invalid recovery entry does not prevent reading */ }
       this.centerMode = 'note';
+      this.openIntentSeq += 1;
       if (opts.edit !== undefined) this.setView(opts.edit);
       if (this.dirty) this.setView(true);
       void this.reloadBacklinks();
@@ -814,6 +831,7 @@ class VaultStore {
       if (!(await this.openNoteInPlace(t.path))) return;
     } else {
       if (!(await this.canLeaveNote())) return;
+      this.openIntentSeq += 1;
       await this.loadFile(t.path);
     }
     this.activeTab = i;
@@ -904,6 +922,7 @@ class VaultStore {
     if (!this.current || !(await this.canLeaveNote())) return;
     this.noteLoadSeq += 1; this.noteOpenError = null;
     this.claimTab({ kind: 'file', path }, opts.newTab);
+    this.openIntentSeq += 1;
     await this.loadFile(path);
     this.persistView();
   }
@@ -984,12 +1003,13 @@ class VaultStore {
 
   setViewMode(mode: VaultNoteViewMode): void {
     this.viewMode = mode;
+    if (mode === 'edit' || mode === 'split') this.lastEditMode = mode;
     this.editing = mode !== 'read';
     if (this.current) lsSet(`${VIEW_MODE_KEY}:${this.current.id}`, mode);
   }
 
   setView(edit: boolean): void {
-    this.setViewMode(edit ? (this.viewMode === 'split' ? 'split' : 'edit') : 'read');
+    this.setViewMode(edit ? (this.viewMode === 'read' ? this.lastEditMode : this.viewMode) : 'read');
   }
 
   /** An agent's proposed text is staged in the editor awaiting the user's
@@ -1155,30 +1175,39 @@ class VaultStore {
       const failed = r.links_failed ?? [];
       if (failed.length) {
         const shown = failed.slice(0, 3).join(', ') + (failed.length > 3 ? ` +${failed.length - 3} more` : '');
-        toasts.warn(
-          `Moved, but links in ${failed.length === 1 ? '1 note' : `${failed.length} notes`} weren’t updated`,
-          shown,
-        );
+        toasts.warn(`Moved, but links in ${failed.length === 1 ? '1 note' : `${failed.length} notes`} weren’t updated`, shown);
       }
       if (!current()) return;
-      // Keep open tabs pointing at the moved path (file or whole folder).
-      this.tabs = this.tabs.map((t) =>
-        t.path === from
-          ? { ...t, path: to }
-          : t.path.startsWith(`${from}/`)
-            ? { ...t, path: to + t.path.slice(from.length) }
-            : t,
-      );
+      const remap = (p: string | null): string | null =>
+        p === from ? to : p?.startsWith(`${from}/`) ? to + p.slice(from.length) : null;
+      const remapList = (list: string[]): string[] => list.map((p) => remap(p) ?? p);
+      this.tabs = this.tabs.map((t) => { const next = remap(t.path); return next ? { ...t, path: next } : t; });
+      const nextNote = remap(this.notePath);
+      this.backStack = remapList(this.backStack).filter((p, i, a) => p !== a[i - 1]);
+      if (nextNote && this.backStack.at(-1) === nextNote) this.backStack = this.backStack.slice(0, -1);
+      this.forwardStack = remapList(this.forwardStack).filter((p, i, a) => p !== a[i - 1]);
+      this.recentPaths = [...new Set(remapList(this.recentPaths))];
+      lsSet(`${RECENTS_KEY}:${this.current.id}`, JSON.stringify(this.recentPaths));
       this.persistView();
-      if (this.notePath === from) {
-        await this.open(to);
-      } else if (this.notePath?.startsWith(`${from}/`)) {
-        await this.open(to + this.notePath.slice(from.length));
-      }
+      if (nextNote) await this.open(nextNote, { fromHistory: true });
+      const nextFile = remap(this.filePath);
+      if (nextFile) { if (this.centerMode === 'file') await this.loadFile(nextFile); else this.filePath = nextFile; }
       await this.refreshTree();
-    } catch (e) {
-      toasts.error('Couldn’t rename it', msg(e));
+    } catch (e) { toasts.error('Couldn’t rename it', msg(e)); }
+  }
+
+  private async dropRemovedPaths(removed: (p: string) => boolean): Promise<void> {
+    const active = this.tabs[this.activeTab];
+    this.tabs = this.tabs.filter((t) => !removed(t.path));
+    if (this.notePath && removed(this.notePath)) {
+      this.note = null; this.notePath = null; this.draft = ''; this.dirty = false; this.conflict = false; this.saveError = null;
     }
+    if (this.filePath && removed(this.filePath)) this.clearFileView();
+    if (active && removed(active.path)) {
+      this.activeTab = -1; this.centerMode = 'empty';
+      if (this.tabs.length) await this.activateTab(0);
+    } else this.activeTab = active ? this.tabs.findIndex((t) => t.path === active.path) : -1;
+    this.persistView(); await this.refreshTree(); void this.refreshStatus();
   }
 
   async trash(path: string): Promise<void> {
@@ -1188,28 +1217,9 @@ class VaultStore {
     try {
       await deleteVaultNote(this.wsId, this.current.id, path);
       if (!current()) return;
-      // Reversible (Trash and restore), so no confirm up front — the toast
-      // says where it went and leads straight there.
-      toasts.push('success', 'Moved to trash', path, 6000, {
-        action: { label: 'Show trash', run: () => this.openTrash() },
-      });
-      const removed = (p: string) => p === path || p.startsWith(`${path}/`);
-      const active = this.tabs[this.activeTab];
-      this.tabs = this.tabs.filter(t => !removed(t.path));
-      if (this.notePath && removed(this.notePath)) {
-        this.note = null; this.notePath = null; this.draft = ''; this.dirty = false; this.conflict = false; this.saveError = null;
-      }
-      if (active && removed(active.path)) {
-        this.activeTab = -1;
-        this.centerMode = 'empty';
-        if (this.tabs.length) await this.activateTab(0);
-      } else this.activeTab = active ? this.tabs.findIndex(t => t.path === active.path) : -1;
-      this.persistView();
-      await this.refreshTree();
-      void this.refreshStatus();
-    } catch (e) {
-      toasts.error('Couldn’t move it to trash', msg(e));
-    }
+      toasts.push('success', 'Moved to trash', path, 6000, { action: { label: 'Show trash', run: () => this.openTrash() } });
+      await this.dropRemovedPaths((p) => p === path || p.startsWith(`${path}/`));
+    } catch (e) { toasts.error('Couldn’t move it to trash', msg(e)); }
   }
 
   async trashMany(paths: string[]): Promise<void> {
@@ -1224,38 +1234,21 @@ class VaultStore {
     }
     if (!current()) return;
     if (moved === 0) { if (failed.length) toasts.error('Couldn’t move items to trash', failed.slice(0, 3).join(', ')); return; }
-    const removed = (p: string) => [...removedSet].some((r) => p === r || p.startsWith(`${r}/`));
-    const active = this.tabs[this.activeTab];
-    this.tabs = this.tabs.filter((t) => !removed(t.path));
-    if (this.notePath && removed(this.notePath)) { this.note = null; this.notePath = null; this.draft = ''; this.dirty = false; this.conflict = false; this.saveError = null; }
-    if (active && removed(active.path)) { this.activeTab = -1; this.centerMode = 'empty'; if (this.tabs.length) await this.activateTab(0); }
-    else this.activeTab = active ? this.tabs.findIndex((t) => t.path === active.path) : -1;
-    this.persistView(); await this.refreshTree(); void this.refreshStatus();
+    await this.dropRemovedPaths((p) => [...removedSet].some((r) => p === r || p.startsWith(`${r}/`)));
     toasts.push('success', moved === 1 ? 'Moved 1 item to trash' : `Moved ${moved} items to trash`, failed.length ? `${failed.length} couldn’t be moved` : undefined, 6000, { action: { label: 'Show trash', run: () => this.openTrash() } });
   }
   searchInFolder(dir: string): void { this.leftMode = 'search'; const p = dir.replace(/\/+$/, ''); this.searchQuery = p ? `path:${p}/ ` : ''; this.searchFocusSeq += 1; }
 
   async openHistory(path = '', since = ''): Promise<void> {
     if (!(await this.canLeaveNote())) return;
-    this.historyPath = path;
-    this.historySince = since;
-    this.centerMode = 'history';
-    this.persistView();
+    this.historyPath = path; this.historySince = since; this.centerMode = 'history'; this.openIntentSeq += 1; this.persistView();
   }
-
   async openTrash(): Promise<void> {
     if (!(await this.canLeaveNote())) return;
-    this.centerMode = 'trash';
-    this.persistView();
+    this.centerMode = 'trash'; this.openIntentSeq += 1; this.persistView();
   }
-
-  // -- docs agents -------------------------------------------------------------------
-
-  /** Open the docs-agent center view, optionally prefilled with a folder. */
   openDocsAgents(dir = ''): void {
-    this.docsAgentsDir = dir;
-    this.centerMode = 'docs-agents';
-    this.persistView();
+    this.docsAgentsDir = dir; this.centerMode = 'docs-agents'; this.openIntentSeq += 1; this.persistView();
   }
 
   reviewFixBundle(dir: string): void {

@@ -10,15 +10,61 @@
   let { images, onremove }: { images: ComposerFile[]; onremove: (index: number) => void } = $props();
   let opened = $state<ComposerFile | null>(null);
   const fileSize = (b64: string): string => formatBytes(Math.max(0, Math.round((b64.length * 3) / 4)));
+
+  // Cache decoded Blob object URLs per ComposerFile so multi-MB base64 strings
+  // aren't re-decoded as inline data: URLs on every render.
+  const urlCache = new WeakMap<ComposerFile, string>();
+  const activeUrls = new Map<ComposerFile, string>();
+
+  function toObjectUrl(img: ComposerFile): string {
+    const hit = urlCache.get(img);
+    if (hit) return hit;
+    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof atob === 'function') {
+      try {
+        const bin = atob(img.data_base64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const url = URL.createObjectURL(new Blob([bytes], { type: img.mime || 'application/octet-stream' }));
+        urlCache.set(img, url);
+        activeUrls.set(img, url);
+        return url;
+      } catch {
+        /* fallback to data URI */
+      }
+    }
+    const fallback = `data:${img.mime};base64,${img.data_base64}`;
+    urlCache.set(img, fallback);
+    return fallback;
+  }
+
+  $effect(() => {
+    const keep = new Set<ComposerFile>(images);
+    if (opened) keep.add(opened);
+    for (const [file, url] of activeUrls) {
+      if (!keep.has(file)) {
+        activeUrls.delete(file);
+        urlCache.delete(file);
+        if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+      }
+    }
+  });
+  $effect(() => () => {
+    for (const [file, url] of activeUrls) {
+      urlCache.delete(file);
+      if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+    }
+    activeUrls.clear();
+  });
 </script>
 
 <div class="rt-images" data-testid="runtime-images">
   {#each images as img, i (i)}
     {@const sizeLabel = fileSize(img.data_base64)}
     {#if img.mime.startsWith('image/')}
+      {@const previewUrl = toObjectUrl(img)}
       <span class="rt-thumb">
         <button type="button" class="rt-thumb-open" aria-label="Open {img.name}" title="{img.name} ({sizeLabel})" onclick={() => (opened = img)}>
-          <img src="data:{img.mime};base64,{img.data_base64}" alt={img.name} />
+          <img src={previewUrl} alt={img.name} />
         </button>
         <span class="rt-thumb-size">{sizeLabel}</span>
         <button type="button" class="rt-thumb-x" aria-label="Remove {img.name}" title="Remove" onclick={() => onremove(i)}>
@@ -38,7 +84,7 @@
 </div>
 
 {#if opened}
-  <Lightbox src="data:{opened.mime};base64,{opened.data_base64}" alt={opened.name} testid="runtime-image-full" onclose={() => (opened = null)} />
+  <Lightbox src={toObjectUrl(opened)} alt={opened.name} testid="runtime-image-full" onclose={() => (opened = null)} />
 {/if}
 
 <style>

@@ -86,11 +86,17 @@
   }
 
   // ── Global search (header field) ─────────────────────────────────────────
+  const SEARCH_PAGE = 60;
   let q = $state('');
   let results = $state<DesignSearchHit[]>([]);
   let searching = $state(false);
   let searchError = $state<string | null>(null);
+  let searchHasMore = $state(false);
+  let loadingMore = $state(false);
+  let moreError = $state<string | null>(null);
+  let searchOffset = $state(0);
   let ctl: AbortController | null = null;
+  let moreCtl: AbortController | null = null;
   let debounce: ReturnType<typeof setTimeout> | null = null;
   const searchActive = $derived(q.trim().length > 0);
 
@@ -98,14 +104,22 @@
     const term = q.trim();
     untrack(() => {
       if (debounce) clearTimeout(debounce);
+      moreCtl?.abort();
+      moreCtl = null;
+      loadingMore = false;
+      moreError = null;
       if (!term) {
         ctl?.abort();
         results = [];
         searching = false;
         searchError = null;
+        searchHasMore = false;
+        searchOffset = 0;
         return;
       }
       searching = true;
+      searchHasMore = false;
+      searchOffset = 0;
       debounce = setTimeout(() => void runSearch(term), 220);
     });
   });
@@ -116,21 +130,53 @@
     }
     ctl?.abort();
     ctl = null;
+    moreCtl?.abort();
+    moreCtl = null;
   });
 
   async function runSearch(term: string): Promise<void> {
     ctl?.abort();
+    moreCtl?.abort();
+    moreCtl = null;
+    loadingMore = false;
+    moreError = null;
     const mine = (ctl = new AbortController());
+    searching = true;
     try {
-      const hits = await searchApi(term, { limit: 60 }, mine.signal);
+      const hits = await searchApi(term, { limit: SEARCH_PAGE, offset: 0 }, mine.signal);
       if (ctl !== mine) return;
       results = hits;
+      searchOffset = hits.length;
+      searchHasMore = hits.length === SEARCH_PAGE;
       searchError = null;
     } catch (e) {
       if (isAbortError(e) || ctl !== mine) return;
       searchError = loadErrorText(e);
     } finally {
       if (ctl === mine) searching = false;
+    }
+  }
+
+  async function loadMoreSearch(): Promise<void> {
+    const term = q.trim();
+    if (!term || loadingMore || searching || !searchHasMore) return;
+    moreCtl?.abort();
+    const mine = (moreCtl = new AbortController());
+    loadingMore = true;
+    moreError = null;
+    try {
+      const hits = await searchApi(term, { limit: SEARCH_PAGE, offset: searchOffset }, mine.signal);
+      if (moreCtl !== mine || q.trim() !== term) return;
+      const seenIds = new Set(results.map((r) => r.artifact.id));
+      const added = hits.filter((h) => !seenIds.has(h.artifact.id));
+      results = [...results, ...added];
+      searchOffset += hits.length;
+      searchHasMore = hits.length === SEARCH_PAGE && added.length > 0;
+    } catch (e) {
+      if (isAbortError(e) || moreCtl !== mine) return;
+      moreError = loadErrorText(e);
+    } finally {
+      if (moreCtl === mine) loadingMore = false;
     }
   }
 
@@ -155,6 +201,11 @@
       onkeydown={onSearchKey}
       data-testid="design-search"
     />
+    {#if q}
+      <button type="button" class="clear-search" onclick={() => (q = '')} aria-label="Clear search" title="Clear search" data-testid="design-search-clear">
+        <Icon name="x" size={12} />
+      </button>
+    {/if}
   </label>
 {/snippet}
 
@@ -205,6 +256,17 @@
             <ArtifactCard artifact={h.artifact} stories={library.storyKeys(h.artifact.id)} referenceCount={h.reference_count} />
           {/each}
         </div>
+        {#if moreError}
+          <div class="more-row">
+            <LoadState what="more results" variant="compact" error={moreError} empty onretry={() => void loadMoreSearch()} />
+          </div>
+        {:else if searchHasMore}
+          <div class="more-row">
+            <button class="btn small" onclick={() => void loadMoreSearch()} disabled={loadingMore} data-testid="design-search-more">
+              {loadingMore ? 'Loading more results…' : 'Load more'}
+            </button>
+          </div>
+        {/if}
       </LoadState>
     </section>
   {:else if firstRun}
@@ -381,6 +443,31 @@
     font: inherit;
     font-size: var(--fs-s);
     outline: none;
+  }
+  .clear-search {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .clear-search:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .more-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    margin-block-start: 14px;
   }
   .cards {
     display: grid;
