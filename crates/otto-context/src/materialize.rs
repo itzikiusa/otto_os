@@ -16,13 +16,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::time::{Duration, UNIX_EPOCH};
 
 use otto_core::api::{
     ContextEnforcement, ContextPlanFile, ContextPlanSkill, ContextPreviewProvider, LibrarySkill,
     MaterializeProviderResult, WorkspaceContextConfig,
 };
 use otto_core::hooks::SpawnInjection;
+use otto_core::keyed_lock::KeyedLocks;
 use otto_transcript::roots;
 use serde_json::{json, Value};
 
@@ -183,10 +184,35 @@ pub const BUNDLE_CWD_MARKER: &str = ".otto-cwd";
 /// so huge context blocks never risk `E2BIG` or leak via process listings.
 const MAX_CODEX_INLINE_BYTES: usize = 4 * 1024;
 
-/// Serializes bundle materialization/swaps across concurrent spawns so two
-/// threads targeting the same `(provider, cwd)` bundle never race on directory
-/// swaps or manifest reconciliation.
-static BUNDLE_PROVISION_LOCK: Mutex<()> = Mutex::new(());
+/// Per-bundle lock registry: serializes materialization/swaps for the SAME
+/// `(provider, cwd)` bundle while letting spawns targeting distinct bundles
+/// proceed in parallel.
+static BUNDLE_PROVISION_LOCKS: KeyedLocks<PathBuf> = KeyedLocks::new();
+
+/// Acquire a per-bundle lock synchronously without panicking if called from a
+/// Tokio worker thread (single- or multi-threaded).
+fn lock_bundle_sync(dir: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    let handle = BUNDLE_PROVISION_LOCKS.handle(dir);
+    if let Ok(guard) = handle.clone().try_lock_owned() {
+        return guard;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Err(_) => handle.blocking_lock_owned(),
+        Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.blocking_lock_owned())
+        }
+        Ok(_) => loop {
+            if let Ok(guard) = handle.clone().try_lock_owned() {
+                return guard;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        },
+    }
+}
+
+/// Fingerprint file stored inside each materialized skill dir so unchanged
+/// skill trees skip staging, copying, and directory swaps on repeated spawns.
+const SKILL_STAMP_FILE: &str = ".otto-stamp";
 
 fn next_stage_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -280,11 +306,7 @@ pub fn provision_with_options(
 ) -> (MaterializeProviderResult, SpawnInjection) {
     let plan = plan(library, cfg, cwd, provider, ctx_root, opts.memory_brief_md);
     let bundle = plan.bundle.clone();
-    let _locked = bundle.as_ref().map(|_| {
-        BUNDLE_PROVISION_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-    });
+    let _locked = bundle.as_deref().map(lock_bundle_sync);
     let result = execute(plan);
     if let (Some(dir), false) = (&bundle, result.skipped) {
         write_cwd_marker(dir, cwd);
@@ -741,6 +763,54 @@ fn enforce_line_budget(block: String) -> String {
     )
 }
 
+/// Collect sorted `(rel_path, len, mtime_ns)` metadata for regular files under
+/// `src` (skipping symlinks and any existing stamp file) and format a compact
+/// fingerprint string plus the relative paths.
+fn dir_fingerprint(src: &Path) -> std::io::Result<(String, Vec<PathBuf>)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, u64, u128)>) -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(root, &path, out)?;
+            } else if meta.is_file() {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    if rel.as_os_str() == SKILL_STAMP_FILE {
+                        continue;
+                    }
+                    let mtime_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    out.push((rel.to_path_buf(), meta.len(), mtime_ns));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let mut entries = Vec::new();
+    walk(src, src, &mut entries)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut stamp = String::from("v1\n");
+    let mut rels = Vec::with_capacity(entries.len());
+    for (rel, len, mtime_ns) in entries {
+        use std::fmt::Write as _;
+        let _ = writeln!(stamp, "{}\t{}\t{}", rel.to_string_lossy(), len, mtime_ns);
+        rels.push(rel);
+    }
+    Ok((stamp, rels))
+}
+
 /// Recursively copy regular files and directories from `src` into `dest`,
 /// creating parent directories as needed. Symlinks are skipped (checked via
 /// `symlink_metadata`, never followed) to prevent symlink loops and escapes
@@ -769,7 +839,9 @@ fn copy_dir_all(src: &Path, dest: &Path) -> std::io::Result<Vec<String>> {
         if meta.is_dir() {
             written.extend(copy_dir_all(&src_path, &dest_path)?);
         } else if meta.is_file() {
-            fs::write(&dest_path, fs::read(&src_path)?)?;
+            // `fs::copy` uses APFS `clonefile` (CoW) on macOS instead of
+            // reading every file into userspace memory and rewriting it.
+            fs::copy(&src_path, &dest_path)?;
 
             #[cfg(unix)]
             if dest_path.extension().and_then(|e| e.to_str()) == Some("sh") {
@@ -932,9 +1004,27 @@ fn execute(plan: ProviderPlan) -> MaterializeProviderResult {
         for (artifact, skill) in plan.skill_artifacts.iter().zip(plan.skills.iter()) {
             match artifact {
                 SkillArtifact::CopyDir { lib_dir, dest_dir } => {
+                    let fp = dir_fingerprint(lib_dir).ok();
+                    if let Some((ref stamp, ref rels)) = fp {
+                        if dest_dir.is_dir()
+                            && fs::read_to_string(dest_dir.join(SKILL_STAMP_FILE))
+                                .ok()
+                                .as_deref()
+                                == Some(stamp.as_str())
+                        {
+                            for rel in rels {
+                                files_written
+                                    .push(dest_dir.join(rel).to_string_lossy().into_owned());
+                            }
+                            continue;
+                        }
+                    }
                     let stage_dir = skills_dir.join(format!(".otto-stage-{}", next_stage_id()));
                     match copy_dir_all(lib_dir, &stage_dir) {
                         Ok(copied) => {
+                            if let Some((ref stamp, _)) = fp {
+                                let _ = fs::write(stage_dir.join(SKILL_STAMP_FILE), stamp);
+                            }
                             if let Err(e) = swap_staged_dir(&stage_dir, dest_dir) {
                                 tracing::warn!(skill = %skill.name, error = %e, "swap staged skill dir failed");
                             } else {
@@ -955,6 +1045,17 @@ fn execute(plan: ProviderPlan) -> MaterializeProviderResult {
                     }
                 }
                 SkillArtifact::Body { dest_dir, body } => {
+                    let skill_md = dest_dir.join("SKILL.md");
+                    if dest_dir.is_dir()
+                        && fs::read_to_string(dest_dir.join(SKILL_STAMP_FILE))
+                            .ok()
+                            .as_deref()
+                            == Some("body:v1\n")
+                        && fs::read_to_string(&skill_md).ok().as_deref() == Some(body.as_str())
+                    {
+                        files_written.push(skill_md.to_string_lossy().into_owned());
+                        continue;
+                    }
                     let stage_dir = skills_dir.join(format!(".otto-stage-{}", next_stage_id()));
                     if let Err(e) = fs::create_dir_all(&stage_dir) {
                         tracing::warn!(skill = %skill.name, error = %e, "create staged skill dir failed");
@@ -966,6 +1067,7 @@ fn execute(plan: ProviderPlan) -> MaterializeProviderResult {
                         tracing::warn!(path = %staged_file.display(), error = %e, "write skill failed");
                         continue;
                     }
+                    let _ = fs::write(stage_dir.join(SKILL_STAMP_FILE), "body:v1\n");
                     if let Err(e) = swap_staged_dir(&stage_dir, dest_dir) {
                         tracing::warn!(skill = %skill.name, error = %e, "swap staged skill body failed");
                     } else {

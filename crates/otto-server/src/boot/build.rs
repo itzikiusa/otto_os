@@ -39,24 +39,28 @@ pub async fn build_ctx(
     let (events, _) = broadcast::channel::<Event>(1024);
     wire_approval_change_hook(&events);
 
-    // Module construction (Task A9): provider registry (with settings
-    // overrides), session manager, connections service, spawner bridge,
-    // git store and the orchestrator.
+    // Module construction (Task A9): run independent settings/user/workspace
+    // lookups and usage/telemetry startup concurrently on boot.
     let settings = SettingsRepo::new(pool.clone());
-    let providers = provider_registry(&settings).await?;
-    // The owner's extra kubeconfig exec plugins (root-only setting).
-    let extra_plugins: Vec<String> = settings
-        .get(otto_core::kubeconfig_policy::EXTRA_PLUGINS_SETTING)
-        .await
-        .map_err(|e| format!("read kubeconfig_exec_plugins setting: {e}"))?
+    let workspaces = WorkspacesRepo::new(pool.clone());
+    let (providers, extra_val, (usage, telemetry), (), root_user_id) = tokio::try_join!(
+        provider_registry(&settings),
+        async {
+            settings
+                .get(otto_core::kubeconfig_policy::EXTRA_PLUGINS_SETTING)
+                .await
+                .map_err(|e| format!("read kubeconfig_exec_plugins setting: {e}"))
+        },
+        start_usage_and_telemetry(cfg, &settings),
+        ensure_scratch_workspace(cfg, &workspaces),
+        async { Ok::<_, String>(root_user_id(&pool).await) },
+    )?;
+    let extra_plugins: Vec<String> = extra_val
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
     otto_core::kubeconfig_policy::set_extra_plugins(&extra_plugins);
-    let (usage, telemetry) = start_usage_and_telemetry(cfg, &settings).await?;
     let context_library = context_library(cfg);
     let manager = session_manager(cfg, &pool, &events, &secrets, providers, &context_library);
-    let workspaces = WorkspacesRepo::new(pool.clone());
-    ensure_scratch_workspace(cfg, &workspaces).await?;
     // Message Brokers (Kafka) viewer: cluster profiles (secrets in the Keychain)
     // + an rdkafka client pool for overview/topics/peek/produce/groups/metrics.
     let brokers = Arc::new(
@@ -81,7 +85,6 @@ pub async fn build_ctx(
     let improve_engine = improve_engine(&pool, &events, &workspaces, &orchestrator, cfg);
     let memory = memory_service(&pool);
     let plugins = plugin_manager(cfg, &pool);
-    let root_user_id = root_user_id(&pool).await;
     let channel_bridge = webhook_channel_bridge(&pool, &manager, &workspaces, &root_user_id);
 
     let ctx = ServerCtx::from_parts(CtxParts {
@@ -133,28 +136,18 @@ fn wire_approval_change_hook(events: &broadcast::Sender<Event>) {
 /// The provider registry with the admin's settings applied: per-provider
 /// overrides, the permission-bypass opt-out and the excluded providers.
 async fn provider_registry(settings: &SettingsRepo) -> Result<ProviderRegistry, String> {
-    let provider_overrides = settings
-        .get("providers")
-        .await
-        .map_err(|e| format!("read providers setting: {e}"))?;
+    let (provider_overrides, skip_val, disabled_val) = tokio::try_join!(
+        settings.get("providers"),
+        settings.get("agent_skip_permissions"),
+        settings.get("disabled_providers"),
+    )
+    .map_err(|e| format!("read provider settings: {e}"))?;
     let providers = ProviderRegistry::new(provider_overrides.as_ref());
-    // Apply the opt-out for "skip permission prompts" (default ON / unattended).
-    // When an admin turns `agent_skip_permissions` off, built-in agent CLIs launch
-    // without their bypass flag and fall back to their own ask/auto permission mode.
-    let skip_permissions = settings
-        .get("agent_skip_permissions")
-        .await
-        .map_err(|e| format!("read agent_skip_permissions setting: {e}"))?
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    providers.set_skip_permissions(skip_permissions, provider_overrides.as_ref());
-    // Apply the admin's EXCLUDED providers (`disabled_providers`): a JSON array of
-    // provider names hidden from every picker (they might have a CLI installed but
-    // not want to use it). Specs stay registered so existing sessions still resume.
-    let disabled_providers: Vec<String> = settings
-        .get("disabled_providers")
-        .await
-        .map_err(|e| format!("read disabled_providers setting: {e}"))?
+    providers.set_skip_permissions(
+        skip_val.and_then(|v| v.as_bool()).unwrap_or(true),
+        provider_overrides.as_ref(),
+    );
+    let disabled_providers: Vec<String> = disabled_val
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
     providers.set_disabled(&disabled_providers);
@@ -174,18 +167,15 @@ async fn start_usage_and_telemetry(
     ),
     String,
 > {
-    let usage_config = otto_usage::UsageConfig::from_json(
-        settings
-            .get("usage")
-            .await
-            .map_err(|e| format!("read usage setting: {e}"))?
-            .as_ref(),
-    );
-    let usage = otto_usage::UsageEngine::start(usage_config, cfg.data_dir.clone()).await;
-    let telemetry_config = settings
-        .get("application_telemetry")
-        .await
-        .map_err(|e| format!("read telemetry setting: {e}"))?
+    let (usage_val, telemetry_val) =
+        tokio::try_join!(settings.get("usage"), settings.get("application_telemetry"))
+            .map_err(|e| format!("read usage/telemetry settings: {e}"))?;
+    let usage = otto_usage::UsageEngine::start(
+        otto_usage::UsageConfig::from_json(usage_val.as_ref()),
+        cfg.data_dir.clone(),
+    )
+    .await;
+    let telemetry_config = telemetry_val
         .and_then(|v| serde_json::from_value::<otto_telemetry::TelemetryConfig>(v).ok())
         .filter(|c| c.validate().is_ok())
         .unwrap_or_default();

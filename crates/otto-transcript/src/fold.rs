@@ -36,8 +36,10 @@ pub const PAGE_BYTES_BUDGET: usize = 2 * 1024 * 1024;
 /// initial open and upward lazy-load pages stay fast on desktop and mobile.
 pub const PAGE_LINES_BUDGET: usize = 10_000;
 
+#[cfg(test)]
 struct ByteCounter(usize);
 
+#[cfg(test)]
 impl std::io::Write for ByteCounter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0 = self.0.saturating_add(buf.len());
@@ -49,6 +51,7 @@ impl std::io::Write for ByteCounter {
     }
 }
 
+#[cfg(test)]
 fn serialized_json_len<T: serde::Serialize>(value: &T) -> Option<usize> {
     let mut counter = ByteCounter(0);
     serde_json::to_writer(&mut counter, value)
@@ -145,7 +148,7 @@ impl Folded {
         let mut lines = 0usize;
         let mut kept = 0usize;
         for t in eligible[start..].iter().rev() {
-            bytes = bytes.saturating_add(serialized_json_len(&t.turn).unwrap_or(0));
+            bytes = bytes.saturating_add(t.turn.estimated_json_bytes());
             lines = lines.saturating_add(estimate_turn_lines(&t.turn));
             if kept > 0 && (bytes > PAGE_BYTES_BUDGET || lines > PAGE_LINES_BUDGET) {
                 break;
@@ -540,6 +543,7 @@ impl<'a> Fold<'a> {
             image_ids,
             patch: None,
             file_path: None,
+            elided: false,
         }
     }
 
@@ -648,6 +652,15 @@ impl<'a> Fold<'a> {
             .partition_point(|t| before.is_none_or(|b| t.first < b));
         let lo = self.turns.partition_point(|t| t.first < self.base);
         let start = end.saturating_sub(limit.max(1)).max(lo);
+        let mut placements_by_turn: HashMap<usize, Vec<(usize, Block)>> = HashMap::new();
+        if !self.opts.subagents.is_empty() || !self.agent_ids.is_empty() {
+            for (r, block) in self.subagent_placements(|turn| turn >= start && turn < end) {
+                placements_by_turn
+                    .entry(r.turn)
+                    .or_default()
+                    .push((r.block, block));
+            }
+        }
         let mut turns = Vec::new();
         let mut bytes = 0usize;
         let mut lines = 0usize;
@@ -660,11 +673,13 @@ impl<'a> Fold<'a> {
                     .blocks
                     .extend(self.pending_blocks.iter().cloned().map(cap_block));
             }
-            for (r, block) in self.subagent_placements(|turn| turn == index) {
-                let at = (r.block + 1).min(item.turn.blocks.len());
-                item.turn.blocks.insert(at, block);
+            if let Some(placed) = placements_by_turn.remove(&index) {
+                for (block_idx, block) in placed {
+                    let at = (block_idx + 1).min(item.turn.blocks.len());
+                    item.turn.blocks.insert(at, block);
+                }
             }
-            bytes = bytes.saturating_add(serialized_json_len(&item.turn).unwrap_or(usize::MAX));
+            bytes = bytes.saturating_add(item.turn.estimated_json_bytes());
             lines = lines.saturating_add(estimate_turn_lines(&item.turn));
             if !turns.is_empty()
                 && (bytes > byte_limit || (enforce_lines && lines > PAGE_LINES_BUDGET))

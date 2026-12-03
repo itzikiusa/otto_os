@@ -68,13 +68,39 @@ impl ResolveIndex {
         }
     }
 
-    fn lookup_path(&self, rel: &str) -> Option<String> {
-        self.by_path.get(&rel.to_lowercase()).cloned()
+    fn lookup_path_with_overlay(
+        &self,
+        extra: Option<(&str, &str, &str)>,
+        rel: &str,
+    ) -> Option<String> {
+        let lower = rel.to_lowercase();
+        if let Some((extra_path, extra_lower, _)) = extra {
+            if lower == extra_lower {
+                return Some(extra_path.to_string());
+            }
+        }
+        self.by_path.get(&lower).cloned()
     }
 
-    /// Unique-basename lookup; ambiguous → None.
-    fn lookup_basename(&self, base: &str) -> Option<String> {
-        match self.by_basename.get(&base.to_lowercase()) {
+    /// Unique-basename lookup with an optional overlaid path; ambiguous → None.
+    fn lookup_basename_with_overlay(
+        &self,
+        extra: Option<(&str, &str, &str)>,
+        base: &str,
+    ) -> Option<String> {
+        let lower = base.to_lowercase();
+        if let Some((extra_path, _, extra_base)) = extra {
+            if lower == extra_base {
+                return match self.by_basename.get(&lower) {
+                    None => Some(extra_path.to_string()),
+                    Some(v) if v.is_empty() || (v.len() == 1 && v[0] == extra_path) => {
+                        Some(extra_path.to_string())
+                    }
+                    Some(_) => None,
+                };
+            }
+        }
+        match self.by_basename.get(&lower) {
             Some(v) if v.len() == 1 => Some(v[0].clone()),
             _ => None,
         }
@@ -82,6 +108,28 @@ impl ResolveIndex {
 
     /// Resolve `raw` as linked from `src_path` (a vault-relative note path).
     pub fn resolve(&self, src_path: &str, raw: &str) -> Option<String> {
+        self.resolve_inner(None, src_path, raw)
+    }
+
+    /// Resolve `raw` as if `extra_path` had been inserted into `self`, without
+    /// cloning the entire index.
+    pub fn resolve_with_overlay(
+        &self,
+        extra_path: &str,
+        src_path: &str,
+        raw: &str,
+    ) -> Option<String> {
+        let extra_lower = extra_path.to_lowercase();
+        let extra_base = extra_lower.rsplit('/').next().unwrap_or(&extra_lower);
+        self.resolve_inner(Some((extra_path, &extra_lower, extra_base)), src_path, raw)
+    }
+
+    fn resolve_inner(
+        &self,
+        extra: Option<(&str, &str, &str)>,
+        src_path: &str,
+        raw: &str,
+    ) -> Option<String> {
         let raw = raw.trim();
         if raw.is_empty() {
             return None;
@@ -102,7 +150,7 @@ impl ResolveIndex {
         for cand in candidates {
             // 1) `/`-absolute → vault-root-relative.
             if let Some(stripped) = cand.strip_prefix('/') {
-                if let Some(hit) = self.lookup_path(stripped) {
+                if let Some(hit) = self.lookup_path_with_overlay(extra, stripped) {
                     return Some(hit);
                 }
                 continue;
@@ -110,17 +158,17 @@ impl ResolveIndex {
             // 2) Relative to the source note's folder.
             let src_dir = src_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
             if let Some(joined) = join_normalize(src_dir, cand) {
-                if let Some(hit) = self.lookup_path(&joined) {
+                if let Some(hit) = self.lookup_path_with_overlay(extra, &joined) {
                     return Some(hit);
                 }
             }
             // 3) Vault-root-relative (Obsidian canonical wikilink).
-            if let Some(hit) = self.lookup_path(cand) {
+            if let Some(hit) = self.lookup_path_with_overlay(extra, cand) {
                 return Some(hit);
             }
             // 4) Unique basename anywhere.
             if !cand.contains('/') {
-                if let Some(hit) = self.lookup_basename(cand) {
+                if let Some(hit) = self.lookup_basename_with_overlay(extra, cand) {
                     return Some(hit);
                 }
             }

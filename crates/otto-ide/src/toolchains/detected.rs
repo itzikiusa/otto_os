@@ -8,20 +8,29 @@ use crate::types::{IdeDetectedSdk, IdeEcosystemKind};
 
 use super::discovery::{
     bin_prefix, dir_name_version, dotnet_dir_version, dotnet_root_from_bin, find_executable_in,
-    is_executable_file, is_goroot, node_prefix_version, python_dir_version, read_go_root_version,
-    read_java_release_version, read_subdirs, resolve_dotnet_root_dir, resolve_java_home_dir,
-    resolve_zig_home_dir, rust_toolchain_label, system_search_dirs, zig_dir_version,
+    is_executable_file, is_goroot, node_prefix_version, python_bin_version, python_dir_version,
+    read_go_root_version, read_java_release_version, read_subdirs, resolve_dotnet_root_dir,
+    resolve_java_home_dir, resolve_zig_home_dir, rust_toolchain_label, zig_dir_version,
     zig_home_from_bin,
 };
 
+#[cfg(test)]
 pub(super) fn scan_detected_sdks(
     otto_roots: &[PathBuf],
     project_roots: &[PathBuf],
 ) -> Vec<IdeDetectedSdk> {
+    let search = super::discovery::system_search_dirs();
+    scan_detected_sdks_with_search(otto_roots, project_roots, &search)
+}
+
+pub(super) fn scan_detected_sdks_with_search(
+    otto_roots: &[PathBuf],
+    project_roots: &[PathBuf],
+    search: &[PathBuf],
+) -> Vec<IdeDetectedSdk> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     let home = dirs::home_dir();
-    let search = system_search_dirs();
 
     // 1. Otto-managed SDKs
     for root in otto_roots {
@@ -225,6 +234,22 @@ pub(super) fn scan_detected_sdks(
         }
     }
 
+    if let Some(jh) = find_executable_in(search, &["java"])
+        .and_then(|b| bin_prefix(&b))
+        .filter(|jh| jh != Path::new("/usr"))
+    {
+        let v = read_java_release_version(&jh).unwrap_or_else(|| "system".into());
+        push_det(
+            &mut out,
+            &mut seen,
+            "java",
+            format!("JDK ({v})"),
+            &v,
+            &jh,
+            "system",
+        );
+    }
+
     // 3. Go: Homebrew, /usr/local/go, ~/sdk/go*, ~/go/pkg/mod/golang.org/toolchain@*
     for brew_opt in ["/opt/homebrew/opt", "/usr/local/opt"] {
         for dir in read_subdirs(Path::new(brew_opt)) {
@@ -291,7 +316,7 @@ pub(super) fn scan_detected_sdks(
             }
         }
     }
-    if let Some(gr) = find_executable_in(&search, &["go"])
+    if let Some(gr) = find_executable_in(search, &["go"])
         .and_then(|b| bin_prefix(&b))
         .filter(|gr| is_goroot(gr))
     {
@@ -358,7 +383,7 @@ pub(super) fn scan_detected_sdks(
             }
         }
     }
-    if let Some(prefix) = find_executable_in(&search, &["node"]).and_then(|b| bin_prefix(&b)) {
+    if let Some(prefix) = find_executable_in(search, &["node"]).and_then(|b| bin_prefix(&b)) {
         let ver = node_prefix_version(&prefix);
         push_det(
             &mut out,
@@ -371,13 +396,14 @@ pub(super) fn scan_detected_sdks(
         );
     }
 
-    scan_python_and_rust_sdks(project_roots, home.as_deref(), &mut out, &mut seen);
+    scan_python_and_rust_sdks(project_roots, home.as_deref(), search, &mut out, &mut seen);
     out
 }
 
 fn scan_python_and_rust_sdks(
     project_roots: &[PathBuf],
     home: Option<&Path>,
+    search: &[PathBuf],
     out: &mut Vec<IdeDetectedSdk>,
     seen: &mut BTreeSet<String>,
 ) {
@@ -510,6 +536,18 @@ fn scan_python_and_rust_sdks(
             }
         }
     }
+    if let Some(py_bin) = find_executable_in(search, &["python3"]) {
+        let v = python_bin_version(&py_bin);
+        push_det(
+            out,
+            seen,
+            "python",
+            format!("Python {v}"),
+            &v,
+            &py_bin,
+            "system",
+        );
+    }
     let sys_py = PathBuf::from("/usr/bin/python3");
     if is_executable_file(&sys_py) {
         push_det(
@@ -523,7 +561,17 @@ fn scan_python_and_rust_sdks(
         );
     }
 
+    scan_rust_and_dotnet_sdks(home, search, out, seen);
+}
+
+fn scan_rust_and_dotnet_sdks(
+    home: Option<&Path>,
+    search: &[PathBuf],
+    out: &mut Vec<IdeDetectedSdk>,
+    seen: &mut BTreeSet<String>,
+) {
     // 6. Rust: ~/.rustup/toolchains/*
+    let rust_before = out.len();
     if let Some(h) = home {
         for dir in read_subdirs(&h.join(".rustup/toolchains")) {
             if dir.join("bin/rustc").is_file() {
@@ -531,6 +579,21 @@ fn scan_python_and_rust_sdks(
                 let v = rust_toolchain_label(&dir);
                 push_det(out, seen, "rust", format!("Rust {raw}"), &v, &dir, "rustup");
             }
+        }
+    }
+    if out.len() == rust_before {
+        if let Some(root) = find_executable_in(search, &["rustc"])
+            .and_then(|b| b.parent().and_then(|p| p.parent()).map(Path::to_path_buf))
+        {
+            push_det(
+                out,
+                seen,
+                "rust",
+                "Rust (system)".into(),
+                "system",
+                &root,
+                "system",
+            );
         }
     }
 
@@ -583,7 +646,7 @@ fn scan_python_and_rust_sdks(
             }
         }
     }
-    if let Some(zig_bin) = find_executable_in(&system_search_dirs(), &["zig"]) {
+    if let Some(zig_bin) = find_executable_in(search, &["zig"]) {
         if let Some(zh) = zig_home_from_bin(&zig_bin) {
             let v = zig_dir_version(&zh);
             push_det(out, seen, "zig", format!("Zig {v}"), &v, &zh, "path");
@@ -613,6 +676,24 @@ fn scan_python_and_rust_sdks(
         if p.join("bin/clang++").is_file() || p.join("bin/clang").is_file() {
             push_det(out, seen, "cpp", label.to_string(), "system", &p, src);
         }
+    }
+    if let Some(cxx_bin) = find_executable_in(search, &["clang++", "g++", "clang", "gcc"]) {
+        let prefix = bin_prefix(&cxx_bin).unwrap_or_else(|| {
+            cxx_bin
+                .parent()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("/usr"))
+        });
+        push_det(
+            out,
+            seen,
+            "cpp",
+            "System C/C++ Compiler".into(),
+            "system",
+            &prefix,
+            "system",
+        );
     }
 
     // 6c. Kotlin compiler (SDKMAN, Homebrew, PATH)
@@ -652,8 +733,37 @@ fn scan_python_and_rust_sdks(
             );
         }
     }
+    if let Some(kc) = find_executable_in(search, &["kotlinc"]) {
+        if let Some(kh) = bin_prefix(&kc) {
+            let v = dir_name_version(&kh);
+            push_det(
+                out,
+                seen,
+                "kotlin",
+                format!("Kotlin ({v})"),
+                &v,
+                &kh,
+                "system",
+            );
+        }
+    }
 
     // 6d. .NET SDK: DOTNET_ROOT, /usr/local/share/dotnet, Homebrew, ~/.dotnet, asdf/mise, PATH
+    if let Ok(env_root) = std::env::var("DOTNET_ROOT") {
+        let p = PathBuf::from(env_root.trim());
+        if let Some(dr) = resolve_dotnet_root_dir(&p) {
+            let v = dotnet_dir_version(&dr);
+            push_det(
+                out,
+                seen,
+                "dotnet",
+                format!(".NET SDK {v}"),
+                &v,
+                &dr,
+                "system",
+            );
+        }
+    }
     for (cand, src, label_prefix) in [
         ("/usr/local/share/dotnet", "system", ".NET SDK"),
         (
@@ -717,7 +827,7 @@ fn scan_python_and_rust_sdks(
             }
         }
     }
-    if let Some(bin) = find_executable_in(&system_search_dirs(), &["dotnet"]) {
+    if let Some(bin) = find_executable_in(search, &["dotnet"]) {
         if let Some(dr) = dotnet_root_from_bin(&bin) {
             let v = dotnet_dir_version(&dr);
             push_det(
@@ -733,7 +843,7 @@ fn scan_python_and_rust_sdks(
     }
 
     // 7. iOS / Xcode, Android SDK, and Flutter (zero-subprocess disk scan)
-    scan_mobile_sdks(home, out, seen);
+    scan_mobile_sdks(home, search, out, seen);
 }
 
 fn read_xcode_plist_version(app_dir: &Path) -> Option<String> {
@@ -802,6 +912,7 @@ fn read_flutter_version(flutter_root: &Path) -> String {
 #[allow(clippy::disallowed_methods)] // synchronous scanner invoked inside spawn_blocking
 pub(crate) fn scan_mobile_sdks(
     home: Option<&Path>,
+    search: &[PathBuf],
     out: &mut Vec<IdeDetectedSdk>,
     seen: &mut BTreeSet<String>,
 ) {
@@ -919,7 +1030,7 @@ pub(crate) fn scan_mobile_sdks(
             flutter_cands.push((dir.join("flutter"), "homebrew"));
         }
     }
-    if let Some(fb) = find_executable_in(&system_search_dirs(), &["flutter"]) {
+    if let Some(fb) = find_executable_in(search, &["flutter"]) {
         if let Some(root) = bin_prefix(&fb) {
             flutter_cands.push((root, "path"));
         }
@@ -972,6 +1083,7 @@ fn push_det(
         "rust" => IdeEcosystemKind::Rust,
         "zig" => IdeEcosystemKind::Zig,
         "cpp" => IdeEcosystemKind::Cpp,
+        "dotnet" => IdeEcosystemKind::Dotnet,
         "node" => IdeEcosystemKind::Node,
         "python" => IdeEcosystemKind::Python,
         "shell" => IdeEcosystemKind::Shell,
@@ -1001,6 +1113,8 @@ fn push_det(
                     super::discovery::zig_bin_in_home(path).unwrap_or_else(|| path.join("zig"))
                 }
                 IdeEcosystemKind::Cpp => path.join("bin/clang++"),
+                IdeEcosystemKind::Dotnet => super::discovery::dotnet_bin_in_root(path)
+                    .unwrap_or_else(|| path.join("dotnet")),
                 IdeEcosystemKind::Node => path.join("bin/node"),
                 IdeEcosystemKind::Python => path.join("bin/python3"),
                 IdeEcosystemKind::Ios => path.join("usr/bin/xcodebuild"),

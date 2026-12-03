@@ -224,6 +224,97 @@ pub fn diff(on_disk: &[WalkEntry], indexed: &[(String, i64, i64)]) -> (Vec<Strin
     (changed, removed)
 }
 
+/// Batch-stat a slice of `(rel, expected_size, expected_mtime)` files on disk,
+/// returning `(verified, incomplete)`. Runs in one `spawn_blocking` outside the
+/// vault's publication lock.
+pub(crate) fn verify_changed_files_batch(
+    root: &Path,
+    candidates: Vec<(String, i64, i64)>,
+) -> (Vec<(String, i64, i64)>, bool) {
+    let mut ok = Vec::with_capacity(candidates.len());
+    let mut incomplete = false;
+    for (rel, size, mtime) in candidates {
+        match std::fs::symlink_metadata(root.join(&rel)) {
+            Ok(cur) if cur.len() as i64 == size && crate::prepare::mtime(&cur) == mtime => {
+                ok.push((rel, size, mtime));
+            }
+            _ => incomplete = true,
+        }
+    }
+    (ok, incomplete)
+}
+
+/// Batch-verify candidate removals `(rel, is_note)` on disk, returning
+/// `(removed_notes, removed_files, incomplete)`. Runs in one `spawn_blocking`
+/// outside the vault's publication lock.
+pub(crate) fn verify_removed_batch(
+    root: &Path,
+    candidates: Vec<(String, bool)>,
+    filter_protected: bool,
+) -> (Vec<String>, Vec<String>, bool) {
+    let protected = otto_core::secret_paths::protected_set();
+    let (mut notes, mut files) = (Vec::new(), Vec::new());
+    let mut incomplete = false;
+    for (rel, is_note) in candidates {
+        let full = root.join(&rel);
+        let excluded = filter_protected
+            && (otto_core::secret_paths::is_denied_file(&full)
+                || protected.in_protected_dir(&full));
+        match std::fs::symlink_metadata(&full) {
+            _ if excluded => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                if !matches!(exact_regular_file(root, &rel), Ok(false)) {
+                    incomplete = true;
+                    continue;
+                }
+            }
+            Err(_) => {
+                incomplete = true;
+                continue;
+            }
+        }
+        if is_note {
+            notes.push(rel);
+        } else {
+            files.push(rel);
+        }
+    }
+    (notes, files, incomplete)
+}
+
+/// Stream `abs` line-by-line (capped at `MAX_FTS_BYTES`) and return the first
+/// line mentioning the backlink target (lowercased stem or path), trimmed and
+/// capped at 240 chars. Stops reading immediately on the first match.
+pub(crate) fn backlink_context_from_file(
+    abs: &Path,
+    stem_noext: &str,
+    rel_lower: &str,
+    line_buf: &mut String,
+) -> Option<String> {
+    use std::io::{BufRead, BufReader, Read};
+    let file = std::fs::File::open(abs).ok()?;
+    let mut reader = BufReader::new(file.take(MAX_FTS_BYTES));
+    loop {
+        line_buf.clear();
+        match reader.read_line(line_buf) {
+            Ok(0) => return None,
+            Ok(_) => {
+                let ll = line_buf.to_lowercase();
+                if ll.contains(stem_noext) || ll.contains(rel_lower) {
+                    let t = line_buf.trim();
+                    return Some(if t.chars().count() > 240 {
+                        t.chars().take(240).collect()
+                    } else {
+                        t.to_string()
+                    });
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

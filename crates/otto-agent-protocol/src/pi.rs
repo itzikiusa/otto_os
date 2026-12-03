@@ -1687,6 +1687,11 @@ impl StructuredDriver for PiDriver {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
+    fn snapshot_state_raw(&self) -> Box<serde_json::value::RawValue> {
+        serde_json::value::to_raw_value(self)
+            .unwrap_or_else(|_| serde_json::value::RawValue::from_string("null".into()).unwrap())
+    }
+
     fn restore_state(&mut self, state: &Value) -> Result<(), DriverError> {
         restore_keeping_program(self, state, |d| &mut d.program)
     }

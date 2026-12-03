@@ -7,7 +7,7 @@ multi-agent code review, Jira/Confluence product workflows, SSH/database
 connections, an HTTP API client, real token-usage tracking, and Slack/Telegram
 bridges so an agent can work a ticket from a chat thread.
 
-**Version 0.7.2** · macOS (Apple Silicon; Intel from source) · actively developed, so
+**Version 0.7.3** · macOS (Apple Silicon; Intel from source) · actively developed, so
 expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 🎬 **[Watch the product tour](https://github.com/itzikiusa/otto_os/releases/download/walkthroughs/otto-tour-20261128.mp4)**
@@ -15,9 +15,12 @@ expect rough edges. Prebuilt builds: see [Download](#download-prebuilt-dmg).
 
 ## Latest release
 
-**0.7.2** — download it from
-[Releases](https://github.com/itzikiusa/otto_os/releases). What changed in this
-and every earlier version: **[CHANGELOG.md](./CHANGELOG.md)**.
+**0.7.3** — download it from
+[Releases](https://github.com/itzikiusa/otto_os/releases). Built with the optimized
+`dist` release profile (compact LZMA DMG, stripped dead symbols, fast cold-start
+IDE/LSP, in-process `git2` plumbing, SQLite PRAGMAs + 20+ additive indexes, and
+zero-copy PTY/transcript hot paths). What changed in this and every earlier
+version: **[CHANGELOG.md](./CHANGELOG.md)**.
 
 ## Walkthroughs
 

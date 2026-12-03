@@ -23,7 +23,8 @@ use crate::types::{
 };
 
 /// Short TTL for cached context discovery + active endpoint resolution.
-const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(3);
+/// Evicted immediately on context switches, runtime lifecycle changes, or socket errors.
+const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(15);
 
 /// Configuration injected into [`ContainersService`] at construction time.
 ///
@@ -55,6 +56,7 @@ struct CachedDiscovery {
     fetched_at: Instant,
     contexts: ContainersContextsResp,
     active: ResolvedEndpoint,
+    docker_cli: Option<PathBuf>,
 }
 
 /// Instance-scoped container runtime & discovery service owned by `ServerCtx`.
@@ -95,9 +97,12 @@ impl ContainersService {
             .clone()
     }
 
-    /// Clear the cached context discovery / active endpoint snapshot.
+    /// Clear the cached context discovery / active endpoint snapshot and any
+    /// idle keep-alive sockets pooled for the previously active endpoint.
     pub async fn invalidate_cache(&self) {
-        *self.discovery_cache.write().await = None;
+        if let Some(prev) = self.discovery_cache.write().await.take() {
+            crate::client::evict_socket_pool(&prev.active.socket_path);
+        }
     }
 
     fn env_docker_host(&self) -> Option<String> {
@@ -120,18 +125,21 @@ impl ContainersService {
             }
         }
         let env_host = self.env_docker_host();
-        let resp = discover_contexts(
-            self.config.home_dir_override.as_deref(),
-            &self.config.data_dir,
-            self.config.docker_socket_override.as_deref(),
-            env_host.as_deref(),
-        )
-        .await;
+        let (resp, docker_cli) = tokio::join!(
+            discover_contexts(
+                self.config.home_dir_override.as_deref(),
+                &self.config.data_dir,
+                self.config.docker_socket_override.as_deref(),
+                env_host.as_deref(),
+            ),
+            locate_docker_cli(self.config.home_dir_override.as_deref()),
+        );
         let active = active_endpoint_from_resp(&resp);
         *self.discovery_cache.write().await = Some(CachedDiscovery {
             fetched_at: Instant::now(),
             contexts: resp.clone(),
             active,
+            docker_cli,
         });
         resp
     }
@@ -156,8 +164,17 @@ impl ContainersService {
         DockerClient::new(ep.socket_path)
     }
 
-    /// Locate the `docker` CLI binary using this service's configured `$HOME`.
+    /// Locate the `docker` CLI binary using this service's configured `$HOME`
+    /// (cached alongside discovery for [`DISCOVERY_CACHE_TTL`]).
     pub async fn locate_docker_cli(&self) -> Option<PathBuf> {
+        {
+            let guard = self.discovery_cache.read().await;
+            if let Some(cached) = guard.as_ref() {
+                if cached.fetched_at.elapsed() < DISCOVERY_CACHE_TTL {
+                    return cached.docker_cli.clone();
+                }
+            }
+        }
         locate_docker_cli(self.config.home_dir_override.as_deref()).await
     }
 

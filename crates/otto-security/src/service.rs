@@ -300,18 +300,46 @@ impl SecurityScans {
     }
 
     pub async fn project(&self, pool: &DbPool, project: &str) -> Result<ProjectScans> {
+        self.project_with_options(pool, project, true, true).await
+    }
+
+    pub async fn project_with_options(
+        &self,
+        pool: &DbPool,
+        project: &str,
+        include_engines: bool,
+        include_dast: bool,
+    ) -> Result<ProjectScans> {
         self.recover(pool).await?;
-        let mut status = store::list(pool, project).await?;
-        status.engine = self.engine.status().await;
-        status.opengrep = self.sast.status().await;
-        status.nuclei = self.dast.status().await;
-        status.gosec = self.gosec.status().await;
-        status.gitleaks = self.gitleaks.status().await;
-        status.govulncheck = crate::extra_scanners::govulncheck_status(&self.toolchains).await;
-        status.zap = if self.extra_scanners_enabled.load(Ordering::Relaxed) {
-            crate::zap::status().await
+        let mut status = if include_engines {
+            let check_zap = include_dast && self.extra_scanners_enabled.load(Ordering::Relaxed);
+            let (list_res, engine, opengrep, nuclei, gosec, gitleaks, govulncheck, zap) = tokio::join!(
+                store::list(pool, project),
+                self.engine.status(),
+                self.sast.status(),
+                self.dast.status(),
+                self.gosec.status(),
+                self.gitleaks.status(),
+                crate::extra_scanners::govulncheck_status(&self.toolchains),
+                async {
+                    if check_zap {
+                        crate::zap::status().await
+                    } else {
+                        None
+                    }
+                },
+            );
+            let mut status = list_res?;
+            status.engine = engine;
+            status.opengrep = opengrep;
+            status.nuclei = nuclei;
+            status.gosec = gosec;
+            status.gitleaks = gitleaks;
+            status.govulncheck = govulncheck;
+            status.zap = zap;
+            status
         } else {
-            None
+            store::list(pool, project).await?
         };
         let live_guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
         for scan in &mut status.scans {
@@ -482,38 +510,56 @@ impl SecurityScans {
         hints: &RuntimeHints,
     ) -> Result<ScanDetail> {
         self.recover(pool).await?;
-        let mut detail = store::detail(pool, project, id).await?;
-        if matches!(detail.scan.status, ScanStatus::Queued | ScanStatus::Running) {
+        let raw = store::detail_raw(pool, project, id).await?;
+        if matches!(raw.scan.status, ScanStatus::Queued | ScanStatus::Running) {
             let live_guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(state) = live_guard.get(id) {
                 let progress = state.snapshot_progress();
                 let findings = state.findings.clone();
                 let by_severity = SeverityCounts::from_findings(&findings);
                 let count = findings.len() as u32;
-                detail.scan.progress = Some(progress.clone());
-                detail.scan.count = count;
-                detail.scan.truncated = state.truncated;
-                detail.progress = Some(progress);
-                detail.truncated = state.truncated;
-                detail.findings = findings;
-                detail.by_severity = Some(by_severity);
-                detail.finding_count = Some(count);
-                return Ok(detail);
+                let mut scan = raw.scan;
+                scan.progress = Some(progress.clone());
+                scan.count = count;
+                scan.truncated = state.truncated;
+                return Ok(ScanDetail {
+                    scan,
+                    findings,
+                    annotations: raw.annotations,
+                    progress: Some(progress),
+                    truncated: state.truncated,
+                    by_severity: Some(by_severity),
+                    finding_count: Some(count),
+                });
             }
         }
-        // Historical / completed scan: backfill legacy metadata and evaluate relevance
-        // for any findings that do not yet have a relevance verdict.
-        for finding in &mut detail.findings {
-            crate::relevance::backfill_legacy_metadata(finding);
-        }
-        if detail.findings.iter().any(|f| f.relevance.is_none()) {
-            crate::relevance::evaluate_relevance(&mut detail.findings, hints);
-            crate::report::sort_findings(&mut detail.findings);
-        }
-        detail.truncated = detail.scan.truncated;
-        detail.by_severity = Some(SeverityCounts::from_findings(&detail.findings));
-        detail.finding_count = Some(detail.findings.len() as u32);
-        Ok(detail)
+        // Historical / completed scan: offload findings JSON decode, legacy metadata
+        // backfill, and filesystem manifest relevance evaluation off the async worker.
+        let hints_owned = hints.clone();
+        tokio::task::spawn_blocking(move || -> Result<ScanDetail> {
+            let mut findings: Vec<Finding> = store::decode(&raw.findings_json)?;
+            for finding in &mut findings {
+                crate::relevance::backfill_legacy_metadata(finding);
+            }
+            if findings.iter().any(|f| f.relevance.is_none()) {
+                crate::relevance::evaluate_relevance(&mut findings, &hints_owned);
+                crate::report::sort_findings(&mut findings);
+            }
+            let by_severity = SeverityCounts::from_findings(&findings);
+            let finding_count = findings.len() as u32;
+            let truncated = raw.scan.truncated;
+            Ok(ScanDetail {
+                scan: raw.scan,
+                findings,
+                annotations: raw.annotations,
+                progress: None,
+                truncated,
+                by_severity: Some(by_severity),
+                finding_count: Some(finding_count),
+            })
+        })
+        .await
+        .map_err(|_| Error::Internal("security scan detail worker stopped".into()))?
     }
 
     pub async fn enqueue<F, Fut, R, Roots>(

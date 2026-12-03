@@ -178,8 +178,10 @@ impl Github {
                 self.auth_header(),
             )
             .await?;
-        let mut d = diff_from_pr_files(&rows);
-        if rows.len() >= 2_000 {
+        let truncated = rows.len() >= 2_000;
+        let mut d =
+            crate::local::off_runtime(usize::MAX, move || diff_from_pr_files(&rows)).await?;
+        if truncated {
             d.truncated = Some(true);
         }
         Ok(d)
@@ -648,6 +650,66 @@ pub(crate) fn diff_from_pr_files(rows: &[Value]) -> DiffResp {
     resp
 }
 
+/// Collapse chronological `/reviews` + `requested_reviewers` into unique
+/// `PrReviewer` rows and the `approved_by` login list.
+fn build_reviewers_and_approvals(
+    pr: &Value,
+    reviews: &Value,
+    me: Option<&Me>,
+) -> (Vec<String>, Vec<PrReviewer>) {
+    let mut reviewers: Vec<PrReviewer> = Vec::new();
+    for rv in varr(reviews, &[]) {
+        let name = vstr(rv, &["user", "login"]);
+        if name.is_empty() {
+            continue;
+        }
+        let state = vstr(rv, &["state"]);
+        let mut entry = PrReviewer {
+            approved: state == "APPROVED",
+            changes_requested: state == "CHANGES_REQUESTED",
+            avatar_url: vstr_opt(rv, &["user", "avatar_url"]),
+            reviewed_at: vstr_opt(rv, &["submitted_at"]).map(|s| ts(&s)),
+            name: name.clone(),
+            is_me: rv
+                .get("user")
+                .is_some_and(|u| identity::is_me(me, &user_keys(u))),
+        };
+        match reviewers.iter_mut().find(|r| r.name == name) {
+            Some(existing) => {
+                if !matches!(
+                    state.as_str(),
+                    "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
+                ) {
+                    entry.approved = existing.approved;
+                    entry.changes_requested = existing.changes_requested;
+                }
+                *existing = entry;
+            }
+            None => reviewers.push(entry),
+        }
+    }
+    for u in varr(pr, &["requested_reviewers"]) {
+        let name = vstr(u, &["login"]);
+        if name.is_empty() || reviewers.iter().any(|r| r.name == name) {
+            continue;
+        }
+        reviewers.push(PrReviewer {
+            name,
+            approved: false,
+            changes_requested: false,
+            avatar_url: vstr_opt(u, &["avatar_url"]),
+            reviewed_at: None,
+            is_me: identity::is_me(me, &user_keys(u)),
+        });
+    }
+    let approved_by = reviewers
+        .iter()
+        .filter(|r| r.approved)
+        .map(|r| r.name.clone())
+        .collect();
+    (approved_by, reviewers)
+}
+
 /// How many 100-thread GraphQL pages the review-thread probe reads.
 const THREAD_PAGES: usize = 10;
 
@@ -994,14 +1056,11 @@ impl super::GitProvider for Github {
     }
 
     async fn get_pr(&self, r: &RemoteRef, number: u64) -> Result<PrDetail> {
-        let pr = self.pr_raw(r, number).await?;
-        let head_sha = vstr(&pr, &["head", "sha"]);
-
         // A PR detail must be WHOLE, so every comment list follows `Link
         // rel="next"` (capped at 20 pages inside `paginate_json`) instead of
-        // silently stopping at 100. The lists, the reviews, the GraphQL
-        // thread-resolution probe and CI are independent once the PR is in
-        // hand, so they run together (≈1 forge RTT instead of 5–6 in a row).
+        // silently stopping at 100. Launch PR metadata (+ chained CI once
+        // `head.sha` lands), issue comments, review comments, reviews, GraphQL
+        // thread resolution, and `me()` concurrently in ONE `tokio::join!`.
         let list = |p: String| {
             self.http.paginate_json_cached(
                 self.req(reqwest::Method::GET, &p)
@@ -1010,32 +1069,35 @@ impl super::GitProvider for Github {
                 self.auth_header(),
             )
         };
-        // Inline review comments — threaded via in_reply_to_id — then, only
-        // when there are any, the best-effort GraphQL resolution state.
-        let review_and_threads = async {
-            let rc = list(format!("{}/{number}/comments", Self::prs_path(r))).await?;
-            let threads = if rc.is_empty() {
-                Ok(Vec::new())
-            } else {
-                self.fetch_review_threads(r, number).await
-            };
-            Ok::<_, otto_core::Error>((rc, threads))
+        let pr_and_ci = async {
+            let pr = self.pr_raw(r, number).await?;
+            let head_sha = vstr(&pr, &["head", "sha"]);
+            let ci = self.fetch_ci_status_for_sha(r, &head_sha).await;
+            Ok::<_, otto_core::Error>((pr, ci))
         };
-        let (issue_comments, review_and_threads, reviews, ci, me) = tokio::join!(
+        let (pr_and_ci, issue_comments, review_comments, reviews, me) = tokio::join!(
+            pr_and_ci,
             // General (issue) comments — flat thread.
             list(format!("{}/{number}/comments", Self::issues_path(r))),
-            review_and_threads,
+            // Inline review comments — threaded via in_reply_to_id.
+            list(format!("{}/{number}/comments", Self::prs_path(r))),
             // Reviews → approvals, and their summary bodies.
             list(format!("{}/{number}/reviews", Self::prs_path(r))),
-            // Best-effort CI status — never fails the PR fetch.
-            self.fetch_ci_status_for_sha(r, &head_sha),
             self.me(),
         );
+        let (pr, ci) = pr_and_ci?;
         let me = me.as_ref();
         let issue_comments = Value::Array(issue_comments?);
-        let (review_comments, threads) = review_and_threads?;
-        let review_comments = Value::Array(review_comments);
+        let review_comments = Value::Array(review_comments?);
         let reviews = Value::Array(reviews?);
+        // Best-effort GraphQL thread resolution state — skip when there are no
+        // inline review comments so PRs with zero inline comments cost 0 GraphQL
+        // calls and re-opens stay 100% cache hits.
+        let threads = if varr(&review_comments, &[]).is_empty() {
+            Ok(Vec::new())
+        } else {
+            self.fetch_review_threads(r, number).await
+        };
 
         // General comments: issue comments plus each submitted review's
         // summary body ("Request changes: …" is often the comment that
@@ -1047,8 +1109,9 @@ impl super::GitProvider for Github {
             .collect();
         comments.sort_by_key(|c| c.created_at);
 
-        // Build review-comment threads.
+        // Build review-comment threads in O(R + T) via HashMap<u64, usize>.
         let mut top: Vec<PrComment> = Vec::new();
+        let mut top_index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
         let mut replies: Vec<(u64, PrComment)> = Vec::new();
         for c in varr(&review_comments, &[]) {
             let path = vstr_opt(c, &["path"]);
@@ -1058,12 +1121,17 @@ impl super::GitProvider for Github {
             pc.outdated = outdated;
             match c.get("in_reply_to_id").and_then(Value::as_u64) {
                 Some(parent) => replies.push((parent, pc)),
-                None => top.push(pc),
+                None => {
+                    if let Ok(id_num) = pc.id.parse::<u64>() {
+                        top_index.insert(id_num, top.len());
+                    }
+                    top.push(pc);
+                }
             }
         }
         for (parent, reply) in replies {
-            if let Some(t) = top.iter_mut().find(|t| t.id == parent.to_string()) {
-                t.replies.push(reply);
+            if let Some(&idx) = top_index.get(&parent) {
+                top[idx].replies.push(reply);
             } else {
                 top.push(reply); // orphan — surface as top-level
             }
@@ -1083,62 +1151,7 @@ impl super::GitProvider for Github {
             .await;
         comments.append(&mut top);
 
-        // Reviews are chronological events, not one row per current opinion.
-        // Comment-only/pending reviews do not replace an earlier opinion;
-        // changes requested and dismissal do. Derive the approval count from
-        // the same unique reviewers used by the detail UI.
-        let mut reviewers: Vec<PrReviewer> = Vec::new();
-        for rv in varr(&reviews, &[]) {
-            let name = vstr(rv, &["user", "login"]);
-            if name.is_empty() {
-                continue;
-            }
-            let state = vstr(rv, &["state"]);
-            let mut entry = PrReviewer {
-                approved: state == "APPROVED",
-                changes_requested: state == "CHANGES_REQUESTED",
-                avatar_url: vstr_opt(rv, &["user", "avatar_url"]),
-                reviewed_at: vstr_opt(rv, &["submitted_at"]).map(|s| ts(&s)),
-                name: name.clone(),
-                is_me: rv
-                    .get("user")
-                    .is_some_and(|u| identity::is_me(me, &user_keys(u))),
-            };
-            match reviewers.iter_mut().find(|r| r.name == name) {
-                Some(existing) => {
-                    if !matches!(
-                        state.as_str(),
-                        "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
-                    ) {
-                        entry.approved = existing.approved;
-                        entry.changes_requested = existing.changes_requested;
-                    }
-                    *existing = entry;
-                }
-                None => reviewers.push(entry),
-            }
-        }
-        // Requested but silent reviewers: `/reviews` only lists people who
-        // already submitted one, so they would not show as pending at all.
-        for u in varr(&pr, &["requested_reviewers"]) {
-            let name = vstr(u, &["login"]);
-            if name.is_empty() || reviewers.iter().any(|r| r.name == name) {
-                continue;
-            }
-            reviewers.push(PrReviewer {
-                name,
-                approved: false,
-                changes_requested: false,
-                avatar_url: vstr_opt(u, &["avatar_url"]),
-                reviewed_at: None,
-                is_me: identity::is_me(me, &user_keys(u)),
-            });
-        }
-        let approved_by = reviewers
-            .iter()
-            .filter(|r| r.approved)
-            .map(|r| r.name.clone())
-            .collect();
+        let (approved_by, reviewers) = build_reviewers_and_approvals(&pr, &reviews, me);
 
         let mut summary = summary_for(&pr, me);
         summary.ci_status = Some(ci.state.clone());
@@ -1147,6 +1160,42 @@ impl super::GitProvider for Github {
             summary,
             description_md: vstr(&pr, &["body"]),
             comments,
+            approved_by,
+            reviewers,
+            mergeable: vbool(&pr, &["mergeable"]),
+            reactions_supported: true,
+            merge_checks: merge_checks_from(&pr),
+            task_count: None,
+        })
+    }
+
+    async fn get_pr_readiness(&self, r: &RemoteRef, number: u64) -> Result<PrDetail> {
+        let pr_and_ci = async {
+            let pr = self.pr_raw(r, number).await?;
+            let head_sha = vstr(&pr, &["head", "sha"]);
+            let ci = self.fetch_ci_status_for_sha(r, &head_sha).await;
+            Ok::<_, otto_core::Error>((pr, ci))
+        };
+        let reviews_fut = self.http.paginate_json_cached(
+            self.req(
+                reqwest::Method::GET,
+                &format!("{}/{number}/reviews", Self::prs_path(r)),
+            )
+            .query(&[("per_page", "100")]),
+            self.http.client(),
+            self.auth_header(),
+        );
+        let (pr_and_ci, reviews, me) = tokio::join!(pr_and_ci, reviews_fut, self.me());
+        let (pr, ci) = pr_and_ci?;
+        let reviews = Value::Array(reviews?);
+        let me = me.as_ref();
+        let (approved_by, reviewers) = build_reviewers_and_approvals(&pr, &reviews, me);
+        let mut summary = summary_for(&pr, me);
+        summary.ci_status = Some(ci.state.clone());
+        Ok(PrDetail {
+            summary,
+            description_md: vstr(&pr, &["body"]),
+            comments: Vec::new(),
             approved_by,
             reviewers,
             mergeable: vbool(&pr, &["mergeable"]),
@@ -1185,7 +1234,9 @@ impl super::GitProvider for Github {
             )
             .await;
         match text {
-            Ok(text) => Ok(crate::parse::parse_diff(&text)),
+            Ok(text) => {
+                crate::local::off_runtime(text.len(), move || crate::parse::parse_diff(&text)).await
+            }
             // GitHub refuses the `.diff` media type past 300 files / 20k
             // lines (406 "the diff exceeded the maximum…"). The per-file
             // listing still answers: counts for every file and a patch for

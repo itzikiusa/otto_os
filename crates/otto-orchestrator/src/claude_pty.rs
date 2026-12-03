@@ -189,7 +189,8 @@ impl ClaudePty {
         // /private/var) when computing its transcript dir, so the spawn cwd and
         // the JSONL path we poll must be the SAME resolved path — otherwise the
         // completed turn lands in a dir we never read and we false-time-out.
-        let cwd_canon = std::fs::canonicalize(cwd)
+        let cwd_canon = tokio::fs::canonicalize(cwd)
+            .await
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| cwd.to_string());
         let cwd: &str = &cwd_canon;

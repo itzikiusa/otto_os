@@ -159,32 +159,12 @@ pub(crate) async fn local_branch_facts(
     source: &str,
     target: &str,
 ) -> (Option<u64>, &'static str) {
-    let git = otto_git::LocalGit::new(repo_path);
-    // `is_ancestor_of` guard_refs BOTH arguments; run it first so an
-    // option-like provider value never reaches the `rev-list` argv below.
-    let fresh = match git
-        .is_ancestor_of(&format!("origin/{target}"), source)
-        .await
-    {
-        Ok(true) => "fresh",
-        Ok(false) => "behind",
-        Err(otto_core::Error::Invalid(_)) => return (None, "unknown"),
-        Err(_) => "unknown",
-    };
-    if !git.branch_exists(source).await {
-        return (None, "unknown");
-    }
-    let unpushed = git
-        .run(&[
-            "rev-list",
-            "--count",
-            &format!("origin/{source}..{source}"),
-            "--",
-        ])
-        .await
-        .ok()
-        .and_then(|s| s.trim().parse().ok());
-    (unpushed, fresh)
+    otto_git::plumbing::local_branch_facts(
+        std::path::PathBuf::from(repo_path),
+        source.to_string(),
+        target.to_string(),
+    )
+    .await
 }
 
 /// Shared body of both readiness routes. `review` is `Some` only when a review
@@ -197,65 +177,66 @@ pub(crate) async fn compute_readiness(
     pr_number: u64,
     review: Option<&Review>,
 ) -> ApiResult<PrReadiness> {
-    // Findings aggregate from the persistent findings store, keyed on the
-    // WORKFLOW `status` axis (§15.1): unresolved = open|accepted|fixed; a
-    // blocker is an unresolved critical/high finding.
     use otto_core::finding::{FindingSeverity, FindingStatus};
-    let review_block = match review {
-        None => None,
-        Some(rev) => {
-            let all_findings = ctx
-                .findings_store
-                .list_full_for_review(&rev.id)
-                .await
-                .map_err(ApiError)?;
-            let is_unresolved = |s: FindingStatus| {
-                matches!(
-                    s,
-                    FindingStatus::Open | FindingStatus::Accepted | FindingStatus::Fixed
+    let review_fut = async {
+        match review {
+            None => Ok::<_, ApiError>(None),
+            Some(rev) => {
+                let all_findings = ctx
+                    .findings_store
+                    .list_full_for_review(&rev.id)
+                    .await
+                    .map_err(ApiError)?;
+                let is_unresolved = |s: FindingStatus| {
+                    matches!(
+                        s,
+                        FindingStatus::Open | FindingStatus::Accepted | FindingStatus::Fixed
+                    )
+                };
+                Ok(Some(ReadinessReview {
+                    review_id: rev.id.clone(),
+                    unresolved_total: all_findings
+                        .iter()
+                        .filter(|f| is_unresolved(f.status))
+                        .count() as u64,
+                    unresolved_blocker_count: all_findings
+                        .iter()
+                        .filter(|f| {
+                            is_unresolved(f.status)
+                                && matches!(
+                                    f.severity,
+                                    FindingSeverity::Critical | FindingSeverity::High
+                                )
+                        })
+                        .count() as u64,
+                    total_findings: all_findings.len() as u64,
+                }))
+            }
+        }
+    };
+    let forge_and_local_fut = async {
+        let detail = match resolve_provider_remote(ctx, user, repo).await {
+            Ok((provider, remote_ref)) => {
+                provider.get_pr_readiness(&remote_ref, pr_number).await.ok()
+            }
+            Err(_) => None,
+        };
+        let facts = match &detail {
+            Some(d) => {
+                local_branch_facts(
+                    &repo.path,
+                    &d.summary.source_branch,
+                    &d.summary.target_branch,
                 )
-            };
-            Some(ReadinessReview {
-                review_id: rev.id.clone(),
-                unresolved_total: all_findings
-                    .iter()
-                    .filter(|f| is_unresolved(f.status))
-                    .count() as u64,
-                unresolved_blocker_count: all_findings
-                    .iter()
-                    .filter(|f| {
-                        is_unresolved(f.status)
-                            && matches!(
-                                f.severity,
-                                FindingSeverity::Critical | FindingSeverity::High
-                            )
-                    })
-                    .count() as u64,
-                total_findings: all_findings.len() as u64,
-            })
-        }
+                .await
+            }
+            None => (None, "unknown"),
+        };
+        (detail, facts)
     };
-
-    // Best-effort: live PR detail for approvals + ci_status + mergeable. This
-    // call may fail (rate-limits, no token); silently degrade.
-    let detail = match resolve_provider_remote(ctx, user, repo).await {
-        Ok((provider, remote_ref)) => provider.get_pr(&remote_ref, pr_number).await.ok(),
-        Err(_) => None,
-    };
-
-    // The local facts are named by the PR's branches, so without a detail there
-    // is no ref to probe.
-    let (unpushed, branch_freshness) = match &detail {
-        Some(d) => {
-            local_branch_facts(
-                &repo.path,
-                &d.summary.source_branch,
-                &d.summary.target_branch,
-            )
-            .await
-        }
-        None => (None, "unknown"),
-    };
+    let (review_block, (detail, (unpushed, branch_freshness))) =
+        tokio::join!(review_fut, forge_and_local_fut);
+    let review_block = review_block?;
 
     Ok(PrReadiness {
         ci_status: detail

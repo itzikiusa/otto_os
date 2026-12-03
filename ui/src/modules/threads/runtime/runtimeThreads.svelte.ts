@@ -103,8 +103,12 @@ function providerPatch(row: Pick<RuntimeSession, 'provider' | 'meta' | 'model'>,
 }
 
 class RuntimeThreads {
-  /** Every loaded runtime session, by id. */
-  byId = $state<Record<string, RuntimeSession>>({});
+  /** Shallow-reactive maps: `liveById` and `closedById` stay isolated so live ticks never re-sort closed threads. */
+  private allById = $state.raw<Record<string, RuntimeSession>>({});
+  private liveById = $state.raw<Record<string, RuntimeSession>>({});
+  private closedById = $state.raw<Record<string, RuntimeSession>>({});
+  get byId(): Record<string, RuntimeSession> { return this.allById; }
+  set byId(next: Record<string, RuntimeSession>) { this.commitPartitioned(next); }
   /** Threads in Plan mode: every prompt asks for a plan until the person
    *  leaves it (the daemon's `plan` is per prompt). This window only. */
   planIds = $state<Record<string, boolean>>({});
@@ -148,33 +152,39 @@ class RuntimeThreads {
   /** Threads that returned 403 for the current identity; cleared on auth change/reset. */
   private unreadable = new Set<string>();
 
-  constructor() { if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('otto:auth-changed', () => this.unreadable.clear()); }
-  markGone(id: string): void {
-    this.gone.add(id); this.unreadable.delete(id); this.releaseQueued(id, null); this.markRead(id); noteRuntimeWaiting(id, false); delete this.seen[id];
-    if (this.byId[id]) { const { [id]: _removed, ...rest } = this.byId; this.byId = rest; }
+  private rawGet(id: string): RuntimeSession | undefined { return this.allById[id]; }
+  private setRow(r: RuntimeSession): void {
+    this.allById = { ...this.allById, [r.id]: r };
+    if (r.status === 'closed') {
+      if (r.id in this.liveById) { const { [r.id]: _, ...rest } = this.liveById; this.liveById = rest; }
+      this.closedById = { ...this.closedById, [r.id]: r };
+    } else {
+      if (r.id in this.closedById) { const { [r.id]: _, ...rest } = this.closedById; this.closedById = rest; }
+      this.liveById = { ...this.liveById, [r.id]: r };
+    }
   }
+  private deleteRow(id: string): void {
+    if (id in this.allById) { const { [id]: _, ...rest } = this.allById; this.allById = rest; }
+    if (id in this.liveById) { const { [id]: _, ...rest } = this.liveById; this.liveById = rest; }
+    if (id in this.closedById) { const { [id]: _, ...rest } = this.closedById; this.closedById = rest; }
+  }
+  private commitPartitioned(all: Record<string, RuntimeSession>): void {
+    const nextLive: Record<string, RuntimeSession> = {}, nextClosed: Record<string, RuntimeSession> = {};
+    for (const id of Object.keys(all)) { const row = all[id]; if (row.status === 'closed') nextClosed[id] = row; else nextLive[id] = row; }
+    this.allById = all; this.liveById = nextLive; this.closedById = nextClosed;
+  }
+  patchUiControl(id: string, grant: RuntimeSession['ui_control']): void { const cur = this.allById[id]; if (cur) this.setRow({ ...cur, ui_control: grant }); }
+  constructor() { if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('otto:auth-changed', () => this.unreadable.clear()); }
+  markGone(id: string): void { this.gone.add(id); this.unreadable.delete(id); this.releaseQueued(id, null); this.markRead(id); noteRuntimeWaiting(id, false); delete this.seen[id]; this.deleteRow(id); }
   markUnreadable(id: string): void { this.unreadable.add(id); }
   clearUnreadable(): void { this.unreadable.clear(); }
   removed(id: string): boolean { return this.gone.has(id); }
-
-  isActiveOrWaiting(id: string): boolean {
-    const s = this.byId[id];
-    if (!s || s.status === 'closed') return false;
-    return (
-      s.status === 'working' ||
-      s.status === 'starting' ||
-      s.status === 'awaiting_permission' ||
-      (s.background_tasks?.length ?? 0) > 0
-    );
-  }
-
-  get(id: string | null | undefined): RuntimeSession | null {
-    return id ? (this.byId[id] ?? null) : null;
-  }
+  isActiveOrWaiting(id: string): boolean { const s = this.liveById[id]; return !!s && (s.status === 'working' || s.status === 'starting' || s.status === 'awaiting_permission' || (s.background_tasks?.length ?? 0) > 0); }
+  get(id: string | null | undefined): RuntimeSession | null { return id ? (this.allById[id] ?? null) : null; }
 
   /** Memoized live/closed user-facing sessions, newest activity first. */
-  private liveList = $derived(Object.values(this.byId).filter((s) => !isEngineThread(s.meta) && s.status !== 'closed').sort((a, b) => b.last_active_at.localeCompare(a.last_active_at)));
-  private closedList = $derived(Object.values(this.byId).filter((s) => !isEngineThread(s.meta) && s.status === 'closed').sort((a, b) => b.last_active_at.localeCompare(a.last_active_at)));
+  private liveList = $derived(Object.values(this.liveById).filter((s) => !isEngineThread(s.meta)).sort((a, b) => b.last_active_at.localeCompare(a.last_active_at)));
+  private closedList = $derived(Object.values(this.closedById).filter((s) => !isEngineThread(s.meta)).sort((a, b) => b.last_active_at.localeCompare(a.last_active_at)));
   liveRows: Session[] = $derived(this.liveList.map(asThreadSession));
   closedRows: Session[] = $derived(this.closedList.map(asThreadSession));
   live(closed = false): RuntimeSession[] { return closed ? this.closedList : this.liveList; }
@@ -197,11 +207,11 @@ class RuntimeThreads {
         delete next[id];
       }
       for (const r of rows) {
-        next[r.id] = keepOutcome(r, this.byId[r.id]);
+        next[r.id] = keepOutcome(r, this.rawGet(r.id));
         noteRuntimeWaiting(r.id, r.status === 'awaiting_permission', r.title);
         this.emitSequence(r.id, r.last_sequence);
       }
-      this.byId = next;
+      this.commitPartitioned(next);
       delete this.loadErrors[workspaceId];
     } catch (error) {
       this.loadErrors[workspaceId] = loadErrorText(error);
@@ -231,12 +241,12 @@ class RuntimeThreads {
         const seenWs = new Set<string>(wids);
         for (const r of rows) {
           if (this.gone.has(r.id)) continue;
-          next[r.id] = keepOutcome(r, this.byId[r.id]);
+          next[r.id] = keepOutcome(r, this.rawGet(r.id));
           seenWs.add(r.workspace_id);
           this.emitSequence(r.id, r.last_sequence);
         }
         syncRuntimeWaiting(rows.filter((r) => r.status === 'awaiting_permission').map((r) => ({ id: r.id, title: r.title })));
-        this.byId = next;
+        this.commitPartitioned(next);
         this.loadedAllAt = Date.now();
         if (seenWs.size > 0) {
           const nextLoaded = { ...this.loaded };
@@ -270,8 +280,8 @@ class RuntimeThreads {
     if (this.gone.has(id)) throw Object.assign(new Error('Thread not found'), { status: 404 });
     if (this.unreadable.has(id)) throw Object.assign(new Error('Thread forbidden'), { status: 403 });
     try {
-      const r = keepOutcome(await api.get<RuntimeSession>(`/runtime-sessions/${id}`), this.byId[id]);
-      this.byId[r.id] = r; this.readAt.set(r.id, Date.now());
+      const r = keepOutcome(await api.get<RuntimeSession>(`/runtime-sessions/${id}`), this.rawGet(id));
+      this.setRow(r); this.readAt.set(r.id, Date.now());
       noteRuntimeWaiting(r.id, r.status === 'awaiting_permission', r.title); this.emitSequence(r.id, r.last_sequence);
       return r;
     } catch (e) {
@@ -284,7 +294,7 @@ class RuntimeThreads {
   /** `id`'s row is held and `loadOne` read it in the last `ms` (events keep it live since). */
   readRecently(id: string, ms = 2000): boolean {
     const at = this.readAt.get(id);
-    return !!this.byId[id] && at !== undefined && Date.now() - at < ms;
+    return !!this.rawGet(id) && at !== undefined && Date.now() - at < ms;
   }
 
   /** Fetch the rows of `id`'s linked group not held yet; none when succeeded in
@@ -296,9 +306,8 @@ class RuntimeThreads {
     if (busy) return busy;
     const refreshOne = (cid: string): Promise<unknown> =>
       this.loadOne(cid).catch((e: unknown) => {
-        if ((e as { status?: unknown } | null)?.status !== 404 || !this.byId[cid]) return;
-        const { [cid]: _gone, ...rest } = this.byId;
-        this.byId = rest;
+        if ((e as { status?: unknown } | null)?.status !== 404 || !this.rawGet(cid)) return;
+        this.deleteRow(cid);
       });
     const read = api
       .get<PeerInfo[]>(`/runtime-sessions/${id}/peers`)
@@ -307,7 +316,7 @@ class RuntimeThreads {
         const seen = new Set(peers.map((p) => p.id));
         const pending: Promise<unknown>[] = [];
         for (const peer of peers) {
-          const held = this.byId[peer.id];
+          const held = this.rawGet(peer.id);
           if (!held) this.adopt(peer.id);
           else if (refresh && isEngineThread(held.meta)) pending.push(refreshOne(peer.id));
         }
@@ -425,8 +434,8 @@ class RuntimeThreads {
     const s = this.get(id);
     if (!s) return [];
     const root = s.parent_id ?? s.id;
-    return Object.values(this.byId)
-      .filter((r) => r.status !== 'closed' && (r.id === root || r.parent_id === root))
+    return Object.values(this.liveById)
+      .filter((r) => r.id === root || r.parent_id === root)
       .sort((a, b) => (a.id === root ? -1 : b.id === root ? 1 : a.created_at.localeCompare(b.created_at)));
   }
 
@@ -439,7 +448,7 @@ class RuntimeThreads {
   /** Insert a row from an HTTP response, keeping a newer live status. */
   put(r: RuntimeSession): void {
     const s = this.seen[r.id];
-    this.byId[r.id] = s && Date.parse(s.ts) > Date.parse(r.last_active_at) ? { ...r, status: s.status, ...s.outcome } : r;
+    this.setRow(s && Date.parse(s.ts) > Date.parse(r.last_active_at) ? { ...r, status: s.status, ...s.outcome } : r);
   }
 
   private onEvent(ev: RuntimeEvent): void {
@@ -453,9 +462,9 @@ class RuntimeThreads {
       this.seen[ev.session_id] = { status: 'closed', ts: ev.ts, outcome: this.seen[ev.session_id]?.outcome };
       this.markRead(ev.session_id);
       noteRuntimeWaiting(ev.session_id, false);
-      const cur = this.byId[ev.session_id];
+      const cur = this.rawGet(ev.session_id);
       if (cur && cur.status !== 'closed') {
-        this.byId[ev.session_id] = { ...cur, status: 'closed', background_tasks: [], last_active_at: ev.ts };
+        this.setRow({ ...cur, status: 'closed', background_tasks: [], last_active_at: ev.ts });
       }
       return;
     }
@@ -467,7 +476,7 @@ class RuntimeThreads {
         prevSeen?.status === 'closed' || prevSeen?.status === 'dormant' ? prevSeen.status : 'idle';
       this.seen[ev.session_id] = { status: nextStatus, ts: ev.ts, outcome };
     }
-    if (!this.byId[ev.session_id]) this.adopt(ev.session_id);
+    if (!this.rawGet(ev.session_id)) this.adopt(ev.session_id);
     if (ev.type === 'queue.updated') this.releaseQueued(ev.session_id, ev.queued_prompts ?? []);
     // A model / access switch was recorded — the agent's own too (ACP
     // `current_mode_update`): the row, and so the chips, re-read it.
@@ -478,8 +487,8 @@ class RuntimeThreads {
       this.unread = { ...this.unread, [ev.session_id]: true };
     }
     // The row follows status / turn changes only — not every streamed chunk.
-    const row = this.byId[ev.session_id];
-    if (row && row.status !== 'closed' && (ev.type === 'provider_session.updated' || ev.type === 'provider_turn.updated')) {
+    const row = this.liveById[ev.session_id];
+    if (row && (ev.type === 'provider_session.updated' || ev.type === 'provider_turn.updated')) {
       if (ev.type === 'provider_session.updated') {
         const ps = ev.provider_session;
         const status = SESSION_STATUS[ps.status];
@@ -487,22 +496,22 @@ class RuntimeThreads {
         const fresh = status === 'working' || status === 'starting' ? { last_turn_status: null, last_error_class: null } : {};
         // A provider switch moves the row (title glyph, details card) to the new provider.
         const moved = ps.provider ? providerPatch(row, ps.provider, ps.provider_slug, ps.model) : {};
-        this.byId[ev.session_id] = { ...row, ...fresh, ...moved, status, background_tasks: ps.background_tasks ?? [], capabilities: ps.capabilities ?? row.capabilities, title: ps.title ?? row.title, last_active_at: ev.ts };
-      } else this.byId[ev.session_id] = { ...row, last_active_at: ev.ts };
+        this.setRow({ ...row, ...fresh, ...moved, status, background_tasks: ps.background_tasks ?? [], capabilities: ps.capabilities ?? row.capabilities, title: ps.title ?? row.title, last_active_at: ev.ts });
+      } else this.setRow({ ...row, last_active_at: ev.ts });
     }
     // How the turn ended stays on the row until the next one starts — live,
     // so an older daemon (no `last_turn_status` on the row) still shows it
     // until a reload. Also clear stale working/starting/awaiting status so
     // stopped or completed subagents immediately leave "Working" in the list.
-    if (row && row.status !== 'closed' && ev.type === 'turn.terminal') {
-      const cur = this.byId[ev.session_id] ?? row;
+    if (row && ev.type === 'turn.terminal') {
+      const cur = this.liveById[ev.session_id] ?? row;
       const stoppedWorking = cur.status === 'working' || cur.status === 'starting' || cur.status === 'awaiting_permission';
-      this.byId[ev.session_id] = {
+      this.setRow({
         ...cur,
         ...(stoppedWorking ? { status: 'idle' as const } : {}),
         ...turnOutcomeOf(ev.status, ev.failure),
         last_active_at: ev.ts,
-      };
+      });
     }
   }
 
@@ -607,7 +616,7 @@ class RuntimeThreads {
     const closed = (r: RuntimeSession): number => (r.status === 'closed' ? 1 : 0);
     mine.sort((a, b) => closed(a) - closed(b) || b.last_active_at.localeCompare(a.last_active_at));
     const hit = mine[0] ?? null;
-    if (hit) this.byId[hit.id] = hit;
+    if (hit) this.setRow(hit);
     return hit;
   }
 
@@ -652,7 +661,7 @@ class RuntimeThreads {
       }
     }
     this.emitSequence(id, resp.sequence);
-    let row = this.byId[id];
+    let row = this.rawGet(id);
     if (row) {
       let changed = false;
       if (req.access_mode && row.access_mode !== req.access_mode) {
@@ -666,7 +675,7 @@ class RuntimeThreads {
           changed = true;
         }
       }
-      if (changed) this.byId[id] = row;
+      if (changed) this.setRow(row);
     }
     return resp;
   }
@@ -690,17 +699,17 @@ class RuntimeThreads {
   }
 
   async rename(id: string, title: string): Promise<void> {
-    this.byId[id] = await api.patch<RuntimeSession>(`/runtime-sessions/${id}`, { title });
+    this.setRow(await api.patch<RuntimeSession>(`/runtime-sessions/${id}`, { title }));
   }
 
   async close(id: string): Promise<void> {
-    this.byId[id] = await api.post<RuntimeSession>(`/runtime-sessions/${id}/close`);
+    this.setRow(await api.post<RuntimeSession>(`/runtime-sessions/${id}/close`));
   }
 
   /** Revive a closed or dormant thread; a live agent is preserved. */
   async reopen(id: string): Promise<RuntimeSession> {
     const r = await api.post<RuntimeSession>(`/runtime-sessions/${id}/reopen`);
-    this.byId[id] = r;
+    this.setRow(r);
     this.emitSequence(id, r.last_sequence);
     return r;
   }
@@ -721,9 +730,7 @@ class RuntimeThreads {
     settle(true);
     this.releaseQueued(id, null);
     this.markRead(id);
-    const next = { ...this.byId };
-    delete next[id];
-    this.byId = next;
+    this.deleteRow(id);
   }
 
   /** Drop a queued message and return its text + attachments so Edit can restore them. */
@@ -782,8 +789,7 @@ uiControl.addSource({
       : null;
   },
   patch: (id, grant) => {
-    const r = runtimeThreads.byId[id];
-    if (r) runtimeThreads.byId[id] = { ...r, ui_control: grant };
+    runtimeThreads.patchUiControl(id, grant);
   },
   onScreen: (id) => router.module === 'threads' && threads.paneIds.includes(id),
   reveal: (id) => {

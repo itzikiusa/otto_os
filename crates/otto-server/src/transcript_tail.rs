@@ -468,13 +468,6 @@ fn refresh_subagents(provider: Provider, path: &Path, st: &mut TailState) -> std
     Ok(())
 }
 
-/// Serialized size of `turns`; `usize::MAX` if they do not serialize.
-fn json_size(turns: &[serde_json::Value]) -> usize {
-    serde_json::to_vec(turns)
-        .map(|v| v.len())
-        .unwrap_or(usize::MAX)
-}
-
 /// Cut `s` to at most `max` bytes on a char boundary. `true` when cut.
 fn cut_str(s: &mut String, max: usize) -> bool {
     if s.len() <= max {
@@ -488,41 +481,58 @@ fn cut_str(s: &mut String, max: usize) -> bool {
     true
 }
 
-/// Elide `key` (`text` / `patch`) of every tool result in `turns` longer than
-/// `keep` bytes: cut it and mark the result `elided: true`. `truncated` and
-/// `bytes` keep describing the stored result (the 64 KB fold cap and the
-/// original size), so the UI can tell "shortened for the live push" (fetch
-/// the rest) from "capped on disk" (nothing more to fetch).
-fn elide_results(turns: &mut [serde_json::Value], key: &str, keep: usize) {
+/// Elide `text` or `patch` of every tool result in typed `turns` longer than
+/// `keep` bytes, marking `elided = true` and returning total bytes removed.
+fn elide_turn_results(turns: &mut [otto_transcript::Turn], patch: bool, keep: usize) -> usize {
+    let mut saved = 0usize;
     for turn in turns {
-        let Some(blocks) = turn.get_mut("blocks").and_then(|b| b.as_array_mut()) else {
-            continue;
-        };
-        for block in blocks {
-            if block.get("kind").and_then(|k| k.as_str()) != Some("tool_call") {
-                continue;
-            }
-            let Some(result) = block.get_mut("result").and_then(|r| r.as_object_mut()) else {
+        for block in &mut turn.blocks {
+            let otto_transcript::Block::ToolCall {
+                result: Some(r), ..
+            } = block
+            else {
                 continue;
             };
-            let cut = match result.get_mut(key) {
-                Some(serde_json::Value::String(s)) => cut_str(s, keep),
-                _ => false,
-            };
-            if cut {
-                result.insert("elided".into(), serde_json::Value::Bool(true));
+            let field = if patch { &mut r.patch } else { &mut r.text };
+            if let Some(s) = field.as_mut() {
+                let before = s.len();
+                if cut_str(s, keep) {
+                    saved = saved.saturating_add(before - s.len());
+                    r.elided = true;
+                }
             }
         }
     }
+    saved
 }
 
-/// Keep a `transcript_appended` delta under [`EVENT_CAP`] when possible by
-/// eliding tool-result bodies in rounds — `text` before `patch` (a diff is
-/// worth keeping whole while shorter texts make it fit), at [`TRIM_TEXT`],
-/// then 1 KB, 256 B and finally nothing (a Codex answer turn carries every
-/// tool call of its user turn, so dozens of 4 KB previews can still
-/// overflow). Stops at the first round that fits. Returns the final
-/// serialized size — above the cap only when prose/inputs alone exceed it.
+/// Keep a `transcript_appended` delta under [`EVENT_CAP`] by eliding typed
+/// tool-result bodies (`text` before `patch`) using O(blocks) byte estimates
+/// in a single sizing pass instead of up to 9 `serde_json::to_vec` passes.
+fn trim_oversized_turns(turns: &mut [otto_transcript::Turn]) -> usize {
+    let mut size: usize = turns
+        .iter()
+        .map(otto_transcript::Turn::estimated_json_bytes)
+        .sum();
+    for keep in [TRIM_TEXT, 1024, 256, 0] {
+        for patch in [false, true] {
+            if size <= EVENT_CAP {
+                return size;
+            }
+            size = size.saturating_sub(elide_turn_results(turns, patch, keep));
+        }
+    }
+    size
+}
+
+#[cfg(test)]
+fn json_size(turns: &[serde_json::Value]) -> usize {
+    serde_json::to_vec(turns)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+}
+
+#[cfg(test)]
 fn trim_oversized(turns: &mut [serde_json::Value]) -> usize {
     let mut size = json_size(turns);
     for keep in [TRIM_TEXT, 1024, 256, 0] {
@@ -530,7 +540,25 @@ fn trim_oversized(turns: &mut [serde_json::Value]) -> usize {
             if size <= EVENT_CAP {
                 return size;
             }
-            elide_results(turns, key, keep);
+            for turn in turns.iter_mut() {
+                let Some(blocks) = turn.get_mut("blocks").and_then(|b| b.as_array_mut()) else {
+                    continue;
+                };
+                for block in blocks {
+                    if block.get("kind").and_then(|k| k.as_str()) != Some("tool_call") {
+                        continue;
+                    }
+                    let Some(result) = block.get_mut("result").and_then(|r| r.as_object_mut())
+                    else {
+                        continue;
+                    };
+                    if let Some(serde_json::Value::String(s)) = result.get_mut(key) {
+                        if cut_str(s, keep) {
+                            result.insert("elided".into(), serde_json::Value::Bool(true));
+                        }
+                    }
+                }
+            }
             size = json_size(turns);
         }
     }
@@ -621,18 +649,10 @@ fn step(
     } else if refresh_subagents(live.provider, &live.path, st).is_err() {
         return rewindow(opts, live, st);
     }
-    let mut turns: Vec<serde_json::Value> = st
-        .folder
-        .turns_since(prev_count)
-        .iter()
-        .filter_map(|t| serde_json::to_value(t).ok())
-        .collect();
+    let mut raw_turns = st.folder.turns_since(prev_count);
     let cursor = st.folder.record_count().saturating_sub(1).to_string();
-    // Size the frame; over the cap, elide tool-result bodies first (the one
-    // part of a turn that routinely reaches 64 KB) and only when even that
-    // leaves it over DELTA_MAX send `turns: []` so the client re-fetches
-    // (served from this tail's memory by `live_page`).
-    let size = trim_oversized(&mut turns);
+    let size = trim_oversized_turns(&mut raw_turns);
+    let oversize = size > DELTA_MAX;
     let new_artifacts = st
         .folder
         .artifacts()
@@ -642,13 +662,21 @@ fn step(
         .collect::<Vec<_>>();
     // Records that touch no turn (sidecar lines): nothing to show, and an
     // empty delta would read as "did not fit" and re-fetch the page.
-    if turns.is_empty() && new_artifacts.is_empty() && !needs_refold {
+    if raw_turns.is_empty() && new_artifacts.is_empty() && !needs_refold {
         return None;
     }
+    let turns = if oversize {
+        Vec::new()
+    } else {
+        raw_turns
+            .iter()
+            .filter_map(|t| serde_json::to_value(t).ok())
+            .collect()
+    };
     Some(Step {
         turns,
         cursor,
-        oversize: size > DELTA_MAX,
+        oversize,
         new_artifacts,
     })
 }

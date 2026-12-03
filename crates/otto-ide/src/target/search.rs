@@ -3,9 +3,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use ignore::WalkState;
 use otto_core::{Error, Result};
 use regex::{Regex, RegexBuilder};
 
@@ -343,6 +345,27 @@ pub(super) fn collect_local_files_multi(
     Ok(out)
 }
 
+struct BatchFlusher<'a, T> {
+    local: Vec<T>,
+    shared: &'a Mutex<Vec<T>>,
+}
+
+impl<T> Drop for BatchFlusher<'_, T> {
+    fn drop(&mut self) {
+        if !self.local.is_empty() {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.append(&mut self.local);
+        }
+    }
+}
+
+fn search_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+}
+
 #[allow(clippy::disallowed_methods)]
 fn walk_one_root(
     scan_dir: &Path,
@@ -352,13 +375,19 @@ fn walk_one_root(
     seen: &mut HashSet<PathBuf>,
     out: &mut Vec<(PathBuf, String)>,
 ) {
+    let remaining = cap.saturating_sub(out.len());
+    if remaining == 0 {
+        return;
+    }
     let root_buf = owning_root.to_path_buf();
     // The walk follows no symlinks, so a file's canonical path is the canonical scan
     // dir joined with its relative path: one realpath per root, not one per file.
     let canon_scan = scan_dir
         .canonicalize()
         .unwrap_or_else(|_| scan_dir.to_path_buf());
-    let walker = ignore::WalkBuilder::new(scan_dir)
+    let mut builder = ignore::WalkBuilder::new(scan_dir);
+    builder
+        .threads(search_worker_threads())
         .hidden(false)
         .git_ignore(true)
         .filter_entry(move |entry| {
@@ -376,38 +405,66 @@ fn walk_one_root(
                 }
                 _ => true,
             }
-        })
-        .build();
+        });
 
-    for entry in walker.flatten() {
+    let collected: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    let count = AtomicUsize::new(0);
+    let collected_ref = &collected;
+    let count_ref = &count;
+    let canon_scan_ref = &canon_scan;
+
+    builder.build_parallel().run(|| {
+        let mut flusher = BatchFlusher {
+            local: Vec::with_capacity(64),
+            shared: collected_ref,
+        };
+        Box::new(move |entry_res| {
+            if count_ref.load(Ordering::Relaxed) >= remaining {
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry_res else {
+                return WalkState::Continue;
+            };
+            let Some(ft) = entry.file_type() else {
+                return WalkState::Continue;
+            };
+            if !ft.is_file() {
+                return WalkState::Continue;
+            }
+            let p = entry.path();
+            if restricted {
+                let Ok(canon) = p.canonicalize() else {
+                    return WalkState::Continue;
+                };
+                if !canon.starts_with(owning_root) || enforce_non_root_path(&canon).is_err() {
+                    return WalkState::Continue;
+                }
+                if count_ref.fetch_add(1, Ordering::Relaxed) >= remaining {
+                    return WalkState::Quit;
+                }
+                let path_str = canon.to_string_lossy().into_owned();
+                flusher.local.push((canon, path_str));
+            } else {
+                if count_ref.fetch_add(1, Ordering::Relaxed) >= remaining {
+                    return WalkState::Quit;
+                }
+                let canon = p
+                    .strip_prefix(scan_dir)
+                    .map_or_else(|_| p.to_path_buf(), |rel| canon_scan_ref.join(rel));
+                flusher
+                    .local
+                    .push((canon, p.to_string_lossy().into_owned()));
+            }
+            WalkState::Continue
+        })
+    });
+
+    for (canon, full) in collected.into_inner().unwrap_or_else(|e| e.into_inner()) {
         if out.len() >= cap {
             break;
         }
-        let Some(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_file() {
-            continue;
-        }
-        let p = entry.path();
-        if restricted {
-            let Ok(canon) = p.canonicalize() else {
-                continue;
-            };
-            if !canon.starts_with(owning_root) || enforce_non_root_path(&canon).is_err() {
-                continue;
-            }
-            if seen.insert(canon.clone()) {
-                let path_str = canon.to_string_lossy().into_owned();
-                out.push((canon, path_str));
-            }
-        } else {
-            let canon = p
-                .strip_prefix(scan_dir)
-                .map_or_else(|_| p.to_path_buf(), |rel| canon_scan.join(rel));
-            if seen.insert(canon.clone()) {
-                out.push((canon, p.to_string_lossy().into_owned()));
-            }
+        if seen.insert(canon.clone()) {
+            out.push((canon, full));
         }
     }
 }
@@ -657,6 +714,367 @@ pub(crate) fn score_symbol_match(query: &str, sym_name: &str, case_sensitive: bo
         .map(|fz| 300_000 + fz.clamp(-50_000, 50_000))
 }
 
+enum LiteralBytePrefilter {
+    None,
+    CaseSensitive(Vec<u8>),
+    AsciiCaseInsensitive(Vec<u8>),
+}
+
+impl LiteralBytePrefilter {
+    fn new(query: &str, use_regex: bool, case_sensitive: bool) -> Self {
+        if use_regex || query.is_empty() {
+            return Self::None;
+        }
+        if case_sensitive {
+            Self::CaseSensitive(query.as_bytes().to_vec())
+        } else if query.is_ascii() {
+            Self::AsciiCaseInsensitive(query.as_bytes().to_ascii_lowercase())
+        } else {
+            Self::None
+        }
+    }
+
+    fn matches_bytes(&self, haystack: &[u8]) -> bool {
+        match self {
+            Self::None => true,
+            Self::CaseSensitive(needle) => bytes_contains(haystack, needle),
+            Self::AsciiCaseInsensitive(needle_lower) => {
+                bytes_contains_ascii_ci(haystack, needle_lower)
+            }
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+#[inline]
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let last_start = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= last_start {
+        let Some(rel) = haystack[i..=last_start].iter().position(|&b| b == first) else {
+            return false;
+        };
+        let pos = i + rel;
+        if haystack[pos + 1..pos + needle.len()] == *rest {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+#[inline]
+fn bytes_contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let Some((&first_lo, rest_lo)) = needle_lower.split_first() else {
+        return true;
+    };
+    if needle_lower.len() > haystack.len() {
+        return false;
+    }
+    let first_hi = first_lo.to_ascii_uppercase();
+    let last_start = haystack.len() - needle_lower.len();
+    let mut i = 0;
+    while i <= last_start {
+        let found = if first_lo == first_hi {
+            haystack[i..=last_start].iter().position(|&b| b == first_lo)
+        } else {
+            haystack[i..=last_start]
+                .iter()
+                .position(|&b| b == first_lo || b == first_hi)
+        };
+        let Some(rel) = found else {
+            return false;
+        };
+        let pos = i + rel;
+        if haystack[pos + 1..pos + needle_lower.len()].eq_ignore_ascii_case(rest_lo) {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+/// Skip non-code files when scanning for code symbols (`Symbols` / `All` mode).
+fn is_non_code_symbol_file(path: &str) -> bool {
+    let lower = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    lower.ends_with(".json")
+        || lower.ends_with(".lock")
+        || lower.ends_with(".svg")
+        || lower.ends_with(".md")
+        || lower.ends_with(".csv")
+        || lower.ends_with(".map")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".min.js")
+}
+
+/// Fast leading-keyword byte check so 90%+ of lines never hit the symbol regexes.
+#[inline]
+fn line_could_declare_symbol(line: &str, is_shell: bool) -> bool {
+    let trimmed = line.trim_start();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if is_shell && bytes.contains(&b'(') {
+        return true;
+    }
+    fn has_kw(bytes: &[u8], kw: &[u8]) -> bool {
+        bytes.len() > kw.len()
+            && bytes[..kw.len()] == *kw
+            && matches!(bytes[kw.len()], b' ' | b'\t' | b'(')
+    }
+    match bytes[0] {
+        b'f' => {
+            has_kw(bytes, b"fn")
+                || has_kw(bytes, b"func")
+                || has_kw(bytes, b"function")
+                || has_kw(bytes, b"final")
+        }
+        b'p' => {
+            has_kw(bytes, b"pub")
+                || has_kw(bytes, b"public")
+                || has_kw(bytes, b"private")
+                || has_kw(bytes, b"protected")
+        }
+        b'c' => has_kw(bytes, b"class") || has_kw(bytes, b"const"),
+        b's' => has_kw(bytes, b"struct") || has_kw(bytes, b"static"),
+        b'e' => has_kw(bytes, b"enum") || has_kw(bytes, b"export"),
+        b't' => has_kw(bytes, b"trait") || has_kw(bytes, b"type"),
+        b'd' => has_kw(bytes, b"def") || has_kw(bytes, b"default"),
+        b'a' => has_kw(bytes, b"async") || has_kw(bytes, b"abstract"),
+        b'i' => has_kw(bytes, b"interface"),
+        b'r' => has_kw(bytes, b"record"),
+        _ => false,
+    }
+}
+
+/// Streaming parallel walk + read + prefilter + match for pure `Text` mode, stopping
+/// walker threads atomically as soon as `limit` text matches are reached.
+#[allow(clippy::disallowed_methods, clippy::too_many_arguments)]
+fn search_local_text_parallel(
+    root: &Path,
+    additional_roots: &[PathBuf],
+    restricted: bool,
+    req: &IdeSearchReq,
+    matcher: &Regex,
+    prefilter: &LiteralBytePrefilter,
+    compiled_glob: &CompiledFileGlob,
+    limit: usize,
+) -> Result<IdeSearchResp> {
+    if limit == 0 {
+        return Ok(IdeSearchResp {
+            items: Vec::new(),
+            truncated: false,
+        });
+    }
+
+    // Build `(scan_dir, owning_root)` list honoring optional `scope_path`.
+    let scan_targets: Vec<(PathBuf, PathBuf)> = if let Some(sp) = req
+        .scope_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (canon_scope, matched_root) =
+            resolve_local_existing_in_roots(root, additional_roots, !restricted, sp)?;
+        if canon_scope.is_file() {
+            let mut items = Vec::new();
+            let mut truncated = false;
+            let full_path = canon_scope.to_string_lossy().into_owned();
+            let rel = display_rel_path(&canon_scope, root, additional_roots);
+            if compiled_glob.matches(&rel) {
+                if let Ok(meta) = std::fs::metadata(&canon_scope) {
+                    if meta.len() <= MAX_SEARCH_FILE_BYTES {
+                        if let Ok(bytes) = std::fs::read(&canon_scope) {
+                            if !bytes[..bytes.len().min(4096)].contains(&0)
+                                && prefilter.matches_bytes(&bytes)
+                            {
+                                if let Ok(text) = std::str::from_utf8(&bytes) {
+                                    if req.regex || prefilter.is_active() || matcher.is_match(text)
+                                    {
+                                        scan_text_in_file(
+                                            &full_path,
+                                            text,
+                                            matcher,
+                                            limit,
+                                            &mut items,
+                                            &mut truncated,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(IdeSearchResp { items, truncated });
+        }
+        vec![(canon_scope, matched_root)]
+    } else {
+        std::iter::once(root.to_path_buf())
+            .chain(additional_roots.iter().cloned())
+            .map(|r| (r.clone(), r))
+            .collect()
+    };
+
+    let shared_items: Mutex<Vec<IdeSearchItem>> = Mutex::new(Vec::new());
+    let seen_paths: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::new());
+    let hit_count = AtomicUsize::new(0);
+    let truncated_flag = AtomicBool::new(false);
+    let files_seen = AtomicUsize::new(0);
+    let multi_root = scan_targets.len() > 1;
+    let threads = search_worker_threads();
+
+    for (scan_dir, owning_root) in scan_targets {
+        if truncated_flag.load(Ordering::Relaxed) || hit_count.load(Ordering::Relaxed) >= limit {
+            break;
+        }
+        let root_buf = owning_root.clone();
+        let canon_scan = scan_dir.canonicalize().unwrap_or_else(|_| scan_dir.clone());
+        let mut builder = ignore::WalkBuilder::new(&scan_dir);
+        builder
+            .threads(threads)
+            .hidden(false)
+            .git_ignore(true)
+            .filter_entry(move |entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                    return true;
+                }
+                let name = entry.file_name().to_string_lossy();
+                match name.as_ref() {
+                    ".git" | "node_modules" | ".svelte-kit" | "__pycache__" | ".venv" => false,
+                    "target" | "build" | "dist" => {
+                        !is_generated_build_dir(entry.path(), name.as_ref(), &root_buf)
+                    }
+                    _ => true,
+                }
+            });
+
+        let shared_items_ref = &shared_items;
+        let seen_paths_ref = &seen_paths;
+        let hit_count_ref = &hit_count;
+        let truncated_ref = &truncated_flag;
+        let files_seen_ref = &files_seen;
+        let scan_dir_ref = &scan_dir;
+        let owning_root_ref = &owning_root;
+        let canon_scan_ref = &canon_scan;
+
+        builder.build_parallel().run(|| {
+            Box::new(move |entry_res| {
+                if truncated_ref.load(Ordering::Relaxed)
+                    || hit_count_ref.load(Ordering::Relaxed) >= limit
+                {
+                    return WalkState::Quit;
+                }
+                let Ok(entry) = entry_res else {
+                    return WalkState::Continue;
+                };
+                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                    return WalkState::Continue;
+                }
+                if files_seen_ref.fetch_add(1, Ordering::Relaxed) >= 15_000 {
+                    return WalkState::Quit;
+                }
+                let p = entry.path();
+                let (canon, full_path) = if restricted {
+                    let Ok(canon) = p.canonicalize() else {
+                        return WalkState::Continue;
+                    };
+                    if !canon.starts_with(owning_root_ref) || enforce_non_root_path(&canon).is_err()
+                    {
+                        return WalkState::Continue;
+                    }
+                    let full = canon.to_string_lossy().into_owned();
+                    (canon, full)
+                } else {
+                    let canon = p
+                        .strip_prefix(scan_dir_ref)
+                        .map_or_else(|_| p.to_path_buf(), |rel| canon_scan_ref.join(rel));
+                    (canon, p.to_string_lossy().into_owned())
+                };
+                let rel = display_rel_path(Path::new(&full_path), root, additional_roots);
+                if !compiled_glob.matches(&rel) {
+                    return WalkState::Continue;
+                }
+                if multi_root
+                    && !seen_paths_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(canon)
+                {
+                    return WalkState::Continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    return WalkState::Continue;
+                };
+                if meta.len() > MAX_SEARCH_FILE_BYTES {
+                    return WalkState::Continue;
+                }
+                let Ok(bytes) = std::fs::read(p) else {
+                    return WalkState::Continue;
+                };
+                if bytes[..bytes.len().min(4096)].contains(&0) {
+                    return WalkState::Continue;
+                }
+                if !prefilter.matches_bytes(&bytes) {
+                    return WalkState::Continue;
+                }
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    return WalkState::Continue;
+                };
+                if !req.regex && !prefilter.is_active() && !matcher.is_match(text) {
+                    return WalkState::Continue;
+                }
+                let mut local_hits = Vec::new();
+                let mut local_trunc = false;
+                scan_text_in_file(
+                    &full_path,
+                    text,
+                    matcher,
+                    limit,
+                    &mut local_hits,
+                    &mut local_trunc,
+                );
+                if local_hits.is_empty() && !local_trunc {
+                    return WalkState::Continue;
+                }
+                let mut guard = shared_items_ref.lock().unwrap_or_else(|e| e.into_inner());
+                let space = limit.saturating_sub(guard.len());
+                if local_hits.len() > space || local_trunc {
+                    truncated_ref.store(true, Ordering::Relaxed);
+                }
+                let take = local_hits.len().min(space);
+                guard.extend(local_hits.into_iter().take(take));
+                let new_len = guard.len();
+                hit_count_ref.store(new_len, Ordering::Relaxed);
+                if new_len >= limit && truncated_ref.load(Ordering::Relaxed) {
+                    return WalkState::Quit;
+                }
+                WalkState::Continue
+            })
+        });
+    }
+
+    let mut items = shared_items.into_inner().unwrap_or_else(|e| e.into_inner());
+    items.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+    Ok(IdeSearchResp {
+        items,
+        truncated: truncated_flag.load(Ordering::Relaxed),
+    })
+}
+
 #[allow(clippy::disallowed_methods)] // runs inside spawn_blocking
 pub(super) fn search_local_sync(
     root: &Path,
@@ -665,6 +1083,25 @@ pub(super) fn search_local_sync(
     req: &IdeSearchReq,
     limit: usize,
 ) -> Result<IdeSearchResp> {
+    let matcher = build_matcher(&req.query, req.regex, req.case_sensitive, req.whole_word)?;
+    let prefilter = LiteralBytePrefilter::new(&req.query, req.regex, req.case_sensitive);
+    let compiled_glob = CompiledFileGlob::compile(req.file_glob.as_deref());
+
+    // Fast path for pure Text mode: stream WalkBuilder::build_parallel() + metadata +
+    // raw-byte prefilter + match in parallel with atomic early-stop at `limit`.
+    if matches!(req.mode, IdeSearchMode::Text) {
+        return search_local_text_parallel(
+            root,
+            additional_roots,
+            restricted,
+            req,
+            &matcher,
+            &prefilter,
+            &compiled_glob,
+            limit,
+        );
+    }
+
     let files = collect_local_files_multi(
         root,
         additional_roots,
@@ -672,8 +1109,6 @@ pub(super) fn search_local_sync(
         req.scope_path.as_deref(),
         15_000,
     )?;
-    let matcher = build_matcher(&req.query, req.regex, req.case_sensitive, req.whole_word)?;
-    let compiled_glob = CompiledFileGlob::compile(req.file_glob.as_deref());
     let use_fuzzy = !req.regex && !req.whole_word;
     let want_files = matches!(req.mode, IdeSearchMode::Files | IdeSearchMode::All);
     let want_symbols = matches!(req.mode, IdeSearchMode::Symbols | IdeSearchMode::All);
@@ -743,7 +1178,7 @@ pub(super) fn search_local_sync(
         file_items = scored_files.into_iter().map(|(_, _, item)| item).collect();
     }
 
-    // Pass 2: scan file bodies with independent per-kind quotas for symbols and text.
+    // Pass 2: scan file bodies in parallel with independent per-kind quotas for symbols and text.
     let mut symbol_candidates: Vec<(i32, IdeSearchItem)> = Vec::new();
     let mut symbols_truncated = false;
     let symbol_collect_cap = if use_fuzzy {
@@ -755,63 +1190,118 @@ pub(super) fn search_local_sync(
     let mut text_items: Vec<IdeSearchItem> = Vec::new();
     let mut text_truncated = false;
 
-    if (want_symbols && symbols_quota > 0) || (want_text && text_quota > 0) {
-        for (full_path, _) in &eligible {
-            let need_symbols = want_symbols && symbols_quota > 0 && !symbols_truncated;
-            let need_text = want_text && text_quota > 0 && !text_truncated;
-            if !need_symbols && !need_text {
-                break;
-            }
-            let p = Path::new(*full_path);
-            let Ok(meta) = std::fs::metadata(p) else {
-                continue;
-            };
-            if meta.len() > MAX_SEARCH_FILE_BYTES {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(p) else {
-                continue;
-            };
-            if bytes[..bytes.len().min(4096)].contains(&0) {
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                continue;
-            };
+    if ((want_symbols && symbols_quota > 0) || (want_text && text_quota > 0))
+        && !eligible.is_empty()
+    {
+        let next_idx = AtomicUsize::new(0);
+        let sym_trunc_flag = AtomicBool::new(false);
+        let text_trunc_flag = AtomicBool::new(false);
+        let shared_syms: Mutex<Vec<(i32, IdeSearchItem)>> = Mutex::new(Vec::new());
+        let shared_text: Mutex<Vec<IdeSearchItem>> = Mutex::new(Vec::new());
+        let workers = search_worker_threads().min(eligible.len());
 
-            // Whole-file literal prefilter: safe for text (plain query) and for
-            // non-fuzzy symbol queries. Fuzzy symbol queries (e.g. `ordeng` ->
-            // `OrderEngine`) don't appear literally in the file body, so only
-            // skip the text pass on a prefilter miss.
-            let literal_hit = req.regex || matcher.is_match(text);
-            if !literal_hit && (!need_symbols || !use_fuzzy) {
-                continue;
-            }
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let need_symbols = want_symbols
+                        && symbols_quota > 0
+                        && !sym_trunc_flag.load(Ordering::Relaxed);
+                    let need_text =
+                        want_text && text_quota > 0 && !text_trunc_flag.load(Ordering::Relaxed);
+                    if !need_symbols && !need_text {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= eligible.len() {
+                        break;
+                    }
+                    let full_path = eligible[idx].0;
+                    let skip_sym_ext = is_non_code_symbol_file(full_path);
+                    let do_symbols = need_symbols && !skip_sym_ext;
+                    if !do_symbols && !need_text {
+                        continue;
+                    }
+                    let p = Path::new(full_path);
+                    let Ok(meta) = std::fs::metadata(p) else {
+                        continue;
+                    };
+                    if meta.len() > MAX_SEARCH_FILE_BYTES {
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(p) else {
+                        continue;
+                    };
+                    if bytes[..bytes.len().min(4096)].contains(&0) {
+                        continue;
+                    }
+                    let byte_hit = prefilter.matches_bytes(&bytes);
+                    if !byte_hit && (!do_symbols || !use_fuzzy) {
+                        continue;
+                    }
+                    let Ok(text) = std::str::from_utf8(&bytes) else {
+                        continue;
+                    };
+                    let literal_hit = if prefilter.is_active() {
+                        byte_hit && (!req.whole_word || matcher.is_match(text))
+                    } else {
+                        req.regex || matcher.is_match(text)
+                    };
+                    if !literal_hit && (!do_symbols || !use_fuzzy) {
+                        continue;
+                    }
 
-            if need_symbols {
-                scan_symbols_in_file(
-                    full_path,
-                    text,
-                    &req.query,
-                    req.case_sensitive,
-                    use_fuzzy,
-                    &matcher,
-                    symbol_collect_cap,
-                    &mut symbol_candidates,
-                    &mut symbols_truncated,
-                );
+                    if do_symbols {
+                        let mut file_syms = Vec::new();
+                        let mut file_trunc = false;
+                        scan_symbols_in_file(
+                            full_path,
+                            text,
+                            &req.query,
+                            req.case_sensitive,
+                            use_fuzzy,
+                            &matcher,
+                            symbol_collect_cap,
+                            &mut file_syms,
+                            &mut file_trunc,
+                        );
+                        if !file_syms.is_empty() || file_trunc {
+                            let mut g = shared_syms.lock().unwrap_or_else(|e| e.into_inner());
+                            let space = symbol_collect_cap.saturating_sub(g.len());
+                            if file_syms.len() > space || file_trunc {
+                                sym_trunc_flag.store(true, Ordering::Relaxed);
+                            }
+                            g.extend(file_syms.into_iter().take(space));
+                        }
+                    }
+                    if need_text && literal_hit {
+                        let mut file_text = Vec::new();
+                        let mut file_trunc = false;
+                        scan_text_in_file(
+                            full_path,
+                            text,
+                            &matcher,
+                            text_quota,
+                            &mut file_text,
+                            &mut file_trunc,
+                        );
+                        if !file_text.is_empty() || file_trunc {
+                            let mut g = shared_text.lock().unwrap_or_else(|e| e.into_inner());
+                            let space = text_quota.saturating_sub(g.len());
+                            if file_text.len() > space || file_trunc {
+                                text_trunc_flag.store(true, Ordering::Relaxed);
+                            }
+                            g.extend(file_text.into_iter().take(space));
+                        }
+                    }
+                });
             }
-            if need_text && literal_hit {
-                scan_text_in_file(
-                    full_path,
-                    text,
-                    &matcher,
-                    text_quota,
-                    &mut text_items,
-                    &mut text_truncated,
-                );
-            }
-        }
+        });
+
+        symbol_candidates = shared_syms.into_inner().unwrap_or_else(|e| e.into_inner());
+        symbols_truncated = sym_trunc_flag.load(Ordering::Relaxed);
+        text_items = shared_text.into_inner().unwrap_or_else(|e| e.into_inner());
+        text_truncated = text_trunc_flag.load(Ordering::Relaxed);
+        text_items.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
     }
 
     if use_fuzzy && !symbol_candidates.is_empty() {
@@ -870,6 +1360,9 @@ fn scan_symbols_in_file(
     });
 
     for (idx, line) in text.lines().enumerate() {
+        if !line_could_declare_symbol(line, is_shell) {
+            continue;
+        }
         let found: Option<(&str, &str)> = if let Some(cap) = sym_re.captures(line) {
             Some((
                 cap.name("kw").map_or("symbol", |m| m.as_str()),

@@ -4,7 +4,7 @@
   import { toastError } from '../../lib/toastError';
   // One pane: a compact, width-adaptive session header (status + title first;
   // everything secondary in the details chip or the ⋯ menu) + the terminal.
-  import Terminal from '../../lib/components/Terminal.svelte';
+  import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
   import { PRIMARY_SCROLLBACK } from '../../lib/components/termFlow';
   import { events } from '../../lib/events.svelte';
   import { sessionState } from '../../lib/status';
@@ -218,7 +218,7 @@
   // autoFocus> (the xterm textarea doesn't exist yet on the first run of this
   // effect). Phones keep tap-to-focus (soft-keyboard gesture rule).
   const kbFocused = $derived(focused || ws.activeSessionId === sessionId);
-  let termRef = $state<Terminal | null>(null);
+  let termRef = $state<LazyTerminal | null>(null);
   $effect(() => {
     // Breakpoint changes should not steal focus from a draft in another pane.
     if (kbFocused && !readOnly && !untrack(() => viewport.isPhone)) termRef?.focus();
@@ -768,7 +768,7 @@
       </div>
     {:else}
     <div class="pane-term">
-      <Terminal bind:this={termRef} {sessionId} {readOnly} {resumable} restartable={isAgent} onrestart={restart} restartNonce={ws.restartNonces[sessionId] ?? 0} onstatus={onTermStatus} showToolbar={false} autoFocus={kbFocused} {findRank} preferDom={isAgent} claimOnAttach={!readOnly} keepAlive={true} {scrollback} {resumeOnOpen} />
+      <LazyTerminal bind:this={termRef} {sessionId} {readOnly} {resumable} restartable={isAgent} onrestart={restart} restartNonce={ws.restartNonces[sessionId] ?? 0} onstatus={onTermStatus} showToolbar={false} autoFocus={kbFocused} {findRank} preferDom={isAgent} claimOnAttach={!readOnly} keepAlive={true} {scrollback} {resumeOnOpen} />
     </div>
     {/if}
   </div>

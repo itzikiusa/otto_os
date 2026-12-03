@@ -137,20 +137,34 @@ impl AgentRuntime {
         let mut failed = Vec::new();
         let persist_enabled = self.inner.host.session_persistence_enabled().await;
         if let Some(holders_dir) = self.inner.config.holders_dir.clone() {
-            for sock in list_holder_sockets(&holders_dir) {
-                if !persist_enabled {
-                    best_effort_shutdown_socket(&sock).await;
-                    let _ = tokio::fs::remove_file(&sock).await;
-                    continue;
-                }
-                if let Some((sid, is_alive)) = self.adopt_holder_socket(&sock, &mut failed).await {
-                    if is_alive {
-                        live_ids.insert(sid.clone());
+            use futures_util::stream::{self, StreamExt};
+            let sockets = list_holder_sockets(&holders_dir);
+            if !persist_enabled {
+                stream::iter(sockets)
+                    .for_each_concurrent(8, |sock| async move {
+                        best_effort_shutdown_socket(&sock).await;
+                        let _ = tokio::fs::remove_file(&sock).await;
+                    })
+                    .await;
+            } else {
+                let results: Vec<_> = stream::iter(sockets)
+                    .map(|sock| async move { self.adopt_holder_socket(&sock).await })
+                    .buffer_unordered(8)
+                    .collect()
+                    .await;
+                for (adopted_entry, failure) in results {
+                    if let Some((sid, is_alive)) = adopted_entry {
+                        if is_alive {
+                            live_ids.insert(sid.clone());
+                        }
+                        // Exclude both alive and cleanly-drained-exit holders from
+                        // `recover_excluding` so a turn that finished during the
+                        // restart window keeps its `Completed` status.
+                        handled_ids.insert(sid);
                     }
-                    // Exclude both alive and cleanly-drained-exit holders from
-                    // `recover_excluding` so a turn that finished during the
-                    // restart window keeps its `Completed` status.
-                    handled_ids.insert(sid);
+                    if let Some(f) = failure {
+                        failed.push(f);
+                    }
                 }
             }
         }
@@ -192,13 +206,11 @@ impl AgentRuntime {
         out
     }
 
-    /// `failed` collects threads whose saved driver state did not load (a
-    /// notice tells each one after recovery).
+    /// Returns `(adopted_session, restore_failure)` for one holder socket.
     async fn adopt_holder_socket(
         &self,
         socket_path: &Path,
-        failed: &mut Vec<(Id, String)>,
-    ) -> Option<(Id, bool)> {
+    ) -> (Option<(Id, bool)>, Option<(Id, String)>) {
         let adopted = match adopt_socket(socket_path).await {
             Ok(a) => a,
             Err(e) => {
@@ -213,7 +225,7 @@ impl AgentRuntime {
                     best_effort_shutdown_socket(socket_path).await;
                 }
                 let _ = tokio::fs::remove_file(socket_path).await;
-                return None;
+                return (None, None);
             }
         };
         let sid = adopted.checkpoint.session_id.clone();
@@ -223,32 +235,37 @@ impl AgentRuntime {
         if adopted.checkpoint.fresh_starting {
             adopted.client.shutdown(Duration::from_millis(500)).await;
             let _ = tokio::fs::remove_file(socket_path).await;
-            return None;
+            return (None, None);
         }
         let rec = match self.inner.repo.get(&sid).await {
             Ok(r) if !r.closed => r,
             _ => {
                 adopted.client.shutdown(Duration::from_millis(500)).await;
                 let _ = tokio::fs::remove_file(socket_path).await;
-                return None;
+                return (None, None);
             }
         };
         let Some(mut driver) = self.inner.drivers.create(rec.session.provider) else {
             adopted.client.shutdown(Duration::from_millis(500)).await;
             let _ = tokio::fs::remove_file(socket_path).await;
-            return None;
+            return (None, None);
         };
-        if let Err(e) = driver.restore_state(&adopted.checkpoint.driver_state) {
+        let driver_state_val: serde_json::Value =
+            serde_json::from_str(adopted.checkpoint.driver_state.get())
+                .unwrap_or(serde_json::Value::Null);
+        if let Err(e) = driver.restore_state(&driver_state_val) {
             tracing::warn!(session = %sid, "runtime holder driver restore failed: {e}");
-            failed.push((sid.clone(), format!("its saved state did not load: {e}")));
             adopted.client.shutdown(Duration::from_millis(500)).await;
             let _ = tokio::fs::remove_file(socket_path).await;
-            return None;
+            return (
+                None,
+                Some((sid, format!("its saved state did not load: {e}"))),
+            );
         }
         let Ok(live) = self.live(&sid).await else {
             adopted.client.shutdown(Duration::from_millis(500)).await;
             let _ = tokio::fs::remove_file(socket_path).await;
-            return None;
+            return (None, None);
         };
 
         let child_pid = adopted.child_pid;
@@ -428,6 +445,6 @@ impl AgentRuntime {
         if kick {
             self.kick_queue(&sid);
         }
-        Some((sid, still_alive))
+        (Some((sid, still_alive)), None)
     }
 }

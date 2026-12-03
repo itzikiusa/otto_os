@@ -13,6 +13,7 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toastError } from '../../lib/toastError';
+  import { toasts } from '../../lib/toast.svelte';
   import { router } from '../../lib/router.svelte';
   import { openFile } from '../../lib/stores/openfile.svelte';
   import { pageChrome } from '../../lib/stores/pageChrome.svelte';
@@ -60,6 +61,7 @@
   // Until the inspector's chunk decides (DetailPane: inline or a sheet), the
   // old guess picks which open flag its toggle drives.
   onMount(() => untrack(() => threads.setInspectorCompact(compact)));
+  onMount(() => toasts.setPageLift(150));
 
   // Typing with the on-screen keyboard up: what folds away (threadsTyping.ts).
   // `focusIn` is where the caret is — the composer, the attention dock above

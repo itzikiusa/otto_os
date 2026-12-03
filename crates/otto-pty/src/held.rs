@@ -29,6 +29,7 @@ use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::{Bytes, BytesMut};
 use tokio::sync::watch;
 
 use crate::holder::{
@@ -105,6 +106,10 @@ impl HeldConn {
     }
 
     fn send(&self, kind: u8, payload: &[u8]) -> io::Result<()> {
+        self.send_parts(kind, &[payload])
+    }
+
+    fn send_parts(&self, kind: u8, parts: &[&[u8]]) -> io::Result<()> {
         let mut guard = lock_unpoisoned(&self.write);
         let Some(stream) = guard.as_mut() else {
             return Err(io::Error::new(
@@ -112,7 +117,7 @@ impl HeldConn {
                 "pty holder connection is being re-established",
             ));
         };
-        let res = stream.write_all(&frame::encode(kind, payload));
+        let res = frame::write_parts_sync(stream, kind, parts);
         if res.is_err() {
             // A write that failed part-way (the 5 s write timeout on a frame
             // of up to 1 MiB) leaves the stream MISFRAMED: the holder could
@@ -295,10 +300,8 @@ impl HeldConn {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = sync_channel::<Ack>(1);
         *lock_unpoisoned(&self.pending) = Some((seq, tx));
-        let mut payload = Vec::with_capacity(8 + data.len());
-        payload.extend_from_slice(&seq.to_be_bytes());
-        payload.extend_from_slice(data);
-        if let Err(e) = self.send(frame::INPUT, &payload) {
+        let seq_bytes = seq.to_be_bytes();
+        if let Err(e) = self.send_parts(frame::INPUT, &[&seq_bytes, data]) {
             // Never (fully) on the wire: the stream was gone or is hung up
             // after a partial write, so the holder cannot ack it — NOT
             // delivered, safe to send again.
@@ -359,7 +362,7 @@ impl Write for HeldWriter {
 /// SNAPSHOT. Returns the stream (no read timeout) and what the holder said.
 /// A completed handshake: the stream, the holder's self-description and its
 /// `(cols, rows, bytes)` snapshot.
-type Handshake = (UnixStream, HolderInfo, (u16, u16, Vec<u8>));
+type Handshake = (UnixStream, HolderInfo, (u16, u16, Bytes));
 
 fn handshake(path: &Path) -> Result<Handshake, AdoptError> {
     let mut stream = match UnixStream::connect(path) {
@@ -390,8 +393,7 @@ fn handshake(path: &Path) -> Result<Handshake, AdoptError> {
         .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
         .map_err(|e| failed("timeout", e))?;
     let hello = serde_json::to_vec(&Hello::ours()).unwrap_or_default();
-    stream
-        .write_all(&frame::encode(frame::HELLO, &hello))
+    frame::write_parts_sync(&mut stream, frame::HELLO, &[&hello])
         .map_err(|e| failed("hello", e))?;
     let (kind, payload) = frame::read_sync(&mut stream).map_err(|e| failed("hello ack", e))?;
     if kind != frame::HELLO_ACK {
@@ -408,10 +410,10 @@ fn handshake(path: &Path) -> Result<Handshake, AdoptError> {
     let snapshot = loop {
         let (kind, payload) = frame::read_sync(&mut stream).map_err(|e| failed("snapshot", e))?;
         if kind == frame::SNAPSHOT {
-            let Some((cols, rows, data)) = frame::parse_grid(&payload) else {
+            let Some((cols, rows, _)) = frame::parse_grid(&payload) else {
                 return Err(AdoptError::Failed("pty holder: malformed snapshot".into()));
             };
-            break (cols, rows, data.to_vec());
+            break (cols, rows, Bytes::from(payload).slice(4..));
         }
     };
     stream
@@ -431,7 +433,7 @@ pub(crate) fn adopt(path: &Path) -> Result<PtyHandle, AdoptError> {
     // (the LIVE bounds — a holder may be up to 300 rows tall).
     let (cols, rows) = crate::clamp_live_grid(cols, rows);
     let mut mirror = Mirror::new(cols, rows, RingBuffer::default());
-    mirror.reset_to(cols, rows, &snapshot, true);
+    mirror.reset_to(cols, rows, snapshot, true);
     // Carry the holder's last-output clock over: the snapshot replay is not
     // new output, and a daemon restart must not make every re-adopted session
     // look freshly active to the idle sweep (review A14).
@@ -540,12 +542,13 @@ pub(crate) fn wait_holder_gone(path: &Path, within: Duration) -> io::Result<()> 
 }
 
 fn reader_loop(mut stream: UnixStream, conn: Arc<HeldConn>, mirror: Mirror) {
+    let mut slab = BytesMut::new();
     loop {
-        match frame::read_sync(&mut stream) {
-            Ok((frame::OUTPUT, data)) => mirror.feed_bytes(data.into()),
+        match frame::read_sync_into(&mut stream, &mut slab) {
+            Ok((frame::OUTPUT, data)) => mirror.feed_bytes(data),
             Ok((frame::SNAPSHOT, payload)) => {
-                if let Some((cols, rows, data)) = frame::parse_grid(&payload) {
-                    mirror.reset_to(cols, rows, data, false);
+                if let Some((cols, rows, _)) = frame::parse_grid(&payload) {
+                    mirror.reset_to(cols, rows, payload.slice(4..), false);
                 }
             }
             Ok((frame::INPUT_ACK, payload)) => {
@@ -679,7 +682,7 @@ fn reconnect(conn: &HeldConn, mirror: &Mirror) -> Reconnect {
                 let Ok(write) = stream.try_clone() else {
                     continue;
                 };
-                mirror.reset_to(cols, rows, &snapshot, false);
+                mirror.reset_to(cols, rows, snapshot, false);
                 *lock_unpoisoned(&conn.write) = Some(write);
                 conn.resend_requests();
                 // An exited child's EXITED frame follows on this connection.

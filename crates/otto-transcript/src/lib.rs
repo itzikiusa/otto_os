@@ -81,18 +81,23 @@ impl<'a> Folder<'a> {
         }
     }
 
-    /// [`seed`](Self::seed) from raw file bytes. Claude and Agy stream them one
-    /// record at a time (no whole-file `Vec<Value>`); Codex needs the
-    /// per-file prescan first, so it parses them all.
+    /// [`seed`](Self::seed) from raw file bytes. Every provider streams one
+    /// record at a time without materializing a whole-file `Vec<Value>` (Codex
+    /// runs a single SIMD byte prescan for its era flags first).
     pub fn seed_bytes(&mut self, bytes: &[u8]) {
         match self {
             Folder::Claude(c) => {
-                for_each_record(bytes, |v| c.push(&v));
+                records::for_each_line_bytes(bytes, |l| c.push_raw_line(l));
             }
             Folder::Agy(a) => {
-                for_each_record(bytes, |v| a.push(&v));
+                records::for_each_line_bytes(bytes, |l| a.push_raw_line(l));
             }
-            Folder::Codex(_) => self.seed(&parse_records(bytes)),
+            Folder::Codex(c) => {
+                c.prescan_bytes(bytes);
+                records::for_each_line_bytes(bytes, |l| {
+                    c.push_raw_line(l);
+                });
+            }
         }
     }
 
@@ -119,6 +124,20 @@ impl<'a> Folder<'a> {
                 false
             }
             Folder::Codex(c) => c.push(v),
+        }
+    }
+
+    pub(crate) fn push_raw_line(&mut self, line: &[u8]) -> bool {
+        match self {
+            Folder::Claude(c) => {
+                c.push_raw_line(line);
+                false
+            }
+            Folder::Agy(a) => {
+                a.push_raw_line(line);
+                false
+            }
+            Folder::Codex(c) => c.push_raw_line(line),
         }
     }
 
@@ -240,23 +259,12 @@ impl<'a> Folder<'a> {
     }
 }
 
-/// Fold a transcript from its raw bytes — `fold` over
-/// [`parse_records`], but Claude and Agy files are streamed (see
-/// [`Folder::seed_bytes`]).
+/// Fold a transcript from its raw bytes, streaming every provider one record at
+/// a time without allocating a whole-file `Vec<Value>`.
 pub fn fold_bytes(provider: Provider, bytes: &[u8], opts: FoldOpts<'_>) -> Folded {
-    match provider {
-        Provider::Claude => {
-            let mut c = claude::ClaudeFolder::new(opts);
-            for_each_record(bytes, |v| c.push(&v));
-            c.into_folded()
-        }
-        Provider::Agy => {
-            let mut a = agy_fold::AgyFolder::new(opts);
-            for_each_record(bytes, |v| a.push(&v));
-            a.into_folded()
-        }
-        Provider::Codex => fold(provider, &parse_records(bytes), opts),
-    }
+    let mut folder = Folder::new(provider, opts);
+    folder.seed_bytes(bytes);
+    folder.into_folded()
 }
 
 /// Read + fold a transcript file in one go.
@@ -304,12 +312,10 @@ pub fn fold_file_limited(
         return Err(exceeded());
     }
     let mut folder = Folder::new(provider, opts);
-    let passes = if provider == Provider::Codex { 2 } else { 1 };
-    for pass in 0..passes {
+    let mut line = Vec::new();
+    if let Folder::Codex(c) = &mut folder {
         file.seek(SeekFrom::Start(0))?;
         let mut reader = BufReader::new((&mut file).take(len));
-        let mut line = Vec::new();
-        let mut charge = 0usize;
         loop {
             line.clear();
             let size = (&mut reader)
@@ -321,25 +327,43 @@ pub fn fold_file_limited(
             if size == 0 || !line.ends_with(b"\n") {
                 break;
             }
-            let text = String::from_utf8_lossy(&line);
-            if text.trim().is_empty() {
+            let trimmed = records::trim_ascii_whitespace(&line);
+            if trimmed.is_empty() {
                 continue;
             }
-            charge = charge
-                .saturating_add(size.saturating_mul(4))
-                .saturating_add(2048);
-            if charge > limits.charge_bytes {
-                return Err(exceeded());
-            }
-            let record = records::parse_line(&text);
-            if pass == 0 && passes == 2 {
-                if let Folder::Codex(c) = &mut folder {
-                    c.prescan(&record);
-                }
-            } else {
-                folder.push(&record);
+            if c.prescan_line_bytes(trimmed) {
+                break;
             }
         }
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::new((&mut file).take(len));
+    let mut charge = 0usize;
+    loop {
+        line.clear();
+        let size = (&mut reader)
+            .take(limits.record_bytes.saturating_add(1) as u64)
+            .read_until(b'\n', &mut line)?;
+        if size > limits.record_bytes {
+            return Err(exceeded());
+        }
+        if size == 0 || !line.ends_with(b"\n") {
+            break;
+        }
+        let trimmed = records::trim_ascii_whitespace(&line);
+        if trimmed.is_empty()
+            || (!trimmed[0].is_ascii()
+                && std::str::from_utf8(trimmed).is_ok_and(|s| s.trim().is_empty()))
+        {
+            continue;
+        }
+        charge = charge
+            .saturating_add(size.saturating_mul(4))
+            .saturating_add(2048);
+        if charge > limits.charge_bytes {
+            return Err(exceeded());
+        }
+        folder.push_raw_line(trimmed);
     }
     Ok(folder.into_folded())
 }

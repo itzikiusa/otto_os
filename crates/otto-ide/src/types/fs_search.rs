@@ -97,6 +97,9 @@ pub struct IdeFileQuery {
     #[serde(default)]
     pub connection_id: Option<Id>,
     pub path: String,
+    /// Optional comma-separated extras to bundle in the same response (`gutter`, `symbols`).
+    #[serde(default)]
+    pub include: Option<String>,
 }
 
 impl IdeFileQuery {
@@ -188,6 +191,10 @@ pub struct IdeFileReadResp {
     pub read_only: bool,
     pub truncated: bool,
     pub line_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gutter: Option<Vec<IdeGutterItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbols: Option<Vec<super::IdeSymbolNode>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

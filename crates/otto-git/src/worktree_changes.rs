@@ -30,8 +30,14 @@ async fn differing_from(git: &LocalGit, rev: &str) -> Vec<String> {
 }
 
 pub(crate) async fn before(git: &LocalGit) -> WorktreeBefore {
-    let head = git.rev_parse("HEAD").await.ok();
-    let dirty = differing_from(git, "HEAD").await;
+    let head_fut = async {
+        match crate::plumbing::resolve_commits(git.path().to_path_buf(), vec!["HEAD".into()]).await
+        {
+            Ok(mut v) => v.pop().flatten(),
+            Err(_) => git.rev_parse("HEAD").await.ok(),
+        }
+    };
+    let (head, dirty) = tokio::join!(head_fut, differing_from(git, "HEAD"));
     WorktreeBefore { head, dirty }
 }
 

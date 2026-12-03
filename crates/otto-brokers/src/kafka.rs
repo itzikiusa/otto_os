@@ -31,6 +31,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 mod group_lag;
+pub(crate) use group_lag::sum_group_lag;
 mod time_order;
 mod topic_config;
 
@@ -212,9 +213,9 @@ pub struct KafkaClient {
     partition_cache: std::sync::Mutex<PartitionCache>,
 }
 
-/// Idle group-scoped consumers kept per cluster (each is a librdkafka client
-/// with its own broker threads, so the pool stays small).
-const GROUP_POOL_MAX: usize = 4;
+/// Idle group-scoped consumers kept per cluster (pooled LRU so group lag sweeps
+/// and describe/reset flows reuse established broker connections).
+const GROUP_POOL_MAX: usize = 32;
 
 /// How long a cached `topic → partition ids` entry is trusted. Partitions only
 /// change by an explicit admin op (create/delete here, or an `kafka-topics
@@ -749,7 +750,15 @@ impl KafkaClient {
                 (pool.len() > GROUP_POOL_MAX).then(|| pool.remove(0).1)
             }
         };
-        drop(evicted);
+        if let Some(evicted) = evicted {
+            // `rd_kafka_destroy` joins librdkafka's internal broker threads;
+            // keep it off Tokio worker threads whenever a runtime is active.
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || drop(evicted));
+            } else {
+                drop(evicted);
+            }
+        }
         out
     }
 
@@ -2246,8 +2255,8 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(client.with_group_consumer("orders", ptr).unwrap(), first);
         // Other groups get their own; the pool stays bounded (LRU).
-        for g in ["a", "b", "c", "d"] {
-            client.with_group_consumer(g, ptr).unwrap();
+        for i in 0..GROUP_POOL_MAX {
+            client.with_group_consumer(&format!("g{i}"), ptr).unwrap();
         }
         let pool = client.group_pool.lock().unwrap();
         assert_eq!(pool.len(), GROUP_POOL_MAX);

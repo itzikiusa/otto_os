@@ -4,7 +4,8 @@
 //! file and ignored parent folders, and skips tracked files. Not a repo (exit 128), a
 //! timeout or a spawn failure leaves every entry unmarked: the tree never fails over it.
 
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -13,26 +14,29 @@ use tokio::io::AsyncWriteExt;
 use crate::types::IdeFsEntry;
 
 const CHECK_IGNORE_TIMEOUT: Duration = Duration::from_secs(2);
+const BATCH_CHECK_IGNORE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Set `ignored` on the entries of `dir` (all direct children of it) that git ignores.
-pub(super) async fn mark_git_ignored(dir: &Path, entries: &mut [IdeFsEntry]) {
-    if entries.is_empty() {
-        return;
+/// Walk ancestors of `dir` to find the nearest git worktree root (a `.git` dir or file).
+/// Returns `None` when `dir` is outside any git repository so we never spawn `git`.
+fn find_git_repo_root(dir: &Path) -> Option<PathBuf> {
+    for ancestor in dir.ancestors() {
+        if ancestor.join(".git").exists() {
+            return Some(ancestor.to_path_buf());
+        }
     }
+    None
+}
+
+async fn run_check_ignore(cwd: &Path, input: Vec<u8>, timeout: Duration) -> Option<Vec<u8>> {
     let mut cmd = otto_git_cmd::hardened_command();
     #[cfg(test)]
     otto_git_cmd::test_hermetic(cmd.as_std_mut());
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
-        .current_dir(dir)
+        .current_dir(cwd)
         .args(["check-ignore", "--stdin", "-z"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut input = Vec::new();
-    for e in entries.iter() {
-        input.extend_from_slice(e.name.as_bytes());
-        input.push(0);
-    }
     let run = async {
         let mut child = cmd.spawn().ok()?;
         let mut stdin = child.stdin.take()?;
@@ -45,15 +49,116 @@ pub(super) async fn mark_git_ignored(dir: &Path, entries: &mut [IdeFsEntry]) {
         let out = out.ok()?;
         (out.status.code() == Some(0)).then_some(out.stdout)
     };
-    let Ok(Some(stdout)) = tokio::time::timeout(CHECK_IGNORE_TIMEOUT, run).await else {
+    tokio::time::timeout(timeout, run).await.ok().flatten()
+}
+
+/// Set `ignored` on the entries of `dir` (all direct children of it) that git ignores.
+pub(super) async fn mark_git_ignored(dir: &Path, entries: &mut [IdeFsEntry]) {
+    if entries.is_empty() || find_git_repo_root(dir).is_none() {
+        return;
+    }
+    let mut input = Vec::new();
+    for e in entries.iter() {
+        input.extend_from_slice(e.name.as_bytes());
+        input.push(0);
+    }
+    let Some(stdout) = run_check_ignore(dir, input, CHECK_IGNORE_TIMEOUT).await else {
         return;
     };
-    let ignored: std::collections::HashSet<&[u8]> = stdout
+    let ignored: HashSet<&[u8]> = stdout
         .split(|b| *b == 0)
         .filter(|s| !s.is_empty())
         .collect();
     for e in entries.iter_mut() {
         e.ignored = ignored.contains(e.name.as_bytes());
+    }
+}
+
+/// Mark `ignored` across many directories in ONE batched `git -C <repo_root> check-ignore --stdin -z`
+/// per distinct git repository root (skipping non-git directories completely).
+pub(super) async fn mark_git_ignored_batch(dirs: &mut [(PathBuf, Vec<IdeFsEntry>)]) {
+    if dirs.is_empty() {
+        return;
+    }
+    // Group directory indices by nearest git repo root, memoizing ancestor lookups.
+    let mut repo_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    let mut by_repo: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+    for (idx, (dir, entries)) in dirs.iter().enumerate() {
+        if entries.is_empty() {
+            continue;
+        }
+        let repo_root = if let Some(cached) = repo_cache.get(dir) {
+            cached.clone()
+        } else {
+            let found = find_git_repo_root(dir);
+            repo_cache.insert(dir.clone(), found.clone());
+            found
+        };
+        if let Some(root) = repo_root {
+            by_repo.entry(root).or_default().push(idx);
+        }
+    }
+    if by_repo.is_empty() {
+        return;
+    }
+
+    // Build one NUL-delimited stdin buffer per repo root and run them concurrently.
+    struct RepoBatch {
+        repo_root: PathBuf,
+        input: Vec<u8>,
+        /// `(dir_idx, entry_idx, rel_path_bytes)` matching the exact path sent to git.
+        refs: Vec<(usize, usize, Vec<u8>)>,
+    }
+    let mut batches: Vec<RepoBatch> = Vec::with_capacity(by_repo.len());
+    for (repo_root, dir_indices) in by_repo {
+        let mut input = Vec::new();
+        let mut refs = Vec::new();
+        for dir_idx in dir_indices {
+            let (dir, entries) = &dirs[dir_idx];
+            let Ok(rel_dir) = dir.strip_prefix(&repo_root) else {
+                continue;
+            };
+            let rel_prefix = rel_dir.to_string_lossy();
+            let prefix_clean = rel_prefix.replace('\\', "/");
+            for (entry_idx, entry) in entries.iter().enumerate() {
+                let mut rel_bytes = Vec::with_capacity(prefix_clean.len() + 1 + entry.name.len());
+                if !prefix_clean.is_empty() {
+                    rel_bytes.extend_from_slice(prefix_clean.as_bytes());
+                    rel_bytes.push(b'/');
+                }
+                rel_bytes.extend_from_slice(entry.name.as_bytes());
+                input.extend_from_slice(&rel_bytes);
+                input.push(0);
+                refs.push((dir_idx, entry_idx, rel_bytes));
+            }
+        }
+        if !refs.is_empty() {
+            batches.push(RepoBatch {
+                repo_root,
+                input,
+                refs,
+            });
+        }
+    }
+
+    let futs = batches.into_iter().map(|batch| async move {
+        let stdout =
+            run_check_ignore(&batch.repo_root, batch.input, BATCH_CHECK_IGNORE_TIMEOUT).await;
+        (batch.refs, stdout)
+    });
+    for (refs, stdout_opt) in futures_util::future::join_all(futs).await {
+        let Some(stdout) = stdout_opt else {
+            continue;
+        };
+        let ignored: HashSet<&[u8]> = stdout
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .collect();
+        for (dir_idx, entry_idx, rel_bytes) in refs {
+            if ignored.contains(rel_bytes.as_slice()) {
+                dirs[dir_idx].1[entry_idx].ignored = true;
+            }
+        }
     }
 }
 

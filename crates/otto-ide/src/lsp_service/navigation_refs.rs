@@ -66,7 +66,9 @@ pub(super) async fn try_path_or_ref_navigation(
                     .parent()
                     .map(|p| p.join(file_part))
                     .and_then(|p| p.canonicalize().ok())
-                    .filter(|c| is_confined_nav_path(c, &roots, readonly_roots, *is_root_user))
+                    .filter(|c| {
+                        is_confined_nav_path(c, &roots, readonly_roots.as_slice(), *is_root_user)
+                    })
                 {
                     let target_str =
                         format_result_path(&target_abs, root, origin_path.starts_with('/'));
@@ -148,9 +150,12 @@ pub(super) async fn try_path_or_ref_navigation(
                 let roots = resolved.local_project_roots();
                 let origin_abs = resolve_origin_abs(origin_path, &roots, root);
                 for cand in resolve_js_ts_module_files(&spec, &origin_abs, &roots) {
-                    if let Some((canon_first, text)) =
-                        read_confined_nav_file(&cand, &roots, readonly_roots, *is_root_user)
-                    {
+                    if let Some((canon_first, text)) = read_confined_nav_file(
+                        &cand,
+                        &roots,
+                        readonly_roots.as_slice(),
+                        *is_root_user,
+                    ) {
                         let p =
                             format_result_path(&canon_first, root, origin_path.starts_with('/'));
                         return Some(IdeReferencesResp {

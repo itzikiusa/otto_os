@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Query, State};
 use axum::Json;
-use otto_core::auth::{AuthContext, RoleChecker};
+use otto_core::auth::AuthContext;
 use otto_core::domain::{Capability, Feature, Repo, User, WorkspaceRole};
 use otto_core::{Error, Id};
 use otto_state::{GitStore, GrantsRepo, WorkspacesRepo};
@@ -119,7 +119,6 @@ pub(crate) enum RefMatch<'a> {
 pub(crate) struct RepoSources<'a> {
     pub grants: GrantsRepo,
     pub git: &'a GitStore,
-    pub roles: &'a dyn RoleChecker,
     pub workspaces: &'a WorkspacesRepo,
 }
 
@@ -128,63 +127,80 @@ impl<'a> RepoSources<'a> {
         Self {
             grants: GrantsRepo::new(ctx.pool.clone()),
             git: &ctx.git_store,
-            roles: ctx.roles.as_ref(),
             workspaces: &ctx.workspaces,
         }
     }
 }
 
 /// Every repo the caller may READ, across all workspaces. Mirrors the gates of
-/// `GET /workspaces/{id}/repos` exactly — the Git:View feature grant (the
-/// central guard's axis, re-checked here because the governed choke point
-/// calls this in-process, not through a routed request) and the workspace
-/// Viewer role (`RoleChecker::check`, root passes). `pin` narrows to one
-/// workspace: an MCP token's `McpScope.workspace_id`, so a pinned token can
-/// never even SEE a repo outside its pin (resolution then cannot land there).
+/// `GET /workspaces/{id}/repos` exactly — the Git:View feature grant and
+/// workspace Viewer membership (root sees all workspaces). `pin` narrows to
+/// one workspace: an MCP token's `McpScope.workspace_id`.
 pub(crate) async fn visible_repos(
     src: &RepoSources<'_>,
     user: &User,
     pin: Option<&str>,
 ) -> Result<Vec<RepoEntry>, Error> {
+    use futures_util::StreamExt;
     let cap = src.grants.capability_of(user, Feature::Git).await?;
     if cap < Capability::View {
         return Err(Error::Forbidden("requires git:view".into()));
     }
-    let mut all = src.git.list_all_repos().await?;
-    let mut on_disk = Vec::with_capacity(all.len());
-    for mut repo in all.drain(..) {
-        let probe = normalize_path(&repo.path).unwrap_or_else(|| repo.path.clone());
-        if tokio::fs::metadata(&probe).await.is_ok() {
-            repo.forge = repo
-                .remote_url
-                .as_deref()
-                .map(|u| otto_git::detect::forge(u).to_string());
-            on_disk.push(repo);
-        }
-    }
+    let all = src.git.list_all_repos().await?;
+    let on_disk: Vec<Repo> =
+        futures_util::stream::iter(all.into_iter().map(|mut repo| async move {
+            let probe = normalize_path(&repo.path).unwrap_or_else(|| repo.path.clone());
+            tokio::fs::metadata(&probe).await.ok().map(|_| {
+                repo.forge = repo
+                    .remote_url
+                    .as_deref()
+                    .map(|u| otto_git::detect::forge(u).to_string());
+                repo
+            })
+        }))
+        .buffer_unordered(16)
+        .filter_map(|opt| async move { opt })
+        .collect()
+        .await;
     let ws_ids: HashSet<Id> = on_disk
         .iter()
         .map(|r| r.workspace_id.clone())
         .filter(|ws| pin.is_none_or(|p| p == ws.as_str()))
         .collect();
-    let mut names: HashMap<Id, String> = HashMap::new();
-    for ws in ws_ids {
-        if src
-            .roles
-            .check(user, &ws, WorkspaceRole::Viewer)
-            .await
-            .is_err()
-        {
-            continue;
-        }
-        let name = src
+    let names: HashMap<Id, String> = if user.is_root {
+        let mut map: HashMap<Id, String> = src
             .workspaces
-            .get(&ws)
-            .await
-            .map(|w| w.name)
-            .unwrap_or_else(|_| ws.clone());
-        names.insert(ws, name);
-    }
+            .list_all()
+            .await?
+            .into_iter()
+            .filter(|w| ws_ids.contains(&w.id))
+            .map(|w| (w.id, w.name))
+            .collect();
+        for ws in &ws_ids {
+            map.entry(ws.clone()).or_insert_with(|| ws.clone());
+        }
+        map
+    } else {
+        let mut map: HashMap<Id, String> = src
+            .workspaces
+            .list_for_user(&user.id)
+            .await?
+            .into_iter()
+            .filter(|(w, role)| *role >= WorkspaceRole::Viewer && ws_ids.contains(&w.id))
+            .map(|(w, _)| (w.id, w.name))
+            .collect();
+        let scratch = Id::from(otto_core::domain::SCRATCH_WORKSPACE_ID);
+        if ws_ids.contains(&scratch) && !map.contains_key(&scratch) {
+            let name = src
+                .workspaces
+                .get(&scratch)
+                .await
+                .map(|w| w.name)
+                .unwrap_or_else(|_| scratch.clone());
+            map.insert(scratch, name);
+        }
+        map
+    };
     Ok(on_disk
         .into_iter()
         .filter_map(|repo| {
@@ -985,7 +1001,6 @@ mod tests {
         pub(super) root_dir: String,
         pool: DbPool,
         pub(super) git: GitStore,
-        roles: otto_rbac::RbacRoleChecker,
         workspaces: WorkspacesRepo,
         pub(super) ws_a: Id,
         pub(super) ws_b: Id,
@@ -998,7 +1013,6 @@ mod tests {
             RepoSources {
                 grants: GrantsRepo::new(self.pool.clone()),
                 git: &self.git,
-                roles: &self.roles,
                 workspaces: &self.workspaces,
             }
         }
@@ -1117,7 +1131,6 @@ mod tests {
         World {
             _tmp: tmp,
             root_dir,
-            roles: otto_rbac::RbacRoleChecker::new(pool.clone()),
             git,
             workspaces,
             pool,

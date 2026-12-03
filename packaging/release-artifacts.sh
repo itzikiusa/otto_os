@@ -105,7 +105,7 @@ rm -f "$CHECK/notarize.zip"
 # No AppleDouble (._*) entries: every fresh file carries com.apple.provenance,
 # and the updater's tar crate would extract ._ files into the bundle and break
 # its seal. `tar -t` hides them, so prove it with a literal extraction instead.
-(cd "$(dirname "$APP")" && COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -czf "$TAR" "$(basename "$APP")")
+(cd "$(dirname "$APP")" && COPYFILE_DISABLE=1 GZIP=-9 tar --no-mac-metadata --no-xattrs -czf "$TAR" "$(basename "$APP")")
 python3 -I -c 'import sys, tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter="tar")' "$TAR" "$CHECK"
 verify_bundle "$CHECK/$(basename "$APP")"
 xcrun stapler validate -q "$CHECK/$(basename "$APP")"

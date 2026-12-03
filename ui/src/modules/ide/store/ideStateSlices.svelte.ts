@@ -76,6 +76,7 @@ export class IdeTargetEnvState {
   selectedConfigId = $state<string | null>(null);
   /** The test / main last launched from the gutter; selected as `GUTTER_TARGET_ID`. */
   gutterTarget = $state<IdeGutterItem | null>(null);
+  envFullLoaded = false;
   envLoading = $state(false);
   envError = $state<string | null>(null);
   activeRun = $state<IdeRunState | null>(null);
@@ -104,6 +105,7 @@ export class IdeTargetEnvState {
     this.detectedConfigs = [];
     this.selectedConfigId = null;
     this.gutterTarget = null;
+    this.envFullLoaded = false;
     this.envLoading = false;
     this.envError = null;
     this.activeRun = null;
@@ -399,7 +401,24 @@ export const MAX_TREE_PATHS = 200;
 
 /** Same entries in the same order: a live re-read that found nothing new changes nothing. */
 function sameListing(a: readonly IdeFsEntry[] | undefined, b: readonly IdeFsEntry[]): boolean {
-  return a !== undefined && a.length === b.length && JSON.stringify(a) === JSON.stringify(b);
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.name !== y.name ||
+      x.path !== y.path ||
+      x.kind !== y.kind ||
+      x.size !== y.size ||
+      x.mtime !== y.mtime ||
+      x.git_status !== y.git_status ||
+      x.language !== y.language ||
+      Boolean(x.ignored) !== Boolean(y.ignored)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export async function fetchIdeWorkspaceTree(

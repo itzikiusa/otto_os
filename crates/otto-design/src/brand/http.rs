@@ -111,18 +111,8 @@ async fn load_kit(
     Ok(a)
 }
 
-/// A consumer's head as text, when it is a text/JSON format of sane size.
-async fn consumer_text(svc: &DesignService, a: &DesignArtifact) -> Option<String> {
-    let spec = format::spec(&a.format)?;
-    if spec.encoding == Encoding::Binary {
-        return None;
-    }
-    let (_, bytes) = svc.head_content(a).await.ok()?;
-    if bytes.len() > MAX_SCAN_BYTES {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
-}
+/// Concurrency cap for scanning consumer blobs off-runtime.
+const BLOB_SCAN_CONCURRENCY: usize = 8;
 
 async fn impact_route(
     State(ctx): State<Arc<dyn DesignCtx>>,
@@ -174,22 +164,23 @@ async fn impact_route(
     let css = impact::css_index(&[&base_model, &proposed]);
 
     // Consumers: one row per artifact with a `uses_tokens` link into the kit
-    // (the first link's policy wins when a document links twice).
-    let mut edges: Vec<(Id, String, Option<Id>)> = Vec::new();
+    // (the first link's policy wins when a document links twice). O(1) dedup.
+    let mut edge_by_src: HashMap<Id, (String, Option<Id>)> = HashMap::new();
+    let mut ids: Vec<String> = Vec::new();
     for l in svc.store().links_in(&kit.id).await? {
-        if l.rel != "uses_tokens"
-            || l.src_artifact_id == kit.id
-            || edges.iter().any(|(s, _, _)| *s == l.src_artifact_id)
-        {
+        if l.rel != "uses_tokens" || l.src_artifact_id == kit.id {
             continue;
         }
-        edges.push((l.src_artifact_id, l.policy, l.pinned_version_id));
+        if let std::collections::hash_map::Entry::Vacant(e) =
+            edge_by_src.entry(l.src_artifact_id.clone())
+        {
+            ids.push(l.src_artifact_id);
+            e.insert((l.policy, l.pinned_version_id));
+        }
     }
-    let ids: Vec<String> = edges.iter().map(|(s, _, _)| s.clone()).collect();
     let mut can_view: HashMap<Id, bool> = HashMap::new();
     let mut hidden = 0i64;
-    let mut scanned = 0usize;
-    let mut consumers = Vec::new();
+    let mut visible: Vec<(DesignArtifact, String, Option<Id>)> = Vec::new();
     for a in svc.store().artifacts_by_ids(&ids).await? {
         if a.status == "archived" {
             continue;
@@ -210,26 +201,82 @@ async fn impact_route(
             hidden += 1;
             continue;
         }
-        let (policy, pinned) = edges
-            .iter()
-            .find(|(s, _, _)| *s == a.id)
-            .map(|(_, p, v)| (p.clone(), v.clone()))
+        let (policy, pinned) = edge_by_src
+            .get(&a.id)
+            .cloned()
             .unwrap_or_else(|| ("follow_approved".to_string(), None));
-        let text = if scanned < MAX_SCANNED {
-            scanned += 1;
-            consumer_text(&svc, &a).await
-        } else {
-            None
-        };
-        consumers.push(impact::consumer(
-            a,
-            policy,
-            pinned,
-            text.as_deref(),
-            &css,
-            &changed,
-        ));
+        visible.push((a, policy, pinned));
     }
+
+    // Batch-fetch head versions for up to `MAX_SCANNED` text/JSON consumers
+    // and skip blobs whose `size_bytes > MAX_SCAN_BYTES` BEFORE reading disk.
+    let scan_limit = visible.len().min(MAX_SCANNED);
+    let mut ver_ids: Vec<String> = Vec::with_capacity(scan_limit);
+    let mut scan_targets: Vec<(usize, String)> = Vec::with_capacity(scan_limit);
+    for (idx, (a, _, _)) in visible.iter().take(scan_limit).enumerate() {
+        let is_text = format::spec(&a.format).is_some_and(|s| s.encoding != Encoding::Binary);
+        if is_text {
+            if let Some(vid) = &a.head_version_id {
+                ver_ids.push(vid.clone());
+                scan_targets.push((idx, vid.clone()));
+            }
+        }
+    }
+    let versions = svc.store().versions_by_ids(&ver_ids).await?;
+    let eligible: Vec<(usize, String)> = scan_targets
+        .into_iter()
+        .filter_map(|(idx, vid)| {
+            let v = versions.get(&vid)?;
+            if v.size_bytes < 0 || (v.size_bytes as usize) > MAX_SCAN_BYTES {
+                return None;
+            }
+            if !crate::blobs::is_sha(&v.blob_sha256) {
+                return None;
+            }
+            Some((idx, v.blob_sha256.clone()))
+        })
+        .collect();
+
+    // Read eligible blobs concurrently off-runtime (bounded at 8 in flight).
+    let mut texts: Vec<Option<String>> = vec![None; visible.len()];
+    if !eligible.is_empty() {
+        let blob_root = svc.blobs().root().to_path_buf();
+        let mut pending = eligible.into_iter();
+        let mut inflight: tokio::task::JoinSet<(usize, Option<String>)> =
+            tokio::task::JoinSet::new();
+        let spawn_next =
+            |pending: &mut std::vec::IntoIter<(usize, String)>,
+             inflight: &mut tokio::task::JoinSet<(usize, Option<String>)>| {
+                while inflight.len() < BLOB_SCAN_CONCURRENCY {
+                    let Some((idx, sha)) = pending.next() else {
+                        break;
+                    };
+                    let path = blob_root.join(&sha);
+                    inflight.spawn_blocking(move || {
+                        let text = std::fs::read(&path)
+                            .ok()
+                            .filter(|b| b.len() <= MAX_SCAN_BYTES)
+                            .and_then(|b| String::from_utf8(b).ok());
+                        (idx, text)
+                    });
+                }
+            };
+        spawn_next(&mut pending, &mut inflight);
+        while let Some(res) = inflight.join_next().await {
+            spawn_next(&mut pending, &mut inflight);
+            if let Ok((idx, text)) = res {
+                texts[idx] = text;
+            }
+        }
+    }
+
+    let consumers: Vec<_> = visible
+        .into_iter()
+        .zip(texts)
+        .map(|((a, policy, pinned), text)| {
+            impact::consumer(a, policy, pinned, text.as_deref(), &css, &changed)
+        })
+        .collect();
 
     let report = contrast::report(&proposed);
     let warnings = contrast::warnings(&report);

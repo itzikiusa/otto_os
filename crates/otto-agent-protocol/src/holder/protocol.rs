@@ -70,14 +70,18 @@ pub struct HolderTurnSnapshot {
     pub stalled: bool,
 }
 
+fn default_raw_null() -> Box<serde_json::value::RawValue> {
+    serde_json::value::RawValue::from_string("null".into()).expect("valid JSON null")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HolderCheckpoint {
     pub session_id: String,
     pub provider: RuntimeProvider,
     #[serde(default)]
     pub acked_seq: u64,
-    #[serde(default)]
-    pub driver_state: serde_json::Value,
+    #[serde(default = "default_raw_null")]
+    pub driver_state: Box<serde_json::value::RawValue>,
     #[serde(default)]
     pub active_turn_id: Option<String>,
     #[serde(default)]
@@ -90,6 +94,24 @@ pub struct HolderCheckpoint {
     pub claude_login: Option<Option<PathBuf>>,
     #[serde(default)]
     pub fresh_starting: bool,
+}
+
+/// One-pass serializer for [`DaemonFrame::Checkpoint`] without converting
+/// [`HolderCheckpoint`] through an intermediate `serde_json::Value` DOM.
+#[derive(Serialize)]
+pub(crate) struct DaemonCheckpointFrame<'a> {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub checkpoint: &'a HolderCheckpoint,
+}
+
+impl<'a> DaemonCheckpointFrame<'a> {
+    pub(crate) fn new(checkpoint: &'a HolderCheckpoint) -> Self {
+        Self {
+            kind: "CHECKPOINT",
+            checkpoint,
+        }
+    }
 }
 
 impl HolderCheckpoint {
@@ -129,8 +151,8 @@ impl HolderCheckpoint {
         let acked_seq = checkpoint_acked_seq(&v);
         let driver_state = v
             .get("driver_state")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
+            .and_then(|ds| serde_json::value::to_raw_value(ds).ok())
+            .unwrap_or_else(default_raw_null);
         let active_turn_id = v
             .get("active_turn_id")
             .and_then(|x| x.as_str())

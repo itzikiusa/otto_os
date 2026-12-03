@@ -103,7 +103,7 @@ pub(super) async fn repo_worktree_create(
 /// The main checkout of `git`'s repository (itself when it is the main one).
 async fn main_checkout(git: &crate::LocalGit) -> std::path::PathBuf {
     let main = git
-        .worktree_list()
+        .worktree_list_light()
         .await
         .ok()
         .and_then(|l| l.into_iter().find(|w| w.is_main));
@@ -148,14 +148,26 @@ pub(super) async fn repo_worktree_setup(
         return Err(Error::Forbidden("only a person can run a worktree's setup".into()).into());
     }
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    let want = std::fs::canonicalize(&req.path).map_err(|_| Error::NotFound("worktree".into()))?;
-    let found = git.worktree_list().await?.into_iter().any(|w| {
-        !w.is_main && std::fs::canonicalize(&w.path).ok().as_deref() == Some(want.as_path())
-    });
-    if !found {
-        return Err(Error::NotFound("worktree".into()).into());
-    }
-    let (name, command) = setup_of(&s, &main_checkout(&git).await)
+    let list = git.worktree_list_light().await?;
+    let req_path = req.path.clone();
+    let fallback_main = git.path().to_path_buf();
+    let (want, main) = crate::local::off_runtime(usize::MAX, move || {
+        let want =
+            std::fs::canonicalize(&req_path).map_err(|_| Error::NotFound("worktree".into()))?;
+        let found = list.iter().any(|w| {
+            !w.is_main && std::fs::canonicalize(&w.path).ok().as_deref() == Some(want.as_path())
+        });
+        if !found {
+            return Err(Error::NotFound("worktree".into()));
+        }
+        let main = list
+            .into_iter()
+            .find(|w| w.is_main)
+            .map_or(fallback_main, |w| std::path::PathBuf::from(w.path));
+        Ok::<_, Error>((want, main))
+    })
+    .await??;
+    let (name, command) = setup_of(&s, &main)
         .await
         .ok_or_else(|| Error::NotFound("worktree setup".into()))?;
     let (tx, lines) = tokio::sync::mpsc::unbounded_channel::<String>();

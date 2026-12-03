@@ -11,8 +11,8 @@ use otto_issues::{
     markdown_to_storage, CommentRef, ConfluenceClient, IssueComment, PageComment, Tracker,
 };
 use otto_state::{
-    IssuesRepo, NewEvent, NewStory, NewVersion, ProductQuestion, ProductRepo, QuestionPatch,
-    StoryPatch,
+    IssuesRepo, NewEvent, NewStory, NewVersion, ProductQuestion, ProductRepo, ProductStory,
+    QuestionPatch, StoryPatch,
 };
 use tracing;
 
@@ -231,29 +231,33 @@ impl ProductService {
     /// Build and return a full `ProductStoryDetail` for a given story ID.
     pub(crate) async fn story_detail(&self, story_id: &Id) -> Result<ProductStoryDetail> {
         let story = self.repo.get_story(story_id).await?;
+        self.story_detail_for(story).await
+    }
+
+    /// Build a `ProductStoryDetail` from an already-fetched `ProductStory`,
+    /// fetching the latest source/draft version and all five child counts
+    /// concurrently (1 count query instead of loading every analysis/question/note).
+    pub(crate) async fn story_detail_for(&self, story: ProductStory) -> Result<ProductStoryDetail> {
+        let story_id = &story.id;
         // A local draft is edited in its `draft` revision; it has no imported
         // `source` row. Returning null hid both its saved body and dirty state.
-        let source = if story.source_kind == "draft" {
-            self.repo.latest_version_of_kind(story_id, "draft").await?
-        } else {
-            self.repo.latest_source_version(story_id).await?
+        let source_fut = async {
+            if story.source_kind == "draft" {
+                self.repo.latest_version_of_kind(story_id, "draft").await
+            } else {
+                self.repo.latest_source_version(story_id).await
+            }
         };
-        let version_count = self.repo.count_versions(story_id).await?;
-        let analyses = self.repo.list_analyses(story_id).await?;
-        let questions = self.repo.list_questions(story_id).await?;
-        let notes = self.repo.list_notes(story_id).await?;
-        let open_questions = questions.iter().filter(|q| q.status == "open").count() as i64;
-        // One COUNT(*) (was: every run's testcases loaded, one query per run).
-        let testcase_count = self.repo.count_testcases_for_story(story_id).await?;
+        let (source, counts) = tokio::try_join!(source_fut, self.repo.story_counts(story_id))?;
         Ok(ProductStoryDetail {
             story,
             source,
             counts: StoryCounts {
-                versions: version_count,
-                analyses: analyses.len() as i64,
-                open_questions,
-                notes: notes.len() as i64,
-                testcases: testcase_count,
+                versions: counts.versions,
+                analyses: counts.analyses,
+                open_questions: counts.open_questions,
+                notes: counts.notes,
+                testcases: counts.testcases,
             },
         })
     }

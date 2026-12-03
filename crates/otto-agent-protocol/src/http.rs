@@ -430,6 +430,16 @@ async fn list_all(
 ) -> ApiResult<Json<Vec<RuntimeSession>>> {
     let owner = (!user.is_root).then_some(&user.id);
     let rows = ctx.agent_runtime().list_all(owner).await?;
+    if user.is_root {
+        return Ok(Json(rows));
+    }
+    if let Some(allowed) = ctx.agent_runtime().viewable_workspace_ids(&user.id).await {
+        let out = rows
+            .into_iter()
+            .filter(|s| allowed.contains(&s.workspace_id))
+            .collect();
+        return Ok(Json(out));
+    }
     let mut viewable = std::collections::HashMap::<Id, bool>::new();
     let mut out = Vec::with_capacity(rows.len());
     for s in rows {

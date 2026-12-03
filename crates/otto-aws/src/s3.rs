@@ -485,7 +485,17 @@ pub async fn list_buckets(
     a: &AwsAccountRow,
     region: Option<&str>,
 ) -> Result<BucketsResp> {
-    let v = svc.run_json(a, region, &["s3api", "list-buckets"]).await?;
+    let native = match svc.native_target(a, region).await? {
+        Some(t) => crate::native::fallback(crate::native::s3_list_buckets(&t, None).await)?,
+        None => None,
+    };
+    let v = match native {
+        Some(v) => {
+            svc.touch(a).await;
+            v
+        }
+        None => svc.run_json(a, region, &["s3api", "list-buckets"]).await?,
+    };
     Ok(BucketsResp {
         buckets: normalize_buckets(&v),
     })
@@ -499,7 +509,32 @@ pub async fn list_objects(
 ) -> Result<ObjectsResp> {
     validate_bucket(bucket)?;
     let prefix = q.prefix.clone().unwrap_or_default();
-    let max = q.max.unwrap_or(500).clamp(1, 1000).to_string();
+    if !prefix.is_empty() {
+        crate::cli::reject_url_param_expansion("prefix", &prefix)?;
+    }
+    let max_num = q.max.unwrap_or(500).clamp(1, 1000);
+    let raw_token = q.token.as_deref().filter(|t| !t.is_empty());
+    if let Some(t) = raw_token {
+        crate::cli::reject_url_param_expansion("token", t)?;
+    }
+    let native_tok = raw_token.and_then(crate::native::native_token);
+    let is_cli_token = raw_token.is_some() && native_tok.is_none();
+
+    if !is_cli_token {
+        if let Some(t) = svc.native_target(a, q.region.as_deref()).await? {
+            if let Some(v) = crate::native::fallback(
+                crate::native::s3_list_objects_v2(&t, bucket, &prefix, max_num, native_tok).await,
+            )? {
+                svc.touch(a).await;
+                return Ok(normalize_objects(&v, &prefix));
+            }
+        }
+        if native_tok.is_some() {
+            return Err(crate::native::foreign_token_error());
+        }
+    }
+
+    let max = max_num.to_string();
     let prefix_arg;
     let token_arg;
     let mut args: Vec<&str> = vec![
@@ -513,12 +548,10 @@ pub async fn list_objects(
         &max,
     ];
     if !prefix.is_empty() {
-        crate::cli::reject_url_param_expansion("prefix", &prefix)?;
         prefix_arg = format!("--prefix={prefix}");
         args.push(prefix_arg.as_str());
     }
-    if let Some(t) = q.token.as_deref().filter(|t| !t.is_empty()) {
-        crate::cli::reject_url_param_expansion("token", t)?;
+    if let Some(t) = raw_token {
         token_arg = format!("--starting-token={t}");
         args.push(token_arg.as_str());
     }
@@ -535,14 +568,25 @@ pub async fn head_object(
 ) -> Result<HeadResp> {
     validate_bucket(bucket)?;
     validate_key(key)?;
-    let key_arg = format!("--key={key}");
-    let v = svc
-        .run_json(
-            a,
-            region,
-            &["s3api", "head-object", "--bucket", bucket, key_arg.as_str()],
-        )
-        .await?;
+    let native = match svc.native_target(a, region).await? {
+        Some(t) => crate::native::fallback(crate::native::s3_head_object(&t, bucket, key).await)?,
+        None => None,
+    };
+    let v = match native {
+        Some(v) => {
+            svc.touch(a).await;
+            v
+        }
+        None => {
+            let key_arg = format!("--key={key}");
+            svc.run_json(
+                a,
+                region,
+                &["s3api", "head-object", "--bucket", bucket, key_arg.as_str()],
+            )
+            .await?
+        }
+    };
     Ok(normalize_head(key, &v))
 }
 
@@ -630,8 +674,9 @@ fn is_invalid_range(msg: &str) -> bool {
     msg.contains("InvalidRange") || msg.contains("not satisfiable")
 }
 
-/// Ranged `get-object` into a temp file under `<data_dir>/tmp` (the CLI's
-/// `get-object` insists on an outfile); returns the bytes + the call's JSON.
+/// Ranged `get-object`: streams directly into memory over native SigV4 HTTP
+/// when static creds exist (zero temp-file I/O), falling back to the CLI's
+/// temp-file `get-object` otherwise.
 async fn ranged_get(
     svc: &AwsService,
     a: &AwsAccountRow,
@@ -640,6 +685,21 @@ async fn ranged_get(
     max: u64,
     region: Option<&str>,
 ) -> Result<(Vec<u8>, RangedMeta)> {
+    if let Some(t) = svc.native_target(a, region).await? {
+        if let Some((bytes, content_type, content_length, content_range)) =
+            crate::native::fallback(crate::native::s3_get_object_range(&t, bucket, key, max).await)?
+        {
+            svc.touch(a).await;
+            return Ok((
+                bytes,
+                RangedMeta {
+                    content_type,
+                    content_length,
+                    content_range,
+                },
+            ));
+        }
+    }
     // Scratch file at an Otto-owned location: <data_dir>/tmp/<fresh ULID>.
     // `bucket`/`key` only ever travel as argv to the CLI, never into the path.
     let tmp_dir = crate::paths::owned_dir(&svc.data_dir, "tmp")?;

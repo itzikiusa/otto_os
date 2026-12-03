@@ -15,6 +15,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use serde::Deserialize;
+
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v1::schema::{
     AuthenticateRequest, AvailableCommandInput, BlobResourceContents, CancelNotification,
@@ -1249,6 +1251,17 @@ impl AcpDriver {
         text: &str,
         mid: Option<String>,
     ) {
+        self.append_text_opt(step, kind, text, mid, false);
+    }
+
+    fn append_text_opt(
+        &mut self,
+        step: &mut DriverStep,
+        kind: SegmentKind,
+        text: &str,
+        mid: Option<String>,
+        emit_deltas: bool,
+    ) {
         let reuse = self
             .state
             .segment
@@ -1278,6 +1291,16 @@ impl AcpDriver {
         }
         let seg = self.state.segment.as_mut().expect("set above");
         seg.text.push_str(text);
+        if emit_deltas {
+            step.push(DriverEvent::TextDelta {
+                item_id: seg.item_id.clone(),
+                message_id: (seg.kind == SegmentKind::Message).then(|| seg.message_id.clone()),
+                reasoning: seg.kind == SegmentKind::Thought,
+                delta: text.to_string(),
+                started_at: seg.started_at,
+            });
+            return;
+        }
         let item = {
             let seg = self.state.segment.as_ref().expect("set above");
             self.segment_item(seg, true)
@@ -1763,6 +1786,7 @@ impl AcpDriver {
         n: SessionNotification,
         has_raw_status: bool,
         parent_call_id: Option<&str>,
+        emit_deltas: bool,
     ) {
         // Session-level news counts during a `session/load` replay too.
         match &n.update {
@@ -1853,7 +1877,13 @@ impl AcpDriver {
                         if let Some(pid) = parent_call_id {
                             self.append_child_text(step, pid, SegmentKind::Message, &text, mid);
                         } else {
-                            self.append_text(step, SegmentKind::Message, &text, mid);
+                            self.append_text_opt(
+                                step,
+                                SegmentKind::Message,
+                                &text,
+                                mid,
+                                emit_deltas,
+                            );
                         }
                     }
                 }
@@ -1871,7 +1901,13 @@ impl AcpDriver {
                         if let Some(pid) = parent_call_id {
                             self.append_child_text(step, pid, SegmentKind::Thought, &text, None);
                         } else {
-                            self.append_text(step, SegmentKind::Thought, &text, None);
+                            self.append_text_opt(
+                                step,
+                                SegmentKind::Thought,
+                                &text,
+                                None,
+                                emit_deltas,
+                            );
                         }
                     }
                 }
@@ -2467,6 +2503,258 @@ fn raw_output_text(raw: Option<&Value>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+impl AcpDriver {
+    fn on_line_impl(&mut self, line: &str, emit_deltas: bool) -> DriverStep {
+        #[derive(Deserialize)]
+        struct RpcEnvelope<'a> {
+            #[serde(default, borrow)]
+            method: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            id: Option<&'a serde_json::value::RawValue>,
+            #[serde(default, borrow)]
+            params: Option<&'a serde_json::value::RawValue>,
+            #[serde(default, borrow)]
+            result: Option<&'a serde_json::value::RawValue>,
+            #[serde(default, borrow)]
+            error: Option<&'a serde_json::value::RawValue>,
+        }
+        #[derive(Deserialize)]
+        struct FastContent<'a> {
+            #[serde(rename = "type", default, borrow)]
+            kind: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            text: Option<std::borrow::Cow<'a, str>>,
+        }
+        #[derive(Deserialize)]
+        struct FastUpdate<'a> {
+            #[serde(rename = "sessionUpdate", default, borrow)]
+            session_update: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            content: Option<FastContent<'a>>,
+            #[serde(rename = "messageId", default, borrow)]
+            message_id: Option<std::borrow::Cow<'a, str>>,
+            #[serde(rename = "_meta", default)]
+            meta: Option<serde::de::IgnoredAny>,
+            #[serde(rename = "parentToolCallId", default)]
+            parent_tc: Option<serde::de::IgnoredAny>,
+        }
+        #[derive(Deserialize)]
+        struct FastUpdateParams<'a> {
+            #[serde(default, borrow)]
+            update: Option<FastUpdate<'a>>,
+            #[serde(rename = "_meta", default)]
+            meta: Option<serde::de::IgnoredAny>,
+        }
+        let mut step = DriverStep::default();
+        self.answer_orphans(&mut step);
+        let Ok(env) = serde_json::from_str::<RpcEnvelope<'_>>(line) else {
+            step.push(DriverEvent::Error(ProviderFailure {
+                class: "protocol_error".into(),
+                message: format!(
+                    "unparseable agent output: {}",
+                    line.chars().take(200).collect::<String>()
+                ),
+                code: None,
+                retryable: None,
+            }));
+            return step;
+        };
+        let id_raw = env.id.filter(|r| r.get() != "null");
+        match (env.method.as_deref(), id_raw) {
+            (Some(m), None) if m == M_SESSION_UPDATE => {
+                // Zero-Value hot path for plain streaming message/thought chunks.
+                if !self.state.cancelling
+                    && !matches!(self.state.phase, Phase::Creating { loading: true })
+                    && self.state.subagents.is_empty()
+                {
+                    if let Some(fp) = env
+                        .params
+                        .and_then(|p| serde_json::from_str::<FastUpdateParams<'_>>(p.get()).ok())
+                    {
+                        if fp.meta.is_none() {
+                            if let Some(up) = fp.update {
+                                if up.meta.is_none() && up.parent_tc.is_none() {
+                                    let seg_kind = match up.session_update.as_deref() {
+                                        Some("agent_message_chunk") => Some(SegmentKind::Message),
+                                        Some("agent_thought_chunk") => Some(SegmentKind::Thought),
+                                        _ => None,
+                                    };
+                                    if let (Some(kind), Some(c)) = (seg_kind, up.content) {
+                                        if c.kind.as_deref() == Some("text") {
+                                            if let Some(raw_text) = c.text {
+                                                self.note_stdout_activity();
+                                                let filtered = match kind {
+                                                    SegmentKind::Message => self
+                                                        .state
+                                                        .sideband
+                                                        .filter_message(&raw_text),
+                                                    SegmentKind::Thought => self
+                                                        .state
+                                                        .sideband
+                                                        .filter_thought(&raw_text),
+                                                };
+                                                if let Some(text) =
+                                                    filtered.filter(|s| !s.is_empty())
+                                                {
+                                                    self.ensure_autonomous_turn(&mut step);
+                                                    let mid = (kind == SegmentKind::Message)
+                                                        .then_some(up.message_id)
+                                                        .flatten()
+                                                        .map(|m| m.into_owned());
+                                                    self.append_text_opt(
+                                                        &mut step,
+                                                        kind,
+                                                        &text,
+                                                        mid,
+                                                        emit_deltas,
+                                                    );
+                                                }
+                                                return step;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let params = env
+                    .params
+                    .and_then(|p| serde_json::from_str::<Value>(p.get()).ok())
+                    .unwrap_or(Value::Null);
+                if let Some(up) = params.get("update") {
+                    self.update_effort_options(up);
+                    if up.get("sessionUpdate").and_then(Value::as_str)
+                        == Some("config_option_update")
+                        && self.state.config_req.is_none()
+                    {
+                        self.follow_model(&mut step, up);
+                    }
+                }
+                if self.state.cancelling {
+                    return step;
+                }
+                let parent_cid = self.resolve_parent_subagent_call_id(&params);
+                let has_raw_status = params.pointer("/update/status").is_some();
+                let parsed = env
+                    .params
+                    .and_then(|p| serde_json::from_str::<SessionNotification>(p.get()).ok());
+                match parsed {
+                    Some(n) => self.on_update(
+                        &mut step,
+                        n,
+                        has_raw_status,
+                        parent_cid.as_deref(),
+                        emit_deltas,
+                    ),
+                    None => self.on_raw_update(&mut step, &params, parent_cid.as_deref()),
+                }
+            }
+            (Some(_), None) => {} // unknown notification
+            (Some("elicitation/create"), Some(id_r)) => {
+                let id = serde_json::from_str::<Value>(id_r.get()).unwrap_or(Value::Null);
+                if self.state.cancelling {
+                    step.write(
+                        json!({"jsonrpc":"2.0","id":id,"result":{"action":"cancel"}}).to_string(),
+                    );
+                    return step;
+                }
+                let params = env
+                    .params
+                    .and_then(|p| serde_json::from_str::<Value>(p.get()).ok())
+                    .unwrap_or(Value::Null);
+                let parsed = if params.get("sessionId").and_then(Value::as_str)
+                    != self.state.session_id.as_deref()
+                    || self.state.session_id.is_none()
+                    || params.get("requestId").is_some()
+                {
+                    Err("elicitation must belong to this live session".to_string())
+                } else if params.get("mode").and_then(Value::as_str) == Some("url") {
+                    crate::questions::acp_url(&params)
+                } else {
+                    crate::questions::acp_form(&params)
+                };
+                match parsed {
+                    Ok(questions) => {
+                        self.ensure_autonomous_turn(&mut step);
+                        self.close_segment(&mut step);
+                        let request_id = format!("acp-question-{}", rpc_key(&id));
+                        self.state
+                            .questions
+                            .insert(request_id.clone(), (id, questions.clone()));
+                        step.push(DriverEvent::Question {
+                            id: request_id,
+                            title: params
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            questions,
+                            tool_item_id: None,
+                            // An ACP elicitation (often an MCP server's, relayed).
+                            for_person: true,
+                        });
+                    }
+                    Err(message) => step.write(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":message}})
+                            .to_string(),
+                    ),
+                }
+            }
+            (Some(m), Some(id_r)) if m == M_REQUEST_PERMISSION => {
+                let id = serde_json::from_str::<Value>(id_r.get()).unwrap_or(Value::Null);
+                if self.state.cancelling {
+                    let resp = RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled);
+                    step.write(json!({"jsonrpc":"2.0","id":id,"result":resp}).to_string());
+                    return step;
+                }
+                let parsed = env
+                    .params
+                    .ok_or_else(|| "missing params".to_string())
+                    .and_then(|p| {
+                        serde_json::from_str::<RequestPermissionRequest>(p.get())
+                            .map_err(|e| e.to_string())
+                    });
+                match parsed {
+                    Ok(req) => self.on_permission(&mut step, id, req),
+                    Err(e) => step.write(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":e}})
+                            .to_string(),
+                    ),
+                }
+            }
+            (Some(m), Some(id_r)) if m.starts_with("fs/") || m.starts_with("terminal/") => {
+                let id = serde_json::from_str::<Value>(id_r.get()).unwrap_or(Value::Null);
+                let params = env
+                    .params
+                    .and_then(|p| serde_json::from_str::<Value>(p.get()).ok())
+                    .unwrap_or(Value::Null);
+                self.on_client_request(&mut step, m, id, &params);
+            }
+            (Some(m), Some(id_r)) => {
+                let id = serde_json::from_str::<Value>(id_r.get()).unwrap_or(Value::Null);
+                // Anything else: not offered in our client capabilities.
+                step.write(
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("method not supported: {m}")}})
+                        .to_string(),
+                );
+            }
+            (None, Some(id_r)) => {
+                if let Ok(n) = serde_json::from_str::<u64>(id_r.get()) {
+                    let result = env
+                        .result
+                        .and_then(|r| serde_json::from_str::<Value>(r.get()).ok());
+                    let error = env
+                        .error
+                        .and_then(|e| serde_json::from_str::<Value>(e.get()).ok());
+                    self.on_response(&mut step, n, result, error);
+                }
+            }
+            (None, None) => {}
+        }
+        step
+    }
+}
+
 impl StructuredDriver for AcpDriver {
     fn provider(&self) -> RuntimeProvider {
         self.provider
@@ -2813,126 +3101,11 @@ impl StructuredDriver for AcpDriver {
     }
 
     fn on_line(&mut self, line: &str) -> DriverStep {
-        let mut step = DriverStep::default();
-        self.answer_orphans(&mut step);
-        let Ok(msg) = serde_json::from_str::<Value>(line) else {
-            step.push(DriverEvent::Error(ProviderFailure {
-                class: "protocol_error".into(),
-                message: format!(
-                    "unparseable agent output: {}",
-                    line.chars().take(200).collect::<String>()
-                ),
-                code: None,
-                retryable: None,
-            }));
-            return step;
-        };
-        let method = msg
-            .get("method")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let id = msg.get("id").cloned().filter(|v| !v.is_null());
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-        match (method, id) {
-            (Some(m), None) if m == M_SESSION_UPDATE => {
-                if let Some(up) = params.get("update") {
-                    self.update_effort_options(up);
-                    if up.get("sessionUpdate").and_then(Value::as_str)
-                        == Some("config_option_update")
-                        && self.state.config_req.is_none()
-                    {
-                        self.follow_model(&mut step, up);
-                    }
-                }
-                if self.state.cancelling {
-                    return step;
-                }
-                let parent_cid = self.resolve_parent_subagent_call_id(&params);
-                let has_raw_status = params.pointer("/update/status").is_some();
-                match serde_json::from_value::<SessionNotification>(params.clone()) {
-                    Ok(n) => self.on_update(&mut step, n, has_raw_status, parent_cid.as_deref()),
-                    Err(_) => self.on_raw_update(&mut step, &params, parent_cid.as_deref()),
-                }
-            }
-            (Some(_), None) => {} // unknown notification
-            (Some(m), Some(id)) if m == "elicitation/create" => {
-                if self.state.cancelling {
-                    step.write(
-                        json!({"jsonrpc":"2.0","id":id,"result":{"action":"cancel"}}).to_string(),
-                    );
-                    return step;
-                }
-                let parsed = if params.get("sessionId").and_then(Value::as_str)
-                    != self.state.session_id.as_deref()
-                    || self.state.session_id.is_none()
-                    || params.get("requestId").is_some()
-                {
-                    Err("elicitation must belong to this live session".to_string())
-                } else if params.get("mode").and_then(Value::as_str) == Some("url") {
-                    crate::questions::acp_url(&params)
-                } else {
-                    crate::questions::acp_form(&params)
-                };
-                match parsed {
-                    Ok(questions) => {
-                        self.ensure_autonomous_turn(&mut step);
-                        self.close_segment(&mut step);
-                        let request_id = format!("acp-question-{}", rpc_key(&id));
-                        self.state
-                            .questions
-                            .insert(request_id.clone(), (id, questions.clone()));
-                        step.push(DriverEvent::Question {
-                            id: request_id,
-                            title: params
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                            questions,
-                            tool_item_id: None,
-                            // An ACP elicitation (often an MCP server's, relayed).
-                            for_person: true,
-                        });
-                    }
-                    Err(message) => step.write(
-                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":message}})
-                            .to_string(),
-                    ),
-                }
-            }
-            (Some(m), Some(id)) if m == M_REQUEST_PERMISSION => {
-                if self.state.cancelling {
-                    let resp = RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled);
-                    step.write(json!({"jsonrpc":"2.0","id":id,"result":resp}).to_string());
-                    return step;
-                }
-                match serde_json::from_value::<RequestPermissionRequest>(params) {
-                    Ok(req) => self.on_permission(&mut step, id, req),
-                    Err(e) => step.write(
-                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":e.to_string()}})
-                            .to_string(),
-                    ),
-                }
-            }
-            (Some(m), Some(id)) if m.starts_with("fs/") || m.starts_with("terminal/") => {
-                self.on_client_request(&mut step, &m, id, &params);
-            }
-            (Some(m), Some(id)) => {
-                // Anything else: not offered in our client capabilities.
-                step.write(
-                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("method not supported: {m}")}})
-                        .to_string(),
-                );
-            }
-            (None, Some(id)) => {
-                if let Some(n) = id.as_u64() {
-                    let result = msg.get("result").cloned();
-                    let error = msg.get("error").cloned();
-                    self.on_response(&mut step, n, result, error);
-                }
-            }
-            (None, None) => {}
-        }
-        step
+        self.on_line_impl(line, false)
+    }
+
+    fn on_line_streaming(&mut self, line: &str) -> DriverStep {
+        self.on_line_impl(line, true)
     }
 
     fn on_exit(&mut self, _code: Option<i32>) -> DriverStep {
@@ -2955,6 +3128,11 @@ impl StructuredDriver for AcpDriver {
 
     fn snapshot_state(&self) -> Value {
         serde_json::to_value(&self.state).unwrap_or(Value::Null)
+    }
+
+    fn snapshot_state_raw(&self) -> Box<serde_json::value::RawValue> {
+        serde_json::value::to_raw_value(&self.state)
+            .unwrap_or_else(|_| serde_json::value::RawValue::from_string("null".into()).unwrap())
     }
 
     fn restore_state(&mut self, state: &Value) -> Result<(), DriverError> {

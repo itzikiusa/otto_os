@@ -45,12 +45,15 @@
   let barChunk: Promise<typeof import('./modules/desktop/BarHost.svelte')> | null = null;
   let trayChunk: Promise<typeof import('./modules/desktop/TrayPage.svelte')> | null = null;
   let clipChunk: Promise<typeof import('./modules/clipboard/ClipboardPanel.svelte')> | null = null;
-  // The shell resolves together with the page its route shows (each page is
-  // its own chunk, shell/pages.svelte.ts), so the first shell paint has its
-  // page. `untrack`: the template's `{#await shell()}` must not depend on the
-  // route — a sidebar switch re-running it is how the shell used to remount.
+  // Mount the shell as soon as its chunk resolves while the initial route chunk
+  // loads in parallel — don't block shell mount on `preloadRoute`.
+  // `untrack`: the template's `{#await shell()}` must not depend on the route
+  // — a sidebar switch re-running it is how the shell used to remount.
   const shell = () =>
-    (shellChunk ??= Promise.all([import('./shell/App.svelte'), preloadRoute(untrack(() => router.parts))]).then(([m]) => m));
+    (shellChunk ??= (() => {
+      void preloadRoute(untrack(() => router.parts)).catch(() => {});
+      return import('./shell/App.svelte');
+    })());
   const onboarding = () => (onboardingChunk ??= import('./modules/settings/Onboarding.svelte'));
   const login = () => (loginChunk ??= import('./modules/settings/Login.svelte'));
   const room = () => (roomChunk ??= import('./modules/rooms/RoomGuest.svelte'));

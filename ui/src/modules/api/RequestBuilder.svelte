@@ -270,7 +270,10 @@
   // Request docs arrive from Postman imports, git-pulled collections and agent
   // upserts — untrusted markdown. lib/md's GFM renderer runs the allowlist
   // sanitizer before the `{@html}` sink (and never throws).
-  const docsHtml = $derived(renderMarkdownGfm(draft.docs ?? '', { breaks: true }));
+  // Narrow to `docsText` and gate on the active Docs tab so editing URL/headers/body
+  // never re-parses request markdown off-screen.
+  const docsText = $derived(draft.docs ?? '');
+  const docsHtml = $derived(tab === 'docs' && docsText.trim() ? renderMarkdownGfm(docsText, { breaks: true }) : '');
   const settings = $derived(draft.settings ?? defaultSettings());
   const settingsChanged = $derived(settings.timeout_ms != null || !settings.follow_redirects || !settings.verify_ssl || !!draft.ssh_connection_id);
   function setSetting<K extends keyof ApiSettings>(k: K, v: ApiSettings[K]): void {

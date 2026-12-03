@@ -104,6 +104,8 @@ export interface IdeFsTreeResp {
 export interface IdeFileReadResp {
   path: string; content: string; language?: string | null; size: number;
   sha256: string; binary?: boolean; read_only: boolean; truncated: boolean; line_count: number;
+  gutter?: IdeGutterItem[];
+  symbols?: IdeSymbolNode[];
 }
 
 export interface IdeOpenTab {

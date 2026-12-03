@@ -77,7 +77,7 @@ export interface DebugAndEnvHost {
   runConfigs: IdeRunConfig[];
   detectedConfigs: IdeRunConfig[];
   selectedConfigId: string | null;
-  readonly envState: { gutterTarget: IdeGutterItem | null };
+  readonly envState: { gutterTarget: IdeGutterItem | null; envFullLoaded?: boolean };
   envLoading: boolean;
   envError: string | null;
   activeRun: IdeRunState | null;
@@ -300,10 +300,14 @@ export function startJobsPoller(host: DebugAndEnvHost, prev: Poller | null, onDo
   return poller;
 }
 
-export async function fetchEnvironments(host: DebugAndEnvHost): Promise<void> {
+export async function fetchEnvironments(
+  host: DebugAndEnvHost,
+  opts: { mode?: 'fast' | 'full' } = {},
+): Promise<void> {
   if (!host.target.root) return;
   const key = ideTargetKey(host.target);
   const stale = (): boolean => ideTargetKey(host.target) !== key;
+  const isFast = opts.mode === 'fast';
   host.envLoading = true;
   host.envError = null;
   try {
@@ -315,17 +319,15 @@ export async function fetchEnvironments(host: DebugAndEnvHost): Promise<void> {
       detected_configs?: IdeRunConfig[];
       effective_env?: Record<string, string>;
       accelerators?: IdeMlAcceleratorInfo[];
-    }>(`/ide/environments?${host.targetQuery()}`);
+    }>(`/ide/environments?${host.targetQuery(isFast ? { mode: 'fast' } : {})}`);
     // The project switched while this was in flight: its run configs belong to the old one.
     if (stale()) return;
-    host.projectEnv = resp.env;
-    host.effectiveEnv = resp.effective_env ?? {};
-    if (resp.env?.additional_roots?.length) {
-      host.syncAdditionalRootsFromEnv?.(resp.env.additional_roots);
-    }
-    host.pythonVenvs = resp.python_venvs ?? [];
-    host.accelerators = resp.accelerators ?? [];
-    host.dotenvFiles = resp.dotenv_files ?? [];
+    if (!isFast) host.envState.envFullLoaded = true;
+    host.projectEnv = resp.env; host.effectiveEnv = resp.effective_env ?? {};
+    if (resp.env?.additional_roots?.length) host.syncAdditionalRootsFromEnv?.(resp.env.additional_roots);
+    if (!isFast || resp.python_venvs?.length) host.pythonVenvs = resp.python_venvs ?? [];
+    if (!isFast || resp.accelerators?.length) host.accelerators = resp.accelerators ?? [];
+    if (!isFast || resp.dotenv_files?.length) host.dotenvFiles = resp.dotenv_files ?? [];
     const backendDetected = resp.detected_configs ?? [];
     host.detectedConfigs = backendDetected.length > 0 ? backendDetected : host.detectedConfigs;
     const combined = mergeRunConfigs(resp.configs ?? [], host.detectedConfigs);

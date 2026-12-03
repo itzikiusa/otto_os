@@ -8,8 +8,8 @@ mod drafts;
 
 use chrono::{DateTime, Utc};
 use otto_core::agent_runtime::{
-    ProviderFailure, ProviderTurn, RuntimeAccessMode, RuntimeCapabilities, RuntimeProvider,
-    RuntimeSession, RuntimeSessionStatus, TurnItem, TurnItemKind,
+    error_class, ProviderTurn, RuntimeAccessMode, RuntimeCapabilities, RuntimeProvider,
+    RuntimeSession, RuntimeSessionStatus, TurnItem, TurnItemKind, TurnOutcome,
 };
 use otto_core::{Error, Id, Result};
 use sqlx::Row;
@@ -92,31 +92,111 @@ macro_rules! session_cols {
     () => {
         "id, workspace_id, provider, title, cwd, model, native_thread_id, closed, \
          created_by, created_at, last_active_at, last_seq, seq_reserved, access_mode, parent_id, ui_control, meta, \
-         title_auto, effort, \
-         (SELECT t.payload_json FROM agent_runtime_entities t \
-           WHERE t.session_id = agent_runtime_sessions.id AND t.kind = 'turn' \
-           ORDER BY t.sequence DESC LIMIT 1) AS last_turn_json, \
-         (SELECT e.payload_json FROM agent_runtime_entities e \
-           WHERE e.session_id = agent_runtime_sessions.id AND e.kind = 'turn_item' \
-             AND e.entity_id = (SELECT t.entity_id FROM agent_runtime_entities t \
-               WHERE t.session_id = agent_runtime_sessions.id AND t.kind = 'turn' \
-               ORDER BY t.sequence DESC LIMIT 1) || ':error') AS last_error_json"
+         title_auto, effort, last_turn_status, last_error_class"
     };
 }
 
-/// The latest turn and its failure, from [`session_cols`]' last two columns.
-fn outcome_of(r: &sqlx::sqlite::SqliteRow) -> (Option<ProviderTurn>, Option<ProviderFailure>) {
-    let turn = r
-        .get::<Option<String>, _>("last_turn_json")
-        .and_then(|j| serde_json::from_str::<ProviderTurn>(&j).ok());
-    let failure = r
-        .get::<Option<String>, _>("last_error_json")
-        .and_then(|j| serde_json::from_str::<TurnItem>(&j).ok())
-        .and_then(|i| match i.kind {
-            TurnItemKind::Error { failure } => Some(failure),
-            _ => None,
-        });
-    (turn, failure)
+fn parse_turn_outcome(s: &str) -> Option<TurnOutcome> {
+    match s {
+        "completed" => Some(TurnOutcome::Completed),
+        "failed" => Some(TurnOutcome::Failed),
+        "interrupted" => Some(TurnOutcome::Interrupted),
+        _ => None,
+    }
+}
+
+fn turn_outcome_str(outcome: TurnOutcome) -> &'static str {
+    match outcome {
+        TurnOutcome::Completed => "completed",
+        TurnOutcome::Failed => "failed",
+        TurnOutcome::Interrupted => "interrupted",
+    }
+}
+
+fn entity_touches_outcome(kind: &str, entity_id: &str) -> bool {
+    kind == "turn" || (kind == "turn_item" && entity_id.ends_with(":error"))
+}
+
+/// Recompute and store `last_turn_status` / `last_error_class` (plus the
+/// derived turn timing keys in `meta`) on `agent_runtime_sessions` from the
+/// latest persisted `turn` entity and its `<turn>:error` item. Runs inside the
+/// entity-upsert transaction whenever a turn or error item is written, so
+/// session list/get reads never pay per-row correlated subqueries.
+async fn sync_session_outcome(tx: &mut sqlx::SqliteConnection, session_id: &Id) -> Result<()> {
+    let latest: Option<(String, String)> = sqlx::query_as(
+        "SELECT entity_id, payload_json FROM agent_runtime_entities \
+         WHERE session_id = ? AND kind = 'turn' \
+         ORDER BY sequence DESC LIMIT 1",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(dberr("sync runtime session outcome"))?;
+
+    let Some((turn_entity_id, turn_json)) = latest else {
+        return Ok(());
+    };
+    let Ok(turn) = serde_json::from_str::<ProviderTurn>(&turn_json) else {
+        return Ok(());
+    };
+    let status = TurnOutcome::of(turn.status);
+    let status_str = status.map(turn_outcome_str);
+    let err_class: Option<&'static str> = if status == Some(TurnOutcome::Failed) {
+        let err_id = format!("{turn_entity_id}:error");
+        let err_json: Option<String> = sqlx::query_scalar(
+            "SELECT payload_json FROM agent_runtime_entities \
+             WHERE session_id = ? AND kind = 'turn_item' AND entity_id = ?",
+        )
+        .bind(session_id)
+        .bind(&err_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(dberr("sync runtime session error"))?;
+        err_json
+            .and_then(|j| serde_json::from_str::<TurnItem>(&j).ok())
+            .and_then(|item| match item.kind {
+                TurnItemKind::Error { failure } => Some(error_class(&failure)),
+                _ => None,
+            })
+    } else {
+        None
+    };
+
+    let ended_at = status.and(turn.completed_at).map(|t| t.to_rfc3339());
+    let started_at = turn.started_at.map(|t| t.to_rfc3339());
+    if started_at.is_some() || ended_at.is_some() {
+        let meta_patch = serde_json::json!({
+            "last_turn_started_at": started_at,
+            "last_turn_ended_at": ended_at,
+        })
+        .to_string();
+        sqlx::query(
+            "UPDATE agent_runtime_sessions \
+             SET last_turn_status = ?, last_error_class = ?, \
+                 meta = json_patch(COALESCE(meta, '{}'), ?) \
+             WHERE id = ?",
+        )
+        .bind(status_str)
+        .bind(err_class)
+        .bind(&meta_patch)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(dberr("update runtime session outcome"))?;
+    } else {
+        sqlx::query(
+            "UPDATE agent_runtime_sessions \
+             SET last_turn_status = ?, last_error_class = ? \
+             WHERE id = ?",
+        )
+        .bind(status_str)
+        .bind(err_class)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(dberr("update runtime session outcome"))?;
+    }
+    Ok(())
 }
 
 fn u(v: i64) -> u64 {
@@ -132,7 +212,15 @@ fn row_to_session(r: &sqlx::sqlite::SqliteRow) -> Result<RuntimeSessionRecord> {
     let provider = RuntimeProvider::parse(&provider)
         .ok_or_else(|| Error::Internal(format!("bad runtime provider '{provider}'")))?;
     let closed = r.get::<i64, _>("closed") != 0;
-    let mut session = RuntimeSession {
+    let last_turn_status = r
+        .get::<Option<String>, _>("last_turn_status")
+        .as_deref()
+        .and_then(parse_turn_outcome);
+    let last_error_class = match last_turn_status {
+        Some(TurnOutcome::Failed) => r.get::<Option<String>, _>("last_error_class"),
+        _ => None,
+    };
+    let session = RuntimeSession {
         id: r.get("id"),
         workspace_id: r.get("workspace_id"),
         provider,
@@ -162,11 +250,9 @@ fn row_to_session(r: &sqlx::sqlite::SqliteRow) -> Result<RuntimeSessionRecord> {
         meta: r
             .get::<Option<String>, _>("meta")
             .and_then(|j| serde_json::from_str(&j).ok()),
-        last_turn_status: None,
-        last_error_class: None,
+        last_turn_status,
+        last_error_class,
     };
-    let (turn, failure) = outcome_of(r);
-    session.set_outcome(turn.as_ref(), failure.as_ref());
     Ok(RuntimeSessionRecord {
         session,
         closed,
@@ -587,8 +673,10 @@ impl AgentRuntimeRepo {
         let now = fmt(Utc::now());
         let mut tx = self.pool.begin().await.map_err(dberr("upsert entities"))?;
         let mut max = 0u64;
+        let mut touches_outcome = false;
         for r in rows {
             max = max.max(r.sequence);
+            touches_outcome |= entity_touches_outcome(&r.kind, &r.entity_id);
             sqlx::query(
                 "INSERT INTO agent_runtime_entities (session_id, kind, entity_id, sequence, \
                  payload_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT (session_id, kind, entity_id) \
@@ -615,8 +703,120 @@ impl AgentRuntimeRepo {
         .execute(&mut *tx)
         .await
         .map_err(dberr("upsert entities"))?;
+        if touches_outcome {
+            sync_session_outcome(&mut tx, session_id).await?;
+        }
         tx.commit().await.map_err(dberr("upsert entities"))?;
         Ok(())
+    }
+
+    /// Upsert pre-serialized entities and advance the session's `last_seq` in
+    /// one write without constructing intermediate `serde_json::Value` trees.
+    pub async fn upsert_raw_entities(
+        &self,
+        session_id: &Id,
+        rows: &[RawRuntimeEntityRow],
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let now = fmt(Utc::now());
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(dberr("upsert raw entities"))?;
+        let mut max = 0u64;
+        let mut touches_outcome = false;
+        for r in rows {
+            max = max.max(r.sequence);
+            touches_outcome |= entity_touches_outcome(&r.kind, &r.entity_id);
+            sqlx::query(
+                "INSERT INTO agent_runtime_entities (session_id, kind, entity_id, sequence, \
+                 payload_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT (session_id, kind, entity_id) \
+                 DO UPDATE SET sequence = excluded.sequence, payload_json = excluded.payload_json \
+                 WHERE excluded.sequence >= agent_runtime_entities.sequence",
+            )
+            .bind(session_id)
+            .bind(&r.kind)
+            .bind(&r.entity_id)
+            .bind(i(r.sequence))
+            .bind(&r.payload_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(dberr("upsert raw entity"))?;
+        }
+        sqlx::query(
+            "UPDATE agent_runtime_sessions SET last_seq = MAX(last_seq, ?), \
+             seq_reserved = MAX(seq_reserved, ?), last_active_at = ? WHERE id = ?",
+        )
+        .bind(i(max))
+        .bind(i(max))
+        .bind(&now)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(dberr("upsert raw entities"))?;
+        if touches_outcome {
+            sync_session_outcome(&mut tx, session_id).await?;
+        }
+        tx.commit().await.map_err(dberr("upsert raw entities"))?;
+        Ok(())
+    }
+
+    /// Fetch only open/pending/streaming/queued entity rows needed for boot
+    /// recovery across `session_ids`, avoiding loading settled history rows.
+    pub async fn open_entities_for_recovery(
+        &self,
+        session_ids: &[Id],
+    ) -> Result<Vec<(Id, RawRuntimeEntityRow)>> {
+        if session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for chunk in session_ids.chunks(500) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT session_id, kind, entity_id, sequence, payload_json \
+                 FROM agent_runtime_entities WHERE session_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for sid in chunk {
+                sep.push_bind(sid);
+            }
+            qb.push(
+                ") AND ( \
+                 (kind = 'turn' AND json_extract(payload_json, '$.status') IN ('pending', 'running')) \
+                 OR (kind = 'turn_item' AND ( \
+                     json_extract(payload_json, '$.status') IN ('idle', 'pending', 'running', 'waiting') \
+                     OR json_extract(payload_json, '$.streaming') = 1 \
+                 )) \
+                 OR (kind = 'runtime_request' AND json_extract(payload_json, '$.status') = 'pending') \
+                 OR (kind = 'provider_session' AND ( \
+                     json_extract(payload_json, '$.status') != 'stopped' \
+                     OR COALESCE(json_array_length(json_extract(payload_json, '$.background_tasks')), 0) > 0 \
+                 )) \
+                 OR kind = 'queue' \
+                 ) ORDER BY session_id ASC, sequence ASC",
+            );
+            let rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("open entities for recovery"))?;
+            for r in rows {
+                let sid: Id = r.get("session_id");
+                out.push((
+                    sid,
+                    RawRuntimeEntityRow {
+                        kind: r.get("kind"),
+                        entity_id: r.get("entity_id"),
+                        sequence: u(r.get("sequence")),
+                        payload_json: r.get("payload_json"),
+                    },
+                ));
+            }
+        }
+        Ok(out)
     }
 
     /// Every entity of a session as raw JSON text, oldest update first.
@@ -1069,9 +1269,9 @@ mod tests {
             .is_empty());
     }
 
-    /// The latest-turn columns every list and get reads per row seek
-    /// `idx_agent_runtime_entities_seq` (migration 0231) instead of sorting
-    /// each session's turns: only the outer ORDER BY sorts.
+    /// Session list reads denormalized `last_turn_status`/`last_error_class`
+    /// directly and seeks `idx_agent_runtime_sessions_ws_active` (migration
+    /// 0247) with zero temp B-tree sorts and zero entity subqueries.
     #[tokio::test]
     async fn the_latest_turn_columns_seek_an_index() {
         let pool = mem_pool().await;
@@ -1088,10 +1288,10 @@ mod tests {
         .map(|r| r.get::<String, _>("detail"))
         .collect();
         let sorts = plan.iter().filter(|d| d.contains("TEMP B-TREE")).count();
-        assert_eq!(sorts, 1, "{plan:?}");
+        assert_eq!(sorts, 0, "{plan:?}");
         assert!(
             plan.iter()
-                .any(|d| d.contains("idx_agent_runtime_entities_seq")),
+                .any(|d| d.contains("idx_agent_runtime_sessions_ws_active")),
             "{plan:?}"
         );
     }

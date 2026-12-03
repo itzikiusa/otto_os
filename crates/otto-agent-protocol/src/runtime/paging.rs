@@ -2,6 +2,7 @@
 //! `GET /runtime-sessions/{id}/events`.
 
 use std::collections::HashSet;
+use std::ops::Bound;
 
 use otto_core::agent_runtime::{
     PlanArtifact, ProviderTurn, RuntimeReplay, RuntimeRequest, RuntimeRequestStatus,
@@ -29,7 +30,7 @@ fn text_lines(s: &str) -> usize {
     }
 }
 
-fn estimate_item_lines(item: &TurnItem, compact: bool) -> usize {
+pub(super) fn estimate_item_lines(item: &TurnItem, compact: bool) -> usize {
     let omit_settled = compact && !item.status.is_open() && !item.is_streaming();
     let err_lines = item.error.as_deref().map_or(0, text_lines);
     match &item.kind {
@@ -118,6 +119,47 @@ impl Projection {
         self.snapshot_tail_with_lines(max_turns, compact, None)
     }
 
+    fn turn_line_and_item_counts(&self, tid: &Id, compact: bool) -> (usize, usize) {
+        let Some(ids) = self.items_by_turn.get(tid) else {
+            return (1, 0);
+        };
+        let mut lines = 0usize;
+        for id in ids {
+            let n = self
+                .item_lines
+                .get(id)
+                .map(|&(full, comp)| if compact { comp } else { full })
+                .unwrap_or(1);
+            lines = lines.saturating_add(n);
+        }
+        (lines.max(1), ids.len())
+    }
+
+    fn close_subagent_family<'a>(&'a self, kept: &mut HashSet<&'a str>) {
+        let mut parents_to_add: Vec<&'a str> = Vec::new();
+        for &id in kept.iter() {
+            if let Some(pid) = self.items.get(id).and_then(|i| i.parent_item_id.as_deref()) {
+                if let Some(parent) = self.items.get(pid) {
+                    parents_to_add.push(parent.id.as_str());
+                }
+            }
+        }
+        for p in parents_to_add {
+            kept.insert(p);
+        }
+        let mut children_to_add: Vec<&'a str> = Vec::new();
+        for &id in kept.iter() {
+            if let Some(children) = self.children_by_parent.get(id) {
+                for cid in children {
+                    children_to_add.push(cid.as_str());
+                }
+            }
+        }
+        for c in children_to_add {
+            kept.insert(c);
+        }
+    }
+
     pub(super) fn snapshot_tail_with_lines(
         &self,
         max_turns: usize,
@@ -125,8 +167,11 @@ impl Projection {
         max_lines: Option<usize>,
     ) -> RuntimeSnapshot {
         let cap = max_turns.clamp(1, MAX_TAIL_TURNS);
-        let mut all_turns: Vec<ProviderTurn> = self.turns.values().cloned().collect();
-        all_turns.sort_by_key(|t| t.ordinal);
+        let all_turns: Vec<&ProviderTurn> = self
+            .turn_order
+            .values()
+            .filter_map(|id| self.turns.get(id))
+            .collect();
         if all_turns.is_empty() || (!compact && max_lines.is_none() && all_turns.len() <= cap) {
             return self.snapshot_compact(compact);
         }
@@ -152,30 +197,13 @@ impl Projection {
 
         if let Some(raw_lines) = max_lines {
             let line_budget = raw_lines.clamp(MIN_MAX_LINES, MAX_MAX_LINES);
-            let candidate_ids: HashSet<&str> =
-                all_turns[split..].iter().map(|t| t.id.as_str()).collect();
-            let mut per_turn: std::collections::HashMap<&str, (usize, usize)> =
-                std::collections::HashMap::with_capacity(candidate_ids.len());
-            for item in self.items.values() {
-                if let Some(tid) = item
-                    .turn_id
-                    .as_deref()
-                    .filter(|tid| candidate_ids.contains(tid))
-                {
-                    let entry = per_turn.entry(tid).or_insert((0, 0));
-                    entry.0 = entry.0.saturating_add(estimate_item_lines(item, compact));
-                    entry.1 += 1;
-                }
-            }
             let mut acc_lines = 0usize;
             let mut acc_items = 0usize;
             let mut line_split = all_turns.len().saturating_sub(1);
             for idx in (split..all_turns.len()).rev() {
-                let (t_lines, t_items) = per_turn
-                    .get(all_turns[idx].id.as_str())
-                    .copied()
-                    .unwrap_or((1, 0));
-                let next_lines = acc_lines.saturating_add(t_lines.max(1));
+                let (t_lines, t_items) =
+                    self.turn_line_and_item_counts(&all_turns[idx].id, compact);
+                let next_lines = acc_lines.saturating_add(t_lines);
                 let next_items = acc_items.saturating_add(t_items);
                 if idx < all_turns.len() - 1
                     && (next_lines > line_budget
@@ -193,30 +221,17 @@ impl Projection {
                 None => line_split,
             };
         } else if compact && all_turns.len().saturating_sub(split) > 2 {
-            let candidate_ids: HashSet<&str> =
-                all_turns[split..].iter().map(|t| t.id.as_str()).collect();
-            let mut per_turn: std::collections::HashMap<&str, usize> =
-                std::collections::HashMap::with_capacity(candidate_ids.len());
-            for item in self.items.values() {
-                if let Some(tid) = item
-                    .turn_id
-                    .as_deref()
-                    .filter(|tid| candidate_ids.contains(tid))
-                {
-                    *per_turn.entry(tid).or_default() += 1;
-                }
-            }
             let mut kept_count: usize = all_turns[split..]
                 .iter()
-                .map(|t| per_turn.get(t.id.as_str()).copied().unwrap_or(0))
+                .map(|t| self.items_by_turn.get(&t.id).map_or(0, Vec::len))
                 .sum();
             while all_turns.len() - split > 2 && kept_count > COMPACT_TAIL_MAX_ITEMS {
-                let cand = &all_turns[split];
+                let cand = all_turns[split];
                 if !cand.status.is_terminal() || pending_turn_ids.contains(cand.id.as_str()) {
                     break;
                 }
                 kept_count =
-                    kept_count.saturating_sub(per_turn.get(cand.id.as_str()).copied().unwrap_or(0));
+                    kept_count.saturating_sub(self.items_by_turn.get(&cand.id).map_or(0, Vec::len));
                 split += 1;
             }
         }
@@ -225,39 +240,39 @@ impl Projection {
             return self.snapshot_compact(compact);
         }
 
-        let older_turn_ids: HashSet<&str> =
-            all_turns[..split].iter().map(|t| t.id.as_str()).collect();
-        let kept_turns = all_turns[split..].to_vec();
+        let kept_turns: Vec<ProviderTurn> =
+            all_turns[split..].iter().map(|t| (*t).clone()).collect();
         let kept_turn_ids: HashSet<&str> = kept_turns.iter().map(|t| t.id.as_str()).collect();
 
-        let max_older_item_ord = self
-            .items
-            .values()
-            .filter(|i| {
-                i.turn_id
-                    .as_deref()
-                    .is_some_and(|tid| older_turn_ids.contains(tid))
-            })
-            .map(|i| i.ordinal)
+        let max_older_item_ord = all_turns[..split]
+            .iter()
+            .filter_map(|t| self.turn_max_item_ord.get(&t.id).copied())
             .max()
             .unwrap_or(0);
 
-        let mut kept_item_ids: HashSet<&str> = self
-            .items
-            .values()
-            .filter(|i| match i.turn_id.as_deref() {
-                Some(tid) => kept_turn_ids.contains(tid) || i.status.is_open(),
-                None => i.ordinal > max_older_item_ord || i.status.is_open(),
-            })
-            .map(|i| i.id.as_str())
-            .collect();
+        let mut kept_item_ids: HashSet<&str> = HashSet::new();
+        for t in &all_turns[split..] {
+            if let Some(ids) = self.items_by_turn.get(&t.id) {
+                for id in ids {
+                    kept_item_ids.insert(id.as_str());
+                }
+            }
+        }
+        for id in &self.open_item_ids {
+            kept_item_ids.insert(id.as_str());
+        }
+        for (_, id) in self
+            .turnless_items
+            .range((Bound::Excluded(max_older_item_ord), Bound::Unbounded))
+        {
+            kept_item_ids.insert(id.as_str());
+        }
 
-        close_subagent_family(&self.items, &mut kept_item_ids);
+        self.close_subagent_family(&mut kept_item_ids);
 
-        let mut turn_items: Vec<TurnItem> = self
-            .items
-            .values()
-            .filter(|i| kept_item_ids.contains(i.id.as_str()))
+        let mut turn_items: Vec<TurnItem> = kept_item_ids
+            .iter()
+            .filter_map(|id| self.items.get(*id))
             .map(|i| {
                 if compact {
                     i.compact_for_snapshot()
@@ -340,11 +355,11 @@ impl Projection {
         max_lines: Option<usize>,
     ) -> RuntimeSnapshot {
         let cap = limit_turns.clamp(1, MAX_PAGE_TURNS);
-        let mut all_turns: Vec<ProviderTurn> = self.turns.values().cloned().collect();
-        all_turns.sort_by_key(|t| t.ordinal);
-
-        let older_end = all_turns.partition_point(|t| t.ordinal < before_turn_ordinal);
-        let older_all = &all_turns[..older_end];
+        let older_all: Vec<&ProviderTurn> = self
+            .turn_order
+            .range(..before_turn_ordinal)
+            .filter_map(|(_, id)| self.turns.get(id))
+            .collect();
         if older_all.is_empty() {
             return RuntimeSnapshot::default();
         }
@@ -352,30 +367,13 @@ impl Projection {
         let mut split = older_all.len().saturating_sub(cap);
         if let Some(raw_lines) = max_lines {
             let line_budget = raw_lines.clamp(MIN_MAX_LINES, MAX_MAX_LINES);
-            let candidate_ids: HashSet<&str> =
-                older_all[split..].iter().map(|t| t.id.as_str()).collect();
-            let mut per_turn: std::collections::HashMap<&str, (usize, usize)> =
-                std::collections::HashMap::with_capacity(candidate_ids.len());
-            for item in self.items.values() {
-                if let Some(tid) = item
-                    .turn_id
-                    .as_deref()
-                    .filter(|tid| candidate_ids.contains(tid))
-                {
-                    let entry = per_turn.entry(tid).or_insert((0, 0));
-                    entry.0 = entry.0.saturating_add(estimate_item_lines(item, compact));
-                    entry.1 += 1;
-                }
-            }
             let mut acc_lines = 0usize;
             let mut acc_items = 0usize;
             let mut line_split = older_all.len().saturating_sub(1);
             for idx in (split..older_all.len()).rev() {
-                let (t_lines, t_items) = per_turn
-                    .get(older_all[idx].id.as_str())
-                    .copied()
-                    .unwrap_or((1, 0));
-                let next_lines = acc_lines.saturating_add(t_lines.max(1));
+                let (t_lines, t_items) =
+                    self.turn_line_and_item_counts(&older_all[idx].id, compact);
+                let next_lines = acc_lines.saturating_add(t_lines);
                 let next_items = acc_items.saturating_add(t_items);
                 if idx < older_all.len() - 1
                     && (next_lines > line_budget
@@ -390,54 +388,53 @@ impl Projection {
             }
             split = line_split;
         }
-        let page_turns = older_all[split..].to_vec();
+        let page_turns: Vec<ProviderTurn> =
+            older_all[split..].iter().map(|t| (*t).clone()).collect();
         let page_turn_ids: HashSet<&str> = page_turns.iter().map(|t| t.id.as_str()).collect();
-        let even_older_ids: HashSet<&str> =
-            older_all[..split].iter().map(|t| t.id.as_str()).collect();
 
         let lower_excl = if split == 0 {
             0
         } else {
-            self.items
-                .values()
-                .filter(|i| {
-                    i.turn_id
-                        .as_deref()
-                        .is_some_and(|tid| even_older_ids.contains(tid))
-                })
-                .map(|i| i.ordinal)
+            older_all[..split]
+                .iter()
+                .filter_map(|t| self.turn_max_item_ord.get(&t.id).copied())
                 .max()
                 .unwrap_or(0)
         };
 
-        let prev_max_ord = self
-            .items
-            .values()
-            .filter(|i| {
-                i.turn_id
-                    .as_deref()
-                    .is_some_and(|tid| page_turn_ids.contains(tid) || even_older_ids.contains(tid))
-            })
-            .map(|i| i.ordinal)
+        let prev_max_ord = older_all
+            .iter()
+            .filter_map(|t| self.turn_max_item_ord.get(&t.id).copied())
             .max()
             .unwrap_or(0);
 
-        let mut kept_item_ids: HashSet<&str> = self
-            .items
-            .values()
-            .filter(|i| match i.turn_id.as_deref() {
-                Some(tid) => page_turn_ids.contains(tid),
-                None => (split == 0 || i.ordinal > lower_excl) && i.ordinal <= prev_max_ord,
-            })
-            .map(|i| i.id.as_str())
-            .collect();
+        let mut kept_item_ids: HashSet<&str> = HashSet::new();
+        for t in &older_all[split..] {
+            if let Some(ids) = self.items_by_turn.get(&t.id) {
+                for id in ids {
+                    kept_item_ids.insert(id.as_str());
+                }
+            }
+        }
+        let lower_bound = if split == 0 {
+            Bound::Unbounded
+        } else {
+            Bound::Excluded(lower_excl)
+        };
+        if split == 0 || lower_excl < prev_max_ord {
+            for (_, id) in self
+                .turnless_items
+                .range((lower_bound, Bound::Included(prev_max_ord)))
+            {
+                kept_item_ids.insert(id.as_str());
+            }
+        }
 
-        close_subagent_family(&self.items, &mut kept_item_ids);
+        self.close_subagent_family(&mut kept_item_ids);
 
-        let mut turn_items: Vec<TurnItem> = self
-            .items
-            .values()
-            .filter(|i| kept_item_ids.contains(i.id.as_str()))
+        let mut turn_items: Vec<TurnItem> = kept_item_ids
+            .iter()
+            .filter_map(|id| self.items.get(*id))
             .map(|i| {
                 if compact {
                     i.compact_for_snapshot()
@@ -487,37 +484,6 @@ impl Projection {
             oldest_turn_ordinal,
             older_turns: split as u32,
         }
-    }
-}
-
-fn close_subagent_family<'a>(
-    items: &'a std::collections::HashMap<Id, TurnItem>,
-    kept: &mut HashSet<&'a str>,
-) {
-    let mut parents_to_add: Vec<&'a str> = Vec::new();
-    for item in items.values() {
-        if kept.contains(item.id.as_str()) {
-            if let Some(pid) = item.parent_item_id.as_deref() {
-                if let Some(parent) = items.get(pid) {
-                    parents_to_add.push(parent.id.as_str());
-                }
-            }
-        }
-    }
-    for p in parents_to_add {
-        kept.insert(p);
-    }
-    let children_to_add: Vec<&'a str> = items
-        .values()
-        .filter(|i| {
-            i.parent_item_id
-                .as_deref()
-                .is_some_and(|pid| kept.contains(pid))
-        })
-        .map(|i| i.id.as_str())
-        .collect();
-    for c in children_to_add {
-        kept.insert(c);
     }
 }
 
@@ -665,84 +631,72 @@ mod tests {
         for ord in 1..=turn_count {
             if ord == 1 || ord == 26 {
                 let bid = format!("b-{ord}");
-                p.items.insert(
-                    bid.clone(),
-                    TurnItem {
-                        id: bid,
-                        turn_id: None,
-                        ordinal: item_ord,
-                        status: TurnItemStatus::Completed,
-                        title: None,
-                        error: None,
-                        started_at: None,
-                        completed_at: None,
-                        updated_at: Utc::now(),
-                        parent_item_id: None,
-                        detail_omitted: false,
-                        kind: TurnItemKind::SessionBoundary { handoff: None },
-                    },
-                );
+                p.upsert_item_entry(TurnItem {
+                    id: bid,
+                    turn_id: None,
+                    ordinal: item_ord,
+                    status: TurnItemStatus::Completed,
+                    title: None,
+                    error: None,
+                    started_at: None,
+                    completed_at: None,
+                    updated_at: Utc::now(),
+                    parent_item_id: None,
+                    detail_omitted: false,
+                    kind: TurnItemKind::SessionBoundary { handoff: None },
+                });
                 item_ord += 1;
             }
             let tid = format!("t-{ord}");
-            p.turns.insert(
-                tid.clone(),
-                ProviderTurn {
-                    id: tid.clone(),
-                    ordinal: ord,
-                    status: ProviderTurnStatus::Completed,
-                    started_at: Some(Utc::now()),
-                    completed_at: Some(Utc::now()),
-                    turn_token_usage: None,
-                    origin: TurnOrigin::User,
-                    model: None,
-                    effort: None,
-                },
-            );
+            p.upsert_turn_entry(ProviderTurn {
+                id: tid.clone(),
+                ordinal: ord,
+                status: ProviderTurnStatus::Completed,
+                started_at: Some(Utc::now()),
+                completed_at: Some(Utc::now()),
+                turn_token_usage: None,
+                origin: TurnOrigin::User,
+                model: None,
+                effort: None,
+            });
             let uid = format!("u-{ord}");
-            p.items.insert(
-                uid.clone(),
-                TurnItem {
-                    id: uid,
-                    turn_id: Some(tid.clone()),
-                    ordinal: item_ord,
-                    status: TurnItemStatus::Completed,
-                    title: None,
-                    error: None,
-                    started_at: Some(Utc::now()),
-                    completed_at: Some(Utc::now()),
-                    updated_at: Utc::now(),
-                    parent_item_id: None,
-                    detail_omitted: false,
-                    kind: TurnItemKind::UserMessage {
-                        text: format!("q {ord}"),
-                        attachments: Vec::new(),
-                    },
+            p.upsert_item_entry(TurnItem {
+                id: uid,
+                turn_id: Some(tid.clone()),
+                ordinal: item_ord,
+                status: TurnItemStatus::Completed,
+                title: None,
+                error: None,
+                started_at: Some(Utc::now()),
+                completed_at: Some(Utc::now()),
+                updated_at: Utc::now(),
+                parent_item_id: None,
+                detail_omitted: false,
+                kind: TurnItemKind::UserMessage {
+                    text: format!("q {ord}"),
+                    attachments: Vec::new(),
                 },
-            );
+            });
             item_ord += 1;
             let aid = format!("a-{ord}");
-            p.items.insert(
-                aid.clone(),
-                TurnItem {
-                    id: aid,
-                    turn_id: Some(tid),
-                    ordinal: item_ord,
-                    status: TurnItemStatus::Completed,
-                    title: None,
-                    error: None,
-                    started_at: Some(Utc::now()),
-                    completed_at: Some(Utc::now()),
-                    updated_at: Utc::now(),
-                    parent_item_id: None,
-                    detail_omitted: false,
-                    kind: TurnItemKind::AssistantMessage {
-                        message_id: format!("m-{ord}"),
-                        text: format!("ans {ord}"),
-                        streaming: false,
-                    },
+            p.upsert_item_entry(TurnItem {
+                id: aid,
+                turn_id: Some(tid),
+                ordinal: item_ord,
+                status: TurnItemStatus::Completed,
+                title: None,
+                error: None,
+                started_at: Some(Utc::now()),
+                completed_at: Some(Utc::now()),
+                updated_at: Utc::now(),
+                parent_item_id: None,
+                detail_omitted: false,
+                kind: TurnItemKind::AssistantMessage {
+                    message_id: format!("m-{ord}"),
+                    text: format!("ans {ord}"),
+                    streaming: false,
                 },
-            );
+            });
             item_ord += 1;
         }
         p
@@ -797,47 +751,41 @@ mod tests {
 
         for ord in 1..=58u32 {
             let tid = format!("t-{ord}");
-            p.turns.insert(
-                tid.clone(),
-                ProviderTurn {
-                    id: tid.clone(),
-                    ordinal: ord,
-                    status: ProviderTurnStatus::Completed,
-                    started_at: Some(Utc::now()),
-                    completed_at: Some(Utc::now()),
-                    turn_token_usage: None,
-                    origin: TurnOrigin::User,
-                    model: None,
-                    effort: None,
-                },
-            );
+            p.upsert_turn_entry(ProviderTurn {
+                id: tid.clone(),
+                ordinal: ord,
+                status: ProviderTurnStatus::Completed,
+                started_at: Some(Utc::now()),
+                completed_at: Some(Utc::now()),
+                turn_token_usage: None,
+                origin: TurnOrigin::User,
+                model: None,
+                effort: None,
+            });
             let uid = format!("u-{ord}");
-            p.items.insert(
-                uid.clone(),
-                TurnItem {
-                    id: uid,
-                    turn_id: Some(tid.clone()),
-                    ordinal: item_ord,
-                    status: TurnItemStatus::Completed,
-                    title: None,
-                    error: None,
-                    started_at: Some(Utc::now()),
-                    completed_at: Some(Utc::now()),
-                    updated_at: Utc::now(),
-                    parent_item_id: None,
-                    detail_omitted: false,
-                    kind: TurnItemKind::UserMessage {
-                        text: format!("user prompt {ord}"),
-                        attachments: Vec::new(),
-                    },
+            p.upsert_item_entry(TurnItem {
+                id: uid,
+                turn_id: Some(tid.clone()),
+                ordinal: item_ord,
+                status: TurnItemStatus::Completed,
+                title: None,
+                error: None,
+                started_at: Some(Utc::now()),
+                completed_at: Some(Utc::now()),
+                updated_at: Utc::now(),
+                parent_item_id: None,
+                detail_omitted: false,
+                kind: TurnItemKind::UserMessage {
+                    text: format!("user prompt {ord}"),
+                    attachments: Vec::new(),
                 },
-            );
+            });
             item_ord += 1;
 
             for step in 0..68u32 {
                 let cid = format!("w-{ord}-{step}");
                 let mut item = TurnItem {
-                    id: cid.clone(),
+                    id: cid,
                     turn_id: Some(tid.clone()),
                     ordinal: item_ord,
                     status: TurnItemStatus::Completed,
@@ -875,32 +823,29 @@ mod tests {
                     assert!(new_str.is_none());
                     assert!(diff_str.as_ref().is_some_and(|d| d.len() <= 48 * 1024));
                 }
-                p.items.insert(cid, item);
+                p.upsert_item_entry(item);
                 item_ord += 1;
             }
 
             let aid = format!("a-{ord}");
-            p.items.insert(
-                aid.clone(),
-                TurnItem {
-                    id: aid,
-                    turn_id: Some(tid),
-                    ordinal: item_ord,
-                    status: TurnItemStatus::Completed,
-                    title: None,
-                    error: None,
-                    started_at: Some(Utc::now()),
-                    completed_at: Some(Utc::now()),
-                    updated_at: Utc::now(),
-                    parent_item_id: None,
-                    detail_omitted: false,
-                    kind: TurnItemKind::AssistantMessage {
-                        message_id: format!("m-{ord}"),
-                        text: format!("Concise answer for turn {ord}."),
-                        streaming: false,
-                    },
+            p.upsert_item_entry(TurnItem {
+                id: aid,
+                turn_id: Some(tid),
+                ordinal: item_ord,
+                status: TurnItemStatus::Completed,
+                title: None,
+                error: None,
+                started_at: Some(Utc::now()),
+                completed_at: Some(Utc::now()),
+                updated_at: Utc::now(),
+                parent_item_id: None,
+                detail_omitted: false,
+                kind: TurnItemKind::AssistantMessage {
+                    message_id: format!("m-{ord}"),
+                    text: format!("Concise answer for turn {ord}."),
+                    streaming: false,
                 },
-            );
+            });
             item_ord += 1;
         }
 
@@ -935,64 +880,55 @@ mod tests {
 
         for ord in 1..=25u32 {
             let tid = format!("t-{ord}");
-            p.turns.insert(
-                tid.clone(),
-                ProviderTurn {
-                    id: tid.clone(),
-                    ordinal: ord,
-                    status: ProviderTurnStatus::Completed,
-                    started_at: Some(Utc::now()),
-                    completed_at: Some(Utc::now()),
-                    turn_token_usage: None,
-                    origin: TurnOrigin::User,
-                    model: None,
-                    effort: None,
-                },
-            );
+            p.upsert_turn_entry(ProviderTurn {
+                id: tid.clone(),
+                ordinal: ord,
+                status: ProviderTurnStatus::Completed,
+                started_at: Some(Utc::now()),
+                completed_at: Some(Utc::now()),
+                turn_token_usage: None,
+                origin: TurnOrigin::User,
+                model: None,
+                effort: None,
+            });
             let uid = format!("u-{ord}");
-            p.items.insert(
-                uid.clone(),
-                TurnItem {
-                    id: uid,
-                    turn_id: Some(tid.clone()),
-                    ordinal: item_ord,
-                    status: TurnItemStatus::Completed,
-                    title: None,
-                    error: None,
-                    started_at: Some(Utc::now()),
-                    completed_at: Some(Utc::now()),
-                    updated_at: Utc::now(),
-                    parent_item_id: None,
-                    detail_omitted: false,
-                    kind: TurnItemKind::UserMessage {
-                        text: format!("q {ord}"),
-                        attachments: Vec::new(),
-                    },
+            p.upsert_item_entry(TurnItem {
+                id: uid,
+                turn_id: Some(tid.clone()),
+                ordinal: item_ord,
+                status: TurnItemStatus::Completed,
+                title: None,
+                error: None,
+                started_at: Some(Utc::now()),
+                completed_at: Some(Utc::now()),
+                updated_at: Utc::now(),
+                parent_item_id: None,
+                detail_omitted: false,
+                kind: TurnItemKind::UserMessage {
+                    text: format!("q {ord}"),
+                    attachments: Vec::new(),
                 },
-            );
+            });
             item_ord += 1;
             let aid = format!("a-{ord}");
-            p.items.insert(
-                aid.clone(),
-                TurnItem {
-                    id: aid,
-                    turn_id: Some(tid),
-                    ordinal: item_ord,
-                    status: TurnItemStatus::Completed,
-                    title: None,
-                    error: None,
-                    started_at: Some(Utc::now()),
-                    completed_at: Some(Utc::now()),
-                    updated_at: Utc::now(),
-                    parent_item_id: None,
-                    detail_omitted: false,
-                    kind: TurnItemKind::AssistantMessage {
-                        message_id: format!("m-{ord}"),
-                        text: prose_950_lines.clone(),
-                        streaming: false,
-                    },
+            p.upsert_item_entry(TurnItem {
+                id: aid,
+                turn_id: Some(tid),
+                ordinal: item_ord,
+                status: TurnItemStatus::Completed,
+                title: None,
+                error: None,
+                started_at: Some(Utc::now()),
+                completed_at: Some(Utc::now()),
+                updated_at: Utc::now(),
+                parent_item_id: None,
+                detail_omitted: false,
+                kind: TurnItemKind::AssistantMessage {
+                    message_id: format!("m-{ord}"),
+                    text: prose_950_lines.clone(),
+                    streaming: false,
                 },
-            );
+            });
             item_ord += 1;
         }
 
@@ -1024,41 +960,35 @@ mod tests {
         let big = "line of output\n".repeat(1_200);
         for ord in 1..=6u32 {
             let tid = format!("t-{ord}");
-            p.turns.insert(
-                tid.clone(),
-                ProviderTurn {
-                    id: tid.clone(),
-                    ordinal: ord,
-                    status: ProviderTurnStatus::Completed,
-                    started_at: Some(Utc::now()),
-                    completed_at: Some(Utc::now()),
-                    turn_token_usage: None,
-                    origin: TurnOrigin::User,
-                    model: None,
-                    effort: None,
+            p.upsert_turn_entry(ProviderTurn {
+                id: tid.clone(),
+                ordinal: ord,
+                status: ProviderTurnStatus::Completed,
+                started_at: Some(Utc::now()),
+                completed_at: Some(Utc::now()),
+                turn_token_usage: None,
+                origin: TurnOrigin::User,
+                model: None,
+                effort: None,
+            });
+            p.upsert_item_entry(TurnItem {
+                id: format!("i-{ord}"),
+                turn_id: Some(tid),
+                ordinal: ord,
+                status: TurnItemStatus::Completed,
+                title: None,
+                error: None,
+                started_at: Some(Utc::now()),
+                completed_at: Some(Utc::now()),
+                updated_at: Utc::now(),
+                parent_item_id: None,
+                detail_omitted: false,
+                kind: TurnItemKind::AssistantMessage {
+                    message_id: format!("m-{ord}"),
+                    text: big.clone(),
+                    streaming: false,
                 },
-            );
-            p.items.insert(
-                format!("i-{ord}"),
-                TurnItem {
-                    id: format!("i-{ord}"),
-                    turn_id: Some(tid),
-                    ordinal: ord,
-                    status: TurnItemStatus::Completed,
-                    title: None,
-                    error: None,
-                    started_at: Some(Utc::now()),
-                    completed_at: Some(Utc::now()),
-                    updated_at: Utc::now(),
-                    parent_item_id: None,
-                    detail_omitted: false,
-                    kind: TurnItemKind::AssistantMessage {
-                        message_id: format!("m-{ord}"),
-                        text: big.clone(),
-                        streaming: false,
-                    },
-                },
-            );
+            });
         }
         // Pin turn 2 with a pending approval request; even with the tightest
         // `max_lines` clamp (200), turn 2..=6 must stay in the tail snapshot.

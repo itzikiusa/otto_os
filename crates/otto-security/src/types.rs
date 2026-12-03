@@ -365,6 +365,8 @@ pub struct ProjectScans {
     pub baseline: Option<String>,
     #[serde(default)]
     pub roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_detail: Option<ScanDetail>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

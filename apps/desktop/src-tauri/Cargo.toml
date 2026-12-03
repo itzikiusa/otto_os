@@ -1,6 +1,6 @@
 [package]
 name = "otto-desktop"
-version = "0.7.2"
+version = "0.7.3"
 edition = "2021"
 license = "MIT"
 
@@ -66,3 +66,13 @@ strip = "debuginfo"
 
 [profile.release.package.flate2]
 opt-level = 2
+
+# Shipped release profile (.github/workflows/release.yml): thin LTO + -Os +
+# symbol strip dramatically shrinks otto-desktop while staying hidden behind
+# build-ottod in CI.
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 16
+strip = "symbols"

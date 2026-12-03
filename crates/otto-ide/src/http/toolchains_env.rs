@@ -403,6 +403,10 @@ pub(super) async fn get_environments(
     Query(q): Query<IdeTargetQuery>,
 ) -> ApiResult<Json<IdeEnvironmentsResp>> {
     let has_root_auth = otto_core::auth::root_authority(&user);
+    let fast_mode = q
+        .mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("fast"));
     let mut target = q.into_target_spec()?;
     let resolved = ctx.ide().targets.resolve(&ctx, &user, &target).await?;
     merge_resolved_additional_roots(&mut target, &resolved);
@@ -410,13 +414,14 @@ pub(super) async fn get_environments(
     let resp = ctx
         .ide()
         .environments
-        .get_environments_for_user(
+        .get_environments_for_user_with_mode(
             &ctx.pool(),
             ctx.secrets(),
             &ctx.ide().targets,
             &target,
             ssh.as_ref(),
             has_root_auth,
+            fast_mode,
         )
         .await?;
     Ok(Json(resp))

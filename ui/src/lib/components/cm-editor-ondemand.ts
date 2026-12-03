@@ -18,11 +18,13 @@ import { eslintLanguageId, eslintPackageDirFor } from './cm-ide-eslint-model';
 import { isIdeManifestPath } from './cm-ide-manifest';
 import { lspLanguageIdFor, normalizeIdeLspServerLang } from './cm-ide-keymap';
 import {
+  LSP_CODE_LANGUAGES,
   registerIdeLspPluginLanguage,
   resolveIdeLspModuleRoot,
   shouldAttachIdeLsp,
   toAbsoluteIdeFilePath,
 } from './cm-ide-lsp-completion';
+import { getLspTransportState, setLspTransportState } from './cm-ide-lsp-transport';
 
 export { lspLanguageIdFor, normalizeIdeLspServerLang, resolveIdeLspModuleRoot, toAbsoluteIdeFilePath };
 
@@ -108,6 +110,8 @@ export async function withEslintQuickFixes<T>(view: EditorView, line: number, fi
   const [own, lint] = await Promise.all([fixes, eslintMod?.eslintQuickFixes(view, line) ?? []]);
   return lint.length ? [...(own ?? []), ...lint] : own;
 }
+let lastLspAttachAt = 0;
+
 export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void> {
   const eslintComp = new Compartment();
   /** The file's own language server extensions, then ESLint's (filled in once it attaches). */
@@ -115,6 +119,9 @@ export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void
     void attachEslint(opts, absFile, eslintComp);
     return [exts, eslintComp.of([])];
   };
+  let markedConnecting = false;
+  let connectingRoot = '';
+  let connectingLang = '';
   try {
     const resolvedRoot = resolveIdeLspModuleRoot(opts.rootPath, opts.filePath, opts.projectFolders ?? []);
     const absFile = toAbsoluteIdeFilePath(opts.rootPath, opts.filePath) || opts.filePath;
@@ -123,6 +130,7 @@ export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void
     const serverLang = normalizeIdeLspServerLang(lspLang);
     // The Jenkinsfile server runs for local projects only (lsp_host/servers.rs).
     if (serverLang === 'jenkinsfile' && opts.connId) return;
+    const isBuiltIn = LSP_CODE_LANGUAGES.has(serverLang);
     if (!shouldAttachIdeLsp(opts.filePath, lspLang, opts.rootPath)) {
       // A plugin server (Kotlin, …) is known only from the daemon's capability list.
       if (opts.connId || !auth.isRoot) return;
@@ -134,28 +142,64 @@ export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void
     if (!opts.connId) {
       // The daemon serves a local pooled language server to root only (403 otherwise).
       if (!auth.isRoot) return;
-      let caps = await getLspCapabilities(false);
-      if (opts.ideMode && caps && !caps.servers.some((s) => s.lang === serverLang && s.available)) {
-        caps = await getLspCapabilities(true);
-      }
-      if (!caps?.servers.some((s) => s.lang === serverLang && s.available)) {
-        // No tsserver: ESLint still lints a JS / TS file on its own.
-        if (eslintLanguageId(absFile) && opts.isCurrent()) opts.editorView.dispatch({ effects: opts.lspCompartment.reconfigure(withEslint([], absFile)) });
-        return;
+      // Built-in LSP_CODE_LANGUAGES dial /ws/lsp directly (skipping the /lsp/capabilities
+      // HTTP preflight roundtrip); close/unavailable is handled cleanly by the transport.
+      if (!isBuiltIn) {
+        let caps = await getLspCapabilities(false);
+        if (opts.ideMode && caps && !caps.servers.some((s) => s.lang === serverLang && s.available)) {
+          caps = await getLspCapabilities(true);
+        }
+        if (!caps?.servers.some((s) => s.lang === serverLang && s.available)) {
+          if (eslintLanguageId(absFile) && opts.isCurrent()) opts.editorView.dispatch({ effects: opts.lspCompartment.reconfigure(withEslint([], absFile)) });
+          return;
+        }
       }
     }
     if (!opts.isCurrent()) return;
+
+    // Mark connecting immediately so cm-ide-semantic suppresses its t=10ms HTTP diagnostics
+    // fallback while chunks load and the WS dials.
+    if (getLspTransportState(resolvedRoot, serverLang) === 'idle') {
+      setLspTransportState(resolvedRoot, serverLang, 'connecting');
+      if (opts.rootPath && opts.rootPath !== resolvedRoot && getLspTransportState(opts.rootPath, serverLang) === 'idle') {
+        setLspTransportState(opts.rootPath, serverLang, 'connecting');
+      }
+      markedConnecting = true;
+      connectingRoot = resolvedRoot;
+      connectingLang = serverLang;
+    }
 
     const wsUri = lspWsUrl(serverLang, resolvedRoot, absFile, opts.connId);
     const token = getToken();
     const protocols = token ? [WS_BEARER_SUBPROTOCOL, token] : undefined;
     const rootUri = pathToFileUri(resolvedRoot);
     const documentUri = absFile.includes('://') ? absFile : pathToFileUri(absFile);
-    const mod = await opts.ensureIdeMod();
-    if (!opts.isCurrent()) return;
-    if (!mod.hasWarmPooledLspClient(serverLang, resolvedRoot, opts.connId, absFile)) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 160));
-      if (!opts.isCurrent()) return;
+
+    // Rapid tab-switch debounce (150ms) ONLY when switching tabs within 150ms of a prior
+    // attach; initial cold attach proceeds with 0ms delay.
+    const now = Date.now();
+    const rapidSwitch = lastLspAttachAt > 0 && now - lastLspAttachAt <= 150;
+    lastLspAttachAt = now;
+
+    // Parallelize ensureIdeMod() and @marimo-team/codemirror-languageserver chunk preload.
+    const [mod] = await Promise.all([
+      opts.ensureIdeMod(),
+      import('@marimo-team/codemirror-languageserver').catch(() => null),
+    ]);
+    if (!opts.isCurrent()) {
+      if (markedConnecting && getLspTransportState(connectingRoot, connectingLang) === 'connecting') {
+        setLspTransportState(connectingRoot, connectingLang, 'idle');
+      }
+      return;
+    }
+    if (rapidSwitch && !mod.hasWarmPooledLspClient(serverLang, resolvedRoot, opts.connId, absFile)) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 150));
+      if (!opts.isCurrent()) {
+        if (markedConnecting && getLspTransportState(connectingRoot, connectingLang) === 'connecting') {
+          setLspTransportState(connectingRoot, connectingLang, 'idle');
+        }
+        return;
+      }
     }
 
     const jump = (uri: string, line: number, column: number) => opts.onLocationJump(uriToPath(uri), line, column, absFile);
@@ -175,7 +219,12 @@ export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void
       });
       opts.editorView.dispatch({ effects: opts.lspCompartment.reconfigure(withEslint(fallbackExt, absFile)) });
     }
-  } catch { /* LSP failures are silent — editor still shows highlighted code */ }
+  } catch {
+    if (markedConnecting && getLspTransportState(connectingRoot, connectingLang) === 'connecting') {
+      setLspTransportState(connectingRoot, connectingLang, 'unavailable');
+    }
+    /* LSP failures are silent — editor still shows highlighted code */
+  }
 }
 
 export async function sendSelectionToAgentSession(

@@ -683,6 +683,66 @@ impl super::GitProvider for Gitlab {
         })
     }
 
+    async fn get_pr_readiness(&self, r: &RemoteRef, number: u64) -> Result<PrDetail> {
+        let (mr, approvals, ci, me) = tokio::join!(
+            self.http.get_cached_json(self.req(
+                reqwest::Method::GET,
+                &Self::mr_path(r, &format!("/{number}")),
+            )),
+            self.http.get_cached_json(self.req(
+                reqwest::Method::GET,
+                &Self::mr_path(r, &format!("/{number}/approvals")),
+            )),
+            self.fetch_ci_status(r, number),
+            self.me(),
+        );
+        let mr = mr?;
+        let me = me.as_ref();
+        let (approved_by, reviewers): (Vec<String>, Vec<PrReviewer>) = match approvals {
+            Ok(ap) => {
+                let approved_by = varr(&ap, &["approved_by"])
+                    .iter()
+                    .map(|e| vstr(e, &["user", "name"]))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let reviewers = varr(&ap, &["approved_by"])
+                    .iter()
+                    .filter(|e| !vstr(e, &["user", "name"]).is_empty())
+                    .map(|e| PrReviewer {
+                        name: vstr(e, &["user", "name"]),
+                        approved: true,
+                        changes_requested: false,
+                        avatar_url: vstr_opt(e, &["user", "avatar_url"]),
+                        reviewed_at: None,
+                        is_me: e
+                            .get("user")
+                            .is_some_and(|u| identity::is_me(me, &user_keys(u))),
+                    })
+                    .collect();
+                (approved_by, reviewers)
+            }
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+        let mergeable = match vstr(&mr, &["merge_status"]).as_str() {
+            "can_be_merged" => Some(true),
+            "cannot_be_merged" => Some(false),
+            _ => None,
+        };
+        let mut summary = summary_for(&mr, me);
+        summary.ci_status = Some(ci.state.clone());
+        Ok(PrDetail {
+            summary,
+            description_md: vstr(&mr, &["description"]),
+            comments: Vec::new(),
+            approved_by,
+            reviewers,
+            mergeable,
+            reactions_supported: true,
+            merge_checks: merge_checks_from(&mr),
+            task_count: None,
+        })
+    }
+
     async fn get_pr_diff(&self, r: &RemoteRef, number: u64) -> Result<DiffResp> {
         let v = self
             .http
@@ -691,61 +751,64 @@ impl super::GitProvider for Gitlab {
                 &Self::mr_path(r, &format!("/{number}/changes")),
             ))
             .await?;
-        let mut files = Vec::new();
-        for ch in varr(&v, &["changes"]) {
-            let new_path = vstr(ch, &["new_path"]);
-            let old_path = vstr(ch, &["old_path"]);
-            let renamed = ch
-                .get("renamed_file")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || (old_path != new_path && !old_path.is_empty());
-            let diff_text = vstr(ch, &["diff"]);
-            let is_binary = diff_text.is_empty()
-                || diff_text.starts_with("Binary files")
-                || diff_text.contains("GIT binary patch");
-            let hunks = if is_binary {
-                Vec::new()
-            } else {
-                crate::parse::parse_hunks(&diff_text)
+        crate::local::off_runtime(usize::MAX, move || {
+            let mut files = Vec::new();
+            for ch in varr(&v, &["changes"]) {
+                let new_path = vstr(ch, &["new_path"]);
+                let old_path = vstr(ch, &["old_path"]);
+                let renamed = ch
+                    .get("renamed_file")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || (old_path != new_path && !old_path.is_empty());
+                let diff_text = vstr(ch, &["diff"]);
+                let is_binary = diff_text.is_empty()
+                    || diff_text.starts_with("Binary files")
+                    || diff_text.contains("GIT binary patch");
+                let hunks = if is_binary {
+                    Vec::new()
+                } else {
+                    crate::parse::parse_hunks(&diff_text)
+                };
+                let flag = |k: &str| ch.get(k).and_then(Value::as_bool).unwrap_or(false);
+                let status = if flag("new_file") {
+                    FileChangeStatus::Added
+                } else if flag("deleted_file") {
+                    FileChangeStatus::Deleted
+                } else if renamed {
+                    FileChangeStatus::Renamed
+                } else {
+                    FileChangeStatus::Modified
+                };
+                let mut file = FileDiff {
+                    fingerprint: String::new(),
+                    path: new_path,
+                    old_path: if renamed { Some(old_path) } else { None },
+                    is_binary: is_binary && !diff_text.is_empty(),
+                    hunks,
+                    too_large: None,
+                    hunks_omitted: None,
+                    added: None,
+                    deleted: None,
+                    status: Some(status),
+                    language: None,
+                };
+                crate::parse::fill_counts(&mut file);
+                files.push(file);
+            }
+            // GitLab has no patch-free stat API for an MR (`/diffs` pages still
+            // carry every patch), but `/changes` is already bounded server-side:
+            // past its file/line limits it sets `overflow` and omits the rest —
+            // say so instead of passing the cut list off as the whole MR.
+            let mut resp = DiffResp {
+                files,
+                truncated: (vbool(&v, &["overflow"]) == Some(true)).then_some(true),
+                ..Default::default()
             };
-            let flag = |k: &str| ch.get(k).and_then(Value::as_bool).unwrap_or(false);
-            let status = if flag("new_file") {
-                FileChangeStatus::Added
-            } else if flag("deleted_file") {
-                FileChangeStatus::Deleted
-            } else if renamed {
-                FileChangeStatus::Renamed
-            } else {
-                FileChangeStatus::Modified
-            };
-            let mut file = FileDiff {
-                fingerprint: String::new(),
-                path: new_path,
-                old_path: if renamed { Some(old_path) } else { None },
-                is_binary: is_binary && !diff_text.is_empty(),
-                hunks,
-                too_large: None,
-                hunks_omitted: None,
-                added: None,
-                deleted: None,
-                status: Some(status),
-                language: None,
-            };
-            crate::parse::fill_counts(&mut file);
-            files.push(file);
-        }
-        // GitLab has no patch-free stat API for an MR (`/diffs` pages still
-        // carry every patch), but `/changes` is already bounded server-side:
-        // past its file/line limits it sets `overflow` and omits the rest —
-        // say so instead of passing the cut list off as the whole MR.
-        let mut resp = DiffResp {
-            files,
-            truncated: (vbool(&v, &["overflow"]) == Some(true)).then_some(true),
-            ..Default::default()
-        };
-        crate::parse::fill_totals(&mut resp);
-        Ok(resp)
+            crate::parse::fill_totals(&mut resp);
+            resp
+        })
+        .await
     }
 
     async fn create_pr(&self, r: &RemoteRef, req: &CreatePrReq) -> Result<PrSummary> {

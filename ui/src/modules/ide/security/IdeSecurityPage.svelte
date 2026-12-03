@@ -177,23 +177,25 @@
   async function refresh(preferred?: string, signal?: AbortSignal): Promise<void> {
     const current = ++request;
     try {
-      const next = await api.get<ProjectScans>(base, signal);
+      const isActivePoll = Boolean(signal && active && overview);
+      const query = isActivePoll ? '?include_engines=false&include_dast=false' : !overview ? '?include_latest_detail=true' : '';
+      const next = await api.get<ProjectScans>(`${base}${query}`, signal);
       if (!alive || current !== request) return;
       const id = preferred || selected;
       const choice = next.scans.find((item) => item.id === id) ?? next.scans[0];
       const last = latestFileScan(next.scans);
-      const wasActive = !!active;
-      const hadProgress = !!active?.progress;
-      overview = next;
+      const wasActive = !!active; const hadProgress = !!active?.progress;
+      overview = isActivePoll && overview
+        ? { ...next, engine: next.engine ?? overview.engine, opengrep: next.opengrep ?? overview.opengrep, nuclei: next.nuclei ?? overview.nuclei, gosec: next.gosec ?? overview.gosec, gitleaks: next.gitleaks ?? overview.gitleaks, govulncheck: next.govulncheck ?? overview.govulncheck, zap: next.zap ?? overview.zap }
+        : next;
       if (wasActive !== !!active || hadProgress !== !!active?.progress) poller?.reschedule?.();
-      if (!settings) resetSettings(next);
+      if (!settings) resetSettings(overview);
       selected = choice?.id ?? '';
       const readDetail = !signal || scanDetailChanged(detail?.scan, choice);
       const readDiagnostics = !signal || scanDetailChanged(lastDiagnostics, last);
-      const scan = !readDetail ? detail : choice
-        ? await api.get<SecurityScanDetail>(`${base}/scans/${choice.id}`, signal) : null;
-      const diagnosticScan = !readDiagnostics || !last ? null : last.id === scan?.scan.id ? scan
-        : await api.bg.get<SecurityScanDetail>(`${base}/scans/${last.id}`, signal);
+      const emb = next.latest_detail ?? null;
+      const scan = !readDetail ? detail : !choice ? null : emb?.scan.id === choice.id ? emb : await api.get<SecurityScanDetail>(`${base}/scans/${choice.id}`, signal);
+      const diagnosticScan = !readDiagnostics || !last ? null : last.id === scan?.scan.id ? scan : emb?.scan.id === last.id ? emb : await api.bg.get<SecurityScanDetail>(`${base}/scans/${last.id}`, signal);
       if (!alive || current !== request) return;
       if (readDetail) detail = scan;
       if (readDiagnostics) {

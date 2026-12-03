@@ -13,10 +13,10 @@
 //! full phrases) so it never injects keys into an agent's real work on a false
 //! positive, and it is time-debounced per session.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use dashmap::DashMap;
 use otto_core::Id;
 
 use crate::manager::{OutputScanner, SessionManager};
@@ -121,6 +121,54 @@ pub fn detect_approval(provider: &str, screen: &str) -> Option<&'static [u8]> {
     None
 }
 
+/// Pre-flattened per-provider needle slices (avoids allocating a `Vec<&str>`
+/// on every PTY output chunk).
+const CLAUDE_NEEDLES: &[&str] = &[
+    "do you trust the files in this folder",
+    "press enter to continue",
+    "press any key to continue",
+    "press enter to retry",
+];
+const CODEX_NEEDLES: &[&str] = &[
+    "do you trust the files in this folder",
+    "allow codex to work in this folder",
+    "trust this directory",
+    "press enter to continue",
+    "press any key to continue",
+    "press enter to retry",
+];
+const AGY_NEEDLES: &[&str] = &[
+    "do you trust the files in this folder",
+    "trust this folder",
+    "allow access to this folder",
+    "grant access to this directory",
+    "press enter to continue",
+    "press any key to continue",
+    "press enter to retry",
+];
+const GENERIC_NEEDLES: &[&str] = &[
+    "do you trust the files in this folder",
+    "trust the authors of this folder",
+    "trust this folder",
+    "trust this directory",
+    "allow access to this folder",
+    "grant access to this directory",
+    "allow these servers to start",
+    "press enter to continue",
+    "press any key to continue",
+    "press enter to retry",
+];
+
+fn needles_for(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "claude" => CLAUDE_NEEDLES,
+        "codex" => CODEX_NEEDLES,
+        "agy" => AGY_NEEDLES,
+        "shell" => &[],
+        _ => GENERIC_NEEDLES,
+    }
+}
+
 /// [`detect_approval`] over a rolling byte tail + the next output chunk
 /// (see [`crate::tail_scan::scan_chunk`]); `tail` keeps [`TAIL_CAP`] bytes.
 pub fn detect_approval_in_chunk(
@@ -128,13 +176,12 @@ pub fn detect_approval_in_chunk(
     tail: &mut Vec<u8>,
     chunk: &[u8],
 ) -> Option<&'static [u8]> {
-    let approvals = approvals_for(provider);
-    let needles: Vec<&'static str> = approvals
-        .iter()
-        .flat_map(|a| a.needles.iter().copied())
-        .collect();
-    let hit = crate::tail_scan::scan_chunk(tail, chunk, &needles, TAIL_CAP)?;
-    approvals
+    let needles = needles_for(provider);
+    if needles.is_empty() {
+        return None;
+    }
+    let hit = crate::tail_scan::scan_chunk(tail, chunk, needles, TAIL_CAP)?;
+    approvals_for(provider)
         .iter()
         .find(|a| a.needles.contains(&hit))
         .map(|a| a.keys)
@@ -155,6 +202,28 @@ const STARTUP_WINDOW: Duration = Duration::from_secs(45);
 /// Hard cap on synthetic startup approvals per session incarnation.
 const MAX_STARTUP_APPROVALS: u8 = 2;
 
+/// Per-session guard state kept in a single sharded `DashMap` entry instead of
+/// 4 global mutex-guarded maps.
+struct GuardEntry {
+    tail: Vec<u8>,
+    last_approved: Option<Instant>,
+    /// First output timestamp (bounds [`STARTUP_WINDOW`]).
+    first_seen: Instant,
+    /// Number of synthetic approvals already sent for this session.
+    approvals_sent: u8,
+}
+
+impl GuardEntry {
+    fn new(now: Instant) -> Self {
+        Self {
+            tail: Vec::new(),
+            last_approved: None,
+            first_seen: now,
+            approvals_sent: 0,
+        }
+    }
+}
+
 /// Runtime guard that auto-accepts known trust/approval prompts. Wire it into
 /// the `SessionManager` (see [`crate::CompositeScanner`]) and call
 /// [`PromptGuard::set_manager`] once the manager `Arc` exists.
@@ -162,22 +231,14 @@ pub struct PromptGuard {
     /// Set after construction (the manager owns the scanner, so this is a Weak
     /// to avoid a reference cycle).
     manager: OnceLock<Weak<SessionManager>>,
-    tails: Mutex<HashMap<Id, Vec<u8>>>,
-    last_approved: Mutex<HashMap<Id, Instant>>,
-    /// First output timestamp per session (bounds [`STARTUP_WINDOW`]).
-    first_seen: Mutex<HashMap<Id, Instant>>,
-    /// Number of synthetic approvals already sent for this session.
-    approvals_sent: Mutex<HashMap<Id, u8>>,
+    entries: DashMap<Id, GuardEntry>,
 }
 
 impl PromptGuard {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             manager: OnceLock::new(),
-            tails: Mutex::new(HashMap::new()),
-            last_approved: Mutex::new(HashMap::new()),
-            first_seen: Mutex::new(HashMap::new()),
-            approvals_sent: Mutex::new(HashMap::new()),
+            entries: DashMap::new(),
         })
     }
 
@@ -188,65 +249,81 @@ impl PromptGuard {
     }
 
     /// True if we accepted a prompt for `id` within [`DEBOUNCE`].
+    #[cfg(test)]
     fn recently_approved(&self, id: &Id) -> bool {
-        let guard = lock(&self.last_approved);
-        guard.get(id).is_some_and(|t| t.elapsed() < DEBOUNCE)
+        self.entries
+            .get(id)
+            .is_some_and(|e| e.last_approved.is_some_and(|t| t.elapsed() < DEBOUNCE))
     }
 
-    /// True while `id` is still inside its startup approval window and under
-    /// [`MAX_STARTUP_APPROVALS`]. Once disarmed, drops any retained tail bytes.
-    fn within_startup_window(&self, id: &Id) -> bool {
-        let count = lock(&self.approvals_sent).get(id).copied().unwrap_or(0);
-        if count >= MAX_STARTUP_APPROVALS {
-            lock(&self.tails).remove(id);
-            return false;
-        }
-        let started = *lock(&self.first_seen)
-            .entry(id.clone())
-            .or_insert_with(Instant::now);
-        if started.elapsed() > STARTUP_WINDOW {
-            lock(&self.tails).remove(id);
-            return false;
-        }
-        true
-    }
-
+    #[cfg(test)]
     fn mark_approved(&self, id: &Id) {
-        lock(&self.last_approved).insert(id.clone(), Instant::now());
-        let mut counts = lock(&self.approvals_sent);
-        let entry = counts.entry(id.clone()).or_insert(0);
-        *entry = entry.saturating_add(1);
+        let now = Instant::now();
+        let mut entry = self
+            .entries
+            .entry(id.clone())
+            .or_insert_with(|| GuardEntry::new(now));
+        entry.last_approved = Some(now);
+        entry.approvals_sent = entry.approvals_sent.saturating_add(1);
     }
 }
 
 impl OutputScanner for PromptGuard {
     fn on_output(&self, session_id: &Id, provider: &str, chunk: &[u8]) {
         // Cheap exit for providers we have no approvals for.
-        if approvals_for(provider).is_empty() {
+        if needles_for(provider).is_empty() {
             return;
         }
-        if !self.within_startup_window(session_id) {
-            return;
-        }
-        if self.recently_approved(session_id) {
-            return;
+        let now = Instant::now();
+        // Fast read-only exit once the session is disarmed (tail already
+        // cleared) or inside the debounce window: avoids cloning `session_id`
+        // and avoids taking a shard write lock on steady-state PTY output.
+        if let Some(entry) = self.entries.get(session_id) {
+            if (entry.approvals_sent >= MAX_STARTUP_APPROVALS
+                || now.saturating_duration_since(entry.first_seen) > STARTUP_WINDOW)
+                && entry.tail.is_empty()
+            {
+                return;
+            }
+            if entry
+                .last_approved
+                .is_some_and(|t| now.saturating_duration_since(t) < DEBOUNCE)
+            {
+                return;
+            }
         }
 
         // Scan the rolling tail + the WHOLE chunk (prompts can straddle
         // chunk boundaries; a prompt early in a large chunk used to be trimmed
         // away before the search — perf 01 F6), keeping only a short tail.
         let keys = {
-            let mut tails = lock(&self.tails);
-            let buf = tails.entry(session_id.clone()).or_default();
-            detect_approval_in_chunk(provider, buf, chunk)
+            let mut entry = self
+                .entries
+                .entry(session_id.clone())
+                .or_insert_with(|| GuardEntry::new(now));
+            if entry.approvals_sent >= MAX_STARTUP_APPROVALS
+                || now.saturating_duration_since(entry.first_seen) > STARTUP_WINDOW
+            {
+                if !entry.tail.is_empty() {
+                    entry.tail = Vec::new();
+                }
+                return;
+            }
+            if entry
+                .last_approved
+                .is_some_and(|t| now.saturating_duration_since(t) < DEBOUNCE)
+            {
+                return;
+            }
+            let Some(keys) = detect_approval_in_chunk(provider, &mut entry.tail, chunk) else {
+                return;
+            };
+            // Debounce + clear the tail so the same dialog doesn't re-fire.
+            entry.last_approved = Some(now);
+            entry.approvals_sent = entry.approvals_sent.saturating_add(1);
+            entry.tail = Vec::new();
+            keys
         };
-        let Some(keys) = keys else {
-            return;
-        };
-
-        // Debounce + clear the tail so the same dialog doesn't re-fire.
-        self.mark_approved(session_id);
-        lock(&self.tails).remove(session_id);
 
         let Some(weak) = self.manager.get() else {
             return;
@@ -290,13 +367,9 @@ impl OutputScanner for PromptGuard {
         });
     }
 
-    /// Both maps are keyed by session id and were never pruned — one ~1 KiB
-    /// tail per session ever spawned, for the daemon's lifetime.
+    /// Per-session state is dropped when the session ends.
     fn on_session_end(&self, session_id: &Id) {
-        lock(&self.tails).remove(session_id);
-        lock(&self.last_approved).remove(session_id);
-        lock(&self.first_seen).remove(session_id);
-        lock(&self.approvals_sent).remove(session_id);
+        self.entries.remove(session_id);
     }
 }
 
@@ -324,12 +397,6 @@ impl OutputScanner for CompositeScanner {
             s.on_session_end(session_id);
         }
     }
-}
-
-/// Lock helper that survives a poisoned mutex (a panicked holder shouldn't take
-/// the whole guard down — worst case we miss/repeat one approval).
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 #[cfg(test)]
@@ -482,36 +549,36 @@ mod tests {
         let id = "s-end".to_string();
         guard.on_output(&id, "codex", b"working on it");
         guard.mark_approved(&id);
-        assert!(lock(&guard.tails).contains_key(&id));
+        assert!(guard.entries.contains_key(&id));
         let composite = CompositeScanner::new(vec![guard.clone() as Arc<dyn OutputScanner>]);
         composite.on_session_end(&id);
-        assert!(!lock(&guard.tails).contains_key(&id));
+        assert!(!guard.entries.contains_key(&id));
         assert!(!guard.recently_approved(&id));
-        assert!(!lock(&guard.first_seen).contains_key(&id));
-        assert!(!lock(&guard.approvals_sent).contains_key(&id));
     }
 
     #[test]
     fn disarms_after_startup_window_and_approval_cap() {
         let guard = PromptGuard::new();
         let id = "s-expired".to_string();
-        lock(&guard.first_seen).insert(
+        guard.entries.insert(
             id.clone(),
-            Instant::now() - STARTUP_WINDOW - Duration::from_secs(1),
+            GuardEntry::new(Instant::now() - STARTUP_WINDOW - Duration::from_secs(1)),
         );
         guard.on_output(&id, "claude", b"Do you trust the files in this folder?");
         assert!(
             !guard.recently_approved(&id),
             "trust phrases after startup window must never trigger synthetic keys"
         );
-        assert!(!lock(&guard.tails).contains_key(&id));
+        assert!(guard.entries.get(&id).is_some_and(|e| e.tail.is_empty()));
 
         let capped = "s-capped".to_string();
         for _ in 0..MAX_STARTUP_APPROVALS {
             guard.mark_approved(&capped);
         }
         // Expire debounce; cap must still prevent further triggers.
-        lock(&guard.last_approved).remove(&capped);
+        if let Some(mut e) = guard.entries.get_mut(&capped) {
+            e.last_approved = None;
+        }
         guard.on_output(&capped, "claude", b"Do you trust the files in this folder?");
         assert!(
             !guard.recently_approved(&capped),

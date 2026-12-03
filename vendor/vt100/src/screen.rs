@@ -482,10 +482,11 @@ impl Screen {
     /// terminal. Returns the newest `take` visual rows (all when larger).
     #[must_use]
     pub fn scrollback_rows_formatted(&self, take: usize) -> String {
-        let mut contents = String::new();
         let rows: alloc::vec::Vec<_> =
             self.grid().scrollback_rows().collect();
         let skip = rows.len().saturating_sub(take);
+        let mut contents =
+            String::with_capacity(take.min(rows.len()).saturating_mul(96));
         // Soft-wrap continuation state of the previously emitted row: the
         // flag drives the writer's natural-flow suppression and the attrs
         // carry SGR state across the join (each call otherwise assumes the

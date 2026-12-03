@@ -41,6 +41,7 @@ impl IndexRecord {
             .collect();
         self
     }
+    #[allow(dead_code)]
     pub fn note(row: &NoteRow) -> Self {
         Self {
             path: row.path.clone(),
@@ -49,6 +50,21 @@ impl IndexRecord {
             okf_type: row.okf_type.clone(),
             reserved: row.reserved,
             aliases: serde_json::from_str(&row.aliases_json).unwrap_or_default(),
+            mtime_ns: row.mtime_ns,
+            graph_sig: None,
+            search_lc: Vec::new(),
+        }
+        .with_search()
+    }
+    pub fn from_prepared(note: &crate::prepare::PreparedNote) -> Self {
+        let row = &note.row;
+        Self {
+            path: row.path.clone(),
+            title: Some(row.title.clone()),
+            kind: "note".into(),
+            okf_type: row.okf_type.clone(),
+            reserved: row.reserved,
+            aliases: note.aliases.clone(),
             mtime_ns: row.mtime_ns,
             graph_sig: None,
             search_lc: Vec::new(),

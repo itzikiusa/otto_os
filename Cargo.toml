@@ -261,6 +261,54 @@ opt-level = 1
 [profile.release.package.regex-automata]
 opt-level = 1
 
+# Dedicated release-distribution profile for shipped binaries (.github/workflows/release.yml).
+# Keeps local `deploy.sh` (`--release`) fast while shrinking shipped binary/DMG
+# size (-Os + symbol stripping) and optimizing CPU-hot crates at -O2/-O3.
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = false
+codegen-units = 16
+strip = "symbols"
+# Keep panic = "unwind" — Tokio task isolation and desktop catch_unwind guards require it.
+
+[profile.dist.package.otto-pty]
+opt-level = 3
+[profile.dist.package.vt100]
+opt-level = 3
+[profile.dist.package.otto-ide]
+opt-level = 2
+[profile.dist.package.otto-git]
+opt-level = 2
+[profile.dist.package.otto-dbviewer]
+opt-level = 2
+[profile.dist.package.otto-vault]
+opt-level = 2
+[profile.dist.package.otto-transcript]
+opt-level = 2
+[profile.dist.package.otto-agent-protocol]
+opt-level = 2
+[profile.dist.package.argon2]
+opt-level = 2
+[profile.dist.package.ring]
+opt-level = 2
+[profile.dist.package.serde_json]
+opt-level = 2
+[profile.dist.package.tokio]
+opt-level = 2
+[profile.dist.package.sqlx-sqlite]
+opt-level = 2
+[profile.dist.package.libsqlite3-sys]
+opt-level = 2
+[profile.dist.package.regex-automata]
+opt-level = 2
+[profile.dist.package.zstd-sys]
+opt-level = 2
+[profile.dist.package.libz-sys]
+opt-level = 2
+[profile.dist.package.flate2]
+opt-level = 2
+
 # Vendored vt100 fork (upstream 0.18.1): reflow-on-resize, full-width
 # reflowable scrollback replay, compact shared scrollback rows + runtime cap.
 # See vendor/vt100/README-OTTO.md for the patch list.

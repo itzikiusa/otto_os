@@ -18,11 +18,14 @@ pub(crate) mod llvm_manifest;
 mod local_registry;
 pub(crate) mod remote_probe;
 
+#[cfg(test)]
 use self::detected::scan_detected_sdks;
+use self::detected::scan_detected_sdks_with_search;
 use self::discovery::{
-    canonical_key, collect_managed_bin_dirs, discover_local_dap_with_shell,
-    discover_local_lsp_with_shell, discover_local_sdks_with_shell, empty_tool, label_builtin_dap,
-    mark_active_sdk, mark_go_tool_outdated, mark_zig_tool_outdated,
+    canonical_key, collect_managed_bin_dirs, discover_local_dap_with_search,
+    discover_local_dap_with_shell, discover_local_lsp_with_search, discover_local_lsp_with_shell,
+    discover_local_sdks_with_shell, empty_tool, label_builtin_dap, mark_active_sdk,
+    mark_go_tool_outdated, mark_zig_tool_outdated,
 };
 #[cfg(test)]
 use self::discovery::{discover_local_dap, discover_local_lsp, discover_local_sdks};
@@ -372,134 +375,170 @@ impl ToolchainManager {
         let shell_path = self.shell_path();
 
         let (ecosystems, detected) = tokio::task::spawn_blocking(move || {
-            let detected = scan_detected_sdks(&roots, &project_roots);
-            let ecosystems = EcosystemKind::ALL
+            let search_dirs = system_search_dirs_with_shell(shell_path.as_deref());
+            let detected = scan_detected_sdks_with_search(&roots, &project_roots, &search_dirs);
+            let mut custom_by_eco: Vec<(EcosystemKind, Vec<IdeInstalledSdk>)> = EcosystemKind::ALL
                 .into_iter()
-                .map(|eco| {
-                    let mut installed = custom_sdks.remove(&eco).unwrap_or_default();
-                    let mut seen: BTreeSet<String> =
-                        installed.iter().map(|s| canonical_key(&s.path)).collect();
-                    if eco == EcosystemKind::Python {
-                        for det in &detected {
-                            if det.ecosystem == IdeEcosystemKind::Python
-                                && matches!(det.source.as_str(), "venv" | "poetry" | "conda")
-                                && seen.insert(canonical_key(&det.bin_path))
+                .map(|eco| (eco, custom_sdks.remove(&eco).unwrap_or_default()))
+                .collect();
+
+            let slots: Vec<Mutex<Option<IdeToolchainEcosystem>>> =
+                (0..custom_by_eco.len()).map(|_| Mutex::new(None)).collect();
+            let detected_ref = &detected;
+            let roots_ref = &roots;
+            let search_ref = &search_dirs;
+            let env_ref = env_clone.as_ref();
+            let catalogs_ref = &catalogs;
+            let shell_path_ref = shell_path.as_deref();
+            let slots_ref = &slots;
+
+            std::thread::scope(|scope| {
+                for (idx, (eco, custom_list)) in custom_by_eco.drain(..).enumerate() {
+                    scope.spawn(move || {
+                        let mut installed = custom_list;
+                        let mut seen: BTreeSet<String> =
+                            installed.iter().map(|s| canonical_key(&s.path)).collect();
+                        if eco == EcosystemKind::Python {
+                            for det in detected_ref {
+                                if det.ecosystem == IdeEcosystemKind::Python
+                                    && matches!(det.source.as_str(), "venv" | "poetry" | "conda")
+                                    && seen.insert(canonical_key(&det.bin_path))
+                                {
+                                    installed.push(IdeInstalledSdk {
+                                        id: format!(
+                                            "python-{}-{}",
+                                            det.source,
+                                            installed.len() + 1
+                                        ),
+                                        version: det.version.clone(),
+                                        path: det.bin_path.clone(),
+                                        source: det.source.clone(),
+                                        active: false,
+                                    });
+                                }
+                            }
+                        }
+                        // `scan_detected_sdks_with_search` already performed the full zero-subprocess
+                        // disk scan for all major ecosystems; only Shell and Json need
+                        // `discover_local_sdks_with_shell`.
+                        if matches!(eco, EcosystemKind::Shell | EcosystemKind::Json) {
+                            for disc in
+                                discover_local_sdks_with_shell(roots_ref, eco, shell_path_ref)
                             {
+                                if seen.insert(canonical_key(&disc.path)) {
+                                    installed.push(disc);
+                                }
+                            }
+                        }
+                        // Merge everything `scan_detected_sdks_with_search` found for this ecosystem.
+                        let api_eco: IdeEcosystemKind = eco.into();
+                        for det in detected_ref
+                            .iter()
+                            .filter(|d| d.ecosystem == api_eco && d.valid)
+                        {
+                            if seen.insert(canonical_key(&det.path)) {
                                 installed.push(IdeInstalledSdk {
-                                    id: format!("python-{}-{}", det.source, installed.len() + 1),
+                                    id: format!(
+                                        "{}-{}-{}",
+                                        eco.as_str(),
+                                        det.source,
+                                        installed.len() + 1
+                                    ),
                                     version: det.version.clone(),
-                                    path: det.bin_path.clone(),
+                                    path: det.path.clone(),
                                     source: det.source.clone(),
                                     active: false,
                                 });
                             }
                         }
-                    }
-                    for disc in discover_local_sdks_with_shell(&roots, eco, shell_path.as_deref()) {
-                        if seen.insert(canonical_key(&disc.path)) {
-                            installed.push(disc);
-                        }
-                    }
-                    // Everything else the detector found (Homebrew JDKs, pyenv, fnm,
-                    // Go toolchains…), so the SDK pickers list what "Detected" shows.
-                    let api_eco: IdeEcosystemKind = eco.into();
-                    for det in detected
-                        .iter()
-                        .filter(|d| d.ecosystem == api_eco && d.valid)
-                    {
-                        if seen.insert(canonical_key(&det.path)) {
-                            installed.push(IdeInstalledSdk {
-                                id: format!(
-                                    "{}-{}-{}",
-                                    eco.as_str(),
-                                    det.source,
-                                    installed.len() + 1
-                                ),
-                                version: det.version.clone(),
-                                path: det.path.clone(),
-                                source: det.source.clone(),
-                                active: false,
-                            });
-                        }
-                    }
-                    mark_active_sdk(&mut installed, eco, env_clone.as_ref());
-                    let mut lsp_status =
-                        discover_local_lsp_with_shell(&roots, eco, shell_path.as_deref());
-                    let mut dap_status = label_builtin_dap(
-                        eco,
-                        discover_local_dap_with_shell(&roots, eco, shell_path.as_deref()),
-                    );
-                    if eco == EcosystemKind::Go {
-                        let goroot = installed
-                            .iter()
-                            .find(|s| s.active)
-                            .map(|s| PathBuf::from(&s.path));
-                        mark_go_tool_outdated(&mut lsp_status, goroot.as_deref());
-                        mark_go_tool_outdated(&mut dap_status, goroot.as_deref());
-                    } else if eco == EcosystemKind::Cpp {
-                        if let Some(clangd) = env_clone
-                            .as_ref()
-                            .and_then(|e| e.cpp_toolchain.as_deref())
-                            .and_then(|tc| discovery::cpp_toolchain_clangd(tc, None))
-                        {
-                            lsp_status.available = true;
-                            lsp_status.path = Some(clangd.to_string_lossy().into_owned());
-                        }
-                    } else if eco == EcosystemKind::Zig {
-                        let active_zig = installed.iter().find(|s| s.active);
-                        let active_path = active_zig.map(|s| PathBuf::from(&s.path));
-                        let active_ver = active_zig
-                            .map(|s| s.version.clone())
-                            .filter(|v| discovery::zig_major_minor(v).is_some())
-                            .or_else(|| {
-                                active_path
-                                    .as_deref()
-                                    .and_then(discovery::zig_bin_in_home)
-                                    .and_then(|b| discovery::read_zig_bin_version(&b))
-                            });
-                        if let Some(versioned_zls) = discovery::resolve_managed_zls_for_zig_version(
-                            &roots,
-                            active_ver.as_deref(),
-                        ) {
-                            lsp_status.available = true;
-                            lsp_status.path = Some(versioned_zls.to_string_lossy().into_owned());
-                            lsp_status.outdated = None;
-                        } else if !lsp_status.available {
-                            if let Some(zh) = active_path.as_deref() {
-                                for cand in [zh.join("zls"), zh.join("bin/zls")] {
-                                    if is_executable_file(&cand) {
-                                        lsp_status.available = true;
-                                        lsp_status.path = Some(cand.to_string_lossy().into_owned());
-                                        break;
+                        mark_active_sdk(&mut installed, eco, env_ref);
+                        let mut lsp_status =
+                            discover_local_lsp_with_search(roots_ref, eco, search_ref);
+                        let mut dap_status = label_builtin_dap(
+                            eco,
+                            discover_local_dap_with_search(roots_ref, eco, search_ref),
+                        );
+                        if eco == EcosystemKind::Go {
+                            let goroot = installed
+                                .iter()
+                                .find(|s| s.active)
+                                .map(|s| PathBuf::from(&s.path));
+                            mark_go_tool_outdated(&mut lsp_status, goroot.as_deref());
+                            mark_go_tool_outdated(&mut dap_status, goroot.as_deref());
+                        } else if eco == EcosystemKind::Cpp {
+                            if let Some(clangd) = env_ref
+                                .and_then(|e| e.cpp_toolchain.as_deref())
+                                .and_then(|tc| discovery::cpp_toolchain_clangd(tc, None))
+                            {
+                                lsp_status.available = true;
+                                lsp_status.path = Some(clangd.to_string_lossy().into_owned());
+                            }
+                        } else if eco == EcosystemKind::Zig {
+                            let active_zig = installed.iter().find(|s| s.active);
+                            let active_path = active_zig.map(|s| PathBuf::from(&s.path));
+                            let active_ver = active_zig
+                                .map(|s| s.version.clone())
+                                .filter(|v| discovery::zig_major_minor(v).is_some())
+                                .or_else(|| {
+                                    active_path
+                                        .as_deref()
+                                        .and_then(discovery::zig_bin_in_home)
+                                        .and_then(|b| discovery::read_zig_bin_version(&b))
+                                });
+                            if let Some(versioned_zls) =
+                                discovery::resolve_managed_zls_for_zig_version(
+                                    roots_ref,
+                                    active_ver.as_deref(),
+                                )
+                            {
+                                lsp_status.available = true;
+                                lsp_status.path =
+                                    Some(versioned_zls.to_string_lossy().into_owned());
+                                lsp_status.outdated = None;
+                            } else if !lsp_status.available {
+                                if let Some(zh) = active_path.as_deref() {
+                                    for cand in [zh.join("zls"), zh.join("bin/zls")] {
+                                        if is_executable_file(&cand) {
+                                            lsp_status.available = true;
+                                            lsp_status.path =
+                                                Some(cand.to_string_lossy().into_owned());
+                                            break;
+                                        }
                                     }
                                 }
                             }
+                            mark_zig_tool_outdated(
+                                &mut lsp_status,
+                                active_path.as_deref(),
+                                active_ver.as_deref(),
+                            );
                         }
-                        mark_zig_tool_outdated(
-                            &mut lsp_status,
-                            active_path.as_deref(),
-                            active_ver.as_deref(),
-                        );
-                    }
-                    let downloadable = catalogs
-                        .get(&eco)
-                        .cloned()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(Into::into)
-                        .collect();
-                    IdeToolchainEcosystem {
-                        ecosystem: eco.into(),
-                        display_name: eco.display_name().to_string(),
-                        installed,
-                        lsp_status,
-                        dap_status,
-                        unity_dap_status: (eco == EcosystemKind::Dotnet)
-                            .then(|| installer_unity::unity_dap_status(&roots[0])),
-                        downloadable,
-                    }
-                })
-                .collect::<Vec<_>>();
+                        let downloadable = catalogs_ref
+                            .get(&eco)
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(Into::into)
+                            .collect();
+                        let item = IdeToolchainEcosystem {
+                            ecosystem: eco.into(),
+                            display_name: eco.display_name().to_string(),
+                            installed,
+                            lsp_status,
+                            dap_status,
+                            unity_dap_status: (eco == EcosystemKind::Dotnet)
+                                .then(|| installer_unity::unity_dap_status(&roots_ref[0])),
+                            downloadable,
+                        };
+                        *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(item);
+                    });
+                }
+            });
+
+            let ecosystems: Vec<IdeToolchainEcosystem> = slots
+                .into_iter()
+                .filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                .collect();
             (ecosystems, detected)
         })
         .await

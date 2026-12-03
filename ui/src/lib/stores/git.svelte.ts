@@ -304,7 +304,12 @@ class GitStore {
     }
   }
 
-  async loadRepos(workspaceId: Id, force = false, rootPath?: string | null): Promise<void> {
+  async loadRepos(
+    workspaceId: Id,
+    force = false,
+    rootPath?: string | null,
+    opts?: { fetchPrimaryStatus?: boolean },
+  ): Promise<void> {
     if (!force && this.loadedFor === workspaceId) return;
     this.loadedFor = workspaceId;
     this.loading = true;
@@ -322,7 +327,7 @@ class GitStore {
       this.repos = repos;
       this.primary = repos.find((r) => rootPath && r.path.replace(/\/+$/, '') === rootPath.replace(/\/+$/, '')) ?? repos[0] ?? null;
       this.primaryStatus = null;
-      if (this.primary) {
+      if (this.primary && opts?.fetchPrimaryStatus !== false) {
         await this.selectPrimary(this.primary);
       }
     } catch (e) {

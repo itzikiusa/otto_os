@@ -12,7 +12,7 @@ use axum::{
 use otto_core::{api::*, Error, Result};
 use otto_rooms::{
     auth::socket_token,
-    authority::{audit, audit_action, disconnect, effect, sync_authority},
+    authority::{audit, audit_action, disconnect, effect},
     capability::TokenBucket,
     Notice, SharedRoom, RATE_LIMITED,
 };
@@ -107,11 +107,11 @@ async fn run(ctx: ServerCtx, shared: SharedRoom, member: String, mut socket: Web
                 }
             }
             notice=notices.recv()=>{
-                let event={let mut room=shared.lock().await;
+                let event={let room=shared.lock().await;
                     if room.ended{Some(RoomEvent::Ended{reason:"Room ended".into()})}
                     else if room.connected(&member,generation).is_err(){Some(RoomEvent::Ended{reason:"Membership ended or reconnected elsewhere".into()})}
                     else {match Notice::received(notice) {
-                        Some(Notice::State)=>{if sync_authority(&ctx,&mut room).await.is_err(){break;}room.snapshot(&member).ok().map(|room|RoomEvent::Snapshot{room:Box::new(room)})},
+                        Some(Notice::State)=>room.snapshot(&member).ok().map(|room|RoomEvent::Snapshot{room:Box::new(room)}),
                         Some(Notice::Event{to,event})=>{
                             if to.as_deref().is_some_and(|target|target!=member) || room.admitted(&member).is_err(){None}
                             else if let RoomEvent::Annotation{annotation}= &event {

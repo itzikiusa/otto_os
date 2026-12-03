@@ -83,6 +83,29 @@ impl<'a> ClaudeFolder<'a> {
         self.count += 1;
     }
 
+    /// Stream one trimmed JSONL line, pre-skipping pure sidecar records before
+    /// constructing a `serde_json::Value` DOM.
+    pub(crate) fn push_raw_line(&mut self, line: &[u8]) {
+        if let Some(hdr) = crate::records::fast_header(line) {
+            if hdr.kind.is_some_and(|k| SIDECARS.contains(&k)) {
+                let need_sid = self.st.f.session_id.is_none()
+                    && memchr::memmem::find(line, b"\"session").is_some();
+                let need_cwd =
+                    self.st.f.cwd.is_none() && memchr::memmem::find(line, b"\"cwd\"").is_some();
+                let tail = &line[line.len().saturating_sub(128)..];
+                let need_ts = hdr.timestamp.is_none()
+                    && memchr::memmem::find(tail, b"\"timestamp\"").is_some();
+                if !need_sid && !need_cwd && !need_ts {
+                    self.st.f.saw_ts(hdr.timestamp);
+                    self.count += 1;
+                    return;
+                }
+            }
+        }
+        let v = crate::records::parse_line_bytes(line);
+        self.push(&v);
+    }
+
     pub fn record_count(&self) -> usize {
         self.count
     }

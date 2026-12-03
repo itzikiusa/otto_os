@@ -1405,6 +1405,9 @@ pub struct SessionManager {
     holders: Option<otto_pty::HolderConfig>,
     /// Machine-aware admission + live agent count (see `manager/resources.rs`).
     admission: Arc<crate::admission::AdmissionGate>,
+    /// Cached 5-field admission policy snapshot (re-read at most once per TTL).
+    admission_policy_cache:
+        std::sync::RwLock<Option<(std::time::Instant, crate::admission::AdmissionPolicy)>>,
 }
 
 impl SessionManager {
@@ -1467,6 +1470,7 @@ impl SessionManager {
             submit_locks: Arc::new(otto_core::keyed_lock::KeyedLocks::new()),
             holders: None,
             admission: Arc::new(crate::admission::AdmissionGate::os()),
+            admission_policy_cache: std::sync::RwLock::new(None),
         }
     }
 
@@ -2898,12 +2902,18 @@ impl SessionManager {
         self.live.contains_key(id)
     }
 
+    /// Single-lookup `(live, runs_in_holder)` snapshot for `id`.
+    pub fn live_and_holder(&self, id: &Id) -> (bool, bool) {
+        match self.live.get(id) {
+            Some(e) => (true, e.value().holder().is_some()),
+            None => (false, false),
+        }
+    }
+
     /// True when `id`'s live PTY runs in a PTY holder (it is detached, not
     /// killed, by [`Self::shutdown_for_restart`] — when persistence is on).
     pub fn runs_in_holder(&self, id: &Id) -> bool {
-        self.live
-            .get(id)
-            .is_some_and(|e| e.value().holder().is_some())
+        self.live_and_holder(id).1
     }
 
     /// Register a WS terminal viewer for `id` (called on attach). Returns an
@@ -5307,37 +5317,9 @@ impl SessionManager {
         if sockets.is_empty() {
             return Vec::new();
         }
-        // Handshakes and snapshot replays are blocking I/O + parsing.
-        let attached = tokio::task::spawn_blocking(move || {
-            let mut out: Vec<PtyHandle> = Vec::new();
-            for path in sockets {
-                match PtyHandle::adopt(&path) {
-                    Ok(handle) => out.push(handle),
-                    Err(otto_pty::AdoptError::Stale) => {
-                        tracing::debug!(socket = %path.display(), "pty holder gone; removed its stale socket");
-                    }
-                    Err(otto_pty::AdoptError::Incompatible(info)) => {
-                        tracing::warn!(
-                            socket = %path.display(),
-                            holder = %info.holder_version,
-                            "pty holder speaks protocol {}.{} — ending it (its session resumes the old way)",
-                            info.proto_major, info.proto_minor
-                        );
-                        let _ = otto_pty::holder::terminate(&path);
-                    }
-                    Err(otto_pty::AdoptError::Failed(e)) => {
-                        // Unadoptable but maybe alive: end it, or reopening its
-                        // session would start a SECOND process (a resumed
-                        // agent forking the conversation it is still in).
-                        tracing::warn!(socket = %path.display(), "pty holder not adoptable — ending it: {e}");
-                        let _ = otto_pty::holder::terminate(&path);
-                    }
-                }
-            }
-            out
-        })
-        .await
-        .unwrap_or_default();
+        // Handshakes and snapshot replays are blocking I/O + parsing: run up to
+        // 8 socket adoptions concurrently across blocking threads.
+        let attached = resources::adopt_holder_sockets(sockets).await;
 
         // Newest holder per session wins; the rest are ended below.
         let mut by_session: std::collections::HashMap<Id, Vec<PtyHandle>> = Default::default();

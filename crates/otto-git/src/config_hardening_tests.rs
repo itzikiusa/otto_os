@@ -181,7 +181,7 @@ async fn an_embedded_submodule_filter_never_runs_on_daemon_status_or_diff() {
 
 #[test]
 fn hooks_path_inside_resolves_relative_absolute_and_escapes() {
-    use crate::local::hooks_path_inside;
+    use crate::hooks::hooks_path_inside;
     let tmp = tempfile::tempdir().unwrap();
     let top = std::fs::canonicalize(tmp.path()).unwrap();
     let t = top.to_str().unwrap();

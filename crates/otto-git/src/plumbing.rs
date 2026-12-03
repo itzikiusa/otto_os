@@ -1,0 +1,1111 @@
+//! Shared read-only `git2` plumbing executed off the Tokio runtime.
+//!
+//! Replaces dozens of serial `git rev-parse`, `git cat-file`, `git config`,
+//! `git for-each-ref`, `git rev-list`, and `git ls-tree` subprocess spawns
+//! with single-open in-process `libgit2` reads. Strictly read-only — never
+//! mutates refs, index, or config; write operations keep going through
+//! hardened system `git` under `repo_lock`.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use chrono::{FixedOffset, TimeZone};
+use git2::{BranchType, ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult};
+use otto_core::api::{RefBranch, RefTag, RefsResp, StashInfo};
+use otto_core::{Error, Result};
+
+use crate::local::{is_full_oid, off_runtime, LocalGit, ResolvedBase};
+use crate::ops::CommitConfig;
+
+/// Resolve a worktree's `.git` directory purely via filesystem (0 spawns).
+pub(crate) fn git_dir_fs(root: &Path) -> Option<PathBuf> {
+    let dot = root.join(".git");
+    let meta = std::fs::metadata(&dot).ok()?;
+    if meta.is_dir() {
+        return Some(dot);
+    }
+    let text = std::fs::read_to_string(&dot).ok()?;
+    let rel = text.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+    if rel.is_empty() {
+        return None;
+    }
+    let p = Path::new(rel);
+    Some(if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        root.join(p)
+    })
+}
+
+/// Resolve a repository's canonical common `.git` directory via filesystem
+/// (`<git_dir>` + `<git_dir>/commondir`), zero subprocess spawns.
+pub(crate) fn common_dir_fs(root: &Path) -> Option<PathBuf> {
+    let gd = git_dir_fs(root)?;
+    let raw = match std::fs::read_to_string(gd.join("commondir")) {
+        Ok(rel) if !rel.trim().is_empty() => {
+            let p = Path::new(rel.trim());
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                gd.join(p)
+            }
+        }
+        _ => gd,
+    };
+    std::fs::canonicalize(&raw).ok().or(Some(raw))
+}
+
+fn is_ancestor_oid(repo: &Repository, anc: Oid, desc: Oid) -> bool {
+    anc == desc || repo.graph_descendant_of(desc, anc).unwrap_or(false)
+}
+
+fn peel_rev_to_commit_oid(repo: &Repository, rev: &str) -> Option<Oid> {
+    if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(oid) = Oid::from_str(rev) {
+            if repo.find_commit(oid).is_ok() {
+                return Some(oid);
+            }
+        }
+    }
+    repo.revparse_single(rev)
+        .ok()
+        .and_then(|obj| obj.peel_to_commit().ok())
+        .map(|c| c.id())
+}
+
+fn default_branch_in_repo(repo: &Repository) -> Option<String> {
+    if let Ok(r) = repo.find_reference("refs/remotes/origin/HEAD") {
+        if let Ok(Some(target)) = r.symbolic_target() {
+            if let Some(b) = target.strip_prefix("refs/remotes/origin/") {
+                if !b.is_empty() {
+                    return Some(b.to_string());
+                }
+            }
+        }
+    }
+    for cand in ["main", "master", "develop", "trunk"] {
+        if repo.find_branch(cand, BranchType::Local).is_ok() {
+            return Some(cand.to_string());
+        }
+    }
+    for cand in ["origin/main", "origin/master"] {
+        if repo
+            .find_reference(&format!("refs/remotes/{cand}"))
+            .and_then(|r| r.peel_to_commit())
+            .is_ok()
+        {
+            return Some(cand.trim_start_matches("origin/").to_string());
+        }
+    }
+    None
+}
+
+/// Resolve multiple revisions to full commit SHAs in ONE `git2` open.
+/// Inputs that are already 40-char hex SHAs skip `revparse_single` and check
+/// `find_commit` directly.
+pub async fn resolve_commits(root: PathBuf, revs: Vec<String>) -> Result<Vec<Option<String>>> {
+    if revs.is_empty() {
+        return Ok(Vec::new());
+    }
+    off_runtime(usize::MAX, move || {
+        let repo =
+            Repository::open(&root).map_err(|e| Error::Upstream(format!("open git repo: {e}")))?;
+        let mut out = Vec::with_capacity(revs.len());
+        for rev in &revs {
+            if is_full_oid(rev) {
+                if rev.len() == 40 {
+                    let exists = Oid::from_str(rev)
+                        .ok()
+                        .is_some_and(|oid| repo.find_commit(oid).is_ok());
+                    out.push(exists.then(|| rev.to_ascii_lowercase()));
+                } else {
+                    out.push(Some(rev.to_ascii_lowercase()));
+                }
+                continue;
+            }
+            out.push(peel_rev_to_commit_oid(&repo, rev).map(|oid| oid.to_string()));
+        }
+        Ok(out)
+    })
+    .await?
+}
+
+/// Resolve `HEAD` to `(sha, subject)` in a single `git2` open.
+pub(crate) async fn head_sha_and_subject(root: PathBuf) -> Option<(String, String)> {
+    off_runtime(usize::MAX, move || {
+        let repo = Repository::open(&root).ok()?;
+        let commit = repo.head().ok()?.peel_to_commit().ok()?;
+        let sha = commit.id().to_string();
+        let subject = commit
+            .summary_bytes()
+            .map(|b| String::from_utf8_lossy(b).trim().to_string())
+            .unwrap_or_default();
+        Some((sha, subject))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Read a blob at `rev:rel_path`, capped at `max_bytes`. Returns:
+/// - `Ok(Some((bytes, truncated)))` if found as a blob,
+/// - `Ok(None)` if revision/path is missing or not a blob (e.g. a tree),
+/// - `Err(_)` if the repo itself cannot be opened by `libgit2` (e.g. SHA-256).
+pub(crate) async fn cat_file_blob(
+    root: PathBuf,
+    rev: String,
+    rel_path: String,
+    max_bytes: usize,
+) -> Result<Option<(Vec<u8>, bool)>> {
+    off_runtime(usize::MAX, move || {
+        let repo =
+            Repository::open(&root).map_err(|e| Error::Upstream(format!("open git repo: {e}")))?;
+        let Ok(obj) = repo.revparse_single(&rev) else {
+            return Ok(None);
+        };
+        let Ok(tree) = obj.peel_to_tree() else {
+            return Ok(None);
+        };
+        let Ok(entry) = tree.get_path(Path::new(&rel_path)) else {
+            return Ok(None);
+        };
+        if entry.kind() != Some(ObjectType::Blob) {
+            return Ok(None);
+        }
+        let Ok(blob) = repo.find_blob(entry.id()) else {
+            return Ok(None);
+        };
+        let raw = blob.content();
+        let truncated = raw.len() > max_bytes;
+        let bytes = raw[..raw.len().min(max_bytes)].to_vec();
+        Ok(Some((bytes, truncated)))
+    })
+    .await?
+}
+
+/// Per-worktree input for [`worktree_counts_batch`].
+pub(crate) struct WorktreeCountQuery {
+    pub head: String,
+    pub is_base: bool,
+    pub detached: bool,
+    pub skip_unpushed: bool,
+}
+
+/// Compute `(unmerged, unpushed)` for every worktree in ONE `git2` open.
+pub(crate) async fn worktree_counts_batch(
+    root: PathBuf,
+    queries: Vec<WorktreeCountQuery>,
+    base_ref: Option<String>,
+) -> Vec<Option<(Option<u32>, Option<u32>)>> {
+    let fallback_len = queries.len();
+    off_runtime(usize::MAX, move || {
+        let Ok(repo) = Repository::open(&root) else {
+            return vec![None; fallback_len];
+        };
+        let base_oid = base_ref
+            .as_deref()
+            .and_then(|b| peel_rev_to_commit_oid(&repo, b));
+
+        // Pre-collect remote and local branch tip OIDs once for all worktrees.
+        let mut remote_oids: Vec<Oid> = Vec::new();
+        let mut local_oids: Vec<Oid> = Vec::new();
+        if let Ok(refs) = repo.references() {
+            for r in refs.flatten() {
+                let Ok(name) = r.name() else { continue };
+                if name.starts_with("refs/remotes/") {
+                    if let Ok(c) = r.peel_to_commit() {
+                        remote_oids.push(c.id());
+                    }
+                } else if name.starts_with("refs/heads/") {
+                    if let Ok(c) = r.peel_to_commit() {
+                        local_oids.push(c.id());
+                    }
+                }
+            }
+        }
+
+        queries
+            .into_iter()
+            .map(|q| {
+                if q.head.is_empty() {
+                    return None;
+                }
+                let head_oid = Oid::from_str(&q.head)
+                    .ok()
+                    .or_else(|| peel_rev_to_commit_oid(&repo, &q.head))?;
+
+                let unmerged = if q.is_base {
+                    Some(0)
+                } else if let Some(b_oid) = base_oid {
+                    repo.graph_ahead_behind(head_oid, b_oid)
+                        .ok()
+                        .map(|(ahead, _)| ahead as u32)
+                } else {
+                    None
+                };
+
+                let unpushed = if q.skip_unpushed {
+                    Some(0)
+                } else {
+                    let count = (|| -> std::result::Result<u32, git2::Error> {
+                        let mut walk = repo.revwalk()?;
+                        walk.push(head_oid)?;
+                        for &oid in &remote_oids {
+                            let _ = walk.hide(oid);
+                        }
+                        if let Some(b_oid) = base_oid {
+                            let _ = walk.hide(b_oid);
+                        }
+                        if q.detached {
+                            for &oid in &local_oids {
+                                let _ = walk.hide(oid);
+                            }
+                        }
+                        Ok(walk.count() as u32)
+                    })();
+                    count.ok()
+                };
+
+                Some((unmerged, unpushed))
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|_| vec![None; fallback_len])
+}
+
+/// Compute `(ahead, behind)` for a batch of `(head_oid, base_ref)` pairs in
+/// one `git2` open.
+pub async fn ahead_behind_batch(
+    root: PathBuf,
+    pairs: Vec<(String, String)>,
+) -> Vec<Option<(usize, usize)>> {
+    let n = pairs.len();
+    off_runtime(usize::MAX, move || {
+        let Ok(repo) = Repository::open(&root) else {
+            return vec![None; n];
+        };
+        pairs
+            .into_iter()
+            .map(|(head, base)| {
+                let h = peel_rev_to_commit_oid(&repo, &head)?;
+                let b = peel_rev_to_commit_oid(&repo, &base)?;
+                repo.graph_ahead_behind(h, b).ok()
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|_| vec![None; n])
+}
+
+/// Single-open `local_branch_facts` for PR merge-readiness:
+/// - `freshness`: `"fresh"` if `origin/<target>` is an ancestor of `source`,
+///   `"behind"` if both exist and not an ancestor, `"unknown"` otherwise.
+/// - `unpushed`: commits on local `source` not on `origin/<source>` (`None`
+///   when `source` is not a local branch or `origin/<source>` is absent).
+pub async fn local_branch_facts(
+    root: PathBuf,
+    source: String,
+    target: String,
+) -> (Option<u64>, &'static str) {
+    if LocalGit::guard_ref(&source).is_err() || LocalGit::guard_ref(&target).is_err() {
+        return (None, "unknown");
+    }
+    off_runtime(usize::MAX, move || {
+        let Ok(repo) = Repository::open(&root) else {
+            return (None, "unknown");
+        };
+        let target_ref = format!("origin/{target}");
+        let fresh = match (
+            peel_rev_to_commit_oid(&repo, &target_ref),
+            peel_rev_to_commit_oid(&repo, &source),
+        ) {
+            (Some(t_oid), Some(s_oid)) => {
+                if is_ancestor_oid(&repo, t_oid, s_oid) {
+                    "fresh"
+                } else {
+                    "behind"
+                }
+            }
+            _ => "unknown",
+        };
+        let Ok(local_branch) = repo.find_branch(&source, BranchType::Local) else {
+            return (None, "unknown");
+        };
+        let Ok(local_oid) = local_branch.get().peel_to_commit().map(|c| c.id()) else {
+            return (None, fresh);
+        };
+        let unpushed = peel_rev_to_commit_oid(&repo, &format!("origin/{source}"))
+            .and_then(|up_oid| repo.graph_ahead_behind(local_oid, up_oid).ok())
+            .map(|(ahead, _)| ahead as u64);
+        (unpushed, fresh)
+    })
+    .await
+    .unwrap_or((None, "unknown"))
+}
+
+fn format_git_time_iso8601(t: git2::Time) -> String {
+    let offset_secs = t.offset_minutes() * 60;
+    let offset = FixedOffset::east_opt(offset_secs)
+        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset"));
+    match offset.timestamp_opt(t.seconds(), 0).single() {
+        Some(dt) => dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+        None => String::new(),
+    }
+}
+
+/// Read `refs/stash` reflog and compute tracked + untracked (`^3`) file counts
+/// for up to `count_cap` entries in a SINGLE `git2` open (0 git spawns).
+pub(crate) async fn stash_list_counted(root: PathBuf, count_cap: usize) -> Result<Vec<StashInfo>> {
+    off_runtime(usize::MAX, move || {
+        let repo =
+            Repository::open(&root).map_err(|e| Error::Upstream(format!("open git repo: {e}")))?;
+        match repo.find_reference("refs/stash") {
+            Ok(r) => {
+                r.peel_to_commit()
+                    .map_err(|e| Error::Upstream(format!("peel refs/stash: {e}")))?;
+            }
+            Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(Error::Upstream(format!("read refs/stash: {e}"))),
+        }
+        let reflog = match repo.reflog("refs/stash") {
+            Ok(r) => r,
+            Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(Error::Upstream(format!("read stash reflog: {e}"))),
+        };
+        let mut out = Vec::with_capacity(reflog.len());
+        for (idx, entry) in reflog.iter().enumerate() {
+            let oid = entry.id_new();
+            let Ok(commit) = repo.find_commit(oid) else {
+                continue;
+            };
+            let parents: Vec<String> = commit.parent_ids().map(|p| p.to_string()).collect();
+            let date = format_git_time_iso8601(commit.author().when());
+            let message = entry
+                .message_bytes()
+                .map(|b| String::from_utf8_lossy(b).trim().to_string())
+                .unwrap_or_default();
+            let branch = crate::parse::parse_stash_branch(&message);
+            let files = if idx < count_cap {
+                let mut touched: HashSet<String> = HashSet::new();
+                if let (Ok(p0), Ok(stash_tree)) =
+                    (commit.parent(0).and_then(|c| c.tree()), commit.tree())
+                {
+                    if let Ok(diff) = repo.diff_tree_to_tree(Some(&p0), Some(&stash_tree), None) {
+                        for delta in diff.deltas() {
+                            if let Some(p) =
+                                delta.new_file().path().or_else(|| delta.old_file().path())
+                            {
+                                touched.insert(p.to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                }
+                if commit.parent_count() >= 3 {
+                    if let Ok(u_tree) = commit.parent(2).and_then(|c| c.tree()) {
+                        let _ = u_tree.walk(TreeWalkMode::PreOrder, |prefix, te| {
+                            if te.kind() == Some(ObjectType::Blob) {
+                                let name = String::from_utf8_lossy(te.name_bytes());
+                                if prefix.is_empty() {
+                                    touched.insert(name.into_owned());
+                                } else {
+                                    touched.insert(format!("{prefix}{name}"));
+                                }
+                            }
+                            TreeWalkResult::Ok
+                        });
+                    }
+                }
+                Some(touched.len() as u32)
+            } else {
+                None
+            };
+            out.push(StashInfo {
+                index: idx as u32,
+                r#ref: format!("stash@{{{idx}}}"),
+                sha: oid.to_string(),
+                parents,
+                date,
+                message,
+                branch,
+                files,
+            });
+        }
+        Ok(out)
+    })
+    .await?
+}
+
+/// Detect the repository's default branch in ONE `git2` open.
+pub(crate) async fn default_branch(root: PathBuf) -> Option<String> {
+    off_runtime(usize::MAX, move || {
+        let repo = Repository::open(&root).ok()?;
+        default_branch_in_repo(&repo)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Outcome of local-only base resolution (before optional remote fetch).
+pub(crate) enum BaseResolveOutcome {
+    Resolved(ResolvedBase),
+    /// `want` (and `origin/<logical>`) did not exist locally; caller may fetch
+    /// `logical` from origin and retry once.
+    MissingWant {
+        logical: String,
+        fallback: std::result::Result<ResolvedBase, Vec<String>>,
+    },
+    Failed(Vec<String>),
+}
+
+/// Resolve base branch locally in ONE `git2` open, returning `MissingWant` if
+/// an explicit `want` branch wasn't present locally (so the caller can trigger
+/// a targeted `fetch_origin_branch` before falling back).
+pub(crate) async fn resolve_base_local(
+    root: PathBuf,
+    want: Option<String>,
+    allow_missing_signal: bool,
+) -> BaseResolveOutcome {
+    off_runtime(usize::MAX, move || {
+        let Ok(repo) = Repository::open(&root) else {
+            return BaseResolveOutcome::Failed(Vec::new());
+        };
+        let mut cands: Vec<(String, String)> = Vec::new();
+        let mut missing_want: Option<String> = None;
+
+        if let Some(w) = want.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let logical = w.trim_start_matches("origin/").to_string();
+            let remote_cand = format!("origin/{logical}");
+            if allow_missing_signal
+                && !crate::branch_sync::looks_like_sha(&logical)
+                && crate::branch_sync::is_syncable_branch_name(&logical)
+                && peel_rev_to_commit_oid(&repo, w).is_none()
+                && peel_rev_to_commit_oid(&repo, &remote_cand).is_none()
+            {
+                missing_want = Some(logical.clone());
+            }
+            cands.push((w.to_string(), logical.clone()));
+            if !w.starts_with("origin/") {
+                cands.push((format!("origin/{w}"), logical));
+            }
+        }
+        if let Some(d) = default_branch_in_repo(&repo) {
+            cands.push((d.clone(), d.clone()));
+            cands.push((format!("origin/{d}"), d));
+        }
+
+        let head_oid = repo
+            .head()
+            .ok()
+            .and_then(|h| h.peel_to_commit().ok())
+            .map(|c| c.id());
+        let mut tried: Vec<String> = Vec::new();
+        let mut head_equal: Option<ResolvedBase> = None;
+        let mut resolved: Option<ResolvedBase> = None;
+
+        for (diff_ref, branch) in cands {
+            if tried.contains(&diff_ref) {
+                continue;
+            }
+            if let Some(oid) = peel_rev_to_commit_oid(&repo, &diff_ref) {
+                let same_as_head = head_oid.is_some_and(|h| h == oid);
+                if !same_as_head {
+                    resolved = Some(ResolvedBase { diff_ref, branch });
+                    break;
+                }
+                head_equal.get_or_insert_with(|| ResolvedBase {
+                    diff_ref: diff_ref.clone(),
+                    branch,
+                });
+            }
+            tried.push(diff_ref);
+        }
+
+        let outcome = resolved.or(head_equal).ok_or(tried);
+        if let Some(logical) = missing_want {
+            return BaseResolveOutcome::MissingWant {
+                logical,
+                fallback: outcome,
+            };
+        }
+        match outcome {
+            Ok(rb) => BaseResolveOutcome::Resolved(rb),
+            Err(tried) => BaseResolveOutcome::Failed(tried),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| BaseResolveOutcome::Failed(Vec::new()))
+}
+
+/// Full `RefsResp` (local branches with tracking/ahead/behind, remote branches,
+/// tags sorted newest-first, cleanup base, and `merged_into` / `merged_into_base`
+/// flags) computed in ONE `git2` open with per-(repo, base) memoization.
+pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -> Result<RefsResp> {
+    type MergedSets = (HashSet<String>, HashSet<String>);
+    type Memo = HashMap<(PathBuf, String), (u64, MergedSets)>;
+    static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
+
+    off_runtime(usize::MAX, move || {
+        let repo =
+            Repository::open(&root).map_err(|e| Error::Upstream(format!("open git repo: {e}")))?;
+
+        let head_ref_name = if repo.head_detached().unwrap_or(true) {
+            None
+        } else {
+            repo.head()
+                .ok()
+                .and_then(|h| h.name().ok().map(str::to_string))
+        };
+
+        struct LocalRow {
+            name: String,
+            is_current: bool,
+            upstream: Option<String>,
+            ahead: u32,
+            behind: u32,
+            oid: Oid,
+            sha: String,
+        }
+        struct RemoteRow {
+            name: String,
+            oid: Oid,
+            sha: String,
+        }
+        struct TagRow {
+            name: String,
+            sha: String,
+            creator_ts: i64,
+        }
+
+        let mut locals: Vec<LocalRow> = Vec::new();
+        let mut remotes: Vec<RemoteRow> = Vec::new();
+        let mut tags: Vec<TagRow> = Vec::new();
+
+        if let Ok(refs) = repo.references() {
+            for r in refs.flatten() {
+                let Ok(full) = r.name().map(str::to_string) else {
+                    continue;
+                };
+                if let Some(name) = full.strip_prefix("refs/heads/") {
+                    let Ok(commit) = r.peel_to_commit() else {
+                        continue;
+                    };
+                    let oid = commit.id();
+                    let is_current = head_ref_name.as_deref() == Some(full.as_str());
+                    let branch = git2::Branch::wrap(r);
+                    let (upstream, ahead, behind) = match branch.upstream() {
+                        Ok(up) => {
+                            let up_full = up.get().name().unwrap_or("");
+                            let up_short = up_full
+                                .strip_prefix("refs/remotes/")
+                                .or_else(|| up_full.strip_prefix("refs/heads/"))
+                                .unwrap_or(up_full)
+                                .to_string();
+                            let (a, b) = up
+                                .get()
+                                .peel_to_commit()
+                                .ok()
+                                .and_then(|c| repo.graph_ahead_behind(oid, c.id()).ok())
+                                .map(|(a, b)| (a as u32, b as u32))
+                                .unwrap_or((0, 0));
+                            ((!up_short.is_empty()).then_some(up_short), a, b)
+                        }
+                        Err(_) => {
+                            // Upstream configured in `.git/config` whose remote ref is gone.
+                            let up_short = repo.branch_upstream_name(&full).ok().and_then(|buf| {
+                                let s = buf.as_str().ok()?;
+                                let short = s
+                                    .strip_prefix("refs/remotes/")
+                                    .or_else(|| s.strip_prefix("refs/heads/"))
+                                    .unwrap_or(s);
+                                (!short.is_empty()).then(|| short.to_string())
+                            });
+                            (up_short, 0, 0)
+                        }
+                    };
+                    locals.push(LocalRow {
+                        name: name.to_string(),
+                        is_current,
+                        upstream,
+                        ahead,
+                        behind,
+                        oid,
+                        sha: oid.to_string(),
+                    });
+                } else if let Some(name) = full.strip_prefix("refs/remotes/") {
+                    if full.ends_with("/HEAD") {
+                        continue;
+                    }
+                    let Ok(commit) = r.peel_to_commit() else {
+                        continue;
+                    };
+                    let oid = commit.id();
+                    remotes.push(RemoteRow {
+                        name: name.to_string(),
+                        oid,
+                        sha: oid.to_string(),
+                    });
+                } else if let Some(name) = full.strip_prefix("refs/tags/") {
+                    let Some(obj) = r
+                        .target()
+                        .and_then(|oid| repo.find_object(oid, None).ok())
+                        .or_else(|| r.peel(ObjectType::Any).ok())
+                    else {
+                        continue;
+                    };
+                    let (sha, creator_ts) = if let Some(tag) = obj.as_tag() {
+                        let ts = tag.tagger().map(|s| s.when().seconds()).unwrap_or(0);
+                        let target_sha = obj
+                            .peel_to_commit()
+                            .map(|c| c.id().to_string())
+                            .unwrap_or_else(|_| tag.target_id().to_string());
+                        (target_sha, ts)
+                    } else if let Some(commit) = obj.as_commit() {
+                        (commit.id().to_string(), commit.committer().when().seconds())
+                    } else {
+                        (obj.id().to_string(), 0)
+                    };
+                    tags.push(TagRow {
+                        name: name.to_string(),
+                        sha,
+                        creator_ts,
+                    });
+                }
+            }
+        }
+
+        locals.sort_by(|a, b| a.name.cmp(&b.name));
+        remotes.sort_by(|a, b| a.name.cmp(&b.name));
+        tags.sort_by(|a, b| {
+            b.creator_ts
+                .cmp(&a.creator_ts)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let local_oids: HashMap<&str, Oid> =
+            locals.iter().map(|l| (l.name.as_str(), l.oid)).collect();
+        let remote_oids: HashMap<&str, Oid> =
+            remotes.iter().map(|r| (r.name.as_str(), r.oid)).collect();
+
+        // Cleanup base: override if valid, else default branch.
+        let base = base_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|b| {
+                (local_oids.contains_key(b) || peel_rev_to_commit_oid(&repo, b).is_some())
+                    .then(|| b.to_string())
+            })
+            .or_else(|| default_branch_in_repo(&repo));
+
+        fn integration_name(label: &str) -> &str {
+            label.strip_prefix("origin/").unwrap_or(label)
+        }
+
+        let mut integrations: Vec<(String, String, Option<Oid>)> = Vec::new();
+        if let Some(b) = base.as_deref() {
+            let remote_key = format!("origin/{b}");
+            let (rev, oid) = if let Some(&o) = local_oids.get(b) {
+                (b.to_string(), Some(o))
+            } else if let Some(&o) = remote_oids.get(remote_key.as_str()) {
+                (remote_key, Some(o))
+            } else {
+                (b.to_string(), peel_rev_to_commit_oid(&repo, b))
+            };
+            integrations.push((b.to_string(), rev, oid));
+        }
+        for cand in ["develop", "main", "master"] {
+            if integrations
+                .iter()
+                .any(|(label, _, _)| integration_name(label) == cand)
+            {
+                continue;
+            }
+            if let Some(&o) = local_oids.get(cand) {
+                integrations.push((cand.to_string(), cand.to_string(), Some(o)));
+            } else {
+                let remote_key = format!("origin/{cand}");
+                if let Some(&o) = remote_oids.get(remote_key.as_str()) {
+                    integrations.push((cand.to_string(), remote_key, Some(o)));
+                }
+            }
+        }
+
+        // Fingerprint of all branch tips for memoization across unchanged polls.
+        let tips_hash = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for l in &locals {
+                (&l.name, l.oid.as_bytes()).hash(&mut h);
+            }
+            for r in &remotes {
+                (&r.name, r.oid.as_bytes()).hash(&mut h);
+            }
+            h.finish()
+        };
+
+        let memo = MEMO.get_or_init(Default::default);
+        let mut landed_sets: Vec<MergedSets> = Vec::with_capacity(integrations.len());
+        for (_, rev, oid_opt) in &integrations {
+            let Some(base_oid) = *oid_opt else {
+                landed_sets.push((HashSet::new(), HashSet::new()));
+                continue;
+            };
+            let state = {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (rev.as_str(), base_oid.as_bytes(), tips_hash).hash(&mut h);
+                h.finish()
+            };
+            let cached = memo
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&(root.clone(), rev.clone()))
+                .filter(|(k, _)| *k == state)
+                .map(|(_, s)| s.clone());
+            if let Some(sets) = cached {
+                landed_sets.push(sets);
+                continue;
+            }
+            let mut ml = HashSet::new();
+            let mut mr = HashSet::new();
+            let mut oid_cache: HashMap<Oid, bool> = HashMap::new();
+            for l in &locals {
+                let merged = *oid_cache
+                    .entry(l.oid)
+                    .or_insert_with(|| is_ancestor_oid(&repo, l.oid, base_oid));
+                if merged {
+                    ml.insert(l.name.clone());
+                }
+            }
+            for r in &remotes {
+                let merged = *oid_cache
+                    .entry(r.oid)
+                    .or_insert_with(|| is_ancestor_oid(&repo, r.oid, base_oid));
+                if merged {
+                    mr.insert(r.name.clone());
+                }
+            }
+            let sets = (ml, mr);
+            {
+                let mut m = memo.lock().unwrap_or_else(|p| p.into_inner());
+                let key = (root.clone(), rev.clone());
+                if m.len() >= 64 && !m.contains_key(&key) {
+                    m.clear();
+                }
+                m.insert(key, (state, sets.clone()));
+            }
+            landed_sets.push(sets);
+        }
+
+        let empty: MergedSets = (HashSet::new(), HashSet::new());
+        let (merged_local, merged_remote) = match base {
+            Some(_) => landed_sets.first().unwrap_or(&empty),
+            None => &empty,
+        };
+        let is_integration = |name: &str| {
+            integrations
+                .iter()
+                .any(|(label, _, _)| integration_name(label) == name)
+        };
+        let landed_in = |name: &str, remote: bool| -> Vec<String> {
+            let own = if remote {
+                name.split_once('/').map_or(name, |(_, b)| b)
+            } else {
+                name
+            };
+            if is_integration(own) {
+                return Vec::new();
+            }
+            integrations
+                .iter()
+                .zip(&landed_sets)
+                .filter(|(_, (l, r))| if remote { r } else { l }.contains(name))
+                .map(|((label, _, _), _)| label.clone())
+                .collect()
+        };
+
+        let local = locals
+            .into_iter()
+            .map(|l| {
+                let merged =
+                    base.as_deref() != Some(l.name.as_str()) && merged_local.contains(&l.name);
+                let merged_into = landed_in(&l.name, false);
+                RefBranch {
+                    name: l.name,
+                    is_current: l.is_current,
+                    upstream: l.upstream,
+                    remote: false,
+                    ahead: l.ahead,
+                    behind: l.behind,
+                    merged_into_base: merged,
+                    merged_into,
+                    sha: l.sha,
+                }
+            })
+            .collect();
+
+        let remote = remotes
+            .into_iter()
+            .map(|r| {
+                let is_base_remote = base
+                    .as_deref()
+                    .is_some_and(|b| r.name.strip_prefix("origin/") == Some(b));
+                let merged = !is_base_remote && merged_remote.contains(&r.name);
+                let merged_into = landed_in(&r.name, true);
+                RefBranch {
+                    name: r.name,
+                    is_current: false,
+                    upstream: None,
+                    remote: true,
+                    ahead: 0,
+                    behind: 0,
+                    merged_into_base: merged,
+                    merged_into,
+                    sha: r.sha,
+                }
+            })
+            .collect();
+
+        let tags = tags
+            .into_iter()
+            .map(|t| RefTag {
+                name: t.name,
+                sha: t.sha,
+            })
+            .collect();
+
+        Ok(RefsResp {
+            local,
+            remote,
+            tags,
+            base_branch: base,
+        })
+    })
+    .await?
+}
+
+/// Read `commit.gpgsign`, `gpg.format`, and `user.signingkey` in ONE `git2` open.
+pub(crate) async fn commit_config(root: PathBuf) -> CommitConfig {
+    off_runtime(usize::MAX, move || {
+        let Ok(repo) = Repository::open(&root) else {
+            return CommitConfig {
+                gpgsign: false,
+                format: None,
+                signing_key: None,
+            };
+        };
+        let Ok(mut cfg) = repo.config() else {
+            return CommitConfig {
+                gpgsign: false,
+                format: None,
+                signing_key: None,
+            };
+        };
+        let Ok(snap) = cfg.snapshot() else {
+            return CommitConfig {
+                gpgsign: false,
+                format: None,
+                signing_key: None,
+            };
+        };
+        let gpgsign = snap
+            .get_string("commit.gpgsign")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        let format = snap
+            .get_string("gpg.format")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|f| matches!(f.as_str(), "openpgp" | "ssh" | "x509"));
+        let signing_key = snap
+            .get_string("user.signingkey")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        CommitConfig {
+            gpgsign,
+            format,
+            signing_key,
+        }
+    })
+    .await
+    .unwrap_or(CommitConfig {
+        gpgsign: false,
+        format: None,
+        signing_key: None,
+    })
+}
+
+#[cfg(unix)]
+type FileStamp = (u64, i64, i64, u64);
+#[cfg(not(unix))]
+type FileStamp = (u64, u64);
+
+#[cfg(unix)]
+fn file_stamp(p: &Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.mtime(), m.mtime_nsec(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_stamp(p: &Path) -> Option<FileStamp> {
+    let m = std::fs::metadata(p).ok()?;
+    let mt = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((m.len(), mt))
+}
+
+type HooksKey = (Option<FileStamp>, Option<FileStamp>, Option<FileStamp>);
+
+/// Check if `core.hooksPath` points inside the worktree, cached by the stat
+/// stamp of `<common>/config`, `<git_dir>/config.worktree`, and `~/.gitconfig`.
+pub(crate) async fn core_hooks_path_in_worktree(root: PathBuf) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (HooksKey, bool)>>> = OnceLock::new();
+    off_runtime(usize::MAX, move || {
+        let gd = git_dir_fs(&root);
+        let common = common_dir_fs(&root);
+        let local_stamp = common
+            .as_deref()
+            .and_then(|c| file_stamp(&c.join("config")));
+        let wt_stamp = gd
+            .as_deref()
+            .filter(|g| Some(*g) != common.as_deref())
+            .and_then(|g| file_stamp(&g.join("config.worktree")));
+        let global_stamp =
+            std::env::var_os("HOME").and_then(|h| file_stamp(&Path::new(&h).join(".gitconfig")));
+        let key: HooksKey = (local_stamp, wt_stamp, global_stamp);
+
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some((cached_key, val)) = cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&root)
+            .copied()
+        {
+            if cached_key == key {
+                return val;
+            }
+        }
+
+        let val = (|| -> Option<bool> {
+            let repo = Repository::open(&root).ok()?;
+            let mut cfg = repo.config().ok()?;
+            let snap = cfg.snapshot().ok()?;
+            let hooks = snap
+                .get_string("core.hooksPath")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())?;
+            let top = repo.workdir().and_then(|p| p.to_str());
+            Some(crate::hooks::hooks_path_inside(&hooks, top))
+        })()
+        .unwrap_or(false);
+
+        let mut map = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= 256 && !map.contains_key(&root) {
+            map.clear();
+        }
+        map.insert(root, (key, val));
+        val
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Resolve the push-preflight base ref and target existence in ONE `git2` open.
+pub(crate) async fn resolve_preflight_base(
+    root: PathBuf,
+    remote: Option<String>,
+    branch: Option<String>,
+    target_ref: String,
+) -> Option<String> {
+    off_runtime(usize::MAX, move || {
+        let repo = Repository::open(&root).ok()?;
+        let mut candidates: Vec<String> = Vec::new();
+        if let (Some(r), Some(b)) = (remote.as_deref(), branch.as_deref()) {
+            candidates.push(format!("refs/remotes/{r}/{b}"));
+        }
+        if target_ref == "HEAD" {
+            // Equivalent of `@{upstream}`: current branch's upstream ref.
+            if !repo.head_detached().unwrap_or(true) {
+                if let Ok(head) = repo.head() {
+                    let branch_obj = git2::Branch::wrap(head);
+                    if let Ok(up) = branch_obj.upstream() {
+                        if let Ok(name) = up.get().name() {
+                            candidates.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        } else if let Some(b) = branch.as_deref() {
+            if let Ok(br) = repo.find_branch(b, BranchType::Local) {
+                if let Ok(up) = br.upstream() {
+                    if let Ok(name) = up.get().name() {
+                        candidates.push(name.to_string());
+                    }
+                }
+            }
+        }
+        let fallback_remote = remote.as_deref().unwrap_or("origin");
+        if let Some(b) = branch.as_deref() {
+            candidates.push(format!("refs/remotes/{fallback_remote}/{b}"));
+        }
+        candidates.push(format!("refs/remotes/{fallback_remote}/HEAD"));
+        candidates.push(format!("refs/remotes/{fallback_remote}/main"));
+        candidates.push(format!("refs/remotes/{fallback_remote}/master"));
+
+        candidates
+            .into_iter()
+            .find(|cand| peel_rev_to_commit_oid(&repo, cand).is_some())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Resolve the push-preflight target ref (`(target_ref, branch_name, exists)`)
+/// in ONE `git2` open.
+pub(crate) async fn resolve_preflight_target(
+    root: PathBuf,
+    branch_opt: Option<String>,
+) -> Result<(String, Option<String>, bool)> {
+    off_runtime(usize::MAX, move || {
+        let Ok(repo) = Repository::open(&root) else {
+            return Ok(("HEAD".to_string(), None, false));
+        };
+        if let Some(b) = branch_opt {
+            let full = format!("refs/heads/{b}");
+            if peel_rev_to_commit_oid(&repo, &full).is_some() {
+                return Ok((full, Some(b), true));
+            }
+            if peel_rev_to_commit_oid(&repo, &b).is_some() {
+                return Ok((b.clone(), Some(b), true));
+            }
+            return Err(Error::Invalid(format!("branch '{b}' not found")));
+        }
+        let head_exists = repo
+            .head()
+            .ok()
+            .and_then(|h| h.peel_to_commit().ok())
+            .is_some();
+        let bname = if repo.head_detached().unwrap_or(true) {
+            None
+        } else {
+            repo.head().ok().and_then(|h| {
+                h.name()
+                    .ok()
+                    .and_then(|n| n.strip_prefix("refs/heads/"))
+                    .map(str::to_string)
+            })
+        };
+        Ok(("HEAD".to_string(), bname, head_exists))
+    })
+    .await?
+}

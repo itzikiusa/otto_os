@@ -50,6 +50,22 @@ impl<'a> AgyFolder<'a> {
         self.count += 1;
     }
 
+    /// Stream one trimmed JSONL line, pre-skipping `SYSTEM_MESSAGE`,
+    /// `CHECKPOINT`, and `EPHEMERAL_MESSAGE` before building a `Value` DOM.
+    pub(crate) fn push_raw_line(&mut self, line: &[u8]) {
+        if let Some(hdr) = crate::records::fast_header(line) {
+            if matches!(
+                hdr.kind,
+                Some("SYSTEM_MESSAGE" | "CHECKPOINT" | "EPHEMERAL_MESSAGE")
+            ) {
+                self.count += 1;
+                return;
+            }
+        }
+        let v = crate::records::parse_line_bytes(line);
+        self.push(&v);
+    }
+
     pub fn record_count(&self) -> usize {
         self.count
     }

@@ -14,6 +14,8 @@ mod subagent;
 
 use std::collections::HashMap;
 
+use serde::Deserialize;
+
 use otto_core::agent_runtime::{
     ApprovalDecision, ApprovalOption, BackgroundTask, PlanStep, PlanStepStatus, ProviderCommand,
     ProviderFailure, RequestKind, RuntimeAccessMode, RuntimeCapabilities, RuntimePromptReq,
@@ -391,18 +393,29 @@ impl CodexDriver {
         project_codex_item(&mut self.items, &prefix, it, completed)
     }
 
-    /// Grow a streamed text item by `delta`.
-    fn on_text_delta(&mut self, step: &mut DriverStep, params: &Value, reasoning: bool) {
-        let Some(cid) = params.get("itemId").and_then(Value::as_str) else {
-            return;
-        };
-        let delta = params
-            .get("delta")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+    /// Grow a streamed text item by `delta` (emits `TextDelta` on the runtime
+    /// streaming path to avoid O(N²) full-text cloning per token).
+    fn apply_text_delta(
+        &mut self,
+        step: &mut DriverStep,
+        cid: &str,
+        delta: &str,
+        reasoning: bool,
+        emit_deltas: bool,
+    ) {
         let st = self.items.entry(cid.to_string()).or_default();
         let started_at = st.started_at;
         st.text.push_str(delta);
+        if emit_deltas {
+            step.push(DriverEvent::TextDelta {
+                item_id: self.item_id(cid),
+                message_id: (!reasoning).then(|| cid.to_string()),
+                reasoning,
+                delta: delta.to_string(),
+                started_at,
+            });
+            return;
+        }
         let text = st.text.clone();
         let kind = if reasoning {
             TurnItemKind::Reasoning {
@@ -1436,8 +1449,66 @@ impl StructuredDriver for CodexDriver {
     }
 
     fn on_line(&mut self, line: &str) -> DriverStep {
+        self.on_line_impl(line, false)
+    }
+
+    fn on_line_streaming(&mut self, line: &str) -> DriverStep {
+        self.on_line_impl(line, true)
+    }
+
+    fn on_exit(&mut self, _code: Option<i32>) -> DriverStep {
+        self.steer_reqs.clear();
+        self.pending.clear();
+        self.items.clear();
+        self.subagents.clear();
+        self.child_thread_to_key.clear();
+        self.child_items.clear();
+        self.bg_tasks.clear();
+        DriverStep::default()
+    }
+
+    fn snapshot_state(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    fn snapshot_state_raw(&self) -> Box<serde_json::value::RawValue> {
+        serde_json::value::to_raw_value(self)
+            .unwrap_or_else(|_| serde_json::value::RawValue::from_string("null".into()).unwrap())
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<(), DriverError> {
+        restore_keeping_program(self, state, |d| &mut d.program)
+    }
+}
+
+impl CodexDriver {
+    fn on_line_impl(&mut self, line: &str, emit_deltas: bool) -> DriverStep {
+        #[derive(Deserialize)]
+        struct RpcEnvelope<'a> {
+            #[serde(default, borrow)]
+            method: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            id: Option<&'a serde_json::value::RawValue>,
+            #[serde(default, borrow)]
+            params: Option<&'a serde_json::value::RawValue>,
+            #[serde(default, borrow)]
+            result: Option<&'a serde_json::value::RawValue>,
+            #[serde(default, borrow)]
+            error: Option<&'a serde_json::value::RawValue>,
+        }
+        #[derive(Deserialize)]
+        struct DeltaParams<'a> {
+            #[serde(rename = "threadId", default, borrow)]
+            thread_id: Option<std::borrow::Cow<'a, str>>,
+            #[serde(rename = "thread_id", default, borrow)]
+            thread_id_snake: Option<std::borrow::Cow<'a, str>>,
+            #[serde(rename = "itemId", default, borrow)]
+            item_id: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            delta: Option<std::borrow::Cow<'a, str>>,
+        }
         let mut step = DriverStep::default();
-        let Ok(msg) = serde_json::from_str::<Value>(line) else {
+        let Ok(env) = serde_json::from_str::<RpcEnvelope<'_>>(line) else {
             step.push(DriverEvent::Error(ProviderFailure {
                 class: "protocol_error".into(),
                 message: format!(
@@ -1449,28 +1520,95 @@ impl StructuredDriver for CodexDriver {
             }));
             return step;
         };
-        let method = msg
-            .get("method")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let id = msg.get("id").cloned().filter(|v| !v.is_null());
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-        match (method, id) {
-            (Some(m), Some(id)) => self.on_server_request(&mut step, id, &m, params),
-            (None, Some(id)) => {
-                if let Some(n) = id.as_u64() {
-                    let result = msg.get("result").cloned();
-                    let error = msg.get("error").cloned();
+        let id_raw = env.id.filter(|r| r.get() != "null");
+        match (env.method.as_deref(), id_raw) {
+            (Some(m), Some(id_r)) => {
+                let id = serde_json::from_str::<Value>(id_r.get()).unwrap_or(Value::Null);
+                let params = env
+                    .params
+                    .and_then(|p| serde_json::from_str::<Value>(p.get()).ok())
+                    .unwrap_or(Value::Null);
+                self.on_server_request(&mut step, id, m, params);
+            }
+            (None, Some(id_r)) => {
+                if let Ok(n) = serde_json::from_str::<u64>(id_r.get()) {
+                    let result = env
+                        .result
+                        .and_then(|r| serde_json::from_str::<Value>(r.get()).ok());
+                    let error = env
+                        .error
+                        .and_then(|e| serde_json::from_str::<Value>(e.get()).ok());
                     self.on_response(&mut step, n, result, error);
                 }
             }
             (Some(m), None) => {
+                // Fast zero-Value path for streaming text & command output deltas.
+                if matches!(
+                    m,
+                    "item/agentMessage/delta"
+                        | "item/reasoning/summaryTextDelta"
+                        | "item/reasoning/textDelta"
+                        | "item/commandExecution/outputDelta"
+                ) {
+                    if let Some(dp) = env
+                        .params
+                        .and_then(|p| serde_json::from_str::<DeltaParams<'_>>(p.get()).ok())
+                    {
+                        let notif_tid = dp.thread_id.as_deref().or(dp.thread_id_snake.as_deref());
+                        if let Some(child_tid) = notif_tid.filter(|t| self.is_child_thread(t)) {
+                            let params = env
+                                .params
+                                .and_then(|p| serde_json::from_str::<Value>(p.get()).ok())
+                                .unwrap_or(Value::Null);
+                            self.on_child_notification(&mut step, child_tid, m, &params);
+                            return step;
+                        }
+                        if let Some(foreign_tid) = notif_tid.filter(|t| {
+                            !t.is_empty()
+                                && self.thread_id.as_deref().is_some_and(|mine| mine != *t)
+                        }) {
+                            tracing::debug!(
+                                method = %m,
+                                foreign_tid,
+                                "ignoring codex notification for untracked foreign threadId"
+                            );
+                            return step;
+                        }
+                        self.ensure_autonomous_turn(&mut step, None);
+                        if self.turn_id.is_some() {
+                            if m == "item/commandExecution/outputDelta" {
+                                if let (Some(cid), Some(d)) =
+                                    (dp.item_id.as_deref(), dp.delta.as_deref())
+                                {
+                                    self.items
+                                        .entry(cid.to_string())
+                                        .or_default()
+                                        .output
+                                        .push_str(d);
+                                    step.push(DriverEvent::CommandOutput {
+                                        item_id: self.item_id(cid),
+                                        chunk: d.to_string(),
+                                    });
+                                }
+                            } else if let Some(cid) = dp.item_id.as_deref() {
+                                let reasoning = m != "item/agentMessage/delta";
+                                let d = dp.delta.as_deref().unwrap_or_default();
+                                self.apply_text_delta(&mut step, cid, d, reasoning, emit_deltas);
+                            }
+                        }
+                        return step;
+                    }
+                }
+                let params = env
+                    .params
+                    .and_then(|p| serde_json::from_str::<Value>(p.get()).ok())
+                    .unwrap_or(Value::Null);
                 let notif_tid = params
                     .get("threadId")
                     .or_else(|| params.get("thread_id"))
                     .and_then(Value::as_str);
                 if let Some(child_tid) = notif_tid.filter(|t| self.is_child_thread(t)) {
-                    match m.as_str() {
+                    match m {
                         "mcpServer/startupStatus/updated" => {
                             self.on_mcp_startup(&mut step, &params);
                         }
@@ -1485,7 +1623,7 @@ impl StructuredDriver for CodexDriver {
                                 }
                             }
                         }
-                        _ => self.on_child_notification(&mut step, child_tid, &m, &params),
+                        _ => self.on_child_notification(&mut step, child_tid, m, &params),
                     }
                     return step;
                 }
@@ -1495,7 +1633,7 @@ impl StructuredDriver for CodexDriver {
                     !t.is_empty() && self.thread_id.as_deref().is_some_and(|mine| mine != *t)
                 }) {
                     if matches!(
-                        m.as_str(),
+                        m,
                         "turn/started"
                             | "turn/completed"
                             | "turn/plan/updated"
@@ -1516,7 +1654,7 @@ impl StructuredDriver for CodexDriver {
                         return step;
                     }
                 }
-                match m.as_str() {
+                match m {
                     "turn/started" => {
                         let native = params.pointer("/turn/id").and_then(Value::as_str);
                         self.ensure_autonomous_turn(&mut step, native);
@@ -1545,37 +1683,6 @@ impl StructuredDriver for CodexDriver {
                     }
                     "subAgentActivity" | "subagent/activity" => {
                         self.on_subagent_activity(&mut step, &params);
-                    }
-                    "item/agentMessage/delta" => {
-                        self.ensure_autonomous_turn(&mut step, None);
-                        if self.turn_id.is_some() {
-                            self.on_text_delta(&mut step, &params, false);
-                        }
-                    }
-                    "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-                        self.ensure_autonomous_turn(&mut step, None);
-                        if self.turn_id.is_some() {
-                            self.on_text_delta(&mut step, &params, true);
-                        }
-                    }
-                    "item/commandExecution/outputDelta" => {
-                        self.ensure_autonomous_turn(&mut step, None);
-                        if self.turn_id.is_some() {
-                            if let (Some(cid), Some(d)) = (
-                                params.get("itemId").and_then(Value::as_str),
-                                params.get("delta").and_then(Value::as_str),
-                            ) {
-                                self.items
-                                    .entry(cid.to_string())
-                                    .or_default()
-                                    .output
-                                    .push_str(d);
-                                step.push(DriverEvent::CommandOutput {
-                                    item_id: self.item_id(cid),
-                                    chunk: d.to_string(),
-                                });
-                            }
-                        }
                     }
                     "turn/plan/updated" => {
                         self.ensure_autonomous_turn(&mut step, None);
@@ -1636,25 +1743,6 @@ impl StructuredDriver for CodexDriver {
             (None, None) => {}
         }
         step
-    }
-
-    fn on_exit(&mut self, _code: Option<i32>) -> DriverStep {
-        self.steer_reqs.clear();
-        self.pending.clear();
-        self.items.clear();
-        self.subagents.clear();
-        self.child_thread_to_key.clear();
-        self.child_items.clear();
-        self.bg_tasks.clear();
-        DriverStep::default()
-    }
-
-    fn snapshot_state(&self) -> Value {
-        serde_json::to_value(self).unwrap_or(Value::Null)
-    }
-
-    fn restore_state(&mut self, state: &Value) -> Result<(), DriverError> {
-        restore_keeping_program(self, state, |d| &mut d.program)
     }
 }
 

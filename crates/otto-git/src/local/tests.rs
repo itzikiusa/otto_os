@@ -2258,7 +2258,7 @@ async fn refs_list_every_integration_branch_holding_a_tip() {
 
     let git = LocalGit::new(&dir);
     let refs = git.refs_with_base(Some("main")).await.unwrap();
-    let landed = |list: &[RefBranch], name: &str| {
+    let landed = |list: &[otto_core::api::RefBranch], name: &str| {
         let mut v = list
             .iter()
             .find(|b| b.name == name)

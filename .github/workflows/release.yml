@@ -138,14 +138,16 @@ jobs:
           } >> "$GITHUB_ENV"
 
       # Same order as packaging/deploy.sh: ui/dist first (embed-ui bakes it in).
+      # Drop Vite's build manifest so it is never embedded into ottod.
       - name: Build UI
-        run: cd ui && npm ci && npm run build
+        run: cd ui && npm ci && npm run build && rm -rf dist/.vite
 
-      - name: Build ottod (release, embed-ui)
+      - name: Build ottod (dist, embed-ui)
         run: |
-          cargo build --release -p ottod --features embed-ui
-          otool -L target/release/ottod
-          if otool -L target/release/ottod | grep -qE '/opt/homebrew|/usr/local'; then
+          cargo rustc --profile dist -p ottod --features embed-ui --bin ottod -- \
+            -C link-arg=-Wl,-no_exported_symbols -C link-arg=-Wl,-dead_strip
+          otool -L target/dist/ottod
+          if otool -L target/dist/ottod | grep -qE '/opt/homebrew|/usr/local'; then
             echo "::error::ottod dynamically links a Homebrew/local library; shipped .dmg must be self-contained"
             exit 1
           fi
@@ -153,7 +155,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: otto-ottod-release
-          path: target/release/ottod
+          path: target/dist/ottod
           retention-days: 1
 
   # Runs in parallel with build-ottod so the Tauri compile is 100% hidden behind
@@ -190,7 +192,7 @@ jobs:
           node-version: 26.13.0
 
       - name: Build UI
-        run: cd ui && npm ci && npm run build
+        run: cd ui && npm ci && npm run build && rm -rf dist/.vite
 
       - name: Stage placeholder sidecar for Tauri bundle layout
         run: |
@@ -208,11 +210,11 @@ jobs:
           OTTO_UPDATE_CHANNEL: release
         run: |
           npm ci --ignore-scripts --prefix ../../../packaging/signer
-          ../../../packaging/signer/node_modules/.bin/tauri build --bundles app
-          rm -f target/release/bundle/macos/Otto.app/Contents/MacOS/ottod
+          ../../../packaging/signer/node_modules/.bin/tauri build --bundles app -- --profile dist
+          rm -f target/dist/bundle/macos/Otto.app/Contents/MacOS/ottod
 
       - name: Pack app skeleton
-        run: tar -czf "$RUNNER_TEMP/otto-app-skeleton.tar.gz" -C apps/desktop/src-tauri/target/release/bundle/macos Otto.app
+        run: tar -czf "$RUNNER_TEMP/otto-app-skeleton.tar.gz" -C apps/desktop/src-tauri/target/dist/bundle/macos Otto.app
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

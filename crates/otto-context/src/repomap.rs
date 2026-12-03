@@ -13,8 +13,10 @@
 //!   (named nodes whose kind is a known def kind) and references (identifier
 //!   nodes), so no per-language query has to compile.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -60,54 +62,88 @@ struct FileSyms {
 
 /// Named-node kinds we treat as a definition across the supported grammars. A
 /// kind that doesn't exist in a given grammar simply never matches.
-const DEF_KINDS: &[&str] = &[
-    // Rust
-    "function_item",
-    "struct_item",
-    "enum_item",
-    "trait_item",
-    "impl_item",
-    "mod_item",
-    "type_item",
-    "macro_definition",
-    // TS / JS
-    "function_declaration",
-    "generator_function_declaration",
-    "class_declaration",
-    "abstract_class_declaration",
-    "method_definition",
-    "interface_declaration",
-    "type_alias_declaration",
-    "enum_declaration",
-    // Python
-    "function_definition",
-    "class_definition",
-    // Go
-    "method_declaration",
-    "type_spec",
-];
+#[inline]
+fn is_def_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        // Rust
+        "function_item"
+            | "struct_item"
+            | "enum_item"
+            | "trait_item"
+            | "impl_item"
+            | "mod_item"
+            | "type_item"
+            | "macro_definition"
+            // TS / JS
+            | "function_declaration"
+            | "generator_function_declaration"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "method_definition"
+            | "interface_declaration"
+            | "type_alias_declaration"
+            | "enum_declaration"
+            // Python
+            | "function_definition"
+            | "class_definition"
+            // Go
+            | "method_declaration"
+            | "type_spec"
+    )
+}
 
 /// Node kinds that name a referenced symbol.
-const IDENT_KINDS: &[&str] = &[
-    "identifier",
-    "type_identifier",
-    "field_identifier",
-    "property_identifier",
-];
+#[inline]
+fn is_ident_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "identifier" | "type_identifier" | "field_identifier" | "property_identifier"
+    )
+}
 
-/// Resolve a tree-sitter `Language` for a file extension, or `None` when the
-/// extension isn't a supported source language.
-fn language_for(ext: &str) -> Option<Language> {
-    let lang = match ext {
-        "rs" => tree_sitter_rust::LANGUAGE.into(),
-        "ts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
-        "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE.into(),
-        "py" => tree_sitter_python::LANGUAGE.into(),
-        "go" => tree_sitter_go::LANGUAGE.into(),
-        _ => return None,
-    };
-    Some(lang)
+#[derive(Clone, Copy)]
+enum LangKind {
+    Rust = 0,
+    TypeScript = 1,
+    Tsx = 2,
+    JavaScript = 3,
+    Python = 4,
+    Go = 5,
+}
+
+impl LangKind {
+    const COUNT: usize = 6;
+
+    fn from_ext(ext: &str) -> Option<Self> {
+        match ext {
+            "rs" => Some(Self::Rust),
+            "ts" => Some(Self::TypeScript),
+            "tsx" => Some(Self::Tsx),
+            "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "py" => Some(Self::Python),
+            "go" => Some(Self::Go),
+            _ => None,
+        }
+    }
+
+    fn language(self) -> Language {
+        match self {
+            Self::Rust => tree_sitter_rust::LANGUAGE.into(),
+            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Self::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+            Self::Python => tree_sitter_python::LANGUAGE.into(),
+            Self::Go => tree_sitter_go::LANGUAGE.into(),
+        }
+    }
+}
+
+thread_local! {
+    /// Reused per-language tree-sitter `Parser`s on each worker thread so we
+    /// never allocate/teardown a C parser or rebind grammar tables per file.
+    static PARSERS: RefCell<[Option<Parser>; LangKind::COUNT]> =
+        const { RefCell::new([None, None, None, None, None, None]) };
 }
 
 /// Pull the defined name out of a def node: prefer the `name` field, fall back
@@ -119,73 +155,114 @@ fn def_name<'a>(node: Node<'a>, src: &'a [u8]) -> Option<(String, Node<'a>)> {
         .or_else(|| {
             (0..node.named_child_count())
                 .filter_map(|i| node.named_child(u32::try_from(i).ok()?))
-                .find(|c| IDENT_KINDS.contains(&c.kind()))
+                .find(|c| is_ident_kind(c.kind()))
         })?;
-    let text = name_node.utf8_text(src).ok()?.to_string();
+    let text = name_node.utf8_text(src).ok()?;
     if text.trim().is_empty() {
         return None;
     }
-    Some((text, name_node))
+    Some((text.to_string(), name_node))
 }
 
-/// Walk a parsed tree collecting definitions + references. Node-count bounded so
-/// a pathological tree can't run away.
+/// Extract the trimmed source line containing `byte_offset`, truncated to at
+/// most 120 UTF-8 bytes with a trailing `…`, without eagerly splitting the
+/// entire file into a `Vec<&str>`.
+fn signature_at_byte(src: &[u8], byte_offset: usize) -> String {
+    let pos = byte_offset.min(src.len());
+    let line_start = src[..pos]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let line_end = src[pos..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(src.len(), |i| pos + i);
+    let line = std::str::from_utf8(&src[line_start..line_end]).unwrap_or("");
+    let t = line.trim();
+    if t.len() > 120 {
+        format!("{}…", &t[..t.floor_char_boundary(120)])
+    } else {
+        t.to_string()
+    }
+}
+
+/// Walk a parsed tree collecting definitions + references with a single
+/// reusable `TreeCursor` (zero per-node `node.walk()` or stack allocations).
+/// Node-count bounded so a pathological tree can't run away.
 fn collect(root: Node, src: &[u8]) -> (Vec<Def>, HashMap<String, usize>) {
     let mut defs: Vec<Def> = Vec::new();
     let mut refs: HashMap<String, usize> = HashMap::new();
-    let mut stack = vec![root];
+    let mut cursor = root.walk();
     let mut visited = 0usize;
-    let lines: Vec<&str> = std::str::from_utf8(src).unwrap_or("").lines().collect();
 
-    while let Some(node) = stack.pop() {
-        visited += 1;
-        if visited > 200_000 {
-            break;
-        }
-        let kind = node.kind();
-        if DEF_KINDS.contains(&kind) {
-            if let Some((name, name_node)) = def_name(node, src) {
-                let line = name_node.start_position().row;
-                let sig = lines
-                    .get(line)
-                    .map(|l| {
-                        let t = l.trim();
-                        if t.len() > 120 {
-                            format!("{}…", &t[..t.floor_char_boundary(120)])
-                        } else {
-                            t.to_string()
-                        }
-                    })
-                    .unwrap_or_default();
-                defs.push(Def {
-                    name,
-                    line,
-                    signature: sig,
-                });
+    'dfs: loop {
+        let node = cursor.node();
+        if node.is_named() {
+            visited += 1;
+            if visited > 200_000 {
+                break;
             }
-        } else if IDENT_KINDS.contains(&kind) {
-            if let Ok(t) = node.utf8_text(src) {
-                if !t.is_empty() {
-                    *refs.entry(t.to_string()).or_insert(0) += 1;
+            let kind = node.kind();
+            if is_def_kind(kind) {
+                if let Some((name, name_node)) = def_name(node, src) {
+                    let line = name_node.start_position().row;
+                    let sig = signature_at_byte(src, name_node.start_byte());
+                    defs.push(Def {
+                        name,
+                        line,
+                        signature: sig,
+                    });
+                }
+            } else if is_ident_kind(kind) {
+                if let Ok(t) = node.utf8_text(src) {
+                    if !t.is_empty() {
+                        if let Some(cnt) = refs.get_mut(t) {
+                            *cnt += 1;
+                        } else {
+                            refs.insert(t.to_string(), 1);
+                        }
+                    }
                 }
             }
         }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
+
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'dfs;
+            }
+        }
     }
     (defs, refs)
 }
 
+/// Parse `source` for `kind` using the thread-local cached `Parser`.
+fn extract_with_kind(kind: LangKind, source: &str) -> Option<(Vec<Def>, HashMap<String, usize>)> {
+    let tree = PARSERS.with(|cell| {
+        let mut parsers = cell.borrow_mut();
+        let slot = &mut parsers[kind as usize];
+        let parser = match slot.as_mut() {
+            Some(p) => p,
+            None => {
+                let mut p = Parser::new();
+                if p.set_language(&kind.language()).is_err() {
+                    return None;
+                }
+                slot.insert(p)
+            }
+        };
+        parser.parse(source, None)
+    })?;
+    Some(collect(tree.root_node(), source.as_bytes()))
+}
+
 /// Parse `source` for `ext`, returning its definitions + references. Returns
 /// `None` (no panic) on any unsupported language or parse failure.
+#[cfg_attr(not(test), allow(dead_code))]
 fn extract(ext: &str, source: &str) -> Option<(Vec<Def>, HashMap<String, usize>)> {
-    let lang = language_for(ext)?;
-    let mut parser = Parser::new();
-    if parser.set_language(&lang).is_err() {
-        return None;
-    }
-    let tree = parser.parse(source, None)?;
-    Some(collect(tree.root_node(), source.as_bytes()))
+    extract_with_kind(LangKind::from_ext(ext)?, source)
 }
 
 /// PageRank over the file reference graph. `edges[i]` maps target file -> weight.
@@ -265,8 +342,7 @@ fn render(
 /// mapping (no parseable definitions) or on any failure.
 pub fn build_repo_map(root: &Path, opts: &RepoMapOptions) -> Option<String> {
     let start = Instant::now();
-    let mut files: Vec<FileSyms> = Vec::new();
-    let mut def_files: HashMap<String, HashSet<usize>> = HashMap::new();
+    let mut candidates: Vec<(PathBuf, String, LangKind)> = Vec::new();
 
     let walker = ignore::WalkBuilder::new(root)
         .standard_filters(true) // .gitignore, hidden, .git
@@ -274,7 +350,7 @@ pub fn build_repo_map(root: &Path, opts: &RepoMapOptions) -> Option<String> {
         .build();
 
     for entry in walker {
-        if start.elapsed() > opts.budget || files.len() >= opts.max_files {
+        if start.elapsed() > opts.budget || candidates.len() >= opts.max_files {
             break;
         }
         let Ok(entry) = entry else { continue };
@@ -285,20 +361,11 @@ pub fn build_repo_map(root: &Path, opts: &RepoMapOptions) -> Option<String> {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        if language_for(ext).is_none() {
+        let Some(kind) = LangKind::from_ext(ext) else {
             continue;
-        }
+        };
         let meta = entry.metadata().ok();
         if meta.map(|m| m.len() > opts.max_file_bytes).unwrap_or(false) {
-            continue;
-        }
-        let Ok(source) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        let Some((defs, refs)) = extract(ext, &source) else {
-            continue;
-        };
-        if defs.is_empty() && refs.is_empty() {
             continue;
         }
         let rel = path
@@ -306,15 +373,89 @@ pub fn build_repo_map(root: &Path, opts: &RepoMapOptions) -> Option<String> {
             .unwrap_or(path)
             .to_string_lossy()
             .to_string();
-        let idx = files.len();
-        for d in &defs {
-            def_files.entry(d.name.clone()).or_default().insert(idx);
-        }
-        files.push(FileSyms { rel, defs, refs });
+        candidates.push((path.to_path_buf(), rel, kind));
     }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let parse_one = |path: &Path, rel: &str, kind: LangKind| -> Option<FileSyms> {
+        let source = std::fs::read_to_string(path).ok()?;
+        let (defs, refs) = extract_with_kind(kind, &source)?;
+        if defs.is_empty() && refs.is_empty() {
+            return None;
+        }
+        Some(FileSyms {
+            rel: rel.to_string(),
+            defs,
+            refs,
+        })
+    };
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 6)
+        .min(candidates.len());
+
+    let files: Vec<FileSyms> = if threads <= 1 || candidates.len() < 8 {
+        let mut out = Vec::with_capacity(candidates.len());
+        for (path, rel, kind) in &candidates {
+            if start.elapsed() > opts.budget {
+                break;
+            }
+            if let Some(f) = parse_one(path, rel, *kind) {
+                out.push(f);
+            }
+        }
+        out
+    } else {
+        let next = AtomicUsize::new(0);
+        let budget = opts.budget;
+        let candidates_ref = &candidates;
+        let mut indexed: Vec<(usize, FileSyms)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let next = &next;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        if start.elapsed() > budget {
+                            break;
+                        }
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((path, rel, kind)) = candidates_ref.get(i) else {
+                            break;
+                        };
+                        if let Some(f) = parse_one(path, rel, *kind) {
+                            local.push((i, f));
+                        }
+                    }
+                    local
+                }));
+            }
+            let mut merged = Vec::with_capacity(candidates_ref.len());
+            for h in handles {
+                if let Ok(chunk) = h.join() {
+                    merged.extend(chunk);
+                }
+            }
+            merged
+        });
+        indexed.sort_unstable_by_key(|(i, _)| *i);
+        indexed.into_iter().map(|(_, f)| f).collect()
+    };
 
     if files.iter().all(|f| f.defs.is_empty()) {
         return None;
+    }
+
+    let mut def_files: HashMap<String, HashSet<usize>> = HashMap::new();
+    for (idx, f) in files.iter().enumerate() {
+        for d in &f.defs {
+            def_files.entry(d.name.clone()).or_default().insert(idx);
+        }
     }
 
     // Build the file reference graph + global reference totals (excluding a

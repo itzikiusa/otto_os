@@ -18,8 +18,8 @@ const toWorkspace = (ev: EventOf<'session_status' | 'session_created' | 'session
 type TranscriptEvent = EventOf<'transcript_appended' | 'transcript_live' | 'artifact_added'>;
 /** Conversation view: live tail deltas (+ artifact chips) for the open
  *  session's chat. The activity store also takes the artifact event (Outputs panel). */
-const toTranscript = (ev: TranscriptEvent): void => {
-  transcript.applyEvent(ev);
+const toTranscript = (ev: TranscriptEvent, rawBytes?: number): void => {
+  transcript.applyEvent(ev, rawBytes);
   if (ev.type === 'artifact_added') activity.applyEvent(ev);
 };
 

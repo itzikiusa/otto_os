@@ -171,15 +171,19 @@ async fn fail_orphaned_reviews(ctx: &ServerCtx, adopted: &otto_agent_protocol::A
             live,
         ));
     }
-    let users = otto_state::UsersRepo::new(ctx.pool.clone());
     for id in settled.summarizer_resume {
-        let user = otto_review::restart::review_user(&users).await;
-        let resumed =
-            async { crate::modules::review::rerun_summarizer(ctx, &id, user?, None).await };
-        match resumed.await {
-            Ok(()) => tracing::info!(review = %id, "review recovery: resumed the summarizer"),
-            Err(e) => tracing::warn!(review = %id, "review recovery: summarizer resume: {e}"),
-        }
+        let ctx = ctx.clone();
+        otto_core::supervise::spawn_boxed(async move {
+            let users = otto_state::UsersRepo::new(ctx.pool.clone());
+            let resumed = async {
+                let user = otto_review::restart::review_user(&users).await?;
+                crate::modules::review::rerun_summarizer(&ctx, &id, user, None).await
+            };
+            match resumed.await {
+                Ok(()) => tracing::info!(review = %id, "review recovery: resumed the summarizer"),
+                Err(e) => tracing::warn!(review = %id, "review recovery: summarizer resume: {e}"),
+            }
+        });
     }
 }
 
@@ -234,10 +238,13 @@ where
     let ctx = ctx.clone();
     otto_core::supervise::spawn_boxed(async move {
         let t = std::time::Instant::now();
-        // Spawn enabled runtime plugins (sidecar processes Otto supervises
-        // + proxies). Best-effort: per-plugin spawn failures are logged
-        // inside, never fatal.
-        ctx.plugins.start_enabled().await;
+        // Spawn enabled runtime plugins alongside deferred SQLite maintenance
+        // (`PRAGMA optimize=0x10002` + fallback VACUUM) once `:7700` is serving.
+        tokio::join!(ctx.plugins.start_enabled(), async {
+            if !crate::shutdown::is_shutting_down() {
+                super::open::boot_maintenance(&ctx.pool).await;
+            }
+        });
         let plugins_ms = t.elapsed().as_millis();
         let data_dir = ctx.data_dir.clone();
         let _ = tokio::task::spawn_blocking(move || housekeeping(data_dir)).await;

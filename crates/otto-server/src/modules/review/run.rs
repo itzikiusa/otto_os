@@ -243,7 +243,7 @@ pub(crate) async fn run_review_core(
     if branches.is_some_and(|b| !b.checked_out) {
         return Err(Error::Invalid("The PR revision could not be checked out; review cannot verify claims against a different revision. Retry after fetching the branch.".into()));
     }
-    let causal_base = if pr_number != LOCAL_REVIEW_PR_NUMBER {
+    let (causal_base, causal_head) = if pr_number != LOCAL_REVIEW_PR_NUMBER {
         let destination = branches
             .map(|b| b.dest.as_str())
             .filter(|s| !s.is_empty())
@@ -262,24 +262,27 @@ pub(crate) async fn run_review_core(
         let causal = git.causal_review_diff(&target).await?;
         user_ctx.push_str(&format!("\nCausal PR scope is immutable merge-base {} to reviewed HEAD {}. The complete diff is in the supplied file; read in chunks as needed. Target-tip commits and worktree dirt are excluded.\n", causal.base_sha, causal.head_sha));
         diff_text = causal.text;
-        Some(causal.base_sha)
+        (Some(causal.base_sha), Some(causal.head_sha))
     } else {
-        None
+        (None, None)
     };
-    let (prior_context, prior_ids) = otto_review::delta::prior_review_context_with_delta(
-        &ctx.reviews_store,
-        &ctx.findings_store,
-        repo_id,
-        pr_number,
-        review_id,
-        branches,
-        cfg.previous_review_id.as_ref(),
-        std::path::Path::new(repo_path),
-    )
-    .await?;
+    let (prior_context, prior_ids, resolved_head) =
+        otto_review::delta::prior_review_context_with_delta_head(
+            &ctx.reviews_store,
+            &ctx.findings_store,
+            repo_id,
+            pr_number,
+            review_id,
+            branches,
+            cfg.previous_review_id.as_ref(),
+            std::path::Path::new(repo_path),
+            causal_head.as_deref(),
+        )
+        .await?;
     user_ctx.push_str(&prior_context);
     let diff_path = materialize_review_diff(ctx, review_id, &diff_text).await?;
-    let lines = otto_review::scope::changed_lines(&diff_text);
+    let (changed_files, lines) = otto_review::scope::diff_scale(&diff_text);
+    let changed_lines = lines as usize;
     let size = otto_review::scope::pr_size(lines, &cfg);
     let assessed = if size == "large" {
         Ok(otto_review::scope::large_pr_plan(&cfg, &prior_ids, lines))
@@ -324,8 +327,14 @@ pub(crate) async fn run_review_core(
     let mode = mode_override.or(cfg.mode).unwrap_or_default();
     tracing::info!(review = %review_id, mode = mode.as_str(), "review mode");
 
-    // 2. Expand agent×provider pairs (fan-out) or one orchestrator per provider.
-    let agent_runs = expand_agent_runs(&cfg, mode, &ctx.context_library);
+    // 2. Expand agent×provider pairs (fan-out) or one orchestrator per provider
+    //    (offloaded so skill/reference disk reads stay off the Tokio runtime).
+    let agent_runs = otto_review::engine::expand_agent_runs_async(
+        cfg.clone(),
+        mode,
+        ctx.context_library.clone(),
+    )
+    .await;
     let run_count = agent_runs.len();
 
     let agent_states = otto_review::prompts::seed_states(&agent_runs, &cfg.summarizer);
@@ -359,14 +368,18 @@ pub(crate) async fn run_review_core(
     // Where this run reads the code: the source branch scopes local finding
     // resolution (S2-05) and the checkout + head are what a Retry re-enters
     // instead of the user's main checkout (S2-06).
-    let run_context = otto_state::ReviewRunContext {
-        source_branch: branches.map(|b| b.source.clone()).filter(|b| !b.is_empty()),
-        cwd: Some(repo_path.to_string()),
-        head_sha: otto_git::LocalGit::new(repo_path)
+    let head_sha = match resolved_head {
+        Some(h) if !h.is_empty() => Some(h),
+        _ => otto_git::LocalGit::new(repo_path)
             .rev_parse("HEAD")
             .await
             .ok()
             .filter(|s| !s.is_empty()),
+    };
+    let run_context = otto_state::ReviewRunContext {
+        source_branch: branches.map(|b| b.source.clone()).filter(|b| !b.is_empty()),
+        cwd: Some(repo_path.to_string()),
+        head_sha,
     };
     if let Err(e) = ctx
         .reviews_store
@@ -376,25 +389,6 @@ pub(crate) async fn run_review_core(
         tracing::warn!(review = %review_id, "could not persist review run context: {e}");
     }
     let diff_path_str = diff_path.to_string_lossy().to_string();
-
-    // Diff SCALE, stated to every reviewer. Without it an agent has no idea
-    // whether it was handed a 3-file tweak or a 170-file module, so it reviews
-    // until it has "enough" findings and stops — satisficing that reads as a
-    // shallow review on a large PR. Naming the size, and requiring the agent to
-    // account for every file, converts "find some bugs" into a bounded sweep it
-    // can be held to.
-    let changed_files = diff_text
-        .lines()
-        .filter(|l| l.starts_with("+++ b/"))
-        .count()
-        .max(1);
-    let changed_lines = diff_text
-        .lines()
-        .filter(|l| {
-            (l.starts_with('+') && !l.starts_with("+++"))
-                || (l.starts_with('-') && !l.starts_with("---"))
-        })
-        .count();
 
     // 4. Run each reviewer as a real, openable session. Each task persists its
     //    own live state (running → waiting → done/error) so the UI poll shows
@@ -783,55 +777,52 @@ pub(crate) async fn run_pr_review_inner(
     // reviewed checkout exists. Do not fetch/render a truncated forge preview.
     let diff_for_agents = String::new();
 
-    // 3. Optionally fetch the linked Jira story.
-    let jira_context = match (issue_account_id, issue_key) {
-        (Some(account_id), Some(ref key)) => {
-            let ctx_str = async {
-                let account = ctx.issues_store.get_account(&account_id).await?;
-                // S4: only the issue account's owner (or root) may use its token.
-                otto_core::auth::authorize_owner(&account, user)?;
-                let token = otto_core::secrets::get_async(&ctx.secrets, &account.token_ref)
-                    .await?
-                    .ok_or_else(|| {
-                        otto_core::Error::Invalid(format!(
-                            "token missing for issue account {}",
-                            account.id
-                        ))
-                    })?;
-                let client = otto_issues::Tracker::for_account(&account, &token);
-                let detail = client.get_issue(key).await?;
-                let ctx_str = format!(
-                    "## Linked Jira story\n{} — {} [{}]\n\n{}\n\n---\n\n",
-                    detail.key, detail.summary, detail.status, detail.description
-                );
-                otto_core::Result::Ok(ctx_str)
-            }
-            .await;
-            match ctx_str {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    tracing::warn!(review = %review_id, "failed to fetch Jira story: {e}; proceeding without context");
-                    None
+    // 3–4. Fetch linked Jira story and lightweight PR metadata concurrently.
+    let jira_fut = async {
+        match (issue_account_id, issue_key) {
+            (Some(account_id), Some(ref key)) => {
+                let ctx_str = async {
+                    let account = ctx.issues_store.get_account(&account_id).await?;
+                    // S4: only the issue account's owner (or root) may use its token.
+                    otto_core::auth::authorize_owner(&account, user)?;
+                    let token = otto_core::secrets::get_async(&ctx.secrets, &account.token_ref)
+                        .await?
+                        .ok_or_else(|| {
+                            otto_core::Error::Invalid(format!(
+                                "token missing for issue account {}",
+                                account.id
+                            ))
+                        })?;
+                    let client = otto_issues::Tracker::for_account(&account, &token);
+                    let detail = client.get_issue(key).await?;
+                    let ctx_str = format!(
+                        "## Linked Jira story\n{} — {} [{}]\n\n{}\n\n---\n\n",
+                        detail.key, detail.summary, detail.status, detail.description
+                    );
+                    otto_core::Result::Ok(ctx_str)
+                }
+                .await;
+                match ctx_str {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        tracing::warn!(review = %review_id, "failed to fetch Jira story: {e}; proceeding without context");
+                        None
+                    }
                 }
             }
-        }
-        _ => None,
-    };
-
-    // 4. Resolve the PR's source/destination branches and materialize the LATEST
-    //    source into an ISOLATED worktree, so reviewers verify against the real
-    //    code being merged — never the user's working tree (which may be on a
-    //    different branch and must NOT be mutated). A fork PR's branch is not on
-    //    `origin`, so the PR head ref / head sha is the fallback. If no checkout
-    //    can be built the review still runs in repo.path, but the prompt stops
-    //    claiming a source checkout and the run is partial (resolves nothing).
-    let pr_detail = match provider.get_pr(&remote, pr_number).await {
-        Ok(pr) => Some(pr),
-        Err(e) => {
-            tracing::warn!(review = %review_id, "get_pr (for branch names) failed: {e}");
-            None
+            _ => None,
         }
     };
+    let pr_fut = async {
+        match provider.get_pr_readiness(&remote, pr_number).await {
+            Ok(pr) => Some(pr),
+            Err(e) => {
+                tracing::warn!(review = %review_id, "get_pr_readiness (for branch names) failed: {e}");
+                None
+            }
+        }
+    };
+    let (jira_context, pr_detail) = tokio::join!(jira_fut, pr_fut);
     let pr_wt = materialize_pr_worktree(
         ctx,
         &repo,

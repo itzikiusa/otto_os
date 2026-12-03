@@ -20,15 +20,14 @@ fn active_worktrees() -> &'static Mutex<HashMap<String, PathBuf>> {
     ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn canonical_or_self(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn register_live_worktree(dir_name: &str, repo_path: &Path) {
+async fn register_live_worktree(dir_name: &str, repo_path: &Path) {
+    let canon = tokio::fs::canonicalize(repo_path)
+        .await
+        .unwrap_or_else(|_| repo_path.to_path_buf());
     active_worktrees()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(dir_name.to_string(), canonical_or_self(repo_path));
+        .insert(dir_name.to_string(), canon);
 }
 
 fn unregister_live_worktree(dir_name: &str) {
@@ -74,18 +73,34 @@ pub async fn materialize_pr_worktree(
     git_token: Option<otto_git::transport::TransportCredential>,
 ) -> Option<PrWorktree> {
     let git = otto_git::LocalGit::new(&repo.path);
-    if let Err(e) = git.fetch(git_token.clone()).await {
-        tracing::warn!(review = %review_id, "fetch before review failed: {e}; using cached refs");
-    }
     let head_sha = head_sha.map(str::trim).filter(|s| !s.is_empty());
+    // Skip `git fetch --prune` when the target `head_sha` is already present
+    // locally (commit objects are content-addressed and immutable).
+    let head_already_local = match head_sha {
+        Some(h) if h.len() >= 7 => {
+            otto_git::plumbing::resolve_commits(PathBuf::from(&repo.path), vec![h.to_string()])
+                .await
+                .ok()
+                .and_then(|mut v| v.pop().flatten())
+                .is_some_and(|full| sha_matches(&full, h))
+        }
+        _ => false,
+    };
+    if !head_already_local {
+        if let Err(e) = git.fetch(git_token.clone()).await {
+            tracing::warn!(review = %review_id, "fetch before review failed: {e}; using cached refs");
+        }
+    }
     let wt_dir_name = format!("{WT_DIR_PREFIX}{review_id}{suffix}");
     let wt_path = std::env::temp_dir()
         .join(&wt_dir_name)
         .to_string_lossy()
         .into_owned();
     let wt_branch = format!("{WT_BRANCH_PREFIX}{review_id}{suffix}");
-    register_live_worktree(&wt_dir_name, Path::new(&repo.path));
-    let _ = git.worktree_remove(&wt_path).await; // clear any stale tree
+    register_live_worktree(&wt_dir_name, Path::new(&repo.path)).await;
+    if tokio::fs::try_exists(&wt_path).await.unwrap_or(false) {
+        let _ = git.worktree_remove(&wt_path).await; // clear any stale tree
+    }
 
     // `true` when `r` is the PR head (or there is no head to check against).
     let is_head = |r: String| {
@@ -109,9 +124,26 @@ pub async fn materialize_pr_worktree(
             tracing::warn!(review = %review_id, "{base} is not the PR head; using the PR head ref");
         }
     }
-    // A `refs/otto/pr-review/*` ref this call fetched: owned by the tree it
-    // builds (deleted on teardown), or deleted right here when none is built.
+    // A `refs/otto/pr-review/*` ref this call fetched/pinned: owned by the tree
+    // it builds (deleted on teardown), or deleted right here when none is built.
     let mut review_ref: Option<String> = None;
+    if candidates.is_empty() && head_already_local {
+        if let Some(h) = head_sha {
+            let local_ref = format!("refs/otto/pr-review/{pr_number}-{review_id}");
+            let pinned = tokio::process::Command::from(otto_git::hardened_std_command())
+                .args(["update-ref", &local_ref, h])
+                .current_dir(&repo.path)
+                .status()
+                .await
+                .is_ok_and(|s| s.success());
+            if pinned {
+                review_ref = Some(local_ref.clone());
+                candidates.push(local_ref);
+            } else {
+                candidates.push(h.to_string());
+            }
+        }
+    }
     if candidates.is_empty() {
         match git.fetch_pr_head(pr_number, head_sha, git_token).await {
             Ok(h) if is_head(h.clone()).await => {
@@ -384,21 +416,27 @@ async fn prune_repo_review_refs(
     let git = otto_git::LocalGit::new(repo_path);
     let _ = git.worktree_prune().await;
 
-    for branch in
-        list_refs_with_prefix(repo_path, "%(refname:short)", "refs/heads/otto-review-*").await
-    {
-        let Some(rest) = branch.strip_prefix(WT_BRANCH_PREFIX) else {
-            continue;
-        };
-        let expected_dir = format!("{WT_DIR_PREFIX}{rest}");
-        if live_snapshot.contains_key(&expected_dir)
-            || matches_active_review(rest, active_review_ids)
-        {
-            continue;
-        }
-        if git.delete_branch(&branch, true).await.is_ok() {
-            report.branches_deleted += 1;
-        }
+    let stale_branches: Vec<String> =
+        list_refs_with_prefix(repo_path, "%(refname:short)", "refs/heads/otto-review-*")
+            .await
+            .into_iter()
+            .filter(|branch| {
+                let Some(rest) = branch.strip_prefix(WT_BRANCH_PREFIX) else {
+                    return false;
+                };
+                let expected_dir = format!("{WT_DIR_PREFIX}{rest}");
+                !live_snapshot.contains_key(&expected_dir)
+                    && !matches_active_review(rest, active_review_ids)
+            })
+            .collect();
+    if !stale_branches.is_empty() {
+        let deleted = git
+            .delete_branches(&stale_branches, true)
+            .await
+            .into_iter()
+            .filter(|r| r.is_ok())
+            .count();
+        report.branches_deleted += deleted;
     }
 
     // `refs/otto/pr-review/<n>-<sha12>` does not carry a review id, so only
@@ -406,10 +444,14 @@ async fn prune_repo_review_refs(
     // this repository.
     let repo_has_live = live_snapshot.values().any(|p| p == repo_path);
     if active_review_ids.is_empty() && !repo_has_live {
-        for r in list_refs_with_prefix(repo_path, "%(refname)", PR_REVIEW_REF_PREFIX).await {
-            if r.starts_with(PR_REVIEW_REF_PREFIX) && git.delete_pr_review_ref(&r).await.is_ok() {
-                report.refs_deleted += 1;
-            }
+        let stale_refs: Vec<String> =
+            list_refs_with_prefix(repo_path, "%(refname)", PR_REVIEW_REF_PREFIX)
+                .await
+                .into_iter()
+                .filter(|r| r.starts_with(PR_REVIEW_REF_PREFIX))
+                .collect();
+        if let Ok(deleted) = git.delete_pr_review_refs(&stale_refs).await {
+            report.refs_deleted += deleted;
         }
     }
 }

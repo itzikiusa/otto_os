@@ -1520,9 +1520,52 @@ async fn pod_metrics_via_gateway(gw: &KubeProxy, ns: Option<&str>) -> Result<Vec
     .map_err(|e| Error::Internal(format!("k8s metrics task: {e}")))?
 }
 
+/// Single-object API path for `kind`/`ns`/`name` (for GET through the console's
+/// read-only list gateway).
+fn api_object_path(kind: Kind, ns: Option<&str>, name: &str) -> Option<String> {
+    if !is_dns_name(name) {
+        return None;
+    }
+    let base = match kind {
+        Kind::Nodes => "/api/v1/nodes".to_string(),
+        Kind::Namespaces => "/api/v1/namespaces".to_string(),
+        _ => api_collection_path(kind, ns)?,
+    };
+    Some(format!("{base}/{name}"))
+}
+
+/// Fetch raw JSON from the list gateway and parse it off the async runtime.
+async fn gateway_json(gw: &KubeProxy, path: &str) -> Result<Value> {
+    let r = gw
+        .request(
+            hyper::Method::GET,
+            path,
+            &[("accept".into(), "application/json".into())],
+            None,
+            crate::list_gateway::PAGE_TIMEOUT,
+            crate::list_gateway::MAX_PAGE_BYTES,
+        )
+        .await?;
+    if r.status != 200 || r.truncated {
+        return Err(Error::Upstream(format!(
+            "list gateway: HTTP {}{}",
+            r.status,
+            if r.truncated { " (truncated)" } else { "" }
+        )));
+    }
+    tokio::task::spawn_blocking(move || {
+        serde_json::from_slice::<Value>(&r.body)
+            .map_err(|e| Error::Upstream(format!("list gateway: bad JSON: {e}")))
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("k8s gateway parse task: {e}")))?
+}
+
 /// `GET /k8s/clusters/{id}/resources` — list + normalise + filter (+ metrics).
 /// With the console's list gateway (`gw`) the list is paged off the API
 /// server directly; without it, or when it fails, `kubectl get -o json`.
+/// For Pods with `metrics_server`, pods and pod metrics run concurrently via
+/// `tokio::join!`.
 pub async fn list(
     k: &Kubectl,
     gw: Option<&KubeProxy>,
@@ -1532,29 +1575,34 @@ pub async fn list(
     q: Option<&str>,
     metrics_server: bool,
 ) -> Result<(Vec<K8sRow>, bool)> {
-    let mut via_gw = None;
-    if let (Some(gw), Some(path)) = (gw, api_collection_path(kind, ns)) {
-        match list_via_gateway(gw, &path, kind, label, q).await {
-            Ok(rows) => via_gw = Some(rows),
-            Err(e) => tracing::debug!("k8s list gateway failed, using kubectl: {e}"),
+    let list_fut = async {
+        if let (Some(gw), Some(path)) = (gw, api_collection_path(kind, ns)) {
+            match list_via_gateway(gw, &path, kind, label, q).await {
+                Ok(rows) => return Ok(rows),
+                Err(e) => tracing::debug!("k8s list gateway failed, using kubectl: {e}"),
+            }
         }
-    }
-    let gw_ok = via_gw.is_some();
-    let mut rows = match via_gw {
-        Some(rows) => rows,
-        None => list_via_kubectl(k, kind, ns, label, q).await?,
+        list_via_kubectl(k, kind, ns, label, q).await
     };
-    let mut has_metrics = false;
-    if kind == Kind::Pods && metrics_server && !rows.is_empty() {
+    let metrics_fut = async {
+        if kind != Kind::Pods || !metrics_server {
+            return None;
+        }
         // Best-effort: a metrics hiccup must not blank the pod table.
-        let m = match gw.filter(|_| gw_ok) {
+        let m = match gw {
             Some(gw) => match pod_metrics_via_gateway(gw, ns).await {
                 Ok(m) => Ok(m),
                 Err(_) => pod_metrics(k, ns).await,
             },
             None => pod_metrics(k, ns).await,
         };
-        if let Ok(m) = m {
+        m.ok()
+    };
+    let (rows_res, metrics_opt) = tokio::join!(list_fut, metrics_fut);
+    let mut rows = rows_res?;
+    let mut has_metrics = false;
+    if !rows.is_empty() {
+        if let Some(m) = metrics_opt {
             merge_pod_metrics(&mut rows, &m);
             has_metrics = true;
         }
@@ -1657,18 +1705,40 @@ pub async fn metrics(
     }
 }
 
-/// `GET /k8s/clusters/{id}/nodes` — `get nodes` merged with node metrics.
-pub async fn nodes(k: &Kubectl, metrics_server: bool) -> Result<Vec<NodeRow>> {
-    let list = k.json(["get", "nodes", "-o", "json"]).await?;
+/// `GET /k8s/clusters/{id}/nodes` — `get nodes` merged with node metrics,
+/// routed concurrently through the console's `list_gateway` when available.
+pub async fn nodes(
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+    metrics_server: bool,
+) -> Result<Vec<NodeRow>> {
+    let nodes_fut = async {
+        if let Some(gw) = gw {
+            if let Ok(v) = gateway_json(gw, "/api/v1/nodes").await {
+                return Ok(v);
+            }
+        }
+        k.json(["get", "nodes", "-o", "json"]).await
+    };
+    let metrics_fut = async {
+        if !metrics_server {
+            return None;
+        }
+        if let Some(gw) = gw {
+            if let Ok(v) = gateway_json(gw, "/apis/metrics.k8s.io/v1beta1/nodes").await {
+                return Some(v);
+            }
+        }
+        k.json(["get", "--raw", "/apis/metrics.k8s.io/v1beta1/nodes"])
+            .await
+            .ok()
+    };
+    let (list_res, metrics_opt) = tokio::join!(nodes_fut, metrics_fut);
+    let list = list_res?;
     let now = Utc::now();
     let mut rows: Vec<NodeRow> = arr(&list, "/items").iter().map(|n| node(n, now)).collect();
-    if metrics_server {
-        if let Ok(m) = k
-            .json(["get", "--raw", "/apis/metrics.k8s.io/v1beta1/nodes"])
-            .await
-        {
-            merge_node_metrics(&mut rows, &m);
-        }
+    if let Some(m) = metrics_opt {
+        merge_node_metrics(&mut rows, &m);
     }
     Ok(rows)
 }
@@ -1750,26 +1820,59 @@ fn describe_args(kind: Kind, ns_args: &[String], name: &str) -> Vec<String> {
 }
 
 /// `GET /k8s/clusters/{id}/resource` — sanitized manifest + describe + events.
-pub async fn detail(k: &Kubectl, kind: Kind, ns: Option<&str>, name: &str) -> Result<Value> {
-    let manifest = get_one(k, kind, ns, name).await?;
-    let uid = s(&manifest, "/metadata/uid").map(str::to_string);
+/// Routes object GET and events through the console's `list_gateway` when
+/// available and runs GET + describe concurrently via `tokio::join!`.
+pub async fn detail(
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+    kind: Kind,
+    ns: Option<&str>,
+    name: &str,
+) -> Result<Value> {
+    validate_name("object", name)?;
     let ns_args = ns_flag(kind, ns)?;
     let describe_args = describe_args(kind, &ns_args, name);
-    let mut events_args: Vec<String> =
-        vec!["get".into(), "events".into(), "-o".into(), "json".into()];
-    events_args.extend(ns_args.iter().cloned());
+    let manifest_fut = async {
+        if let (Some(gw), Some(path)) = (gw, api_object_path(kind, ns, name)) {
+            if let Ok(v) = gateway_json(gw, &path).await {
+                return Ok(v);
+            }
+        }
+        get_one(k, kind, ns, name).await
+    };
+    let (manifest_res, describe_res) = tokio::join!(manifest_fut, k.run(describe_args));
+    let manifest = manifest_res?;
+    let uid = s(&manifest, "/metadata/uid").map(str::to_string);
     let selector = match &uid {
         Some(u) => format!("involvedObject.uid={u}"),
         None => format!("involvedObject.name={name}"),
     };
-    events_args.push("--field-selector".into());
-    events_args.push(selector);
-    let (describe, events) = tokio::join!(k.run(describe_args), k.json(events_args));
-    let describe = match describe {
+    let events_val = 'ev: {
+        if let Some(gw) = gw {
+            if let Some(base) =
+                api_collection_path(Kind::Events, if kind.namespaced() { ns } else { None })
+            {
+                let path = format!(
+                    "{base}?fieldSelector={}",
+                    crate::list_gateway::encode_query(&selector)
+                );
+                if let Ok(v) = gateway_json(gw, &path).await {
+                    break 'ev Ok(v);
+                }
+            }
+        }
+        let mut events_args: Vec<String> =
+            vec!["get".into(), "events".into(), "-o".into(), "json".into()];
+        events_args.extend(ns_args.iter().cloned());
+        events_args.push("--field-selector".into());
+        events_args.push(selector);
+        k.json(events_args).await
+    };
+    let describe = match describe_res {
         Ok(o) => sanitize_describe(kind, &o.stdout),
         Err(e) => format!("(describe failed: {e})"),
     };
-    let events = events.map(|v| parse_events(&v)).unwrap_or_default();
+    let events = events_val.map(|v| parse_events(&v)).unwrap_or_default();
     Ok(json!({
         "manifest": sanitize_manifest(manifest),
         "describe": describe,

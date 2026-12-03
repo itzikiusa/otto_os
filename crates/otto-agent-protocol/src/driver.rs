@@ -123,6 +123,17 @@ pub enum DriverEvent {
     /// Upsert a timeline item. `ordinal` and a missing `turn_id` are filled
     /// in by the runtime.
     TurnItem(TurnItem),
+    /// Incremental streaming text append to an `AssistantMessage` or
+    /// `Reasoning` item. Emitted by [`StructuredDriver::on_line_streaming`] to
+    /// avoid O(N²) full-text cloning per token delta; the runtime appends in
+    /// place and snapshots the [`TurnItem`] only when the coalesce window flushes.
+    TextDelta {
+        item_id: String,
+        message_id: Option<String>,
+        reasoning: bool,
+        delta: String,
+        started_at: chrono::DateTime<chrono::Utc>,
+    },
     /// The turn's plan: `plan.updated` plus its `todo_list` item.
     Plan {
         steps: Vec<PlanStep>,
@@ -697,6 +708,14 @@ pub trait StructuredDriver: Send + 'static {
 
     fn on_line(&mut self, line: &str) -> DriverStep;
 
+    /// Runtime streaming hot-path variant of [`Self::on_line`]: streaming
+    /// drivers emit [`DriverEvent::TextDelta`] (O(delta) slice) instead of
+    /// cloning the entire accumulated text on every token. Direct callers and
+    /// driver unit tests keep [`Self::on_line`]'s `TurnItem` snapshots.
+    fn on_line_streaming(&mut self, line: &str) -> DriverStep {
+        self.on_line(line)
+    }
+
     /// Whether the running agent-initiated (`origin: agent`) turn has no
     /// protocol-level end frame (e.g. ACP notifications) and is ready to settle
     /// once stdout stays quiet for `RuntimeConfig::autonomous_settle`.
@@ -754,6 +773,14 @@ pub trait StructuredDriver: Send + 'static {
     /// negotiated session capabilities.
     fn snapshot_state(&self) -> serde_json::Value {
         serde_json::Value::Null
+    }
+
+    /// Snapshot live protocol state straight into a serialized JSON fragment
+    /// (`Box<RawValue>`), skipping the intermediate `serde_json::Value` DOM on
+    /// the 250 ms holder checkpoint path.
+    fn snapshot_state_raw(&self) -> Box<serde_json::value::RawValue> {
+        serde_json::value::to_raw_value(&self.snapshot_state())
+            .unwrap_or_else(|_| serde_json::value::RawValue::from_string("null".into()).unwrap())
     }
 
     /// Restore live protocol state captured by [`Self::snapshot_state`].

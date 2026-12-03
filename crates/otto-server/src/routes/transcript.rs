@@ -21,6 +21,7 @@ use axum::http::{header, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use base64::Engine;
+use futures_util::StreamExt;
 use otto_core::api::{CreateAgentTaskReq, InboxUploadReq, InboxUploadResp};
 use otto_core::domain::{
     AgentTask, Session, SessionKind, SessionStatus, TrailKind, TrailLevel, TrailSource,
@@ -116,6 +117,13 @@ fn read_error(e: std::io::Error, what: &str) -> Error {
     }
 }
 
+/// Async check matching `window::is_long` without blocking a Tokio worker.
+async fn is_long_async(path: &Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|m| m.len() > window::WHOLE_FILE_BYTES)
+}
+
 /// Authorization/resolution have already completed before entering the cache.
 /// A long transcript's newest window is cached like a whole fold; an older
 /// window (`before`) is folded fresh — a few MB — under the fold permits.
@@ -130,7 +138,7 @@ async fn cached_fold(
         if subagent_path_for(provider, path, sub).is_none() {
             return Err(ApiError(Error::Invalid("bad subagent id".into())));
         }
-    } else if before.is_some() && window::is_long(path) {
+    } else if before.is_some() && is_long_async(path).await {
         let (cx, path) = (ctx.clone(), path.to_path_buf());
         let permit = crate::transcript_cache::fold_workers()
             .acquire_owned()
@@ -401,28 +409,32 @@ pub async fn touch_workspace_transcripts(
         .live_agent_sessions(&wid)
         .await
         .map_err(ApiError)?;
-    let mut armed = 0usize;
-    for s in sessions {
-        // Re-checked: a session may have exited since the live snapshot.
-        if s.kind != SessionKind::Agent || !ctx.manager.is_live(&s.id) {
-            continue;
-        }
-        if require_session_owner_or_admin(&ctx, &user, &s)
-            .await
-            .is_err()
-        {
-            continue;
-        }
-        let provider_name = effective_provider_in(ctx.manager.providers(), &s);
-        if !matches!(provider_name.as_str(), "claude" | "codex" | "agy") {
-            continue;
-        }
-        let Ok(resolved) = resolve_transcript(&ctx, &s).await else {
-            continue;
-        };
-        crate::transcript_tail::touch(&ctx, &s, resolved.provider, &resolved.path);
-        armed += 1;
-    }
+    let armed: usize = futures_util::stream::iter(sessions)
+        .map(|s| {
+            let (ctx, user) = (ctx.clone(), user.clone());
+            async move {
+                if s.kind != SessionKind::Agent
+                    || !ctx.manager.is_live(&s.id)
+                    || require_session_owner_or_admin(&ctx, &user, &s)
+                        .await
+                        .is_err()
+                {
+                    return 0usize;
+                }
+                let provider_name = effective_provider_in(ctx.manager.providers(), &s);
+                if !matches!(provider_name.as_str(), "claude" | "codex" | "agy") {
+                    return 0usize;
+                }
+                let Ok(resolved) = resolve_transcript(&ctx, &s).await else {
+                    return 0usize;
+                };
+                crate::transcript_tail::touch(&ctx, &s, resolved.provider, &resolved.path);
+                1usize
+            }
+        })
+        .buffer_unordered(8)
+        .fold(0usize, |acc, n| async move { acc + n })
+        .await;
     Ok(Json(serde_json::json!({ "armed": armed })))
 }
 
@@ -536,7 +548,7 @@ async fn earlier_artifact(
     let Ok(r) = resolve_transcript(ctx, session).await else {
         return Ok(None);
     };
-    if !window::is_long(&r.path) {
+    if !is_long_async(&r.path).await {
         return Ok(None);
     }
     let (cx, permit) = (
@@ -791,9 +803,12 @@ pub async fn inbox_upload(
             "image exceeds 10 MB".into(),
         )));
     }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(req.data_b64.trim())
-        .map_err(|e| ApiError(Error::Invalid(format!("bad base64: {e}"))))?;
+    let b64 = req.data_b64;
+    let bytes = crate::offload::blocking(move || {
+        base64::engine::general_purpose::STANDARD.decode(b64.trim())
+    })
+    .await
+    .map_err(|e| ApiError(Error::Invalid(format!("bad base64: {e}"))))?;
     if bytes.is_empty() {
         return Err(ApiError(Error::Invalid("empty image".into())));
     }

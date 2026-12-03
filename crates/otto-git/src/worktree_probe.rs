@@ -19,7 +19,7 @@ pub(crate) async fn probe<F, Fut>(
     let pending: Vec<usize> = rows
         .iter()
         .enumerate()
-        .filter_map(|(i, w)| (!w.prunable).then_some(i))
+        .filter_map(|(i, w)| (!w.prunable && !w.dirty_known).then_some(i))
         .collect();
     let mut next = 0;
     let mut running: FuturesUnordered<JoinHandle<ProbeResult>> = FuturesUnordered::new();

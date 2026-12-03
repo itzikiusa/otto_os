@@ -15,9 +15,13 @@
 //! notification onto the user's NEXT prompt instead of waking the parent, so
 //! an attachment tail is the normal end state of a finished session).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 
 /// What kind of harness task a pending id refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,35 +181,56 @@ impl ClaudeScanState {
         if line.is_empty() {
             return;
         }
+        // Fast sidecar pre-skip before JSON parsing: pure sidecars carry no
+        // message, toolUseResult, or queue-operation; skip unless the raw line
+        // mentions a task notification or API error flag.
+        if let Some(hdr) = crate::records::fast_header(line.as_bytes()) {
+            if matches!(
+                hdr.kind,
+                Some(
+                    "last-prompt"
+                        | "mode"
+                        | "permission-mode"
+                        | "atis-latch"
+                        | "bridge-session"
+                        | "file-history-snapshot"
+                        | "file-history-delta"
+                        | "summary"
+                        | "ai-title"
+                        | "pr-link"
+                        | "cost-state"
+                )
+            ) && !line.contains("<task-notification>")
+                && !line.contains("isApiErrorMessage")
+            {
+                return;
+            }
+        }
         // A partially-written trailing line (and any metadata shape we don't
         // parse) contributes nothing — exactly what `completed_turn_count` does.
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        let Ok(w) = serde_json::from_str::<ClaudeScanWire<'_>>(line) else {
             return;
         };
+        let msg = w.message.as_ref();
         // `transcript_api_error` semantics: the FIRST api-error line wins, and
         // Parent prompt boundaries are counted after the sidechain filter.
-        if s.api_error.is_none() {
-            s.api_error = api_error_text(&v);
+        if s.api_error.is_none() && w.is_api_error_message.0 == Some(true) {
+            s.api_error = msg.and_then(ClaudeMsgWire::api_error_text);
         }
         // Legacy in-file sub-agent lines: never a parent turn, never a task.
-        if v.get("isSidechain").and_then(|b| b.as_bool()) == Some(true) {
+        if w.is_sidechain.0 == Some(true) {
             return;
         }
-        if let Some(t) = user_prompt_text(&v) {
-            s.last_user_text = Some(t);
-            s.user_turns += 1;
-            s.completed_before_last_user = s.completed_turns;
+        if w.is_meta.0 != Some(true) && w.is_compact_summary.0 != Some(true) {
+            if let Some(t) = msg.and_then(ClaudeMsgWire::user_prompt_text) {
+                s.last_user_text = Some(t);
+                s.user_turns += 1;
+                s.completed_before_last_user = s.completed_turns;
+            }
         }
-        let ts = v
-            .get("timestamp")
-            .and_then(|t| t.as_str())
-            .and_then(parse_ts);
-        let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        let msg = v.get("message");
-        let role = msg
-            .and_then(|m| m.get("role"))
-            .and_then(|r| r.as_str())
-            .unwrap_or("");
+        let ts = w.timestamp.as_deref().and_then(parse_ts);
+        let kind = w.kind.as_deref().unwrap_or("");
+        let role = msg.and_then(|m| m.role.as_deref()).unwrap_or("");
         let is_message = matches!(role, "user" | "assistant");
 
         if is_message {
@@ -214,11 +239,10 @@ impl ClaudeScanState {
                 s.last_message_at = ts;
             }
             let end_turn = role == "assistant"
-                && msg
-                    .and_then(|m| m.get("stop_reason"))
-                    .and_then(|r| r.as_str())
-                    == Some("end_turn");
-            let text = end_turn.then(|| assistant_text(msg)).flatten();
+                && msg.and_then(|m| m.stop_reason.as_deref()) == Some("end_turn");
+            let text = end_turn
+                .then(|| msg.and_then(ClaudeMsgWire::assistant_text))
+                .flatten();
             match text {
                 Some(t) => {
                     s.completed_turns += 1;
@@ -235,28 +259,28 @@ impl ClaudeScanState {
         }
 
         // Launches / resumes (any non-sidechain line, message-bearing or not).
-        if let Some(tur) = v.get("toolUseResult") {
-            if tur.get("status").and_then(|x| x.as_str()) == Some("async_launched") {
-                if let Some(id) = task_id(tur.get("agentId")) {
+        if let Some(tur) = w.tool_use_result.as_ref() {
+            if tur.status.as_deref() == Some("async_launched") {
+                if let Some(id) = task_id_str(tur.agent_id.as_deref()) {
                     let desc = tur
-                        .get("description")
-                        .and_then(|d| d.as_str())
+                        .description
+                        .as_deref()
                         .map(|d| truncate_chars(d, 80))
                         .unwrap_or_else(|| "sub-agent".to_string());
                     push_pending(&mut s.pending, id, TaskKind::Agent, desc, i);
                 }
             }
-            if let Some(id) = task_id(tur.get("backgroundTaskId")) {
+            if let Some(id) = task_id_str(tur.background_task_id.as_deref()) {
                 let desc = tur
-                    .get("command")
-                    .and_then(|c| c.as_str())
+                    .command
+                    .as_deref()
                     .map(|c| truncate_chars(c, 80))
                     .unwrap_or_else(|| "background task".to_string());
                 push_pending(&mut s.pending, id, TaskKind::Bash, desc, i);
             }
             // A `SendMessage` to a FINISHED agent resumes it — a later
             // notification follows, so the id is pending again.
-            if let Some(id) = task_id(tur.get("resumedAgentId")) {
+            if let Some(id) = task_id_str(tur.resumed_agent_id.as_deref()) {
                 s.notified.remove(&id);
                 s.notified_at.remove(&id);
                 push_pending(
@@ -271,11 +295,17 @@ impl ClaudeScanState {
             // `<task-notification>` for it (a `docker info` that timed out into
             // the background and was stopped 3s later held a step for the full
             // linger cap). The stop result is the completion signal.
-            if let Some(id) = task_stopped_id(tur) {
-                s.pending.retain(|p| p.id != id);
-                s.notified.insert(id.clone(), "stopped".to_string());
-                if let Some(t) = ts {
-                    s.notified_at.insert(id, t);
+            if tur
+                .message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("Successfully stopped task"))
+            {
+                if let Some(id) = task_id_str(tur.task_id.as_deref()) {
+                    s.pending.retain(|p| p.id != id);
+                    s.notified.insert(id.clone(), "stopped".to_string());
+                    if let Some(t) = ts {
+                        s.notified_at.insert(id, t);
+                    }
                 }
             }
         }
@@ -299,8 +329,7 @@ impl ClaudeScanState {
             // session that ran sub-agents (24 of the 40 most recent
             // transcripts on a reviewer's machine), so it clears the task but
             // leaves the turn closed.
-            let removed =
-                is_queue_op && v.get("operation").and_then(|o| o.as_str()) == Some("remove");
+            let removed = is_queue_op && w.operation.as_deref() == Some("remove");
             if !removed && kind != "attachment" {
                 self.tail_end_turn = false;
                 if !is_queue_op {
@@ -315,26 +344,353 @@ impl ClaudeScanState {
     }
 }
 
-/// `otto_orchestrator::claude_pty::transcript_api_error` for ONE parsed line
-/// (the scan parses each line once and shares it).
-fn api_error_text(v: &serde_json::Value) -> Option<String> {
-    if v.get("isApiErrorMessage").and_then(|b| b.as_bool()) != Some(true) {
-        return None;
+/// Tolerant optional borrowed string: borrows directly from the JSON input when
+/// unescaped, owns when escaped, and yields `None` for any non-string JSON type.
+#[derive(Default)]
+struct OptCowStr<'a>(Option<Cow<'a, str>>);
+
+impl<'a> OptCowStr<'a> {
+    fn as_deref(&self) -> Option<&str> {
+        self.0.as_deref()
     }
-    let msg = v.get("message")?;
-    if msg.get("role").and_then(|r| r.as_str()) != Some("assistant") {
-        return None;
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for OptCowStr<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptCowStr<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(OptCowStr(Some(Cow::Borrowed(v))))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptCowStr(Some(Cow::Owned(v.to_owned()))))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptCowStr(Some(Cow::Owned(v))))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptCowStr(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptCowStr(None))
+            }
+        }
+        deserializer.deserialize_any(V)
     }
-    for b in msg.get("content")?.as_array()? {
-        if b.get("type").and_then(|t| t.as_str()) == Some("text") {
-            if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
-                if !t.trim().is_empty() {
-                    return Some(t.trim().to_string());
+}
+
+/// Tolerant optional bool: yields `None` for any non-bool JSON type.
+#[derive(Default)]
+struct OptBool(Option<bool>);
+
+impl<'de> Deserialize<'de> for OptBool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptBool;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(OptBool(Some(v)))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptBool(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptBool(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptBool(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptBool(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptBool(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptBool(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptBool(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptBool(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct MaybeObj<T>(Option<T>);
+
+impl<T> Default for MaybeObj<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> MaybeObj<T> {
+    fn as_ref(&self) -> Option<&T> {
+        self.0.as_ref()
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for MaybeObj<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+            type Value = MaybeObj<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(de::value::MapAccessDeserializer::new(map))
+                    .map(|v| MaybeObj(Some(v)))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MaybeObj(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MaybeObj(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MaybeObj(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MaybeObj(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(MaybeObj(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MaybeObj(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MaybeObj(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(MaybeObj(None))
+            }
+        }
+        deserializer.deserialize_any(V(std::marker::PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+struct ClaudeBlockWire<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: OptCowStr<'a>,
+    #[serde(default, borrow)]
+    text: OptCowStr<'a>,
+}
+
+#[derive(Default)]
+enum ClaudeContentWire<'a> {
+    Str(Cow<'a, str>),
+    Blocks(Vec<MaybeObj<ClaudeBlockWire<'a>>>),
+    #[default]
+    Other,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for ClaudeContentWire<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ClaudeContentWire<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("string or array")
+            }
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(ClaudeContentWire::Str(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ClaudeContentWire::Str(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(ClaudeContentWire::Str(Cow::Owned(v)))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut blocks = Vec::new();
+                while let Some(el) = seq.next_element::<MaybeObj<ClaudeBlockWire<'de>>>()? {
+                    blocks.push(el);
+                }
+                Ok(ClaudeContentWire::Blocks(blocks))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ClaudeContentWire::Other)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ClaudeContentWire::Other)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ClaudeContentWire::Other)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ClaudeContentWire::Other)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ClaudeContentWire::Other)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ClaudeContentWire::Other)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(ClaudeContentWire::Other)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Deserialize)]
+struct ClaudeMsgWire<'a> {
+    #[serde(default, borrow)]
+    role: OptCowStr<'a>,
+    #[serde(default, borrow)]
+    stop_reason: OptCowStr<'a>,
+    #[serde(default, borrow)]
+    content: ClaudeContentWire<'a>,
+}
+
+impl ClaudeMsgWire<'_> {
+    fn api_error_text(&self) -> Option<String> {
+        if self.role.as_deref() != Some("assistant") {
+            return None;
+        }
+        let ClaudeContentWire::Blocks(blocks) = &self.content else {
+            return None;
+        };
+        for b in blocks.iter().filter_map(MaybeObj::as_ref) {
+            if b.kind.as_deref() == Some("text") {
+                if let Some(t) = b.text.as_deref() {
+                    if !t.trim().is_empty() {
+                        return Some(t.trim().to_string());
+                    }
                 }
             }
         }
+        None
     }
-    None
+
+    fn user_prompt_text(&self) -> Option<String> {
+        if self.role.as_deref() != Some("user") {
+            return None;
+        }
+        let text = match &self.content {
+            ClaudeContentWire::Str(s) => s.trim().to_string(),
+            ClaudeContentWire::Blocks(blocks) => join_text_blocks(blocks),
+            ClaudeContentWire::Other => return None,
+        };
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn assistant_text(&self) -> Option<String> {
+        let ClaudeContentWire::Blocks(blocks) = &self.content else {
+            return None;
+        };
+        let text = join_text_blocks(blocks);
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+fn join_text_blocks(blocks: &[MaybeObj<ClaudeBlockWire<'_>>]) -> String {
+    let mut t = String::new();
+    for b in blocks.iter().filter_map(MaybeObj::as_ref) {
+        if b.kind.as_deref() != Some("text") {
+            continue;
+        }
+        if let Some(s) = b.text.as_deref() {
+            if !s.is_empty() {
+                if !t.is_empty() {
+                    t.push('\n');
+                }
+                t.push_str(s);
+            }
+        }
+    }
+    let trimmed = t.trim();
+    if trimmed.len() == t.len() {
+        t
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[derive(Deserialize)]
+struct ClaudeTurWire<'a> {
+    #[serde(default, borrow)]
+    status: OptCowStr<'a>,
+    #[serde(rename = "agentId", default, borrow)]
+    agent_id: OptCowStr<'a>,
+    #[serde(default, borrow)]
+    description: OptCowStr<'a>,
+    #[serde(rename = "backgroundTaskId", default, borrow)]
+    background_task_id: OptCowStr<'a>,
+    #[serde(default, borrow)]
+    command: OptCowStr<'a>,
+    #[serde(rename = "resumedAgentId", default, borrow)]
+    resumed_agent_id: OptCowStr<'a>,
+    #[serde(default, borrow)]
+    message: OptCowStr<'a>,
+    #[serde(default, borrow)]
+    task_id: OptCowStr<'a>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeScanWire<'a> {
+    #[serde(rename = "isApiErrorMessage", default)]
+    is_api_error_message: OptBool,
+    #[serde(rename = "isSidechain", default)]
+    is_sidechain: OptBool,
+    #[serde(rename = "isMeta", default)]
+    is_meta: OptBool,
+    #[serde(rename = "isCompactSummary", default)]
+    is_compact_summary: OptBool,
+    #[serde(default, borrow)]
+    timestamp: OptCowStr<'a>,
+    #[serde(rename = "type", default, borrow)]
+    kind: OptCowStr<'a>,
+    #[serde(default, borrow)]
+    operation: OptCowStr<'a>,
+    #[serde(default, borrow)]
+    message: MaybeObj<ClaudeMsgWire<'a>>,
+    #[serde(rename = "toolUseResult", default, borrow)]
+    tool_use_result: MaybeObj<ClaudeTurWire<'a>>,
+}
+
+fn task_id_str(s: Option<&str>) -> Option<String> {
+    let s = s?.trim();
+    valid_id(s).then(|| s.to_string())
 }
 
 /// `otto_orchestrator::claude_pty::last_user_text` for ONE parsed line: the
@@ -443,46 +799,6 @@ pub fn is_meta_line(v: &serde_json::Value) -> bool {
         .any(|k| v.get(*k).and_then(|b| b.as_bool()) == Some(true))
 }
 
-/// Concatenated non-empty `type:"text"` blocks of an assistant message, or
-/// `None` when it carries none (mirrors `completed_turn_text`'s filter).
-fn assistant_text(msg: Option<&serde_json::Value>) -> Option<String> {
-    let blocks = msg?.get("content")?.as_array()?;
-    let mut text = String::new();
-    for b in blocks {
-        if b.get("type").and_then(|t| t.as_str()) != Some("text") {
-            continue;
-        }
-        if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
-            if !t.is_empty() {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(t);
-            }
-        }
-    }
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
-}
-
-/// The id a `TaskStop` result stopped: `{"message":"Successfully stopped task:
-/// <id> (...)","task_id":"<id>","task_type":"local_bash"|"local_agent",...}`.
-/// Matched on BOTH fields — a bare `task_id` also rides on other tool results
-/// (`TaskOutput`), and those are not completions.
-fn task_stopped_id(tur: &serde_json::Value) -> Option<String> {
-    let msg = tur.get("message").and_then(|m| m.as_str())?;
-    if !msg.starts_with("Successfully stopped task") {
-        return None;
-    }
-    task_id(tur.get("task_id"))
-}
-
-/// An opaque harness id: `[A-Za-z0-9_-]{1,64}`, never logged beyond the id.
-fn task_id(v: Option<&serde_json::Value>) -> Option<String> {
-    let s = v?.as_str()?.trim();
-    valid_id(s).then(|| s.to_string())
-}
-
 /// An opaque harness id: `[A-Za-z0-9_-]{1,64}`.
 pub fn valid_id(s: &str) -> bool {
     !s.is_empty()
@@ -580,25 +896,45 @@ pub fn scan_codex(rollout: &str, after_ordinal: u64) -> CodexScan {
 /// submit baseline).
 pub fn feed_codex_line(s: &mut CodexScan, line: &str, after_ordinal: Option<u64>) {
     let line = line.trim();
-    if line.is_empty() {
+    if line.is_empty() || memchr::memmem::find(line.as_bytes(), b"event_msg").is_none() {
         return;
     }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+    #[derive(Deserialize)]
+    struct CodexPayloadWire<'a> {
+        #[serde(rename = "type", default, borrow)]
+        kind: OptCowStr<'a>,
+        #[serde(default, borrow)]
+        turn_id: OptCowStr<'a>,
+        #[serde(default, borrow)]
+        last_agent_message: OptCowStr<'a>,
+    }
+    #[derive(Deserialize)]
+    struct CodexScanWire<'a> {
+        #[serde(default)]
+        ordinal: Option<u64>,
+        #[serde(rename = "type", default, borrow)]
+        kind: OptCowStr<'a>,
+        #[serde(default, borrow)]
+        timestamp: OptCowStr<'a>,
+        #[serde(default, borrow)]
+        payload: MaybeObj<CodexPayloadWire<'a>>,
+    }
+    let Ok(w) = serde_json::from_str::<CodexScanWire<'_>>(line) else {
         return;
     };
-    let ordinal = v.get("ordinal").and_then(|o| o.as_u64()).unwrap_or(0);
+    let ordinal = w.ordinal.unwrap_or(0);
     if after_ordinal.is_some_and(|after| ordinal <= after) {
         return;
     }
-    if v.get("type").and_then(|t| t.as_str()) != Some("event_msg") {
+    if w.kind.as_deref() != Some("event_msg") {
         return;
     }
     s.last_event_ordinal = s.last_event_ordinal.max(ordinal);
-    let Some(payload) = v.get("payload") else {
+    let Some(payload) = w.payload.as_ref() else {
         return;
     };
-    let turn_id = payload.get("turn_id").and_then(|t| t.as_str());
-    match payload.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+    let turn_id = payload.turn_id.as_deref();
+    match payload.kind.as_deref().unwrap_or("") {
         "task_started" => {
             s.latest_turn = turn_id.map(str::to_string);
             s.turn_complete = false;
@@ -606,18 +942,15 @@ pub fn feed_codex_line(s: &mut CodexScan, line: &str, after_ordinal: Option<u64>
         }
         "turn_aborted" if turn_id.is_some() && turn_id == s.latest_turn.as_deref() => {
             s.latest_turn = None;
-            s.aborted_at = v
-                .get("timestamp")
-                .and_then(|t| t.as_str())
+            s.aborted_at = w
+                .timestamp
+                .as_deref()
                 .and_then(parse_ts)
                 .or_else(|| Some(SystemTime::now()));
         }
         "task_complete" if turn_id.is_some() && turn_id == s.latest_turn.as_deref() => {
             s.turn_complete = true;
-            s.last_agent_message = payload
-                .get("last_agent_message")
-                .and_then(|m| m.as_str())
-                .map(str::to_string);
+            s.last_agent_message = payload.last_agent_message.as_deref().map(str::to_string);
         }
         _ => {}
     }
@@ -712,14 +1045,19 @@ impl LineTail {
                 self.offset += fresh.len() as u64;
                 let mut buf = std::mem::take(&mut self.partial);
                 buf.extend_from_slice(&fresh);
-                match buf.iter().rposition(|b| *b == b'\n') {
-                    Some(nl) => {
-                        for l in buf[..nl].split(|b| *b == b'\n') {
-                            sink.feed(&String::from_utf8_lossy(l));
-                        }
-                        self.partial = buf[nl + 1..].to_vec();
+                let mut start = 0usize;
+                for nl in memchr::memchr_iter(b'\n', &buf) {
+                    let l = &buf[start..nl];
+                    start = nl + 1;
+                    match std::str::from_utf8(l) {
+                        Ok(s) => sink.feed(s),
+                        Err(_) => sink.feed(&String::from_utf8_lossy(l)),
                     }
-                    None => self.partial = buf,
+                }
+                if start == 0 {
+                    self.partial = buf;
+                } else {
+                    self.partial = buf[start..].to_vec();
                 }
             }
         }

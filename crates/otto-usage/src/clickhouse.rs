@@ -543,6 +543,12 @@ impl ClickHouse {
 
     /// Run a `SELECT` and return each row as a JSON object.
     pub async fn query_rows(&self, sql: &str) -> Result<Vec<serde_json::Value>> {
+        self.query_typed(sql).await
+    }
+
+    /// Run a `SELECT` and deserialize each `JSONEachRow` line directly into `T`
+    /// without allocating an intermediate `serde_json::Value` DOM.
+    pub async fn query_typed<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
         let post = self.post(
             format!("{sql}\nFORMAT JSONEachRow"),
             QUERY_SETTINGS,
@@ -550,7 +556,7 @@ impl ClickHouse {
         );
         // A request's ClickHouse read (incl. an unpark): its own span, no SQL.
         let body = otto_telemetry::context::measure_result("clickhouse.query", post).await?;
-        parse_rows(&body)
+        parse_typed_rows(&body)
     }
 
     /// [`Self::query_rows`] for BACKGROUND readers (S9-303: the budget
@@ -929,19 +935,25 @@ fn free_loopback_port() -> std::io::Result<u16> {
     Ok(port)
 }
 
-/// Parse a `JSONEachRow` body into one JSON object per non-blank line.
-fn parse_rows(body: &str) -> Result<Vec<serde_json::Value>> {
+/// Parse a `JSONEachRow` body directly into typed rows with zero intermediate
+/// `serde_json::Value` DOM allocation.
+fn parse_typed_rows<T: serde::de::DeserializeOwned>(body: &str) -> Result<Vec<T>> {
     let mut rows = Vec::new();
     for line in body.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let v: serde_json::Value = serde_json::from_str(line)
+        let row: T = serde_json::from_slice(line.as_bytes())
             .map_err(|e| Error::Internal(format!("parse clickhouse row: {e}")))?;
-        rows.push(v);
+        rows.push(row);
     }
     Ok(rows)
+}
+
+/// Parse a `JSONEachRow` body into one JSON object per non-blank line.
+fn parse_rows(body: &str) -> Result<Vec<serde_json::Value>> {
+    parse_typed_rows(body)
 }
 
 /// Generate the minimal server config and return its path. Loopback-only, empty

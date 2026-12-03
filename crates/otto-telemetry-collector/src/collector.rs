@@ -529,7 +529,11 @@ fn hash_file(path: &Path) -> Result<String> {
 /// scan and bounded waits run off the async executor, including when collection
 /// is disabled after a crash. No PID file is needed between spawn and shutdown.
 pub(crate) async fn recover_orphans(dir: &Path) -> Result<()> {
-    if !dir.exists() {
+    if !dir
+        .join(format!("collector-{VERSION}"))
+        .join("otelcol-contrib")
+        .exists()
+    {
         return Ok(());
     }
     let absolute_dir = tokio::fs::canonicalize(dir)
@@ -608,7 +612,12 @@ fn ownership(process: &Process, identity: &ManagedIdentity) -> Ownership {
     if matches!(process.status(), ProcessStatus::Zombie) {
         return Ownership::Unrelated;
     }
-    let Some(executable) = process.exe().and_then(|path| path.canonicalize().ok()) else {
+    let expected_name = identity.executable.file_name();
+    let Some(executable) = process
+        .exe()
+        .filter(|path| path.file_name() == expected_name)
+        .and_then(|path| path.canonicalize().ok())
+    else {
         return Ownership::Unrelated;
     };
     if executable != identity.executable {
@@ -681,6 +690,7 @@ fn snapshot(identity: &ManagedIdentity) -> Result<Vec<Candidate>> {
             .with_user(UpdateKind::Always)
             .without_tasks(),
     );
+    let expected_name = identity.executable.file_name();
     let possible: Vec<_> = system
         .processes()
         .iter()
@@ -688,14 +698,21 @@ fn snapshot(identity: &ManagedIdentity) -> Result<Vec<Candidate>> {
             ((process.user_id().is_none() || process.user_id() == Some(&identity.uid))
                 && process
                     .exe()
+                    .filter(|path| path.file_name() == expected_name)
                     .and_then(|path| path.canonicalize().ok())
                     .is_some_and(|path| path == identity.executable))
             .then_some(*pid)
         })
         .collect();
+    if possible.is_empty() {
+        return Ok(Vec::new());
+    }
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&possible), true, refresh_kind());
     let mut candidates = Vec::new();
-    for (pid, process) in system.processes() {
+    for pid in possible {
+        let Some(process) = system.process(pid) else {
+            continue;
+        };
         match ownership(process, identity) {
             Ownership::Unrelated => {}
             Ownership::Ambiguous => {
@@ -709,7 +726,7 @@ fn snapshot(identity: &ManagedIdentity) -> Result<Vec<Candidate>> {
                     bail!("too many orphaned collectors for bounded automatic recovery");
                 }
                 candidates.push(Candidate {
-                    pid: *pid,
+                    pid,
                     start_time: process.start_time(),
                 });
             }
@@ -755,6 +772,9 @@ fn recover_orphans_blocking(dir: &Path) -> Result<()> {
     // Validate every candidate before touching any process. A live owner makes
     // the entire startup ambiguous, even if another orphan also exists.
     let candidates = snapshot(&identity)?;
+    if candidates.is_empty() {
+        return Ok(());
+    }
     for candidate in candidates {
         if !revalidate_and_signal(&identity, candidate, Some(Signal::Term))? {
             continue;

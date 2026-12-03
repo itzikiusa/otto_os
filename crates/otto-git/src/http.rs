@@ -26,7 +26,7 @@ use otto_core::keyed_lock::KeyedLocks;
 use otto_core::secrets::SecretStore;
 use otto_core::{new_id, Error, Id, Result};
 use otto_state::{GitStore, NewGitAccount, NewRepo, WorkspacesRepo};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::collections::collection_rel_path;
 use crate::local::{DiffTarget, LocalGit};
@@ -1156,12 +1156,16 @@ async fn remote_repos(
 /// deleted checkouts) so they don't linger in pickers. Rows are kept — a repo
 /// on an unmounted volume reappears when the path does.
 async fn retain_on_disk(repos: &mut Vec<Repo>) {
-    let mut keep = Vec::with_capacity(repos.len());
-    for r in repos.drain(..) {
-        if tokio::fs::metadata(&r.path).await.is_ok() {
-            keep.push(r);
-        }
-    }
+    use futures_util::StreamExt;
+    let keep: Vec<Repo> = futures_util::stream::iter(
+        repos
+            .drain(..)
+            .map(|r| async move { tokio::fs::metadata(&r.path).await.ok().map(|_| r) }),
+    )
+    .buffered(16)
+    .filter_map(|opt| async move { opt })
+    .collect()
+    .await;
     *repos = keep;
 }
 
@@ -1782,6 +1786,15 @@ async fn repo_status(
     Ok(json_tagged(body, "x-otto-status-cache", cache))
 }
 
+#[derive(Serialize)]
+struct RepoOverviewResp {
+    status: Box<serde_json::value::RawValue>,
+    refs: Option<RefsResp>,
+    stashes: Option<Vec<StashInfo>>,
+    worktrees: Option<Vec<WorktreeInfo>>,
+    submodules: Option<Vec<SubmoduleInfo>>,
+}
+
 /// `GET /repos/{id}/overview` — what opening a repository reads, in ONE
 /// request instead of five: the status (the same shared memo as `/status`),
 /// the refs (as `/refs`), stashes, worktrees and submodules. Status is the
@@ -1791,7 +1804,7 @@ async fn repo_overview(
     State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<RepoOverviewResp>> {
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
     watch_repo(&s, &repo, &git).await;
     let base = s.cleanup_base_branch(&id).await;
@@ -1802,15 +1815,18 @@ async fn repo_overview(
         worktrees_detailed_cached(&id, &git),
         git.submodule_list(),
     );
-    let status: serde_json::Value = serde_json::from_slice(&status?.0)
+    let status_bytes = status?.0;
+    let status_str = String::from_utf8(status_bytes.to_vec())
+        .map_err(|e| Error::Internal(format!("status utf8: {e}")))?;
+    let status = serde_json::value::RawValue::from_string(status_str)
         .map_err(|e| Error::Internal(format!("status json: {e}")))?;
-    Ok(Json(serde_json::json!({
-        "status": status,
-        "refs": refs.ok(),
-        "stashes": stashes.ok(),
-        "worktrees": worktrees.ok(),
-        "submodules": submodules.ok(),
-    })))
+    Ok(Json(RepoOverviewResp {
+        status,
+        refs: refs.ok(),
+        stashes: stashes.ok(),
+        worktrees: worktrees.ok(),
+        submodules: submodules.ok(),
+    }))
 }
 
 /// Keep the repo's working-tree watcher armed (see `watch.rs`): the client
@@ -2120,24 +2136,58 @@ pub(crate) async fn immutable_diff_key(
     opts: &crate::local::DiffOpts,
 ) -> Option<(DiffTarget, String)> {
     let (kind, resolved) = match target {
-        DiffTarget::Commit(rev) => (
-            "commit",
-            DiffTarget::Commit(git.resolve_commit(rev).await.ok()?),
-        ),
-        DiffTarget::Range(a, b) => (
-            "range2",
-            DiffTarget::Range(
-                git.resolve_commit(a).await.ok()?,
-                git.resolve_commit(b).await.ok()?,
-            ),
-        ),
-        DiffTarget::MergeBase(a, b) => (
-            "range3",
-            DiffTarget::MergeBase(
-                git.resolve_commit(a).await.ok()?,
-                git.resolve_commit(b).await.ok()?,
-            ),
-        ),
+        DiffTarget::Commit(rev) => {
+            LocalGit::guard_ref(rev).ok()?;
+            let oid = if crate::local::is_full_oid(rev) {
+                rev.to_ascii_lowercase()
+            } else {
+                match crate::plumbing::resolve_commits(git.path().to_path_buf(), vec![rev.clone()])
+                    .await
+                    .ok()
+                    .and_then(|mut v| v.pop().flatten())
+                {
+                    Some(oid) => oid,
+                    None => git.resolve_commit(rev).await.ok()?,
+                }
+            };
+            ("commit", DiffTarget::Commit(oid))
+        }
+        DiffTarget::Range(a, b) | DiffTarget::MergeBase(a, b) => {
+            LocalGit::guard_ref(a).ok()?;
+            LocalGit::guard_ref(b).ok()?;
+            let (ra, rb) = if crate::local::is_full_oid(a) && crate::local::is_full_oid(b) {
+                (a.to_ascii_lowercase(), b.to_ascii_lowercase())
+            } else {
+                let resolved = crate::plumbing::resolve_commits(
+                    git.path().to_path_buf(),
+                    vec![a.clone(), b.clone()],
+                )
+                .await
+                .ok();
+                match resolved {
+                    Some(mut v) if v.len() == 2 => {
+                        let rb = v.pop().flatten();
+                        let ra = v.pop().flatten();
+                        match (ra, rb) {
+                            (Some(ra), Some(rb)) => (ra, rb),
+                            _ => (
+                                git.resolve_commit(a).await.ok()?,
+                                git.resolve_commit(b).await.ok()?,
+                            ),
+                        }
+                    }
+                    _ => (
+                        git.resolve_commit(a).await.ok()?,
+                        git.resolve_commit(b).await.ok()?,
+                    ),
+                }
+            };
+            match target {
+                DiffTarget::Range(..) => ("range2", DiffTarget::Range(ra, rb)),
+                DiffTarget::MergeBase(..) => ("range3", DiffTarget::MergeBase(ra, rb)),
+                _ => unreachable!(),
+            }
+        }
         DiffTarget::Worktree | DiffTarget::Working | DiffTarget::Staged => return None,
     };
     let oids = match &resolved {
@@ -2430,9 +2480,14 @@ async fn repo_pull(
         git.pull_outcome_mode(token, mode).await?;
         None
     };
-    s.worktree_files_changed(crate::worktree_changes::changed_since(&git, before).await);
     drop(_rg);
     drop(_g);
+    let bg_s = Arc::clone(&s);
+    let bg_git = git.clone();
+    tokio::spawn(async move {
+        let changed = crate::worktree_changes::changed_since(&bg_git, before).await;
+        bg_s.worktree_files_changed(changed);
+    });
     Ok(Json(serde_json::json!({
         "status": git.status().await?,
         "note": note,
@@ -2541,8 +2596,14 @@ async fn repo_checkout(
     } else {
         git.checkout(branch, req.create).await?;
     }
-    s.worktree_files_changed(crate::worktree_changes::changed_since(&git, before).await);
-    status_after_release(&git, _g).await
+    drop(_g);
+    let bg_s = Arc::clone(&s);
+    let bg_git = git.clone();
+    tokio::spawn(async move {
+        let changed = crate::worktree_changes::changed_since(&bg_git, before).await;
+        bg_s.worktree_files_changed(changed);
+    });
+    Ok(Json(git.status().await?))
 }
 
 // ---------------------------------------------------------------------------
@@ -3045,8 +3106,14 @@ async fn repo_stash(
         }
         other => return Err(Error::Invalid(format!("bad stash op: {other}")).into()),
     }
-    s.worktree_files_changed(crate::worktree_changes::changed_since(&git, before).await);
-    status_after_release(&git, _g).await
+    drop(_g);
+    let bg_s = Arc::clone(&s);
+    let bg_git = git.clone();
+    tokio::spawn(async move {
+        let changed = crate::worktree_changes::changed_since(&bg_git, before).await;
+        bg_s.worktree_files_changed(changed);
+    });
+    Ok(Json(git.status().await?))
 }
 
 // ---------------------------------------------------------------------------

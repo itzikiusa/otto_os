@@ -296,26 +296,134 @@ pub struct RemoteLspSpec {
     pub fallback_args: Vec<String>,
 }
 
-/// Collect `bin` / `.bin` / `shims` directories installed under `<data_dir>/toolchains`
-/// and `~/.otto/toolchains` (bounded depth <= 5, skipping bulky SDK source trees).
+/// Collect deterministic `bin` / `.bin` / `shims` / tool directories installed under
+/// `<data_dir>/toolchains` and `~/.otto/toolchains` without recursive tree walks.
 #[allow(clippy::disallowed_methods)]
 pub fn collect_toolchain_bin_dirs(data_dir: &Path) -> Vec<PathBuf> {
     let mut out =
         crate::toolchains::ToolchainManager::new(data_dir.to_path_buf()).extra_local_bin_dirs();
     let root = data_dir.join("toolchains");
     if root.is_dir() {
-        walk_toolchain_bins(&root, 0, &mut out);
+        collect_known_toolchain_bin_dirs(&root, &mut out);
     }
     if !otto_core::e2e::isolated() {
         if let Some(dot_otto) = dirs::home_dir().map(|h| h.join(".otto/toolchains")) {
             if dot_otto != root && dot_otto.is_dir() {
-                walk_toolchain_bins(&dot_otto, 0, &mut out);
+                collect_known_toolchain_bin_dirs(&dot_otto, &mut out);
             }
         }
     }
     out.sort();
     out.dedup();
     out
+}
+
+#[allow(clippy::disallowed_methods)]
+fn collect_known_toolchain_bin_dirs(root: &Path, out: &mut Vec<PathBuf>) {
+    let mut push_if_dir = |p: PathBuf| {
+        if p.is_dir() {
+            out.push(p);
+        }
+    };
+    for top in ["bin", ".bin", "shims"] {
+        push_if_dir(root.join(top));
+    }
+    let Ok(ecos) = std::fs::read_dir(root) else {
+        return;
+    };
+    for eco_entry in ecos.flatten() {
+        let eco_dir = eco_entry.path();
+        if !eco_dir.is_dir() {
+            continue;
+        }
+        let Some(eco_name) = eco_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if matches!(eco_name, "bin" | ".bin" | "shims" | ".git") {
+            continue;
+        }
+        // Standard managed layouts inside each `<root>/<eco>/`.
+        for rel in [
+            "bin",
+            ".bin",
+            "shims",
+            "current/bin",
+            "lsp/bin",
+            "lsp/node_modules/.bin",
+            "lsp/server/bin",
+            "cargo/bin",
+            "tools",
+            "dap/bin",
+        ] {
+            push_if_dir(eco_dir.join(rel));
+        }
+        // Per-version / per-slot subdirectories (`go/1.23.0/bin`, `zig/zls/0.14`,
+        // `dotnet/tools/net9`, `rust/rustup/toolchains/*/bin`, etc.).
+        if eco_name == "zig" {
+            if let Ok(zls_dirs) = std::fs::read_dir(eco_dir.join("zls")) {
+                for slot in zls_dirs.flatten() {
+                    push_if_dir(slot.path());
+                }
+            }
+        } else if eco_name == "dotnet" {
+            if let Ok(tool_slots) = std::fs::read_dir(eco_dir.join("tools")) {
+                for slot in tool_slots.flatten() {
+                    push_if_dir(slot.path());
+                }
+            }
+        } else if eco_name == "rust" {
+            if let Ok(tcs) = std::fs::read_dir(eco_dir.join("rustup/toolchains")) {
+                for tc in tcs.flatten() {
+                    push_if_dir(tc.path().join("bin"));
+                }
+            }
+        }
+        if let Ok(subs) = std::fs::read_dir(&eco_dir) {
+            for sub in subs.flatten() {
+                let sub_path = sub.path();
+                if !sub_path.is_dir() {
+                    continue;
+                }
+                let Some(sub_name) = sub_path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if matches!(
+                    sub_name,
+                    "bin"
+                        | ".bin"
+                        | "shims"
+                        | "current"
+                        | "lsp"
+                        | "sdks"
+                        | "jdks"
+                        | "interpreters"
+                        | "rustup"
+                        | "cargo"
+                        | "dap"
+                        | "zls"
+                        | "tools"
+                        | "node_modules"
+                        | "lib"
+                        | "src"
+                        | "pkg"
+                        | "share"
+                        | ".git"
+                ) {
+                    continue;
+                }
+                for rel in [
+                    "bin",
+                    ".bin",
+                    "shims",
+                    "node_modules/.bin",
+                    "lib/node_modules/.bin",
+                    "Contents/Home/bin",
+                ] {
+                    push_if_dir(sub_path.join(rel));
+                }
+            }
+        }
+    }
 }
 
 fn collect_developer_bin_dirs(
@@ -363,63 +471,6 @@ fn collect_developer_bin_dirs(
         dirs.push(PathBuf::from(sys));
     }
     dirs
-}
-
-#[allow(clippy::disallowed_methods)]
-fn walk_toolchain_bins(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > 5 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if matches!(name, "bin" | ".bin" | "shims") {
-            out.push(path);
-            continue;
-        }
-        if name == "node_modules" {
-            let dot_bin = path.join(".bin");
-            if dot_bin.is_dir() {
-                out.push(dot_bin);
-            }
-            continue;
-        }
-        if name == "lib" {
-            let nm_bin = path.join("node_modules").join(".bin");
-            if nm_bin.is_dir() {
-                out.push(nm_bin);
-            }
-            continue;
-        }
-        if matches!(
-            name,
-            "src"
-                | "pkg"
-                | "share"
-                | "include"
-                | "man"
-                | "doc"
-                | "docs"
-                | "jmods"
-                | "legal"
-                | "conf"
-                | "demo"
-                | "target"
-                | ".git"
-                | "site-packages"
-        ) {
-            continue;
-        }
-        walk_toolchain_bins(&path, depth + 1, out);
-    }
 }
 
 /// Build an augmented `PATH` string scoped to `caller_is_root` and an optional
@@ -605,26 +656,35 @@ pub fn detect_local_typescript_tsdk(data_dir: &Path, server_cmd: Option<&str>) -
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// Build the ordered, deduplicated search `PATH` list ONCE before probing servers.
+fn build_search_path(extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(extra_dirs.len() + 32);
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    for dir in extra_dirs {
+        push_unique(dir.clone());
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for seg in path_var.split(':').filter(|d| !d.is_empty()) {
+            push_unique(PathBuf::from(seg));
+        }
+    }
+    for dir in collect_developer_bin_dirs(None, true) {
+        push_unique(dir);
+    }
+    dirs
+}
+
 /// The first EXECUTABLE file named `executable` (a mode-644 file on the way is skipped).
-fn which_in(executable: &str, extra_dirs: &[PathBuf]) -> Option<String> {
+fn which_in_search_dirs(executable: &str, search_dirs: &[PathBuf]) -> Option<String> {
     let exec_path = Path::new(executable);
     if exec_path.is_absolute() {
         return is_executable_file(exec_path).then(|| executable.to_string());
     }
-    for dir in extra_dirs {
-        let candidate = dir.join(executable);
-        if is_executable_file(&candidate) {
-            return Some(candidate.to_string_lossy().into_owned());
-        }
-    }
-    let path_var = std::env::var("PATH").unwrap_or_default();
-    for dir in path_var.split(':').filter(|d| !d.is_empty()) {
-        let candidate = Path::new(dir).join(executable);
-        if is_executable_file(&candidate) {
-            return Some(candidate.to_string_lossy().into_owned());
-        }
-    }
-    for dir in collect_developer_bin_dirs(None, true) {
+    for dir in search_dirs {
         let candidate = dir.join(executable);
         if is_executable_file(&candidate) {
             return Some(candidate.to_string_lossy().into_owned());
@@ -678,7 +738,13 @@ fn runs_version_in(cmd: &str, rustup_home: Option<&Path>) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+#[cfg(test)]
 fn resolve_def(def: &ServerDef, extra_dirs: &[PathBuf]) -> Resolved {
+    let search_dirs = build_search_path(extra_dirs);
+    resolve_def_in_search(def, &search_dirs)
+}
+
+fn resolve_def_in_search(def: &ServerDef, search_dirs: &[PathBuf]) -> Resolved {
     if def.lang == JENKINSFILE_LANG {
         let exe = own_ottod();
         return Resolved {
@@ -689,8 +755,8 @@ fn resolve_def(def: &ServerDef, extra_dirs: &[PathBuf]) -> Resolved {
             install_command: None,
         };
     }
-    let primary =
-        which_in(def.cmd, extra_dirs).filter(|cmd| def.lang != "rust" || runs_version(cmd));
+    let primary = which_in_search_dirs(def.cmd, search_dirs)
+        .filter(|cmd| def.lang != "rust" || runs_version(cmd));
     if let Some(resolved) = primary {
         return Resolved {
             lang: def.lang.to_string(),
@@ -701,7 +767,7 @@ fn resolve_def(def: &ServerDef, extra_dirs: &[PathBuf]) -> Resolved {
         };
     }
     if def.lang == "python" {
-        if let Some(resolved) = which_in("basedpyright-langserver", extra_dirs) {
+        if let Some(resolved) = which_in_search_dirs("basedpyright-langserver", search_dirs) {
             return Resolved {
                 lang: def.lang.to_string(),
                 available: true,
@@ -712,7 +778,7 @@ fn resolve_def(def: &ServerDef, extra_dirs: &[PathBuf]) -> Resolved {
         }
     }
     if def.lang == "csharp" {
-        if let Some(resolved) = which_in("omnisharp", extra_dirs) {
+        if let Some(resolved) = which_in_search_dirs("omnisharp", search_dirs) {
             return Resolved {
                 lang: def.lang.to_string(),
                 available: true,
@@ -721,7 +787,9 @@ fn resolve_def(def: &ServerDef, extra_dirs: &[PathBuf]) -> Resolved {
                 install_command: def.install_command.map(str::to_string),
             };
         }
-        if let Some(resolved) = which_in("Microsoft.CodeAnalysis.LanguageServer", extra_dirs) {
+        if let Some(resolved) =
+            which_in_search_dirs("Microsoft.CodeAnalysis.LanguageServer", search_dirs)
+        {
             return Resolved {
                 lang: def.lang.to_string(),
                 available: true,
@@ -732,7 +800,7 @@ fn resolve_def(def: &ServerDef, extra_dirs: &[PathBuf]) -> Resolved {
         }
     }
     if let Some(fb_cmd) = def.fallback_cmd {
-        if let Some(resolved) = which_in(fb_cmd, extra_dirs) {
+        if let Some(resolved) = which_in_search_dirs(fb_cmd, search_dirs) {
             return Resolved {
                 lang: def.lang.to_string(),
                 available: true,
@@ -751,8 +819,8 @@ fn resolve_def(def: &ServerDef, extra_dirs: &[PathBuf]) -> Resolved {
     }
 }
 
-fn resolve_plugin_spec(spec: &PluginLspServerSpec, extra_dirs: &[PathBuf]) -> Resolved {
-    if let Some(resolved) = which_in(&spec.command, extra_dirs) {
+fn resolve_plugin_spec_in_search(spec: &PluginLspServerSpec, search_dirs: &[PathBuf]) -> Resolved {
+    if let Some(resolved) = which_in_search_dirs(&spec.command, search_dirs) {
         Resolved {
             lang: spec.language.clone(),
             available: true,
@@ -809,7 +877,11 @@ pub fn detect_all() -> Vec<Resolved> {
             }
         }
     }
-    let fresh: Vec<Resolved> = REGISTRY.iter().map(|def| resolve_def(def, &[])).collect();
+    let search_dirs = build_search_path(&[]);
+    let fresh: Vec<Resolved> = REGISTRY
+        .iter()
+        .map(|def| resolve_def_in_search(def, &search_dirs))
+        .collect();
     if let Ok(mut guard) = detect_caches().lock() {
         guard.plain = Some((now, fresh.clone()));
     }
@@ -817,7 +889,7 @@ pub fn detect_all() -> Vec<Resolved> {
 }
 
 /// Resolve all built-in entries + active IDE plugin LSP servers against
-/// `<data_dir>/toolchains/**/bin` and system/developer `PATH` (cached for 60 s).
+/// `<data_dir>/toolchains` and system/developer `PATH` (cached for 60 s).
 #[allow(clippy::disallowed_methods)]
 pub fn detect_all_with_ide(data_dir: &Path, plugins: &IdePluginRegistry) -> Vec<Resolved> {
     let now = Instant::now();
@@ -840,16 +912,17 @@ pub fn detect_all_with_ide(data_dir: &Path, plugins: &IdePluginRegistry) -> Vec<
     }
 
     let extra = collect_toolchain_bin_dirs(data_dir);
+    let search_dirs = build_search_path(&extra);
     let mut out: Vec<Resolved> = REGISTRY
         .iter()
-        .map(|def| resolve_def(def, &extra))
+        .map(|def| resolve_def_in_search(def, &search_dirs))
         .collect();
 
     for mut spec in active_specs {
         let lower_spec_lang = spec.language.trim().to_ascii_lowercase();
         let norm_spec_lang = normalize_lsp_lang(&lower_spec_lang).to_string();
         spec.language = norm_spec_lang.clone();
-        let plugin_resolved = resolve_plugin_spec(&spec, &extra);
+        let plugin_resolved = resolve_plugin_spec_in_search(&spec, &search_dirs);
         if let Some(existing) = out.iter_mut().find(|r| r.lang == norm_spec_lang) {
             if !existing.available || plugin_resolved.available {
                 *existing = plugin_resolved;
@@ -873,18 +946,30 @@ pub fn detect_all_with_ide(data_dir: &Path, plugins: &IdePluginRegistry) -> Vec<
     out
 }
 
-/// Resolve one language against system/developer `PATH`.
+/// Resolve one language against system/developer `PATH` without probing any other language.
 pub fn resolve_lang(lang: &str) -> Option<Resolved> {
     if is_lightweight_non_lsp_lang(lang) {
         return None;
     }
     let lower = lang.trim().to_ascii_lowercase();
     let norm = normalize_lsp_lang(&lower);
-    detect_all().into_iter().find(|r| r.lang == norm)
+    let now = Instant::now();
+    if let Ok(guard) = detect_caches().lock() {
+        if let Some((born, cached)) = &guard.plain {
+            if now.duration_since(*born) < DETECT_CACHE_TTL {
+                return cached.iter().find(|r| r.lang == norm).cloned();
+            }
+        }
+    }
+    let def = REGISTRY.iter().find(|d| d.lang == norm)?;
+    let search_dirs = build_search_path(&[]);
+    Some(resolve_def_in_search(def, &search_dirs))
 }
 
-/// Resolve one language against `<data_dir>/toolchains/**/bin`, `PATH`, and
-/// active runtime IDE plugins.
+/// Resolve ONE language against `<data_dir>/toolchains`, `PATH`, and active runtime IDE
+/// plugins without probing any other language (never spawns `rust-analyzer --version`
+/// when opening non-Rust files).
+#[allow(clippy::disallowed_methods)]
 pub fn resolve_lang_with_ide(
     lang: &str,
     data_dir: &Path,
@@ -892,16 +977,58 @@ pub fn resolve_lang_with_ide(
 ) -> Option<Resolved> {
     let lower = lang.trim().to_ascii_lowercase();
     let norm = normalize_lsp_lang(&lower);
-    let has_active_plugin = plugins.active_lsp_servers().iter().any(|s| {
-        let sl = s.language.trim().to_ascii_lowercase();
-        normalize_lsp_lang(&sl) == norm
-    });
-    if is_lightweight_non_lsp_lang(norm) && !has_active_plugin {
+    let active_specs = plugins.active_lsp_servers();
+    let matching_plugins: Vec<PluginLspServerSpec> = active_specs
+        .iter()
+        .filter(|s| {
+            let sl = s.language.trim().to_ascii_lowercase();
+            normalize_lsp_lang(&sl) == norm
+        })
+        .cloned()
+        .collect();
+    if is_lightweight_non_lsp_lang(norm) && matching_plugins.is_empty() {
         return None;
     }
-    detect_all_with_ide(data_dir, plugins)
-        .into_iter()
-        .find(|r| r.lang == norm)
+
+    // Fast path: serve from warm full-detection cache when fresh.
+    let now = Instant::now();
+    let tc_mtime = std::fs::metadata(data_dir.join("toolchains"))
+        .and_then(|m| m.modified())
+        .ok();
+    let spec_fp: Vec<(String, String)> = active_specs
+        .iter()
+        .map(|s| (s.language.clone(), s.command.clone()))
+        .collect();
+    let cache_key: IdeDetectKey = (data_dir.to_path_buf(), tc_mtime, spec_fp);
+    if let Ok(guard) = detect_caches().lock() {
+        if let Some((born, cached)) = guard.with_ide.get(&cache_key) {
+            if now.duration_since(*born) < DETECT_CACHE_TTL {
+                return cached.iter().find(|r| r.lang == norm).cloned();
+            }
+        }
+    }
+
+    // Cold single-language probe: touch ONLY `norm`, never the rest of REGISTRY.
+    let builtin_def = REGISTRY.iter().find(|d| d.lang == norm);
+    if builtin_def.is_none() && matching_plugins.is_empty() {
+        return None;
+    }
+    let extra = collect_toolchain_bin_dirs(data_dir);
+    let search_dirs = build_search_path(&extra);
+    let mut resolved = builtin_def.map(|def| resolve_def_in_search(def, &search_dirs));
+    for mut spec in matching_plugins {
+        spec.language = norm.to_string();
+        let plugin_resolved = resolve_plugin_spec_in_search(&spec, &search_dirs);
+        match &mut resolved {
+            Some(existing) => {
+                if !existing.available || plugin_resolved.available {
+                    *existing = plugin_resolved;
+                }
+            }
+            None => resolved = Some(plugin_resolved),
+        }
+    }
+    resolved
 }
 
 /// Resolve remote command metadata for a language when launching over SSH.

@@ -543,7 +543,7 @@ async fn get_story(
     ctx.roles()
         .check(&user, &story.workspace_id, WorkspaceRole::Viewer)
         .await?;
-    let detail = ctx.product().story_detail(&sid).await?;
+    let detail = ctx.product().story_detail_for(story).await?;
     Ok(Json(detail).into_response())
 }
 

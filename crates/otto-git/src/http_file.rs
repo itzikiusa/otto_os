@@ -251,11 +251,51 @@ async fn find_staged_rename_orig(repo_dir: &FsPath, rel_path: &str) -> Option<St
     None
 }
 
+fn blob_bytes_to_resp(out_buf: Vec<u8>, truncated: bool) -> RepoFileResp {
+    let binary = memchr::memchr(0, &out_buf).is_some();
+    if binary {
+        return RepoFileResp {
+            exists: true,
+            content: None,
+            binary: true,
+            truncated,
+        };
+    }
+    let slice = if truncated {
+        otto_core::text::trim_incomplete_utf8_tail(&out_buf)
+    } else {
+        out_buf.as_slice()
+    };
+    let content = match std::str::from_utf8(slice) {
+        Ok(s) => s.to_owned(),
+        Err(_) => String::from_utf8_lossy(slice).into_owned(),
+    };
+    RepoFileResp {
+        exists: true,
+        content: Some(content),
+        binary: false,
+        truncated,
+    }
+}
+
 async fn read_blob_once(
     repo_dir: &FsPath,
     rev: &str,
     rel_path: &str,
 ) -> Result<Option<RepoFileResp>> {
+    // Fast path: read the blob directly via `git2` off-runtime (0 git spawns).
+    // Falls back to `git cat-file` only if libgit2 cannot open the repo (e.g.
+    // SHA-256 object format).
+    if let Ok(found) = crate::plumbing::cat_file_blob(
+        repo_dir.to_path_buf(),
+        rev.to_string(),
+        rel_path.to_string(),
+        MAX_GIT_FILE_BYTES,
+    )
+    .await
+    {
+        return Ok(found.map(|(bytes, truncated)| blob_bytes_to_resp(bytes, truncated)));
+    }
     let spec = format!("{rev}:{rel_path}");
     let mut cmd = crate::hardened_command();
     // `cat-file blob <rev>:<path>` outputs exact raw blob bytes (identical to
@@ -325,30 +365,7 @@ async fn read_blob_once(
     if truncated {
         out_buf.truncate(MAX_GIT_FILE_BYTES);
     }
-    let binary = out_buf.contains(&0);
-    if binary {
-        return Ok(Some(RepoFileResp {
-            exists: true,
-            content: None,
-            binary: true,
-            truncated,
-        }));
-    }
-    let slice = if truncated {
-        otto_core::text::trim_incomplete_utf8_tail(&out_buf)
-    } else {
-        out_buf.as_slice()
-    };
-    let content = match std::str::from_utf8(slice) {
-        Ok(s) => s.to_owned(),
-        Err(_) => String::from_utf8_lossy(slice).into_owned(),
-    };
-    Ok(Some(RepoFileResp {
-        exists: true,
-        content: Some(content),
-        binary: false,
-        truncated,
-    }))
+    Ok(Some(blob_bytes_to_resp(out_buf, truncated)))
 }
 
 /// `GET /repos/{id}/file?path=<repo_rel_path>&rev=<optional, default HEAD>`

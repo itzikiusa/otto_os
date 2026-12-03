@@ -26,14 +26,16 @@
   import type { DesignArtifact } from '../../lib/api/types';
   import DeviceFrame, { type DeviceKind } from '../../lib/design/DeviceFrame.svelte';
   import DesignBoard from '../../lib/design/DesignBoard.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import {
-    Scene3DViewport,
     emptyScene,
     parseScene,
     serializeScene,
     type Scene3dDoc,
     type Scene3dObject,
-  } from '../../lib/design/scene3d';
+  } from '../../lib/design/scene3d/schema';
+  const Scene3DViewportLazy = lazyComponent(() => import('../../lib/design/scene3d/Scene3DViewport.svelte'));
   import { renderMermaid } from '../../lib/render/mermaid';
   import { router } from '../../lib/router.svelte';
   import { brandColors, contrastRatio, renderKind } from './model';
@@ -293,13 +295,17 @@
       <p class="msg">This Canvas board uses a format Design Hall can’t show yet.{#if artifact.source_kind === 'canvas_scene' && artifact.source_id} <button class="msg-link" onclick={() => router.go(canvasEditorRoute(artifact.source_id!))}>Open the board</button>{/if}</p>
     {:else if kind === 'scene3d'}
       {#if sceneDoc}
-        <Scene3DViewport
-          doc={sceneDoc}
-          readonly={!editable}
-          bind:selectedId
-          onchange={(d) => editable && onchange?.(serializeScene(d))}
-          {resolveAttachment}
-        />
+        <LazyMount lazy={Scene3DViewportLazy} what="3D viewport" variant="panel">
+          {#snippet children(Scene3DViewport)}
+            <Scene3DViewport
+              doc={sceneDoc}
+              readonly={!editable}
+              bind:selectedId
+              onchange={(d: Scene3dDoc) => editable && onchange?.(serializeScene(d))}
+              {resolveAttachment}
+            />
+          {/snippet}
+        </LazyMount>
       {:else}
         <div class="msg err">
           <p>Not a valid 3D scene document{editable ? ' — fix it in the source view' : ''}.</p>
@@ -313,7 +319,7 @@
         </div>
       {/if}
     {:else if kind === 'model' && modelDoc && blobUrl}
-      <Scene3DViewport doc={modelDoc} readonly onchange={() => {}} {resolveAttachment} />
+      <LazyMount lazy={Scene3DViewportLazy} what="3D viewport" variant="panel" props={{ doc: modelDoc, readonly: true, onchange: () => {}, resolveAttachment }} />
     {:else if kind === 'image' && blobUrl}
       <div class="paper center"><img class="img" src={blobUrl} alt={artifact.title} /></div>
     {:else if kind === 'pdf' && blobUrl}

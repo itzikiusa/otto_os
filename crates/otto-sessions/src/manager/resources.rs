@@ -45,6 +45,10 @@ impl SessionManager {
     /// Replace the OS machine sampler (tests). Builder-style.
     pub fn with_machine_sampler(mut self, sampler: Arc<dyn Sampler>) -> Self {
         self.admission = Arc::new(admission::AdmissionGate::new(MachineMonitor::new(sampler)));
+        *self
+            .admission_policy_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = None;
         self
     }
 
@@ -58,46 +62,44 @@ impl SessionManager {
     }
 
     /// Dynamic open sub-threads limit per group (interactive & workflow steps),
-    /// read live from `settings.thread_max_linked_open` (default 20, range 1..=100).
+    /// read (cached) from `settings.thread_max_linked_open` (default 20, range 1..=100).
     pub async fn thread_max_linked_open(&self) -> usize {
         let range = otto_core::agent_runtime::MAX_LINKED_OPEN_RANGE;
-        match &self.settings {
-            Some(sr) => sr
-                .get(otto_core::agent_runtime::THREAD_MAX_LINKED_OPEN_SETTING)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(*range.start(), *range.end()))
-                .unwrap_or(otto_core::agent_runtime::DEFAULT_MAX_LINKED_OPEN),
-            None => otto_core::agent_runtime::DEFAULT_MAX_LINKED_OPEN,
-        }
+        self.resource_setting(otto_core::agent_runtime::THREAD_MAX_LINKED_OPEN_SETTING)
+            .await
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).clamp(*range.start(), *range.end()))
+            .unwrap_or(otto_core::agent_runtime::DEFAULT_MAX_LINKED_OPEN)
     }
 
     /// Dynamic agent-to-agent message limit per linked group before pausing
-    /// (`0` = unlimited), read live from `settings.thread_max_agent_hops`
+    /// (`0` = unlimited), read (cached) from `settings.thread_max_agent_hops`
     /// (default 200, range 0..=10000).
     pub async fn thread_max_agent_hops(&self) -> u32 {
         let range = otto_core::agent_runtime::MAX_AGENT_HOPS_RANGE;
-        match &self.settings {
-            Some(sr) => sr
-                .get(otto_core::agent_runtime::THREAD_MAX_AGENT_HOPS_SETTING)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|v| v.as_u64())
-                .map(|n| (n.min(u32::MAX as u64) as u32).clamp(*range.start(), *range.end()))
-                .unwrap_or(otto_core::agent_runtime::DEFAULT_MAX_AGENT_HOPS),
-            None => otto_core::agent_runtime::DEFAULT_MAX_AGENT_HOPS,
-        }
+        self.resource_setting(otto_core::agent_runtime::THREAD_MAX_AGENT_HOPS_SETTING)
+            .await
+            .and_then(|v| v.as_u64())
+            .map(|n| (n.min(u32::MAX as u64) as u32).clamp(*range.start(), *range.end()))
+            .unwrap_or(otto_core::agent_runtime::DEFAULT_MAX_AGENT_HOPS)
     }
 
     /// The gate's current thresholds (the machine's cores and RAM from its
     /// sample). Disabled without a settings store: the gate is armed only in
-    /// the daemon, never in a bare harness.
+    /// the daemon, never in a bare harness. Cached as a single 5-field
+    /// snapshot for [`SETTINGS_TTL`].
     pub async fn admission_policy(&self) -> AdmissionPolicy {
         if self.settings.is_none() {
             return AdmissionPolicy::disabled(logical_cores());
+        }
+        if let Some((at, policy)) = *self
+            .admission_policy_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            if at.elapsed() < SETTINGS_TTL {
+                return policy;
+            }
         }
         let sample = self.admission.monitor().current().await;
         let mut values: [Option<serde_json::Value>; 5] = Default::default();
@@ -111,11 +113,16 @@ impl SessionManager {
         for (value, key) in values.iter_mut().zip(keys) {
             *value = self.resource_setting(key).await;
         }
-        AdmissionPolicy::from_settings(
+        let policy = AdmissionPolicy::from_settings(
             sample.cores,
             sample.ram_bytes,
             values.each_ref().map(Option::as_ref),
-        )
+        );
+        *self
+            .admission_policy_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some((std::time::Instant::now(), policy));
+        policy
     }
 
     /// Scanners always defer at the live pressure thresholds, independently
@@ -595,6 +602,54 @@ fn gated_holder(session: &Session) -> Option<admission::AgentHolder> {
             .map(str::to_string),
         since: chrono::Utc::now(),
     })
+}
+
+/// Adopt PTY holder sockets concurrently (up to 8 blocking threads in flight),
+/// cleaning up stale/incompatible/unadoptable sockets.
+pub(super) async fn adopt_holder_sockets(sockets: Vec<std::path::PathBuf>) -> Vec<PtyHandle> {
+    let sem = Arc::new(tokio::sync::Semaphore::new(8));
+    let mut set = tokio::task::JoinSet::new();
+    for path in sockets {
+        let sem = Arc::clone(&sem);
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok()?;
+            tokio::task::spawn_blocking(move || match PtyHandle::adopt(&path) {
+                Ok(handle) => Some(handle),
+                Err(otto_pty::AdoptError::Stale) => {
+                    tracing::debug!(socket = %path.display(), "pty holder gone; removed its stale socket");
+                    None
+                }
+                Err(otto_pty::AdoptError::Incompatible(info)) => {
+                    tracing::warn!(
+                        socket = %path.display(),
+                        holder = %info.holder_version,
+                        "pty holder speaks protocol {}.{} — ending it (its session resumes the old way)",
+                        info.proto_major, info.proto_minor
+                    );
+                    let _ = otto_pty::holder::terminate(&path);
+                    None
+                }
+                Err(otto_pty::AdoptError::Failed(e)) => {
+                    // Unadoptable but maybe alive: end it, or reopening its
+                    // session would start a SECOND process (a resumed
+                    // agent forking the conversation it is still in).
+                    tracing::warn!(socket = %path.display(), "pty holder not adoptable — ending it: {e}");
+                    let _ = otto_pty::holder::terminate(&path);
+                    None
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+        });
+    }
+    let mut attached = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(handle)) = res {
+            attached.push(handle);
+        }
+    }
+    attached
 }
 
 /// The "Background agents queued" notice: the wait in words, then what Otto

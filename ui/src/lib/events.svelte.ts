@@ -391,13 +391,13 @@ const busRoutes: EventRoutes = {
 export const eventRoutes: EventRoutes = { ...featureRoutes, ...busRoutes };
 
 /** Route one event to its store / bus (after the generic `liveEvents`). */
-function dispatchEvent(ev: OttoEvent): void {
+function dispatchEvent(ev: OttoEvent, rawBytes?: number): void {
   // Own keys only: an unknown type must never resolve to an Object.prototype
   // member (`toString`, `constructor`…) and get called as a handler.
   const route = Object.hasOwn(eventRoutes, ev.type)
-    ? (eventRoutes[ev.type] as (e: OttoEvent) => void)
+    ? (eventRoutes[ev.type] as (e: OttoEvent, rawBytes?: number) => void)
     : undefined;
-  if (route) route(ev);
+  if (route) route(ev, rawBytes);
   else ws.applyEvent(ev);
 }
 
@@ -738,7 +738,7 @@ class EventsClient {
         const parsed = data as OttoEvent;
         // Generic subscribers first (liveQuery views), then the store route.
         liveEvents.dispatch(parsed as unknown as LiveEvent);
-        dispatchEvent(parsed);
+        dispatchEvent(parsed, ev.data.length);
       } catch (e) {
         // A store handler threw (S13-06): this used to vanish with the
         // "malformed frame" catch, hiding contract drift (a field the TS

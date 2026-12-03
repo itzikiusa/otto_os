@@ -468,11 +468,16 @@
     syncing = true;
     try {
       threadRepos.reset();
-      await ws.refreshSessions();
-      await ws.refreshOtherSessions();
-      await runtimeThreads.loadAll({ force: true, workspaces: [ws.currentId] });
-      if (ws.currentId) await git.loadRepos(ws.currentId, true);
+      const tasks: Promise<unknown>[] = [
+        ws.refreshSessions(),
+        ws.refreshOtherSessions(),
+        runtimeThreads.loadAll({ force: true, workspaces: [ws.currentId] }),
+      ];
+      if (ws.currentId) tasks.push(git.loadRepos(ws.currentId, true));
+      const results = await Promise.allSettled(tasks);
       for (const id of Object.keys(git.statusById)) void git.refreshStatus(id);
+      const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (firstRejected) toastError('Couldn’t refresh threads', firstRejected.reason);
     } catch (e) {
       toastError('Couldn’t refresh threads', e);
     } finally {

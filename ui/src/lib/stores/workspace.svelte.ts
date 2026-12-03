@@ -322,6 +322,7 @@ class WorkspaceStore {
     const token = getToken();
     const selection = this.selectionGeneration;
     const others = new Set(this.workspaces.filter((w) => w.id !== this.currentId).map((w) => w.id));
+    if (others.size === 0) { this.otherWsSessions = []; this.otherWsLoaded = true; this.otherWsLoadedAt = Date.now(); return; }
     // Only rows the grouped view can show (foreground agents): background
     // engine sessions of every workspace used to ride along. A failure keeps the old groups.
     const rows = await api.get<Session[]>('/sessions?archived=false&foreground=true').catch(() => null);
@@ -637,6 +638,7 @@ class WorkspaceStore {
     // persist must land under this workspace so `restoreLayout` sees it.
     this.tabsKey = id;
     this.bindTabsKey(id);
+    void this.refreshActiveWorkflowRuns(); void this.refreshOtherSessions();
     // No phantom-tab reconcile on a switch: it would prune the OLD workspace's
     // tabs against the NEW session list and persist that under the new key,
     // clobbering this workspace's saved layout before `restoreLayout` reads it.
@@ -644,8 +646,6 @@ class WorkspaceStore {
     await this.waitForSessions(generation);
     if (generation !== this.selectionGeneration || this.currentId !== id) return false;
     if (this.sessionsError) return true; // Context changed; list failure remains retryable.
-    void this.refreshActiveWorkflowRuns();
-    void this.refreshOtherSessions();
     this.restoreLayout(id);
     return true;
   }

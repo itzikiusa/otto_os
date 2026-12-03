@@ -35,9 +35,11 @@ pub use held_adopt::Adopted;
 mod held_proc;
 mod keep_awake;
 mod loop_guard;
+mod mask;
 mod outcome;
 mod paging;
 mod peers;
+mod projection;
 mod provider_lists;
 mod reopen;
 mod request_ids;
@@ -71,15 +73,15 @@ use chrono::Utc;
 use dashmap::DashMap;
 use otto_core::agent_runtime::{
     ApprovalDecision, Attachment, AttachmentKind, CancelReason, ContextHandoff,
-    CreateRuntimeSessionReq, McpServerStatus, PlanArtifact, PromptDelivery, ProviderCommand,
-    ProviderFailure, ProviderSession, ProviderSessionStatus, ProviderThread, ProviderTurn,
-    ProviderTurnStatus, QueuedPrompt, ResponseCapability, RuntimeEvent, RuntimeEventBody,
-    RuntimePromptReq, RuntimePromptResp, RuntimeProvider, RuntimeReplay, RuntimeRequest,
-    RuntimeRequestStatus, RuntimeSession, RuntimeSessionStatus, RuntimeSnapshot, TurnItem,
-    TurnItemKind, TurnItemStatus, TurnOrigin, TurnTerminalStatus, TurnTokenUsage,
+    CreateRuntimeSessionReq, PlanArtifact, PromptDelivery, ProviderFailure, ProviderSession,
+    ProviderSessionStatus, ProviderThread, ProviderTurn, ProviderTurnStatus, QueuedPrompt,
+    ResponseCapability, RuntimeEvent, RuntimeEventBody, RuntimePromptReq, RuntimePromptResp,
+    RuntimeProvider, RuntimeReplay, RuntimeRequest, RuntimeRequestStatus, RuntimeSession,
+    RuntimeSessionStatus, TurnItem, TurnItemKind, TurnItemStatus, TurnOrigin, TurnTerminalStatus,
+    TurnTokenUsage,
 };
 use otto_core::{new_id, Error, Id, Result};
-use otto_state::{AgentRuntimeRepo, NewRuntimeSession, RawRuntimeEntityRow, RuntimeEntityRow};
+use otto_state::{AgentRuntimeRepo, NewRuntimeSession, RuntimeEntityRow};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::driver::{
@@ -223,188 +225,7 @@ enum PersistOp {
     Flush(oneshot::Sender<()>),
 }
 
-/// Every entity's latest state (+ the sequence that set it).
-#[derive(Default)]
-pub(crate) struct Projection {
-    session: Option<ProviderSession>,
-    thread: Option<ProviderThread>,
-    turns: HashMap<Id, ProviderTurn>,
-    items: HashMap<Id, TurnItem>,
-    /// O(1) index of item IDs currently in `is_streaming()` state for fast
-    /// holder checkpoints without scanning all `M` historical items.
-    pub(super) streaming_ids: std::collections::HashSet<Id>,
-    requests: HashMap<Id, RuntimeRequest>,
-    /// request id → its `approval_request` item id.
-    request_items: HashMap<Id, Id>,
-    plans: HashMap<String, PlanArtifact>,
-    /// Messages waiting for the running turn to end, oldest first.
-    queue: Vec<QueuedRecord>,
-    /// The agent's own slash commands.
-    commands: Vec<ProviderCommand>,
-    /// The MCP servers its agent has (`provider_lists`).
-    mcp_servers: Vec<McpServerStatus>,
-    next_item_ordinal: u32,
-    next_turn_ordinal: u32,
-}
-
-impl Projection {
-    pub(super) fn upsert_item_entry(&mut self, item: TurnItem) {
-        if item.is_streaming() {
-            self.streaming_ids.insert(item.id.clone());
-        } else {
-            self.streaming_ids.remove(&item.id);
-        }
-        self.items.insert(item.id.clone(), item);
-    }
-
-    fn load_raw(rows: Vec<RawRuntimeEntityRow>) -> Self {
-        let mut p = Projection::default();
-        for r in rows {
-            let s = r.payload_json.as_str();
-            match r.kind.as_str() {
-                K_SESSION => p.session = serde_json::from_str(s).ok(),
-                K_THREAD => p.thread = serde_json::from_str(s).ok(),
-                K_TURN => {
-                    if let Ok(t) = serde_json::from_str::<ProviderTurn>(s) {
-                        p.next_turn_ordinal = p.next_turn_ordinal.max(t.ordinal);
-                        p.turns.insert(t.id.clone(), t);
-                    }
-                }
-                K_ITEM => {
-                    if let Ok(mut i) = serde_json::from_str::<TurnItem>(s) {
-                        crate::diff_compact::bound_item_in_place(&mut i);
-                        p.next_item_ordinal = p.next_item_ordinal.max(i.ordinal);
-                        if let TurnItemKind::ApprovalRequest { request_id, .. } = &i.kind {
-                            p.request_items.insert(request_id.clone(), i.id.clone());
-                        }
-                        p.upsert_item_entry(i);
-                    }
-                }
-                K_REQUEST => {
-                    if let Ok(q) = serde_json::from_str::<RuntimeRequest>(s) {
-                        p.requests.insert(q.id.clone(), q);
-                    }
-                }
-                K_PLAN => {
-                    if let Ok(pl) = serde_json::from_str::<PlanArtifact>(s) {
-                        p.plans.insert(pl.id.clone(), pl);
-                    }
-                }
-                K_QUEUE => {
-                    p.queue = serde_json::from_str(s).unwrap_or_default();
-                }
-                K_COMMANDS => {
-                    p.commands = serde_json::from_str(s).unwrap_or_default();
-                }
-                K_MCP => p.mcp_servers = serde_json::from_str(s).unwrap_or_default(),
-                _ => {}
-            }
-        }
-        p
-    }
-
-    fn snapshot(&self) -> RuntimeSnapshot {
-        self.snapshot_compact(false)
-    }
-
-    fn snapshot_compact(&self, compact: bool) -> RuntimeSnapshot {
-        let mut turns: Vec<ProviderTurn> = self.turns.values().cloned().collect();
-        turns.sort_by_key(|t| t.ordinal);
-        let mut turn_items: Vec<TurnItem> = if compact {
-            self.items
-                .values()
-                .map(TurnItem::compact_for_snapshot)
-                .collect()
-        } else {
-            self.items.values().cloned().collect()
-        };
-        turn_items.sort_by_key(|i| i.ordinal);
-        let mut runtime_requests: Vec<RuntimeRequest> = self.requests.values().cloned().collect();
-        runtime_requests.sort_by_key(|r| r.created_at);
-        let mut plans: Vec<PlanArtifact> = self.plans.values().cloned().collect();
-        plans.sort_by(|a, b| a.id.cmp(&b.id));
-        RuntimeSnapshot {
-            provider_session: self.session.clone(),
-            provider_thread: self.thread.clone(),
-            turns,
-            turn_items,
-            runtime_requests,
-            plans,
-            queued_prompts: self.queue.iter().map(QueuedRecord::public).collect(),
-            commands: self.commands.clone(),
-            mcp_servers: self.mcp_servers.clone(),
-            has_older: false,
-            oldest_turn_ordinal: None,
-            older_turns: 0,
-        }
-    }
-
-    /// Fold one event in; returns the entity row to persist, if any.
-    fn apply(&mut self, body: &RuntimeEventBody, seq: u64) -> Option<RuntimeEntityRow> {
-        let row = |kind: &str, id: &str, v: serde_json::Value| RuntimeEntityRow {
-            kind: kind.into(),
-            entity_id: id.into(),
-            sequence: seq,
-            payload: v,
-        };
-        let json = |v: &dyn erased::Ser| v.to_json();
-        match body {
-            RuntimeEventBody::ProviderSessionUpdated { provider_session } => {
-                self.session = Some(provider_session.clone());
-                Some(row(K_SESSION, "session", json(provider_session)))
-            }
-            RuntimeEventBody::ProviderThreadUpdated { provider_thread } => {
-                self.thread = Some(provider_thread.clone());
-                Some(row(K_THREAD, "thread", json(provider_thread)))
-            }
-            RuntimeEventBody::ProviderTurnUpdated { provider_turn } => {
-                self.turns
-                    .insert(provider_turn.id.clone(), provider_turn.clone());
-                Some(row(K_TURN, &provider_turn.id, json(provider_turn)))
-            }
-            RuntimeEventBody::TurnItemUpdated { turn_item } => {
-                if let TurnItemKind::ApprovalRequest { request_id, .. } = &turn_item.kind {
-                    self.request_items
-                        .insert(request_id.clone(), turn_item.id.clone());
-                }
-                let existed = self.items.contains_key(&turn_item.id);
-                self.upsert_item_entry(turn_item.clone());
-                // Streaming text is written once it settles (T3 Code persists
-                // every update; the settled item carries the whole text).
-                // Open subagent cards likewise persist on initial creation and
-                // settlement, skipping intermediate `sub_calls` churn.
-                let skip_db = turn_item.is_streaming()
-                    || (existed
-                        && matches!(turn_item.kind, TurnItemKind::Subagent { .. })
-                        && turn_item.status.is_open());
-                (!skip_db).then(|| row(K_ITEM, &turn_item.id, json(turn_item)))
-            }
-            RuntimeEventBody::RuntimeRequestUpdated { runtime_request } => {
-                self.requests
-                    .insert(runtime_request.id.clone(), runtime_request.clone());
-                Some(row(K_REQUEST, &runtime_request.id, json(runtime_request)))
-            }
-            RuntimeEventBody::PlanUpdated { plan } => {
-                self.plans.insert(plan.id.clone(), plan.clone());
-                Some(row(K_PLAN, &plan.id, json(plan)))
-            }
-            RuntimeEventBody::CommandsUpdated { commands } => {
-                self.commands = commands.clone();
-                Some(row(K_COMMANDS, "commands", json(commands)))
-            }
-            RuntimeEventBody::McpServersUpdated { mcp_servers } => {
-                self.mcp_servers = mcp_servers.clone();
-                Some(row(K_MCP, K_MCP, json(mcp_servers)))
-            }
-            // The queue's row (the whole prompts) is written by `emit_queue`.
-            RuntimeEventBody::CommandOutputDelta { .. }
-            | RuntimeEventBody::TurnTerminal { .. }
-            | RuntimeEventBody::QueueUpdated { .. }
-            | RuntimeEventBody::SessionClosed
-            | RuntimeEventBody::SessionDeleted => None,
-        }
-    }
-}
+pub(crate) use projection::Projection;
 
 /// `&dyn Serialize` without the object-safety dance.
 mod erased {
@@ -648,28 +469,45 @@ impl AgentRuntime {
             .collect();
         self.inner.live.retain(|id, _| active.contains(id));
         self.inner.repo.expire_drafts().await?;
+        let candidate_ids: Vec<Id> = self
+            .inner
+            .repo
+            .session_ids()
+            .await?
+            .into_iter()
+            .filter(|sid| !active.contains(sid))
+            .collect();
+        let mut by_session: std::collections::BTreeMap<Id, Vec<otto_state::RawRuntimeEntityRow>> =
+            std::collections::BTreeMap::new();
+        for (sid, row) in self
+            .inner
+            .repo
+            .open_entities_for_recovery(&candidate_ids)
+            .await?
+        {
+            by_session.entry(sid).or_default().push(row);
+        }
         let mut touched = 0;
-        for sid in self.inner.repo.session_ids().await? {
-            if active.contains(&sid) {
-                continue;
-            }
-            let rec = self.inner.repo.get(&sid).await?;
-            let mut seq = rec.seq_reserved.max(rec.session.last_sequence);
-            let mut rows = Vec::new();
-            for mut r in self.inner.repo.entities(&sid).await? {
-                let raw = serde_json::to_string(&r.payload).unwrap_or_default();
-                if let Some(next_str) = settle_archived_entity_json(&r.kind, &raw) {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&next_str) {
-                        seq += 1;
-                        r.payload = v;
-                        r.sequence = seq;
-                        rows.push(r);
-                    }
+        for (sid, entities) in by_session {
+            let mut changed_rows = Vec::new();
+            for mut r in entities {
+                if let Some(next_str) = settle_archived_entity_json(&r.kind, &r.payload_json) {
+                    r.payload_json = next_str;
+                    changed_rows.push(r);
                 }
             }
-            if !rows.is_empty() {
+            if !changed_rows.is_empty() {
+                let rec = self.inner.repo.get(&sid).await?;
+                let mut seq = rec.seq_reserved.max(rec.session.last_sequence);
+                for r in &mut changed_rows {
+                    seq += 1;
+                    r.sequence = seq;
+                }
                 touched += 1;
-                self.inner.repo.upsert_entities(&sid, &rows).await?;
+                self.inner
+                    .repo
+                    .upsert_raw_entities(&sid, &changed_rows)
+                    .await?;
             }
         }
         Ok(touched)
@@ -680,25 +518,39 @@ impl AgentRuntime {
         excluded: &std::collections::HashSet<Id>,
     ) -> Result<usize> {
         self.inner.repo.expire_drafts().await?;
+        let candidate_ids: Vec<Id> = self
+            .inner
+            .repo
+            .session_ids()
+            .await?
+            .into_iter()
+            .filter(|sid| !excluded.contains(sid))
+            .collect();
+        let mut by_session: std::collections::BTreeMap<Id, Vec<otto_state::RawRuntimeEntityRow>> =
+            std::collections::BTreeMap::new();
+        for (sid, row) in self
+            .inner
+            .repo
+            .open_entities_for_recovery(&candidate_ids)
+            .await?
+        {
+            by_session.entry(sid).or_default().push(row);
+        }
         let mut touched = 0;
         let mut queued = Vec::new();
         let mut cut_children = Vec::new();
-        for sid in self.inner.repo.session_ids().await? {
-            if excluded.contains(&sid) {
-                continue;
-            }
+        for (sid, entities) in by_session {
             let rec = self.inner.repo.get(&sid).await?;
             let mut seq = rec.seq_reserved.max(rec.session.last_sequence);
             let now = Utc::now();
             let mut rows = Vec::new();
-            let entities = self.inner.repo.entities(&sid).await?;
             // Messages a PERSON queued before the restart go out now (which
             // respawns the agent). A queue holding only child threads'
             // replies waits for the person instead (children.rs).
             if !rec.closed
                 && entities
                     .iter()
-                    .any(|e| e.kind == K_QUEUE && has_person_entry(e))
+                    .any(|e| e.kind == K_QUEUE && has_person_entry_raw(e))
             {
                 queued.push(sid.clone());
             }
@@ -711,7 +563,7 @@ impl AgentRuntime {
             let mut background_cut = false;
             for mut r in entities {
                 let changed = match r.kind.as_str() {
-                    K_TURN => serde_json::from_value::<ProviderTurn>(r.payload.clone())
+                    K_TURN => serde_json::from_str::<ProviderTurn>(&r.payload_json)
                         .ok()
                         .inspect(|t| {
                             if latest.as_ref().is_none_or(|(o, _)| t.ordinal > *o) {
@@ -728,16 +580,16 @@ impl AgentRuntime {
                             }
                             t.status = ProviderTurnStatus::Interrupted;
                             t.completed_at = Some(now);
-                            serde_json::to_value(t)
+                            serde_json::to_string(&t)
                         }),
-                    K_ITEM => serde_json::from_value::<TurnItem>(r.payload.clone())
+                    K_ITEM => serde_json::from_str::<TurnItem>(&r.payload_json)
                         .ok()
                         .filter(|i| i.status.is_open() || i.is_streaming())
                         .map(|mut i| {
                             settle_item(&mut i, TurnItemStatus::Interrupted, now);
-                            serde_json::to_value(i)
+                            serde_json::to_string(&i)
                         }),
-                    K_REQUEST => serde_json::from_value::<RuntimeRequest>(r.payload.clone())
+                    K_REQUEST => serde_json::from_str::<RuntimeRequest>(&r.payload_json)
                         .ok()
                         .filter(|q| q.status == RuntimeRequestStatus::Pending)
                         .map(|mut q| {
@@ -746,9 +598,9 @@ impl AgentRuntime {
                                 reason: "The server restarted while this request was pending."
                                     .into(),
                             };
-                            serde_json::to_value(q)
+                            serde_json::to_string(&q)
                         }),
-                    K_SESSION => serde_json::from_value::<ProviderSession>(r.payload.clone())
+                    K_SESSION => serde_json::from_str::<ProviderSession>(&r.payload_json)
                         .ok()
                         .filter(|s| {
                             s.status != ProviderSessionStatus::Stopped
@@ -760,20 +612,35 @@ impl AgentRuntime {
                             s.background_tasks.clear();
                             s.status = ProviderSessionStatus::Stopped;
                             s.updated_at = now;
-                            serde_json::to_value(s)
+                            serde_json::to_string(&s)
                         }),
                     _ => None,
                 };
-                if let Some(Ok(v)) = changed {
+                if let Some(Ok(json)) = changed {
                     seq += 1;
-                    r.payload = v;
+                    r.payload_json = json;
                     r.sequence = seq;
                     rows.push(r);
                 }
             }
             if !rows.is_empty() {
                 touched += 1;
-                self.inner.repo.upsert_entities(&sid, &rows).await?;
+                self.inner.repo.upsert_raw_entities(&sid, &rows).await?;
+            }
+            // If background work died after its turn already reached a terminal
+            // state, resolve the latest turn on demand (rare path only).
+            if background_cut && cut_turn.is_none() && latest.is_none() {
+                if let Ok(all) = self.inner.repo.raw_entities(&sid).await {
+                    for r in all {
+                        if r.kind == K_TURN {
+                            if let Ok(t) = serde_json::from_str::<ProviderTurn>(&r.payload_json) {
+                                if latest.as_ref().is_none_or(|(o, _)| t.ordinal > *o) {
+                                    latest = Some((t.ordinal, t.id));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             // An engine thread remembers which turn the restart cut (or whose
             // background work it killed), so its step ends as a server
@@ -1051,6 +918,13 @@ impl AgentRuntime {
     pub async fn list_all(&self, owner: Option<&Id>) -> Result<Vec<RuntimeSession>> {
         let recs = self.inner.repo.list_all(owner).await?;
         Ok(self.with_live(recs))
+    }
+
+    pub(crate) async fn viewable_workspace_ids(
+        &self,
+        user_id: &Id,
+    ) -> Option<std::collections::HashSet<Id>> {
+        self.inner.host.viewable_workspace_ids(user_id).await
     }
 
     /// Stored rows with each live session's in-memory state in their place.
@@ -2222,8 +2096,8 @@ const TURN_RUNNING: &str = "a turn is already running";
 
 /// A stored `queue` row holds a message a person queued (a child thread's
 /// reply carries `wake`).
-fn has_person_entry(row: &RuntimeEntityRow) -> bool {
-    serde_json::from_value::<Vec<QueuedRecord>>(row.payload.clone())
+fn has_person_entry_raw(row: &otto_state::RawRuntimeEntityRow) -> bool {
+    serde_json::from_str::<Vec<QueuedRecord>>(&row.payload_json)
         .is_ok_and(|q| q.iter().any(|r| r.wake.is_none()))
 }
 
@@ -2791,28 +2665,7 @@ fn emit(inner: &Inner, live: &Live, st: &mut State, body: RuntimeEventBody) -> u
     seq
 }
 
-/// `body` with every occurrence of each secret replaced by a mask.
-fn mask_secrets(body: RuntimeEventBody, secrets: &[String]) -> RuntimeEventBody {
-    fn walk(v: &mut serde_json::Value, secrets: &[String]) {
-        match v {
-            serde_json::Value::String(s) => {
-                for secret in secrets {
-                    if s.contains(secret.as_str()) {
-                        *s = s.replace(secret.as_str(), "••••••");
-                    }
-                }
-            }
-            serde_json::Value::Array(a) => a.iter_mut().for_each(|x| walk(x, secrets)),
-            serde_json::Value::Object(o) => o.values_mut().for_each(|x| walk(x, secrets)),
-            _ => {}
-        }
-    }
-    let Ok(mut v) = serde_json::to_value(&body) else {
-        return body;
-    };
-    walk(&mut v, secrets);
-    serde_json::from_value(v).unwrap_or(body)
-}
+use mask::mask_secrets;
 
 /// Map the provider session status onto Otto's session status and emit
 /// `provider_session.updated` when it changed.
@@ -2873,6 +2726,100 @@ fn set_session_status(
         st,
         RuntimeEventBody::ProviderSessionUpdated { provider_session },
     );
+}
+
+/// Append a streaming text delta in place (O(delta)), only snapshotting a
+/// `TurnItem` when the coalesce window flushes or on the first chunk of a window.
+#[allow(clippy::too_many_arguments)]
+fn apply_text_delta(
+    inner: &Inner,
+    live: &Live,
+    st: &mut State,
+    item_id: String,
+    message_id: Option<String>,
+    reasoning: bool,
+    delta: String,
+    started_at: chrono::DateTime<Utc>,
+) {
+    let now_utc = Utc::now();
+    // Fast path: item is already coalescing in `st.held` — append in place with zero full-text clone!
+    if let Some(held) = st.held.iter_mut().find(|h| h.id == item_id) {
+        match &mut held.kind {
+            TurnItemKind::AssistantMessage {
+                text, streaming, ..
+            }
+            | TurnItemKind::Reasoning { text, streaming } => {
+                text.push_str(&delta);
+                *streaming = true;
+                held.status = TurnItemStatus::Running;
+                held.completed_at = None;
+                held.updated_at = now_utc;
+                live.deadline_changed.notify_waiters();
+                return;
+            }
+            _ => {}
+        }
+    }
+    let window = inner.config.stream_coalesce;
+    if let Some(existing) = st.proj.items.get(&item_id) {
+        let mut next = existing.clone();
+        match &mut next.kind {
+            TurnItemKind::AssistantMessage {
+                text, streaming, ..
+            }
+            | TurnItemKind::Reasoning { text, streaming } => {
+                text.push_str(&delta);
+                *streaming = true;
+            }
+            _ => {
+                next.kind = if reasoning {
+                    TurnItemKind::Reasoning {
+                        text: delta,
+                        streaming: true,
+                    }
+                } else {
+                    TurnItemKind::AssistantMessage {
+                        message_id: message_id.unwrap_or_else(|| item_id.clone()),
+                        text: delta,
+                        streaming: true,
+                    }
+                };
+            }
+        }
+        next.status = TurnItemStatus::Running;
+        next.completed_at = None;
+        next.updated_at = now_utc;
+        if !window.is_zero() {
+            let now = Instant::now();
+            let recent = st
+                .stream_emitted
+                .get(&item_id)
+                .is_some_and(|t| now.duration_since(*t) < window);
+            if recent {
+                st.held.push(next);
+                live.deadline_changed.notify_waiters();
+                return;
+            }
+        }
+        upsert_item(inner, live, st, next);
+        return;
+    }
+    let kind = if reasoning {
+        TurnItemKind::Reasoning {
+            text: delta,
+            streaming: true,
+        }
+    } else {
+        TurnItemKind::AssistantMessage {
+            message_id: message_id.unwrap_or_else(|| item_id.clone()),
+            text: delta,
+            streaming: true,
+        }
+    };
+    let mut it = item(item_id, TurnItemStatus::Running, None, kind);
+    it.started_at = Some(started_at);
+    it.turn_id = st.turn.as_ref().map(|t| t.id.clone());
+    upsert_item(inner, live, st, it);
 }
 
 /// Upsert a turn item: new items get the next ordinal, known ones keep theirs.
@@ -3294,6 +3241,17 @@ pub(super) fn apply_step_opts(
                 }
                 upsert_item(inner, live, st, item);
             }
+            DriverEvent::TextDelta {
+                item_id,
+                message_id,
+                reasoning,
+                delta,
+                started_at,
+            } => {
+                apply_text_delta(
+                    inner, live, st, item_id, message_id, reasoning, delta, started_at,
+                );
+            }
             DriverEvent::Plan { steps, explanation } => {
                 let turn_id = st.turn.as_ref().map(|t| t.id.clone());
                 let id = format!("{}:plan", turn_id.as_deref().unwrap_or_default());
@@ -3654,7 +3612,7 @@ pub(super) fn dispatch_child_stdout(
             .as_mut()
             .expect("checked by caller")
             .driver
-            .on_line(line),
+            .on_line_streaming(line),
         Err(n) => DriverStep {
             events: vec![DriverEvent::Error(ProviderFailure {
                 class: "protocol_error".into(),
@@ -3866,36 +3824,92 @@ async fn pump_inner(
 }
 
 async fn persister(repo: AgentRuntimeRepo, id: Id, mut rx: mpsc::UnboundedReceiver<PersistOp>) {
-    while let Some(op) = rx.recv().await {
-        let res = match op {
-            PersistOp::Upsert(rows) => repo.upsert_entities(&id, &rows).await,
-            PersistOp::Reserve(upto) => repo.reserve_seq(&id, upto).await,
-            PersistOp::NativeThreadId(n) => repo.set_native_thread_id(&id, &n).await,
-            PersistOp::Title(t) => repo.set_title(&id, &t, true).await,
-            PersistOp::ClearNativeThreadId => repo.clear_native_thread_id(&id).await,
-            PersistOp::Provider(p, slug) => repo.set_provider(&id, p, slug.as_deref()).await,
-            PersistOp::Model(Some(m)) => repo.set_model(&id, &m).await,
-            PersistOp::Model(None) => repo.clear_model(&id).await,
-            PersistOp::Effort(e) => repo.set_effort(&id, e.as_deref()).await,
-            PersistOp::Access(m) => repo.set_access_mode(&id, m).await,
-            PersistOp::Queue(seq, queue) => {
-                let row = RuntimeEntityRow {
-                    kind: K_QUEUE.into(),
-                    entity_id: "queue".into(),
-                    sequence: seq,
-                    payload: serde_json::to_value(&queue).unwrap_or(serde_json::Value::Null),
-                };
-                repo.upsert_entities(&id, &[row]).await
+    let mut ops: Vec<PersistOp> = Vec::new();
+    while let Some(first) = rx.recv().await {
+        ops.clear();
+        ops.push(first);
+        while let Ok(next) = rx.try_recv() {
+            ops.push(next);
+        }
+        let mut upsert_batch: Vec<RuntimeEntityRow> = Vec::new();
+        let mut upsert_pos: HashMap<(String, String), usize> = HashMap::new();
+        let flush_upserts = |batch: &mut Vec<RuntimeEntityRow>,
+                             pos: &mut HashMap<(String, String), usize>|
+         -> Option<Vec<RuntimeEntityRow>> {
+            if batch.is_empty() {
+                return None;
             }
-            PersistOp::Closed => repo.set_closed(&id).await,
-            PersistOp::Opened => repo.set_open(&id).await,
-            PersistOp::Flush(done) => {
-                let _ = done.send(());
-                Ok(())
+            pos.clear();
+            Some(std::mem::take(batch))
+        };
+        let push_row = |batch: &mut Vec<RuntimeEntityRow>,
+                        pos: &mut HashMap<(String, String), usize>,
+                        row: RuntimeEntityRow| {
+            let key = (row.kind.clone(), row.entity_id.clone());
+            if let Some(&idx) = pos.get(&key) {
+                if row.sequence >= batch[idx].sequence {
+                    batch[idx] = row;
+                }
+            } else {
+                pos.insert(key, batch.len());
+                batch.push(row);
             }
         };
-        if let Err(e) = res {
-            tracing::warn!(session = %id, "agent runtime persistence failed: {e}");
+
+        for op in ops.drain(..) {
+            match op {
+                PersistOp::Upsert(rows) => {
+                    for r in rows {
+                        push_row(&mut upsert_batch, &mut upsert_pos, r);
+                    }
+                    continue;
+                }
+                PersistOp::Queue(seq, queue) => {
+                    let row = RuntimeEntityRow {
+                        kind: K_QUEUE.into(),
+                        entity_id: "queue".into(),
+                        sequence: seq,
+                        payload: serde_json::to_value(&queue).unwrap_or(serde_json::Value::Null),
+                    };
+                    push_row(&mut upsert_batch, &mut upsert_pos, row);
+                    continue;
+                }
+                other => {
+                    if let Some(batch) = flush_upserts(&mut upsert_batch, &mut upsert_pos) {
+                        if let Err(e) = repo.upsert_entities(&id, &batch).await {
+                            tracing::warn!(session = %id, "agent runtime persistence failed: {e}");
+                        }
+                    }
+                    let res = match other {
+                        PersistOp::Reserve(upto) => repo.reserve_seq(&id, upto).await,
+                        PersistOp::NativeThreadId(n) => repo.set_native_thread_id(&id, &n).await,
+                        PersistOp::Title(t) => repo.set_title(&id, &t, true).await,
+                        PersistOp::ClearNativeThreadId => repo.clear_native_thread_id(&id).await,
+                        PersistOp::Provider(p, slug) => {
+                            repo.set_provider(&id, p, slug.as_deref()).await
+                        }
+                        PersistOp::Model(Some(m)) => repo.set_model(&id, &m).await,
+                        PersistOp::Model(None) => repo.clear_model(&id).await,
+                        PersistOp::Effort(e) => repo.set_effort(&id, e.as_deref()).await,
+                        PersistOp::Access(m) => repo.set_access_mode(&id, m).await,
+                        PersistOp::Closed => repo.set_closed(&id).await,
+                        PersistOp::Opened => repo.set_open(&id).await,
+                        PersistOp::Flush(done) => {
+                            let _ = done.send(());
+                            Ok(())
+                        }
+                        PersistOp::Upsert(_) | PersistOp::Queue(_, _) => unreachable!(),
+                    };
+                    if let Err(e) = res {
+                        tracing::warn!(session = %id, "agent runtime persistence failed: {e}");
+                    }
+                }
+            }
+        }
+        if let Some(batch) = flush_upserts(&mut upsert_batch, &mut upsert_pos) {
+            if let Err(e) = repo.upsert_entities(&id, &batch).await {
+                tracing::warn!(session = %id, "agent runtime persistence failed: {e}");
+            }
         }
     }
 }

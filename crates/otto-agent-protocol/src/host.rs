@@ -123,6 +123,12 @@ pub trait RuntimeHost: Send + Sync + 'static {
         check_agent_cwd_basic(ws, caller_cwd, cwd)
     }
 
+    /// Workspace IDs `user_id` may view in a single query (`None` for hosts
+    /// without a workspace listing, so callers fall back to `roles().check()`).
+    async fn viewable_workspace_ids(&self, _user_id: &Id) -> Option<std::collections::HashSet<Id>> {
+        None
+    }
+
     /// Deliver one event to WebSocket clients (owner / admin / root).
     fn publish(&self, session: &RuntimeSession, event: Arc<RuntimeEvent>);
 
@@ -240,6 +246,14 @@ pub struct SessionManagerHost {
 impl RuntimeHost for SessionManagerHost {
     async fn workspace(&self, id: &Id) -> Result<Workspace> {
         self.workspaces.get(id).await
+    }
+
+    async fn viewable_workspace_ids(&self, user_id: &Id) -> Option<std::collections::HashSet<Id>> {
+        self.workspaces
+            .list_for_user(user_id)
+            .await
+            .ok()
+            .map(|ws| ws.into_iter().map(|(w, _)| w.id).collect())
     }
 
     async fn sandboxed(&self, session: &RuntimeSession) -> bool {

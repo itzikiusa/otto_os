@@ -21,6 +21,7 @@
 //! be re-run every 400 ms).
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,10 @@ const MAX_SLOTS: usize = 256;
 struct Slot {
     gen: u64,
     memo: Option<(u64, Instant, Bytes)>,
+    /// Cached `(tracked_changes, untracked_files)` for the repo's worktree
+    /// path, reused by `worktree_list_detailed` to skip re-probing the main
+    /// worktree when status was just computed.
+    counts: Option<(u64, Instant, PathBuf, (u32, u32))>,
     last_status: Option<Duration>,
     touched: Option<Instant>,
 }
@@ -73,7 +78,22 @@ pub(crate) fn bump(key: &str) {
     with_slot(key, |s| {
         s.gen = s.gen.wrapping_add(1);
         s.memo = None;
+        s.counts = None;
     });
+}
+
+/// Fresh `(tracked_changes, untracked_files)` for `worktree_path` if its
+/// status memo is still valid (reused by `worktree_list_detailed`).
+pub(crate) fn fresh_counts_for_path(worktree_path: &Path) -> Option<(u32, u32)> {
+    let m = slots().lock().unwrap_or_else(|p| p.into_inner());
+    for s in m.values() {
+        if let Some((g, at, ref path, counts)) = s.counts {
+            if g == s.gen && at.elapsed() < MEMO_TTL && path == worktree_path {
+                return Some(counts);
+            }
+        }
+    }
+    None
 }
 
 /// Current invalidation generation for `key` (0 before the first bump).
@@ -118,14 +138,21 @@ pub(crate) async fn status_body(repo_id: &str, git: &LocalGit) -> Result<(Bytes,
             let t0 = Instant::now();
             let st = git.status().await?;
             record_status_time(&key, t0.elapsed());
+            let tracked = st.changes.iter().filter(|c| c.kind != "untracked").count() as u32;
+            let untracked = st.untracked_total.unwrap_or_else(|| {
+                st.changes.iter().filter(|c| c.kind == "untracked").count() as u32
+            });
+            let repo_path = git.path().to_path_buf();
             let est = st.changes.len() * 96;
             let body = crate::local::off_runtime(est, move || serde_json::to_vec(&st))
                 .await?
                 .map(Bytes::from)
                 .map_err(|e| Error::Internal(format!("status json: {e}")))?;
+            let now = Instant::now();
             with_slot(&key, |s| {
                 if s.gen == gen {
-                    s.memo = Some((gen, Instant::now(), body.clone()));
+                    s.memo = Some((gen, now, body.clone()));
+                    s.counts = Some((gen, now, repo_path, (tracked, untracked)));
                 }
             });
             Ok(body)

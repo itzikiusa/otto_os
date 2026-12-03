@@ -230,6 +230,21 @@
     { id: 'breakpoints', label: 'Breakpoints', count: (!ideLayout.stack && ide.allBreakpoints.length) || undefined, testid: 'ide-tree-tab-breakpoints' },
   ]);
 
+  // Decouple `ide.activePath` from `visibleNodes` so switching tabs does not rebuild the
+  // flattened tree + `nestSiblings()` maps/sets. Only changes when >4 roots + always-select
+  // moves across a different secondary root.
+  const activeExpandedRootPath = $derived.by((): string | null => {
+    const roots = ide.projectRoots;
+    if (roots.length <= 4 || !ideDockPrefs.alwaysSelectOpenedFile || !ide.activePath) return null;
+    const curActive = normPath(ide.activePath);
+    for (let r = 0; r < roots.length; r++) {
+      if (roots[r].isPrimary) continue;
+      const rp = normPath(roots[r].path);
+      if (curActive === rp || curActive.startsWith(`${rp}/`)) return roots[r].path;
+    }
+    return null;
+  });
+
   // Scale-disciplined multi-root project tree: in 30+ repo projects, attached
   // secondary roots start collapsed unless expanded or holding the active file.
   const visibleNodes = $derived.by((): FlatTreeNode[] => {
@@ -269,12 +284,11 @@
 
     const roots = ide.projectRoots;
     const manyRoots = roots.length > 4;
-    const curActive = ide.activePath ? normPath(ide.activePath) : '';
+    const expandedActiveRoot = activeExpandedRootPath;
     for (let r = 0; r < roots.length; r++) {
       const root = roots[r];
-      const rp = normPath(root.path);
       const rootKids = root.isPrimary ? ide.treeRootEntries : (ide.childrenByDir[root.path] ?? []);
-      const holdsActive = ideDockPrefs.alwaysSelectOpenedFile && Boolean(curActive) && (curActive === rp || curActive.startsWith(`${rp}/`));
+      const holdsActive = expandedActiveRoot === root.path;
       const defaultExpanded = root.isPrimary || !manyRoots || holdsActive;
       const isExpanded = ide.expandedDirs[root.path] ?? defaultExpanded;
       out.push({

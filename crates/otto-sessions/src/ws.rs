@@ -958,7 +958,9 @@ async fn ws_auth_gate(
         return problem(StatusCode::FORBIDDEN, &e);
     }
 
-    // Propagate auth results to the handler via extensions.
+    // Propagate auth results and the already-loaded session row to the handler
+    // via extensions so `term_ws` and `serve_terminal` do not repeat the DB
+    // lookup or auth checks that just succeeded before the upgrade.
     req.extensions_mut().insert(LiveTerminalAuth {
         user: user.clone(),
         scoped,
@@ -967,6 +969,7 @@ async fn ws_auth_gate(
     });
     req.extensions_mut().insert(AuthUser(user));
     req.extensions_mut().insert(CanInput(can_input));
+    req.extensions_mut().insert(LoadedSession(session));
 
     next.run(req).await
 }
@@ -1009,6 +1012,11 @@ fn agent_attach_rule(
 /// Newtype extension carrying the write-capability flag set by [`ws_auth_gate`].
 #[derive(Clone, Copy)]
 struct CanInput(bool);
+
+/// Newtype extension carrying the [`Session`] loaded by [`ws_auth_gate`] so
+/// `term_ws` and `serve_terminal` reuse it instead of re-querying SQLite.
+#[derive(Clone)]
+struct LoadedSession(otto_core::domain::Session);
 
 #[derive(Clone)]
 struct LiveTerminalAuth {
@@ -1057,27 +1065,17 @@ async fn term_ws(
     State(st): State<WsState>,
     axum::Extension(live_auth): axum::Extension<LiveTerminalAuth>,
     axum::Extension(CanInput(can_input)): axum::Extension<CanInput>,
+    axum::Extension(LoadedSession(session)): axum::Extension<LoadedSession>,
     Query(attach): Query<AttachQuery>,
 ) -> Response {
     let view_only = attach.view_only();
-    // Auth and owner-gate already enforced by ws_auth_gate middleware.
-    let session = match st.ctx.manager().get(&session_id).await {
-        Ok(s) => s,
-        Err(e) => return problem(lookup_failure_status(&e), &e),
-    };
-    let initial_status = session.status;
+    // Auth, owner-gate, and session lookup were already enforced by ws_auth_gate.
     // Echo `otto-bearer` (the only way a token arrives — Task 1.10 /
     // S11-312) so the browser completes the handshake.
     ws.protocols([BEARER_SUBPROTOCOL])
         .on_upgrade(move |socket| async move {
             serve_terminal(
-                socket,
-                st.ctx,
-                session_id,
-                initial_status,
-                can_input,
-                view_only,
-                live_auth,
+                socket, st.ctx, session_id, session, can_input, view_only, live_auth,
             )
             .await;
         })
@@ -1089,7 +1087,7 @@ async fn term_ws(
 /// If `try_recv()` observes `TryRecvError::Lagged(n)`, Tokio advances the
 /// receiver past the dropped chunks — surface `Err(n)` so the caller triggers
 /// a full snapshot resync instead of silently corrupting the TUI screen.
-fn coalesce_burst(
+pub fn coalesce_burst(
     first: Bytes,
     rx: &mut broadcast::Receiver<Bytes>,
 ) -> std::result::Result<Bytes, u64> {
@@ -2089,7 +2087,7 @@ async fn serve_terminal(
     mut socket: WebSocket,
     ctx: Arc<dyn SessionsCtx>,
     session_id: Id,
-    initial_status: otto_core::domain::SessionStatus,
+    session: otto_core::domain::Session,
     mut can_input: bool,
     view_only: bool,
     live_auth: LiveTerminalAuth,
@@ -2112,27 +2110,27 @@ async fn serve_terminal(
     // sessions, so an archived row can no longer come back live via attach.)
     // Neither do view-only attaches (`?view=1`, see [`AttachQuery`]): looking
     // at a session must not spawn its CLI; the first real keystroke does.
-    let Ok(current) = ctx.manager().get(&session_id).await else {
-        return;
-    };
-    match live_auth.check(ctx.as_ref(), &current).await {
-        Ok(allowed) => can_input &= allowed,
-        Err(_) => return,
-    }
+    // `ws_auth_gate` already loaded `session` and ran the full auth/authz check
+    // immediately before upgrade; ongoing revocation is handled by `shared_reauth`.
+    let was_live = ctx.manager().is_live(&session_id);
     if resume_on_attach(can_input, view_only) {
         if let Err(e) = ctx.manager().ensure_live(&session_id).await {
             tracing::warn!(session = %session_id, "ensure_live on ws attach: {e}");
         }
     }
 
-    // Re-read the current status (it may have changed from Exited → Running
-    // if ensure_live just resumed the session).
-    let current_status = ctx
-        .manager()
-        .get(&session_id)
-        .await
-        .map(|s| s.status)
-        .unwrap_or(initial_status);
+    // Re-read the current status only if `ensure_live` may have resumed a
+    // dormant session (Exited/Reconnectable → Running); otherwise reuse the
+    // row loaded in `ws_auth_gate`.
+    let current_status = if !was_live && ctx.manager().is_live(&session_id) {
+        ctx.manager()
+            .get(&session_id)
+            .await
+            .map(|s| s.status)
+            .unwrap_or(otto_core::domain::SessionStatus::Running)
+    } else {
+        session.status
+    };
 
     // On attach: current status first.
     let status_frame = format!(
@@ -2175,7 +2173,7 @@ async fn serve_terminal(
     // freezes the terminal in BOTH directions. The task publishes `can_input`
     // through the watch and signals revocation by dropping its sender. The
     // resource binding is read once, from the session we already have in hand.
-    let reauth_period = if ctx.resource_bound(&current) {
+    let reauth_period = if ctx.resource_bound(&session) {
         REAUTH_INTERVAL_RESOURCE
     } else {
         REAUTH_INTERVAL

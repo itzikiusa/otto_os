@@ -35,6 +35,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use otto_core::event::Event;
+use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
 
 use crate::cadence;
@@ -45,6 +47,8 @@ use crate::scheduled_tasks_engine::{
 use crate::AutomationCtx;
 
 const SCAN: Duration = Duration::from_secs(60);
+const MIN_WAIT: Duration = Duration::from_secs(5);
+const IDLE_BACKSTOP: Duration = Duration::from_secs(300);
 
 /// Start the supervisor. Returns its cancel signal; `cancel()` stops the loop at once
 /// (mirrors the swarm / workflow-trigger / cli-update schedulers).
@@ -85,16 +89,47 @@ pub async fn reap_interrupted(ctx: &dyn AutomationCtx) {
 }
 
 async fn supervise(ctx: Arc<dyn AutomationCtx>, cancel: CancelSignal) {
-    loop {
+    let mut events = Some(ctx.events().subscribe());
+    'scan: loop {
         if cancel.is_cancelled() {
             return;
         }
-        if let Err(e) = tick(ctx.as_ref(), &cancel).await {
-            warn!("scheduled tasks scheduler tick: {e}");
-        }
-        // One timer per scan; cancel() wakes it (no 500 ms polling slices).
-        if cancel.sleep(SCAN).await {
-            return;
+        let sleep_for = match tick(ctx.as_ref(), &cancel).await {
+            Ok(d) => d,
+            Err(e) => {
+                warn!("scheduled tasks scheduler tick: {e}");
+                SCAN
+            }
+        };
+        // Park until the next due occurrence (capped at IDLE_BACKSTOP); cancel()
+        // or a completed task run wakes us early (zero fixed 60 s idle polling).
+        let deadline = tokio::time::Instant::now() + sleep_for;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let Some(rx) = events.as_mut() else {
+                if cancel.sleep(left).await {
+                    break 'scan;
+                }
+                break;
+            };
+            tokio::select! {
+                stop = cancel.sleep(left) => {
+                    if stop {
+                        break 'scan;
+                    }
+                    break;
+                }
+                ev = rx.recv() => match ev {
+                    Ok(Event::ScheduledTaskRunUpdated { status, .. }) if status != "running" => {
+                        break;
+                    }
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => events = None,
+                },
+            }
         }
     }
 }
@@ -104,7 +139,27 @@ fn launch_after_await(cancel: &CancelSignal) -> bool {
     crate::cancel_signal::supervisor_may_launch(cancel)
 }
 
-async fn tick(ctx: &dyn AutomationCtx, cancel: &CancelSignal) -> otto_core::Result<()> {
+fn next_due_wait(
+    schedule: &serde_json::Value,
+    last: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    tz: chrono_tz::Tz,
+) -> Option<Duration> {
+    let kind = schedule
+        .get("cadence")
+        .and_then(|v| v.as_str())
+        .unwrap_or("interval");
+    let anchor = if kind == "interval" {
+        last.unwrap_or(now)
+    } else {
+        now
+    };
+    let next_at = cadence::next_run(schedule, anchor, tz)?;
+    let d = (next_at - now).to_std().unwrap_or(MIN_WAIT);
+    Some(d.clamp(MIN_WAIT, IDLE_BACKSTOP))
+}
+
+async fn tick(ctx: &dyn AutomationCtx, cancel: &CancelSignal) -> otto_core::Result<Duration> {
     if let Err(e) = ctx.security_scan_tick().await {
         warn!("project security scheduler tick: {e}");
     }
@@ -112,8 +167,9 @@ async fn tick(ctx: &dyn AutomationCtx, cancel: &CancelSignal) -> otto_core::Resu
     let tasks = ctx.scheduled_tasks().list_enabled().await?;
     // Stop can land while `list_enabled` is in flight. Do not claim or spawn.
     if !launch_after_await(cancel) {
-        return Ok(());
+        return Ok(IDLE_BACKSTOP);
     }
+    let mut next_sleep = IDLE_BACKSTOP;
     for task in tasks {
         if !launch_after_await(cancel) {
             break;
@@ -134,8 +190,12 @@ async fn tick(ctx: &dyn AutomationCtx, cancel: &CancelSignal) -> otto_core::Resu
         // caught up when the Mac slept / the daemon was down at that minute.
         let created = parse_ts(&task.created_at);
         if !cadence::is_due_since(&task.schedule, last, created, now, tz) {
+            if let Some(wait) = next_due_wait(&task.schedule, last, now, tz) {
+                next_sleep = next_sleep.min(wait);
+            }
             continue;
         }
+        next_sleep = next_sleep.min(SCAN);
         let Some(guard) = in_flight().claim(&task.id) else {
             continue;
         };
@@ -155,7 +215,7 @@ async fn tick(ctx: &dyn AutomationCtx, cancel: &CancelSignal) -> otto_core::Resu
             let _ = run_task_after_supervisor(ctx2.as_ref(), &task, &supervisor).await;
         });
     }
-    Ok(())
+    Ok(next_sleep)
 }
 
 fn parse_ts(s: &str) -> Option<DateTime<Utc>> {

@@ -742,6 +742,117 @@ fn metrics_server_state(ms_state: String, forbidden: Option<String>, rejected: b
     }
 }
 
+/// One namespace's pod snapshot — through the loopback `KubeProxy` gateway
+/// when available (zero `kubectl` process spawn), falling back to `kubectl`.
+async fn namespace_pods(
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+    ns: &str,
+) -> otto_core::Result<Snapshot> {
+    if let Some(gw) = gw {
+        if let Ok(r) = gw
+            .get(
+                &format!("/api/v1/namespaces/{ns}/pods"),
+                Duration::from_secs(30),
+                256 * 1024 * 1024,
+            )
+            .await
+        {
+            if r.status == 200 {
+                return pod_snapshot_off_runtime(r.body).await;
+            }
+        }
+    }
+    let out = k.run(["get", "pods", "-n", ns, "-o", "json"]).await?;
+    pod_snapshot_off_runtime(out.stdout).await
+}
+
+/// Fetch pods, events, and pod metrics concurrently across namespaces using
+/// the loopback `KubeProxy` gateway (falling back to `kubectl` per call).
+async fn fetch_cycle_inputs(
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+    namespaces: &[String],
+    event_rv_prev: &std::collections::HashMap<String, String>,
+    prev_cycle_at: Option<DateTime<Utc>>,
+    metrics_server: bool,
+) -> (
+    Vec<(String, otto_core::Result<Snapshot>)>,
+    Vec<(String, otto_core::Result<NamespaceEvents>)>,
+    Vec<(String, otto_core::Result<Vec<resources::PodMetrics>>)>,
+) {
+    let ms_namespaces: &[String] = if metrics_server { namespaces } else { &[] };
+    let pods_fut = stream::iter(namespaces.iter().cloned())
+        .map(|ns| async move {
+            let res = namespace_pods(k, gw, &ns).await;
+            (ns, res)
+        })
+        .buffered(SWEEP_CONCURRENCY)
+        .collect::<Vec<_>>();
+    let events_fut = stream::iter(namespaces.iter().cloned())
+        .map(|ns| {
+            let rv = event_rv_prev.get(&ns).cloned();
+            async move {
+                let res = namespace_events(k, gw, &ns, rv, prev_cycle_at).await;
+                (ns, res)
+            }
+        })
+        .buffered(SWEEP_CONCURRENCY)
+        .collect::<Vec<_>>();
+    let metrics_fut = stream::iter(ms_namespaces.iter().cloned())
+        .map(|ns| async move {
+            let res = namespace_metrics(k, gw, &ns).await;
+            (ns, res)
+        })
+        .buffered(SWEEP_CONCURRENCY)
+        .collect::<Vec<_>>();
+    tokio::join!(pods_fut, events_fut, metrics_fut)
+}
+
+/// Write non-empty NDJSON batches to the 3 ClickHouse tables concurrently.
+async fn write_cycle_tables(
+    sink: &dyn MonitorSink,
+    samples_nd: &str,
+    samples_written: usize,
+    wide_nd: &str,
+    events_nd: &str,
+    events_written: usize,
+) -> Option<String> {
+    let (samples_res, wide_res, events_res) = tokio::join!(
+        async {
+            if samples_written > 0 {
+                sink.insert_ndjson("k8s_samples", samples_nd)
+                    .await
+                    .map_err(|e| format!("write samples: {e}"))
+            } else {
+                Ok(())
+            }
+        },
+        async {
+            if !wide_nd.is_empty() {
+                sink.insert_ndjson(schema::POD_CYCLE_TABLE, wide_nd)
+                    .await
+                    .map_err(|e| format!("write pod rows: {e}"))
+            } else {
+                Ok(())
+            }
+        },
+        async {
+            if events_written > 0 {
+                sink.insert_ndjson("k8s_events", events_nd)
+                    .await
+                    .map_err(|e| format!("write events: {e}"))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    samples_res
+        .err()
+        .or_else(|| wide_res.err())
+        .or_else(|| events_res.err())
+}
+
 /// Drop the gateway after its credential was rejected (the fingerprint alone
 /// only notices a kubeconfig rewrite), so the next cycle's
 /// [`gateway::ensure`] starts a fresh `kubectl proxy` that re-resolves it.
@@ -789,28 +900,21 @@ pub async fn run_cycle_with(
     };
     let namespaces = cfg.effective_namespaces(cluster.default_namespace.as_deref());
 
-    // 1. Sweep. Up to SWEEP_CONCURRENCY namespaces at once (was one at a
-    // time); each pod list — tens of MB of JSON on a big namespace — is parsed
-    // and reduced to its snapshot on the blocking pool, not a runtime worker,
-    // typed to the fields the snapshot reads (no whole-list `Value`).
-    let swept: Vec<(String, otto_core::Result<Snapshot>)> =
-        stream::iter(namespaces.iter().cloned())
-            .map(|ns| {
-                let k = &k;
-                async move {
-                    let res = match k
-                        .run(["get", "pods", "-n", ns.as_str(), "-o", "json"])
-                        .await
-                    {
-                        Ok(out) => pod_snapshot_off_runtime(out.stdout).await,
-                        Err(e) => Err(e),
-                    };
-                    (ns, res)
-                }
-            })
-            .buffered(SWEEP_CONCURRENCY)
-            .collect()
-            .await;
+    // Start/reuse the loopback `kubectl proxy` gateway BEFORE Step 1 so pods,
+    // events, and metrics-server all run concurrently over pooled HTTP instead
+    // of serial `kubectl` spawns.
+    let gw: Option<&KubeProxy> = gateway::ensure(&mut state.gateway, &k).await;
+
+    // 1–3. Fetch pods, events, and pod metrics concurrently across namespaces.
+    let (swept, listed, metrics) = fetch_cycle_inputs(
+        &k,
+        gw,
+        &namespaces,
+        &state.event_rv,
+        prev_cycle_at,
+        cfg.metrics_server,
+    )
+    .await;
     let mut cur = Snapshot::new();
     for (ns, res) in swept {
         match res {
@@ -855,25 +959,6 @@ pub async fn run_cycle_with(
         ));
     }
 
-    // The gateway serves events + metrics (read-only paths) and, unless the
-    // config pins port-forward, the proxy transport.
-    let gw: Option<&KubeProxy> = gateway::ensure(&mut state.gateway, &k).await;
-
-    // 2. Events: incremental per namespace (same fan-out; parsed off the
-    // runtime).
-    let listed: Vec<(String, otto_core::Result<NamespaceEvents>)> =
-        stream::iter(namespaces.iter().cloned())
-            .map(|ns| {
-                let k = &k;
-                let rv = state.event_rv.get(&ns).cloned();
-                async move {
-                    let res = namespace_events(k, gw, &ns, rv, prev_cycle_at).await;
-                    (ns, res)
-                }
-            })
-            .buffered(SWEEP_CONCURRENCY)
-            .collect()
-            .await;
     let mut events: Vec<EventHint> = Vec::new();
     let mut event_rv = std::collections::HashMap::new();
     for (ns, res) in listed {
@@ -888,27 +973,11 @@ pub async fn run_cycle_with(
         }
     }
 
-    // 3. Metrics-server (re-probed every cycle, never cached) — unless the
-    // config turns it off (RBAC that will never be granted = a wasted call).
-    // Namespaces in parallel, parsed off the runtime (perf K5).
     let mut ms_state = if cfg.metrics_server {
         "absent".to_string()
     } else {
         "disabled".to_string()
     };
-    let ms_namespaces: &[String] = if cfg.metrics_server { &namespaces } else { &[] };
-    let metrics: Vec<(String, otto_core::Result<Vec<resources::PodMetrics>>)> =
-        stream::iter(ms_namespaces.iter().cloned())
-            .map(|ns| {
-                let k = &k;
-                async move {
-                    let res = namespace_metrics(k, gw, &ns).await;
-                    (ns, res)
-                }
-            })
-            .buffered(SWEEP_CONCURRENCY)
-            .collect()
-            .await;
     // Per pod (snap key): the samples the wide row is built from.
     let mut wide_samples: std::collections::HashMap<String, Vec<Sample>> = Default::default();
     let mut forbidden = None;
@@ -1105,22 +1174,15 @@ pub async fn run_cycle_with(
     let wide_nd = wide::cycle_ndjson(&cid, now, &cur, &wide_samples);
     let samples_written = samples_nd.lines().count();
     let events_written = events_nd.lines().count();
-    let mut write_err = None;
-    if samples_written > 0 {
-        if let Err(e) = sink.insert_ndjson("k8s_samples", &samples_nd).await {
-            write_err = Some(format!("write samples: {e}"));
-        }
-    }
-    if !wide_nd.is_empty() {
-        if let Err(e) = sink.insert_ndjson(schema::POD_CYCLE_TABLE, &wide_nd).await {
-            write_err = Some(format!("write pod rows: {e}"));
-        }
-    }
-    if events_written > 0 {
-        if let Err(e) = sink.insert_ndjson("k8s_events", &events_nd).await {
-            write_err = Some(format!("write events: {e}"));
-        }
-    }
+    let write_err = write_cycle_tables(
+        sink,
+        &samples_nd,
+        samples_written,
+        &wide_nd,
+        &events_nd,
+        events_written,
+    )
+    .await;
     if samples_written + events_written > 0 || !wide_nd.is_empty() {
         // Fleet answers computed before this write are now stale.
         super::cache::bump_generation();

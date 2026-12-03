@@ -376,30 +376,60 @@ impl<'a> sqlx::Acquire<'a> for &'_ DbPool {
 /// `PRAGMA`, `BEGIN`, several statements, anything unrecognised — is a write.
 pub fn is_read_only_sql(sql: &str) -> bool {
     let body = skip_leading_trivia(sql);
-    let upper = body.to_ascii_uppercase();
-    let first = upper
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .next()
-        .unwrap_or("");
-    let read_verb = match first {
-        "SELECT" => true,
-        "WITH" => !["INSERT", "UPDATE", "DELETE", "REPLACE"]
-            .iter()
-            .any(|kw| has_word(&upper, kw)),
-        _ => false,
-    };
-    if !read_verb {
+    let bytes = body.as_bytes();
+    let first_end = bytes
+        .iter()
+        .position(|&b| !is_ident_byte(b))
+        .unwrap_or(bytes.len());
+    let first = &bytes[..first_end];
+    let is_with = if first.eq_ignore_ascii_case(b"SELECT") {
+        false
+    } else if first.eq_ignore_ascii_case(b"WITH") {
+        true
+    } else {
         return false;
-    }
+    };
     // More than one statement (anything but trivia after a `;`).
-    if let Some(i) = upper.find(';') {
-        if !skip_leading_trivia(&upper[i + 1..]).is_empty() {
+    if let Some(i) = body.find(';') {
+        if !skip_leading_trivia(&body[i + 1..]).is_empty() {
             return false;
         }
     }
-    !["LAST_INSERT_ROWID", "TOTAL_CHANGES", "CHANGES"]
-        .iter()
-        .any(|f| has_word(&upper, f))
+    // Single zero-allocation pass over identifier tokens after the leading verb.
+    let mut i = first_end;
+    while i < bytes.len() {
+        while i < bytes.len() && !is_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && is_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        let tok = &bytes[start..i];
+        if tok.is_empty() {
+            break;
+        }
+        if is_with
+            && (tok.eq_ignore_ascii_case(b"INSERT")
+                || tok.eq_ignore_ascii_case(b"UPDATE")
+                || tok.eq_ignore_ascii_case(b"DELETE")
+                || tok.eq_ignore_ascii_case(b"REPLACE"))
+        {
+            return false;
+        }
+        if tok.eq_ignore_ascii_case(b"LAST_INSERT_ROWID")
+            || tok.eq_ignore_ascii_case(b"TOTAL_CHANGES")
+            || tok.eq_ignore_ascii_case(b"CHANGES")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 /// `s` without leading whitespace and SQL comments (`-- …\n`, `/* … */`).
@@ -414,16 +444,6 @@ fn skip_leading_trivia(mut s: &str) -> &str {
             return t;
         }
     }
-}
-
-/// `word` occurs in `upper` as a whole identifier-ish token.
-fn has_word(upper: &str, word: &str) -> bool {
-    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    upper.match_indices(word).any(|(i, _)| {
-        let before = upper[..i].chars().next_back();
-        let after = upper[i + word.len()..].chars().next();
-        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
-    })
 }
 
 #[cfg(test)]

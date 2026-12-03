@@ -26,6 +26,8 @@ sha1 = "0.11.0"
 # set (FIFO eviction) — both already in the lockfile.
 indexmap = "2.14.2"
 xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
+# SIMD newline/substring scanning for JSONL line slicing, LineIndex and Codex prescan.
+memchr = "2.8.3"
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -506,6 +506,104 @@ impl MemoriesRepo {
         Ok((m, outcome))
     }
 
+    /// Save a batch of memories atomically in ONE `BEGIN IMMEDIATE` transaction
+    /// (dedup + visibility check + insert/reactivate + optional FTS upsert for
+    /// every item). Avoids N separate write-lock roundtrips during bulk/graph
+    /// imports.
+    pub async fn save_batch(
+        &self,
+        ws: &str,
+        by: &str,
+        items: Vec<NewMemory>,
+        fts: bool,
+    ) -> Result<Vec<(Memory, SaveOutcome)>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 {
+            let nm = items.into_iter().next().unwrap();
+            return Ok(vec![self.save_one(ws, by, nm, fts).await?]);
+        }
+        for nm in &items {
+            validate_visibility(&nm.visibility)?;
+        }
+        let hashes: Vec<String> = items
+            .iter()
+            .map(|nm| Self::content_hash(&nm.body))
+            .collect();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(dberr("memory.save_batch"))?;
+        let mut out = Vec::with_capacity(items.len());
+        let mut wrote = false;
+        for (nm, hash) in items.into_iter().zip(hashes.iter()) {
+            let found: Option<(String, i64, String, String)> = sqlx::query_as(
+                "SELECT id, active, visibility, created_by FROM memories WHERE workspace_id = ? AND collection = ? AND scope = ? \
+                 AND IFNULL(story_id,'') = IFNULL(?,'') AND content_hash = ?",
+            )
+            .bind(ws)
+            .bind(&nm.collection)
+            .bind(nm.scope.as_str())
+            .bind(&nm.story_id)
+            .bind(hash)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(dberr("memory.save_batch.find"))?;
+            let requested_visibility = if nm.visibility.is_empty() {
+                "shared"
+            } else {
+                &nm.visibility
+            };
+            if let Some((_, _, visibility, creator)) = &found {
+                if visibility != requested_visibility || (visibility == "private" && creator != by)
+                {
+                    return Err(Error::Conflict(DUPLICATE_MEMORY.into()));
+                }
+            }
+            let (id, outcome) = match found {
+                Some((id, active, _, _)) if active != 0 => {
+                    let m = get_conn(&mut tx, ws, &id).await?;
+                    out.push((m, SaveOutcome::Existing));
+                    continue;
+                }
+                Some((id, _, _, _)) => {
+                    sqlx::query(
+                        "UPDATE memories SET active=1, superseded_by=NULL, forgotten_at=NULL, \
+                         undo_token=NULL, state='accepted', version=version+1, updated_at=? \
+                         WHERE id=? AND workspace_id=?",
+                    )
+                    .bind(fmt(Utc::now()))
+                    .bind(&id)
+                    .bind(ws)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(dberr("memory.save_batch.reactivate"))?;
+                    wrote = true;
+                    (id, SaveOutcome::Reactivated)
+                }
+                None => {
+                    let id = new_id();
+                    insert_conn(&mut tx, &id, ws, by, &nm).await?;
+                    wrote = true;
+                    (id, SaveOutcome::Created)
+                }
+            };
+            let m = get_conn(&mut tx, ws, &id).await?;
+            if fts {
+                fts_put_guarded(&mut tx, &m.id, &m.workspace_id, &m.title, &m.body).await;
+            }
+            out.push((m, outcome));
+        }
+        if wrote {
+            tx.commit().await.map_err(dberr("memory.save_batch"))?;
+        } else {
+            tx.rollback().await.map_err(dberr("memory.save_batch"))?;
+        }
+        Ok(out)
+    }
+
     pub async fn get(&self, ws: &str, id: &str) -> Result<Memory> {
         let r = sqlx::query("SELECT * FROM memories WHERE id = ? AND workspace_id = ?")
             .bind(id)
@@ -514,6 +612,46 @@ impl MemoriesRepo {
             .await
             .map_err(dberr("memory"))?;
         row_to_memory(&r)
+    }
+
+    /// Fetch multiple memories visible to `viewer` in chunked `IN (...)`
+    /// queries (single roundtrip for up to 500 ids) instead of N point queries.
+    pub async fn get_many_visible(
+        &self,
+        ws: &str,
+        ids: &[String],
+        viewer: Option<&str>,
+    ) -> Result<Vec<Memory>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT * FROM memories WHERE workspace_id = ",
+            );
+            qb.push_bind(ws);
+            qb.push(" AND id IN (");
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            qb.push(")");
+            if let Some(v) = viewer {
+                qb.push(" AND (visibility = 'shared' OR created_by = ");
+                qb.push_bind(v);
+                qb.push(")");
+            }
+            let rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("memory.get_many_visible"))?;
+            for r in &rows {
+                out.push(row_to_memory(r)?);
+            }
+        }
+        Ok(out)
     }
 
     pub async fn list(&self, ws: &str, f: &ListFilter) -> Result<Vec<Memory>> {
@@ -790,6 +928,36 @@ impl MemoriesRepo {
         Ok(())
     }
 
+    /// Upsert a batch of memory links in ONE write transaction.
+    pub async fn link_batch(&self, links: &[MemoryLink]) -> Result<()> {
+        if links.is_empty() {
+            return Ok(());
+        }
+        let now = fmt(Utc::now());
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(dberr("memory.link_batch"))?;
+        for l in links {
+            sqlx::query(
+                "INSERT OR REPLACE INTO memory_links(src_id,dst_id,rel,weight,certainty,created_at) \
+                 VALUES(?,?,?,?,?,?)",
+            )
+            .bind(&l.src_id)
+            .bind(&l.dst_id)
+            .bind(&l.rel)
+            .bind(l.weight as f64)
+            .bind(&l.certainty)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(dberr("memory.link_batch"))?;
+        }
+        tx.commit().await.map_err(dberr("memory.link_batch"))?;
+        Ok(())
+    }
+
     pub async fn links_of(&self, ws: &str, id: &str) -> Result<Vec<MemoryLink>> {
         let rows = sqlx::query(
             "SELECT l.src_id, l.dst_id, l.rel, l.weight, l.certainty FROM memory_links l \
@@ -854,20 +1022,42 @@ impl MemoriesRepo {
         id: Option<&str>,
         viewer: Option<&str>,
     ) -> Result<Vec<MemoryLink>> {
-        let rows = sqlx::query(
-            "SELECT l.src_id, l.dst_id, l.rel, l.weight, l.certainty FROM memory_links l
-             JOIN memories s ON s.id=l.src_id JOIN memories d ON d.id=l.dst_id
-             WHERE s.workspace_id=?1 AND d.workspace_id=?1
-             AND (?2 IS NULL OR l.src_id=?2 OR l.dst_id=?2)
-             AND (?3 IS NULL OR ((s.visibility='shared' OR s.created_by=?3)
-                                AND (d.visibility='shared' OR d.created_by=?3)))",
-        )
-        .bind(ws)
-        .bind(id)
-        .bind(viewer)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("memory.links_visible"))?;
+        let rows = if let Some(id) = id {
+            // Split into UNION so SQLite uses PK(src_id, ...) on the first leg
+            // and idx_memory_links_dst(dst_id) on the second instead of a scan.
+            sqlx::query(
+                "SELECT l.src_id, l.dst_id, l.rel, l.weight, l.certainty FROM memory_links l
+                 JOIN memories s ON s.id=l.src_id JOIN memories d ON d.id=l.dst_id
+                 WHERE l.src_id=?2 AND s.workspace_id=?1 AND d.workspace_id=?1
+                 AND (?3 IS NULL OR ((s.visibility='shared' OR s.created_by=?3)
+                                    AND (d.visibility='shared' OR d.created_by=?3)))
+                 UNION
+                 SELECT l.src_id, l.dst_id, l.rel, l.weight, l.certainty FROM memory_links l
+                 JOIN memories s ON s.id=l.src_id JOIN memories d ON d.id=l.dst_id
+                 WHERE l.dst_id=?2 AND s.workspace_id=?1 AND d.workspace_id=?1
+                 AND (?3 IS NULL OR ((s.visibility='shared' OR s.created_by=?3)
+                                    AND (d.visibility='shared' OR d.created_by=?3)))",
+            )
+            .bind(ws)
+            .bind(id)
+            .bind(viewer)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("memory.links_visible"))?
+        } else {
+            sqlx::query(
+                "SELECT l.src_id, l.dst_id, l.rel, l.weight, l.certainty FROM memory_links l
+                 JOIN memories s ON s.id=l.src_id JOIN memories d ON d.id=l.dst_id
+                 WHERE s.workspace_id=?1 AND d.workspace_id=?1
+                 AND (?2 IS NULL OR ((s.visibility='shared' OR s.created_by=?2)
+                                    AND (d.visibility='shared' OR d.created_by=?2)))",
+            )
+            .bind(ws)
+            .bind(viewer)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("memory.links_visible"))?
+        };
         Ok(rows.iter().map(row_to_link).collect())
     }
 
@@ -1314,6 +1504,15 @@ impl MemoriesRepo {
     /// index built before the map existed gets its map in one scan, keeping the
     /// newest row per memory and dropping duplicates.
     async fn ensure_fts_map(&self) -> std::result::Result<(), sqlx::Error> {
+        let ready: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='memories_fts_ids' AND type='table') \
+             AND EXISTS(SELECT 1 FROM sqlite_master WHERE name='idx_memories_fts_ids_rid' AND type='index')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if ready {
+            return Ok(());
+        }
         let mut tx = self.pool.begin().await?;
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='memories_fts_ids' AND type='table')",
@@ -1349,6 +1548,9 @@ impl MemoriesRepo {
             .execute(&mut *tx)
             .await?;
         }
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_memories_fts_ids_rid ON memories_fts_ids(rid)")
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await
     }
 
@@ -1398,6 +1600,27 @@ impl MemoriesRepo {
     /// Returns how many rows were repaired. Runs once per daemon from
     /// [`Self::ensure_fts`]; O(n) over `memories`, cheap at memory-store scale.
     pub async fn reconcile_fts(&self) -> std::result::Result<u64, sqlx::Error> {
+        // Fast read-only drift probe on the reader pool first: when the FTS
+        // index is already in sync (the common case on boot), skip taking
+        // `BEGIN IMMEDIATE` on the writer completely.
+        let has_drift: bool = sqlx::query_scalar(
+            "SELECT
+                EXISTS(SELECT 1 FROM memories_fts_ids WHERE rid NOT IN (SELECT rowid FROM memories_fts))
+                OR EXISTS(SELECT 1 FROM memories_fts_ids WHERE mid NOT IN (SELECT id FROM memories))
+                OR EXISTS(SELECT 1 FROM memories_fts WHERE rowid NOT IN (SELECT rid FROM memories_fts_ids))
+                OR EXISTS(SELECT 1 FROM memories WHERE id NOT IN (SELECT mid FROM memories_fts_ids))
+                OR EXISTS(
+                    SELECT 1 FROM memories m
+                    JOIN memories_fts_ids i ON i.mid = m.id
+                    JOIN memories_fts f ON f.rowid = i.rid
+                    WHERE f.ws IS NOT m.workspace_id OR f.title IS NOT m.title OR f.body IS NOT m.body
+                )",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if !has_drift {
+            return Ok(0);
+        }
         let mut tx = self.pool.begin().await?;
         let mut fixed = 0;
         fixed += sqlx::query(
@@ -1482,7 +1705,7 @@ impl MemoriesRepo {
         };
         let mut sql = String::from(
             "SELECT m.*, bm25(memories_fts) AS rank FROM memories_fts \
-             JOIN memories m ON m.id = memories_fts.mid \
+             CROSS JOIN memories m ON m.id = memories_fts.mid \
              WHERE memories_fts MATCH ? AND memories_fts.ws = ?",
         );
         if !f.include_inactive {

@@ -18,7 +18,7 @@ import {
   restoreWorkspaceTabsOrInitial, revealPathInTree, saveActiveProjectIdLocal, saveBuildToolPrefsLocal, saveLastIdeRoot, loadLastSshTarget, shouldSkipLocalTargetSwitch,
 } from './shell/ideProjectHelpers';
 import {
-  applyFallbackPrefixSuffix, computeFallbackSelection, IdeBufferPerfController, nextTabAccessStamp,
+  applyFallbackPrefixSuffix, computeFallbackSelection, IdeBufferPerfController, loadWorkspaceOpenTabs, nextTabAccessStamp,
   performAgentEdit, performCloseTab, performOpenFile, performSaveFile, saveWorkspaceOpenTabs, type IdeOpenFileOpts,
 } from './store/ideBufferPerf';
 import {
@@ -248,8 +248,8 @@ class IdeStore {
     if (next && !this.collabIsGuest) {
       const tab = this.tabs.find((t) => t.path === next); // a restored tab not read yet is read now:
       if (tab?.deferred) void this.openFile(next, { background: true }); else if (tab && !tab.loading && !tab.error) {
-        if (this.gutterByPath[next] === undefined) void this.loadGutter(next, this.getBuffer(next));
-        if (this.symbolsByPath[next] === undefined) void this.loadSymbols(next, this.getBuffer(next));
+        if (this.gutterByPath[next] === undefined) void this.loadGutter(next, this.getBuffer(next), true);
+        if (this.symbolsByPath[next] === undefined) void this.loadSymbols(next, this.getBuffer(next), true);
       }
     }
     saveWorkspaceOpenTabs(this); this.syncWorkspacePort();
@@ -295,28 +295,29 @@ class IdeStore {
     void (cur?.root_path ? this.setLocalTarget(cur.root_path, cur.id) : import('./shell/ideScratches.svelte').then((m) => m.openScratches())); // else the default project
   }
 
-  // Zero-wait cold open: ONLY awaits the shallow 1-level `/ide/fs/tree` (<10ms).
-  async setLocalTarget(
-    root: string,
-    workspaceId: string | null = null,
-    opts: { additionalRoots?: string[]; projectId?: string | null; skipAutoOpen?: boolean; discardConfirmed?: boolean } = {},
-  ): Promise<boolean> {
+  // Zero-wait cold open: launches saved active tab, language/IDE chunks, fast env load, and shallow tree in parallel.
+  async setLocalTarget(root: string, workspaceId: string | null = null, opts: { additionalRoots?: string[]; projectId?: string | null; skipAutoOpen?: boolean; discardConfirmed?: boolean } = {}): Promise<boolean> {
     const clean = normalizeRootPath(root);
     if (!clean) return false;
     if (shouldSkipLocalTargetSwitch(this, clean, opts)) return true;
     if (!opts.discardConfirmed && !(await this.confirmDiscardUnsaved())) return false;
     const matchedProj = opts.projectId !== undefined ? opts.projectId : (this.namedProjects.find((p) => canonicalRootKey(p.primary_root) === canonicalRootKey(clean))?.id ?? null); // `/var` ≡ `/private/var` (I3-21)
-    this.activeProjectId = matchedProj;
-    saveLastIdeRoot(clean);
-    saveActiveProjectIdLocal(matchedProj, this.namedProjects, clean);
+    this.activeProjectId = matchedProj; saveLastIdeRoot(clean); saveActiveProjectIdLocal(matchedProj, this.namedProjects, clean);
     this.resetTargetState({ kind: 'local', workspace_id: workspaceId, root: clean, connection_id: null, connection_name: null }, opts.additionalRoots);
     if (opts.skipAutoOpen) this.hasClosedAllTabs = true;
-    await Promise.all([
-      fetchIdeWorkspaceTree(this, undefined, () => void loadProjMod().then((m) => m.probeWorkspaceBuildTool(this)), { deferTabRestore: true }),
-      this.loadEnvironments(),
-    ]);
+    void this.loadEnvironments({ mode: 'fast' });
+    const treePromise = fetchIdeWorkspaceTree(this, undefined, () => void loadProjMod().then((m) => m.probeWorkspaceBuildTool(this)), { deferTabRestore: true });
+    const hasUrlOverride = typeof window !== 'undefined' && /[?&](file|collab)=/.test(window.location.hash);
+    const savedTabs = !opts.skipAutoOpen && !this.collabIsGuest && !hasUrlOverride ? loadWorkspaceOpenTabs(clean) : null;
+    if (savedTabs && savedTabs.paths.length > 0) {
+      const activeSaved = savedTabs.activePath && savedTabs.paths.includes(savedTabs.activePath) ? savedTabs.activePath : savedTabs.paths[0];
+      void Promise.all([import('../../lib/components/cm-langs'), import('../../lib/components/langForPath')]).then(([l, k]) => l.loadCmLang(k.langKeyFor(activeSaved))).catch(() => {});
+      void import('../../lib/components/cm-ide-loader').then((m) => m.ensureIdeExtensionsMod()).catch(() => {});
+      void restoreWorkspaceTabsOrInitial(this, { saved: savedTabs, waitForTree: treePromise });
+    }
+    await treePromise;
     if (opts.skipAutoOpen) this.hasClosedAllTabs = false;
-    else if (this.target.kind === 'local' && this.target.root === clean) void restoreWorkspaceTabsOrInitial(this); // not if switched meanwhile
+    else if (!savedTabs && this.target.kind === 'local' && this.target.root === clean) void restoreWorkspaceTabsOrInitial(this); // not if switched meanwhile
     return true;
   }
 
@@ -325,23 +326,15 @@ class IdeStore {
     const clean = normalizeRootPath(root) || '~';
     (await loadProjMod()).leaveProjectForSsh(this, { connection_id: connectionId, root: clean, connection_name: connectionName });
     this.resetTargetState({ kind: 'ssh', workspace_id: null, root: clean, connection_id: connectionId, connection_name: connectionName });
+    void this.loadEnvironments({ mode: 'fast' });
     await this.loadTree();
-    void this.loadEnvironments(); return true;
+    return true;
   }
 
-  clearTarget(): void {
-    this.resetTargetState({ kind: 'local', workspace_id: null, root: '', connection_id: null, connection_name: null });
-  }
-
+  clearTarget(): void { this.resetTargetState({ kind: 'local', workspace_id: null, root: '', connection_id: null, connection_name: null }); }
   confirmDiscardUnsaved(): Promise<boolean> { return confirmDiscardOnSwitch(this, this.bufPerf, () => this.flushAutoSave(), (p) => this.saveFile(p)); }
-  private resetTargetState(next: IdeTargetSpec, overrideAdditionalRoots?: string[]): void {
-    this.disposeStreams();
-    resetTargetLifecycleState(this, next, () => { this._activePath = null; }, overrideAdditionalRoots);
-  }
-
-  private persistBuildToolPrefs(): void {
-    saveBuildToolPrefsLocal(this.target.root, { open: this.buildToolOpen, mavenProfiles: this.activeMavenProfiles, springProfiles: this.activeSpringProfiles, skipTests: this.buildSkipTests, offline: this.buildOffline });
-  }
+  private resetTargetState(next: IdeTargetSpec, overrideAdditionalRoots?: string[]): void { this.disposeStreams(); resetTargetLifecycleState(this, next, () => { this._activePath = null; }, overrideAdditionalRoots); }
+  private persistBuildToolPrefs(): void { saveBuildToolPrefsLocal(this.target.root, { open: this.buildToolOpen, mavenProfiles: this.activeMavenProfiles, springProfiles: this.activeSpringProfiles, skipTests: this.buildSkipTests, offline: this.buildOffline }); }
   toggleBuildTool(open?: boolean): void { this.buildToolOpen = open ?? !this.buildToolOpen; this.persistBuildToolPrefs(); }
   toggleMavenProfile(id: string): void { this.activeMavenProfiles = this.activeMavenProfiles.includes(id) ? this.activeMavenProfiles.filter((x) => x !== id) : [...this.activeMavenProfiles, id]; this.persistBuildToolPrefs(); }
   toggleSpringProfile(id: string): void { this.activeSpringProfiles = this.activeSpringProfiles.includes(id) ? this.activeSpringProfiles.filter((x) => x !== id) : [...this.activeSpringProfiles, id]; this.persistBuildToolPrefs(); }
@@ -370,7 +363,12 @@ class IdeStore {
     this.openSearchEverywhere('text', { scopePath: opts.scopePath ?? null, replace: opts.replace ?? false });
   }
   openTerminalAt(cwd: string): void { this.termSeq += 1; this.pendingTerminalCwd = { cwd: cwd || this.target.root, seq: this.termSeq }; this.openBottomTab('terminal'); }
-  openBottomTab(tab: IdeBottomTab): void { this.activeBottomTab = tab; this.bottomDockOpen = true; lsSet(DOCK_OPEN_KEY, '1'); lsSet(DOCK_TAB_KEY, tab); }
+  openBottomTab(tab: IdeBottomTab): void {
+    this.activeBottomTab = tab; this.bottomDockOpen = true; lsSet(DOCK_OPEN_KEY, '1'); lsSet(DOCK_TAB_KEY, tab);
+    if ((tab === 'run' || tab === 'debug') && this.target.root && !this.envState.envFullLoaded && !this.envLoading) {
+      void this.loadEnvironments();
+    }
+  }
   toggleBottomDock(open?: boolean): void { this.bottomDockOpen = open ?? !this.bottomDockOpen; lsSet(DOCK_OPEN_KEY, this.bottomDockOpen ? '1' : '0'); }
   registerEditorHandle(slot: 'primary' | 'split', handle: IdeEditorHandle | null): void { this.editorHandles[slot] = handle; }
   clearProblems(): void { this.problems = []; }
@@ -559,8 +557,8 @@ class IdeStore {
   }
 
   splitSelectionToLines(): void { this.editorHandles.primary?.splitSelectionToLines(); }
-  loadGutter(path: string, content?: string): Promise<void> { return this.bufPerf.scheduleGutter(this, path, content); }
-  loadSymbols(path: string, content?: string): Promise<void> { return this.bufPerf.scheduleSymbols(this, path, content); }
+  loadGutter(path: string, content?: string, immediate = false): Promise<void> { return this.bufPerf.scheduleGutter(this, path, content, immediate); }
+  loadSymbols(path: string, content?: string, immediate = false): Promise<void> { return this.bufPerf.scheduleSymbols(this, path, content, immediate); }
   setDiagnostics(path: string, items: readonly IncomingIdeDiagnostic[], source?: string): void {
     this.problems = [...this.problems.filter((d) => d.path !== path || (source === 'eslint') !== (d.source === 'eslint')), ...normalizePathDiagnostics(path, items)];
   }
@@ -592,7 +590,7 @@ class IdeStore {
   addLocalToolchain(ecosystem: string, sdkPath: string): Promise<IdeInstalledSdk | null> { return loadDebugEnvMod().then((m) => m.registerLocalToolchain(this, ecosystem, sdkPath)); }
   async loadShellEnv(reload = false): Promise<IdeShellEnvResp | null> { return this.collabIsGuest ? null : (await loadDebugEnvMod()).fetchShellEnv(this, reload); }
   reloadShellEnv(): Promise<IdeShellEnvResp | null> { return this.loadShellEnv(true); }
-  async loadEnvironments(): Promise<void> { if (!this.collabIsGuest) await (await loadDebugEnvMod()).fetchEnvironments(this); }
+  async loadEnvironments(opts: { mode?: 'fast' | 'full' } = {}): Promise<void> { if (!this.collabIsGuest) await (await loadDebugEnvMod()).fetchEnvironments(this, opts); }
   saveEnvironment(patch: Partial<IdeProjectEnvironment> & { env_vars?: IdeEnvVar[]; confirm_prod_targets?: boolean }): Promise<boolean> { return loadDebugEnvMod().then((m) => m.persistEnvironment(this, patch)); }
   getRepoGoBuildTags(pathOrRoot?: string | null): string[] {
     const repo = resolveRepoRootForPath(this.target.root, this.projectRoots, pathOrRoot ?? this._activePath);

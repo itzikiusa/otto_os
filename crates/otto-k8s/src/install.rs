@@ -13,9 +13,10 @@
 //! `Event::K8sInstallUpdated { tool, state }` on every transition.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use otto_core::event::Event;
@@ -205,6 +206,7 @@ impl Installer {
             let result = work.await;
             let state = match &result {
                 Ok(path) => {
+                    invalidate_locate_cache(tool);
                     me.append_log(tool, &format!("installed at {}", path.display()));
                     me.update(tool, |j| {
                         j.state = InstallState::Done;
@@ -251,6 +253,7 @@ impl Installer {
                 .await
             {
                 Ok(()) => {
+                    invalidate_locate_cache(tool);
                     if let Some(p) = locate(tool, data_dir) {
                         if verify(tool, &p).await.is_some() {
                             return Ok(p);
@@ -494,10 +497,46 @@ pub fn which(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Short-TTL cache for [`locate`] so `kubectl_program()` stops scanning `$PATH`
+/// with `is_file()` syscalls on every call. Keyed on `(tool, data_dir, PATH)`
+/// and invalidated whenever an install completes.
+const LOCATE_CACHE_TTL: Duration = Duration::from_secs(60);
+type LocateKey = (Tool, PathBuf, Option<OsString>);
+type LocateCache = Mutex<HashMap<LocateKey, (Option<PathBuf>, Instant)>>;
+
+fn locate_cache() -> &'static LocateCache {
+    static CACHE: OnceLock<LocateCache> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Drop cached binary locations for `tool` (called after an install succeeds).
+pub fn invalidate_locate_cache(tool: Tool) {
+    if let Ok(mut map) = locate_cache().lock() {
+        map.retain(|(t, _, _), _| *t != tool);
+    }
+}
+
 /// Locate ladder (contract §1): `which` → `/opt/homebrew/bin`, `/usr/local/bin`,
-/// `~/.local/bin`, `<data_dir>/bin`.
+/// `~/.local/bin`, `<data_dir>/bin`. Cached for 60 s per `(tool, data_dir, PATH)`.
 pub fn locate(tool: Tool, data_dir: &Path) -> Option<PathBuf> {
-    locate_in(tool.as_str(), data_dir, dirs::home_dir().as_deref())
+    let key = (tool, data_dir.to_path_buf(), std::env::var_os("PATH"));
+    if let Ok(map) = locate_cache().lock() {
+        if let Some((cached, at)) = map.get(&key) {
+            if at.elapsed() < LOCATE_CACHE_TTL {
+                match cached {
+                    Some(p) if p.is_file() => return Some(p.clone()),
+                    None => return None,
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    let found = locate_in(tool.as_str(), data_dir, dirs::home_dir().as_deref());
+    if let Ok(mut map) = locate_cache().lock() {
+        map.retain(|_, (_, at)| at.elapsed() < LOCATE_CACHE_TTL);
+        map.insert(key, (found.clone(), Instant::now()));
+    }
+    found
 }
 
 fn locate_in(name: &str, data_dir: &Path, home: Option<&Path>) -> Option<PathBuf> {

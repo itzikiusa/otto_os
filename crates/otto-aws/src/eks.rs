@@ -160,31 +160,68 @@ pub async fn list_clusters(
     a: &AwsAccountRow,
     region: Option<&str>,
 ) -> Result<ClustersResp> {
-    let v = svc.run_json(a, region, &["eks", "list-clusters"]).await?;
-    let mut clusters = Vec::new();
-    for name in cluster_names(&v).into_iter().take(DESCRIBE_CAP) {
-        match svc
-            .run_json(a, region, &["eks", "describe-cluster", "--name", &name])
-            .await
-        {
-            Ok(d) => {
-                if let Some(c) = normalize_cluster(&d) {
-                    clusters.push(c);
+    use futures_util::StreamExt as _;
+
+    let native = svc.native_target(a, region).await?;
+    let v = match &native {
+        Some(t) => {
+            match crate::native::fallback(crate::native::eks_list_clusters(t, None).await)? {
+                Some(v) => {
+                    svc.touch(a).await;
+                    v
                 }
-            }
-            Err(e) => {
-                tracing::warn!(cluster = %name, "eks describe-cluster failed: {e}");
-                clusters.push(EksCluster {
-                    name,
-                    status: "UNKNOWN".into(),
-                    version: None,
-                    endpoint: None,
-                    arn: None,
-                    created_at: None,
-                });
+                None => svc.run_json(a, region, &["eks", "list-clusters"]).await?,
             }
         }
-    }
+        None => svc.run_json(a, region, &["eks", "list-clusters"]).await?,
+    };
+    let names: Vec<String> = cluster_names(&v).into_iter().take(DESCRIBE_CAP).collect();
+    let clusters: Vec<EksCluster> = futures_util::stream::iter(names)
+        .map(|name| {
+            let native = native.as_ref();
+            async move {
+                let res = match native {
+                    Some(t) => {
+                        match crate::native::fallback(
+                            crate::native::eks_describe_cluster(t, &name).await,
+                        ) {
+                            Ok(Some(v)) => Ok(v),
+                            Ok(None) => {
+                                svc.run_json(
+                                    a,
+                                    region,
+                                    &["eks", "describe-cluster", "--name", &name],
+                                )
+                                .await
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    None => {
+                        svc.run_json(a, region, &["eks", "describe-cluster", "--name", &name])
+                            .await
+                    }
+                };
+                match res {
+                    Ok(d) => normalize_cluster(&d),
+                    Err(e) => {
+                        tracing::warn!(cluster = %name, "eks describe-cluster failed: {e}");
+                        Some(EksCluster {
+                            name,
+                            status: "UNKNOWN".into(),
+                            version: None,
+                            endpoint: None,
+                            arn: None,
+                            created_at: None,
+                        })
+                    }
+                }
+            }
+        })
+        .buffered(8)
+        .filter_map(|c| async move { c })
+        .collect()
+        .await;
     Ok(ClustersResp { clusters })
 }
 
@@ -194,52 +231,121 @@ pub async fn describe_cluster(
     name: &str,
     region: Option<&str>,
 ) -> Result<ClusterDetail> {
+    use futures_util::StreamExt as _;
+
     validate_cluster_name(name)?;
-    let d = svc
-        .run_json(a, region, &["eks", "describe-cluster", "--name", name])
-        .await?;
+    let native = svc.native_target(a, region).await?;
+    let desc_fut = async {
+        match &native {
+            Some(t) => {
+                match crate::native::fallback(crate::native::eks_describe_cluster(t, name).await)? {
+                    Some(v) => {
+                        svc.touch(a).await;
+                        Ok(v)
+                    }
+                    None => {
+                        svc.run_json(a, region, &["eks", "describe-cluster", "--name", name])
+                            .await
+                    }
+                }
+            }
+            None => {
+                svc.run_json(a, region, &["eks", "describe-cluster", "--name", name])
+                    .await
+            }
+        }
+    };
+    let list_ng_fut = async {
+        match &native {
+            Some(t) => {
+                match crate::native::fallback(crate::native::eks_list_nodegroups(t, name).await)? {
+                    Some(v) => Ok(v),
+                    None => {
+                        svc.run_json(
+                            a,
+                            region,
+                            &["eks", "list-nodegroups", "--cluster-name", name],
+                        )
+                        .await
+                    }
+                }
+            }
+            None => {
+                svc.run_json(
+                    a,
+                    region,
+                    &["eks", "list-nodegroups", "--cluster-name", name],
+                )
+                .await
+            }
+        }
+    };
+    let (d, ng) = tokio::try_join!(desc_fut, list_ng_fut)?;
     let cluster = d
         .get("cluster")
         .cloned()
         .ok_or_else(|| Error::NotFound(format!("eks cluster {name}")))?;
-    let ng = svc
-        .run_json(
-            a,
-            region,
-            &["eks", "list-nodegroups", "--cluster-name", name],
-        )
-        .await?;
     let names: Vec<String> = ng
         .get("nodegroups")
         .and_then(|n| n.as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(|n| n.as_str().map(str::to_string))
+                .take(DESCRIBE_CAP)
                 .collect()
         })
         .unwrap_or_default();
-    let mut nodegroups = Vec::new();
-    for g in names.iter().take(DESCRIBE_CAP) {
-        if let Ok(v) = svc
-            .run_json(
-                a,
-                region,
-                &[
-                    "eks",
-                    "describe-nodegroup",
-                    "--cluster-name",
-                    name,
-                    "--nodegroup-name",
-                    g,
-                ],
-            )
-            .await
-        {
-            if let Some(n) = normalize_nodegroup(&v) {
-                nodegroups.push(n);
+    let nodegroups: Vec<Nodegroup> = futures_util::stream::iter(names)
+        .map(|g| {
+            let native = native.as_ref();
+            async move {
+                let res = match native {
+                    Some(t) => {
+                        match crate::native::fallback(
+                            crate::native::eks_describe_nodegroup(t, name, &g).await,
+                        ) {
+                            Ok(Some(v)) => Ok(v),
+                            Ok(None) => {
+                                svc.run_json(
+                                    a,
+                                    region,
+                                    &[
+                                        "eks",
+                                        "describe-nodegroup",
+                                        "--cluster-name",
+                                        name,
+                                        "--nodegroup-name",
+                                        &g,
+                                    ],
+                                )
+                                .await
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    None => {
+                        svc.run_json(
+                            a,
+                            region,
+                            &[
+                                "eks",
+                                "describe-nodegroup",
+                                "--cluster-name",
+                                name,
+                                "--nodegroup-name",
+                                &g,
+                            ],
+                        )
+                        .await
+                    }
+                };
+                res.ok().and_then(|v| normalize_nodegroup(&v))
             }
-        }
-    }
+        })
+        .buffered(8)
+        .filter_map(|n| async move { n })
+        .collect()
+        .await;
     Ok(ClusterDetail {
         cluster,
         nodegroups,

@@ -613,8 +613,8 @@ const PRE_SNAPSHOT_REUSE: Duration = Duration::from_millis(50);
 #[cfg(test)]
 const PRE_SNAPSHOT_REUSE: Duration = Duration::from_secs(10);
 
-/// `secret_ref` → (secret, read time); see [`DbViewerService::completion_secrets`].
-type CompletionSecrets = HashMap<String, (Option<String>, Instant)>;
+/// `secret_ref` → (zeroized secret, read time); see [`DbViewerService::completion_secrets`].
+type CompletionSecrets = HashMap<String, (Option<meta_cache::ZeroizedSecret>, Instant)>;
 
 /// How long completion may reuse a secret it read (see
 /// [`DbViewerService::completion_secrets`]).
@@ -690,70 +690,14 @@ struct Resolved {
     /// socket failure (`connection reset`, `broken pipe`, `unexpected eof`).
     tunnel_evict: Option<(Arc<ResourceCache<CachedTunnel>>, String)>,
     _tunnel: Option<Arc<SshTunnel>>,
+    /// Keychain secret reference used to resolve this connection (if any).
+    secret_ref: Option<String>,
+    /// Whether `secret_ref` was served from the 30 s secret cache (enables 1
+    /// transparent fresh-secret retry on auth failure).
+    secret_from_cache: bool,
 }
 
-/// Transport-level socket failures indicating the underlying TCP stream or SSH
-/// tunnel forward broke (not an application-level SQL error).
-fn is_transport_socket_failure(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("connection reset")
-        || lower.contains("broken pipe")
-        || lower.contains("unexpected eof")
-}
-
-/// Driver I/O failure on an open session (`sqlx::Error::Io` or a dropped/reset
-/// transport socket): a proxy, load balancer, SSH tunnel, or restarted server
-/// dropped a pooled session that was handed out without a ping.
-fn dead_session(message: &str) -> bool {
-    message
-        .to_ascii_lowercase()
-        .contains("error communicating with database")
-        || is_transport_socket_failure(message)
-}
-
-impl Resolved {
-    /// Run driver work under the connection's lifecycle. A dead pooled session
-    /// drops this profile's pool (and evicts the connection's cached SSH tunnel
-    /// on a transport socket failure): the sessions idle beside it died with it,
-    /// and each would otherwise fail one more request.
-    async fn with_lifecycle<T>(
-        &self,
-        work: impl std::future::Future<Output = Result<T>>,
-    ) -> Result<T> {
-        let result = match self.config.lifecycle.as_ref() {
-            Some(token) => token.run(work).await,
-            None => work.await,
-        };
-        if let Err(ref e) = result {
-            let msg = e.to_string();
-            if dead_session(&msg) {
-                self.drop_sessions(is_transport_socket_failure(&msg));
-            }
-        }
-        result
-    }
-
-    fn drop_sessions(&self, evict_tunnel: bool) {
-        drop(self.driver.detach(&self.config.cache_key()));
-        if evict_tunnel {
-            if let Some((tunnels, prefix)) = &self.tunnel_evict {
-                tunnels.remove_where(|key| key.starts_with(prefix));
-            }
-        }
-    }
-
-    /// [`Self::with_lifecycle`] for an idempotent read (tree, object detail,
-    /// search): a dead pooled session is retried once, on fresh sessions.
-    async fn read<T, F: std::future::Future<Output = Result<T>>>(
-        &self,
-        work: impl Fn() -> F,
-    ) -> Result<T> {
-        match self.with_lifecycle(work()).await {
-            Err(e) if dead_session(&e.to_string()) => self.with_lifecycle(work()).await,
-            other => other,
-        }
-    }
-}
+use meta_cache::{dead_session, is_transport_socket_failure};
 
 impl DbViewerService {
     /// Live Database Explorer SSH tunnels a daemon restart closes (queries
@@ -806,31 +750,7 @@ impl DbViewerService {
     /// XPC round-trip to `securityd` (ms, or much longer behind an ACL prompt)
     /// that would otherwise stall a tokio worker and every task queued on it.
     async fn read_secret(&self, key: &str, mode: SecretRead) -> Result<Option<String>> {
-        if mode == SecretRead::CompletionCached {
-            let mut cache = self
-                .completion_secrets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            // Purge on the hit path too: plaintext must not outlive its TTL
-            // just because typing stopped before the next miss.
-            cache.retain(|_, (_, at)| at.elapsed() < COMPLETION_SECRET_TTL);
-            if let Some((value, _)) = cache.get(key) {
-                return Ok(value.clone());
-            }
-        }
-        // Cache hits answer inline; only a real backend read hops to the
-        // blocking pool (DB2-07).
-        let value = otto_core::secrets::get_async(&self.secrets, key).await?;
-        let mut cache = self
-            .completion_secrets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // Drop expired copies so plaintext never lingers past its use.
-        cache.retain(|_, (_, at)| at.elapsed() < COMPLETION_SECRET_TTL);
-        if mode == SecretRead::CompletionCached || cache.contains_key(key) {
-            cache.insert(key.to_string(), (value.clone(), Instant::now()));
-        }
-        Ok(value)
+        Ok(self.read_secret_tracked(key, mode).await?.0)
     }
 
     /// Drop completion's cached copy of a secret. Called when a connection's
@@ -1415,8 +1335,14 @@ impl DbViewerService {
         child: Option<&str>,
         operation: &str,
     ) -> Result<Resolved> {
-        self.resolve_with(conn_id, user_id, child, operation, SecretRead::Fresh)
-            .await
+        self.resolve_with(
+            conn_id,
+            user_id,
+            child,
+            operation,
+            SecretRead::CompletionCached,
+        )
+        .await
     }
 
     /// [`Self::resolve`] with a choice of secret read. Authorization (the
@@ -1489,9 +1415,10 @@ impl DbViewerService {
             }
             profile
         };
-        let secret = match &conn.secret_ref {
-            Some(r) => self.read_secret(r, secret_read).await?,
-            None => None,
+        let secret_ref = conn.secret_ref.clone();
+        let (secret, secret_from_cache) = match &secret_ref {
+            Some(r) => self.read_secret_tracked(r, secret_read).await?,
+            None => (None, false),
         };
         let parsed = config::parse(&conn, secret)?;
         let engine = parsed.config.engine;
@@ -1611,6 +1538,8 @@ impl DbViewerService {
             enforced: snap.enforced(),
             tunnel_evict,
             _tunnel: tunnel,
+            secret_ref,
+            secret_from_cache,
         })
     }
 
@@ -1779,6 +1708,7 @@ impl DbViewerService {
         self.schema_roots.sweep();
         self.object_details.sweep();
         self.enforced_completions.sweep();
+        self.sweep_expired_secrets();
         let mut evicted = 0;
         for engine in [
             Engine::Mysql,
@@ -1847,12 +1777,8 @@ impl DbViewerService {
             .resolve(conn_id, user_id, child.as_deref(), "configure")
             .await?;
         let first = r.with_lifecycle(r.driver.test(&r.config)).await?;
-        if first.ok || !dead_session(&first.message) {
-            return Ok(first);
-        }
-        // test() reports a failure as `ok: false`, not an error.
-        r.drop_sessions(is_transport_socket_failure(&first.message));
-        r.with_lifecycle(r.driver.test(&r.config)).await
+        self.test_with_auth_retry(conn_id, user_id, child.as_deref(), r, first)
+            .await
     }
 
     /// Probe an UNSAVED connection config — kind + params + optional plaintext
@@ -1981,15 +1907,25 @@ impl DbViewerService {
         user_id: &Id,
     ) -> Result<(Vec<SchemaNode>, Option<String>)> {
         let child = crate::access::child(None);
-        let r = self
+        let mut r = self
             .resolve(conn_id, user_id, child.as_deref(), "discover")
             .await?;
         let cache_key = format!("{conn_id}\0{}", r.config.cache_key());
         let (nodes, server_version) = match self.schema_roots.get(&cache_key) {
             Some(hit) => hit,
             None => {
-                let nodes = r.read(|| r.driver.schema_root(&r.config)).await?;
+                let nodes = self
+                    .read_with_auth_retry(
+                        conn_id,
+                        user_id,
+                        child.as_deref(),
+                        "discover",
+                        &mut r,
+                        |r| async move { r.driver.schema_root(&r.config).await },
+                    )
+                    .await?;
                 let server_version = r.driver.cached_server_version(&r.config);
+                let cache_key = format!("{conn_id}\0{}", r.config.cache_key());
                 self.schema_roots
                     .put(cache_key, (nodes.clone(), server_version.clone()));
                 (nodes, server_version)
@@ -2035,17 +1971,26 @@ impl DbViewerService {
         counts: bool,
     ) -> Result<Vec<SchemaNode>> {
         let child = crate::access::child(Some(path));
-        let r = self
+        let mut r = self
             .resolve(conn_id, user_id, child.as_deref(), "db_browse")
             .await?;
         let node = NodePath::parse(path);
+        let node_ref = &node;
         // An empty/whitespace filter is treated as "no filter".
         let filter = filter.map(str::trim).filter(|s| !s.is_empty());
-        let result = r
-            .read(|| {
-                r.driver
-                    .schema_children_with_counts(&r.config, &node, filter, counts)
-            })
+        let result = self
+            .read_with_auth_retry(
+                conn_id,
+                user_id,
+                child.as_deref(),
+                "db_browse",
+                &mut r,
+                |r| async move {
+                    r.driver
+                        .schema_children_with_counts(&r.config, node_ref, filter, counts)
+                        .await
+                },
+            )
             .await?;
         self.authorize(conn_id, user_id, Some(path), "db_browse")
             .await?;
@@ -2067,10 +2012,19 @@ impl DbViewerService {
             });
         }
         let child = crate::access::child(None);
-        let r = self
+        let mut r = self
             .resolve(conn_id, user_id, child.as_deref(), "discover")
             .await?;
-        let mut result = r.read(|| r.driver.search_objects(&r.config, req)).await?;
+        let mut result = self
+            .read_with_auth_retry(
+                conn_id,
+                user_id,
+                child.as_deref(),
+                "discover",
+                &mut r,
+                |r| async move { r.driver.search_objects(&r.config, req).await },
+            )
+            .await?;
         let snap = self.access_snapshot(conn_id).await?;
         let schemas: Vec<&str> = result.hits.iter().map(|h| h.schema.as_str()).collect();
         let allowed = self
@@ -2105,7 +2059,7 @@ impl DbViewerService {
         approx_row_count: bool,
     ) -> Result<ObjectDetail> {
         let child = crate::access::child(Some(path));
-        let r = self
+        let mut r = self
             .resolve(conn_id, user_id, child.as_deref(), "db_browse")
             .await?;
         let cache_key = format!(
@@ -2117,12 +2071,26 @@ impl DbViewerService {
             Some(hit) => hit,
             None => {
                 let node = NodePath::parse(path);
-                let detail = r
-                    .read(|| {
-                        r.driver
-                            .object_detail_with_opts(&r.config, &node, approx_row_count)
-                    })
+                let node_ref = &node;
+                let detail = self
+                    .read_with_auth_retry(
+                        conn_id,
+                        user_id,
+                        child.as_deref(),
+                        "db_browse",
+                        &mut r,
+                        |r| async move {
+                            r.driver
+                                .object_detail_with_opts(&r.config, node_ref, approx_row_count)
+                                .await
+                        },
+                    )
                     .await?;
+                let cache_key = format!(
+                    "{conn_id}\0{}\0{path}\0{}",
+                    r.config.cache_key(),
+                    u8::from(approx_row_count)
+                );
                 self.object_details.put(cache_key, detail.clone());
                 detail
             }
@@ -2600,7 +2568,7 @@ impl DbViewerService {
                 user_id,
                 child.as_deref(),
                 "db_query",
-                SecretRead::Fresh,
+                SecretRead::CompletionCached,
             )
             .await?;
         if snap.enforced()
@@ -2821,6 +2789,15 @@ impl DbViewerService {
             }
             result = self
                 .run_with_eligibility(&r, conn_id, user_id, req, token)
+                .await?;
+        }
+        if r.secret_from_cache
+            && result
+                .as_ref()
+                .is_err_and(|e| meta_cache::is_auth_failure(&e.to_string()))
+        {
+            result = self
+                .retry_query_on_auth_failure(&mut r, conn_id, user_id, req, is_read_only, token)
                 .await?;
         }
         otto_telemetry::context::measure_result(
@@ -3481,7 +3458,14 @@ impl DbViewerService {
         self.execution_access_snap(&snap, user_id, &req).await?;
         Self::guard_write_conn(&snap.conn, &req)?;
         let r = self
-            .resolve_snap(&snap, conn_id, user_id, None, "db_data", SecretRead::Fresh)
+            .resolve_snap(
+                &snap,
+                conn_id,
+                user_id,
+                None,
+                "db_data",
+                SecretRead::CompletionCached,
+            )
             .await?;
         self.verify_native_snap(&snap, conn_id, user_id, &r).await?;
         Ok(crate::drivers::clickhouse::uses_http(&r.config).then_some(r))

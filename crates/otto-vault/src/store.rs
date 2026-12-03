@@ -540,18 +540,37 @@ impl Store {
                 .await
                 .map_err(dberr("vault.index.clear"))?;
         }
-        let tags: Vec<String> = serde_json::from_str(&note.row.tags_json).unwrap_or_default();
-        for tag in tags {
-            sqlx::query("INSERT INTO vault_tags(vault_id,tag,path) VALUES(?,?,?)")
-                .bind(vault)
-                .bind(tag)
-                .bind(&note.row.path)
+        for chunk in note.tags.chunks(200) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO vault_tags(vault_id,tag,path) ",
+            );
+            qb.push_values(chunk, |mut b, tag| {
+                b.push_bind(vault).push_bind(tag).push_bind(&note.row.path);
+            });
+            qb.build()
                 .execute(&mut *tx)
                 .await
                 .map_err(dberr("vault.index.tags"))?;
         }
-        for (pos, link) in note.links.iter().enumerate() {
-            sqlx::query("INSERT INTO vault_links(vault_id,src_path,raw_target,dst_path,kind,anchor,alias,pos) VALUES(?,?,?,?,?,?,?,?)").bind(vault).bind(&note.row.path).bind(&link.raw_target).bind(&link.dst_path).bind(&link.kind).bind(&link.anchor).bind(&link.alias).bind(pos as i64).execute(&mut *tx).await.map_err(dberr("vault.index.links"))?;
+        for (chunk_idx, chunk) in note.links.chunks(100).enumerate() {
+            let base_pos = chunk_idx * 100;
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO vault_links(vault_id,src_path,raw_target,dst_path,kind,anchor,alias,pos) ",
+            );
+            qb.push_values(chunk.iter().enumerate(), |mut b, (offset, link)| {
+                b.push_bind(vault)
+                    .push_bind(&note.row.path)
+                    .push_bind(&link.raw_target)
+                    .push_bind(&link.dst_path)
+                    .push_bind(&link.kind)
+                    .push_bind(&link.anchor)
+                    .push_bind(&link.alias)
+                    .push_bind((base_pos + offset) as i64);
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("vault.index.links"))?;
         }
         for (rowid, dst) in incoming {
             sqlx::query("UPDATE vault_links SET dst_path=? WHERE rowid=? AND vault_id=?")
@@ -1525,6 +1544,26 @@ impl Store {
                 has_frontmatter: r.get::<i64, _>("has_frontmatter") != 0,
                 parse_error: r.get::<i64, _>("parse_error") != 0,
             })
+            .collect())
+    }
+
+    /// All non-reserved `(path, title, description)` rows ordered by path for
+    /// single-pass O(N+D) `index.md` generation (replaces N+1 `dir_notes`).
+    pub async fn all_concept_notes(
+        &self,
+        vault: i64,
+    ) -> Result<Vec<(String, String, Option<String>)>> {
+        let rows = sqlx::query(
+            "SELECT path, title, description FROM vault_notes \
+             WHERE vault_id = ? AND reserved = 0 ORDER BY path",
+        )
+        .bind(vault)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("vault.all_concept_notes"))?;
+        Ok(rows
+            .iter()
+            .map(|r| (r.get("path"), r.get("title"), r.get("description")))
             .collect())
     }
 

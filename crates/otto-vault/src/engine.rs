@@ -481,7 +481,7 @@ impl VaultEngine {
                 let sig = graph_sig(note);
                 added |= old.is_none();
                 graph_changed |= old.and_then(|r| r.graph_sig) != Some(sig);
-                let mut record = crate::index::IndexRecord::note(&note.row);
+                let mut record = crate::index::IndexRecord::from_prepared(note);
                 record.graph_sig = Some(sig);
                 records.push(record);
             }
@@ -534,7 +534,7 @@ impl VaultEngine {
         reconcile_added: bool,
     ) -> Result<bool> {
         state.check_active()?;
-        let (added, resolver, old_sig) = {
+        let (added, old_sig) = {
             let cached = state.cache.read().unwrap();
             let index = cached
                 .as_ref()
@@ -543,22 +543,22 @@ impl VaultEngine {
             let added = old.is_none();
             let old_sig = old.and_then(|r| r.graph_sig);
             if added && reconcile_added {
-                let mut resolver = index.resolver.clone();
-                resolver.insert(note.row.path.clone());
                 for link in &mut note.links {
-                    link.dst_path = resolver.resolve(&note.row.path, &link.raw_target);
+                    link.dst_path = index.resolver.resolve_with_overlay(
+                        &note.row.path,
+                        &note.row.path,
+                        &link.raw_target,
+                    );
                 }
-                (true, Some(resolver), old_sig)
             } else {
                 for link in &mut note.links {
                     link.dst_path = index.resolver.resolve(&note.row.path, &link.raw_target);
                 }
-                (added, None, old_sig)
             }
+            (added, old_sig)
         };
         let mut incoming = vec![];
         if added && reconcile_added {
-            let resolver = resolver.as_ref().unwrap();
             // F9: only a link whose raw target mentions the new file's stem can
             // re-resolve to it (case-folded superset filter in SQL); a stem with
             // characters a link might percent-encode falls back to every row.
@@ -574,11 +574,17 @@ impl VaultEngine {
             } else {
                 self.store.all_links_full(id).await?
             };
+            let cached = state.cache.read().unwrap();
+            let index = cached
+                .as_ref()
+                .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
             for (rowid, source, raw, dst) in rows {
                 if source == note.row.path {
                     continue;
                 }
-                let next = resolver.resolve(&source, &raw);
+                let next = index
+                    .resolver
+                    .resolve_with_overlay(&note.row.path, &source, &raw);
                 if next != dst {
                     incoming.push((rowid, next));
                 }
@@ -589,7 +595,7 @@ impl VaultEngine {
         }
         let sig = graph_sig(&note);
         let graph_changed = added || old_sig != Some(sig) || !incoming.is_empty();
-        let mut record = crate::index::IndexRecord::note(&note.row);
+        let mut record = crate::index::IndexRecord::from_prepared(&note);
         record.graph_sig = Some(sig);
         let mut repair = IndexRepair {
             state,
@@ -860,38 +866,54 @@ impl VaultEngine {
             }
         }
         let mut incomplete = !walk.complete;
-        // A sequential stream retains a bounded batch of prepared bodies
-        // (≤ SCAN_BATCH_NOTES / SCAN_BATCH_BYTES), never N tasks/bodies, and
-        // commits each batch in one transaction (F7). Added paths resolve all
-        // incoming links once after the entire scan.
+        // Bounded parallel preparation (up to 4 in flight) retains ≤
+        // SCAN_BATCH_NOTES / SCAN_BATCH_BYTES and commits each batch in one tx.
+        const PREP_CONCURRENCY: usize = 4;
         let mut batch: Vec<crate::prepare::PreparedNote> = Vec::new();
         let mut batch_bytes = 0usize;
-        for rel in changed_notes {
-            if state.changed_since(&rel, epoch) {
-                continue;
-            }
-            let prepared = match self.preparation.file(root.join(&rel), rel.clone()).await {
-                Ok(note) => note,
-                // Transient (changed mid-read, canceled): retry the scan.
-                Err(Error::Conflict(_)) => {
-                    incomplete = true;
+        let mut pending = changed_notes.into_iter();
+        let mut inflight: tokio::task::JoinSet<(String, Result<crate::prepare::PreparedNote>)> =
+            tokio::task::JoinSet::new();
+        let spawn_next = |pending: &mut std::vec::IntoIter<String>,
+                          inflight: &mut tokio::task::JoinSet<(
+            String,
+            Result<crate::prepare::PreparedNote>,
+        )>| {
+            while inflight.len() < PREP_CONCURRENCY {
+                let Some(rel) = pending.next() else { break };
+                if state.changed_since(&rel, epoch) {
                     continue;
                 }
-                // A persistent per-file problem (unreadable, not a regular
-                // file) must not fail every scan forever: the path is present
-                // in the walk, so skipping it cannot prune anything wrongly.
+                let prep = self.preparation.clone();
+                let full = root.join(&rel);
+                inflight.spawn(async move {
+                    let res = prep.file(full, rel.clone()).await;
+                    (rel, res)
+                });
+            }
+        };
+        spawn_next(&mut pending, &mut inflight);
+        while let Some(joined) = inflight.join_next().await {
+            spawn_next(&mut pending, &mut inflight);
+            let Ok((rel, res)) = joined else {
+                incomplete = true;
+                continue;
+            };
+            match res {
+                Ok(prepared) => {
+                    batch_bytes += prepared.body.len();
+                    batch.push(prepared);
+                    if batch.len() >= SCAN_BATCH_NOTES || batch_bytes >= SCAN_BATCH_BYTES {
+                        batch_bytes = 0;
+                        incomplete |= self
+                            .index_scan_batch(id, &state, epoch, std::mem::take(&mut batch))
+                            .await?;
+                    }
+                }
+                Err(Error::Conflict(_)) => incomplete = true,
                 Err(e) => {
                     tracing::warn!(vault = id, path = %rel, error = %e, "vault note skipped by scan");
-                    continue;
                 }
-            };
-            batch_bytes += prepared.body.len();
-            batch.push(prepared);
-            if batch.len() >= SCAN_BATCH_NOTES || batch_bytes >= SCAN_BATCH_BYTES {
-                batch_bytes = 0;
-                incomplete |= self
-                    .index_scan_batch(id, &state, epoch, std::mem::take(&mut batch))
-                    .await?;
             }
         }
         if !batch.is_empty() {
@@ -902,35 +924,31 @@ impl VaultEngine {
             .iter()
             .map(|e| (e.rel.as_str(), (e.size, e.mtime_ns)))
             .collect();
-        // Changed non-note files go out in batches of SCAN_BATCH_FILES: one
-        // publication-lock hold re-checks each path (`changed_since` + a stat
-        // against the walk's signature), then the verified rows commit in one
-        // transaction, instead of a lock, stat round trip and autocommit per
-        // file (a vault rooted at a repo can list 50k of them).
+        // Batch-stat changed non-note files in one `spawn_blocking` outside
+        // `publication.lock()`, then re-fence `changed_since` under the lock.
         for chunk in changed_files.chunks(SCAN_BATCH_FILES) {
+            let candidates: Vec<(String, i64, i64)> = chunk
+                .iter()
+                .filter(|rel| !state.changed_since(rel, epoch))
+                .filter_map(|rel| {
+                    file_sizes
+                        .get(rel.as_str())
+                        .map(|&(size, mtime)| (rel.clone(), size, mtime))
+                })
+                .collect();
+            if candidates.is_empty() {
+                continue;
+            }
+            let root_owned = root.to_path_buf();
+            let (mut verified, chunk_incomplete) = tokio::task::spawn_blocking(move || {
+                scan::verify_changed_files_batch(&root_owned, candidates)
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("stat files join: {e}")))?;
+            incomplete |= chunk_incomplete;
             let _publication = state.publication.lock().await;
             state.check_active()?;
-            let mut verified: Vec<(String, i64, i64)> = Vec::with_capacity(chunk.len());
-            for rel in chunk {
-                if state.changed_since(rel, epoch) {
-                    continue;
-                }
-                let Some(&(size, mtime)) = file_sizes.get(rel.as_str()) else {
-                    continue;
-                };
-                let current = match tokio::fs::symlink_metadata(root.join(rel)).await {
-                    Ok(meta) => meta,
-                    Err(_) => {
-                        incomplete = true;
-                        continue;
-                    }
-                };
-                if current.len() as i64 != size || crate::prepare::mtime(&current) != mtime {
-                    incomplete = true;
-                    continue;
-                }
-                verified.push((rel.clone(), size, mtime));
-            }
+            verified.retain(|(rel, ..)| !state.changed_since(rel, epoch));
             if verified.is_empty() {
                 continue;
             }
@@ -966,60 +984,35 @@ impl VaultEngine {
         }
         // Any enumeration/preparation error suppresses pruning for this scan.
         if !incomplete {
-            // The walk deliberately skips protected dirs and key-like files
-            // (S7-303) unless the root itself is protected: such a row still
-            // exists on disk, but is gone from the vault — prune it rather
-            // than read it as the indexed file reappearing.
-            let protected = otto_core::secret_paths::protected_set();
-            let filter_protected = !protected.in_protected_dir(root);
+            let filter_protected = !otto_core::secret_paths::protected_set().in_protected_dir(root);
             let removed: Vec<(String, bool)> = removed_notes
                 .into_iter()
                 .map(|p| (p, true))
                 .chain(removed_files.into_iter().map(|p| (p, false)))
                 .collect();
-            // Same batching as above: one lock hold verifies a batch, then one
-            // transaction deletes its notes and one statement its files.
+            // Batch-verify removals in one `spawn_blocking` outside
+            // `publication.lock()`, then re-fence `changed_since` under the lock.
             for chunk in removed.chunks(SCAN_BATCH_FILES) {
+                let candidates: Vec<(String, bool)> = chunk
+                    .iter()
+                    .filter(|(rel, _)| !state.changed_since(rel, epoch))
+                    .cloned()
+                    .collect();
+                if candidates.is_empty() {
+                    continue;
+                }
+                let root_owned = root.to_path_buf();
+                let (mut notes, mut files, chunk_incomplete) =
+                    tokio::task::spawn_blocking(move || {
+                        scan::verify_removed_batch(&root_owned, candidates, filter_protected)
+                    })
+                    .await
+                    .map_err(|e| Error::Internal(format!("stat removed join: {e}")))?;
+                incomplete |= chunk_incomplete;
                 let _publication = state.publication.lock().await;
                 state.check_active()?;
-                let (mut notes, mut files) = (Vec::new(), Vec::new());
-                for (rel, note) in chunk {
-                    if state.changed_since(rel, epoch) {
-                        continue;
-                    }
-                    let excluded = filter_protected && {
-                        let p = root.join(rel);
-                        otto_core::secret_paths::is_denied_file(&p)
-                            || protected.in_protected_dir(&p)
-                    };
-                    match tokio::fs::symlink_metadata(root.join(rel)).await {
-                        _ if excluded => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        // Something answers at this path: only a byte-exact
-                        // regular file is the indexed entry reappearing. A case
-                        // variant (APFS case-only rename) or a symlink is not.
-                        Ok(_) => {
-                            let (root_owned, rel_owned) = (root.to_path_buf(), rel.clone());
-                            let exact = tokio::task::spawn_blocking(move || {
-                                scan::exact_regular_file(&root_owned, &rel_owned)
-                            })
-                            .await;
-                            if !matches!(exact, Ok(Ok(false))) {
-                                incomplete = true;
-                                continue;
-                            }
-                        }
-                        Err(_) => {
-                            incomplete = true;
-                            continue;
-                        }
-                    }
-                    if *note {
-                        notes.push(rel.clone());
-                    } else {
-                        files.push(rel.clone());
-                    }
-                }
+                notes.retain(|rel| !state.changed_since(rel, epoch));
+                files.retain(|rel| !state.changed_since(rel, epoch));
                 if notes.is_empty() && files.is_empty() {
                     continue;
                 }
@@ -2402,65 +2395,77 @@ impl VaultEngine {
             .store
             .backlinks_hashed_page(id, &rel, offset, limit)
             .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for (src, title, kind, hash) in rows {
-            let key = (id, src.clone(), rel.clone());
-            let cached = self
-                .backlink_ctx
-                .lock()
-                .unwrap()
-                .get_mut(&key)
-                .filter(|(h, _, _)| !hash.is_empty() && *h == hash)
-                .map(|(_, c, touched)| {
-                    *touched = std::time::Instant::now();
-                    c.clone()
-                });
-            let context = match cached {
-                Some(c) => c,
-                None => {
-                    // Context: first line mentioning the target (wikilink or
-                    // md link). A source that resolves outside the vault
-                    // contributes no context.
-                    let abs = Self::abs_confined(&v.root_path, &src).ok();
-                    let c = match abs {
-                        Some(abs) => match tokio::fs::File::open(abs).await {
-                            Ok(file) => {
-                                let mut bytes = Vec::new();
-                                match file.take(MAX_FTS_BYTES).read_to_end(&mut bytes).await {
-                                    Ok(_) => String::from_utf8(bytes).ok(),
-                                    Err(_) => None,
-                                }
-                            }
-                            Err(_) => None,
-                        },
-                        None => None,
-                    }
-                    .and_then(|c| backlink_context(&c, &stem_noext, &rel_lower))
-                    .unwrap_or_default();
-                    let mut cache = self.backlink_ctx.lock().unwrap();
-                    if cache.len() >= 20_000 {
-                        // Evict a small oldest batch rather than invalidating
-                        // every warm context when the bound is reached.
-                        let mut oldest: Vec<_> = cache
-                            .iter()
-                            .map(|(key, (_, _, touched))| (key.clone(), *touched))
-                            .collect();
-                        oldest.sort_unstable_by_key(|(_, touched)| *touched);
-                        for (key, _) in oldest.into_iter().take(1_000) {
-                            cache.remove(&key);
-                        }
-                    }
-                    cache.insert(key, (hash, c.clone(), std::time::Instant::now()));
-                    c
+        let mut contexts: Vec<Option<String>> = vec![None; rows.len()];
+        let mut misses: Vec<(usize, String, String)> = Vec::new();
+        {
+            let now = std::time::Instant::now();
+            let mut cache = self.backlink_ctx.lock().unwrap();
+            for (idx, (src, _, _, hash)) in rows.iter().enumerate() {
+                let key = (id, src.clone(), rel.clone());
+                if let Some((_, c, touched)) = cache
+                    .get_mut(&key)
+                    .filter(|(h, _, _)| !hash.is_empty() && h == hash)
+                {
+                    *touched = now;
+                    contexts[idx] = Some(c.clone());
+                } else {
+                    misses.push((idx, src.clone(), hash.clone()));
                 }
-            };
-            out.push(Backlink {
+            }
+        }
+        if !misses.is_empty() {
+            let root_path = v.root_path.clone();
+            let stem_owned = stem_noext;
+            let rel_owned = rel_lower;
+            let computed = tokio::task::spawn_blocking(move || {
+                let mut line_buf = String::new();
+                misses
+                    .into_iter()
+                    .map(|(idx, src, hash)| {
+                        let ctx = Self::abs_confined(&root_path, &src)
+                            .ok()
+                            .and_then(|abs| {
+                                scan::backlink_context_from_file(
+                                    &abs,
+                                    &stem_owned,
+                                    &rel_owned,
+                                    &mut line_buf,
+                                )
+                            })
+                            .unwrap_or_default();
+                        (idx, src, hash, ctx)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("backlink context join: {e}")))?;
+            let now = std::time::Instant::now();
+            let mut cache = self.backlink_ctx.lock().unwrap();
+            if cache.len() + computed.len() >= 20_000 {
+                let mut oldest: Vec<_> = cache
+                    .iter()
+                    .map(|(key, (_, _, touched))| (key.clone(), *touched))
+                    .collect();
+                oldest.sort_unstable_by_key(|(_, touched)| *touched);
+                for (key, _) in oldest.into_iter().take(1_000) {
+                    cache.remove(&key);
+                }
+            }
+            for (idx, src, hash, c) in computed {
+                cache.insert((id, src, rel.clone()), (hash, c.clone(), now));
+                contexts[idx] = Some(c);
+            }
+        }
+        let out = rows
+            .into_iter()
+            .zip(contexts)
+            .map(|((src, title, kind, _), ctx)| Backlink {
                 path: src,
                 title,
-                context,
+                context: ctx.unwrap_or_default(),
                 kind,
-            });
-        }
+            })
+            .collect();
         Ok(BacklinkPage {
             backlinks: out,
             total,
@@ -3941,22 +3946,3 @@ mod durability_tests;
 #[cfg(test)]
 #[path = "rename_tests.rs"]
 mod rename_tests;
-
-/// The first line of `content` mentioning the backlink target (its lowercased
-/// stem or path), trimmed and capped at 240 chars.
-fn backlink_context(content: &str, stem_noext: &str, rel_lower: &str) -> Option<String> {
-    content
-        .lines()
-        .find(|l| {
-            let ll = l.to_lowercase();
-            ll.contains(stem_noext) || ll.contains(rel_lower)
-        })
-        .map(|l| {
-            let t = l.trim();
-            if t.chars().count() > 240 {
-                t.chars().take(240).collect::<String>()
-            } else {
-                t.to_string()
-            }
-        })
-}

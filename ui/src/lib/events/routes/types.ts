@@ -7,5 +7,6 @@ import type { OttoEvent } from '../../api/types';
 
 export type EventType = OttoEvent['type'];
 export type EventOf<K extends EventType> = Extract<OttoEvent, { type: K }>;
-/** One handler per event type, typed to that type's payload. */
-export type EventRoutes = { [K in EventType]?: (ev: EventOf<K>) => void };
+/** One handler per event type, typed to that type's payload. `rawBytes` carries
+ *  the raw WebSocket text frame length when dispatched from `/ws/events`. */
+export type EventRoutes = { [K in EventType]?: (ev: EventOf<K>, rawBytes?: number) => void };

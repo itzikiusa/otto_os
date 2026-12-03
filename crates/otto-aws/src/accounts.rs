@@ -1130,9 +1130,20 @@ impl AwsService {
 
     /// `sts get-caller-identity`; caches the identity on success.
     async fn probe_identity(&self, account: &AwsAccountRow) -> Result<AwsIdentity> {
-        let v = self
-            .run_json(account, None, &["sts", "get-caller-identity"])
-            .await?;
+        let native = match self.native_target(account, None).await? {
+            Some(t) => crate::native::fallback(crate::native::sts_get_caller_identity(&t).await)?,
+            None => None,
+        };
+        let v = match native {
+            Some(v) => {
+                self.touch(account).await;
+                v
+            }
+            None => {
+                self.run_json(account, None, &["sts", "get-caller-identity"])
+                    .await?
+            }
+        };
         let ident = parse_identity(&v).ok_or_else(|| {
             Error::Upstream("sts get-caller-identity returned no Account/Arn".into())
         })?;
@@ -1192,49 +1203,115 @@ impl AwsService {
                 }
             }
         }
-        let bin = self.bin()?;
         let env = self.env_for(&account, None).await?;
-        let probe = |args: &'static [&'static str]| {
-            let bin = bin.clone();
+        let native_target = crate::native::target_from_env(&self.native, &env);
+        if native_target.is_none() {
+            // Preserve the "not installed" error when native calls aren't available.
+            let _ = self.bin()?;
+        }
+        type NativeProbeFut =
+            std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send>>;
+        let cli_probe = |args: &'static [&'static str]| {
             let env = env.clone();
             async move {
+                let bin = self.bin()?;
                 let argv = with_json_output(args);
                 // 7 probes per account must not crowd out user clicks (N1).
                 cli::background(cli::run_raw(&bin, &argv, &env, PROBE_TIMEOUT, None)).await
             }
         };
+        let classify_native =
+            |res: Result<serde_json::Value>| -> Option<(PermState, bool, Option<serde_json::Value>)> {
+                match res {
+                    Ok(v) => Some((PermState::Allowed, false, Some(v))),
+                    Err(Error::Forbidden(_)) => Some((PermState::Denied, false, None)),
+                    Err(Error::Invalid(m)) if m.starts_with("login required:") => {
+                        Some((PermState::Unknown, true, None))
+                    }
+                    Err(Error::Upstream(m)) if m.starts_with("native transport:") => None,
+                    Err(_) => Some((PermState::Unknown, false, None)),
+                }
+            };
+        let probe_or_cli = |native_fut: Option<NativeProbeFut>,
+                            cli_args: &'static [&'static str]| {
+            let cli_fut = cli_probe(cli_args);
+            async move {
+                if let Some(fut) = native_fut {
+                    if let Some(outcome) = classify_native(fut.await) {
+                        return outcome;
+                    }
+                }
+                let out = cli_fut.await;
+                let (state, lr) = classify_probe(&out);
+                let val = match out {
+                    Ok(o) if o.ok() => cli::parse_stdout(&o.stdout).ok(),
+                    _ => None,
+                };
+                (state, lr, val)
+            }
+        };
         let (sts, s3, sqs, ec2, athena, eks, rds) = tokio::join!(
-            probe(&["sts", "get-caller-identity"]),
-            probe(&["s3api", "list-buckets", "--max-items", "1"]),
-            probe(&["sqs", "list-queues", "--max-results", "1"]),
-            probe(&["ec2", "describe-instances", "--max-results", "5"]),
-            probe(&["athena", "list-work-groups", "--max-results", "1"]),
-            probe(&["eks", "list-clusters", "--max-results", "1"]),
+            probe_or_cli(
+                native_target.clone().map(|t| Box::pin(async move {
+                    crate::native::sts_get_caller_identity(&t).await
+                }) as NativeProbeFut),
+                &["sts", "get-caller-identity"],
+            ),
+            probe_or_cli(
+                native_target.clone().map(|t| Box::pin(async move {
+                    crate::native::s3_list_buckets(&t, Some(1)).await
+                }) as NativeProbeFut),
+                &["s3api", "list-buckets", "--max-items", "1"],
+            ),
+            probe_or_cli(
+                native_target.clone().map(|t| Box::pin(async move {
+                    crate::native::sqs_list_queues(&t, None, Some(1)).await
+                }) as NativeProbeFut),
+                &["sqs", "list-queues", "--max-results", "1"],
+            ),
+            probe_or_cli(
+                native_target.clone().map(|t| Box::pin(
+                    async move { crate::native::ec2_probe(&t).await }
+                ) as NativeProbeFut),
+                &["ec2", "describe-instances", "--max-results", "5"],
+            ),
+            probe_or_cli(
+                native_target.clone().map(|t| Box::pin(async move {
+                    crate::native::json_call(
+                        &t,
+                        "athena",
+                        "AmazonAthena",
+                        "ListWorkGroups",
+                        &serde_json::json!({ "MaxResults": 1 }),
+                    )
+                    .await
+                }) as NativeProbeFut),
+                &["athena", "list-work-groups", "--max-results", "1"],
+            ),
+            probe_or_cli(
+                native_target.clone().map(|t| Box::pin(async move {
+                    crate::native::eks_list_clusters(&t, Some(1)).await
+                }) as NativeProbeFut),
+                &["eks", "list-clusters", "--max-results", "1"],
+            ),
             // `--max-records` floors at 20 for describe-db-instances.
-            probe(&["rds", "describe-db-instances", "--max-records", "20"]),
+            probe_or_cli(
+                native_target.map(|t| Box::pin(async move {
+                    crate::native::rds_describe_db_instances(&t, None, Some(20)).await
+                }) as NativeProbeFut),
+                &["rds", "describe-db-instances", "--max-records", "20"],
+            ),
         );
-        let mut login_required = false;
-        let mut cls = |r: &Result<CliOutput>| {
-            let (state, lr) = classify_probe(r);
-            login_required |= lr;
-            state
-        };
+        let login_required = sts.1 || s3.1 || sqs.1 || ec2.1 || athena.1 || eks.1 || rds.1;
         let services = AwsServicePerms {
-            s3: cls(&s3),
-            sqs: cls(&sqs),
-            ec2: cls(&ec2),
-            athena: cls(&athena),
-            eks: cls(&eks),
-            rds: cls(&rds),
+            s3: s3.0,
+            sqs: sqs.0,
+            ec2: ec2.0,
+            athena: athena.0,
+            eks: eks.0,
+            rds: rds.0,
         };
-        let (_, sts_lr) = classify_probe(&sts);
-        login_required |= sts_lr;
-        let identity = match &sts {
-            Ok(o) if o.ok() => cli::parse_stdout(&o.stdout)
-                .ok()
-                .and_then(|v| parse_identity(&v)),
-            _ => None,
-        };
+        let identity = sts.2.as_ref().and_then(parse_identity);
         if let Some(i) = &identity {
             let _ = self.repo.set_identity(id, &serde_json::to_value(i)?).await;
         }

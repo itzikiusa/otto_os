@@ -811,9 +811,10 @@ async fn status_online_and_offline_and_background_header() {
     assert_eq!(parsed.containers_running, 2);
     assert_eq!(parsed.vm.as_ref().unwrap().state, "running");
 
-    // Verify every status read sent both X-Otto-Background and X-Kiri-Background.
+    // Verify every status read sent both X-Otto-Background and X-Kiri-Background
+    // (status() queries /info + /version in parallel without a redundant /_ping).
     let recorded = mock.recorded();
-    assert!(recorded.len() >= 3);
+    assert!(recorded.len() >= 2);
     assert!(recorded.iter().all(|r| {
         r.background_header.as_deref() == Some("1")
             && r.kiri_background_header.as_deref() == Some("1")

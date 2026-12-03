@@ -10,13 +10,11 @@
 //! renames the directory aside — instant, same parent so same volume — drops
 //! the worktree's admin dir, and deletes the renamed tree in the background.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use otto_core::api::{StashDetail, StashFile, StashInfo, WorktreeInfo};
 use otto_core::{Error, Result};
-
-use futures_util::StreamExt;
 
 use crate::local::{worktree_round_trips, GitCmd, LocalGit, SpawnClass, STATUS_IGNORE_SUBMODULES};
 
@@ -164,10 +162,11 @@ pub fn sibling_worktree_path(repo: &Path, branch: &str) -> PathBuf {
 
 impl LocalGit {
     async fn common_dir(&self) -> Option<PathBuf> {
-        self.run_read(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        let root = self.path().to_path_buf();
+        crate::local::off_runtime(usize::MAX, move || crate::plumbing::common_dir_fs(&root))
             .await
             .ok()
-            .map(|s| PathBuf::from(s.trim()))
+            .flatten()
     }
 
     /// Create a NEW branch `branch` from `base` (default `HEAD`) checked out in a
@@ -264,41 +263,33 @@ impl LocalGit {
         (!branch.is_empty()).then(|| branch.to_string())
     }
 
-    /// The two independent ref reads [`Self::enrich_worktrees`] needs, in
-    /// one round: local branch tracking and remote branches (including
-    /// `origin/HEAD` symref so default branch needs no extra `git` spawns).
+    /// Local branch tracking and remote branches (including `origin/HEAD`
+    /// symref so default branch needs no extra `git` spawns), in ONE
+    /// `git for-each-ref` call.
     async fn worktree_refs(&self) -> WorktreeRefs {
-        let (heads, remotes) = tokio::join!(
-            self.run_read(&[
+        let out = self
+            .run_read(&[
                 "for-each-ref",
-                "--format=%(refname)%00%(upstream:short)%00%(upstream:track,nobracket)",
+                "--format=%(refname)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(symref)",
                 "refs/heads",
-            ]),
-            self.run_read(&[
-                "for-each-ref",
-                "--format=%(refname)%00%(symref)",
                 "refs/remotes",
-            ]),
-        );
+            ])
+            .await
+            .unwrap_or_default();
         let mut tracking: HashMap<String, (String, String)> = HashMap::new();
-        for line in heads.unwrap_or_default().lines() {
-            let mut it = line.split('\0');
-            let (Some(r), Some(up), Some(track)) = (it.next(), it.next(), it.next()) else {
-                continue;
-            };
-            if let Some(name) = r.strip_prefix("refs/heads/") {
-                tracking.insert(name.to_string(), (up.to_string(), track.to_string()));
-            }
-        }
         let mut origin_head: Option<String> = None;
         let mut remote_refs: Vec<String> = Vec::new();
-        for line in remotes.unwrap_or_default().lines() {
+        for line in out.lines() {
             let mut it = line.split('\0');
             let Some(full) = it.next() else {
                 continue;
             };
+            let up = it.next().unwrap_or("");
+            let track = it.next().unwrap_or("");
             let symref = it.next().unwrap_or("");
-            if full == "refs/remotes/origin/HEAD" {
+            if let Some(name) = full.strip_prefix("refs/heads/") {
+                tracking.insert(name.to_string(), (up.to_string(), track.to_string()));
+            } else if full == "refs/remotes/origin/HEAD" {
                 if let Some(b) = symref
                     .trim()
                     .strip_prefix("refs/remotes/origin/")
@@ -306,9 +297,7 @@ impl LocalGit {
                 {
                     origin_head = Some(b.to_string());
                 }
-                continue;
-            }
-            if let Some(short) = full.strip_prefix("refs/remotes/") {
+            } else if let Some(short) = full.strip_prefix("refs/remotes/") {
                 if !short.ends_with("/HEAD") {
                     remote_refs.push(short.to_string());
                 }
@@ -364,63 +353,30 @@ impl LocalGit {
                     || remote_refs.iter().any(|r| r.ends_with(&suffix));
             }
         }
-        // Two counts per tree, a few trees at a time instead of one spawn
-        // after another (2 x N serial spawns were most of this route's time).
-        let base_ref = base_ref.as_deref();
-        let counts: Vec<_> = futures_util::stream::iter(
-            rows.iter()
-                .map(|w| self.worktree_counts(w, base_ref, base_name.as_deref()))
-                .collect::<Vec<_>>(),
-        )
-        .buffered(4)
-        .collect()
-        .await;
+        // Compute all worktrees' `(unmerged, unpushed)` counts in ONE `git2`
+        // `off_runtime` open instead of 2 × N `git rev-list` spawns.
+        let queries: Vec<crate::plumbing::WorktreeCountQuery> = rows
+            .iter()
+            .map(|w| crate::plumbing::WorktreeCountQuery {
+                head: if w.prunable {
+                    String::new()
+                } else {
+                    w.head.clone()
+                },
+                is_base: w.branch.is_some() && w.branch.as_deref() == base_name.as_deref(),
+                detached: w.branch.is_none(),
+                skip_unpushed: w.upstream.is_some() && !w.upstream_gone && w.ahead == 0,
+            })
+            .collect();
+        let counts =
+            crate::plumbing::worktree_counts_batch(self.path().to_path_buf(), queries, base_ref)
+                .await;
         for (w, c) in rows.iter_mut().zip(counts) {
             if let Some((unmerged, unpushed)) = c {
                 (w.unmerged, w.unpushed) = (unmerged, unpushed);
             }
             w.risks = removal_risks(w);
         }
-    }
-
-    /// `(unmerged, unpushed)` of one tree; `None` for a pruned/unborn one.
-    async fn worktree_counts(
-        &self,
-        w: &WorktreeInfo,
-        base_ref: Option<&str>,
-        base_name: Option<&str>,
-    ) -> Option<(Option<u32>, Option<u32>)> {
-        if w.prunable || w.head.is_empty() {
-            return None;
-        }
-        let is_base = w.branch.is_some() && w.branch.as_deref() == base_name;
-        let unmerged = async {
-            match base_ref.filter(|_| !is_base) {
-                Some(base) => {
-                    let range = format!("{base}..{}", w.head);
-                    self.count(&["rev-list", "--count", &range]).await
-                }
-                None => is_base.then_some(0),
-            }
-        };
-        let unpushed = async {
-            if w.upstream.is_some() && !w.upstream_gone && w.ahead == 0 {
-                return Some(0);
-            }
-            // Commits on this HEAD nothing else holds: not on a remote, not
-            // in the base; a detached HEAD must also be off every branch.
-            let mut args = vec!["rev-list", "--count", w.head.as_str(), "--not", "--remotes"];
-            args.extend(base_ref);
-            if w.branch.is_none() {
-                args.push("--branches");
-            }
-            self.count(&args).await
-        };
-        Some(tokio::join!(unmerged, unpushed))
-    }
-
-    async fn count(&self, args: &[&str]) -> Option<u32> {
-        self.run_read(args).await.ok()?.trim().parse().ok()
     }
 
     /// One worktree, freshly inspected for a removal decision: a status run
@@ -563,52 +519,11 @@ impl LocalGit {
         Ok(())
     }
 
-    /// `git stash list` with each entry's file count (tracked + untracked).
+    /// `git stash list` with each entry's file count (tracked + untracked),
+    /// computed in ONE `git2` open (eliminates up to 50 serial `ls-tree` spawns).
     pub async fn stash_list_counted(&self) -> Result<Vec<StashInfo>> {
-        let mut list = self.stash_list().await?;
-        if list.is_empty() {
-            return Ok(list);
-        }
-        let out = self
-            .run_read(&[
-                "stash",
-                "list",
-                "--first-parent",
-                "--no-renames",
-                "--name-only",
-                "--format=%x1e%H",
-            ])
-            .await
-            .unwrap_or_default();
-        let mut tracked: HashMap<String, HashSet<String>> = HashMap::new();
-        for chunk in out.split('\u{1e}').filter(|c| !c.trim().is_empty()) {
-            let mut lines = chunk.lines();
-            let Some(sha) = lines.next().map(str::trim) else {
-                continue;
-            };
-            let files = lines
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(str::to_string)
-                .collect();
-            tracked.insert(sha.to_string(), files);
-        }
-        for s in list.iter_mut().take(STASH_COUNT_CAP) {
-            let Some(mut files) = tracked.remove(&s.sha) else {
-                continue;
-            };
-            if s.parents.len() >= 3 {
-                let untracked = format!("{}^3", s.sha);
-                if let Ok(out) = self
-                    .run_read(&["ls-tree", "-r", "--name-only", &untracked])
-                    .await
-                {
-                    files.extend(out.lines().map(str::to_string));
-                }
-            }
-            s.files = Some(files.len() as u32);
-        }
-        Ok(list)
+        crate::stash_identity::recover_pending(self, self.path()).await?;
+        crate::plumbing::stash_list_counted(self.path().to_path_buf(), STASH_COUNT_CAP).await
     }
 
     /// The files and patch of stash `sha` (`git stash show -p
@@ -639,9 +554,51 @@ impl LocalGit {
             a.push(sha);
             a
         };
+        let has_untracked_parent = entry.parents.len() >= 3;
+        let untracked = format!("{sha}^3");
+        let show_args = |extra: &'static str| {
+            [
+                "-c",
+                "core.quotePath=false",
+                "show",
+                "--format=",
+                extra,
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                untracked.as_str(),
+            ]
+        };
+        let d_ns = diff("--name-status");
+        let d_num = diff("--numstat");
+        let d_patch = diff("");
+        let cmd_patch = GitCmd::read(&d_patch).truncate_stdout(STASH_PATCH_CAP);
+        let (ns, num, tracked_res, u_num, u_patch) = tokio::join!(
+            self.run_read(&d_ns),
+            self.run_read(&d_num),
+            self.exec_truncated(&cmd_patch, None),
+            async {
+                if has_untracked_parent {
+                    let args = show_args("--numstat");
+                    self.run_read(&args).await.ok()
+                } else {
+                    None
+                }
+            },
+            async {
+                if has_untracked_parent {
+                    let args = show_args("--patch");
+                    let cmd = GitCmd::read(&args).truncate_stdout(STASH_PATCH_CAP);
+                    self.exec_truncated(&cmd, None).await.ok()
+                } else {
+                    None
+                }
+            },
+        );
+        let ns = ns?;
+        let num = num?;
+        let (tracked_bytes, tracked_cut) = tracked_res?;
         let mut files: Vec<StashFile> = Vec::new();
-        let ns = self.run_read(&diff("--name-status")).await?;
-        let num = self.run_read(&diff("--numstat")).await?;
         let counts: HashMap<String, LineCounts> = parse_numstat(&num).into_iter().collect();
         for line in ns.lines() {
             let Some((code, path)) = line.split_once('\t') else {
@@ -655,35 +612,10 @@ impl LocalGit {
                 deletions,
             });
         }
-        let (tracked_bytes, tracked_cut) = self
-            .exec_truncated(
-                &GitCmd::read(&diff("")).truncate_stdout(STASH_PATCH_CAP),
-                None,
-            )
-            .await?;
         let mut patch = String::from_utf8_lossy(&tracked_bytes).into_owned();
         let mut truncated = tracked_cut;
-        if entry.parents.len() >= 3 {
-            let untracked = format!("{sha}^3");
-            let show_args = |extra: &'static str| {
-                [
-                    "-c",
-                    "core.quotePath=false",
-                    "show",
-                    "--format=",
-                    extra,
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-color",
-                    untracked.as_str(),
-                ]
-            };
-            let counts = parse_numstat(
-                &self
-                    .run_read(&show_args("--numstat"))
-                    .await
-                    .unwrap_or_default(),
-            );
+        if has_untracked_parent {
+            let counts = parse_numstat(&u_num.unwrap_or_default());
             let has_untracked = !counts.is_empty();
             for (path, (additions, deletions)) in counts {
                 files.push(StashFile {
@@ -697,18 +629,17 @@ impl LocalGit {
                 let sep = usize::from(!patch.is_empty() && !patch.ends_with('\n'));
                 let rem = STASH_PATCH_CAP.saturating_sub(patch.len() + sep);
                 if rem > 0 {
-                    if let Ok((p_bytes, p_cut)) = self
-                        .exec_truncated(
-                            &GitCmd::read(&show_args("--patch")).truncate_stdout(rem),
-                            None,
-                        )
-                        .await
-                    {
+                    if let Some((p_bytes, p_cut)) = u_patch {
                         if !p_bytes.is_empty() && sep == 1 {
                             patch.push('\n');
                         }
-                        patch.push_str(&String::from_utf8_lossy(&p_bytes));
-                        truncated |= p_cut;
+                        if p_bytes.len() > rem {
+                            patch.push_str(&String::from_utf8_lossy(&p_bytes[..rem]));
+                            truncated = true;
+                        } else {
+                            patch.push_str(&String::from_utf8_lossy(&p_bytes));
+                            truncated |= p_cut;
+                        }
                     }
                 } else if has_untracked {
                     truncated = true;

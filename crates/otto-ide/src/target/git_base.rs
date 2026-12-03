@@ -22,7 +22,7 @@ use crate::types::IdeGitBaseResp;
 
 use super::fs_ops::enforce_non_root_path;
 use super::path_resolve::{remote_parent, resolve_remote_in_roots_or_sdk};
-use super::sdk_paths::{is_virtual_archive_uri, resolve_local_readable};
+use super::sdk_paths::{is_virtual_archive_uri, resolve_local_readable_lazy};
 use super::ssh_exec::write_ssh_env_preamble;
 use super::{
     resolve_local_prospective_in_roots, ResolvedTarget, TargetManager, MAX_FILE_READ_BYTES,
@@ -424,47 +424,46 @@ async fn is_local_staged_in_index(toplevel: &Path, rel_path: &str) -> bool {
     !buf.iter().all(u8::is_ascii_whitespace)
 }
 
-pub(crate) fn parse_porcelain_rename_orig(buf: &[u8], rel_path: &str) -> Option<String> {
+pub(crate) fn parse_diff_rename_orig(buf: &[u8], rel_path: &str) -> Option<String> {
     let records: Vec<&[u8]> = buf.split(|&b| b == 0).collect();
     let mut idx = 0;
     while idx < records.len() {
         let rec = records[idx];
-        if rec.len() < 4 {
+        if rec.is_empty() {
             idx += 1;
             continue;
         }
-        let x = rec[0];
-        let sep = rec[2];
-        if sep != b' ' {
-            idx += 1;
-            continue;
-        }
-        let path_bytes = &rec[3..];
-        if x == b'R' || x == b'C' {
+        let status = rec[0];
+        if status == b'R' || status == b'C' {
             let orig_bytes = records.get(idx + 1).copied()?;
-            if path_bytes == rel_path.as_bytes() {
+            let dest_bytes = records.get(idx + 2).copied()?;
+            if dest_bytes == rel_path.as_bytes() {
                 let orig_str = std::str::from_utf8(orig_bytes).ok()?;
                 return normalize_git_rel_path(Path::new(orig_str));
             }
-            idx += 2;
+            idx += 3;
         } else {
-            idx += 1;
+            idx += 2;
         }
     }
     None
 }
 
 async fn detect_porcelain_rename_orig(toplevel: &Path, rel_path: &str) -> Option<String> {
+    // Compare HEAD tree vs `.git/index` only (zero worktree stat calls or submodule
+    // filter runs — avoids full-repo `git status` on large repositories).
     let mut cmd = hardened_git_ro();
     cmd.arg("-C")
         .arg(toplevel)
         .args([
-            "status",
-            "--porcelain=v1",
+            "diff",
+            "--cached",
+            "--name-status",
             "-z",
             "-M",
-            "--untracked-files=no",
+            "--diff-filter=RC",
             "--ignore-submodules=dirty",
+            "HEAD",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -492,7 +491,7 @@ async fn detect_porcelain_rename_orig(toplevel: &Path, rel_path: &str) -> Option
     ok?;
     guard.0 = None;
 
-    parse_porcelain_rename_orig(&buf, rel_path)
+    parse_diff_rename_orig(&buf, rel_path)
 }
 
 fn orig_path_allowed_for_non_root(
@@ -709,12 +708,14 @@ async fn detect_ssh_staged_rename_orig(
     let st_args = vec![
         "-C".to_string(),
         toplevel.to_string(),
-        "status".to_string(),
-        "--porcelain=v1".to_string(),
+        "diff".to_string(),
+        "--cached".to_string(),
+        "--name-status".to_string(),
         "-z".to_string(),
         "-M".to_string(),
-        "--untracked-files=no".to_string(),
+        "--diff-filter=RC".to_string(),
         "--ignore-submodules=dirty".to_string(),
+        "HEAD".to_string(),
     ];
     let (mut cmd, preamble) = mgr
         .build_piped_command_with_preamble(target, "git", &st_args, None, &env)
@@ -740,7 +741,7 @@ async fn detect_ssh_staged_rename_orig(
     .flatten();
     ok?;
     guard.0 = None;
-    parse_porcelain_rename_orig(&buf, rel_path)
+    parse_diff_rename_orig(&buf, rel_path)
 }
 
 pub(super) async fn read_git_base_for_target(
@@ -817,7 +818,7 @@ pub(super) async fn read_git_base_for_target(
             let is_root = *is_root_user;
             let p_c = path.to_string();
             let local_read = tokio::task::spawn_blocking(move || {
-                resolve_local_readable(&r_c, &ar_c, &ro_c, is_root, &p_c)
+                resolve_local_readable_lazy(&r_c, &ar_c, &ro_c, is_root, &p_c)
             })
             .await
             .map_err(|e| Error::Internal(format!("join resolve_local_readable: {e}")))?;
@@ -873,7 +874,7 @@ pub(super) async fn read_git_base_for_target(
                         true
                     } else {
                         tokio::task::spawn_blocking(move || {
-                            orig_path_allowed_for_non_root(&orig_abs, &r_c, &ar_c, &ro_c)
+                            orig_path_allowed_for_non_root(&orig_abs, &r_c, &ar_c, ro_c.as_slice())
                         })
                         .await
                         .unwrap_or(false)

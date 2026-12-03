@@ -135,7 +135,7 @@ export interface IdeBufferHost {
   openFile(rawPath: string, opts?: IdeOpenFileOpts): Promise<void>;
   closeSplit(): void; saveFile(path?: string, forceOverwrite?: boolean, opts?: { silent?: boolean }): Promise<boolean>;
   updateBuffer(path: string, content: string): void; sendCollabEdit(path: string, content: string, save?: boolean): Promise<boolean>;
-  loadGutter(path: string, content?: string): Promise<void>; loadSymbols(path: string, content?: string): Promise<void>;
+  loadGutter(path: string, content?: string, immediate?: boolean): Promise<void>; loadSymbols(path: string, content?: string, immediate?: boolean): Promise<void>;
 }
 
 export class IdeBufferPerfController {
@@ -378,12 +378,13 @@ export class IdeBufferPerfController {
   private runDebouncedJob<T>(
     host: IdeBufferHost, map: Map<string, PendingJob>, path: string,
     trackSymbols: boolean, exec: (sig: AbortSignal) => Promise<T>, apply: (res: T) => void,
+    delayMs = BG_ANALYZE_DEBOUNCE_MS,
   ): Promise<void> {
     if (!host.target.root || host.collabIsGuest) return Promise.resolve();
     const seq = this.cancelJob(map, path) + 1;
     return new Promise<void>((resolve) => {
       const job: PendingJob = { timer: null, ctl: null, seq, resolve };
-      job.timer = setTimeout(async () => {
+      const run = async (): Promise<void> => {
         job.timer = null;
         if (map.get(path)?.seq !== seq || !host.target.root || host.collabIsGuest) { resolve(); return; }
         const ctl = (job.ctl = new AbortController());
@@ -396,18 +397,20 @@ export class IdeBufferPerfController {
           if (map.get(path)?.seq === seq) map.delete(path);
           resolve();
         }
-      }, BG_ANALYZE_DEBOUNCE_MS);
+      };
       map.set(path, job);
+      if (delayMs <= 0) void run(); else job.timer = setTimeout(() => void run(), delayMs);
     });
   }
-  scheduleGutter(host: IdeBufferHost, path: string, content?: string): Promise<void> {
+  scheduleGutter(host: IdeBufferHost, path: string, content?: string, immediate = false): Promise<void> {
     return this.runDebouncedJob(host, this.gutterJobs, path, false,
       (sig) => MAKEFILE_PATH.test(path)
         ? import('../../../lib/components/makefileModel').then((m) => ({ items: m.makefileRunItems(content ?? this.getBuffer(host, path), path) }))
         : api.bg.post<{ items: IdeGutterItem[] }>('/ide/gutter', { target: host.targetPayload, path, content: content ?? this.getBuffer(host, path) }, sig),
-      (resp) => { host.gutterByPath = { ...host.gutterByPath, [path]: resp.items ?? [] }; });
+      (resp) => { host.gutterByPath = { ...host.gutterByPath, [path]: resp.items ?? [] }; },
+      immediate ? 0 : BG_ANALYZE_DEBOUNCE_MS);
   }
-  scheduleSymbols(host: IdeBufferHost, path: string, content?: string): Promise<void> {
+  scheduleSymbols(host: IdeBufferHost, path: string, content?: string, immediate = false): Promise<void> {
     return this.runDebouncedJob(host, this.symbolJobs, path, true,
       // A Makefile's targets and variables, a config file's keys: read here, from the buffer.
       (sig): Promise<{ symbols: IdeSymbolNode[]; problems?: IdeDiagnostic[] }> => {
@@ -427,7 +430,8 @@ export class IdeBufferPerfController {
         host.symbolsByPath = { ...host.symbolsByPath, [path]: resp.symbols ?? [] };
         // A YAML file's parse errors replace its previous ones in Problems.
         if (resp.problems) host.problems = [...host.problems.filter((d) => !(d.path === path && d.source === 'yaml')), ...resp.problems];
-      });
+      },
+      immediate ? 0 : BG_ANALYZE_DEBOUNCE_MS);
   }
 }
 
@@ -518,21 +522,21 @@ export async function performOpenFile(
   const sdkReadOnly = projectScoped || isReadOnlySdkOrCachePath(fullPath);
   const parentDir = fullPath.lastIndexOf('/') > 0 ? fullPath.slice(0, fullPath.lastIndexOf('/')) : host.target.root;
   const containingRoot = host.target.kind === 'local' ? findContainingRoot(fullPath, host.projectRoots) : null;
+  const wantBundledMeta = opts.lane !== 'bg' && !opts.background;
   const readFileUrl = () => {
+    const include = wantBundledMeta ? 'gutter,symbols' : undefined;
     if (external && !sdkReadOnly && host.target.kind === 'local' && fullPath.startsWith('/')) {
-      return `/ide/fs/file?${new URLSearchParams({ kind: 'local', root: parentDir, path: fullPath }).toString()}`;
+      const q = new URLSearchParams({ kind: 'local', root: parentDir, path: fullPath }); if (include) q.set('include', include);
+      return `/ide/fs/file?${q.toString()}`;
     }
-    if (containingRoot && !containingRoot.isPrimary && host.target.kind === 'local') {
-      return `/ide/fs/file?${host.targetQuery({ root: containingRoot.path, path: fullPath })}`;
-    }
-    return `/ide/fs/file?${host.targetQuery({ path: fullPath })}`;
+    if (containingRoot && !containingRoot.isPrimary && host.target.kind === 'local') return `/ide/fs/file?${host.targetQuery({ root: containingRoot.path, path: fullPath, include })}`;
+    return `/ide/fs/file?${host.targetQuery({ path: fullPath, include })}`;
   };
   const readTab = (): Promise<void> => { const p = read().finally(() => { if (perf.reads.get(fullPath) === p) perf.reads.delete(fullPath); }); perf.reads.set(fullPath, p); return p; };
   const read = async (): Promise<void> => { // the file, with the unsaved draft a page reload left behind (unless reloading)
     try {
       const res = await (opts.lane === 'bg' ? api.bg : api).get<IdeFileReadResp>(readFileUrl());
-      const eol = detectTextEol(res.content);
-      const normContent = normalizeEditorLf(res.content);
+      const eol = detectTextEol(res.content); const normContent = normalizeEditorLf(res.content);
       const isReadOnly = Boolean(res.read_only) || Boolean(res.truncated) || sdkReadOnly;
       const tab = host.tabs.find((t) => t.path === fullPath);
       if (tab) {
@@ -540,30 +544,20 @@ export async function performOpenFile(
         const persisted = !opts.reload ? readIdeUndoDraft(fullPath) : null;
         const persistedSaved = persisted && typeof persisted.savedContent === 'string' ? normalizeEditorLf(persisted.savedContent) : null;
         const persistedDraft = persisted && typeof persisted.draftContent === 'string' ? normalizeEditorLf(persisted.draftContent) : null;
-        if (
-          persistedSaved !== null &&
-          persistedDraft !== null &&
-          persistedSaved === normContent &&
-          persistedDraft !== normContent &&
-          !isReadOnly
-        ) {
-          tab.savedContent = normContent;
-          tab.content = persistedDraft;
-          tab.dirty = true;
-          tab.sha256 = res.sha256;
-        } else {
-          perf.markClean(tab, normContent, res.sha256);
-        }
-        tab.language = ideTabLanguage(res.language, fullPath, normContent);
-        tab.truncated = Boolean(res.truncated);
-        tab.binary = Boolean(res.binary);
-        tab.readOnly = isReadOnly;
-        tab.loading = false;
+        if (persistedSaved !== null && persistedDraft !== null && persistedSaved === normContent && persistedDraft !== normContent && !isReadOnly) {
+          tab.savedContent = normContent; tab.content = persistedDraft; tab.dirty = true; tab.sha256 = res.sha256;
+        } else perf.markClean(tab, normContent, res.sha256);
+        tab.language = ideTabLanguage(res.language, fullPath, normContent); tab.truncated = Boolean(res.truncated);
+        tab.binary = Boolean(res.binary); tab.readOnly = isReadOnly; tab.loading = false;
         saveWorkspaceOpenTabs(host);
       }
       if (host.activePath === fullPath || host.splitPath === fullPath) {
-        void host.loadGutter(fullPath, normContent);
-        void host.loadSymbols(fullPath, normContent);
+        const isMake = MAKEFILE_PATH.test(fullPath), cfgKind = configOutlineKind(fullPath, tab?.language);
+        const effectiveContent = tab ? tab.content : normContent, useBundled = !tab?.dirty;
+        if (useBundled && Array.isArray(res.gutter) && (!isMake || res.gutter.length > 0)) host.gutterByPath = { ...host.gutterByPath, [fullPath]: res.gutter };
+        else void host.loadGutter(fullPath, effectiveContent, true);
+        if (useBundled && Array.isArray(res.symbols) && ((!isMake && !cfgKind) || res.symbols.length > 0)) host.symbolsByPath = { ...host.symbolsByPath, [fullPath]: res.symbols };
+        else void host.loadSymbols(fullPath, effectiveContent, true);
       }
     } catch (e) {
       const tab = host.tabs.find((t) => t.path === fullPath);

@@ -8,12 +8,29 @@ type Hljs = typeof import('highlight.js/lib/common').default;
 
 let hljs: Hljs | null = null;
 let loading: Promise<void> | null = null;
+let langAliasMap: Map<string, string> | null = null;
+
+function buildLangAliasMap(h: Hljs): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const id of h.listLanguages()) {
+    const lower = id.toLowerCase();
+    map.set(lower, id);
+    const def = h.getLanguage(id);
+    if (def?.aliases) {
+      for (const alias of def.aliases) {
+        map.set(alias.toLowerCase(), id);
+      }
+    }
+  }
+  return map;
+}
 
 /** Kick off the lazy hljs load; resolves when highlighting is available. */
 export function ensureHljs(): Promise<void> {
   if (hljs) return Promise.resolve();
   loading ??= import('highlight.js/lib/common').then((m) => {
     hljs = m.default;
+    langAliasMap = buildLangAliasMap(hljs);
   });
   return loading;
 }
@@ -286,9 +303,14 @@ export function highlightLines(text: string, lang: string | null): string[] {
 export function canonicalLang(tag: string | null | undefined): string | null {
   if (!tag || !hljs) return null;
   const t = tag.toLowerCase();
+  langAliasMap ??= buildLangAliasMap(hljs);
+  const hit = langAliasMap.get(t);
+  if (hit !== undefined) return hit;
+  // Fallback in case a language was dynamically registered after initial load.
   const lang = hljs.getLanguage(t);
   if (!lang) return null;
   const ids = hljs.listLanguages();
-  if (ids.includes(t)) return t;
-  return ids.find((id) => hljs!.getLanguage(id) === lang) ?? null;
+  const resolved = ids.includes(t) ? t : (ids.find((id) => hljs!.getLanguage(id) === lang) ?? null);
+  if (resolved) langAliasMap.set(t, resolved);
+  return resolved;
 }

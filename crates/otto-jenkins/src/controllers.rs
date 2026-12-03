@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use otto_core::domain::Environment;
@@ -249,6 +249,8 @@ pub async fn update(
     .execute(&ctx.pool())
     .await
     .map_err(dberr("update jenkins controller"))?;
+    forget_controller_caches(id, &cur.url);
+    forget_controller_caches(id, &url);
     get(&ctx.pool(), id).await
 }
 
@@ -270,37 +272,111 @@ pub async fn delete(ctx: &dyn JenkinsCtx, id: &Id) -> Result<()> {
         .execute(&ctx.pool())
         .await
         .map_err(dberr("delete jenkins controller"))?;
+    forget_controller_caches(id, &cur.url);
     crate::catalog::forget(id).await;
     Ok(())
 }
 
-/// One HTTP client (connection pool) per controller version, so the console's
-/// 1 s log tick and 3 s refresh reuse an open connection instead of a new TCP
-/// and TLS handshake each. It holds no credential; an edit changes
-/// `updated_at` and so takes a new one. (The daemon runs one runtime.)
+/// Zeroized in-memory token bytes (wiped on drop/eviction).
+struct CachedToken(Vec<u8>);
+
+impl CachedToken {
+    fn new(s: String) -> Self {
+        Self(s.into_bytes())
+    }
+    fn to_string_copy(&self) -> String {
+        String::from_utf8(self.0.clone()).unwrap_or_default()
+    }
+}
+
+impl Drop for CachedToken {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// TTL for cached Keychain API tokens (invalidated on `update`/`delete` and
+/// bypassed on 401 retry). Eliminates macOS Keychain XPC on 1 s / 3 s polls.
+const TOKEN_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// One HTTP client (connection pool) + short-TTL zeroized API token per
+/// controller version, so the console's 1 s log tick and 3 s refresh reuse an
+/// open connection and skip Keychain XPC. An edit changes `updated_at` and
+/// explicitly invalidates both caches.
 static HTTP: LazyLock<Mutex<HashMap<Id, Versioned>>> = LazyLock::new(Mutex::default);
 type Versioned = (DateTime<Utc>, reqwest::Client);
+type TokenCacheEntry = (DateTime<Utc>, Instant, CachedToken);
+static TOKENS: LazyLock<Mutex<HashMap<Id, TokenCacheEntry>>> = LazyLock::new(Mutex::default);
 
-/// A ready client for `controller` with its Keychain token.
+fn forget_token(id: &Id) {
+    TOKENS.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+}
+
+fn forget_controller_caches(id: &Id, url: &str) {
+    HTTP.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+    forget_token(id);
+    crate::builds::forget_stage_source(url);
+}
+
+/// A ready client for `controller` with its Keychain token (cached 60 s).
 pub async fn client_for(
     ctx: &dyn JenkinsCtx,
     controller: &JenkinsController,
 ) -> std::result::Result<JenkinsClient, JenkinsError> {
-    let token = match &controller.secret_ref {
-        Some(sref) => otto_core::secrets::get_async(ctx.secrets(), sref)
-            .await
-            .map_err(|e| {
-                JenkinsError::Auth(format!(
-                    "Couldn't read the API token from the Keychain ({e})."
-                ))
-            })?,
-        None => None,
-    }
-    .ok_or_else(|| {
-        JenkinsError::Auth(
-            "No API token is stored for this controller. Edit it and paste a token.".into(),
-        )
-    })?;
+    client_for_inner(ctx, controller, false)
+        .await
+        .map(|(c, _)| c)
+}
+
+/// Build a `JenkinsClient` with optional cache bypass (`force_fresh`),
+/// returning `(client, token_was_cached)`.
+async fn client_for_inner(
+    ctx: &dyn JenkinsCtx,
+    controller: &JenkinsController,
+    force_fresh: bool,
+) -> std::result::Result<(JenkinsClient, bool), JenkinsError> {
+    let cached_token = if force_fresh {
+        None
+    } else {
+        let mut tokens = TOKENS.lock().unwrap_or_else(|p| p.into_inner());
+        tokens.retain(|_, (_, at, _)| at.elapsed() < TOKEN_CACHE_TTL);
+        tokens
+            .get(&controller.id)
+            .filter(|(ver, _, _)| *ver == controller.updated_at)
+            .map(|(_, _, tok)| tok.to_string_copy())
+    };
+    let (token, from_cache) = match cached_token {
+        Some(tok) => (tok, true),
+        None => {
+            let tok = match &controller.secret_ref {
+                Some(sref) => otto_core::secrets::get_async(ctx.secrets(), sref)
+                    .await
+                    .map_err(|e| {
+                        JenkinsError::Auth(format!(
+                            "Couldn't read the API token from the Keychain ({e})."
+                        ))
+                    })?,
+                None => None,
+            }
+            .ok_or_else(|| {
+                JenkinsError::Auth(
+                    "No API token is stored for this controller. Edit it and paste a token.".into(),
+                )
+            })?;
+            let mut tokens = TOKENS.lock().unwrap_or_else(|p| p.into_inner());
+            tokens.retain(|_, (_, at, _)| at.elapsed() < TOKEN_CACHE_TTL);
+            tokens.insert(
+                controller.id.clone(),
+                (
+                    controller.updated_at,
+                    Instant::now(),
+                    CachedToken::new(tok.clone()),
+                ),
+            );
+            (tok, false)
+        }
+    };
     let target = Target {
         url: controller.url.clone(),
         username: controller.username.clone(),
@@ -320,7 +396,7 @@ pub async fn client_for(
             (controller.updated_at, client.http().clone()),
         );
     }
-    Ok(client)
+    Ok((client, from_cache))
 }
 
 /// What the connection test could prove.
@@ -411,17 +487,18 @@ fn presence(status: StatusCode) -> Proof {
     }
 }
 
-/// The first Pipeline job (folders and multibranch projects searched two
-/// levels deep, like the page's first load) that has a build, with that
-/// build's number.
+/// The first Pipeline/Freestyle job (folders and multibranch projects searched
+/// two levels deep, like the page's first load) that has a build, with that
+/// build's number — read directly from `job_tree()`'s `lastBuild` without
+/// making extra per-job HTTP calls.
 async fn probe_target(c: &JenkinsClient) -> Option<(String, Option<u64>)> {
-    fn pipelines(nodes: &[JobNode], out: &mut Vec<String>) {
+    fn collect_jobs(nodes: &[JobNode], out: &mut Vec<(String, Option<u64>)>) {
         for n in nodes {
             if matches!(n.kind, JobKind::Pipeline | JobKind::Freestyle) {
-                out.push(n.full_name.clone());
+                out.push((n.full_name.clone(), n.last_build.as_ref().map(|b| b.number)));
             }
             if let Some(kids) = &n.children {
-                pipelines(kids, out);
+                collect_jobs(kids, out);
             }
         }
     }
@@ -429,61 +506,59 @@ async fn probe_target(c: &JenkinsClient) -> Option<(String, Option<u64>)> {
         .await
         .ok()?;
     let mut jobs = Vec::new();
-    pipelines(&tree, &mut jobs);
-    let first = jobs.first().cloned()?;
-    for job in jobs.iter().take(10) {
-        let Ok(v) = c
-            .get_json::<serde_json::Value>(&format!(
-                "{}api/json?tree=lastBuild[number]",
-                job_path(job)
-            ))
-            .await
-        else {
-            continue;
-        };
-        if let Some(n) = v
-            .pointer("/lastBuild/number")
-            .and_then(serde_json::Value::as_u64)
-        {
-            return Some((job.clone(), Some(n)));
-        }
+    collect_jobs(&tree, &mut jobs);
+    if let Some((job, Some(n))) = jobs.iter().find(|(_, b)| b.is_some()) {
+        return Some((job.clone(), Some(*n)));
     }
-    Some((first, None))
+    jobs.into_iter().next()
 }
 
 /// Connect as the controller's user and report the version, who it is and
-/// what it may do.
+/// what it may do (parallelized into 2 `tokio::join!` waves).
 pub async fn test(ctx: &dyn JenkinsCtx, controller: &JenkinsController) -> JenkinsTestResp {
     let started = Instant::now();
-    let c = match client_for(ctx, controller).await {
-        Ok(c) => c,
+    let (mut c, from_cache) = match client_for_inner(ctx, controller, false).await {
+        Ok(pair) => pair,
         Err(e) => return failed(started, &e),
     };
     let root = match c.get("api/json?tree=_class").await {
         Ok(r) => r,
+        Err(JenkinsError::Auth(_)) if from_cache => {
+            forget_token(&controller.id);
+            match client_for_inner(ctx, controller, true).await {
+                Ok((fresh, _)) => {
+                    c = fresh;
+                    match c.get("api/json?tree=_class").await {
+                        Ok(r) => r,
+                        Err(e) => return failed(started, &e),
+                    }
+                }
+                Err(e) => return failed(started, &e),
+            }
+        }
         Err(e) => return failed(started, &e),
     };
     let latency_ms = started.elapsed().as_millis() as u64;
     let version = root.header("x-jenkins").map(str::to_string);
-    let user = c
-        .get_json::<serde_json::Value>("me/api/json?tree=id,fullName")
-        .await
-        .ok()
-        .map(|v| JenkinsIdentity {
-            id: v
-                .get("id")
-                .and_then(|x| x.as_str())
-                .unwrap_or(c.username())
-                .to_string(),
-            full_name: v
-                .get("fullName")
-                .and_then(|x| x.as_str())
-                .unwrap_or_default()
-                .to_string(),
-        });
-    let admin = c
-        .probe_status("pluginManager/api/json?tree=plugins[shortName]")
-        .await;
+
+    // Wave 1: user identity, admin permission, and job tree probe in parallel.
+    let (user_res, admin, probe) = tokio::join!(
+        c.get_json::<serde_json::Value>("me/api/json?tree=id,fullName"),
+        c.probe_status("pluginManager/api/json?tree=plugins[shortName]"),
+        probe_target(&c),
+    );
+    let user = user_res.ok().map(|v| JenkinsIdentity {
+        id: v
+            .get("id")
+            .and_then(|x| x.as_str())
+            .unwrap_or(c.username())
+            .to_string(),
+        full_name: v
+            .get("fullName")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string(),
+    });
     let administer = match admin {
         Ok(s) if s.is_success() => Proof::Yes,
         Ok(StatusCode::FORBIDDEN) => Proof::No,
@@ -499,31 +574,64 @@ pub async fn test(ctx: &dyn JenkinsCtx, controller: &JenkinsController) -> Jenki
         graph_view: Proof::Unknown,
         stage_view: Proof::Unknown,
     };
-    let probe = probe_target(&c).await;
+
+    // Wave 2: build permission, replay permission, and stage-plugin probes in parallel.
     if let Some((job, last)) = &probe {
+        let jpath = job_path(job);
+        let build_fut = c.get(&jpath);
+        let replay_fut = async {
+            match last {
+                Some(n) => Some(crate::actions::replay_form(&c, job, *n).await),
+                None => None,
+            }
+        };
+        let graph_fut = async {
+            match last {
+                Some(n) => Some(c.probe_status(&format!("{jpath}{n}/stages/tree")).await),
+                None => None,
+            }
+        };
+        let stage_fut = async {
+            match last {
+                Some(n) => Some(c.probe_status(&format!("{jpath}{n}/wfapi/describe")).await),
+                None => None,
+            }
+        };
+        let (build_res, replay_res, graph_res, stage_res) =
+            tokio::join!(build_fut, replay_fut, graph_fut, stage_fut);
         // The job page draws "Build Now" / "Build with Parameters" only with
         // Job/Build. (`GET {job}/build` can't tell: a parameterized job
         // answers 405 to everyone, checking POST before the permission.)
-        perms.build = match c.get(&job_path(job)).await {
+        perms.build = match build_res {
             Ok(page) if page.text().contains("build?delay=0sec\"") => Proof::Yes,
             Ok(_) => Proof::No,
             Err(_) => Proof::Unknown,
         };
-        if let Some(n) = last {
-            perms.replay = match crate::actions::replay_form(&c, job, *n).await {
+        if let Some(res) = replay_res {
+            perms.replay = match res {
                 Ok(f) if f.can_replay => Proof::Yes,
                 Ok(_) | Err(JenkinsError::NotFound(_)) | Err(JenkinsError::Permission(_)) => {
                     Proof::No
                 }
                 Err(_) => Proof::Unknown,
             };
-            let b = format!("{}{n}/", job_path(job));
-            if let Ok(s) = c.probe_status(&format!("{b}stages/tree")).await {
-                plugins.graph_view = presence(s);
-            }
-            if let Ok(s) = c.probe_status(&format!("{b}wfapi/describe")).await {
-                plugins.stage_view = presence(s);
-            }
+        }
+        if let Some(Ok(s)) = graph_res {
+            plugins.graph_view = presence(s);
+        }
+        if let Some(Ok(s)) = stage_res {
+            plugins.stage_view = presence(s);
+        }
+        if plugins.graph_view == Proof::Yes {
+            crate::builds::remember_stage_source(
+                c.base().as_str(),
+                crate::builds::StageSource::GraphView,
+            );
+        } else if plugins.graph_view == Proof::No && plugins.stage_view == Proof::Yes {
+            crate::builds::remember_stage_source(
+                c.base().as_str(),
+                crate::builds::StageSource::StageView,
+            );
         }
     }
     let who = user
