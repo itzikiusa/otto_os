@@ -34,18 +34,18 @@
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import BrowserMenu from './BrowserMenu.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import BrowserSummary from './BrowserSummary.svelte';
   import ReaderView from './ReaderView.svelte';
   import NotesRail from './NotesRail.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
-  import AgentDock from './AgentDock.svelte';
   import AskBar from './AskBar.svelte';
   import BrowserUrlBar from './BrowserUrlBar.svelte';
   import type LiveBrowserStageView from './live/LiveBrowserStage.svelte';
   import type { LiveViewState } from './live/protocol';
   import LiveEngineSetup from './live/LiveEngineSetup.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
+  const AgentDockChunk = lazyComponent(() => import('./AgentDock.svelte'));
+  const BrowserSummaryChunk = lazyComponent(() => import('./BrowserSummary.svelte'));
   import LazyMount from '../../lib/components/LazyMount.svelte';
   // The live (remote engine) stage loads with the first live tab.
   const LiveBrowserStage = lazyComponent(() => import('./live/LiveBrowserStage.svelte'));
@@ -758,7 +758,7 @@
     }}
   />
 
-  <BrowserSummary />
+  {#if browser.summarizing || browser.summary}<LazyMount lazy={BrowserSummaryChunk} what="page summary" quiet />{/if}
 
   <div class="body" class:sim-split={!!mirroredSim && simSplit}>
     {#if !fullSimActive}
@@ -829,7 +829,7 @@
         {/snippet}
         <div class="pane-view" hidden={view !== 'marks'}><NotesRail annotations={browser.annotations} liveMode={!!activeLive || !!activeRemote}
           onfocusmark={!activeLive && !activeRemote && browser.page ? (sel) => readerView?.scrollToMark(sel) : undefined} /></div>
-        {#if !embedded}<div class="pane-view" hidden={view !== 'agent'}><AgentDock /></div>{/if}
+        {#if !embedded && view === 'agent'}<div class="pane-view"><LazyMount lazy={AgentDockChunk} what="browser agent" quiet /></div>{/if}
       </DetailPane>
     {/if}
   </div>
