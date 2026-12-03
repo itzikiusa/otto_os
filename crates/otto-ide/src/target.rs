@@ -21,12 +21,14 @@ mod search_replace;
 pub(crate) mod ssh_exec;
 mod tree_ignored;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use otto_core::domain::User;
+use otto_core::keyed_lock::KeyedLocks;
 use otto_core::{Error, Result};
 use otto_ssh::{SftpParams, SftpSession};
 
@@ -80,13 +82,73 @@ impl ExecOutput {
     }
 }
 
+#[derive(Debug)]
+struct LazyReadonlyRootsInner {
+    resolved: OnceLock<Vec<PathBuf>>,
+    sdk_inputs: Vec<PathBuf>,
+    shell_snap: Option<BTreeMap<String, String>>,
+    extra_authorized: Vec<PathBuf>,
+}
+
+/// Lazily-computed allowlisted read-only external SDK & module-cache roots.
+///
+/// Cold workspace resolution (`TargetManager::resolve`) avoids canonicalizing 60+
+/// system/SDK directories up front; the allowlist is computed at most once on the
+/// first external "Dive In" read outside `root` / `additional_roots` and shared
+/// across all clones of the [`ResolvedTarget`].
+#[derive(Debug, Clone)]
+pub struct LazyReadonlyRoots(Arc<LazyReadonlyRootsInner>);
+
+impl LazyReadonlyRoots {
+    pub fn ready(roots: Vec<PathBuf>) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(roots);
+        Self(Arc::new(LazyReadonlyRootsInner {
+            resolved: cell,
+            sdk_inputs: Vec::new(),
+            shell_snap: None,
+            extra_authorized: Vec::new(),
+        }))
+    }
+
+    pub fn lazy(
+        sdk_inputs: Vec<PathBuf>,
+        shell_snap: Option<BTreeMap<String, String>>,
+        extra_authorized: Vec<PathBuf>,
+    ) -> Self {
+        Self(Arc::new(LazyReadonlyRootsInner {
+            resolved: OnceLock::new(),
+            sdk_inputs,
+            shell_snap,
+            extra_authorized,
+        }))
+    }
+
+    pub fn as_slice(&self) -> &[PathBuf] {
+        self.0.resolved.get_or_init(|| {
+            let mut roots =
+                collect_readonly_sdk_roots_with_env(&self.0.sdk_inputs, self.0.shell_snap.as_ref());
+            for cand in &self.0.extra_authorized {
+                if !roots.contains(cand) {
+                    roots.push(cand.clone());
+                }
+            }
+            roots
+        })
+    }
+
+    pub fn to_vec(&self) -> Vec<PathBuf> {
+        self.as_slice().to_vec()
+    }
+}
+
 /// Canonical, authorized target handle passed to [`TargetManager`] operations.
 #[derive(Debug, Clone)]
 pub enum ResolvedTarget {
     Local {
         root: PathBuf,
         additional_roots: Vec<PathBuf>,
-        readonly_roots: Vec<PathBuf>,
+        readonly_roots: LazyReadonlyRoots,
         is_root_user: bool,
         actor_id: String,
     },
@@ -145,7 +207,7 @@ impl ResolvedTarget {
 
     pub fn local_readonly_roots(&self) -> &[PathBuf] {
         match self {
-            Self::Local { readonly_roots, .. } => readonly_roots,
+            Self::Local { readonly_roots, .. } => readonly_roots.as_slice(),
             Self::Ssh { .. } => &[],
         }
     }
@@ -192,6 +254,7 @@ pub struct TargetManager {
     pub(super) ssh_sockets: Arc<DashMap<SshPoolKey, (Arc<SshControlSocket>, Instant)>>,
     pub(super) ssh_platform_cache: Arc<DashMap<String, IdePlatformInfo>>,
     local_resolve_cache: Arc<DashMap<LocalResolveCacheKey, (ResolvedTarget, Instant)>>,
+    resolve_locks: Arc<KeyedLocks<String>>,
     pub(super) history: Option<LocalHistoryStore>,
     pub(super) lsp_pool: Option<Arc<crate::lsp_host::pool::LspPool>>,
     pub(super) environments: Option<crate::environments::EnvironmentManager>,
@@ -217,6 +280,7 @@ impl TargetManager {
             ssh_sockets: Arc::new(DashMap::new()),
             ssh_platform_cache: Arc::new(DashMap::new()),
             local_resolve_cache: Arc::new(DashMap::new()),
+            resolve_locks: Arc::new(KeyedLocks::new()),
             history: None,
             lsp_pool: None,
             environments: None,
@@ -282,12 +346,42 @@ impl TargetManager {
                 ctx.ide().environments.ensure_hydrated(&pool).await;
                 let has_root_auth = otto_core::auth::root_authority(user);
 
+                let req_extra_roots = spec.merged_extra_roots();
                 let cache_key = LocalResolveCacheKey {
                     actor_id: user.id.as_str().to_string(),
                     is_root_user: has_root_auth,
                     write,
                     root: spec.root.clone(),
-                    req_extra_roots: spec.merged_extra_roots(),
+                    req_extra_roots: req_extra_roots.clone(),
+                    env_gen: ctx.ide().environments.cache_generation(),
+                    proj_gen: ctx.ide().projects.cache_generation(),
+                    sdk_gen: ctx.ide().toolchains.local_sdks_generation(),
+                };
+                if let Some(entry) = self.local_resolve_cache.get(&cache_key) {
+                    if entry.1.elapsed() < LOCAL_RESOLVE_TTL {
+                        return Ok(entry.0.clone());
+                    }
+                }
+
+                // Singleflight coalescing: when 6 concurrent mount requests arrive cold
+                // for the same workspace, resolve ONCE and serve the remaining 5 from cache.
+                let sf_key = format!(
+                    "{}:{}:{}:{}:{}",
+                    user.id,
+                    has_root_auth,
+                    write,
+                    spec.root,
+                    req_extra_roots.join("|")
+                );
+                let _sf_guard = self.resolve_locks.lock(&sf_key).await;
+
+                // Re-check cache after acquiring singleflight lock (generations may have changed).
+                let cache_key = LocalResolveCacheKey {
+                    actor_id: user.id.as_str().to_string(),
+                    is_root_user: has_root_auth,
+                    write,
+                    root: spec.root.clone(),
+                    req_extra_roots,
                     env_gen: ctx.ide().environments.cache_generation(),
                     proj_gen: ctx.ide().projects.cache_generation(),
                     sdk_gen: ctx.ide().toolchains.local_sdks_generation(),
@@ -410,7 +504,7 @@ impl TargetManager {
                 } else {
                     None
                 };
-                let (mut resolved, go_candidates) =
+                let (canonical, additional_roots, sdk_inputs, go_candidates) =
                     tokio::task::spawn_blocking(move || -> Result<_> {
                         let canonical = canonicalize_local_root_dir(&merged_spec.root, is_root)?;
                         let extra_list = merged_spec.merged_extra_roots();
@@ -438,54 +532,44 @@ impl TargetManager {
                                 }
                             }
                         }
-                        let readonly_roots =
-                            collect_readonly_sdk_roots_with_env(&sdk_inputs, shell_snap.as_ref());
-                        Ok((
-                            ResolvedTarget::Local {
-                                root: canonical,
-                                additional_roots,
-                                readonly_roots,
-                                is_root_user: is_root,
-                                actor_id,
-                            },
-                            go_cands,
-                        ))
+                        Ok((canonical, additional_roots, sdk_inputs, go_cands))
                     })
                     .await
                     .map_err(|e| Error::Internal(format!("resolve_local join: {e}")))??;
 
                 // Non-root callers only gain read-only access to discovered Go parent/replace
                 // roots that explicitly pass workspace RBAC authorization.
+                let mut extra_authorized = Vec::new();
                 if !has_root_auth && !go_candidates.is_empty() {
-                    if let ResolvedTarget::Local {
-                        ref root,
-                        ref additional_roots,
-                        ref mut readonly_roots,
-                        ..
-                    } = resolved
-                    {
-                        for cand in go_candidates {
-                            if cand == *root
-                                || additional_roots.contains(&cand)
-                                || readonly_roots.contains(&cand)
-                            {
-                                continue;
-                            }
-                            let cand_str = cand.to_string_lossy().into_owned();
-                            if ctx
-                                .authorize_local_target(
-                                    user,
-                                    &IdeTargetSpec::local(cand_str),
-                                    false,
-                                )
-                                .await
-                                .is_ok()
-                            {
-                                readonly_roots.push(cand);
-                            }
+                    for cand in go_candidates {
+                        if cand == canonical
+                            || additional_roots.contains(&cand)
+                            || extra_authorized.contains(&cand)
+                        {
+                            continue;
+                        }
+                        let cand_str = cand.to_string_lossy().into_owned();
+                        if ctx
+                            .authorize_local_target(user, &IdeTargetSpec::local(cand_str), false)
+                            .await
+                            .is_ok()
+                        {
+                            extra_authorized.push(cand);
                         }
                     }
                 }
+
+                let resolved = ResolvedTarget::Local {
+                    root: canonical,
+                    additional_roots,
+                    readonly_roots: LazyReadonlyRoots::lazy(
+                        sdk_inputs,
+                        shell_snap,
+                        extra_authorized,
+                    ),
+                    is_root_user: is_root,
+                    actor_id,
+                };
 
                 if self.local_resolve_cache.len() >= LOCAL_RESOLVE_CACHE_CAP {
                     self.local_resolve_cache

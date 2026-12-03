@@ -202,10 +202,17 @@ pub(crate) async fn list(pool: &DbPool, project: &str) -> Result<ProjectScans> {
         schedule: crate::schedule::get(pool, project).await?,
         baseline: crate::preferences::baseline(pool, project).await?,
         roots: Vec::new(),
+        latest_detail: None,
     })
 }
 
-pub(crate) async fn detail(pool: &DbPool, project: &str, id: &str) -> Result<ScanDetail> {
+pub(crate) struct RawScanDetail {
+    pub(crate) scan: ScanSummary,
+    pub(crate) annotations: crate::FindingAnnotations,
+    pub(crate) findings_json: String,
+}
+
+pub(crate) async fn detail_raw(pool: &DbPool, project: &str, id: &str) -> Result<RawScanDetail> {
     struct Detail {
         row: Row,
         findings: String,
@@ -231,14 +238,24 @@ pub(crate) async fn detail(pool: &DbPool, project: &str, id: &str) -> Result<Sca
         .ok_or_else(|| Error::NotFound("security scan".into()))?;
     let scan: ScanSummary = row.row.try_into()?;
     let annotations = crate::preferences::annotations(pool, project, &scan).await?;
-    let findings: Vec<Finding> = decode(&row.findings)?;
+    Ok(RawScanDetail {
+        scan,
+        annotations,
+        findings_json: row.findings,
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) async fn detail(pool: &DbPool, project: &str, id: &str) -> Result<ScanDetail> {
+    let raw = detail_raw(pool, project, id).await?;
+    let findings: Vec<Finding> = decode(&raw.findings_json)?;
     let by_severity = SeverityCounts::from_findings(&findings);
     let finding_count = findings.len() as u32;
-    let truncated = scan.truncated;
+    let truncated = raw.scan.truncated;
     Ok(ScanDetail {
-        scan,
+        scan: raw.scan,
         findings,
-        annotations,
+        annotations: raw.annotations,
         progress: None,
         truncated,
         by_severity: Some(by_severity),

@@ -9,10 +9,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -92,20 +92,26 @@ struct RootScanResult {
     truncated: bool,
 }
 
-fn scan_single_root(root: &Path, settings: &ScanSettings) -> RootScanResult {
+#[derive(Default)]
+struct ParallelRootAcc {
+    openapi_files: Vec<DiscoveredOpenApiFile>,
+    endpoints: Vec<DiscoveredEndpoint>,
+    /// Route-bearing `.go` files buffered during the parallel pass, keyed by package dir.
+    go_route_packages: BTreeMap<PathBuf, Vec<GoPackageFile>>,
+    /// Lightweight `(rel_str, abs_path)` index for non-route `.go` siblings.
+    /// Read from disk on demand ONLY for package dirs that contain >= 1 route-bearing file.
+    go_sibling_paths: BTreeMap<PathBuf, Vec<(String, PathBuf)>>,
+}
+
+fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -> RootScanResult {
     let root_str = root.to_string_lossy().into_owned();
     let repo = repo_name(root);
-    let mut files_scanned = 0u32;
-    let mut openapi_files = Vec::new();
-    let mut endpoints = Vec::new();
-    let mut seen: HashSet<(String, String, String)> = HashSet::new();
-    let mut truncated = false;
-
     let excludes = settings.effective_excludes_for_root(root);
     let exclude_set = exclude_globs_for_patterns(&excludes).ok();
 
     let mut walker = WalkBuilder::new(root);
     walker
+        .threads(walk_threads.max(1))
         .hidden(false)
         .git_ignore(true)
         .git_global(false)
@@ -127,94 +133,172 @@ fn scan_single_root(root: &Path, settings: &ScanSettings) -> RootScanResult {
             true
         });
 
-    // Group Go files by their parent directory so package-level constants
-    // and local route-registration helpers resolve across files in a package.
-    let mut go_packages: BTreeMap<PathBuf, Vec<GoPackageFile>> = BTreeMap::new();
+    let root_files = AtomicUsize::new(0);
+    let files_scanned_atomic = AtomicUsize::new(0);
+    let endpoints_count = AtomicUsize::new(0);
+    let truncated_atomic = AtomicBool::new(false);
+    let acc = Mutex::new(ParallelRootAcc::default());
 
-    let mut root_files = 0usize;
-    for entry in walker.build().flatten() {
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        if root_files >= MAX_FILES_PER_ROOT || endpoints.len() >= MAX_ENDPOINTS {
-            truncated = true;
-            break;
-        }
-        let path = entry.path();
-        let Ok(rel_path) = path.strip_prefix(root) else {
-            continue;
-        };
-        if is_test_path(rel_path) {
-            continue;
-        }
-        if exclude_set
-            .as_ref()
-            .is_some_and(|set| set.is_match(rel_path))
-        {
-            continue;
-        }
-        let Some(kind) = classify_file(path) else {
-            continue;
-        };
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
-            continue;
-        }
-        let Ok(content) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        root_files += 1;
-        files_scanned = files_scanned.saturating_add(1);
-        let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+    let root_ref = root;
+    let root_str_ref = root_str.as_str();
+    let repo_ref = repo.as_str();
+    let exclude_set_ref = exclude_set.as_ref();
+    let root_files_ref = &root_files;
+    let files_scanned_ref = &files_scanned_atomic;
+    let endpoints_count_ref = &endpoints_count;
+    let truncated_ref = &truncated_atomic;
+    let acc_ref = &acc;
 
-        match kind {
-            FileKind::YamlOrJson => {
-                if let Some((spec_info, spec_endpoints)) =
-                    extract_openapi_spec(&content, &root_str, &repo, &rel_str)
-                {
-                    openapi_files.push(spec_info);
-                    for ep in spec_endpoints {
-                        push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
+    walker.build_parallel().run(|| {
+        Box::new(move |entry_res| {
+            if truncated_ref.load(Ordering::Relaxed) {
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry_res else {
+                return WalkState::Continue;
+            };
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                return WalkState::Continue;
+            }
+            let path = entry.path();
+            let Ok(rel_path) = path.strip_prefix(root_ref) else {
+                return WalkState::Continue;
+            };
+            if is_test_path(rel_path) {
+                return WalkState::Continue;
+            }
+            if exclude_set_ref.is_some_and(|set| set.is_match(rel_path)) {
+                return WalkState::Continue;
+            }
+            let Some(kind) = classify_file(path) else {
+                return WalkState::Continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                return WalkState::Continue;
+            };
+            if meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
+                return WalkState::Continue;
+            }
+            if root_files_ref.fetch_add(1, Ordering::Relaxed) >= MAX_FILES_PER_ROOT {
+                truncated_ref.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            let Ok(content) = std::fs::read_to_string(path) else {
+                return WalkState::Continue;
+            };
+            files_scanned_ref.fetch_add(1, Ordering::Relaxed);
+            let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+
+            match kind {
+                FileKind::YamlOrJson => {
+                    if let Some((spec_info, spec_endpoints)) =
+                        extract_openapi_spec(&content, root_str_ref, repo_ref, &rel_str)
+                    {
+                        let added = spec_endpoints.len();
+                        let mut guard = acc_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.openapi_files.push(spec_info);
+                        guard.endpoints.extend(spec_endpoints);
+                        if endpoints_count_ref.fetch_add(added, Ordering::Relaxed) + added
+                            >= MAX_ENDPOINTS
+                        {
+                            truncated_ref.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+                FileKind::Go => {
+                    let pkg_dir = rel_path.parent().map(Path::to_path_buf).unwrap_or_default();
+                    if has_go_route_token(&content) {
+                        let mut guard = acc_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .go_route_packages
+                            .entry(pkg_dir)
+                            .or_default()
+                            .push(GoPackageFile { rel_str, content });
+                    } else {
+                        // Drop file content immediately; record only path so sibling
+                        // constants/helpers are read on demand if this package has routes.
+                        drop(content);
+                        let mut guard = acc_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .go_sibling_paths
+                            .entry(pkg_dir)
+                            .or_default()
+                            .push((rel_str, path.to_path_buf()));
+                    }
+                }
+                FileKind::JsTs => {
+                    if has_js_route_token(&content) {
+                        let extracted = collapse_any_middleware(extract_js_routes(
+                            &content,
+                            root_str_ref,
+                            repo_ref,
+                            &rel_str,
+                        ));
+                        if !extracted.is_empty() {
+                            let added = extracted.len();
+                            let mut guard = acc_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.endpoints.extend(extracted);
+                            if endpoints_count_ref.fetch_add(added, Ordering::Relaxed) + added
+                                >= MAX_ENDPOINTS
+                            {
+                                truncated_ref.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                FileKind::Rust => {
+                    if has_rust_route_token(&content) {
+                        let extracted =
+                            extract_rust_routes(&content, root_str_ref, repo_ref, &rel_str);
+                        if !extracted.is_empty() {
+                            let added = extracted.len();
+                            let mut guard = acc_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.endpoints.extend(extracted);
+                            if endpoints_count_ref.fetch_add(added, Ordering::Relaxed) + added
+                                >= MAX_ENDPOINTS
+                            {
+                                truncated_ref.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                FileKind::Jvm => {
+                    if has_jvm_route_token(&content) {
+                        let extracted =
+                            extract_jvm_routes(&content, root_str_ref, repo_ref, &rel_str);
+                        if !extracted.is_empty() {
+                            let added = extracted.len();
+                            let mut guard = acc_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.endpoints.extend(extracted);
+                            if endpoints_count_ref.fetch_add(added, Ordering::Relaxed) + added
+                                >= MAX_ENDPOINTS
+                            {
+                                truncated_ref.store(true, Ordering::Relaxed);
+                            }
+                        }
                     }
                 }
             }
-            FileKind::Go => {
-                let pkg_dir = rel_path.parent().map(Path::to_path_buf).unwrap_or_default();
-                go_packages
-                    .entry(pkg_dir)
-                    .or_default()
-                    .push(GoPackageFile { rel_str, content });
-            }
-            FileKind::JsTs => {
-                if has_js_route_token(&content) {
-                    let extracted = extract_js_routes(&content, &root_str, &repo, &rel_str);
-                    for ep in collapse_any_middleware(extracted) {
-                        push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
-                    }
-                }
-            }
-            FileKind::Rust => {
-                if has_rust_route_token(&content) {
-                    for ep in extract_rust_routes(&content, &root_str, &repo, &rel_str) {
-                        push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
-                    }
-                }
-            }
-            FileKind::Jvm => {
-                if has_jvm_route_token(&content) {
-                    for ep in extract_jvm_routes(&content, &root_str, &repo, &rel_str) {
-                        push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
-                    }
-                }
-            }
-        }
+            WalkState::Continue
+        })
+    });
+
+    let mut acc = acc.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut endpoints = Vec::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut truncated = truncated_atomic.load(Ordering::Relaxed);
+
+    for ep in acc.endpoints {
+        push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
     }
 
-    for (_pkg_dir, mut files) in go_packages {
-        if !files.iter().any(|f| has_go_route_token(&f.content)) {
-            continue;
+    for (pkg_dir, mut files) in acc.go_route_packages {
+        if let Some(siblings) = acc.go_sibling_paths.remove(&pkg_dir) {
+            for (rel_str, abs_path) in siblings {
+                if let Ok(content) = std::fs::read_to_string(&abs_path) {
+                    files.push(GoPackageFile { rel_str, content });
+                }
+            }
         }
         files.sort_by(|a, b| a.rel_str.cmp(&b.rel_str));
         let pkg_endpoints = extract_go_package_routes(&files, &root_str, &repo);
@@ -225,78 +309,127 @@ fn scan_single_root(root: &Path, settings: &ScanSettings) -> RootScanResult {
 
     RootScanResult {
         root_str,
-        files_scanned,
-        openapi_files,
+        files_scanned: files_scanned_atomic.load(Ordering::Relaxed) as u32,
+        openapi_files: acc.openapi_files,
         endpoints,
         truncated,
     }
 }
 
-/// Fast byte/substring pre-filters to skip full multi-pass parsing on files/packages
+/// Fast single-pass byte pre-filters to skip full multi-pass parsing on files/packages
 /// containing zero framework router registration tokens.
 fn has_go_route_token(content: &str) -> bool {
-    const TOKENS: &[&str] = &[
-        ".Get(",
-        ".Post(",
-        ".Put(",
-        ".Delete(",
-        ".Patch(",
-        ".Head(",
-        ".Options(",
-        ".All(",
-        ".GET(",
-        ".POST(",
-        ".PUT(",
-        ".DELETE(",
-        ".PATCH(",
-        ".HEAD(",
-        ".OPTIONS(",
-        ".Any(",
-        ".Add(",
-        ".HandleFunc(",
-        ".Handle(",
-    ];
-    TOKENS.iter().any(|tok| content.contains(tok))
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'.') {
+        let pos = i + rel + 1;
+        let rest = &bytes[pos..];
+        let matched = match rest.first().copied() {
+            Some(b'G') => rest.starts_with(b"Get(") || rest.starts_with(b"GET("),
+            Some(b'P') => {
+                rest.starts_with(b"Post(")
+                    || rest.starts_with(b"POST(")
+                    || rest.starts_with(b"Put(")
+                    || rest.starts_with(b"PUT(")
+                    || rest.starts_with(b"Patch(")
+                    || rest.starts_with(b"PATCH(")
+            }
+            Some(b'D') => rest.starts_with(b"Delete(") || rest.starts_with(b"DELETE("),
+            Some(b'H') => {
+                rest.starts_with(b"Head(")
+                    || rest.starts_with(b"HEAD(")
+                    || rest.starts_with(b"HandleFunc(")
+                    || rest.starts_with(b"Handle(")
+            }
+            Some(b'O') => rest.starts_with(b"Options(") || rest.starts_with(b"OPTIONS("),
+            Some(b'A') => {
+                rest.starts_with(b"All(") || rest.starts_with(b"Any(") || rest.starts_with(b"Add(")
+            }
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+        i = pos;
+    }
+    false
 }
 
 fn has_js_route_token(content: &str) -> bool {
-    const TOKENS: &[&str] = &[
-        ".get(",
-        ".post(",
-        ".put(",
-        ".delete(",
-        ".patch(",
-        ".head(",
-        ".options(",
-        ".all(",
-    ];
-    TOKENS.iter().any(|tok| content.contains(tok))
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'.') {
+        let pos = i + rel + 1;
+        let rest = &bytes[pos..];
+        let matched = match rest.first().copied() {
+            Some(b'g') => rest.starts_with(b"get("),
+            Some(b'p') => {
+                rest.starts_with(b"post(")
+                    || rest.starts_with(b"put(")
+                    || rest.starts_with(b"patch(")
+            }
+            Some(b'd') => rest.starts_with(b"delete("),
+            Some(b'h') => rest.starts_with(b"head("),
+            Some(b'o') => rest.starts_with(b"options("),
+            Some(b'a') => rest.starts_with(b"all("),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+        i = pos;
+    }
+    false
 }
 
 fn has_rust_route_token(content: &str) -> bool {
-    const TOKENS: &[&str] = &[
-        ".route(",
-        "#[get(",
-        "#[post(",
-        "#[put(",
-        "#[delete(",
-        "#[patch(",
-        "#[head(",
-    ];
-    TOKENS.iter().any(|tok| content.contains(tok))
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'.' || b == b'#') {
+        let pos = i + rel;
+        let rest = &bytes[pos..];
+        let matched = if bytes[pos] == b'.' {
+            rest.starts_with(b".route(")
+        } else {
+            rest.starts_with(b"#[get(")
+                || rest.starts_with(b"#[post(")
+                || rest.starts_with(b"#[put(")
+                || rest.starts_with(b"#[delete(")
+                || rest.starts_with(b"#[patch(")
+                || rest.starts_with(b"#[head(")
+        };
+        if matched {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
 }
 
 fn has_jvm_route_token(content: &str) -> bool {
-    const TOKENS: &[&str] = &[
-        "@GetMapping",
-        "@PostMapping",
-        "@PutMapping",
-        "@DeleteMapping",
-        "@PatchMapping",
-        "@RequestMapping",
-        "@Path(",
-    ];
-    TOKENS.iter().any(|tok| content.contains(tok))
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'@') {
+        let pos = i + rel + 1;
+        let rest = &bytes[pos..];
+        let matched = match rest.first().copied() {
+            Some(b'G') => rest.starts_with(b"GetMapping"),
+            Some(b'P') => {
+                rest.starts_with(b"PostMapping")
+                    || rest.starts_with(b"PutMapping")
+                    || rest.starts_with(b"PatchMapping")
+                    || rest.starts_with(b"Path(")
+            }
+            Some(b'D') => rest.starts_with(b"DeleteMapping"),
+            Some(b'R') => rest.starts_with(b"RequestMapping"),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+        i = pos;
+    }
+    false
 }
 
 /// Discover HTTP routes and OpenAPI specs across all provided local roots.
@@ -310,10 +443,15 @@ pub fn discover_routes(
         .filter(|root| !settings.is_root_excluded(root))
         .collect();
 
+    let max_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8);
+
     let per_root: Vec<RootScanResult> = if active_roots.len() <= 1 {
         active_roots
             .into_iter()
-            .map(|root| scan_single_root(root, settings))
+            .map(|root| scan_single_root(root, settings, max_threads))
             .collect()
     } else {
         let slots: Mutex<Vec<Option<RootScanResult>>> = Mutex::new(
@@ -322,11 +460,8 @@ pub fn discover_routes(
                 .collect::<Vec<Option<RootScanResult>>>(),
         );
         let next_idx = AtomicUsize::new(0);
-        let max_workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 8);
-        let worker_count = active_roots.len().min(max_workers);
+        let worker_count = active_roots.len().min(max_threads);
+        let walk_threads_per_root = (max_threads / worker_count).max(2);
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
                 scope.spawn(|| loop {
@@ -334,7 +469,7 @@ pub fn discover_routes(
                     if idx >= active_roots.len() {
                         break;
                     }
-                    let res = scan_single_root(active_roots[idx], settings);
+                    let res = scan_single_root(active_roots[idx], settings, walk_threads_per_root);
                     slots.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(res);
                 });
             }

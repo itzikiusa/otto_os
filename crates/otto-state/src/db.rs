@@ -32,7 +32,7 @@ pub async fn open(path: &Path) -> Result<DbPool> {
 
     template::seed_fresh_if_configured(path).await;
 
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
+    let base_opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
         .map_err(|e| Error::Internal(format!("sqlite options: {e}")))?
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
@@ -49,14 +49,19 @@ pub async fn open(path: &Path) -> Result<DbPool> {
         // disk forever (206 MB observed). 64 MiB: big enough that normal
         // bursts never re-grow it, small enough to cap the waste
         // (14-daemon-perf P3; the hourly `maintenance::hourly` TRUNCATEs).
-        .pragma("journal_size_limit", "67108864");
+        .pragma("journal_size_limit", "67108864")
+        .pragma("mmap_size", "268435456")
+        .pragma("temp_store", "MEMORY");
+    // Writer gets a 64 MiB page cache; each of the 8 readers gets 16 MiB so
+    // hot B-tree pages stay resident without multiplying writer memory × 8.
+    let opts = base_opts.clone().pragma("cache_size", "-65536");
     // Readers share the file but never write: `read_only` makes a mis-routed
     // write fail loudly. Journal mode is the file's (WAL, set by the writer).
-    let read_opts = opts
-        .clone()
+    let read_opts = base_opts
         .create_if_missing(false)
         .journal_mode(SqliteJournalMode::Wal)
-        .read_only(true);
+        .read_only(true)
+        .pragma("cache_size", "-16384");
 
     let pool = SqlitePoolOptions::new()
         .max_connections(WRITE_CONNECTIONS)

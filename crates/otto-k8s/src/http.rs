@@ -407,7 +407,8 @@ async fn nodes(
     let k = clusters::kubectl_for(&ctx, &c).await?;
     let with_metrics = caps.metrics_server
         && crate::access::allowed(&ctx.pool(), &user, &id, "metrics", None).await?;
-    let rows = resources::nodes(&k, with_metrics).await?;
+    let gw = crate::list_gateway::get(c.id.as_str(), &k).await;
+    let rows = resources::nodes(&k, gw.as_deref(), with_metrics).await?;
     Ok(Json(json!({ "nodes": rows })))
 }
 
@@ -535,8 +536,9 @@ async fn resource_detail(
     }
     let c = Clusters::new(&ctx).get(&id).await?;
     let k = clusters::kubectl_for(&ctx, &c).await?;
+    let gw = crate::list_gateway::get(c.id.as_str(), &k).await;
     Ok(Json(
-        resources::detail(&k, kind, q.ns.as_deref(), q.name.trim()).await?,
+        resources::detail(&k, gw.as_deref(), kind, q.ns.as_deref(), q.name.trim()).await?,
     ))
 }
 

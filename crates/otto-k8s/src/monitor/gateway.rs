@@ -51,16 +51,16 @@ const MAX_IDLE: usize = super::probes::MAX_CONCURRENCY as usize;
 /// Only pod-proxy sub-resources and the version endpoint are reachable through
 /// the socket (kubectl matches these unanchored-per-entry regexes).
 const ACCEPT_PATHS: &str = r"^/api/v1/namespaces/[^/]+/pods/[^/]+/proxy(/.*)?$";
-/// The collector's read-only gateway also lists a namespace's events (an
-/// incremental watch read) and metrics-server pod metrics, so neither costs
+/// The collector's read-only gateway also lists a namespace's pods, events (an
+/// incremental watch read) and metrics-server pod metrics, so none of them cost
 /// a kubectl process per namespace per cycle (perf K5). GET-only: the
 /// read-only proxy rejects every other method. Never on the mutating pool.
-const ACCEPT_PATHS_READ: &str = r"^/api/v1/namespaces/[^/]+/pods/[^/]+/proxy(/.*)?$,^/api/v1/namespaces/[^/]+/events$,^/apis/metrics\.k8s\.io/v1beta1/namespaces/[^/]+/pods$";
+const ACCEPT_PATHS_READ: &str = r"^/api/v1/namespaces/[^/]+/pods/[^/]+/proxy(/.*)?$,^/api/v1/namespaces/[^/]+/(pods|events)$,^/apis/metrics\.k8s\.io/v1beta1/namespaces/[^/]+/pods$";
 /// The console's list gateway (perf R3, [`crate::list_gateway`]): GET-only
-/// collection reads of the kinds the resources table lists (cluster-wide or
-/// per namespace) plus metrics-server pod metrics — never a single object,
-/// never a sub-resource (exec/attach/proxy/log), never a write.
-const ACCEPT_PATHS_LIST: &str = r"^/api/v1/(namespaces/[^/]+/)?(pods|services|configmaps|secrets|persistentvolumeclaims|events)$,^/apis/(apps/v1/(namespaces/[^/]+/)?(deployments|statefulsets|daemonsets|replicasets)|batch/v1/(namespaces/[^/]+/)?(jobs|cronjobs)|networking\.k8s\.io/v1/(namespaces/[^/]+/)?ingresses|autoscaling/v2/(namespaces/[^/]+/)?horizontalpodautoscalers|argoproj\.io/v1alpha1/(namespaces/[^/]+/)?(rollouts|applications)|metrics\.k8s\.io/v1beta1/(namespaces/[^/]+/)?pods)$";
+/// collection and single-object reads of the kinds the resources table lists
+/// (cluster-wide or per namespace) plus nodes, namespaces and metrics-server
+/// pod/node metrics — never a sub-resource (exec/attach/proxy/log), never a write.
+const ACCEPT_PATHS_LIST: &str = r"^/api/v1/(nodes|namespaces)(/[^/]+)?$,^/api/v1/(namespaces/[^/]+/)?(pods|services|configmaps|secrets|persistentvolumeclaims|events)(/[^/]+)?$,^/apis/(apps/v1/(namespaces/[^/]+/)?(deployments|statefulsets|daemonsets|replicasets)|batch/v1/(namespaces/[^/]+/)?(jobs|cronjobs)|networking\.k8s\.io/v1/(namespaces/[^/]+/)?ingresses|autoscaling/v2/(namespaces/[^/]+/)?horizontalpodautoscalers|argoproj\.io/v1alpha1/(namespaces/[^/]+/)?(rollouts|applications))(/[^/]+)?$,^/apis/metrics\.k8s\.io/v1beta1/(nodes|(namespaces/[^/]+/)?pods)$";
 /// kubectl's `--reject-methods` is a comma list of regexes.
 const REJECT_METHODS: &str = "POST,PUT,PATCH,DELETE,CONNECT,OPTIONS,TRACE";
 /// The pod-HTTP actions pool's proxies (see the module doc).

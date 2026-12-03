@@ -273,11 +273,34 @@ impl EnvironmentManager {
     pub async fn get_environments_for_user<S: SecretAccess + ?Sized>(
         &self,
         pool: &DbPool,
+        secrets: &S,
+        targets: &TargetManager,
+        target: &IdeTargetSpec,
+        ssh: Option<&IdeSshSpec>,
+        caller_is_root: bool,
+    ) -> Result<IdeEnvironmentsResp> {
+        self.get_environments_for_user_with_mode(
+            pool,
+            secrets,
+            targets,
+            target,
+            ssh,
+            caller_is_root,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_environments_for_user_with_mode<S: SecretAccess + ?Sized>(
+        &self,
+        pool: &DbPool,
         _secrets: &S,
         targets: &TargetManager,
         target: &IdeTargetSpec,
         ssh: Option<&IdeSshSpec>,
         caller_is_root: bool,
+        fast_mode: bool,
     ) -> Result<IdeEnvironmentsResp> {
         target.validate()?;
         let project_key = target.project_key();
@@ -299,6 +322,18 @@ impl EnvironmentManager {
         env.env_vars = redact_stored_vars(&stored_vars);
 
         let saved_configs = self.list_run_configs(pool, target).await?;
+
+        if fast_mode {
+            return Ok(IdeEnvironmentsResp {
+                env,
+                python_venvs: Vec::new(),
+                dotenv_files: Vec::new(),
+                configs: saved_configs,
+                detected_configs: Vec::new(),
+                effective_env: BTreeMap::new(),
+                accelerators: Vec::new(),
+            });
+        }
 
         let (dotenv_files, python_venvs, detected_configs, accelerators) = match target.kind {
             IdeTargetKind::Local => {

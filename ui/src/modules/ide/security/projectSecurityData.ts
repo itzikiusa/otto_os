@@ -40,8 +40,11 @@ export function scanDetailChanged(previous: SecurityScanSummary | undefined, nex
 
 export async function latestSecurityDiagnostics(id: string, signal: AbortSignal): Promise<IdeDiagnostic[]> {
   const base = projectSecurityPath(id);
-  const overview = await api.bg.get<ProjectScans>(base, signal);
+  const overview = await api.bg.get<ProjectScans>(`${base}?include_engines=false&include_dast=false`, signal);
   const scan = latestFileScan(overview.scans);
   if (!scan) return [];
+  if (overview.latest_detail && overview.latest_detail.scan.id === scan.id) {
+    return diagnostics(overview.latest_detail);
+  }
   return diagnostics(await api.bg.get<SecurityScanDetail>(`${base}/scans/${encodeURIComponent(scan.id)}`, signal));
 }

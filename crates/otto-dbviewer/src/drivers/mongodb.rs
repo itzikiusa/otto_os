@@ -330,15 +330,27 @@ impl Driver for MongoDriver {
             req.schema.clone().into_iter().collect()
         };
         let needle = req.q.to_lowercase();
+        // Fan out `list_collection_names` across up to 8 databases concurrently
+        // (preserving deterministic sorted DB order via `buffered(8)`).
+        use futures_util::StreamExt as _;
+        let mut stream = futures_util::stream::iter(dbs)
+            .map(|db_name| {
+                let db = client.database(&db_name);
+                async move {
+                    let res = db.list_collection_names().await;
+                    (db_name, res)
+                }
+            })
+            .buffered(8);
         let mut hits = Vec::new();
         let mut truncated = false;
         let mut scanned = 0usize;
-        for db_name in dbs {
+        while let Some((db_name, res)) = stream.next().await {
             if truncated {
                 break;
             }
             scanned += 1;
-            let names = match client.database(&db_name).list_collection_names().await {
+            let names = match res {
                 Ok(mut n) => {
                     n.sort();
                     n

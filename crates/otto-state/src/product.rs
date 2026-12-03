@@ -50,6 +50,16 @@ pub struct ProductStory {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Aggregate child counts for a story, fetched in a single SQLite query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProductStoryCounts {
+    pub versions: i64,
+    pub analyses: i64,
+    pub open_questions: i64,
+    pub notes: i64,
+    pub testcases: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProductStoryVersion {
     pub id: Id,
@@ -1556,6 +1566,30 @@ impl ProductRepo {
         Ok(row.get::<i64, _>("cnt"))
     }
 
+    /// Fetch all five aggregate child counts for a story in one SQLite query
+    /// instead of loading full analyses/questions/notes rows just for `.len()`.
+    pub async fn story_counts(&self, story_id: &Id) -> Result<ProductStoryCounts> {
+        let row = sqlx::query(
+            "SELECT
+                 (SELECT COUNT(*) FROM product_story_versions WHERE story_id = ?1) AS versions,
+                 (SELECT COUNT(*) FROM product_analyses WHERE story_id = ?1) AS analyses,
+                 (SELECT COUNT(*) FROM product_questions WHERE story_id = ?1 AND status = 'open') AS open_questions,
+                 (SELECT COUNT(*) FROM product_notes WHERE story_id = ?1) AS notes,
+                 (SELECT COUNT(*) FROM product_testcases WHERE story_id = ?1) AS testcases",
+        )
+        .bind(story_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("story counts"))?;
+        Ok(ProductStoryCounts {
+            versions: row.get("versions"),
+            analyses: row.get("analyses"),
+            open_questions: row.get("open_questions"),
+            notes: row.get("notes"),
+            testcases: row.get("testcases"),
+        })
+    }
+
     pub async fn get_testcase(&self, id: &Id) -> Result<ProductTestcase> {
         let row = sqlx::query("SELECT * FROM product_testcases WHERE id = ?")
             .bind(id)
@@ -1621,28 +1655,21 @@ impl ProductRepo {
             return Ok(0);
         }
         let now = fmt(Utc::now());
-        let mut total: u64 = 0;
-        // SQLite has no array binding; issue per-id updates in a transaction.
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(dberr("bulk approve begin"))?;
-        for id in ids {
-            let r = sqlx::query(
-                "UPDATE product_testcases SET status = 'approved', updated_at = ?
-                 WHERE id = ? AND run_id = ? AND status = 'draft'",
-            )
-            .bind(&now)
-            .bind(id)
-            .bind(run)
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("bulk approve testcase"))?;
-            total += r.rows_affected();
-        }
-        tx.commit().await.map_err(dberr("bulk approve commit"))?;
-        Ok(total)
+        let ids_json = serde_json::to_string(ids)
+            .map_err(|e| otto_core::Error::Internal(format!("bulk approve serialize: {e}")))?;
+        let res = sqlx::query(
+            "UPDATE product_testcases
+             SET status = 'approved', updated_at = ?
+             WHERE run_id = ? AND status = 'draft'
+               AND id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(&now)
+        .bind(run)
+        .bind(&ids_json)
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("bulk approve testcases"))?;
+        Ok(res.rows_affected())
     }
 
     /// Reorder testcases within a run by assigning each id the `order_idx`
@@ -1655,28 +1682,25 @@ impl ProductRepo {
             return Ok(());
         }
         let now = fmt(Utc::now());
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(dberr("reorder testcases begin"))?;
-        for (idx, id) in ordered_ids.iter().enumerate() {
-            sqlx::query(
-                "UPDATE product_testcases
-                 SET order_idx = ?, updated_at = ?
-                 WHERE id = ? AND run_id = ?",
-            )
-            .bind(idx as i64)
-            .bind(&now)
-            .bind(id)
-            .bind(run)
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("reorder testcase row"))?;
-        }
-        tx.commit()
-            .await
-            .map_err(dberr("reorder testcases commit"))?;
+        let ids_json = serde_json::to_string(ordered_ids)
+            .map_err(|e| otto_core::Error::Internal(format!("reorder testcases serialize: {e}")))?;
+        sqlx::query(
+            "UPDATE product_testcases
+             SET order_idx = (
+                     SELECT MAX(CAST(j.key AS INTEGER))
+                     FROM json_each(?1) AS j
+                     WHERE j.value = product_testcases.id
+                 ),
+                 updated_at = ?2
+             WHERE run_id = ?3
+               AND id IN (SELECT value FROM json_each(?1))",
+        )
+        .bind(&ids_json)
+        .bind(&now)
+        .bind(run)
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("reorder testcases"))?;
         Ok(())
     }
 

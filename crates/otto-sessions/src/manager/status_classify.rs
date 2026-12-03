@@ -33,7 +33,9 @@ use otto_pty::PtyHandle;
 use otto_state::SessionsRepo;
 
 use super::{read_tail, SessionManager, REAP_UNRESUMABLE_GRACE, WORKING_WINDOW};
-use crate::screen::{awaits_approval, busy_prints, row_prints};
+use crate::screen::{awaits_approval, blank_row_print, screen_prints};
+#[cfg(test)]
+use crate::screen::{busy_prints, row_prints};
 
 /// An OPEN turn keeps a session `Working` only while its TUI printed
 /// something this recently. Every agent CLI animates while a turn runs (that
@@ -229,7 +231,7 @@ impl ScreenTracker {
         now: Instant,
         settling: bool,
     ) -> bool {
-        let blank = row_prints(&[String::new()])[0];
+        let blank = blank_row_print();
         let (mut changed, mut appended) = (0usize, false);
         let same_grid = self.size == size && !settling;
         if let Some(prev) = self.prints.as_ref().filter(|_| same_grid) {
@@ -403,16 +405,16 @@ impl StatusClassifier {
         if self.seen_output != Some(last_out) {
             self.seen_output = Some(last_out);
             let h = Arc::clone(&self.handle);
-            let sample =
-                tokio::task::spawn_blocking(move || (h.screen_size(), h.screen_rows())).await;
+            let sample = tokio::task::spawn_blocking(move || h.screen_size_and_rows()).await;
             if let Ok((size, rows)) = sample {
                 self.screen.awaiting_approval = awaits_approval(&rows);
                 let settling = self
                     .handle
                     .last_resize_at()
                     .is_some_and(|t| now.saturating_duration_since(t) < RESIZE_SETTLE);
-                burst = self.screen.observe(size, row_prints(&rows), now, settling);
-                self.screen.observe_busy(busy_prints(&rows), now);
+                let (prints, busy) = screen_prints(&rows);
+                burst = self.screen.observe(size, prints, now, settling);
+                self.screen.observe_busy(busy, now);
             }
         } else {
             self.screen.quiet_tick();

@@ -452,46 +452,49 @@ impl AgentRuntime {
                     l
                 }
             });
+        let open_results = futures_util::future::join_all(req.targets.iter().zip(&resolved).map(
+            |(t, (provider, custom_slug))| {
+                let title = if n > 1 {
+                    let who = custom_slug
+                        .as_deref()
+                        .unwrap_or_else(|| provider_label(*provider));
+                    format!("{base} · {who}")
+                } else {
+                    base.clone()
+                };
+                let open_req = OpenPeerReq {
+                    provider: *provider,
+                    prompt: None,
+                    title: Some(title),
+                    model: t.model.clone(),
+                    effort: None,
+                    cwd: None,
+                    meta: Some(child_meta_with_slug(
+                        caller,
+                        if req.to_me_only {
+                            ChildOpener::Person
+                        } else {
+                            ChildOpener::Agent
+                        },
+                        custom_slug.as_deref(),
+                    )),
+                };
+                async move { self.open_linked(caller, open_req, false).await }
+            },
+        ))
+        .await;
         let mut made: Vec<RuntimeSession> = Vec::with_capacity(n);
-        for (t, (provider, custom_slug)) in req.targets.iter().zip(&resolved) {
-            let title = if n > 1 {
-                let who = custom_slug
-                    .as_deref()
-                    .unwrap_or_else(|| provider_label(*provider));
-                format!("{base} · {who}")
-            } else {
-                base.clone()
-            };
-            let opened = self
-                .open_linked(
-                    caller,
-                    OpenPeerReq {
-                        provider: *provider,
-                        prompt: None,
-                        title: Some(title),
-                        model: t.model.clone(),
-                        effort: None,
-                        cwd: None,
-                        meta: Some(child_meta_with_slug(
-                            caller,
-                            if req.to_me_only {
-                                ChildOpener::Person
-                            } else {
-                                ChildOpener::Agent
-                            },
-                            custom_slug.as_deref(),
-                        )),
-                    },
-                    false,
-                )
-                .await;
-            match opened {
+        let mut open_err: Option<Error> = None;
+        for res in open_results {
+            match res {
                 Ok(s) => made.push(s),
-                Err(e) => {
-                    self.discard_children(&made).await;
-                    return Err(e);
-                }
+                Err(e) if open_err.is_none() => open_err = Some(e),
+                Err(_) => {}
             }
+        }
+        if let Some(e) = open_err {
+            self.discard_children(&made).await;
+            return Err(e);
         }
         // Reporting to the thread's agent: the task header (so its answer wakes
         // that agent) and a bounded summary of the conversation so far.
@@ -501,24 +504,25 @@ impl AgentRuntime {
             let context = self.context_block(caller).await;
             format!("{}\n\n{context}{prompt}", delegation::task_header(&c))
         };
-        for (s, t) in made.iter().zip(&req.targets) {
-            let p = RuntimePromptReq {
-                text: text.clone(),
-                effort: t.effort.clone().filter(|e| !e.trim().is_empty()),
-                images: req.images.clone(),
-                // Narrower than the parent's: the child's first turn sets it.
-                access_mode: (mode != s.access_mode).then_some(mode),
-                ..RuntimePromptReq::default()
-            };
-            if let Err(e) = self.prompt_with(&s.id, &p).await {
-                self.discard_children(&made).await;
-                return Err(e);
-            }
+        let prompt_results =
+            futures_util::future::join_all(made.iter().zip(&req.targets).map(|(s, t)| {
+                let p = RuntimePromptReq {
+                    text: text.clone(),
+                    effort: t.effort.clone().filter(|e| !e.trim().is_empty()),
+                    images: req.images.clone(),
+                    // Narrower than the parent's: the child's first turn sets it.
+                    access_mode: (mode != s.access_mode).then_some(mode),
+                    ..RuntimePromptReq::default()
+                };
+                let sid = s.id.clone();
+                async move { self.prompt_with(&sid, &p).await }
+            }))
+            .await;
+        if let Some(Err(e)) = prompt_results.into_iter().find(Result::is_err) {
+            self.discard_children(&made).await;
+            return Err(e);
         }
-        let mut out = Vec::with_capacity(n);
-        for s in &made {
-            out.push(self.get(&s.id).await?);
-        }
+        let out = futures_util::future::try_join_all(made.iter().map(|s| self.get(&s.id))).await?;
         if let Err(e) = self.notice(caller, &started_notice(&out, &prompt)).await {
             tracing::warn!(session = %caller, "could not note the asked threads: {e}");
         }

@@ -81,13 +81,36 @@ const MAX_TAG_CHARS: usize = 64;
 pub(crate) async fn commit_lock(root: PathBuf, id: &str) -> Result<Arc<tokio::sync::Mutex<()>>> {
     static LOCKS: otto_core::keyed_lock::KeyedLocks<(PathBuf, String)> =
         otto_core::keyed_lock::KeyedLocks::new();
-    tokio::fs::create_dir_all(&root)
+    let canon = canonical_design_root(&root).await?;
+    Ok(LOCKS.handle(&(canon, id.to_owned())))
+}
+
+/// Memoized `create_dir_all` + `canonicalize` for design roots so every commit
+/// or graph lock avoids two blocking filesystem syscalls once the root is known.
+async fn canonical_design_root(raw: &Path) -> Result<PathBuf> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, PathBuf>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(canon) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(raw)
+        .cloned()
+    {
+        return Ok(canon);
+    }
+    tokio::fs::create_dir_all(raw)
         .await
         .map_err(|e| Error::Internal(format!("design root: {e}")))?;
-    let root = tokio::fs::canonicalize(root)
+    let canon = tokio::fs::canonicalize(raw)
         .await
         .map_err(|e| Error::Internal(format!("design root identity: {e}")))?;
-    Ok(LOCKS.handle(&(root, id.to_owned())))
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 1024 {
+        map.clear();
+    }
+    map.insert(raw.to_path_buf(), canon.clone());
+    Ok(canon)
 }
 
 /// Who a write is attributed to.
@@ -947,37 +970,25 @@ impl DesignService {
         bytes: &[u8],
     ) -> Result<LinkReport> {
         let ex = extract_async(&a.format, bytes).await?;
-        // Opposing updates on different artifacts still share one cycle
-        // invariant. Always acquire artifact locks before this graph lock.
-        let graph_lock = commit_lock(self.root(), "__render_graph__").await?;
-        let graph_guard = graph_lock.lock().await;
+
+        // Resolve all target artifacts, version numbers, and `#node` blob
+        // checks BEFORE taking `__render_graph__` so multi-MB disk reads and
+        // parsing on one artifact never stall unrelated artifacts' commits.
+        struct PreparedRef {
+            link: NewLink,
+            uri_s: String,
+            src_node_opt: Option<String>,
+            broken: Option<&'static str>,
+            render_target_id: Option<Id>,
+        }
 
         let mut report = LinkReport::default();
-        let mut links: Vec<NewLink> = Vec::new();
-
-        // One bounded render subgraph for every candidate target.
-        let candidates: Vec<String> = ex
-            .refs
-            .iter()
-            .filter(|r| RENDER_RELS.contains(&r.rel))
-            .filter_map(|r| match &r.target {
-                Target::Uri(u) => Some(u.artifact_id.clone()),
-                Target::LegacyId(id) => Some(id.clone()),
-                Target::Malformed(_) => None,
-            })
-            .collect();
-        let adj = if candidates.is_empty() {
-            graph::Adjacency::new()
-        } else {
-            self.store
-                .render_adjacency(&candidates, ADJACENCY_CAP)
-                .await?
-        };
+        let mut prepared: Vec<PreparedRef> = Vec::with_capacity(ex.refs.len());
+        let mut artifact_cache: HashMap<String, Option<DesignArtifact>> = HashMap::new();
         let mut node_cache: HashMap<String, Option<HashSet<String>>> = HashMap::new();
 
         for r in &ex.refs {
             let src_node = r.src_node.clone().unwrap_or_default();
-            // Resolve the reference to (target artifact?, uri text, node, policy, pin).
             let (target, uri_s, dst_node, policy, mut pinned, mut broken) = match &r.target {
                 Target::Malformed(raw) => {
                     report.broken.push(BrokenRef {
@@ -988,9 +999,15 @@ impl DesignService {
                     continue;
                 }
                 Target::LegacyId(aid) => {
-                    let resolved = match self.store.get_artifact(aid).await? {
-                        Some(t) => Some(t),
-                        None => self.store.find_by_source("product_attachment", aid).await?,
+                    let resolved = if let Some(cached) = artifact_cache.get(aid) {
+                        cached.clone()
+                    } else {
+                        let found = match self.store.get_artifact(aid).await? {
+                            Some(t) => Some(t),
+                            None => self.store.find_by_source("product_attachment", aid).await?,
+                        };
+                        artifact_cache.insert(aid.clone(), found.clone());
+                        found
                     };
                     match resolved {
                         Some(t) => (
@@ -1004,27 +1021,39 @@ impl DesignService {
                         None => {
                             // A legacy attachment not (yet) mirrored — keep the
                             // edge so "Used in" still works after the import.
-                            links.push(NewLink {
-                                src_artifact_id: a.id.clone(),
-                                src_version_id: Some(version.id.clone()),
-                                src_node,
-                                dst_kind: "attachment".into(),
-                                dst_id: aid.clone(),
-                                dst_node: String::new(),
-                                rel: r.rel.into(),
-                                policy: "follow_latest".into(),
-                                pinned_version_id: None,
-                                origin: "extracted".into(),
-                                broken: false,
-                                meta: json!({}),
-                                created_by: version.author_id.clone(),
+                            prepared.push(PreparedRef {
+                                link: NewLink {
+                                    src_artifact_id: a.id.clone(),
+                                    src_version_id: Some(version.id.clone()),
+                                    src_node,
+                                    dst_kind: "attachment".into(),
+                                    dst_id: aid.clone(),
+                                    dst_node: String::new(),
+                                    rel: r.rel.into(),
+                                    policy: "follow_latest".into(),
+                                    pinned_version_id: None,
+                                    origin: "extracted".into(),
+                                    broken: false,
+                                    meta: json!({}),
+                                    created_by: version.author_id.clone(),
+                                },
+                                uri_s: String::new(),
+                                src_node_opt: r.src_node.clone(),
+                                broken: None,
+                                render_target_id: None,
                             });
                             continue;
                         }
                     }
                 }
                 Target::Uri(u) => {
-                    let t = self.store.get_artifact(&u.artifact_id).await?;
+                    let t = if let Some(cached) = artifact_cache.get(&u.artifact_id) {
+                        cached.clone()
+                    } else {
+                        let found = self.store.get_artifact(&u.artifact_id).await?;
+                        artifact_cache.insert(u.artifact_id.clone(), found.clone());
+                        found
+                    };
                     let mut broken: Option<&'static str> = None;
                     let mut pinned: Option<Id> = None;
                     match &t {
@@ -1055,6 +1084,7 @@ impl DesignService {
                     _ => continue,
                 },
             };
+            let mut render_target_id = None;
             if let Some(t) = &target {
                 // `#node` must exist in the version a consumer would render.
                 if broken.is_none() && !dst_node.is_empty() {
@@ -1089,13 +1119,7 @@ impl DesignService {
                     }
                 }
                 if RENDER_RELS.contains(&r.rel) {
-                    if t.id == a.id || graph::reaches(&adj, &t.id, &a.id, ADJACENCY_CAP) {
-                        report.cycles.push(uri_s.clone());
-                        continue;
-                    }
-                    if 1 + graph::depth_below(&adj, &t.id, MAX_RENDER_DEPTH) > MAX_RENDER_DEPTH {
-                        report.depth_exceeded.push(uri_s.clone());
-                    }
+                    render_target_id = Some(t.id.clone());
                 }
                 if policy == "pinned" && pinned.is_none() {
                     // An un-versioned provenance reference pins what exists now.
@@ -1105,28 +1129,66 @@ impl DesignService {
                         .or_else(|| t.head_version_id.clone());
                 }
             }
-            if let Some(reason) = broken {
+            prepared.push(PreparedRef {
+                link: NewLink {
+                    src_artifact_id: a.id.clone(),
+                    src_version_id: Some(version.id.clone()),
+                    src_node,
+                    dst_kind: "artifact".into(),
+                    dst_id,
+                    dst_node,
+                    rel: r.rel.into(),
+                    policy: policy.into(),
+                    pinned_version_id: pinned,
+                    origin: "extracted".into(),
+                    broken: broken.is_some(),
+                    meta: json!({ "uri": uri_s }),
+                    created_by: version.author_id.clone(),
+                },
+                uri_s,
+                src_node_opt: r.src_node.clone(),
+                broken,
+                render_target_id,
+            });
+        }
+
+        let candidates: Vec<String> = prepared
+            .iter()
+            .filter_map(|p| p.render_target_id.clone())
+            .collect();
+
+        // Opposing updates on different artifacts still share one cycle
+        // invariant. Always acquire artifact locks before this graph lock;
+        // hold it ONLY for the adjacency check + atomic link replacement.
+        let graph_lock = commit_lock(self.root(), "__render_graph__").await?;
+        let graph_guard = graph_lock.lock().await;
+
+        let adj = if candidates.is_empty() {
+            graph::Adjacency::new()
+        } else {
+            self.store
+                .render_adjacency(&candidates, ADJACENCY_CAP)
+                .await?
+        };
+        let mut links: Vec<NewLink> = Vec::with_capacity(prepared.len());
+        for p in prepared {
+            if let Some(tid) = &p.render_target_id {
+                if *tid == a.id || graph::reaches(&adj, tid, &a.id, ADJACENCY_CAP) {
+                    report.cycles.push(p.uri_s);
+                    continue;
+                }
+                if 1 + graph::depth_below(&adj, tid, MAX_RENDER_DEPTH) > MAX_RENDER_DEPTH {
+                    report.depth_exceeded.push(p.uri_s.clone());
+                }
+            }
+            if let Some(reason) = p.broken {
                 report.broken.push(BrokenRef {
-                    uri: uri_s.clone(),
-                    src_node: r.src_node.clone(),
+                    uri: p.uri_s,
+                    src_node: p.src_node_opt,
                     reason: reason.into(),
                 });
             }
-            links.push(NewLink {
-                src_artifact_id: a.id.clone(),
-                src_version_id: Some(version.id.clone()),
-                src_node,
-                dst_kind: "artifact".into(),
-                dst_id,
-                dst_node,
-                rel: r.rel.into(),
-                policy: policy.into(),
-                pinned_version_id: pinned,
-                origin: "extracted".into(),
-                broken: broken.is_some(),
-                meta: json!({ "uri": uri_s }),
-                created_by: version.author_id.clone(),
-            });
+            links.push(p.link);
         }
 
         report.extracted = links.len();
@@ -1214,28 +1276,30 @@ impl DesignService {
         let Ok(links) = self.store.links_in(&target.id).await else {
             return;
         };
-        let mut ws_cache: HashMap<String, Option<Id>> = HashMap::new();
-        for l in links
+        let matching: Vec<DesignLink> = links
             .into_iter()
             .filter(|l| policy.is_none_or(|p| l.policy == p))
-        {
-            if !ws_cache.contains_key(&l.src_artifact_id) {
-                let ws = self
-                    .store
-                    .get_artifact(&l.src_artifact_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|a| a.workspace_id);
-                ws_cache.insert(l.src_artifact_id.clone(), ws);
-            }
-            let Some(Some(ws)) = ws_cache.get(&l.src_artifact_id).cloned() else {
+            .collect();
+        if matching.is_empty() {
+            return;
+        }
+        let mut seen = HashSet::with_capacity(matching.len());
+        let ids: Vec<String> = matching
+            .iter()
+            .filter(|l| seen.insert(l.src_artifact_id.as_str()))
+            .map(|l| l.src_artifact_id.clone())
+            .collect();
+        let Ok(ws_map) = self.store.artifact_workspaces(&ids).await else {
+            return;
+        };
+        for l in matching {
+            let Some(ws) = ws_map.get(&l.src_artifact_id).cloned() else {
                 continue;
             };
             self.emit(Event::DesignLinkUpdated {
                 workspace_id: ws,
-                artifact_id: l.src_artifact_id.clone(),
-                link_id: Some(l.id.clone()),
+                artifact_id: l.src_artifact_id,
+                link_id: Some(l.id),
                 target_artifact_id: Some(target.id.clone()),
                 target_version_id: version_id.map(str::to_string),
                 reason: reason.to_string(),
@@ -1481,17 +1545,6 @@ impl DesignService {
                 req.dst_kind
             )));
         }
-        // Validation and insertion must see one graph snapshot, including
-        // concurrent extracted links committed on a different artifact.
-        let graph_lock = if RENDER_RELS.contains(&req.rel.as_str()) {
-            Some(commit_lock(self.root(), "__render_graph__").await?)
-        } else {
-            None
-        };
-        let graph_guard = match graph_lock.as_ref() {
-            Some(lock) => Some(lock.lock().await),
-            None => None,
-        };
         let dst_id = req.dst_id.trim().to_string();
         if dst_id.is_empty() || dst_id.len() > 2_048 {
             return Err(Error::Invalid("dst_id must be 1..=2048 chars".into()));
@@ -1508,6 +1561,7 @@ impl DesignService {
             return Err(Error::Invalid(format!("unknown policy {policy:?}")));
         }
         let mut pinned = req.pinned_version_id;
+        let mut render_target_id: Option<Id> = None;
         match req.dst_kind.as_str() {
             "artifact" => {
                 let t = self.store.require_artifact(&dst_id).await?;
@@ -1517,16 +1571,7 @@ impl DesignService {
                     pinned = t.approved_version_id.clone().or(t.head_version_id.clone());
                 }
                 if RENDER_RELS.contains(&req.rel.as_str()) {
-                    let adj = self
-                        .store
-                        .render_adjacency(std::slice::from_ref(&t.id), ADJACENCY_CAP)
-                        .await?;
-                    if t.id == src.id || graph::reaches(&adj, &t.id, &src.id, ADJACENCY_CAP) {
-                        return Err(Error::Conflict(format!(
-                            "linking {} {} {} would create a render cycle",
-                            src.id, req.rel, t.id
-                        )));
-                    }
+                    render_target_id = Some(t.id);
                 }
             }
             "story" => {
@@ -1544,6 +1589,29 @@ impl DesignService {
             MAX_SIGNAL_PAYLOAD_BYTES,
             "link meta",
         )?;
+        // Cycle validation and insertion share one graph snapshot under
+        // `__render_graph__`, acquired only after target/version reads finish.
+        let graph_lock = if RENDER_RELS.contains(&req.rel.as_str()) {
+            Some(commit_lock(self.root(), "__render_graph__").await?)
+        } else {
+            None
+        };
+        let graph_guard = match graph_lock.as_ref() {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        if let Some(tid) = &render_target_id {
+            let adj = self
+                .store
+                .render_adjacency(std::slice::from_ref(tid), ADJACENCY_CAP)
+                .await?;
+            if *tid == src.id || graph::reaches(&adj, tid, &src.id, ADJACENCY_CAP) {
+                return Err(Error::Conflict(format!(
+                    "linking {} {} {} would create a render cycle",
+                    src.id, req.rel, tid
+                )));
+            }
+        }
         let link = self
             .store
             .insert_link(&NewLink {

@@ -100,8 +100,8 @@ fn which_in_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
-async fn docker_daemon_ready() -> bool {
-    let Some(docker) = which_in_path("docker")
+fn find_docker_bin() -> Option<PathBuf> {
+    which_in_path("docker")
         .or_else(|| {
             let p = PathBuf::from("/usr/local/bin/docker");
             p.is_file().then_some(p)
@@ -110,9 +110,35 @@ async fn docker_daemon_ready() -> bool {
             let p = PathBuf::from("/opt/homebrew/bin/docker");
             p.is_file().then_some(p)
         })
-    else {
+}
+
+#[cfg(unix)]
+async fn ping_docker_unix_socket(socket_path: &Path) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    if tokio::fs::symlink_metadata(socket_path).await.is_err() {
         return false;
+    }
+    let ping = async {
+        let mut stream = UnixStream::connect(socket_path).await.ok()?;
+        stream
+            .write_all(b"GET /_ping HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            .await
+            .ok()?;
+        let mut buf = [0u8; 256];
+        let n = stream.read(&mut buf).await.ok()?;
+        let head = std::str::from_utf8(&buf[..n]).ok()?;
+        let status_line = head.lines().next()?;
+        Some(status_line.starts_with("HTTP/1.") && status_line.contains(" 200"))
     };
+    matches!(
+        tokio::time::timeout(Duration::from_millis(150), ping).await,
+        Ok(Some(true))
+    )
+}
+
+async fn docker_info_fallback(docker: &Path) -> bool {
     let check = Command::new(docker)
         .args(["info", "--format", "{{.ServerVersion}}"])
         .stdin(Stdio::null())
@@ -123,6 +149,42 @@ async fn docker_daemon_ready() -> bool {
         tokio::time::timeout(Duration::from_secs(3), check).await,
         Ok(Ok(status)) if status.success()
     )
+}
+
+async fn docker_daemon_ready() -> bool {
+    let Some(docker) = find_docker_bin() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        if let Ok(host) = std::env::var("DOCKER_HOST") {
+            let host = host.trim();
+            if !host.is_empty() {
+                if let Some(sock) = host.strip_prefix("unix://") {
+                    return ping_docker_unix_socket(Path::new(sock)).await;
+                }
+                // Non-unix DOCKER_HOST (tcp://, ssh://, etc.): fall back to `docker info`.
+                return docker_info_fallback(&docker).await;
+            }
+        }
+        let mut candidates = vec![PathBuf::from("/var/run/docker.sock")];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            candidates.push(home.join(".colima/default/docker.sock"));
+            candidates.push(home.join(".orbstack/run/docker.sock"));
+            candidates.push(home.join(".rd/docker.sock"));
+            candidates.push(home.join(".docker/run/docker.sock"));
+        }
+        for sock in candidates {
+            if ping_docker_unix_socket(&sock).await {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        docker_info_fallback(&docker).await
+    }
 }
 
 /// Run OWASP ZAP Baseline / Safe API passive scan against a confirmed target.

@@ -22,22 +22,172 @@ pub fn parse_records(bytes: &[u8]) -> Vec<Value> {
     out
 }
 
+#[inline]
+pub(crate) fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&b) = bytes.first() {
+        if b.is_ascii_whitespace() {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = bytes.last() {
+        if b.is_ascii_whitespace() {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Iterate every complete (`\n`-terminated), non-blank line slice in `bytes`
+/// using SIMD `memchr` without copying or UTF-8-converting the whole chunk.
+pub(crate) fn for_each_line_bytes(bytes: &[u8], mut f: impl FnMut(&[u8])) -> usize {
+    let mut start = 0usize;
+    let mut n = 0usize;
+    for nl in memchr::memchr_iter(b'\n', bytes) {
+        let mut line = &bytes[start..nl];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        start = nl + 1;
+        let trimmed = trim_ascii_whitespace(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed[0].is_ascii() && std::str::from_utf8(trimmed).is_ok_and(|s| s.trim().is_empty())
+        {
+            continue;
+        }
+        f(trimmed);
+        n += 1;
+    }
+    n
+}
+
+/// Lightweight top-level JSON header fields peeked from the opening flat
+/// key/value pairs of a JSONL line without building a `serde_json::Value` DOM.
+#[derive(Debug, Default)]
+pub(crate) struct FastHeader<'a> {
+    pub kind: Option<&'a str>,
+    pub timestamp: Option<&'a str>,
+}
+
+/// Peek leading top-level `"type"` and `"timestamp"` string fields from a
+/// trimmed JSONL object line. Stops at the first nested `{`/`[` value or any
+/// escape/syntax ambiguity so callers safely fall back to full parsing.
+pub(crate) fn fast_header(trimmed: &[u8]) -> Option<FastHeader<'_>> {
+    if trimmed.len() < 2 || trimmed[0] != b'{' || trimmed[trimmed.len() - 1] != b'}' {
+        return None;
+    }
+    let mut hdr = FastHeader::default();
+    let mut i = 1usize;
+    let end = trimmed.len() - 1;
+    let mut fields = 0usize;
+    while i < end && fields < 12 {
+        while i < end && trimmed[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= end {
+            break;
+        }
+        if trimmed[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if trimmed[i] != b'"' {
+            break;
+        }
+        i += 1;
+        let k_start = i;
+        while i < end && trimmed[i] != b'"' {
+            if trimmed[i] == b'\\' {
+                return None;
+            }
+            i += 1;
+        }
+        if i >= end {
+            return None;
+        }
+        let key = &trimmed[k_start..i];
+        i += 1; // closing '"'
+        while i < end && trimmed[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= end || trimmed[i] != b':' {
+            return None;
+        }
+        i += 1;
+        while i < end && trimmed[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= end {
+            return None;
+        }
+        fields += 1;
+        match trimmed[i] {
+            b'"' => {
+                i += 1;
+                let v_start = i;
+                let scan_limit = (v_start + 512).min(end);
+                let mut escaped = false;
+                while i < scan_limit && trimmed[i] != b'"' {
+                    if trimmed[i] == b'\\' {
+                        escaped = true;
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                }
+                if i >= scan_limit || trimmed[i] != b'"' {
+                    break;
+                }
+                let val = &trimmed[v_start..i];
+                i += 1;
+                if !escaped {
+                    if key == b"type" {
+                        hdr.kind = std::str::from_utf8(val).ok();
+                    } else if key == b"timestamp" {
+                        hdr.timestamp = std::str::from_utf8(val).ok();
+                    }
+                }
+            }
+            b'{' | b'[' => break,
+            _ => {
+                while i < end && trimmed[i] != b',' && !trimmed[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            }
+        }
+        if hdr.kind.is_some() && hdr.timestamp.is_some() {
+            break;
+        }
+    }
+    hdr.kind.map(|_| hdr)
+}
+
 /// [`parse_records`] one record at a time: `f` gets each complete record in
 /// order and owns it, so a whole-file fold never holds the file as a `Vec` of
 /// `Value`s (a 65 MB transcript is several times that in `Value`s, and
 /// dropping them cost more than folding). Returns the number of records.
 pub fn for_each_record(bytes: &[u8], mut f: impl FnMut(Value)) -> usize {
-    let complete = match bytes.iter().rposition(|b| *b == b'\n') {
-        Some(nl) => &bytes[..=nl],
-        None => return 0,
-    };
-    let text = String::from_utf8_lossy(complete);
-    let mut n = 0;
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        f(parse_line(line));
-        n += 1;
+    for_each_line_bytes(bytes, |line| f(parse_line_bytes(line)))
+}
+
+/// Parse one trimmed byte line; UTF-8 lossy conversion happens only if the line
+/// is not valid UTF-8. Malformed JSON → the [`UNPARSEABLE_TYPE`] placeholder.
+pub fn parse_line_bytes(line: &[u8]) -> Value {
+    let trimmed = trim_ascii_whitespace(line);
+    match std::str::from_utf8(trimmed) {
+        Ok(s) => serde_json::from_str::<Value>(s)
+            .unwrap_or_else(|_| serde_json::json!({ "type": UNPARSEABLE_TYPE })),
+        Err(_) => {
+            let lossy = String::from_utf8_lossy(trimmed);
+            serde_json::from_str::<Value>(lossy.trim())
+                .unwrap_or_else(|_| serde_json::json!({ "type": UNPARSEABLE_TYPE }))
+        }
     }
-    n
 }
 
 /// Parse one line; malformed JSON → the [`UNPARSEABLE_TYPE`] placeholder.

@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::{FoldOpts, Folder, Provider};
 
@@ -66,7 +66,7 @@ impl LineIndex {
                 return Ok(());
             }
             let mut rest = &buf[..n];
-            while let Some(nl) = rest.iter().position(|b| *b == b'\n') {
+            while let Some(nl) = memchr::memchr(b'\n', rest) {
                 blank = blank && rest[..nl].iter().all(u8::is_ascii_whitespace);
                 if !blank {
                     self.starts.push(line);
@@ -91,12 +91,10 @@ fn file_id(_: &std::fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
-/// The line index of `path`, brought up to date (cached per path, so a
-/// re-open scans only what was appended since). Readers of one path take
-/// turns on its slot: a concurrent read waits for the tail scan in flight
-/// instead of finding the entry gone and rescanning the file from byte 0.
-pub fn line_index(path: &Path) -> std::io::Result<Arc<LineIndex>> {
-    type Slot = Arc<Mutex<Arc<LineIndex>>>;
+/// Shared cached `RwLock<LineIndex>` slot brought up to date without cloning
+/// the offset vector on concurrent reads.
+fn line_index_slot(path: &Path) -> std::io::Result<Arc<RwLock<LineIndex>>> {
+    type Slot = Arc<RwLock<LineIndex>>;
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Slot>>> = OnceLock::new();
     let slot = {
         let mut map = CACHE
@@ -110,9 +108,25 @@ pub fn line_index(path: &Path) -> std::io::Result<Arc<LineIndex>> {
         }
         map.entry(path.to_path_buf()).or_default().clone()
     };
-    let mut index = slot.lock().unwrap_or_else(|p| p.into_inner());
-    Arc::make_mut(&mut index).update(path)?;
-    Ok(index.clone())
+    let meta = std::fs::metadata(path)?;
+    let up_to_date = {
+        let idx = slot.read().unwrap_or_else(|p| p.into_inner());
+        idx.file == file_id(&meta) && idx.end == meta.len()
+    };
+    if !up_to_date {
+        let mut idx = slot.write().unwrap_or_else(|p| p.into_inner());
+        idx.update(path)?;
+    }
+    Ok(slot)
+}
+
+/// The line index of `path`, brought up to date (cached per path, so a
+/// re-open scans only what was appended since). Readers share the cached
+/// `RwLock<LineIndex>` so concurrent reads never clone on update.
+pub fn line_index(path: &Path) -> std::io::Result<Arc<LineIndex>> {
+    let slot = line_index_slot(path)?;
+    let idx = slot.read().unwrap_or_else(|p| p.into_inner());
+    Ok(Arc::new(idx.clone()))
 }
 
 /// The newest window of `path` for a live tail: the whole file when it is
@@ -179,14 +193,23 @@ pub fn fold_window<'a>(
     before: Option<usize>,
     mut budget: u64,
 ) -> std::io::Result<Window<'a>> {
-    let index = line_index(path)?;
-    let stop = before.unwrap_or(usize::MAX).min(index.starts.len());
-    let end = index.starts.get(stop).copied().unwrap_or(index.end);
+    let slot = line_index_slot(path)?;
+    let (stop, end) = {
+        let index = slot.read().unwrap_or_else(|p| p.into_inner());
+        let stop = before.unwrap_or(usize::MAX).min(index.starts.len());
+        let end = index.starts.get(stop).copied().unwrap_or(index.end);
+        (stop, end)
+    };
     loop {
-        let first = index.starts[..stop]
-            .partition_point(|s| s + budget < end)
-            .min(stop.saturating_sub(1));
-        let start = index.starts.get(first).copied().unwrap_or(end);
+        let (first, start) = {
+            let index = slot.read().unwrap_or_else(|p| p.into_inner());
+            let stop = stop.min(index.starts.len());
+            let first = index.starts[..stop]
+                .partition_point(|s| s + budget < end)
+                .min(stop.saturating_sub(1));
+            let start = index.starts.get(first).copied().unwrap_or(end);
+            (first, start)
+        };
         if end - start > budget.max(MAX_WINDOW_BYTES) {
             return Err(crate::limit_exceeded());
         }

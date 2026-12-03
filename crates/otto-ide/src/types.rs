@@ -310,6 +310,10 @@ pub struct IdeTargetQuery {
     /// defaults to `false` so workspace open never waits on external HTTPS.
     #[serde(default)]
     pub include_catalog: bool,
+    /// Optional mode selector (e.g. `mode=fast` on `GET /ide/environments` returns
+    /// persisted project env + `additional_roots` immediately without filesystem probes).
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 impl IdeTargetQuery {

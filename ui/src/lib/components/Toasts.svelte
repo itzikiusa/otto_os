@@ -21,7 +21,7 @@
      each toast re-reads the whole toast when its ×N count bumps. No role on
      the container, so it isn't a second "status" landmark.
      The lift is set HERE, not on :root — see FloatingBar's toast-lift effect. -->
-<div class="toasts" aria-live="polite" aria-relevant="additions text" style:--toast-lift="{toasts.lift}px">
+<div class="toasts" aria-live="polite" aria-relevant="additions text" style:--toast-lift="{toasts.lift}px" style:--toast-lift-page="{toasts.pageLift}px" style:--toast-lift-phone="{toasts.phoneLift}px">
   {#each toasts.toasts as t (t.id)}
     <!-- An error interrupts (assertive); everything else waits its turn in
          the container's polite region. The timer holds while the pointer or

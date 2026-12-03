@@ -166,6 +166,26 @@ pub fn resolve_skill_inline(library: &otto_context::Library, name: &str) -> Stri
     String::new()
 }
 
+/// Async wrapper around [`resolve_skill_inline`] that offloads filesystem reads
+/// (`SKILL.md` + `references/*.md`) onto Tokio's blocking pool.
+pub async fn resolve_skill_inline_async(library: otto_context::Library, name: String) -> String {
+    tokio::task::spawn_blocking(move || resolve_skill_inline(&library, &name))
+        .await
+        .unwrap_or_default()
+}
+
+/// Async wrapper around [`expand_agent_runs`] that offloads skill + reference
+/// disk reads onto Tokio's blocking pool.
+pub async fn expand_agent_runs_async(
+    cfg: ReviewConfig,
+    mode: otto_core::domain::ReviewMode,
+    library: otto_context::Library,
+) -> Vec<AgentRun> {
+    tokio::task::spawn_blocking(move || expand_agent_runs(&cfg, mode, &library))
+        .await
+        .unwrap_or_default()
+}
+
 /// Slugify a review agent's display name into a skill name: lowercase, runs of
 /// non-alphanumerics collapse to a single `-`, trimmed. "Correctness review" →
 /// `correctness-review`, "Grill" → `grill`. Used to find the lens skill when a

@@ -166,9 +166,9 @@ impl MemoryService {
     }
 
     /// [`Self::save`], reporting per item whether it was created, revived
-    /// from an inactive duplicate, or already live. Each item is ONE write
-    /// transaction covering the dedup lookup, the row and its FTS entry
-    /// ([`MemoriesRepo::save_one`]). Local store only (a remote host reports
+    /// from an inactive duplicate, or already live. Runs in ONE write
+    /// transaction covering the dedup lookup, row writes and FTS entries
+    /// ([`MemoriesRepo::save_batch`]). Local store only (a remote host reports
     /// no outcomes).
     pub async fn save_detailed(
         &self,
@@ -181,35 +181,40 @@ impl MemoryService {
                 "detailed save must run on the memory host".into(),
             ));
         }
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
         let fts = self.fts_ready().await;
-        let mut out = Vec::with_capacity(items.len());
-        for nm in items {
-            let (m, outcome) = self.repo.save_one(ws, by, nm, fts).await?;
-            if m.visibility == "shared" {
-                if let Some(v) = &self.vault {
-                    // The row is already committed. Report export failure so
-                    // callers can retry, including a deduplicated save. Missing
-                    // exports are repaired without overwriting external edits.
-                    let (writer, workspace, memory) = (v.clone(), ws.to_string(), m.clone());
-                    tokio::task::spawn_blocking(move || {
-                        writer.write_missing(&workspace, &memory, &[])
-                    })
-                    .await
-                    .map_err(|e| {
-                        otto_core::Error::Internal(format!(
-                            "memory {} saved; vault export task failed: {e}; retry the same save",
-                            m.id
-                        ))
-                    })?
-                    .map_err(|e| {
-                        otto_core::Error::Internal(format!(
-                            "memory {} saved; vault export failed: {e}; retry the same save",
-                            m.id
-                        ))
-                    })?;
-                }
+        let out = self.repo.save_batch(ws, by, items, fts).await?;
+        if let Some(v) = &self.vault {
+            let shared: Vec<Memory> = out
+                .iter()
+                .filter(|(m, _)| m.visibility == "shared")
+                .map(|(m, _)| m.clone())
+                .collect();
+            if !shared.is_empty() {
+                // Rows are already committed. Report export failure so callers
+                // can retry, including a deduplicated save. Missing exports are
+                // repaired without overwriting external edits.
+                let (writer, workspace) = (v.clone(), ws.to_string());
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    for m in &shared {
+                        writer.write_missing(&workspace, m, &[]).map_err(|e| {
+                            otto_core::Error::Internal(format!(
+                                "memory {} saved; vault export failed: {e}; retry the same save",
+                                m.id
+                            ))
+                        })?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| {
+                    otto_core::Error::Internal(format!(
+                        "memories saved; vault export task failed: {e}; retry the same save"
+                    ))
+                })??;
             }
-            out.push((m, outcome));
         }
         Ok(out)
     }
@@ -323,30 +328,35 @@ impl MemoryService {
                 "graph import must run on the memory host".into(),
             ));
         }
-        let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for n in &g.nodes {
-            let created = self
-                .save(ws, by, vec![crate::ingest::node_to_memory(collection, n)])
-                .await?;
-            if let Some(m) = created.into_iter().next() {
-                map.insert(n.id.clone(), m.id);
-            }
+        let new_memories: Vec<NewMemory> = g
+            .nodes
+            .iter()
+            .map(|n| crate::ingest::node_to_memory(collection, n))
+            .collect();
+        let created = self.save(ws, by, new_memories).await?;
+        let mut map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::with_capacity(created.len());
+        for (n, m) in g.nodes.iter().zip(created) {
+            map.insert(n.id.clone(), m.id);
         }
-        let mut edges = 0;
-        for e in &g.edges {
-            if let (Some(s), Some(t)) = (map.get(&e.source), map.get(&e.target)) {
-                self.repo
-                    .link(
-                        s,
-                        t,
-                        e.rel.as_deref().unwrap_or("relates_to"),
-                        1.0,
-                        e.certainty.as_deref(),
-                    )
-                    .await?;
-                edges += 1;
-            }
-        }
+        let links: Vec<MemoryLink> = g
+            .edges
+            .iter()
+            .filter_map(|e| {
+                let (Some(s), Some(t)) = (map.get(&e.source), map.get(&e.target)) else {
+                    return None;
+                };
+                Some(MemoryLink {
+                    src_id: s.clone(),
+                    dst_id: t.clone(),
+                    rel: e.rel.clone().unwrap_or_else(|| "relates_to".into()),
+                    weight: 1.0,
+                    certainty: e.certainty.clone(),
+                })
+            })
+            .collect();
+        let edges = links.len();
+        self.repo.link_batch(&links).await?;
         Ok(crate::ingest::ImportStats {
             nodes: map.len(),
             edges,
@@ -400,6 +410,27 @@ impl MemoryService {
         viewer: Option<&str>,
     ) -> Result<(Vec<MemoryLink>, Vec<Memory>)> {
         let links = self.links_visible(ws, id, viewer).await?;
+        if self.remote.is_none() {
+            let mut seen = std::collections::HashSet::with_capacity(links.len());
+            let mut other_ids = Vec::with_capacity(links.len());
+            for l in &links {
+                let other = if l.src_id == id { &l.dst_id } else { &l.src_id };
+                if seen.insert(other.as_str()) {
+                    other_ids.push(other.clone());
+                }
+            }
+            let fetched = self.repo.get_many_visible(ws, &other_ids, viewer).await?;
+            let by_id: std::collections::HashMap<String, Memory> =
+                fetched.into_iter().map(|m| (m.id.clone(), m)).collect();
+            let neighbors = links
+                .iter()
+                .filter_map(|l| {
+                    let other = if l.src_id == id { &l.dst_id } else { &l.src_id };
+                    by_id.get(other).cloned()
+                })
+                .collect();
+            return Ok((links, neighbors));
+        }
         let mut neighbors = Vec::new();
         for l in &links {
             let other = if l.src_id == id { &l.dst_id } else { &l.src_id };
@@ -416,7 +447,16 @@ impl MemoryService {
     /// structured "why selected" reason per hit. The legacy `semantic`/`hybrid`
     /// modes are accepted and execute the same keyword path (tolerant contract
     /// for existing callers; vectors are gone).
-    pub async fn search(&self, ws: &str, mut q: MemoryQuery) -> Result<Vec<MemoryHit>> {
+    pub async fn search(&self, ws: &str, q: MemoryQuery) -> Result<Vec<MemoryHit>> {
+        self.search_inner(ws, q, true).await
+    }
+
+    async fn search_inner(
+        &self,
+        ws: &str,
+        mut q: MemoryQuery,
+        bump_access: bool,
+    ) -> Result<Vec<MemoryHit>> {
         q.k = if q.k == 0 { 20 } else { q.k.min(200) };
         if let Some(r) = &self.remote {
             return r.search(ws, &q).await;
@@ -546,13 +586,15 @@ impl MemoryService {
         hits.truncate(limit);
         // Bump access counts in the BACKGROUND — it's non-critical and a write,
         // so it must never make a search wait on the SQLite write lock.
-        let ids: Vec<String> = hits.iter().map(|h| h.memory.id.clone()).collect();
-        if !ids.is_empty() {
-            let repo = self.repo.clone();
-            let ws_owned = ws.to_string();
-            tokio::spawn(async move {
-                let _ = repo.bump_access(&ws_owned, &ids).await;
-            });
+        if bump_access {
+            let ids: Vec<String> = hits.iter().map(|h| h.memory.id.clone()).collect();
+            if !ids.is_empty() {
+                let repo = self.repo.clone();
+                let ws_owned = ws.to_string();
+                tokio::spawn(async move {
+                    let _ = repo.bump_access(&ws_owned, &ids).await;
+                });
+            }
         }
         Ok(hits)
     }
@@ -567,7 +609,7 @@ impl MemoryService {
         if let Some(r) = &self.remote {
             return r.recall_brief(ws, story, &opts).await;
         }
-        let groups: &[(&str, &[&str])] = &[
+        let groups: [(&str, &[&str]); 6] = [
             (
                 "Constraints & Requirements",
                 &[kind::CONSTRAINT, kind::REQUIREMENT],
@@ -583,23 +625,41 @@ impl MemoryService {
         } else {
             opts.token_budget
         };
+        let mk_query = |kinds: &[&str]| MemoryQuery {
+            text: opts.focus.clone(),
+            story_id: Some(story.to_string()),
+            kinds: kinds.iter().map(|s| s.to_string()).collect(),
+            k: 8,
+            mode: SearchMode::Keyword,
+            viewer: opts.viewer.clone(),
+            ..Default::default()
+        };
+        let (g0, g1, g2, g3, g4, g5) = tokio::try_join!(
+            self.search_inner(ws, mk_query(groups[0].1), false),
+            self.search_inner(ws, mk_query(groups[1].1), false),
+            self.search_inner(ws, mk_query(groups[2].1), false),
+            self.search_inner(ws, mk_query(groups[3].1), false),
+            self.search_inner(ws, mk_query(groups[4].1), false),
+            self.search_inner(ws, mk_query(groups[5].1), false),
+        )?;
+        let group_hits = [
+            (groups[0].0, g0),
+            (groups[1].0, g1),
+            (groups[2].0, g2),
+            (groups[3].0, g3),
+            (groups[4].0, g4),
+            (groups[5].0, g5),
+        ];
+
         let mut budget = total;
         let mut sections = Vec::new();
         let mut used = Vec::new();
-        for (heading, kinds) in groups {
-            let q = MemoryQuery {
-                text: opts.focus.clone(),
-                story_id: Some(story.to_string()),
-                kinds: kinds.iter().map(|s| s.to_string()).collect(),
-                k: 8,
-                mode: SearchMode::Keyword,
-                viewer: opts.viewer.clone(),
-                ..Default::default()
-            };
-            let hits = self.search(ws, q).await?;
+        let mut bump_ids = Vec::new();
+        for (heading, hits) in group_hits {
             let mut body = String::new();
             let mut refs = Vec::new();
             for h in hits {
+                bump_ids.push(h.memory.id.clone());
                 let cost = est_tokens(&h.memory.body);
                 if cost > budget {
                     continue;
@@ -616,6 +676,13 @@ impl MemoryService {
                     refs,
                 });
             }
+        }
+        if !bump_ids.is_empty() {
+            let repo = self.repo.clone();
+            let ws_owned = ws.to_string();
+            tokio::spawn(async move {
+                let _ = repo.bump_access(&ws_owned, &bump_ids).await;
+            });
         }
         Ok(RecallBrief {
             story_id: story.to_string(),

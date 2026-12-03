@@ -500,12 +500,11 @@ impl LocalGit {
             // the new name alone reads as a plain add, which slips past the
             // "stage the whole file" guard and unstages to `D` + `??`.
             if let Some(orig) = self
-                .tracked_status()
+                .staged_renames()
                 .await?
-                .changes
                 .into_iter()
-                .find(|c| c.kind == "renamed" && c.path == path)
-                .and_then(|c| c.orig_path)
+                .find(|(dest, _)| dest == path)
+                .map(|(_, orig)| orig)
             {
                 paths.push(orig);
             }
@@ -627,8 +626,11 @@ pub(crate) fn validate(req: &StageHunkReq) -> Result<()> {
     Ok(())
 }
 
-/// The whole operation minus auth/locking — the unit the tests drive.
-pub(crate) async fn run_hunk_op(git: &LocalGit, req: &StageHunkReq) -> Result<StageHunkResp> {
+/// The mutation half of a hunk operation (everything that needs `repo_lock`).
+async fn mutate_hunk_op(
+    git: &LocalGit,
+    req: &StageHunkReq,
+) -> Result<(DiffTarget, Option<String>)> {
     validate(req)?;
     // The target is derived from `op`, never taken from the client: `working`
     // (which carries untracked files) must never reach `apply`/`stash create`.
@@ -671,23 +673,36 @@ pub(crate) async fn run_hunk_op(git: &LocalGit, req: &StageHunkReq) -> Result<St
             backup
         }
     };
+    Ok((target, backup_stash))
+}
+
+async fn refresh_after_hunk_op(
+    git: &LocalGit,
+    target: &DiffTarget,
+    path: &str,
+    backup_stash: Option<String>,
+) -> Result<StageHunkResp> {
+    // Capped like the per-file `/diff?path=&full=true` the UI loaded the
+    // file with (a "Load anyway" file must not come back as 40k lines of
+    // JSON on every hunk click; past the ceiling it is `too_large`).
+    let opts = crate::local::DiffOpts {
+        path: Some(path.to_string()),
+        caps: Some(crate::parse::DiffCaps::FULL_FILE),
+        ..Default::default()
+    };
+    let (status, diff) = tokio::join!(git.status(), git.diff_with(target, &opts));
     Ok(StageHunkResp {
-        status: git.status().await?,
-        // Capped like the per-file `/diff?path=&full=true` the UI loaded the
-        // file with (a "Load anyway" file must not come back as 40k lines of
-        // JSON on every hunk click; past the ceiling it is `too_large`).
-        diff: git
-            .diff_with(
-                &target,
-                &crate::local::DiffOpts {
-                    path: Some(req.path.clone()),
-                    caps: Some(crate::parse::DiffCaps::FULL_FILE),
-                    ..Default::default()
-                },
-            )
-            .await?,
+        status: status?,
+        diff: diff?,
         backup_stash,
     })
+}
+
+/// The whole operation minus auth/locking — the unit the tests drive.
+#[cfg(test)]
+pub(crate) async fn run_hunk_op(git: &LocalGit, req: &StageHunkReq) -> Result<StageHunkResp> {
+    let (target, backup_stash) = mutate_hunk_op(git, req).await?;
+    refresh_after_hunk_op(git, &target, &req.path, backup_stash).await
 }
 
 async fn repo_stage_hunk(
@@ -697,9 +712,15 @@ async fn repo_stage_hunk(
     Json(req): Json<StageHunkReq>,
 ) -> ApiResult<Json<StageHunkResp>> {
     let lock = repo_lock(&id);
-    let _g = lock.lock().await;
+    let g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    Ok(Json(run_hunk_op(&git, &req).await?))
+    let (target, backup_stash) = mutate_hunk_op(&git, &req).await?;
+    // Release `repo_lock` immediately after mutation so concurrent reads and
+    // our own status+diff refresh run lock-free.
+    drop(g);
+    Ok(Json(
+        refresh_after_hunk_op(&git, &target, &req.path, backup_stash).await?,
+    ))
 }
 
 // ---------------------------------------------------------------------------

@@ -48,7 +48,47 @@ class ToastStore {
   toasts: Toast[] = $state([]);
   /** px the toast stack rises to clear the in-app floating command bar. */
   lift = $state(0);
+  /** px the toast stack rises on desktop/tablet to clear a bottom composer (e.g. Threads). */
+  pageLift = $state(0);
+  /** px the toast stack rises on phones to clear a bottom composer (e.g. Personal Agents chat). */
+  phoneLift = $state(0);
+  private pageLifts = new Map<symbol, number>();
+  private phoneLifts = new Map<symbol, number>();
   private timers = new Map<number, Timer>();
+
+  /** Raise the desktop/tablet toast stack while a page with a bottom composer is mounted. */
+  setPageLift(px: number): () => void {
+    const key = Symbol();
+    this.pageLifts.set(key, px);
+    this.syncPageLift();
+    return () => {
+      this.pageLifts.delete(key);
+      this.syncPageLift();
+    };
+  }
+
+  /** Raise the phone toast stack while a page with a bottom composer is mounted. */
+  setPhoneLift(px: number): () => void {
+    const key = Symbol();
+    this.phoneLifts.set(key, px);
+    this.syncPhoneLift();
+    return () => {
+      this.phoneLifts.delete(key);
+      this.syncPhoneLift();
+    };
+  }
+
+  private syncPageLift(): void {
+    let max = 0;
+    for (const v of this.pageLifts.values()) if (v > max) max = v;
+    this.pageLift = max;
+  }
+
+  private syncPhoneLift(): void {
+    let max = 0;
+    for (const v of this.phoneLifts.values()) if (v > max) max = v;
+    this.phoneLift = max;
+  }
 
   push(
     level: Toast['level'],

@@ -600,174 +600,171 @@ pub async fn prepare_lsp_ws_session(
         None => None,
     };
 
-    let resolved_root = {
-        let lang_cl = lang.clone();
-        let root_cl = expanded_root.clone();
-        let fh_cl = file_hint.clone();
-        let plugins_cl = ide.plugins.clone();
-        tokio::task::spawn_blocking(move || {
-            resolve_local_lsp_module_root(&lang_cl, &root_cl, fh_cl, &plugins_cl)
-        })
-        .await
-        .map_err(|_| LspWsError::internal("local module root resolution failed"))??
-    };
+    // Collapse module-root resolution, single-language binary lookup, root canonicalization,
+    // trust verification, and per-language SDK/tool resolution into ONE `spawn_blocking` hop.
+    let lang_cl = lang.clone();
+    let expanded_root_cl = expanded_root.clone();
+    let fh_cl = file_hint.clone();
+    let data_dir = ide.data_dir.clone();
+    let plugins_cl = ide.plugins.clone();
+    let envs_cl = ide.environments.clone();
+    let (resolved_root, opened_root, resolved_lang, launch_cmd, resolved_args, local_vue_tsdk) =
+        tokio::task::spawn_blocking(move || -> std::result::Result<_, LspWsError> {
+            let resolved_root =
+                resolve_local_lsp_module_root(&lang_cl, &expanded_root_cl, fh_cl, &plugins_cl)?;
+            let Some(resolved) =
+                servers::resolve_lang_with_ide(&lang_cl, &data_dir, &plugins_cl)
+            else {
+                return Err(LspWsError::bad_request(format!(
+                    "unknown language: '{lang_cl}'"
+                )));
+            };
+            if !resolved.available {
+                return Err(LspWsError::unavailable(format!(
+                    "no language server found for '{lang_cl}' ('{}')",
+                    resolved.command
+                )));
+            }
+            #[allow(clippy::disallowed_methods)]
+            let opened_root = std::fs::canonicalize(&expanded_root_cl)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| expanded_root_cl.clone());
 
-    let resolved = {
-        let lang_cl = lang.clone();
-        let data_dir = ide.data_dir.clone();
-        let plugins = ide.plugins.clone();
-        tokio::task::spawn_blocking(move || {
-            servers::resolve_lang_with_ide(&lang_cl, &data_dir, &plugins)
-        })
-        .await
-        .map_err(|_| LspWsError::internal("language server lookup failed"))?
-    };
-    let Some(resolved) = resolved else {
-        return Err(LspWsError::bad_request(format!(
-            "unknown language: '{lang}'"
-        )));
-    };
-    if !resolved.available {
-        return Err(LspWsError::unavailable(format!(
-            "no language server found for '{lang}' ('{}')",
-            resolved.command
-        )));
-    }
-    #[allow(clippy::disallowed_methods)]
-    let opened_root = std::fs::canonicalize(&expanded_root)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| expanded_root.clone());
-    if resolved.lang == "zig"
-        && !zig_lsp_execution_trusted_for_project(
-            &ide.environments,
-            &resolved_root,
-            &opened_root,
-            None,
-        )
-    {
-        return Err(LspWsError {
-            status: StatusCode::FORBIDDEN,
-            code: "zig_lsp_requires_trust",
-            message: format!(
-                "ZLS evaluates build.zig during discovery; set {TRUST_ZIG_LSP_ENV}=1 in project environment settings to start ZLS"
-            ),
-        });
-    }
-    if resolved.lang == "kotlin"
-        && !kotlin_lsp_execution_trusted_for_project(
-            &ide.environments,
-            &resolved_root,
-            &opened_root,
-            None,
-        )
-    {
-        return Err(LspWsError {
-            status: StatusCode::FORBIDDEN,
-            code: "kotlin_lsp_requires_trust",
-            message: format!(
-                "The Kotlin language server runs Gradle/Maven build scripts during workspace import; set {TRUST_KOTLIN_LSP_ENV}=1 (or {TRUST_PROJECT_EXECUTION_ENV}=1) in project environment settings to start it"
-            ),
-        });
-    }
-    if resolved.lang == "vue"
-        && !vue_lsp_execution_trusted_for_project(
-            &ide.environments,
-            &resolved_root,
-            &opened_root,
-            None,
-        )
-    {
-        return Err(LspWsError {
-            status: StatusCode::FORBIDDEN,
-            code: "vue_lsp_requires_trust",
-            message: format!(
-                "vue-language-server loads project-configured Vue/TypeScript plugins from tsconfig.json; set {TRUST_VUE_LSP_ENV}=1 (or {TRUST_PROJECT_EXECUTION_ENV}=1) in project environment settings to start it"
-            ),
-        });
-    }
-    let (trust_key, untrusted) = project_code_trust(&resolved.lang);
-    if matches!(resolved.lang.as_str(), "csharp" | "fsharp" | "eslint")
-        && !lsp_execution_trusted_for_key(
-            &ide.environments,
-            &resolved_root,
-            Some(&opened_root),
-            None,
-            trust_key,
-        )
-    {
-        return Err(untrusted);
-    }
-    // ESLint's root is its package (resolve_local_lsp_module_root): the pool keeps it.
-    let file_hint = file_hint.filter(|_| resolved.lang != eslint::ESLINT_LANG);
+            if resolved.lang == "zig"
+                && !zig_lsp_execution_trusted_for_project(
+                    &envs_cl,
+                    &resolved_root,
+                    &opened_root,
+                    None,
+                )
+            {
+                return Err(LspWsError {
+                    status: StatusCode::FORBIDDEN,
+                    code: "zig_lsp_requires_trust",
+                    message: format!(
+                        "ZLS evaluates build.zig during discovery; set {TRUST_ZIG_LSP_ENV}=1 in project environment settings to start ZLS"
+                    ),
+                });
+            }
+            if resolved.lang == "kotlin"
+                && !kotlin_lsp_execution_trusted_for_project(
+                    &envs_cl,
+                    &resolved_root,
+                    &opened_root,
+                    None,
+                )
+            {
+                return Err(LspWsError {
+                    status: StatusCode::FORBIDDEN,
+                    code: "kotlin_lsp_requires_trust",
+                    message: format!(
+                        "The Kotlin language server runs Gradle/Maven build scripts during workspace import; set {TRUST_KOTLIN_LSP_ENV}=1 (or {TRUST_PROJECT_EXECUTION_ENV}=1) in project environment settings to start it"
+                    ),
+                });
+            }
+            if resolved.lang == "vue"
+                && !vue_lsp_execution_trusted_for_project(
+                    &envs_cl,
+                    &resolved_root,
+                    &opened_root,
+                    None,
+                )
+            {
+                return Err(LspWsError {
+                    status: StatusCode::FORBIDDEN,
+                    code: "vue_lsp_requires_trust",
+                    message: format!(
+                        "vue-language-server loads project-configured Vue/TypeScript plugins from tsconfig.json; set {TRUST_VUE_LSP_ENV}=1 (or {TRUST_PROJECT_EXECUTION_ENV}=1) in project environment settings to start it"
+                    ),
+                });
+            }
+            let (trust_key, untrusted) = project_code_trust(&resolved.lang);
+            if matches!(resolved.lang.as_str(), "csharp" | "fsharp" | "eslint")
+                && !lsp_execution_trusted_for_key(
+                    &envs_cl,
+                    &resolved_root,
+                    Some(&opened_root),
+                    None,
+                    trust_key,
+                )
+            {
+                return Err(untrusted);
+            }
 
-    let mut launch_cmd = resolved.command;
-    let local_vue_tsdk = if resolved.lang == "vue" {
-        let data_dir = ide.data_dir.clone();
-        let cmd_cl = launch_cmd.clone();
-        let found = tokio::task::spawn_blocking(move || {
-            servers::detect_local_typescript_tsdk(&data_dir, Some(&cmd_cl))
-        })
-        .await
-        .map_err(|_| LspWsError::internal("local TypeScript SDK lookup failed"))?;
-        let Some(tsdk) = found else {
-            return Err(LspWsError::unavailable(
-                "vue-language-server requires TypeScript (typescript/lib); install Node LSP via Toolchains & SDKs or install typescript globally",
-            ));
-        };
-        Some(tsdk)
-    } else {
-        None
-    };
-    if resolved.lang == "zig" {
-        if let Some(zig_home) = ide
-            .environments
-            .cached_project_env_for_module(&resolved_root, Some(&opened_root))
-            .and_then(|e| e.zig_home)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            let data_dir = ide.data_dir.clone();
-            if let Ok(Some(matched_zls)) = tokio::task::spawn_blocking(move || {
-                let zig_ver = crate::toolchains::discovery::zig_bin_in_home(Path::new(&zig_home))
-                    .and_then(|b| crate::toolchains::discovery::read_zig_bin_version(&b));
-                let mut tc_roots = vec![data_dir.join("toolchains")];
-                if !otto_core::e2e::isolated() {
-                    if let Some(dot_otto) = dirs::home_dir().map(|h| h.join(".otto/toolchains")) {
-                        if !tc_roots.contains(&dot_otto) {
-                            tc_roots.push(dot_otto);
+            let mut launch_cmd = resolved.command;
+            let local_vue_tsdk = if resolved.lang == "vue" {
+                let Some(tsdk) =
+                    servers::detect_local_typescript_tsdk(&data_dir, Some(&launch_cmd))
+                else {
+                    return Err(LspWsError::unavailable(
+                        "vue-language-server requires TypeScript (typescript/lib); install Node LSP via Toolchains & SDKs or install typescript globally",
+                    ));
+                };
+                Some(tsdk)
+            } else {
+                None
+            };
+            if resolved.lang == "zig" {
+                if let Some(zig_home) = envs_cl
+                    .cached_project_env_for_module(&resolved_root, Some(&opened_root))
+                    .and_then(|e| e.zig_home)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    let zig_ver =
+                        crate::toolchains::discovery::zig_bin_in_home(Path::new(&zig_home))
+                            .and_then(|b| crate::toolchains::discovery::read_zig_bin_version(&b));
+                    let mut tc_roots = vec![data_dir.join("toolchains")];
+                    if !otto_core::e2e::isolated() {
+                        if let Some(dot_otto) =
+                            dirs::home_dir().map(|h| h.join(".otto/toolchains"))
+                        {
+                            if !tc_roots.contains(&dot_otto) {
+                                tc_roots.push(dot_otto);
+                            }
                         }
                     }
+                    if let Some(matched_zls) =
+                        crate::toolchains::discovery::resolve_managed_zls_for_zig_version(
+                            &tc_roots,
+                            zig_ver.as_deref(),
+                        )
+                    {
+                        launch_cmd = matched_zls.to_string_lossy().into_owned();
+                    }
                 }
-                crate::toolchains::discovery::resolve_managed_zls_for_zig_version(
-                    &tc_roots,
-                    zig_ver.as_deref(),
-                )
-            })
-            .await
-            {
-                launch_cmd = matched_zls.to_string_lossy().into_owned();
             }
-        }
-    }
-    // The project's selected C/C++ toolchain decides which clangd runs.
-    if resolved.lang == "cpp" {
-        if let Some(tc) = ide
-            .environments
-            .cached_project_env_for_module(&resolved_root, Some(&opened_root))
-            .and_then(|e| e.cpp_toolchain)
-        {
-            let ws = Path::new(&opened_root).to_path_buf();
-            if let Ok(Some(clangd)) = tokio::task::spawn_blocking(move || {
-                crate::toolchains::discovery::cpp_toolchain_clangd(&tc, Some(&ws))
-            })
-            .await
-            {
-                launch_cmd = clangd.to_string_lossy().into_owned();
+            // The project's selected C/C++ toolchain decides which clangd runs.
+            if resolved.lang == "cpp" {
+                if let Some(tc) = envs_cl
+                    .cached_project_env_for_module(&resolved_root, Some(&opened_root))
+                    .and_then(|e| e.cpp_toolchain)
+                {
+                    let ws = Path::new(&opened_root);
+                    if let Some(clangd) =
+                        crate::toolchains::discovery::cpp_toolchain_clangd(&tc, Some(ws))
+                    {
+                        launch_cmd = clangd.to_string_lossy().into_owned();
+                    }
+                }
             }
-        }
-    }
 
-    let canon_go_tags = if resolved.lang == "go" {
+            Ok((
+                resolved_root,
+                opened_root,
+                resolved.lang,
+                launch_cmd,
+                resolved.args,
+                local_vue_tsdk,
+            ))
+        })
+        .await
+        .map_err(|_| LspWsError::internal("local LSP session preparation failed"))??;
+
+    // ESLint's root is its package (resolve_local_lsp_module_root): the pool keeps it.
+    let file_hint = file_hint.filter(|_| resolved_lang != eslint::ESLINT_LANG);
+
+    let canon_go_tags = if resolved_lang == "go" {
         let eff_tags = ide
             .environments
             .effective_go_build_tags_for_local_root(&resolved_root);
@@ -778,13 +775,13 @@ pub async fn prepare_lsp_ws_session(
         Vec::new()
     };
 
-    let mut launch = SpawnLaunch::primary(launch_cmd, resolved.args);
+    let mut launch = SpawnLaunch::primary(launch_cmd, resolved_args);
     launch.project_root = Some(opened_root);
     launch.vue_tsdk = local_vue_tsdk;
     Ok(PreparedLspSession {
         key: PoolKey {
             owner: user.id.to_string(),
-            lang: resolved.lang,
+            lang: resolved_lang,
             root: resolved_root,
             ssh: None,
             go_build_tags: canon_go_tags,

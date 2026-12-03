@@ -347,33 +347,59 @@ impl AgentRuntime {
         }
         let council = new_id();
         let base = council_title(req.title.as_deref(), prompt);
-        let mut seats: Vec<RuntimeSession> = Vec::with_capacity(n);
-        for (i, (seat, (provider, custom_slug))) in req.seats.iter().zip(&resolved).enumerate() {
-            let label = seat_label(seat);
+        let make_req = |i: usize| {
+            let seat = &req.seats[i];
+            let (provider, custom_slug) = &resolved[i];
             let pick = SeatPick::new(
                 *provider,
                 custom_slug.as_deref(),
                 seat.model.as_deref(),
                 seat.effort.as_deref(),
             );
-            let n = i + 1;
-            let create = CreateRuntimeSessionReq {
+            let seat_num = i + 1;
+            CreateRuntimeSessionReq {
                 title_auto: false,
                 provider: Some(*provider),
                 cwd: req.cwd.clone(),
-                title: Some(format!("{base} · {n} · {}", pick.title())),
+                title: Some(format!("{base} · {seat_num} · {}", pick.title())),
                 model: seat.model.clone(),
                 access_mode: Some(RuntimeAccessMode::ApprovalRequired),
-                meta: Some(council_meta(&council, n as u32, CouncilRole::Seat, pick)),
-            };
-            let root = seats.first().map(|s| s.id.clone());
-            match self.create_linked(user, ws_id, create, root).await {
-                Ok(s) => seats.push(s),
-                Err(e) => {
-                    self.discard_seats(&seats).await;
-                    return Err(seat_error(i + 1, &label, e));
-                }
+                meta: Some(council_meta(
+                    &council,
+                    seat_num as u32,
+                    CouncilRole::Seat,
+                    pick,
+                )),
             }
+        };
+        // Seat 1 is created first so seats 2..=N link to it concurrently.
+        let first_seat = self
+            .create_linked(user, ws_id, make_req(0), None)
+            .await
+            .map_err(|e| seat_error(1, &seat_label(&req.seats[0]), e))?;
+        let root_id = first_seat.id.clone();
+        let rest_results = futures_util::future::join_all((1..n).map(|i| {
+            let create = make_req(i);
+            let root = Some(root_id.clone());
+            async move { self.create_linked(user, ws_id, create, root).await }
+        }))
+        .await;
+        let mut seats: Vec<RuntimeSession> = Vec::with_capacity(n);
+        seats.push(first_seat);
+        let mut create_err: Option<Error> = None;
+        for (offset, res) in rest_results.into_iter().enumerate() {
+            let i = offset + 1;
+            match res {
+                Ok(s) => seats.push(s),
+                Err(e) if create_err.is_none() => {
+                    create_err = Some(seat_error(i + 1, &seat_label(&req.seats[i]), e));
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(e) = create_err {
+            self.discard_seats(&seats).await;
+            return Err(e);
         }
         let mut sends = Vec::with_capacity(n);
         for (s, seat) in seats.iter().zip(&req.seats) {
@@ -400,10 +426,7 @@ impl AgentRuntime {
             self.discard_seats(&seats).await;
             return Err(e);
         }
-        let mut out = Vec::with_capacity(n);
-        for s in &seats {
-            out.push(self.get(&s.id).await?);
-        }
+        let out = futures_util::future::try_join_all(seats.iter().map(|s| self.get(&s.id))).await?;
         Ok(out)
     }
 

@@ -4,6 +4,10 @@
 //! branches nested as children) when installed, else Stage View
 //! (`{build}/wfapi/describe`, flat), else none — settled live on the harness.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -297,48 +301,113 @@ fn wfapi_status(raw: &str) -> String {
     }
 }
 
+/// Cached per-controller stage plugin capability (`GraphView` vs `StageView`),
+/// avoiding a wasted 404 RTT on every 3 s refresh for StageView-only controllers.
+const STAGE_SOURCE_TTL: Duration = Duration::from_secs(10 * 60);
+static STAGE_SOURCE: LazyLock<Mutex<HashMap<String, (StageSource, Instant)>>> =
+    LazyLock::new(Mutex::default);
+
+fn cached_stage_source(base_url: &str) -> Option<StageSource> {
+    let mut map = STAGE_SOURCE.lock().unwrap_or_else(|p| p.into_inner());
+    match map.get(base_url) {
+        Some((src, at)) if at.elapsed() < STAGE_SOURCE_TTL => Some(*src),
+        Some(_) => {
+            map.remove(base_url);
+            None
+        }
+        None => None,
+    }
+}
+
+pub(crate) fn remember_stage_source(base_url: &str, src: StageSource) {
+    if matches!(src, StageSource::GraphView | StageSource::StageView) {
+        let mut map = STAGE_SOURCE.lock().unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, (_, at)| at.elapsed() < STAGE_SOURCE_TTL);
+        map.insert(base_url.to_string(), (src, Instant::now()));
+    }
+}
+
+/// Evict cached stage-plugin capability for a controller (on edit/delete or
+/// unexpected 404).
+pub(crate) fn forget_stage_source(base_url: &str) {
+    STAGE_SOURCE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(base_url);
+}
+
+fn parse_graph_stages(v: &Value) -> Stages {
+    let list = v
+        .pointer("/data/stages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Stages {
+        source: StageSource::GraphView,
+        stages: list.iter().map(graph_stage).collect(),
+    }
+}
+
+fn parse_wfapi_stages(v: &Value) -> Stages {
+    Stages {
+        source: StageSource::StageView,
+        stages: v
+            .get("stages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|st| Stage {
+                id: s(st, "id"),
+                name: s(st, "name"),
+                status: wfapi_status(&s(st, "status")),
+                start_ms: st
+                    .get("startTimeMillis")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
+                duration_ms: st
+                    .get("durationMillis")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
+                children: Vec::new(),
+            })
+            .collect(),
+    }
+}
+
 /// The stages of a run, from whichever plugin the controller has.
+/// Caches `GraphView` vs `StageView` per controller for 10 min so StageView
+/// controllers don't eat a `stages/tree` 404 RTT on every refresh.
 pub async fn stages(c: &JenkinsClient, job: &str, number: u64) -> JResult<Stages> {
     let b = build_path(job, number);
+    let base = c.base().as_str();
+    if cached_stage_source(base) == Some(StageSource::StageView) {
+        match c.get_json::<Value>(&format!("{b}wfapi/describe")).await {
+            Ok(v) => return Ok(parse_wfapi_stages(&v)),
+            Err(JenkinsError::NotFound(_)) => {
+                // Unexpected 404: invalidate cache and probe normally (could be
+                // a freestyle build or controller plugin change).
+                forget_stage_source(base);
+            }
+            Err(e) => return Err(e),
+        }
+    }
     match c.get_json::<Value>(&format!("{b}stages/tree")).await {
         Ok(v) => {
-            let list = v
-                .pointer("/data/stages")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            return Ok(Stages {
-                source: StageSource::GraphView,
-                stages: list.iter().map(graph_stage).collect(),
-            });
+            remember_stage_source(base, StageSource::GraphView);
+            return Ok(parse_graph_stages(&v));
         }
-        Err(JenkinsError::NotFound(_)) => {}
+        Err(JenkinsError::NotFound(_)) => {
+            if cached_stage_source(base) == Some(StageSource::GraphView) {
+                forget_stage_source(base);
+            }
+        }
         Err(e) => return Err(e),
     }
     match c.get_json::<Value>(&format!("{b}wfapi/describe")).await {
-        Ok(v) => Ok(Stages {
-            source: StageSource::StageView,
-            stages: v
-                .get("stages")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|st| Stage {
-                    id: s(st, "id"),
-                    name: s(st, "name"),
-                    status: wfapi_status(&s(st, "status")),
-                    start_ms: st
-                        .get("startTimeMillis")
-                        .and_then(Value::as_i64)
-                        .unwrap_or_default(),
-                    duration_ms: st
-                        .get("durationMillis")
-                        .and_then(Value::as_i64)
-                        .unwrap_or_default(),
-                    children: Vec::new(),
-                })
-                .collect(),
-        }),
+        Ok(v) => {
+            remember_stage_source(base, StageSource::StageView);
+            Ok(parse_wfapi_stages(&v))
+        }
         Err(JenkinsError::NotFound(_)) => Ok(Stages {
             source: StageSource::None,
             stages: Vec::new(),

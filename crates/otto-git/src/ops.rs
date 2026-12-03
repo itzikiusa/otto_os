@@ -128,21 +128,6 @@ impl LocalGit {
         })
     }
 
-    /// Read a single `git config --get <key>`; None when unset (git exits 1) or
-    /// empty.
-    async fn config_get(&self, key: &str) -> Option<String> {
-        match self
-            .run_raw_class(&["config", "--get", key], &[], SpawnClass::LocalRead)
-            .await
-        {
-            Ok((true, out, _, _)) => {
-                let v = out.trim().to_string();
-                (!v.is_empty()).then_some(v)
-            }
-            _ => None,
-        }
-    }
-
     /// The pull mode the repo's OWN config asks for (`pull.rebase`, then
     /// `pull.ff`), so Otto's pull button stops silently overriding it. Read on
     /// every call — the config can change under us and one local `git config`
@@ -355,22 +340,9 @@ impl LocalGit {
     }
 
     /// The repo's signing config (`commit.gpgsign`, `gpg.format`,
-    /// `user.signingkey`).
+    /// `user.signingkey`), read in ONE `git2` open.
     pub async fn commit_config(&self) -> CommitConfig {
-        let gpgsign = self
-            .config_get("commit.gpgsign")
-            .await
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        let format = self
-            .config_get("gpg.format")
-            .await
-            .filter(|f| matches!(f.as_str(), "openpgp" | "ssh" | "x509"));
-        let signing_key = self.config_get("user.signingkey").await;
-        CommitConfig {
-            gpgsign,
-            format,
-            signing_key,
-        }
+        crate::plumbing::commit_config(self.path().to_path_buf()).await
     }
 }
 

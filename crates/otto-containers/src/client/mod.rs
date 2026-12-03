@@ -27,6 +27,13 @@ pub(crate) use parse::classify_kiri_vm_state;
 pub use parse::parse_container_stats;
 pub use secrets::{is_secret_env, parse_env_entries};
 pub use transport::encode_query_component;
+pub(crate) use transport::evict_socket_pool;
+
+/// Single-request probe result for `GET /v1.47/info` (replaces `/_ping` + `/info`).
+pub(crate) enum InfoProbe {
+    Unreachable,
+    Reachable(Option<Value>),
+}
 
 /// Docker Engine API version prefix used for every request.
 pub const API_PREFIX: &str = "/v1.47";
@@ -80,6 +87,27 @@ impl DockerClient {
         .ok()
     }
 
+    /// Single-RTT probe combining reachability and `GET /info` JSON parsing.
+    pub(crate) async fn probe_info(&self) -> InfoProbe {
+        match self
+            .request(
+                Method::GET,
+                &format!("{API_PREFIX}/info"),
+                None,
+                true,
+                transport::PROBE_TIMEOUT,
+                transport::MAX_JSON_BODY,
+            )
+            .await
+        {
+            Err(_) => InfoProbe::Unreachable,
+            Ok(resp) if (200..300).contains(&resp.status) => {
+                InfoProbe::Reachable(serde_json::from_slice(&resp.body).ok())
+            }
+            Ok(_) => InfoProbe::Reachable(None),
+        }
+    }
+
     /// Empty POST to a daemon control endpoint (e.g. `/kiri/wake`, `/kiri/stop`).
     pub async fn post_control(&self, path: &str) -> Result<u16> {
         let resp = self
@@ -106,27 +134,6 @@ impl DockerClient {
         let socket_str = self.socket_path.to_string_lossy().into_owned();
         let cli_available = cli_path.is_some();
         let cli_path_str = cli_path.map(|p| p.to_string_lossy().into_owned());
-
-        let ping = self
-            .request(
-                Method::GET,
-                &format!("{API_PREFIX}/_ping"),
-                None,
-                true,
-                transport::PROBE_TIMEOUT,
-                4096,
-            )
-            .await;
-        if let Err(err) = ping {
-            return parse::offline_status(
-                context_name,
-                socket_str,
-                fallback_engine,
-                cli_available,
-                cli_path_str,
-                err.to_string(),
-            );
-        }
 
         let info_path = format!("{API_PREFIX}/info");
         let ver_path = format!("{API_PREFIX}/version");

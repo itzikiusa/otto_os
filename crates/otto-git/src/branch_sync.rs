@@ -116,13 +116,23 @@ impl LocalGit {
         };
         let mut seen: Vec<&str> = Vec::new();
         let mut out = Vec::new();
+        // Fetch checked-out worktree branches ONCE before the loop instead of
+        // spawning `git worktree list` per branch.
+        let checked_out: Option<std::collections::HashSet<String>> = self
+            .worktree_list_light()
+            .await
+            .ok()
+            .map(|list| list.into_iter().filter_map(|w| w.branch).collect());
         for b in branches.iter().map(|b| b.trim()) {
             let b = b.strip_prefix("origin/").unwrap_or(b);
             if b.is_empty() || seen.contains(&b) {
                 continue;
             }
             seen.push(b);
-            out.push(self.sync_branch_with_origin(b).await);
+            out.push(
+                self.sync_branch_with_origin_checked(b, checked_out.as_ref())
+                    .await,
+            );
         }
         SyncReport {
             fetch_error,
@@ -186,32 +196,6 @@ impl LocalGit {
         )
     }
 
-    /// [`Self::resolve_base`]'s repair: the wanted base `w` (logical name
-    /// `logical`) exists neither locally nor as `origin/<logical>` — typically
-    /// a PR base created on the host after this clone last fetched. Fetch THAT
-    /// branch before the caller falls back to the default branch: falling
-    /// back silently diffed (and reviewed / drafted a PR) against the wrong
-    /// base. Only for a branch-like name — a sha or `HEAD~2` is never fetched.
-    pub(crate) async fn fetch_base_if_missing(&self, w: &str, logical: &str) {
-        if looks_like_sha(logical)
-            || !is_syncable_branch_name(logical)
-            || self.verify_commit_ref(w).await
-            || self.verify_commit_ref(&format!("origin/{logical}")).await
-        {
-            return;
-        }
-        match self.fetch_origin_branch(logical, None).await {
-            Ok(()) => tracing::info!(
-                repo = %self.path().display(),
-                "resolve_base: fetched missing base '{logical}' from origin"
-            ),
-            Err(e) => tracing::debug!(
-                repo = %self.path().display(),
-                "resolve_base: fetching base '{logical}' failed: {e}"
-            ),
-        }
-    }
-
     /// The ref a PR's HEAD commit can be read from, for a run that knows the
     /// PR only by number (the provider supplied `head` branch + `head_sha`):
     /// `refs/remotes/origin/<head>` when it IS the PR head (same-repo PR, run
@@ -248,6 +232,14 @@ impl LocalGit {
     /// any network access (see the module docs for the safety rules). Never
     /// errors: every failure degrades to an outcome with the best ref to use.
     pub async fn sync_branch_with_origin(&self, branch: &str) -> BranchSync {
+        self.sync_branch_with_origin_checked(branch, None).await
+    }
+
+    async fn sync_branch_with_origin_checked(
+        &self,
+        branch: &str,
+        checked_out: Option<&std::collections::HashSet<String>>,
+    ) -> BranchSync {
         let done = |outcome, resolved: Option<String>| BranchSync {
             branch: branch.to_string(),
             outcome,
@@ -290,7 +282,11 @@ impl LocalGit {
         }
         if self.is_ancestor(&local, &remote).await {
             // Behind. A checked-out branch is never moved under its tree.
-            if self.worktree_for_branch(branch).await.is_some() {
+            let is_checked_out = match checked_out {
+                Some(set) => set.contains(branch),
+                None => self.worktree_for_branch(branch).await.is_some(),
+            };
+            if is_checked_out {
                 tracing::info!(
                     repo = %self.path().display(),
                     "branch sync: '{branch}' is behind origin/{branch} but checked out — using origin/{branch}"

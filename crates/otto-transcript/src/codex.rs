@@ -80,6 +80,130 @@ impl<'a> CodexFolder<'a> {
         self.flip(v);
     }
 
+    /// True once all three per-file era/stream flags have been observed.
+    pub(crate) fn prescan_done(&self) -> bool {
+        self.st.new_era && self.st.has_agent_msg_events && self.st.has_user_msg_events
+    }
+
+    /// Prescan one raw trimmed JSONL line without building a `Value` DOM.
+    /// Deserializes only lines whose raw bytes match `"event_msg"` AND an
+    /// unresolved flag needle into a tiny borrowed struct.
+    pub(crate) fn prescan_line_bytes(&mut self, line: &[u8]) -> bool {
+        if self.prescan_done() {
+            return true;
+        }
+        if memchr::memmem::find(line, b"event_msg").is_none() {
+            return false;
+        }
+        let candidate = (!self.st.new_era
+            && memchr::memmem::find(line, b"item_completed").is_some())
+            || (!self.st.has_agent_msg_events
+                && memchr::memmem::find(line, b"agent_message").is_some())
+            || (!self.st.has_user_msg_events
+                && memchr::memmem::find(line, b"user_message").is_some());
+        if candidate {
+            self.apply_prescan_wire(line);
+        }
+        self.prescan_done()
+    }
+
+    /// Single linear SIMD byte scan over raw file bytes to learn per-file era
+    /// flags without materializing `Vec<Value>`.
+    pub(crate) fn prescan_bytes(&mut self, bytes: &[u8]) {
+        if self.prescan_done() {
+            return;
+        }
+        let f_ev = memchr::memmem::Finder::new(b"event_msg");
+        let f_item = memchr::memmem::Finder::new(b"item_completed");
+        let f_asst = memchr::memmem::Finder::new(b"agent_message");
+        let f_user = memchr::memmem::Finder::new(b"user_message");
+        let mut start = 0usize;
+        for nl in memchr::memchr_iter(b'\n', bytes) {
+            let line = &bytes[start..nl];
+            start = nl + 1;
+            if f_ev.find(line).is_none() {
+                continue;
+            }
+            let candidate = (!self.st.new_era && f_item.find(line).is_some())
+                || (!self.st.has_agent_msg_events && f_asst.find(line).is_some())
+                || (!self.st.has_user_msg_events && f_user.find(line).is_some());
+            if candidate {
+                self.apply_prescan_wire(line);
+                if self.prescan_done() {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn apply_prescan_wire(&mut self, line: &[u8]) {
+        #[derive(serde::Deserialize)]
+        struct PrescanPayload<'a> {
+            #[serde(rename = "type", default, borrow)]
+            kind: Option<std::borrow::Cow<'a, str>>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum MaybePayload<'a> {
+            Obj(#[serde(borrow)] PrescanPayload<'a>),
+            Other(serde::de::IgnoredAny),
+        }
+        #[derive(serde::Deserialize)]
+        struct PrescanWire<'a> {
+            #[serde(rename = "type", default, borrow)]
+            kind: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            payload: Option<MaybePayload<'a>>,
+        }
+        let apply = |st: &mut CodexState<'_>, w: PrescanWire<'_>| {
+            if w.kind.as_deref() != Some("event_msg") {
+                return;
+            }
+            if let Some(MaybePayload::Obj(p)) = w.payload {
+                match p.kind.as_deref() {
+                    Some("item_completed") => st.new_era = true,
+                    Some("agent_message") => st.has_agent_msg_events = true,
+                    Some("user_message") => st.has_user_msg_events = true,
+                    _ => {}
+                }
+            }
+        };
+        match std::str::from_utf8(line) {
+            Ok(s) => {
+                if let Ok(w) = serde_json::from_str::<PrescanWire<'_>>(s.trim()) {
+                    apply(&mut self.st, w);
+                }
+            }
+            Err(_) => {
+                let lossy = String::from_utf8_lossy(line);
+                if let Ok(w) = serde_json::from_str::<PrescanWire<'_>>(lossy.trim()) {
+                    apply(&mut self.st, w);
+                }
+            }
+        }
+    }
+
+    /// Stream one trimmed JSONL line, pre-skipping `response_item` records when
+    /// `new_era == true` before constructing a `serde_json::Value` DOM.
+    pub(crate) fn push_raw_line(&mut self, line: &[u8]) -> bool {
+        if self.st.new_era {
+            if let Some(hdr) = crate::records::fast_header(line) {
+                if hdr.kind == Some("response_item") {
+                    let tail = &line[line.len().saturating_sub(128)..];
+                    if hdr.timestamp.is_some()
+                        || memchr::memmem::find(tail, b"\"timestamp\"").is_none()
+                    {
+                        self.st.f.saw_ts(hdr.timestamp);
+                        self.count += 1;
+                        return false;
+                    }
+                }
+            }
+        }
+        let v = crate::records::parse_line_bytes(line);
+        self.push(&v)
+    }
+
     /// Set the flags a record implies; `true` when one flipped.
     fn flip(&mut self, v: &Value) -> bool {
         if str_of(v, "type") != Some("event_msg") {

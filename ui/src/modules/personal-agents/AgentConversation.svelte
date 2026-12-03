@@ -7,7 +7,7 @@
   (no tokens are spent until you send).
 -->
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import RelTime from '../../lib/components/RelTime.svelte';
   import { leadLine } from '../../lib/plainText';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -40,6 +40,8 @@
     ondelete: (a: PersonalAgent) => void;
   }
   let { agent, draft = $bindable(''), onchooseagent, ondelete }: Props = $props();
+
+  onMount(() => toasts.setPhoneLift(104));
 
   const main = $derived(!!personalAgents.autonomyById[agent.id]?.primary);
   const presence = $derived(personalAgents.presence(agent.id));
@@ -296,12 +298,6 @@
 {/if}
 
 <style>
-  /* Phone: toasts sit above this chat's composer, not on top of it. */
-  @media (max-width: 640px) {
-    :global(:root:has([data-testid='pa-conversation'])) {
-      --toast-lift-phone: 104px;
-    }
-  }
   .agent-switcher { min-inline-size: 0; max-inline-size: 260px; }
   .conv { flex: 1; min-inline-size: 0; min-block-size: 0; display: flex; flex-direction: column; }
   .pa-paused {

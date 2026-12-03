@@ -43,7 +43,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
-use futures_util::StreamExt;
 use otto_core::api::Problem;
 use otto_core::auth::AuthUser;
 use otto_core::{Error, Result};
@@ -86,9 +85,9 @@ use self::toolchains_env::{
 };
 use crate::types::{
     IdeFileQuery, IdeFileReadResp, IdeFileWriteReq, IdeFileWriteResp, IdeFsEntryKind,
-    IdeFsMutateReq, IdeFsMutateResp, IdeFsTreeListing, IdeFsTreeQuery, IdeFsTreeResp,
-    IdeGitBaseQuery, IdeGitBaseResp, IdeGutterReq, IdeGutterResp, IdeReplaceReq, IdeReplaceResp,
-    IdeSearchReq, IdeSearchResp,
+    IdeFsMutateReq, IdeFsMutateResp, IdeFsTreeQuery, IdeFsTreeResp, IdeGitBaseQuery,
+    IdeGitBaseResp, IdeGutterReq, IdeGutterResp, IdeReplaceReq, IdeReplaceResp, IdeSearchReq,
+    IdeSearchResp,
 };
 use crate::IdeCtx;
 
@@ -366,8 +365,12 @@ pub fn public_router(ctx: Arc<dyn IdeCtx>) -> Router {
 }
 
 /// One `paths` folder of a tree read: its listing, or nothing when it failed (any error).
-fn extra_listing(path: String, listing: Result<IdeFsTreeResp>) -> Option<IdeFsTreeListing> {
-    listing.ok().map(|l| IdeFsTreeListing {
+#[cfg(test)]
+fn extra_listing(
+    path: String,
+    listing: Result<IdeFsTreeResp>,
+) -> Option<crate::types::IdeFsTreeListing> {
+    listing.ok().map(|l| crate::types::IdeFsTreeListing {
         path,
         entries: l.entries,
     })
@@ -385,9 +388,6 @@ async fn fs_tree(
         let spec = q.target_spec()?;
         let resolved = ctx.ide().targets.resolve(&ctx, &user, &spec).await?;
         let targets = &ctx.ide().targets;
-        let mut resp = targets
-            .list_tree(&resolved, q.path.as_deref(), q.show_hidden)
-            .await?;
         let mut more: Vec<String> = match q.paths.as_deref() {
             Some(raw) => serde_json::from_str(raw)
                 .map_err(|e| Error::Invalid(format!("paths: not a JSON array of strings: {e}")))?,
@@ -401,23 +401,9 @@ async fn fs_tree(
                 more.len()
             )))?;
         }
-        // The root listing above succeeded, so the target is up: a folder that fails here (gone,
-        // not a folder, unreadable; over SSH all of these come back as Upstream) is left out, and
-        // the UI reads it on its own and shows its own error row.
-        resp.listings = futures_util::stream::iter(more)
-            .map(|path| {
-                let resolved = &resolved;
-                async move {
-                    let listing = targets
-                        .list_tree(resolved, Some(&path), q.show_hidden)
-                        .await;
-                    extra_listing(path, listing)
-                }
-            })
-            .buffered(8)
-            .filter_map(std::future::ready)
-            .collect()
-            .await;
+        let mut resp = targets
+            .list_tree_with_more(&resolved, q.path.as_deref(), more, q.show_hidden)
+            .await?;
         let entries = resp
             .entries
             .iter_mut()
@@ -445,6 +431,72 @@ async fn fs_read_file(
     if resp.language == "plaintext" {
         if let Some(plugin_lang) = ctx.ide().plugins.detect_language_for_path(&resp.path) {
             resp.language = plugin_lang.id;
+        }
+    }
+    let (mut want_gutter, mut want_symbols) = (false, false);
+    if let Some(inc) = q.include.as_deref() {
+        for part in inc.split(',').map(str::trim) {
+            if part.eq_ignore_ascii_case("gutter") {
+                want_gutter = true;
+            } else if part.eq_ignore_ascii_case("symbols") {
+                want_symbols = true;
+            }
+        }
+    }
+    if (want_gutter || want_symbols) && !resp.binary {
+        let path_for_compute = resp.path.clone();
+        let lang_for_compute = resp.language.clone();
+        let content_for_compute = resp.content.clone();
+        let plugins = ctx.ide().plugins.clone();
+        let (gutter_opt, symbols_opt) = tokio::task::spawn_blocking(move || {
+            let gutter = want_gutter.then(|| {
+                crate::gutter::detect_gutter_items_with_plugins(
+                    &path_for_compute,
+                    &content_for_compute,
+                    &plugins,
+                )
+            });
+            let symbols = want_symbols.then(|| {
+                crate::lsp_service::parse_document_symbols(
+                    &path_for_compute,
+                    &lang_for_compute,
+                    &content_for_compute,
+                )
+            });
+            (gutter, symbols)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("fs_read_file include compute: {e}")))?;
+
+        if let Some(mut items) = gutter_opt {
+            if items
+                .iter()
+                .any(|i| i.run_spec.runner == crate::types::IdeRunnerKind::Kotest)
+            {
+                let mut version = None;
+                for manifest in crate::gutter::kotest::kotest_manifests(&resp.path) {
+                    if let Ok(f) = ctx.ide().targets.read_file(&resolved, &manifest).await {
+                        version = crate::gutter::kotest::kotest_version(&manifest, &f.content);
+                        if version.is_some() {
+                            break;
+                        }
+                    }
+                }
+                let module = resp
+                    .path
+                    .rfind("/src/")
+                    .map_or(resp.path.as_str(), |i| &resp.path[..i]);
+                crate::gutter::kotest::gate_kotest_items(
+                    &mut items,
+                    version.as_deref(),
+                    crate::environments::runner_cmd::runner_kotest::spec_only_module(module),
+                    spec.kind == crate::types::IdeTargetKind::Ssh,
+                );
+            }
+            resp.gutter = Some(items);
+        }
+        if let Some(symbols) = symbols_opt {
+            resp.symbols = Some(symbols);
         }
     }
     Ok(Json(resp))

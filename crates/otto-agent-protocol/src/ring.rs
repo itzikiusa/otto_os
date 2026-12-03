@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use otto_core::agent_runtime::RuntimeEvent;
+use otto_core::agent_runtime::{RuntimeEvent, RuntimeEventBody, TurnItem, TurnItemKind};
 
 /// Ring bounds. Defaults: 256 events / 1.5 MiB.
 #[derive(Debug, Clone, Copy)]
@@ -47,7 +47,7 @@ impl EventRing {
     /// The newest event is always kept, however large.
     pub fn push(&mut self, ev: Arc<RuntimeEvent>) {
         debug_assert!(self.last_seq().is_none_or(|last| ev.sequence > last));
-        let size = encoded_len(&ev);
+        let size = estimated_event_bytes(&ev);
         self.bytes += size;
         self.events.push_back((ev, size));
         while self.events.len() > 1
@@ -123,8 +123,212 @@ impl EventRing {
     }
 }
 
-/// Encoded JSON size of one event (the ring's byte budget unit), counted as
-/// it is written: no buffer is allocated, grown or copied for every event.
+/// O(1)/O(fields) conservative estimate of an event's encoded JSON byte size,
+/// avoiding `serde_json::to_writer` under `Mutex<State>` on every emitted event.
+pub fn estimated_event_bytes(ev: &RuntimeEvent) -> usize {
+    128usize
+        .saturating_add(ev.session_id.len())
+        .saturating_add(estimated_body_bytes(&ev.body))
+}
+
+fn estimated_body_bytes(body: &RuntimeEventBody) -> usize {
+    match body {
+        RuntimeEventBody::ProviderSessionUpdated { provider_session } => 256usize
+            .saturating_add(provider_session.cwd.len())
+            .saturating_add(provider_session.model.as_deref().map_or(0, str::len))
+            .saturating_add(provider_session.last_error.as_deref().map_or(0, str::len))
+            .saturating_add(provider_session.title.as_deref().map_or(0, str::len))
+            .saturating_add(provider_session.background_tasks.len().saturating_mul(96)),
+        RuntimeEventBody::ProviderThreadUpdated { provider_thread } => 128usize.saturating_add(
+            provider_thread
+                .native_thread_id
+                .as_deref()
+                .map_or(0, str::len),
+        ),
+        RuntimeEventBody::ProviderTurnUpdated { provider_turn } => 160usize
+            .saturating_add(provider_turn.id.len())
+            .saturating_add(provider_turn.model.as_deref().map_or(0, str::len))
+            .saturating_add(provider_turn.effort.as_deref().map_or(0, str::len)),
+        RuntimeEventBody::TurnItemUpdated { turn_item } => estimated_item_bytes(turn_item),
+        RuntimeEventBody::RuntimeRequestUpdated { runtime_request } => 192usize
+            .saturating_add(runtime_request.id.len())
+            .saturating_add(
+                runtime_request
+                    .question_title
+                    .as_deref()
+                    .map_or(0, str::len),
+            )
+            .saturating_add(runtime_request.questions.len().saturating_mul(128))
+            .saturating_add(
+                runtime_request
+                    .answers
+                    .as_ref()
+                    .map_or(0, |a| a.len().saturating_mul(64)),
+            ),
+        RuntimeEventBody::PlanUpdated { plan } => 96usize
+            .saturating_add(plan.id.len())
+            .saturating_add(plan.explanation.as_deref().map_or(0, str::len))
+            .saturating_add(
+                plan.steps
+                    .iter()
+                    .map(|s| s.id.len().saturating_add(s.text.len()).saturating_add(32))
+                    .sum::<usize>(),
+            ),
+        RuntimeEventBody::QueueUpdated { queued_prompts } => {
+            queued_prompts.iter().fold(48usize, |acc, q| {
+                acc.saturating_add(96usize.saturating_add(q.text.len()))
+            })
+        }
+        RuntimeEventBody::CommandsUpdated { commands } => {
+            commands.iter().fold(48usize, |acc, c| {
+                acc.saturating_add(
+                    48usize
+                        .saturating_add(c.name.len())
+                        .saturating_add(c.description.len())
+                        .saturating_add(c.hint.as_deref().map_or(0, str::len)),
+                )
+            })
+        }
+        RuntimeEventBody::McpServersUpdated { mcp_servers } => {
+            48usize.saturating_add(mcp_servers.len().saturating_mul(96))
+        }
+        RuntimeEventBody::CommandOutputDelta { item_id, chunk } => 56usize
+            .saturating_add(item_id.len())
+            .saturating_add(chunk.len()),
+        RuntimeEventBody::TurnTerminal {
+            turn_id,
+            failure,
+            reason,
+            ..
+        } => 96usize
+            .saturating_add(turn_id.len())
+            .saturating_add(reason.as_deref().map_or(0, str::len))
+            .saturating_add(
+                failure
+                    .as_ref()
+                    .map_or(0, |f| 64usize.saturating_add(f.message.len())),
+            ),
+        RuntimeEventBody::SessionClosed | RuntimeEventBody::SessionDeleted => 32,
+    }
+}
+
+fn estimated_item_bytes(item: &TurnItem) -> usize {
+    let base = 192usize
+        .saturating_add(item.id.len())
+        .saturating_add(item.turn_id.as_deref().map_or(0, str::len))
+        .saturating_add(item.title.as_deref().map_or(0, str::len))
+        .saturating_add(item.error.as_deref().map_or(0, str::len))
+        .saturating_add(item.parent_item_id.as_deref().map_or(0, str::len));
+    let kind_bytes = match &item.kind {
+        TurnItemKind::UserMessage { text, attachments } => text
+            .len()
+            .saturating_add(attachments.len().saturating_mul(96)),
+        TurnItemKind::AssistantMessage {
+            message_id, text, ..
+        } => message_id.len().saturating_add(text.len()),
+        TurnItemKind::Reasoning { text, .. } => text.len(),
+        TurnItemKind::TodoList {
+            plan_id,
+            steps,
+            explanation,
+        } => plan_id
+            .len()
+            .saturating_add(explanation.as_deref().map_or(0, str::len))
+            .saturating_add(
+                steps
+                    .iter()
+                    .map(|s| s.id.len().saturating_add(s.text.len()).saturating_add(32))
+                    .sum::<usize>(),
+            ),
+        TurnItemKind::FileChange {
+            file_name,
+            diff_str,
+            old_str,
+            new_str,
+        } => file_name
+            .len()
+            .saturating_add(diff_str.as_deref().map_or(0, str::len))
+            .saturating_add(old_str.as_deref().map_or(0, str::len))
+            .saturating_add(new_str.as_deref().map_or(0, str::len)),
+        TurnItemKind::CommandExecution { input, output, .. } => input
+            .len()
+            .saturating_add(output.as_deref().map_or(0, str::len)),
+        TurnItemKind::DynamicTool {
+            tool_name,
+            input,
+            output,
+            images,
+            image_files,
+        } => tool_name
+            .len()
+            .saturating_add(estimated_json_val(input))
+            .saturating_add(output.as_deref().map_or(0, str::len))
+            .saturating_add(images.len().saturating_mul(128))
+            .saturating_add(
+                image_files
+                    .iter()
+                    .map(|s| s.len().saturating_add(4))
+                    .sum::<usize>(),
+            ),
+        TurnItemKind::WebSearch { patterns } => patterns
+            .iter()
+            .map(|p| p.len().saturating_add(4))
+            .sum::<usize>(),
+        TurnItemKind::ApprovalRequest {
+            request_id,
+            prompt,
+            reason,
+            options,
+            ..
+        } => request_id
+            .len()
+            .saturating_add(prompt.as_deref().map_or(0, str::len))
+            .saturating_add(reason.as_deref().map_or(0, str::len))
+            .saturating_add(options.len().saturating_mul(64)),
+        TurnItemKind::SessionBoundary { handoff } => handoff
+            .as_ref()
+            .map_or(0, |h| 128usize.saturating_add(h.text.len())),
+        TurnItemKind::SystemNotice { message, .. } => message.len().saturating_add(32),
+        TurnItemKind::Subagent {
+            tool_name,
+            description,
+            subagent_type,
+            prompt,
+            output,
+            last_tool,
+            ..
+        } => tool_name
+            .len()
+            .saturating_add(description.as_deref().map_or(0, str::len))
+            .saturating_add(subagent_type.as_deref().map_or(0, str::len))
+            .saturating_add(prompt.as_deref().map_or(0, str::len))
+            .saturating_add(output.as_deref().map_or(0, str::len))
+            .saturating_add(last_tool.as_deref().map_or(0, str::len)),
+        TurnItemKind::Error { failure } => 64usize.saturating_add(failure.message.len()),
+    };
+    base.saturating_add(kind_bytes)
+}
+
+fn estimated_json_val(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(_) => 5,
+        serde_json::Value::Number(_) => 12,
+        serde_json::Value::String(s) => s.len().saturating_add(2),
+        serde_json::Value::Array(a) => a.iter().fold(2usize, |acc, x| {
+            acc.saturating_add(estimated_json_val(x).saturating_add(1))
+        }),
+        serde_json::Value::Object(m) => m.iter().fold(2usize, |acc, (k, val)| {
+            acc.saturating_add(
+                k.len()
+                    .saturating_add(4)
+                    .saturating_add(estimated_json_val(val)),
+            )
+        }),
+    }
+}
+
+/// Encoded JSON size of one event (exact, used by tests).
 pub fn encoded_len(ev: &RuntimeEvent) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {

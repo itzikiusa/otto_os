@@ -30,12 +30,16 @@ impl KafkaClient {
             .collect())
     }
 
-    /// `group`'s total lag over `parts` (committed offsets, then one batched
-    /// watermark pass). `Ok(None)` when the group has no committed offset at
-    /// all; an unreadable watermark is an error, so the caller shows "—".
-    pub fn group_total_lag(&self, group: &str, parts: &[(String, i32)]) -> Result<Option<i64>> {
+    /// Fetch `group`'s committed offsets over `parts` without querying watermarks
+    /// (used by batched sweep-level lag calculation so watermarks are fetched once
+    /// across all groups).
+    pub fn group_committed_offsets(
+        &self,
+        group: &str,
+        parts: &[(String, i32)],
+    ) -> Result<Vec<(String, i32, i64)>> {
         if parts.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let mut tpl = TopicPartitionList::new();
         for (t, p) in parts {
@@ -44,14 +48,21 @@ impl KafkaClient {
         let committed = self.with_group_consumer(group, |c| {
             c.committed_offsets(tpl, GROUP_TIMEOUT).map_err(kerr)
         })?;
-        let commits: Vec<(String, i32, i64)> = committed
+        Ok(committed
             .elements()
             .iter()
             .filter_map(|e| match e.offset() {
                 Offset::Offset(o) if o >= 0 => Some((e.topic().to_string(), e.partition(), o)),
                 _ => None,
             })
-            .collect();
+            .collect())
+    }
+
+    /// `group`'s total lag over `parts` (committed offsets, then one batched
+    /// watermark pass). `Ok(None)` when the group has no committed offset at
+    /// all; an unreadable watermark is an error, so the caller shows "—".
+    pub fn group_total_lag(&self, group: &str, parts: &[(String, i32)]) -> Result<Option<i64>> {
+        let commits = self.group_committed_offsets(group, parts)?;
         if commits.is_empty() {
             return Ok(None);
         }
@@ -63,7 +74,7 @@ impl KafkaClient {
 
 /// Sum of per-partition lag (same clamp as the detail page's
 /// [`group_offset`]); any partition without a watermark fails the whole sum.
-pub(super) fn sum_group_lag(
+pub(crate) fn sum_group_lag(
     commits: &[(String, i32, i64)],
     wm: &HashMap<(String, i32), (i64, i64)>,
 ) -> Result<Option<i64>> {

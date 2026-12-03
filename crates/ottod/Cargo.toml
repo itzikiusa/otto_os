@@ -2,7 +2,7 @@
 name = "ottod"
 # Release version of the shipping daemon binary (verified by packaging/release-manifest.py).
 # Decoupled from [workspace.package].version so RC bumps don't recompile all 45 library crates.
-version = "0.7.2"
+version = "0.7.3"
 edition.workspace = true
 license.workspace = true
 
@@ -23,7 +23,7 @@ otto-mcp.workspace = true
 # Registers the daemon's own ports with the outbound guard (allow-local mode
 # still refuses them).
 otto-netguard.workspace = true
-rust-embed = { workspace = true, optional = true, features = ["deterministic-timestamps"] }
+rust-embed = { workspace = true, optional = true, features = ["deterministic-timestamps", "include-exclude"] }
 tokio.workspace = true
 axum.workspace = true
 serde.workspace = true

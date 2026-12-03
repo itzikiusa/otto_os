@@ -41,7 +41,7 @@ use crate::types::{
 };
 
 const DEFAULT_MAX_ROWS: usize = 1000;
-const POOL_MAX_CONNECTIONS: u32 = 4;
+const POOL_MAX_CONNECTIONS: u32 = 6;
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 /// A pooled connection used this recently is handed out as is; one idle longer
 /// is pinged first (sqlx's default pings EVERY acquire: one extra round trip
@@ -160,34 +160,96 @@ impl Driver for PostgresDriver {
     ) -> Result<Vec<crate::native_access::NativeGrant>> {
         use crate::native_access::{setup_error, NativeGrant};
         let pool = self.pool(cfg).await?;
-        let elevated: bool = sqlx::query_scalar("SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls FROM pg_roles WHERE rolname = current_user")
-            .fetch_one(&pool).await.map_err(types::upstream)?;
-        let memberships: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_auth_members WHERE member = (SELECT oid FROM pg_roles WHERE rolname = current_user)")
-            .fetch_one(&pool).await.map_err(types::upstream)?;
-        let database_authority: bool = sqlx::query_scalar("SELECT has_database_privilege(current_database(), 'CREATE') OR has_database_privilege(current_database(), 'TEMP') OR datdba = (SELECT oid FROM pg_roles WHERE rolname = current_user) FROM pg_database WHERE datname = current_database()")
-            .fetch_one(&pool).await.map_err(types::upstream)?;
-        if elevated || memberships != 0 || database_authority {
+        // 1 RTT for all 7 safety/elevation checks (was 7 sequential queries).
+        let (
+            elevated,
+            has_memberships,
+            database_authority,
+            has_unsafe_routines,
+            has_unsafe_objects,
+            has_triggers,
+            has_cascades,
+        ): (bool, bool, bool, bool, bool, bool, bool) = sqlx::query_as(
+            "WITH me AS ( \
+                SELECT oid, \
+                       rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls AS elevated \
+                FROM pg_roles WHERE rolname = current_user \
+             ) \
+             SELECT \
+                (SELECT elevated FROM me), \
+                EXISTS(SELECT 1 FROM pg_auth_members WHERE member = (SELECT oid FROM me)), \
+                (SELECT has_database_privilege(current_database(), 'CREATE') \
+                        OR has_database_privilege(current_database(), 'TEMP') \
+                        OR datdba = (SELECT oid FROM me) \
+                   FROM pg_database WHERE datname = current_database()), \
+                EXISTS(SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                       WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
+                         AND has_function_privilege(p.oid, 'EXECUTE')), \
+                EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                       WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
+                         AND c.relkind IN ('v', 'm', 'f') \
+                         AND has_table_privilege(c.oid, 'SELECT,INSERT,UPDATE,DELETE')), \
+                EXISTS(SELECT 1 FROM pg_trigger t \
+                       WHERE NOT t.tgisinternal \
+                         AND has_table_privilege(t.tgrelid, 'INSERT,UPDATE,DELETE')), \
+                EXISTS(SELECT 1 FROM pg_constraint c \
+                       WHERE c.contype = 'f' \
+                         AND (c.confdeltype IN ('c', 'n', 'd') OR c.confupdtype IN ('c', 'n', 'd')) \
+                         AND has_table_privilege(c.confrelid, 'DELETE,UPDATE'))",
+        )
+        .fetch_one(&pool)
+        .await
+        .map_err(types::upstream)?;
+        if elevated || has_memberships || database_authority {
             return Err(setup_error(
                 "native role has administrative, inherited-role, database-owner, CREATE, or TEMP authority",
             ));
         }
-        let unsafe_routines: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND has_function_privilege(p.oid, 'EXECUTE')")
-            .fetch_one(&pool).await.map_err(types::upstream)?;
-        let unsafe_objects: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND c.relkind IN ('v','m','f') AND has_table_privilege(c.oid, 'SELECT,INSERT,UPDATE,DELETE')")
-            .fetch_one(&pool).await.map_err(types::upstream)?;
-        let triggers: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_trigger t WHERE NOT t.tgisinternal AND has_table_privilege(t.tgrelid, 'INSERT,UPDATE,DELETE')")
-            .fetch_one(&pool).await.map_err(types::upstream)?;
-        let cascades: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_constraint c WHERE c.contype='f' AND (c.confdeltype IN ('c','n','d') OR c.confupdtype IN ('c','n','d')) AND has_table_privilege(c.confrelid,'DELETE,UPDATE')")
-            .fetch_one(&pool).await.map_err(types::upstream)?;
-        if unsafe_routines != 0 || unsafe_objects != 0 || triggers != 0 || cascades != 0 {
+        if has_unsafe_routines || has_unsafe_objects || has_triggers || has_cascades {
             return Err(setup_error(
                 "native routine, view, foreign-table, or trigger authority cannot prove the requested scope",
             ));
         }
-        let schemas: Vec<(String, bool, bool)> = sqlx::query_as("SELECT nspname, has_schema_privilege(oid,'CREATE') OR nspowner = (SELECT oid FROM pg_roles WHERE rolname = current_user), has_schema_privilege(oid,'USAGE') FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'")
-            .fetch_all(&pool).await.map_err(types::upstream)?;
-        let mut grants = Vec::new();
-        for (child, create, usage) in schemas {
+        // 1 RTT for every schema's USAGE/CREATE/table/column/owner/sequence
+        // privileges (was 1 + 2N sequential queries). `CASE WHEN` guards ensure
+        // PostgreSQL never calls `has_table_privilege` or `has_sequence_privilege`
+        // on the wrong `relkind` or NULL join rows.
+        let schemas: Vec<(String, bool, bool, bool, bool, bool, bool)> = sqlx::query_as(
+            "WITH me AS (SELECT oid FROM pg_roles WHERE rolname = current_user) \
+             SELECT \
+                n.nspname, \
+                (has_schema_privilege(n.oid, 'CREATE') OR n.nspowner = (SELECT oid FROM me)), \
+                has_schema_privilege(n.oid, 'USAGE'), \
+                CASE WHEN has_schema_privilege(n.oid, 'USAGE') THEN \
+                    COALESCE(bool_or(CASE WHEN c.relkind IN ('r','p','v','m','f') THEN \
+                        has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT') \
+                    ELSE false END), false) \
+                ELSE false END, \
+                CASE WHEN has_schema_privilege(n.oid, 'USAGE') THEN \
+                    COALESCE(bool_or(CASE WHEN c.relkind IN ('r','p','v','m','f') THEN \
+                        has_table_privilege(c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE') OR has_any_column_privilege(c.oid, 'INSERT,UPDATE') \
+                    ELSE false END), false) \
+                ELSE false END, \
+                CASE WHEN has_schema_privilege(n.oid, 'USAGE') THEN \
+                    COALESCE(bool_or(CASE WHEN c.relkind IN ('r','p','v','m','f') THEN \
+                        c.relowner = (SELECT oid FROM me) \
+                    ELSE false END), false) \
+                ELSE false END, \
+                CASE WHEN has_schema_privilege(n.oid, 'USAGE') THEN \
+                    COALESCE(bool_or(CASE WHEN c.relkind = 'S' THEN \
+                        has_sequence_privilege(c.oid, 'USAGE,UPDATE') \
+                    ELSE false END), false) \
+                ELSE false END \
+             FROM pg_namespace n \
+             LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relkind IN ('r','p','v','m','f','S') \
+             WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' \
+             GROUP BY n.oid, n.nspname, n.nspowner",
+        )
+        .fetch_all(&pool)
+        .await
+        .map_err(types::upstream)?;
+        let mut grants = Vec::with_capacity(schemas.len() * 2);
+        for (child, create, usage, can_select, can_dml, owns_rel, sequences) in schemas {
             // Caller SQL cannot address PUBLIC catalogs or metadata functions:
             // the shared AST gate directs those reads through filtered metadata.
             if usage {
@@ -205,28 +267,24 @@ impl Driver for PostgresDriver {
             if !usage {
                 continue;
             }
-            let rights: (bool, bool, bool) = sqlx::query_as("SELECT COALESCE(bool_or(has_table_privilege(c.oid,'SELECT') OR has_any_column_privilege(c.oid,'SELECT')),false), COALESCE(bool_or(has_table_privilege(c.oid,'INSERT,UPDATE,DELETE,TRUNCATE') OR has_any_column_privilege(c.oid,'INSERT,UPDATE')),false), COALESCE(bool_or(c.relowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)),false) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p','v','m','f')")
-                .bind(&child).fetch_one(&pool).await.map_err(types::upstream)?;
-            if rights.0 {
+            if can_select {
                 grants.push(NativeGrant {
                     child: child.clone(),
                     operation: "db_query",
                 });
             }
-            if rights.1 {
+            if can_dml {
                 grants.push(NativeGrant {
                     child: child.clone(),
                     operation: "db_data",
                 });
             }
-            if rights.2 {
+            if owns_rel {
                 grants.push(NativeGrant {
                     child: child.clone(),
                     operation: "db_schema",
                 });
             }
-            let sequences: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND CASE WHEN c.relkind='S' THEN has_sequence_privilege(c.oid,'USAGE,UPDATE') ELSE false END)")
-                .bind(&child).fetch_one(&pool).await.map_err(types::upstream)?;
             if sequences {
                 grants.push(NativeGrant {
                     child,
@@ -416,6 +474,18 @@ impl Driver for PostgresDriver {
     }
 
     async fn object_detail(&self, cfg: &ResolvedConfig, path: &NodePath) -> Result<ObjectDetail> {
+        self.object_detail_with_opts(cfg, path, false).await
+    }
+
+    /// Object metadata with opt-in `reltuples` estimate (the planner's cheap
+    /// row-count guess; -1 when the table was never analyzed) fetched in the
+    /// same `tokio::join!` wave as columns/PK/indexes/FKs/DDL.
+    async fn object_detail_with_opts(
+        &self,
+        cfg: &ResolvedConfig,
+        path: &NodePath,
+        approx_row_count: bool,
+    ) -> Result<ObjectDetail> {
         if path.get("function").is_some() {
             return self.function_detail(cfg, path).await;
         }
@@ -436,10 +506,8 @@ impl Driver for PostgresDriver {
 
         let pool = self.pool(cfg).await?;
 
-        // The independent catalog reads run concurrently (pool of 4): over an
-        // SSH tunnel they used to cost one RTT each, back to back. Table DDL's
-        // constraint and secondary-index reads also depend only on (schema, name),
-        // so they ride the same join wave and DDL assembly is pure string formatting.
+        // All independent catalog reads (plus opt-in reltuples) run concurrently
+        // on the 6-connection pool instead of sequential round-trips.
         let cols_q = sqlx::query_as::<_, PgColumnRow>(
             "SELECT a.attname AS name, \
                     pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, \
@@ -514,7 +582,24 @@ impl Driver for PostgresDriver {
                 .unwrap_or_default()
             }
         };
-        let (col_rows, primary_key, indexes, foreign_keys, view_ddl, table_cons, table_idx) = tokio::join!(
+        let reltuples_q = async {
+            if approx_row_count && !is_view {
+                sqlx::query_scalar::<_, f64>(
+                    // `reltuples` is a `real`: as f64 it would never decode.
+                    "SELECT c.reltuples::float8 FROM pg_catalog.pg_class c \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1 AND c.relname = $2",
+                )
+                .bind(&schema)
+                .bind(&name)
+                .fetch_optional(&pool)
+                .await
+                .unwrap_or(None)
+            } else {
+                None
+            }
+        };
+        let (col_rows, primary_key, indexes, foreign_keys, view_ddl, table_cons, table_idx, est) = tokio::join!(
             cols_q,
             pk_q,
             self.indexes_of(&pool, &schema, &name),
@@ -522,6 +607,7 @@ impl Driver for PostgresDriver {
             view_ddl,
             table_cons_q,
             table_idx_q,
+            reltuples_q,
         );
         let col_rows = col_rows.map_err(types::upstream)?;
         let primary_key = primary_key.unwrap_or_default();
@@ -562,37 +648,6 @@ impl Driver for PostgresDriver {
         detail.indexes = indexes;
         detail.foreign_keys = foreign_keys;
         detail.ddl = ddl;
-        Ok(detail)
-    }
-
-    /// Opt-in `reltuples` estimate (the planner's cheap row-count guess; -1 when
-    /// the table was never analyzed). Only for base tables.
-    async fn object_detail_with_opts(
-        &self,
-        cfg: &ResolvedConfig,
-        path: &NodePath,
-        approx_row_count: bool,
-    ) -> Result<ObjectDetail> {
-        let mut detail = self.object_detail(cfg, path).await?;
-        if !approx_row_count || detail.kind != NodeKind::Table {
-            return Ok(detail);
-        }
-        let (schema, table) = match (path.get("db"), path.get("table")) {
-            (Some(s), Some(t)) => (s.to_string(), t.to_string()),
-            _ => return Ok(detail),
-        };
-        let pool = self.pool(cfg).await?;
-        let est: Option<f64> = sqlx::query_scalar(
-            // `reltuples` is a `real`: as f64 it would never decode.
-            "SELECT c.reltuples::float8 FROM pg_catalog.pg_class c \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = $1 AND c.relname = $2",
-        )
-        .bind(&schema)
-        .bind(&table)
-        .fetch_optional(&pool)
-        .await
-        .unwrap_or(None);
         if let Some(n) = est.filter(|&n| n >= 0.0) {
             detail.row_count = Some(n as i64);
         }
@@ -1935,7 +1990,7 @@ async fn exec_read_conn(
         .fetch(&mut *conn);
     let mut columns: Vec<Column> = Vec::new();
     let mut decoders: std::sync::Arc<[PgCell]> = std::sync::Arc::from(Vec::new());
-    let mut chunk: Vec<PgRow> = Vec::new();
+    let mut chunk: Vec<PgRow> = Vec::with_capacity(DECODE_CHUNK);
     let mut decoding: Vec<tokio::task::JoinHandle<(Vec<Vec<Value>>, bool)>> = Vec::new();
     let mut kept = 0usize;
     let mut truncated = false;

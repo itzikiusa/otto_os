@@ -47,34 +47,18 @@ impl LocalGit {
                 )
                 .await?;
             cut |= names_cut;
-            // split_inclusive keeps an incomplete final pathname from becoming
-            // a different file when the filename window ends mid-record.
-            for (index, name) in names.split_inclusive(|b| *b == 0).enumerate() {
-                if index == 128 || name.last() != Some(&0) || out.len() >= max {
-                    cut = true;
-                    break;
-                }
-                let Ok(file) = std::str::from_utf8(&name[..name.len() - 1]) else {
-                    cut = true;
-                    continue;
-                };
-                let remaining = max - out.len();
-                let (ok, patch, error, code) = self
-                    .exec(
-                        &GitCmd::diff("diff")
-                            .args(["--no-index"])
-                            .paths(["/dev/null", file])
-                            .truncate_stdout(remaining + 1),
-                        None,
-                    )
-                    .await?;
-                // --no-index uses exit 1 for a valid difference. Other failures
-                // must not masquerade as a complete empty implementation.
-                if !ok && code != Some(1) {
-                    return Err(Error::Upstream(error));
-                }
-                cut |= patch.len() > remaining;
-                out.extend_from_slice(&patch[..patch.len().min(remaining)]);
+            if !names.is_empty() {
+                let root = self.path().to_path_buf();
+                let (next_out, untracked_cut) = crate::local::off_runtime(usize::MAX, move || {
+                    let mut buf = out;
+                    let ucut = crate::untracked::append_untracked_unified_bytes(
+                        &root, &names, &mut buf, max,
+                    )?;
+                    Ok::<_, Error>((buf, ucut))
+                })
+                .await??;
+                out = next_out;
+                cut |= untracked_cut;
             }
         }
         let mut text = String::from_utf8_lossy(&out).into_owned();

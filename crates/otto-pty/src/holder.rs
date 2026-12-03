@@ -103,9 +103,10 @@ const MAX_SOCKET_PATH: usize = 100;
 
 /// Frame kinds and the codec. See the module docs for which are frozen.
 pub(crate) mod frame {
-    use std::io::{self, Read};
+    use std::io::{self, IoSlice, Read, Write};
 
-    use tokio::io::{AsyncRead, AsyncReadExt};
+    use bytes::{Bytes, BytesMut};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
     /// client → holder, JSON [`super::Hello`]. FROZEN.
     pub const HELLO: u8 = 0x01;
@@ -141,12 +142,127 @@ pub(crate) mod frame {
     /// formats to a few MiB).
     pub const MAX_FRAME: usize = 64 << 20;
 
+    /// Reusable read slab size for daemon-side `reader_loop` (`read_sync_into`).
+    const READ_SLAB_BLOCK: usize = 64 * 1024;
+
+    #[inline]
+    pub fn header(kind: u8, payload_len: usize) -> [u8; 5] {
+        let len = (payload_len as u32).to_be_bytes();
+        [kind, len[0], len[1], len[2], len[3]]
+    }
+
+    #[cfg(test)]
     pub fn encode(kind: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(5 + payload.len());
-        out.push(kind);
-        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&header(kind, payload.len()));
         out.extend_from_slice(payload);
         out
+    }
+
+    /// Write a frame header + up to 3 payload slices via vectored I/O without
+    /// copying the payload into an intermediate buffer.
+    pub fn write_parts_sync(w: &mut impl Write, kind: u8, parts: &[&[u8]]) -> io::Result<()> {
+        debug_assert!(parts.len() <= 3);
+        let payload_len: usize = parts.iter().map(|p| p.len()).sum();
+        let hdr = header(kind, payload_len);
+        let mut slices: [&[u8]; 4] = [&hdr, &[], &[], &[]];
+        let mut count = 1usize;
+        for &p in parts {
+            if !p.is_empty() {
+                slices[count] = p;
+                count += 1;
+            }
+        }
+        let mut idx = 0usize;
+        let mut off = 0usize;
+        while idx < count {
+            let mut ios = [IoSlice::new(&[]); 4];
+            ios[0] = IoSlice::new(&slices[idx][off..]);
+            let mut n_ios = 1usize;
+            for s in &slices[idx + 1..count] {
+                ios[n_ios] = IoSlice::new(s);
+                n_ios += 1;
+            }
+            match w.write_vectored(&ios[..n_ios]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole frame",
+                    ));
+                }
+                Ok(mut n) => {
+                    while idx < count && n > 0 {
+                        let rem = slices[idx].len() - off;
+                        if n >= rem {
+                            n -= rem;
+                            idx += 1;
+                            off = 0;
+                        } else {
+                            off += n;
+                            n = 0;
+                        }
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Async counterpart to [`write_parts_sync`]: zero-copy vectored write for
+    /// holder output chunks and multi-MB snapshots.
+    pub async fn write_parts_async(
+        w: &mut (impl AsyncWrite + Unpin),
+        kind: u8,
+        parts: &[&[u8]],
+    ) -> io::Result<()> {
+        debug_assert!(parts.len() <= 3);
+        let payload_len: usize = parts.iter().map(|p| p.len()).sum();
+        let hdr = header(kind, payload_len);
+        let mut slices: [&[u8]; 4] = [&hdr, &[], &[], &[]];
+        let mut count = 1usize;
+        for &p in parts {
+            if !p.is_empty() {
+                slices[count] = p;
+                count += 1;
+            }
+        }
+        let mut idx = 0usize;
+        let mut off = 0usize;
+        while idx < count {
+            let mut ios = [IoSlice::new(&[]); 4];
+            ios[0] = IoSlice::new(&slices[idx][off..]);
+            let mut n_ios = 1usize;
+            for s in &slices[idx + 1..count] {
+                ios[n_ios] = IoSlice::new(s);
+                n_ios += 1;
+            }
+            match w.write_vectored(&ios[..n_ios]).await {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole frame",
+                    ));
+                }
+                Ok(mut n) => {
+                    while idx < count && n > 0 {
+                        let rem = slices[idx].len() - off;
+                        if n >= rem {
+                            n -= rem;
+                            idx += 1;
+                            off = 0;
+                        } else {
+                            off += n;
+                            n = 0;
+                        }
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     fn check_len(len: usize) -> io::Result<()> {
@@ -167,6 +283,28 @@ pub(crate) mod frame {
         let mut buf = vec![0u8; len];
         r.read_exact(&mut buf)?;
         Ok((hdr[0], buf))
+    }
+
+    /// Read a frame into a reusable `BytesMut` slab (`split_to(len).freeze()`),
+    /// eliminating per-chunk `vec![0u8; len]` allocations on the output path.
+    pub fn read_sync_into(r: &mut impl Read, slab: &mut BytesMut) -> io::Result<(u8, Bytes)> {
+        let mut hdr = [0u8; 5];
+        r.read_exact(&mut hdr)?;
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        check_len(len)?;
+        if len == 0 {
+            return Ok((hdr[0], Bytes::new()));
+        }
+        if len > READ_SLAB_BLOCK {
+            let mut buf = vec![0u8; len];
+            r.read_exact(&mut buf)?;
+            return Ok((hdr[0], Bytes::from(buf)));
+        }
+        if slab.len() < len {
+            *slab = BytesMut::zeroed(READ_SLAB_BLOCK);
+        }
+        r.read_exact(&mut slab[..len])?;
+        Ok((hdr[0], slab.split_to(len).freeze()))
     }
 
     pub async fn read_async(r: &mut (impl AsyncRead + Unpin)) -> io::Result<(u8, Vec<u8>)> {
@@ -612,7 +750,7 @@ pub fn terminate(socket: &Path) -> std::io::Result<()> {
     s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     s.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let hello = serde_json::to_vec(&Hello::ours()).unwrap_or_default();
-    s.write_all(&frame::encode(frame::HELLO, &hello))?;
+    frame::write_parts_sync(&mut s, frame::HELLO, &[&hello])?;
     // Wait for the ack so our KILL is processed by THIS connection's handler
     // (not dropped as pre-handshake noise). No ack = a wedged holder that
     // never claimed this connection: the KILL would be lost, so this is a
@@ -624,8 +762,8 @@ pub fn terminate(socket: &Path) -> std::io::Result<()> {
             format!("pty holder: unexpected frame {kind:#x} instead of HELLO_ACK"),
         ));
     }
-    s.write_all(&frame::encode(frame::KILL, &[]))?;
-    s.write_all(&frame::encode(frame::RELEASE, &[]))?;
+    frame::write_parts_sync(&mut s, frame::KILL, &[])?;
+    frame::write_parts_sync(&mut s, frame::RELEASE, &[])?;
     // Give the holder a moment to read them before we hang up.
     let mut sink = [0u8; 4096];
     let deadline = Instant::now() + Duration::from_millis(300);
@@ -908,7 +1046,7 @@ async fn write_frame(
     kind: u8,
     payload: &[u8],
 ) -> std::io::Result<()> {
-    w.write_all(&frame::encode(kind, payload)).await
+    frame::write_parts_async(w, kind, &[payload]).await
 }
 
 async fn wait_exit(rx: &mut watch::Receiver<Option<i32>>) -> i32 {
@@ -966,9 +1104,8 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
     ));
 
     let snap = sh.handle.snapshot_and_subscribe(EMULATOR_SCROLLBACK_LINES);
-    let mut payload = frame::grid(snap.cols, snap.rows).to_vec();
-    payload.extend_from_slice(&snap.data);
-    let snapshot_sent = write_frame(&mut wr, frame::SNAPSHOT, &payload)
+    let grid = frame::grid(snap.cols, snap.rows);
+    let snapshot_sent = frame::write_parts_async(&mut wr, frame::SNAPSHOT, &[&grid, &snap.data])
         .await
         .is_ok();
     let mut out = snap.output;
@@ -998,9 +1135,15 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
                                     // with one fresh snapshot (it rebuilds from it).
                                     let snap = sh.handle.snapshot_and_subscribe(EMULATOR_SCROLLBACK_LINES);
                                     out = snap.output;
-                                    let mut payload = frame::grid(snap.cols, snap.rows).to_vec();
-                                    payload.extend_from_slice(&snap.data);
-                                    if write_frame(&mut wr, frame::SNAPSHOT, &payload).await.is_err() {
+                                    let grid = frame::grid(snap.cols, snap.rows);
+                                    if frame::write_parts_async(
+                                        &mut wr,
+                                        frame::SNAPSHOT,
+                                        &[&grid, &snap.data],
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
                                         break;
                                     }
                                 }

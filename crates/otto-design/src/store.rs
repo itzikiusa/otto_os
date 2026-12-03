@@ -250,28 +250,34 @@ macro_rules! user_name_of {
 
 /// Read-time enrichment of an artifact row (`a` + its head version `v`):
 /// people, the head's author, the linked story ids and the creating
-/// session's title. Every artifact select carries these columns;
-/// `row_artifact` reads them leniently.
+/// session's title. Uses `LEFT JOIN`s for users and sessions instead of
+/// per-row correlated scalar subqueries; `row_artifact` reads them leniently.
 macro_rules! art_enrich_cols {
     () => {
-        concat!(
-            user_name_of!("a.created_by"),
-            " AS created_by_name, v.author_id AS last_editor_id, \
-             v.author_kind AS last_editor_kind, ",
-            user_name_of!("v.author_id"),
-            " AS last_editor_name, \
-             (SELECT group_concat(l.dst_id, char(10)) FROM design_links l \
-              WHERE l.src_artifact_id = a.id AND l.dst_kind = 'story') AS story_ids_joined, \
-             (SELECT s.title FROM sessions s WHERE s.id = a.created_session_id) \
-              AS created_session_title"
-        )
+        "COALESCE(NULLIF(uc.display_name, ''), uc.username) AS created_by_name, \
+         v.author_id AS last_editor_id, \
+         v.author_kind AS last_editor_kind, \
+         COALESCE(NULLIF(ue.display_name, ''), ue.username) AS last_editor_name, \
+         (SELECT group_concat(l.dst_id, char(10)) FROM design_links l \
+          WHERE l.src_artifact_id = a.id AND l.dst_kind = 'story') AS story_ids_joined, \
+         cs.title AS created_session_title"
+    };
+}
+
+macro_rules! art_enrich_joins {
+    () => {
+        " LEFT JOIN design_versions v ON v.id = a.head_version_id \
+          LEFT JOIN users uc ON uc.id = a.created_by \
+          LEFT JOIN users ue ON ue.id = v.author_id \
+          LEFT JOIN sessions cs ON cs.id = a.created_session_id"
     };
 }
 
 const ART_SELECT: &str = concat!(
     "SELECT a.*, v.seq AS head_seq, ",
     art_enrich_cols!(),
-    " FROM design_artifacts a LEFT JOIN design_versions v ON v.id = a.head_version_id"
+    " FROM design_artifacts a",
+    art_enrich_joins!()
 );
 
 /// Every version select: the row plus its author's display name.
@@ -818,16 +824,15 @@ impl Store {
         row.as_ref().map(row_artifact).transpose()
     }
 
-    /// Every imported artifact keyed by `(source_kind, source_id)` — one query
-    /// so the startup import stays cheap on a big library.
+    /// Every imported artifact keyed by `(source_kind, source_id)` — slim
+    /// query without enrichment joins so startup import stays fast.
     pub async fn source_index(&self) -> Result<HashMap<(String, String), DesignArtifact>> {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "{ART_SELECT} WHERE a.source_kind IS NOT NULL"
-        )))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("design.artifact.source_index"))?;
-        let mut out = HashMap::new();
+        let rows =
+            sqlx::query("SELECT a.* FROM design_artifacts a WHERE a.source_kind IS NOT NULL")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("design.artifact.source_index"))?;
+        let mut out = HashMap::with_capacity(rows.len());
         for r in &rows {
             let a = row_artifact(r)?;
             if let (Some(k), Some(i)) = (a.source_kind.clone(), a.source_id.clone()) {
@@ -892,6 +897,61 @@ impl Store {
             .await
             .map_err(dberr("design.artifact.by_ids"))?;
         rows.iter().map(row_artifact).collect()
+    }
+
+    /// Slim `(artifact_id → workspace_id)` lookup for a batch of artifacts
+    /// (avoids N full `ART_SELECT` queries in consumer fan-out).
+    pub async fn artifact_workspaces(&self, ids: &[String]) -> Result<HashMap<Id, Id>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let sql = format!(
+                "SELECT id, workspace_id FROM design_artifacts WHERE id IN ({})",
+                placeholders(chunk.len())
+            );
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            for id in chunk {
+                q = q.bind(id.as_str());
+            }
+            let rows = q
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("design.artifact.workspaces"))?;
+            for r in &rows {
+                out.insert(r.get::<String, _>("id"), r.get::<String, _>("workspace_id"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Batch-fetch version metadata by id (without author-name subquery) for
+    /// bulk callers such as brand-impact blob scanning.
+    pub async fn versions_by_ids(&self, ids: &[String]) -> Result<HashMap<Id, DesignVersion>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let sql = format!(
+                "SELECT * FROM design_versions WHERE id IN ({})",
+                placeholders(chunk.len())
+            );
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            for id in chunk {
+                q = q.bind(id.as_str());
+            }
+            let rows = q
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("design.version.by_ids"))?;
+            for r in &rows {
+                let v = row_version(r)?;
+                out.insert(v.id.clone(), v);
+            }
+        }
+        Ok(out)
     }
 
     /// Write the mutable metadata columns of `a` (the caller merged the patch).
@@ -1449,16 +1509,29 @@ impl Store {
             out.ids.push(id);
             blobs.entry(sha).or_insert(size);
         }
-        for (sha, size) in blobs {
-            let used: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM design_versions WHERE blob_sha256 = ?1)
-                     OR EXISTS(SELECT 1 FROM design_artifacts WHERE thumb_blob = ?1)
-                     OR EXISTS(SELECT 1 FROM design_publishes p, json_each(p.pinned_set_json) pin WHERE json_extract(pin.value, '$.poster_blob') = ?1)"
-            ).bind(&sha).fetch_one(&mut *tx).await.map_err(dberr("design.prune.blob"))?;
-            if !used {
-                out.reclaimable_bytes += size.max(0);
+        if !blobs.is_empty() {
+            let shas: Vec<&String> = blobs.keys().collect();
+            let shas_json = serde_json::to_string(&shas)?;
+            let still_used: std::collections::HashSet<String> = sqlx::query_scalar(
+                "WITH cand(sha) AS (SELECT value FROM json_each(?1))
+                 SELECT sha FROM cand
+                 WHERE EXISTS(SELECT 1 FROM design_versions WHERE blob_sha256 = cand.sha)
+                    OR EXISTS(SELECT 1 FROM design_artifacts WHERE thumb_blob = cand.sha)
+                    OR EXISTS(SELECT 1 FROM design_publishes p, json_each(p.pinned_set_json) pin
+                              WHERE json_extract(pin.value, '$.poster_blob') = cand.sha)",
+            )
+            .bind(&shas_json)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(dberr("design.prune.blob"))?
+            .into_iter()
+            .collect();
+            for (sha, size) in blobs {
+                if !still_used.contains(&sha) {
+                    out.reclaimable_bytes += size.max(0);
+                }
+                out.blobs.push(sha);
             }
-            out.blobs.push(sha);
         }
         tx.commit().await.map_err(dberr("design.prune.commit"))?;
         Ok(out)
@@ -2327,9 +2400,9 @@ impl Store {
         }
     }
 
-    /// FTS5 search in two steps: the inner query ranks and pages the matching
-    /// rowids (bm25 only), the outer one computes `snippet()` for that page
-    /// alone — snippets used to be built for EVERY match before the LIMIT.
+    /// FTS5 search in ONE query driven from `design_search_fts MATCH ?` via
+    /// `CROSS JOIN design_artifacts` and `LEFT JOIN` enrichment (eliminates
+    /// running `MATCH` twice and per-row user/session scalar subqueries).
     async fn search_fts(
         &self,
         mq: &str,
@@ -2338,36 +2411,21 @@ impl Store {
         offset: i64,
     ) -> std::result::Result<Vec<(DesignArtifact, String, f64)>, sqlx::Error> {
         let mut args = vec![Arg::S(mq.to_string())];
-        let mut inner = String::from(
-            "SELECT design_search_fts.rowid AS rid, bm25(design_search_fts) AS rank,
-                    a.status AS st
+        let mut sql = String::from(concat!(
+            "SELECT a.*, v.seq AS head_seq, ",
+            art_enrich_cols!(),
+            ",
+                    snippet(design_search_fts, -1, '\u{2039}', '\u{203a}', '\u{2026}', 12) AS snip,
+                    bm25(design_search_fts) AS rank
              FROM design_search_fts
-             JOIN design_artifacts a ON a.id = design_search_fts.artifact_id
-             WHERE design_search_fts MATCH ?",
-        );
-        f.push_where(&mut inner, &mut args);
-        inner.push_str(&format!(" ORDER BY {STATUS_ORDER}, rank LIMIT ? OFFSET ?"));
+             CROSS JOIN design_artifacts a ON a.id = design_search_fts.artifact_id",
+            art_enrich_joins!(),
+            " WHERE design_search_fts MATCH ?"
+        ));
+        f.push_where(&mut sql, &mut args);
+        sql.push_str(&format!(" ORDER BY {STATUS_ORDER}, rank LIMIT ? OFFSET ?"));
         args.push(Arg::I(limit));
         args.push(Arg::I(offset));
-        args.push(Arg::S(mq.to_string()));
-        let sql = format!(
-            concat!(
-                "WITH page AS ({inner}) ",
-                "SELECT a.*, v.seq AS head_seq, ",
-                art_enrich_cols!(),
-                ",
-                        snippet(design_search_fts, -1, '\u{2039}', '\u{203a}', '\u{2026}', 12) AS snip,
-                        page.rank AS rank
-                 FROM page
-                 JOIN design_search_fts ON design_search_fts.rowid = page.rid
-                 JOIN design_artifacts a ON a.id = design_search_fts.artifact_id
-                 LEFT JOIN design_versions v ON v.id = a.head_version_id
-                 WHERE design_search_fts MATCH ?
-                 ORDER BY {order}, page.rank"
-            ),
-            inner = inner,
-            order = STATUS_ORDER,
-        );
         let rows = bind_args(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &args)
             .fetch_all(&self.pool)
             .await?;

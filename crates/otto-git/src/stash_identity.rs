@@ -299,6 +299,10 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 
 async fn common_dir(git: &crate::local::LocalGit) -> Result<PathBuf> {
+    let root = git.path().to_path_buf();
+    if let Ok(Some(dir)) = blocking(move || Ok(crate::plumbing::common_dir_fs(&root))).await {
+        return Ok(dir);
+    }
     let raw = git
         .run_read(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .await?;

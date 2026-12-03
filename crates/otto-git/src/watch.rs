@@ -69,6 +69,24 @@ const GIT_DIR_RELEVANT: &[&str] = &[
     "rebase-apply",
 ];
 
+/// Directory/file names skipped unconditionally before `.gitignore` matching
+/// (and skipped when scanning for nested `.gitignore` files).
+const FAST_IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".DS_Store",
+    "dist",
+    "build",
+    ".next",
+    ".turbo",
+    ".venv",
+    "__pycache__",
+    ".gradle",
+    ".svelte-kit",
+    ".parcel-cache",
+];
+
 /// What the notify callback thread needs; shared with the dispatcher task.
 struct RepoState {
     repo_id: Id,
@@ -76,6 +94,8 @@ struct RepoState {
     root: PathBuf,
     git_dir: PathBuf,
     ignore: RwLock<Gitignore>,
+    /// Coalesces `.gitignore` reload tasks off the notify callback thread.
+    rebuilding_ignore: AtomicBool,
     events: Mutex<broadcast::Sender<Event>>,
     /// Set by the first change of a burst, cleared when its event is sent.
     pending: AtomicBool,
@@ -311,6 +331,7 @@ impl RepoWatchers {
             repo_id: repo_id.clone(),
             workspace_id: workspace_id.clone(),
             ignore: RwLock::new(build_ignore(&root, &git_dir)),
+            rebuilding_ignore: AtomicBool::new(false),
             events: Mutex::new(events),
             root: root.clone(),
             git_dir: git_dir.clone(),
@@ -319,6 +340,7 @@ impl RepoWatchers {
             last_emit: Mutex::new(None),
         });
         let cb_state = state.clone();
+        let rt = tokio::runtime::Handle::try_current().ok();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             let Ok(ev) = res else { return };
             // Opens/reads never change status (inotify reports them; our own
@@ -330,9 +352,20 @@ impl RepoWatchers {
             }
             let mut hit = false;
             for p in &ev.paths {
-                if p.file_name().is_some_and(|n| n == ".gitignore") {
-                    let fresh = build_ignore(&cb_state.root, &cb_state.git_dir);
-                    *cb_state.ignore.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+                if p.file_name().is_some_and(|n| n == ".gitignore")
+                    && !cb_state.rebuilding_ignore.swap(true, Ordering::SeqCst)
+                {
+                    let st = cb_state.clone();
+                    let rebuild = move || {
+                        let fresh = build_ignore(&st.root, &st.git_dir);
+                        *st.ignore.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+                        st.rebuilding_ignore.store(false, Ordering::SeqCst);
+                    };
+                    if let Some(handle) = rt.as_ref() {
+                        handle.spawn_blocking(rebuild);
+                    } else {
+                        std::thread::spawn(rebuild);
+                    }
                 }
                 let ignore = cb_state.ignore.read().unwrap_or_else(|e| e.into_inner());
                 if relevant(&cb_state.root, &cb_state.git_dir, p, &ignore) {
@@ -417,7 +450,7 @@ fn build_ignore(root: &Path, git_dir: &Path) -> Gitignore {
             let Some(name) = p.file_name() else {
                 continue;
             };
-            if name == ".git" || name == "node_modules" || name == "target" {
+            if FAST_IGNORED_DIRS.iter().any(|d| name == *d) {
                 continue;
             }
             let Ok(ft) = e.file_type() else {
@@ -443,7 +476,9 @@ fn build_ignore(root: &Path, git_dir: &Path) -> Gitignore {
 fn relevant(root: &Path, git_dir: &Path, path: &Path, ignore: &Gitignore) -> bool {
     if let Ok(rel) = path.strip_prefix(git_dir) {
         return match rel.components().next() {
-            // The git dir itself (e.g. a rescan of `.git`).
+            // The git dir itself: macOS FSEvents coalesces directory events
+            // (including external worktree `gitdir/index` writes) onto the
+            // directory path itself without setting `need_rescan()`.
             None => true,
             Some(first) => GIT_DIR_RELEVANT.iter().any(|n| first.as_os_str() == *n),
         };
@@ -451,10 +486,10 @@ fn relevant(root: &Path, git_dir: &Path, path: &Path, ignore: &Gitignore) -> boo
     let Ok(rel) = path.strip_prefix(root) else {
         return false;
     };
-    if rel.components().any(|c| {
-        let s = c.as_os_str();
-        s == ".git" || s == "node_modules" || s == "target" || s == ".DS_Store"
-    }) {
+    if rel
+        .components()
+        .any(|c| FAST_IGNORED_DIRS.iter().any(|d| c.as_os_str() == *d))
+    {
         return false;
     }
     if rel.as_os_str().is_empty() {

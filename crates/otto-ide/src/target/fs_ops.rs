@@ -349,6 +349,8 @@ pub(crate) fn build_file_read_resp(
             read_only: true,
             truncated: true,
             line_count: 0,
+            gutter: None,
+            symbols: None,
         });
     }
     let effective_bytes = if truncated {
@@ -376,6 +378,8 @@ pub(crate) fn build_file_read_resp(
         read_only: read_only || truncated || invalid_utf8,
         truncated,
         line_count,
+        gutter: None,
+        symbols: None,
     })
 }
 

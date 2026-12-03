@@ -229,12 +229,31 @@ pub async fn list_queues(
     a: &AwsAccountRow,
     q: &QueuesQuery,
 ) -> Result<QueuesResp> {
-    let mut args = vec!["sqs", "list-queues"];
     let prefix = q.prefix.clone().unwrap_or_default();
-    if !prefix.is_empty() {
-        args.extend(["--queue-name-prefix", prefix.as_str()]);
-    }
-    let v = svc.run_json(a, q.region.as_deref(), &args).await?;
+    let native = match svc.native_target(a, q.region.as_deref()).await? {
+        Some(t) => crate::native::fallback(
+            crate::native::sqs_list_queues(
+                &t,
+                (!prefix.is_empty()).then_some(prefix.as_str()),
+                None,
+            )
+            .await,
+        )?,
+        None => None,
+    };
+    let v = match native {
+        Some(v) => {
+            svc.touch(a).await;
+            v
+        }
+        None => {
+            let mut args = vec!["sqs", "list-queues"];
+            if !prefix.is_empty() {
+                args.extend(["--queue-name-prefix", prefix.as_str()]);
+            }
+            svc.run_json(a, q.region.as_deref(), &args).await?
+        }
+    };
     Ok(QueuesResp {
         queues: normalize_queues(&v),
     })
@@ -303,9 +322,25 @@ pub async fn peek(
     req: &PeekReq,
     region: Option<&str>,
 ) -> Result<PeekResp> {
-    let args = peek_args(req)?;
-    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let v = svc.run_json(a, region, &argv).await?;
+    validate_url(&req.url)?;
+    let max = req.max.unwrap_or(10).clamp(1, 10);
+    let native = match svc.native_target(a, region).await? {
+        Some(t) => {
+            crate::native::fallback(crate::native::sqs_receive_message(&t, &req.url, max).await)?
+        }
+        None => None,
+    };
+    let v = match native {
+        Some(v) => {
+            svc.touch(a).await;
+            v
+        }
+        None => {
+            let args = peek_args(req)?;
+            let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+            svc.run_json(a, region, &argv).await?
+        }
+    };
     Ok(PeekResp {
         messages: normalize_messages(&v),
     })

@@ -1249,6 +1249,20 @@ impl UsageEngine {
         res
     }
 
+    /// Background raw NDJSON insert into `table`: never wakes an idle-stopped
+    /// server and never resets ClickHouse's idle-stop clock (returns `Ok(false)`
+    /// while parked).
+    pub async fn insert_ndjson_background(&self, table: &str, ndjson: &str) -> Result<bool> {
+        let Some(ch) = self.ch() else {
+            return Err(otto_core::Error::Upstream("usage engine offline".into()));
+        };
+        let res = ch.insert_ndjson_background(table, ndjson).await;
+        if res.is_err() && !ch.server_alive() {
+            self.heal.store(true, Ordering::SeqCst);
+        }
+        res
+    }
+
     /// Raw `SELECT … FORMAT JSONEachRow` passthrough.
     pub async fn query_rows(&self, sql: &str) -> Result<Vec<serde_json::Value>> {
         let Some(ch) = self.ch() else {
@@ -1541,8 +1555,10 @@ impl UsageEngine {
         if let Some(rows) = memo.get((days, otto_only), gen) {
             return Ok(rows);
         }
-        let raw = ch.query_rows(&session_totals_sql(days, otto_only)).await?;
-        let rows = Arc::new(decode_rows::<SessionTotals>(raw)?);
+        let rows = Arc::new(
+            ch.query_typed::<SessionTotals>(&session_totals_sql(days, otto_only))
+                .await?,
+        );
         self.remember_totals(&mut memo, (days, otto_only), gen, &rows);
         Ok(rows)
     }
@@ -2083,6 +2099,17 @@ impl UsageEngine {
         self.summary_scoped(days, otto_only, UsageScope::All).await
     }
 
+    /// Zero-IO check for whether either the legacy event writer or the durable
+    /// ingestion outbox currently holds undelivered usage events.
+    fn has_pending_outbox(&self) -> bool {
+        self.pending_legacy.load(Ordering::SeqCst) > 0
+            || self
+                .ingestion_pending_since
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
+    }
+
     /// [`Self::summary`] narrowed to `scope`. A ClickHouse failure is an
     /// `Err` (the route turns it into an error with Retry) — only a missing
     /// engine ("not installed") yields the empty summary.
@@ -2092,6 +2119,23 @@ impl UsageEngine {
         otto_only: bool,
         scope: UsageScope<'_>,
     ) -> Result<UsageSummary> {
+        let cache_key = SummaryCacheKey::from_scope(days, otto_only, scope);
+        let day = totals_window_day();
+        // Fast-path cache check BEFORE `ch_read()`: when no new events are
+        // pending in either outbox, a cache hit avoids flushing SQLite/writer
+        // and avoids waking an idle-stopped ClickHouse (<1 ms vs 50-2000 ms).
+        if self.available() && !self.has_pending_outbox() {
+            let gen = self.usage_generation();
+            if let Some(cached) = self
+                .summary_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&cache_key, gen, day)
+            {
+                return Ok(cached);
+            }
+        }
+
         let Some(ch) = self.ch_read().await else {
             return Ok(UsageSummary {
                 days,
@@ -2101,9 +2145,7 @@ impl UsageEngine {
             });
         };
 
-        let cache_key = SummaryCacheKey::from_scope(days, otto_only, scope);
         let gen = self.usage_generation();
-        let day = totals_window_day();
         if let Some(cached) = self
             .summary_cache
             .lock()
@@ -2283,10 +2325,12 @@ impl UsageEngine {
              ORDER BY total_tokens DESC, events DESC
              LIMIT {limit}"
         );
-        let batches = ch.query_batch(&[grouped_sql(&cond), q_sessions]).await?;
-        let mut it = batches.into_iter();
-        let grouped: Vec<DayModelRow> = decode_rows(it.next().unwrap_or_default())?;
-        report.sessions = decode_rows(it.next().unwrap_or_default())?;
+        let q_grouped = grouped_sql(&cond);
+        let (grouped, sessions) = tokio::try_join!(
+            ch.query_typed::<DayModelRow>(&q_grouped),
+            ch.query_typed::<SessionUsage>(&q_sessions)
+        )?;
+        report.sessions = sessions;
         report.monthly = monthly_rollup(&grouped);
         let (_, daily, models, daily_models) = summary_rollups(grouped);
         report.daily = daily;
@@ -2370,7 +2414,7 @@ impl UsageEngine {
             ch_string(since),
             ch_string(until)
         );
-        decode_rows(ch.query_rows(&daily_models_sql(&cond)).await?)
+        ch.query_typed(&daily_models_sql(&cond)).await
     }
 
     /// System-metrics time series for the last `minutes`: the stored rows
@@ -2561,20 +2605,12 @@ impl UsageEngine {
         bytes
     }
 
-    /// Run a query and deserialize each row into `T`.
+    /// Run a query and deserialize each row directly into `T`.
     async fn rows<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
         let Some(ch) = self.ch_read().await else {
             return Ok(Vec::new());
         };
-        let raw = ch.query_rows(sql).await?;
-        let mut out = Vec::with_capacity(raw.len());
-        for v in raw {
-            out.push(
-                serde_json::from_value(v)
-                    .map_err(|e| otto_core::Error::Internal(format!("decode usage row: {e}")))?,
-            );
-        }
-        Ok(out)
+        ch.query_typed(sql).await
     }
 }
 

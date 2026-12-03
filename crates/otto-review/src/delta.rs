@@ -106,24 +106,22 @@ pub async fn compute_delta(
     }
 
     let range = format!("{resolved_prev}..{resolved_head}");
-    let log_text = run_git_text(
-        repo_path,
-        &["log", "--oneline", "-n", MAX_DELTA_COMMITS, &range, "--"],
-    )
-    .await?;
+    let log_args = ["log", "--oneline", "-n", MAX_DELTA_COMMITS, &range, "--"];
+    let stat_args = ["diff", "--stat", &range, "--"];
+    let (log_text, delta_stat, diff_res) = tokio::join!(
+        run_git_text(repo_path, &log_args),
+        run_git_text(repo_path, &stat_args),
+        run_git_diff_capped(repo_path, &range, max_diff_bytes),
+    );
+    let log_text = log_text?;
     let commits: Vec<String> = log_text
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect();
-
-    let delta_stat = run_git_text(repo_path, &["diff", "--stat", &range, "--"])
-        .await?
-        .trim_end()
-        .to_string();
-
-    let (delta_diff, truncated) = run_git_diff_capped(repo_path, &range, max_diff_bytes).await?;
+    let delta_stat = delta_stat?.trim_end().to_string();
+    let (delta_diff, truncated) = diff_res?;
 
     Some(DeltaReviewContext {
         prev_head_sha: resolved_prev,
@@ -253,6 +251,40 @@ pub async fn prior_review_context_with_delta(
     explicit: Option<&Id>,
     repo_path: &Path,
 ) -> Result<(String, Vec<String>)> {
+    let (ctx, ids, _) = prior_review_context_with_delta_head(
+        reviews,
+        findings_store,
+        repo_id,
+        pr,
+        current,
+        branches,
+        explicit,
+        repo_path,
+        None,
+    )
+    .await?;
+    Ok((ctx, ids))
+}
+
+/// [`prior_review_context_with_delta`] that reuses a caller-resolved
+/// `known_head` (avoiding a duplicate `rev-parse HEAD`) and returns the
+/// resolved `HEAD` SHA when available.
+#[allow(clippy::too_many_arguments)]
+pub async fn prior_review_context_with_delta_head(
+    reviews: &otto_state::ReviewsRepo,
+    findings_store: &otto_state::ReviewFindingsRepo,
+    repo_id: &Id,
+    pr: u64,
+    current: &Id,
+    branches: Option<&ReviewBranches>,
+    explicit: Option<&Id>,
+    repo_path: &Path,
+    known_head: Option<&str>,
+) -> Result<(String, Vec<String>, Option<String>)> {
+    let mut resolved_head = known_head
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let Some(mut snap) = crate::history::load_prior_review(
         reviews,
         findings_store,
@@ -264,18 +296,16 @@ pub async fn prior_review_context_with_delta(
     )
     .await?
     else {
-        return Ok((String::new(), vec![]));
+        return Ok((String::new(), vec![], resolved_head));
     };
 
     if let Some(prev_head) = snap.prev_head_sha.as_deref() {
-        if let Some(cur_head) = rev_parse_head(repo_path).await {
-            if let Some(delta) = compute_delta(
-                repo_path,
-                prev_head,
-                &cur_head,
-                DEFAULT_MAX_DELTA_DIFF_BYTES,
-            )
-            .await
+        if resolved_head.is_none() {
+            resolved_head = rev_parse_head(repo_path).await;
+        }
+        if let Some(cur_head) = resolved_head.as_deref() {
+            if let Some(delta) =
+                compute_delta(repo_path, prev_head, cur_head, DEFAULT_MAX_DELTA_DIFF_BYTES).await
             {
                 let open_prior = open_prior_finding_pairs(&snap.findings);
                 snap.context
@@ -284,7 +314,7 @@ pub async fn prior_review_context_with_delta(
         }
     }
 
-    Ok((snap.context, snap.finding_ids))
+    Ok((snap.context, snap.finding_ids, resolved_head))
 }
 
 fn short_sha(sha: &str) -> String {

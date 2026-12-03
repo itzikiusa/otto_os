@@ -1082,13 +1082,14 @@ async fn overview_bundles_status_refs_and_side_lists() {
         })
         .await
         .unwrap();
-    let Json(body) = repo_overview(
+    let Json(resp) = repo_overview(
         State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path(repo.id),
     )
     .await
     .unwrap();
+    let body = serde_json::to_value(resp).unwrap();
     assert!(
         body["status"]["changes"]
             .as_array()
@@ -1124,13 +1125,14 @@ async fn overview_says_null_for_a_side_list_it_could_not_read() {
         })
         .await
         .unwrap();
-    let Json(body) = repo_overview(
+    let Json(resp) = repo_overview(
         State(dyn_ctx(&ctx)),
         Extension(auth(&user, false)),
         Path(repo.id),
     )
     .await
     .unwrap();
+    let body = serde_json::to_value(resp).unwrap();
     assert!(
         body["stashes"].is_null(),
         "a failed read is not \"no stashes\": {body}"

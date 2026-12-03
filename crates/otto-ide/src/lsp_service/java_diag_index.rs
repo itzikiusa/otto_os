@@ -343,6 +343,7 @@ fn collect_external_jar_symbols(
     let mut by_simple: HashMap<String, Vec<String>> = HashMap::new();
     let mut seen_jars = HashSet::new();
 
+    let mut jar_paths: Vec<PathBuf> = Vec::new();
     for module in &ws.modules {
         for rel in [
             "target/classes",
@@ -366,20 +367,63 @@ fn collect_external_jar_symbols(
             }
             if let Some(jar) = resolve_external_dep_jar(dep, m2_repo, false) {
                 if seen_jars.insert(jar.clone()) {
-                    let (jc, jp) = read_cached_jar_symbols(&jar);
-                    for fqn in jc.iter() {
-                        if let Some(simple) = fqn.rsplit('.').next() {
-                            by_simple
-                                .entry(simple.to_string())
-                                .or_default()
-                                .push(fqn.clone());
-                        }
-                        classes.insert(fqn.clone());
-                    }
-                    packages.extend(jp.iter().cloned());
+                    jar_paths.push(jar);
                 }
             }
         }
+    }
+
+    // Read & index distinct external JAR central directories in parallel across CPU cores.
+    type JarSymbols = (Arc<Vec<String>>, Arc<Vec<String>>);
+    let jar_results: Vec<JarSymbols> = if jar_paths.len() <= 2 {
+        jar_paths
+            .iter()
+            .map(|jar| read_cached_jar_symbols(jar))
+            .collect()
+    } else {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8)
+            .min(jar_paths.len());
+        let next = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<JarSymbols>>> =
+            (0..jar_paths.len()).map(|_| Mutex::new(None)).collect();
+        let jar_ref = &jar_paths;
+        let next_ref = &next;
+        let slots_ref = &slots;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= jar_ref.len() {
+                        break;
+                    }
+                    let res = read_cached_jar_symbols(&jar_ref[idx]);
+                    *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+            .collect()
+    };
+
+    for (jc, jp) in jar_results {
+        for fqn in jc.iter() {
+            if let Some(simple) = fqn.rsplit('.').next() {
+                by_simple
+                    .entry(simple.to_string())
+                    .or_default()
+                    .push(fqn.clone());
+            }
+            classes.insert(fqn.clone());
+        }
+        packages.extend(jp.iter().cloned());
     }
     (classes, packages, by_simple)
 }

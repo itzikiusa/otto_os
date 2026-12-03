@@ -11,5 +11,6 @@ trap 'rm -rf "$STAGE"' EXIT
 ditto "$APP" "$STAGE/$(basename "$APP")"
 ln -s /Applications "$STAGE/Applications"
 
-hdiutil create -volname "Otto" -srcfolder "$STAGE" -ov -format UDZO "$OUT"
+# ULMO (LZMA UDIF): native since macOS 10.15 (Otto targets macOS 12.0+), ~30% smaller than UDZO.
+hdiutil create -volname "Otto" -srcfolder "$STAGE" -ov -format ULMO "$OUT"
 echo "created: $OUT"

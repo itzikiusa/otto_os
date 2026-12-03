@@ -1,6 +1,9 @@
 //! Unix-socket HTTP/1.1 transport, bounded body reads, and NDJSON streaming.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -23,6 +26,115 @@ pub(super) const MAX_LOGS_BODY: usize = 4 * 1024 * 1024;
 const MAX_NDJSON_LINE_BYTES: usize = 256 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
+const MAX_IDLE_PER_SOCKET: usize = 8;
+const IDLE_CONN_TTL: Duration = Duration::from_secs(60);
+
+struct PooledConn {
+    sender: http1::SendRequest<Full<Bytes>>,
+    idle_since: Instant,
+}
+
+static UNIX_POOL: LazyLock<StdMutex<HashMap<PathBuf, Vec<PooledConn>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+/// Evict any idle keep-alive Unix socket connections cached for `socket_path`.
+pub(crate) fn evict_socket_pool(socket_path: &Path) {
+    let mut map = UNIX_POOL.lock().unwrap_or_else(|p| p.into_inner());
+    map.remove(socket_path);
+}
+
+fn checkout_pooled(socket_path: &Path) -> Option<http1::SendRequest<Full<Bytes>>> {
+    let mut map = UNIX_POOL.lock().unwrap_or_else(|p| p.into_inner());
+    let mut found = None;
+    let remove = if let Some(list) = map.get_mut(socket_path) {
+        while let Some(entry) = list.pop() {
+            if entry.idle_since.elapsed() < IDLE_CONN_TTL && !entry.sender.is_closed() {
+                found = Some(entry.sender);
+                break;
+            }
+        }
+        list.is_empty()
+    } else {
+        false
+    };
+    if remove {
+        map.remove(socket_path);
+    }
+    found
+}
+
+fn checkin_pooled(socket_path: &Path, sender: http1::SendRequest<Full<Bytes>>) {
+    if sender.is_closed() {
+        return;
+    }
+    let mut map = UNIX_POOL.lock().unwrap_or_else(|p| p.into_inner());
+    let list = map.entry(socket_path.to_path_buf()).or_default();
+    list.retain(|e| e.idle_since.elapsed() < IDLE_CONN_TTL && !e.sender.is_closed());
+    if list.len() < MAX_IDLE_PER_SOCKET {
+        list.push(PooledConn {
+            sender,
+            idle_since: Instant::now(),
+        });
+    }
+}
+
+async fn connect_unix(socket_path: &Path) -> Result<http1::SendRequest<Full<Bytes>>> {
+    let stream = UnixStream::connect(socket_path).await.map_err(|e| {
+        evict_socket_pool(socket_path);
+        Error::Upstream(format!(
+            "Docker daemon unreachable at {}: {e}",
+            socket_path.display()
+        ))
+    })?;
+    let (sender, conn) = http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| Error::Upstream(format!("Docker socket HTTP handshake failed: {e}")))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(sender)
+}
+
+async fn acquire_sender(socket_path: &Path) -> Result<(http1::SendRequest<Full<Bytes>>, bool)> {
+    while let Some(mut sender) = checkout_pooled(socket_path) {
+        if sender.ready().await.is_ok() {
+            return Ok((sender, true));
+        }
+    }
+    Ok((connect_unix(socket_path).await?, false))
+}
+
+fn build_request(
+    method: &Method,
+    path_and_query: &str,
+    body: Option<&Bytes>,
+    background: bool,
+) -> Result<hyper::Request<Full<Bytes>>> {
+    let mut builder = hyper::Request::builder()
+        .method(method.clone())
+        .uri(path_and_query)
+        .header(hyper::header::HOST, "localhost");
+    if background {
+        builder = builder
+            .header(BACKGROUND_HEADER, "1")
+            .header(KIRI_BACKGROUND_HEADER, "1");
+    }
+    if body.is_some() {
+        builder = builder.header(hyper::header::CONTENT_TYPE, "application/json");
+    }
+    builder
+        .body(Full::new(body.cloned().unwrap_or_default()))
+        .map_err(|e| Error::Invalid(format!("build Docker request: {e}")))
+}
+
+fn wants_close(resp: &hyper::Response<hyper::body::Incoming>) -> bool {
+    resp.headers()
+        .get_all(hyper::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.split(',').any(|p| p.trim().eq_ignore_ascii_case("close")))
+}
+
 /// Raw HTTP response collected from the Docker daemon Unix socket.
 #[derive(Debug)]
 pub(super) struct RawResp {
@@ -38,41 +150,37 @@ impl DockerClient {
         path_and_query: &str,
         body: Option<Vec<u8>>,
         background: bool,
-    ) -> Result<hyper::Response<hyper::body::Incoming>> {
-        let stream = UnixStream::connect(&self.socket_path).await.map_err(|e| {
-            Error::Upstream(format!(
-                "Docker daemon unreachable at {}: {e}",
-                self.socket_path.display()
-            ))
-        })?;
-        let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|e| Error::Upstream(format!("Docker socket HTTP handshake failed: {e}")))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+    ) -> Result<(
+        http1::SendRequest<Full<Bytes>>,
+        hyper::Response<hyper::body::Incoming>,
+    )> {
+        let body_bytes = body.map(Bytes::from);
+        let (mut sender, reused) = acquire_sender(&self.socket_path).await?;
+        let req = build_request(&method, path_and_query, body_bytes.as_ref(), background)?;
 
-        let has_body = body.is_some();
-        let mut builder = hyper::Request::builder()
-            .method(method)
-            .uri(path_and_query)
-            .header(hyper::header::HOST, "localhost");
-        if background {
-            builder = builder
-                .header(BACKGROUND_HEADER, "1")
-                .header(KIRI_BACKGROUND_HEADER, "1");
+        match sender.send_request(req).await {
+            Ok(resp) => Ok((sender, resp)),
+            Err(err)
+                if reused
+                    && (method == Method::GET
+                        || method == Method::HEAD
+                        || err.is_closed()
+                        || err.is_canceled()
+                        || err.is_incomplete_message()) =>
+            {
+                let mut fresh = connect_unix(&self.socket_path).await?;
+                let retry_req =
+                    build_request(&method, path_and_query, body_bytes.as_ref(), background)?;
+                let resp = fresh
+                    .send_request(retry_req)
+                    .await
+                    .map_err(|e| Error::Upstream(format!("Docker daemon request failed: {e}")))?;
+                Ok((fresh, resp))
+            }
+            Err(e) => Err(Error::Upstream(format!(
+                "Docker daemon request failed: {e}"
+            ))),
         }
-        if has_body {
-            builder = builder.header(hyper::header::CONTENT_TYPE, "application/json");
-        }
-        let req = builder
-            .body(Full::new(Bytes::from(body.unwrap_or_default())))
-            .map_err(|e| Error::Invalid(format!("build Docker request: {e}")))?;
-
-        sender
-            .send_request(req)
-            .await
-            .map_err(|e| Error::Upstream(format!("Docker daemon request failed: {e}")))
     }
 
     pub(super) async fn request(
@@ -106,9 +214,10 @@ impl DockerClient {
         background: bool,
         max_body: usize,
     ) -> Result<RawResp> {
-        let resp = self
+        let (sender, resp) = self
             .send_unix_request(method, path_and_query, body, background)
             .await?;
+        let close_after = wants_close(&resp);
         let status = resp.status().as_u16();
         let mut incoming = resp.into_body();
         let mut buf = Vec::new();
@@ -125,6 +234,9 @@ impl DockerClient {
                 }
                 buf.extend_from_slice(chunk);
             }
+        }
+        if !truncated && !close_after {
+            checkin_pooled(&self.socket_path, sender);
         }
         Ok(RawResp {
             status,
@@ -147,9 +259,10 @@ impl DockerClient {
         F: FnMut(&str) -> Result<()>,
     {
         tokio::time::timeout(timeout, async move {
-            let resp = self
+            let (sender, resp) = self
                 .send_unix_request(method, path_and_query, None, background)
                 .await?;
+            let close_after = wants_close(&resp);
             let status = resp.status().as_u16();
             let mut incoming = resp.into_body();
 
@@ -212,6 +325,9 @@ impl DockerClient {
                 if !trimmed.is_empty() {
                     on_line(trimmed)?;
                 }
+            }
+            if !close_after {
+                checkin_pooled(&self.socket_path, sender);
             }
             Ok(())
         })

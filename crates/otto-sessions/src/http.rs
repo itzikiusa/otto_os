@@ -166,25 +166,6 @@ struct SessionOut {
     held: bool,
 }
 
-/// Whether held PTYs survive a restart — read only when some row could use
-/// it (a settings lookup, skipped for lists with no holder-backed PTY).
-async fn persistence_for(ctx: &dyn SessionsCtx, sessions: &[Session]) -> bool {
-    sessions.iter().any(|s| ctx.manager().runs_in_holder(&s.id))
-        && ctx.manager().persistence_enabled().await
-}
-
-fn with_live(ctx: &dyn SessionsCtx, session: Session, persistence: bool) -> SessionOut {
-    let live = ctx.manager().is_live(&session.id);
-    let viewers = ctx.manager().attached_count(&session.id) as u32;
-    let held = persistence && ctx.manager().runs_in_holder(&session.id);
-    SessionOut {
-        session,
-        live,
-        viewers,
-        held,
-    }
-}
-
 /// Optional filters for `GET /workspaces/{id}/sessions` and `GET /sessions`.
 /// All narrowing and all applied in SQL; absent params keep today's full
 /// owner-scoped list (except `GET /sessions`, where `archived` defaults to
@@ -386,7 +367,7 @@ async fn list_all_sessions(
 }
 
 /// Drop rows whose bound resource the caller may no longer reach, and attach
-/// the live PTY state.
+/// the live PTY state with a single `live` map lookup per session.
 async fn visible_out(
     ctx: &dyn SessionsCtx,
     user: &User,
@@ -395,10 +376,26 @@ async fn visible_out(
     // One batched check: the caller is loaded once per request and each
     // (resource, op) is authorized once, not once per row (F9).
     let sessions = ctx.check_resources(user, sessions).await;
-    let persistence = persistence_for(ctx, &sessions).await;
-    sessions
+    let mgr = ctx.manager();
+    let mut states = Vec::with_capacity(sessions.len());
+    let mut any_holder = false;
+    for session in sessions {
+        let (live, in_holder) = mgr.live_and_holder(&session.id);
+        any_holder |= in_holder;
+        states.push((session, live, in_holder));
+    }
+    let persistence = any_holder && mgr.persistence_enabled().await;
+    states
         .into_iter()
-        .map(|session| with_live(ctx, session, persistence))
+        .map(|(session, live, in_holder)| {
+            let viewers = mgr.attached_count(&session.id) as u32;
+            SessionOut {
+                session,
+                live,
+                viewers,
+                held: persistence && in_holder,
+            }
+        })
         .collect()
 }
 
@@ -479,8 +476,16 @@ async fn get_session(
 ) -> ApiResult<Json<SessionOut>> {
     let session = ctx.manager().get(&id).await?;
     ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
-    let persistence = persistence_for(ctx.as_ref(), std::slice::from_ref(&session)).await;
-    Ok(Json(with_live(ctx.as_ref(), session, persistence)))
+    let mgr = ctx.manager();
+    let (live, in_holder) = mgr.live_and_holder(&session.id);
+    let held = in_holder && mgr.persistence_enabled().await;
+    let viewers = mgr.attached_count(&session.id) as u32;
+    Ok(Json(SessionOut {
+        session,
+        live,
+        viewers,
+        held,
+    }))
 }
 
 /// GET /sessions/{id}/screen — the CURRENT terminal screen as plain text

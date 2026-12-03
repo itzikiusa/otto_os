@@ -6,7 +6,7 @@
 import * as design from '../../lib/api/design';
 import type { CreateDesignArtifactReq, DesignArtifactFormat, DesignStudio } from '../../lib/api/types';
 import { DESIGN_TEMPLATES, blankSource, type DesignTemplate } from '../../lib/design/templates';
-import { emptyScene, serializeScene, studioScene } from '../../lib/design/scene3d';
+import { emptyScene, serializeScene, studioScene } from '../../lib/design/scene3d/schema';
 import { fileToB64 } from '../../lib/design/format';
 import { brandStarter, formatForFile, isTextFormat, studioInfo } from './model';
 import { SITE_TEMPLATES, starterSite } from './site/engine/templates';

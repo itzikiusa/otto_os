@@ -72,7 +72,9 @@ test('idle polling is slower and skips unchanged findings and diagnostics', asyn
   const calls: string[] = [];
   const get = async (path: string) => {
     calls.push(path);
-    return path === '/security' ? project([scan]) : { scan, findings: [], annotations: { suppressions: {} } };
+    return path.startsWith('/security?') || path === '/security'
+      ? project([scan])
+      : { scan, findings: [], annotations: { suppressions: {} } };
   };
   const state = componentFunctions(security, ['scanPollMs', 'refresh', 'resetSettings'], {
     active: undefined, alive: true, base: '/security', detail: null, overview: null,
@@ -87,11 +89,18 @@ test('idle polling is slower and skips unchanged findings and diagnostics', asyn
   const signal = new AbortController().signal;
   await state.refresh(undefined, signal);
   await state.refresh(undefined, signal);
-  assert.deepEqual(calls, ['/security', '/security/scans/test', '/security']);
+  assert.deepEqual(calls, [
+    '/security?include_latest_detail=true',
+    '/security/scans/test',
+    '/security?include_engines=false&include_dast=false',
+  ]);
   assert.equal(diagnosticsUpdates, 0);
   scan = completed;
   await state.refresh(undefined, signal);
-  assert.deepEqual(calls.slice(3), ['/security', '/security/scans/test']);
+  assert.deepEqual(calls.slice(3), [
+    '/security?include_engines=false&include_dast=false',
+    '/security/scans/test',
+  ]);
   assert.equal(diagnosticsUpdates, 1);
 });
 

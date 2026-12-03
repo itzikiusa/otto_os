@@ -32,6 +32,9 @@ use serde_json::{json, Value};
 
 use crate::cli;
 
+mod services;
+pub use services::*;
+
 /// Per-request budget (the CLI path's default is 30 s; a native call that is
 /// still waiting after 20 s is not going to answer a tail tick usefully).
 pub const NATIVE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -209,7 +212,7 @@ fn client() -> Result<&'static reqwest::Client> {
     res.as_ref().map_err(|e| Error::Internal(e.clone()))
 }
 
-async fn read_body_capped(mut resp: reqwest::Response, max: usize) -> Result<String> {
+async fn read_bytes_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     while let Some(chunk) = resp
         .chunk()
@@ -223,6 +226,11 @@ async fn read_body_capped(mut resp: reqwest::Response, max: usize) -> Result<Str
         }
         buf.extend_from_slice(&chunk);
     }
+    Ok(buf)
+}
+
+async fn read_body_capped(resp: reqwest::Response, max: usize) -> Result<String> {
+    let buf = read_bytes_capped(resp, max).await?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -265,6 +273,35 @@ pub fn authorization(
     service: &str,
     now: DateTime<Utc>,
 ) -> String {
+    authorization_with_query(
+        method,
+        path,
+        "",
+        headers,
+        body,
+        access_key_id,
+        secret_access_key,
+        region,
+        service,
+        now,
+    )
+}
+
+/// Generalized SigV4 `Authorization` header supporting arbitrary canonical paths
+/// and pre-sorted canonical query strings.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn authorization_with_query(
+    method: &str,
+    path: &str,
+    canonical_query: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    access_key_id: &str,
+    secret_access_key: &str,
+    region: &str,
+    service: &str,
+    now: DateTime<Utc>,
+) -> String {
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
     let date = &amz_date[..8];
     let mut hs: Vec<(String, String)> = headers
@@ -279,7 +316,7 @@ pub fn authorization(
         .collect::<Vec<_>>()
         .join(";");
     let canonical_request = format!(
-        "{method}\n{path}\n\n{canonical_headers}\n{signed_headers}\n{}",
+        "{method}\n{path}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{}",
         sha256_hex(body)
     );
     let scope = format!("{date}/{region}/{service}/aws4_request");
@@ -298,6 +335,113 @@ pub fn authorization(
     format!(
         "AWS4-HMAC-SHA256 Credential={access_key_id}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
     )
+}
+
+/// Build an AWS SigV4 canonical query string (RFC3986-encoded, sorted by key then value).
+fn canonical_query_string(query: &[(String, String)]) -> String {
+    let mut pairs: Vec<(String, String)> = query
+        .iter()
+        .map(|(k, v)| (form_enc(k), form_enc(v)))
+        .collect();
+    pairs.sort();
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Send one SigV4-signed HTTP request (`GET`, `HEAD`, `POST`) and return
+/// `(status, response_headers, body_bytes, backoff_key)`.
+#[allow(clippy::too_many_arguments)]
+async fn signed_request(
+    t: &Target,
+    service: &str,
+    method: &str,
+    host: String,
+    path: &str,
+    query: &[(String, String)],
+    extra_headers: &[(String, String)],
+    body: Vec<u8>,
+    sign_region: Option<&str>,
+    include_content_sha256: bool,
+    max_bytes: usize,
+) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>, String)> {
+    let region = sign_region.unwrap_or(t.region.as_str());
+    let canonical_query = canonical_query_string(query);
+    let base = match &t.endpoint {
+        Some(b) => b.clone(),
+        None => format!("https://{host}"),
+    };
+    let backoff_key = format!("{base}/");
+    let url = if canonical_query.is_empty() {
+        format!("{base}{path}")
+    } else {
+        format!("{base}{path}?{canonical_query}")
+    };
+    otto_netguard::precheck_url_allow_local(&url)
+        .map_err(|m| Error::Forbidden(format!("aws endpoint blocked: {m}")))?;
+    if transport_backoff(&backoff_key) {
+        return Err(Error::Upstream(format!(
+            "{TRANSPORT}{service}: recent failure"
+        )));
+    }
+    let now = Utc::now();
+    let mut headers: Vec<(String, String)> = Vec::with_capacity(extra_headers.len() + 4);
+    headers.push(("host".into(), host));
+    headers.push((
+        "x-amz-date".into(),
+        now.format("%Y%m%dT%H%M%SZ").to_string(),
+    ));
+    if include_content_sha256 {
+        headers.push(("x-amz-content-sha256".into(), sha256_hex(&body)));
+    }
+    if let Some(tok) = &t.session_token {
+        headers.push(("x-amz-security-token".into(), tok.clone()));
+    }
+    for (k, v) in extra_headers {
+        headers.push((k.to_ascii_lowercase(), v.clone()));
+    }
+    let auth = authorization_with_query(
+        method,
+        path,
+        &canonical_query,
+        &headers,
+        &body,
+        &t.access_key_id,
+        &t.secret_access_key,
+        region,
+        service,
+        now,
+    );
+    let req_method = reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|e| Error::Internal(format!("invalid http method {method}: {e}")))?;
+    let mut req = client()?
+        .request(req_method, &url)
+        .header("authorization", auth);
+    for (k, v) in &headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if !body.is_empty() {
+        req = req.body(body);
+    }
+    let started = Instant::now();
+    NATIVE_CALLS.fetch_add(1, Ordering::Relaxed);
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| transport_error(&backoff_key, format!("{service}: {}", e.without_url())))?;
+    let status = resp.status().as_u16();
+    let resp_headers = resp.headers().clone();
+    let bytes = if method == "HEAD" {
+        Vec::new()
+    } else {
+        read_bytes_capped(resp, max_bytes)
+            .await
+            .map_err(|e| transport_error(&backoff_key, format!("{service}: {e}")))?
+    };
+    tracing::debug!(target: "otto_aws::native", service, method, ms = started.elapsed().as_millis() as u64, status, "aws native call");
+    Ok((status, resp_headers, bytes, backoff_key))
 }
 
 /// One signed POST to `/`; returns `(status, body, url)`.

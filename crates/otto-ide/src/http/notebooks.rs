@@ -329,6 +329,7 @@ pub(super) async fn notebook_stream(
         root: Some(q.root),
         connection_id: None,
         include_catalog: false,
+        mode: None,
     }
     .into_target_spec()?;
     authorize_notebook_target(&ctx, &auth, &target, false).await?;

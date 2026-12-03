@@ -1312,14 +1312,14 @@
   // (which reflows) and pushes the real grid to the PTY (only when it changed,
   // so claude/codex don't get spurious SIGWINCH flicker).
   let verifyTimers: ReturnType<typeof setTimeout>[] = [];
+  let lastFitBoxW = 0, lastFitBoxH = 0, lastFitFont = 0;
   function verifyFitSoon(): void {
     for (const t of verifyTimers) clearTimeout(t);
-    verifyTimers = [200, 650].map((ms) =>
-      setTimeout(() => {
-        if (!term || !connected) return;
-        if (safeFit(!deferLocalResize())) sendResize();
-      }, ms),
-    );
+    verifyTimers = [200, 650].map((ms) => setTimeout(() => {
+      if (!term || !connected || !container) return;
+      if (measuredGrid && container.clientWidth === lastFitBoxW && container.clientHeight === lastFitBoxH && (term.options.fontSize ?? effFontSize) === lastFitFont) return;
+      if (safeFit(!deferLocalResize())) sendResize();
+    }, ms));
   }
 
   // Guarded fit: only run when the container is actually visible and has real
@@ -1418,7 +1418,7 @@
         fitCols: dims.cols,
         cellWidth: cell.width,
       };
-      measuredGrid = grid;
+      measuredGrid = grid; lastFitBoxW = container.clientWidth; lastFitBoxH = container.clientHeight; lastFitFont = target;
       if (apply) applyGrid(grid, 'fit');
     } catch {
       return false; // detached mid-fit
@@ -1769,7 +1769,7 @@
   // interpreting output as a shell command or application route. A file link
   // is resolved on click against the session's folders (lib/pathLinks/open.ts).
   function localFileContext(): { target: PathLinkTarget; allowed: boolean } {
-    const session = ws.sessions.find(s => s.id === sessionId);
+    const session = ws.getSession(sessionId);
     return { target: { sessionId, cwd: session?.cwd, workspaceId: session?.workspace_id }, allowed: !shareToken && !socketFactory && session?.kind === 'agent' };
   }
   let hoveredLink: TerminalLink | null = null; // the right-click target (onLinkMenu)
@@ -1815,11 +1815,17 @@
    *  so they must not travel with a parked engine. */
   let termBindings: (() => void) | null = null;
 
-  /** Build a fresh xterm into the container. */
+  function initialTermFontSize(): number {
+    const base = untrack(() => effFontSize);
+    if (untrack(() => viewport.isPhone) || !container || container.clientWidth < 1) return base;
+    const estCols = container.clientWidth / (base * 0.6);
+    if (estCols >= MIN_FIT_COLS) return base;
+    return Math.max(11, Math.max(11, Math.min(13, Math.floor((base * estCols) / MIN_FIT_COLS))) + untrack(() => ui.termFontSize) - 13);
+  }
+
   function buildTerm(): void {
-    const t = new Terminal({
-      fontFamily: untrack(() => ui.termFontStack),
-      fontSize: untrack(() => effFontSize),
+    const initFont = initialTermFontSize(); fittedFontSize = initFont;
+    const t = new Terminal({ fontFamily: untrack(() => ui.termFontStack), fontSize: initFont,
       // Bar cursor (not block): agent TUIs (claude/codex/grok) redraw the prompt
       // aggressively on ↑ history / multi-line edits. A block cursor is a full
       // cell paint that WebGL can leave behind as solid "trails" when the TUI
@@ -2565,7 +2571,8 @@
       termDidInit = true;
       untrack(afterAdopt);
     } else {
-      requestAnimationFrame(() => requestAnimationFrame(refit));
+      if (container.clientWidth > 0 && container.clientHeight > 0) refit();
+      if (!didFirstFit) requestAnimationFrame(() => requestAnimationFrame(refit));
     }
 
     // Perf-spec probe (e2e/desktop-terminal-flood-perf.spec.ts): opt-in by a

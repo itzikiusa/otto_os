@@ -471,7 +471,11 @@ pub async fn health(
     window_label: &str,
 ) -> Result<Value> {
     let cid = cluster.id.to_string();
-    let stats = workload_stats(sink, &cid, snap, None, window).await?;
+    let recent_sql = queries::recent_restarts_sql(&cid, window, 500);
+    let (stats, recent_rows) = tokio::try_join!(
+        workload_stats(sink, &cid, snap, None, window),
+        sink.query_rows(&recent_sql),
+    )?;
     let (mem, err, lat) = outliers(&stats);
 
     // Per-restart detail lists by class + churn summary.
@@ -481,10 +485,7 @@ pub async fn health(
     }
     let mut churn: BTreeMap<(String, String), (u32, String)> = BTreeMap::new();
     let mut deployments: Vec<Value> = Vec::new();
-    for r in sink
-        .query_rows(&queries::recent_restarts_sql(&cid, window, 500))
-        .await?
-    {
+    for r in recent_rows {
         let kind = st(&r, "kind");
         let class = st(&r, "class").to_string();
         if kind == "version" {

@@ -46,14 +46,14 @@ function mergeArtifacts(snapshot: Artifact[], deltas: Iterable<Artifact>): Artif
 }
 
 class ActivityStore {
-  /** session id -> trail entries, oldest→newest */
-  trailBySession: Record<string, TrailEvent[]> = $state({});
-  /** session id -> task list, in display order */
-  tasksBySession: Record<string, AgentTask[]> = $state({});
+  /** session id -> trail entries, oldest→newest (shallow reactive; replaced whole on write) */
+  trailBySession: Record<string, TrailEvent[]> = $state.raw({});
+  /** session id -> task list, in display order (shallow reactive; replaced whole on write) */
+  tasksBySession: Record<string, AgentTask[]> = $state.raw({});
   /** session id -> task roll-up (for sidebar chips); kept fresh from events */
-  summaryBySession: Record<string, SessionActivitySummary> = $state({});
+  summaryBySession: Record<string, SessionActivitySummary> = $state.raw({});
   /** session id -> artifacts the transcript folder registered (Outputs panel) */
-  artifactsBySession: Record<string, Artifact[]> = $state({});
+  artifactsBySession: Record<string, Artifact[]> = $state.raw({});
   /** Artifact fetch states stay scoped to the session while panels switch. */
   artifactsLoadingBySession: Record<string, boolean> = $state({});
   artifactsErrorBySession: Record<string, string> = $state({});
@@ -157,10 +157,13 @@ class ActivityStore {
       if (!current()) return;
       const merged = new Map(trail.map(e => [e.id, e]));
       for (const e of read.trail) merged.set(e.id, e);
-      this.trailBySession[sessionId] = [...merged.values()].sort((a, b) => a.ts.localeCompare(b.ts)).slice(-TRAIL_CAP);
+      this.trailBySession = {
+        ...this.trailBySession,
+        [sessionId]: [...merged.values()].sort((a, b) => a.ts.localeCompare(b.ts)).slice(-TRAIL_CAP),
+      };
       const taskRows = new Map((read.tasks ?? tasks).map(t => [t.id, t]));
       for (const task of read.addedTasks.values()) if (!taskRows.has(task.id)) taskRows.set(task.id, task);
-      this.tasksBySession[sessionId] = [...taskRows.values()];
+      this.tasksBySession = { ...this.tasksBySession, [sessionId]: [...taskRows.values()] };
       this.loaded.add(sessionId);
       if (this.loadErrorBySession[sessionId]) delete this.loadErrorBySession[sessionId];
     } catch (e) {
@@ -229,7 +232,10 @@ class ActivityStore {
         read.controller.signal,
       );
       if (!current()) return;
-      this.artifactsBySession[sessionId] = mergeArtifacts(snapshot, read.deltas.values());
+      this.artifactsBySession = {
+        ...this.artifactsBySession,
+        [sessionId]: mergeArtifacts(snapshot, read.deltas.values()),
+      };
       this.artifactsLoaded.add(sessionId);
     } catch (e) {
       if (!current()) return;
@@ -258,7 +264,7 @@ class ActivityStore {
     const list = this.tasksBySession[sessionId] ?? [];
     if (!list.some((t) => t.id === task.id)) {
       const next = [...list, task];
-      this.tasksBySession[sessionId] = next;
+      this.tasksBySession = { ...this.tasksBySession, [sessionId]: next };
       this.bumpSummary(sessionId, this.summarizeTasks(next));
     }
     return task;
@@ -289,8 +295,10 @@ class ActivityStore {
         const list = this.trailBySession[ev.session_id] ?? [];
         if (list.some((e) => e.id === ev.event.id)) return true;
         const next = [...list, ev.event];
-        this.trailBySession[ev.session_id] =
-          next.length > TRAIL_CAP ? next.slice(next.length - TRAIL_CAP) : next;
+        this.trailBySession = {
+          ...this.trailBySession,
+          [ev.session_id]: next.length > TRAIL_CAP ? next.slice(next.length - TRAIL_CAP) : next,
+        };
         // Keep the roll-up's recency fresh.
         this.bumpSummary(ev.session_id, { last_ts: ev.event.ts });
         return true;
@@ -298,7 +306,7 @@ class ActivityStore {
       case 'tasks_updated': {
         const pending = this.reads.get(ev.session_id);
         if (pending) pending.tasks = ev.tasks;
-        this.tasksBySession[ev.session_id] = ev.tasks;
+        this.tasksBySession = { ...this.tasksBySession, [ev.session_id]: ev.tasks };
         this.bumpSummary(ev.session_id, this.summarizeTasks(ev.tasks));
         return true;
       }
@@ -306,7 +314,10 @@ class ActivityStore {
         this.artifactReads.get(ev.session_id)?.deltas.set(ev.artifact.id, ev.artifact);
         const list = this.artifactsBySession[ev.session_id] ?? [];
         // Dedup is per path server-side (last producing turn wins) — replace.
-        this.artifactsBySession[ev.session_id] = mergeArtifacts(list, [ev.artifact]);
+        this.artifactsBySession = {
+          ...this.artifactsBySession,
+          [ev.session_id]: mergeArtifacts(list, [ev.artifact]),
+        };
         return true;
       }
       default:
@@ -333,7 +344,10 @@ class ActivityStore {
       in_progress: null,
       last_ts: null,
     };
-    this.summaryBySession[sessionId] = { ...cur, ...patch };
+    this.summaryBySession = {
+      ...this.summaryBySession,
+      [sessionId]: { ...cur, ...patch },
+    };
   }
 
   /** The signed-in identity changed (S13-02): drop every cached trail, task
@@ -370,10 +384,22 @@ class ActivityStore {
     this.summaryRead++;
     this.summaryPending = false;
     this.summaryDeltas.delete(sessionId);
-    delete this.trailBySession[sessionId];
-    delete this.tasksBySession[sessionId];
-    delete this.summaryBySession[sessionId];
-    delete this.artifactsBySession[sessionId];
+    if (sessionId in this.trailBySession) {
+      const { [sessionId]: _t, ...rest } = this.trailBySession;
+      this.trailBySession = rest;
+    }
+    if (sessionId in this.tasksBySession) {
+      const { [sessionId]: _k, ...rest } = this.tasksBySession;
+      this.tasksBySession = rest;
+    }
+    if (sessionId in this.summaryBySession) {
+      const { [sessionId]: _s, ...rest } = this.summaryBySession;
+      this.summaryBySession = rest;
+    }
+    if (sessionId in this.artifactsBySession) {
+      const { [sessionId]: _a, ...rest } = this.artifactsBySession;
+      this.artifactsBySession = rest;
+    }
     delete this.artifactsLoadingBySession[sessionId];
     delete this.artifactsErrorBySession[sessionId];
     delete this.loadingBySession[sessionId];

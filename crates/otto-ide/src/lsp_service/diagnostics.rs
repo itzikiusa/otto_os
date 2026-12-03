@@ -32,7 +32,7 @@ pub async fn diagnostics(
     user: &User,
     req: IdeDiagnosticsReq,
 ) -> Result<IdeDiagnosticsResp> {
-    let target_spec_opt = resolve_effective_target_spec(&req);
+    let target_spec_opt = resolve_effective_target_spec_async(&req).await;
     if !otto_core::auth::root_authority(user) && target_spec_opt.is_none() {
         return Err(Error::Forbidden("workspace target is required".into()));
     }
@@ -68,23 +68,21 @@ pub async fn diagnostics(
     };
 
     let lang = resolve_language(ctx, &req.path, req.language.as_deref());
-    let mut project_roots = Vec::new();
-    let mut readonly_roots = Vec::new();
-    if let Some((ref resolved, _)) = resolved_opt {
-        project_roots = resolved.local_project_roots();
-        if let ResolvedTarget::Local {
-            readonly_roots: ro, ..
-        } = resolved
-        {
-            readonly_roots = ro.clone();
-        }
-    }
+    let project_roots = resolved_opt
+        .as_ref()
+        .map(|(resolved, _)| resolved.local_project_roots())
+        .unwrap_or_default();
 
     // Spring Boot `application*.{properties,yml,yaml}` diagnostics (deprecated keys + Quick Fix,
     // duplicate `.properties` keys, integer/boolean/enum validation).
     if crate::spring_boot::props::is_spring_config_path(&req.path) {
-        let diags =
-            crate::spring_boot::props::analyze_spring_config_diagnostics(&req.path, &content);
+        let path_c = req.path.clone();
+        let content_c = content.clone();
+        let diags = tokio::task::spawn_blocking(move || {
+            crate::spring_boot::props::analyze_spring_config_diagnostics(&path_c, &content_c)
+        })
+        .await
+        .unwrap_or_default();
         return Ok(IdeDiagnosticsResp { diagnostics: diags });
     }
 
@@ -117,13 +115,37 @@ pub async fn diagnostics(
             .await
             .unwrap_or_default()
         }
-        "json" | "jsonl" => analyze_json_diagnostics(&req.path, &lang, &content),
+        "json" | "jsonl" => {
+            let path_c = req.path.clone();
+            let lang_c = lang.clone();
+            let content_c = content.clone();
+            tokio::task::spawn_blocking(move || {
+                analyze_json_diagnostics(&path_c, &lang_c, &content_c)
+            })
+            .await
+            .unwrap_or_default()
+        }
         "go" => {
             let env_map = match resolved_opt {
                 Some((ref resolved, ref spec)) => {
                     build_formatter_env(ctx, user, resolved, spec).await
                 }
                 None => BTreeMap::new(),
+            };
+            // Materialize lazy `readonly_roots` off the async runtime only for Go diagnostics.
+            let readonly_roots = if let Some((
+                ResolvedTarget::Local {
+                    readonly_roots: ro, ..
+                },
+                _,
+            )) = &resolved_opt
+            {
+                let ro_c = ro.clone();
+                tokio::task::spawn_blocking(move || ro_c.to_vec())
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
             };
             analyze_go_diagnostics(
                 &req.path,
@@ -155,7 +177,13 @@ pub async fn diagnostics(
             .await
             .unwrap_or_default()
         }
-        "rust" => analyze_rust_diagnostics(&req.path, &content),
+        "rust" => {
+            let path_c = req.path.clone();
+            let content_c = content.clone();
+            tokio::task::spawn_blocking(move || analyze_rust_diagnostics(&path_c, &content_c))
+                .await
+                .unwrap_or_default()
+        }
         "zig" => {
             let env_map = match resolved_opt {
                 Some((ref resolved, ref spec)) => {
@@ -189,7 +217,7 @@ pub async fn diagnostics(
     Ok(IdeDiagnosticsResp { diagnostics: diags })
 }
 
-fn resolve_effective_target_spec(req: &IdeDiagnosticsReq) -> Option<IdeTargetSpec> {
+async fn resolve_effective_target_spec_async(req: &IdeDiagnosticsReq) -> Option<IdeTargetSpec> {
     if let Some(mut spec) = req.target.clone() {
         spec.absorb_project_folders(&req.project_folders);
         return Some(spec);
@@ -203,39 +231,46 @@ fn resolve_effective_target_spec(req: &IdeDiagnosticsReq) -> Option<IdeTargetSpe
         spec.absorb_project_folders(&req.project_folders);
         return Some(spec);
     }
-    let p = Path::new(&req.path);
-    if p.is_absolute() {
-        let mut cur = if p.is_dir() { Some(p) } else { p.parent() };
-        let mut root_dir = cur.map(Path::to_path_buf);
-        while let Some(d) = cur {
-            if d.join(".git").exists()
-                || d.join("pom.xml").is_file()
-                || d.join("build.gradle").is_file()
-                || d.join("build.gradle.kts").is_file()
-                || d.join("go.mod").is_file()
-                || d.join("Cargo.toml").is_file()
-                || d.join("build.zig").is_file()
-                || d.join("CMakeLists.txt").is_file()
-                || d.join("meson.build").is_file()
-                || d.join("compile_commands.json").is_file()
-                || d.join("package.json").is_file()
-            {
-                root_dir = Some(d.to_path_buf());
-                break;
+    let path = req.path.clone();
+    let project_folders = req.project_folders.clone();
+    tokio::task::spawn_blocking(move || {
+        let p = Path::new(&path);
+        if p.is_absolute() {
+            let mut cur = if p.is_dir() { Some(p) } else { p.parent() };
+            let mut root_dir = cur.map(Path::to_path_buf);
+            while let Some(d) = cur {
+                if d.join(".git").exists()
+                    || d.join("pom.xml").is_file()
+                    || d.join("build.gradle").is_file()
+                    || d.join("build.gradle.kts").is_file()
+                    || d.join("go.mod").is_file()
+                    || d.join("Cargo.toml").is_file()
+                    || d.join("build.zig").is_file()
+                    || d.join("CMakeLists.txt").is_file()
+                    || d.join("meson.build").is_file()
+                    || d.join("compile_commands.json").is_file()
+                    || d.join("package.json").is_file()
+                {
+                    root_dir = Some(d.to_path_buf());
+                    break;
+                }
+                cur = d.parent();
             }
-            cur = d.parent();
+            if let Some(rd) = root_dir.filter(|d| d.is_dir()) {
+                let mut spec = IdeTargetSpec {
+                    kind: IdeTargetKind::Local,
+                    root: rd.to_string_lossy().into_owned(),
+                    ..Default::default()
+                };
+                spec.absorb_project_folders(&project_folders);
+                return Some(spec);
+            }
         }
-        if let Some(rd) = root_dir.filter(|d| d.is_dir()) {
-            let mut spec = IdeTargetSpec {
-                kind: IdeTargetKind::Local,
-                root: rd.to_string_lossy().into_owned(),
-                ..Default::default()
-            };
-            spec.absorb_project_folders(&req.project_folders);
-            return Some(spec);
-        }
-    }
-    None
+        None
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Convert `serde_json::Error::column()` (1-based UTF-8 byte offset on the error line)
@@ -267,56 +302,58 @@ fn is_jsonc_path(path: &str) -> bool {
 /// JSONC → JSON with the same line layout: comments and trailing commas
 /// become spaces (newlines kept); strings are left alone.
 fn blank_jsonc(src: &str) -> String {
-    let chars: Vec<char> = src.chars().collect();
-    let mut out = chars.clone();
-    let (mut i, mut in_str, mut comma) = (0, false, None);
-    while i < chars.len() {
-        let c = chars[i];
+    let bytes = src.as_bytes();
+    let mut out = bytes.to_vec();
+    let (mut i, mut in_str, mut comma) = (0usize, false, None);
+    while i < bytes.len() {
+        let b = bytes[i];
         if in_str {
-            match c {
-                '\\' => i += 1,
-                '"' => in_str = false,
+            match b {
+                b'\\' => i += 1,
+                b'"' => in_str = false,
                 _ => {}
             }
             i += 1;
             continue;
         }
-        let next = chars.get(i + 1).copied();
-        if c == '/' && matches!(next, Some('/') | Some('*')) {
-            let rest = &chars[i + 2..];
-            let len = if next == Some('*') {
+        let next = bytes.get(i + 1).copied();
+        if b == b'/' && matches!(next, Some(b'/') | Some(b'*')) {
+            let rest = &bytes[i + 2..];
+            let len = if next == Some(b'*') {
                 rest.windows(2)
-                    .position(|w| w == ['*', '/'])
+                    .position(|w| w == b"*/")
                     .map_or(rest.len(), |p| p + 2)
             } else {
-                rest.iter().position(|&ch| ch == '\n').unwrap_or(rest.len())
+                rest.iter()
+                    .position(|&ch| ch == b'\n')
+                    .unwrap_or(rest.len())
             };
             let end = i + 2 + len;
             for ch in &mut out[i..end] {
-                if *ch != '\n' {
-                    *ch = ' ';
+                if *ch != b'\n' {
+                    *ch = b' ';
                 }
             }
             i = end;
             continue;
         }
-        match c {
-            '"' => {
+        match b {
+            b'"' => {
                 in_str = true;
                 comma = None;
             }
-            ',' => comma = Some(i),
-            '}' | ']' => {
+            b',' => comma = Some(i),
+            b'}' | b']' => {
                 if let Some(j) = comma.take() {
-                    out[j] = ' ';
+                    out[j] = b' ';
                 }
             }
-            c if c.is_whitespace() => {}
+            b' ' | b'\t' | b'\r' | b'\n' => {}
             _ => comma = None,
         }
         i += 1;
     }
-    out.into_iter().collect()
+    String::from_utf8(out).unwrap_or_else(|_| src.to_string())
 }
 
 // ---------------------------------------------------------------------------

@@ -32,8 +32,8 @@
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideRow from '../../lib/components/side/SideRow.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
-  import ResultsGrid from '../database/ResultsGrid.svelte';
+  import { ws } from '../../lib/stores/workspace.svelte'; import LazyMount from '../../lib/components/LazyMount.svelte'; import { lazyComponent } from '../../lib/lazy-component.svelte';
+  const ResultsGridLazy = lazyComponent(() => import('../database/ResultsGrid.svelte'));
   import ViewToolbar from './ViewToolbar.svelte';
   import { awsErrorText, fmtBytes, logsRoute } from './util';
   import { awsLoadText } from './loadText';
@@ -728,7 +728,7 @@
                 {iResult.status}{iResult.records_matched != null ? ` · ${Math.round(iResult.records_matched).toLocaleString()} matched` : ''}{iResult.records_scanned != null ? ` · ${Math.round(iResult.records_scanned).toLocaleString()} scanned` : ''}{iResult.bytes_scanned != null ? ` · ${fmtBytes(iResult.bytes_scanned)}` : ''}
               </p>
             {/if}
-            <ResultsGrid result={iResult?.result ?? null} error={iError || null} statement={ranQuery} connectionId={null} running={iRunning} oncancel={() => void stopInsights()} />
+            <LazyMount lazy={ResultsGridLazy} what="results grid" props={{ result: iResult?.result ?? null, error: iError || null, statement: ranQuery, connectionId: null, running: iRunning, oncancel: () => void stopInsights() }} />
           {/if}
         </div>
       </div>

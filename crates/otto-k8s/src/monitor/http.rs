@@ -286,6 +286,12 @@ async fn put_monitor(
     let saved = repo
         .upsert_config(&probes::to_row(id.as_str(), &cfg))
         .await?;
+    let _ = ctx
+        .events()
+        .send(otto_core::event::Event::K8sClusterUpdated {
+            cluster_id: id.clone(),
+            deleted: false,
+        });
     audit(
         &ctx,
         &user,
@@ -740,33 +746,26 @@ async fn workloads(
     all_namespaces.sort();
     all_namespaces.dedup();
     let ns = q.ns.as_deref().filter(|n| !n.is_empty());
-    let mut stats =
-        health::workload_stats(sink.as_ref(), cluster.id.as_str(), &snap, ns, window).await?;
-    stats.sort_by(|a, b| a.workload.cmp(&b.workload));
-
     // Sparklines: memory + rps per workload, ~40 buckets — but never finer
     // than 3 collection cycles (a bucket with one cycle draws a sawtooth),
-    // and whole hours from a day up (the hour tier). One query over the
-    // wide workload tier, keyed by (namespace, workload): the same name in
-    // two namespaces (gateway in cbo + mscasino) never shares a line.
+    // and whole hours from a day up (the hour tier). Run concurrently with
+    // `workload_stats` via `tokio::try_join!`.
     let step = queries::wide_step(
         ((window.num_seconds() / 40).clamp(30, 3600) as u32)
             .max(cfg.interval_secs.saturating_mul(3)),
         window.num_seconds(),
     );
+    let span = queries::WSpan::plan(queries::now_secs(), window.num_seconds(), 0, Some(step));
+    let spark_sql = queries::wide_spark_in(&span, cluster.id.as_str(), ns, step);
+    let (mut stats, spark_rows) = tokio::try_join!(
+        health::workload_stats(sink.as_ref(), cluster.id.as_str(), &snap, ns, window),
+        async { Ok::<_, Error>(sink.query_rows(&spark_sql).await.unwrap_or_default()) },
+    )?;
+    stats.sort_by(|a, b| a.workload.cmp(&b.workload));
+
     type SparkKey = (String, String);
     let mut spark_mem: std::collections::BTreeMap<SparkKey, Vec<f64>> = Default::default();
     let mut spark_rps: std::collections::BTreeMap<SparkKey, Vec<f64>> = Default::default();
-    let span = queries::WSpan::plan(queries::now_secs(), window.num_seconds(), 0, Some(step));
-    let spark_rows = sink
-        .query_rows(&queries::wide_spark_in(
-            &span,
-            cluster.id.as_str(),
-            ns,
-            step,
-        ))
-        .await
-        .unwrap_or_default();
     for r in spark_rows {
         let k: SparkKey = (str_field(&r, "namespace"), str_field(&r, "workload"));
         spark_mem.entry(k.clone()).or_default().push(num(&r, "mem"));

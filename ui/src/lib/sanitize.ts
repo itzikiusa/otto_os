@@ -75,75 +75,106 @@ export function urlOk(v: string, tag: string): boolean {
   return false;
 }
 
+let cachedParserCtor: typeof DOMParser | null = null;
+let cachedParser: DOMParser | null = null;
+
+function getDomParser(): DOMParser {
+  if (!cachedParser || cachedParserCtor !== DOMParser) {
+    cachedParserCtor = DOMParser;
+    cachedParser = new DOMParser();
+  }
+  return cachedParser;
+}
+
 /** Sanitize an HTML string for safe `{@html}` injection. `postProcess` runs on
  *  the SANITIZED tree before it is serialized, so a caller that adds trusted
  *  attributes (md.ts: `tabindex` on wide blocks) does it on the same DOM
  *  instead of re-parsing the output (V10: one parse, one serialize). */
 export function sanitizeHtml(html: string, postProcess?: (body: HTMLElement) => void): string {
-  const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html');
+  const doc = getDomParser().parseFromString(`<body>${html}</body>`, 'text/html');
   const body = doc.body;
 
-  // Pass 1 — structure. Removing or unwrapping never CREATES an element, so
-  // every disallowed element is already in one up-front list: handle each once
-  // (O(n); re-querying the whole tree after every change was O(k·n)). One
-  // nested in a removed container is handled inside the detached subtree —
-  // harmless. The fixpoint loop stays as a guard and normally finds nothing.
-  for (const el of Array.from(body.querySelectorAll('*'))) {
-    if (!ALLOWED_TAGS.has(el.tagName.toLowerCase())) dropOrUnwrap(el);
-  }
-  for (let el = firstDisallowed(body); el; el = firstDisallowed(body)) dropOrUnwrap(el);
-
-  // Pass 2 — attributes on every remaining element.
-  for (const node of Array.from(body.querySelectorAll('*'))) {
-    const tag = node.tagName.toLowerCase();
-    for (const attr of Array.from(node.attributes)) {
-      const name = attr.name.toLowerCase();
-      const ok =
-        !name.startsWith('on') &&
-        (GLOBAL_ATTRS.has(name) || TAG_ATTRS[tag]?.has(name) || (tag === 'a' && A_DATA.has(name)));
-      if (!ok) {
-        node.removeAttribute(attr.name);
+  // Single iterative DFS traversal: removes dangerous subtrees, unwraps unknown
+  // elements in place (re-visiting hoisted children so nested disallowed nodes
+  // reach a fixpoint in the same pass), and scrubs attributes on every allowed
+  // element — zero `querySelectorAll('*')` passes.
+  let cur: Node | null = body.firstChild;
+  while (cur) {
+    if (cur.nodeType !== 1) {
+      cur = cur.firstChild ?? nextSkippingSubtree(cur, body);
+      continue;
+    }
+    const el = cur as Element;
+    const tag = el.tagName.toLowerCase();
+    if (!ALLOWED_TAGS.has(tag)) {
+      if (REMOVE_TAGS.has(tag)) {
+        const next = nextSkippingSubtree(el, body);
+        el.remove();
+        cur = next;
         continue;
       }
-      if ((name === 'href' || name === 'src') && !urlOk(attr.value, tag)) {
-        node.removeAttribute(attr.name);
+      const parent = el.parentNode;
+      const firstHoisted = el.firstChild;
+      if (parent && firstHoisted) {
+        while (el.firstChild) parent.insertBefore(el.firstChild, el);
       }
+      const next = firstHoisted ?? nextSkippingSubtree(el, body);
+      el.remove();
+      cur = next;
+      continue;
     }
-    // External links never keep an opener; internal ones never get a target.
-    if (tag === 'a') {
-      const href = node.getAttribute('href') || '';
-      if (isExternalHref(href)) {
-        // Make a network-path link explicit: `//evil/x` → `https://evil/x`.
-        if (isNetworkPath(href)) node.setAttribute('href', `https://${href.replace(/^[\u0000-\u0020\s/\\]+/, '')}`);
-        node.setAttribute('target', '_blank');
-        node.setAttribute('rel', 'noopener noreferrer');
-      } else {
-        node.removeAttribute('target');
-      }
+    if (tag === 'input' && el.getAttribute('type') !== 'checkbox') {
+      const next = nextSkippingSubtree(el, body);
+      el.remove();
+      cur = next;
+      continue;
     }
-    if (tag === 'input') {
-      // Only GFM task checkboxes, always inert.
-      if (node.getAttribute('type') !== 'checkbox') node.remove();
-      else node.setAttribute('disabled', '');
-    }
+    scrubAttributes(el, tag);
+    cur = el.firstChild ?? nextSkippingSubtree(el, body);
   }
+
   postProcess?.(body);
   return body.innerHTML;
 }
 
-function dropOrUnwrap(el: Element): void {
-  if (REMOVE_TAGS.has(el.tagName.toLowerCase())) {
-    el.remove();
-    return;
+function scrubAttributes(node: Element, tag: string): void {
+  const allowedTagAttrs = TAG_ATTRS[tag];
+  for (let i = node.attributes.length - 1; i >= 0; i--) {
+    const attr = node.attributes[i];
+    const name = attr.name.toLowerCase();
+    const ok =
+      !name.startsWith('on') &&
+      (GLOBAL_ATTRS.has(name) || allowedTagAttrs?.has(name) || (tag === 'a' && A_DATA.has(name)));
+    if (!ok) {
+      node.removeAttribute(attr.name);
+      continue;
+    }
+    if ((name === 'href' || name === 'src') && !urlOk(attr.value, tag)) {
+      node.removeAttribute(attr.name);
+    }
   }
-  const parent = el.parentNode;
-  if (parent) while (el.firstChild) parent.insertBefore(el.firstChild, el);
-  el.remove();
+  // External links never keep an opener; internal ones never get a target.
+  if (tag === 'a') {
+    const href = node.getAttribute('href') || '';
+    if (isExternalHref(href)) {
+      // Make a network-path link explicit: `//evil/x` → `https://evil/x`.
+      if (isNetworkPath(href)) node.setAttribute('href', `https://${href.replace(/^[\u0000-\u0020\s/\\]+/, '')}`);
+      node.setAttribute('target', '_blank');
+      node.setAttribute('rel', 'noopener noreferrer');
+    } else {
+      node.removeAttribute('target');
+    }
+  } else if (tag === 'input') {
+    // Only GFM task checkboxes, always inert.
+    node.setAttribute('disabled', '');
+  }
 }
 
-function firstDisallowed(root: Element): Element | null {
-  for (const node of root.querySelectorAll('*')) {
-    if (!ALLOWED_TAGS.has(node.tagName.toLowerCase())) return node;
+function nextSkippingSubtree(node: Node, root: Node): Node | null {
+  let n: Node | null = node;
+  while (n && n !== root) {
+    if (n.nextSibling) return n.nextSibling;
+    n = n.parentNode;
   }
   return null;
 }

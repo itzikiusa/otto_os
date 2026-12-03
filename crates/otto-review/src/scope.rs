@@ -464,13 +464,25 @@ pub const DEFAULT_LARGE_PR_LINES: u64 = 5_000;
 pub const DEFAULT_MEDIUM_PR_LINES: u64 = 1_000;
 
 /// Added + removed lines in a unified diff (file headers excluded).
+/// Single-pass `(changed_files, changed_lines)` over a unified diff
+/// (`changed_files` is clamped to at least 1 for prompt scale display).
+pub fn diff_scale(diff: &str) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut lines = 0u64;
+    for l in diff.lines() {
+        if l.starts_with("+++ b/") {
+            files += 1;
+        } else if (l.starts_with('+') && !l.starts_with("+++"))
+            || (l.starts_with('-') && !l.starts_with("---"))
+        {
+            lines += 1;
+        }
+    }
+    (files.max(1), lines)
+}
+
 pub fn changed_lines(diff: &str) -> u64 {
-    diff.lines()
-        .filter(|l| {
-            (l.starts_with('+') && !l.starts_with("+++"))
-                || (l.starts_with('-') && !l.starts_with("---"))
-        })
-        .count() as u64
+    diff_scale(diff).1
 }
 
 /// `small` (< medium) | `medium` | `large` (> large threshold) by changed lines.

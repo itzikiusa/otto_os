@@ -166,9 +166,21 @@ async fn disabled_start_reaps_crashed_parent_collector_but_preserves_decoy_confi
         service.status()
     );
     let identity = managed_identity(&fixture.dir()).unwrap().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if !revalidate_and_signal(&identity, orphan, None).unwrap() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "orphan survived disabled startup"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert!(
-        !revalidate_and_signal(&identity, orphan, None).unwrap(),
-        "orphan survived disabled startup"
+        service.status().last_error.is_none(),
+        "{:?}",
+        service.status()
     );
     assert!(
         fixture

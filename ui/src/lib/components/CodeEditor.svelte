@@ -7,7 +7,6 @@
   let coreThemeMod: typeof CmIdeThemeType | null = null;
   let coreHistMod: typeof CmIdeHistType | null = null;
   let coreSmartMod: typeof CmEditorSmartType | null = null;
-  let loadedIdeMod: typeof import('./cm-ide-extensions') | null = null; // once loaded, every new editor builds its IDE extensions in its FIRST state
   export function registerIdeEditorCore(
     themeMod: typeof CmIdeThemeType,
     histMod?: typeof CmIdeHistType | null,
@@ -32,6 +31,7 @@
   import { indentOnInput, bracketMatching, foldKeymap, defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
   import { oneDark, oneDarkTheme } from '@codemirror/theme-one-dark';
   import { cmLangNow, cmLangPending, loadCmLang } from './cm-langs';
+  import { ensureIdeExtensionsMod, getLoadedIdeMod } from './cm-ide-loader';
   import type { SqlDialectName } from '../sql-dialects';
   import { createChangeEmitter } from './changeEmitter';
   import type { IdeBreakpoint, IdeCollabPeer, IdeDiagnostic, IdeGutterItem, IdeInlineValue, IdePeerCursor } from '../api/types';
@@ -142,11 +142,12 @@
       () => langExtOf(forPath ?? (livePath || path), language),
     );
 
-  let ideMod: typeof CmIdeMod | null = loadedIdeMod, ideModPromise: Promise<typeof CmIdeMod> | null = null;
+  let ideMod: typeof CmIdeMod | null = getLoadedIdeMod();
   let ideMounted = false, appliedIdePath = '', appliedManifestDepsPath = '';
   let appliedKeymapPreset: 'jetbrains' | 'standard' | 'vim' = 'jetbrains';
 
-  const ensureIdeMod = (): Promise<typeof CmIdeMod> => ideMod ? Promise.resolve(ideMod) : (ideModPromise ??= import('./cm-ide-extensions').then((m) => ((ideMod = loadedIdeMod = m), m)));
+  const ensureIdeMod = (): Promise<typeof CmIdeMod> =>
+    ideMod ? Promise.resolve(ideMod) : ensureIdeExtensionsMod().then((m) => ((ideMod = m), m));
 
   function isIdeActive(): boolean {
     return Boolean(

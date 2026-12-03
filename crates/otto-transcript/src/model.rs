@@ -75,6 +75,19 @@ pub struct SubagentMeta {
     pub tool_use_id: Option<String>,
 }
 
+impl SubagentMeta {
+    /// Fast O(1) estimate of this metadata entry's serialized JSON byte size.
+    pub fn estimated_json_bytes(&self) -> usize {
+        96usize
+            .saturating_add(self.agent_id.len())
+            .saturating_add(self.parent_agent_id.as_deref().map_or(0, str::len))
+            .saturating_add(self.agent_type.len())
+            .saturating_add(self.description.len())
+            .saturating_add(self.model.as_deref().map_or(0, str::len))
+            .saturating_add(self.tool_use_id.as_deref().map_or(0, str::len))
+    }
+}
+
 /// The page of a conversation the API returns.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transcript {
@@ -147,6 +160,130 @@ pub struct Turn {
     /// recorded none, and on user turns).
     #[serde(default)]
     pub usage: Option<TurnUsage>,
+}
+
+impl Turn {
+    /// Fast O(blocks) estimate of this turn's serialized JSON byte size, used
+    /// for paging budgets, cache charge accounting, and WS delta capping
+    /// without running `serde_json::to_writer` per turn.
+    pub fn estimated_json_bytes(&self) -> usize {
+        let mut n = 128usize
+            .saturating_add(self.id.len())
+            .saturating_add(self.ts.as_deref().map_or(0, str::len))
+            .saturating_add(self.model.as_deref().map_or(0, str::len))
+            .saturating_add(if self.usage.is_some() { 140 } else { 0 });
+        for b in &self.blocks {
+            n = n.saturating_add(estimate_block_bytes(b));
+        }
+        for note in &self.system {
+            n = n.saturating_add(estimate_note_bytes(note));
+        }
+        n
+    }
+}
+
+fn estimate_note_bytes(note: &SystemNote) -> usize {
+    40usize
+        .saturating_add(note.title.len())
+        .saturating_add(note.body.as_deref().map_or(0, str::len))
+}
+
+impl Artifact {
+    /// Fast O(1) estimate of this artifact's serialized JSON byte size.
+    pub fn estimated_json_bytes(&self) -> usize {
+        estimate_artifact_bytes(self)
+    }
+}
+
+fn estimate_artifact_bytes(a: &Artifact) -> usize {
+    96usize
+        .saturating_add(a.id.len())
+        .saturating_add(a.label.len())
+        .saturating_add(a.path.as_deref().map_or(0, str::len))
+        .saturating_add(a.url.as_deref().map_or(0, str::len))
+        .saturating_add(a.mime.as_deref().map_or(0, str::len))
+        .saturating_add(a.produced_at.as_deref().map_or(0, str::len))
+        .saturating_add(a.turn_id.len())
+}
+
+fn estimate_tool_result_bytes(r: &ToolResult) -> usize {
+    96usize
+        .saturating_add(r.text.as_deref().map_or(0, str::len))
+        .saturating_add(r.patch.as_deref().map_or(0, str::len))
+        .saturating_add(r.file_path.as_deref().map_or(0, str::len))
+        .saturating_add(
+            r.image_ids
+                .iter()
+                .map(|id| id.len().saturating_add(3))
+                .sum::<usize>(),
+        )
+}
+
+fn estimate_value_bytes(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(_) => 5,
+        serde_json::Value::Number(_) => 12,
+        serde_json::Value::String(s) => s.len().saturating_add(2),
+        serde_json::Value::Array(items) => items.iter().fold(2usize, |acc, item| {
+            acc.saturating_add(estimate_value_bytes(item).saturating_add(1))
+        }),
+        serde_json::Value::Object(map) => map.iter().fold(2usize, |acc, (k, val)| {
+            acc.saturating_add(
+                k.len()
+                    .saturating_add(4)
+                    .saturating_add(estimate_value_bytes(val)),
+            )
+        }),
+    }
+}
+
+fn estimate_block_bytes(b: &Block) -> usize {
+    match b {
+        Block::Text { md } => 28usize.saturating_add(md.len()),
+        Block::Thinking { text, .. } => 40usize.saturating_add(text.as_deref().map_or(0, str::len)),
+        Block::Image {
+            id,
+            media_type,
+            alt,
+        } => 56usize
+            .saturating_add(id.len())
+            .saturating_add(media_type.len())
+            .saturating_add(alt.as_deref().map_or(0, str::len)),
+        Block::ToolCall {
+            id,
+            name,
+            title,
+            input,
+            result,
+            ..
+        } => 96usize
+            .saturating_add(id.len())
+            .saturating_add(name.len())
+            .saturating_add(title.len())
+            .saturating_add(estimate_value_bytes(input))
+            .saturating_add(result.as_ref().map_or(4, estimate_tool_result_bytes)),
+        Block::Subagent {
+            agent_id,
+            description,
+            agent_type,
+            ..
+        } => 80usize
+            .saturating_add(agent_id.len())
+            .saturating_add(description.len())
+            .saturating_add(agent_type.len()),
+        Block::Tasks { tasks } => tasks.iter().fold(24usize, |acc, t| {
+            acc.saturating_add(
+                64usize
+                    .saturating_add(t.title.len())
+                    .saturating_add(t.ext_id.as_deref().map_or(0, str::len))
+                    .saturating_add(t.active_form.as_deref().map_or(0, str::len)),
+            )
+        }),
+        Block::Queued { text, .. } => 48usize.saturating_add(text.len()),
+        Block::Artifact { artifact } => 24usize.saturating_add(estimate_artifact_bytes(artifact)),
+        Block::Notice { note } => 24usize.saturating_add(estimate_note_bytes(note)),
+    }
 }
 
 /// Token usage summed over one assistant turn's API calls. Claude: each
@@ -361,6 +498,9 @@ pub struct ToolResult {
     /// Unified diff (Claude `structuredPatch`, Codex `unified_diff`).
     pub patch: Option<String>,
     pub file_path: Option<String>,
+    /// Shortened for a live WS push; the full result stays on disk/in the fold.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elided: bool,
 }
 
 impl ToolResult {

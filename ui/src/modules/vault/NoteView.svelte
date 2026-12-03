@@ -113,6 +113,9 @@
   const offThreadInFlight = new Set<string>();
   let splitDraft = $state('');
   let splitTimer: ReturnType<typeof setTimeout> | null = null;
+  let splitWorkerHtml = $state<string | null>(null);
+  let splitWorkerKey = $state('');
+  let splitRenderSeq = 0;
   $effect(() => {
     const mode = vault.viewMode;
     const text = vault.draft;
@@ -121,7 +124,10 @@
     if (!splitDraft || untrack(() => splitDraft) === text) { splitDraft = text; return; }
     splitTimer = setTimeout(() => { splitDraft = text; splitTimer = null; }, 150);
   });
-  onDestroy(() => { if (splitTimer) clearTimeout(splitTimer); });
+  onDestroy(() => {
+    splitRenderSeq++;
+    if (splitTimer) clearTimeout(splitTimer);
+  });
 
   const renderSource = $derived(vault.viewMode === 'split' ? splitDraft : (vault.note?.raw ?? ''));
   const renderKey = $derived.by(() => {
@@ -140,6 +146,12 @@
     const key = renderKey;
     if (!n || !key) return '';
     if (vault.viewMode === 'split') {
+      if (rendersOffThread(renderSource)) {
+        if (splitWorkerKey === key && splitWorkerHtml !== null) return splitWorkerHtml;
+        const notePrefix = `${vault.current?.id}:${n.meta.path}:`;
+        if (splitWorkerHtml !== null && splitWorkerKey.startsWith(notePrefix)) return splitWorkerHtml;
+        return plainPreview(stripFrontmatter(renderSource));
+      }
       return renderNote(stripFrontmatter(renderSource), {
         resolve: resolverFrom(n.outgoing),
         assetUrl: noAssetUrl,
@@ -164,9 +176,36 @@
     return html;
   });
 
+  // Large note in split mode: render via the off-thread worker with sequence
+  // cancellation so editing never blocks the main thread every 150ms.
+  $effect(() => {
+    if (vault.viewMode !== 'split') return;
+    const key = renderKey;
+    const n = vault.note;
+    const src = renderSource;
+    void renderRetry;
+    if (!key || !n || !rendersOffThread(src)) return;
+    if (untrack(() => splitWorkerKey === key && splitWorkerHtml !== null)) return;
+    if (untrack(() => renderTimedOut) === key) return;
+    const seq = ++splitRenderSeq;
+    const outgoing = n.outgoing;
+    untrack(() => {
+      void renderNoteOffThread(src, outgoing).then(({ html, timedOut }) => {
+        if (seq !== splitRenderSeq) return;
+        if (timedOut) {
+          if (renderKey === key) renderTimedOut = key;
+          return;
+        }
+        splitWorkerKey = key;
+        splitWorkerHtml = html;
+      });
+    });
+  });
+
   // Large note, not cached: render it in the worker; a superseded result
   // (the note changed or was left meanwhile) is still cached, never shown.
   $effect(() => {
+    if (vault.viewMode === 'split') return;
     const key = renderKey;
     const n = vault.note;
     void renderRetry;

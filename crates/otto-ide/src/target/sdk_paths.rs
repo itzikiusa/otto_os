@@ -63,6 +63,7 @@ pub(crate) fn is_virtual_archive_uri(raw: &str) -> bool {
     t.starts_with("jdt://") || t.starts_with("jar:") || t.contains("!/")
 }
 
+#[allow(dead_code)]
 pub(crate) fn collect_readonly_sdk_roots(extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
     collect_readonly_sdk_roots_with_env(extra_dirs, None)
 }
@@ -386,6 +387,26 @@ fn is_dependency_vendor_subpath(canonical: &Path) -> bool {
 /// 1. Primary `root` + attached `additional_roots` (writable unless inside
 ///    `node_modules`/`site-packages`/`.venv` or filesystem `readonly`),
 /// 2. Allowlisted external `readonly_roots` (`force_readonly = true`).
+///
+/// Evaluates `readonly_roots` lazily ONLY when the target path lies outside the
+/// project's own `root` and `additional_roots` (external "Dive In" reads).
+pub(crate) fn resolve_local_readable_lazy(
+    root: &Path,
+    additional_roots: &[PathBuf],
+    readonly_roots: &super::LazyReadonlyRoots,
+    is_root_user: bool,
+    raw: &str,
+) -> Result<(PathBuf, bool)> {
+    resolve_local_readable_with(
+        root,
+        additional_roots,
+        || readonly_roots.as_slice(),
+        is_root_user,
+        raw,
+    )
+}
+
+#[allow(dead_code)]
 pub(crate) fn resolve_local_readable(
     root: &Path,
     additional_roots: &[PathBuf],
@@ -393,6 +414,19 @@ pub(crate) fn resolve_local_readable(
     is_root_user: bool,
     raw: &str,
 ) -> Result<(PathBuf, bool)> {
+    resolve_local_readable_with(root, additional_roots, || readonly_roots, is_root_user, raw)
+}
+
+fn resolve_local_readable_with<'a, F>(
+    root: &Path,
+    additional_roots: &[PathBuf],
+    get_readonly_roots: F,
+    is_root_user: bool,
+    raw: &str,
+) -> Result<(PathBuf, bool)>
+where
+    F: FnOnce() -> &'a [PathBuf],
+{
     let decoded = strip_file_uri(raw);
     if decoded.is_empty() || decoded == "." {
         return Err(Error::Invalid("file path must not be empty".into()));
@@ -431,6 +465,7 @@ pub(crate) fn resolve_local_readable(
             canonical.display()
         )));
     }
+    let readonly_roots = get_readonly_roots();
     if !is_toolchains_dir(&canonical, readonly_roots)
         && otto_core::secret_paths::in_protected_dir(&canonical)
     {

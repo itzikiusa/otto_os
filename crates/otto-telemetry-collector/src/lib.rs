@@ -302,9 +302,6 @@ impl TelemetryService {
         config: TelemetryConfig,
     ) -> Arc<Self> {
         let dir = dir.join("telemetry");
-        // Recover a collector orphaned by an unclean daemon exit even when the
-        // saved consent switch is off. Failures remain visible in status.
-        let recovery_error=collector::recover_orphans(&dir).await.err().map(|_|"Could not recover managed telemetry collector: another owner is active or ownership could not be verified".to_owned());
         let config = if config.validate().is_ok() {
             config
         } else {
@@ -334,11 +331,11 @@ impl TelemetryService {
             flush_notify: Notify::new(),
             collector_failed: AtomicU64::new(0),
             collector_queue: AtomicU64::new(0),
-            orphans_recovered: AtomicBool::new(recovery_error.is_none()),
+            orphans_recovered: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
             exported: AtomicU64::new(0),
             ready: AtomicBool::new(false),
-            error: RwLock::new(recovery_error),
+            error: RwLock::new(None),
             persisted: RwLock::new(persisted),
             runtime: tokio::sync::Mutex::new(Runtime::default()),
             analysis_lock: tokio::sync::Mutex::new(()),
@@ -655,10 +652,14 @@ impl TelemetryService {
                 });
             }
         }
-        let operations = self
-            .operation_rows(hours.min(self.config().traces_days * 24))
-            .await?;
-        let rows = self.usage.query_rows(&schema::resources(hours)).await?;
+        let op_hours = hours.min(self.config().traces_days * 24);
+        let resources_sql = schema::resources(hours);
+        let (operations, rows) = tokio::try_join!(self.operation_rows(op_hours), async {
+            self.usage
+                .query_rows(&resources_sql)
+                .await
+                .map_err(anyhow::Error::from)
+        })?;
         let mut points: BTreeMap<(i64, String), ResourcePoint> = BTreeMap::new();
         for row in rows {
             let time = number(&row, "timestamp") as i64;
@@ -734,34 +735,47 @@ impl TelemetryService {
         let _lock = self.analysis_lock.lock().await;
         let c = self.config();
         let now = now_seconds();
-        let operations = self.operation_query(&schema::slow_operations(&c)).await?;
-        // Self time is best effort: without it ranking falls back to the
-        // inclusive total (still collapsing candidates that share a trace).
-        let self_ms = if operations.is_empty() {
-            Default::default()
-        } else {
-            let names: Vec<&str> = operations.iter().map(|op| op.name.as_str()).collect();
-            match schema::self_times(&c, &names) {
-                Some(sql) => self
-                    .usage
-                    .query_rows(&sql)
-                    .await
-                    .map(|rows| {
-                        rows.iter()
-                            .map(|r| {
-                                (
-                                    (string(r, "component"), string(r, "name")),
-                                    number(r, "self_ms"),
-                                )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                None => Default::default(),
-            }
+        let spike_sql = format!(
+            "SELECT process,countMerge(calls) count,maxMerge(cpu) cpu,maxMerge(rss) rss FROM otto_telemetry.spike_minutes WHERE minute>=now()-INTERVAL {} HOUR GROUP BY process LIMIT 8 SETTINGS max_execution_time=5,max_memory_usage=67108864",
+            c.analysis_window_hours.min(c.logs_days * 24)
+        );
+        let ops_and_self = async {
+            let operations = self.operation_query(&schema::slow_operations(&c)).await?;
+            // Self time is best effort: without it ranking falls back to the
+            // inclusive total (still collapsing candidates that share a trace).
+            let self_ms: std::collections::HashMap<(String, String), f64> = if operations.is_empty()
+            {
+                Default::default()
+            } else {
+                let names: Vec<&str> = operations.iter().map(|op| op.name.as_str()).collect();
+                match schema::self_times(&c, &names) {
+                    Some(sql) => self
+                        .usage
+                        .query_rows(&sql)
+                        .await
+                        .map(|rows| {
+                            rows.iter()
+                                .map(|r| {
+                                    (
+                                        (string(r, "component"), string(r, "name")),
+                                        number(r, "self_ms"),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    None => Default::default(),
+                }
+            };
+            Ok::<_, anyhow::Error>((operations, self_ms))
         };
+        let ((operations, self_ms), spike_rows) = tokio::try_join!(ops_and_self, async {
+            self.usage
+                .query_rows(&spike_sql)
+                .await
+                .map_err(anyhow::Error::from)
+        })?;
         let mut suggestions = analysis::rank(&operations, &self_ms, &c, now);
-        let spike_rows=self.usage.query_rows(&format!("SELECT process,countMerge(calls) count,maxMerge(cpu) cpu,maxMerge(rss) rss FROM otto_telemetry.spike_minutes WHERE minute>=now()-INTERVAL {} HOUR GROUP BY process LIMIT 8 SETTINGS max_execution_time=5,max_memory_usage=67108864",c.analysis_window_hours.min(c.logs_days*24))).await?;
         for row in spike_rows {
             let component = string(&row, "process");
             suggestions.push(Suggestion{id:analysis::id("resource",&component,"resource.spike"),kind:"resource".into(),component,name:"resource.spike".into(),count:number(&row,"count")as u64,p50_ms:0.0,p95_ms:0.0,max_ms:0.0,total_ms:0.0,self_ms:None,threshold_ms:0.0,window_hours:c.analysis_window_hours.min(c.logs_days*24),observed_at:now,action:"Compare measured process CPU and RSS around this spike. If it recurs in the daemon, capture a native profile and inspect the sampled functions.".into(),trace_id:String::new(),dismissed:false,peak_cpu_percent:Some(number(&row,"cpu")),peak_rss_mb:Some(number(&row,"rss"))});
@@ -954,6 +968,21 @@ impl TelemetryService {
         self.ready.store(false, Ordering::Relaxed);
     }
     async fn run(self: Arc<Self>) {
+        // Recover any collector orphaned by an unclean daemon exit on the
+        // background worker (even when consent is off) so daemon cold boot
+        // never blocks on process-table scans, while staying serialized ahead
+        // of the first `flush()` -> `Collector::start()`.
+        if !self.stopped.load(Ordering::Relaxed) {
+            match collector::recover_orphans(&self.dir).await {
+                Ok(()) => self.orphans_recovered.store(true, Ordering::Relaxed),
+                Err(_) => {
+                    *self.error.write().unwrap() = Some(
+                        "Could not recover managed telemetry collector: another owner is active or ownership could not be verified"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
         loop {
             if self.stopped.load(Ordering::Relaxed) {
                 break;

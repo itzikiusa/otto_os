@@ -56,8 +56,18 @@
   let { cluster }: Props = $props();
 
   function can(operation: string, ns = k8s.selected?.ns || k8s.namespace): boolean {
-    return resourceAccess.can('k8s_cluster', cluster.id, operation, 'kubernetes',
-      ['exec', 'apply', 'scale', 'restart', 'delete', 'k9s'].includes(operation) ? 'edit' : 'view', ns ? `namespace:${ns}` : undefined);
+    const cap = ['exec', 'apply', 'scale', 'restart', 'delete', 'k9s'].includes(operation) ? 'edit' : 'view';
+    if (ns) {
+      const child = `namespace:${ns}`;
+      if (resourceAccess.get('k8s_cluster', cluster.id, child)) {
+        return resourceAccess.can('k8s_cluster', cluster.id, operation, 'kubernetes', cap, child);
+      }
+      // In legacy mode cluster scope governs every namespace without per-namespace RBAC fetches.
+      if (resourceAccess.get('k8s_cluster', cluster.id)?.mode === 'legacy') {
+        return resourceAccess.can('k8s_cluster', cluster.id, operation, 'kubernetes', cap);
+      }
+    }
+    return resourceAccess.can('k8s_cluster', cluster.id, operation, 'kubernetes', cap, ns ? `namespace:${ns}` : undefined);
   }
   function canAction(action: ActionDef, row: K8sRow): boolean {
     const ns = action.id.startsWith('argocd_') ? '' : row.namespace;
@@ -65,18 +75,15 @@
   }
   const canEdit = $derived(['exec', 'apply', 'scale', 'restart', 'delete'].some(op => can(op)));
   const canK9s = $derived(resourceAccess.can('k8s_cluster', cluster.id, 'k9s', 'kubernetes', 'edit'));
-  // The distinct namespaces on screen, as one string: the 10 s list refresh
-  // replaces `k8s.rows`, but the load effect below re-runs only when the SET
-  // of namespaces changed, not on every refresh of 5k rows.
-  const rowNamespaces = $derived.by(() => {
-    const set = new Set<string>();
-    for (const row of k8s.rows) if (row.namespace) set.add(row.namespace);
-    return [...set].sort().join('\n');
-  });
+  // Load only cluster scope + active selected namespace + currently inspected
+  // row namespace on demand (never fan out 50–300 per-namespace RBAC checks
+  // across every row in `k8s.rows`).
   $effect(() => {
     void resourceAccess.load('k8s_cluster', cluster.id);
-    const namespaces = new Set([k8s.namespace, k8s.selected?.ns, ...(rowNamespaces ? rowNamespaces.split('\n') : [])]);
-    for (const ns of namespaces) if (ns) void resourceAccess.load('k8s_cluster', cluster.id, `namespace:${ns}`);
+    if (k8s.namespace) void resourceAccess.load('k8s_cluster', cluster.id, `namespace:${k8s.namespace}`);
+    if (k8s.selected?.ns && k8s.selected.ns !== k8s.namespace) {
+      void resourceAccess.load('k8s_cluster', cluster.id, `namespace:${k8s.selected.ns}`);
+    }
   });
   $effect(() => {
     const access = resourceAccess.get('k8s_cluster', cluster.id);
@@ -215,6 +222,7 @@
   }
 
   function rowMenu(e: MouseEvent | KeyboardEvent, r: K8sRow): void {
+    if (r.namespace) void resourceAccess.load('k8s_cluster', cluster.id, `namespace:${r.namespace}`);
     const items: MenuItem[] = [
       { label: 'Details', icon: 'info', action: () => openRow(r, 'overview') },
       { label: 'Manifest (YAML)', icon: 'file', action: () => openRow(r, 'manifest') },

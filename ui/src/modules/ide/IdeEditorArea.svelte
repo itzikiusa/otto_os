@@ -294,10 +294,17 @@
   const pathSegments = $derived(ide.activeTab ? ide.relativePath(ide.activeTab.path).split('/').filter(Boolean) : []);
   const diffBaseFor = (t: IdeOpenTab): string | null => (gitBaseByPath[t.path] !== undefined ? (gitBaseByPath[t.path] ?? null) : t.savedContent);
   let activeGitHunks = $state<IdeGutterHunk[]>([]);
+  let lastHunkPath = '';
   $effect(() => {
     const tab = ide.activeTab, gh = gutterHunksMod, base = tab ? diffBaseFor(tab) : null;
-    if (!tab || !gh || base == null || base === tab.content) { activeGitHunks = []; return; }
+    if (!tab || !gh || base == null || base === tab.content) { activeGitHunks = []; lastHunkPath = tab?.path ?? ''; return; }
     const cur = tab.content, rel = ide.relativePath(tab.path);
+    const isInitialOrSwitch = tab.path !== lastHunkPath || untrack(() => activeGitHunks.length === 0);
+    lastHunkPath = tab.path;
+    if (isInitialOrSwitch) {
+      activeGitHunks = gh.extractGutterHunks(base, cur, rel);
+      return;
+    }
     const timer = setTimeout(() => { activeGitHunks = gh.extractGutterHunks(base, cur, rel); }, 180);
     return () => clearTimeout(timer);
   });

@@ -131,6 +131,7 @@ export interface ProjectScans {
   schedule: SecuritySchedule | null;
   baseline: string | null;
   roots?: string[];
+  latest_detail?: SecurityScanDetail | null;
 }
 
 export interface DiscoveredEndpoint {

@@ -7,7 +7,6 @@
 //! permits queue (up to [`MAX_PENDING`]) instead of failing: a window
 //! restoring three big chats used to 409 the third one into a 1–3 s retry.
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -159,22 +158,18 @@ pub struct Snapshot {
 impl Snapshot {
     /// Conservative retained-payload accounting, not a claim of exact RSS.
     fn charge(&self) -> usize {
-        struct Counter(usize);
-        impl Write for Counter {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0 = self.0.saturating_add(bytes.len());
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+        let mut bytes: usize = self
+            .folded
+            .turns
+            .iter()
+            .map(|t| t.turn.estimated_json_bytes())
+            .sum();
+        for a in &self.folded.artifacts {
+            bytes = bytes.saturating_add(a.estimated_json_bytes());
         }
-        let mut counter = Counter(0);
-        for turn in &self.folded.turns {
-            let _ = serde_json::to_writer(&mut counter, &turn.turn);
+        for s in &self.subagents {
+            bytes = bytes.saturating_add(s.estimated_json_bytes());
         }
-        let _ = serde_json::to_writer(&mut counter, &self.folded.artifacts);
-        let _ = serde_json::to_writer(&mut counter, &self.subagents);
         for value in [
             &self.folded.session_id,
             &self.folded.title,
@@ -187,10 +182,9 @@ impl Snapshot {
         .into_iter()
         .flatten()
         {
-            counter.0 = counter.0.saturating_add(value.capacity());
+            bytes = bytes.saturating_add(value.capacity());
         }
-        counter
-            .0
+        bytes
             .saturating_mul(2)
             .saturating_add(
                 self.folded
@@ -423,6 +417,7 @@ impl TranscriptCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn key(dir: &tempfile::TempDir, name: &str) -> CacheKey {

@@ -427,9 +427,8 @@ impl Mirror {
         drop(parser);
         // The raw ring is not part of the snapshot hand-over (only emulator
         // + broadcast must be atomic), so it is filled AFTER the parser lock
-        // is released (perf 01 F3): its line split + allocations no longer
-        // lengthen the window in which captures and resizes wait.
-        lock_unpoisoned(&self.ring).push(&data);
+        // is released (perf 01 F3): zero-copy `Bytes` push in O(1).
+        lock_unpoisoned(&self.ring).push_bytes(data);
     }
 
     /// Replace the emulator with one rebuilt from a holder snapshot (a fresh
@@ -442,15 +441,15 @@ impl Mirror {
     /// snapshot carries up to 4000 history rows, and broadcasting it appended
     /// the whole history again to every open xterm (and to search) on every
     /// resync (review S1-18).
-    pub(crate) fn reset_to(&self, cols: u16, rows: u16, snapshot: &[u8], initial: bool) {
+    pub(crate) fn reset_to(&self, cols: u16, rows: u16, snapshot: Bytes, initial: bool) {
         let (cols, rows) = clamp_live_grid(cols, rows);
         let mut parser = lock_unpoisoned(&self.parser);
         let mut fresh = vt100::Parser::new(nz(rows), nz(cols), EMULATOR_SCROLLBACK_LINES);
-        fresh.process(snapshot);
+        fresh.process(&snapshot);
         *parser = fresh;
         if initial {
-            lock_unpoisoned(&self.ring).push(snapshot);
-            let _ = self.tx.send(Bytes::copy_from_slice(snapshot));
+            lock_unpoisoned(&self.ring).push_bytes(snapshot.clone());
+            let _ = self.tx.send(snapshot);
         } else {
             let repaint = PtyHandle::format_snapshot(parser.screen(), 0);
             let _ = self.tx.send(Bytes::from(repaint));
@@ -1143,17 +1142,24 @@ impl PtyHandle {
         out
     }
 
+    /// Current emulator size `(rows, cols)` and plain-text screen rows under a
+    /// single parser lock (avoids double-locking for callers that read both).
+    pub fn screen_size_and_rows(&self) -> ((u16, u16), Vec<String>) {
+        let parser = lock_unpoisoned(&self.mirror.parser);
+        let screen = parser.screen();
+        let (rows, cols) = grid_size(screen);
+        let lines = screen
+            .rows(0, cols)
+            .map(|r| r.trim_end().to_string())
+            .collect();
+        ((rows, cols), lines)
+    }
+
     /// The CURRENT screen as plain text rows (no attributes, trailing blanks
     /// trimmed per row, no scrollback). Cheap: one grid walk under the parser
     /// lock. Used by the conversation view's live draft and by prompt probes.
     pub fn screen_rows(&self) -> Vec<String> {
-        let parser = lock_unpoisoned(&self.mirror.parser);
-        let screen = parser.screen();
-        let (_, cols) = grid_size(screen);
-        screen
-            .rows(0, cols)
-            .map(|r| r.trim_end().to_string())
-            .collect()
+        self.screen_size_and_rows().1
     }
 
     /// Current emulator size (rows, cols) — clients sync their xterm to this.

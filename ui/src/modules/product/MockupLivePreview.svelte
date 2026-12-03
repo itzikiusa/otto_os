@@ -11,7 +11,10 @@
   import type { DesignFormat } from './types';
   import { svgDoc } from '../../lib/design/format';
   import DesignBoard from '../../lib/design/DesignBoard.svelte';
-  import { Scene3DViewport, parseScene, type Scene3dDoc } from '../../lib/design/scene3d';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+  import { parseScene, type Scene3dDoc } from '../../lib/design/scene3d/schema';
+  const Scene3DViewportLazy = lazyComponent(() => import('../../lib/design/scene3d/Scene3DViewport.svelte'));
   import { product } from '../../lib/stores/product.svelte';
 
   interface Props {
@@ -72,7 +75,7 @@
     <DesignBoard source={content} readonly />
   {:else if format === 'scene3d'}
     {#if sceneDoc}
-      <Scene3DViewport doc={sceneDoc} readonly resolveAttachment={resolveAttachment} onchange={() => {}} />
+      <LazyMount lazy={Scene3DViewportLazy} what="3D preview" variant="panel" props={{ doc: sceneDoc, readonly: true, resolveAttachment, onchange: () => {} }} />
     {:else}
       <pre class="live-src">{content}</pre>
     {/if}

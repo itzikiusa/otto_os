@@ -24,7 +24,9 @@ use super::navigation_imports::{
     resolve_local_language_imports, resolve_origin_abs,
 };
 use super::navigation_matchers::{
-    extract_go_interface_methods, find_definitions_with_matcher, find_implementations_in_content,
+    extract_go_interface_methods, find_definitions_with_matcher,
+    find_go_package_level_definitions_with_matcher, find_implementations_with_matcher,
+    CompiledGoPkgDefMatcher, CompiledImplMatcher,
 };
 pub(crate) use super::navigation_matchers::{
     extract_symbol_and_qualifier, find_definitions_in_content, CompiledDefMatcher,
@@ -32,7 +34,9 @@ pub(crate) use super::navigation_matchers::{
 use super::navigation_refs::{
     find_json_key_definitions, navigate_csv_column, try_path_or_ref_navigation,
 };
-use super::{build_formatter_env, collect_candidate_files, resolve_language};
+use super::{
+    build_formatter_env, collect_candidate_files, read_candidates_raw_parallel, resolve_language,
+};
 
 /// Verify that `canon` resides inside one of the authorized `project_roots` or
 /// `readonly_roots` on the target, never touches denied credential paths, and
@@ -215,7 +219,7 @@ pub(super) async fn goto_definition_upto(
                 &root_c,
                 keep_abs,
                 &project_roots,
-                &ro_c,
+                ro_c.as_slice(),
                 &env_map,
                 is_root,
             )
@@ -243,16 +247,17 @@ pub(super) async fn goto_definition_upto(
                     let ro_c = readonly_roots.clone();
                     let is_root = *is_root_user;
                     tokio::task::spawn_blocking(move || {
+                        let ro_slice = ro_c.as_slice();
                         origin_abs
                             .parent()
                             .and_then(|p| p.canonicalize().ok())
-                            .filter(|d| is_confined_nav_path(d, &project_roots, &ro_c, is_root))
+                            .filter(|d| is_confined_nav_path(d, &project_roots, ro_slice, is_root))
                             .map(|pkg_dir| {
                                 read_sibling_go_sources(
                                     &pkg_dir,
                                     &origin_abs,
                                     &project_roots,
-                                    &ro_c,
+                                    ro_slice,
                                     is_root,
                                 )
                             })
@@ -309,7 +314,9 @@ pub(super) async fn goto_definition_upto(
             if let Some(pkg_dir) = origin_abs
                 .parent()
                 .and_then(|p| p.canonicalize().ok())
-                .filter(|d| is_confined_nav_path(d, &project_roots, readonly_roots, is_root))
+                .filter(|d| {
+                    is_confined_nav_path(d, &project_roots, readonly_roots.as_slice(), is_root)
+                })
             {
                 let sym_c = symbol.clone();
                 let root_c = root.clone();
@@ -318,6 +325,7 @@ pub(super) async fn goto_definition_upto(
                 let origin_c = origin_abs.clone();
                 let allow_methods = qualifier.is_some();
                 if let Ok(found) = tokio::task::spawn_blocking(move || {
+                    let ro_slice = ro_c.as_slice();
                     super::go_mod_resolve::search_same_dir_go_siblings(
                         &pkg_dir,
                         &origin_c,
@@ -325,7 +333,9 @@ pub(super) async fn goto_definition_upto(
                         allow_methods,
                     )
                     .into_iter()
-                    .filter(|loc| is_confined_nav_path(Path::new(&loc.path), &pr_c, &ro_c, is_root))
+                    .filter(|loc| {
+                        is_confined_nav_path(Path::new(&loc.path), &pr_c, ro_slice, is_root)
+                    })
                     .map(|mut loc| {
                         loc.path = format_result_path(Path::new(&loc.path), &root_c, keep_abs);
                         loc
@@ -350,39 +360,50 @@ pub(super) async fn goto_definition_upto(
             Some(GoRecvFilter::External | GoRecvFilter::Exact(_))
         )
     {
-        let candidates =
-            collect_candidate_files(ctx, &resolved, &req.target, &symbol, &req.path).await?;
+        let candidates: Vec<String> =
+            collect_candidate_files(ctx, &resolved, &req.target, &symbol, &req.path)
+                .await?
+                .into_iter()
+                .filter(|p| p != &req.path)
+                .collect();
         let mut matchers: BTreeMap<String, CompiledDefMatcher> = BTreeMap::new();
-        for path in candidates {
-            if path == req.path {
-                continue;
-            }
-            let Ok(file) = ctx.ide().targets.read_file(&resolved, &path).await else {
-                continue;
-            };
-            let file_lang = resolve_language(ctx, &path, Some(&file.language));
-            if file_lang == "go" {
-                // Never match function-local `:=` short variable declarations across
-                // unrelated Go packages; only package-level declarations qualify.
-                for loc in super::navigation_matchers::find_go_package_level_definitions(
-                    &path,
-                    &file.content,
-                    &symbol,
-                    qualifier.is_some(),
-                ) {
-                    push_unique_loc(&mut locations, loc);
-                }
-            } else {
-                if !matchers.contains_key(&file_lang) {
-                    if let Some(m) = CompiledDefMatcher::new(&file_lang, &symbol) {
-                        matchers.insert(file_lang.clone(), m);
+        let go_pkg_matcher = CompiledGoPkgDefMatcher::new(&symbol, qualifier.is_some());
+        for chunk in candidates.chunks(32) {
+            let raw_files = read_candidates_raw_parallel(ctx, &resolved, chunk).await;
+            for file in raw_files {
+                let file_lang = resolve_language(ctx, &file.req_path, None);
+                if file_lang == "go" {
+                    // Never match function-local `:=` short variable declarations across
+                    // unrelated Go packages; only package-level declarations qualify.
+                    if let Some(ref go_m) = go_pkg_matcher {
+                        for loc in find_go_package_level_definitions_with_matcher(
+                            &file.req_path,
+                            &file.content,
+                            &symbol,
+                            go_m,
+                        ) {
+                            push_unique_loc(&mut locations, loc);
+                        }
+                    }
+                } else {
+                    if !matchers.contains_key(&file_lang) {
+                        if let Some(m) = CompiledDefMatcher::new(&file_lang, &symbol) {
+                            matchers.insert(file_lang.clone(), m);
+                        }
+                    }
+                    if let Some(matcher) = matchers.get(&file_lang) {
+                        for loc in find_definitions_with_matcher(
+                            &file.req_path,
+                            &file.content,
+                            &symbol,
+                            matcher,
+                        ) {
+                            push_unique_loc(&mut locations, loc);
+                        }
                     }
                 }
-                if let Some(matcher) = matchers.get(&file_lang) {
-                    for loc in find_definitions_with_matcher(&path, &file.content, &symbol, matcher)
-                    {
-                        push_unique_loc(&mut locations, loc);
-                    }
+                if locations.len() >= max_locations {
+                    break;
                 }
             }
             if locations.len() >= max_locations {
@@ -412,42 +433,45 @@ pub(super) async fn goto_definition_upto(
             let ro_c = readonly_roots.clone();
             let allow_unqualified_rust_std = !hover_fallback;
             let rust_max_results = max_locations.clamp(1, 16);
-            if let Ok(found) = tokio::task::spawn_blocking(move || match lang_c.as_str() {
-                "rust" => search_external_rust_crates_with_opts(
-                    qual_c.as_deref(),
-                    &sym_c,
-                    &ro_c,
-                    is_root,
-                    allow_unqualified_rust_std,
-                    rust_max_results,
-                ),
-                "java" | "kotlin" => resolve_external_java_definition(
-                    &content_c,
-                    &sym_c,
-                    qual_c.as_deref(),
-                    &project_roots,
-                    &ro_c,
-                    &env_map,
-                    is_root,
-                ),
-                "shell" => {
-                    let mut out = Vec::new();
-                    for sourced in collect_shell_sourced_files(
-                        &content_c,
-                        &origin_abs,
-                        &project_roots,
+            if let Ok(found) = tokio::task::spawn_blocking(move || {
+                let ro_slice = ro_c.as_slice();
+                match lang_c.as_str() {
+                    "rust" => search_external_rust_crates_with_opts(
+                        qual_c.as_deref(),
+                        &sym_c,
+                        ro_slice,
                         is_root,
-                    ) {
-                        if let Some((canon_src, text)) =
-                            read_confined_nav_file(&sourced, &project_roots, &ro_c, is_root)
-                        {
-                            let p = format_result_path(&canon_src, &root_c, keep_abs);
-                            out.extend(find_definitions_in_content(&p, "shell", &text, &sym_c));
+                        allow_unqualified_rust_std,
+                        rust_max_results,
+                    ),
+                    "java" | "kotlin" => resolve_external_java_definition(
+                        &content_c,
+                        &sym_c,
+                        qual_c.as_deref(),
+                        &project_roots,
+                        ro_slice,
+                        &env_map,
+                        is_root,
+                    ),
+                    "shell" => {
+                        let mut out = Vec::new();
+                        for sourced in collect_shell_sourced_files(
+                            &content_c,
+                            &origin_abs,
+                            &project_roots,
+                            is_root,
+                        ) {
+                            if let Some((canon_src, text)) =
+                                read_confined_nav_file(&sourced, &project_roots, ro_slice, is_root)
+                            {
+                                let p = format_result_path(&canon_src, &root_c, keep_abs);
+                                out.extend(find_definitions_in_content(&p, "shell", &text, &sym_c));
+                            }
                         }
+                        out
                     }
-                    out
+                    _ => Vec::new(),
                 }
-                _ => Vec::new(),
             })
             .await
             {
@@ -507,26 +531,39 @@ pub async fn goto_implementation(
     let candidates =
         collect_candidate_files(ctx, &resolved, &req.target, search_term, &req.path).await?;
     let mut locations = Vec::new();
+    let mut impl_matchers: BTreeMap<String, CompiledImplMatcher> = BTreeMap::new();
 
-    for path in &candidates {
-        let file_content = if path == &req.path {
-            content.clone()
-        } else {
-            let Ok(f) = ctx.ide().targets.read_file(&resolved, path).await else {
+    for chunk in candidates.chunks(32) {
+        let to_read: Vec<String> = chunk.iter().filter(|p| *p != &req.path).cloned().collect();
+        let raw_by_path: std::collections::HashMap<String, String> =
+            read_candidates_raw_parallel(ctx, &resolved, &to_read)
+                .await
+                .into_iter()
+                .map(|r| (r.req_path, r.content))
+                .collect();
+        for path in chunk {
+            let file_content = if path == &req.path {
+                content.as_str()
+            } else if let Some(c) = raw_by_path.get(path) {
+                c.as_str()
+            } else {
                 continue;
             };
-            f.content
-        };
-        let file_lang = resolve_language(ctx, path, None);
-        for loc in find_implementations_in_content(
-            path,
-            &file_lang,
-            &file_content,
-            &symbol,
-            &go_iface_methods,
-        ) {
-            if !(loc.path == req.path && loc.line == req.line) {
-                push_unique_loc(&mut locations, loc);
+            let file_lang = resolve_language(ctx, path, None);
+            if !impl_matchers.contains_key(&file_lang) {
+                if let Some(m) = CompiledImplMatcher::new(&file_lang, &symbol, &go_iface_methods) {
+                    impl_matchers.insert(file_lang.clone(), m);
+                }
+            }
+            if let Some(matcher) = impl_matchers.get(&file_lang) {
+                for loc in find_implementations_with_matcher(path, file_content, &symbol, matcher) {
+                    if !(loc.path == req.path && loc.line == req.line) {
+                        push_unique_loc(&mut locations, loc);
+                    }
+                }
+            }
+            if locations.len() >= 100 {
+                break;
             }
         }
         if locations.len() >= 100 {

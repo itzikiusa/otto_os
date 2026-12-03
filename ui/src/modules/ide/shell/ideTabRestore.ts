@@ -16,16 +16,22 @@ type TabRestoreHost = {
   openFile(rawPath: string, opts?: IdeOpenFileOpts): Promise<void>; openInSplit?(path: string, dir?: 'right' | 'down'): void;
 };
 
-export async function restoreWorkspaceTabsOrInitial(host: TabRestoreHost & {
-  collabIsGuest: boolean; hasClosedAllTabs: boolean;
-  treeRootEntries: IdeFsEntry[]; childrenByDir: Record<string, IdeFsEntry[]>;
-  toggleDir(dirPath: string): Promise<void>;
-}): Promise<void> {
+export async function restoreWorkspaceTabsOrInitial(
+  host: TabRestoreHost & {
+    collabIsGuest: boolean; hasClosedAllTabs: boolean;
+    treeRootEntries: IdeFsEntry[]; childrenByDir: Record<string, IdeFsEntry[]>;
+    toggleDir(dirPath: string): Promise<void>;
+  },
+  opts: {
+    saved?: ReturnType<typeof loadWorkspaceOpenTabs>;
+    waitForTree?: Promise<void>;
+  } = {},
+): Promise<void> {
   if (host.collabIsGuest || host.tabs.length > 0 || host.hasClosedAllTabs) return;
   if (typeof window !== 'undefined' && /[?&](file|collab)=/.test(window.location.hash)) return;
   ideTabRestore.active = true;
   try {
-    await restoreTabs(host);
+    await restoreTabs(host, opts);
   } finally {
     // After the effects that react to these opens have run.
     await new Promise((r) => setTimeout(r, 0));
@@ -33,14 +39,19 @@ export async function restoreWorkspaceTabsOrInitial(host: TabRestoreHost & {
   }
 }
 
-async function restoreTabs(host: Parameters<typeof restoreWorkspaceTabsOrInitial>[0]): Promise<void> {
-  const saved = loadWorkspaceOpenTabs(host.target.root);
+async function restoreTabs(
+  host: Parameters<typeof restoreWorkspaceTabsOrInitial>[0],
+  opts: { saved?: ReturnType<typeof loadWorkspaceOpenTabs>; waitForTree?: Promise<void> },
+): Promise<void> {
+  const saved = opts.saved !== undefined ? opts.saved : loadWorkspaceOpenTabs(host.target.root);
   if (saved) {
     const key = ideTargetKey(host.target);
     await reopenSavedTabs(host, saved.paths, saved);
     if (ideTargetKey(host.target) !== key) return; // switched meanwhile: the rest belongs to the old project
     // Every saved file is gone (all reads failed): start as a fresh project instead.
     void prefetchSavedTabs(host).then(async () => {
+      if (ideTargetKey(host.target) !== key || host.tabs.some((t) => !t.error)) return;
+      if (opts.waitForTree) await opts.waitForTree;
       if (ideTargetKey(host.target) !== key || host.tabs.some((t) => !t.error)) return;
       host.tabs = [];
       await autoOpenInitialEntry(host);

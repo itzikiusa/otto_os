@@ -6,7 +6,7 @@ import type { IconName } from '../components/Icon.svelte';
 import type { ProductAttachment } from '../api/types/product';
 import type { DesignFormat } from '../api/types/product-studio';
 import { designFormatOf, metaOf } from '../stores/mockup-assist.svelte';
-import { SCENE3D_MIME } from './scene3d';
+import { SCENE3D_MIME } from './scene3d/schema';
 
 export const EXCALIDRAW_MIME = 'application/vnd.excalidraw+json';
 export const GLB_MIME = 'model/gltf-binary';

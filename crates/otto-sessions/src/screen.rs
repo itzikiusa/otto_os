@@ -37,15 +37,15 @@ impl SessionScreen {
         }
     }
 
-    /// Read `handle`'s screen. Takes the emulator mutex the PTY reader also
-    /// holds, so async callers run it on the blocking pool.
+    /// Read `handle`'s screen. Takes the emulator mutex once (shared with the
+    /// PTY reader), so async callers run it on the blocking pool.
     pub fn capture(handle: &PtyHandle) -> Self {
-        let (rows, cols) = handle.screen_size();
+        let ((rows, cols), screen_rows) = handle.screen_size_and_rows();
         Self {
             live: true,
             cols,
             rows,
-            lines: clip_lines(handle.screen_rows()),
+            lines: clip_lines(screen_rows),
         }
     }
 }
@@ -95,7 +95,7 @@ pub fn awaits_approval(rows: &[String]) -> bool {
 /// prints to tell real output from a repaint. Text only: cursor position and
 /// blink, colours and other attributes never reach it.
 pub fn row_prints(rows: &[String]) -> Vec<u64> {
-    hash_rows(rows, false)
+    rows.iter().map(|r| hash_row_pair(r).0).collect()
 }
 
 /// [`row_prints`] with only wall-clock times masked: spinner glyphs and
@@ -103,18 +103,78 @@ pub fn row_prints(rows: &[String]) -> Vec<u64> {
 /// not, a BUSY animation ticked (a spinner, a "thinking (12s)" counter) — as
 /// opposed to idle decoration (a clock), which changes neither.
 pub fn busy_prints(rows: &[String]) -> Vec<u64> {
-    hash_rows(rows, true)
+    rows.iter().map(|r| hash_row_pair(r).1).collect()
 }
 
-fn hash_rows(rows: &[String], keep_busy: bool) -> Vec<u64> {
-    use std::hash::{Hash, Hasher};
-    rows.iter()
-        .map(|r| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            mask_row(r, keep_busy).hash(&mut h);
-            h.finish()
-        })
-        .collect()
+/// Compute `(`[`row_prints`]`, `[`busy_prints`]`)` in a single zero-allocation
+/// pass over `&str` slices (no per-row `Vec<char>` or `String` buffers).
+pub fn screen_prints(rows: &[String]) -> (Vec<u64>, Vec<u64>) {
+    let mut row_out = Vec::with_capacity(rows.len());
+    let mut busy_out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let (rp, bp) = hash_row_pair(r);
+        row_out.push(rp);
+        busy_out.push(bp);
+    }
+    (row_out, busy_out)
+}
+
+/// Cached hash of an empty row (matches `row_prints(&[String::new()])[0]`
+/// without allocating).
+pub fn blank_row_print() -> u64 {
+    hash_row_pair("").0
+}
+
+/// Stream `row` through two `DefaultHasher`s in one pass: `.0` masks all
+/// volatile cells (spinners, clocks, elapsed counters), `.1` masks only clocks.
+fn hash_row_pair(row: &str) -> (u64, u64) {
+    use std::hash::Hasher;
+    let mut h_row = std::collections::hash_map::DefaultHasher::new();
+    let mut h_busy = std::collections::hash_map::DefaultHasher::new();
+    let bytes = row.as_bytes();
+    let mut i = 0;
+    let mut seen_visible = false;
+    let mut prev_alnum = false;
+    while i < bytes.len() {
+        let c = row[i..].chars().next().unwrap();
+        let next_i = i + c.len_utf8();
+        let is_first_visible = if !seen_visible && !c.is_whitespace() {
+            seen_visible = true;
+            true
+        } else {
+            false
+        };
+        let ascii_lead = is_first_visible
+            && is_ascii_spinner(c)
+            && row[next_i..].chars().next().is_none_or(char::is_whitespace);
+        if is_spinner_glyph(c) || ascii_lead {
+            h_row.write(b"#");
+            h_busy.write(&bytes[i..next_i]);
+            prev_alnum = c.is_alphanumeric();
+            i = next_i;
+            continue;
+        }
+        if c.is_ascii_digit() && !prev_alnum {
+            if let Some((end, clock)) = time_token_end_str(row, i) {
+                h_row.write(b"#");
+                if clock {
+                    h_busy.write(b"#");
+                } else {
+                    h_busy.write(&bytes[i..end]);
+                }
+                prev_alnum = true;
+                i = end;
+                continue;
+            }
+        }
+        h_row.write(&bytes[i..next_i]);
+        h_busy.write(&bytes[i..next_i]);
+        prev_alnum = c.is_alphanumeric();
+        i = next_i;
+    }
+    h_row.write_u8(0xff);
+    h_busy.write_u8(0xff);
+    (h_row.finish(), h_busy.finish())
 }
 
 /// Spinner frames TUIs cycle through while they wait (braille dots, Claude's
@@ -151,61 +211,63 @@ fn is_ascii_spinner(c: char) -> bool {
 /// scrolling build, a progress fraction like `12/300` — is kept, so a real
 /// change still changes the print.
 pub fn mask_volatile(row: &str) -> String {
-    mask_row(row, false)
-}
-
-/// [`mask_volatile`]; `keep_busy` leaves spinner glyphs and elapsed-time
-/// counters in and masks only clock times (see [`busy_prints`]).
-fn mask_row(row: &str, keep_busy: bool) -> String {
-    let chars: Vec<char> = row.chars().collect();
     let mut out = String::with_capacity(row.len());
-    let first_visible = chars.iter().position(|c| !c.is_whitespace());
+    let bytes = row.as_bytes();
     let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let ascii_lead = Some(i) == first_visible
+    let mut seen_visible = false;
+    let mut prev_alnum = false;
+    while i < bytes.len() {
+        let c = row[i..].chars().next().unwrap();
+        let next_i = i + c.len_utf8();
+        let is_first_visible = if !seen_visible && !c.is_whitespace() {
+            seen_visible = true;
+            true
+        } else {
+            false
+        };
+        let ascii_lead = is_first_visible
             && is_ascii_spinner(c)
-            && chars.get(i + 1).is_none_or(|n| n.is_whitespace());
-        if !keep_busy && (is_spinner_glyph(c) || ascii_lead) {
+            && row[next_i..].chars().next().is_none_or(char::is_whitespace);
+        if is_spinner_glyph(c) || ascii_lead {
             out.push('#');
-            i += 1;
+            prev_alnum = c.is_alphanumeric();
+            i = next_i;
             continue;
         }
-        let at_boundary = i == 0 || !chars[i - 1].is_alphanumeric();
-        if c.is_ascii_digit() && at_boundary {
-            if let Some((end, clock)) = time_token_end(&chars, i) {
-                if clock || !keep_busy {
-                    out.push('#');
-                    i = end;
-                    continue;
-                }
+        if c.is_ascii_digit() && !prev_alnum {
+            if let Some((end, _clock)) = time_token_end_str(row, i) {
+                out.push('#');
+                prev_alnum = true;
+                i = end;
+                continue;
             }
         }
         out.push(c);
-        i += 1;
+        prev_alnum = c.is_alphanumeric();
+        i = next_i;
     }
     out
 }
 
-/// End index (exclusive) of a clock or elapsed-time token starting at
-/// `start` (a digit) and whether it is a clock, or `None` when the digits
-/// there are something else.
-fn time_token_end(chars: &[char], start: usize) -> Option<(usize, bool)> {
-    let digits = |from: usize| {
-        let mut j = from;
-        while chars.get(j).is_some_and(|c| c.is_ascii_digit()) {
+/// End byte offset (exclusive) of a clock or elapsed-time token starting at
+/// `start` (an ASCII digit) and whether it is a clock, or `None` when the
+/// digits there are something else.
+fn time_token_end_str(row: &str, start: usize) -> Option<(usize, bool)> {
+    let bytes = row.as_bytes();
+    let digits = |mut j: usize| {
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
             j += 1;
         }
         j
     };
-    let boundary = |j: usize| chars.get(j).is_none_or(|c| !c.is_alphanumeric());
+    let boundary = |j: usize| row[j..].chars().next().is_none_or(|c| !c.is_alphanumeric());
     let mut j = digits(start);
     // Clock: d{1,2}:dd(:dd)?
-    if j - start <= 2 && chars.get(j) == Some(&':') {
+    if j - start <= 2 && bytes.get(j) == Some(&b':') {
         let m = digits(j + 1);
         if m - (j + 1) == 2 {
             let mut end = m;
-            if chars.get(m) == Some(&':') {
+            if bytes.get(m) == Some(&b':') {
                 let s = digits(m + 1);
                 if s - (m + 1) == 2 {
                     end = s;
@@ -216,17 +278,12 @@ fn time_token_end(chars: &[char], start: usize) -> Option<(usize, bool)> {
         return None;
     }
     // Elapsed: d+(.d+)?(ms|s|m|h)
-    if chars.get(j) == Some(&'.') && chars.get(j + 1).is_some_and(|c| c.is_ascii_digit()) {
+    if bytes.get(j) == Some(&b'.') && bytes.get(j + 1).is_some_and(u8::is_ascii_digit) {
         j = digits(j + 1);
     }
     for unit in ["ms", "s", "m", "h"] {
-        let n = unit.len();
-        let matches = unit
-            .chars()
-            .enumerate()
-            .all(|(k, u)| chars.get(j + k) == Some(&u));
-        if matches && boundary(j + n) {
-            return Some((j + n, false));
+        if row[j..].starts_with(unit) && boundary(j + unit.len()) {
+            return Some((j + unit.len(), false));
         }
     }
     None

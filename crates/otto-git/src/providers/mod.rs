@@ -134,6 +134,13 @@ pub trait GitProvider: Send + Sync {
         ))
     }
     async fn get_pr(&self, r: &RemoteRef, number: u64) -> Result<PrDetail>;
+    /// Lightweight PR read for merge-readiness checks and review pre-flight:
+    /// fetches only PR metadata, CI status, and reviews/approvals — skipping
+    /// comment pagination, review threads, and reaction lookups. Defaults to
+    /// [`Self::get_pr`].
+    async fn get_pr_readiness(&self, r: &RemoteRef, number: u64) -> Result<PrDetail> {
+        self.get_pr(r, number).await
+    }
     /// Drop any cached GET responses for `r` so the very next read hits the
     /// forge directly (explicit Refresh or eventual-consistency retry after a
     /// write). Default: no-op.

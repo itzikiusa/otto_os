@@ -11,10 +11,10 @@ use crate::types::{IdeSshSpec, IdeTargetKind, IdeTargetSpec};
 use super::control_paths::enforce_control_path;
 use super::fs_ops::{enforce_non_root_path, resolve_local_existing_in_roots};
 use super::sdk_paths::{
-    collect_readonly_sdk_roots, discover_local_go_replace_roots, is_virtual_archive_uri,
-    resolve_local_readable, strip_file_uri,
+    discover_local_go_replace_roots, is_virtual_archive_uri, resolve_local_readable_lazy,
+    strip_file_uri,
 };
-use super::{ResolvedTarget, TargetManager};
+use super::{LazyReadonlyRoots, ResolvedTarget, TargetManager};
 
 pub(crate) fn canonicalize_local_root_dir(raw_root: &str, is_root_user: bool) -> Result<PathBuf> {
     let decoded = strip_file_uri(raw_root);
@@ -397,7 +397,7 @@ impl TargetManager {
                 }
             }
         }
-        let readonly_roots = collect_readonly_sdk_roots(&sdk_inputs);
+        let readonly_roots = LazyReadonlyRoots::lazy(sdk_inputs, None, Vec::new());
         Ok(ResolvedTarget::Local {
             root: canonical,
             additional_roots,
@@ -575,7 +575,7 @@ impl TargetManager {
                 let is_root = *is_root_user;
                 let raw_c = raw_path.to_string();
                 let readable = tokio::task::spawn_blocking(move || {
-                    resolve_local_readable(&root_c, &extra_c, &ro_c, is_root, &raw_c)
+                    resolve_local_readable_lazy(&root_c, &extra_c, &ro_c, is_root, &raw_c)
                 })
                 .await
                 .map_err(|e| Error::Internal(format!("resolve_readable_path join: {e}")))?;

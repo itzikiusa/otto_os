@@ -75,6 +75,15 @@
     !!resp && isJsonResp && !resp.too_large && resp.body.length > PRETTY_SIZE_LIMIT && manualFormatted?.body !== resp.body,
   );
 
+  // ── Tabs ───────────────────────────────────────────────────────────────────
+  type Tab = 'body' | 'headers' | 'cookies' | 'trace' | 'tests' | 'diff';
+  let tab: Tab = $state('body');
+
+  type BodyView = 'pretty' | 'raw' | 'tree' | 'preview';
+  let bodyView: BodyView = $state('pretty');
+
+  const needsJsonFormat = $derived(tab === 'body' && (bodyView === 'pretty' || bodyView === 'tree'));
+
   // Memoize the parsed JSON so filters / the tree don't re-parse each time.
   let _parsedCache: { body: string; parsed: unknown } | null = null;
   function getCachedParsed(body: string): unknown {
@@ -85,7 +94,7 @@
     return _parsedCache?.parsed;
   }
   const parsed = $derived.by(() => {
-    if (!resp || !isJsonResp) return undefined;
+    if (!resp || !isJsonResp || !needsJsonFormat) return undefined;
     if (resp.body.length <= PRETTY_SIZE_LIMIT) return getCachedParsed(resp.body);
     return manualFormatted?.body === resp.body ? manualFormatted.parsed : undefined;
   });
@@ -108,11 +117,9 @@
     }, 0);
   }
 
-  type BodyView = 'pretty' | 'raw' | 'tree' | 'preview';
-  let bodyView: BodyView = $state('pretty');
   // Keep the view valid for the current response.
   $effect(() => {
-    if (bodyView === 'tree' && parsed === undefined) bodyView = 'pretty';
+    if (tab === 'body' && bodyView === 'tree' && parsed === undefined) bodyView = 'pretty';
     if (bodyView === 'preview' && !isHtml && !isImage) bodyView = 'pretty';
     if (isImage && bodyView !== 'preview') bodyView = 'preview';
   });
@@ -125,7 +132,7 @@
   });
 
   const prettyBody = $derived.by(() => {
-    if (!resp) return '';
+    if (!resp || !needsJsonFormat) return '';
     if (manualFormatted?.body === resp.body) return manualFormatted.pretty;
     if (resp.body.length > PRETTY_SIZE_LIMIT) return resp.body;
     // Valid JSON: re-indent the text, so big ints and `1.10` read as sent.
@@ -173,9 +180,7 @@
   const streamKind = $derived(apiClient.draft.kind);
   const isStream = $derived(streamKind === 'sse' || streamKind === 'websocket');
 
-  // ── Tabs + Response Diffing ─────────────────────────────────────────────────
-  type Tab = 'body' | 'headers' | 'cookies' | 'trace' | 'tests' | 'diff';
-  let tab: Tab = $state('body');
+  // ── Response Diffing ────────────────────────────────────────────────────────
   let diffTick = $state(0);
   const diffTabKey = $derived(apiClient.draft.tabId ?? apiClient.draft.requestId ?? 'default');
   $effect(() => {
@@ -274,7 +279,14 @@
   function addAsExample(): void {
     if (!resp) return;
     const MAX = 20_000;
-    const body = prettyBody.length > MAX ? `${prettyBody.slice(0, MAX)}\n… (truncated)` : prettyBody;
+    const formatted =
+      prettyBody ||
+      (manualFormatted?.body === resp.body
+        ? manualFormatted.pretty
+        : isJsonResp && resp.body.length <= PRETTY_SIZE_LIMIT && getCachedParsed(resp.body) !== undefined
+          ? reindentJson(resp.body)
+          : resp.body);
+    const body = formatted.length > MAX ? `${formatted.slice(0, MAX)}\n… (truncated)` : formatted;
     const lang = respExt(resp.content_type, resp.body);
     const block = `\n\n## Example response\n\n\`${resp.status}${resp.status_text ? ` ${resp.status_text}` : ''}\`${resp.content_type ? ` · ${resp.content_type}` : ''}\n\n\`\`\`${lang === 'txt' ? '' : lang}\n${body}\n\`\`\`\n`;
     const d = apiClient.draft;

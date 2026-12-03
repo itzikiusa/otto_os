@@ -117,7 +117,11 @@ impl LocalGit {
             .into())
     }
     async fn require_idle_clean(&self) -> Result<()> {
-        if self.op_in_progress().await.is_some() || self.bisect_state().await?.active {
+        let bisect_active = match self.git_dir().await {
+            Some(gd) => tokio::fs::metadata(gd.join("BISECT_START")).await.is_ok(),
+            None => false,
+        };
+        if self.op_in_progress().await.is_some() || bisect_active {
             return Err(Error::Conflict(
                 "finish or abort the current Git operation first".into(),
             ));
@@ -128,41 +132,56 @@ impl LocalGit {
         Ok(())
     }
     pub async fn interactive_plan(&self, onto: &str) -> Result<InteractivePlan> {
-        let head_sha = self.commit_sha("HEAD").await?;
-        let onto_sha = self.commit_sha(onto).await?;
+        Self::guard_ref(onto)?;
+        let resolved = crate::plumbing::resolve_commits(
+            self.path().to_path_buf(),
+            vec!["HEAD".to_string(), onto.to_string()],
+        )
+        .await;
+        let (head_sha, onto_sha) = match resolved {
+            Ok(mut v) if v.len() == 2 => match (v.remove(0), v.remove(0)) {
+                (Some(h), Some(o)) => (h, o),
+                _ => (self.commit_sha("HEAD").await?, self.commit_sha(onto).await?),
+            },
+            _ => (self.commit_sha("HEAD").await?, self.commit_sha(onto).await?),
+        };
         let base_sha = self
             .run_read(&["merge-base", &head_sha, &onto_sha])
             .await?
             .trim()
             .to_string();
         let range = format!("{base_sha}..{head_sha}");
-        if !self
-            .run_read(&["rev-list", "--merges", &range])
-            .await?
-            .trim()
-            .is_empty()
-        {
-            return Err(Error::Invalid("interactive planning currently requires linear history; this range contains merge commits".into()));
-        }
+        // Single `git log` carrying `%P` (parents) detects merge commits in
+        // the range without a separate `rev-list --merges` spawn.
         let text = self
             .run_read(&[
                 "log",
                 "--no-show-signature",
                 "--reverse",
-                "--format=%H%x09%s",
+                "--format=%H%x09%P%x09%s",
                 &range,
                 "--",
             ])
             .await?;
-        let commits = text
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .map(|(sha, subject)| PlanCommit {
+        let mut commits = Vec::new();
+        for line in text.lines() {
+            let mut cols = line.splitn(3, '\t');
+            let (Some(sha), Some(parents), Some(subject)) = (cols.next(), cols.next(), cols.next())
+            else {
+                continue;
+            };
+            if parents.trim().contains(' ') {
+                return Err(Error::Invalid(
+                    "interactive planning currently requires linear history; this range contains merge commits"
+                        .into(),
+                ));
+            }
+            commits.push(PlanCommit {
                 sha: sha.into(),
                 subject: subject.into(),
                 action: RebaseAction::Pick,
-            })
-            .collect();
+            });
+        }
         Ok(InteractivePlan {
             head_sha,
             onto_sha,
@@ -259,30 +278,36 @@ impl LocalGit {
             .git_dir()
             .await
             .ok_or_else(|| Error::NotFound("Git directory unavailable".into()))?;
-        let active = gd.join("BISECT_START").exists();
-        let current_sha = match self.commit_sha("HEAD").await {
-            Ok(sha) => sha,
-            // An unborn HEAD (a repo with no commits yet) cannot be bisecting:
-            // report "inactive" instead of failing GET /bisect.
-            Err(_) if !active => {
-                return Ok(BisectState {
-                    active: false,
-                    current_sha: String::new(),
-                    current_subject: String::new(),
-                    finished: false,
-                    first_bad: None,
-                    remaining: None,
-                    log: String::new(),
-                    output: String::new(),
-                });
-            }
-            Err(e) => return Err(e),
-        };
-        let current_subject = self
-            .run_read(&["show", "-s", "--format=%s", "HEAD"])
-            .await?
-            .trim()
-            .into();
+        let active = tokio::fs::metadata(gd.join("BISECT_START")).await.is_ok();
+        let (current_sha, current_subject) =
+            match crate::plumbing::head_sha_and_subject(self.path().to_path_buf()).await {
+                Some(pair) => pair,
+                None => match self.commit_sha("HEAD").await {
+                    Ok(sha) => {
+                        let subj = self
+                            .run_read(&["show", "-s", "--format=%s", "HEAD"])
+                            .await?
+                            .trim()
+                            .into();
+                        (sha, subj)
+                    }
+                    // An unborn HEAD (a repo with no commits yet) cannot be bisecting:
+                    // report "inactive" instead of failing GET /bisect.
+                    Err(_) if !active => {
+                        return Ok(BisectState {
+                            active: false,
+                            current_sha: String::new(),
+                            current_subject: String::new(),
+                            finished: false,
+                            first_bad: None,
+                            remaining: None,
+                            log: String::new(),
+                            output: String::new(),
+                        });
+                    }
+                    Err(e) => return Err(e),
+                },
+            };
         let log = if active {
             self.run_read(&["bisect", "log"]).await?
         } else {

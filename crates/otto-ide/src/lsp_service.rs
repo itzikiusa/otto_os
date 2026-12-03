@@ -74,6 +74,150 @@ pub use text_scan::{
     rename_identifier_in_text,
 };
 
+/// Raw text content read from a candidate file without computing `sha256` or `line_count`.
+pub(super) struct RawCandidateFile {
+    pub(super) req_path: String,
+    pub(super) canonical_path: String,
+    pub(super) content: String,
+    pub(super) read_only: bool,
+    pub(super) truncated: bool,
+}
+
+/// Read candidate files in parallel off the async runtime without computing throwaway
+/// `sha256_hex` or `line_count` (preserving input candidate order).
+pub(super) async fn read_candidates_raw_parallel(
+    ctx: &dyn IdeCtx,
+    resolved: &ResolvedTarget,
+    paths: &[String],
+) -> Vec<RawCandidateFile> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    match resolved {
+        ResolvedTarget::Local {
+            root,
+            additional_roots,
+            readonly_roots,
+            is_root_user,
+            ..
+        } => {
+            let root = root.clone();
+            let additional_roots = additional_roots.clone();
+            let readonly_roots = readonly_roots.clone();
+            let is_root = *is_root_user;
+            let paths_owned = paths.to_vec();
+            tokio::task::spawn_blocking(move || {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                use std::sync::Mutex;
+
+                let read_one = |raw_path: &str| -> Option<RawCandidateFile> {
+                    if crate::target::sdk_paths::is_virtual_archive_uri(raw_path) {
+                        return None;
+                    }
+                    let (canon, force_ro) = crate::target::sdk_paths::resolve_local_readable_lazy(
+                        &root,
+                        &additional_roots,
+                        &readonly_roots,
+                        is_root,
+                        raw_path,
+                    )
+                    .ok()?;
+                    let meta = std::fs::metadata(&canon).ok()?;
+                    if !meta.is_file() {
+                        return None;
+                    }
+                    let max_bytes = crate::target::MAX_FILE_READ_BYTES as usize;
+                    let truncated = meta.len() as usize > max_bytes;
+                    let bytes = if truncated {
+                        use std::io::Read;
+                        let mut f = std::fs::File::open(&canon).ok()?;
+                        let mut buf = Vec::with_capacity(max_bytes);
+                        (&mut f).take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+                        buf
+                    } else {
+                        std::fs::read(&canon).ok()?
+                    };
+                    if bytes[..bytes.len().min(4096)].contains(&0) {
+                        return None;
+                    }
+                    let effective = if truncated {
+                        otto_core::text::trim_incomplete_utf8_tail(&bytes)
+                    } else {
+                        bytes.as_slice()
+                    };
+                    let content = std::str::from_utf8(effective).ok()?.to_owned();
+                    let read_only = force_ro || meta.permissions().readonly() || truncated;
+                    Some(RawCandidateFile {
+                        req_path: raw_path.to_string(),
+                        canonical_path: canon.to_string_lossy().into_owned(),
+                        content,
+                        read_only,
+                        truncated,
+                    })
+                };
+
+                if paths_owned.len() <= 2 {
+                    return paths_owned.iter().filter_map(|p| read_one(p)).collect();
+                }
+
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(2, 8)
+                    .min(paths_owned.len());
+                let next = AtomicUsize::new(0);
+                let slots: Vec<Mutex<Option<RawCandidateFile>>> =
+                    (0..paths_owned.len()).map(|_| Mutex::new(None)).collect();
+                let paths_ref = &paths_owned;
+                let next_ref = &next;
+                let slots_ref = &slots;
+                let read_one_ref = &read_one;
+
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= paths_ref.len() {
+                                break;
+                            }
+                            if let Some(item) = read_one_ref(&paths_ref[idx]) {
+                                *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(item);
+                            }
+                        });
+                    }
+                });
+
+                slots
+                    .into_iter()
+                    .filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        }
+        ResolvedTarget::Ssh { .. } => {
+            use futures_util::StreamExt;
+            let targets = &ctx.ide().targets;
+            futures_util::stream::iter(paths.iter().cloned())
+                .map(|p| async move {
+                    let f = targets.read_file(resolved, &p).await.ok()?;
+                    Some(RawCandidateFile {
+                        req_path: p,
+                        canonical_path: f.path,
+                        content: f.content,
+                        read_only: f.read_only,
+                        truncated: f.truncated,
+                    })
+                })
+                .buffered(8)
+                .filter_map(std::future::ready)
+                .collect()
+                .await
+        }
+    }
+}
+
 /// `POST /ide/lsp/symbols` — Hierarchical Document Structure outline.
 pub async fn document_symbols(
     ctx: &dyn IdeCtx,
@@ -110,9 +254,12 @@ pub async fn document_symbols(
         }
     };
     let lang = resolve_language(ctx, &req.path, None);
-    Ok(IdeSymbolsResp {
-        symbols: parse_document_symbols(&req.path, &lang, &content),
-    })
+    let path_owned = req.path.clone();
+    let symbols =
+        tokio::task::spawn_blocking(move || parse_document_symbols(&path_owned, &lang, &content))
+            .await
+            .map_err(|e| Error::Internal(format!("document_symbols join: {e}")))?;
+    Ok(IdeSymbolsResp { symbols })
 }
 
 /// `POST /ide/lsp/references` — Word-boundary workspace identifier usages.
@@ -164,33 +311,48 @@ pub async fn find_references(
     let candidates =
         collect_candidate_files(ctx, &resolved, &req.target, &symbol, &req.path).await?;
     let mut locations = Vec::new();
-    for path in candidates {
-        let (file_lang_hint, file_content) = if path == req.path {
-            if let Some(unsaved) = &req.content {
-                (None, unsaved.clone())
-            } else {
-                let Ok(file) = ctx.ide().targets.read_file(&resolved, &path).await else {
-                    continue;
-                };
-                (Some(file.language), file.content)
+    // Process in parallel chunks of 32 so we early-exit promptly at 500 hits without
+    // reading remaining candidates, and skip sha256/line_count on every candidate file.
+    for chunk in candidates.chunks(32) {
+        let mut to_read: Vec<String> = Vec::with_capacity(chunk.len());
+        for p in chunk {
+            if !(p == &req.path && req.content.is_some()) {
+                to_read.push(p.clone());
             }
-        } else {
-            let Ok(file) = ctx.ide().targets.read_file(&resolved, &path).await else {
+        }
+        let mut raw_by_path: std::collections::HashMap<String, String> =
+            read_candidates_raw_parallel(ctx, &resolved, &to_read)
+                .await
+                .into_iter()
+                .map(|r| (r.req_path, r.content))
+                .collect();
+        for path in chunk {
+            let file_content = if path == &req.path {
+                if let Some(unsaved) = &req.content {
+                    unsaved.as_str()
+                } else if let Some(c) = raw_by_path.get(path) {
+                    c.as_str()
+                } else {
+                    continue;
+                }
+            } else if let Some(c) = raw_by_path.get(path) {
+                c.as_str()
+            } else {
                 continue;
             };
-            (Some(file.language), file.content)
-        };
-        let lang = resolve_language(ctx, &path, file_lang_hint.as_deref());
-        locations.extend(find_symbol_occurrences_in_text(
-            &path,
-            &lang,
-            &file_content,
-            &symbol,
-        ));
-        if locations.len() >= 500 {
-            locations.truncate(500);
-            break;
+            let lang = resolve_language(ctx, path, None);
+            locations.extend(find_symbol_occurrences_in_text(
+                path,
+                &lang,
+                file_content,
+                &symbol,
+            ));
+            if locations.len() >= 500 {
+                locations.truncate(500);
+                return Ok(IdeReferencesResp { symbol, locations });
+            }
         }
+        raw_by_path.clear();
     }
     Ok(IdeReferencesResp { symbol, locations })
 }
@@ -273,15 +435,21 @@ pub async fn rename_symbol(
         other => other.to_string(),
     };
     let origin_lang = lang_family(&resolve_language(ctx, &req.path, Some(&origin.language)));
-    for path in candidates {
-        let Ok(file) = ctx.ide().targets.read_file(&resolved, &path).await else {
-            continue;
-        };
-        if !seen_paths.insert(file.path.clone()) || file.read_only || file.truncated {
+    let raw_files = read_candidates_raw_parallel(ctx, &resolved, &candidates).await;
+    let compute_sha = |bytes: &[u8]| -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(bytes))
+    };
+    for file in raw_files {
+        let path = file.req_path;
+        if !seen_paths.insert(file.canonical_path.clone()) || file.read_only || file.truncated {
             continue;
         }
         if let Some(all) = &lsp_edits {
-            let unsaved = req.content.as_ref().filter(|_| file.path == origin.path);
+            let unsaved = req
+                .content
+                .as_ref()
+                .filter(|_| file.canonical_path == origin.path);
             let content = unsaved.unwrap_or(&file.content);
             let mine: Vec<_> = all.iter().filter(|e| e.path == path).cloned().collect();
             if mine.is_empty() {
@@ -294,22 +462,22 @@ pub async fn rename_symbol(
             };
             edits.push(rename_preview(&path, content, &updated, &mine));
             if req.apply {
-                writes.push((path, updated, file.sha256));
+                writes.push((path, updated, compute_sha(file.content.as_bytes())));
             }
             continue;
         }
-        let lang = resolve_language(ctx, &path, Some(&file.language));
-        if file.path != origin.path && lang_family(&lang) != origin_lang {
+        let lang = resolve_language(ctx, &path, None);
+        if file.canonical_path != origin.path && lang_family(&lang) != origin_lang {
             continue;
         }
-        if file.path == origin.path {
+        if file.canonical_path == origin.path {
             if let Some(ref unsaved) = req.content {
                 if let Some((updated, file_edit)) =
                     rename_identifier_in_text(&path, &lang, unsaved, &symbol, new_name)
                 {
                     edits.push(file_edit);
                     if req.apply {
-                        writes.push((path, updated, file.sha256));
+                        writes.push((path, updated, compute_sha(file.content.as_bytes())));
                     }
                 } else if unsaved != &file.content {
                     let file_edit =
@@ -332,7 +500,7 @@ pub async fn rename_symbol(
                             });
                     edits.push(file_edit);
                     if req.apply {
-                        writes.push((path, unsaved.clone(), file.sha256));
+                        writes.push((path, unsaved.clone(), compute_sha(file.content.as_bytes())));
                     }
                 }
                 continue;
@@ -343,7 +511,7 @@ pub async fn rename_symbol(
         {
             edits.push(file_edit);
             if req.apply {
-                writes.push((path, updated, file.sha256));
+                writes.push((path, updated, compute_sha(file.content.as_bytes())));
             }
         }
     }

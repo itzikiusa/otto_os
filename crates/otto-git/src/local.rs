@@ -5,8 +5,7 @@
 use crate::transport::TransportCredential;
 use otto_core::api::{
     BranchInfo, CommitInfo, ConflictFile, DiffResp, LocalMergeStrategy, MergeConflictStatus,
-    MergePreview, MergeResult, RefBranch, RefTag, RefsResp, RepoStatusResp, StashInfo,
-    SubmoduleInfo, WorktreeInfo,
+    MergePreview, MergeResult, RefsResp, RepoStatusResp, StashInfo, SubmoduleInfo, WorktreeInfo,
 };
 use otto_core::{Error, Result};
 use std::path::{Path, PathBuf};
@@ -330,8 +329,6 @@ pub(crate) fn worktree_round_trips(path: &Path, common: &Path) -> bool {
     };
     canon(Path::new(back.trim())).is_some_and(|b| Some(b) == canon(&dot_git))
 }
-
-pub(crate) use crate::hooks::hooks_path_inside;
 
 /// The git subcommand in an argv: the first word after git's GLOBAL options.
 /// Used for error text AND for [`HOOK_VERBS`] gating, so every leading global
@@ -795,6 +792,7 @@ impl DiffTarget {
 /// added twice (`origin/develop` as the base hides the `develop` candidate).
 /// Read off the `for-each-ref` listings already in hand (`refs_with_base`),
 /// so it costs no extra spawn.
+#[cfg(test)]
 fn integration_bases(
     base: Option<&str>,
     local_out: &str,
@@ -829,12 +827,14 @@ fn integration_bases(
 
 /// An integration label with its `origin/` prefix dropped — `origin/develop`
 /// and `develop` name the same integration branch.
+#[cfg(test)]
 fn integration_name(label: &str) -> &str {
     label.strip_prefix("origin/").unwrap_or(label)
 }
 
 /// The tip of local branch `name` from the `refs_with_base` local listing
 /// (`name TAB upstream TAB HEAD TAB sha TAB track`).
+#[cfg(test)]
 fn listed_oid_local<'a>(local_out: &'a str, name: &str) -> Option<&'a str> {
     local_out.lines().find_map(|l| {
         let mut cols = l.split('\t');
@@ -846,6 +846,7 @@ fn listed_oid_local<'a>(local_out: &'a str, name: &str) -> Option<&'a str> {
 
 /// The tip of remote-tracking branch `short` (`origin/x`) from the
 /// `refs_with_base` remote listing (`refs/remotes/<short> TAB sha`).
+#[cfg(test)]
 fn listed_oid_remote<'a>(remote_out: &'a str, short: &str) -> Option<&'a str> {
     let full = format!("refs/remotes/{short}");
     remote_out.lines().find_map(|l| {
@@ -856,6 +857,7 @@ fn listed_oid_remote<'a>(remote_out: &'a str, short: &str) -> Option<&'a str> {
 
 /// The commit `rev` names, read from the listings when it is a branch there
 /// (local first, as git resolves a bare name) — `None` for anything else.
+#[cfg(test)]
 fn listed_oid<'a>(rev: &str, local_out: &'a str, remote_out: &'a str) -> Option<&'a str> {
     listed_oid_local(local_out, rev).or_else(|| listed_oid_remote(remote_out, rev))
 }
@@ -879,66 +881,6 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| Error::Internal(format!("diff worker: {e}")))
-}
-
-/// Summary rows for untracked files (what `Working` renders as fully-added
-/// `--no-index` diffs), counted from disk instead of spawning git per file:
-/// git's own binary test (a NUL in the first 8,000 bytes) and line count (a
-/// final line without `\n` still counts).
-fn untracked_summary(root: &Path, files: &[String]) -> Vec<otto_core::api::FileDiff> {
-    use std::io::Read;
-    files
-        .iter()
-        .map(|f| {
-            let full = root.join(f);
-            let (is_binary, lines) = match std::fs::symlink_metadata(&full) {
-                // A symlink's "content" is its target: one line.
-                Ok(m) if m.file_type().is_symlink() => (false, Some(1)),
-                Ok(m) if m.is_file() => match std::fs::File::open(&full) {
-                    Ok(mut fh) => {
-                        let mut buf = vec![0u8; 64 * 1024];
-                        let (mut n, mut last, mut first) = (0u32, b'\n', true);
-                        let mut binary = false;
-                        loop {
-                            let k = match fh.read(&mut buf) {
-                                Ok(0) | Err(_) => break,
-                                Ok(k) => k,
-                            };
-                            if first {
-                                binary = buf[..k.min(8000)].contains(&0);
-                                first = false;
-                                if binary {
-                                    break;
-                                }
-                            }
-                            n += buf[..k].iter().filter(|b| **b == b'\n').count() as u32;
-                            last = buf[k - 1];
-                        }
-                        if binary {
-                            (true, None)
-                        } else {
-                            (false, Some(n + u32::from(last != b'\n')))
-                        }
-                    }
-                    Err(_) => (false, Some(0)),
-                },
-                _ => (false, Some(0)),
-            };
-            otto_core::api::FileDiff {
-                fingerprint: String::new(),
-                language: crate::parse::lang_from_ext(f),
-                path: f.clone(),
-                old_path: None,
-                is_binary,
-                hunks: Vec::new(),
-                too_large: None,
-                hunks_omitted: Some(true),
-                added: lines,
-                deleted: lines.map(|_| 0),
-                status: Some(otto_core::api::FileChangeStatus::Added),
-            }
-        })
-        .collect()
 }
 
 /// Repos with a `commit-graph write` in flight (see [`LocalGit::seed_commit_graph`]).
@@ -1014,36 +956,7 @@ impl LocalGit {
     pub(crate) fn hooks_path_in_worktree(
         &self,
     ) -> impl std::future::Future<Output = bool> + Send + 'static {
-        let cmd = |args: &'static [&'static str]| {
-            let mut cmd = self.base_cmd();
-            // Read the REPO's value: the hardened `core.hooksPath=/dev/null`
-            // would otherwise answer for it. Neither `config --get` nor
-            // `rev-parse` runs a hook; fsmonitor stays off.
-            cmd.env("GIT_CONFIG_PARAMETERS", HOOKED_GIT_CONFIG)
-                .args(args)
-                .kill_on_drop(true);
-            cmd
-        };
-        async fn run(mut cmd: Command) -> Option<String> {
-            let out = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
-                .await
-                .ok()?
-                .ok()?;
-            out.status
-                .success()
-                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-                .filter(|s| !s.is_empty())
-        }
-        let (get, top) = (
-            cmd(&["config", "--get", "core.hooksPath"]),
-            cmd(&["rev-parse", "--show-toplevel"]),
-        );
-        async move {
-            let Some(hooks) = run(get).await else {
-                return false;
-            };
-            hooks_path_inside(&hooks, run(top).await.as_deref())
-        }
+        crate::plumbing::core_hooks_path_in_worktree(self.repo_path.clone())
     }
 
     /// Spawn `bin` instead of `git` (tests: a shim that sleeps/traps signals).
@@ -1808,31 +1721,7 @@ impl LocalGit {
     /// `origin/main`/`origin/master`. `None` on a repo with no branches at all.
     /// Mirrors the fallback chain the bundled skill scripts already use.
     pub async fn default_branch(&self) -> Option<String> {
-        let sym = self
-            .run_raw_class(
-                &["symbolic-ref", "refs/remotes/origin/HEAD"],
-                &[],
-                SpawnClass::LocalRead,
-            )
-            .await;
-        if let Ok((true, out, _, _)) = sym {
-            if let Some(b) = out.trim().strip_prefix("refs/remotes/origin/") {
-                if !b.is_empty() {
-                    return Some(b.to_string());
-                }
-            }
-        }
-        for cand in ["main", "master", "develop", "trunk"] {
-            if self.branch_exists(cand).await {
-                return Some(cand.to_string());
-            }
-        }
-        for cand in ["origin/main", "origin/master"] {
-            if self.verify_commit_ref(cand).await {
-                return Some(cand.trim_start_matches("origin/").to_string());
-            }
-        }
-        None
+        crate::plumbing::default_branch(self.repo_path.clone()).await
     }
 
     /// Resolve the base to diff/PR against: the wanted ref (as given, then
@@ -1853,58 +1742,45 @@ impl LocalGit {
     /// one when nothing else resolves, so a branch genuinely identical to its
     /// base still resolves exactly as before.
     pub async fn resolve_base(&self, want: Option<&str>) -> Result<ResolvedBase> {
-        let mut cands: Vec<(String, String)> = Vec::new(); // (diff_ref, branch)
-        if let Some(w) = want.map(str::trim).filter(|s| !s.is_empty()) {
-            let logical = w.trim_start_matches("origin/").to_string();
-            self.fetch_base_if_missing(w, &logical).await;
-            cands.push((w.to_string(), logical.clone()));
-            if !w.starts_with("origin/") {
-                cands.push((format!("origin/{w}"), logical));
-            }
-        }
-        if let Some(d) = self.default_branch().await {
-            cands.push((d.clone(), d.clone()));
-            cands.push((format!("origin/{d}"), d));
-        }
-        let head = self
-            .rev_parse("HEAD")
-            .await
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let mut tried: Vec<String> = Vec::new();
-        // First verified candidate that equals HEAD — the fallback used only
-        // when no other candidate resolves.
-        let mut head_equal: Option<ResolvedBase> = None;
-        for (diff_ref, branch) in cands {
-            if tried.contains(&diff_ref) {
-                continue;
-            }
-            if self.verify_commit_ref(&diff_ref).await {
-                let same_as_head = match (&head, self.rev_parse(&diff_ref).await.ok()) {
-                    (Some(h), Some(c)) => !c.trim().is_empty() && c.trim() == h.trim(),
-                    _ => false,
-                };
-                if !same_as_head {
-                    return Ok(ResolvedBase { diff_ref, branch });
+        use crate::plumbing::{resolve_base_local, BaseResolveOutcome};
+        let want_owned = want.map(str::to_string);
+        let outcome = resolve_base_local(self.repo_path.clone(), want_owned.clone(), true).await;
+        let final_outcome = match outcome {
+            BaseResolveOutcome::Resolved(rb) => Ok(rb),
+            BaseResolveOutcome::Failed(tried) => Err(tried),
+            BaseResolveOutcome::MissingWant { logical, fallback } => {
+                match self.fetch_origin_branch(&logical, None).await {
+                    Ok(()) => {
+                        tracing::info!(
+                            repo = %self.path().display(),
+                            "resolve_base: fetched missing base '{logical}' from origin"
+                        );
+                        match resolve_base_local(self.repo_path.clone(), want_owned, false).await {
+                            BaseResolveOutcome::Resolved(rb) => Ok(rb),
+                            BaseResolveOutcome::Failed(tried) => Err(tried),
+                            BaseResolveOutcome::MissingWant { fallback, .. } => fallback,
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            repo = %self.path().display(),
+                            "resolve_base: fetching base '{logical}' failed: {e}"
+                        );
+                        fallback
+                    }
                 }
-                head_equal.get_or_insert_with(|| ResolvedBase {
-                    diff_ref: diff_ref.clone(),
-                    branch,
-                });
             }
-            tried.push(diff_ref);
-        }
-        if let Some(rb) = head_equal {
-            return Ok(rb);
-        }
-        Err(Error::Invalid(format!(
-            "no base branch resolved (tried: {})",
-            if tried.is_empty() {
-                "nothing — repository has no branches".to_string()
-            } else {
-                tried.join(", ")
-            }
-        )))
+        };
+        final_outcome.map_err(|tried| {
+            Error::Invalid(format!(
+                "no base branch resolved (tried: {})",
+                if tried.is_empty() {
+                    "nothing — repository has no branches".to_string()
+                } else {
+                    tried.join(", ")
+                }
+            ))
+        })
     }
 
     /// Absolute path of the worktree that has `branch` checked out, if any —
@@ -2064,15 +1940,27 @@ impl LocalGit {
             .clone();
         let out = self.run_read(&["worktree", "list", "--porcelain"]).await?;
         let mut rows = crate::parse::parse_worktree_list(&out);
+        for w in &mut rows {
+            if !w.prunable {
+                if let Some((changes, untracked)) =
+                    crate::status_cache::fresh_counts_for_path(Path::new(&w.path))
+                {
+                    w.changes = changes;
+                    w.untracked = untracked;
+                    w.dirty = changes + untracked > 0;
+                    w.dirty_known = true;
+                }
+            }
+        }
         let bin = self.git_bin.clone();
         // Only probe trees that really belong to THIS repo: an agent can
         // rewrite a `worktrees/<id>/gitdir` pointer (or a tree's `.git` file)
         // to aim the probe's unconfined `git status` at a repo it built.
-        let common = self
-            .run_read(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        let root = self.repo_path.clone();
+        let common = off_runtime(usize::MAX, move || crate::plumbing::common_dir_fs(&root))
             .await
             .ok()
-            .map(|s| PathBuf::from(s.trim()));
+            .flatten();
         crate::worktree_probe::probe(&mut rows, admission, phase_budget, move |path| {
             let (common, bin) = (common.clone(), bin.clone());
             async move {
@@ -2214,165 +2102,8 @@ impl LocalGit {
     /// branch itself is never flagged (it always "contains" itself). `base_branch`
     /// in the response echoes the resolved base so the UI can exclude/label it.
     pub async fn refs_with_base(&self, base_override: Option<&str>) -> Result<RefsResp> {
-        // The three listings are independent reads — one round of spawns, not
-        // three in a row (this runs on every 30 s auto-fetch).
-        let (local_out, remote_out, tags_out, base) = tokio::join!(
-            // Local branches: name TAB upstream TAB HEAD-marker TAB sha TAB tracking
-            self.run_read(&[
-                "for-each-ref",
-                "--format=%(refname:lstrip=2)\t%(upstream:short)\t%(HEAD)\t%(objectname)\t%(upstream:track,nobracket)",
-                "refs/heads",
-            ]),
-            // Remote branches: full refname TAB sha.
-            self.run_read(&[
-                "for-each-ref",
-                "--format=%(refname)\t%(objectname)",
-                "refs/remotes",
-            ]),
-            // Tags: sorted newest-first, ALL of them (an old tag is precisely
-            // the one a user reaches for). `%(*objectname)` is the dereferenced
-            // commit and is non-empty only for ANNOTATED tags.
-            self.run_read(&[
-                "for-each-ref",
-                "--sort=-creatordate",
-                "--format=%(refname:short)\t%(objectname)\t%(*objectname)",
-                "refs/tags",
-            ]),
-            // Resolve the base up front so each branch row is a cheap set
-            // lookup. A missing base (empty repo) leaves the sets empty.
-            self.resolve_cleanup_base(base_override),
-        );
-        let (local_out, remote_out, tags_out) = (local_out?, remote_out?, tags_out?);
-        let integrations = integration_bases(base.as_deref(), &local_out, &remote_out);
-        let landed_sets = futures_util::future::join_all(
-            integrations
-                .iter()
-                .map(|(_, rev)| self.merged_sets_cached(Some(rev), &local_out, &remote_out)),
-        )
-        .await;
-        // The base is always first in `integrations` when there is one.
-        let empty = Default::default();
-        let (merged_local, merged_remote) = match base {
-            Some(_) => landed_sets.first().unwrap_or(&empty),
-            None => &empty,
-        };
-        let is_integration = |name: &str| {
-            integrations
-                .iter()
-                .any(|(label, _)| integration_name(label) == name)
-        };
-        // Labels of every integration branch holding `name` (none for an
-        // integration branch itself — main ⊂ develop is not a cleanup hint).
-        let landed_in = |name: &str, remote: bool| -> Vec<String> {
-            let own = if remote {
-                name.split_once('/').map_or(name, |(_, b)| b)
-            } else {
-                name
-            };
-            if is_integration(own) {
-                return Vec::new();
-            }
-            integrations
-                .iter()
-                .zip(&landed_sets)
-                .filter(|(_, (l, r))| if remote { r } else { l }.contains(name))
-                .map(|((label, _), _)| label.clone())
-                .collect()
-        };
-
-        let local = local_out
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|line| {
-                let mut cols = line.splitn(5, '\t');
-                let name = cols.next().unwrap_or("").to_string();
-                let upstream_raw = cols.next().unwrap_or("").trim().to_string();
-                let head = cols.next().unwrap_or("").trim();
-                let sha = cols.next().unwrap_or("").trim().to_string();
-                let (ahead, behind) =
-                    crate::parse::parse_upstream_tracking(cols.next().unwrap_or(""));
-                let merged =
-                    base.as_deref() != Some(name.as_str()) && merged_local.contains(name.as_str());
-                let merged_into = landed_in(&name, false);
-                RefBranch {
-                    name,
-                    is_current: head == "*",
-                    upstream: if upstream_raw.is_empty() {
-                        None
-                    } else {
-                        Some(upstream_raw)
-                    },
-                    remote: false,
-                    ahead,
-                    behind,
-                    merged_into_base: merged,
-                    merged_into,
-                    sha,
-                }
-            })
-            .collect();
-
-        // Remote branches: skip the symbolic `refs/remotes/<remote>/HEAD`.
-        // Filter on the FULL name — `:short` abbreviates `origin/HEAD` to just
-        // "origin", which slipped past a "/HEAD" suffix check and showed up as
-        // a stray "origin" branch.
-        let remote = remote_out
-            .lines()
-            .filter(|l| {
-                let full = l.split('\t').next().unwrap_or("").trim();
-                !l.trim().is_empty() && !full.ends_with("/HEAD")
-            })
-            .map(|line| {
-                let mut cols = line.splitn(2, '\t');
-                let full = cols.next().unwrap_or("").trim();
-                let name = full
-                    .strip_prefix("refs/remotes/")
-                    .unwrap_or(full)
-                    .to_string();
-                let sha = cols.next().unwrap_or("").trim().to_string();
-                // Don't flag the base's own remote twin (origin/<base>) as safe.
-                let is_base_remote = base
-                    .as_deref()
-                    .is_some_and(|b| name.strip_prefix("origin/") == Some(b));
-                let merged = !is_base_remote && merged_remote.contains(name.as_str());
-                let merged_into = landed_in(&name, true);
-                RefBranch {
-                    name,
-                    is_current: false,
-                    upstream: None,
-                    remote: true,
-                    ahead: 0,
-                    behind: 0,
-                    merged_into_base: merged,
-                    merged_into,
-                    sha,
-                }
-            })
-            .collect();
-
-        // Fall back to `%(objectname)` for lightweight tags — either way `sha`
-        // names a commit, never a tag object.
-        let tags = tags_out
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|line| {
-                let mut cols = line.splitn(3, '\t');
-                let name = cols.next().unwrap_or("").trim().to_string();
-                let obj = cols.next().unwrap_or("").trim();
-                let deref = cols.next().unwrap_or("").trim();
-                RefTag {
-                    name,
-                    sha: if deref.is_empty() { obj } else { deref }.to_string(),
-                }
-            })
-            .collect();
-
-        Ok(RefsResp {
-            local,
-            remote,
-            tags,
-            base_branch: base,
-        })
+        crate::plumbing::refs_summary(self.repo_path.clone(), base_override.map(str::to_string))
+            .await
     }
 
     /// Resolve the base branch for cleanup indicators: the override (verified to
@@ -2395,6 +2126,7 @@ impl LocalGit {
     /// (every integration branch) is already hashed with the listings, so the
     /// memo check costs no spawn; only an override naming a tag or a sha is
     /// resolved first.
+    #[cfg(test)]
     async fn merged_sets_cached(
         &self,
         base: Option<&str>,
@@ -2458,6 +2190,7 @@ impl LocalGit {
     /// `base` — ONE bulk `git for-each-ref --merged` over both namespaces.
     /// Empty when `base` is `None` or the git call fails (best-effort: cleanup
     /// hints must never break `refs`).
+    #[cfg(test)]
     async fn merged_sets(
         &self,
         base: Option<&str>,
@@ -2527,8 +2260,12 @@ impl LocalGit {
         let out = self.diff_patch_bytes(target, &paths, &ri, w).await?;
         let captured_bytes = out.len();
         let caps = opts.caps;
+        let need_fingerprints = matches!(
+            target,
+            DiffTarget::Worktree | DiffTarget::Staged | DiffTarget::Working
+        );
         let mut resp = off_runtime(out.len(), move || {
-            crate::parse::parse_diff_bytes_capped(&out, caps.as_ref())
+            crate::parse::parse_diff_bytes_capped(&out, caps.as_ref(), need_fingerprints)
         })
         .await?;
         if matches!(target, DiffTarget::Working) {
@@ -2541,145 +2278,46 @@ impl LocalGit {
         Ok(resp)
     }
 
-    /// Parse each untracked patch as it arrives, then release its raw bytes.
-    /// Keep bounded read-ahead, but stop launching patches once the response
-    /// budget is spent. Remaining paths still receive explicit summary rows.
+    /// Build `FileDiff`s for untracked files directly in-process inside
+    /// `off_runtime` (zero per-file `git diff --no-index` spawns, zero patch
+    /// formatting + re-parsing). Enforces per-file and aggregate caps and
+    /// produces summary rows for any omitted tail.
     async fn append_untracked(
         &self,
         paths: &[&str],
         resp: &mut DiffResp,
         caps: Option<crate::parse::DiffCaps>,
-        mut captured_bytes: usize,
+        captured_bytes: usize,
     ) -> Result<()> {
-        use futures_util::StreamExt;
         let files = self.untracked(paths).await?;
-        let mut remaining = caps;
-        let charge = |remaining: &mut Option<crate::parse::DiffCaps>, parsed: &DiffResp| {
-            if let Some(caps) = remaining {
-                for line in parsed
-                    .files
-                    .iter()
-                    .flat_map(|f| &f.hunks)
-                    .flat_map(|h| &h.lines)
-                {
-                    caps.total_lines = caps.total_lines.saturating_sub(1);
-                    caps.total_bytes = caps.total_bytes.saturating_sub(line.content.len() + 1);
-                }
-            }
-        };
-        charge(&mut remaining, resp);
-        // A patch adds a prefix byte per rendered line plus file headers.
-        // The parser still applies exact rendered line/byte budgets. A child
-        // exceeding this safety ceiling becomes an explicit too-large row.
-        // Discarded per-file bodies still cost I/O and memory. Bound collection
-        // separately from retained rendering, with room for one cut file plus
-        // a following small file. Read-ahead adds at most eight bounded children.
-        let raw_budget = caps.map(|c| {
-            c.total_bytes
-                .saturating_mul(2)
-                .saturating_add(64 * 1024)
-                .min(GIT_STDOUT_CAP)
-        });
-        let file_capture_limit = caps.map(|c| {
-            c.file_bytes
-                .saturating_mul(2)
-                .saturating_add(64 * 1024)
-                .min(GIT_STDOUT_CAP)
-        });
-        let child_limit = file_capture_limit
-            .zip(raw_budget)
-            .map(|(file, total)| file.min(total));
-        let aggregate_cut = child_limit
-            .zip(file_capture_limit)
-            .is_some_and(|(child, file)| child < file);
-        let mut consumed = 0;
-        {
-            let mut patches = futures_util::stream::iter(files.clone())
-                .map(|f: String| async move {
-                    let cmd = GitCmd::diff("diff")
-                        .args(["-U3", "--no-index"])
-                        .paths(["/dev/null", f.as_str()]);
-                    let cmd = match child_limit {
-                        Some(limit) => cmd.truncate_stdout(limit),
-                        None => cmd,
-                    };
-                    let mut process = self.base_cmd();
-                    process.args(cmd.argv());
-                    let (output, cut) = self
-                        .spawn_limited(
-                            process,
-                            SpawnClass::LocalRead,
-                            "diff",
-                            None,
-                            StdoutLimit::of(&cmd),
-                        )
-                        .await?;
-                    // --no-index returns 1 for a normal difference. A killed
-                    // capped read is also expected, but all other failures matter.
-                    if !cut && !matches!(output.status.code(), Some(0 | 1)) {
-                        return Err(upstream_err(
-                            &String::from_utf8_lossy(&output.stderr),
-                            &String::from_utf8_lossy(&output.stdout),
-                            output.status.code(),
-                        ));
-                    }
-                    Ok((output.stdout, cut))
-                })
-                .buffered(8);
-            while resp.truncated != Some(true) {
-                if raw_budget.is_some_and(|budget| captured_bytes >= budget) {
-                    resp.truncated = Some(true);
-                    break;
-                }
-                let Some(result) = patches.next().await else {
-                    break;
-                };
-                let (bytes, cut) = result?;
-                captured_bytes = captured_bytes.saturating_add(bytes.len());
-                if caps.is_none() && captured_bytes > GIT_STDOUT_CAP {
-                    return Err(Error::Upstream(format!(
-                        "working diff exceeds the {GIT_STDOUT_CAP}-byte aggregate patch limit; request individual files"
-                    )));
-                }
-                if cut {
-                    let root = self.repo_path.clone();
-                    let file = vec![files[consumed].clone()];
-                    let mut summary =
-                        off_runtime(usize::MAX, move || untracked_summary(&root, &file)).await?;
-                    if aggregate_cut {
-                        resp.truncated = Some(true);
-                    } else {
-                        for row in &mut summary {
-                            row.too_large = Some(true);
-                        }
-                    }
-                    resp.files.extend(summary);
-                } else {
-                    let mut parsed = off_runtime(bytes.len(), move || {
-                        crate::parse::parse_diff_bytes_capped(&bytes, remaining.as_ref())
-                    })
-                    .await?;
-                    charge(&mut remaining, &parsed);
-                    if parsed.truncated == Some(true) {
-                        resp.truncated = Some(true);
-                    }
-                    resp.files.append(&mut parsed.files);
-                }
-                consumed += 1;
-                if raw_budget.is_some_and(|budget| captured_bytes > budget) {
-                    resp.truncated = Some(true);
-                }
-            }
-            // Dropping this bounded stream cancels outstanding LocalRead jobs;
-            // kill_on_drop terminates their direct child. Explicit capture
-            // overflow and timeout paths also terminate the process group.
+        if files.is_empty() {
+            return Ok(());
         }
-        if consumed < files.len() {
-            let root = self.repo_path.clone();
-            let omitted = files[consumed..].to_vec();
-            let summary =
-                off_runtime(usize::MAX, move || untracked_summary(&root, &omitted)).await?;
-            resp.files.extend(summary);
+        let (used_lines, used_bytes) = resp
+            .files
+            .iter()
+            .flat_map(|f| &f.hunks)
+            .flat_map(|h| &h.lines)
+            .fold((0usize, 0usize), |(n, b), line| {
+                (n + 1, b + line.content.len() + 1)
+            });
+        let already_truncated = resp.truncated == Some(true);
+        let root = self.repo_path.clone();
+        let (added_files, truncated) = off_runtime(usize::MAX, move || {
+            crate::untracked::build_untracked_file_diffs(
+                &root,
+                &files,
+                caps,
+                used_lines,
+                used_bytes,
+                captured_bytes,
+                already_truncated,
+                GIT_STDOUT_CAP,
+            )
+        })
+        .await??;
+        resp.files.extend(added_files);
+        if truncated {
             resp.truncated = Some(true);
         }
         crate::parse::fill_totals(resp);
@@ -2816,8 +2454,10 @@ impl LocalGit {
         }
         if !untracked.is_empty() {
             let root = self.repo_path.clone();
-            let extra =
-                off_runtime(usize::MAX, move || untracked_summary(&root, &untracked)).await?;
+            let extra = off_runtime(usize::MAX, move || {
+                crate::untracked::untracked_summary(&root, &untracked)
+            })
+            .await?;
             resp.files.extend(extra);
             crate::parse::fill_totals(&mut resp);
         }
@@ -2885,16 +2525,6 @@ impl LocalGit {
         }
     }
 
-    /// One untracked file as a new-file patch, stdout capped just past the
-    /// per-file review cap (`--no-index` exits 1 for a normal difference).
-    async fn untracked_patch(&self, f: String) -> Result<(bool, Vec<u8>, String, Option<i32>)> {
-        let cmd = GitCmd::diff("diff")
-            .args(["-U3", "--no-index"])
-            .paths(["/dev/null", f.as_str()])
-            .truncate_stdout(REVIEW_UNTRACKED_FILE_CAP + 1);
-        self.exec(&cmd, None).await
-    }
-
     /// [`Self::diff_text_against`] plus every untracked (not ignored) file as
     /// a new-file patch — what a LOCAL review must see: a brand-new module the
     /// user hasn't `git add`ed yet is part of the change under review, but a
@@ -2912,80 +2542,27 @@ impl LocalGit {
         const UNTRACKED_MAX_FILES: usize = 2_000;
         // Per-file omission blocks past this collapse into one summary line.
         const MAX_OMITTED_BLOCKS: usize = 200;
-        let mut out = self.diff_text_against(base).await?;
-        let files = self.untracked(&[]).await?;
-        let (take, over_count) = files.split_at(files.len().min(UNTRACKED_MAX_FILES));
-        let mut omitted: Vec<(&str, &'static str)> = Vec::new();
-
-        // A few `--no-index` spawns in flight at a time (order preserved),
-        // each killed past its per-file cap. Owned paths + plain future vecs:
-        // a stream closure borrowing `&String` made the whole future
-        // non-`Send` (higher-ranked lifetime) for every axum handler above.
-        let mut consumed = 0usize;
-        'chunks: for chunk in take.chunks(4) {
-            let mut futs = Vec::with_capacity(chunk.len());
-            for f in chunk {
-                futs.push(self.untracked_patch(f.clone()));
-            }
-            let results = futures_util::future::join_all(futs).await;
-            for (f, r) in chunk.iter().zip(results) {
-                consumed += 1;
-                let remaining = UNTRACKED_BUDGET.saturating_sub(out.len());
-                if remaining == 0 {
-                    omitted.push((f.as_str(), "review size cap reached"));
-                    break 'chunks;
-                }
-                // --no-index exits 1 for a normal difference.
-                let (_, stdout, _, _) = r?;
-                let mut patch = String::from_utf8_lossy(&stdout).into_owned();
-                let cap = remaining.min(UNTRACKED_FILE_CAP);
-                let clipped = patch.len() > cap;
-                if clipped {
-                    let mut end = cap;
-                    while !patch.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    let end = patch[..end].rfind('\n').map_or(0, |i| i + 1);
-                    patch.truncate(end);
-                }
-                if !patch.is_empty() {
-                    if !out.is_empty() && !out.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    out.push_str(&patch);
-                }
-                if clipped {
-                    if !out.is_empty() && !out.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    out.push_str(&format!(
-                        "{UNTRACKED_OMITTED_MARKER}untracked file clipped at the review size cap — \
-                         read {f} on disk)\n"
-                    ));
-                }
-            }
+        let (out, files) = tokio::join!(self.diff_text_against(base), self.untracked(&[]));
+        let mut out = out?;
+        let files = files?;
+        if files.is_empty() {
+            return Ok(out);
         }
-        for f in &take[consumed..] {
-            omitted.push((f.as_str(), "review size cap reached"));
-        }
-        for f in over_count {
-            omitted.push((f.as_str(), "too many untracked files"));
-        }
-        if !omitted.is_empty() && !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        for (path, why) in omitted.iter().take(MAX_OMITTED_BLOCKS) {
-            out.push_str(&format!(
-                "--- a/{path}\n+++ b/{path}\n{UNTRACKED_OMITTED_MARKER}{why} — read the file on disk)\n"
-            ));
-        }
-        if omitted.len() > MAX_OMITTED_BLOCKS {
-            out.push_str(&format!(
-                "{UNTRACKED_OMITTED_MARKER}{} more untracked files not shown — review size cap reached)\n",
-                omitted.len() - MAX_OMITTED_BLOCKS
-            ));
-        }
-        Ok(out)
+        let root = self.repo_path.clone();
+        off_runtime(usize::MAX, move || {
+            crate::untracked::append_review_untracked_diff(
+                &root,
+                &files,
+                &mut out,
+                UNTRACKED_BUDGET,
+                UNTRACKED_FILE_CAP,
+                UNTRACKED_MAX_FILES,
+                MAX_OMITTED_BLOCKS,
+                UNTRACKED_OMITTED_MARKER,
+            )?;
+            Ok::<_, Error>(out)
+        })
+        .await?
     }
 
     /// Raw unified diff of all unstaged tracked changes (`git diff`). Used as a
@@ -3162,20 +2739,53 @@ impl LocalGit {
             .await
     }
 
+    /// Staged renames (`(dest, orig)` pairs) from a scoped
+    /// `git diff --cached --name-status -M --diff-filter=R -z` — avoids a full
+    /// `git status` walk just to pair rename origins during unstage/discard/hunk ops.
+    pub(crate) async fn staged_renames(&self) -> Result<Vec<(String, String)>> {
+        let cmd = GitCmd::read(&[
+            "diff",
+            "--cached",
+            "--name-status",
+            "-M",
+            "-l1000",
+            "-z",
+            "--diff-filter=R",
+        ]);
+        let (ok, out, _, _) = self.exec(&cmd, None).await?;
+        if !ok {
+            return Ok(Vec::new());
+        }
+        let mut pairs = Vec::new();
+        let mut it = out.split(|&b| b == 0);
+        while let Some(status) = it.next() {
+            if status.is_empty() {
+                continue;
+            }
+            if status.first() == Some(&b'R') {
+                let (Some(orig), Some(dest)) = (it.next(), it.next()) else {
+                    break;
+                };
+                if let (Ok(o), Ok(d)) = (std::str::from_utf8(orig), std::str::from_utf8(dest)) {
+                    pairs.push((d.to_string(), o.to_string()));
+                }
+            } else {
+                let _ = it.next();
+            }
+        }
+        Ok(pairs)
+    }
+
     pub async fn unstage(&self, paths: &[String]) -> Result<()> {
         if paths.is_empty() {
             return Err(Error::Invalid("no paths to unstage".into()));
         }
         Self::guard_paths(paths)?;
         let mut expanded = paths.to_vec();
-        // A set, and the cheap kind test first: `paths.contains` per change
-        // was O(paths × changes) — 400M compares for "Unstage all" at 20k.
         let want: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
-        for change in self.tracked_status().await?.changes {
-            if change.kind == "renamed" && want.contains(change.path.as_str()) {
-                if let Some(original) = change.orig_path {
-                    expanded.push(original);
-                }
+        for (dest, orig) in self.staged_renames().await? {
+            if want.contains(dest.as_str()) {
+                expanded.push(orig);
             }
         }
         expanded.sort();
@@ -3223,9 +2833,31 @@ impl LocalGit {
         }
         Self::guard_paths(paths)?;
         let want: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
-        // Classify each requested path by its current change kind — from the
-        // UNCAPPED status: a response's untracked rows stop at 5,000.
-        let status = self.status_full().await?;
+        // Scope status to `-- <paths>` for normal per-file/small-batch discards
+        // (avoids an uncapped whole-tree `status_full()` walk for 1 file). Pair
+        // staged renames separately since `-- <dest>` alone cannot see `<orig>`.
+        let (status, renames) = if paths.len() <= 200 {
+            let status_cmd = GitCmd::read(&[
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--untracked-files=all",
+                STATUS_IGNORE_SUBMODULES,
+            ])
+            .paths(paths);
+            let (out, renames) = tokio::join!(self.exec_text(&status_cmd), async {
+                if keep_staged {
+                    Ok(Vec::new())
+                } else {
+                    self.staged_renames().await
+                }
+            });
+            let st = crate::parse::parse_status_capped(&out?, usize::MAX);
+            let rmap: std::collections::HashMap<String, String> = renames?.into_iter().collect();
+            (st, rmap)
+        } else {
+            (self.status_full().await?, std::collections::HashMap::new())
+        };
         let mut restore: Vec<String> = Vec::new(); // tracked → revert to HEAD
         let mut remove: Vec<String> = Vec::new(); // new → delete
         let mut worktree: Vec<String> = Vec::new(); // keep_staged → revert to index
@@ -3242,6 +2874,11 @@ impl LocalGit {
                     _ if c.unstaged => worktree.push(c.path.clone()),
                     _ => {}
                 }
+                continue;
+            }
+            if let Some(orig) = renames.get(&c.path) {
+                restore.push(c.path.clone());
+                restore.push(orig.clone());
                 continue;
             }
             match c.kind.as_str() {
@@ -3579,6 +3216,40 @@ impl LocalGit {
         }
         Self::guard_ref(name)?;
         self.run(&["update-ref", "-d", name]).await.map(|_| ())
+    }
+
+    /// Delete many `refs/otto/pr-review/*` refs in ONE `git update-ref --stdin`
+    /// transaction. Validates every ref name before invoking git.
+    pub async fn delete_pr_review_refs(&self, names: &[String]) -> Result<usize> {
+        if names.is_empty() {
+            return Ok(0);
+        }
+        let mut stdin = String::new();
+        let mut count = 0usize;
+        for name in names {
+            if !name.starts_with("refs/otto/pr-review/")
+                || name.contains("..")
+                || name.chars().any(|c| c.is_whitespace() || c.is_control())
+                || Self::guard_ref(name).is_err()
+            {
+                continue;
+            }
+            stdin.push_str("delete ");
+            stdin.push_str(name);
+            stdin.push('\n');
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let (ok, out, err, code) = self
+            .run_raw_stdin(&["update-ref", "--stdin"], stdin.as_bytes())
+            .await?;
+        if ok {
+            Ok(count)
+        } else {
+            Err(upstream_err(&err, &out, code))
+        }
     }
 
     pub async fn fetch_pr_head(
@@ -4185,11 +3856,10 @@ impl LocalGit {
 
     /// True when a merge is in progress (`MERGE_HEAD` exists).
     pub(crate) async fn is_merging(&self) -> bool {
-        let (ok, _, _, _) = self
-            .run_raw(&["rev-parse", "-q", "--verify", "MERGE_HEAD"], &[])
-            .await
-            .unwrap_or((false, String::new(), String::new(), None));
-        ok
+        match self.git_dir().await {
+            Some(gd) => tokio::fs::metadata(gd.join("MERGE_HEAD")).await.is_ok(),
+            None => false,
+        }
     }
 
     /// Conflicted paths from a fresh status (porcelain v2 `u` entries).

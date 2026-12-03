@@ -208,18 +208,13 @@ impl BlobStore {
 
     /// The GC fence of this store's root (see the module docs).
     async fn fence(&self) -> Result<Arc<RwLock<()>>> {
-        tokio::fs::create_dir_all(&self.root)
-            .await
-            .map_err(|e| Error::Internal(format!("create blob dir: {e}")))?;
-        let root = tokio::fs::canonicalize(&self.root)
-            .await
-            .map_err(|e| Error::Internal(format!("blob root identity: {e}")))?;
+        let root = canonical_blob_root(&self.root).await?;
         type Fences = HashMap<PathBuf, Weak<RwLock<()>>>;
         static FENCES: OnceLock<Mutex<Fences>> = OnceLock::new();
         let mut fences = FENCES
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
-            .unwrap();
+            .unwrap_or_else(|e| e.into_inner());
         fences.retain(|_, f| f.strong_count() > 0);
         if let Some(f) = fences.get(&root).and_then(Weak::upgrade) {
             return Ok(f);
@@ -254,6 +249,33 @@ impl BlobStore {
             Err(e) => Err(Error::Internal(format!("remove blob: {e}"))),
         }
     }
+}
+
+/// Memoized `create_dir_all` + `canonicalize` for blob roots so every save/GC
+/// doesn't pay two blocking filesystem roundtrips once a root is known.
+async fn canonical_blob_root(raw: &Path) -> Result<PathBuf> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(canon) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(raw)
+        .cloned()
+    {
+        return Ok(canon);
+    }
+    tokio::fs::create_dir_all(raw)
+        .await
+        .map_err(|e| Error::Internal(format!("create blob dir: {e}")))?;
+    let canon = tokio::fs::canonicalize(raw)
+        .await
+        .map_err(|e| Error::Internal(format!("blob root identity: {e}")))?;
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 1024 {
+        map.clear();
+    }
+    map.insert(raw.to_path_buf(), canon.clone());
+    Ok(canon)
 }
 
 /// Write `bytes` to `path` and fsync them before returning.

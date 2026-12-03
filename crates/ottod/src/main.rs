@@ -69,16 +69,12 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    if let Ok(exe) = std::env::current_exe() {
-        otto_server::register_api_script_host(exe);
-    }
-    augment_path();
-
     // Subcommand dispatch. `ottod mcp-tools` runs the first-party read-only MCP
     // tool server (Task B2b) over stdio instead of starting the daemon. It is
     // spawned as a child of an agent's CLI via the workspace `.mcp.json`, talks
     // JSON-RPC on stdin/stdout, and calls back into the running daemon. No
-    // tracing-to-stderr setup here — stdout/stdin are the MCP transport.
+    // tracing-to-stderr setup or PATH augmentation here — stdout/stdin are the
+    // MCP transport and neither MCP subcommand spawns external CLIs.
     // Only `mcp-tools` is intercepted; any other argv falls through to the
     // daemon (back-compat: the daemon historically ignores extra argv, and a
     // leading flag like `--version` should keep the daemon's behaviour).
@@ -133,6 +129,11 @@ fn main() -> ExitCode {
             }
         };
     }
+
+    if let Ok(exe) = std::env::current_exe() {
+        otto_server::register_api_script_host(exe);
+    }
+    augment_path();
 
     let cfg = Config::load();
     // Hold ownership through runtime shutdown too: a blocking task can outlive
@@ -1014,11 +1015,12 @@ fn sweep_stray_deploy_jobs() {
 /// launchd starts agents with a bare PATH (`/usr/bin:/bin:...`), which hides
 /// user-installed CLIs (claude in ~/.local/bin, codex in ~/.bun/bin, homebrew
 /// git, language servers in ~/go/bin or a custom npm prefix, ...). Prepend the
-/// usual tool directories — plus the *discovered* npm-global and GOPATH bins —
-/// so detection and PTY spawns see the same commands the user's shell does.
+/// usual tool directories — plus npm-global and Go bins discovered purely from
+/// env vars and config files (zero subprocess spawns on boot) — so detection
+/// and PTY spawns see the same commands the user's shell does.
 fn augment_path() {
     let home = std::env::var("HOME").unwrap_or_default();
-    prepend_path(&[
+    let mut dirs = vec![
         format!("{home}/.local/bin"),
         format!("{home}/.bun/bin"),
         format!("{home}/.claude/local"),
@@ -1028,38 +1030,166 @@ fn augment_path() {
         format!("{home}/.opencode/bin"),
         // Go binaries (gopls, etc.) install here by default.
         format!("{home}/go/bin"),
+        // Common user-local npm global prefix.
+        format!("{home}/.npm-global/bin"),
         // Otto's own bin dir, where the usage feature installs `clickhouse`.
         format!("{home}/Library/Application Support/Otto/bin"),
         "/opt/homebrew/bin".to_string(),
         "/usr/local/bin".to_string(),
-    ]);
-    // Discover the npm global-prefix bin and GOPATH bin (best-effort; npm/go are
-    // now resolvable via the prepends above). This catches servers installed to a
-    // custom prefix (e.g. `npm config set prefix ~/.hermes/node`) that the user
-    // never added to their own PATH.
-    if let Some(out) = probe_cmd("npm", &["prefix", "-g"]) {
-        let dir = format!("{}/bin", out.trim());
-        prepend_path(std::slice::from_ref(&dir));
+    ];
+    dirs.extend(discover_npm_global_bins(&home));
+    dirs.extend(discover_go_bins(&home));
+    prepend_path(&dirs);
+}
+
+/// Expand a leading `~` or `~/` using `home`.
+fn expand_tilde(raw: &str, home: &str) -> String {
+    if home.is_empty() {
+        return raw.to_string();
     }
-    if let Some(out) = probe_cmd("go", &["env", "GOPATH"]) {
-        let gopath = out.trim();
-        if !gopath.is_empty() {
-            let dir = format!("{gopath}/bin");
-            prepend_path(std::slice::from_ref(&dir));
+    if raw == "~" {
+        return home.to_string();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return format!("{home}/{rest}");
+    }
+    raw.to_string()
+}
+
+/// Parse `prefix=...` from an `.npmrc` file body (ignoring `#`/`;` comments
+/// and stripping optional surrounding quotes).
+fn parse_npmrc_prefix(contents: &str, home: &str) -> Option<String> {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "prefix" {
+            let unquoted = val.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+            if !unquoted.is_empty() {
+                return Some(expand_tilde(unquoted, home));
+            }
         }
     }
+    None
+}
+
+/// Discover npm global `bin` directories via env/config/nvm without spawning Node.
+fn discover_npm_global_bins(home: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["NPM_CONFIG_PREFIX", "npm_config_prefix"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                out.push(format!("{}/bin", expand_tilde(trimmed, home)));
+            }
+        }
+    }
+    if !home.is_empty() {
+        let npmrc = std::path::Path::new(home).join(".npmrc");
+        if let Ok(contents) = std::fs::read_to_string(&npmrc) {
+            if let Some(prefix) = parse_npmrc_prefix(&contents, home) {
+                out.push(format!("{prefix}/bin"));
+            }
+        }
+        if let Some(nvm_bin) = discover_nvm_bin(home) {
+            out.push(nvm_bin);
+        }
+    }
+    out
+}
+
+/// Best-effort `~/.nvm/versions/node/<ver>/bin` lookup (preferring
+/// `~/.nvm/alias/default`, else highest installed `v<major>.<minor>.<patch>`).
+// Sync by design: called from `augment_path` before the tokio runtime starts.
+#[allow(clippy::disallowed_methods)]
+fn discover_nvm_bin(home: &str) -> Option<String> {
+    let node_root = std::path::Path::new(home).join(".nvm/versions/node");
+    let entries = std::fs::read_dir(&node_root).ok()?;
+    let mut versions: Vec<((u32, u32, u32), String)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let ver = parse_node_semver(&name)?;
+            Some((ver, name))
+        })
+        .collect();
+    if versions.is_empty() {
+        return None;
+    }
+    versions.sort_by_key(|a| std::cmp::Reverse(a.0));
+    if let Ok(alias) =
+        std::fs::read_to_string(std::path::Path::new(home).join(".nvm/alias/default"))
+    {
+        let alias = alias.trim().trim_start_matches('v');
+        if alias.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            let prefix = format!("v{alias}");
+            if let Some((_, name)) = versions
+                .iter()
+                .find(|(_, n)| n == &prefix || n.starts_with(&format!("{prefix}.")))
+            {
+                return Some(
+                    node_root
+                        .join(name)
+                        .join("bin")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
+    let (_, best) = &versions[0];
+    Some(
+        node_root
+            .join(best)
+            .join("bin")
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+fn parse_node_semver(name: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = name.strip_prefix('v')?.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// Discover Go `bin` directories from `GOBIN` / `GOPATH` without spawning `go`.
+fn discover_go_bins(home: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(gobin) = std::env::var("GOBIN") {
+        let trimmed = gobin.trim();
+        if !trimmed.is_empty() {
+            out.push(expand_tilde(trimmed, home));
+        }
+    }
+    if let Some(gopath) = std::env::var_os("GOPATH") {
+        for entry in std::env::split_paths(&gopath) {
+            if let Some(s) = entry.to_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(format!("{}/bin", expand_tilde(s, home)));
+            }
+        }
+    }
+    out
 }
 
 /// Prepend `dirs` (those that exist and aren't already present) to `$PATH`.
 fn prepend_path(dirs: &[String]) {
     let current = std::env::var("PATH").unwrap_or_default();
-    let mut parts: Vec<String> = dirs
-        .iter()
-        .filter(|p| {
-            !current.split(':').any(|c| c == p.as_str()) && std::path::Path::new(p).is_dir()
-        })
-        .cloned()
-        .collect();
+    let mut parts: Vec<String> = Vec::new();
+    for p in dirs {
+        if !current.split(':').any(|c| c == p.as_str())
+            && !parts.iter().any(|c| c == p)
+            && std::path::Path::new(p).is_dir()
+        {
+            parts.push(p.clone());
+        }
+    }
     if parts.is_empty() {
         return;
     }
@@ -1068,9 +1198,9 @@ fn prepend_path(dirs: &[String]) {
 }
 
 /// Run `cmd args`, returning trimmed stdout on success (best-effort; `None` if
-/// the command is missing or fails). Used to discover tool install prefixes.
-// Sync by design: called from `augment_path` before the runtime starts and
-// from `sweep_stray_deploy_jobs`, which runs on the blocking pool.
+/// the command is missing or fails).
+// Sync by design: called from `sweep_stray_deploy_jobs`, which runs on the
+// blocking pool after the listener starts.
 #[allow(clippy::disallowed_methods)]
 fn probe_cmd(cmd: &str, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new(cmd).args(args).output().ok()?;
@@ -1362,6 +1492,46 @@ mod shutdown_budget_tests {
         assert_eq!(std::fs::read(&key_path).unwrap(), b"PRIVATE-KEY-TEST");
         let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_npmrc_prefix_handles_comments_quotes_and_tilde() {
+        let rc = "\n# comment\n; semicolon\nregistry=https://registry.npmjs.org/\nprefix = \"~/.npm-custom\"\n";
+        assert_eq!(
+            parse_npmrc_prefix(rc, "/Users/alice").as_deref(),
+            Some("/Users/alice/.npm-custom")
+        );
+        assert_eq!(
+            parse_npmrc_prefix("prefix='/opt/node-global'\n", "/Users/alice").as_deref(),
+            Some("/opt/node-global")
+        );
+        assert_eq!(
+            parse_npmrc_prefix("# prefix=~/ignored\n", "/Users/alice"),
+            None
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn discover_nvm_bin_prefers_default_alias_or_highest_semver() {
+        let dir = std::env::temp_dir().join(format!("otto-nvm-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let versions = dir.join(".nvm/versions/node");
+        std::fs::create_dir_all(versions.join("v20.11.0/bin")).unwrap();
+        std::fs::create_dir_all(versions.join("v22.14.0/bin")).unwrap();
+        std::fs::create_dir_all(versions.join("v22.2.0/bin")).unwrap();
+        let home = dir.to_string_lossy().into_owned();
+        assert_eq!(
+            discover_nvm_bin(&home),
+            Some(versions.join("v22.14.0/bin").to_string_lossy().into_owned())
+        );
+        std::fs::create_dir_all(dir.join(".nvm/alias")).unwrap();
+        std::fs::write(dir.join(".nvm/alias/default"), "20\n").unwrap();
+        assert_eq!(
+            discover_nvm_bin(&home),
+            Some(versions.join("v20.11.0/bin").to_string_lossy().into_owned())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

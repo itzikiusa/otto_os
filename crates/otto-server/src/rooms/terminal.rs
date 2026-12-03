@@ -21,7 +21,7 @@ use otto_rooms::{
     },
     SharedRoom, RATE_LIMITED,
 };
-use otto_sessions::ws::{CreditGate, CreditStep};
+use otto_sessions::ws::{coalesce_burst, CreditGate, CreditStep};
 use std::sync::Arc;
 
 pub async fn upgrade(
@@ -237,12 +237,13 @@ async fn serve(
             // (checked below) and the 1 s tick re-checks membership anyway.
             chunk=output.recv(), if flow.paused_until.is_none() && recovery.pending.is_none()=>{
                 match chunk {
-                    Ok(chunk)=>{
-                        if let Some(ring) = guest_ring.as_mut() {
-                            ring.push(&chunk);
-                        }
-                        let step=match credit.as_mut(){Some(c)=>c.push(chunk.to_vec(),tokio::time::Instant::now()),None=>CreditStep::Send(chunk)};
-                        if apply_credit(step,&mut socket,&handle,is_guest,&mut output,&mut credit).await.is_err(){break;}
+                    Ok(first)=>match coalesce_burst(first,&mut output){
+                        Ok(chunk)=>{
+                            if let Some(ring)=guest_ring.as_mut(){ring.push_bytes(chunk.clone());}
+                            let step=match credit.as_mut(){Some(c)=>c.push(chunk,tokio::time::Instant::now()),None=>CreditStep::Send(chunk)};
+                            if apply_credit(step,&mut socket,&handle,is_guest,&mut output,&mut credit).await.is_err(){break;}
+                        },
+                        Err(_)=>{if snapshot(&mut socket,&handle,10_000,is_guest,&mut output,&mut credit).await.is_err(){break;}},
                     },
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>{if snapshot(&mut socket,&handle,10_000,is_guest,&mut output,&mut credit).await.is_err(){break;}},
                     Err(_)=>break,

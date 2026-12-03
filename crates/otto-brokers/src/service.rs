@@ -678,14 +678,17 @@ impl BrokersService {
     pub async fn topic_detail(&self, id: &Id, topic: &str) -> Result<TopicDetail> {
         let (client, _) = self.client_for(id).await?;
         let t = topic.to_string();
-        let (partitions, message_count) = {
+        let parts_fut = {
             let client = client.clone();
             let t = t.clone();
-            tokio::task::spawn_blocking(move || client.topic_partitions(&t))
-                .await
-                .map_err(join)??
+            async move {
+                tokio::task::spawn_blocking(move || client.topic_partitions(&t))
+                    .await
+                    .map_err(join)?
+            }
         };
-        let configs = client.topic_configs(&t).await?;
+        let ((partitions, message_count), configs) =
+            tokio::try_join!(parts_fut, client.topic_configs(&t))?;
         Ok(TopicDetail {
             name: t.clone(),
             internal: is_internal(&t),
@@ -876,13 +879,14 @@ impl BrokersService {
             .await
             .map_err(join)?;
         let mut groups = self.note_group_result(id, res)?;
-        let (meta, lags) = (client.clone(), client);
+        let (meta, commits, wms) = (client.clone(), client.clone(), client);
         self.group_lags
-            .fill(
+            .fill_batched(
                 id,
                 &mut groups,
                 move || meta.lag_partitions(),
-                move |g, parts| lags.group_total_lag(g, parts),
+                move |g, parts| commits.group_committed_offsets(g, parts),
+                move |targets| wms.batch_watermarks(targets),
                 LAG_WAIT,
             )
             .await;

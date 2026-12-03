@@ -247,50 +247,46 @@
         // into "⋯" (Threads on a 320 px screen hid its own ⋯ inside another).
         if (viewport.isPhone) titleMin = Math.min(titleMin, 96);
       }
-      // When even the kept controls can't fit next to the title (a phone), the
-      // reservation is capped and the actions scroll horizontally instead —
-      // every control stays reachable, none is clipped away.
+      // Single read phase: gather all layout geometry BEFORE any style writes
+      // so `avail` is computed arithmetically without a second reflow.
       const lead = row?.querySelector<HTMLElement>(':scope > .ph-leading');
+      const titleBlock = row?.querySelector<HTMLElement>(':scope > .ph-title-block');
       const inlineTabs = row?.querySelector<HTMLElement>(':scope > .ph-tabs-inline');
       const pane = row?.querySelector<HTMLElement>(':scope > .pane-controls');
       const side = row?.querySelector<HTMLElement>(':scope > .ph-side');
       const rowW = row ? row.clientWidth : 0;
-      // The row's own padding and gap, as styled (a phone's are smaller than
-      // the desktop 20 + 16 / 12: a constant 48 under-sized the actions there
-      // and pushed the ⋯ past the window edge).
+      const fallbackWrapW = row ? 0 : wrapEl.clientWidth;
       const rs = row ? getComputedStyle(row) : null;
       const gap = rs ? parseFloat(rs.columnGap) || 0 : 12;
       const chrome = rs ? parseFloat(rs.paddingInlineStart) + parseFloat(rs.paddingInlineEnd) + gap : 48;
       const leadW = lead ? lead.offsetWidth + gap : 0;
+      const tabsNaturalW = inlineTabs ? inlineTabs.scrollWidth : 0;
       const tabsW = inlineTabs ? inlineTabs.offsetWidth + gap : 0;
+      const titleNaturalW = titleBlock ? Math.max(titleMin, titleBlock.scrollWidth) : titleMin;
       const paneW = (pane ? pane.offsetWidth + gap : 0) + (side ? side.offsetWidth + gap : 0);
       const room = row ? rowW - chrome - titleMin - leadW - tabsW - paneW : Infinity;
-      if (rootEl && titleEl) styles.set(rootEl, rootEl.style, '--ph-title-min', `${titleMin}px`);
-      styles.set(wrapEl, wrapEl.style, 'min-width', `${Math.max(0, Math.min(Math.ceil(keepW) + RING * 2, room))}px`);
+      const wrapMin = Math.max(0, Math.min(Math.ceil(keepW) + RING * 2, room));
       let need = visible.reduce((s, k) => s + (widthOf.get(k) ?? 0), 0) + GAP * Math.max(0, visible.length - 1);
-      // The inline tabs' cap: never less than tabsMin (half) of the row (a header with
-      // many actions keeps today's split), but when the actions leave room
-      // the tabs take it — a fixed 50% left the Git repo tabs squeezed to
-      // "bo_co…" next to an empty half-row (the page's toolbar lives on the
-      // row below, so its header has no actions at all).
+      let tabsCap = 0; let titleCap = 0;
       if (row && rootEl) {
-        // (+ the page's ⋯, which sits in the same wrap.)
         const reserved = chrome + titleMin + leadW + paneW + (visible.length ? need + RING * 2 + gap : 0) + (moreItems ? moreW + GAP : 0);
-        const tabsCap = Math.max(rowW * tabsMin, rowW - reserved);
-        styles.set(rootEl, rootEl.style, '--ph-tabs-max', `${Math.floor(tabsCap)}px`);
-      }
-      // The title block's cap: 45% of the row by default, but a header with
-      // only one or two actions lets a long title use the room they leave
-      // instead of ellipsizing next to an empty stretch of toolbar.
-      if (row && rootEl) {
+        tabsCap = Math.floor(Math.max(rowW * tabsMin, rowW - reserved));
         const others = chrome + leadW + tabsW + paneW + (visible.length ? need + RING * 2 + gap : 0);
-        const cap = Math.max(rowW * 0.45, rowW - others);
-        styles.set(rootEl, rootEl.style, '--ph-title-max', `${Math.floor(cap)}px`);
+        titleCap = Math.floor(Math.max(rowW * 0.45, rowW - others));
       }
-      // clientWidth includes the wrap's focus-ring padding on each side. (A
-      // fresh layout only when a write above actually changed something —
-      // the wrap's width is flex-basis 0, independent of what it contains.)
-      let avail = wrapEl.clientWidth - RING * 2;
+      let wrapW = fallbackWrapW;
+      if (row) {
+        const effTabsW = inlineTabs ? Math.min(tabsNaturalW, rootEl ? tabsCap : tabsNaturalW) + gap : 0;
+        const effTitleFloor = rootEl ? Math.min(titleMin, titleCap) : titleMin;
+        const effTitleWanted = rootEl ? Math.min(titleNaturalW, titleCap) : titleNaturalW;
+        const free = Math.max(0, rowW - chrome - leadW - effTabsW - paneW);
+        wrapW = Math.max(wrapMin, free - Math.max(effTitleFloor, Math.min(effTitleWanted, free - wrapMin)));
+      }
+      // Single write phase: apply CSS vars & min-width without reading layout after.
+      if (rootEl && titleEl) styles.set(rootEl, rootEl.style, '--ph-title-min', `${titleMin}px`);
+      styles.set(wrapEl, wrapEl.style, 'min-width', `${wrapMin}px`);
+      if (row && rootEl) { styles.set(rootEl, rootEl.style, '--ph-tabs-max', `${tabsCap}px`); styles.set(rootEl, rootEl.style, '--ph-title-max', `${titleCap}px`); }
+      let avail = wrapW - RING * 2;
       const hidden: HTMLElement[] = [];
       if (moreItems) avail -= moreW + GAP;
       if (need > avail + 0.5) {

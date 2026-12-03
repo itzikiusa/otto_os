@@ -66,7 +66,7 @@ class ResourceAccessStore {
     return this.tokenEpoch;
   }
 
-  private entries: Record<string, Entry> = $state({});
+  private entries: Record<string, Entry> = $state.raw({});
   private loading = new Map<string, Promise<void>>();
   private generation = 0;
   private key(kind: ResourceKind, id: string, child?: string) {
@@ -86,12 +86,12 @@ class ResourceAccessStore {
           : await checkGate(() => accessApi.capabilities(kind, id, child, background));
         if (generation !== this.generation || key !== this.key(kind, id, child)) return;
         const before = this.entries[key]?.value ?? null;
-        this.entries[key] = { value, expires: Date.now() + ttl(), kind, id, child };
+        this.entries = { ...this.entries, [key]: { value, expires: Date.now() + ttl(), kind, id, child } };
         this.notify({ type: 'decision', kind, id, child, before, after: value });
       } catch {
         if (generation === this.generation && key === this.key(kind, id, child)) {
           const before = this.entries[key]?.value ?? null;
-          this.entries[key] = { value: null, expires: Date.now() + 3000, kind, id, child };
+          this.entries = { ...this.entries, [key]: { value: null, expires: Date.now() + 3000, kind, id, child } };
           if (before) this.notify({ type: 'decision', kind, id, child, before, after: null });
         }
       } finally {
@@ -177,11 +177,17 @@ class ResourceAccessStore {
       const batch = this.batches.get(owner);
       this.batches.delete(owner);
       if (!batch) return;
+      let next: Record<string, Entry> | null = null;
       for (const child of batch.children) {
         if (![...this.batches.values()].some((b) => b.kind === kind && b.id === id && b.names.has(child))) {
-          delete this.entries[this.key(kind, id, child)];
+          const k = this.key(kind, id, child);
+          if (k in (next ?? this.entries)) {
+            next ??= { ...this.entries };
+            delete next[k];
+          }
         }
       }
+      if (next) this.entries = next;
     };
   }
   private async loadChildren(owner: symbol, background = false): Promise<void> {
@@ -193,20 +199,30 @@ class ResourceAccessStore {
     const generation = this.generation;
     const identity = this.key(kind, id);
     const owns = () => this.batches.has(owner) && generation === this.generation && identity === this.key(kind, id);
-    const install = (child: string, value: EffectiveAccess | null) => {
-      if (!owns()) return;
-      const key = this.key(kind, id, child);
-      const before = this.entries[key]?.value ?? null;
-      this.entries[key] = { value, expires: Date.now() + (value ? ttl() : 3000), kind, id, child };
-      this.notify({ type: 'decision', kind, id, child, before, after: value });
+    const installChunk = (pairs: Array<[string, EffectiveAccess | null]>) => {
+      if (!owns() || pairs.length === 0) return;
+      const next = { ...this.entries };
+      const changes: ResourceAccessChange[] = [];
+      const now = Date.now();
+      const validTtl = ttl();
+      for (const [child, value] of pairs) {
+        const key = this.key(kind, id, child);
+        const before = next[key]?.value ?? null;
+        next[key] = { value, expires: now + (value ? validTtl : 3000), kind, id, child };
+        changes.push({ type: 'decision', kind, id, child, before, after: value });
+      }
+      this.entries = next;
+      for (const change of changes) this.notify(change);
     };
     const task = (async () => {
       for (let offset = 0; offset < children.length && owns(); offset += 1000) {
         const chunk = children.slice(offset, offset + 1000);
         try {
           const values = await checkGate(() => accessApi.capabilitiesBatch(kind, id, chunk, background));
-          chunk.forEach((child, i) => install(child, values[i]?.child === child ? values[i] : null));
-        } catch { chunk.forEach((child) => install(child, null)); }
+          installChunk(chunk.map((child, i) => [child, values[i]?.child === child ? values[i] : null]));
+        } catch {
+          installChunk(chunk.map((child) => [child, null]));
+        }
       }
     })();
     this.batchLoading.set(owner, task);

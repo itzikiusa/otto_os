@@ -18,13 +18,15 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import type { BrokerCluster, ConnectionSection, TestClusterResp } from '../../lib/api/types';
-  import ClusterForm from './ClusterForm.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import OverviewTab from './OverviewTab.svelte';
-  import TopicsTab from './TopicsTab.svelte';
-  import GroupsTab from './GroupsTab.svelte';
-  import SchemaTab from './SchemaTab.svelte';
-  import ReplayPanel from './ReplayPanel.svelte';
-  import LagAlertsPanel from './LagAlertsPanel.svelte';
+  const ClusterFormLazy = lazyComponent(() => import('./ClusterForm.svelte'));
+  const TopicsTabLazy = lazyComponent(() => import('./TopicsTab.svelte'));
+  const GroupsTabLazy = lazyComponent(() => import('./GroupsTab.svelte'));
+  const SchemaTabLazy = lazyComponent(() => import('./SchemaTab.svelte'));
+  const ReplayPanelLazy = lazyComponent(() => import('./ReplayPanel.svelte'));
+  const LagAlertsPanelLazy = lazyComponent(() => import('./LagAlertsPanel.svelte'));
   import PageBody from '../../lib/components/PageBody.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
@@ -455,15 +457,15 @@
             {#if tab === 'overview'}
               <OverviewTab clusterId={selected.id} />
             {:else if tab === 'topics'}
-              <TopicsTab cluster={selected} onreplayfrom={openReplayFrom} ontopic={(open) => (topicOpen = open)} />
+              <LazyMount lazy={TopicsTabLazy} what="topics" variant="panel" props={{ cluster: selected, onreplayfrom: openReplayFrom, ontopic: (open: boolean) => (topicOpen = open) }} />
             {:else if tab === 'groups'}
-              <GroupsTab cluster={selected} />
+              <LazyMount lazy={GroupsTabLazy} what="consumer groups" variant="panel" props={{ cluster: selected }} />
             {:else if tab === 'schema'}
-              <SchemaTab cluster={selected} />
+              <LazyMount lazy={SchemaTabLazy} what="schemas" variant="panel" props={{ cluster: selected }} />
             {:else if tab === 'replay'}
-              <ReplayPanel cluster={selected} prefill={replayPrefill} />
+              <LazyMount lazy={ReplayPanelLazy} what="replay" variant="panel" props={{ cluster: selected, prefill: replayPrefill }} />
             {:else if tab === 'alerts'}
-              <LagAlertsPanel cluster={selected} />
+              <LazyMount lazy={LagAlertsPanelLazy} what="lag alerts" variant="panel" props={{ cluster: selected }} />
             {/if}
           {/key}
         </div>
@@ -583,7 +585,7 @@
 
 
 {#if formOpen}
-  <ClusterForm cluster={editTarget} onclose={() => (formOpen = false)} />
+  <LazyMount lazy={ClusterFormLazy} what="cluster form" quiet onerror={() => (formOpen = false)} props={{ cluster: editTarget, onclose: () => (formOpen = false) }} />
 {/if}
 
 <style>

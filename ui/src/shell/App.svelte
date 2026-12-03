@@ -20,7 +20,7 @@
   import Skeleton from '../lib/components/Skeleton.svelte';
   import Icon from '../lib/components/Icon.svelte';
   import LoadState from '../lib/components/LoadState.svelte';
-  import LazyMount from '../lib/components/LazyMount.svelte';
+  import LazyMount from '../lib/components/LazyMount.svelte'; import { whenIdle } from '../lib/lazy-component.svelte';
   import {
     SharePageChunk, HandoverChunk, AttachIssueChunk, AttachProductStoryChunk,
     BroadcastModalChunk, NewSessionChunk, NewWorkspaceChunk, SlackSendChunk,
@@ -494,18 +494,18 @@
     };
   });
 
-  // keep git store in sync with workspace
+  // keep git store in sync with workspace (eager status only on Git surfaces; idle list elsewhere)
   $effect(() => {
-    if (ws.currentId) void git.loadRepos(ws.currentId, false, ws.current?.root_path);
+    const wid = ws.currentId; if (!wid) return;
+    const rootPath = ws.current?.root_path;
+    if (moduleName === 'git' || moduleName === 'threads' || (ui.rightOpenNow && ui.rightTabNow === 'git')) {
+      void git.loadRepos(wid, false, rootPath).then(() => { if (git.primary && !git.primaryStatus) void git.selectPrimary(git.primary); }); return;
+    }
+    return whenIdle(() => { if (ws.currentId === wid) void git.loadRepos(wid, false, rootPath, { fetchPrimaryStatus: false }); }, 1500);
   });
-  // …and retry a failed load when the window comes back (S13-305): the
-  // effect above only re-runs on a workspace switch.
   $effect(() => {
-    const retry = (): void => {
-      if (git.reposError && ws.currentId) void git.loadRepos(ws.currentId, false, ws.current?.root_path);
-    };
-    window.addEventListener('focus', retry);
-    return () => window.removeEventListener('focus', retry);
+    const retry = (): void => { if (git.reposError && ws.currentId) void git.loadRepos(ws.currentId, false, ws.current?.root_path, { fetchPrimaryStatus: moduleName === 'git' || moduleName === 'threads' || (ui.rightOpenNow && ui.rightTabNow === 'git') }); };
+    window.addEventListener('focus', retry); return () => window.removeEventListener('focus', retry);
   });
 
   // ---- keyboard map ----

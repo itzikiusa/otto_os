@@ -18,6 +18,8 @@ use tokio::sync::Semaphore;
 
 pub(crate) struct PreparedNote {
     pub row: NoteRow,
+    pub tags: Vec<String>,
+    pub aliases: Vec<String>,
     pub links: Vec<OutgoingLink>,
     pub body: String,
 }
@@ -31,8 +33,8 @@ impl PreparedNote {
             okf_type: row.okf_type.clone(),
             description: row.description.clone(),
             frontmatter: serde_json::from_str(&row.frontmatter_json).unwrap_or_default(),
-            tags: serde_json::from_str(&row.tags_json).unwrap_or_default(),
-            aliases: serde_json::from_str(&row.aliases_json).unwrap_or_default(),
+            tags: self.tags.clone(),
+            aliases: self.aliases.clone(),
             headings: serde_json::from_str(&row.headings_json).unwrap_or_default(),
             word_count: row.word_count,
             size: row.size,
@@ -45,6 +47,7 @@ impl PreparedNote {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Preparation {
     admission: Arc<Semaphore>,
     running: Arc<Semaphore>,
@@ -214,6 +217,8 @@ fn prepare_reader(
     };
     Ok(PreparedNote {
         row,
+        tags: parsed.tags,
+        aliases: parsed.aliases,
         links: parsed.links,
         body,
     })

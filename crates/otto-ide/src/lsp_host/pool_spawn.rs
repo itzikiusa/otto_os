@@ -674,6 +674,27 @@ pub(crate) fn angular_ngserver_probe_args(
     ]
 }
 
+/// True for standard system or Otto-managed toolchain directories that cannot be symlinks
+/// pointing inside an arbitrary user project workspace, avoiding redundant `canonicalize` syscalls.
+fn is_standard_non_workspace_path_dir(seg: &str) -> bool {
+    matches!(
+        seg,
+        "/usr/bin"
+            | "/bin"
+            | "/usr/sbin"
+            | "/sbin"
+            | "/usr/local/bin"
+            | "/usr/local/sbin"
+            | "/opt/homebrew/bin"
+            | "/opt/homebrew/sbin"
+    ) || seg.starts_with("/System/")
+        || seg.starts_with("/Applications/Xcode")
+        || seg.starts_with("/Library/Developer/")
+        || seg.starts_with("/opt/homebrew/opt/")
+        || seg.starts_with("/usr/local/opt/")
+        || seg.contains("/toolchains/")
+}
+
 /// Merge pinned project SDK dirs, managed/shell augmented PATH, and effective
 /// project PATH while stripping relative segments and workspace-local dirs.
 pub(crate) fn merge_local_lsp_path(
@@ -715,9 +736,11 @@ pub(crate) fn merge_local_lsp_path(
             if sp.starts_with(cw) {
                 continue;
             }
-            #[allow(clippy::disallowed_methods)]
-            if std::fs::canonicalize(sp).is_ok_and(|cs| cs.starts_with(cw)) {
-                continue;
+            if !is_standard_non_workspace_path_dir(seg) {
+                #[allow(clippy::disallowed_methods)]
+                if std::fs::canonicalize(sp).is_ok_and(|cs| cs.starts_with(cw)) {
+                    continue;
+                }
             }
         }
         if !safe_path_parts.iter().any(|existing| existing == seg) {
@@ -855,7 +878,11 @@ pub(crate) fn build_process_spawner(
                 .envs(&effective_env)
                 .env("PATH", merged_path);
 
-            if !effective_env.contains_key("JAVA_HOME") {
+            if matches!(
+                servers::normalize_lsp_lang(&key.lang),
+                "java" | "kotlin" | "groovy" | "scala" | "jenkinsfile"
+            ) && !effective_env.contains_key("JAVA_HOME")
+            {
                 if let Some(java_home) = servers::detect_toolchain_java_home(&data_dir) {
                     c.env("JAVA_HOME", java_home);
                 }

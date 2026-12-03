@@ -25,7 +25,7 @@ pub async fn hover(ctx: &dyn IdeCtx, user: &User, req: IdeHoverReq) -> Result<Id
         return Ok(IdeHoverResp::default());
     }
 
-    let target_spec_opt = resolve_hover_target(&req);
+    let target_spec_opt = resolve_hover_target_async(&req).await;
     if !otto_core::auth::root_authority(user) && target_spec_opt.is_none() {
         return Err(Error::Forbidden("workspace target is required".into()));
     }
@@ -156,7 +156,7 @@ pub async fn hover(ctx: &dyn IdeCtx, user: &User, req: IdeHoverReq) -> Result<Id
     ))
 }
 
-fn resolve_hover_target(req: &IdeHoverReq) -> Option<IdeTargetSpec> {
+async fn resolve_hover_target_async(req: &IdeHoverReq) -> Option<IdeTargetSpec> {
     if let Some(mut spec) = req.target.clone() {
         if !spec.root.trim().is_empty() {
             spec.absorb_project_folders(&req.project_folders);
@@ -172,34 +172,41 @@ fn resolve_hover_target(req: &IdeHoverReq) -> Option<IdeTargetSpec> {
         spec.absorb_project_folders(&req.project_folders);
         return Some(spec);
     }
-    let p = Path::new(&req.path);
-    if p.is_absolute() {
-        let mut cur = if p.is_dir() { Some(p) } else { p.parent() };
-        let mut root_dir = cur.map(Path::to_path_buf);
-        while let Some(d) = cur {
-            if d.join(".git").exists()
-                || d.join("go.mod").is_file()
-                || d.join("pom.xml").is_file()
-                || d.join("Cargo.toml").is_file()
-                || d.join("build.zig").is_file()
-                || d.join("package.json").is_file()
-            {
-                root_dir = Some(d.to_path_buf());
-                break;
+    let path = req.path.clone();
+    let project_folders = req.project_folders.clone();
+    tokio::task::spawn_blocking(move || {
+        let p = Path::new(&path);
+        if p.is_absolute() {
+            let mut cur = if p.is_dir() { Some(p) } else { p.parent() };
+            let mut root_dir = cur.map(Path::to_path_buf);
+            while let Some(d) = cur {
+                if d.join(".git").exists()
+                    || d.join("go.mod").is_file()
+                    || d.join("pom.xml").is_file()
+                    || d.join("Cargo.toml").is_file()
+                    || d.join("build.zig").is_file()
+                    || d.join("package.json").is_file()
+                {
+                    root_dir = Some(d.to_path_buf());
+                    break;
+                }
+                cur = d.parent();
             }
-            cur = d.parent();
+            if let Some(rd) = root_dir.filter(|d| d.is_dir()) {
+                let mut spec = IdeTargetSpec {
+                    kind: IdeTargetKind::Local,
+                    root: rd.to_string_lossy().into_owned(),
+                    ..Default::default()
+                };
+                spec.absorb_project_folders(&project_folders);
+                return Some(spec);
+            }
         }
-        if let Some(rd) = root_dir.filter(|d| d.is_dir()) {
-            let mut spec = IdeTargetSpec {
-                kind: IdeTargetKind::Local,
-                root: rd.to_string_lossy().into_owned(),
-                ..Default::default()
-            };
-            spec.absorb_project_folders(&req.project_folders);
-            return Some(spec);
-        }
-    }
-    None
+        None
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn resolve_hover_col_1based(content: &str, line: u32, req: &IdeHoverReq) -> u32 {

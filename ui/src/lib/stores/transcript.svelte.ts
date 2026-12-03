@@ -135,8 +135,16 @@ export class Conversation {
   /** Turn id → a `before` cursor that pages everything ahead of it (see
    *  `trimTurnHead`). Only ids still in `turns` are kept. */
   private headBounds = new Map<string, string>();
+  /** Turn id → index in `turns` for O(1) lookups during delta merges. */
+  private turnIndexById = new Map<string, number>();
   /** The reader paged history in on purpose — don't trim it back out. */
   private holdCap = false;
+
+  private setTurns(next: Turn[]): void {
+    this.turns = next;
+    this.turnIndexById.clear();
+    for (let i = 0; i < next.length; i++) this.turnIndexById.set(next[i].id, i);
+  }
 
   private parentBytes = 4096;
   get retainedBytes(): number {
@@ -215,17 +223,17 @@ export class Conversation {
       const t = await fetchTranscript(this.src, {limit: PAGE_TURNS}, ac.signal);
       if (ac.signal.aborted || !this.isActive()) return false;
       this.retain(t);
-      const overlaps = t.turns.some(turn => this.turns.some(old => old.id === turn.id));
+      const overlaps = t.turns.some((turn) => this.turnIndexById.has(turn.id));
       // A disconnected interval can exceed one page. Keep a single continuous
       // window so its cursor always reaches every preceding turn on disk.
       if (replace || this.transcript == null || this.transcript.unavailable_reason || !overlaps) {
-        this.turns = t.turns;
+        this.setTurns(t.turns);
         this.transcript = {...t, turns: []};
         this.headBounds.clear();
         this.holdCap = false;
       } else {
-        const ids = new Set(t.turns.map(turn => turn.id));
-        this.turns = [...this.turns.filter(turn => !ids.has(turn.id)), ...t.turns];
+        const ids = new Set(t.turns.map((turn) => turn.id));
+        this.setTurns([...this.turns.filter((turn) => !ids.has(turn.id)), ...t.turns]);
         this.transcript = {...t, turns: [], cursor: this.transcript.cursor, has_earlier: this.transcript.has_earlier};
       }
       // A page's cursor is the exact first record of its oldest turn.
@@ -255,8 +263,7 @@ export class Conversation {
       const page = await fetchTranscript(this.src, { before: t.cursor, limit: PAGE_TURNS }, this.reads.signal);
       if (epoch !== this.readEpoch || !this.isActive() || this.transcript?.cursor !== t.cursor) return;
       this.retain(page);
-      const known = new Set(this.turns.map((x) => x.id));
-      this.turns = [...page.turns.filter((x) => !known.has(x.id)), ...this.turns];
+      this.setTurns([...page.turns.filter((x) => !this.turnIndexById.has(x.id)), ...this.turns]);
       this.transcript = { ...this.transcript!, cursor: page.cursor, has_earlier: page.has_earlier };
       if (page.turns.length) this.headBounds.set(page.turns[0].id, page.cursor);
       this.holdCap = true;
@@ -272,7 +279,7 @@ export class Conversation {
     this.holdCap = false;
     const trimmed = trimTurnHead(this.turns, this.headBounds);
     if (trimmed && this.transcript) {
-      this.turns = trimmed.turns;
+      this.setTurns(trimmed.turns);
       this.transcript = {...this.transcript, turns: [], cursor: trimmed.cursor, has_earlier: true};
       this.headDropped += trimmed.dropped;
     }
@@ -289,7 +296,7 @@ export class Conversation {
    *  REPLACED (the agent's response grew); new ids are appended. Frames the
    *  server could not fit in 512 KB (empty `turns` with a moved cursor), or a
    *  cursor that went backwards (file replaced), trigger a tail re-fetch. */
-  applyDelta(cursor: string, turns: Turn[]): void {
+  applyDelta(cursor: string, turns: Turn[], rawBytes?: number): void {
     if (this.transcript == null || this.transcript.unavailable_reason) {
       // First signs of life for a session that had no transcript yet.
       this.needRead();
@@ -297,7 +304,7 @@ export class Conversation {
     }
     const moved = this.tailCursor == null || Number(cursor) > Number(this.tailCursor);
     const backwards = this.tailCursor != null && Number(cursor) < Number(this.tailCursor);
-    if (backwards || (turns.length === 0 && moved) || JSON.stringify(turns).length > DELTA_CAP_BYTES) {
+    if (backwards || (turns.length === 0 && moved) || (rawBytes !== undefined && rawBytes > DELTA_CAP_BYTES)) {
       this.needRead();
       return;
     }
@@ -307,14 +314,15 @@ export class Conversation {
     let next = [...this.turns];
     let firstNew = true;
     for (const t of turns) {
-      const i = next.findIndex((x) => x.id === t.id);
-      if (i >= 0) next[i] = t;
+      const i = this.turnIndexById.get(t.id);
+      if (i !== undefined) next[i] = t;
       else {
         // Every turn already held started at or before the previous delta's
         // last record, so `prev + 1` pages exactly the turns ahead of the
         // first NEW turn of this delta.
         if (firstNew && prevCursor != null) this.headBounds.set(t.id, String(Number(prevCursor) + 1));
         firstNew = false;
+        this.turnIndexById.set(t.id, next.length);
         next.push(t);
       }
     }
@@ -328,8 +336,10 @@ export class Conversation {
       next = trimmed.turns;
       transcript = { ...transcript, cursor: trimmed.cursor, has_earlier: true };
       this.headDropped += trimmed.dropped;
+      this.setTurns(next);
+    } else {
+      this.turns = next;
     }
-    this.turns = next;
     if (added > 0) {
       transcript = { ...transcript, stats: { ...transcript.stats, turns: transcript.stats.turns + added } };
     }
@@ -683,12 +693,12 @@ class TranscriptStore {
   }
 
   /** Route the three transcript WS events (called from events.svelte.ts). */
-  applyEvent(ev: OttoEvent): boolean {
+  applyEvent(ev: OttoEvent, rawBytes?: number): boolean {
     switch (ev.type) {
       case 'transcript_appended': {
         const key = `s:${ev.session_id}`;
         const c = this.convs.get(key);
-        if (c && (this.lifecycle.active(key) || c.warm())) c.applyDelta(ev.cursor, ev.turns);
+        if (c && (this.lifecycle.active(key) || c.warm())) c.applyDelta(ev.cursor, ev.turns, rawBytes);
         return true;
       }
       case 'transcript_live': {

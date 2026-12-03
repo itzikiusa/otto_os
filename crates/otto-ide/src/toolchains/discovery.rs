@@ -425,7 +425,12 @@ fn scan_system_sdks(
             }
             if let Some(zig_bin) = find_executable_in(&search, &["zig"]) {
                 if let Some(zh) = zig_home_from_bin(&zig_bin) {
-                    let v = read_zig_bin_version(&zig_bin).unwrap_or_else(|| zig_dir_version(&zh));
+                    let dir_v = zig_dir_version(&zh);
+                    let v = if dir_v != "system" {
+                        dir_v
+                    } else {
+                        read_zig_bin_version(&zig_bin).unwrap_or(dir_v)
+                    };
                     push_sdk(out, seen, "zig", &v, &zh, "system");
                 }
             }
@@ -530,8 +535,12 @@ fn scan_system_sdks(
             }
             if let Some(bin) = find_executable_in(&search, &["dotnet"]) {
                 if let Some(dr) = dotnet_root_from_bin(&bin) {
-                    let v =
-                        read_dotnet_bin_version(&bin).unwrap_or_else(|| dotnet_dir_version(&dr));
+                    let dir_v = dotnet_dir_version(&dr);
+                    let v = if dir_v != "system" {
+                        dir_v
+                    } else {
+                        read_dotnet_bin_version(&bin).unwrap_or(dir_v)
+                    };
                     push_sdk(out, seen, "dotnet", &v, &dr, "system");
                 }
             }
@@ -611,6 +620,15 @@ pub(super) fn discover_local_lsp_with_shell(
     eco: EcosystemKind,
     shell_path: Option<&str>,
 ) -> IdeToolBinaryStatus {
+    let search = system_search_dirs_with_shell(shell_path);
+    discover_local_lsp_with_search(roots, eco, &search)
+}
+
+pub(super) fn discover_local_lsp_with_search(
+    roots: &[PathBuf],
+    eco: EcosystemKind,
+    base_search: &[PathBuf],
+) -> IdeToolBinaryStatus {
     let name = eco.lsp_name().to_string();
     let rels: &[&str] = match eco {
         EcosystemKind::Java => &["java/lsp/bin/jdtls"],
@@ -678,25 +696,31 @@ pub(super) fn discover_local_lsp_with_shell(
         EcosystemKind::Android => &["kotlin-language-server"],
         EcosystemKind::Flutter => &["dart"],
     };
-    let mut search = system_search_dirs_with_shell(shell_path);
-    if matches!(
+    let extra_llvm: &[&str] = if matches!(
         eco,
         EcosystemKind::Rust | EcosystemKind::Zig | EcosystemKind::Cpp | EcosystemKind::Ios
     ) {
-        for extra_dir in [
+        &[
             "/opt/homebrew/opt/llvm/bin",
             "/usr/local/opt/llvm/bin",
             "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin",
             "/Applications/Xcode.app/Contents/Developer/usr/bin",
-        ] {
-            let p = PathBuf::from(extra_dir);
-            if p.is_dir() && !search.contains(&p) {
-                search.push(p);
-            }
-        }
-    }
-    if let Some(sys) = find_executable_in(&search, sys_names) {
+        ]
+    } else {
+        &[]
+    };
+    if let Some(sys) = find_executable_in(base_search, sys_names) {
         return found(&sys);
+    }
+    if !extra_llvm.is_empty() {
+        let extra_dirs: Vec<PathBuf> = extra_llvm
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .collect();
+        if let Some(sys) = find_executable_in(&extra_dirs, sys_names) {
+            return found(&sys);
+        }
     }
     empty_tool(&name)
 }
@@ -710,6 +734,15 @@ pub(super) fn discover_local_dap_with_shell(
     roots: &[PathBuf],
     eco: EcosystemKind,
     shell_path: Option<&str>,
+) -> IdeToolBinaryStatus {
+    let search = system_search_dirs_with_shell(shell_path);
+    discover_local_dap_with_search(roots, eco, &search)
+}
+
+pub(super) fn discover_local_dap_with_search(
+    roots: &[PathBuf],
+    eco: EcosystemKind,
+    base_search: &[PathBuf],
 ) -> IdeToolBinaryStatus {
     let name = eco.dap_name().to_string();
     let java_rel = format!("java/dap/{JAVA_DEBUG_JAR_NAME}");
@@ -782,24 +815,7 @@ pub(super) fn discover_local_dap_with_shell(
         EcosystemKind::Android => &["adb"],
         EcosystemKind::Flutter => &["flutter"],
     };
-    let mut search = system_search_dirs_with_shell(shell_path);
-    if matches!(
-        eco,
-        EcosystemKind::Rust | EcosystemKind::Zig | EcosystemKind::Cpp | EcosystemKind::Ios
-    ) {
-        for extra_dir in [
-            "/opt/homebrew/opt/llvm/bin",
-            "/usr/local/opt/llvm/bin",
-            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin",
-            "/Applications/Xcode.app/Contents/Developer/usr/bin",
-        ] {
-            let p = PathBuf::from(extra_dir);
-            if p.is_dir() && !search.contains(&p) {
-                search.push(p);
-            }
-        }
-    }
-    if let Some(sys) = find_executable_in(&search, sys_names) {
+    if let Some(sys) = find_executable_in(base_search, sys_names) {
         return IdeToolBinaryStatus {
             name,
             available: true,
@@ -807,6 +823,30 @@ pub(super) fn discover_local_dap_with_shell(
             version: None,
             outdated: None,
         };
+    }
+    if matches!(
+        eco,
+        EcosystemKind::Rust | EcosystemKind::Zig | EcosystemKind::Cpp | EcosystemKind::Ios
+    ) {
+        let extra_dirs: Vec<PathBuf> = [
+            "/opt/homebrew/opt/llvm/bin",
+            "/usr/local/opt/llvm/bin",
+            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .collect();
+        if let Some(sys) = find_executable_in(&extra_dirs, sys_names) {
+            return IdeToolBinaryStatus {
+                name,
+                available: true,
+                path: Some(sys.to_string_lossy().into_owned()),
+                version: None,
+                outdated: None,
+            };
+        }
     }
     empty_tool(&name)
 }
@@ -1123,6 +1163,80 @@ pub(crate) fn read_dotnet_bin_version(dotnet_bin: &Path) -> Option<String> {
 
 #[allow(clippy::disallowed_methods)] // called from the toolchain listing's blocking task
 fn python_has_debugpy(python: &str) -> bool {
+    if python.trim().is_empty() {
+        return false;
+    }
+    let py_path = Path::new(python);
+    let mut prefixes: Vec<PathBuf> = Vec::with_capacity(4);
+    let mut has_standard_layout = false;
+    for candidate in [
+        Some(py_path.to_path_buf()),
+        std::fs::canonicalize(py_path).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let parent_is_bin = candidate
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "bin" || n == "Scripts");
+        if let Some(prefix) = candidate.parent().and_then(Path::parent) {
+            let p = prefix.to_path_buf();
+            if parent_is_bin && (p.join("lib").is_dir() || p.join("Lib").is_dir()) {
+                has_standard_layout = true;
+            }
+            if !prefixes.contains(&p) {
+                prefixes.push(p);
+            }
+        }
+    }
+    let has_pkg = |site: &Path| {
+        site.join("debugpy/__init__.py").is_file() || site.join("debugpy.py").is_file()
+    };
+    for prefix in &prefixes {
+        if has_pkg(&prefix.join("lib/site-packages")) || has_pkg(&prefix.join("Lib/site-packages"))
+        {
+            return true;
+        }
+        for lib_name in ["lib", "lib64"] {
+            for sub in read_subdirs(&prefix.join(lib_name)) {
+                if sub
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("python"))
+                    && (has_pkg(&sub.join("site-packages")) || has_pkg(&sub.join("dist-packages")))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if !otto_core::e2e::isolated() {
+        if let Some(home) = dirs::home_dir() {
+            for sub in read_subdirs(&home.join("Library/Python")) {
+                if has_pkg(&sub.join("lib/python/site-packages")) {
+                    return true;
+                }
+            }
+            for sub in read_subdirs(&home.join(".local/lib")) {
+                if sub
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("python"))
+                    && has_pkg(&sub.join("site-packages"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if has_standard_layout {
+        // Standard Python prefix (`<prefix>/bin/python*` with `<prefix>/lib/`): we already
+        // checked its site-packages / dist-packages and user site-packages — no subprocess needed.
+        return false;
+    }
+    // Non-standard wrapper script or stub outside a standard Python prefix.
     std::process::Command::new(python)
         .args(["-c", "import debugpy"])
         .stdin(std::process::Stdio::null())

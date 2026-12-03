@@ -15,6 +15,8 @@
 
 use std::collections::HashMap;
 
+use serde::Deserialize;
+
 #[path = "claude_tasks.rs"]
 pub(crate) mod tasks;
 
@@ -395,19 +397,65 @@ impl ClaudeDriver {
         it
     }
 
-    fn on_stream_event(&mut self, step: &mut DriverStep, ev: &Value) {
-        let index = ev.get("index").and_then(Value::as_u64).unwrap_or(0);
-        match ev.get("type").and_then(Value::as_str).unwrap_or_default() {
+    fn on_stream_event_raw(
+        &mut self,
+        step: &mut DriverStep,
+        ev_raw: &serde_json::value::RawValue,
+        emit_deltas: bool,
+    ) {
+        #[derive(Deserialize)]
+        struct StreamEv<'a> {
+            #[serde(rename = "type", default, borrow)]
+            kind: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default)]
+            index: Option<u64>,
+            #[serde(default, borrow)]
+            delta: Option<&'a serde_json::value::RawValue>,
+            #[serde(default, borrow)]
+            content_block: Option<&'a serde_json::value::RawValue>,
+            #[serde(default, borrow)]
+            message: Option<&'a serde_json::value::RawValue>,
+        }
+        #[derive(Deserialize)]
+        struct MsgStart<'a> {
+            #[serde(default, borrow)]
+            id: Option<std::borrow::Cow<'a, str>>,
+        }
+        #[derive(Deserialize)]
+        struct ContentBlockStart<'a> {
+            #[serde(rename = "type", default, borrow)]
+            kind: Option<std::borrow::Cow<'a, str>>,
+        }
+        #[derive(Deserialize)]
+        struct DeltaEv<'a> {
+            #[serde(rename = "type", default, borrow)]
+            kind: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            text: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            thinking: Option<std::borrow::Cow<'a, str>>,
+        }
+        let Ok(ev) = serde_json::from_str::<StreamEv<'_>>(ev_raw.get()) else {
+            return;
+        };
+        let index = ev.index.unwrap_or(0);
+        match ev.kind.as_deref().unwrap_or_default() {
             "message_start" => {
                 self.close_blocks(step);
                 self.last_reply = None; // a new message followed it
                 self.message_id = ev
-                    .pointer("/message/id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                    .message
+                    .and_then(|m| serde_json::from_str::<MsgStart<'_>>(m.get()).ok())
+                    .and_then(|m| m.id)
+                    .map(|s| s.into_owned());
             }
             "content_block_start" => {
-                let kind = match ev.pointer("/content_block/type").and_then(Value::as_str) {
+                let kind = match ev
+                    .content_block
+                    .and_then(|cb| serde_json::from_str::<ContentBlockStart<'_>>(cb.get()).ok())
+                    .and_then(|cb| cb.kind)
+                    .as_deref()
+                {
                     Some("text") => BlockKind::Text,
                     Some("thinking") => BlockKind::Thinking,
                     _ => return,
@@ -428,26 +476,37 @@ impl ClaudeDriver {
                 );
             }
             "content_block_delta" => {
-                let delta = ev.get("delta").cloned().unwrap_or(Value::Null);
-                let text = match delta.get("type").and_then(Value::as_str) {
-                    Some("text_delta") => delta.get("text"),
-                    Some("thinking_delta") => delta.get("thinking"),
-                    _ => None,
-                }
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-                if text.is_empty() {
+                let Some(d_raw) = ev.delta else {
                     return;
-                }
-                let item = {
-                    let Some(b) = self.blocks.get_mut(&index) else {
-                        return;
-                    };
-                    b.text.push_str(text);
-                    let b = &self.blocks[&index];
-                    self.block_item(b, true)
                 };
-                step.push(DriverEvent::TurnItem(item));
+                let Ok(delta) = serde_json::from_str::<DeltaEv<'_>>(d_raw.get()) else {
+                    return;
+                };
+                let text = match delta.kind.as_deref() {
+                    Some("text_delta") => delta.text,
+                    Some("thinking_delta") => delta.thinking,
+                    _ => None,
+                };
+                let Some(text) = text.filter(|t| !t.is_empty()) else {
+                    return;
+                };
+                let Some(b) = self.blocks.get_mut(&index) else {
+                    return;
+                };
+                b.text.push_str(&text);
+                if emit_deltas {
+                    step.push(DriverEvent::TextDelta {
+                        item_id: b.item_id.clone(),
+                        message_id: (b.kind == BlockKind::Text).then(|| b.message_id.clone()),
+                        reasoning: b.kind == BlockKind::Thinking,
+                        delta: text.into_owned(),
+                        started_at: b.started_at,
+                    });
+                } else {
+                    let b = &self.blocks[&index];
+                    let item = self.block_item(b, true);
+                    step.push(DriverEvent::TurnItem(item));
+                }
             }
             "content_block_stop" => {
                 if let Some(b) = self.blocks.remove(&index) {
@@ -1417,8 +1476,51 @@ impl StructuredDriver for ClaudeDriver {
     }
 
     fn on_line(&mut self, line: &str) -> DriverStep {
+        self.on_line_impl(line, false)
+    }
+
+    fn on_line_streaming(&mut self, line: &str) -> DriverStep {
+        self.on_line_impl(line, true)
+    }
+
+    fn on_exit(&mut self, _code: Option<i32>) -> DriverStep {
+        self.pending.clear();
+        self.tools.clear();
+        self.blocks.clear();
+        self.last_reply = None;
+        self.last_usage = None;
+        self.clear_tasks();
+        self.turn_id = None;
+        DriverStep::default()
+    }
+
+    fn snapshot_state(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    fn snapshot_state_raw(&self) -> Box<serde_json::value::RawValue> {
+        serde_json::value::to_raw_value(self)
+            .unwrap_or_else(|_| serde_json::value::RawValue::from_string("null".into()).unwrap())
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<(), DriverError> {
+        restore_keeping_program(self, state, |d| &mut d.program)
+    }
+}
+
+impl ClaudeDriver {
+    fn on_line_impl(&mut self, line: &str, emit_deltas: bool) -> DriverStep {
+        #[derive(Deserialize)]
+        struct ClaudeLineEnv<'a> {
+            #[serde(rename = "type", default, borrow)]
+            kind: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            parent_tool_use_id: Option<&'a serde_json::value::RawValue>,
+            #[serde(default, borrow)]
+            event: Option<&'a serde_json::value::RawValue>,
+        }
         let mut step = DriverStep::default();
-        let Ok(msg) = serde_json::from_str::<Value>(line) else {
+        let Ok(env) = serde_json::from_str::<ClaudeLineEnv<'_>>(line) else {
             // The CLI prints the odd non-JSON warning; not a protocol break.
             tracing::debug!(
                 line = %line.chars().take(200).collect::<String>(),
@@ -1426,7 +1528,19 @@ impl StructuredDriver for ClaudeDriver {
             );
             return step;
         };
-        let root = msg.get("parent_tool_use_id").is_none_or(Value::is_null);
+        let root = env.parent_tool_use_id.is_none_or(|r| r.get() == "null");
+        if env.kind.as_deref() == Some("stream_event") {
+            if root {
+                self.open_auto_turn(&mut step);
+                if let Some(ev) = env.event {
+                    self.on_stream_event_raw(&mut step, ev, emit_deltas);
+                }
+            }
+            return step;
+        }
+        let Ok(mut msg) = serde_json::from_str::<Value>(line) else {
+            return step;
+        };
         match msg.get("type").and_then(Value::as_str).unwrap_or_default() {
             "control_request" => {
                 let rid = msg
@@ -1434,7 +1548,10 @@ impl StructuredDriver for ClaudeDriver {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                let req = msg.get("request").cloned().unwrap_or(Value::Null);
+                let req = msg
+                    .get_mut("request")
+                    .map(Value::take)
+                    .unwrap_or(Value::Null);
                 match req.get("subtype").and_then(Value::as_str) {
                     Some("can_use_tool") => self.on_can_use_tool(&mut step, &rid, &req),
                     Some("elicitation") => self.on_elicitation(&mut step, &rid, req),
@@ -1495,12 +1612,6 @@ impl StructuredDriver for ClaudeDriver {
             "system" => {
                 self.on_task_frame(&mut step, &msg);
             }
-            "stream_event" if root => {
-                self.open_auto_turn(&mut step);
-                if let Some(ev) = msg.get("event") {
-                    self.on_stream_event(&mut step, ev);
-                }
-            }
             "assistant" if root => {
                 self.open_auto_turn(&mut step);
                 self.on_assistant(&mut step, &msg);
@@ -1522,25 +1633,6 @@ impl StructuredDriver for ClaudeDriver {
             _ => {}
         }
         step
-    }
-
-    fn on_exit(&mut self, _code: Option<i32>) -> DriverStep {
-        self.pending.clear();
-        self.tools.clear();
-        self.blocks.clear();
-        self.last_reply = None;
-        self.last_usage = None;
-        self.clear_tasks();
-        self.turn_id = None;
-        DriverStep::default()
-    }
-
-    fn snapshot_state(&self) -> Value {
-        serde_json::to_value(self).unwrap_or(Value::Null)
-    }
-
-    fn restore_state(&mut self, state: &Value) -> Result<(), DriverError> {
-        restore_keeping_program(self, state, |d| &mut d.program)
     }
 }
 

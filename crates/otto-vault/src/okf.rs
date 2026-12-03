@@ -10,7 +10,7 @@
 //! Warnings never fail a bundle (permissive consumption is intentional).
 
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use otto_core::Result;
@@ -260,7 +260,10 @@ impl VaultEngine {
     /// Returns the number of index files written.
     pub async fn okf_indexes(self: &Arc<Self>, ws: &str, id: i64) -> Result<usize> {
         let v = self.get_scoped(ws, id).await?;
-        let notes = self.store().all_notes(id).await?;
+        // Load all non-reserved concepts ONCE (ordered by path) and partition
+        // them by directory + parent→child dir map in O(N + D) instead of
+        // issuing N+1 `dir_notes` queries and O(D²) directory scans.
+        let concepts = self.store().all_concept_notes(id).await?;
         // Existing bundles keep their declared version, including future ones.
         // Regenerating an index is not consent to migrate or downgrade a bundle.
         let root = tokio::fs::read_to_string(std::path::Path::new(&v.root_path).join("index.md"))
@@ -272,35 +275,45 @@ impl VaultEngine {
             .and_then(|n| n.frontmatter.get("okf_version").cloned())
             .filter(|v| v.is_string() || v.is_number())
             .unwrap_or_else(|| serde_json::json!("0.2"));
+        let mut notes_by_dir: HashMap<String, Vec<(String, String, Option<String>)>> =
+            HashMap::new();
         let mut dirs: BTreeSet<String> = BTreeSet::new();
-        for (p, _, _, reserved) in &notes {
-            if *reserved {
-                continue;
-            }
-            dirs.insert(
-                p.rsplit_once('/')
-                    .map(|(d, _)| d.to_string())
-                    .unwrap_or_default(),
-            );
+        for (p, title, desc) in concepts {
+            let dir = p
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_string())
+                .unwrap_or_default();
+            dirs.insert(dir.clone());
+            notes_by_dir.entry(dir).or_default().push((p, title, desc));
         }
         // Parent dirs of concept dirs also get an index (subdirectory bullets).
-        let all_dirs: BTreeSet<String> = dirs
-            .iter()
-            .flat_map(|d| {
-                let mut acc = vec![String::new()];
-                let mut cur = String::new();
-                for seg in d.split('/').filter(|s| !s.is_empty()) {
-                    cur = if cur.is_empty() {
-                        seg.to_string()
-                    } else {
-                        format!("{cur}/{seg}")
-                    };
-                    acc.push(cur.clone());
-                }
-                acc
-            })
-            .collect();
+        let mut all_dirs: BTreeSet<String> = BTreeSet::new();
+        for d in &dirs {
+            all_dirs.insert(String::new());
+            let mut cur = String::new();
+            for seg in d.split('/').filter(|s| !s.is_empty()) {
+                cur = if cur.is_empty() {
+                    seg.to_string()
+                } else {
+                    format!("{cur}/{seg}")
+                };
+                all_dirs.insert(cur.clone());
+            }
+        }
+        let mut subdirs_by_dir: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for d in &all_dirs {
+            if d.is_empty() {
+                continue;
+            }
+            let parent = d
+                .rsplit_once('/')
+                .map(|(p, _)| p.to_string())
+                .unwrap_or_default();
+            subdirs_by_dir.entry(parent).or_default().insert(d.clone());
+        }
 
+        let empty_notes: Vec<(String, String, Option<String>)> = Vec::new();
+        let empty_dirs: BTreeSet<String> = BTreeSet::new();
         let mut written = 0usize;
         for dir in &all_dirs {
             let rel = if dir.is_empty() {
@@ -318,19 +331,8 @@ impl VaultEngine {
                 .as_deref()
                 .map(|b| hex::encode(Sha256::digest(b)))
                 .unwrap_or_default();
-            let child_notes = self.store().dir_notes(id, dir).await?;
-            let child_dirs: BTreeSet<String> = all_dirs
-                .iter()
-                .filter(|d| {
-                    if dir.is_empty() {
-                        !d.is_empty() && !d.contains('/')
-                    } else {
-                        d.strip_prefix(&format!("{dir}/"))
-                            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
-                    }
-                })
-                .cloned()
-                .collect();
+            let child_notes = notes_by_dir.get(dir).unwrap_or(&empty_notes);
+            let child_dirs = subdirs_by_dir.get(dir).unwrap_or(&empty_dirs);
             if child_notes.is_empty() && child_dirs.is_empty() {
                 continue;
             }
@@ -347,9 +349,9 @@ impl VaultEngine {
             md.push_str(&format!("# {dir_title}\n"));
             if !child_notes.is_empty() {
                 md.push('\n');
-                for (p, title, desc) in &child_notes {
+                for (p, title, desc) in child_notes {
                     let fname = p.rsplit('/').next().unwrap_or(p);
-                    let d = desc.clone().unwrap_or_default();
+                    let d = desc.as_deref().unwrap_or("");
                     let tail = if d.is_empty() {
                         String::new()
                     } else {
@@ -363,7 +365,7 @@ impl VaultEngine {
             }
             if !child_dirs.is_empty() {
                 md.push_str("\n# Subdirectories\n\n");
-                for d in &child_dirs {
+                for d in child_dirs {
                     let name = d.rsplit('/').next().unwrap_or(d);
                     md.push_str(&format!("* [{name}]({name}/index.md)\n"));
                 }

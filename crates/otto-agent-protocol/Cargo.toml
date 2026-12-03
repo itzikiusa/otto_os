@@ -25,7 +25,7 @@ otto-transcript = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 chrono = { workspace = true }
 dashmap = { workspace = true }
 tracing = { workspace = true }

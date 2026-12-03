@@ -14,9 +14,9 @@ use tokio::task::JoinHandle;
 
 use crate::holder::paths::HolderLauncher;
 use crate::holder::protocol::{
-    read_frame, read_tolerant_frame, write_frame, DaemonFrame, HolderCheckpoint, HolderExitStatus,
-    HolderFrame, HolderReady, HolderSignal, HolderSpawnSpec, SequencedLine, ERROR_PREFIX,
-    HOLDER_ENV, PROTO_VERSION, READY_PREFIX,
+    read_frame, read_tolerant_frame, write_frame, DaemonCheckpointFrame, DaemonFrame,
+    HolderCheckpoint, HolderExitStatus, HolderFrame, HolderReady, HolderSignal, HolderSpawnSpec,
+    SequencedLine, ERROR_PREFIX, HOLDER_ENV, PROTO_VERSION, READY_PREFIX,
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -394,9 +394,7 @@ async fn adopt_socket_inner(
                         Some(ClientCmd::Detach(checkpoint)) => {
                             let _ = write_frame(
                                 &mut write_half,
-                                &DaemonFrame::Checkpoint {
-                                    checkpoint: checkpoint.to_wire_value(),
-                                },
+                                &DaemonCheckpointFrame::new(&checkpoint),
                             )
                             .await;
                             let _ = write_frame(&mut write_half, &DaemonFrame::Detach).await;
@@ -417,12 +415,10 @@ async fn adopt_socket_inner(
                     }
                     let next_cp = cp_rx.borrow_and_update().clone();
                     if let Some(cp) = next_cp {
-                        if write_frame(
-                            &mut write_half,
-                            &DaemonFrame::Checkpoint {
-                                checkpoint: cp.to_wire_value(),
-                            },
-                        ).await.is_err() {
+                        if write_frame(&mut write_half, &DaemonCheckpointFrame::new(&cp))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }

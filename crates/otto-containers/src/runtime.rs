@@ -26,7 +26,7 @@ use tokio::fs;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout, Instant};
 
-use crate::client::{classify_kiri_vm_state, DockerClient};
+use crate::client::{classify_kiri_vm_state, evict_socket_pool, DockerClient, InfoProbe};
 use crate::contexts::{normalize_socket_path, save_selection, SavedContextSelection};
 use crate::install::{current_install_state, provision_kiri};
 use crate::types::{InstallRuntimeReq, RuntimeStatusResp};
@@ -233,30 +233,34 @@ pub(crate) async fn runtime_status_in(
     last_error: Option<String>,
 ) -> RuntimeStatusResp {
     let allow_system = bin_override.is_none() && home.is_none();
-    let located = locate_kiri_binary(data_dir, bin_override, allow_system).await;
     let managed = managed_pid_for(registry, data_dir);
     let socket_path = managed
         .as_ref()
         .map(|(_, s)| s.clone())
         .unwrap_or_else(|| resolve_kiri_socket(home, socket_override));
-
-    let guest_dir = locate_guest_dir(
-        data_dir,
-        located.as_ref().map(|l| l.path.as_path()),
-        allow_system,
-    )
-    .await;
-    let guest_assets_present = cfg!(target_os = "linux") || guest_dir.is_some();
-
     let client = DockerClient::new(socket_path.clone());
-    let daemon_reachable = client.ping_ok().await;
+
+    let ((located, guest_dir), info_probe) = tokio::join!(
+        async {
+            let located = locate_kiri_binary(data_dir, bin_override, allow_system).await;
+            let guest_dir = locate_guest_dir(
+                data_dir,
+                located.as_ref().map(|l| l.path.as_path()),
+                allow_system,
+            )
+            .await;
+            (located, guest_dir)
+        },
+        client.probe_info(),
+    );
+    let guest_assets_present = cfg!(target_os = "linux") || guest_dir.is_some();
 
     let mut version = None;
     let mut vm_state = "offline".to_string();
     let mut running = false;
-
-    if daemon_reachable {
-        if let Some(info) = client.raw_info().await {
+    let daemon_reachable = match info_probe {
+        InfoProbe::Unreachable => false,
+        InfoProbe::Reachable(Some(info)) => {
             version = info
                 .get("KiriVersion")
                 .or_else(|| info.get("ServerVersion"))
@@ -265,11 +269,14 @@ pub(crate) async fn runtime_status_in(
             let classified = classify_kiri_vm_state(&info);
             vm_state = classified.to_string();
             running = classified != "stopped";
-        } else {
+            true
+        }
+        InfoProbe::Reachable(None) => {
             vm_state = "running".into();
             running = true;
+            true
         }
-    }
+    };
 
     let installed = located.is_some();
     let managed_by_otto = managed.is_some();
@@ -590,7 +597,9 @@ pub(crate) async fn stop_runtime_locked(
     };
 
     if let Some(proc) = managed {
+        let sock = proc.socket_path.clone();
         terminate_managed_process(proc).await;
+        evict_socket_pool(&sock);
         return Ok(runtime_status_in(
             registry,
             data_dir,
@@ -604,9 +613,10 @@ pub(crate) async fn stop_runtime_locked(
 
     // Not Otto-managed: if a Kiri daemon is reachable on the socket, ask it to stop its VM.
     let socket_path = resolve_kiri_socket(home, socket_override);
-    let client = DockerClient::new(socket_path);
+    let client = DockerClient::new(socket_path.clone());
     if client.ping_ok().await {
         client.post_control("/kiri/stop").await?;
+        evict_socket_pool(&socket_path);
     }
     Ok(runtime_status_in(
         registry,

@@ -115,7 +115,16 @@ export function stripComments(md: string): string {
     .join('\n');
 }
 
-function makeMarked(ctx: RenderCtx): Marked {
+// Scoped per-parse context ref so compiled `Marked` instances can be cached and
+// reused across streaming ticks without allocating `new Marked().use(...)` each
+// time. Re-entrant via save/restore in `renderNoteUnsanitized`.
+let activeCtx: RenderCtx | null = null;
+function currentCtx(): RenderCtx {
+  if (!activeCtx) throw new Error('markdown renderer invoked outside renderNoteUnsanitized');
+  return activeCtx;
+}
+
+function createMarked(extra?: MarkedExtension[]): Marked {
   const m = new Marked({ gfm: true, breaks: true, async: false });
 
   m.use({
@@ -132,6 +141,7 @@ function makeMarked(ctx: RenderCtx): Marked {
           return { type: 'vaultEmbed', raw: match[0], target: match[1] };
         },
         renderer(token) {
+          const ctx = currentCtx();
           const inner = String((token as unknown as { target: string }).target);
           const [t] = inner.split('|');
           const [target] = t.split('#');
@@ -157,6 +167,7 @@ function makeMarked(ctx: RenderCtx): Marked {
           return { type: 'wikilink', raw: match[0], inner: match[1] };
         },
         renderer(token) {
+          const ctx = currentCtx();
           const inner = String((token as unknown as { inner: string }).inner);
           const [targetPart, alias] = splitOnce(inner, '|');
           const [target, anchor] = splitOnce(targetPart, '#');
@@ -209,6 +220,7 @@ function makeMarked(ctx: RenderCtx): Marked {
         return `<h${depth} id="h-${esc(slugifyHeading(plain))}">${text}</h${depth}>\n`;
       },
       code({ text, lang }) {
+        const ctx = currentCtx();
         const l = (lang || '').trim().split(/\s+/)[0] || null;
         const diagram = diagramKind(l?.toLowerCase() ?? null, text);
         if (diagram) {
@@ -235,6 +247,7 @@ function makeMarked(ctx: RenderCtx): Marked {
         return `<blockquote>${body}</blockquote>\n`;
       },
       link({ href, title, tokens }) {
+        const ctx = currentCtx();
         const text = this.parser.parseInline(tokens);
         const t = title ? ` title="${esc(title)}"` : '';
         if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('//')) {
@@ -254,6 +267,7 @@ function makeMarked(ctx: RenderCtx): Marked {
         return `<a class="internal-link unresolved" href="#" data-raw="${esc(raw)}" data-unresolved="1"${t || ' title="Missing note"'}>${text}</a>`;
       },
       image({ href, text }) {
+        const ctx = currentCtx();
         const raw = decodeURIComponentSafe(href);
         if (/^https?:\/\//i.test(href)) {
           return `<img src="${esc(href)}" alt="${esc(text)}" loading="lazy" />`;
@@ -263,8 +277,38 @@ function makeMarked(ctx: RenderCtx): Marked {
       },
     },
   });
-  for (const ext of ctx.use ?? []) m.use(ext);
+  for (const ext of extra ?? []) m.use(ext);
   return m;
+}
+
+interface MarkedTrieNode {
+  marked?: Marked;
+  next: WeakMap<MarkedExtension, MarkedTrieNode>;
+}
+
+let baseMarked: Marked | null = null;
+const markedByUseArray = new WeakMap<MarkedExtension[], Marked>();
+const markedTrieRoot: MarkedTrieNode = { next: new WeakMap() };
+
+function getMarked(use?: MarkedExtension[]): Marked {
+  if (!use || use.length === 0) {
+    return (baseMarked ??= createMarked());
+  }
+  const arrayHit = markedByUseArray.get(use);
+  if (arrayHit) return arrayHit;
+  let node = markedTrieRoot;
+  for (let i = 0; i < use.length; i++) {
+    const ext = use[i];
+    let child = node.next.get(ext);
+    if (!child) {
+      child = { next: new WeakMap() };
+      node.next.set(ext, child);
+    }
+    node = child;
+  }
+  const inst = (node.marked ??= createMarked(use));
+  markedByUseArray.set(use, inst);
+  return inst;
 }
 
 // ```` ```rust src/retry.rs ```` / ```` ```ts title="a.ts" ```` / ```` ```py:tool.py ````.
@@ -343,5 +387,12 @@ export function renderNote(md: string, ctx: RenderCtx): string {
 export function renderNoteUnsanitized(md: string, ctx: RenderCtx): string {
   void ensureHljs(); // fire the lazy load; re-render picks it up
   const cleaned = stripComments(md);
-  return makeMarked(ctx).parse(cleaned, { async: false }) as string;
+  const marked = getMarked(ctx.use);
+  const prev = activeCtx;
+  activeCtx = ctx;
+  try {
+    return marked.parse(cleaned, { async: false }) as string;
+  } finally {
+    activeCtx = prev;
+  }
 }

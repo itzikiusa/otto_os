@@ -62,7 +62,7 @@ import {
 } from './cm-ide-lsp-dive.ts';
 import { appLive } from '../live.ts';
 import { answerLspApplyEdit } from './cm-ide-lsp-actions.ts';
-import { closeTransportSilently } from './cm-ide-lsp-transport.ts';
+import { clearLspTransportStates, closeTransportSilently, setLspTransportState, setLspTransportStates } from './cm-ide-lsp-transport.ts';
 import { createLspInlayExtension } from './cm-ide-lsp-inlay.ts';
 import { jenkinsLspSettings, onJenkinsLspSettings } from './cm-ide-lsp-jenkins.ts';
 import { cancelLspReconnects, IDE_LSP_DIAGNOSTICS_EVENT, isLspReconnecting, lspCooldownKey, lspHandshakeFailureReason, noteLspDaemonShutdown, noteLspSessionReady, noteLspSocketClosed, noteLspStatus } from './cm-ide-lsp-reconnect.ts';
@@ -256,8 +256,12 @@ export function disposePooledLspClients(opts?: {
 }): void {
   const normFilter = opts?.rootPath ? opts.rootPath.replace(/\\/g, '/').replace(/\/+$/, '') : '';
   // Everything torn down (project switch, IDE closed): no reattach is wanted any more.
-  if (!normFilter && opts?.forceAll) cancelLspReconnects();
+  if (!normFilter && opts?.forceAll) {
+    cancelLspReconnects();
+    clearLspTransportStates();
+  }
   if (normFilter && opts?.forceAll) {
+    clearLspTransportStates(normFilter);
     for (const [dirKey, canon] of [...canonicalModuleRootByDir.entries()]) {
       if (canon === normFilter || canon.startsWith(`${normFilter}/`) || dirKey.endsWith(`::${normFilter}`) || dirKey.includes(`::${normFilter}/`)) {
         canonicalModuleRootByDir.delete(dirKey);
@@ -346,12 +350,9 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
         await super.initialize();
         unavailableLangUntil.delete(langProbeKey);
         if (this.ready && serverLang === 'jenkinsfile') void this.notify('workspace/didChangeConfiguration', { settings: jenkinsLspSettings() });
-        if (this.ready) { noteLspSessionReady(resolvedRoot); noteLspStatus(resolvedRoot, 'ready', serverLang); }
+        if (this.ready) { setLspTransportStates([resolvedRoot, opts.rootPath], serverLang, 'ready'); noteLspSessionReady(resolvedRoot); noteLspStatus(resolvedRoot, 'ready', serverLang); }
       } catch {
-        const self = this as unknown as { isClosed?: boolean };
-        self.isClosed = true;
-        this.ready = false;
-        onHandshakeAborted?.();
+        const self = this as unknown as { isClosed?: boolean }; self.isClosed = true; this.ready = false; onHandshakeAborted?.();
       }
     }
 
@@ -359,8 +360,7 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
       params: Parameters<InstanceType<MarimoMod['LanguageServerClient']>['textDocumentDidOpen']>[0],
     ): Promise<boolean> {
       const self = this as unknown as { isClosed?: boolean };
-      if (!this.ready || self.isClosed) return Promise.resolve(false);
-      return super.textDocumentDidOpen(params).catch(() => false);
+      if (self.isClosed || !this.ready) return Promise.resolve(false); return super.textDocumentDidOpen(params).catch(() => false);
     }
 
     // The lint tooltip lists these as the diagnostic's fixes: refactors ("Move to a new
@@ -492,6 +492,7 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
       }
     }
     const root = entry.rootPath;
+    setLspTransportStates([root, resolvedRoot, opts.rootPath], serverLang, 'unavailable');
     entry.evictFn();
     if (daemonShutdown) noteLspDaemonShutdown(root, hadSession, (resume) => appLive.onConnection((up) => { if (up) resume(); }));
     else noteLspSocketClosed(root, hadSession);
@@ -516,13 +517,10 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
     if (rawNotif.method === 'otto/lspAttached' && typeof rawNotif.params?.root === 'string' && rawNotif.params.root) {
       const canonRoot = rawNotif.params.root.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
       entry.rootPath = canonRoot;
+      setLspTransportState(canonRoot, serverLang, client.ready ? 'ready' : 'connecting');
       recordCanonicalModuleRoot(serverLang, connKey, fileDir, canonRoot);
       const canonKey = `${serverLang}::${connKey}::${canonRoot}`;
-      if (canonKey !== entry.key) {
-        entry.aliasKeys.add(canonKey);
-        const curCanon = clientPool.get(canonKey);
-        if (!curCanon || curCanon.disposed) clientPool.set(canonKey, entry);
-      }
+      if (canonKey !== entry.key) { entry.aliasKeys.add(canonKey); const curCanon = clientPool.get(canonKey); if (!curCanon || curCanon.disposed) clientPool.set(canonKey, entry); }
       return;
     }
     if (n.method !== 'textDocument/publishDiagnostics' || !n.params?.uri) return;
@@ -561,6 +559,7 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
 
   clientPool.set(key, entry);
   scheduleIdleDispose(entry, IDLE_CLOSE_MS);
+  setLspTransportStates([resolvedRoot, opts.rootPath], serverLang, 'connecting');
   noteLspStatus(resolvedRoot, 'starting', serverLang);
   return entry;
 }
@@ -571,7 +570,10 @@ export async function buildPooledLspExtensions(opts: AttachPooledLspOptions): Pr
   const resolvedRoot = resolveIdeLspModuleRoot(opts.rootPath, opts.filePath, opts.projectFolders);
   const langProbeKey = lspCooldownKey(serverLang, opts.connId, resolvedRoot);
   const cooldownUntil = unavailableLangUntil.get(langProbeKey) ?? 0;
-  if (cooldownUntil > Date.now() && !isLspReconnecting(resolvedRoot) && !isLspReconnecting(opts.rootPath)) return [];
+  if (cooldownUntil > Date.now() && !isLspReconnecting(resolvedRoot) && !isLspReconnecting(opts.rootPath)) {
+    setLspTransportStates([resolvedRoot, opts.rootPath], serverLang, 'unavailable');
+    return [];
+  }
   if (cooldownUntil > 0) unavailableLangUntil.delete(langProbeKey);
   const absFile = toAbsoluteIdeFilePath(resolvedRoot, opts.filePath);
   if (!absFile || isSecretIdePath(absFile)) return [];

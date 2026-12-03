@@ -5,12 +5,17 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import VirtualList from '../../lib/components/VirtualList.svelte';
   import { containersApi } from '../../lib/api/containers';
   import { loadErrorText } from '../../lib/loadError';
   import { copyWithToast } from '../../lib/clipboard';
   import { plural } from '../../lib/plural';
   import type { ContainerLogLine } from '../../lib/api/types/containers';
   import { filterLogLines, formatLogsForCopy, type LogStreamFilter } from './containers-util';
+
+  interface IndexedLogLine extends ContainerLogLine {
+    id: number;
+  }
 
   interface Props {
     containerId: string;
@@ -25,14 +30,29 @@
   let softWrap = $state(false);
   let streamFilter = $state<LogStreamFilter>('all');
   let findQuery = $state('');
-  let lines = $state.raw<ContainerLogLine[]>([]);
+  let debouncedFind = $state('');
+  let lines = $state.raw<IndexedLogLine[]>([]);
   let truncated = $state(false);
   let loading = $state(false);
   let error = $state<string | null>(null);
   let loadSeq = 0;
+  let nextLineId = 1;
   let activeAbort: AbortController | null = null;
 
-  const visibleLines = $derived(filterLogLines(lines, findQuery, streamFilter));
+  // Debounce in-buffer log search so typing over 5,000 lines doesn't re-filter every keystroke.
+  $effect(() => {
+    const q = findQuery;
+    if (!q) {
+      debouncedFind = '';
+      return;
+    }
+    const timer = setTimeout(() => {
+      debouncedFind = q;
+    }, 120);
+    return () => clearTimeout(timer);
+  });
+
+  const visibleLines = $derived(filterLogLines(lines, debouncedFind, streamFilter) as IndexedLogLine[]);
 
   async function loadLogs(): Promise<void> {
     activeAbort?.abort();
@@ -44,7 +64,7 @@
     try {
       const resp = await containersApi.logs(containerId, { tail, timestamps }, ac.signal);
       if (seq !== loadSeq || ac.signal.aborted) return;
-      lines = resp.lines;
+      lines = resp.lines.map((line) => ({ ...line, id: nextLineId++ }));
       truncated = resp.truncated;
     } catch (e) {
       if (seq !== loadSeq || ac.signal.aborted) return;
@@ -210,14 +230,23 @@
         />
       {:else}
         <div class="ct-logs-scroller" class:wrap={softWrap} dir="ltr">
-          {#each visibleLines as line, idx (idx)}
-            <div class="ct-log-line" class:stderr={line.stream === 'stderr'}>
-              {#if timestamps && line.timestamp}
-                <span class="ct-log-ts">{line.timestamp}</span>
-              {/if}
-              <span class="ct-log-text">{line.text}</span>
-            </div>
-          {/each}
+          <VirtualList
+            items={visibleLines}
+            estimateHeight={19}
+            overscan={14}
+            class="ct-logs-vlist"
+            key={(line) => line.id}
+            findText={(line) => (timestamps && line.timestamp ? `${line.timestamp} ${line.text}` : line.text)}
+          >
+            {#snippet row(line)}
+              <div class="ct-log-line" class:stderr={line.stream === 'stderr'}>
+                {#if timestamps && line.timestamp}
+                  <span class="ct-log-ts">{line.timestamp}</span>
+                {/if}
+                <span class="ct-log-text">{line.text}</span>
+              </div>
+            {/snippet}
+          </VirtualList>
         </div>
       {/if}
     </LoadState>
@@ -303,12 +332,18 @@
   .ct-logs-scroller {
     flex: 1;
     min-block-size: 0;
-    overflow: auto;
-    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
     background: var(--term-bg);
     font-family: var(--font-mono);
     font-size: var(--fs-s);
     line-height: 1.5;
+  }
+  .ct-logs-scroller :global(.ct-logs-vlist) {
+    flex: 1;
+    min-block-size: 0;
+    padding: 10px 12px;
   }
   .ct-log-line {
     display: flex;

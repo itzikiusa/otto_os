@@ -196,7 +196,7 @@ mod tests {
         ResolvedTarget::Local {
             root: root.to_path_buf(),
             additional_roots: Vec::new(),
-            readonly_roots: Vec::new(),
+            readonly_roots: crate::target::LazyReadonlyRoots::ready(Vec::new()),
             is_root_user,
             actor_id: "u".into(),
         }

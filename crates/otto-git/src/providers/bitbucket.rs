@@ -929,6 +929,56 @@ impl super::GitProvider for Bitbucket {
         })
     }
 
+    async fn get_pr_readiness(&self, r: &RemoteRef, number: u64) -> Result<PrDetail> {
+        let pr_path = Self::pr_path(r, &format!("/{number}"));
+        let (pr, me, ci, rules, tasks) = tokio::join!(
+            self.get_json_cached(&pr_path),
+            self.me(),
+            self.fetch_ci_status_with_cache(r, number, true),
+            self.merge_rules(r),
+            self.pr_tasks(r, number),
+        );
+        let pr = pr?;
+        let me = me.as_ref();
+        let approved_by: Vec<String> = varr(&pr, &["participants"])
+            .iter()
+            .filter(|p| p.get("approved").and_then(Value::as_bool).unwrap_or(false))
+            .map(|p| vstr(p, &["user", "display_name"]))
+            .collect();
+        let reviewers = reviewers_from(&pr, me);
+        let description = {
+            let d = vstr(&pr, &["description"]);
+            if d.is_empty() {
+                vstr(&pr, &["summary", "raw"])
+            } else {
+                d
+            }
+        };
+        let mut summary = summary_for(&pr, me);
+        summary.ci_status = Some(ci.state.clone());
+        let merge_checks = match (&rules, summary.state) {
+            (Some(rules), PrState::Open) => merge_checks(
+                rules,
+                &summary.target_branch,
+                &pr,
+                &ci,
+                tasks.map(|t| t.open),
+            ),
+            _ => Vec::new(),
+        };
+        Ok(PrDetail {
+            summary,
+            description_md: description,
+            comments: Vec::new(),
+            approved_by,
+            reviewers,
+            mergeable: None,
+            reactions_supported: false,
+            merge_checks,
+            task_count: tasks,
+        })
+    }
+
     async fn get_pr_diff(&self, r: &RemoteRef, number: u64) -> Result<DiffResp> {
         // Returns a redirect to the raw unified diff; reqwest follows it.
         let text = self
@@ -937,7 +987,7 @@ impl super::GitProvider for Bitbucket {
                 &Self::pr_path(r, &format!("/{number}/diff{}", self.ws_param('?'))),
             )
             .await?;
-        Ok(crate::parse::parse_diff(&text))
+        crate::local::off_runtime(text.len(), move || crate::parse::parse_diff(&text)).await
     }
 
     /// `GET …/pullrequests/{n}/diffstat`: status + `lines_added/removed` per
@@ -1000,7 +1050,9 @@ impl super::GitProvider for Bitbucket {
                 &Self::pr_path(r, &format!("/{number}/diff?{q}")),
             )
             .await?;
-        Ok(Some(crate::parse::parse_diff(&text)))
+        let diff =
+            crate::local::off_runtime(text.len(), move || crate::parse::parse_diff(&text)).await?;
+        Ok(Some(diff))
     }
 
     async fn create_pr(&self, r: &RemoteRef, req: &CreatePrReq) -> Result<PrSummary> {

@@ -67,15 +67,32 @@
   let fadeStart = $state(false);
   let fadeEnd = $state(false);
   let wrapTrailing = $state(false);
+  let isRtl = false;
+  let scrollRaf = 0;
 
-  function measure(): void {
+  /** Lightweight scroll-edge check: reads only scroll geometry (no getComputedStyle / child loop). */
+  function updateFadeEdges(): void {
     const list = listEl;
     if (!list) return;
     const max = list.scrollWidth - list.clientWidth;
-    const rtl = getComputedStyle(list).direction === 'rtl';
-    const pos = rtl ? -list.scrollLeft : list.scrollLeft; // 0 = at the start edge
+    const pos = isRtl ? -list.scrollLeft : list.scrollLeft; // 0 = at the start edge
     fadeStart = max > 1 && pos > 1;
     fadeEnd = max > 1 && pos < max - 1;
+  }
+
+  function onListScroll(): void {
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      updateFadeEdges();
+    });
+  }
+
+  function measureWrap(): void {
+    const list = listEl;
+    if (!list) return;
+    isRtl = getComputedStyle(list).direction === 'rtl';
+    updateFadeEdges();
     const root = rootEl;
     const trail = trailEl;
     if (root && trail) {
@@ -94,11 +111,17 @@
     const root = rootEl;
     const list = listEl;
     if (!root || !list || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => measure());
+    const ro = new ResizeObserver(() => measureWrap());
     ro.observe(root);
     ro.observe(list);
     for (const el of Array.from(list.children)) ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      if (scrollRaf) {
+        cancelAnimationFrame(scrollRaf);
+        scrollRaf = 0;
+      }
+    };
   });
 
   // Keep the selected tab visible when `value` changes in code (and after the
@@ -111,7 +134,7 @@
     queueMicrotask(() => {
       const on = list.querySelector<HTMLElement>('[aria-selected="true"]');
       on?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-      measure();
+      measureWrap();
     });
   });
 
@@ -148,7 +171,7 @@
     aria-label={label}
     data-testid={testid}
     bind:this={listEl}
-    onscroll={measure}
+    onscroll={onListScroll}
   >
     {#each tabs as t (t.id)}
       <button

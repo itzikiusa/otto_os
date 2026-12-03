@@ -149,9 +149,22 @@ pub async fn list_instances(
     a: &AwsAccountRow,
     q: &InstancesQuery,
 ) -> Result<InstancesResp> {
-    let v = svc
-        .run_json(a, q.region.as_deref(), &["rds", "describe-db-instances"])
-        .await?;
+    let native = match svc.native_target(a, q.region.as_deref()).await? {
+        Some(t) => {
+            crate::native::fallback(crate::native::rds_describe_db_instances(&t, None, None).await)?
+        }
+        None => None,
+    };
+    let v = match native {
+        Some(v) => {
+            svc.touch(a).await;
+            v
+        }
+        None => {
+            svc.run_json(a, q.region.as_deref(), &["rds", "describe-db-instances"])
+                .await?
+        }
+    };
     let mut instances = normalize_instances(&v);
     if let Some(text) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         instances.retain(|i| matches_query(i, text));
@@ -166,18 +179,31 @@ pub async fn describe_instance(
     region: Option<&str>,
 ) -> Result<InstanceDetail> {
     validate_identifier(id)?;
-    let v = svc
-        .run_json(
-            a,
-            region,
-            &[
-                "rds",
-                "describe-db-instances",
-                "--db-instance-identifier",
-                id,
-            ],
-        )
-        .await?;
+    let native = match svc.native_target(a, region).await? {
+        Some(t) => crate::native::fallback(
+            crate::native::rds_describe_db_instances(&t, Some(id), None).await,
+        )?,
+        None => None,
+    };
+    let v = match native {
+        Some(v) => {
+            svc.touch(a).await;
+            v
+        }
+        None => {
+            svc.run_json(
+                a,
+                region,
+                &[
+                    "rds",
+                    "describe-db-instances",
+                    "--db-instance-identifier",
+                    id,
+                ],
+            )
+            .await?
+        }
+    };
     let raw = v
         .get("DBInstances")
         .and_then(|d| d.as_array())

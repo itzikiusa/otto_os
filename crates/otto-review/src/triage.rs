@@ -108,13 +108,10 @@ pub async fn with_verdict(findings: &ReviewFindingsRepo, mut review: Review) -> 
     review
 }
 
-/// [`with_verdict`] for a list of reviews (history, newest first).
+/// [`with_verdict`] for a list of reviews (history, newest first), queried
+/// concurrently instead of serially N+1.
 pub async fn with_verdicts(findings: &ReviewFindingsRepo, reviews: Vec<Review>) -> Vec<Review> {
-    let mut out = Vec::with_capacity(reviews.len());
-    for r in reviews {
-        out.push(with_verdict(findings, r).await);
-    }
-    out
+    futures_util::future::join_all(reviews.into_iter().map(|r| with_verdict(findings, r))).await
 }
 
 // ---------------------------------------------------------------------------

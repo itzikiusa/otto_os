@@ -145,7 +145,7 @@ pub fn scan_patch_for_secrets(
     out: &mut Vec<PreflightFinding>,
     seen: &mut HashSet<(String, u32, String)>,
 ) {
-    let mut current_path: Option<String> = None;
+    let mut current_path: Option<&str> = None;
     let mut new_line: u32 = 0;
 
     for raw_line in patch.lines() {
@@ -156,12 +156,7 @@ pub fn scan_patch_for_secrets(
             current_path = if rest == "/dev/null" {
                 None
             } else {
-                Some(
-                    rest.strip_prefix("b/")
-                        .unwrap_or(rest)
-                        .trim_matches('"')
-                        .to_string(),
-                )
+                Some(rest.strip_prefix("b/").unwrap_or(rest).trim_matches('"'))
             };
             continue;
         }
@@ -186,23 +181,33 @@ pub fn scan_patch_for_secrets(
         if let Some(added) = raw_line.strip_prefix('+') {
             let line_no = new_line;
             new_line = new_line.saturating_add(1);
-            let Some(ref path) = current_path else {
+            let Some(path) = current_path else {
                 continue;
             };
             // Normalize common inline delimiters (`"`, `'`, `,`, `&`) to spaces
+            // only when present (zero per-line String alloc on ordinary lines)
             // so compact JSON (`{"k":"ghp_..."}`), query strings, and function
             // args are tokenized by `redact_text` without breaking PEM headers
             // or `Bearer <tok>` / `KEY=VALUE` shapes.
-            let normalized: String = added
-                .chars()
-                .map(|c| {
-                    if matches!(c, '"' | '\'' | ',' | '&') {
-                        ' '
-                    } else {
-                        c
-                    }
-                })
-                .collect();
+            let normalized: std::borrow::Cow<'_, str> = if added
+                .bytes()
+                .any(|b| matches!(b, b'"' | b'\'' | b',' | b'&'))
+            {
+                std::borrow::Cow::Owned(
+                    added
+                        .chars()
+                        .map(|c| {
+                            if matches!(c, '"' | '\'' | ',' | '&') {
+                                ' '
+                            } else {
+                                c
+                            }
+                        })
+                        .collect(),
+                )
+            } else {
+                std::borrow::Cow::Borrowed(added)
+            };
             let mut hit_kinds: Vec<String> = redact_text(&normalized)
                 .hits
                 .into_iter()
@@ -216,11 +221,11 @@ pub fn scan_patch_for_secrets(
                 if out.len() >= MAX_FINDINGS_PER_BUCKET {
                     break;
                 }
-                let dedupe_key = (path.clone(), line_no, kind.clone());
+                let dedupe_key = (path.to_string(), line_no, kind.clone());
                 if seen.insert(dedupe_key) {
                     out.push(PreflightFinding {
                         kind: "secret".into(),
-                        path: path.clone(),
+                        path: path.to_string(),
                         detail: format!("potential {kind} secret detected"),
                         commit: commit_short.map(str::to_string),
                         line: Some(line_no),
@@ -259,46 +264,37 @@ impl LocalGit {
             Self::guard_ref(r)?;
         }
 
-        // Determine target ref and branch name.
-        let (target_ref, branch_name) = if let Some(b) = branch_opt {
-            let full = format!("refs/heads/{b}");
-            if self.ref_exists(&full).await {
-                (full, Some(b.to_string()))
-            } else if self.ref_exists(b).await {
-                (b.to_string(), Some(b.to_string()))
-            } else {
-                return Err(Error::Invalid(format!("branch '{b}' not found")));
-            }
-        } else {
-            let cur = self
-                .current_branch()
-                .await
-                .unwrap_or_else(|_| "HEAD".into());
-            let bname = (cur != "HEAD").then_some(cur);
-            ("HEAD".to_string(), bname)
-        };
-
-        // Empty unborn repository: nothing to push.
-        if !self.ref_exists(&target_ref).await {
+        // Determine target ref, branch name, and base ref via `git2` (0 spawns).
+        let (target_ref, branch_name, target_exists) = crate::plumbing::resolve_preflight_target(
+            self.path().to_path_buf(),
+            branch_opt.map(str::to_string),
+        )
+        .await?;
+        if !target_exists {
             return Ok(PushPreflightResp::empty());
         }
 
-        let base_ref = self
-            .resolve_preflight_base(remote_opt, branch_name.as_deref(), &target_ref)
-            .await;
+        let base_ref = crate::plumbing::resolve_preflight_base(
+            self.path().to_path_buf(),
+            remote_opt.map(str::to_string),
+            branch_name,
+            target_ref.clone(),
+        )
+        .await;
 
         let range_arg = match base_ref {
             Some(ref base) => format!("{base}..{target_ref}"),
             None => target_ref.clone(),
         };
 
-        let (count_ok, count_out, _, _) = self
-            .run_raw_class(
-                &["rev-list", "--count", &range_arg],
-                &[],
-                SpawnClass::LocalRead,
-            )
-            .await?;
+        let max_arg = format!("--max-count={MAX_COMMITS_SCANNED}");
+        let count_args = ["rev-list", "--count", &range_arg];
+        let list_args = ["rev-list", &max_arg, &range_arg];
+        let (count_res, list_res) = tokio::join!(
+            self.run_raw_class(&count_args, &[], SpawnClass::LocalRead),
+            self.run_raw_class(&list_args, &[], SpawnClass::LocalRead),
+        );
+        let (count_ok, count_out, _, _) = count_res?;
         let commits_ahead = if count_ok {
             count_out.trim().parse::<usize>().unwrap_or(0)
         } else {
@@ -307,15 +303,7 @@ impl LocalGit {
         if commits_ahead == 0 {
             return Ok(PushPreflightResp::empty());
         }
-
-        let max_arg = format!("--max-count={MAX_COMMITS_SCANNED}");
-        let (list_ok, list_out, _, _) = self
-            .run_raw_class(
-                &["rev-list", &max_arg, &range_arg],
-                &[],
-                SpawnClass::LocalRead,
-            )
-            .await?;
+        let (list_ok, list_out, _, _) = list_res?;
         if !list_ok {
             return Ok(PushPreflightResp::empty());
         }
@@ -329,32 +317,12 @@ impl LocalGit {
             return Ok(PushPreflightResp::empty()); // a bare `git show` would read HEAD
         }
 
-        let mut secrets = Vec::new();
-        let mut secret_seen = HashSet::new();
-        let mut control_paths = Vec::new();
-        let mut control_seen = HashSet::new();
-        let mut blob_candidates: Vec<(String, String, String)> = Vec::new(); // (oid, path, short_sha)
-        let mut blob_oids_seen = HashSet::new();
-
-        // Two spawns for the whole range, not two per commit (a 64-commit
-        // push ran 133 git processes in a row, preflight p95 1 s):
+        // Two spawns for the whole range, run concurrently via `tokio::join!`:
         // `diff-tree --stdin` prints each commit's sha ahead of its entries,
         // and `git show` over every commit starts each patch with a `\x1e`
         // line, which no diff line can start with.
         let revs: String = commits.iter().map(|s| format!("{s}\n")).collect();
         let raw_cmd = GitCmd::read(&["diff-tree", "--stdin", "--root", "-r", "--raw", "-z"]);
-        let (dt_ok, dt_out, dt_err, code) = self.exec(&raw_cmd, Some(revs.as_bytes())).await?;
-        let dt_out = String::from_utf8_lossy(&dt_out);
-        if !dt_ok {
-            return Err(crate::local::upstream_err(&dt_err, &dt_out, code));
-        }
-        let mut raw_by_commit: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
-        for (commit, status, dst_oid, path) in parse_raw_diff_tree_z(&dt_out) {
-            raw_by_commit
-                .entry(commit)
-                .or_default()
-                .push((status, dst_oid, path));
-        }
         // `--no-show-signature`: a user's `log.showSignature=true` prints the
         // signature check ahead of a signed commit's record, which hid every
         // patch from the scan. A record we cannot read fails the preflight
@@ -367,55 +335,96 @@ impl LocalGit {
             "--no-textconv",
         ]);
         show.extend(commits.iter().map(String::as_str));
-        let show_out = self.run_read(&show).await?;
-        let patches: HashMap<&str, &str> = show_out
-            .strip_prefix('\u{1e}')
-            .unwrap_or("")
-            .split("\n\u{1e}")
-            // An empty commit's record is its sha alone: when it is not the
-            // last one, the split took its only newline.
-            .map(|c| c.split_once('\n').unwrap_or((c, "")))
-            .collect();
-        if commits.iter().any(|c| !patches.contains_key(c.as_str())) {
-            return Err(Error::Upstream(
-                "push preflight could not read the outgoing commits' patches".into(),
-            ));
+        let (dt_res, show_res) = tokio::join!(
+            self.exec(&raw_cmd, Some(revs.as_bytes())),
+            self.run_read(&show)
+        );
+        let (dt_ok, dt_bytes, dt_err, code) = dt_res?;
+        if !dt_ok {
+            let dt_out = String::from_utf8_lossy(&dt_bytes);
+            return Err(crate::local::upstream_err(&dt_err, &dt_out, code));
         }
+        let show_out = show_res?;
 
-        for sha in &commits {
-            let short = &sha[..sha.len().min(7)];
-
-            // 1. Touched files and new blob OIDs (diff-tree --raw -z).
-            for (status, dst_oid, path) in raw_by_commit.remove(sha).unwrap_or_default() {
-                if status == "D" {
-                    continue;
+        // Offload diff-tree parsing, control-path classification, and secret
+        // scanning off the Tokio runtime.
+        let scan_size = dt_bytes.len().saturating_add(show_out.len());
+        let (secrets, control_paths, blob_candidates) =
+            crate::local::off_runtime(scan_size, move || {
+                let dt_out = String::from_utf8_lossy(&dt_bytes);
+                let mut raw_by_commit: HashMap<String, Vec<(String, String, String)>> =
+                    HashMap::new();
+                for (commit, status, dst_oid, path) in parse_raw_diff_tree_z(&dt_out) {
+                    raw_by_commit
+                        .entry(commit)
+                        .or_default()
+                        .push((status, dst_oid, path));
                 }
-                if control_paths.len() < MAX_FINDINGS_PER_BUCKET {
-                    if let Some(reason) = classify_control_path(&path) {
-                        if control_seen.insert(path.clone()) {
-                            control_paths.push(PreflightFinding {
-                                kind: "control_path".into(),
-                                path: path.clone(),
-                                detail: reason.into(),
-                                commit: Some(short.to_string()),
-                                line: None,
-                                bytes: None,
-                            });
+                let patches: HashMap<&str, &str> = show_out
+                    .strip_prefix('\u{1e}')
+                    .unwrap_or("")
+                    .split("\n\u{1e}")
+                    // An empty commit's record is its sha alone: when it is not the
+                    // last one, the split took its only newline.
+                    .map(|c| c.split_once('\n').unwrap_or((c, "")))
+                    .collect();
+                if commits.iter().any(|c| !patches.contains_key(c.as_str())) {
+                    return Err(Error::Upstream(
+                        "push preflight could not read the outgoing commits' patches".into(),
+                    ));
+                }
+
+                let mut secrets = Vec::new();
+                let mut secret_seen = HashSet::new();
+                let mut control_paths = Vec::new();
+                let mut control_seen = HashSet::new();
+                let mut blob_candidates: Vec<(String, String, String)> = Vec::new();
+                let mut blob_oids_seen = HashSet::new();
+
+                for sha in &commits {
+                    let short = &sha[..sha.len().min(7)];
+
+                    // 1. Touched files and new blob OIDs (diff-tree --raw -z).
+                    for (status, dst_oid, path) in raw_by_commit.remove(sha).unwrap_or_default() {
+                        if status == "D" {
+                            continue;
+                        }
+                        if control_paths.len() < MAX_FINDINGS_PER_BUCKET {
+                            if let Some(reason) = classify_control_path(&path) {
+                                if control_seen.insert(path.clone()) {
+                                    control_paths.push(PreflightFinding {
+                                        kind: "control_path".into(),
+                                        path: path.clone(),
+                                        detail: reason.into(),
+                                        commit: Some(short.to_string()),
+                                        line: None,
+                                        bytes: None,
+                                    });
+                                }
+                            }
+                        }
+                        if !dst_oid.chars().all(|c| c == '0')
+                            && blob_oids_seen.insert(dst_oid.clone())
+                        {
+                            blob_candidates.push((dst_oid, path, short.to_string()));
+                        }
+                    }
+
+                    // 2. Scan added diff lines for secrets.
+                    if let Some(patch) = patches.get(sha.as_str()) {
+                        if secrets.len() < MAX_FINDINGS_PER_BUCKET {
+                            scan_patch_for_secrets(
+                                patch,
+                                Some(short),
+                                &mut secrets,
+                                &mut secret_seen,
+                            );
                         }
                     }
                 }
-                if !dst_oid.chars().all(|c| c == '0') && blob_oids_seen.insert(dst_oid.clone()) {
-                    blob_candidates.push((dst_oid, path, short.to_string()));
-                }
-            }
-
-            // 2. Scan added diff lines for secrets.
-            if let Some(patch) = patches.get(sha.as_str()) {
-                if secrets.len() < MAX_FINDINGS_PER_BUCKET {
-                    scan_patch_for_secrets(patch, Some(short), &mut secrets, &mut secret_seen);
-                }
-            }
-        }
+                Ok((secrets, control_paths, blob_candidates))
+            })
+            .await??;
 
         // 3. Batch-check blob sizes via `git cat-file --batch-check`.
         let mut large_blobs = Vec::new();
@@ -450,49 +459,6 @@ impl LocalGit {
             control_paths,
             large_blobs,
         })
-    }
-
-    async fn ref_exists(&self, rev: &str) -> bool {
-        matches!(
-            self.run_raw_class(
-                &["rev-parse", "--verify", "--quiet", rev],
-                &[],
-                SpawnClass::LocalRead,
-            )
-            .await,
-            Ok((true, _, _, _))
-        )
-    }
-
-    async fn resolve_preflight_base(
-        &self,
-        remote: Option<&str>,
-        branch: Option<&str>,
-        target_ref: &str,
-    ) -> Option<String> {
-        let mut candidates: Vec<String> = Vec::new();
-        if let (Some(r), Some(b)) = (remote, branch) {
-            candidates.push(format!("refs/remotes/{r}/{b}"));
-        }
-        if target_ref == "HEAD" {
-            candidates.push("@{upstream}".into());
-        } else if let Some(b) = branch {
-            candidates.push(format!("{b}@{{upstream}}"));
-        }
-        let fallback_remote = remote.unwrap_or("origin");
-        if let Some(b) = branch {
-            candidates.push(format!("refs/remotes/{fallback_remote}/{b}"));
-        }
-        candidates.push(format!("refs/remotes/{fallback_remote}/HEAD"));
-        candidates.push(format!("refs/remotes/{fallback_remote}/main"));
-        candidates.push(format!("refs/remotes/{fallback_remote}/master"));
-
-        for cand in candidates {
-            if self.ref_exists(&cand).await {
-                return Some(cand);
-            }
-        }
-        None
     }
 
     async fn batch_blob_sizes<'a>(

@@ -445,6 +445,18 @@ impl Driver for MysqlDriver {
     }
 
     async fn object_detail(&self, cfg: &ResolvedConfig, path: &NodePath) -> Result<ObjectDetail> {
+        self.object_detail_with_opts(cfg, path, false).await
+    }
+
+    /// Object metadata with opt-in `information_schema.tables.table_rows`
+    /// estimate fetched in parallel inside the same `tokio::join!` wave as
+    /// columns, indexes, foreign keys, and `SHOW CREATE`.
+    async fn object_detail_with_opts(
+        &self,
+        cfg: &ResolvedConfig,
+        path: &NodePath,
+        approx_row_count: bool,
+    ) -> Result<ObjectDetail> {
         // Stored procedure / function: no columns/indexes/FKs — just parameters
         // (rendered as the object's "columns") and the CREATE DDL.
         if path.get("procedure").is_some() || path.get("function").is_some() {
@@ -467,9 +479,8 @@ impl Driver for MysqlDriver {
 
         let pool = self.pool(cfg).await?;
 
-        // The four catalog reads are independent: one concurrent wave (pool of
-        // 6) instead of four back-to-back round trips.
-        // Columns from information_schema.
+        // All independent catalog reads (plus opt-in InnoDB table_rows estimate)
+        // run in one concurrent wave on the 6-connection pool.
         let cols_q = sqlx::query_as::<_, ColumnRow>(
             // CAST text columns to CHAR (MySQL 8 returns information_schema text
             // as VARBINARY); keep the original names so FromRow still matches.
@@ -490,7 +501,26 @@ impl Driver for MysqlDriver {
         .bind(&table)
         .fetch_all(&pool);
 
-        let (col_rows, indexes, foreign_keys, ddl) = tokio::join!(
+        let stats_q = async {
+            if approx_row_count && !is_view {
+                // MariaDB answers BIGINT UNSIGNED: cast, or the decode fails silently.
+                sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT CAST(table_rows AS SIGNED) FROM information_schema.tables \
+                     WHERE table_schema = ? AND table_name = ? AND table_type = 'BASE TABLE'",
+                )
+                .bind(&db)
+                .bind(&table)
+                .fetch_optional(&pool)
+                .await
+                .ok()
+                .flatten()
+                .flatten()
+            } else {
+                None
+            }
+        };
+
+        let (col_rows, indexes, foreign_keys, ddl, est) = tokio::join!(
             cols_q,
             // Indexes via SHOW INDEX, grouped by Key_name (ordered by Seq_in_index).
             self.indexes_of(&pool, &db, &table),
@@ -498,6 +528,7 @@ impl Driver for MysqlDriver {
             self.foreign_keys_of(&pool, &db, &table),
             // DDL via SHOW CREATE TABLE / VIEW (2nd column).
             self.show_create(&pool, &db, &table, is_view),
+            stats_q,
         );
         let col_rows = col_rows.map_err(types::upstream)?;
         let indexes = indexes?;
@@ -527,10 +558,6 @@ impl Driver for MysqlDriver {
             });
         }
 
-        // Row count is intentionally left empty: the only cheap source here is
-        // information_schema.tables.table_rows, which is an InnoDB *estimate*
-        // (often wildly off) — the user doesn't want estimated counts shown.
-
         let mut detail = ObjectDetail::new(
             table,
             if is_view {
@@ -543,46 +570,7 @@ impl Driver for MysqlDriver {
         detail.primary_key = primary_key;
         detail.indexes = indexes;
         detail.foreign_keys = foreign_keys;
-        // detail.row_count stays None — no estimated counts by default.
-        // See `object_detail_with_opts` for the opt-in InnoDB estimate.
         detail.ddl = ddl;
-        Ok(detail)
-    }
-
-    /// Opt-in: populate `row_count` from `information_schema.tables.table_rows`
-    /// (an InnoDB page-statistics estimate — may be off by ±30% or more on large
-    /// tables, but is zero-cost compared with `COUNT(*)`). Only fills the count for
-    /// BASE TABLEs; views and non-InnoDB tables return None.
-    async fn object_detail_with_opts(
-        &self,
-        cfg: &ResolvedConfig,
-        path: &NodePath,
-        approx_row_count: bool,
-    ) -> Result<ObjectDetail> {
-        let mut detail = self.object_detail(cfg, path).await?;
-        if !approx_row_count || detail.kind != NodeKind::Table {
-            return Ok(detail);
-        }
-        let db = match path.get("db") {
-            Some(d) => d.to_string(),
-            None => return Ok(detail),
-        };
-        let table = match path.get("table") {
-            Some(t) => t.to_string(),
-            None => return Ok(detail),
-        };
-        let pool = self.pool(cfg).await?;
-        // `table_rows` is i64 in InnoDB statistics; treat negative/NULL as absent.
-        let est: Option<i64> = sqlx::query_scalar(
-            // MariaDB answers BIGINT UNSIGNED: cast, or the decode fails silently.
-            "SELECT CAST(table_rows AS SIGNED) FROM information_schema.tables \
-             WHERE table_schema = ? AND table_name = ? AND table_type = 'BASE TABLE'",
-        )
-        .bind(&db)
-        .bind(&table)
-        .fetch_optional(&pool)
-        .await
-        .unwrap_or(None);
         if let Some(n) = est.filter(|&n| n >= 0) {
             detail.row_count = Some(n);
         }
@@ -1137,27 +1125,58 @@ impl MysqlDriver {
             other => return Err(types::invalid(format!("unknown folder: {other}"))),
         };
         let pool = self.pool(cfg).await?;
-        // List by NAME only. We intentionally do NOT read `table_rows` here:
-        // computing the row-count statistic for every table is the slow part of
-        // expanding a database on big servers. The per-table count still shows
-        // up in `object_detail` (a single table). CAST text → CHAR (MySQL 8
-        // returns information_schema text as VARBINARY) so sqlx decodes String.
-        //
-        // The optional LIKE clause implements the server-side case-insensitive
-        // substring filter passed from `schema_children`.
-        let (sql, name_filter): (&str, Option<String>) = match filter {
-            Some(f) if !f.is_empty() => (
-                "SELECT CAST(table_name AS CHAR) FROM information_schema.tables \
+        // The db node only carries `db:<n>`, not the folder; build children off
+        // a clean db path so ids are `db:<n>/<seg>:<name>`.
+        let db_path = NodePath::parse(&format!("db:{db}"));
+        let name_filter = filter.filter(|f| !f.is_empty()).map(|f| format!("%{f}%"));
+        if counts {
+            // Single catalog query fetches both table names AND InnoDB row-count
+            // estimates in 1 RTT instead of 2 sequential queries.
+            let sql = if name_filter.is_some() {
+                "SELECT CAST(table_name AS CHAR), CAST(table_rows AS SIGNED) \
+                 FROM information_schema.tables \
                  WHERE table_schema = ? AND table_type = ? \
                  AND LOWER(CAST(table_name AS CHAR)) LIKE LOWER(?) \
-                 ORDER BY table_name",
-                Some(format!("%{f}%")),
-            ),
-            _ => (
-                "SELECT CAST(table_name AS CHAR) FROM information_schema.tables \
-                 WHERE table_schema = ? AND table_type = ? ORDER BY table_name",
-                None,
-            ),
+                 ORDER BY table_name"
+            } else {
+                "SELECT CAST(table_name AS CHAR), CAST(table_rows AS SIGNED) \
+                 FROM information_schema.tables \
+                 WHERE table_schema = ? AND table_type = ? ORDER BY table_name"
+            };
+            let rows: Vec<(String, Option<i64>)> = if let Some(pat) = name_filter {
+                sqlx::query_as(sql)
+                    .bind(db)
+                    .bind(table_type)
+                    .bind(pat)
+                    .fetch_all(&pool)
+                    .await
+            } else {
+                sqlx::query_as(sql)
+                    .bind(db)
+                    .bind(table_type)
+                    .fetch_all(&pool)
+                    .await
+            }
+            .map_err(types::upstream)?;
+            return Ok(rows
+                .into_iter()
+                .map(|(name, est)| {
+                    SchemaNode::new(db_path.child(seg, &name).to_id(), &name, kind)
+                        .expandable()
+                        .with_detail(compact_count(est.unwrap_or(0)))
+                })
+                .collect());
+        }
+        // List by NAME only when `counts` is false: avoids computing InnoDB
+        // row-count statistics when expanding a database on big servers.
+        let sql = if name_filter.is_some() {
+            "SELECT CAST(table_name AS CHAR) FROM information_schema.tables \
+             WHERE table_schema = ? AND table_type = ? \
+             AND LOWER(CAST(table_name AS CHAR)) LIKE LOWER(?) \
+             ORDER BY table_name"
+        } else {
+            "SELECT CAST(table_name AS CHAR) FROM information_schema.tables \
+             WHERE table_schema = ? AND table_type = ? ORDER BY table_name"
         };
         let rows: Vec<(String,)> = if let Some(pat) = name_filter {
             sqlx::query_as(sql)
@@ -1174,38 +1193,10 @@ impl MysqlDriver {
                 .await
         }
         .map_err(types::upstream)?;
-        // The db node only carries `db:<n>`, not the folder; build children off
-        // a clean db path so ids are `db:<n>/<seg>:<name>`.
-        let db_path = NodePath::parse(&format!("db:{db}"));
-        // Opt-in row counts: ONE extra catalog query for the whole folder (never
-        // per table, never COUNT(*)). `table_rows` is InnoDB's ESTIMATE — good
-        // enough to spot which tables hold data, and the reason this is a toggle
-        // rather than the default is that collecting it is what makes expanding
-        // a big server slow. Best-effort: a failure just omits the detail.
-        let mut est: HashMap<String, i64> = HashMap::new();
-        if counts {
-            let rows: Vec<(String, Option<i64>)> = sqlx::query_as(
-                "SELECT CAST(table_name AS CHAR), CAST(table_rows AS SIGNED) \
-                 FROM information_schema.tables WHERE table_schema = ? AND table_type = ?",
-            )
-            .bind(db)
-            .bind(table_type)
-            .fetch_all(&pool)
-            .await
-            .unwrap_or_default();
-            for (name, n) in rows {
-                est.insert(name, n.unwrap_or(0));
-            }
-        }
         Ok(rows
             .into_iter()
             .map(|(name,)| {
-                let node =
-                    SchemaNode::new(db_path.child(seg, &name).to_id(), &name, kind).expandable();
-                match est.get(&name) {
-                    Some(n) => node.with_detail(compact_count(*n)),
-                    None => node,
-                }
+                SchemaNode::new(db_path.child(seg, &name).to_id(), &name, kind).expandable()
             })
             .collect())
     }

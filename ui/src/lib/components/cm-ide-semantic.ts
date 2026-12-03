@@ -8,45 +8,20 @@ import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate
 import type { IdeDiagnostic } from '../api/types.ts';
 import { hasLiveLspDiagnosticsForFile } from './cm-ide-drafts.ts';
 import { lspServerHintsField } from './cm-ide-lsp-inlay.ts';
-import { extractGoBuildTagsFromSource, rewriteGoBuildTagDiagnostic } from './cm-ide-lsp-completion.ts';
+import { extractGoBuildTagsFromSource, normalizeIdeLspLanguage, resolveIdeLspModuleRoot, rewriteGoBuildTagDiagnostic } from './cm-ide-lsp-completion.ts';
+import { isAnyLspRootConnecting, watchLspConnecting } from './cm-ide-lsp-transport.ts';
 import { isSpringConfigPath, springConfigCompletion } from './cm-spring-config.ts';
 import type { IdeEditorPreferences } from './cm-ide-theme.ts';
 import {
-  analyzeGoImports,
-  analyzeJavaDiagnostics,
-  buildSymbolModel,
-  computeRainbowBrackets,
-  CONTROL_KW,
-  detectSemanticLang,
-  GENERAL_KW,
-  getCachedSemanticDoc,
-  GO_BUILTIN_TYPES,
-  inferGoImportPkgNames,
-  splitTopLevelCommas,
-  visibleBracketSpansFromIndex,
-  type ClientDiagQuickFix,
-  type ClientIdeDiagnostic,
-  type FileSymbolModel,
-  type JavaDiagPrefs,
-  type RainbowBracketSpan,
-  type SemanticLangKind,
-  type SemanticRole,
-  type SemanticTokenSpan,
+  analyzeGoImports, analyzeJavaDiagnostics, buildSymbolModel, computeRainbowBrackets, CONTROL_KW, detectSemanticLang,
+  GENERAL_KW, getCachedSemanticDoc, GO_BUILTIN_TYPES, inferGoImportPkgNames, splitTopLevelCommas, visibleBracketSpansFromIndex,
+  type ClientDiagQuickFix, type ClientIdeDiagnostic, type FileSymbolModel, type JavaDiagPrefs,
+  type RainbowBracketSpan, type SemanticLangKind, type SemanticRole, type SemanticTokenSpan,
 } from './cm-ide-semantic-model.ts';
-
 export {
-  analyzeGoImports,
-  analyzeJavaDiagnostics,
-  computeRainbowBrackets,
-  detectSemanticLang,
-  inferGoImportPkgNames,
-  type ClientDiagQuickFix,
-  type ClientIdeDiagnostic,
-  type JavaDiagPrefs,
-  type RainbowBracketSpan,
-  type SemanticLangKind,
-  type SemanticRole,
-  type SemanticTokenSpan,
+  analyzeGoImports, analyzeJavaDiagnostics, computeRainbowBrackets, detectSemanticLang, inferGoImportPkgNames,
+  type ClientDiagQuickFix, type ClientIdeDiagnostic, type JavaDiagPrefs,
+  type RainbowBracketSpan, type SemanticLangKind, type SemanticRole, type SemanticTokenSpan,
 };
 
 function isGoQualifiedTypeContext(docText: string, dotPos: number, afterWordPos: number): boolean {
@@ -501,8 +476,11 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
       private refreshTimer: ReturnType<typeof setTimeout> | null = null;
       private initRaf: number | null = null;
       private abort: AbortController | null = null;
+      private offTransport: (() => void) | null = null;
       private didAutoFold = false;
       private hadSemanticDiags = false;
+      private readonly lspServerLang = normalizeIdeLspLanguage(opts.language || lang) ?? (opts.language || lang);
+      private readonly lspResolvedRoot = opts.root ? resolveIdeLspModuleRoot(opts.root, opts.filePath, opts.projectFolders) : '';
 
       constructor(view: EditorView) {
         if (typeof requestAnimationFrame === 'function') {
@@ -514,14 +492,28 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
         queueMicrotask(() => {
           if (!view.dom.isConnected) return;
           this.maybeAutoFoldImports(view);
-          void isWarmPooledLspPresent(lang, opts).then((warm) => { if (view.dom.isConnected) this.scheduleDiagnostics(view, warm ? 750 : 10); });
+          if (this.deferIfLspConnecting(view)) return;
+          void isWarmPooledLspPresent(lang, opts).then((warm) => {
+            if (!view.dom.isConnected || this.deferIfLspConnecting(view)) return;
+            this.scheduleDiagnostics(view, warm ? 750 : 10);
+          });
         });
       }
 
-      private cancelInitRaf() {
-        if (this.initRaf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.initRaf);
-        this.initRaf = null;
+      private deferIfLspConnecting(view: EditorView): boolean {
+        if (!isAnyLspRootConnecting([this.lspResolvedRoot, opts.root], this.lspServerLang)) return false;
+        this.offTransport?.();
+        this.offTransport = watchLspConnecting(
+          [this.lspResolvedRoot, opts.root],
+          this.lspServerLang,
+          () => { this.offTransport = null; if (this.timer) { clearTimeout(this.timer); this.timer = null; } },
+          () => { this.offTransport = null; if (view.dom.isConnected) this.scheduleDiagnostics(view, 10, true); },
+        );
+        this.scheduleDiagnostics(view, 2000, true);
+        return true;
       }
+
+      private cancelInitRaf() { if (this.initRaf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.initRaf); this.initRaf = null; }
 
       update(u: ViewUpdate) {
         if (u.docChanged || u.selectionSet) { this.didAutoFold = true; markAutoFoldHandled(u.view, autoFoldKey); }
@@ -548,7 +540,7 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
         }
       }
 
-      destroy() { this.cancelInitRaf(); if (this.timer) clearTimeout(this.timer); if (this.refreshTimer) clearTimeout(this.refreshTimer); this.abort?.abort(); }
+      destroy() { this.cancelInitRaf(); this.offTransport?.(); this.offTransport = null; if (this.timer) clearTimeout(this.timer); if (this.refreshTimer) clearTimeout(this.refreshTimer); this.abort?.abort(); }
 
       maybeAutoFoldImports(view: EditorView) {
         const prefs = opts.getPreferences();
@@ -567,19 +559,21 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
         }
       }
 
-      scheduleDiagnostics(view: EditorView, delayMs: number) {
+      scheduleDiagnostics(view: EditorView, delayMs: number, allowAfterConnectTimeout = false) {
         if (this.timer) clearTimeout(this.timer);
         this.abort?.abort();
         if ((lang !== 'csv' && lang !== 'other' || isSpringConfigPath(opts.filePath)) && opts.filePath) {
-          this.timer = setTimeout(() => void this.runDiagnostics(view), delayMs);
+          this.timer = setTimeout(() => void this.runDiagnostics(view, allowAfterConnectTimeout), delayMs);
         }
       }
 
-      async runDiagnostics(view: EditorView) {
+      async runDiagnostics(view: EditorView, allowAfterConnectTimeout = false) {
         if (!view.dom.isConnected) return;
         const prefs = opts.getPreferences();
         const startDoc = view.state.doc;
         const lspOwnsDiags = hasLiveLspDiagnosticsForFile(opts.root, opts.filePath);
+        const lspConnecting = !allowAfterConnectTimeout && isAnyLspRootConnecting([this.lspResolvedRoot, opts.root], this.lspServerLang);
+        if (lspConnecting && !this.offTransport) this.deferIfLspConnecting(view);
         const { docText } = getCachedSemanticDoc(startDoc, lang, undefined, prefs, false, false);
         const jRes = lang === 'java' ? analyzeJavaDiagnostics(docText, prefs) : null;
         const goImp = lang === 'go' ? analyzeGoImports(docText, prefs) : null;
@@ -593,7 +587,7 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
         if (goImp && !lspOwnsDiags) clientDiags.push(...goImp.diagnostics);
         const unresolved = new Set<string>(jRes ? jRes.unresolvedIdents : []);
 
-        if (!lspOwnsDiags && opts.root && (isSpringConfigPath(opts.filePath) || lang === 'java' || lang === 'kotlin' || lang === 'go' || lang === 'zig' || lang === 'cpp' || lang === 'python' || lang === 'shell' || lang === 'json')) {
+        if (!lspOwnsDiags && !lspConnecting && opts.root && (isSpringConfigPath(opts.filePath) || lang === 'java' || lang === 'kotlin' || lang === 'go' || lang === 'zig' || lang === 'cpp' || lang === 'python' || lang === 'shell' || lang === 'json')) {
           const ctrl = new AbortController();
           this.abort = ctrl;
           try {

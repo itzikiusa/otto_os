@@ -68,30 +68,41 @@ async fn project_roots_with_name(
         .await
         .unwrap_or_else(|_| ctx.data_dir().to_path_buf());
     let primary_raw = project.primary_root.clone();
+    let primary_spec = IdeTargetSpec::local(primary_raw);
+    let primary_and_folders: Vec<String> = std::iter::once(project.primary_root)
+        .chain(project.folders)
+        .collect();
+    let validate_primary_futs = primary_and_folders
+        .into_iter()
+        .map(|raw| validate_local_root(ctx, user, &data_dir, raw));
+    let pool = ctx.pool();
+    let (validated_primary, env_res) = tokio::join!(
+        futures_util::future::try_join_all(validate_primary_futs),
+        ctx.ide().environments.get_project_env(&pool, &primary_spec),
+    );
     let mut roots = Vec::new();
-    for raw in std::iter::once(project.primary_root).chain(project.folders) {
-        let root = validate_local_root(ctx, user, &data_dir, raw).await?;
+    for root in validated_primary? {
         if !roots.contains(&root) {
             roots.push(root);
         }
     }
     // Also merge roots attached via `ide_project_environments.additional_roots`.
-    let primary_spec = IdeTargetSpec::local(primary_raw);
-    if let Ok(env) = ctx
-        .ide()
-        .environments
-        .get_project_env(&ctx.pool(), &primary_spec)
-        .await
-    {
-        for extra in env.additional_roots {
-            match validate_local_root(ctx, user, &data_dir, extra).await {
-                Ok(root) => {
-                    if !roots.contains(&root) {
-                        roots.push(root);
+    if let Ok(env) = env_res {
+        if !env.additional_roots.is_empty() {
+            let extra_futs = env
+                .additional_roots
+                .into_iter()
+                .map(|extra| validate_local_root(ctx, user, &data_dir, extra));
+            for res in futures_util::future::join_all(extra_futs).await {
+                match res {
+                    Ok(root) => {
+                        if !roots.contains(&root) {
+                            roots.push(root);
+                        }
                     }
-                }
-                Err(error) => {
-                    tracing::debug!(%error, project_id = %id, "skipping unavailable additional project root for security scan");
+                    Err(error) => {
+                        tracing::debug!(%error, project_id = %id, "skipping unavailable additional project root for security scan");
+                    }
                 }
             }
         }
@@ -171,17 +182,60 @@ async fn resolve_requested_roots(
     Ok(selected)
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ProjectOverviewQuery {
+    #[serde(default = "default_true")]
+    pub(super) include_engines: bool,
+    #[serde(default = "default_true")]
+    pub(super) include_dast: bool,
+    #[serde(default)]
+    pub(super) include_latest_detail: bool,
+}
+
 pub(super) async fn project(
     State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
+    Query(query): Query<ProjectOverviewQuery>,
 ) -> ApiResult<Json<ProjectScans>> {
     let roots = project_roots(&ctx, &user, &id).await?;
-    let mut overview = ctx.ide().security.project(&ctx.pool(), &id).await?;
+    let mut overview = ctx
+        .ide()
+        .security
+        .project_with_options(&ctx.pool(), &id, query.include_engines, query.include_dast)
+        .await?;
     overview.roots = roots
         .iter()
         .map(|root| root.to_string_lossy().into_owned())
         .collect();
+    if query.include_latest_detail {
+        if let Some(latest_id) = overview.scans.first().map(|s| s.id.clone()) {
+            let hints = if ctx.ide().security.is_scan_live(&latest_id) {
+                RuntimeHints::default()
+            } else {
+                project_runtime_hints(&ctx, &roots).await
+            };
+            if let Ok(mut scan) = ctx
+                .ide()
+                .security
+                .detail_with_hints(&ctx.pool(), &id, &latest_id, &hints)
+                .await
+            {
+                scan.findings.retain(|item| {
+                    roots
+                        .iter()
+                        .any(|root| root == std::path::Path::new(&item.root))
+                });
+                scan.by_severity = Some(SeverityCounts::from_findings(&scan.findings));
+                scan.finding_count = Some(scan.findings.len() as u32);
+                overview.latest_detail = Some(scan);
+            }
+        }
+    }
     Ok(Json(overview))
 }
 

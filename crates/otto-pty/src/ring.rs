@@ -1,43 +1,38 @@
-//! Line-aware ring buffer for PTY scrollback.
+//! Bounded zero-copy chunk ring buffer for PTY scrollback.
 //!
-//! Stores output as lines (chunks split inclusively on `\n`); evicts whole
-//! lines from the front when either the line cap or the byte cap is exceeded.
+//! Appending PTY output pushes `Bytes` chunks in O(1) with zero heap
+//! allocations and zero byte copies, capping retained bytes at `max_bytes`.
+//! Line splitting (`\n`) and `max_lines` bounds are applied lazily on the cold
+//! read paths (`tail`, `len`, `lines`, `search`).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+
+use bytes::Bytes;
 
 /// Default maximum number of retained lines.
 pub const DEFAULT_MAX_LINES: usize = 10_000;
 /// Default maximum number of retained bytes (2 MiB).
 pub const DEFAULT_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-/// Line-aware byte ring buffer.
-///
-/// Lines are `Arc`-shared so a search can take a consistent copy of the whole
-/// ring under the lock in O(lines) refcount bumps and scan it AFTER releasing
-/// the lock (perf 01 F3) — the PTY reader pushes into this ring for every
-/// chunk, so a scan under the lock stalled that session's output.
+/// Bounded zero-copy byte chunk ring buffer.
 pub struct RingBuffer {
-    lines: VecDeque<Arc<Vec<u8>>>,
+    chunks: VecDeque<Bytes>,
     bytes: usize,
-    /// Logical prefix dropped from the first line; compact only once per cap.
-    head: usize,
+    /// Logical byte prefix already evicted from `chunks[0]`.
+    front_offset: usize,
     max_lines: usize,
     max_bytes: usize,
-    /// True when the last stored line ended with a newline (i.e. the next
-    /// chunk starts a fresh line).
-    last_complete: bool,
 }
 
 impl RingBuffer {
     pub fn new(max_lines: usize, max_bytes: usize) -> Self {
         Self {
-            lines: VecDeque::new(),
+            chunks: VecDeque::new(),
             bytes: 0,
-            head: 0,
+            front_offset: 0,
             max_lines,
             max_bytes,
-            last_complete: true,
         }
     }
 
@@ -49,74 +44,145 @@ impl RingBuffer {
         Self::new(0, 0)
     }
 
-    /// Append raw PTY output, splitting into lines on `\n`.
-    pub fn push(&mut self, data: &[u8]) {
-        if self.max_lines == 0 || self.max_bytes == 0 {
+    /// Append owned PTY output bytes in O(1) without copying or line-splitting.
+    pub fn push_bytes(&mut self, data: Bytes) {
+        if self.max_lines == 0 || self.max_bytes == 0 || data.is_empty() {
             return;
         }
-        for chunk in data.split_inclusive(|&b| b == b'\n') {
-            if self.head >= self.max_bytes {
-                if let Some(first) = self.lines.front_mut() {
-                    let first = Arc::make_mut(first);
-                    first.copy_within(self.head.., 0);
-                    first.truncate(first.len() - self.head);
-                    self.head = 0;
-                }
-            }
-            let ends_line = chunk.ends_with(b"\n");
-            if !self.last_complete {
-                if let Some(last) = self.lines.back_mut() {
-                    // Copy-on-write: only clones if a search copy holds it.
-                    Arc::make_mut(last).extend_from_slice(chunk);
-                } else {
-                    self.lines.push_back(Arc::new(chunk.to_vec()));
-                }
+        if data.len() >= self.max_bytes {
+            let tail = data.slice(data.len() - self.max_bytes..);
+            self.chunks.clear();
+            self.bytes = tail.len();
+            self.front_offset = 0;
+            self.chunks.push_back(tail);
+            return;
+        }
+        self.bytes += data.len();
+        self.chunks.push_back(data);
+        while self.bytes > self.max_bytes {
+            let excess = self.bytes - self.max_bytes;
+            let Some(front) = self.chunks.front() else {
+                self.bytes = 0;
+                self.front_offset = 0;
+                break;
+            };
+            let avail = front.len() - self.front_offset;
+            if avail <= excess {
+                self.chunks.pop_front();
+                self.bytes -= avail;
+                self.front_offset = 0;
             } else {
-                self.lines.push_back(Arc::new(chunk.to_vec()));
+                self.front_offset += excess;
+                self.bytes = self.max_bytes;
             }
-            self.bytes += chunk.len();
-            self.last_complete = ends_line;
-            self.evict();
         }
     }
 
-    fn evict(&mut self) {
-        while self.lines.len() > 1
-            && (self.lines.len() > self.max_lines || self.bytes > self.max_bytes)
-        {
-            if let Some(front) = self.lines.pop_front() {
-                self.bytes -= front.len() - self.head;
-                self.head = 0;
-            }
+    /// Append raw PTY output slice (copies into a `Bytes` chunk; hot paths use
+    /// [`Self::push_bytes`] directly).
+    pub fn push(&mut self, data: &[u8]) {
+        if self.max_lines == 0 || self.max_bytes == 0 || data.is_empty() {
+            return;
         }
-        // One line with no newline in sight (a minified bundle / JSON blob, a
-        // `\r` progress bar, a cursor-addressing TUI) must be bounded too —
-        // whole-line eviction never touches the last line, so it grew without
-        // limit (and `tail`/`search` cloned all of it). Drop its oldest bytes.
-        if self.bytes > self.max_bytes {
-            self.head += self.bytes - self.max_bytes;
-            self.bytes = self.max_bytes;
+        let slice = if data.len() > self.max_bytes {
+            &data[data.len() - self.max_bytes..]
+        } else {
+            data
+        };
+        self.push_bytes(Bytes::copy_from_slice(slice));
+    }
+
+    #[inline]
+    fn chunk_slice(&self, idx: usize) -> &[u8] {
+        let chunk = &self.chunks[idx];
+        if idx == 0 {
+            &chunk[self.front_offset..]
+        } else {
+            chunk
         }
     }
 
-    /// Concatenated bytes of the last `lines` lines (all lines when larger).
-    pub fn tail(&self, lines: usize) -> Vec<u8> {
-        let n = lines.min(self.lines.len());
-        let start = self.lines.len() - n;
-        let mut out = Vec::new();
-        for (index, line) in self.lines.iter().enumerate().skip(start) {
-            out.extend_from_slice(&line[if index == 0 { self.head } else { 0 }..]);
+    /// Logical byte offset (from the retained start) where the newest `lines`
+    /// lines begin. Scans backwards lazily over `chunks`.
+    fn tail_start_offset(&self, lines: usize) -> usize {
+        if self.bytes == 0 || lines == 0 {
+            return self.bytes;
+        }
+        let mut pos_end = self.bytes;
+        let mut seen_lines = 0usize;
+        let mut first_chunk = true;
+        for idx in (0..self.chunks.len()).rev() {
+            let s = self.chunk_slice(idx);
+            let pos_start = pos_end - s.len();
+            let mut scan = s;
+            if first_chunk {
+                first_chunk = false;
+                if scan.last() == Some(&b'\n') {
+                    scan = &scan[..scan.len() - 1];
+                }
+            }
+            for (off, &b) in scan.iter().enumerate().rev() {
+                if b == b'\n' {
+                    seen_lines += 1;
+                    if seen_lines >= lines {
+                        return pos_start + off + 1;
+                    }
+                }
+            }
+            pos_end = pos_start;
+        }
+        0
+    }
+
+    fn copy_from_offset(&self, start: usize) -> Vec<u8> {
+        if start >= self.bytes {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.bytes - start);
+        let mut cursor = 0usize;
+        for idx in 0..self.chunks.len() {
+            let s = self.chunk_slice(idx);
+            let end = cursor + s.len();
+            if end > start {
+                let local_start = start.saturating_sub(cursor);
+                out.extend_from_slice(&s[local_start..]);
+            }
+            cursor = end;
         }
         out
     }
 
-    /// Number of retained lines.
+    /// Concatenated bytes of the last `lines` lines (all retained lines when larger).
+    pub fn tail(&self, lines: usize) -> Vec<u8> {
+        let want = lines.min(self.max_lines);
+        let start = self.tail_start_offset(want);
+        self.copy_from_offset(start)
+    }
+
+    /// Number of retained lines (capped at `max_lines`).
     pub fn len(&self) -> usize {
-        self.lines.len()
+        if self.bytes == 0 {
+            return 0;
+        }
+        let mut newlines = 0usize;
+        for idx in 0..self.chunks.len() {
+            newlines += self
+                .chunk_slice(idx)
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+        }
+        let ends_nl = self
+            .chunks
+            .back()
+            .and_then(|c| c.last())
+            .is_some_and(|&b| b == b'\n');
+        let total = if ends_nl { newlines } else { newlines + 1 };
+        total.min(self.max_lines)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
+        self.bytes == 0
     }
 
     /// Search the ring for lines containing `query` (plain substring,
@@ -128,22 +194,23 @@ impl RingBuffer {
     /// When more than `limit` lines match, the NEWEST `limit` are returned
     /// (the find bar jumps to the newest hit first).
     pub fn search(&self, query: &str, limit: usize) -> Vec<(usize, String)> {
-        search_lines(&self.lines(), query, limit)
+        if query.is_empty() || limit == 0 || self.bytes == 0 {
+            return Vec::new();
+        }
+        let buf = self.tail(self.max_lines);
+        let raw_lines: Vec<&[u8]> = buf.split_inclusive(|&b| b == b'\n').collect();
+        search_slices(&raw_lines, query, limit)
     }
 
-    /// A consistent copy for off-lock search. Whole lines use refcount bumps;
-    /// only an evicted partial prefix needs a compact copy, at read time.
+    /// A consistent line-split copy for off-lock search. Materializes lines
+    /// lazily from the retained chunk ring.
     pub fn lines(&self) -> Vec<Arc<Vec<u8>>> {
-        self.lines
-            .iter()
-            .enumerate()
-            .map(|(index, line)| {
-                if index == 0 && self.head > 0 {
-                    Arc::new(line[self.head..].to_vec())
-                } else {
-                    line.clone()
-                }
-            })
+        if self.bytes == 0 {
+            return Vec::new();
+        }
+        let buf = self.tail(self.max_lines);
+        buf.split_inclusive(|&b| b == b'\n')
+            .map(|s| Arc::new(s.to_vec()))
             .collect()
     }
 }
@@ -152,6 +219,11 @@ impl RingBuffer {
 /// newest → oldest and stops at `limit` hits, then returns them oldest →
 /// newest. CPU-bound for a full ring: run it off the async workers.
 pub fn search_lines(lines: &[Arc<Vec<u8>>], query: &str, limit: usize) -> Vec<(usize, String)> {
+    let slices: Vec<&[u8]> = lines.iter().map(|l| l.as_slice()).collect();
+    search_slices(&slices, query, limit)
+}
+
+fn search_slices(lines: &[&[u8]], query: &str, limit: usize) -> Vec<(usize, String)> {
     let needle = query.to_lowercase();
     let ascii = needle.is_ascii();
     let mut results = Vec::new();

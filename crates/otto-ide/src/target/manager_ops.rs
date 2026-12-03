@@ -9,8 +9,8 @@ use std::time::Duration;
 use otto_core::{Error, Result};
 
 use crate::types::{
-    IdeFileReadResp, IdeFileWriteResp, IdeFsMutateOp, IdeFsMutateResp, IdeFsTreeResp,
-    IdeGitBaseResp, IdePlatformInfo,
+    IdeFileReadResp, IdeFileWriteResp, IdeFsMutateOp, IdeFsMutateResp, IdeFsTreeListing,
+    IdeFsTreeResp, IdeGitBaseResp, IdePlatformInfo,
 };
 
 use super::fs_ops::{
@@ -19,7 +19,9 @@ use super::fs_ops::{
     read_bounded_bytes, resolve_local_existing_in_roots, sha256_hex, verify_local_expected_sha,
     verify_remote_expected_sha, write_local_atomic, HistoryWriteOpts,
 };
-use super::sdk_paths::{is_virtual_archive_uri, read_virtual_java_archive, resolve_local_readable};
+use super::sdk_paths::{
+    is_virtual_archive_uri, read_virtual_java_archive, resolve_local_readable_lazy,
+};
 use super::{
     map_io_err, remote_parent, resolve_local_prospective_in_roots, resolve_remote_in_roots,
     resolve_remote_in_roots_or_sdk, ResolvedTarget, TargetManager, MAX_FILE_READ_BYTES,
@@ -152,6 +154,135 @@ impl TargetManager {
         }
     }
 
+    /// Shallow 1-level directory listing for `path` plus up to `more` extra folders in ONE
+    /// batched `git check-ignore` per distinct local git repo root (collapsing up to 201
+    /// `git` subprocess spawns into 1).
+    pub async fn list_tree_with_more(
+        &self,
+        target: &ResolvedTarget,
+        path: Option<&str>,
+        more: Vec<String>,
+        show_hidden: bool,
+    ) -> Result<IdeFsTreeResp> {
+        if more.is_empty() {
+            return self.list_tree(target, path, show_hidden).await;
+        }
+        let platform = self.detect_platform(target).await?;
+        match target {
+            ResolvedTarget::Local {
+                root,
+                additional_roots,
+                is_root_user,
+                actor_id,
+                ..
+            } => {
+                let (resolved_dir, matched_root) = resolve_local_existing_in_roots(
+                    root,
+                    additional_roots,
+                    *is_root_user,
+                    path.unwrap_or(""),
+                )?;
+                if path.unwrap_or("").trim().is_empty() {
+                    if let Some(pool) = &self.lsp_pool {
+                        pool.evict_detached_other_roots_for_user(
+                            actor_id,
+                            &matched_root,
+                            root,
+                            additional_roots,
+                        );
+                    }
+                }
+                let restricted = !*is_root_user;
+                // Resolve all extra folder paths upfront; folders that fail (gone, not a folder,
+                // unreadable) are silently omitted to match the existing HTTP contract.
+                let mut resolved_more: Vec<(String, std::path::PathBuf)> =
+                    Vec::with_capacity(more.len());
+                for raw in more {
+                    if let Ok((dir, _)) =
+                        resolve_local_existing_in_roots(root, additional_roots, *is_root_user, &raw)
+                    {
+                        resolved_more.push((raw, dir));
+                    }
+                }
+                let primary_dir = resolved_dir.clone();
+                let (primary_entries, more_results) = tokio::task::spawn_blocking(move || {
+                    let primary = list_local_dir_sync(&primary_dir, show_hidden, restricted)?;
+                    let extras: Vec<(String, std::path::PathBuf, Vec<crate::types::IdeFsEntry>)> =
+                        resolved_more
+                            .into_iter()
+                            .filter_map(|(req_path, dir)| {
+                                list_local_dir_sync(&dir, show_hidden, restricted)
+                                    .ok()
+                                    .map(|entries| (req_path, dir, entries))
+                            })
+                            .collect();
+                    Ok::<_, Error>((primary, extras))
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("list_tree_with_more join: {e}")))??;
+
+                // Batch `git check-ignore` across primary + all extra folders in ONE git spawn per repo.
+                let mut batch: Vec<(std::path::PathBuf, Vec<crate::types::IdeFsEntry>)> =
+                    Vec::with_capacity(1 + more_results.len());
+                let mut req_paths: Vec<String> = Vec::with_capacity(more_results.len());
+                batch.push((resolved_dir.clone(), primary_entries));
+                for (req_path, dir, entries) in more_results {
+                    req_paths.push(req_path);
+                    batch.push((dir, entries));
+                }
+                super::tree_ignored::mark_git_ignored_batch(&mut batch).await;
+
+                let mut batch_iter = batch.into_iter();
+                let entries = batch_iter.next().map(|(_, e)| e).unwrap_or_default();
+                let listings: Vec<IdeFsTreeListing> = req_paths
+                    .into_iter()
+                    .zip(batch_iter)
+                    .map(|(req_path, (_, dir_entries))| IdeFsTreeListing {
+                        path: req_path,
+                        entries: dir_entries,
+                    })
+                    .collect();
+
+                let parent = if resolved_dir == matched_root {
+                    None
+                } else {
+                    resolved_dir
+                        .parent()
+                        .filter(|p| p.starts_with(&matched_root))
+                        .map(|p| p.to_string_lossy().into_owned())
+                };
+                Ok(IdeFsTreeResp {
+                    root: matched_root.to_string_lossy().into_owned(),
+                    path: resolved_dir.to_string_lossy().into_owned(),
+                    parent,
+                    target_os: platform.os,
+                    target_arch: platform.arch,
+                    entries,
+                    listings,
+                })
+            }
+            ResolvedTarget::Ssh { .. } => {
+                use futures_util::StreamExt;
+                let mut resp = self.list_tree(target, path, show_hidden).await?;
+                resp.listings = futures_util::stream::iter(more)
+                    .map(|p| async move {
+                        self.list_tree(target, Some(&p), show_hidden)
+                            .await
+                            .ok()
+                            .map(|l| IdeFsTreeListing {
+                                path: p,
+                                entries: l.entries,
+                            })
+                    })
+                    .buffered(8)
+                    .filter_map(std::future::ready)
+                    .collect()
+                    .await;
+                Ok(resp)
+            }
+        }
+    }
+
     /// Read a UTF-8 file from `target` (including attached folders, allowlisted
     /// read-only external SDK/module paths, and Java `jar:file://`/`jdt://` archives).
     pub async fn read_file(&self, target: &ResolvedTarget, path: &str) -> Result<IdeFileReadResp> {
@@ -167,13 +298,13 @@ impl TargetManager {
                     return read_virtual_java_archive(
                         root,
                         additional_roots,
-                        readonly_roots,
+                        readonly_roots.as_slice(),
                         *is_root_user,
                         path,
                     )
                     .await;
                 }
-                let (canonical, force_readonly) = resolve_local_readable(
+                let (canonical, force_readonly) = resolve_local_readable_lazy(
                     root,
                     additional_roots,
                     readonly_roots,

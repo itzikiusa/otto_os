@@ -9,6 +9,7 @@
 use crate::types::GroupSummary;
 use dashmap::DashMap;
 use otto_core::{Id, Result};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -52,6 +53,7 @@ impl GroupLagCache {
     /// background job (unless one is already running for the cluster) that
     /// keeps going after `wait`, so the next list load finds its results.
     /// `partitions` runs once per job; `lag` once per group, on blocking threads.
+    #[cfg(test)]
     pub(crate) async fn fill<P, L>(
         self: &Arc<Self>,
         id: &Id,
@@ -84,6 +86,124 @@ impl GroupLagCache {
         }
     }
 
+    /// Fill `total_lag` / `lag_pending` on `groups` by hoisting watermarks to
+    /// the sweep level: fetches committed offsets per group in parallel, unions
+    /// all `(topic, partition)` pairs across all groups, queries watermarks ONCE
+    /// per sweep, and computes lag for every group in memory.
+    pub(crate) async fn fill_batched<P, C, W>(
+        self: &Arc<Self>,
+        id: &Id,
+        groups: &mut [GroupSummary],
+        partitions: P,
+        committed: C,
+        watermarks: W,
+        wait: Duration,
+    ) where
+        P: FnOnce() -> Result<Vec<(String, i32)>> + Send + 'static,
+        C: Fn(&str, &[(String, i32)]) -> Result<Vec<(String, i32, i64)>> + Send + Sync + 'static,
+        W: FnOnce(&[(&str, i32)]) -> HashMap<(String, i32), (i64, i64)> + Send + 'static,
+    {
+        let now = Instant::now();
+        let stale: Vec<String> = groups
+            .iter()
+            .filter(|g| has_consumer_offsets(g) && self.fresh(id, &g.group_id, now).is_none())
+            .map(|g| g.group_id.clone())
+            .collect();
+        if !stale.is_empty() && self.running.insert(id.clone(), ()).is_none() {
+            let job = tokio::spawn(self.clone().compute_batched(
+                id.clone(),
+                stale,
+                partitions,
+                committed,
+                watermarks,
+            ));
+            let _ = tokio::time::timeout(wait, job).await;
+        }
+        let running = self.running.contains_key(id);
+        let now = Instant::now();
+        for g in groups.iter_mut().filter(|g| has_consumer_offsets(g)) {
+            match self.fresh(id, &g.group_id, now) {
+                Some(v) => g.total_lag = v,
+                None => g.lag_pending = running,
+            }
+        }
+    }
+
+    async fn compute_batched<P, C, W>(
+        self: Arc<Self>,
+        id: Id,
+        groups: Vec<String>,
+        partitions: P,
+        committed: C,
+        watermarks: W,
+    ) where
+        P: FnOnce() -> Result<Vec<(String, i32)>> + Send + 'static,
+        C: Fn(&str, &[(String, i32)]) -> Result<Vec<(String, i32, i64)>> + Send + Sync + 'static,
+        W: FnOnce(&[(&str, i32)]) -> HashMap<(String, i32), (i64, i64)> + Send + 'static,
+    {
+        let parts = match tokio::task::spawn_blocking(partitions).await {
+            Ok(Ok(p)) => Arc::new(p),
+            _ => {
+                let now = Instant::now();
+                for g in groups {
+                    self.entries.insert((id.clone(), g), (now, None));
+                }
+                self.running.remove(&id);
+                return;
+            }
+        };
+        let committed = Arc::new(committed);
+        let sem = Arc::new(Semaphore::new(LAG_WORKERS));
+        let mut set = tokio::task::JoinSet::new();
+        for g in groups {
+            let (sem, committed, parts) = (sem.clone(), committed.clone(), parts.clone());
+            set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return (g, None);
+                };
+                let name = g.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    (*committed)(name.as_str(), parts.as_slice())
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+                (g, res)
+            });
+        }
+        type GroupOffsets = (String, Option<Vec<(String, i32, i64)>>);
+        let mut per_group: Vec<GroupOffsets> = Vec::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok(item) = res {
+                per_group.push(item);
+            }
+        }
+        let union: Vec<(String, i32)> = per_group
+            .iter()
+            .filter_map(|(_, c)| c.as_ref())
+            .flat_map(|c| c.iter().map(|(t, p, _)| (t.clone(), *p)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let wm = if union.is_empty() {
+            HashMap::new()
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let refs: Vec<(&str, i32)> = union.iter().map(|(t, p)| (t.as_str(), *p)).collect();
+                watermarks(&refs)
+            })
+            .await
+            .unwrap_or_default()
+        };
+        let now = Instant::now();
+        for (g, commits) in per_group {
+            let v = commits.and_then(|c| crate::kafka::sum_group_lag(&c, &wm).ok().flatten());
+            self.entries.insert((id.clone(), g), (now, v));
+        }
+        self.running.remove(&id);
+    }
+
+    #[cfg(test)]
     async fn compute<P, L>(self: Arc<Self>, id: Id, groups: Vec<String>, partitions: P, lag: L)
     where
         P: FnOnce() -> Result<Vec<(String, i32)>> + Send + 'static,

@@ -99,7 +99,11 @@ pub(super) fn find_definitions_with_matcher(
     symbol: &str,
     matcher: &CompiledDefMatcher,
 ) -> Vec<IdeReferenceLocation> {
+    if symbol.is_empty() || !content.contains(symbol) {
+        return Vec::new();
+    }
     let lang = matcher.lang.as_str();
+    let is_go = lang == "go";
     let mut out = Vec::new();
     let mut in_block = false;
     let mut go_decl_group = false;
@@ -108,10 +112,20 @@ pub(super) fn find_definitions_with_matcher(
         if trimmed.is_empty() {
             continue;
         }
+        // Skip expensive per-line `code_mask_for_line` allocation when not in a block comment,
+        // line cannot start a block comment or Go decl group, and line doesn't contain `symbol`.
+        if !in_block
+            && !line.contains(symbol)
+            && !line.contains("/*")
+            && !(is_go
+                && (go_decl_group || trimmed.starts_with("const") || trimmed.starts_with("var")))
+        {
+            continue;
+        }
         let mask = code_mask_for_line(lang, line, &mut in_block);
         // Go tracks `const (`/`var (` groups on every line; elsewhere a line without
         // the symbol cannot define it, so skip building its masked copy.
-        if lang != "go" && !line.contains(symbol) {
+        if !is_go && !line.contains(symbol) {
             continue;
         }
         let masked_code: String = line
@@ -128,7 +142,7 @@ pub(super) fn find_definitions_with_matcher(
         if code_head.is_empty() {
             continue;
         }
-        if lang == "go" {
+        if is_go {
             if (code_head.starts_with("const") || code_head.starts_with("var"))
                 && code_head.ends_with('(')
             {
@@ -163,6 +177,32 @@ pub(super) fn find_definitions_with_matcher(
     out
 }
 
+/// Precompiled Go package-level declaration matcher reused across all candidate Go files
+/// so `Regex::new` runs once per navigation request instead of once per file.
+pub(super) struct CompiledGoPkgDefMatcher {
+    top_re: Regex,
+    group_re: Regex,
+}
+
+impl CompiledGoPkgDefMatcher {
+    pub(super) fn new(symbol: &str, allow_receiver_methods: bool) -> Option<Self> {
+        let escaped = regex::escape(symbol);
+        let fn_pat = if allow_receiver_methods {
+            format!(r"^func\s+(?:\([^)]+\)\s*)?{escaped}\s*(?:\[[^\]]*\])?\s*\(")
+        } else {
+            format!(r"^func\s+{escaped}\s*(?:\[[^\]]*\])?\s*\(")
+        };
+        let top_pat = format!(
+            r"{fn_pat}|^type\s+{escaped}\b|^(?:const|var)\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*,\s*)*{escaped}\b"
+        );
+        let group_pat = format!(r"^(?:[A-Za-z_][A-Za-z0-9_]*\s*,\s*)*{escaped}(?:\s+|\s*=|$)");
+        let (Ok(top_re), Ok(group_re)) = (Regex::new(&top_pat), Regex::new(&group_pat)) else {
+            return None;
+        };
+        Some(Self { top_re, group_re })
+    }
+}
+
 /// Find ONLY package-level Go declarations (`brace_depth == 0`: `var`, `const`,
 /// `type`, `func`, and grouped `var (...)` / `const (...)` / `type (...)`),
 /// NEVER matching function-local `:=` or local variables inside `{ ... }`.
@@ -172,20 +212,24 @@ pub(crate) fn find_go_package_level_definitions(
     symbol: &str,
     allow_receiver_methods: bool,
 ) -> Vec<IdeReferenceLocation> {
-    let escaped = regex::escape(symbol);
-    let fn_pat = if allow_receiver_methods {
-        format!(r"^func\s+(?:\([^)]+\)\s*)?{escaped}\s*(?:\[[^\]]*\])?\s*\(")
-    } else {
-        format!(r"^func\s+{escaped}\s*(?:\[[^\]]*\])?\s*\(")
-    };
-    let top_pat = format!(
-        r"{fn_pat}|^type\s+{escaped}\b|^(?:const|var)\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*,\s*)*{escaped}\b"
-    );
-    let group_pat = format!(r"^(?:[A-Za-z_][A-Za-z0-9_]*\s*,\s*)*{escaped}(?:\s+|\s*=|$)");
-    let (Ok(top_re), Ok(group_re)) = (Regex::new(&top_pat), Regex::new(&group_pat)) else {
+    if symbol.is_empty() || !content.contains(symbol) {
+        return Vec::new();
+    }
+    let Some(matcher) = CompiledGoPkgDefMatcher::new(symbol, allow_receiver_methods) else {
         return Vec::new();
     };
+    find_go_package_level_definitions_with_matcher(path, content, symbol, &matcher)
+}
 
+pub(super) fn find_go_package_level_definitions_with_matcher(
+    path: &str,
+    content: &str,
+    symbol: &str,
+    matcher: &CompiledGoPkgDefMatcher,
+) -> Vec<IdeReferenceLocation> {
+    if symbol.is_empty() || !content.contains(symbol) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut in_block = false;
     let mut brace_depth: i32 = 0;
@@ -194,6 +238,20 @@ pub(crate) fn find_go_package_level_definitions(
     for (idx, line) in content.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        // Skip masking when line cannot alter block-comment, brace-depth, decl-group, or match symbol.
+        if !in_block
+            && !line.contains("/*")
+            && !line.contains('{')
+            && !line.contains('}')
+            && !line.contains(symbol)
+            && !(brace_depth == 0
+                && (in_decl_group
+                    || trimmed.starts_with("const")
+                    || trimmed.starts_with("var")
+                    || trimmed.starts_with("type")))
+        {
             continue;
         }
         let mask = code_mask_for_line("go", line, &mut in_block);
@@ -223,9 +281,9 @@ pub(crate) fn find_go_package_level_definitions(
                 in_decl_group = false;
             } else if masked_code.contains(symbol) {
                 let matched = if in_decl_group {
-                    group_re.is_match(code_head)
+                    matcher.group_re.is_match(code_head)
                 } else {
-                    top_re.is_match(code_head)
+                    matcher.top_re.is_match(code_head)
                 };
                 if matched {
                     let col = find_symbol_column(line, &mask, symbol).unwrap_or(1);
@@ -260,6 +318,83 @@ pub(crate) fn is_definition_line(
     CompiledDefMatcher::new(lang, sym).is_some_and(|m| m.matches_line(trimmed, in_go_decl_group))
 }
 
+/// Precompiled implementation matcher reused across all candidate files per language
+/// so `Regex::new` runs once per `(lang, symbol)` instead of once per file.
+pub(super) struct CompiledImplMatcher {
+    lang: String,
+    re: Regex,
+    needles: Vec<String>,
+}
+
+impl CompiledImplMatcher {
+    pub(super) fn new(lang: &str, symbol: &str, go_iface_methods: &[String]) -> Option<Self> {
+        let escaped = regex::escape(symbol);
+        let (pat, needles) = match lang {
+            "go" => {
+                if !go_iface_methods.is_empty() {
+                    let alts = go_iface_methods
+                        .iter()
+                        .map(|m| regex::escape(m))
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    (
+                        format!(r"^func\s*\([^)]+\)\s*(?:{alts})\s*(?:\[[^\]]*\])?\s*\("),
+                        go_iface_methods.to_vec(),
+                    )
+                } else {
+                    (
+                        format!(r"^func\s*\([^)]+\)\s*{escaped}\s*(?:\[[^\]]*\])?\s*\("),
+                        vec![symbol.to_string()],
+                    )
+                }
+            }
+            "rust" => (
+                format!(
+                    r"^(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:]+::)*{escaped}(?:<[^>]*>)?\s+for\b|^\s*(?:pub\s+)?(?:async\s+)?fn\s+{escaped}\s*(?:<[^>]*>)?\s*\("
+                ),
+                vec![symbol.to_string()],
+            ),
+            "zig" => (
+                format!(
+                    r#"^\s*(?:pub\s+)?(?:export\s+|extern(?:\s+"[^"]*")?\s+|inline\s+|noinline\s+)?fn\s+{escaped}\s*\("#
+                ),
+                vec![symbol.to_string()],
+            ),
+            "c" | "cpp" => (
+                format!(
+                    r"\b(?:class|struct)\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*(?:public|protected|private)?\s*[^{{]*\b{escaped}\b|\b[A-Za-z_][A-Za-z0-9_]*::{escaped}\s*\("
+                ),
+                vec![symbol.to_string()],
+            ),
+            "java" | "kotlin" => (
+                format!(
+                    r"\b(?:implements|extends)\s+[^{{]*\b{escaped}\b|^(?:(?:public|protected|private|override|open)\s+)+[A-Za-z0-9_<>,.\[\]?\s]+\b{escaped}\s*\("
+                ),
+                vec![symbol.to_string()],
+            ),
+            "python" => (
+                format!(
+                    r"^class\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\b{escaped}\b|^\s+(?:async\s+)?def\s+{escaped}\s*\("
+                ),
+                vec![symbol.to_string()],
+            ),
+            _ => (
+                format!(
+                    r"\b(?:implements|extends)\s+[^{{]*\b{escaped}\b|^\s*(?:public\s+|async\s+)*{escaped}\s*\("
+                ),
+                vec![symbol.to_string()],
+            ),
+        };
+        let re = Regex::new(&pat).ok()?;
+        Some(Self {
+            lang: lang.to_string(),
+            re,
+            needles,
+        })
+    }
+}
+
+#[allow(dead_code)]
 pub(super) fn find_implementations_in_content(
     path: &str,
     lang: &str,
@@ -267,48 +402,43 @@ pub(super) fn find_implementations_in_content(
     symbol: &str,
     go_iface_methods: &[String],
 ) -> Vec<IdeReferenceLocation> {
+    let Some(matcher) = CompiledImplMatcher::new(lang, symbol, go_iface_methods) else {
+        return Vec::new();
+    };
+    find_implementations_with_matcher(path, content, symbol, &matcher)
+}
+
+pub(super) fn find_implementations_with_matcher(
+    path: &str,
+    content: &str,
+    symbol: &str,
+    matcher: &CompiledImplMatcher,
+) -> Vec<IdeReferenceLocation> {
+    if matcher.needles.is_empty()
+        || !matcher
+            .needles
+            .iter()
+            .any(|n| !n.is_empty() && content.contains(n.as_str()))
+    {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    let escaped = regex::escape(symbol);
-    let pat = match lang {
-        "go" => {
-            if !go_iface_methods.is_empty() {
-                let alts = go_iface_methods
-                    .iter()
-                    .map(|m| regex::escape(m))
-                    .collect::<Vec<_>>()
-                    .join("|");
-                format!(r"^func\s*\([^)]+\)\s*(?:{alts})\s*(?:\[[^\]]*\])?\s*\(")
-            } else {
-                format!(r"^func\s*\([^)]+\)\s*{escaped}\s*(?:\[[^\]]*\])?\s*\(")
-            }
-        }
-        "rust" => format!(
-            r"^(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:]+::)*{escaped}(?:<[^>]*>)?\s+for\b|^\s*(?:pub\s+)?(?:async\s+)?fn\s+{escaped}\s*(?:<[^>]*>)?\s*\("
-        ),
-        "zig" => format!(
-            r#"^\s*(?:pub\s+)?(?:export\s+|extern(?:\s+"[^"]*")?\s+|inline\s+|noinline\s+)?fn\s+{escaped}\s*\("#
-        ),
-        "c" | "cpp" => format!(
-            r"\b(?:class|struct)\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*(?:public|protected|private)?\s*[^{{]*\b{escaped}\b|\b[A-Za-z_][A-Za-z0-9_]*::{escaped}\s*\("
-        ),
-        "java" | "kotlin" => format!(
-            r"\b(?:implements|extends)\s+[^{{]*\b{escaped}\b|^(?:(?:public|protected|private|override|open)\s+)+[A-Za-z0-9_<>,.\[\]?\s]+\b{escaped}\s*\("
-        ),
-        "python" => format!(
-            r"^class\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\b{escaped}\b|^\s+(?:async\s+)?def\s+{escaped}\s*\("
-        ),
-        _ => format!(
-            r"\b(?:implements|extends)\s+[^{{]*\b{escaped}\b|^\s*(?:public\s+|async\s+)*{escaped}\s*\("
-        ),
-    };
-    let Ok(re) = Regex::new(&pat) else {
-        return out;
-    };
     let mut in_block = false;
+    let lang = matcher.lang.as_str();
     for (idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
+        let has_needle = matcher
+            .needles
+            .iter()
+            .any(|n| !n.is_empty() && line.contains(n.as_str()));
+        if !in_block && !has_needle && !line.contains("/*") {
+            continue;
+        }
         let mask = code_mask_for_line(lang, line, &mut in_block);
-        if re.is_match(trimmed) {
+        if !has_needle {
+            continue;
+        }
+        let trimmed = line.trim();
+        if matcher.re.is_match(trimmed) {
             let col = find_symbol_column(line, &mask, symbol).unwrap_or(1);
             out.push(IdeReferenceLocation {
                 path: path.to_string(),

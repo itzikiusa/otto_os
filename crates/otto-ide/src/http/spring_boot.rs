@@ -48,9 +48,9 @@ pub(super) async fn spring_devtools_restart(
             ..
         } => {
             let mut roots = vec![root];
+            let ro_slice = readonly_roots.as_slice();
             for extra in additional_roots {
-                if !readonly_roots.iter().any(|ro| extra.starts_with(ro)) && !roots.contains(&extra)
-                {
+                if !ro_slice.iter().any(|ro| extra.starts_with(ro)) && !roots.contains(&extra) {
                     roots.push(extra);
                 }
             }

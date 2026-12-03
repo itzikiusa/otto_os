@@ -289,66 +289,82 @@
     if (ok) flow.unsetPath(ctx.rowIdx, ctx.colIdx, ctx.path);
   }
 
-  /** Roving tabindex + arrow navigation over one record's `treeitem` rows (in
-   *  DOM order = visual order). One row is the record's Tab stop: the last one
-   *  focused, else the first; a MutationObserver keeps one as rows come and go. */
-  function treeNav(node: HTMLElement) {
-    const items = (): HTMLElement[] => Array.from(node.querySelectorAll<HTMLElement>('[role="treeitem"]'));
-    const setStop = (el: HTMLElement): void => {
-      for (const i of node.querySelectorAll<HTMLElement>('[role="treeitem"][tabindex="0"]')) if (i !== el) i.tabIndex = -1;
-      el.tabIndex = 0;
-    };
-    const ensureStop = (): void => {
-      if (node.querySelector('[role="treeitem"][tabindex="0"]')) return;
-      const first = items()[0];
-      if (first) first.tabIndex = 0;
-    };
-    const level = (el: Element): number => Number(el.getAttribute('aria-level')) || 1;
-    function onFocusIn(e: FocusEvent): void {
-      const item = (e.target as Element | null)?.closest<HTMLElement>('[role="treeitem"]');
-      if (item && node.contains(item)) setStop(item);
+  /** Delegated roving tabindex + arrow navigation over every record's `role="tree"`
+   *  container (replaces per-record subtree MutationObservers with a single
+   *  container-level listener pair). */
+  function setTreeStop(tree: HTMLElement, el: HTMLElement): void {
+    for (const i of tree.querySelectorAll<HTMLElement>('[role="treeitem"][tabindex="0"]')) {
+      if (i !== el) i.tabIndex = -1;
     }
-    function onKeyDown(e: KeyboardEvent): void {
-      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-      const t = e.target as HTMLElement;
-      if (t.getAttribute('role') !== 'treeitem') return;
-      const all = items();
-      const i = all.indexOf(t);
-      if (i < 0) return;
-      const rtl = getComputedStyle(t).direction === 'rtl';
-      const inKey = rtl ? 'ArrowLeft' : 'ArrowRight';
-      const outKey = rtl ? 'ArrowRight' : 'ArrowLeft';
-      let j = -1;
-      if (e.key === 'ArrowDown') j = Math.min(all.length - 1, i + 1);
-      else if (e.key === 'ArrowUp') j = Math.max(0, i - 1);
-      else if (e.key === 'Home') j = 0;
-      else if (e.key === 'End') j = all.length - 1;
-      else if (e.key === inKey && t.getAttribute('aria-expanded') === 'true') {
-        // An open container: step to its first child.
-        if (all[i + 1] && level(all[i + 1]) > level(t)) j = i + 1;
-      } else if (e.key === outKey) {
-        // A leaf or a closed container: step to the parent row.
-        const lv = level(t);
-        for (let k = i - 1; k >= 0; k--) if (level(all[k]) < lv) { j = k; break; }
-      } else return;
-      e.preventDefault();
-      if (j < 0 || j === i) return;
-      setStop(all[j]);
-      all[j].focus();
-    }
-    ensureStop();
-    const mo = new MutationObserver(ensureStop);
-    mo.observe(node, { childList: true, subtree: true });
-    node.addEventListener('focusin', onFocusIn);
-    node.addEventListener('keydown', onKeyDown);
-    return {
-      destroy() {
-        mo.disconnect();
-        node.removeEventListener('focusin', onFocusIn);
-        node.removeEventListener('keydown', onKeyDown);
-      },
-    };
+    el.tabIndex = 0;
   }
+
+  function ensureTreeStops(root: HTMLElement): void {
+    for (const tree of root.querySelectorAll<HTMLElement>('[role="tree"]')) {
+      if (tree.querySelector('[role="treeitem"][tabindex="0"]')) continue;
+      const first = tree.querySelector<HTMLElement>('[role="treeitem"]');
+      if (first) first.tabIndex = 0;
+    }
+  }
+
+  function onViewFocusIn(e: FocusEvent): void {
+    const item = (e.target as Element | null)?.closest<HTMLElement>('[role="treeitem"]');
+    const tree = item?.closest<HTMLElement>('[role="tree"]');
+    if (item && tree) setTreeStop(tree, item);
+  }
+
+  function onViewKeyDown(e: KeyboardEvent): void {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    const t = e.target as HTMLElement | null;
+    if (!t || t.getAttribute('role') !== 'treeitem') return;
+    const tree = t.closest<HTMLElement>('[role="tree"]');
+    if (!tree) return;
+    const all = Array.from(tree.querySelectorAll<HTMLElement>('[role="treeitem"]'));
+    const i = all.indexOf(t);
+    if (i < 0) return;
+    const level = (el: Element): number => Number(el.getAttribute('aria-level')) || 1;
+    const rtl = getComputedStyle(t).direction === 'rtl';
+    const inKey = rtl ? 'ArrowLeft' : 'ArrowRight';
+    const outKey = rtl ? 'ArrowRight' : 'ArrowLeft';
+    let j = -1;
+    if (e.key === 'ArrowDown') j = Math.min(all.length - 1, i + 1);
+    else if (e.key === 'ArrowUp') j = Math.max(0, i - 1);
+    else if (e.key === 'Home') j = 0;
+    else if (e.key === 'End') j = all.length - 1;
+    else if (e.key === inKey && t.getAttribute('aria-expanded') === 'true') {
+      // An open container: step to its first child.
+      if (all[i + 1] && level(all[i + 1]) > level(t)) j = i + 1;
+    } else if (e.key === outKey) {
+      // A leaf or a closed container: step to the parent row.
+      const lv = level(t);
+      for (let k = i - 1; k >= 0; k--) if (level(all[k]) < lv) { j = k; break; }
+    } else return;
+    e.preventDefault();
+    if (j < 0 || j === i) return;
+    setTreeStop(tree, all[j]);
+    all[j].focus();
+  }
+
+  $effect(() => {
+    const root = viewEl;
+    if (!root) return;
+    root.addEventListener('focusin', onViewFocusIn);
+    root.addEventListener('keydown', onViewKeyDown);
+    return () => {
+      root.removeEventListener('focusin', onViewFocusIn);
+      root.removeEventListener('keydown', onViewKeyDown);
+    };
+  });
+
+  // Keep one Tab stop per record tree whenever rows or expansion state change.
+  $effect(() => {
+    const root = viewEl;
+    void objRows;
+    void exp.version;
+    void reveals.size;
+    if (!root) return;
+    untrack(() => ensureTreeStops(root));
+  });
 
   function fieldMenu(e: MouseEvent | KeyboardEvent, ctx: FieldCtx): void {
     if (mini) return;
@@ -458,7 +474,7 @@
           <button class="jrec-copy vrec-more" title="Record actions" aria-label="Record actions" onclick={(e) => recordMenu(e, obj, idx, ri)}><Icon name="more" size={14} /></button>
         {/if}
       </div>
-      <div class="vfields" role="tree" aria-label="Record {ri + 1} fields" use:treeNav>
+      <div class="vfields" role="tree" aria-label="Record {ri + 1} fields">
       {#each result.columns as c, vci (vci)}
         {@const cv = columnValue(idx, vci, obj[uniqueColNames[vci]])}
         <VerticalTree

@@ -167,11 +167,21 @@ pub fn find_symbol_occurrences_in_text(
     content: &str,
     symbol: &str,
 ) -> Vec<IdeReferenceLocation> {
+    if symbol.is_empty() || !content.contains(symbol) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut in_block = false;
     for (idx, raw_line) in content.lines().enumerate() {
         let line = crate::text_pos::strip_cr(raw_line);
+        let has_sym = line.contains(symbol);
+        if !in_block && !has_sym && !line.contains("/*") {
+            continue;
+        }
         let mask = code_mask_for_line(lang, line, &mut in_block);
+        if !has_sym {
+            continue;
+        }
         for (byte_start, _) in find_word_byte_ranges_on_line(line, &mask, symbol) {
             let col = crate::text_pos::byte_idx_to_utf16_col(line, byte_start) as u32 + 1;
             out.push(IdeReferenceLocation {
@@ -192,6 +202,9 @@ pub fn rename_identifier_in_text(
     symbol: &str,
     new_name: &str,
 ) -> Option<(String, IdeRenameFileEdit)> {
+    if symbol.is_empty() || !content.contains(symbol) {
+        return None;
+    }
     let eol = crate::text_pos::detect_eol(content);
     let trailing_nl = content.ends_with('\n');
     let (mut in_block, mut occurrences) = (false, 0usize);
